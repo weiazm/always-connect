@@ -152,7 +152,12 @@ mod utun {
     impl Tun for Utun {
         fn fd(&self) -> RawFd { self.fd.as_raw_fd() }
         fn read<'a>(&self, buf: &'a mut [u8]) -> std::io::Result<&'a [u8]> {
-            let len = sys(unsafe { libc::read(self.fd(), buf.as_mut_ptr().cast(), buf.len()) })?;
+            // The utun control socket supports nonblocking reads per call.
+            // Keep its writes blocking and drain queued packets without a
+            // separate readiness syscall for each packet.
+            let len = sys(unsafe {
+                libc::recv(self.fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+            })?;
             Ok(buf.get(4..len).unwrap_or_default())
         }
         fn write(&self, pkt: &[u8]) -> std::io::Result<()> {
@@ -339,19 +344,21 @@ fn main() {
     let mut last_tick = Instant::now();
     let mut ctl_line = Vec::new();
     while !STOP.load(Ordering::SeqCst) {
-        let mut fds = vec![
+        let mut fds = [
             libc::pollfd { fd: tun.fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: vpn.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: control.as_ref().map_or(-1, |c| c.stream.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        if let Some(c) = &control {
-            fds.push(libc::pollfd { fd: c.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        }
         let buffered = control.as_ref().is_some_and(|c| !c.reader.buffer().is_empty());
         let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, if buffered { 0 } else { 250 }) };
         if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             break;
         }
-        if buffered || (fds.len() > 2 && fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0) {
+        if buffered || fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut lost = false;
             while let Some(c) = &mut control {
                 match c.reader.read_until(b'\n', &mut ctl_line) {
@@ -407,6 +414,7 @@ fn main() {
                     }
                     _ => break,
                 }
+                #[cfg(not(target_os = "macos"))]
                 if !readable(tun.fd()) {
                     break;
                 }
@@ -444,6 +452,7 @@ fn main() {
     log("stopped");
 }
 
+#[cfg(not(target_os = "macos"))]
 fn readable(fd: RawFd) -> bool {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLIN != 0 }
@@ -523,6 +532,20 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::net::UnixDatagram;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn utun_read_drains_one_packet_and_returns_when_empty() {
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let tun = utun::Utun { fd: receiver.into(), name: "test".into() };
+        let mut buf = [0; 32];
+        let packet = [0, 0, 0, 2, 0x45, 0, 0, 20];
+        sender.send(&packet).unwrap();
+        assert_eq!(tun.read(&mut buf).unwrap(), &packet[4..]);
+        assert_eq!(tun.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(unsafe { libc::fcntl(tun.fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+    }
 
     #[derive(Default)]
     struct TestTun(RefCell<Vec<Vec<u8>>>);
