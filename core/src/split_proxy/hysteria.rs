@@ -1234,6 +1234,10 @@ fn spawn_hysteria(bin: &Path, config_path: &Path, as_nobody: Option<(u32, u32)>)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // The managed client carries one QUIC session. On macOS two Go
+    // schedulers keep its working set smaller for the same proxy traffic.
+    #[cfg(target_os = "macos")]
+    cmd.env("GOMAXPROCS", "2");
     if let Some((uid, gid)) = as_nobody {
         cmd.uid(uid).gid(gid);
     }
