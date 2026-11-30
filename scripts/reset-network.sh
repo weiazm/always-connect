@@ -90,7 +90,7 @@ direct_route_owner() {
       header && NF {
         if(NF<4){bad=1;next} if($1=="default")next
         range=network($1);if(range==""){bad=1;next}
-        if(index($3,"I")==0 && range==wanted){count++;same=($2==gateway)}
+        if(index($3,"I")==0 && range==wanted){count++;same=($2==gateway && index($3,"U") && index($3,"G") && index($3,"S") && $3 !~ /[DBR]/)}
       }
       END {if(!header || bad || wanted=="" || count>1)exit 2; if(count==1 && same)exit 0;exit 1}'
 }
@@ -127,9 +127,16 @@ retire_direct_routes() {
         if [ "$owner" = 1 ];then retired=$((retired+1));continue;fi
         if [ "$kind" != active ] || [ "$owner" = 2 ];then pending="$pending$line
 ";continue;fi
-        if case "$ip" in */*)run /sbin/route -n delete -net "$ip";;*)run /sbin/route -n delete -host "$ip";;esac;then retired=$((retired+1))
-        else pending="$pending$line
-";fi
+        if case "$ip" in */*)run /sbin/route -n delete -net "$ip";;*)run /sbin/route -n delete -host "$ip";;esac; then
+            if [ "$DRY" = 1 ]; then retired=$((retired+1)); continue; fi
+            # Darwin may report a routing-socket error with exit status zero.
+            # Spent authority stays an intent until the signature is gone.
+            if direct_route_owner "$ip" "$gw"; then owner=0; else owner=$?; fi
+            if [ "$owner" = 1 ]; then retired=$((retired+1)); continue; fi
+            line="retire $ip $gw"
+        fi
+        pending="$pending$line
+"
     done <<< "$original"
     say "retired $retired direct journal entries"
     if [ -z "$pending" ];then run /bin/rm -f "$journal";return $?;fi
