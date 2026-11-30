@@ -381,7 +381,9 @@ struct EgressProtectionPage: View {
                 .accessibilityLabel("删除「\(group.name)」")
             }
             if !decisions.isEmpty {
-                EgressDecisionList(decisions: decisions, refresh: refresh, proxyRoutes: activeProxyRoutes)
+                EgressDecisionList(decisions: decisions, active: connected, refresh: refresh, proxyRoutes: activeProxyRoutes) { change, domain in
+                    notice = EgressChangeNotice(text: "已将 \(domain) 加入例外。", change: change)
+                }
             }
         }
         .padding(.vertical, 3)

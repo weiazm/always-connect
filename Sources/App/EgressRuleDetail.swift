@@ -15,6 +15,7 @@ struct EgressRuleDetail: View {
     @State private var originalRules: EgressRuleChange.Rules
     @State private var input: String
     @State private var exceptions: String
+    @State private var exceptionNotice: String?
     @State private var issues: [EgressRuleInput.Issue] = []
     @State private var saveError: String?
     @State private var saving = false
@@ -51,7 +52,7 @@ struct EgressRuleDetail: View {
                 let decisions = (status?.decisions(config: config) ?? []).filter { $0.rule == rule.id }
                 if connected && !decisions.isEmpty {
                     Section("需要你决定") {
-                        EgressDecisionList(decisions: decisions, refresh: refresh)
+                        EgressDecisionList(decisions: decisions, active: connected, refresh: refresh, exceptionSaved: didSaveException)
                     }
                 }
                 if connected, let state, state.blocked {
@@ -85,6 +86,9 @@ struct EgressRuleDetail: View {
                     EgressRuleIssues(issues: issues)
                     EgressRuleExceptions(input: $exceptions, parsed: parsedExceptions,
                                          explanation: "命中例外的网站跳过这条出口保护。") { EmptyView() }
+                    if let exceptionNotice {
+                        Text(exceptionNotice).font(.caption).foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("要保护的网站或网段")
                 } footer: {
@@ -177,6 +181,18 @@ struct EgressRuleDetail: View {
     }
 
     private var parsedExceptions: EgressRuleInput { EgressRuleInput(exceptions, limit: EgressRuleInput.siteLimit) }
+
+    private func didSaveException(_ change: EgressRuleChange, domain: String) {
+        exceptionNotice = "已将 \(domain) 加入例外。"
+        guard let previous = change.before.groups.first(where: { $0.id == rule.id }),
+              let updated = change.after.groups.first(where: { $0.id == rule.id }),
+              originalRules == EgressRuleChange.Rules(previous) else { return }
+        originalRules = EgressRuleChange.Rules(updated)
+        let entry = ListRule.full(domain).text
+        if !parsedExceptions.sites.contains(entry) {
+            exceptions += (exceptions.isEmpty ? "" : "\n") + entry
+        }
+    }
 
     private func finish() {
         if input == originalRules.sites.joined(separator: "\n"),

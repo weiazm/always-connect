@@ -132,6 +132,17 @@ extension EgressProtection {
     }
 }
 
+extension EgressProtection.Observation {
+    var exactExceptionDomain: String? {
+        let name = host.lowercased()
+        let domain = name.hasSuffix(".") ? String(name.dropLast()) : name
+        // Observations must already be hostnames. Do not turn an address,
+        // wildcard or URL into an exception for a different destination.
+        guard ListRule.parse("full:" + domain) == .full(domain) else { return nil }
+        return domain
+    }
+}
+
 struct EgressRuleChange: Identifiable, Equatable {
     let id = UUID()
     let before: EgressProtection
@@ -175,6 +186,17 @@ struct EgressRuleChange: Identifiable, Equatable {
         updated.groups[index].sites = rules.sites
         updated.groups[index].exceptions = rules.exceptions.isEmpty ? nil : rules.exceptions
         return Self(before: config, after: updated)
+    }
+
+    static func excluding(_ domain: String, from id: UInt32, in config: EgressProtection) -> Self? {
+        guard config.enabled, let group = config.groups.first(where: { $0.id == id && $0.enabled }) else { return nil }
+        let original = Rules(group)
+        let entry = ListRule.full(domain).text
+        if original.exceptions.contains(entry) { return Self(before: config, after: config) }
+        guard original.exceptions.count < EgressRuleInput.siteLimit else { return nil }
+        var rules = original
+        rules.exceptions.append(entry)
+        return replacingRules(rules, expected: original, group: id, in: config)
     }
 
     static func adding(_ input: EgressRuleInput, exceptions: [String] = [], countries: [String], unverified: EgressProtection.Unverified,
