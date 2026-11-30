@@ -38,6 +38,7 @@ struct ConnectionsUITest {
         check(mixed.text == "1 个正常 · 1 个连不上" && mixed.level == .warn, "mixed proxy availability shows both outcomes")
         check(health.summary([first]).text == "正常 · 80 ms", "single proxy retains its latency")
         checkEgressEditing()
+        checkEgressDomainException()
         checkTextTrim()
         if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output) }
         // Use the real settings process' snapshot entry. A late engine state
@@ -280,6 +281,60 @@ struct ConnectionsUITest {
         print("PASS rule lines parse, expand and copy like the split list")
     }
 
+    @MainActor private static func checkEgressDomainException() {
+        func observation(_ host: String) -> EgressProtection.Observation {
+            .init(host: host, country: "HK", ip: nil, error: nil, peerAddress: "192.0.2.8")
+        }
+        let first = EgressProtection.Group(id: 7, name: "First", enabled: true,
+            sites: ["example.test"], exceptions: ["full:existing.example.test"], expect: ["SG"])
+        let second = EgressProtection.Group(id: 8, name: "Second", enabled: true,
+            sites: ["full:cdn.example.test"], expect: ["SG"])
+        let before = EgressProtection(enabled: true, groups: [first, second])
+        guard let domain = observation("CDN.EXAMPLE.TEST.").exactExceptionDomain,
+              let change = EgressRuleChange.excluding(domain, from: first.id, in: before) else {
+            fail("prepare an exception from the observed hostname")
+        }
+        check(["", "192.0.2.8", "::1", "*.example.test", "foo.example.test/path", "foo.example.test:443"]
+            .allSatisfy { observation($0).exactExceptionDomain == nil }, "only actual hostnames get an exception action")
+        check(change.after.groups[0].exceptions == ["full:existing.example.test", "full:cdn.example.test"]
+              && change.after.groups[1] == second && !change.needsReconnect(connected: true),
+              "quick exception appends to the indicated rule and keeps protection active")
+        let oldSettings = ProfileStore.loadAppSettings()
+        var settings = oldSettings
+        settings.egressProtection = before
+        ProfileStore.saveAppSettings(settings, updatingEgress: true)
+        var confirmed: Bool?
+        // Settings has no link to the menu-bar app in this harness.
+        HelperClient.shared.saveEgress(change.after, replacing: before) { confirmed = $0 }
+        let deadline = Date(timeIntervalSinceNow: 4)
+        while confirmed == nil && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+        check(confirmed == false && ProfileStore.loadAppSettings().egressProtection == before,
+              "a save without a backend acknowledgment leaves stored exceptions untouched")
+        settings.egressProtection = change.after
+        ProfileStore.saveAppSettings(settings, updatingEgress: true)
+        let reloaded = ProfileStore.loadAppSettings().egressProtection
+        ProfileStore.saveAppSettings(oldSettings, updatingEgress: true)
+        check(reloaded == change.after, "the exact exception survives a settings reload")
+        let target = EgressProtection.Target(host: domain, address: "192.0.2.8")
+        let sibling = EgressProtection.Target(host: "other.example.test", address: target.address)
+        let child = EgressProtection.Target(host: "child." + domain, address: target.address)
+        check(before.rules(covering: [target])[target] == first.id
+              && reloaded?.rules(covering: [target, sibling, child]) == [target: second.id, sibling: first.id, child: first.id],
+              "only the named host skips the first rule, even when the other hosts share its IP")
+        var single = change.after
+        single.groups.removeLast()
+        check(single.rules(covering: [target])[target] == nil
+              && EgressRuleChange.excluding(domain, from: first.id, in: single)?.after == single,
+              "one rule no longer checks this hostname and repeat actions are a no-op")
+        single.groups[0].exceptions = (0..<EgressRuleInput.siteLimit).map { "full:node-\($0).example.test" }
+        check(EgressRuleChange.excluding(domain, from: first.id, in: single) == nil
+              && EgressRuleChange.excluding(domain, from: second.id, in: single) == nil,
+              "a full exception list or missing rule cannot produce a save")
+        print("PASS scoped quick exception, settings reload, exact matching and duplicate handling")
+    }
+
     private static func checkTextTrim() {
         check(TextTrim.singleLine("  socks5://127.0.0.1:1080 \n") == "socks5://127.0.0.1:1080",
               "singleLine trims outer spaces and trailing newline")
@@ -309,18 +364,18 @@ struct ConnectionsUITest {
             ProxyRoute(name: "示例节点 A", kind: .hysteria2, host: "198.51.100.10", port: 443,
                        sites: ["example.test", "full:exact.test"]),
             ProxyRoute(name: "备用代理", kind: .socks5, host: "198.51.100.20", port: 1080,
-                       sites: ["work.example.org"]),
+                       sites: ["example.org"]),
         ]
         let group1 = EgressProtection.Group(id: 7, name: "示例保护", enabled: true,
             sites: ["example.test", "full:exact.test", "192.0.2.0/24"], expect: ["ZZ"], unverified: .block)
         let group2 = EgressProtection.Group(id: 8, name: "第二条保护", enabled: true,
-            sites: ["work.example.org", "geosite:test"], expect: ["ZZ"], unverified: .whenWrong)
+            sites: ["example.org", "geosite:test"], expect: ["SG"], unverified: .whenWrong)
         let group3 = EgressProtection.Group(id: 9, name: "本地出口核查", enabled: true,
             sites: ["direct-check.example"], expect: ["YY"], unverified: .whenWrong)
         let config = EgressProtection(enabled: true, groups: [group1, group2, group3])
         let obs1 = EgressProtection.Observation(host: "example.test", country: "ZZ", ip: "198.51.100.50",
             error: nil, peerAddress: nil, path: "proxy:0")
-        let obs2 = EgressProtection.Observation(host: "work.example.org", country: "YY", ip: "203.0.113.44",
+        let obs2 = EgressProtection.Observation(host: "regional-upload.example-cdn.example.org", country: "HK", ip: "203.0.113.44",
             error: nil, peerAddress: nil, path: "proxy:1")
         let obs3 = EgressProtection.Observation(host: "direct-check.example", country: "YY", ip: "203.0.113.12",
             error: nil, peerAddress: "203.0.113.99", path: "local")
@@ -335,10 +390,10 @@ struct ConnectionsUITest {
             ])
         let gs2 = EgressProtection.GroupState(
             id: 8, name: group2.name, state: "blocked", lastCheck: now - 15, observed: [obs2],
-            blockedCount: 3, lastBlockedHost: "work.example.org", lastBlockedCountry: "YY", path: "proxy:1",
+            blockedCount: 3, lastBlockedHost: obs2.host, lastBlockedCountry: obs2.country, path: "proxy:1",
             paths: [
                 EgressProtection.PathState(path: "proxy:1", state: "blocked", lastCheck: now - 15,
-                                           country: "YY", ip: "203.0.113.44", error: nil, blockedCount: 3),
+                                           country: obs2.country, ip: "203.0.113.44", error: nil, blockedCount: 3),
             ])
         let gs3 = EgressProtection.GroupState(
             id: 9, name: group3.name, state: "ok", lastCheck: now - 80, observed: [obs3],
@@ -348,8 +403,8 @@ struct ConnectionsUITest {
                                            country: "YY", ip: "203.0.113.12", error: nil, blockedCount: 0),
             ])
         let rec1 = EgressProtection.BlockRecord(
-            started: now - 15, ended: nil, group: 8, name: group2.name, host: "work.example.org",
-            observed: [obs2], expected: ["ZZ"], path: "proxy:1")
+            started: now - 15, ended: nil, group: 8, name: group2.name, host: obs2.host,
+            observed: [obs2], expected: group2.expect, path: "proxy:1")
         let status = EgressProtection.Status(running: true, checking: [], groups: [gs1, gs2, gs3], records: [rec1])
         let render: (String, CGFloat, CGFloat, AnyView) -> Void = { name, width, height, view in
             let bounds = NSRect(x: 0, y: 0, width: width, height: height)
@@ -371,7 +426,7 @@ struct ConnectionsUITest {
             do { try png.write(to: path) } catch { fail("write offscreen view") }
         }
         render("egress-add", 600, 660, AnyView(EgressSiteSheet(sites: group1.sites, countries: ["ZZ"], preview: sample) { _, _, _, _, _ in }))
-        render("egress-detail", 600, 560, AnyView(EgressRuleDetail(rule: group1, config: config, status: status, connected: true,
+        render("egress-detail", 600, 560, AnyView(EgressRuleDetail(rule: group2, config: config, status: status, connected: true,
             refresh: {}, edit: { _ in }, remove: {}, saveRules: { _, _, done in done(nil) })))
         render("egress-page", 760, 860, AnyView(EgressProtectionPage(preview: EgressPagePreview(
             config: config, status: status, connected: true, available: true, proxyRoutes: proxyRoutes))))

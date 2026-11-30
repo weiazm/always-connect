@@ -248,32 +248,39 @@ extension EgressProtection.Status {
 }
 
 struct EgressDecisionList: View {
-    @ObservedObject private var manager = HelperClient.shared
+    private var manager: HelperClient { .shared }
     let decisions: [EgressDecision]
+    let active: Bool
     let refresh: () -> Void
     var open: ((UInt32) -> Void)? = nil
     var proxyRoutes: [ProxyRoute]? = nil
+    let exceptionSaved: (EgressRuleChange, String) -> Void
     @State private var pending: Pending?
     @State private var busy = false
     @State private var message: String?
 
     private enum Pending {
         case country(EgressCountryApproval)
+        case exception(domain: String, group: UInt32)
 
         var title: String {
             switch self {
             case .country(let approval): return "以后也允许从\(egressCountryName(approval.country))出去？"
+            case .exception(let domain, _): return "跳过 \(domain) 的出口检查？"
             }
         }
         var caption: String {
             switch self {
             case .country(let approval):
                 return "已确认 \(approval.observation.host) 现在从 \(egressCountryLabel(approval.country)) 出去。允许后，这个国家的出口也算正常。"
+            case .exception:
+                return "将这个域名加入当前规则的「例外」。以后它会跳过这条保护的出口检查。"
             }
         }
         var button: String {
             switch self {
             case .country(let approval): return "允许" + egressCountryName(approval.country)
+            case .exception: return "加入例外"
             }
         }
     }
@@ -317,9 +324,13 @@ struct EgressDecisionList: View {
             if let open { Button("详情") { open(approval.group) } }
             Button(busy ? "正在检查…" : "重新检查") { recheck(approval.group) }
             Button("允许" + egressCountryName(approval.country)) { pending = .country(approval) }
+            if let domain = approval.observation.exactExceptionDomain {
+                Button("加入例外…") { pending = .exception(domain: domain, group: approval.group) }
+                    .accessibilityLabel("将 \(domain) 加入例外")
+            }
         }
         .help(helpText)
-        .disabled(busy || !manager.egressActiveNow)
+        .disabled(busy || !active)
     }
 
     private func recheck(_ id: UInt32) {
@@ -333,14 +344,40 @@ struct EgressDecisionList: View {
 
     private func confirm(_ choice: Pending) {
         pending = nil
-        busy = true
         switch choice {
         case .country(let approval):
+            busy = true
             manager.allowEgressCountry(approval) { ok in
                 busy = false
                 message = ok ? "已允许" + egressCountryName(approval.country) : "出口刚刚又变了，没能确认。请看最新状态。"
                 refresh()
             }
+        case .exception(let domain, let group):
+            addException(domain, to: group)
+        }
+    }
+
+    private func addException(_ domain: String, to group: UInt32) {
+        let stored = ProfileStore.loadAppSettings().egressProtection ?? EgressProtection()
+        guard let change = EgressRuleChange.excluding(domain, from: group, in: stored) else {
+            message = "无法添加例外。请检查规则是否启用，以及例外是否已满。"
+            return
+        }
+        guard change.before != change.after else {
+            message = "\(domain) 已在例外中。"
+            refresh()
+            return
+        }
+        busy = true
+        message = nil
+        manager.saveEgress(change.after, replacing: change.before) { ok in
+            busy = false
+            guard ok else {
+                message = "例外未保存。请刷新设置后重试。"
+                return
+            }
+            exceptionSaved(change, domain)
+            refresh()
         }
     }
 }
