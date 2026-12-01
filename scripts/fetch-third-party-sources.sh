@@ -5,14 +5,24 @@
 # (DESIGN.md §三十四, THIRD_PARTY_NOTICES.md). Whoever hands the App to
 # someone else keeps these archives next to it, or gives them on request.
 #
-#   scripts/fetch-third-party-sources.sh <out-dir> [SOURCES file]
+#   scripts/fetch-third-party-sources.sh <out-dir> [SOURCES file...]
 #
 # SOURCES defaults to .local-build/AlwaysConnect.app's, then the
-# installed /Applications/AlwaysConnect.app's.
+# installed /Applications/AlwaysConnect.app's. Several lists (the arm64
+# and the x86_64 package's, DESIGN.md §七十九) are merged: one archive
+# then holds every version either package ships.
 set -euo pipefail
-OUT=${1:?usage: fetch-third-party-sources.sh <out-dir> [SOURCES]}
+OUT=${1:?usage: fetch-third-party-sources.sh <out-dir> [SOURCES...]}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 LIST=${2:-}
+if [ $# -gt 2 ]; then
+    shift
+    for f in "$@"; do [ -f "$f" ] || { echo "no SOURCES file $f" >&2; exit 2; }; done
+    mkdir -p "$OUT"
+    # The header once (first list's), then every other line once, in order.
+    { head -1 "$1"; for f in "$@"; do tail -n +2 "$f"; done | awk 'NF && !seen[$0]++'; } > "$OUT/SOURCES.merged"
+    LIST="$OUT/SOURCES.merged"
+fi
 for c in "$ROOT/.local-build/AlwaysConnect.app/Contents/Resources/openconnect/SOURCES" \
          /Applications/AlwaysConnect.app/Contents/Resources/openconnect/SOURCES; do
     [ -z "$LIST" ] && [ -f "$c" ] && LIST=$c
@@ -22,6 +32,8 @@ done
 get() { curl -fsSL --retry 2 --connect-timeout 20 --max-time "${FETCH_MAX_TIME:-900}" -o "$2.part" "$1" && mv "$2.part" "$2"; }
 mkdir -p "$OUT"
 cp "$LIST" "$OUT/SOURCES"
+rm -f "$OUT/SOURCES.merged"
+LIST="$OUT/SOURCES"
 bad=0
 while read -r formula version url sum; do
     case "$formula" in ''|'#'*) continue;; esac

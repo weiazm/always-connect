@@ -96,16 +96,20 @@ jobs:
           CERTIFICATE_P12: ${{ secrets.RELEASE_CERTIFICATE_P12 }}
           CERTIFICATE_PASSWORD: ${{ secrets.RELEASE_CERTIFICATE_PASSWORD }}
         run: scripts/release-keychain.sh import
-      - name: Build and verify the signed, self-contained arm64 package
-        run: |
-          scripts/package-release.sh "$GITHUB_REF_NAME"
-          scripts/verify-release.sh "$GITHUB_REF_NAME" arm64
       - name: Receive the Intel package
         uses: actions/download-artifact@v8
         with:
           name: intel-package
           path: .local-build
-      - name: Verify both packages together (signer, architectures, identical sources)
+      - name: Build the signed, self-contained arm64 package; one source archive for both
+        # Homebrew's Intel formulas can lag behind arm64's (DESIGN.md §79.2):
+        # the third-party source archive covers both packages' lists.
+        run: |
+          unzip -p ".local-build/AlwaysConnect-${GITHUB_REF_NAME#v}-macos-x86_64.zip" \
+            AlwaysConnect.app/Contents/Resources/openconnect/SOURCES > "$RUNNER_TEMP/SOURCES-x86_64"
+          test -s "$RUNNER_TEMP/SOURCES-x86_64"
+          ALWAYSCONNECT_EXTRA_SOURCES="$RUNNER_TEMP/SOURCES-x86_64" scripts/package-release.sh "$GITHUB_REF_NAME"
+      - name: Verify both packages (signer, architectures, libraries, sources covered)
         run: scripts/verify-release.sh "$GITHUB_REF_NAME" arm64 x86_64
       - name: Upload, verify downloads and publish
         env:

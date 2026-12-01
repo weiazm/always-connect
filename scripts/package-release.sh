@@ -19,7 +19,8 @@
 #
 # Writes .local-build/AlwaysConnect-<version>-macos-<arch>.zip, its
 # .sha256 and AlwaysConnect-<version>-third-party-sources.tar.gz (the
-# LGPL corresponding source, fetched and checked against SOURCES);
+# LGPL corresponding source, fetched and checked against SOURCES, plus
+# ALWAYSCONNECT_EXTRA_SOURCES when given);
 # publishing the Release stays a manual step.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -104,7 +105,13 @@ echo "packaged $ZIP"
 SRC_DIR="$ROOT/.local-build/third-party-sources-$PLIST_VERSION"
 SRC_TAR="$ROOT/.local-build/AlwaysConnect-$PLIST_VERSION-third-party-sources.tar.gz"
 rm -rf "$SRC_DIR" "$SRC_TAR"
-if "$ROOT/scripts/fetch-third-party-sources.sh" "$SRC_DIR" "$APP/Contents/Resources/openconnect/SOURCES"; then
+# ALWAYSCONNECT_EXTRA_SOURCES: the other architecture's openconnect/SOURCES
+# (release workflow, DESIGN.md §七十九), so the one archive covers both.
+LISTS=("$APP/Contents/Resources/openconnect/SOURCES")
+if [ -n "${ALWAYSCONNECT_EXTRA_SOURCES:-}" ]; then
+    LISTS+=("$ALWAYSCONNECT_EXTRA_SOURCES")
+fi
+if "$ROOT/scripts/fetch-third-party-sources.sh" "$SRC_DIR" "${LISTS[@]}"; then
     # Do not record the builder account or its macOS file metadata.
     /usr/bin/tar --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata \
         --no-xattrs --no-acls --no-fflags \

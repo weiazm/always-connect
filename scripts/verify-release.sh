@@ -6,9 +6,8 @@
 # Checks each named architecture's zip (default: this Mac's): checksum,
 # fixed signer, version, every Mach-O file of that one architecture with
 # the expected lowest macOS, bundled libraries only (check-app-bundle.sh).
-# With both packages, their openconnect source lists must be identical:
-# the Release carries one third-party source archive for both
-# (DESIGN.md §34.2, §七十九).
+# The Release carries one third-party source archive for both packages:
+# it must list every source line of each (DESIGN.md §34.2, §七十九).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TAG=${1:?version tag}
@@ -43,17 +42,20 @@ for ARCH in "${ARCHS[@]}"; do
     "$ROOT/scripts/check-app-bundle.sh" "$APP" "$ARCH"
     echo "$ARCH: version $VERSION, fixed signer, bundled libraries verified"
 done
-if [ ${#ARCHS[@]} -gt 1 ]; then
-    FIRST="$WORK/${ARCHS[0]}/AlwaysConnect.app/Contents/Resources/openconnect/SOURCES"
-    for ARCH in "${ARCHS[@]:1}"; do
-        cmp -s "$FIRST" "$WORK/$ARCH/AlwaysConnect.app/Contents/Resources/openconnect/SOURCES" || {
-            diff "$FIRST" "$WORK/$ARCH/AlwaysConnect.app/Contents/Resources/openconnect/SOURCES" >&2 || true
-            echo "the ${ARCHS[0]} and $ARCH packages ship different openconnect sources;" >&2
-            echo "one third-party source archive cannot cover both" >&2
-            exit 1
-        }
-    done
-    echo "openconnect sources identical across ${ARCHS[*]}"
-fi
-test -s "$ROOT/.local-build/AlwaysConnect-$VERSION-third-party-sources.tar.gz"
+# The one source archive must cover every package: each line of each
+# package's openconnect/SOURCES (versions, URLs, checksums, patches) is in
+# the archive's list. The two architectures may ship different versions
+# (Homebrew's Intel formulas can lag), never an uncovered one.
+TAR="$ROOT/.local-build/AlwaysConnect-$VERSION-third-party-sources.tar.gz"
+test -s "$TAR"
+tar -xzOf "$TAR" "third-party-sources-$VERSION/SOURCES" > "$WORK/archive-SOURCES"
+for ARCH in "${ARCHS[@]}"; do
+    LIST="$WORK/$ARCH/AlwaysConnect.app/Contents/Resources/openconnect/SOURCES"
+    if missing=$(grep -vxF -f "$WORK/archive-SOURCES" "$LIST"); then
+        echo "$missing" >&2
+        echo "the third-party source archive does not cover the $ARCH package (lines above)" >&2
+        exit 1
+    fi
+    echo "$ARCH: every bundled source is in the third-party archive"
+done
 echo "Packaged ${ARCHS[*]}: verified"
