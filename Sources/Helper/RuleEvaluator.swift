@@ -63,13 +63,9 @@ enum RuleEvaluator {
 func ac_engine_new(_ defaultMode: Int32) -> UnsafeMutableRawPointer?
 
 @_silgen_name("ac_engine_add_rule")
-func ac_engine_add_rule(
-    _ engine: UnsafeMutableRawPointer?,
-    _ ruleType: Int32,
-    _ target: UnsafePointer<CChar>,
-    _ direction: Int32,
-    _ enabled: Bool
-) -> Int32
+private func ac_engine_add_rule_c32(_ engine: UnsafeMutableRawPointer?, _ ruleType: Int32, _ target: UnsafePointer<CChar>, _ direction: Int32, _ enabled: UInt32) -> Int32
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_engine_add_rule(_ engine: UnsafeMutableRawPointer?, _ ruleType: Int32, _ target: UnsafePointer<CChar>, _ direction: Int32, _ enabled: Bool) -> Int32 { ac_engine_add_rule_c32(engine, ruleType, target, direction, enabled ? 1 : 0) }
 
 @_silgen_name("ac_engine_resolve_detail")
 func ac_engine_resolve_detail(

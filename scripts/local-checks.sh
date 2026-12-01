@@ -9,6 +9,7 @@ set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 HELPER=$REPO/.local-build/AlwaysConnectHelper
 pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; FAILS=$((FAILS+1)); }; FAILS=0
+python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi
 "$REPO/scripts/egress-notification-test.sh" && pass egress-notification || fail egress-notification
 "$REPO/scripts/on-demand-test.sh" && pass on-demand || fail on-demand
 # 1 smoke

@@ -151,9 +151,6 @@ final class LoginGatewayPreparation {
         let stream = NWConnection(host: NWEndpoint.Host(endpointHost), port: port, using: parameters)
         connection = stream
         stream.stateUpdateHandler = { [weak self, weak stream] state in
-            #if LOGIN_GATEWAY_PREPARATION_TEST
-            FileHandle.standardError.write(Data("transport \(target.port) \(state) at \(DispatchTime.now().uptimeNanoseconds / 1_000_000) ms\n".utf8))
-            #endif
             guard let self, self.request == token else { return }
             switch state {
             case .ready:
@@ -206,9 +203,6 @@ final class LoginGatewayPreparation {
         guard request == token else { return }
         let completion = self.completion
         let withinBudget = transportDeadline.map { DispatchTime.now() < $0 } ?? false
-        #if LOGIN_GATEWAY_PREPARATION_TEST
-        FileHandle.standardError.write(Data("finish within=\(withinBudget) address=\(address != nil) rejected=\(certificateRejected) at \(DispatchTime.now().uptimeNanoseconds / 1_000_000) ms\n".utf8))
-        #endif
         stopTransport()
         if !withinBudget || dnsFailed {
             ac_login_preparation_transport_failure(preparation, token, !withinBudget)
@@ -276,7 +270,9 @@ enum LoginGatewayReadiness {
 }
 
 @_silgen_name("ac_login_preparation_transport_failure")
-private func ac_login_preparation_transport_failure(_ preparation: OpaquePointer, _ token: UInt64, _ timedOut: Bool)
+private func ac_login_preparation_transport_failure_c32(_ preparation: OpaquePointer, _ token: UInt64, _ timedOut: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_login_preparation_transport_failure(_ preparation: OpaquePointer, _ token: UInt64, _ timedOut: Bool) { ac_login_preparation_transport_failure_c32(preparation, token, timedOut ? 1 : 0) }
 @_silgen_name("ac_login_preparation_new")
 private func ac_login_preparation_new() -> OpaquePointer
 @_silgen_name("ac_login_preparation_free")
@@ -284,15 +280,24 @@ private func ac_login_preparation_free(_ preparation: OpaquePointer)
 @_silgen_name("ac_login_preparation_confirm_direct")
 private func ac_login_preparation_confirm_direct(_ preparation: OpaquePointer)
 @_silgen_name("ac_login_preparation_begin")
-private func ac_login_preparation_begin(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt16) -> UInt64
+private func ac_login_preparation_begin_c32(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt32) -> UInt64
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_login_preparation_begin(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt16) -> UInt64 { ac_login_preparation_begin_c32(preparation, host, UInt32(port)) }
 @_silgen_name("ac_login_preparation_status")
-private func ac_login_preparation_status(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt16) -> Int32
+private func ac_login_preparation_status_c32(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt32) -> Int32
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_login_preparation_status(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt16) -> Int32 { ac_login_preparation_status_c32(preparation, host, UInt32(port)) }
 @_silgen_name("ac_login_preparation_finish")
-private func ac_login_preparation_finish(_ preparation: OpaquePointer, _ token: UInt64,
-                                         _ address: UnsafePointer<CChar>?, _ certificateRejected: Bool)
+private func ac_login_preparation_finish_c32(_ preparation: OpaquePointer, _ token: UInt64, _ address: UnsafePointer<CChar>?, _ certificateRejected: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_login_preparation_finish(_ preparation: OpaquePointer, _ token: UInt64, _ address: UnsafePointer<CChar>?, _ certificateRejected: Bool) { ac_login_preparation_finish_c32(preparation, token, address, certificateRejected ? 1 : 0) }
 @_silgen_name("ac_login_preparation_take_result_for_intent")
-private func ac_login_preparation_take_result_for_intent(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>?,
-                                                        _ port: UInt16, _ certificateRejected: UnsafeMutablePointer<Bool>)
-    -> UnsafeMutablePointer<CChar>?
+private func ac_login_preparation_take_result_for_intent_c32(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>?, _ port: UInt32,
+                                                            _ certificateRejected: UnsafeMutablePointer<Bool>) -> UnsafeMutablePointer<CChar>?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_login_preparation_take_result_for_intent(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>?, _ port: UInt16,
+                                                        _ certificateRejected: UnsafeMutablePointer<Bool>) -> UnsafeMutablePointer<CChar>? {
+    ac_login_preparation_take_result_for_intent_c32(preparation, host, UInt32(port), certificateRejected)
+}
 @_silgen_name("ac_string_free")
 private func ac_login_preparation_freeString(_ text: UnsafeMutablePointer<CChar>)

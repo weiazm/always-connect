@@ -13,7 +13,7 @@ VPN 开启时仍能访问本地局域网（自动识别当前网段）；可按�
 
 ## 当前状态
 
-- **Intel Mac（DESIGN §七十九，PR #32）**：同一版本分别发 arm64 与 x86_64 两份包。Intel 版 openconnect 由 scripts/install-openconnect.sh 在 Intel runner 上装（没有 Intel bottle 的库按通用 CPU 参数源码编），CI 新增必需的 macos-intel job，发版新增 package-intel job、两份包一起核对。维护者没有 Intel Mac，真机由使用者按 mac-proof N1–N6 验收。Homebrew/GitHub 的 Intel 支持约在 2027 年下半年结束，届时改为固定版本源码交叉编译或停发。
+- **Intel Mac（DESIGN §七十九，PR #32）**：同一版本分别发 arm64 与 x86_64 两份包。Intel 版 openconnect 由 scripts/install-openconnect.sh 在 Intel runner 上装（没有 Intel bottle 的库按通用 CPU 参数源码编），CI 新增必需的 macos-intel job，发版新增 package-intel job、两份包一起核对。维护者没有 Intel Mac，真机由使用者按 mac-proof N1–N6 验收。Homebrew/GitHub 的 Intel 支持约在 2027 年下半年结束，届时改为固定版本源码交叉编译或停发。Intel CI 发现 Swift 调 Rust 时 Bool/8、16 位整数参数在 x86_64 上会传错（§79.5），已全部改为 32 位传递并加 ffi-abi-check.py 防回归。
 
 - 0.6.4（构建号 30）修复每次更新服务都会留下几百条无主直连路由的问题。换网后，留在旧网络下一跳上的路由会自动接管，不再需要重启。被拒绝的路由请求不再引发重试死循环，网段也有了退避，直连网段的冲突不再挡住分流代理。面板与体检把路由错误和防火墙错误分开报告，断开后马上重连不再卡住。见 DESIGN §八十，真机待 L41。
 

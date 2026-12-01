@@ -73,7 +73,9 @@ pub extern "C" fn ac_proxy_health_now() -> f64 {
 pub extern "C" fn ac_proxy_health_reset(now: f64) { ledger().reset(now); }
 
 #[no_mangle]
-pub unsafe extern "C" fn ac_proxy_health_begin(key: *const c_char, now: f64, gap: f64, force: bool) -> u64 {
+pub unsafe extern "C" fn ac_proxy_health_begin(key: *const c_char, now: f64, gap: f64, force: u32) -> u64 {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let force = force != 0;
     if key.is_null() { return 0; }
     let Ok(key) = CStr::from_ptr(key).to_str() else { return 0 };
     ledger().begin(key, now, gap, force)

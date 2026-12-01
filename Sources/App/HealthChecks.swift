@@ -77,7 +77,9 @@ struct ProxyTraffic: Decodable, Equatable {
 @_silgen_name("ac_proxy_health_now")
 private func healthNow() -> Double
 @_silgen_name("ac_proxy_health_begin")
-private func healthBegin(_ key: UnsafePointer<CChar>, _ now: Double, _ gap: Double, _ force: Bool) -> UInt64
+private func healthBegin_c32(_ key: UnsafePointer<CChar>, _ now: Double, _ gap: Double, _ force: UInt32) -> UInt64
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func healthBegin(_ key: UnsafePointer<CChar>, _ now: Double, _ gap: Double, _ force: Bool) -> UInt64 { healthBegin_c32(key, now, gap, force ? 1 : 0) }
 @_silgen_name("ac_proxy_health_finish")
 private func healthFinish(_ key: UnsafePointer<CChar>, _ ticket: UInt64, _ now: Double) -> Int32
 @_silgen_name("ac_proxy_health_traffic")

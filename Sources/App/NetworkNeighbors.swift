@@ -130,7 +130,9 @@ enum NetworkNeighbors {
 }
 
 @_silgen_name("ac_loopback_dns_busy")
-private func ac_loopback_dns_busy(_ port: UInt16, _ timeoutMilliseconds: UInt32) -> Bool
+private func ac_loopback_dns_busy_c32(_ port: UInt32, _ timeoutMilliseconds: UInt32) -> Bool
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_loopback_dns_busy(_ port: UInt16, _ timeoutMilliseconds: UInt32) -> Bool { ac_loopback_dns_busy_c32(UInt32(port), timeoutMilliseconds) }
 
 @_silgen_name("ac_neighbor_daemons") private func ac_neighbor_daemons() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_string_free") private func neighbor_string_free(_ s: UnsafeMutablePointer<CChar>?)

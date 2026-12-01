@@ -79,11 +79,9 @@ private func ac_proxy_only_set_egress_probe_with_peer(
                            UnsafeMutablePointer<UInt8>?, Int) -> UnsafeMutablePointer<UInt8>?)?
 )
 @_silgen_name("ac_proxy_only_start_with_egress")
-private func ac_proxy_only_start_with_egress(
-    _ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?,
-    _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool,
-    _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
-) -> OpaquePointer?
+private func ac_proxy_only_start_with_egress_c32(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: UInt32, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_proxy_only_start_with_egress(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer? { ac_proxy_only_start_with_egress_c32(rules, network, egress, support, boot, noRoutes ? 1 : 0, error) }
 @_silgen_name("ac_proxy_only_update_rules")
 private func ac_proxy_only_update_rules(_ handle: OpaquePointer, _ rules: UnsafePointer<CChar>)
 @_silgen_name("ac_proxy_only_update_egress")
@@ -102,8 +100,12 @@ private func ac_proxy_only_allow_egress_country(
     _ country: UnsafePointer<CChar>, _ evidence: UnsafePointer<CChar>
 ) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_proxy_only_stop_handover")
-private func ac_proxy_only_stop_handover(_ handle: OpaquePointer, _ handover: Bool)
+private func ac_proxy_only_stop_handover_c32(_ handle: OpaquePointer, _ handover: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_proxy_only_stop_handover(_ handle: OpaquePointer, _ handover: Bool) { ac_proxy_only_stop_handover_c32(handle, handover ? 1 : 0) }
 @_silgen_name("ac_proxy_only_should_run")
-private func ac_proxy_only_should_run(_ wanted: Bool, _ engineActive: Bool, _ ciscoActive: Bool) -> Bool
+private func ac_proxy_only_should_run_c32(_ wanted: UInt32, _ engineActive: UInt32, _ ciscoActive: UInt32) -> Bool
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_proxy_only_should_run(_ wanted: Bool, _ engineActive: Bool, _ ciscoActive: Bool) -> Bool { ac_proxy_only_should_run_c32(wanted ? 1 : 0, engineActive ? 1 : 0, ciscoActive ? 1 : 0) }
 @_silgen_name("ac_proxy_only_remove_leftover")
 private func ac_proxy_only_remove_leftover()

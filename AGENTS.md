@@ -110,6 +110,8 @@ scripts/drop-test.sh                # 真实断线测：需已连 VPN、App 在�
 - openconnect 路线：Cookie 只从 `--dump-http-traffic` 的 CSTP CONNECT 请求头取；掩码必须盖住
   webvpn=、webvpncontext=、`<password>`，且掩码后搜索起点移到掩码值之后。
 - 不猜真实网关行为：批准超时表现、退出码文案等一律等实测，不编造默认值。
+- Swift 用 `@_silgen_name` 调 Rust：参数不许用 Bool 或 8/16 位整数（Swift 不按 C 约定扩展，Intel 上会读错，DESIGN §79.5），
+  一律按 UInt32/Int32 传、Rust 侧转回；`scripts/ffi-abi-check.py` 会拦。
 - 二手资料说的 API 与开关，以编译器、头文件与实测为准。
 
 ## 外部贡献与 PR（贡献者和审 PR 的人都要看）

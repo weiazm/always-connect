@@ -5141,9 +5141,17 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 - release.yml：`package-intel` job 在 Intel runner 上用同一发布身份（scripts/release-keychain.sh，两边同一套命令）构建签名 x86_64 包、verify-release.sh 核对后作为 artifact 交给 publish；publish 先取回 Intel 包，构建 arm64 包时把两份 openconnect SOURCES 合并（scripts/fetch-third-party-sources.sh 接受多份清单），只出一份第三方源码包（§34.2）；然后对两份包一起核对：固定证书、版本、架构、独立库，并要求每份包 SOURCES 的每一行都在源码包的清单里，有一行没覆盖就停止发布。release-ci.py 要求五个附件齐全才上传，缺任一架构即停止（release-ci-test.py 覆盖）。
 - 代价：每个 PR 多一台 Intel runner；Intel 的依赖目前都有 bottle，安装约 1 分钟，缓存命中时跳过；将来某个库只能源码编时会明显变慢（缓存兜住 PR，发版照编）。发版多等一个 Intel job。
 
+### 79.5 Swift 调 Rust 的 Bool 与窄整数（2026-12-01，Intel CI 发现）
+- 现象：macos-intel 上登录网关准备的"服务器在超时后才回 TLS"用例稳定失败，应为"超时"却报"暂时无法验证"。临时诊断任务在 Apple Silicon 的 macOS 15.8 与 Intel 的 macOS 15.7 上各跑三次：两边 Swift 都在 2 秒处以"已超时"结束，只有 Intel 上 Rust 收到的是"未超时"。
+- 原因：Swift 用 `@_silgen_name` 声明 Rust 函数，调用走 Swift 自己的约定，Bool 以 `i1` 传、不做零扩展；Rust 的 `extern "C"` 按 C 约定把 `bool`/`u8`/`u16` 参数标成"调用方已扩展"（LLVM `zeroext`）。两边对寄存器高位的假设不一致，Apple Silicon 上碰巧没出错，Intel 上读错。受影响的是 33 个 Rust 接口和 1 个系统 C 函数（DHCPInfoGetOptionData 的 UInt8），包括断线保护的封网与登录放行（ac_guard_apply、ac_guard_login）、停止连接（ac_oc_stop）、断线保护开关、证书转接的方向标志等。返回值和经指针传的 Bool 不受影响（Rust 返回已扩展的值；内存布局两边一致）。
+- 修法：这类参数在边界上一律按 32 位整数传（Swift `UInt32`/`Int32`，Rust `u32`/`i32`，进函数第一行转回 `bool`/`u16`）。Swift 侧保留原名、原签名的包装函数，调用处不变；Rust 内部和测试的调用同步改。新增 `scripts/ffi-abi-check.py`（CI 的 rust-linux 与 local-checks 都跑）：任何 `@_silgen_name` 声明或被 Swift 声明的 Rust `extern "C" fn` 再出现 Bool 或 8/16 位整数参数就失败。对旧代码做的反向对照能报出原来的问题声明。
+- 开销：每次调用多一个可内联的 Swift 包装和一次整数转换，不分配内存、不加计时器；真机开销对照未做，归入 N6。
+- 同批：进程清扫用例在 Intel 构建机上 0.5 秒内还没执行到 `exec`，改为最多等 5 秒。另外 macos-intel 是 CI 里唯一跑在 macOS 15 上的 job（其余 macOS job 是 macOS 26），兼顾了 macOS 15 的回归。
+
 ### 79.4 验证级别
 - CI 编译与 harness：见 79.3，以 PR #32 的 CI 结果为准。
 - 发布流程（package-intel、双包核对、五个附件）只有打标签发版时才实跑；脚本级断言只覆盖 release-ci.py 的附件规则。
+- 脚本级断言：ffi-abi-check.py（静态）；Swift→Rust 边界修正由 macos-intel 的整套本机断言在 Intel 上覆盖，Apple Silicon 由原有 job 覆盖。
 - 需实测（Intel 真机，mac-proof N1–N6）：一行命令安装与选包、后台服务安装与更新、两种连法的真实连接、断线保护与恢复、出口闸门与代理、一键更新。
 
 ## 八十、无主直连路由、换网后的自愈与断开后的重连（0.6.4，2026-12-02）

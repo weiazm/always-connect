@@ -114,10 +114,17 @@ final class DNSForwarder {
 // The Rust side (core/src/ffi.rs). Declared here because the Helper
 // links the staticlib without a bridging header (as PfAnchor does).
 @_silgen_name("ac_dns_new")
+private func ac_dns_new_c32(_ listen: UnsafePointer<CChar>, _ port: UInt32, _ upstreamPort: UInt32, _ timeoutMs: UInt32,
+                            _ direct: (@convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void)?,
+                            _ release: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?,
+                            _ ctx: UnsafeMutableRawPointer?) -> OpaquePointer?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_dns_new(_ listen: UnsafePointer<CChar>, _ port: UInt16, _ upstreamPort: UInt16, _ timeoutMs: UInt32,
                 _ direct: (@convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void)?,
                 _ release: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?,
-                _ ctx: UnsafeMutableRawPointer?) -> OpaquePointer?
+                _ ctx: UnsafeMutableRawPointer?) -> OpaquePointer? {
+    ac_dns_new_c32(listen, UInt32(port), UInt32(upstreamPort), timeoutMs, direct, release, ctx)
+}
 @_silgen_name("ac_dns_start")
 func ac_dns_start(_ f: OpaquePointer) -> Int32
 @_silgen_name("ac_dns_stop")

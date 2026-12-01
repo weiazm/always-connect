@@ -44,8 +44,10 @@ pub extern "C" fn ac_engine_add_rule(
     rule_type: c_int,
     target: *const c_char,
     direction: c_int,
-    enabled: bool,
+    enabled: u32,
 ) -> c_int {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let enabled = enabled != 0;
     if engine.is_null() || target.is_null() {
         return -1;
     }
@@ -467,7 +469,7 @@ mod tests {
         let app = c("com.example.workapp");
         let dom = c("a.video.example");
         let tgt = c("*.video.example");
-        assert_eq!(ac_engine_add_rule(e, 1, tgt.as_ptr(), 1, true), 0);
+        assert_eq!(ac_engine_add_rule(e, 1, tgt.as_ptr(), 1, 1), 0);
         let ip = c("1.2.3.4");
         // Domain rule says direct...
         assert_eq!(
@@ -520,7 +522,7 @@ mod tests {
         assert_eq!(reason(&buf), "default-secure");
         // Domain rule matches.
         assert_eq!(
-            ac_engine_add_rule(e, 1, c("*.video.example").as_ptr(), 1, true),
+            ac_engine_add_rule(e, 1, c("*.video.example").as_ptr(), 1, 1),
             0
         );
         assert_eq!(
@@ -551,11 +553,11 @@ mod tests {
         assert_eq!(reason(&buf), "lan-hard-rule");
         // Same app target on both sides: conflict fails closed to VPN.
         assert_eq!(
-            ac_engine_add_rule(e, 0, app.as_ptr(), 0, true),
+            ac_engine_add_rule(e, 0, app.as_ptr(), 0, 1),
             0
         );
         assert_eq!(
-            ac_engine_add_rule(e, 0, app.as_ptr(), 1, true),
+            ac_engine_add_rule(e, 0, app.as_ptr(), 1, 1),
             0
         );
         assert_eq!(
@@ -810,13 +812,16 @@ fn c_list(p: *const c_char, separator: char) -> Vec<String> {
 #[no_mangle]
 pub extern "C" fn ac_dns_new(
     listen: *const c_char,
-    port: u16,
-    upstream_port: u16,
+    port: u32,
+    upstream_port: u32,
     timeout_ms: u32,
     direct: Option<AcDnsDirect>,
     release: Option<AcDnsRelease>,
     ctx: *mut c_void,
 ) -> *mut Forwarder {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
+    let upstream_port = upstream_port as u16;
     let Some(address) = c_str(listen).and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
         return std::ptr::null_mut();
     };
@@ -958,7 +963,9 @@ pub extern "C" fn ac_relay_handshake_uses_old_route(interfaces: *const c_char, g
 /// ac_relay_stream_chunk before the next feed in the same direction);
 /// -1 = not CSTP / bad request, -2 = oversized.
 #[no_mangle]
-pub extern "C" fn ac_relay_stream_feed(s: *mut Stream, from_client: bool, data: *const u8, len: usize) -> c_int {
+pub extern "C" fn ac_relay_stream_feed(s: *mut Stream, from_client: u32, data: *const u8, len: usize) -> c_int {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let from_client = from_client != 0;
     let Some(s) = (unsafe { s.as_mut() }) else { return -1 };
     let bytes = if data.is_null() || len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(data, len) } };
     match s.feed(bytes, from_client) {
@@ -971,7 +978,9 @@ pub extern "C" fn ac_relay_stream_feed(s: *mut Stream, from_client: bool, data: 
 /// Chunk `index` of the last feed in that direction; its length, with
 /// `*data` pointing at bytes owned by the stream.
 #[no_mangle]
-pub extern "C" fn ac_relay_stream_chunk(s: *const Stream, from_client: bool, index: usize, data: *mut *const u8) -> usize {
+pub extern "C" fn ac_relay_stream_chunk(s: *const Stream, from_client: u32, index: usize, data: *mut *const u8) -> usize {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let from_client = from_client != 0;
     let Some(s) = (unsafe { s.as_ref() }) else { return 0 };
     let chunks = &s.out[if from_client { 0 } else { 1 }];
     if index >= chunks.len() || data.is_null() {
@@ -1111,7 +1120,9 @@ fn csv_out(items: &[String]) -> *mut c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_routes_new(journal: *const c_char, boot: *const c_char, no_routes: bool) -> *mut DirectRoutes {
+pub extern "C" fn ac_routes_new(journal: *const c_char, boot: *const c_char, no_routes: u32) -> *mut DirectRoutes {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let no_routes = no_routes != 0;
     let Some(journal) = c_str(journal) else { return std::ptr::null_mut() };
     Box::into_raw(Box::new(DirectRoutes::new(journal.into(), c_str(boot).unwrap_or_default(), no_routes)))
 }
@@ -1160,7 +1171,9 @@ pub extern "C" fn ac_routes_addresses(r: *const DirectRoutes) -> *mut c_char {
 
 /// "none", "dropped" or "removed N" (free with ac_string_free).
 #[no_mangle]
-pub extern "C" fn ac_routes_undo_at_start(journal: *const c_char, boot: *const c_char, no_routes: bool) -> *mut c_char {
+pub extern "C" fn ac_routes_undo_at_start(journal: *const c_char, boot: *const c_char, no_routes: u32) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let no_routes = no_routes != 0;
     let Some(journal) = c_str(journal) else { return std::ptr::null_mut() };
     let result = direct_routes::undo_at_start(std::path::Path::new(&journal), c_str(boot).as_deref(), no_routes);
     // The proxied range's route (§69) sits in its own journal beside it.
@@ -1300,7 +1313,9 @@ pub extern "C" fn ac_cisco_protection_pending(e: *const cisco::Engine, request: 
 }
 
 #[no_mangle]
-pub extern "C" fn ac_cisco_protection_reply(e: *const cisco::Engine, request: u64, applied: bool) {
+pub extern "C" fn ac_cisco_protection_reply(e: *const cisco::Engine, request: u64, applied: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let applied = applied != 0;
     if let Some(e) = unsafe { e.as_ref() } { e.protection_reply(request, applied); }
 }
 /// Delivers an OS network-change event; availability and debounce stay in Rust.
@@ -1420,7 +1435,11 @@ pub extern "C" fn ac_guard_new_own_holder() -> *mut c_char {
 /// Synchronous protected login using the cached or prepared gateway list.
 #[no_mangle]
 pub extern "C" fn ac_guard_login(holder: *const c_char, physical: *const c_char,
-    gateways: *const c_char, port: u16, cisco: bool, verify: bool) -> *mut c_char {
+    gateways: *const c_char, port: u32, cisco: u32, verify: u32) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
+    let cisco = cisco != 0;
+    let verify = verify != 0;
     let (Some(guard), Some(holder)) = (guard(), c_str(holder)) else { return owned("后台服务尚未就绪".into()); };
     let inputs = network_guard::Inputs::login(&c_str(physical).unwrap_or_default(), c_list(gateways, ','), port, cisco);
     let result = guard.install_login(&holder, &inputs).and_then(|()| if verify { guard.verify_login(&holder) } else { Ok(()) });
@@ -1429,7 +1448,10 @@ pub extern "C" fn ac_guard_login(holder: *const c_char, physical: *const c_char,
 
 #[no_mangle]
 pub extern "C" fn ac_guard_arm_login_deadline(holder: *const c_char, physical: *const c_char,
-    port: u16, cisco: bool, deadline: u64) -> u64 {
+    port: u32, cisco: u32, deadline: u64) -> u64 {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
+    let cisco = cisco != 0;
     let (Some(guard), Some(holder), Some(physical)) = (guard(), c_str(holder), c_str(physical)) else { return 0; };
     guard.arm_login_deadline(&holder, &physical, port, cisco, deadline)
 }
@@ -1463,7 +1485,9 @@ pub extern "C" fn ac_guard_cancel_login_deadline(token: u64) {
 /// `inputs` is the Inputs JSON. Null = applied (or stale holder); else
 /// the panel's red pf line.
 #[no_mangle]
-pub extern "C" fn ac_guard_apply(holder: *const c_char, connected: bool, inputs: *const c_char) -> *mut c_char {
+pub extern "C" fn ac_guard_apply(holder: *const c_char, connected: u32, inputs: *const c_char) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let connected = connected != 0;
     let (Some(g), Some(holder)) = (guard(), c_str(holder)) else { return owned("pf 兜底未生效".into()) };
     let Some(inputs) = c_str(inputs).and_then(|j| serde_json::from_str::<network_guard::Inputs>(&j).ok()) else {
         return owned("pf 兜底未生效：规则生成被拒".into());
@@ -1554,7 +1578,9 @@ pub extern "C" fn ac_guard_owner_attached() {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_owner_lost(session_active: bool) {
+pub extern "C" fn ac_guard_owner_lost(session_active: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let session_active = session_active != 0;
     if let Some(g) = guard() {
         g.owner_lost(session_active);
     }
@@ -1569,7 +1595,9 @@ pub extern "C" fn ac_guard_adopt_at_start() {
 
 /// The anchor text for a set (Inputs JSON), or null when refused.
 #[no_mangle]
-pub extern "C" fn ac_guard_text(connected: bool, inputs: *const c_char) -> *mut c_char {
+pub extern "C" fn ac_guard_text(connected: u32, inputs: *const c_char) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let connected = connected != 0;
     c_str(inputs)
         .and_then(|j| serde_json::from_str::<network_guard::Inputs>(&j).ok())
         .and_then(|i| network_guard::text(connected, &i))
@@ -1701,7 +1729,10 @@ pub extern "C" fn ac_oc_start(e: *const oc_engine::Engine) {
     if let Some(e) = unsafe { e.as_ref() } { e.start() }
 }
 #[no_mangle]
-pub extern "C" fn ac_oc_stop(e: *const oc_engine::Engine, keep_session: bool, notify: bool) {
+pub extern "C" fn ac_oc_stop(e: *const oc_engine::Engine, keep_session: u32, notify: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let keep_session = keep_session != 0;
+    let notify = notify != 0;
     if let Some(e) = unsafe { e.as_ref() } { e.stop(keep_session, notify) }
 }
 #[no_mangle]
@@ -1819,7 +1850,9 @@ pub extern "C" fn ac_oc_egress_status(e: *const oc_engine::Engine) -> *mut c_cha
 }
 
 #[no_mangle]
-pub extern "C" fn ac_oc_update_drop_protection(e: *const oc_engine::Engine, on: bool) {
+pub extern "C" fn ac_oc_update_drop_protection(e: *const oc_engine::Engine, on: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let on = on != 0;
     if let Some(e) = unsafe { e.as_ref() } { e.update_drop_protection(on) }
 }
 #[no_mangle]
@@ -1865,7 +1898,10 @@ pub extern "C" fn ac_oc_redact(line: *const c_char) -> *mut c_char {
 }
 #[no_mangle]
 pub extern "C" fn ac_oc_run_script(reason: *const c_char, script: *const c_char, support: *const c_char,
-                                       no_routes: bool, test_active: bool) {
+                                       no_routes: u32, test_active: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let no_routes = no_routes != 0;
+    let test_active = test_active != 0;
     if let (Some(r), Some(s), Some(d)) = (c_str(reason), c_str(script), c_str(support)) {
         oc_engine::run_script(&r, &s, std::path::Path::new(&d), no_routes, test_active);
     }
@@ -1876,13 +1912,17 @@ pub extern "C" fn ac_oc_local_network_held(support: *const c_char) -> bool {
 }
 #[no_mangle]
 pub extern "C" fn ac_oc_undo_journal_at_start(script: *const c_char, support: *const c_char, boot: *const c_char,
-                                                  test_active: bool) -> *mut c_char {
+                                                  test_active: u32) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let test_active = test_active != 0;
     let (Some(s), Some(d)) = (c_str(script), c_str(support)) else { return owned("none".into()) };
     owned(oc_engine::undo_journal_at_start(&s, std::path::Path::new(&d), c_str(boot).filter(|b| !b.is_empty()).as_deref(), test_active))
 }
 #[no_mangle]
 pub extern "C" fn ac_oc_restore_without_engine(script: *const c_char, reason: *const c_char, support: *const c_char,
-                                                   boot: *const c_char, test_active: bool) {
+                                                   boot: *const c_char, test_active: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let test_active = test_active != 0;
     if let (Some(s), Some(r), Some(d)) = (c_str(script), c_str(reason), c_str(support)) {
         oc_engine::restore_without_engine(&s, &r, std::path::Path::new(&d), c_str(boot).filter(|b| !b.is_empty()).as_deref(), test_active);
     }
@@ -2117,7 +2157,9 @@ pub extern "C" fn ac_neighbor_daemons() -> *mut c_char {
 
 /// Loopback-only compatibility notice probe, never a VPN DNS fallback.
 #[no_mangle]
-pub extern "C" fn ac_loopback_dns_busy(port:u16,timeout_milliseconds:u32)->bool {
+pub extern "C" fn ac_loopback_dns_busy(port: u32,timeout_milliseconds:u32)->bool {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
     crate::dns_forwarder::loopback_dns_busy(port,std::time::Duration::from_millis(timeout_milliseconds.min(500) as u64))
 }
 
@@ -2211,7 +2253,7 @@ fn rule_lines(text: Option<String>) -> Vec<String> {
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_start(rules: *const c_char, network: *const c_char, support: *const c_char,
                                       boot: *const c_char, no_routes: bool, error: *mut *mut c_char) -> *mut ProxyOnlyHandle {
-    ac_proxy_only_start_with_egress(rules, network, std::ptr::null(), support, boot, no_routes, error)
+    ac_proxy_only_start_with_egress(rules, network, std::ptr::null(), support, boot, u32::from(no_routes), error)
 }
 
 #[no_mangle]
@@ -2221,9 +2263,11 @@ pub extern "C" fn ac_proxy_only_start_with_egress(
     egress: *const c_char,
     support: *const c_char,
     boot: *const c_char,
-    no_routes: bool,
+    no_routes: u32,
     error: *mut *mut c_char,
 ) -> *mut ProxyOnlyHandle {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let no_routes = no_routes != 0;
     let support = c_str(support).unwrap_or_default();
     let egress_cfg = c_str(egress).and_then(|s| serde_json::from_str::<crate::egress_control::EgressConfig>(&s).ok());
     let hook = proxy_only_probe_slot().lock().unwrap().clone();
@@ -2332,11 +2376,13 @@ pub extern "C" fn ac_proxy_only_check_egress_target(
 /// Stops the session (DNS entry first) and frees the handle.
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_stop(handle: *mut ProxyOnlyHandle) {
-    ac_proxy_only_stop_handover(handle, false);
+    ac_proxy_only_stop_handover(handle, 0);
 }
 
 #[no_mangle]
-pub extern "C" fn ac_proxy_only_stop_handover(handle: *mut ProxyOnlyHandle, handover: bool) {
+pub extern "C" fn ac_proxy_only_stop_handover(handle: *mut ProxyOnlyHandle, handover: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let handover = handover != 0;
     if handle.is_null() { return; }
     let handle = unsafe { Box::from_raw(handle) };
     handle.0.lock().unwrap().stop_with_handover(handover);
@@ -2363,7 +2409,9 @@ pub extern "C" fn ac_hysteria_parse_uri(uri: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn ac_hysteria_set_binary(path: *const c_char,
                                          verifier: Option<crate::split_proxy::hysteria::Verifier>,
-                                         test_mode: bool) {
+                                         test_mode: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let test_mode = test_mode != 0;
     if let Some(p) = c_str(path) {
         crate::split_proxy::hysteria::configure_binary(std::path::PathBuf::from(p), verifier, test_mode);
     }
@@ -2411,7 +2459,11 @@ pub extern "C" fn ac_hysteria_probe(server: *const c_char, rules: *const c_char)
 
 /// Whether it should run now (§69.20): the decision is the core's.
 #[no_mangle]
-pub extern "C" fn ac_proxy_only_should_run(wanted: bool, engine_active: bool, cisco_active: bool) -> bool {
+pub extern "C" fn ac_proxy_only_should_run(wanted: u32, engine_active: u32, cisco_active: u32) -> bool {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let wanted = wanted != 0;
+    let engine_active = engine_active != 0;
+    let cisco_active = cisco_active != 0;
     crate::proxy_only::should_run(wanted, engine_active, cisco_active)
 }
 
