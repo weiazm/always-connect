@@ -23,7 +23,16 @@ bad() { echo "FAIL $*" >&2; fails=$((fails + 1)); }
 
 # Version as an integer for comparison: 13.0 -> 1300, 15.0 -> 1500.
 num() { awk -F. '{ printf "%d", $1 * 100 + $2 }' <<<"$1"; }
-minos() { vtool -show-build "$1" 2>/dev/null | awk '/minos/ { print $2; exit }'; }
+# LC_BUILD_VERSION's minos, or the older LC_VERSION_MIN_MACOSX's version
+# (Rust's x86_64 binaries carry that one).
+minos() {
+    otool -l "$1" 2>/dev/null | awk '
+        /cmd LC_BUILD_VERSION/ { b = 1; v = 0; next }
+        /cmd LC_VERSION_MIN_MACOSX/ { v = 1; b = 0; next }
+        /cmd / { b = 0; v = 0 }
+        b && $1 == "minos" { print $2; exit }
+        v && $1 == "version" { print $2; exit }'
+}
 
 count=0
 while IFS= read -r -d '' f; do
