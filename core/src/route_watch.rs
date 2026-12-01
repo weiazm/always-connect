@@ -34,25 +34,22 @@ impl RouteWatch {
         Some(RouteWatch { socket: unsafe { OwnedFd::from_raw_fd(fd) } })
     }
 
-    fn drain(&self) -> bool {
+    /// Some(gateway_routes) when anything changed; None when the burst held
+    /// only refused requests, which changed nothing (§80).
+    fn drain(&self) -> Option<bool> {
         let mut buf = [0u8; 2048];
+        let mut changed = false;
         let mut gateway_routes = false;
         loop {
             let n = unsafe { libc::read(self.socket.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n <= 0 {
-                return gateway_routes || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock);
+                let failed = n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock;
+                return (changed || failed).then_some(gateway_routes || failed);
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            if n as usize >= std::mem::size_of::<libc::rt_msghdr>() &&
-                matches!(buf[3] as i32, libc::RTM_ADD | libc::RTM_CHANGE | libc::RTM_DELETE | libc::RTM_REDIRECT) {
-                let header = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<libc::rt_msghdr>()) };
-                let family = std::mem::size_of::<libc::rt_msghdr>() + 1;
-                gateway_routes |= header.rtm_flags & libc::RTF_GATEWAY != 0 &&
-                    header.rtm_addrs & libc::RTA_DST != 0 &&
-                    buf.get(..n as usize).and_then(|msg| msg.get(family)).is_none_or(|f| *f == libc::AF_INET as u8);
+            match message(&buf[..n as usize]) {
+                Message::Refused => {}
+                Message::Changed { gateway } => { changed = true; gateway_routes |= gateway; }
             }
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-            { gateway_routes = true; }
         }
     }
 
@@ -84,8 +81,60 @@ impl RouteWatch {
             }
             if fds[0].revents != 0 {
                 std::thread::sleep(settle);
-                return Wake::Changed { gateway_routes: self.drain() };
+                // A burst of refused requests keeps waiting: answering it
+                // with a retry would refuse again and wake us again.
+                if let Some(gateway_routes) = self.drain() { return Wake::Changed { gateway_routes }; }
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+enum Message { Refused, Changed { gateway: bool } }
+
+/// One routing-socket message. The kernel echoes every request to all
+/// listeners, failed ones included with `rtm_errno` set.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn message(msg: &[u8]) -> Message {
+    if msg.len() < std::mem::size_of::<libc::rt_msghdr>() ||
+        !matches!(msg[3] as i32, libc::RTM_ADD | libc::RTM_CHANGE | libc::RTM_DELETE | libc::RTM_REDIRECT) {
+        // Address and interface news always count.
+        return Message::Changed { gateway: false };
+    }
+    let header = unsafe { std::ptr::read_unaligned(msg.as_ptr().cast::<libc::rt_msghdr>()) };
+    if header.rtm_errno != 0 { return Message::Refused; }
+    let family = std::mem::size_of::<libc::rt_msghdr>() + 1;
+    Message::Changed { gateway: header.rtm_flags & libc::RTF_GATEWAY != 0 &&
+        header.rtm_addrs & libc::RTA_DST != 0 && msg.get(family).is_none_or(|f| *f == libc::AF_INET as u8) }
+}
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn message(_: &[u8]) -> Message { Message::Changed { gateway: true } }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+mod tests {
+    use super::*;
+    fn route_message(kind: i32, errno: i32, flags: i32) -> Vec<u8> {
+        let mut header: libc::rt_msghdr = unsafe { std::mem::zeroed() };
+        header.rtm_msglen = (std::mem::size_of::<libc::rt_msghdr>() + 16) as u16;
+        header.rtm_version = libc::RTM_VERSION as u8;
+        header.rtm_type = kind as u8;
+        header.rtm_errno = errno;
+        header.rtm_flags = flags;
+        header.rtm_addrs = libc::RTA_DST;
+        let mut bytes = unsafe { std::slice::from_raw_parts((&header as *const libc::rt_msghdr).cast::<u8>(), std::mem::size_of::<libc::rt_msghdr>()) }.to_vec();
+        bytes.extend_from_slice(&[16, libc::AF_INET as u8, 0, 0, 203, 0, 113, 9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn refused_requests_are_not_changes() {
+        let gateway = libc::RTF_GATEWAY | libc::RTF_STATIC | libc::RTF_HOST;
+        assert_eq!(message(&route_message(libc::RTM_ADD, libc::EEXIST, gateway)), Message::Refused);
+        assert_eq!(message(&route_message(libc::RTM_CHANGE, libc::ESRCH, gateway)), Message::Refused);
+        assert_eq!(message(&route_message(libc::RTM_ADD, 0, gateway | libc::RTF_DONE)), Message::Changed { gateway: true });
+        assert_eq!(message(&route_message(libc::RTM_DELETE, 0, libc::RTF_HOST)), Message::Changed { gateway: false });
+        // Address and interface news always count.
+        assert_eq!(message(&route_message(libc::RTM_NEWADDR, 0, 0)), Message::Changed { gateway: false });
     }
 }
