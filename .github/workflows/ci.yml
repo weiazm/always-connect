@@ -5,7 +5,8 @@
 # core, and run the Helper's pf generation as a smoke check. They are
 # split into three parallel jobs (macos, macos-harness,
 # macos-openconnect; DESIGN.md §六十五) so the slow harnesses do not run
-# one after another; scripts/release-ci.py requires every job by name.
+# one after another, plus macos-intel for the x86_64 build (§七十九);
+# scripts/release-ci.py requires every job by name.
 # It does NOT prove a real gateway connection, phone approval, or
 # live traffic routing — those still need a trusted Mac (Phase 0).
 name: CI
@@ -491,3 +492,82 @@ jobs:
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           test -n "$HELPER"
           scripts/relay-test.sh "$HELPER"
+
+  # Intel Macs (DESIGN.md §七十九): the x86_64 App built natively on an
+  # Intel runner with the openconnect the Intel package ships, then the
+  # whole local check suite, real pf, and the bundle's architecture.
+  # Homebrew has no Intel bottle for some openconnect libraries; they
+  # are built from source with portable CPU flags, so the bundle is
+  # cached by formula versions and the scripts that make it (a release
+  # always builds afresh).
+  macos-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+      - name: Require Intel
+        run: test "$(uname -m)" = x86_64
+      - name: Key the openconnect bundle by formula versions
+        id: oc
+        run: |
+          FORMULAS=$(brew deps --topological openconnect | tr '\n' ' ')
+          # shellcheck disable=SC2086
+          VERSIONS=$(brew info --json=v2 --formula $FORMULAS openconnect | python3 -I -c '
+          import json, sys
+          for f in json.load(sys.stdin)["formulae"]:
+              print(f["name"], f["versions"]["stable"], f.get("revision", 0))')
+          echo "$VERSIONS"
+          HASH=$( { echo "$VERSIONS"; sw_vers -productVersion; cat scripts/install-openconnect.sh scripts/bundle-openconnect.sh; } | shasum -a 256 | cut -c1-16)
+          echo "key=openconnect-bundle-x86_64-$HASH" >> "$GITHUB_OUTPUT"
+      - name: Restore the openconnect bundle
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/oc-bundle
+          key: ${{ steps.oc.outputs.key }}
+      - name: Install openconnect (portable source builds where Intel has no bottle)
+        if: steps.restore.outputs.cache-hit != 'true'
+        timeout-minutes: 80
+        run: |
+          scripts/install-openconnect.sh
+          scripts/bundle-openconnect.sh ~/oc-bundle -
+      - name: Save the openconnect bundle
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/oc-bundle
+          key: ${{ steps.oc.outputs.key }}
+      - name: Use the bundle for the build and for openconnect on PATH
+        run: |
+          echo "ALWAYSCONNECT_OPENCONNECT_BUNDLE=$HOME/oc-bundle" >> "$GITHUB_ENV"
+          echo "$HOME/oc-bundle/bin" >> "$GITHUB_PATH"
+      - name: Rust tests (x86_64; socket table layout, gate, relay)
+        working-directory: core
+        run: cargo test
+      - name: Build the x86_64 App and run every local check
+        timeout-minutes: 30
+        run: scripts/build-local.sh --tests
+      - name: Every program and library is x86_64, self-contained, GnuTLS with DTLS
+        run: scripts/check-app-bundle.sh .local-build/AlwaysConnect.app x86_64
+      - name: Bundled openconnect logs in through the relay (mock gateway)
+        timeout-minutes: 8
+        run: |
+          ALWAYSCONNECT_TEST_OPENCONNECT="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/openconnect/bin/openconnect" \
+            scripts/relay-test.sh "$PWD/.local-build/AlwaysConnectHelper"
+      - name: Initialise default PF only on an empty CI runner
+        run: |
+          RULES=$(sudo -n /sbin/pfctl -s rules)
+          if ! printf '%s\n' "$RULES" | grep -q 'anchor "com.apple/\*"'; then
+            test -z "$RULES" || { echo 'Non-default existing PF rules: refusing to replace them'; exit 1; }
+            sudo -n /sbin/pfctl -f /etc/pf.conf
+          fi
+      - name: Real pf on Intel (DNS UID barrier, loopback connections)
+        run: |
+          scripts/pf-dns-uid-test.sh --ci "$PWD/.local-build/AlwaysConnectHelper"
+          sudo scripts/pf-loopback-test.sh "$PWD/.local-build/AlwaysConnectHelper"
+      - name: Proxied sites through real pf with the bundled x86_64 Hysteria2 (DESIGN §69)
+        timeout-minutes: 6
+        run: |
+          (cd core && cargo build --example proxy-redirect-check --example proxy-only-check)
+          sudo AC_HY2_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/hysteria/bin/hysteria" \
+            scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-redirect-check core/target/debug/examples/proxy-only-check
