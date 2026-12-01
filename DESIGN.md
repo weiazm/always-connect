@@ -5131,15 +5131,16 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 
 ### 79.2 Intel 版 openconnect（scripts/install-openconnect.sh）
 - 自包含不变（§27.3）：仍由 bundle-openconnect.sh 从构建机的 Homebrew openconnect 打包，root 只运行安装到 PrivilegedHelperTools 的那份。
-- Homebrew 对 Intel 已降为最低支持级。2026-12-01 CI 实测（macos-15-intel runner）：runner 上的 Homebrew 把 gnutls 3.8.13_2、p11-kit 0.26.5、libunistring 1.4.2 当作当前版本，并且都有 Intel bottle（sonoma）。arm64 同时是 gnutls 3.8.14、p11-kit 0.26.6、libunistring 1.5。也就是说 Intel 包的依赖版本可能落后 arm64 一点，两份包的 openconnect SOURCES 可以不同。
-- install-openconnect.sh 先 `brew update`，让同一时刻两台构建机看到同一份配方数据。对没有可用 bottle 的运行库，一律 `--build-bottle`：Homebrew 普通源码编译按构建机 CPU 优化（`-march=native`），在较老的 Intel Mac 上可能因不认识的指令崩溃；`--build-bottle` 用的是做 bottle 的通用 CPU 基线（gmp 的配方本身也固定最老 CPU）。runner 预装的旧版先卸掉再按同样方式装。装完核对每个运行库都是配方的当前版本，且要么来自 bottle、要么按 bottle 编，否则构建失败。
+- Homebrew 对 Intel 已降为最低支持级（Tier 3，2026 年 9 月起不再出 Intel bottle）。2026-12-01 CI 实测（macos-15-intel runner）：runner 镜像里的配方数据把 gnutls 3.8.13_2、p11-kit 0.26.5、libunistring 1.4.2 当作当前版本，都有 Intel bottle（sonoma），一分钟装完；同时 arm64 是 gnutls 3.8.14、p11-kit 0.26.6、libunistring 1.5。先 `brew update` 再装则拿到新版本，它们没有 Intel bottle，源码编又要先从源码编 Python、CMake 等编译工具，Homebrew 直接拒绝（同日实测）。
+- 所以 scripts/install-openconnect.sh 在 Intel 上不更新配方数据（`HOMEBREW_NO_AUTO_UPDATE=1`），只装 bottle；装完核对每个运行库都是从 bottle 倒出来的、且是这份配方数据的当前版本，否则构建失败，不悄悄从源码编（源码编还会按构建机 CPU 优化，较老的 Intel Mac 可能因不认识的指令崩溃）。代价：Intel 包的 gnutls 等可能比 arm64 包旧一些，发版时源码包同时覆盖两边的版本（79.3）。
+- 风险：Intel 版本冻结在 runner 镜像里的 Homebrew 快照，镜像哪天不再预装这些库或换了快照，这一步会失败。届时（或要跟上 gnutls 安全更新时）改为我们自己固定版本、从源码构建 openconnect 及依赖（源码与哈希已在每次发布的第三方源码包里），或停发 Intel 包。
 - 最低系统：openconnect 与动态库的 minos 不高于 15.0（Intel bottle 为 14.0、源码编为 15.0），与"自建连接 macOS 15+"一致；App、后台服务、闸门和 Hysteria2（官方 amd64 版，哈希固定，§七十）不高于 13.0，Cisco 模式仍是 macOS 13+。scripts/check-app-bundle.sh 逐个 Mach-O 核对架构与 minos，并在能运行该架构时确认 openconnect 仍是 GnuTLS 且带 DTLS。
-- 已知期限：按 Homebrew 与 GitHub 的公开安排，Homebrew 计划 2027 年下半年停止支持 Intel，GitHub 最后一种 Intel runner（macos-15-intel）也在差不多的时间下线。到期前要改成固定版本从源码交叉编译（源码清单已在每次发布的第三方源码包里），或停发 Intel 包。
+- 已知期限：Homebrew 已不再出 Intel bottle（见上）；GitHub 最后一种 Intel runner（macos-15-intel）预计 2027 年下线。之后 Intel 包要在 Apple Silicon runner 上交叉编译、Rosetta 下测试。
 
 ### 79.3 CI 与发布
 - ci.yml 新增 `macos-intel`（macos-15-intel runner，发布闸门必需）：x86_64 原生 `cargo test`（含 §66 闸门读套接字表的偏移测试），build-local.sh --tests 整套本机断言，check-app-bundle.sh，打包的 openconnect 经证书转接对模拟网关登录（relay-test），真实 pf（DNS UID 屏障、回环连接保持）与经打包的 x86_64 Hysteria2 的代理重定向。openconnect 包按配方版本和两个脚本的哈希缓存，避免每个 PR 都源码编；package-release.sh 拒绝缓存变量，发版一律重新打包。
 - release.yml：`package-intel` job 在 Intel runner 上用同一发布身份（scripts/release-keychain.sh，两边同一套命令）构建签名 x86_64 包、verify-release.sh 核对后作为 artifact 交给 publish；publish 先取回 Intel 包，构建 arm64 包时把两份 openconnect SOURCES 合并（scripts/fetch-third-party-sources.sh 接受多份清单），只出一份第三方源码包（§34.2）；然后对两份包一起核对：固定证书、版本、架构、独立库，并要求每份包 SOURCES 的每一行都在源码包的清单里，有一行没覆盖就停止发布。release-ci.py 要求五个附件齐全才上传，缺任一架构即停止（release-ci-test.py 覆盖）。
-- 代价：每个 PR 多一台 Intel runner；Intel 的依赖目前都有 bottle，安装约 1 分钟，缓存命中时跳过；将来某个库只能源码编时会明显变慢（缓存兜住 PR，发版照编）。发版多等一个 Intel job。
+- 代价：每个 PR 多一台 Intel runner，整套本机断言在 Intel 上约 25 分钟（Swift 编译约 5 分钟），是 CI 里最慢的 job；openconnect 安装约 1 分钟，缓存命中时跳过。发版多等一个 Intel job。
 
 ### 79.5 Swift 调 Rust 的 Bool 与窄整数（2026-12-01，Intel CI 发现）
 - 现象：macos-intel 上登录网关准备的"服务器在超时后才回 TLS"用例稳定失败，应为"超时"却报"暂时无法验证"。临时诊断任务在 Apple Silicon 的 macOS 15.8 与 Intel 的 macOS 15.7 上各跑三次：两边 Swift 都在 2 秒处以"已超时"结束，只有 Intel 上 Rust 收到的是"未超时"。

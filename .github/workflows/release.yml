@@ -37,7 +37,7 @@ jobs:
   package-intel:
     needs: checks
     runs-on: macos-15-intel
-    timeout-minutes: 120
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: read
@@ -47,9 +47,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Require Intel and install build dependencies
-        # Intel has no Homebrew bottle for some openconnect libraries:
-        # they are built from source with Homebrew's portable CPU flags.
-        timeout-minutes: 90
+        # Intel bottles only; fails rather than building from source (DESIGN.md §79.2).
+        timeout-minutes: 20
         run: |
           test "$(uname -m)" = x86_64
           scripts/install-openconnect.sh

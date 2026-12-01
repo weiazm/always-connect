@@ -498,10 +498,9 @@ jobs:
   # Intel Macs (DESIGN.md §七十九): the x86_64 App built natively on an
   # Intel runner with the openconnect the Intel package ships, then the
   # whole local check suite, real pf, and the bundle's architecture.
-  # Homebrew has no Intel bottle for some openconnect libraries; they
-  # are built from source with portable CPU flags, so the bundle is
-  # cached by formula versions and the scripts that make it (a release
-  # always builds afresh).
+  # openconnect comes from the Intel bottles the runner image's Homebrew
+  # still has (DESIGN.md §79.2); the bundle is cached by formula versions
+  # and the scripts that make it (a release always bundles afresh).
   macos-intel:
     runs-on: macos-15-intel
     timeout-minutes: 100
@@ -527,9 +526,9 @@ jobs:
         with:
           path: ~/oc-bundle
           key: ${{ steps.oc.outputs.key }}
-      - name: Install openconnect (portable source builds where Intel has no bottle)
+      - name: Install openconnect (Intel bottles only, no source builds)
         if: steps.restore.outputs.cache-hit != 'true'
-        timeout-minutes: 80
+        timeout-minutes: 20
         run: |
           scripts/install-openconnect.sh
           scripts/bundle-openconnect.sh ~/oc-bundle -
