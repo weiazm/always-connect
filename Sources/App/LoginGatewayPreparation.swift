@@ -151,6 +151,9 @@ final class LoginGatewayPreparation {
         let stream = NWConnection(host: NWEndpoint.Host(endpointHost), port: port, using: parameters)
         connection = stream
         stream.stateUpdateHandler = { [weak self, weak stream] state in
+            #if LOGIN_GATEWAY_PREPARATION_TEST
+            FileHandle.standardError.write(Data("transport \(target.port) \(state) at \(DispatchTime.now().uptimeNanoseconds / 1_000_000) ms\n".utf8))
+            #endif
             guard let self, self.request == token else { return }
             switch state {
             case .ready:
@@ -203,6 +206,9 @@ final class LoginGatewayPreparation {
         guard request == token else { return }
         let completion = self.completion
         let withinBudget = transportDeadline.map { DispatchTime.now() < $0 } ?? false
+        #if LOGIN_GATEWAY_PREPARATION_TEST
+        FileHandle.standardError.write(Data("finish within=\(withinBudget) address=\(address != nil) rejected=\(certificateRejected) at \(DispatchTime.now().uptimeNanoseconds / 1_000_000) ms\n".utf8))
+        #endif
         stopTransport()
         if !withinBudget || dnsFailed {
             ac_login_preparation_transport_failure(preparation, token, !withinBudget)

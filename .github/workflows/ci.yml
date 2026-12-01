@@ -571,3 +571,23 @@ jobs:
           (cd core && cargo build --example proxy-redirect-check --example proxy-only-check)
           sudo AC_HY2_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/hysteria/bin/hysteria" \
             scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-redirect-check core/target/debug/examples/proxy-only-check
+
+  # TEMPORARY (remove before merge): the two macos-intel failures, also on
+  # Apple Silicon macOS 15, to tell an Intel problem from a macOS 15 one.
+  diag-macos15:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Login gateway and process sweep, three times each
+        run: |
+          sw_vers -productVersion; uname -m
+          (cd core && cargo build --release --quiet)
+          for i in 1 2 3; do
+            echo "=== login-gateway $i"; scripts/login-gateway-test.sh core/target/release/libalwaysconnect_core.a 2>&1 | grep -E "FAIL|transport|finish|after the deadline" || true
+            echo "=== process-sweep $i"; scripts/process-sweep-test.sh 2>&1 | grep -E "FAIL|command-line" || true
+          done
+
