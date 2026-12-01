@@ -553,8 +553,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             }
             stopping.stop(keepSession: sameLogin, completion: begin)
             // Fallback only: the old engine's own restore must not land
-            // on top of the new session's routes (§30.3).
-            queue.asyncAfter(deadline: .now() + 20) { begin() }
+            // on top of the new session's routes (§30.3). It stays below the
+            // App's login watch (15 s, LOGIN_STEP_SECONDS): a watch that ran
+            // out first restarted the login and cancelled this start (§80).
+            queue.asyncAfter(deadline: .now() + 12) { begin() }
             return
         }
         startEngineNow(server: server, group: group, username: username,
@@ -954,9 +956,25 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         reply(last?.reason ?? "", last?.at.timeIntervalSince1970 ?? 0)
     }
 
-    /// SIGTERM from launchd: take the openconnect child down too.
+    /// SIGTERM from launchd: take the openconnect child down too. An own
+    /// connection already winding down (the user disconnected, then the
+    /// App started a service update) first finishes taking its routes and
+    /// firewall back: ended mid-way it left hundreds of routes behind that
+    /// only a reboot removed (§80). Bounded well inside launchd's 20 s.
     func shutdown() {
-        let current = queue.sync { engine }
+        let (current, winding) = queue.sync { () -> (CLIOrchestrator?, [CLIOrchestrator]) in
+            (engine, [engine, stoppingEngine].compactMap { $0 }.filter { $0.stopRequested })
+        }
+        if !winding.isEmpty {
+            let group = DispatchGroup()
+            for engine in winding {
+                group.enter()
+                engine.stop(keepSession: true, completion: { group.leave() })
+            }
+            if group.wait(timeout: .now() + 10) == .timedOut {
+                Self.log("shutdown: the stopping connection did not finish within 10 s")
+            }
+        }
         current?.killChild()
         queue.sync { stopProxyOnly() }
     }
