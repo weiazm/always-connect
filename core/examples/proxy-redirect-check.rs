@@ -143,7 +143,7 @@ mod macos {
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         let guard = Guard::new(Settings { support_dir: work.clone(), boot: Some("check".into()), grace: Duration::from_secs(120), pfctl: Some("/sbin/pfctl".into()) });
         let routes = DirectRoutes::new(work.join("proxy-routes"), "check".into(), false);
-        let result = check(&guard, &routes);
+        let result = check(&guard, &routes, &work);
         stage("cleanup");
         // Always taken out, also after a failure.
         let pf = guard.proxy_redirect(None);
@@ -193,7 +193,7 @@ mod macos {
     /// TEST-NET-3: never a real destination, safe to route on the runner.
     const NETWORK: &str = "203.0.113.0/24";
 
-    fn check(guard: &Guard, routes: &DirectRoutes) -> Result<(), String> {
+    fn check(guard: &Guard, routes: &DirectRoutes, work: &std::path::Path) -> Result<(), String> {
         let site = echo_site().map_err(|e| e.to_string())?;
         let (tx, asked) = mpsc::channel();
         let socks = socks5(site, tx.clone()).map_err(|e| e.to_string())?;
@@ -207,6 +207,17 @@ mod macos {
         let original = split_proxy::pf_original_destination().map_err(|e| format!("/dev/pf: {e}"))?;
         let mut listener = Listener::start(routing.clone(), original).map_err(|e| e.to_string())?;
         if !routes.add(&[split_proxy::FAKE_NETWORK.into(), NETWORK.into()], "127.0.0.1") { return Err("route add failed".into()); }
+        // The runner already has a real exclusive route to our fixture.
+        // Darwin route(8) may exit zero on EEXIST: no second owner may claim
+        // that route or delete it when the second session finishes.
+        let borrowed = DirectRoutes::new(work.join("borrowed-routes"), "check".into(), false);
+        let fixture = [NETWORK.to_owned()];
+        if borrowed.add(&fixture, "192.0.2.253") || !borrowed.addresses().is_empty() {
+            return Err("conflicting kernel route was recorded as installed".into());
+        }
+        if !borrowed.add(&fixture, "127.0.0.1") || !borrowed.remove_all() {
+            return Err("matching kernel route could not be borrowed and released".into());
+        }
         load(guard, Some(listener.port()), Some(listener.udp_port()))?;
         println!("{}", command("/sbin/pfctl", &["-a", alwaysconnect_core::pf::PROXY_ANCHOR, "-s", "nat"]).trim());
 

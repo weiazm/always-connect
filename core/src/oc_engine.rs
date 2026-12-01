@@ -146,7 +146,6 @@ enum Timer {
     ForceKill,
     ApprovalProbe,
     ApprovalTimeout,
-    NetWatch,
 }
 
 enum Event {
@@ -157,6 +156,7 @@ enum Event {
     Fire { timer: Timer, token: u64 },
     StopKill { pid: i32, generation: u64 },
     NetworkChanged,
+    NetWatch { gateway_routes: bool },
     Datagram(crate::relay::DatagramFlow),
     DirectDomains(Vec<String>),
     DropProtection(bool),
@@ -440,7 +440,7 @@ struct Core {
     fed: Credential,
     cookie_fallback_used: bool,
     attempts: u32,
-    tokens: [u64; 4],
+    tokens: [u64; 3],
     manual_flag_installed: bool,
     out_buffer: Vec<u8>,
     err_buffer: Vec<u8>,
@@ -468,6 +468,8 @@ struct Core {
     routed_networks: HashSet<String>,
     network_routes_error: Option<String>,
     routes_need_repoint: bool,
+    last_route_audit: Instant,
+    route_audit_pending: bool,
     split_hits: Vec<String>,
     split_addresses: HashSet<String>,
     last_pf: Option<(String, Vec<String>)>,
@@ -551,7 +553,7 @@ impl Engine {
                 fed: Credential::Password,
                 cookie_fallback_used: false,
                 attempts: 0,
-                tokens: [0; 4],
+                tokens: [0; 3],
                 manual_flag_installed: false,
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),
@@ -575,6 +577,8 @@ impl Engine {
                 routed_networks: HashSet::new(),
                 network_routes_error: None,
                 routes_need_repoint: false,
+                last_route_audit: Instant::now(),
+                route_audit_pending: true,
                 split_hits: Vec::new(),
                 split_addresses: HashSet::new(),
                 last_pf: None,
@@ -758,6 +762,20 @@ impl Engine {
 
     fn check_expected(&self) -> crate::network_check::Expected {
         let c = self.shared.core.lock().unwrap();
+        let mut routes = self.shared.routes.tracked_targets();
+        // Include outstanding required routes. Relinquishing a conflicting
+        // route must not turn a later diagnostic green while it is still wanted.
+        if !c.direct_retries.is_empty() {
+            let pending = c.direct_retries.keys().map(ToString::to_string).collect();
+            routes.extend(c.routable_hosts(&pending));
+        }
+        if c.network_routes_error.is_some() && c.tunnel_if.is_some() {
+            let proxied = crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).networks();
+            routes.extend(direct_routes::networks_to_route(&c.direct_networks(), &direct_routes::attached_networks())
+                .into_iter().filter(|n| !proxied.contains(n)));
+        }
+        routes.sort_unstable();
+        routes.dedup();
         crate::network_check::Expected {
             tunnel: c.tunnel_if.clone(), dns_interface: c.forwarder.as_ref().and_then(|f| f.bound_tunnel_interface()),
             physical: c.config.physical_if.clone(), gateway: c.physical_gateway.clone(),
@@ -765,7 +783,7 @@ impl Engine {
             dns: c.tunnel_dns.clone(), split: c.forwarder.is_some(), protection: c.config.drop_protection,
             proxy_rules: c.proxy.as_ref().and_then(|p| p.loaded.clone()),
             rules: self.shared.guard.expected_rules(), direct: self.shared.guard.direct_addresses(),
-            routes: self.shared.routes.addresses(), error: c.pf_error.clone().or_else(||c.network_routes_error.clone()),
+            routes, error: c.pf_error.clone().or_else(||c.network_routes_error.clone()),
             epoch: c.forwarder.as_ref().map(|f| f.epoch()).unwrap_or(c.generation),
             local_dns: c.local_dns.clone(),
         }
@@ -838,6 +856,16 @@ impl Core {
         }
         let name=pending.iter().min().and_then(|ip|self.split_policy.direct_name(ip)).unwrap_or("部分网站");
         self.direct_retry_warning=Some(format!("直连网站「{name}」暂时不可达，已限制重试频率；其他域名不受影响。可移出直连名单或重新连接后重试。"));
+    }
+    /// Host routes needed in addition to connected subnets and static routes.
+    fn routable_hosts(&self, desired: &HashSet<String>) -> HashSet<String> {
+        let gateways: HashSet<_> = self.last_pf.as_ref().map(|p| p.1.iter().cloned().collect()).unwrap_or_default();
+        let lans = direct_routes::attached_networks();
+        let explicit = dns_forwarder::SplitRules::new(&self.direct_networks().iter().map(|n| format!("ipcidr:{n}")).collect::<Vec<_>>());
+        desired.iter().filter(|ip| !gateways.contains(*ip))
+            .filter(|ip| dns_forwarder::ipv4(ip).is_some_and(|v| !lans.iter().any(|l| l.0 <= v && v <= l.1)))
+            .filter(|ip| !ip.parse().is_ok_and(|ip| explicit.contains(ip)))
+            .cloned().collect()
     }
     fn direct_networks(&self) -> Vec<String> {
         let mut out = self.config.allow_networks.clone();
@@ -936,7 +964,10 @@ impl Shared {
                         self.child_exited(&mut c);
                     }
                 }
-                Event::Fire { timer: Timer::NetWatch, .. } => self.fire(&mut c, Timer::NetWatch),
+                Event::NetWatch { gateway_routes } => {
+                    c.route_audit_pending |= gateway_routes;
+                    if c.watching && !c.stop_requested { self.refresh_network(&mut c); }
+                }
                 Event::Fire { timer, token } => {
                     if c.tokens[timer as usize] == token {
                         c.tokens[timer as usize] = 0;
@@ -949,6 +980,7 @@ impl Shared {
                     }
                 }
                 Event::NetworkChanged => {
+                    c.route_audit_pending = true;
                     self.egress_invalidate();
                     if c.watching && !c.stop_requested { self.refresh_network(&mut c); }
                 }
@@ -1384,13 +1416,7 @@ impl Shared {
         // Close the firewall exception before removing its route; never grant
         // an exception until the corresponding route is installed.
         let firewall_ok = self.guard.remove_direct(&gone);
-        let gateways: HashSet<_> = c.last_pf.as_ref().map(|p| p.1.iter().cloned().collect()).unwrap_or_default();
-        let lans = direct_routes::attached_networks();
-        let explicit = dns_forwarder::SplitRules::new(&c.direct_networks().iter().map(|n| format!("ipcidr:{n}")).collect::<Vec<_>>());
-        let routable: HashSet<_> = desired.iter().filter(|ip| !gateways.contains(*ip))
-            .filter(|ip| dns_forwarder::ipv4(ip).is_some_and(|v| !lans.iter().any(|l| l.0 <= v && v <= l.1)))
-            .filter(|ip| !ip.parse().is_ok_and(|ip| explicit.contains(ip)))
-            .cloned().collect();
+        let routable = c.routable_hosts(&desired);
         let routed: HashSet<_> = self.routes.addresses().into_iter().filter(|e| !direct_routes::is_network(e)).collect();
         let removed: Vec<_> = routed.difference(&routable).cloned().collect();
         let routes_ok = self.routes.remove(&removed);
@@ -1411,7 +1437,7 @@ impl Shared {
         if !new.is_empty() {
             // DirectRoutes records exact per-address outcomes, so one batch
             // avoids repeating fsync and rewriting the journal for every IP.
-            if let Some(gateway)=&c.physical_gateway {self.routes.add(&new,gateway);}
+            if let Some(gateway)=&c.physical_gateway {self.routes.add_via(&new,gateway,Some(&c.config.physical_if));}
         }
         let persisted=self.routes.reconcile_metadata();
         let installed:HashSet<_>=self.routes.addresses().into_iter().collect();
@@ -1419,6 +1445,10 @@ impl Shared {
         let mut unconfirmed=HashSet::new();
         if !persisted {unconfirmed.extend(new);}
         desired.retain(|ip|!unconfirmed.contains(ip)&&(!routable.contains(ip)||installed.contains(ip))&&ip.parse().is_ok_and(|ip|attempting.contains(&ip)));
+        let lost: Vec<_> = actual.intersection(&routable).filter(|ip| !installed.contains(*ip)).cloned().collect();
+        if !lost.is_empty() && !self.guard.remove_direct(&lost) {
+            return SplitSync::Blocked;
+        }
         let fresh:Vec<_>=desired.difference(&actual).cloned().collect();
         // Table additions are optional too: one failure must not poison
         // unrelated VPN DNS, nor authorise an unrouted direct address.
@@ -1519,7 +1549,7 @@ impl Shared {
             return;
         }
         let Some(gateway)=c.physical_gateway.clone() else {return;};
-        let added=self.routes.add(&new,&gateway);
+        let added=self.routes.add_via(&new,&gateway,Some(&c.config.physical_if));
         c.routed_networks=self.routes.addresses().into_iter().filter(|s|direct_routes::is_network(s)).collect();
         if !removed || !added || c.routed_networks!=wanted {
             let error="直连网段尚未同步完成；基础断线保护保持，可重试恢复网络";
@@ -1532,7 +1562,7 @@ impl Shared {
 
     fn repoint_routes(&self, c: &mut Core) -> bool {
         if !c.routes_need_repoint { return true; }
-        if !c.physical_gateway.as_ref().is_some_and(|gateway| self.routes.repoint(gateway)) {
+        if !c.physical_gateway.as_ref().is_some_and(|gateway| self.routes.repoint_via(gateway, Some(&c.config.physical_if))) {
             let error="直连路由仍待切换到当前网关；基础保护保持";
             c.network_routes_error=Some(error.into()); self.report(c,error); return false;
         }
@@ -1568,7 +1598,8 @@ impl Shared {
                     _ => match weak.upgrade() {
                         Some(me) => {
                             me.send(Event::Availability((me.hooks.network_available)()));
-                            me.send(Event::Fire { timer: Timer::NetWatch, token: u64::MAX });
+                            let gateway_routes = matches!(wake, crate::route_watch::Wake::Changed { gateway_routes: true }) || watch.is_none();
+                            me.send(Event::NetWatch { gateway_routes });
                         }
                         None => return,
                     },
@@ -1697,12 +1728,7 @@ impl Shared {
                     self.respawn_after(c, delay.as_secs_f64());
                 }
             }
-            Timer::NetWatch => {
-                if !c.watching || c.stop_requested {
-                    return;
-                }
-                self.refresh_network(c);
-            }
+
         }
     }
 
@@ -2558,6 +2584,35 @@ impl Shared {
         true
     }
 
+    /// Use the existing network watcher and fallback, never a packet or DNS
+    /// worker. A correct route costs no write. If another owner replaced it,
+    /// withdraw our dynamic permission before retrying an exclusive install.
+    fn audit_direct_routes(&self, c: &mut Core, gateway: &str, interface: &str) {
+        if !c.route_audit_pending || !c.hook_fired || c.stop_requested || c.recovery_suspended() || c.tunnel_retrying ||
+            c.tunnel_if.is_none() || c.routes_need_repoint || c.pf_needs_load ||
+            c.last_route_audit.elapsed() < Duration::from_secs(60) { return; }
+        c.last_route_audit = Instant::now();
+        let Some(stale) = self.routes.drift(gateway, interface) else { return; };
+        c.route_audit_pending = false;
+        if stale.is_empty() { return; }
+        let affected: Vec<_> = stale.iter().filter(|ip| c.split_addresses.contains(*ip)).cloned().collect();
+        if !self.guard.remove_direct(&affected) {
+            self.suspend_dynamic_direct(c);
+            c.split_needs_sync = true;
+            return;
+        }
+        for ip in &affected { c.split_addresses.remove(ip); }
+        if !self.routes.repoint_entries(&stale, gateway, Some(interface)) {
+            c.routes_need_repoint = true;
+            c.split_needs_sync = true;
+            c.network_routes_error = Some("直连路由仍待核对当前网关".into());
+            self.suspend_dynamic_direct(c);
+            return;
+        }
+        self.sync_split_routes(c);
+        self.route_networks_direct(c);
+    }
+
     /// Configd can change DNS without a routing event or a different router.
     /// All watchers feed this one reducer path; unchanged facts do no work.
     fn refresh_network(&self, c: &mut Core) {
@@ -2590,6 +2645,7 @@ impl Shared {
             return;
         }
         let reconfirmed = self.reconfirm_tunnel(c);
+        self.audit_direct_routes(c, &gateway, &interface);
         if reconfirmed {
             if let Some((tun, gateways)) = c.last_pf.clone() {
                 self.load_pf(c, Some(tun), gateways, c.last_allow_direct_egress);
@@ -3165,9 +3221,21 @@ mod tests {
         let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
         assert!(dns_event(&engine,epoch,"direct.example",true));
         let fail=Arc::new(AtomicBool::new(true));let failure=fail.clone();
-        engine.shared.routes.test_commands(Box::new(move |_|if failure.load(Ordering::SeqCst){1}else{0}),crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n203.0.113.9 192.168.1.1 UGHS en0\n".into()});
+        let changed = Arc::new(AtomicBool::new(false));
+        let written = changed.clone();
+        let visible = changed.clone();
+        engine.shared.routes.test_route_table(Box::new(move |args| {
+            if args.contains(&"change") {
+                if failure.load(Ordering::SeqCst) { return 1; }
+                written.store(true, Ordering::SeqCst);
+            }
+            0
+        }), Box::new(move || {
+            let gateway = if visible.load(Ordering::SeqCst) { "192.168.2.1" } else { "192.168.1.1" };
+            crate::network_check::Output { ok: true, text: format!("Destination Gateway Flags Netif Expire\n203.0.113.9 {gateway} UGHS en0\n") }
+        }));
         {
-            let mut c=engine.shared.core.lock().unwrap();c.physical_gateway=Some("192.168.2.1".into());c.routes_need_repoint=true;
+            let mut c=engine.shared.core.lock().unwrap();c.config.physical_if="en0".into();c.physical_gateway=Some("192.168.2.1".into());c.routes_need_repoint=true;
             assert!(!engine.shared.sync_split_routes(&mut c));assert!(c.routes_need_repoint);assert!(c.network_routes_error.is_some());
             fail.store(false,Ordering::SeqCst);
             assert!(engine.shared.sync_split_routes(&mut c));assert!(!c.routes_need_repoint);
@@ -3175,6 +3243,59 @@ mod tests {
             assert!(std::fs::read_to_string(support.join("direct-routes")).unwrap().contains("203.0.113.9 192.168.2.1"));
         }
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn watcher_withdraws_drifted_host_permission_and_reinstalls_only_after_conflict_clears() {
+        let (engine, support) = split_engine("route-drift");
+        let epoch = engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+        assert!(dns_event(&engine, epoch, "direct.example", true));
+        let ip = "203.0.113.9";
+        let current = "192.168.1.1";
+        let foreign = "192.0.2.77";
+        let observed = Arc::new(Mutex::new(Some(foreign.to_owned())));
+        let read = observed.clone();
+        let write = observed.clone();
+        engine.shared.routes.test_route_table(Box::new(move |args| {
+            assert!(args.contains(&"add"), "a replaced route must never be changed or deleted");
+            let mut installed = write.lock().unwrap();
+            if installed.is_some() { return 1; }
+            *installed = Some(current.into());
+            0
+        }), Box::new(move || {
+            let mut text = "Destination Gateway Flags Netif Expire\n".to_string();
+            if let Some(via) = &*read.lock().unwrap() { text += &format!("{ip} {via} UGHS en0\n"); }
+            crate::network_check::Output { ok: true, text }
+        }));
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.hook_fired = true;
+            c.tunnel_if = Some("lo0".into());
+            c.config.physical_if = "en0".into();
+            c.last_route_audit = Instant::now() - Duration::from_secs(61);
+            engine.shared.audit_direct_routes(&mut c, current, "en0");
+            assert_eq!(observed.lock().unwrap().as_deref(), Some(foreign));
+            assert!(engine.shared.routes.addresses().is_empty());
+            assert!(!c.split_addresses.contains(ip));
+            assert!(!engine.shared.guard.direct_contains(ip));
+            assert!(c.split_needs_sync);
+        }
+        assert!(engine.check_expected().routes.contains(&ip.to_string()), "pending conflict stays visible in diagnostics");
+        {
+            *observed.lock().unwrap() = None;
+            let mut c = engine.shared.core.lock().unwrap();
+            c.reset_direct_retries();
+            assert!(engine.shared.sync_split_routes(&mut c));
+            assert_eq!(observed.lock().unwrap().as_deref(), Some(current));
+            assert!(engine.shared.guard.direct_contains(ip));
+            // The fixture now models a native disappearance; teardown has no
+            // permission to delete a successor and needs no real OS command.
+            *observed.lock().unwrap() = None;
+        }
+        engine.stop(false, false);
+        assert!(!dns_event(&engine, 0, "barrier.example", false));
+        drop(engine);
+        std::fs::remove_dir_all(support).unwrap();
     }
 
     #[test]

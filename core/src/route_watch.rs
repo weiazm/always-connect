@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::os::fd::IntoRawFd;
 
 pub enum Wake {
-    Changed,
+    Changed { gateway_routes: bool },
     Timeout,
     Stopped,
 }
@@ -34,9 +34,26 @@ impl RouteWatch {
         Some(RouteWatch { socket: unsafe { OwnedFd::from_raw_fd(fd) } })
     }
 
-    fn drain(&self) {
+    fn drain(&self) -> bool {
         let mut buf = [0u8; 2048];
-        while unsafe { libc::read(self.socket.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) } > 0 {}
+        let mut gateway_routes = false;
+        loop {
+            let n = unsafe { libc::read(self.socket.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                return gateway_routes || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock);
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if n as usize >= std::mem::size_of::<libc::rt_msghdr>() &&
+                matches!(buf[3] as i32, libc::RTM_ADD | libc::RTM_CHANGE | libc::RTM_DELETE | libc::RTM_REDIRECT) {
+                let header = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<libc::rt_msghdr>()) };
+                let family = std::mem::size_of::<libc::rt_msghdr>() + 1;
+                gateway_routes |= header.rtm_flags & libc::RTF_GATEWAY != 0 &&
+                    header.rtm_addrs & libc::RTA_DST != 0 &&
+                    buf.get(..n as usize).and_then(|msg| msg.get(family)).is_none_or(|f| *f == libc::AF_INET as u8);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            { gateway_routes = true; }
+        }
     }
 
     /// Blocks until a routing change (then waits `settle` for the burst
@@ -67,8 +84,7 @@ impl RouteWatch {
             }
             if fds[0].revents != 0 {
                 std::thread::sleep(settle);
-                self.drain();
-                return Wake::Changed;
+                return Wake::Changed { gateway_routes: self.drain() };
             }
         }
     }

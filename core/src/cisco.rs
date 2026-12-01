@@ -499,7 +499,7 @@ impl Engine {
                     return;
                 };
                 loop {
-                    if let crate::route_watch::Wake::Changed =
+                    if let crate::route_watch::Wake::Changed { .. } =
                         watch.wait(Duration::from_secs(3600), Duration::from_millis(300), None)
                     {
                         route_shared.observe_network(&route_tx, None);

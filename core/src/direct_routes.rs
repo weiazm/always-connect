@@ -11,7 +11,9 @@
 //! Routes go through /sbin/route. Exclusive add cannot overwrite another
 //! owner's route; a matching pre-existing route is borrowed, never deleted.
 
+pub(crate) mod table;
 use crate::dns_forwarder::{cidr_range, ipv4};
+use table::{Path as RoutePath, Table};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -108,14 +110,29 @@ pub fn networks_to_route(networks: &[String], attached: &[(u32, u32)]) -> Vec<St
         .collect()
 }
 
+/// Darwin route(8) prints a routing-socket error but can still exit zero.
+/// Only its complete numeric success acknowledgement grants ownership.
+fn acknowledged(args: &[&str], success: bool, stdout: &[u8], stderr: &[u8]) -> bool {
+    if !success || !stderr.is_empty() { return false; }
+    let (verb, kind, dest, tail) = match args {
+        ["-n", verb @ ("add" | "change" | "delete"), kind @ ("-host" | "-net"), dest, rest @ ..] =>
+            (*verb, &kind[1..], *dest, rest),
+        _ => return false,
+    };
+    let gateway = match tail { [] => String::new(), [via] | ["-interface", via] => format!(": gateway {via}"), _ => return false };
+    let expected = format!("{verb} {kind} {dest}{gateway}\n");
+    if stdout == expected.as_bytes() { return true; }
+    // Darwin may terminate its IPv4 argv at the slash while building the
+    // netmask and consequently print only the numeric network address.
+    kind == "net" && dest.split_once('/').is_some_and(|(ip, _)|
+        stdout == format!("{verb} net {ip}{gateway}\n").as_bytes())
+}
+
 fn route(args: &[&str]) -> i32 {
-    let mut command=Command::new("/sbin/route");
-    command.args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::child_io::status(&mut command)
-        .map(|s| s.code().unwrap_or(-1))
-        .unwrap_or(-1)
+    let mut command = Command::new("/sbin/route");
+    command.args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = crate::child_io::spawn(&mut command).and_then(|child| child.wait_with_output());
+    if output.is_ok_and(|o| acknowledged(args, o.status.success(), &o.stdout, &o.stderr)) { 0 } else { -1 }
 }
 
 /// Takes one of our routes out. A network the Mac has meanwhile moved
@@ -141,24 +158,7 @@ fn delete_with(entry: &str, run: &dyn Fn(&[&str]) -> i32) -> bool {
 /// Parse the complete numeric IPv4 table. A failed read or unknown shape is
 /// not evidence of absence; a default route is not a host route to this IP.
 fn table_contains(text: &str, entry: &str) -> Option<bool> {
-    let wanted = cidr_range(&if is_network(entry) { entry.into() } else { format!("{entry}/32") })?;
-    let mut header = false; let mut found = false;
-    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if !header {
-            if line.starts_with("Destination") && line.contains("Gateway") && line.contains("Flags") && line.contains("Netif") { header = true; }
-            continue;
-        }
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() < 4 { return None; }
-        if fields[0] == "default" { continue; }
-        let (ip,bits) = fields[0].split_once('/').map(|(ip,b)| (ip,Some(b))).unwrap_or((fields[0],None));
-        let mut labels: Vec<_> = ip.split('.').collect(); if labels.len()>4 { return None; }
-        let prefix = bits.map(str::to_owned).unwrap_or_else(|| (labels.len()*8).to_string());
-        while labels.len()<4 { labels.push("0"); }
-        let range = cidr_range(&format!("{}/{prefix}",labels.join(".")))?;
-        found |= range == wanted;
-    }
-    header.then_some(found)
+    Table::for_entry(text, entry)?.contains(entry)
 }
 
 #[derive(Default)]
@@ -200,7 +200,7 @@ fn undo(journal:&Path,no_routes:bool)->Cleanup {
     let recovery=DirectRoutes::new(journal.to_owned(),boot,no_routes);
     let rows:Vec<_>=text.lines().filter_map(DirectRoutes::row).map(|(kind,entry,gateway)|(kind.to_owned(),entry.to_owned(),gateway.to_owned())).collect();
     let active:Vec<_>=rows.iter().filter(|(kind,_,_)|kind=="active").map(|(_,entry,gateway)|{
-        recovery.state.lock().unwrap().active.insert(entry.clone(),OwnedRoute{gateway:gateway.clone(),owned:true});entry.clone()
+        recovery.state.lock().unwrap().active.insert(entry.clone(),OwnedRoute{gateway:gateway.clone(),owned:true,pending:None});entry.clone()
     }).collect();
     let _=recovery.remove(&active);
     // Interrupted install/retirement records have spent their mutation
@@ -243,14 +243,23 @@ pub fn undo_at_start(journal: &Path, boot: Option<&str>, no_routes: bool) -> Str
 }
 
 #[derive(Clone)]
-struct OwnedRoute { gateway:String, owned:bool }
+struct OwnedRoute {
+    gateway: String,
+    owned: bool,
+    // Change was acknowledged, but a complete readback is still pending.
+    // Only this running owner remembers the acknowledgement.
+    pending: Option<String>,
+}
+impl OwnedRoute {
+    fn signature(&self) -> &str { self.pending.as_deref().unwrap_or(&self.gateway) }
+}
 #[derive(Default)]
 struct RouteState { active:HashMap<String,OwnedRoute>, retired:HashSet<String>, dirty:bool }
 
 pub struct DirectRoutes {
     journal:PathBuf, boot:String, no_routes:bool, state:Mutex<RouteState>,
     #[cfg(test)]
-    test_system:Mutex<Option<(Box<dyn Fn(&[&str])->i32+Send+Sync>,crate::network_check::Output)>>,
+    test_system:Mutex<Option<(Box<dyn Fn(&[&str])->i32+Send+Sync>,Box<dyn Fn()->crate::network_check::Output+Send+Sync>)>>,
     #[cfg(test)]
     writes_left:Mutex<Option<usize>>,
 }
@@ -268,11 +277,15 @@ impl DirectRoutes {
         route(args)
     }
     fn table(&self)->crate::network_check::Output {
-        #[cfg(test)] if let Some((_,out))=&*self.test_system.lock().unwrap(){return out.clone();}
-        crate::network_check::read_command("/usr/sbin/netstat", &["-rn".into(),"-f".into(),"inet".into()],std::time::Duration::from_millis(400))
+        #[cfg(test)] if let Some((_,read))=&*self.test_system.lock().unwrap(){return read();}
+        crate::network_check::read_routes(std::time::Duration::from_millis(400))
     }
     #[cfg(test)]
-    pub(crate) fn test_commands(&self,run:Box<dyn Fn(&[&str])->i32+Send+Sync>,table:crate::network_check::Output){*self.test_system.lock().unwrap()=Some((run,table));}
+    pub(crate) fn test_commands(&self,run:Box<dyn Fn(&[&str])->i32+Send+Sync>,table:crate::network_check::Output){*self.test_system.lock().unwrap()=Some((run,Box::new(move || table.clone())));}
+    #[cfg(test)]
+    pub(crate) fn test_route_table(&self, run: Box<dyn Fn(&[&str])->i32+Send+Sync>, read: Box<dyn Fn()->crate::network_check::Output+Send+Sync>) {
+        *self.test_system.lock().unwrap() = Some((run, read));
+    }
     fn write(&self,text:&str)->std::io::Result<()> {
         #[cfg(test)] {
             let mut left=self.writes_left.lock().unwrap();
@@ -305,7 +318,8 @@ impl DirectRoutes {
             if let Some((_,entry,_))=Self::row(&line) {
                 if state.retired.contains(entry){continue;}
                 if let Some(active)=state.active.get(entry) {
-                    if active.owned{rendered.push(format!("{entry} {}",active.gateway));}
+                    if let Some(next) = &active.pending { rendered.push(format!("install {entry} {next}")); }
+                    else if active.owned { rendered.push(format!("{entry} {}", active.gateway)); }
                     continue;
                 }
             }
@@ -318,65 +332,133 @@ impl DirectRoutes {
     /// Signature comparison is only for current active ownership, never for
     /// replaying an interrupted retirement. Scoped/foreign routes are not ours.
     fn owner(text:&str,entry:&str,gateway:&str)->Option<bool> {
-        table_contains(text,entry)?;
-        let wanted=cidr_range(&if is_network(entry){entry.into()}else{format!("{entry}/32")})?;
-        let mut matched=None;
-        for line in text.lines(){let f:Vec<_>=line.split_whitespace().collect();if f.len()<4||f[0]=="default"{continue;}
-            let (ip,bits)=f[0].split_once('/').map(|(i,b)|(i,b.to_owned())).unwrap_or((f[0],(f[0].split('.').count()*8).to_string()));
-            let mut octets:Vec<_>=ip.split('.').collect();while octets.len()<4{octets.push("0");}
-            if cidr_range(&format!("{}/{bits}",octets.join(".")))!=Some(wanted)||f[2].contains('I'){continue;}
-            if matched.is_some(){return None;}
-            matched=Some(f[1]==gateway);
-        }
-        matched.or(Some(false))
+        Table::for_entry(text, entry)?.owned_signature(entry, gateway)
     }
-    pub fn add(&self,entries:&[String],gateway:&str)->bool {
+    pub fn add(&self, entries: &[String], gateway: &str) -> bool {
+        self.add_via(entries, gateway, None)
+    }
+
+    pub(crate) fn add_via(&self, entries: &[String], gateway: &str, interface: Option<&str>) -> bool {
         let mut state=self.state.lock().unwrap();if !self.flush(&mut state){return false;}
         let Some(own)=assigned_ipv4() else{return false;};
         let fresh:Vec<_>=entries.iter().filter(|e|is_entry(e)&&gateway_entry(e,&own)&&!state.active.contains_key(*e)).cloned().map(|e|(e,gateway.to_owned())).collect();
         if fresh.is_empty(){return true;}if ipv4(gateway).is_none(){return false;}
         if self.intent(&fresh,"install").is_err(){return false;}
-        let mut ok=true;
-        for (entry,_) in &fresh {
-            let kind=if is_network(entry){"-net"}else{"-host"};
-            let owned=self.skip_routes()||self.command(&["-n","add",kind,entry,gateway])==0;
-            let borrowed=if owned{false}else{let t=self.table();t.ok&&Self::owner(&t.text,entry,gateway)==Some(true)};
-            if owned||borrowed{state.active.insert(entry.clone(),OwnedRoute{gateway:gateway.into(),owned});}
-            else{ok=false;}
-            state.dirty=true;
+        let mut ok = true;
+        let mut conflicts = Vec::new();
+        for (entry, _) in &fresh {
+            let kind = if is_network(entry) { "-net" } else { "-host" };
+            if self.skip_routes() || self.command(&["-n", "add", kind, entry, gateway]) == 0 {
+                state.active.insert(entry.clone(), OwnedRoute { gateway: gateway.into(), owned: true, pending: None });
+            } else {
+                conflicts.push(entry);
+            }
         }
+        if !conflicts.is_empty() {
+            let output = self.table();
+            let table = output.ok.then(|| Table::parse(&output.text)).flatten();
+            for entry in conflicts {
+                if table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches) {
+                    state.active.insert(entry.clone(), OwnedRoute { gateway: gateway.into(), owned: false, pending: None });
+                } else { ok = false; }
+            }
+        }
+        state.dirty = true;
         // Failed installs retain a consumed intent, not delete authority. They
         // are removed from the journal without touching any existing route.
         for (entry,_) in &fresh {if !state.active.contains_key(entry){state.retired.insert(entry.clone());}}
         self.flush(&mut state)&&ok
     }
-    pub fn repoint(&self,gateway:&str)->bool {
-        let mut state=self.state.lock().unwrap();if ipv4(gateway).is_none()||!self.flush(&mut state){return false;}
-        let Some(own)=assigned_ipv4() else{return false;};
-        // A borrowed route cannot be moved. Forget it so normal convergence
-        // can try an exclusive add through the new gateway instead.
-        state.active.retain(|_,route|route.owned);
-        // The interface may change while both routers use the same address.
-        // Repoint every owned entry on a physical-path event, even then.
-        let changes:Vec<_>=state.active.iter().filter(|(entry,route)|route.owned&&gateway_entry(entry,&own)).map(|(e,_)|(e.clone(),gateway.to_owned())).collect();
-        if changes.is_empty(){return true;}
-        if self.intent(&changes,"install").is_err(){return false;}
-        let mut ok=true;
-        for (entry,_) in &changes {
-            let kind=if is_network(entry){"-net"}else{"-host"};
-            let table=if self.skip_routes(){None}else{Some(self.table())};
-            let owned=match &table {None=>Some(true),Some(t) if t.ok=>Self::owner(&t.text,entry,&state.active[entry].gateway),_=>None};
-            if owned==Some(false) {
-                state.active.remove(entry);state.retired.insert(entry.clone());
-                // Never change a successor's route. A later exclusive add
-                // may borrow a matching signature, or report a conflict.
-                continue;
+    pub fn repoint(&self, gateway: &str) -> bool { self.repoint_via(gateway, None) }
+
+    pub(crate) fn repoint_via(&self, gateway: &str, interface: Option<&str>) -> bool {
+        let entries = match interface {
+            Some(iface) if !self.skip_routes() => match self.drift(gateway, iface) {
+                Some(stale) => stale,
+                None => return false,
+            },
+            _ => self.tracked_targets(),
+        };
+        self.repoint_entries(&entries, gateway, interface)
+    }
+
+    /// A single indexed read for an already-active session. Unknown or
+    /// truncated snapshots cannot authorize a mutation.
+    pub(crate) fn drift(&self, gateway: &str, interface: &str) -> Option<Vec<String>> {
+        let state = self.state.lock().unwrap();
+        if state.active.is_empty() || self.skip_routes() { return Some(Vec::new()); }
+        let output = self.table();
+        let table = output.ok.then(|| Table::parse(&output.text)).flatten()?;
+        Some(state.active.iter().filter(|(entry, tracked)| tracked.pending.is_some() || tracked.gateway != gateway ||
+            table.path(entry, gateway, Some(interface)) != RoutePath::Matches)
+            .map(|(entry, _)| entry.clone()).collect())
+    }
+
+    /// Recheck ownership immediately before each mutation. Record only a
+    /// bounded group of intents, so a crash cannot consume the authority of
+    /// hundreds of entries that have not even been processed.
+    pub(crate) fn repoint_entries(&self, entries: &[String], gateway: &str, interface: Option<&str>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if ipv4(gateway).is_none() || !self.flush(&mut state) { return false; }
+        let Some(own) = assigned_ipv4() else { return false; };
+        let mut ok = true;
+        for chunk in entries.chunks(32) {
+            let mut changes = Vec::new();
+            for entry in chunk {
+                let Some(tracked) = state.active.get(entry) else { continue; };
+                if !tracked.owned {
+                    state.active.remove(entry);
+                } else if gateway_entry(entry, &own) {
+                    changes.push((entry.clone(), gateway.to_owned()));
+                }
             }
-            if owned==Some(true) && (self.skip_routes() || self.command(&["-n","change",kind,entry,gateway])==0) {
-                state.active.get_mut(entry).unwrap().gateway=gateway.into();
-            }else{ok=false;}
+            if changes.is_empty() { continue; }
+            if self.intent(&changes, "install").is_err() { return false; }
+            let mut changed = Vec::new();
+            for (entry, _) in &changes {
+                let prior = state.active[entry].signature();
+                let owner = if self.skip_routes() { Some(true) } else {
+                    let output = self.table();
+                    output.ok.then(|| Self::owner(&output.text, entry, prior)).flatten()
+                };
+                match owner {
+                    Some(false) => {
+                        // Missing or replaced. Normal reconciliation may add
+                        // exclusively, or borrow a matching existing route.
+                        state.active.remove(entry);
+                        state.retired.insert(entry.clone());
+                    }
+                    Some(true) => {
+                        let kind = if is_network(entry) { "-net" } else { "-host" };
+                        if self.skip_routes() || self.command(&["-n", "change", kind, entry, gateway]) == 0 {
+                            changed.push(entry);
+                        } else { ok = false; }
+                    }
+                    None => ok = false,
+                }
+            }
+            if !changed.is_empty() {
+                let snapshot = (!self.skip_routes()).then(|| self.table());
+                let table = snapshot.as_ref().filter(|s| s.ok).and_then(|s| Table::parse(&s.text));
+                for entry in changed {
+                    let tracked = state.active.get_mut(entry).unwrap();
+                    if self.skip_routes() || table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches) {
+                        tracked.gateway = gateway.into();
+                        tracked.pending = None;
+                    } else {
+                        // Persist an intent if neither old nor new is proven.
+                        // An unreadable table must never produce an active row.
+                        if !table.as_ref().is_some_and(|t| t.path(entry, &tracked.gateway, None) == RoutePath::Matches) {
+                            tracked.pending = Some(gateway.into());
+                        }
+                        ok = false;
+                    }
+                }
+            }
+            state.dirty = true;
+            if !self.flush(&mut state) { return false; }
         }
-        state.dirty=true;self.flush(&mut state)&&ok
+        ok
     }
     pub fn remove(&self,entries:&[String])->bool {
         let mut state=self.state.lock().unwrap();if !self.flush(&mut state){return false;}
@@ -387,7 +469,7 @@ impl DirectRoutes {
         for (entry,route) in targets {
             let completed=if !route.owned||self.skip_routes(){true}else{
                 let table=self.table();
-                if !table.ok{false}else{match Self::owner(&table.text,&entry,&route.gateway){
+                if !table.ok{false}else{match Self::owner(&table.text,&entry,route.signature()){
                     Some(false)=>true,Some(true)=>{
                         if delete_with(&entry,&|args|self.command(args)){true}else{let t=self.table();t.ok&&table_contains(&t.text,&entry)==Some(false)}
                     },None=>false,
@@ -398,13 +480,16 @@ impl DirectRoutes {
         }
         self.flush(&mut state)&&ok
     }
-    pub fn addresses(&self)->Vec<String>{self.state.lock().unwrap().active.keys().cloned().collect()}
+    pub(crate) fn tracked_targets(&self) -> Vec<String> { self.state.lock().unwrap().active.keys().cloned().collect() }
+    pub fn addresses(&self) -> Vec<String> {
+        self.state.lock().unwrap().active.iter().filter(|(_, row)| row.pending.is_none()).map(|(ip, _)| ip.clone()).collect()
+    }
     pub fn contains_address(&self,address:&str)->bool {self.state.lock().unwrap().active.contains_key(address)}
     pub fn managed_addresses(&self)->Vec<String>{let state=self.state.lock().unwrap();state.active.keys().chain(state.retired.iter()).cloned().collect()}
     pub fn remove_all(&self)->bool {
         // Live memory knows which mutations completed even if the final
         // journal update failed. Resolve it before reconstructing recovery.
-        if !self.remove(&self.addresses()) { return false; }
+        if !self.remove(&self.tracked_targets()) { return false; }
         let mut state=self.state.lock().unwrap();if !self.flush(&mut state){return false;}
         #[cfg(test)] let fake=self.test_system.lock().unwrap().is_some();
         #[cfg(not(test))] let fake=false;
@@ -478,6 +563,21 @@ mod tests {
     }
 
     #[test]
+    fn darwin_kernel_errors_do_not_grant_ownership_even_with_zero_exit_status() {
+        let args = ["-n", "add", "-host", "203.0.113.9", "192.0.2.1"];
+        let ack = b"add host 203.0.113.9: gateway 192.0.2.1\n";
+        assert!(acknowledged(&args, true, ack, b""));
+        assert!(!acknowledged(&args, true, b"add host 203.0.113.9: gateway 192.0.2.1: File exists\n", b""));
+        assert!(!acknowledged(&args, true, ack, b"route: writing to routing socket: File exists\n"));
+        assert!(!acknowledged(&args, false, ack, b""));
+        assert!(!acknowledged(&args, true, b"", b""));
+        let net = ["-n","delete","-net","198.51.100.0/24"];
+        for text in ["delete net 198.51.100.0/24\n", "delete net 198.51.100.0\n"] {
+            assert!(acknowledged(&net, true, text.as_bytes(), b""));
+        }
+    }
+
+    #[test]
     fn conflicting_and_borrowed_routes_are_never_changed_or_deleted() {
         let journal=temp("foreign-owner"); let routes=DirectRoutes::new(journal.clone(),"B1".into(),false);
         let calls=std::sync::Arc::new(Mutex::new(Vec::new()));let seen=calls.clone();
@@ -520,6 +620,35 @@ mod tests {
         let changes=std::sync::Arc::new(Mutex::new(0));let count=changes.clone();
         routes.test_commands(Box::new(move |args|{assert!(args.contains(&"change"));*count.lock().unwrap()+=1;0}),crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n203.0.113.9 192.168.1.1 UGHS en0\n".into()});
         assert!(routes.repoint("192.168.1.1"));assert_eq!(*changes.lock().unwrap(),1);
+        fs::remove_dir_all(journal.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_move_is_not_confirmed_until_the_new_gateway_and_interface_are_visible() {
+        let journal = temp("repoint-readback");
+        let routes = DirectRoutes::new(journal.clone(), "B1".into(), false);
+        let entries = ["203.0.113.9".to_owned()];
+        routes.test_commands(Box::new(|_| 0), crate::network_check::Output::default());
+        assert!(routes.add(&entries, "192.0.2.1"));
+
+        let observed = std::sync::Arc::new(Mutex::new(Some("192.0.2.1")));
+        let read = observed.clone();
+        let after = observed.clone();
+        routes.test_route_table(Box::new(move |_| { *after.lock().unwrap() = None; 0 }), Box::new(move || {
+            match *read.lock().unwrap() {
+                Some(gw) => crate::network_check::Output { ok: true,
+                    text: format!("Destination Gateway Flags Netif Expire\n203.0.113.9 {gw} UGHS en0\n") },
+                None => crate::network_check::Output::default(),
+            }
+        }));
+        assert!(!routes.repoint_via("192.0.2.2", Some("en0")));
+        assert!(routes.addresses().is_empty());
+        assert!(fs::read_to_string(&journal).unwrap().contains("install 203.0.113.9 192.0.2.2"));
+        routes.test_commands(Box::new(|_| 0), crate::network_check::Output {
+            ok: true, text: "Destination Gateway Flags Netif Expire\n203.0.113.9 192.0.2.2 UGHS en0\n".into() });
+        assert!(routes.repoint_via("192.0.2.2", Some("en0")));
+        assert_eq!(routes.addresses(), entries);
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "boot B1\n203.0.113.9 192.0.2.2\n");
         fs::remove_dir_all(journal.parent().unwrap()).unwrap();
     }
 

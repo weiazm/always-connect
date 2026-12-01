@@ -164,23 +164,28 @@ fn expand_loaded_tables(text:&str, anchor: &str, get:&mut impl FnMut(&str,&[&str
     }
     Some(expanded)
 }
-fn destination(value: &str) -> Option<(u32, u32)> {
-    let (ip, bits) = value.split_once('/').map(|(a,b)| (a, b.parse().ok())).unwrap_or((value, None));
-    let mut parts: Vec<_> = ip.split('.').collect();
-    if parts.len() > 4 { return None; }
-    let prefix = bits.unwrap_or((parts.len() * 8) as u32);
-    while parts.len() < 4 { parts.push("0"); }
-    crate::dns_forwarder::cidr_range(&format!("{}/{prefix}", parts.join(".")))
-}
-fn routes_match(output: &str, expected: &Expected) -> bool {
-    expected.routes.iter().all(|entry| {
-        output.lines().any(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            fields.len() >= 4 && destination(fields[0]) == destination(entry)
-                && fields[3] == expected.physical
-                && expected.gateway.as_deref() == Some(fields[1])
-        })
-    })
+fn route_check(output: &Output, expected: &Expected) -> Item {
+    use crate::direct_routes::table::{Path, Table};
+    let name = "实际直连路由与当前网关一致";
+    let Some(table) = output.ok.then(|| Table::parse(&output.text)).flatten() else {
+        return item(name, false, "未能完整读取 IPv4 路由表，本次无法核对");
+    };
+    if expected.routes.is_empty() { return item(name, true, "当前没有需要核对的直连路由"); }
+    let Some(gateway) = expected.gateway.as_deref() else { return item(name, false, "当前物理网关尚未确认"); };
+    let mut counts = [0; 5];
+    for entry in &expected.routes {
+        let index = match table.path(entry, gateway, Some(&expected.physical)) {
+            Path::Matches => continue,
+            Path::Missing => 0, Path::Gateway => 1, Path::Interface => 2,
+            Path::Unusable => 3, Path::Unknown => 4,
+        };
+        counts[index] += 1;
+    }
+    let mut detail = format!("已核对 {} 条直连路由", expected.routes.len());
+    for (label, count) in ["缺少路由", "下一跳网关不符", "网卡不符", "路由不可用", "归属未确认"].into_iter().zip(counts) {
+        if count != 0 { detail.push_str(&format!("，{count} 条{label}")); }
+    }
+    item(name, counts.iter().all(|&n| n == 0), &detail)
 }
 
 // Only attest to unambiguous local states. Floating, NAT and unfamiliar
@@ -424,7 +429,7 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         let mut off = item("断线保护", false, "使用者已关闭，不能据此确认断线或 IPv6 防漏"); off.informational = true; result.push(off);
     }
     let routes = get("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
-    result.push(item("实际直连路由与当前网关一致", routes.ok && routes_match(&routes.text, expected), "核对本会话记账的全部直连主机/网段路由"));
+    result.push(route_check(&routes, expected));
     result
 }
 
@@ -436,7 +441,13 @@ pub fn run(expected: &Expected) -> Vec<Item> {
     let plan = crate::leak_probe::Plan { physical: expected.physical.clone(), local_dns: expected.local_dns.clone(),
         external_v4: Vec::new(), external_v6: None, dns_port: None, tcp_port: None, timeout_ms: 800 };
     let probes = expected.tunnel.is_some().then(|| std::thread::spawn(move || crate::leak_probe::run_child(&plan, Duration::from_millis(1800))));
-    let mut items = run_with(expected, |path,args| read_command(path,args,deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(400))));
+    // The route table has its own bounded read; a prior PF/table verification
+    // must not consume the final check's entire command budget.
+    let mut routes = expected.tunnel.as_ref().map(|_| std::thread::spawn(|| read_routes(Duration::from_millis(400))));
+    let mut items = run_with(expected, |path,args| {
+        if path == "/usr/sbin/netstat" { return routes.take().and_then(|job| job.join().ok()).unwrap_or_default(); }
+        read_command(path,args,deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(400)))
+    });
     if let Some(probes) = probes {
         let report = probes.join().ok().flatten();
         items.extend(crate::leak_probe::items(report.as_ref(), expected.protection));
@@ -445,11 +456,19 @@ pub fn run(expected: &Expected) -> Vec<Item> {
 }
 
 pub(crate) fn read_command(path: &str, args: &[String], limit: Duration) -> Output {
+    read_bounded(path, args, limit, 512 * 1024)
+}
+
+pub(crate) fn read_routes(limit: Duration) -> Output {
+    read_bounded("/usr/sbin/netstat", &["-rn".into(), "-f".into(), "inet".into()], limit, 4 * 1024 * 1024)
+}
+
+fn read_bounded(path: &str, args: &[String], limit: Duration, cap: usize) -> Output {
     if limit.is_zero() { return Output::default(); }
     let mut command=Command::new(path);
     let Ok(mut child) = crate::child_io::spawn(command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())) else { return Output::default() };
     let Some(stdout) = child.stdout.take() else { let _ = child.kill(); let _ = child.wait(); return Output::default() };
-    let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = stdout.take(512 * 1024 + 1).read_to_end(&mut bytes); bytes });
+    let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = stdout.take(cap as u64 + 1).read_to_end(&mut bytes); bytes });
     let stop = Instant::now() + limit;
     let ok = loop {
         if let Ok(Some(status)) = child.try_wait() { break status.success(); }
@@ -457,7 +476,7 @@ pub(crate) fn read_command(path: &str, args: &[String], limit: Duration) -> Outp
         std::thread::sleep(Duration::from_millis(5));
     };
     let bytes = reader.join().unwrap_or_default();
-    Output { ok: ok && bytes.len() <= 512 * 1024, text: String::from_utf8_lossy(&bytes).into_owned() }
+    Output { ok: ok && bytes.len() <= cap, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
 
 #[cfg(test)]
@@ -606,6 +625,17 @@ mod tests {
     }
 
     #[test]
+    fn route_issue_counts_distinguish_wrong_gateway_interface_missing_and_unreadable() {
+        let mut e = expected();
+        e.routes = ["203.0.113.1", "203.0.113.2", "203.0.113.3", "10.20.0.0/16"].map(String::from).to_vec();
+        let rows = Output { ok: true, text: "Destination Gateway Flags Netif Expire\n203.0.113.1 192.168.1.2 UGHS en0\n203.0.113.2 192.168.1.1 UGHS en5\n10.20/16 192.168.1.1 UGS en0\n".into() };
+        let proof = route_check(&rows, &e);
+        assert!(!proof.passed && proof.detail.contains("1 条下一跳网关不符") && proof.detail.contains("1 条网卡不符")
+                && proof.detail.contains("1 条缺少路由") && !proof.detail.contains("203.0.113"));
+        assert!(route_check(&Output::default(), &e).detail.contains("未能完整读取"));
+    }
+
+    #[test]
     fn loaded_config_not_cached_intent_determines_the_verdict() {
         let e=expected(); let good=run_with(&e,|p,a|fixture(&e,p,a));
         assert!(good.iter().filter(|i|!i.informational).all(|i|i.passed));
@@ -672,7 +702,6 @@ mod tests {
         let deny = "block drop out quick proto { udp tcp } to any port 53";
         let late_deny = loaded.replace(&format!("{deny}\n"), "").replace("block drop out quick all", &format!("{deny}\nblock drop out quick all"));
         assert!(!rules_match(&late_deny, &rules), "moving DNS denial below LAN exceptions must fail");
-        assert_eq!(destination("10.20/16"),destination("10.20.0.0/16"));
         assert_eq!(first_dns("resolver #1\n nameserver[0] : 127.0.0.1\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 192.168.1.1"),vec!["127.0.0.1"]);
     }
 }

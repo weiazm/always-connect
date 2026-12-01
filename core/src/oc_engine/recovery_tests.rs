@@ -328,10 +328,7 @@ echo 'Token : 123' >&2
     let initial_pending = shared.core.lock().unwrap().pf_needs_load;
     std::fs::remove_file(f.dir.join("fail")).unwrap();
     f.network(false, None);
-    shared.send(Event::Fire {
-        timer: Timer::NetWatch,
-        token: u64::MAX,
-    });
+    shared.send(Event::NetWatch { gateway_routes: false });
     f.barrier();
     let (pending, paused, attempts) = {
         let mut c = shared.core.lock().unwrap();
@@ -537,10 +534,7 @@ fn suspended_rule_events_retire_routes_without_adding_optional_bypasses() {
     shared.send(Event::DirectDomains(vec!["new.example".into()]));
     shared.send(Event::AllowNetworks(vec![]));
     shared.send(Event::Availability(false));
-    shared.send(Event::Fire {
-        timer: Timer::NetWatch,
-        token: u64::MAX,
-    });
+    shared.send(Event::NetWatch { gateway_routes: false });
     f.barrier();
     let (paused, pending, attempts) = {
         let mut c = shared.core.lock().unwrap();

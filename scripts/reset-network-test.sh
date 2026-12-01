@@ -59,14 +59,19 @@ restore_scoped_routes_from_journal "$WORK/journal" boot-1
 [ ! -s "$WORK/calls" ]
 # Unknown facts and actual delete errors preserve only unfinished entries.
 direct_route_table() {
- printf 'Destination Gateway Flags Netif Expire\n203.0.113.9 192.168.1.1 UGHS en0\n203.0.113.10 192.168.1.1 UGHS en0\n'
+ printf 'Destination Gateway Flags Netif Expire\n'
+ for host in 203.0.113.9 203.0.113.10; do
+   grep -Fxq "$host" "$WORK/retired-targets" || printf '%s 192.168.1.1 UGHS en0\n' "$host"
+ done
 }
+: > "$WORK/retired-targets"
 DRY=0
 say() { :; }
 run() {
   if [ "$1" = /sbin/route ]; then
     printf '%s\n' "$*" >> "$WORK/direct-calls"
     case "$*" in *"${FAILED_TARGET:-never-match}"*) return 1;; esac
+    [ "${KEEP_KERNEL_ROW:-0}" = 1 ] || printf '%s\n' "${!#}" >> "$WORK/retired-targets"
     return 0
   fi
   "$@"
@@ -80,6 +85,10 @@ if FAILED_TARGET=203.0.113.10 retire_direct_routes "$WORK/direct" boot-1 1 ''; t
 grep -q '203.0.113.10 ' "$WORK/direct"
 retire_direct_routes "$WORK/direct" boot-1 1 ''
 [ ! -e "$WORK/direct" ]
+: > "$WORK/retired-targets"
+printf 'boot boot-1\n203.0.113.9 192.168.1.1\n' > "$WORK/direct"
+if KEEP_KERNEL_ROW=1 retire_direct_routes "$WORK/direct" boot-1 1 ''; then echo "unconfirmed removal reported success"; exit 1; fi
+grep -qx 'retire 203.0.113.9 192.168.1.1' "$WORK/direct"
 : > "$WORK/direct-calls"
 printf 'boot previous-boot\n203.0.113.9 192.168.1.1\n' > "$WORK/direct"
 retire_direct_routes "$WORK/direct" boot-1 1 ''
@@ -100,7 +109,10 @@ retire_direct_routes "$WORK/direct" boot-1 1 ''
 # The proxied range's loopback route (DESIGN §69) is retired from its own
 # journal by the same reader: deleted as a network, journal gone.
 : > "$WORK/direct-calls"
-direct_route_table() { printf 'Destination Gateway Flags Netif Expire\n198.19.128/17 127.0.0.1 UGSc lo0\n'; }
+direct_route_table() {
+  printf 'Destination Gateway Flags Netif Expire\n'
+  grep -Fxq '198.19.128.0/17' "$WORK/retired-targets" || printf '198.19.128/17 127.0.0.1 UGSc lo0\n'
+}
 printf 'boot boot-1\n198.19.128.0/17 127.0.0.1\n' > "$WORK/proxy-routes"
 retire_direct_routes "$WORK/proxy-routes" boot-1 1 '127.0.0.1'
 grep -qx '/sbin/route -n delete -net 198.19.128.0/17' "$WORK/direct-calls"
