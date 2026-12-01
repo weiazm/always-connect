@@ -34,6 +34,10 @@ if [ "$TAG" != "v$PLIST_VERSION" ]; then
     echo "raise the version in Sources/App/Info.plist first (or tag v$PLIST_VERSION)" >&2
     exit 1
 fi
+if [ -n "${ALWAYSCONNECT_OPENCONNECT_BUNDLE:-}" ]; then
+    echo "ALWAYSCONNECT_OPENCONNECT_BUNDLE is for CI caches; a release bundles openconnect afresh" >&2
+    exit 1
+fi
 IDENTITY=${RELEASE_SIGN_IDENTITY:-AlwaysConnect Local Dev}
 if [ "$IDENTITY" != - ] && ! security find-identity -p codesigning | grep -q "\"$IDENTITY\""; then
     echo "signing identity \"$IDENTITY\" not found in the keychain." >&2
