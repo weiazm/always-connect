@@ -408,7 +408,35 @@ const PROXY_START_ERROR: &str = "代理转发没能接通，走代理的网站�
 const TUNNEL_RECONFIRM_ERROR: &str = "VPN 接口已变化，请重新连接；断线保护保持";
 const SPLIT_CAPACITY_ERROR: &str = "近一小时访问的网站过多，按网站分流暂时全部走 VPN；约一小时内自动恢复，无需重新连接";
 enum SplitSync { Complete, PendingAdditions, Blocked }
+struct Converged { removed: bool, attempted: HashSet<String> }
 struct DirectRetry { until:Instant, delay:Duration }
+
+/// The one backoff for direct routes, host addresses and networks alike
+/// (§80): a target that could not be installed waits 1 s, doubling to 30 s
+/// per failed attempt. Without it the network family retried on every
+/// routing event and fed its own failures back as events.
+struct RetryBook<K>(HashMap<K, DirectRetry>);
+impl<K> Default for RetryBook<K> { fn default() -> Self { Self(HashMap::new()) } }
+impl<K> std::ops::Deref for RetryBook<K> { type Target = HashMap<K, DirectRetry>; fn deref(&self) -> &Self::Target { &self.0 } }
+impl<K> std::ops::DerefMut for RetryBook<K> { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 } }
+impl<K: std::hash::Hash + Eq + Clone> RetryBook<K> {
+    fn ready(&self, target: &K, now: Instant) -> bool { self.0.get(target).is_none_or(|retry| now >= retry.until) }
+    /// Keep only `pending`; an attempted one waits twice as long as before.
+    fn record(&mut self, pending: &HashSet<K>, attempted: &HashSet<K>, now: Instant) {
+        if pending.is_empty() { self.clear(); return; }
+        self.0.retain(|target, _| pending.contains(target));
+        for target in pending {
+            self.0.entry(target.clone()).and_modify(|retry| {
+                if attempted.contains(target) {
+                    retry.delay = retry.delay.saturating_mul(2).min(Duration::from_secs(30));
+                    retry.until = now + retry.delay;
+                }
+            }).or_insert(DirectRetry { until: now + Duration::from_secs(1), delay: Duration::from_secs(1) });
+        }
+    }
+    /// Release the allocation too, not just the entries.
+    fn clear(&mut self) { self.0 = HashMap::new(); }
+}
 fn interface_index(name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(name).ok()?;
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
@@ -483,8 +511,13 @@ struct Core {
     split_policy: crate::split_policy::SplitPolicy,
     split_needs_sync: bool,
     proxy_routes_ready: bool,
-    direct_retries: HashMap<Ipv4Addr,DirectRetry>,
+    direct_retries: RetryBook<Ipv4Addr>,
     direct_retry_warning: Option<String>,
+    network_retries: RetryBook<String>,
+    /// Direct-route problems (host routes of the split), apart from
+    /// firewall problems in `pf_error` (§80): a route conflict must not
+    /// read as an unconfirmed firewall in the panel or the network check.
+    route_error: Option<String>,
     tunnel_retrying: bool,
     script_tun: bool,
     gateway_lan_excludes: Vec<String>,
@@ -509,6 +542,9 @@ pub struct Shared {
     /// The running child, for kill_child from another thread.
     child_pid: Mutex<Option<(i32, Arc<AtomicBool>)>>,
     timer_seq: AtomicU64,
+    /// The last state and detail handed to the service: an unchanged one is
+    /// not handed again (§80; a stuck retry once wrote ~5 lines a second).
+    last_report: Mutex<Option<(i32, String)>>,
     /// What the service reads, published before every callback: the
     /// callbacks may read it, and must never wait for the core.
     info: Mutex<Info>,
@@ -592,8 +628,10 @@ impl Engine {
                 split_policy: crate::split_policy::SplitPolicy::default(),
                 split_needs_sync: false,
                 proxy_routes_ready: false,
-                direct_retries: HashMap::new(),
+                direct_retries: RetryBook::default(),
                 direct_retry_warning: None,
+                network_retries: RetryBook::default(),
+                route_error: None,
                 tunnel_retrying: false,
                 script_tun: false,
                 gateway_lan_excludes: Vec::new(),
@@ -611,6 +649,7 @@ impl Engine {
             tx: Mutex::new(tx),
             child_pid: Mutex::new(None),
             timer_seq: AtomicU64::new(0),
+            last_report: Mutex::new(None),
             info: Mutex::new(Info::default()),
             egress: Mutex::new(None),
             egress_probe: Mutex::new(None),
@@ -783,7 +822,9 @@ impl Engine {
             dns: c.tunnel_dns.clone(), split: c.forwarder.is_some(), protection: c.config.drop_protection,
             proxy_rules: c.proxy.as_ref().and_then(|p| p.loaded.clone()),
             rules: self.shared.guard.expected_rules(), direct: self.shared.guard.direct_addresses(),
-            routes, error: c.pf_error.clone().or_else(||c.network_routes_error.clone()),
+            routes, error: c.pf_error.clone(),
+            route_error: c.route_error.clone().or_else(||c.network_routes_error.clone()),
+            attached: direct_routes::attached_networks(),
             epoch: c.forwarder.as_ref().map(|f| f.epoch()).unwrap_or(c.generation),
             local_dns: c.local_dns.clone(),
         }
@@ -836,24 +877,17 @@ impl Core {
     fn recovery_suspended(&self) -> bool {
         self.network.paused || self.resume_after_exit || self.gate_lost
     }
-    fn direct_retry_ready(&self,ip:&Ipv4Addr,now:Instant)->bool {
-        self.direct_retries.get(ip).is_none_or(|retry|now>=retry.until)
-    }
+    fn direct_retry_ready(&self,ip:&Ipv4Addr,now:Instant)->bool { self.direct_retries.ready(ip,now) }
+    /// Firewall first, then the split's routes; networks are reported by
+    /// their own path.
+    fn problem(&self) -> Option<&str> { self.pf_error.as_deref().or(self.route_error.as_deref()) }
     fn reset_direct_retries(&mut self) {
-        self.direct_retries=HashMap::new();self.direct_retry_warning=None;
+        self.direct_retries.clear();self.direct_retry_warning=None;self.network_retries.clear();
     }
     fn record_direct_retries(&mut self,intended:&HashSet<String>,attempted:&HashSet<Ipv4Addr>,now:Instant) {
         let pending:HashSet<Ipv4Addr>=intended.difference(&self.split_addresses).filter_map(|ip|ip.parse().ok()).collect();
-        self.direct_retries.retain(|ip,_|pending.contains(ip));
-        if pending.is_empty() {self.reset_direct_retries();return;}
-        for ip in &pending {
-            self.direct_retries.entry(*ip).and_modify(|retry| {
-                if attempted.contains(ip) {
-                    retry.delay=retry.delay.saturating_mul(2).min(Duration::from_secs(30));
-                    retry.until=now+retry.delay;
-                }
-            }).or_insert(DirectRetry{until:now+Duration::from_secs(1),delay:Duration::from_secs(1)});
-        }
+        self.direct_retries.record(&pending,attempted,now);
+        if pending.is_empty() {self.direct_retry_warning=None;return;}
         let name=pending.iter().min().and_then(|ip|self.split_policy.direct_name(ip)).unwrap_or("部分网站");
         self.direct_retry_warning=Some(format!("直连网站「{name}」暂时不可达，已限制重试频率；其他域名不受影响。可移出直连名单或重新连接后重试。"));
     }
@@ -904,7 +938,7 @@ impl Shared {
             tunnel_dns: c.tunnel_dns.clone(),
             episode_retries: c.episode_retries,
             last_error: c.last_error.clone(),
-            pf_error: c.pf_error.clone().or_else(||c.network_routes_error.clone()),
+            pf_error: c.pf_error.clone().or_else(||c.route_error.clone()).or_else(||c.network_routes_error.clone()),
             last_terminal: c.last_terminal.map(|t| t as i32),
             split_running: c.forwarder.is_some(),
             dns_source: c.forwarder.as_ref().map(|f| Arc::downgrade(f.inner())).unwrap_or_default(),
@@ -1201,7 +1235,13 @@ impl Shared {
             Some(_) => "Cisco 网关证书校验失败",
             None => detail,
         };
-        (self.hooks.state)(state_code(state), detail);
+        let code = state_code(state);
+        {
+            let mut last = self.last_report.lock().unwrap();
+            if last.as_ref().is_some_and(|(c, d)| *c == code && d == detail) { return; }
+            *last = Some((code, detail.to_owned()));
+        }
+        (self.hooks.state)(code, detail);
     }
 
     // MARK: Lifecycle
@@ -1255,7 +1295,10 @@ impl Shared {
     fn stop(self: &Arc<Self>, c: &mut Core, keep_session: bool, notify: bool) {
         self.retire_datagram(c);
         if notify {
-            c.pending_stop_notices += 1;
+            // A replacement waiting for this engine (HelperDaemon.startEngine)
+            // must hear "stopped" even when its request arrives after the
+            // engine already finished; it used to wait out the fallback (§80).
+            if c.finished { (self.hooks.stopped)(); } else { c.pending_stop_notices += 1; }
         }
         if c.stop_requested {
             return;
@@ -1392,19 +1435,41 @@ impl Shared {
         true
     }
 
+    /// The one route reconciliation for both families of direct routes,
+    /// host addresses and networks (§80): withdraw what is no longer wanted,
+    /// then install what is wanted and due under the family's retry book.
+    /// Firewall work stays with the caller (hosts only).
+    fn converge_routes(&self, wanted: &HashSet<String>, current: &HashSet<String>, ready: impl Fn(&str) -> bool,
+                       install: Option<(&str, &str)>) -> Converged {
+        let gone: Vec<_> = current.difference(wanted).cloned().collect();
+        let removed = self.routes.remove(&gone);
+        let mut attempted = HashSet::new();
+        // An unconfirmed withdrawal blocks additions until it is resolved.
+        if let Some((gateway, interface)) = install.filter(|_| removed) {
+            let new: Vec<_> = wanted.difference(current).filter(|target| ready(target)).cloned().collect();
+            if !new.is_empty() {
+                // DirectRoutes records exact per-target outcomes, so one batch
+                // avoids repeating fsync and rewriting the journal per target.
+                self.routes.add_via(&new, gateway, Some(interface));
+            }
+            attempted.extend(new);
+        }
+        Converged { removed, attempted }
+    }
+
     fn try_sync_split_routes(&self, c: &mut Core) -> SplitSync {
-        let recovering=c.pf_error.is_some();
+        let recovering=c.pf_error.is_some()||c.route_error.is_some();
         if c.pf_needs_load && !self.apply_base_pf(c) { return SplitSync::Blocked; }
         let suspended = c.recovery_suspended();
         if !suspended && !self.repoint_routes(c) { return SplitSync::Blocked; }
         if !self.routes.reconcile_metadata(){
-            let error="路由退休记录尚未持久化；基础保护保持";c.pf_error=Some(error.into());self.report(c,error);return SplitSync::Blocked;
+            let error="路由退休记录尚未持久化；基础保护保持";c.route_error=Some(error.into());self.report(c,error);return SplitSync::Blocked;
         }
         let mut desired = c.split_policy.direct();
         if !desired.is_empty() && !suspended {
             let Some(own)=direct_routes::assigned_ipv4() else {
                 let error="本机地址未确认，直连例外未更新；可使用恢复网络";
-                c.pf_error=Some(error.into()); self.report(c,error); return SplitSync::Blocked;
+                c.route_error=Some(error.into()); self.report(c,error); return SplitSync::Blocked;
             };
             desired.retain(|value|value.parse().is_ok_and(|ip|direct_routes::ordinary_unicast(ip)&&!own.contains(&ip)));
         }
@@ -1418,27 +1483,23 @@ impl Shared {
         let firewall_ok = self.guard.remove_direct(&gone);
         let routable = c.routable_hosts(&desired);
         let routed: HashSet<_> = self.routes.addresses().into_iter().filter(|e| !direct_routes::is_network(e)).collect();
-        let removed: Vec<_> = routed.difference(&routable).cloned().collect();
-        let routes_ok = self.routes.remove(&removed);
-        if !firewall_ok || !routes_ok {
-            let e = "直连例外清理失败，网络保护状态未确认；可使用恢复网络".to_string();
-            c.pf_error = Some(e.clone()); self.report(c, &e);
-            return SplitSync::Blocked;
-        }
-        // Revocations and mandatory base work above must run while paused or
+        // Revocations and mandatory base work must run while paused or
         // waiting for exit. Route/table additions and rearm wait for a new
         // usable session; retain the deferred convergence intent.
+        let install = c.physical_gateway.as_deref().filter(|_| !suspended).map(|gateway| (gateway, c.config.physical_if.as_str()));
+        let step = self.converge_routes(&routable, &routed, |ip| ip.parse().is_ok_and(|ip| attempting.contains(&ip)), install);
+        if !firewall_ok || !step.removed {
+            let e = "直连例外清理失败，网络保护状态未确认；可使用恢复网络".to_string();
+            if firewall_ok { c.route_error = Some(e.clone()); } else { c.pf_error = Some(e.clone()); }
+            self.report(c, &e);
+            return SplitSync::Blocked;
+        }
         if suspended {
             c.split_addresses.retain(|ip| desired.contains(ip));
             c.split_needs_sync = true;
             return SplitSync::PendingAdditions;
         }
-        let new: Vec<_> = routable.difference(&routed).filter(|ip|ip.parse().is_ok_and(|ip|attempting.contains(&ip))).cloned().collect();
-        if !new.is_empty() {
-            // DirectRoutes records exact per-address outcomes, so one batch
-            // avoids repeating fsync and rewriting the journal for every IP.
-            if let Some(gateway)=&c.physical_gateway {self.routes.add_via(&new,gateway,Some(&c.config.physical_if));}
-        }
+        let new = step.attempted;
         let persisted=self.routes.reconcile_metadata();
         let installed:HashSet<_>=self.routes.addresses().into_iter().collect();
         let mut additions_ok=persisted&&new.iter().all(|ip|installed.contains(ip));
@@ -1468,9 +1529,9 @@ impl Shared {
         c.record_direct_retries(&intended,&attempting,now);
         if !additions_ok {
             let error="部分直连路由安装失败；受影响网站等待重试，其余 DNS 正常，基础保护保持";
-            c.pf_error=Some(error.into());self.report(c,error);return SplitSync::PendingAdditions;
+            c.route_error=Some(error.into());self.report(c,error);return SplitSync::PendingAdditions;
         }
-        c.pf_error=None;
+        c.pf_error=None;c.route_error=None;
         if recovering {
             let detail=c.network_routes_error.as_deref().or(c.last_error.as_deref()).unwrap_or("直连例外已恢复同步");
             self.report(c,detail);
@@ -1529,33 +1590,44 @@ impl Shared {
     /// modem at 192.168.100.1 into the tunnel.
     fn route_networks_direct(&self, c: &mut Core) {
         let suspended = c.recovery_suspended();
-        if !suspended && !self.repoint_routes(c) { return; }
+        let repointed = suspended || self.repoint_routes(c);
+        // The proxies need the physical path and the move to the current
+        // router, not every direct network: a network that cannot be routed
+        // (another owner's route) no longer holds them back (§80). A proxy
+        // server's own address is still confirmed by its resolver.
+        let was_ready = c.proxy_routes_ready;
+        c.proxy_routes_ready = !suspended && repointed && c.physical_gateway.is_some() && c.hook_fired
+            && !c.tunnel_retrying && !c.pf_needs_load;
+        if !repointed {
+            if was_ready && c.proxy.is_some() { self.sync_proxy(c); }
+            return;
+        }
         // A network the proxy rules also wrote goes to the proxy (§69).
         let proxied=crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).networks();
         let wanted:HashSet<String>=direct_routes::networks_to_route(&c.direct_networks(),&direct_routes::attached_networks())
             .into_iter().filter(|n|!proxied.contains(n)).collect();
         let actual:HashSet<String>=self.routes.managed_addresses().into_iter().filter(|s|direct_routes::is_network(s)).collect();
-        let gone:Vec<_>=actual.difference(&wanted).cloned().collect();
-        let new:Vec<_>=wanted.difference(&actual).cloned().collect();
-        let removed=self.routes.remove(&gone);
+        let now=Instant::now();
+        // Withdraw obsolete routes without needing a usable router. New
+        // routes/repoints stay pending until the replacement session.
+        let install=c.physical_gateway.as_deref().filter(|_|!suspended).map(|gateway|(gateway,c.config.physical_if.as_str()));
+        let step=self.converge_routes(&wanted,&actual,|n|c.network_retries.ready(&n.to_owned(),now),install);
         if suspended {
-            // Withdraw obsolete routes without needing a usable router. New
-            // routes/repoints stay pending until the replacement session.
             let persisted = self.routes.reconcile_metadata();
             c.routed_networks=self.routes.addresses().into_iter().filter(|s|direct_routes::is_network(s)).collect();
-            if !removed || !persisted {
+            if !step.removed || !persisted {
                 c.network_routes_error=Some("直连网段清理未确认；基础断线保护保持".into());
             }
             return;
         }
-        let Some(gateway)=c.physical_gateway.clone() else {return;};
-        let added=self.routes.add_via(&new,&gateway,Some(&c.config.physical_if));
+        if install.is_none() {return;}
         c.routed_networks=self.routes.addresses().into_iter().filter(|s|direct_routes::is_network(s)).collect();
-        if !removed || !added || c.routed_networks!=wanted {
+        let pending:HashSet<String>=wanted.difference(&c.routed_networks).cloned().collect();
+        c.network_retries.record(&pending,&step.attempted,now);
+        if !step.removed || c.routed_networks!=wanted {
             let error="直连网段尚未同步完成；基础断线保护保持，可重试恢复网络";
             c.network_routes_error=Some(error.into());self.report(c,error);
         } else {c.network_routes_error=None;}
-        c.proxy_routes_ready = c.hook_fired && !c.tunnel_retrying && !c.pf_needs_load && c.network_routes_error.is_none();
         // The Mac's LAN may have changed which proxy networks are routed.
         if c.proxy.is_some() { self.sync_proxy(c); }
     }
@@ -1691,7 +1763,7 @@ impl Shared {
         }
         if !self.routes.remove_all() {
             let error="直连路由清理未确认；可重试恢复网络";
-            c.pf_error=Some(error.into());self.report(c,error);
+            c.route_error=Some(error.into());self.report(c,error);
         }
         c.split_hits.clear();
         c.split_addresses.clear();
@@ -2150,7 +2222,7 @@ impl Shared {
             self.update_forwarder(c);
         }
         let detail = if c.tunnel_if.is_some() { "tunnel up" } else { TUNNEL_NEGOTIATED };
-        self.report(c, c.pf_error.as_deref().unwrap_or(detail));
+        self.report(c, c.problem().unwrap_or(detail));
     }
 
     fn handle_hook(self: &Arc<Self>, c: &mut Core, payload: &str) {
@@ -2234,7 +2306,7 @@ impl Shared {
                 network_guard::log(&format!("connect hook: preparation_ms={} guard_and_split_ms={}",
                     guard_start.duration_since(hook_start).as_millis(), guard_start.elapsed().as_millis()));
                 self.retire_datagram(c);
-                self.report(c, c.pf_error.as_deref().unwrap_or("tunnel up"));
+                self.report(c, c.problem().unwrap_or("tunnel up"));
                 self.route_networks_direct(c);
             }
             "attempt-reconnect" => {
@@ -2670,7 +2742,7 @@ impl Shared {
             }
         }
         if reconfirmed {
-            self.report(c, c.pf_error.as_deref().unwrap_or("网络已恢复，继续使用当前 VPN"));
+            self.report(c, c.problem().unwrap_or("网络已恢复，继续使用当前 VPN"));
         }
     }
 
@@ -2747,6 +2819,60 @@ mod tests {
         }
         (engine, support)
     }
+    #[test]
+    fn a_direct_network_another_owner_holds_does_not_hold_the_proxies_back() {
+        let (engine,support)=split_engine("proxy-readiness");
+        // Every add is refused and the table shows another owner's route.
+        engine.shared.routes.test_commands(Box::new(|args| if args.contains(&"add") {1} else {0}),
+            crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n198.51.100/24 192.0.2.1 UGSc en0\n".into()});
+        {
+            let mut c=engine.shared.core.lock().unwrap();
+            c.config.allow_networks=vec!["198.51.100.0/24".into()];c.hook_fired=true;
+            engine.shared.route_networks_direct(&mut c);
+            assert!(c.network_routes_error.is_some());
+            assert!(c.proxy_routes_ready,"the physical path is ready although one direct network is not (§80)");
+            // The move to a new router is what the proxies do wait for.
+            c.routes_need_repoint=true;c.physical_gateway=None;
+            engine.shared.route_networks_direct(&mut c);
+            assert!(!c.proxy_routes_ready);
+        }
+        engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn a_stop_request_after_the_engine_finished_is_answered_at_once() {
+        let stopped=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=stopped.clone();
+        let (engine,support)=split_engine_with_hooks("late-stop",Hooks {
+            state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),
+            local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None),stopped:Box::new(move ||{count.fetch_add(1,Ordering::SeqCst);}),
+        });
+        let barrier=|engine:&Engine|{let (done,rx)=mpsc::channel();engine.send(Event::Barrier(done));rx.recv_timeout(Duration::from_secs(5)).unwrap();};
+        engine.stop(false,true);barrier(&engine);
+        assert_eq!(stopped.load(Ordering::SeqCst),1);
+        assert!(engine.shared.core.lock().unwrap().finished);
+        // The replacement's own stop request, queued behind the first stop.
+        engine.stop(true,true);barrier(&engine);
+        assert_eq!(stopped.load(Ordering::SeqCst),2,"a late request must not wait for a notice that will never come");
+        drop(engine);std::fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_state_is_handed_to_the_service_once() {
+        let notices=Arc::new(Mutex::new(Vec::<String>::new()));let output=notices.clone();
+        let (engine,support)=split_engine_with_hooks("report-dedupe",Hooks {
+            state:Box::new(move |_,detail|output.lock().unwrap().push(detail.into())),
+            terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),
+            system_roots:Box::new(||None),stopped:Box::new(||{}),
+        });
+        {
+            let c=engine.shared.core.lock().unwrap();
+            for _ in 0..50 {engine.shared.report(&c,"部分直连路由安装失败");}
+            engine.shared.report(&c,"tunnel up");engine.shared.report(&c,"部分直连路由安装失败");
+        }
+        assert_eq!(*notices.lock().unwrap(),vec!["部分直连路由安装失败","tunnel up","部分直连路由安装失败"]);
+        engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+    }
+
     #[test]
     fn successful_split_recovery_replaces_a_stale_warning_without_repeated_pushes() {
         let notices=Arc::new(Mutex::new(Vec::<String>::new()));let output=notices.clone();
@@ -3198,11 +3324,17 @@ mod tests {
     fn static_network_add_and_delete_failures_are_retried_without_changing_intent() {
         let (engine,support)=split_engine("network-retries");
         let fail=Arc::new(AtomicBool::new(true));let f=fail.clone();
-        engine.shared.routes.test_commands(Box::new(move |_|if f.load(Ordering::SeqCst){1}else{0}),
+        let adds=Arc::new(std::sync::atomic::AtomicUsize::new(0));let counted=adds.clone();
+        engine.shared.routes.test_commands(Box::new(move |args|{if args.contains(&"add"){counted.fetch_add(1,Ordering::SeqCst);} if f.load(Ordering::SeqCst){1}else{0}}),
             crate::network_check::Output {ok:true,text:"Destination Gateway Flags Netif Expire\n".into()});
         {
             let mut c=engine.shared.core.lock().unwrap();c.config.allow_networks=vec!["198.51.100.0/24".into()];
             engine.shared.route_networks_direct(&mut c);assert!(c.routed_networks.is_empty());assert!(c.network_routes_error.is_some());
+            // A failed network waits like a failed host address: further
+            // routing events within the backoff issue no command (§80).
+            for _ in 0..5 {engine.shared.route_networks_direct(&mut c);}
+            assert_eq!(adds.load(Ordering::SeqCst),1);
+            for retry in c.network_retries.values_mut(){retry.until=Instant::now()-Duration::from_secs(1);}
             fail.store(false,Ordering::SeqCst);engine.shared.route_networks_direct(&mut c);
             assert!(c.routed_networks.contains("198.51.100.0/24"));assert!(c.network_routes_error.is_none());
             let f=fail.clone();
@@ -3344,7 +3476,8 @@ mod tests {
             assert!(engine.shared.guard.is_holding(),"optional failure must not skip base PF");
             assert!(c.last_pf.is_some());
             assert!(engine.shared.guard.direct_addresses().is_empty(),"failed optional installs must grant no dynamic address");
-            assert!(c.pf_error.as_deref().unwrap().contains("直连路由安装失败"));
+            assert!(c.route_error.as_deref().unwrap().contains("直连路由安装失败"));
+            assert!(c.pf_error.is_none(),"a route failure is not a firewall failure (§80)");
             engine.shared.update_drop_protection(&mut c,false);assert!(!engine.shared.guard.is_holding());
             engine.shared.update_drop_protection(&mut c,true);assert!(engine.shared.guard.is_holding());
             c.split_policy=crate::split_policy::SplitPolicy::default();
