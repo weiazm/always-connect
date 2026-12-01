@@ -33,11 +33,18 @@ struct ProcessSweepTest {
         check(grandchildren.count == 1, "grandchild listed (\(grandchildren.count))")
         check(grandchildren.allSatisfy(found.contains), "descendants include grandchild")
 
-        let byMarker = ProcessSweep.pids(commandContaining: marker)
-        // `exec sleep` replaced the polite shell, so its command line no
-        // longer carries the marker; the stubborn shell's still does.
+        // `exec sleep` replaces the polite shell, so its command line stops
+        // carrying the marker; the stubborn shell's still does. A slow
+        // runner (the Intel one, DESIGN.md §79.3) may not have reached the
+        // exec after 0.5 s: wait for it, at most 5 s.
+        var byMarker = ProcessSweep.pids(commandContaining: marker)
+        let execDeadline = Date().addingTimeInterval(5)
+        while byMarker.contains(polite.processIdentifier) && Date() < execDeadline {
+            Thread.sleep(forTimeInterval: 0.1)
+            byMarker = ProcessSweep.pids(commandContaining: marker)
+        }
         check(byMarker == [stubborn.processIdentifier],
-              "command-line search finds exactly the marked process (\(byMarker))")
+              "command-line search finds exactly the marked process (\(byMarker); polite \(polite.processIdentifier), stubborn \(stubborn.processIdentifier))")
 
         let start = Date()
         let killed = ProcessSweep.terminateDescendants(grace: 1)
