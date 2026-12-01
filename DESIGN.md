@@ -5140,7 +5140,7 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 ### 79.3 CI 与发布
 - ci.yml 新增 `macos-intel`（macos-15-intel runner，发布闸门必需）：x86_64 原生 `cargo test`（含 §66 闸门读套接字表的偏移测试），build-local.sh --tests 整套本机断言，check-app-bundle.sh，打包的 openconnect 经证书转接对模拟网关登录（relay-test），真实 pf（DNS UID 屏障、回环连接保持）与经打包的 x86_64 Hysteria2 的代理重定向。openconnect 包按配方版本和两个脚本的哈希缓存，避免每个 PR 都源码编；package-release.sh 拒绝缓存变量，发版一律重新打包。
 - release.yml：`package-intel` job 在 Intel runner 上用同一发布身份（scripts/release-keychain.sh，两边同一套命令）构建签名 x86_64 包、verify-release.sh 核对后作为 artifact 交给 publish；publish 先取回 Intel 包，构建 arm64 包时把两份 openconnect SOURCES 合并（scripts/fetch-third-party-sources.sh 接受多份清单），只出一份第三方源码包（§34.2）；然后对两份包一起核对：固定证书、版本、架构、独立库，并要求每份包 SOURCES 的每一行都在源码包的清单里，有一行没覆盖就停止发布。release-ci.py 要求五个附件齐全才上传，缺任一架构即停止（release-ci-test.py 覆盖）。
-- 代价：每个 PR 多一台 Intel runner，整套本机断言在 Intel 上约 25 分钟（Swift 编译约 5 分钟），是 CI 里最慢的 job；openconnect 安装约 1 分钟，缓存命中时跳过。发版多等一个 Intel job。
+- 代价：每个 PR 多一台 Intel runner，整套本机断言在 Intel 上 23–40 分钟（runner 快慢不一，编译 8–14 分钟），是 CI 里最慢的 job，PR 的 CI 总时长随之变长；openconnect 安装约 1 分钟，缓存命中时跳过。发版多等一个 Intel job。
 
 ### 79.5 Swift 调 Rust 的 Bool 与窄整数（2026-12-01，Intel CI 发现）
 - 现象：macos-intel 上登录网关准备的"服务器在超时后才回 TLS"用例稳定失败，应为"超时"却报"暂时无法验证"。临时诊断任务在 Apple Silicon 的 macOS 15.8 与 Intel 的 macOS 15.7 上各跑三次：两边 Swift 都在 2 秒处以"已超时"结束，只有 Intel 上 Rust 收到的是"未超时"。

@@ -503,7 +503,7 @@ jobs:
   # and the scripts that make it (a release always bundles afresh).
   macos-intel:
     runs-on: macos-15-intel
-    timeout-minutes: 100
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
       - name: Require Intel
@@ -546,7 +546,8 @@ jobs:
         working-directory: core
         run: cargo test
       - name: Build the x86_64 App and run every local check
-        timeout-minutes: 30
+        # 23 to 35+ minutes on the Intel runners seen so far.
+        timeout-minutes: 55
         run: scripts/build-local.sh --tests
       - name: Every program and library is x86_64, self-contained, GnuTLS with DTLS
         run: scripts/check-app-bundle.sh .local-build/AlwaysConnect.app x86_64
