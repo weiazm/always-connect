@@ -334,7 +334,8 @@ struct Entry { name: String, addresses: Vec<Ipv4Addr>, used: Instant, pin: Optio
 struct Pin {
     policy: std::sync::Weak<crate::rule_dns::Policy>,
     expires: Instant,
-    ip: Ipv4Addr,
+    /// None records an explicit fallback to the proxy's own DNS.
+    ip: Option<Ipv4Addr>,
 }
 
 #[derive(Default)]
@@ -355,8 +356,8 @@ impl Pool {
         if let Some(&offset) = self.by_name.get(name) {
             if let Some(entry) = self.by_offset.get_mut(&offset) {
                 entry.used = now;
+                if pin.is_some() || !addresses.is_empty() { entry.addresses = addresses.to_vec(); }
                 entry.pin = pin;
-                if !addresses.is_empty() { entry.addresses = addresses.to_vec(); }
             }
             return Ipv4Addr::from(FAKE_BASE + offset);
         }
@@ -748,13 +749,13 @@ impl Routing {
         }
     }
 
-    pub(crate) fn answer_with_dns(&self, name: &str, policy: &Arc<crate::rule_dns::Policy>, ip: Ipv4Addr, ttl: u32) -> Option<Ipv4Addr> {
+    pub(crate) fn answer_with_dns(&self, name: &str, policy: &Arc<crate::rule_dns::Policy>, ip: Option<Ipv4Addr>, ttl: u32) -> Option<Ipv4Addr> {
         let table = self.table.read().unwrap();
         let (_, current) = table.dns_for_name(name)?;
         if !Arc::ptr_eq(current, policy) { return None; }
         let now = Instant::now();
         let pin = Pin { policy: Arc::downgrade(policy), expires: now + Duration::from_secs(u64::from(ttl.max(1))), ip };
-        Some(self.pool.lock().unwrap().assign_with_pin(name, &[ip], now, Some(pin)))
+        Some(self.pool.lock().unwrap().assign_with_pin(name, ip.as_slice(), now, Some(pin)))
     }
 
     /// Before any DNS server is asked: our address for a name a proxy's
@@ -844,7 +845,7 @@ impl Routing {
             let (name, addresses, pin) = self.pool.lock().unwrap().entry(ip, now)
                 .ok_or_else(|| (ip.to_string(), "这个地址的记录已过期，请重新打开网页".to_owned()))?;
             let pin = match (table.dns_for_name(&name), pin) {
-                (Some((_, policy)), Some(pin)) if pin.expires >= now && pin.policy.ptr_eq(&Arc::downgrade(policy)) => Some(pin.ip),
+                (Some((_, policy)), Some(pin)) if pin.expires >= now && pin.policy.ptr_eq(&Arc::downgrade(policy)) => pin.ip,
                 (None, None) => None,
                 _ => return Err((name, "代理的 DNS 设置已变化或应答已过期，请重新打开网页".into())),
             };

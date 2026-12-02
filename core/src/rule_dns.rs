@@ -13,15 +13,43 @@ const MAX_HEADERS: usize = 16 * 1024;
 const PREFER_BACKUP_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "StoredConfig")]
 pub struct Config {
     pub primary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
-    #[serde(default)]
     pub doh: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "target", rename_all = "camelCase")]
+pub enum Fallback {
+    RouteDefault,
+    Tunnel,
+    Custom { server: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredConfig {
+    primary: String,
+    backup: Option<String>,
     #[serde(default)]
-    pub company_fallback: bool,
+    doh: bool,
+    fallback: Option<Fallback>,
+    #[serde(default)]
+    company_fallback: bool,
+}
+
+impl From<StoredConfig> for Config {
+    fn from(stored: StoredConfig) -> Self {
+        Self {
+            primary: stored.primary, backup: stored.backup, doh: stored.doh,
+            fallback: stored.fallback.or(stored.company_fallback.then_some(Fallback::Tunnel)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -62,6 +90,13 @@ pub(crate) enum Endpoint {
     Https { host: String, port: u16, path: String },
 }
 
+#[derive(Debug)]
+pub(crate) enum FallbackTarget {
+    RouteDefault,
+    Tunnel,
+    Custom(Endpoint),
+}
+
 fn usable_address(ip: Ipv4Addr) -> bool {
     crate::direct_routes::ordinary_unicast(ip) && !crate::split_proxy::is_fake(ip)
 }
@@ -100,6 +135,7 @@ impl Endpoint {
 #[derive(Debug)]
 pub(crate) struct Policy {
     pub config: Config,
+    pub fallback: Option<FallbackTarget>,
     primary: Endpoint,
     backup: Option<Endpoint>,
     backup_used: Mutex<Option<(u64, Instant)>>,
@@ -115,13 +151,23 @@ impl Config {
             None => None,
         };
         if backup.as_ref() == Some(&primary) { return None; }
-        Some(Policy { config: self.clone(), primary, backup, backup_used: Mutex::new(None) })
+        let fallback = match &self.fallback {
+            None => None,
+            Some(Fallback::RouteDefault) => Some(FallbackTarget::RouteDefault),
+            Some(Fallback::Tunnel) => Some(FallbackTarget::Tunnel),
+            Some(Fallback::Custom { server }) => Some(FallbackTarget::Custom(Endpoint::parse(server, self.doh)?)),
+        };
+        Some(Policy { config: self.clone(), primary, backup, fallback, backup_used: Mutex::new(None) })
     }
 }
 
 impl Policy {
     pub(crate) fn plain_servers(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
-        std::iter::once(&self.primary).chain(self.backup.iter()).filter_map(|e| match e {
+        let fallback = match &self.fallback {
+            Some(FallbackTarget::Custom(endpoint)) => Some(endpoint),
+            _ => None,
+        };
+        std::iter::once(&self.primary).chain(self.backup.iter()).chain(fallback).filter_map(|e| match e {
             Endpoint::Plain(ip) => Some(*ip),
             Endpoint::Https { .. } => None,
         })
@@ -130,10 +176,7 @@ impl Policy {
     pub(crate) fn exchange(&self, query: &[u8], epoch: u64, duration: Duration,
                            mut send: impl FnMut(&Endpoint, Instant) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
         let try_peer = |peer, send: &mut dyn FnMut(&Endpoint, Instant) -> Option<Vec<u8>>| {
-            let reply = send(peer, Instant::now() + duration)?;
-            (crate::dns_forwarder::same_id(&reply, query)
-                && !crate::dns_forwarder::is_truncated(&reply)
-                && matches!(reply[3] & 0x0f, 0 | 3)).then_some(reply)
+            exchange_endpoint(query, peer, duration, send)
         };
 
         if let Some(backup) = &self.backup {
@@ -154,6 +197,14 @@ impl Policy {
         }
         try_peer(&self.primary, &mut send)
     }
+}
+
+pub(crate) fn exchange_endpoint(query: &[u8], endpoint: &Endpoint, duration: Duration,
+                                mut send: impl FnMut(&Endpoint, Instant) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let reply = send(endpoint, Instant::now() + duration)?;
+    (crate::dns_forwarder::same_id(&reply, query)
+        && !crate::dns_forwarder::is_truncated(&reply)
+        && matches!(reply[3] & 0x0f, 0 | 3)).then_some(reply)
 }
 
 fn timed_out() -> io::Error { io::ErrorKind::TimedOut.into() }
@@ -288,7 +339,7 @@ mod tests {
 
     #[test]
     fn transport_and_endpoints_are_validated() {
-        let mut config = Config { primary: "1.1.1.1".into(), backup: Some("1.0.0.1".into()), doh: false, company_fallback: false };
+        let mut config = Config { primary: "1.1.1.1".into(), backup: Some("1.0.0.1".into()), doh: false, fallback: None };
         assert!(config.valid());
         config.backup = Some(config.primary.clone());
         assert!(!config.valid());
@@ -306,7 +357,7 @@ mod tests {
 
     #[test]
     fn prefer_working_backup_for_the_epoch_and_keep_negative_answers() {
-        let policy = Config { primary: "1.1.1.1".into(), backup: Some("1.0.0.1".into()), doh: false, company_fallback: false }
+        let policy = Config { primary: "1.1.1.1".into(), backup: Some("1.0.0.1".into()), doh: false, fallback: None }
             .compile().unwrap();
         let query = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
         let mut negative = empty_answer(&query).unwrap();

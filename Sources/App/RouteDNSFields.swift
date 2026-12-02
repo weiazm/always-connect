@@ -26,7 +26,9 @@ struct RouteDNSDraft {
 
     var provider = Provider.automatic
     var doh = false
-    var companyFallback = false
+    var fallbackEnabled = false
+    var fallbackTarget = DNSOverride.Fallback.Target.routeDefault
+    var fallbackServer = ""
     var primary = ""
     var backup = ""
     var httpsPrimary = ""
@@ -35,7 +37,11 @@ struct RouteDNSDraft {
     init(_ saved: DNSOverride?) {
         guard let saved else { return }
         doh = saved.doh
-        companyFallback = saved.companyFallback
+        if let fallback = saved.fallback {
+            fallbackEnabled = true
+            fallbackTarget = fallback.target
+            fallbackServer = fallback.server ?? ""
+        }
         let endpoints = (saved.primary, saved.backup ?? "")
         provider = Provider.allCases.first {
             guard let preset = $0.endpoints(doh: saved.doh) else { return false }
@@ -50,7 +56,11 @@ struct RouteDNSDraft {
         let entries = provider.endpoints(doh: doh) ?? (doh ? (httpsPrimary, httpsBackup) : (primary, backup))
         let first = entries.0.trimmingCharacters(in: .whitespacesAndNewlines)
         let second = entries.1.trimmingCharacters(in: .whitespacesAndNewlines)
-        return DNSOverride(primary: first, backup: second.isEmpty ? nil : second, doh: doh, companyFallback: companyFallback)
+        let fallback = fallbackEnabled
+            ? DNSOverride.Fallback(target: fallbackTarget, server: fallbackTarget == .custom
+                ? fallbackServer.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+            : nil
+        return DNSOverride(primary: first, backup: second.isEmpty ? nil : second, doh: doh, fallback: fallback)
     }
 
     var valid: Bool {
@@ -81,7 +91,7 @@ struct TunnelDNSSection: View {
 
     var body: some View {
         Section {
-            RouteDNSFields(draft: $draft, automatic: "公司 DNS")
+            RouteDNSFields(draft: $draft, automatic: "隧道 DNS")
             if draft.provider != .automatic {
                 LabeledContent("内网域名后缀") {
                     AlwaysTextField("可选，如 internal.example.com", text: $domains, monospaced: true)
@@ -95,7 +105,7 @@ struct TunnelDNSSection: View {
         } header: {
             Text("自建连接的 DNS")
         } footer: {
-            Text("适用于通过自建连接访问的普通网站。网关已下发的内网后缀自动使用公司 DNS，其他内网后缀可填在这里。")
+            Text("适用于通过自建连接访问的普通网站。网关已下发的内网后缀自动使用隧道 DNS，其他内网后缀可填在这里。")
                 .font(.caption)
         }
     }
@@ -121,6 +131,13 @@ struct TunnelDNSSection: View {
 struct RouteDNSFields: View {
     @Binding var draft: RouteDNSDraft
     let automatic: String
+    var allowsTunnelFallback = false
+
+    private var selectedFallback: Binding<DNSOverride.Fallback.Target> {
+        Binding(get: {
+            !allowsTunnelFallback && draft.fallbackTarget == .tunnel ? .routeDefault : draft.fallbackTarget
+        }, set: { draft.fallbackTarget = $0 })
+    }
 
     var body: some View {
         Picker("DNS", selection: $draft.provider) {
@@ -140,8 +157,25 @@ struct RouteDNSFields: View {
                     AlwaysTextField("可不填", text: draft.doh ? $draft.httpsBackup : $draft.backup, monospaced: true)
                 }
             }
-            Toggle("查不到时回落公司 DNS", isOn: $draft.companyFallback)
-                .help("有自建连接时，首选和备用 DNS 无法解析出地址，再问公司 DNS。")
+            Toggle("查不到时回落", isOn: $draft.fallbackEnabled)
+                .help("首选和备用 DNS 无法解析出地址时，使用所选目标再试一次。")
+            if draft.fallbackEnabled {
+                Picker("回落到", selection: selectedFallback) {
+                    Text(automatic).tag(DNSOverride.Fallback.Target.routeDefault)
+                    if allowsTunnelFallback {
+                        Text("隧道 DNS").tag(DNSOverride.Fallback.Target.tunnel)
+                    }
+                    Text("指定 DNS").tag(DNSOverride.Fallback.Target.custom)
+                }
+                if draft.fallbackTarget == .custom {
+                    LabeledContent("回落地址") {
+                        AlwaysTextField(draft.doh ? "https://dns.example.com/dns-query" : "IPv4 地址",
+                                        text: $draft.fallbackServer, monospaced: true)
+                    }
+                } else if draft.doh {
+                    Text("默认 DNS 可能使用普通 DNS。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }

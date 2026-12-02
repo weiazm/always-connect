@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget};
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
@@ -862,7 +863,7 @@ fn lookup_failed(query: &[u8]) -> Option<Vec<u8>> {
     Some(answer)
 }
 
-fn needs_company_reply(query: &[u8], reply: Option<&[u8]>) -> bool {
+fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
     let Some(reply) = reply else { return true };
     reply[3] & 0x0f == 3 || (question(query).is_some_and(|q| q.qtype == TYPE_A)
         && answer_addresses(reply, query).is_none_or(|addresses| addresses.is_empty()))
@@ -1312,7 +1313,7 @@ impl Inner {
         let protection_needs_addresses = protected_name && rules.protection_needs_addresses(&clean_name);
         let proxy = self.proxy.read().unwrap().clone().filter(|_| !skip_proxy);
         // Proxy-only mode models its ordinary local DNS as the tunnel
-        // upstream. Only a distinct, bound tunnel can answer company fallback.
+        // upstream. Only a distinct, bound tunnel can answer tunnel fallback.
         let company = tunnel_binding.as_ref().filter(|_| up.tunnel_if != up.physical_if);
         let company_reply = || {
             if !self.current(epoch, session) { return None; }
@@ -1325,13 +1326,23 @@ impl Inner {
             if let Some((index, policy)) = proxy.dns_for_name(&clean_name) {
                 if q.qtype != TYPE_A { return empty_answer(query); }
                 let _slot = PathSlot::claim(&self.path_inflight[2], 16)?;
-                let mut reply = policy.exchange(query, epoch, Duration::from_secs(2), |endpoint, deadline| {
+                let duration = Duration::from_secs(2);
+                let send = |endpoint: &Endpoint, deadline: Instant| {
                     (self.current(epoch, session) && proxy.dns_is_current(&clean_name, index, &policy))
                         .then(|| proxy.query_dns(index, &policy, endpoint, query, deadline)).flatten()
-                });
-                if !proxy.dns_is_current(&clean_name, index, &policy) { return None; }
-                if policy.config.company_fallback && needs_company_reply(query, reply.as_deref()) {
-                    reply = company_reply().or(reply);
+                };
+                let mut reply = policy.exchange(query, epoch, duration, send);
+                if !self.current(epoch, session) || !proxy.dns_is_current(&clean_name, index, &policy) { return None; }
+                if let Some(target) = policy.fallback.as_ref().filter(|_| needs_fallback(query, reply.as_deref())) {
+                    match target {
+                        FallbackTarget::RouteDefault => {
+                            let ttl = crate::split_proxy::ANSWER_TTL;
+                            let fake = proxy.answer_with_dns(&clean_name, &policy, None, ttl)?;
+                            return a_answer(query, &[fake], ttl);
+                        }
+                        FallbackTarget::Tunnel => reply = company_reply().or(reply),
+                        FallbackTarget::Custom(endpoint) => reply = exchange_endpoint(query, endpoint, duration, send).or(reply),
+                    }
                 }
                 if !self.current(epoch, session) { return None; }
                 let Some(reply) = reply else {
@@ -1343,7 +1354,7 @@ impl Inner {
                     crate::direct_routes::ordinary_unicast(*ip) && !crate::split_proxy::is_fake(*ip)
                 }) else { return empty_answer(query) };
                 let ttl = answer_ttl(&reply)?;
-                let fake = proxy.answer_with_dns(&clean_name, &policy, ip, ttl)?;
+                let fake = proxy.answer_with_dns(&clean_name, &policy, Some(ip), ttl)?;
                 return a_answer(query, &[fake], ttl);
             }
             if !protection_needs_addresses {
@@ -1406,14 +1417,15 @@ impl Inner {
         let answer = if let Some(policy) = custom {
             let binding = company?;
             let duration = if policy.config.doh { Duration::from_secs(2) } else { Duration::from_millis(700) };
-            let answer = policy.exchange(query, epoch, duration, |endpoint, deadline| {
+            let send = |endpoint: &Endpoint, deadline: Instant| {
                 self.current(epoch, session)
                     .then(|| tunnel_dns_query(endpoint, query, binding, &up.tunnel, self.upstream_port, deadline)).flatten()
-            });
-            if policy.config.company_fallback && needs_company_reply(query, answer.as_deref()) && self.current(epoch, session) {
-                original().or(answer)
-            } else {
-                answer
+            };
+            let answer = policy.exchange(query, epoch, duration, send);
+            match policy.fallback.as_ref().filter(|_| needs_fallback(query, answer.as_deref()) && self.current(epoch, session)) {
+                Some(FallbackTarget::RouteDefault | FallbackTarget::Tunnel) => original().or(answer),
+                Some(FallbackTarget::Custom(endpoint)) => exchange_endpoint(query, endpoint, duration, send).or(answer),
+                None => answer,
             }
         } else {
             original()
@@ -1833,32 +1845,59 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_dns_negative_reply_falls_back_only_with_opt_in_and_a_tunnel() {
+    fn a_proxy_dns_negative_reply_falls_back_only_to_the_selected_target() {
         use crate::split_proxy::{Routing, Table, Target};
-        for (fallback, company) in [(false, true), (true, true), (true, false)] {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Expected { Negative, Tunnel, Proxy, Custom }
+        for (config, company, expected) in [
+            ("", true, Expected::Negative),
+            (r#","companyFallback":true"#, true, Expected::Tunnel),
+            (r#","fallback":{"target":"tunnel"}"#, false, Expected::Negative),
+            (r#","fallback":{"target":"routeDefault"}"#, true, Expected::Proxy),
+            (r#","fallback":{"target":"custom","server":"203.0.113.54"}"#, true, Expected::Custom),
+        ] {
             let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
             let proxy_port = proxy.local_addr().unwrap().port();
+            proxy.set_nonblocking(true).unwrap();
             let worker = std::thread::spawn(move || {
-                let (mut stream, _) = proxy.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut hello = [0; 3];
-                stream.read_exact(&mut hello).unwrap();
-                assert_eq!(hello, [5, 1, 0]);
-                stream.write_all(&[5, 0]).unwrap();
-                let mut connect = [0; 10];
-                stream.read_exact(&mut connect).unwrap();
-                assert_eq!(connect, [5, 1, 0, 1, 203, 0, 113, 53, 0, 53]);
-                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
-                let query = read_framed(&mut stream).unwrap();
-                assert_eq!(question(&query).unwrap().name, "site.example");
-                let mut negative = empty_answer(&query).unwrap();
-                negative[3] |= 3;
-                write_framed(&mut stream, &negative).unwrap();
+                let serve = |server_suffix, custom| {
+                    let start = Instant::now();
+                    let mut stream = loop {
+                        match proxy.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(3) =>
+                                std::thread::sleep(Duration::from_millis(1)),
+                            Err(e) => panic!("missing DNS query: {e}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut hello = [0; 3];
+                    stream.read_exact(&mut hello).unwrap();
+                    assert_eq!(hello, [5, 1, 0]);
+                    stream.write_all(&[5, 0]).unwrap();
+                    let mut connect = [0; 10];
+                    stream.read_exact(&mut connect).unwrap();
+                    assert_eq!(connect, [5, 1, 0, 1, 203, 0, 113, server_suffix, 0, 53]);
+                    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                    let query = read_framed(&mut stream).unwrap();
+                    assert_eq!(question(&query).unwrap().name, "site.example");
+                    let reply = if custom {
+                        answer(&query, [192, 0, 2, 62], false)
+                    } else {
+                        let mut negative = empty_answer(&query).unwrap();
+                        negative[3] |= 3;
+                        negative
+                    };
+                    write_framed(&mut stream, &reply).unwrap();
+                };
+                serve(53, false);
+                if expected == Expected::Custom { serve(54, true); }
             });
             let (port, seen) = fake_udp([192, 0, 2, 31], false);
             let rules = [
                 format!("proxy:0 socks5 127.0.0.1 {proxy_port}"),
-                format!("proxydns:0 {{\"primary\":\"203.0.113.53\",\"companyFallback\":{fallback}}}"),
+                format!("proxydns:0 {{\"primary\":\"203.0.113.53\"{config}}}"),
                 "via:0:full:site.example".to_owned(),
             ];
             let routing = Routing::new(Table::parse(&rules));
@@ -1868,17 +1907,23 @@ mod tests {
             fwd.set_proxy(Some(routing.clone()));
             let reply = fwd.inner().resolve(&query("site.example", TYPE_A, 3)).unwrap();
             worker.join().unwrap();
-            if fallback && company {
+            if expected != Expected::Negative {
                 let fake = ipv4_answers(&reply)[0];
                 let target = routing.target(fake).unwrap();
-                assert_eq!(*target.dial_target(), Target::Ip(Ipv4Addr::new(192, 0, 2, 31)));
+                let dial = match expected {
+                    Expected::Tunnel => Target::Ip(Ipv4Addr::new(192, 0, 2, 31)),
+                    Expected::Custom => Target::Ip(Ipv4Addr::new(192, 0, 2, 62)),
+                    Expected::Proxy => Target::Name("site.example".into()),
+                    Expected::Negative => unreachable!(),
+                };
+                assert_eq!(*target.dial_target(), dial);
                 assert_eq!(target.target, Target::Name("site.example".into()));
                 routing.set_table(Table::parse(&rules[..1]));
                 assert!(routing.target(fake).is_err());
             } else {
                 assert_eq!(reply[3] & 15, 3);
             }
-            assert_eq!(seen.load(Ordering::Acquire), usize::from(fallback && company));
+            assert_eq!(seen.load(Ordering::Acquire), usize::from(expected == Expected::Tunnel));
         }
     }
 

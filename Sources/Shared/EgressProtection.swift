@@ -2,10 +2,41 @@ import Foundation
 
 /// DNS carried by an existing outbound rule. Absent in older settings.
 struct DNSOverride: Codable, Hashable {
+    struct Fallback: Codable, Hashable {
+        enum Target: String, Codable, Hashable {
+            case routeDefault, tunnel, custom
+        }
+        var target: Target
+        var server: String? = nil
+    }
+
     var primary: String
     var backup: String?
     var doh: Bool
-    var companyFallback: Bool
+    var fallback: Fallback?
+
+    init(primary: String, backup: String?, doh: Bool, fallback: Fallback?) {
+        self.primary = primary
+        self.backup = backup
+        self.doh = doh
+        self.fallback = fallback
+    }
+
+    private enum LegacyKeys: String, CodingKey { case companyFallback }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        primary = try values.decode(String.self, forKey: .primary)
+        backup = try values.decodeIfPresent(String.self, forKey: .backup)
+        doh = try values.decodeIfPresent(Bool.self, forKey: .doh) ?? false
+        fallback = try values.decodeIfPresent(Fallback.self, forKey: .fallback)
+        if fallback == nil {
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            if try legacy.decodeIfPresent(Bool.self, forKey: .companyFallback) == true {
+                fallback = Fallback(target: .tunnel)
+            }
+        }
+    }
 
     var wire: String? {
         (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) }

@@ -292,13 +292,20 @@ pub fn export(req: &ExportRequest) -> ExportResult {
 }
 
 fn write_dns(text: &mut String, config: Option<&crate::rule_dns::Config>) {
+    use crate::rule_dns::Fallback;
     let Some(dns) = config else { return };
     let backup = dns.backup.as_ref().map_or(String::new(), |backup| format!(", backup = {}", q(backup)));
-    text.push_str(&format!("dns = {{ primary = {}{backup}, doh = {}, company_fallback = {} }}\n",
-        q(&dns.primary), dns.doh, dns.company_fallback));
+    let fallback = match &dns.fallback {
+        None => String::new(),
+        Some(Fallback::RouteDefault) => r#", fallback = { target = "routeDefault" }"#.to_owned(),
+        Some(Fallback::Tunnel) => r#", fallback = { target = "tunnel" }"#.to_owned(),
+        Some(Fallback::Custom { server }) => format!(r#", fallback = {{ target = "custom", server = {} }}"#, q(server)),
+    };
+    text.push_str(&format!("dns = {{ primary = {}{backup}, doh = {}{fallback} }}\n", q(&dns.primary), dns.doh));
 }
 
 fn parse_dns(value: &toml::Value) -> Option<crate::rule_dns::Config> {
+    use crate::rule_dns::Fallback;
     let table = value.as_table()?;
     let flag = |key: &str| match table.get(key) {
         None => Some(false),
@@ -311,7 +318,18 @@ fn parse_dns(value: &toml::Value) -> Option<crate::rule_dns::Config> {
             Some(value) => Some(string(Some(value))?),
         },
         doh: flag("doh")?,
-        company_fallback: flag("company_fallback")?,
+        fallback: match table.get("fallback") {
+            None => flag("company_fallback")?.then_some(Fallback::Tunnel),
+            Some(value) => {
+                let target = value.as_table()?;
+                Some(match target.get("target")?.as_str()? {
+                    "routeDefault" => Fallback::RouteDefault,
+                    "tunnel" => Fallback::Tunnel,
+                    "custom" => Fallback::Custom { server: string(target.get("server"))? },
+                    _ => return None,
+                })
+            }
+        },
     };
     dns.valid().then_some(dns)
 }
@@ -1413,7 +1431,9 @@ mod tests {
     fn share_keeps_dns_options_with_each_selected_rule() {
         let mut request = everything(false);
         let dns = crate::rule_dns::Config { primary: "https://dns.example.com/dns-query".into(),
-            backup: None, doh: true, company_fallback: true };
+            backup: None, doh: true, fallback: Some(crate::rule_dns::Fallback::Custom {
+                server: "https://backup.example.com/dns-query".into(),
+            }) };
         request.local.proxies[0].dns = Some(dns.clone());
         request.local.egress[0].dns = Some(dns.clone());
         let exported = export(&request);

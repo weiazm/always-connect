@@ -379,7 +379,7 @@ struct ProxyEditor: View {
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        RouteDNSFields(draft: $dns, automatic: "代理端解析")
+                        RouteDNSFields(draft: $dns, automatic: "代理端解析", allowsTunnelFallback: true)
                         if let dnsNotice { Text(dnsNotice).font(.caption).foregroundStyle(.orange) }
                     }
 
