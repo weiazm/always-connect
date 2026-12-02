@@ -29,6 +29,27 @@ struct Entry<'a> { unscoped: Option<Row<'a>>, ambiguous: bool }
 
 pub(crate) struct Table<'a> { entries: HashMap<Prefix, Entry<'a>> }
 
+/// One route as the kernel would use it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hop<'a> { pub prefix: String, pub gateway: &'a str, pub interface: &'a str, pub static_gateway: bool }
+
+impl Hop<'_> {
+    /// A static route through a router on a physical interface, where that
+    /// router is on none of the networks the Mac is attached to: it cannot
+    /// deliver a packet for anyone (left from a previous network, §80/§81).
+    pub(crate) fn dead(&self, attached: &[(u32, u32)]) -> bool {
+        let Ok(next) = self.gateway.parse::<Ipv4Addr>() else { return false };
+        let next = u32::from(next);
+        !attached.is_empty() && self.static_gateway && self.interface.starts_with("en")
+            && !attached.iter().any(|&(lo, hi)| lo <= next && next <= hi)
+    }
+    pub(crate) fn is_default(&self) -> bool { self.prefix == "default" }
+}
+
+fn render(ip: Ipv4Addr, bits: u8) -> String {
+    match bits { 0 => "default".into(), 32 => ip.to_string(), _ => format!("{ip}/{bits}") }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Path { Matches, Missing, Gateway, Interface, Unusable, Unknown }
 
@@ -52,8 +73,10 @@ impl<'a> Table<'a> {
         for line in lines {
             let mut fields = line.split_whitespace();
             let dst = fields.next()?;
-            if dst == "default" { continue; }
-            let key = prefix(dst)?;
+            // The default route is the /0 entry: never a host route to an
+            // address (contains/path ask for exact prefixes), but it is the
+            // route a destination falls back to (effective, §81).
+            let key = if dst == "default" { (Ipv4Addr::UNSPECIFIED, 0) } else { prefix(dst)? };
             let mut via = None;
             let mut mode = None;
             let mut dev = None;
@@ -91,10 +114,8 @@ impl<'a> Table<'a> {
     pub(crate) fn stranded(&self, dst: &str, attached: &[(u32, u32)]) -> bool {
         let Some(entry) = prefix(dst).and_then(|key| self.entries.get(&key)) else { return false };
         let Some(row) = entry.unscoped.filter(|_| !entry.ambiguous) else { return false };
-        let Ok(next) = row.gateway.parse::<Ipv4Addr>() else { return false };
-        let next = u32::from(next);
-        row.forwards && row.is_static && row.interface.starts_with("en")
-            && !attached.iter().any(|&(lo, hi)| lo <= next && next <= hi)
+        Hop { prefix: String::new(), gateway: row.gateway, interface: row.interface, static_gateway: row.forwards && row.is_static }
+            .dead(attached)
     }
 
     /// Ownership proof for cleanup: our live signature, or the same static
@@ -115,6 +136,32 @@ impl<'a> Table<'a> {
     fn next_hop(&self, dst: &str) -> Option<&'a str> {
         let entry = self.entries.get(&prefix(dst)?)?;
         entry.unscoped.filter(|_| !entry.ambiguous).map(|row| row.gateway)
+    }
+
+    /// The route the kernel would use for `ip`: longest unscoped prefix.
+    /// None when the deciding entry is ambiguous (unknown, not absent).
+    pub(crate) fn effective(&self, ip: Ipv4Addr) -> Option<Option<Hop<'a>>> {
+        let address = u32::from(ip);
+        for bits in (0..=32u8).rev() {
+            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            let Some(entry) = self.entries.get(&((address & mask).into(), bits)) else { continue };
+            if entry.ambiguous { return None; }
+            let Some(row) = entry.unscoped else { continue };
+            return Some(Some(Hop { prefix: render((address & mask).into(), bits), gateway: row.gateway, interface: row.interface,
+                static_gateway: row.forwards && row.is_static }));
+        }
+        Some(None)
+    }
+
+    /// Every unambiguous static gateway route on a physical interface whose
+    /// next hop is on none of the attached networks (§81).
+    pub(crate) fn dead_routes(&self, attached: &[(u32, u32)]) -> Vec<Hop<'a>> {
+        let mut out: Vec<_> = self.entries.iter().filter(|(_, entry)| !entry.ambiguous)
+            .filter_map(|(&(ip, bits), entry)| entry.unscoped.map(|row| Hop { prefix: render(ip, bits), gateway: row.gateway,
+                interface: row.interface, static_gateway: row.forwards && row.is_static }))
+            .filter(|hop| hop.dead(attached)).collect();
+        out.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+        out
     }
 
     pub(crate) fn path(&self, dst: &str, gateway: &str, interface: Option<&str>) -> Path {
@@ -144,6 +191,31 @@ mod tests {
         assert!(Table::parse("permission denied").is_none());
         assert!(Table::parse(&format!("{text}invalid line")).is_none());
         assert!(prefix("10.20/invalid").is_none());
+    }
+
+    #[test]
+    fn the_effective_route_is_the_longest_unscoped_prefix_including_the_default() {
+        let home = [(0xC633_6400, 0xC633_64FF)]; // 198.51.100.0/24
+        let text = "Destination Gateway Flags Refs Use Netif Expire\n\
+            default 198.51.100.1 UGScg 1 0 en0\ndefault 192.0.2.1 UGScIg 1 0 en0\n\
+            10/8 192.0.2.1 UGSc 1 0 en0\n10.8/16 198.51.100.1 UGSc 1 0 en0\n203.0.113.5 192.0.2.1 UGHS 1 0 en0\n\
+            203.0.113.6 link#25 UHS 1 0 utun4\n203.0.113.7 192.0.2.1 UGHS 1 0 en0\n203.0.113.7 192.0.2.2 UGHS 1 0 en0\n";
+        let t = Table::parse(text).unwrap();
+        let hop = |ip: &str| t.effective(ip.parse().unwrap());
+        assert_eq!(hop("10.9.0.1").unwrap().unwrap().prefix, "10.0.0.0/8");
+        assert!(hop("10.9.0.1").unwrap().unwrap().dead(&home), "a /8 left on a previous network's router");
+        assert_eq!(hop("10.8.1.1").unwrap().unwrap().prefix, "10.8.0.0/16");
+        assert!(!hop("10.8.1.1").unwrap().unwrap().dead(&home));
+        assert!(hop("203.0.113.5").unwrap().unwrap().dead(&home));
+        assert!(!hop("203.0.113.6").unwrap().unwrap().dead(&home), "tunnel routes are never dead");
+        assert_eq!(hop("203.0.113.7"), None, "ambiguous is unknown");
+        let fallback = hop("8.8.8.8").unwrap().unwrap();
+        assert!(fallback.is_default() && fallback.gateway == "198.51.100.1" && !fallback.dead(&home));
+        assert!(!fallback.dead(&[]), "nothing is judged dead with no network at all");
+        let dead: Vec<_> = t.dead_routes(&home).into_iter().map(|h| h.prefix).collect();
+        assert_eq!(dead, vec!["10.0.0.0/8", "203.0.113.5"]);
+        assert_eq!(t.contains("0.0.0.0/0"), Some(true));
+        assert_eq!(t.contains("203.0.113.9"), Some(false), "the default is not a host route");
     }
 
     #[test]
