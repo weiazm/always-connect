@@ -8,6 +8,7 @@
 # the expected lowest macOS, bundled libraries only (check-app-bundle.sh).
 # The Release carries one third-party source archive for both packages:
 # it must list every source line of each (DESIGN.md §34.2, §七十九).
+# ALWAYSCONNECT_SOURCES_ELSEWHERE=1 skips that part (the Intel job).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TAG=${1:?version tag}
@@ -46,6 +47,12 @@ done
 # package's openconnect/SOURCES (versions, URLs, checksums, patches) is in
 # the archive's list. The two architectures may ship different versions
 # (Homebrew's Intel formulas can lag), never an uncovered one.
+if [ "${ALWAYSCONNECT_SOURCES_ELSEWHERE:-}" = 1 ]; then
+    # The release's Intel job: the publish job checks the archive against
+    # both packages (DESIGN.md §79.3).
+    echo "Packaged ${ARCHS[*]}: verified (source archive checked by the publish job)"
+    exit 0
+fi
 TAR="$ROOT/.local-build/AlwaysConnect-$VERSION-third-party-sources.tar.gz"
 test -s "$TAR"
 tar -xzOf "$TAR" "third-party-sources-$VERSION/SOURCES" > "$WORK/archive-SOURCES"

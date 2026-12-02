@@ -58,6 +58,10 @@ jobs:
           CERTIFICATE_PASSWORD: ${{ secrets.RELEASE_CERTIFICATE_PASSWORD }}
         run: scripts/release-keychain.sh import
       - name: Build and verify the signed, self-contained x86_64 package
+        # The one third-party source archive is built and checked against
+        # both packages by the publish job (DESIGN.md §79.3).
+        env:
+          ALWAYSCONNECT_SOURCES_ELSEWHERE: '1'
         run: |
           scripts/package-release.sh "$GITHUB_REF_NAME"
           scripts/verify-release.sh "$GITHUB_REF_NAME" x86_64
