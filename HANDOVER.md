@@ -13,7 +13,7 @@ VPN 开启时仍能访问本地局域网（自动识别当前网段）；可按�
 
 ## 当前状态
 
-- **0.6.6（构建号 32）支持 Intel Mac（DESIGN §七十九，PR #32）**：v0.6.5 标签的发布在签名一步失败（新脚本缺执行权限，§79.3），没有发出任何包，0.6.6 是第一个带 Intel 包的版本。同一版本分别发 arm64 与 x86_64 两份包。Intel 版 openconnect 由 scripts/install-openconnect.sh 在 Intel runner 上只装 Homebrew 现存的 Intel bottle（不更新配方数据；gnutls 等比 arm64 旧一点，缺 bottle 即失败），CI 新增必需的 macos-intel job，发版新增 package-intel job、两份包一起核对。维护者没有 Intel Mac，真机由使用者按 mac-proof N1–N6 验收。Homebrew 已不出 Intel bottle，镜像快照变了或要跟 gnutls 安全更新时，改为自建固定版本源码构建（§79.2）。Intel CI 发现 Swift 调 Rust 时 Bool/8、16 位整数参数在 x86_64 上会传错（§79.5），已全部改为 32 位传递并加 ffi-abi-check.py 防回归。
+- **0.6.7（构建号 33）支持 Intel Mac（DESIGN §七十九，PR #32）**：v0.6.5（签名脚本缺执行权限）和 v0.6.6（Intel runner 解析不了源码站点）两个标签的发布都没发出包（§79.3），0.6.7 是第一个带 Intel 包的版本。同一版本分别发 arm64 与 x86_64 两份包。Intel 版 openconnect 由 scripts/install-openconnect.sh 在 Intel runner 上只装 Homebrew 现存的 Intel bottle（不更新配方数据；gnutls 等比 arm64 旧一点，缺 bottle 即失败），CI 新增必需的 macos-intel job，发版新增 package-intel job、两份包一起核对。维护者没有 Intel Mac，真机由使用者按 mac-proof N1–N6 验收。Homebrew 已不出 Intel bottle，镜像快照变了或要跟 gnutls 安全更新时，改为自建固定版本源码构建（§79.2）。Intel CI 发现 Swift 调 Rust 时 Bool/8、16 位整数参数在 x86_64 上会传错（§79.5），已全部改为 32 位传递并加 ffi-abi-check.py 防回归。
 
 - 0.6.4（构建号 30）修复每次更新服务都会留下几百条无主直连路由的问题。换网后，留在旧网络下一跳上的路由会自动接管，不再需要重启。被拒绝的路由请求不再引发重试死循环，网段也有了退避，直连网段的冲突不再挡住分流代理。面板与体检把路由错误和防火墙错误分开报告，断开后马上重连不再卡住。见 DESIGN §八十，真机待 L41。
 

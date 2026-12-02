@@ -105,6 +105,13 @@ echo "packaged $ZIP"
 SRC_DIR="$ROOT/.local-build/third-party-sources-$PLIST_VERSION"
 SRC_TAR="$ROOT/.local-build/AlwaysConnect-$PLIST_VERSION-third-party-sources.tar.gz"
 rm -rf "$SRC_DIR" "$SRC_TAR"
+# ALWAYSCONNECT_SOURCES_ELSEWHERE=1: the release's Intel job. The publish
+# job builds the one archive for both packages (DESIGN.md §79.3); the Intel
+# runner could not even resolve one source host (v0.6.6).
+if [ "${ALWAYSCONNECT_SOURCES_ELSEWHERE:-}" = 1 ]; then
+    echo "third-party source archive left to the publish job (ALWAYSCONNECT_SOURCES_ELSEWHERE=1)"
+    exit 0
+fi
 # ALWAYSCONNECT_EXTRA_SOURCES: the other architecture's openconnect/SOURCES
 # (release workflow, DESIGN.md §七十九), so the one archive covers both.
 LISTS=("$APP/Contents/Resources/openconnect/SOURCES")
