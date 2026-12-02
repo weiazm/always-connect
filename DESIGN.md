@@ -5140,6 +5140,7 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 ### 79.3 CI 与发布
 - ci.yml 新增 `macos-intel`（macos-15-intel runner，发布闸门必需）：x86_64 原生 `cargo test`（含 §66 闸门读套接字表的偏移测试），build-local.sh --tests 整套本机断言，check-app-bundle.sh，打包的 openconnect 经证书转接对模拟网关登录（relay-test），真实 pf（DNS UID 屏障、回环连接保持）与经打包的 x86_64 Hysteria2 的代理重定向。openconnect 包按配方版本和两个脚本的哈希缓存，避免每个 PR 都源码编；package-release.sh 拒绝缓存变量，发版一律重新打包。
 - release.yml：`package-intel` job 在 Intel runner 上用同一发布身份（scripts/release-keychain.sh，两边同一套命令）构建签名 x86_64 包、verify-release.sh 核对后作为 artifact 交给 publish；publish 先取回 Intel 包，构建 arm64 包时把两份 openconnect SOURCES 合并（scripts/fetch-third-party-sources.sh 接受多份清单），只出一份第三方源码包（§34.2）；然后对两份包一起核对：固定证书、版本、架构、独立库，并要求每份包 SOURCES 的每一行都在源码包的清单里，有一行没覆盖就停止发布。release-ci.py 要求五个附件齐全才上传，缺任一架构即停止（release-ci-test.py 覆盖）。
+- 2026-12-02 首次实跑：v0.6.5 标签的 Release 在 package-intel 的"导入发布身份"一步失败，`scripts/release-keychain.sh` 提交时没有执行权限（Permission denied），这一步只在打标签时运行，PR 的 CI 碰不到。没有任何包发出，v0.6.5 标签按 §47 不改不删、不再发布，修正后发 0.6.6。补上：macos job 新增 `scripts/release-keychain-test.sh`，用一次性身份在 CI 里实跑导入、签名、删除（不用发布秘密）；release-ci-test.py 检查 scripts/ 与 core/scripts/ 下带 shebang 的 .sh 都可执行。
 - 代价：每个 PR 多一台 Intel runner，整套本机断言在 Intel 上 23–40 分钟（runner 快慢不一，编译 8–14 分钟），是 CI 里最慢的 job，PR 的 CI 总时长随之变长；openconnect 安装约 1 分钟，缓存命中时跳过。发版多等一个 Intel job。
 
 ### 79.5 Swift 调 Rust 的 Bool 与窄整数（2026-12-01，Intel CI 发现）
