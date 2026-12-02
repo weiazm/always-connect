@@ -20,7 +20,7 @@
 #                                         password dialog (DESIGN.md §21.8)
 #   sudo scripts/dev-helper.sh uninstall  restore network, unload, remove files
 #   sudo scripts/dev-helper.sh recover    restore the local network only:
-#                                         routes/DNS from route-state, empty the
+#                                         routes/DNS from the ledger, empty the
 #                                         pf anchor, clear held state
 #   scripts/dev-helper.sh status          daemon state + held-network files
 #   scripts/dev-helper.sh log             follow the daemon log
