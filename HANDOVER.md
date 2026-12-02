@@ -13,6 +13,8 @@ VPN 开启时仍能访问本地局域网（自动识别当前网段）；可按�
 
 ## 当前状态
 
+- 自建连接、出口保护与分流代理可配置自定义 DNS。普通 DNS、DoH、主备与公司 DNS 回落见 DESIGN §八十三。真实线路验收待 L43。
+
 - CI 与发布提速（DESIGN §八十二）：本机检查按互不冲突与否分两类，可并行的同时跑、其余串行，macos-intel 原先串行 13.5 分钟；合并到 main 后，若 PR 已对同一份代码全绿则跳过重跑；发版时两份包并行打，publish 只做源码包、核对与上传。下一次合并和打标签时实测效果。
 
 - **0.6.9（构建号 35）支持 Intel Mac（DESIGN §七十九，PR #32）**：v0.6.5–v0.6.8 四个标签的发布都没发出包（签名脚本缺执行权限；openconnect 源码站点 DNSSEC 签名过期、构建机解析不了；上传跳过隐藏目录；§79.3），0.6.9 是第一个带 Intel 包的版本。发版时源码站点不可达会用上一个正式版源码包里校验一致的副本。同一版本分别发 arm64 与 x86_64 两份包。Intel 版 openconnect 由 scripts/install-openconnect.sh 在 Intel runner 上只装 Homebrew 现存的 Intel bottle（不更新配方数据；gnutls 等比 arm64 旧一点，缺 bottle 即失败），CI 新增必需的 macos-intel job，发版新增 package-intel job、两份包一起核对。维护者没有 Intel Mac，真机由使用者按 mac-proof N1–N6 验收。Homebrew 已不出 Intel bottle，镜像快照变了或要跟 gnutls 安全更新时，改为自建固定版本源码构建（§79.2）。Intel CI 发现 Swift 调 Rust 时 Bool/8、16 位整数参数在 x86_64 上会传错（§79.5），已全部改为 32 位传递并加 ffi-abi-check.py 防回归。

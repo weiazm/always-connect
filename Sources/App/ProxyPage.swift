@@ -235,6 +235,8 @@ struct ProxyEditor: View {
     @State private var name: String
     @State private var rules: String
     @State private var exceptions: String
+    @State private var dns: RouteDNSDraft
+    @State private var dnsNotice: String?
     /// The check made on 完成, for the address and rules it was made with.
     @State private var result: (key: String, check: ProxyCheck)?
     @State private var checkingNow = false
@@ -261,6 +263,7 @@ struct ProxyEditor: View {
         _rules = State(initialValue: rules)
         let exceptions = (route.exceptions ?? []).joined(separator: "\n")
         _exceptions = State(initialValue: exceptions)
+        _dns = State(initialValue: RouteDNSDraft(route.dns))
         _result = State(initialValue: previewCheck.map { (link + "\u{0}" + rules + "\u{0}" + exceptions, $0) })
     }
 
@@ -332,7 +335,7 @@ struct ProxyEditor: View {
     private var overriding: Bool { result.map { $0.key == checkKey && $0.check.level != .ok } ?? false }
     private var canSave: Bool {
         guard parsed.link != nil, rulesParsed.issues.isEmpty, !rulesParsed.sites.isEmpty,
-              exceptionsParsed.issues.isEmpty else { return false }
+              exceptionsParsed.issues.isEmpty, dns.valid else { return false }
         return !missingPassword && !missingObfsPassword
     }
 
@@ -373,6 +376,11 @@ struct ProxyEditor: View {
                         }
                         EgressRuleExceptions(input: $exceptions, parsed: exceptionsParsed.rules,
                                              explanation: "命中例外的网站跳过这个代理，继续匹配后面的规则。") { EmptyView() }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        RouteDNSFields(draft: $dns, automatic: "代理端解析")
+                        if let dnsNotice { Text(dnsNotice).font(.caption).foregroundStyle(.orange) }
                     }
 
                     if savesBeforeChecking {
@@ -484,6 +492,7 @@ struct ProxyEditor: View {
         saved.sites = rulesParsed.sites
         let excluded = exceptionsParsed.sites
         saved.exceptions = excluded.isEmpty ? nil : excluded
+        saved.dns = dns.value
         let typedName = name.trimmingCharacters(in: .whitespaces)
         let fallbackName = l.kind == .hysteria2 ? l.host : "\(l.host):\(l.port)"
         saved.name = !typedName.isEmpty ? typedName : (l.name ?? fallbackName)
@@ -515,6 +524,10 @@ struct ProxyEditor: View {
     /// shows why and turns into 仍然保存.
     private func save() {
         guard let l = parsed.link, canSave, !checkingNow else { return }
+        guard dns.value == nil || HelperInstaller.installedHelperMatchesBundle else {
+            dnsNotice = RouteDNSDraft.updateMessage
+            return
+        }
         if matchesSaved { commit(l); return }
         if overriding || savesBeforeChecking { commit(l); return }
         let route = candidate(l)
@@ -552,7 +565,7 @@ struct ProxyEditor: View {
                 saved.passwordStamp = ProxyPasswords.save(password, for: saved) ? UUID().uuidString : nil
             }
         }
-        if !matchesSaved { saved.healthRevision = UUID() }
+        if !matchesSaved || original.dns != saved.dns { saved.healthRevision = UUID() }
         done(saved)
     }
 }

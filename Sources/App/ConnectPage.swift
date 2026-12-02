@@ -37,6 +37,7 @@ struct ConnectPage: View {
             }
 
             OnDemandSettings()
+            TunnelDNSSection()
 
             Section {
                 // Both connection ways (DESIGN.md §26.19): the Cisco

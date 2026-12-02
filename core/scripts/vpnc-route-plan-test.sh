@@ -227,6 +227,9 @@ echo "$OUT" | grep -q 'AC_HOOK attempt-reconnect' || { echo "  hook without netw
 
 step "reconnected: reported"
 "$SCRIPT" reconnect 2>/dev/null | grep -q '^AC_HOOK reconnect tun=utun7 dns=10.1.1.1,10.1.1.2$' || { echo "  reconnect hook"; FAILS=$((FAILS+1)); }
+CISCO_DEF_DOMAIN=office.example CISCO_SPLIT_DNS="svc.example, search.example" "$SCRIPT" reconnect 2>/dev/null |
+  grep -q '^AC_HOOK reconnect tun=utun7 dns=10.1.1.1,10.1.1.2 dnsdomains=office.example,svc.example,search.example$' ||
+  { echo "  tunnel DNS domains missing"; FAILS=$((FAILS+1)); }
 FAKE_DEFAULT="" "$SCRIPT" restore >/dev/null 2>&1
 
 step "drop, then another network: the next connect uses the router there, not the journal's (§30.2)"

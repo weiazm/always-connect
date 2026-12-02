@@ -71,6 +71,7 @@ pub struct SiteGroup {
 pub struct ProtectedSites {
     groups: Vec<(GroupId, crate::dns_forwarder::SplitRules)>,
     has_exceptions: bool,
+    dns: Vec<(GroupId, std::sync::Arc<crate::rule_dns::Policy>)>,
 }
 
 impl ProtectedSites {
@@ -80,7 +81,20 @@ impl ProtectedSites {
             .map(|group| (group.id, crate::dns_forwarder::SplitRules::new(&group.sites)))
             .collect();
         let has_exceptions = groups.iter().any(|(_, rules)| rules.has_exceptions());
-        Self { groups, has_exceptions }
+        Self { groups, has_exceptions, dns: Vec::new() }
+    }
+
+    pub(crate) fn set_dns(&mut self, dns: Vec<(GroupId, std::sync::Arc<crate::rule_dns::Policy>)>) {
+        self.dns = dns;
+    }
+
+    pub(crate) fn dns_for_name(&self, host: &str) -> Option<&crate::rule_dns::Policy> {
+        let id = self.group_for(host)?;
+        self.dns.iter().find_map(|(group, policy)| (*group == id).then_some(policy.as_ref()))
+    }
+
+    pub(crate) fn plain_dns_servers(&self) -> impl Iterator<Item = std::net::Ipv4Addr> + '_ {
+        self.dns.iter().flat_map(|(_, policy)| policy.plain_servers())
     }
 
     pub fn is_empty(&self) -> bool {

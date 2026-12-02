@@ -1,5 +1,26 @@
 import Foundation
 
+/// DNS carried by an existing outbound rule. Absent in older settings.
+struct DNSOverride: Codable, Hashable {
+    var primary: String
+    var backup: String?
+    var doh: Bool
+    var companyFallback: Bool
+
+    var wire: String? {
+        (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) }
+    }
+}
+
+struct TunnelDNSSettings: Codable, Equatable {
+    var dns: DNSOverride
+    var companyDomains: [String]
+
+    var wire: String? {
+        (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) }
+    }
+}
+
 /// Exit protection (DESIGN §66.25): for each rule, the sites to protect
 /// (with subdomains) and the countries their connections may leave from.
 struct EgressProtection: Codable, Equatable {
@@ -55,6 +76,7 @@ struct EgressProtection: Codable, Equatable {
         /// Transient expanded entries, sent only to the background service.
         var matches: [String]? = nil
         var exceptionMatches: [String]? = nil
+        var dns: DNSOverride? = nil
     }
 
     var withoutExpandedMatches: Self {
@@ -161,6 +183,7 @@ extension EgressProtection.Group {
         matches = try values.decodeIfPresent([String].self, forKey: .matches)
         exceptions = try values.decodeIfPresent([String].self, forKey: .exceptions)
         exceptionMatches = try values.decodeIfPresent([String].self, forKey: .exceptionMatches)
+        dns = try values.decodeIfPresent(DNSOverride.self, forKey: .dns)
         expect = try values.decodeIfPresent([String].self, forKey: .expect) ?? []
         var sites = try values.decodeIfPresent([String].self, forKey: .sites) ?? []
         if sites.isEmpty {

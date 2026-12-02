@@ -169,14 +169,16 @@ struct EgressRuleChange: Identifiable, Equatable {
     struct Rules: Equatable {
         var sites: [String]
         var exceptions: [String]
+        var dns: DNSOverride?
 
-        init(sites: [String], exceptions: [String] = []) {
+        init(sites: [String], exceptions: [String] = [], dns: DNSOverride? = nil) {
             self.sites = sites
             self.exceptions = exceptions
+            self.dns = dns
         }
 
         init(_ group: EgressProtection.Group) {
-            self.init(sites: group.sites, exceptions: group.exceptions ?? [])
+            self.init(sites: group.sites, exceptions: group.exceptions ?? [], dns: group.dns)
         }
     }
 
@@ -185,6 +187,7 @@ struct EgressRuleChange: Identifiable, Equatable {
         var updated = config
         updated.groups[index].sites = rules.sites
         updated.groups[index].exceptions = rules.exceptions.isEmpty ? nil : rules.exceptions
+        updated.groups[index].dns = rules.dns
         return Self(before: config, after: updated)
     }
 

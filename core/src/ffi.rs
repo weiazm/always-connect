@@ -1801,6 +1801,16 @@ pub extern "C" fn ac_egress_config_valid(json: *const c_char) -> bool {
         .is_some_and(|cfg| cfg.valid())
 }
 
+#[no_mangle]
+pub extern "C" fn ac_route_dns_valid(json: *const c_char, tunnel: u32) -> u32 {
+    let Some(json) = c_str(json).filter(|json| json.len() <= 32_768) else { return 0 };
+    u32::from(if tunnel == 1 {
+        serde_json::from_str::<crate::rule_dns::TunnelConfig>(&json).is_ok_and(|config| config.valid())
+    } else {
+        serde_json::from_str::<crate::rule_dns::Config>(&json).is_ok_and(|config| config.valid())
+    })
+}
+
 /// Checks one proxy now (§69.8): `server` as in the split list
 /// ("socks5|http <host> <port> [<user> <password>]", percent-encoded),
 /// `rules` the proxy's rules one per line (the first plain name is asked
@@ -2366,6 +2376,7 @@ pub extern "C" fn ac_proxy_only_check_egress_target(
         via: crate::split_proxy::RouteVia::Proxy { index: proxy_index, server, health_key: None },
         target: crate::split_proxy::Target::Name(host),
         resolved_ips: Vec::new(),
+        pin: None,
     };
     match routing.check_egress(&target) {
         Ok(_) => 1,

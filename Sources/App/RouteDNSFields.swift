@@ -1,0 +1,147 @@
+import SwiftUI
+
+@_silgen_name("ac_route_dns_valid")
+private func ac_route_dns_valid(_ json: UnsafePointer<CChar>, _ tunnel: UInt32) -> UInt32
+
+struct RouteDNSDraft {
+    enum Provider: String, CaseIterable {
+        case automatic = "默认"
+        case cloudflare = "Cloudflare"
+        case google = "Google"
+        case quad9 = "Quad9"
+        case custom = "自定义"
+
+        func endpoints(doh: Bool) -> (String, String)? {
+            switch (self, doh) {
+            case (.cloudflare, false): return ("1.1.1.1", "1.0.0.1")
+            case (.cloudflare, true): return ("https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query")
+            case (.google, false): return ("8.8.8.8", "8.8.4.4")
+            case (.google, true): return ("https://dns.google/dns-query", "")
+            case (.quad9, false): return ("9.9.9.9", "149.112.112.112")
+            case (.quad9, true): return ("https://dns.quad9.net/dns-query", "")
+            default: return nil
+            }
+        }
+    }
+
+    var provider = Provider.automatic
+    var doh = false
+    var companyFallback = false
+    var primary = ""
+    var backup = ""
+    var httpsPrimary = ""
+    var httpsBackup = ""
+
+    init(_ saved: DNSOverride?) {
+        guard let saved else { return }
+        doh = saved.doh
+        companyFallback = saved.companyFallback
+        let endpoints = (saved.primary, saved.backup ?? "")
+        provider = Provider.allCases.first {
+            guard let preset = $0.endpoints(doh: saved.doh) else { return false }
+            return preset == endpoints
+        } ?? .custom
+        if saved.doh { (httpsPrimary, httpsBackup) = endpoints }
+        else { (primary, backup) = endpoints }
+    }
+
+    var value: DNSOverride? {
+        guard provider != .automatic else { return nil }
+        let entries = provider.endpoints(doh: doh) ?? (doh ? (httpsPrimary, httpsBackup) : (primary, backup))
+        let first = entries.0.trimmingCharacters(in: .whitespacesAndNewlines)
+        let second = entries.1.trimmingCharacters(in: .whitespacesAndNewlines)
+        return DNSOverride(primary: first, backup: second.isEmpty ? nil : second, doh: doh, companyFallback: companyFallback)
+    }
+
+    var valid: Bool {
+        guard let value else { return true }
+        guard let json = value.wire else { return false }
+        return json.withCString { ac_route_dns_valid($0, 0) == 1 }
+    }
+
+    static func valid(_ settings: TunnelDNSSettings) -> Bool {
+        settings.wire?.withCString { ac_route_dns_valid($0, 1) == 1 } == true
+    }
+
+    static let updateMessage = "更新后台服务后可使用自定义 DNS。"
+}
+
+struct TunnelDNSSection: View {
+    @State private var stored = ProfileStore.loadAppSettings().tunnelDNS
+    @State private var draft = RouteDNSDraft(ProfileStore.loadAppSettings().tunnelDNS?.dns)
+    @State private var domains = ProfileStore.loadAppSettings().tunnelDNS?.companyDomains.joined(separator: ", ") ?? ""
+    @State private var applying = false
+    @State private var note: String?
+
+    private var value: TunnelDNSSettings? {
+        guard let dns = draft.value else { return nil }
+        let companyDomains = domains.split { $0.isWhitespace || $0 == "," }.map { $0.lowercased() }
+        return TunnelDNSSettings(dns: dns, companyDomains: companyDomains)
+    }
+
+    var body: some View {
+        Section {
+            RouteDNSFields(draft: $draft, automatic: "公司 DNS")
+            if draft.provider != .automatic {
+                LabeledContent("内网域名后缀") {
+                    AlwaysTextField("可选，如 internal.example.com", text: $domains, monospaced: true)
+                }
+            }
+            if value != stored {
+                Button(applying ? "正在应用…" : "应用", action: apply)
+                    .disabled(applying || value.map(RouteDNSDraft.valid) == false)
+            }
+            if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
+        } header: {
+            Text("自建连接的 DNS")
+        } footer: {
+            Text("适用于通过自建连接访问的普通网站。网关已下发的内网后缀自动使用公司 DNS，其他内网后缀可填在这里。")
+                .font(.caption)
+        }
+    }
+
+    private func apply() {
+        let updated = value
+        guard updated == nil || HelperInstaller.installedHelperMatchesBundle else {
+            note = RouteDNSDraft.updateMessage
+            return
+        }
+        var latest = ProfileStore.loadAppSettings()
+        latest.tunnelDNS = updated
+        ProfileStore.saveAppSettings(latest)
+        stored = updated
+        applying = true
+        HelperClient.shared.pushDirectDomains { result in
+            applying = false
+            note = result == true ? "已应用" : "已保存。后台服务重新连接时生效。"
+        }
+    }
+}
+
+struct RouteDNSFields: View {
+    @Binding var draft: RouteDNSDraft
+    let automatic: String
+
+    var body: some View {
+        Picker("DNS", selection: $draft.provider) {
+            ForEach(RouteDNSDraft.Provider.allCases, id: \.self) { provider in
+                Text(provider == .automatic ? automatic : provider.rawValue).tag(provider)
+            }
+        }
+        if draft.provider != .automatic {
+            Toggle("使用 DoH", isOn: $draft.doh)
+                .help("通过 HTTPS 查询 DNS 并检查服务器证书。")
+            if draft.provider == .custom {
+                let hint = draft.doh ? "https://dns.example.com/dns-query" : "IPv4 地址"
+                LabeledContent("首选") {
+                    AlwaysTextField(hint, text: draft.doh ? $draft.httpsPrimary : $draft.primary, monospaced: true)
+                }
+                LabeledContent("备用") {
+                    AlwaysTextField("可不填", text: draft.doh ? $draft.httpsBackup : $draft.backup, monospaced: true)
+                }
+            }
+            Toggle("查不到时回落公司 DNS", isOn: $draft.companyFallback)
+                .help("有自建连接时，首选和备用 DNS 无法解析出地址，再问公司 DNS。")
+        }
+    }
+}
