@@ -41,6 +41,12 @@ enum VpncScript {
     log() { echo "AC-SCRIPT [$1] $2" >&2; }
     # Only explicit includes from this negotiated session can identify an internal
     # destination. Excludes, the default route and the user's direct list do not.
+    tunnel_dns_domains() {
+      printf '%s,%s' "${CISCO_DEF_DOMAIN:-}" "${CISCO_SPLIT_DNS:-}" |
+        /usr/bin/tr -s '[:space:],;' ',' |
+        /usr/bin/tr -cd 'a-zA-Z0-9,._-' |
+        /usr/bin/sed 's/^,*//; s/,*$//'
+    }
     internal_web_routes() {
       local prefix count n addr bits routes=""
       for prefix in CISCO_SPLIT_INC CISCO_IPV6_SPLIT_INC; do
@@ -107,6 +113,8 @@ enum VpncScript {
         intweb=$(internal_web_routes)
         if [ -n "$intweb" ]; then line="$line intweb=$intweb"; fi
         if [ -n "$dns_csv" ]; then line="$line dns=$dns_csv"; fi
+        dns_domains=$(tunnel_dns_domains)
+        if [ -n "$dns_domains" ]; then line="$line dnsdomains=$dns_domains"; fi
         # Private networks the company's gateway itself excludes from the
         # VPN (DESIGN.md §28.5): home LAN gear behind the router (a
         # modem at 192.168.100.1) goes direct, as it does under Cisco.
@@ -167,7 +175,10 @@ enum VpncScript {
         log reconnect "tunnel re-established"
         dns_csv=""
         for d in $INTERNAL_IP4_DNS; do dns_csv="${dns_csv:+$dns_csv,}$d"; done
-        hook "reconnect tun=$TUNDEV dns=$dns_csv"
+        dns_domains=$(tunnel_dns_domains)
+        line="reconnect tun=$TUNDEV dns=$dns_csv"
+        if [ -n "$dns_domains" ]; then line="$line dnsdomains=$dns_domains"; fi
+        hook "$line"
         exit 0
         ;;
       *)

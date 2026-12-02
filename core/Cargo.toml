@@ -26,3 +26,10 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }  # exact floats: approvals name records by time (DESIGN §66.32)
 # The shared-settings file (DESIGN §七十五): read only; the App writes the text itself.
 toml = { version = "1.1", default-features = false, features = ["std", "serde", "parse"] }
+# DNS-over-HTTPS uses the system trust store and a socket opened on the
+# selected path. HTTP/1.1 header parsing stays inside a bounded response.
+native-tls = "0.2"
+httparse = "1"
+
+[dev-dependencies]
+tempfile = "3"

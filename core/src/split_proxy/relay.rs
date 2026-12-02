@@ -252,7 +252,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
     };
 
     let (opened, proxy_index) = if local_proxy {
-        let res = match routing.passthrough(&resolved.target) {
+        let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
             Some(ip) => TcpStream::connect_timeout(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
                 .map(|stream| { no_sigpipe(&stream); (stream, Vec::new()) })
                 .map_err(|e| format!("本机代理自己的连接没能接通（{e}）")),
@@ -261,7 +261,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
         (res, None)
     } else {
         match &resolved.via {
-            RouteVia::Proxy { server, index, health_key } => (open_through(server, &resolved.target, destination.port()), Some((*index, *health_key))),
+            RouteVia::Proxy { server, index, health_key } => (open_through(server, &resolved.dial_target(), destination.port()), Some((*index, *health_key))),
             RouteVia::Local => {
                 let res = match local_ip {
                     Some(ip) => TcpStream::connect_timeout(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
@@ -379,8 +379,10 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
     if !raw && (matches!(resolved.via, RouteVia::Local) || routing.is_egress_protected(&resolved.target, &resolved.resolved_ips)) {
         return;
     }
-    let (target, server, n, health_key) = match resolved.via {
-        RouteVia::Proxy { server, index, health_key } => (resolved.target, server, index, health_key),
+    let pin = resolved.pin;
+    let target = resolved.dial_target().into_owned();
+    let (server, n, health_key) = match resolved.via {
+        RouteVia::Proxy { server, index, health_key } => (server, index, health_key),
         RouteVia::Local => return,
     };
     if server.kind != Kind::Socks5 && !raw {
@@ -399,7 +401,7 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
     let started = std::thread::Builder::new().name("ac-proxy-udp".into()).stack_size(STACK).spawn(move || {
         let flows = thread_flows;
         let opened = if raw {
-            routing.passthrough(&target).ok_or_else(|| "本机代理自己的 UDP 没有可用的真实地址".to_owned())
+            pin.or_else(|| routing.passthrough(&target)).ok_or_else(|| "本机代理自己的 UDP 没有可用的真实地址".to_owned())
                 .and_then(|ip| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
                     .and_then(|s| s.connect((ip, destination.port())).map(|_| s))
                     .map_err(|e| format!("本机代理自己的 UDP 没能接通（{e}）")))

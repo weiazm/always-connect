@@ -12,7 +12,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const PROXY_CLOSED: &str = "代理关闭了连接";
 pub(super) const HTTP_NOT_A_PROXY: &str = "对方不是 HTTP 代理";
 
-fn read_exact(stream: &mut TcpStream, bytes: &mut [u8]) -> Result<(), String> {
+fn read_exact(stream: &mut impl Read, bytes: &mut [u8]) -> Result<(), String> {
     stream.read_exact(bytes).map_err(|e| match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "代理没有回应（超时）".to_owned(),
         io::ErrorKind::UnexpectedEof => PROXY_CLOSED.to_owned(),
@@ -20,7 +20,7 @@ fn read_exact(stream: &mut TcpStream, bytes: &mut [u8]) -> Result<(), String> {
     })
 }
 
-fn write_all(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+fn write_all(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     stream.write_all(bytes).map_err(|e| format!("与代理通信出错（{e}）"))
 }
 
@@ -49,7 +49,7 @@ fn socks_address(target: &Target, port: u16) -> Result<Vec<u8>, String> {
 }
 
 /// Method negotiation and, when the proxy asks for it, RFC 1929.
-pub(super) fn socks5_hello(stream: &mut TcpStream, auth: Option<&(String, String)>) -> Result<(), String> {
+pub(super) fn socks5_hello(stream: &mut (impl Read + Write), auth: Option<&(String, String)>) -> Result<(), String> {
     write_all(stream, if auth.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] })?;
     let mut choice = [0u8; 2];
     read_exact(stream, &mut choice)?;
@@ -73,7 +73,7 @@ pub(super) fn socks5_hello(stream: &mut TcpStream, auth: Option<&(String, String
 }
 
 /// One SOCKS5 request; the proxy's bound address on success.
-pub(super) fn socks5_request(stream: &mut TcpStream, command: u8, target: &Target, port: u16) -> Result<Option<SocketAddr>, String> {
+pub(super) fn socks5_request(stream: &mut (impl Read + Write), command: u8, target: &Target, port: u16) -> Result<Option<SocketAddr>, String> {
     let mut request = vec![5, command, 0];
     request.extend(socks_address(target, port)?);
     write_all(stream, &request)?;
@@ -116,7 +116,7 @@ pub(super) fn socks5_request(stream: &mut TcpStream, command: u8, target: &Targe
 }
 
 /// SOCKS5 CONNECT on a connected stream.
-pub fn socks5_connect(stream: &mut TcpStream, auth: Option<&(String, String)>, target: &Target, port: u16) -> Result<(), String> {
+pub fn socks5_connect(stream: &mut (impl Read + Write), auth: Option<&(String, String)>, target: &Target, port: u16) -> Result<(), String> {
     socks5_hello(stream, auth)?;
     socks5_request(stream, 1, target, port).map(|_| ())
 }
@@ -135,7 +135,7 @@ fn base64(bytes: &[u8]) -> String {
 
 /// HTTP CONNECT. Returns bytes the proxy sent after its header (already
 /// the site's data).
-pub fn http_connect(stream: &mut TcpStream, auth: Option<&(String, String)>, target: &Target, port: u16) -> Result<Vec<u8>, String> {
+pub fn http_connect(stream: &mut (impl Read + Write), auth: Option<&(String, String)>, target: &Target, port: u16) -> Result<Vec<u8>, String> {
     let authority = format!("{}:{port}", target.label());
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n");
     if let Some((user, password)) = auth {
@@ -172,6 +172,10 @@ pub fn http_connect(stream: &mut TcpStream, auth: Option<&(String, String)>, tar
 
 /// Connect to the proxy itself, through the ordinary system path.
 pub(super) fn connect_proxy(server: &Server) -> Result<TcpStream, String> {
+    connect_proxy_until(server, None)
+}
+
+fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) -> Result<TcpStream, String> {
     let addresses: Vec<SocketAddr> = (server.host.as_str(), server.port).to_socket_addrs()
         .map_err(|_| format!("解析不了代理地址 {}", server.host))?.collect();
     if addresses.iter().any(|a| matches!(a, SocketAddr::V4(v4) if is_fake(*v4.ip()))) {
@@ -179,7 +183,9 @@ pub(super) fn connect_proxy(server: &Server) -> Result<TcpStream, String> {
     }
     let mut last = format!("连不上代理 {}", server.label());
     for address in addresses {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+        let timeout = deadline.map_or(CONNECT_TIMEOUT, |end| CONNECT_TIMEOUT.min(end.saturating_duration_since(std::time::Instant::now())));
+        if timeout.is_zero() { return Err(last); }
+        match TcpStream::connect_timeout(&address, timeout) {
             Ok(stream) => {
                 no_sigpipe(&stream);
                 let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -198,14 +204,25 @@ pub(super) fn connect_proxy(server: &Server) -> Result<TcpStream, String> {
 /// proxy's answer come back with the stream.
 pub fn open_through(server: &Server, target: &Target, port: u16) -> Result<(TcpStream, Vec<u8>), String> {
     let mut stream = connect_proxy(server)?;
-    let early = match server.kind {
-        Kind::Socks5 => socks5_connect(&mut stream, server.auth.as_ref(), target, port).map(|_| Vec::new()),
-        Kind::Http => http_connect(&mut stream, server.auth.as_ref(), target, port),
-    }?;
+    let early = handshake(&mut stream, server, target, port)?;
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
     let _ = stream.set_nodelay(true);
     Ok((stream, early))
+}
+
+fn handshake(stream: &mut (impl Read + Write), server: &Server, target: &Target, port: u16) -> Result<Vec<u8>, String> {
+    match server.kind {
+        Kind::Socks5 => socks5_connect(stream, server.auth.as_ref(), target, port).map(|_| Vec::new()),
+        Kind::Http => http_connect(stream, server.auth.as_ref(), target, port),
+    }
+}
+
+pub(super) fn open_dns_stream(server: &Server, target: &Target, port: u16,
+                              deadline: std::time::Instant) -> Option<crate::rule_dns::DeadlineStream> {
+    let mut stream = crate::rule_dns::DeadlineStream(connect_proxy_until(server, Some(deadline)).ok()?, deadline);
+    // DNS and TLS both require a client request before the first response.
+    handshake(&mut stream, server, target, port).ok()?.is_empty().then_some(stream)
 }
 
 /// SOCKS5 UDP ASSOCIATE: the control connection (the association lives

@@ -243,6 +243,12 @@ fn is_executable(path: &str) -> bool {
         && Path::new(path).is_file()
 }
 
+fn dns_domains(value: &str) -> Vec<String> {
+    value.split(',').filter(|domain| !domain.is_empty() && domain.len() <= 253
+        && domain.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+        .take(64).map(str::to_owned).collect()
+}
+
 /// Egress protection runs only with drop protection (§66.8) and at least
 /// one enabled group.
 pub fn egress_active(config: &Config) -> bool {
@@ -477,6 +483,7 @@ struct Core {
     last_pf: Option<(String, Vec<String>)>,
     last_allow_direct_egress: bool,
     tunnel_dns: Vec<String>,
+    tunnel_dns_domains: Vec<String>,
     cstp_dns: cstp_dns::CstpDns,
     datagram: Option<crate::relay::DatagramFlow>,
     datagram_started: bool,
@@ -600,6 +607,7 @@ impl Engine {
                 last_pf: None,
                 last_allow_direct_egress: false,
                 tunnel_dns: Vec::new(),
+                tunnel_dns_domains: Vec::new(),
                 cstp_dns: Default::default(),
                 datagram: None,
                 datagram_started: false,
@@ -916,6 +924,16 @@ impl Core {
             .with_protection(self.protected_sites.clone())
     }
 
+    fn install_dns_rules(&mut self, rules: &dns_forwarder::SplitRules) {
+        let Some(forwarder) = &self.forwarder else { return };
+        if self.config.drop_protection && self.last_pf.is_some()
+            && rules.plain_tunnel_dns() != forwarder.plain_tunnel_dns()
+        {
+            self.pf_needs_load = true;
+        }
+        forwarder.set_parsed_rules(rules.clone());
+    }
+
     fn support(&self) -> PathBuf {
         PathBuf::from(&self.config.support_dir)
     }
@@ -1029,10 +1047,8 @@ impl Shared {
                 Event::DirectDomains(d) => {
                     c.config.direct_domains = Some(d);
                     c.reset_direct_retries();
-                    if let Some(f) = &c.forwarder {
-                        f.set_parsed_rules(c.split_rules());
-                    }
                     let rules = c.split_rules();
+                    c.install_dns_rules(&rules);
                     c.split_policy.revalidate(&rules);
                     self.sync_split_routes(&mut c);
                     self.sync_proxy(&mut c);
@@ -1050,8 +1066,8 @@ impl Shared {
                         .then(|| Arc::new(c.config.egress.as_ref().expect("active").protected_sites()));
                     if was_active || c.protected_sites.is_some() {
                         // Protected sites stay in the VPN and lose their ECH configs (§66.25).
-                        if let Some(f) = &c.forwarder { f.set_parsed_rules(c.split_rules()); }
                         let rules = c.split_rules();
+                        c.install_dns_rules(&rules);
                         c.split_policy.revalidate(&rules);
                         c.reset_direct_retries();
                         self.sync_split_routes(&mut c);
@@ -1532,7 +1548,7 @@ impl Shared {
                 tunnel: c.tunnel_dns.clone(), local: c.local_dns.clone(),
                 physical_if: if c.config.no_routes { None } else { Some(c.config.physical_if.clone()) },
                 tunnel_if,
-            },index);
+            }, index, &c.tunnel_dns_domains);
         }
     }
 
@@ -2282,6 +2298,7 @@ impl Shared {
                 c.unhooked_attempts = 0;
                 self.egress_invalidate();
                 c.tunnel_dns.clear();
+                c.tunnel_dns_domains.clear();
                 let mut tun = None;
                 let mut gateway = None;
                 for (k, v) in &pairs {
@@ -2293,6 +2310,7 @@ impl Shared {
                             c.config.physical_if = v.to_string();
                         }
                         "dns" => c.tunnel_dns = v.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect(),
+                        "dnsdomains" => c.tunnel_dns_domains = dns_domains(v),
                         "lanex" => {
                             c.gateway_lan_excludes =
                                 v.split(',').filter(|x| crate::kill_switch::is_cidr(x)).map(str::to_string).collect()
@@ -2386,6 +2404,8 @@ impl Shared {
                 } else if let Some((_, dns)) = pairs.iter().find(|(k,_)| *k == "dns") {
                     c.tunnel_dns = dns.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
                 }
+                c.tunnel_dns_domains = pairs.iter().find(|(key, _)| *key == "dnsdomains")
+                    .map_or_else(Vec::new, |(_, domains)| dns_domains(domains));
                 self.remember_tunnel(c);
                 if !self.confirm_routes(c) {
                     c.tunnel_if = None;
@@ -2630,7 +2650,9 @@ impl Shared {
         let split=c.forwarder.is_some();
         let own_dns=c.config.direct_domains.is_some()||c.config.relay.is_some()||split;
         let connected=c.last_allow_direct_egress&&!own_dns&&!c.recovery_suspended();
-        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks:c.direct_networks(),allow_dns:false,local_dns_servers:c.local_dns.clone(),tunnel_dns_servers:c.tunnel_dns.clone(),direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
+        let mut tunnel_dns_servers = c.tunnel_dns.clone();
+        if let Some(forwarder) = &c.forwarder { tunnel_dns_servers.extend(forwarder.plain_tunnel_dns()); }
+        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks:c.direct_networks(),allow_dns:false,local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
         // The base guard is mandatory. Optional routing, journaling and table
         // failures may disable bypasses, never the physical blocking policy.
         if let Some(error)=self.guard.apply(&self.holder,connected,&inputs) {c.pf_error=Some(error.clone());self.report(c,&error);return false;}

@@ -45,6 +45,8 @@ test ! -s "$HOOK_TEST_LOG"
 "$WORK/hook" attempt-reconnect | grep -Fx 'AC_HOOK attempt-reconnect phys=en1 physgw=198.51.100.1'
 grep -Fx 'routes follow utun7' "$HOOK_TEST_LOG"
 "$WORK/hook" reconnect | grep -Fx 'AC_HOOK reconnect tun=utun7 dns=198.51.100.53,198.51.100.54'
+CISCO_DEF_DOMAIN=office.example CISCO_SPLIT_DNS="svc.example, search.example" "$WORK/hook" reconnect |
+    grep -Fx 'AC_HOOK reconnect tun=utun7 dns=198.51.100.53,198.51.100.54 dnsdomains=office.example,svc.example,search.example'
 touch "$ALWAYSCONNECT_MANUAL_FLAG_PATH"
 "$WORK/hook" disconnect | grep -Fx 'AC_HOOK disconnect-manual'
 "$WORK/hook" restore | grep -Fx 'AC_HOOK restore'

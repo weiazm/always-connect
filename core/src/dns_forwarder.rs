@@ -24,10 +24,11 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget};
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
@@ -468,6 +469,8 @@ pub struct SplitRules {
     exceptions: Option<Box<SplitRules>>,
     direct_servers: Vec<String>,
     protected: Option<Arc<crate::egress_gate::ProtectedSites>>,
+    tunnel_policy: Option<Arc<crate::rule_dns::Policy>>,
+    company_domains: Arc<Vec<String>>,
 }
 
 fn trim_domain(s: &str) -> String {
@@ -540,6 +543,7 @@ impl SplitRules {
     pub fn new<S: AsRef<str>>(list: &[S]) -> Self {
         let mut exceptions = Vec::new();
         let mut servers = Vec::new();
+        let mut tunnel_policy = None;
         let mut rules = Self::from_entries(list.iter().filter_map(|raw| {
             let line = raw.as_ref().trim();
             if let Some(exception) = line.strip_prefix("except:") {
@@ -547,6 +551,10 @@ impl SplitRules {
                 None
             } else if let Some(server) = line.strip_prefix("directserver:") {
                 servers.push(server.to_ascii_lowercase());
+                None
+            } else if let Some(policy) = line.strip_prefix("tunneldns:") {
+                tunnel_policy = serde_json::from_str::<crate::rule_dns::TunnelConfig>(policy).ok()
+                    .filter(crate::rule_dns::TunnelConfig::valid);
                 None
             } else {
                 Some(line)
@@ -557,7 +565,21 @@ impl SplitRules {
         }
         servers.sort_unstable();
         rules.direct_servers = servers;
+        if let Some(policy) = tunnel_policy {
+            rules.company_domains = Arc::new(policy.company_domains);
+            rules.tunnel_policy = policy.dns.compile().map(Arc::new);
+        }
         rules
+    }
+
+    pub(crate) fn plain_tunnel_dns(&self) -> Vec<String> {
+        self.tunnel_policy.iter().flat_map(|policy| policy.plain_servers())
+            .chain(self.protected.iter().flat_map(|sites| sites.plain_dns_servers()))
+            .map(|ip| ip.to_string()).collect()
+    }
+
+    fn requires_address_route(&self, name: &str) -> bool {
+        !self.protects_name(name) && !self.excludes_name(name) && self.has_ranges()
     }
 
     fn from_entries<'a>(list: impl Iterator<Item = &'a str>) -> Self {
@@ -768,7 +790,7 @@ impl InterfaceBinding {
     }
 }
 
-fn same_id(answer: &[u8], query: &[u8]) -> bool {
+pub(crate) fn same_id(answer: &[u8], query: &[u8]) -> bool {
     if answer.len() < 12 || query.len() < 12 || answer[..2] != query[..2]
         || answer[2] & 0x80 == 0 || answer[2] & 0x78 != query[2] & 0x78
         || answer[4..6] != [0, 1] || query[4..6] != [0, 1] {
@@ -808,6 +830,75 @@ fn answer_addresses(answer: &[u8], query: &[u8]) -> Option<Vec<Ipv4Addr>> {
         }
     }
     strict_answer_addresses(answer,query)
+}
+
+fn address_query(name: &str) -> Option<Vec<u8>> {
+    let mut query = vec![0x51, 0x7a, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.trim_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 { return None; }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    Some(query)
+}
+
+fn answer_ttl(answer: &[u8]) -> Option<u32> {
+    let (_, end) = read_labels(answer, 12)?;
+    let mut offset = end + 4;
+    let count = u16::from_be_bytes(answer.get(6..8)?.try_into().ok()?);
+    let mut ttl = crate::split_proxy::ANSWER_TTL;
+    for _ in 0..count {
+        let (_, start) = read_labels(answer, offset)?;
+        let header = answer.get(start..start + 10)?;
+        ttl = ttl.min(u32::from_be_bytes(header[4..8].try_into().ok()?));
+        offset = start + 10 + usize::from(u16::from_be_bytes(header[8..10].try_into().ok()?));
+    }
+    Some(ttl)
+}
+
+fn lookup_failed(query: &[u8]) -> Option<Vec<u8>> {
+    let mut answer = empty_answer(query)?;
+    answer[3] |= 2; // SERVFAIL, with the matching DNS question.
+    Some(answer)
+}
+
+fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
+    let Some(reply) = reply else { return true };
+    reply[3] & 0x0f == 3 || (question(query).is_some_and(|q| q.qtype == TYPE_A)
+        && answer_addresses(reply, query).is_none_or(|addresses| addresses.is_empty()))
+}
+
+fn tunnel_dns_query(endpoint: &crate::rule_dns::Endpoint, query: &[u8], binding: &InterfaceBinding,
+                    servers: &[String], port: u16, deadline: Instant) -> Option<Vec<u8>> {
+    use crate::rule_dns::{https_query, DeadlineStream, Endpoint};
+    match endpoint {
+        Endpoint::Plain(ip) => {
+            let server = ip.to_string();
+            let quick = deadline.min(Instant::now() + Duration::from_millis(350));
+            if let Some(answer) = udp_exchange_until(query, &server, 53, Some(binding), quick) {
+                if !is_truncated(&answer) { return Some(answer); }
+            }
+            tcp_exchange_until(query, &server, 53, Some(binding), deadline)
+        }
+        Endpoint::Https { host, port: https_port, path } => {
+            let address = host.parse::<Ipv4Addr>().ok().or_else(|| {
+                let bootstrap = address_query(host)?;
+                servers.iter().find_map(|server| {
+                    let quick = deadline.min(Instant::now() + Duration::from_millis(350));
+                    let raw = udp_exchange_until(&bootstrap, server, port, Some(binding), quick);
+                    let raw = raw.filter(|answer| !is_truncated(answer)).or_else(|| {
+                        tcp_exchange_until(&bootstrap, server, port, Some(binding), quick)
+                    })?;
+                    answer_addresses(&raw, &bootstrap)?.into_iter()
+                        .find(|ip| crate::direct_routes::ordinary_unicast(*ip) && !crate::split_proxy::is_fake(*ip))
+                })
+            })?;
+            let socket = upstream_socket(Type::STREAM, Some(binding))?;
+            socket.connect_timeout(&SockAddr::from(SocketAddrV4::new(address, *https_port)), remaining(deadline)?).ok()?;
+            https_query(DeadlineStream(socket.into(), deadline), host, *https_port, path, query)
+        }
+    }
 }
 fn strict_answer_addresses(answer: &[u8], query: &[u8]) -> Option<Vec<Ipv4Addr>> {
     let (_,end)=read_labels(query,12)?;
@@ -1080,6 +1171,7 @@ struct Settings {
     enabled: bool,
     physical_binding: Option<InterfaceBinding>,
     tunnel_binding: Option<InterfaceBinding>,
+    tunnel_domains: Arc<Vec<String>>,
 }
 
 // Only the latest failed VPN A lookup is shown in the local panel.
@@ -1106,13 +1198,20 @@ pub struct Inner {
     /// Names that go through a proxy (§69): answered from its own range.
     proxy: RwLock<Option<Arc<crate::split_proxy::Routing>>>,
     inflight: AtomicUsize,
-    /// [company DNS, direct/local DNS] upstream exchanges in progress.
-    path_inflight: [AtomicUsize; 2],
+    /// [company DNS, direct/local DNS, proxy DNS] exchanges in progress.
+    path_inflight: [AtomicUsize; 3],
     pool: Pool,
 }
 
 struct PathSlot<'a>(&'a AtomicUsize);
 impl Drop for PathSlot<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
+impl<'a> PathSlot<'a> {
+    fn claim(path: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        if path.fetch_add(1, Ordering::AcqRel) < limit { return Some(Self(path)); }
+        path.fetch_sub(1, Ordering::AcqRel);
+        None
+    }
+}
 
 type Job = Box<dyn FnOnce(&Inner) + Send>;
 
@@ -1187,22 +1286,22 @@ impl Inner {
     /// a proxy running on this Mac connecting for its own upstream (§69).
     /// Direct names get their direct route first, as for any lookup.
     pub fn resolve_plain(&self, name: &str) -> Vec<Ipv4Addr> {
-        let mut query = vec![0x51, 0x7a, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-        for label in trim_dots(name).split('.') {
-            if label.is_empty() || label.len() > 63 { return Vec::new(); }
-            query.push(label.len() as u8);
-            query.extend_from_slice(label.as_bytes());
-        }
-        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let Some(query) = address_query(name) else { return Vec::new() };
         self.resolve_with(&query, None, true).map(|answer| ipv4_answers(&answer)).unwrap_or_default()
+    }
+
+    fn current(&self, epoch: u64, session: Option<&AtomicBool>) -> bool {
+        let settings = self.settings.read().unwrap();
+        settings.enabled && settings.epoch == epoch && session.is_none_or(|live| live.load(Ordering::Acquire))
     }
 
     fn resolve_with(&self, query: &[u8], session: Option<&std::sync::atomic::AtomicBool>, skip_proxy: bool) -> Option<Vec<u8>> {
         let q = question(query)?;
-        let (epoch, rules, up, physical_binding, tunnel_binding) = {
+        let (epoch, rules, up, physical_binding, tunnel_binding, tunnel_domains) = {
             let settings = self.settings.read().unwrap();
             if !settings.enabled || session.is_some_and(|live| !live.load(Ordering::Acquire)) { return None; }
-            (settings.epoch, settings.rules.clone(), settings.upstreams.clone(), settings.physical_binding.clone(), settings.tunnel_binding.clone())
+            (settings.epoch, settings.rules.clone(), settings.upstreams.clone(), settings.physical_binding.clone(),
+             settings.tunnel_binding.clone(), settings.tunnel_domains.clone())
         };
         // Proxied names (§69, §71 D1-A) come before the direct list and before
         // Cisco even when exit-protected: the proxy relay checks the exit
@@ -1213,7 +1312,51 @@ impl Inner {
         let protected_name = rules.protects_name(&clean_name);
         let protection_needs_addresses = protected_name && rules.protection_needs_addresses(&clean_name);
         let proxy = self.proxy.read().unwrap().clone().filter(|_| !skip_proxy);
+        // Proxy-only mode models its ordinary local DNS as the tunnel
+        // upstream. Only a distinct, bound tunnel can answer tunnel fallback.
+        let company = tunnel_binding.as_ref().filter(|_| up.tunnel_if != up.physical_if);
+        let company_reply = || {
+            if !self.current(epoch, session) { return None; }
+            let binding = company?;
+            exchange_bound(query, &up.tunnel, self.upstream_port, Some(binding), self.timeout, 0).map(|(_, reply)| reply)
+        };
+        let private_name = || crate::rule_dns::uses_company_dns(&clean_name, &tunnel_domains)
+            || crate::rule_dns::uses_company_dns(&clean_name, &rules.company_domains);
         if let Some(proxy) = &proxy {
+            if let Some((index, policy)) = proxy.dns_for_name(&clean_name) {
+                if q.qtype != TYPE_A { return empty_answer(query); }
+                let _slot = PathSlot::claim(&self.path_inflight[2], 16)?;
+                let duration = Duration::from_secs(2);
+                let send = |endpoint: &Endpoint, deadline: Instant| {
+                    (self.current(epoch, session) && proxy.dns_is_current(&clean_name, index, &policy))
+                        .then(|| proxy.query_dns(index, &policy, endpoint, query, deadline)).flatten()
+                };
+                let mut reply = policy.exchange(query, epoch, duration, send);
+                if !self.current(epoch, session) || !proxy.dns_is_current(&clean_name, index, &policy) { return None; }
+                if let Some(target) = policy.fallback.as_ref().filter(|_| needs_fallback(query, reply.as_deref())) {
+                    match target {
+                        FallbackTarget::RouteDefault => {
+                            let ttl = crate::split_proxy::ANSWER_TTL;
+                            let fake = proxy.answer_with_dns(&clean_name, &policy, None, ttl)?;
+                            return a_answer(query, &[fake], ttl);
+                        }
+                        FallbackTarget::Tunnel => reply = company_reply().or(reply),
+                        FallbackTarget::Custom(endpoint) => reply = exchange_endpoint(query, endpoint, duration, send).or(reply),
+                    }
+                }
+                if !self.current(epoch, session) { return None; }
+                let Some(reply) = reply else {
+                    self.record_dns_failure(epoch, &q.name, "代理 DNS 未返回有效应答");
+                    return lookup_failed(query);
+                };
+                if reply[3] & 0x0f != 0 { return Some(reply); }
+                let Some(ip) = answer_addresses(&reply, query)?.into_iter().find(|ip| {
+                    crate::direct_routes::ordinary_unicast(*ip) && !crate::split_proxy::is_fake(*ip)
+                }) else { return empty_answer(query) };
+                let ttl = answer_ttl(&reply)?;
+                let fake = proxy.answer_with_dns(&clean_name, &policy, Some(ip), ttl)?;
+                return a_answer(query, &[fake], ttl);
+            }
             if !protection_needs_addresses {
                 let route = proxy.answer(&clean_name).or_else(|| {
                     (protected_name && proxy.local_egress_active() && !proxy.name_needs_addresses(&clean_name))
@@ -1234,38 +1377,64 @@ impl Inner {
         let direct_by_name = direct_name.is_some() && !protected_name;
         let uses_local_dns = direct_by_name && (!rules.has_ip_exceptions() || rules.is_direct_server(&clean_name));
         if q.qtype == TYPE_AAAA { return empty_answer(query); }
+        let custom = if !skip_proxy && !direct_by_name && !protection_needs_addresses && up.tunnel_if != up.physical_if {
+            let dns = if protected_name {
+                rules.protected.as_ref().and_then(|sites| sites.dns_for_name(&clean_name))
+            } else {
+                rules.tunnel_policy.as_deref()
+            };
+            dns.filter(|_| !private_name() && !rules.requires_address_route(&clean_name)
+                && !proxy.as_ref().is_some_and(|proxy| proxy.table().needs_dns_to_route(&clean_name)))
+        } else {
+            None
+        };
         let (servers, interface) = if uses_local_dns {
             let binding = if up.physical_if.is_some() { Some(physical_binding.as_ref()?) } else { None };
             (&up.local, binding)
         } else {
             // Never create an unbound VPN socket, including before connect,
             // after a drop, or while an interface change is being confirmed.
-            if q.qtype == TYPE_A && (up.tunnel.is_empty() || tunnel_binding.is_none()) {
+            if q.qtype == TYPE_A && ((custom.is_none() && up.tunnel.is_empty()) || tunnel_binding.is_none()) {
                 self.record_dns_failure(epoch, &q.name, "VPN DNS 尚未就绪");
                 return None;
             }
             (&up.tunnel, Some(tunnel_binding.as_ref()?))
         };
-        let path = &self.path_inflight[usize::from(uses_local_dns)];
-        if path.fetch_add(1, Ordering::AcqRel) >= PATH_INFLIGHT {
-            path.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
-        let slot = PathSlot(path);
+        let slot = PathSlot::claim(&self.path_inflight[usize::from(uses_local_dns)], PATH_INFLIGHT)?;
         let preference = &self.preferred_server[usize::from(uses_local_dns)];
         let first = if servers.len() > 1 {
             preference.lock().unwrap().filter(|(generation, index, since)|
                 *generation == epoch && *index < servers.len() && since.elapsed() < PREFER_BACKUP_FOR
             ).map_or(0, |(_, index, _)| index)
         } else { 0 };
-        let answer = exchange_bound(query, servers, self.upstream_port, interface, self.timeout, first)
+        let original = || exchange_bound(query, servers, self.upstream_port, interface, self.timeout, first)
             .map(|(index, answer)| {
                 if first != index && self.settings.read().unwrap().epoch == epoch {
                     *preference.lock().unwrap() = Some((epoch, index, Instant::now()));
                 }
                 answer
             });
+        let answer = if let Some(policy) = custom {
+            let binding = company?;
+            let duration = if policy.config.doh { Duration::from_secs(2) } else { Duration::from_millis(700) };
+            let send = |endpoint: &Endpoint, deadline: Instant| {
+                self.current(epoch, session)
+                    .then(|| tunnel_dns_query(endpoint, query, binding, &up.tunnel, self.upstream_port, deadline)).flatten()
+            };
+            let answer = policy.exchange(query, epoch, duration, send);
+            match policy.fallback.as_ref().filter(|_| needs_fallback(query, answer.as_deref()) && self.current(epoch, session)) {
+                Some(FallbackTarget::RouteDefault | FallbackTarget::Tunnel) => original().or(answer),
+                Some(FallbackTarget::Custom(endpoint)) => exchange_endpoint(query, endpoint, duration, send).or(answer),
+                None => answer,
+            }
+        } else {
+            original()
+        };
         drop(slot);
+        if custom.is_some() && answer.is_none() {
+            self.record_dns_failure(epoch, &q.name, "自定义 DNS 未返回有效应答");
+            return lookup_failed(query);
+        }
         if !uses_local_dns && q.qtype == TYPE_A {
             let reason = match answer.as_ref().map(|a| a[3] & 0x0f) {
                 None => Some("VPN DNS 未返回有效应答"),
@@ -1330,7 +1499,8 @@ impl Inner {
             let steered = self.protected_answer.read().unwrap().as_ref()
                 .and_then(|hook| hook(&trim_dots(&q.name), &addresses))
                 .filter(|ips| !ips.is_empty());
-            a_answer(query, steered.as_deref().unwrap_or(&addresses), PROTECTED_TTL)
+            let ttl = if custom.is_some() { answer_ttl(&answer).unwrap_or(0).min(PROTECTED_TTL) } else { PROTECTED_TTL };
+            a_answer(query, steered.as_deref().unwrap_or(&addresses), ttl)
         }).flatten();
 
         // Legacy harness hook is protected against concurrent updates too.
@@ -1469,7 +1639,8 @@ impl Forwarder {
                 upstream_port,
                 timeout,
                 settings: RwLock::new(Settings { epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
-                    rules: Arc::new(SplitRules::new(&direct)), upstreams, enabled: true, physical_binding, tunnel_binding }),
+                    rules: Arc::new(SplitRules::new(&direct)), upstreams, enabled: true, physical_binding, tunnel_binding,
+                    tunnel_domains: Arc::default() }),
                 on_answer,
                 recent_failure: Mutex::default(),
                 preferred_server: Default::default(),
@@ -1479,7 +1650,7 @@ impl Forwarder {
                 protected_answer: RwLock::new(None),
                 proxy: RwLock::new(None),
                 inflight: AtomicUsize::new(0),
-                path_inflight: [AtomicUsize::new(0), AtomicUsize::new(0)],
+                path_inflight: Default::default(),
                 pool: Pool::default(),
             }),
             listen,
@@ -1512,12 +1683,12 @@ impl Forwarder {
     }
 
     pub fn set_upstreams(&self, upstreams: Upstreams) {
-        self.update_upstreams(upstreams,None,false);
+        self.update_upstreams(upstreams, None, false, &[]);
     }
-    pub(crate) fn set_pinned_upstreams(&self, upstreams: Upstreams, index: Option<u32>) {
-        self.update_upstreams(upstreams,index,true);
+    pub(crate) fn set_pinned_upstreams(&self, upstreams: Upstreams, index: Option<u32>, domains: &[String]) {
+        self.update_upstreams(upstreams, index, true, domains);
     }
-    fn update_upstreams(&self, upstreams: Upstreams, pinned: Option<u32>, require_pin: bool) {
+    fn update_upstreams(&self, upstreams: Upstreams, pinned: Option<u32>, require_pin: bool, domains: &[String]) {
         let mut settings=self.inner.settings.write().unwrap();
         self.inner.acknowledged.lock().unwrap().clear();
         settings.physical_binding=upstreams.physical_if.as_deref().and_then(InterfaceBinding::new);
@@ -1525,7 +1696,14 @@ impl Forwarder {
             if require_pin {pinned.and_then(|index|InterfaceBinding::pinned(name,index))}
             else {InterfaceBinding::new(name)}
         });
+        if settings.tunnel_domains.as_slice() != domains {
+            settings.tunnel_domains = Arc::new(domains.to_vec());
+        }
         settings.upstreams=upstreams; settings.epoch=NEXT_EPOCH.fetch_add(1,Ordering::Relaxed);
+    }
+
+    pub(crate) fn plain_tunnel_dns(&self) -> Vec<String> {
+        self.inner.settings.read().unwrap().rules.plain_tunnel_dns()
     }
 
     /// Loaded binding, not the engine's intended interface name. Used only by
@@ -1664,6 +1842,104 @@ mod tests {
 
     fn loopback_interface() -> &'static str {
         if cfg!(target_os = "macos") { "lo0" } else { "lo" }
+    }
+
+    #[test]
+    fn a_proxy_dns_negative_reply_falls_back_only_to_the_selected_target() {
+        use crate::split_proxy::{Routing, Table, Target};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Expected { Negative, Tunnel, Proxy, Custom }
+        for (config, company, expected) in [
+            ("", true, Expected::Negative),
+            (r#","companyFallback":true"#, true, Expected::Tunnel),
+            (r#","fallback":{"target":"tunnel"}"#, false, Expected::Negative),
+            (r#","fallback":{"target":"routeDefault"}"#, true, Expected::Proxy),
+            (r#","fallback":{"target":"custom","server":"203.0.113.54"}"#, true, Expected::Custom),
+        ] {
+            let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy_port = proxy.local_addr().unwrap().port();
+            proxy.set_nonblocking(true).unwrap();
+            let worker = std::thread::spawn(move || {
+                let serve = |server_suffix, custom| {
+                    let start = Instant::now();
+                    let mut stream = loop {
+                        match proxy.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(3) =>
+                                std::thread::sleep(Duration::from_millis(1)),
+                            Err(e) => panic!("missing DNS query: {e}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut hello = [0; 3];
+                    stream.read_exact(&mut hello).unwrap();
+                    assert_eq!(hello, [5, 1, 0]);
+                    stream.write_all(&[5, 0]).unwrap();
+                    let mut connect = [0; 10];
+                    stream.read_exact(&mut connect).unwrap();
+                    assert_eq!(connect, [5, 1, 0, 1, 203, 0, 113, server_suffix, 0, 53]);
+                    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                    let query = read_framed(&mut stream).unwrap();
+                    assert_eq!(question(&query).unwrap().name, "site.example");
+                    let reply = if custom {
+                        answer(&query, [192, 0, 2, 62], false)
+                    } else {
+                        let mut negative = empty_answer(&query).unwrap();
+                        negative[3] |= 3;
+                        negative
+                    };
+                    write_framed(&mut stream, &reply).unwrap();
+                };
+                serve(53, false);
+                if expected == Expected::Custom { serve(54, true); }
+            });
+            let (port, seen) = fake_udp([192, 0, 2, 31], false);
+            let rules = [
+                format!("proxy:0 socks5 127.0.0.1 {proxy_port}"),
+                format!("proxydns:0 {{\"primary\":\"203.0.113.53\"{config}}}"),
+                "via:0:full:site.example".to_owned(),
+            ];
+            let routing = Routing::new(Table::parse(&rules));
+            let fwd = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_millis(700), vec![],
+                Upstreams { tunnel: vec![format!("127.0.0.1:{port}")], local: vec![],
+                    physical_if: (!company).then(|| loopback_interface().into()), tunnel_if: Some(loopback_interface().into()) }, None);
+            fwd.set_proxy(Some(routing.clone()));
+            let reply = fwd.inner().resolve(&query("site.example", TYPE_A, 3)).unwrap();
+            worker.join().unwrap();
+            if expected != Expected::Negative {
+                let fake = ipv4_answers(&reply)[0];
+                let target = routing.target(fake).unwrap();
+                let dial = match expected {
+                    Expected::Tunnel => Target::Ip(Ipv4Addr::new(192, 0, 2, 31)),
+                    Expected::Custom => Target::Ip(Ipv4Addr::new(192, 0, 2, 62)),
+                    Expected::Proxy => Target::Name("site.example".into()),
+                    Expected::Negative => unreachable!(),
+                };
+                assert_eq!(*target.dial_target(), dial);
+                assert_eq!(target.target, Target::Name("site.example".into()));
+                routing.set_table(Table::parse(&rules[..1]));
+                assert!(routing.target(fake).is_err());
+            } else {
+                assert_eq!(reply[3] & 15, 3);
+            }
+            assert_eq!(seen.load(Ordering::Acquire), usize::from(expected == Expected::Tunnel));
+        }
+    }
+
+    #[test]
+    fn gateway_and_manual_private_suffixes_keep_the_company_dns() {
+        let (port, seen) = fake_udp([192, 0, 2, 31], false);
+        let lines = vec![r#"tunneldns:{"dns":{"primary":"203.0.113.53"},"companyDomains":["manual.example"]}"#.into()];
+        let upstreams = Upstreams { tunnel: vec![format!("127.0.0.1:{port}")], local: vec![],
+            physical_if: None, tunnel_if: Some(loopback_interface().into()) };
+        let fwd = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_millis(700), lines, upstreams.clone(), None);
+        fwd.update_upstreams(upstreams, None, false, &["gateway.example".into()]);
+        for name in ["host.gateway.example", "host.manual.example", "single"] {
+            let answer = fwd.inner().resolve(&query(name, TYPE_A, 7)).unwrap();
+            assert_eq!(ipv4_answers(&answer), [Ipv4Addr::new(192, 0, 2, 31)]);
+        }
+        assert_eq!(seen.load(Ordering::Acquire), 3);
     }
 
     #[test]
