@@ -109,6 +109,27 @@ jobs:
         with:
           name: intel-package
           path: .local-build
+      - name: The previous Release's source archive, a fallback for unreachable source hosts
+        # fetch-third-party-sources.sh uses a copy only when the upstream
+        # download fails and the copy has the listed SHA-256 (v0.6.8: the
+        # openconnect host's expired DNSSEC signatures made it unresolvable).
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cache="$RUNNER_TEMP/sources-cache"
+          mkdir -p "$cache" "$RUNNER_TEMP/previous-sources"
+          echo "ALWAYSCONNECT_SOURCES_CACHE=$cache" >> "$GITHUB_ENV"
+          previous=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -n "$previous" ] && gh release download "$previous" --repo "$GITHUB_REPOSITORY" \
+              --pattern '*-third-party-sources.tar.gz' --dir "$RUNNER_TEMP/previous-sources"; then
+            for archive in "$RUNNER_TEMP"/previous-sources/*-third-party-sources.tar.gz; do
+              tar -xzf "$archive" -C "$cache" --strip-components 1
+            done
+            echo "fallback copies from $previous:"; ls "$cache"
+          else
+            echo "no earlier source archive; upstream downloads only"
+          fi
       - name: Build the signed, self-contained arm64 package; one source archive for both
         # Homebrew's Intel formulas can lag behind arm64's (DESIGN.md §79.2):
         # the third-party source archive covers both packages' lists.
