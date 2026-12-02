@@ -102,31 +102,19 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 echo "packaged $ZIP"
 # LGPL: the corresponding source goes on the same Release as the App
 # (DESIGN.md §34.2, §36.4), one archive of what openconnect/SOURCES lists.
-SRC_DIR="$ROOT/.local-build/third-party-sources-$PLIST_VERSION"
-SRC_TAR="$ROOT/.local-build/AlwaysConnect-$PLIST_VERSION-third-party-sources.tar.gz"
-rm -rf "$SRC_DIR" "$SRC_TAR"
-# ALWAYSCONNECT_SOURCES_ELSEWHERE=1: the release's Intel job. The publish
-# job builds the one archive for both packages (DESIGN.md §79.3); the Intel
-# runner could not even resolve one source host (v0.6.6).
+# ALWAYSCONNECT_SOURCES_ELSEWHERE=1: the release's package jobs. Both
+# architectures are packaged side by side; the publish job builds the one
+# archive for both with scripts/package-sources.sh (DESIGN.md §79.3, §八十二).
 if [ "${ALWAYSCONNECT_SOURCES_ELSEWHERE:-}" = 1 ]; then
     echo "third-party source archive left to the publish job (ALWAYSCONNECT_SOURCES_ELSEWHERE=1)"
     exit 0
 fi
-# ALWAYSCONNECT_EXTRA_SOURCES: the other architecture's openconnect/SOURCES
-# (release workflow, DESIGN.md §七十九), so the one archive covers both.
+# ALWAYSCONNECT_EXTRA_SOURCES: the other architecture's openconnect/SOURCES,
+# so the one archive covers both.
 LISTS=("$APP/Contents/Resources/openconnect/SOURCES")
 if [ -n "${ALWAYSCONNECT_EXTRA_SOURCES:-}" ]; then
     LISTS+=("$ALWAYSCONNECT_EXTRA_SOURCES")
 fi
-if "$ROOT/scripts/fetch-third-party-sources.sh" "$SRC_DIR" "${LISTS[@]}"; then
-    # Do not record the builder account or its macOS file metadata.
-    /usr/bin/tar --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata \
-        --no-xattrs --no-acls --no-fflags \
-        -czf "$SRC_TAR" -C "$(dirname "$SRC_DIR")" "$(basename "$SRC_DIR")"
-    rm -rf "$SRC_DIR"
-    echo "packaged $SRC_TAR"
-else
-    echo "third-party sources incomplete (see above): fix before publishing; the Release must carry them" >&2
-    exit 1
-fi
+"$ROOT/scripts/package-sources.sh" "$PLIST_VERSION" "${LISTS[@]}"
+SRC_TAR="$ROOT/.local-build/AlwaysConnect-$PLIST_VERSION-third-party-sources.tar.gz"
 echo "next: gh release create $TAG \"$ZIP\" \"$ZIP.sha256\" \"$SRC_TAR\" (add --prerelease for a pre-release)"

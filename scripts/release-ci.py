@@ -97,6 +97,32 @@ def validate_jobs(jobs):
             raise ValueError("Required CI job missing or unsuccessful: " + name)
 
 
+def passed_on_pull_request(repo, sha):
+    """The merge of an up-to-date pull request is the code its CI already
+    passed (DESIGN §47.4): every required job succeeded on that run. Shared
+    by the release gate and by main's own CI, which then skips the rerun
+    (DESIGN §八十二)."""
+    pr_runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?event=pull_request&per_page=100")["workflow_runs"]
+    run_id = same_code_pr_run(pr_runs, sha, tree_of,
+                              lambda head: holds_main(sha, head) and targets_main(repo, head))
+    if run_id is None:
+        return False
+    try:
+        validate_jobs(api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")["jobs"])
+    except ValueError:
+        return False  # not every job ran there: main runs it again
+    return True
+
+
+def reusable(repo, sha):
+    """For main's CI: `skip=true` when this push is the code a pull request
+    already passed, so the runners are not spent twice."""
+    skip = passed_on_pull_request(repo, sha)
+    print("skip=" + ("true" if skip else "false"))
+    print(("Pull request CI already passed this exact code: main skips the rerun" if skip
+           else "No pull request run of this exact code: main runs CI"), file=sys.stderr)
+
+
 def check(repo, sha, tag):
     expected = version(tag)
     with open("Sources/App/Info.plist", "rb") as source:
@@ -107,18 +133,9 @@ def check(repo, sha, tag):
     if api(f"repos/{repo}/commits/{tag}")["sha"] != sha:
         raise ValueError("Release tag no longer points to this commit")
     subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=True)
-    # The merge of an up-to-date pull request is the code its CI already
-    # passed: no need to wait about 7 minutes for main to run it again.
-    pr_runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?event=pull_request&per_page=100")["workflow_runs"]
-    run_id = same_code_pr_run(pr_runs, sha, tree_of,
-                              lambda head: holds_main(sha, head) and targets_main(repo, head))
-    if run_id is not None:
-        try:
-            validate_jobs(api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")["jobs"])
-            print("The tagged code already passed every required CI job on its pull request")
-            return
-        except ValueError:
-            pass  # not every job ran there: wait for main's own run
+    if passed_on_pull_request(repo, sha):
+        print("The tagged code already passed every required CI job on its pull request")
+        return
     deadline = time.monotonic() + 2100
     while time.monotonic() < deadline:
         runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=100")
@@ -198,7 +215,11 @@ def publish(repo, sha, tag):
 
 
 if __name__ == "__main__":
-    action, repository, commit, release_tag = sys.argv[1:]
+    action, repository, commit, *rest = sys.argv[1:]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Invalid repository or commit")
-    {"check": check, "publish": publish}[action](repository, commit, release_tag)
+    if action == "reusable":
+        reusable(repository, commit)
+    else:
+        release_tag, = rest
+        {"check": check, "publish": publish}[action](repository, commit, release_tag)

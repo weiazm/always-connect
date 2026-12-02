@@ -170,6 +170,53 @@ class SameCodeTests(unittest.TestCase):
                 os.chdir(previous)
 
 
+class ReuseTests(unittest.TestCase):
+    """Main's CI skips the rerun only for code a pull request already passed."""
+    def remote(self, jobs, pulls_base="main"):
+        def answer(path, *args):
+            if "event=pull_request" in path:
+                return {"workflow_runs": [pr()]}
+            if "/jobs" in path:
+                return {"jobs": jobs}
+            if path.endswith("/pulls"):
+                return [{"base": {"ref": pulls_base}}]
+            raise AssertionError("unexpected API call " + path)
+        return answer
+
+    def decide(self, jobs, tree, held=True, base="main"):
+        import io, contextlib
+        out = io.StringIO()
+        with patch.object(release, "api", side_effect=self.remote(jobs, base)), \
+                patch.object(release, "tree_of", side_effect=tree), \
+                patch.object(release, "holds_main", return_value=held), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            release.reusable("example/app", SHA)
+        return out.getvalue().strip()
+
+    def test_only_the_same_code_with_every_job_green_skips(self):
+        green = [{"name": n, "conclusion": "success"} for n in release.REQUIRED_JOBS]
+        self.assertEqual(self.decide(green, lambda c: "t"), "skip=true")
+        self.assertEqual(self.decide(green, lambda c: c), "skip=false", "different code")
+        self.assertEqual(self.decide(green, lambda c: "t", held=False), "skip=false", "head did not hold main")
+        self.assertEqual(self.decide(green, lambda c: "t", base="release"), "skip=false", "not a pull request into main")
+        for missing in release.REQUIRED_JOBS:
+            jobs = [j for j in green if j["name"] != missing]
+            self.assertEqual(self.decide(jobs, lambda c: "t"), "skip=false", missing)
+        skipped = [dict(j, conclusion="skipped") if j["name"] == "macos-intel" else j for j in green]
+        self.assertEqual(self.decide(skipped, lambda c: "t"), "skip=false")
+
+    def test_ci_skips_heavy_jobs_on_main_only_through_the_reuse_decision(self):
+        import re
+        text = Path(__file__).resolve().parent.parent.joinpath(".github/workflows/ci.yml").read_text()
+        self.assertIn("release-ci.py reusable", text)
+        for name in release.REQUIRED_JOBS:
+            found = re.search(r"\n  " + re.escape(name) + r":\n((?:    .*\n){1,4})", text)
+            self.assertIsNotNone(found, name)
+            head = found.group(1)
+            self.assertIn("needs: reuse", head, name)
+            self.assertIn("needs.reuse.outputs.skip != 'true'", head, name)
+
+
 class PublishTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()

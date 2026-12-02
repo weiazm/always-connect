@@ -15,6 +15,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The full run on demand, e.g. on main when a release has to wait for it.
+  workflow_dispatch:
 
 # Read-only token: CI only checks out and runs tests, it never writes
 # to the repository. Fork pull requests run with this token and no
@@ -27,7 +29,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A push to main that is the merge of an up-to-date pull request whose CI
+  # already passed every job is that same code: the heavy jobs are skipped
+  # instead of spending the (shared, often queued) macOS runners twice. The
+  # release gate takes the pull request's run in that case (DESIGN §47.4,
+  # §八十二). Pull requests and manual runs always run everything.
+  reuse:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Did a pull request already pass this exact code?
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-ci.py reusable "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
   rust-linux:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -86,6 +115,8 @@ jobs:
         run: sudo core/scripts/ocserv-test.sh stop
 
   macos:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -367,6 +398,8 @@ jobs:
   # Script harnesses that build what they need themselves (cargo +
   # swiftc); split from `macos` so the slow ones run in parallel.
   macos-harness:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -444,6 +477,8 @@ jobs:
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.
   macos-openconnect:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -504,6 +539,8 @@ jobs:
   # still has (DESIGN.md §79.2); the bundle is cached by formula versions
   # and the scripts that make it (a release always bundles afresh).
   macos-intel:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
@@ -548,8 +585,9 @@ jobs:
         working-directory: core
         run: cargo test
       - name: Build the x86_64 App and run every local check
-        # 23 to 35+ minutes on the Intel runners seen so far.
-        timeout-minutes: 55
+        # Checks run side by side, one worker per core (DESIGN §八十二); the
+        # serial run took 13.5 minutes of a 23-minute job.
+        timeout-minutes: 45
         run: scripts/build-local.sh --tests
       - name: Every program and library is x86_64, self-contained, GnuTLS with DTLS
         run: scripts/check-app-bundle.sh .local-build/AlwaysConnect.app x86_64

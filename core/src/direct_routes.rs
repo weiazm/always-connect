@@ -121,6 +121,8 @@ fn acknowledged(args: &[&str], success: bool, stdout: &[u8], stderr: &[u8]) -> b
     let (verb, kind, dest, tail) = match args {
         ["-n", verb @ ("add" | "change" | "delete"), kind @ ("-host" | "-net"), dest, rest @ ..] =>
             (*verb, &kind[1..], *dest, rest),
+        // route(8) reports the default route as the network "default".
+        ["-n", verb @ "change", "default", rest @ ..] => (*verb, "net", "default", rest),
         _ => return false,
     };
     let gateway = match tail { [] => String::new(), [via] | ["-interface", via] => format!(": gateway {via}"), _ => return false };
@@ -166,7 +168,7 @@ fn table_contains(text: &str, entry: &str) -> Option<bool> {
     Table::for_entry(text, entry)?.contains(entry)
 }
 
-fn kind(entry: &str) -> &'static str { if is_network(entry) { "-net" } else { "-host" } }
+pub(crate) fn kind(entry: &str) -> &'static str { if is_network(entry) { "-net" } else { "-host" } }
 
 /// What an exclusive-add conflict may become. Apart from routes we installed
 /// or took over, a route is borrowed (identical: used, never mutated),
@@ -331,6 +333,12 @@ impl DirectRoutes {
         #[cfg(test)] if self.test_system.lock().unwrap().is_some(){return self.test_attached.lock().unwrap().clone().unwrap_or_default();}
         attached_networks()
     }
+    /// The kernel access the path check shares with the journal (§81), so
+    /// both read and write the routing table through one place.
+    pub(crate) fn kernel_live(&self) -> bool { !self.skip_routes() }
+    pub(crate) fn kernel_table(&self) -> crate::network_check::Output { self.table() }
+    pub(crate) fn kernel_command(&self, args: &[&str]) -> bool { self.command(args) == 0 }
+    pub(crate) fn kernel_attached(&self) -> Vec<(u32, u32)> { self.attached() }
     #[cfg(test)]
     pub(crate) fn test_attached_networks(&self,networks:Vec<(u32,u32)>){*self.test_attached.lock().unwrap()=Some(networks);}
     #[cfg(test)]

@@ -174,6 +174,8 @@ enum Event {
     Release,
     Egress(crate::egress_control::EgressConfig),
     EgressGateLost(u64),
+    /// The gateway probe over the physical interface (§81).
+    PathProbe { token: u64, reachable: bool },
 }
 
 // MARK: - Helpers (pure)
@@ -518,6 +520,12 @@ struct Core {
     /// firewall problems in `pf_error` (§80): a route conflict must not
     /// read as an unconfirmed firewall in the panel or the network check.
     route_error: Option<String>,
+    /// Attempts in a row that ended before the connect hook (§81).
+    unhooked_attempts: u32,
+    path_probe: Option<u64>,
+    last_probe_reachable: Option<bool>,
+    last_path_check: Option<Instant>,
+    last_path_sweep: Option<Instant>,
     tunnel_retrying: bool,
     script_tun: bool,
     gateway_lan_excludes: Vec<String>,
@@ -632,6 +640,11 @@ impl Engine {
                 direct_retry_warning: None,
                 network_retries: RetryBook::default(),
                 route_error: None,
+                unhooked_attempts: 0,
+                path_probe: None,
+                last_probe_reachable: None,
+                last_path_check: None,
+                last_path_sweep: None,
                 tunnel_retrying: false,
                 script_tun: false,
                 gateway_lan_excludes: Vec::new(),
@@ -878,6 +891,21 @@ impl Core {
         self.network.paused || self.resume_after_exit || self.gate_lost
     }
     fn direct_retry_ready(&self,ip:&Ipv4Addr,now:Instant)->bool { self.direct_retries.ready(ip,now) }
+    /// What the session depends on, by role (§81): the VPN gateway, the
+    /// physical network's DNS servers, proxy servers given by address.
+    fn critical_paths(&self) -> Vec<(crate::route_health::Role, Ipv4Addr)> {
+        use crate::route_health::Role;
+        let mut out: Vec<(Role, Ipv4Addr)> = Vec::new();
+        let mut push = |role, text: &str| {
+            let host = text.strip_suffix("/32").unwrap_or(text);
+            if let Ok(ip) = host.parse::<Ipv4Addr>() { if !out.contains(&(role, ip)) { out.push((role, ip)); } }
+        };
+        for gateway in self.config.login_gateways.iter().chain(self.last_pf.iter().flat_map(|p| p.1.iter()))
+            .chain(self.config.relay.iter().map(|r| &r.gateway_ip)) { push(Role::Gateway, gateway); }
+        for server in &self.local_dns { push(Role::Dns, server); }
+        for network in self.config.allow_networks.iter().filter(|n| !n.contains('/') || n.ends_with("/32")) { push(Role::Proxy, network); }
+        out
+    }
     /// Firewall first, then the split's routes; networks are reported by
     /// their own path.
     fn problem(&self) -> Option<&str> { self.pf_error.as_deref().or(self.route_error.as_deref()) }
@@ -1118,6 +1146,7 @@ impl Shared {
                     let _ = done.send(());
                 }
                 Event::Release => c.released = true,
+                Event::PathProbe { token, reachable } => self.path_probed(&mut c, token, reachable),
             }
             self.publish(&c);
             if c.released && c.finished && !c.child_alive() {
@@ -1588,6 +1617,79 @@ impl Shared {
     /// whenever the session knows it — the domain split's forwarder
     /// or not (§40.1): a split that could not start must not send the
     /// modem at 192.168.100.1 into the tunnel.
+    /// The route the kernel would really use for each critical destination,
+    /// whoever wrote it (§81): one table read, repairs, one log line. `sweep`
+    /// also repairs dead routes no critical destination uses.
+    fn check_paths(&self, c: &mut Core, reason: &str, sweep: bool) {
+        use crate::route_health::Fix;
+        if !self.routes.kernel_live() { return; }
+        c.last_path_check = Some(Instant::now());
+        let output = self.routes.kernel_table();
+        let Some(table) = output.ok.then(|| crate::direct_routes::table::Table::parse(&output.text)).flatten() else {
+            network_guard::log(&format!("path check ({reason}): routing table unreadable"));
+            return;
+        };
+        let attached = self.routes.kernel_attached();
+        let critical = c.critical_paths();
+        let check = crate::route_health::plan(&table, &critical, &attached, c.physical_gateway.as_deref(),
+                                              &|prefix| self.routes.contains_address(prefix), sweep);
+        let (mut repaired, mut failed, mut ours) = (0, 0, 0);
+        for fix in &check.fixes {
+            let done = match fix {
+                Fix::Change { prefix, router } if prefix == "default" => self.routes.kernel_command(&["-n", "change", "default", router]),
+                Fix::Change { prefix, router } => self.routes.kernel_command(&["-n", "change", direct_routes::kind(prefix), prefix, router]),
+                Fix::Delete(prefix) => self.routes.kernel_command(&["-n", "delete", direct_routes::kind(prefix), prefix]),
+                Fix::Ours(_) => { ours += 1; continue; }
+            };
+            if done { repaired += 1; } else { failed += 1; }
+        }
+        if ours > 0 {
+            // Our own: the journal moves them with readback (§78, §80).
+            let moved = c.physical_gateway.clone().is_some_and(|router| self.routes.repoint_via(&router, Some(&c.config.physical_if)));
+            if moved { repaired += ours; } else { failed += ours; }
+        }
+        if !check.fixes.is_empty() || sweep || reason == "换网" {
+            let outcome = if check.fixes.is_empty() { String::new() } else { format!("；修复 {repaired} 条，{failed} 条未成") };
+            let summary = if check.summary.is_empty() { "无关键目标".to_string() } else { check.summary };
+            network_guard::log(&format!("path check ({reason}): {summary}{outcome}"));
+        }
+    }
+
+    /// After attempts that never reached the connect hook: does the gateway
+    /// answer over the physical interface at all? Off the engine thread.
+    fn probe_gateway_path(self: &Arc<Self>, c: &mut Core) {
+        if c.path_probe.is_some() || c.physical_gateway.is_none() || !self.routes.kernel_live() { return; }
+        let Some(gateway) = c.critical_paths().into_iter().find(|(role, _)| *role == crate::route_health::Role::Gateway).map(|(_, ip)| ip) else { return; };
+        let port = c.config.login_port.unwrap_or(443);
+        let interface = c.config.physical_if.clone();
+        let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        c.path_probe = Some(token);
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ac-path-probe".into()).stack_size(64 * 1024).spawn(move || {
+            let reachable = crate::route_health::probe(gateway, port, &interface, Duration::from_secs(3));
+            if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable }); }
+        });
+    }
+
+    fn path_probed(&self, c: &mut Core, token: u64, reachable: bool) {
+        if c.path_probe != Some(token) { return; }
+        c.path_probe = None;
+        let changed = c.last_probe_reachable.replace(reachable) != Some(reachable);
+        if reachable {
+            if changed { network_guard::log("path check (网关探测): 经物理网卡能连上 VPN 网关，失败不是本机路由造成的"); }
+            return;
+        }
+        // The automatic equivalent of switching Wi-Fi off and on: every dead
+        // static route on a physical interface, at most once a minute. The
+        // firewall is untouched (§81).
+        if c.last_path_sweep.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            if changed { network_guard::log("path check (网关探测): 经物理网卡连不上 VPN 网关；一分钟内已清理过"); }
+            return;
+        }
+        c.last_path_sweep = Some(Instant::now());
+        self.check_paths(c, "网关探测不通", true);
+    }
+
     fn route_networks_direct(&self, c: &mut Core) {
         let suspended = c.recovery_suspended();
         let repointed = suspended || self.repoint_routes(c);
@@ -1877,6 +1979,9 @@ impl Shared {
     fn spawn_next(self: &Arc<Self>, c: &mut Core) {
         if c.stop_requested || c.network.paused || c.child.is_some() || c.finished {
             return;
+        }
+        if c.physical_gateway.is_some() && c.last_path_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+            self.check_paths(c, "重试前", false);
         }
         if self.guard.was_superseded(&self.holder) {
             // A delayed backoff timer may outlive the handover to another engine.
@@ -2232,6 +2337,7 @@ impl Shared {
         match event {
             "connect" => {
                 let hook_start = Instant::now();
+                c.unhooked_attempts = 0;
                 self.egress_invalidate();
                 c.tunnel_dns.clear();
                 let mut tun = None;
@@ -2510,6 +2616,8 @@ impl Shared {
                 return;
             }
         }
+        c.unhooked_attempts = c.unhooked_attempts.saturating_add(1);
+        if c.unhooked_attempts >= 2 { self.probe_gateway_path(c); }
         self.handle_post_auth_failure(c, "child exited without connect hook");
     }
 
@@ -2619,6 +2727,9 @@ impl Shared {
         // the script's manual path).
         run_script("restore", &c.config.script_path, &c.support(), c.config.no_routes, c.config.test_active);
         self.guard.release(Some(&self.holder), network_guard::reason::USER);
+        // Disconnected means the local network works: nothing dead in front
+        // of DNS or the default route (§81).
+        self.check_paths(c, "断开", false);
         c.last_pf = None;
         c.pf_needs_load = false;
         self.remove_manual_flag(c);
@@ -2775,6 +2886,7 @@ impl Shared {
             let allow = c.last_allow_direct_egress;
             self.load_pf(c, Some(tun), gws, allow);
         }
+        self.check_paths(c, "换网", false);
         self.report(c, if c.tunnel_if.is_some() { "网络已更新，继续使用当前 VPN" } else { "网络已更新，等待确认 VPN 接口；断线保护保持" });
     }
 }
@@ -2854,6 +2966,72 @@ mod tests {
         engine.stop(true,true);barrier(&engine);
         assert_eq!(stopped.load(Ordering::SeqCst),2,"a late request must not wait for a notice that will never come");
         drop(engine);std::fs::remove_dir_all(support).unwrap();
+    }
+
+    /// A routing table behind the fake route(8) and netstat (§81 tests).
+    fn fake_kernel(engine: &Engine, rows: &[(&str, &str, &'static str)]) -> Arc<Mutex<std::collections::BTreeMap<String, (String, &'static str)>>> {
+        let kernel = Arc::new(Mutex::new(rows.iter().map(|(d, g, f)| (d.to_string(), (g.to_string(), *f))).collect::<std::collections::BTreeMap<_, _>>()));
+        let (run, read) = (kernel.clone(), kernel.clone());
+        engine.shared.routes.test_route_table(Box::new(move |args| {
+            let mut k = run.lock().unwrap();
+            match args {
+                ["-n", "change", "default", gw] => match k.get_mut("default") { Some(r) => { r.0 = gw.to_string(); 0 } None => 1 },
+                ["-n", "change", _, dst, gw] => match k.get_mut(*dst) { Some(r) => { r.0 = gw.to_string(); 0 } None => 1 },
+                ["-n", "delete", _, dst] => if k.remove(*dst).is_some() { 0 } else { 1 },
+                ["-n", "add", _, dst, gw] => if k.contains_key(*dst) { 1 } else { k.insert(dst.to_string(), (gw.to_string(), "UGHS")); 0 },
+                _ => 1,
+            }
+        }), Box::new(move || {
+            let mut text = "Destination Gateway Flags Netif Expire\n".to_string();
+            for (d, (g, f)) in read.lock().unwrap().iter() {
+                let netif = if g.starts_with("link#") { "utun4" } else { "en0" };
+                let shown = d.strip_suffix(".0.0.0/8").map(|a| format!("{a}/8")).unwrap_or_else(|| d.clone());
+                text.push_str(&format!("{shown} {g} {f} {netif}\n"));
+            }
+            crate::network_check::Output { ok: true, text }
+        }));
+        engine.shared.routes.test_attached_networks(vec![(0xC633_6400, 0xC633_64FF)]); // 198.51.100.0/24
+        kernel
+    }
+
+    #[test]
+    fn routes_a_previous_network_left_in_front_of_the_gateway_and_dns_are_repaired() {
+        let (engine, support) = split_engine("path-check");
+        // The Mac woke on 198.51.100.0/24; the previous network's router was 192.0.2.1.
+        let kernel = fake_kernel(&engine, &[("default", "192.0.2.1", "UGScg"), ("203.0.113.10", "192.0.2.1", "UGHS"),
+            ("10.0.0.0/8", "192.0.2.1", "UGSc"), ("203.0.113.77", "192.0.2.1", "UGHS"), ("203.0.113.78", "198.51.100.1", "UGHS")]);
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.physical_gateway = Some("198.51.100.1".into());
+            c.config.login_gateways = vec!["203.0.113.10".into()];
+            c.local_dns = vec!["10.1.2.3".into()];
+            engine.shared.check_paths(&mut c, "换网", false);
+        }
+        {
+            let k = kernel.lock().unwrap();
+            assert_eq!(k["default"].0, "198.51.100.1", "a dead default moves to the live router");
+            assert_eq!(k["203.0.113.10"].0, "198.51.100.1", "the gateway's host route moves");
+            assert!(!k.contains_key("10.0.0.0/8"), "a dead network in front of DNS is removed");
+            assert_eq!(k["203.0.113.77"].0, "192.0.2.1", "a dead route nothing depends on is only reported");
+        }
+        // Escalation: the gateway does not answer over the physical interface.
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.path_probe = Some(7);
+            engine.shared.path_probed(&mut c, 6, false);
+            assert!(kernel.lock().unwrap().contains_key("203.0.113.77"), "a stale probe result is ignored");
+            engine.shared.path_probed(&mut c, 7, false);
+            assert!(!kernel.lock().unwrap().contains_key("203.0.113.77"), "an unreachable gateway sweeps every dead route");
+            assert_eq!(kernel.lock().unwrap()["203.0.113.78"].0, "198.51.100.1", "live routes stay");
+            kernel.lock().unwrap().insert("203.0.113.79".into(), ("192.0.2.1".into(), "UGHS"));
+            c.path_probe = Some(8);
+            engine.shared.path_probed(&mut c, 8, false);
+            assert!(kernel.lock().unwrap().contains_key("203.0.113.79"), "at most one sweep a minute");
+            c.path_probe = Some(9);
+            engine.shared.path_probed(&mut c, 9, true);
+            assert!(c.path_probe.is_none());
+        }
+        engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
     }
 
     #[test]

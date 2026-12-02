@@ -83,13 +83,15 @@ jobs:
         if: always()
         run: scripts/release-keychain.sh delete
 
-  publish:
-    needs: [checks, package-intel]
+  # The arm64 package, side by side with the Intel one (DESIGN.md §八十二):
+  # the publish job used to build it only after the Intel package arrived.
+  package-arm64:
+    needs: checks
     runs-on: macos-15
     timeout-minutes: 40
     environment: release
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,10 +106,49 @@ jobs:
           CERTIFICATE_P12: ${{ secrets.RELEASE_CERTIFICATE_P12 }}
           CERTIFICATE_PASSWORD: ${{ secrets.RELEASE_CERTIFICATE_PASSWORD }}
         run: scripts/release-keychain.sh import
-      - name: Receive the Intel package
+      - name: Build and verify the signed, self-contained arm64 package
+        env:
+          ALWAYSCONNECT_SOURCES_ELSEWHERE: '1'
+        run: |
+          scripts/package-release.sh "$GITHUB_REF_NAME"
+          scripts/verify-release.sh "$GITHUB_REF_NAME" arm64
+      - name: Stage the package outside the hidden build folder
+        # upload-artifact skips hidden paths such as .local-build (v0.6.7).
+        run: |
+          mkdir -p "$RUNNER_TEMP/arm64-package"
+          cp ".local-build/AlwaysConnect-${GITHUB_REF_NAME#v}-macos-arm64.zip" \
+             ".local-build/AlwaysConnect-${GITHUB_REF_NAME#v}-macos-arm64.zip.sha256" "$RUNNER_TEMP/arm64-package/"
+          ls -l "$RUNNER_TEMP/arm64-package"
+      - name: Hand the package to the publish job
+        uses: actions/upload-artifact@v7
+        with:
+          name: arm64-package
+          path: ${{ runner.temp }}/arm64-package/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Delete the temporary signing keychain
+        if: always()
+        run: scripts/release-keychain.sh delete
+
+  # Builds nothing and signs nothing: the one source archive for both
+  # packages, the joint check, the upload.
+  publish:
+    needs: [checks, package-intel, package-arm64]
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Receive both packages
         uses: actions/download-artifact@v8
         with:
-          name: intel-package
+          pattern: '*-package'
+          merge-multiple: true
           path: .local-build
       - name: The previous Release's source archive, a fallback for unreachable source hosts
         # fetch-third-party-sources.sh uses a copy only when the upstream
@@ -130,20 +171,20 @@ jobs:
           else
             echo "no earlier source archive; upstream downloads only"
           fi
-      - name: Build the signed, self-contained arm64 package; one source archive for both
+      - name: One third-party source archive for both packages
         # Homebrew's Intel formulas can lag behind arm64's (DESIGN.md §79.2):
-        # the third-party source archive covers both packages' lists.
+        # the archive covers both packages' lists.
         run: |
-          unzip -p ".local-build/AlwaysConnect-${GITHUB_REF_NAME#v}-macos-x86_64.zip" \
-            AlwaysConnect.app/Contents/Resources/openconnect/SOURCES > "$RUNNER_TEMP/SOURCES-x86_64"
-          test -s "$RUNNER_TEMP/SOURCES-x86_64"
-          ALWAYSCONNECT_EXTRA_SOURCES="$RUNNER_TEMP/SOURCES-x86_64" scripts/package-release.sh "$GITHUB_REF_NAME"
+          VERSION=${GITHUB_REF_NAME#v}
+          for ARCH in arm64 x86_64; do
+            unzip -p ".local-build/AlwaysConnect-$VERSION-macos-$ARCH.zip" \
+              AlwaysConnect.app/Contents/Resources/openconnect/SOURCES > "$RUNNER_TEMP/SOURCES-$ARCH"
+            test -s "$RUNNER_TEMP/SOURCES-$ARCH"
+          done
+          scripts/package-sources.sh "$VERSION" "$RUNNER_TEMP/SOURCES-arm64" "$RUNNER_TEMP/SOURCES-x86_64"
       - name: Verify both packages (signer, architectures, libraries, sources covered)
         run: scripts/verify-release.sh "$GITHUB_REF_NAME" arm64 x86_64
       - name: Upload, verify downloads and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release-ci.py publish "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REF_NAME"
-      - name: Delete the temporary signing keychain
-        if: always()
-        run: scripts/release-keychain.sh delete
