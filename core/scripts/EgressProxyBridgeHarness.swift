@@ -118,11 +118,9 @@ private func ac_proxy_only_set_egress_probe_with_peer(
                            UnsafeMutablePointer<UInt8>?, Int) -> UnsafeMutablePointer<UInt8>?)?
 )
 @_silgen_name("ac_proxy_only_start_with_egress")
-private func ac_proxy_only_start_with_egress(
-    _ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?,
-    _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool,
-    _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
-) -> OpaquePointer?
+private func ac_proxy_only_start_with_egress_c32(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: UInt32, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_proxy_only_start_with_egress(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer? { ac_proxy_only_start_with_egress_c32(rules, network, egress, support, boot, noRoutes ? 1 : 0, error) }
 @_silgen_name("ac_proxy_only_update_rules")
 private func ac_proxy_only_update_rules(_ handle: OpaquePointer, _ rules: UnsafePointer<CChar>)
 @_silgen_name("ac_proxy_only_egress_status")
@@ -139,4 +137,6 @@ private func ac_proxy_only_check_egress_target(
     _ handle: OpaquePointer, _ proxyIndex: Int, _ host: UnsafePointer<CChar>
 ) -> Int32
 @_silgen_name("ac_proxy_only_stop_handover")
-private func ac_proxy_only_stop_handover(_ handle: OpaquePointer, _ handover: Bool)
+private func ac_proxy_only_stop_handover_c32(_ handle: OpaquePointer, _ handover: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_proxy_only_stop_handover(_ handle: OpaquePointer, _ handover: Bool) { ac_proxy_only_stop_handover_c32(handle, handover ? 1 : 0) }

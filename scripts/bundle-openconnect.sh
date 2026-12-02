@@ -8,9 +8,26 @@
 # <out-dir>/bin/openconnect, <out-dir>/lib/*.dylib, <out-dir>/licenses/,
 # <out-dir>/VERSIONS. The source is the build machine's Homebrew
 # openconnect (`brew install openconnect`); the users' Macs need nothing.
+#
+# CI only: ALWAYSCONNECT_OPENCONNECT_BUNDLE=<dir> reuses a bundle this
+# script made earlier on the same kind of runner (the Intel job caches
+# one, DESIGN.md §七十九) and only signs the copy again. Releases always
+# bundle afresh; package-release.sh refuses the variable.
 set -euo pipefail
 OUT=${1:?out dir}
 IDENTITY=${2:--}
+if [ -n "${ALWAYSCONNECT_OPENCONNECT_BUNDLE:-}" ]; then
+    PRE=$ALWAYSCONNECT_OPENCONNECT_BUNDLE
+    [ -x "$PRE/bin/openconnect" ] && [ -s "$PRE/SOURCES" ] || { echo "no bundle in $PRE" >&2; exit 2; }
+    rm -rf "$OUT"
+    mkdir -p "$(dirname "$OUT")"
+    cp -R "$PRE" "$OUT"
+    for f in "$OUT"/lib/*.dylib "$OUT/bin/openconnect"; do
+        codesign --force --sign "$IDENTITY" --timestamp=none "$f" >/dev/null 2>&1
+    done
+    echo "reused the openconnect bundle from $PRE ($(ls "$OUT/lib" | wc -l | tr -d ' ') libraries)"
+    exit 0
+fi
 SRC=$(command -v openconnect || true)
 for c in /opt/homebrew/bin/openconnect /usr/local/bin/openconnect; do [ -z "$SRC" ] && [ -x "$c" ] && SRC=$c; done
 [ -n "$SRC" ] || { echo "no openconnect on the build machine: brew install openconnect" >&2; exit 2; }

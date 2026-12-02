@@ -1308,7 +1308,9 @@ private final class GatewayLookupLease: @unchecked Sendable {
 @_silgen_name("ac_gateway_free") func ac_gateway_free(_ lease: OpaquePointer)
 
 @_silgen_name("ac_login_direct_interface") private func ac_login_direct_interface() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_hysteria_set_binary") private func ac_hysteria_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@convention(c) (UnsafePointer<CChar>?) -> Bool)?, _ testMode: Bool)
+@_silgen_name("ac_hysteria_set_binary") private func ac_hysteria_set_binary_c32(_ path: UnsafePointer<CChar>, _ verifier: (@convention(c) (UnsafePointer<CChar>?) -> Bool)?, _ testMode: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_hysteria_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@convention(c) (UnsafePointer<CChar>?) -> Bool)?, _ testMode: Bool) { ac_hysteria_set_binary_c32(path, verifier, testMode ? 1 : 0) }
 @_silgen_name("ac_hysteria_stop_all") private func ac_hysteria_stop_all()
 @_silgen_name("ac_hysteria_clean_runtime") private func ac_hysteria_clean_runtime()
 @_silgen_name("ac_hysteria_probe") private func ac_hysteria_probe(_ server: UnsafePointer<CChar>, _ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

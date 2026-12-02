@@ -84,8 +84,14 @@ def targets_main(repo, head):
     return any(pr["base"]["ref"] == "main" for pr in api(f"repos/{repo}/commits/{head}/pulls"))
 
 
+# Every ci.yml job, by name (macos-intel: the x86_64 build, DESIGN.md §七十九).
+REQUIRED_JOBS = ("rust-linux", "macos", "macos-harness", "macos-openconnect", "macos-intel")
+# One package per architecture, the same version (DESIGN.md §七十九).
+ARCHITECTURES = ("arm64", "x86_64")
+
+
 def validate_jobs(jobs):
-    for name in ("rust-linux", "macos", "macos-harness", "macos-openconnect"):
+    for name in REQUIRED_JOBS:
         found = [j for j in jobs if j["name"] == name]
         if not found or any(j["conclusion"] != "success" for j in found):
             raise ValueError("Required CI job missing or unsuccessful: " + name)
@@ -146,10 +152,13 @@ def publish(repo, sha, tag):
     if api(f"repos/{repo}/commits/{tag}")["sha"] != sha:
         raise ValueError("Release tag no longer points to this commit")
     folder = Path(".local-build")
-    archive = folder / f"AlwaysConnect-{number}-macos-arm64.zip"
-    files = [archive, Path(str(archive) + ".sha256"), folder / f"AlwaysConnect-{number}-third-party-sources.tar.gz"]
+    files = []
+    for arch in ARCHITECTURES:
+        archive = folder / f"AlwaysConnect-{number}-macos-{arch}.zip"
+        files += [archive, Path(str(archive) + ".sha256")]
+    files.append(folder / f"AlwaysConnect-{number}-third-party-sources.tar.gz")
     if any(not p.is_file() or not p.stat().st_size for p in files):
-        raise ValueError("All three release assets are required")
+        raise ValueError("Every release asset is required: both architectures and the sources")
     # The API call must succeed; an authentication failure never means 'no release'.
     pages = json.loads(run("gh", "api", f"repos/{repo}/releases?per_page=100", "--paginate", "--slurp"))
     releases = [r for page in pages for r in page]

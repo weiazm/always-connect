@@ -231,7 +231,7 @@
 - 必需权限：NetworkExtension（Packet Tunnel + Transparent Proxy），需 Apple Developer Program 会员。
 - 特权 Helper：SMAppService / LaunchDaemon，安装时一次管理员授权。
 - 分发：Developer ID + 公证，不走 Mac App Store。原因：App Store 对 NetworkExtension + 特权 Helper + GPL 组件的组合限制多，个人自用没必要过审。
-- 系统要求：macOS 13+（NetworkExtension 现代 API），Apple Silicon 与 Intel 通用架构。
+- 系统要求：macOS 13+（NetworkExtension 现代 API）。架构：同一版本分别发布 Apple Silicon（arm64）与 Intel（x86_64）两份包，不做通用二进制（§七十九）。
 
 ## 十一、开发排期（估计，非承诺）
 
@@ -2813,6 +2813,7 @@ Rust 在取凭据、等待 Cisco 窗口退出之前保存本次意图票据，�
 无秘密的 checks job 等待该提交的 main push CI，核对 `rust-linux`、`macos` 两项成功。
 旧提交、PR 或其他分支的成功记录不能代替；取消、失败、缺少任务或截止仍未完成都停止发布。
 之后的 publish job 使用 macOS 15 Apple Silicon runner，并在构建前确认 `uname -m` 为 arm64。
+（2026-12-01 起另有 package-intel job 在 Intel runner 上构建 x86_64 包，见 §79.3。）
 
 固定身份仍为 §35.5 的 AlwaysConnect Local Dev，`install.sh` 的 RELEASE_SIGNER 不变。
 私钥和加密口令仅保存为 GitHub `release` 环境的两个 Actions secrets；环境只允许 `v*` 标签。
@@ -2822,7 +2823,7 @@ runner 在私有临时目录中解码、导入临时钥匙串，允许 codesign 
 
 ### 47.2 打包与公开
 复用 `package-release.sh`：版本匹配、同一签名者、构建路径扫描、安装包和校验文件、第三方对应源码包。
-`verify-release.sh` 重新解开 ZIP，核对包内版本、固定证书、App/后台服务/openconnect 的 arm64 架构和独立运行所需的库。
+`verify-release.sh` 重新解开 ZIP，核对包内版本、固定证书、App/后台服务/openconnect 的 arm64 架构和独立运行所需的库。（§79.3 起两份包都核对，并要求第三方源码包覆盖两份包的 openconnect 源码清单。）
 `release-ci.py` 先创建草稿、上传三个附件，重新下载并逐字节校验，通过后才公开并设为 Latest。
 公开前再次核对标签仍指向同一提交；`v*` 标签禁止更新和删除，新正式版本须高于已有正式版本。
 公开版本不覆盖，失败仅可重试同一提交的草稿。
@@ -4181,7 +4182,7 @@ DNS 转发器只在隧道上收到可安全改写的 A 应答、且还有其他�
 维护者认为按网站名做的出口保护"缝缝补补、总遇到问题"，要一个简单彻底的办法。复盘后的根因是：闸门要从加密握手里认出网站名，而 Chromium、Electron 内核的程序常把名字藏起来（ECH 或占位），于是才有 DNS 线索、"认不出的连接"拦截、例外这一串补丁，并误伤了无关程序。维护者在"DNS 时检查 / 按 App 检查 / 系统网络扩展"三个方向中选了按 App 检查。
 
 - **规则**：一条保护 = 一组 App + 允许的国家。App 写成 App 包路径（如 `/Applications/Example.app`，包内的辅助程序一起算），或命令行程序的文件名（如 `example-cli`，不同安装位置、版本都算）。
-- **判定归属**：闸门以 root 运行，收到新连接（TCP 的 SYN、UDP 的第一个包）时，按本地端口在受保护进程的套接字表里查（libproc：`proc_listallpids`、`proc_pidpath`、`PROC_PIDLISTFDS`、`PROC_PIDFDSOCKETINFO`）。受保护进程列表最多每 2 秒刷新一次，没查到时 200 毫秒内补刷一次。实测（维护者的 Mac，约 930 个进程）：筛出 26 个受保护进程约 3.5 毫秒，列它们的套接字 0.4–1 毫秒。`socket_fdinfo` 的字段偏移按 Apple Silicon 的系统头文件取，由一项在本机连接自身的测试核对。
+- **判定归属**：闸门以 root 运行，收到新连接（TCP 的 SYN、UDP 的第一个包）时，按本地端口在受保护进程的套接字表里查（libproc：`proc_listallpids`、`proc_pidpath`、`PROC_PIDLISTFDS`、`PROC_PIDFDSOCKETINFO`）。受保护进程列表最多每 2 秒刷新一次，没查到时 200 毫秒内补刷一次。实测（维护者的 Mac，约 930 个进程）：筛出 26 个受保护进程约 3.5 毫秒，列它们的套接字 0.4–1 毫秒。`socket_fdinfo` 的字段偏移按系统头文件取（arm64 与 x86_64 相同），由一项在本机连接自身的测试核对；Intel 上由 CI 的 macos-intel job 原生跑同一测试（§七十九）。
 - **只管受保护 App**：其他程序的连接在第一个包就放行，不卡、不检查、不再有"认不出的连接"拦截。受保护 App 的连接照旧卡到第一段数据，按它握手里的名字（真名或 ECH 掩护名）在它自己的目的地址上查出口：国家不在允许范围就拦下，并在页面上问是否允许该国家；连名字都没有、或对方不支持查询而读不到出口时，尽力而为，先放行并计数。受保护 App 的 QUIC 被丢弃，让它改走能检查的 TCP；其他程序的 QUIC 不受影响。
 - **旧的按网站规则**：界面不再显示和编辑。任何一次保存都会把它们去掉；页面上提示"出口保护改成了按 App 保护"，并提供「现在移除」。后台仍兼容旧配置，已有的按网站规则在被替换前照旧生效。按网站的判定、DNS 线索和"认不出的连接"相关代码不再被新配置用到，已在 §66.26 删除。
 - **做不到的**：按 App 分流（某些 App 走 VPN、某些直连）需要系统网络扩展，见复盘文档的方案 C；本机自签构建做不了。
@@ -5118,6 +5119,41 @@ Darwin 的 `route` 在路由套接字写入报错时可以打印错误并以 0 �
 正常运行期间复用已有路由通知与慢速恢复检查。相关 IPv4 网关路由有变化时合并事件检查，最多每分钟一次，无新常驻定时器。发现偏差先撤受影响地址的动态放行，按当前规则重建缺失项或切换已确认归属的路由。无法确认归属的冲突保留给原所有者，受影响地址沿用独占重试，基础断线保护保持。自检仍然只读，并保留仍需安装的目标；失败可区分缺少路由、网关不同、接口不同、路由不可用及无法完整读取。
 
 Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、错误网关期间撤销动态放行、冲突消失后自动恢复。macOS CI 在测试路由上核对真实重复添加和借用清理。750 条匹配主机路由的隔离 release 对照（三轮中位数），自检计算从 88.9 ms 降至 0.11 ms；检查后空闲 footprint 为 1376／1360 KB，CPU 均为 0.0%，空闲唤醒均为 0 次/秒。整机换网验收见 L40。
+
+## 七十九、Intel Mac：两份包（2026-12-01）
+
+用户要求（2026-12-01）："继续推进吧，支持intel芯片"，"采用发两份包的方案"。给身边用 Intel Mac 的人用；维护者手上没有 Intel Mac，真机验收由使用者帮忙做（mac-proof N1–N6）。此前（2026-11-07）的"只发 arm64"决定由此作废。
+
+### 79.1 为什么是两份包，不是通用二进制
+- 同一版本发 `AlwaysConnect-<版本>-macos-arm64.zip` 和 `-macos-x86_64.zip`，各带 `.sha256`，共用一份第三方源码包。
+- install.sh 按硬件选包（`hw.optional.arm64`，Rosetta 下的 shell 也选 arm64；§35.2），已发布的旧版一键更新也按 `-macos-<架构>.zip` 后缀挑包，所以 Apple Silicon 用户不受影响，Intel 用户第一次用一行命令安装就拿到 x86_64 包。脚本级断言：scripts/install-test.sh 本来就覆盖两种架构的选包。
+- 通用二进制要把 openconnect 和 13 个动态库逐个合并双架构再签名，而两边的 Homebrew 来源不同，合并后任何一边出错都难定位；只发通用包时旧版更新还找不到 `-macos-arm64.zip`。两份包各在本架构的 runner 上原生构建、原生跑测试。
+
+### 79.2 Intel 版 openconnect（scripts/install-openconnect.sh）
+- 自包含不变（§27.3）：仍由 bundle-openconnect.sh 从构建机的 Homebrew openconnect 打包，root 只运行安装到 PrivilegedHelperTools 的那份。
+- Homebrew 对 Intel 已降为最低支持级（Tier 3，2026 年 9 月起不再出 Intel bottle）。2026-12-01 CI 实测（macos-15-intel runner）：runner 镜像里的配方数据把 gnutls 3.8.13_2、p11-kit 0.26.5、libunistring 1.4.2 当作当前版本，都有 Intel bottle（sonoma），一分钟装完；同时 arm64 是 gnutls 3.8.14、p11-kit 0.26.6、libunistring 1.5。先 `brew update` 再装则拿到新版本，它们没有 Intel bottle，源码编又要先从源码编 Python、CMake 等编译工具，Homebrew 直接拒绝（同日实测）。
+- 所以 scripts/install-openconnect.sh 在 Intel 上不更新配方数据（`HOMEBREW_NO_AUTO_UPDATE=1`），只装 bottle；装完核对每个运行库都是从 bottle 倒出来的、且是这份配方数据的当前版本，否则构建失败，不悄悄从源码编（源码编还会按构建机 CPU 优化，较老的 Intel Mac 可能因不认识的指令崩溃）。代价：Intel 包的 gnutls 等可能比 arm64 包旧一些，发版时源码包同时覆盖两边的版本（79.3）。
+- 风险：Intel 版本冻结在 runner 镜像里的 Homebrew 快照，镜像哪天不再预装这些库或换了快照，这一步会失败。届时（或要跟上 gnutls 安全更新时）改为我们自己固定版本、从源码构建 openconnect 及依赖（源码与哈希已在每次发布的第三方源码包里），或停发 Intel 包。
+- 最低系统：openconnect 与动态库的 minos 不高于 15.0（Intel bottle 为 14.0、源码编为 15.0），与"自建连接 macOS 15+"一致；App、后台服务、闸门和 Hysteria2（官方 amd64 版，哈希固定，§七十）不高于 13.0，Cisco 模式仍是 macOS 13+。scripts/check-app-bundle.sh 逐个 Mach-O 核对架构与 minos，并在能运行该架构时确认 openconnect 仍是 GnuTLS 且带 DTLS。
+- 已知期限：Homebrew 已不再出 Intel bottle（见上）；GitHub 最后一种 Intel runner（macos-15-intel）预计 2027 年下线。之后 Intel 包要在 Apple Silicon runner 上交叉编译、Rosetta 下测试。
+
+### 79.3 CI 与发布
+- ci.yml 新增 `macos-intel`（macos-15-intel runner，发布闸门必需）：x86_64 原生 `cargo test`（含 §66 闸门读套接字表的偏移测试），build-local.sh --tests 整套本机断言，check-app-bundle.sh，打包的 openconnect 经证书转接对模拟网关登录（relay-test），真实 pf（DNS UID 屏障、回环连接保持）与经打包的 x86_64 Hysteria2 的代理重定向。openconnect 包按配方版本和两个脚本的哈希缓存，避免每个 PR 都源码编；package-release.sh 拒绝缓存变量，发版一律重新打包。
+- release.yml：`package-intel` job 在 Intel runner 上用同一发布身份（scripts/release-keychain.sh，两边同一套命令）构建签名 x86_64 包、verify-release.sh 核对后作为 artifact 交给 publish；publish 先取回 Intel 包，构建 arm64 包时把两份 openconnect SOURCES 合并（scripts/fetch-third-party-sources.sh 接受多份清单），只出一份第三方源码包（§34.2）；然后对两份包一起核对：固定证书、版本、架构、独立库，并要求每份包 SOURCES 的每一行都在源码包的清单里，有一行没覆盖就停止发布。release-ci.py 要求五个附件齐全才上传，缺任一架构即停止（release-ci-test.py 覆盖）。
+- 代价：每个 PR 多一台 Intel runner，整套本机断言在 Intel 上 23–40 分钟（runner 快慢不一，编译 8–14 分钟），是 CI 里最慢的 job，PR 的 CI 总时长随之变长；openconnect 安装约 1 分钟，缓存命中时跳过。发版多等一个 Intel job。
+
+### 79.5 Swift 调 Rust 的 Bool 与窄整数（2026-12-01，Intel CI 发现）
+- 现象：macos-intel 上登录网关准备的"服务器在超时后才回 TLS"用例稳定失败，应为"超时"却报"暂时无法验证"。临时诊断任务在 Apple Silicon 的 macOS 15.8 与 Intel 的 macOS 15.7 上各跑三次：两边 Swift 都在 2 秒处以"已超时"结束，只有 Intel 上 Rust 收到的是"未超时"。
+- 原因：Swift 用 `@_silgen_name` 声明 Rust 函数，调用走 Swift 自己的约定，Bool 以 `i1` 传、不做零扩展；Rust 的 `extern "C"` 按 C 约定把 `bool`/`u8`/`u16` 参数标成"调用方已扩展"（LLVM `zeroext`）。两边对寄存器高位的假设不一致，Apple Silicon 上碰巧没出错，Intel 上读错。受影响的是 33 个 Rust 接口和 1 个系统 C 函数（DHCPInfoGetOptionData 的 UInt8），包括断线保护的封网与登录放行（ac_guard_apply、ac_guard_login）、停止连接（ac_oc_stop）、断线保护开关、证书转接的方向标志等。返回值和经指针传的 Bool 不受影响（Rust 返回已扩展的值；内存布局两边一致）。
+- 修法：这类参数在边界上一律按 32 位整数传（Swift `UInt32`/`Int32`，Rust `u32`/`i32`，进函数第一行转回 `bool`/`u16`）。Swift 侧保留原名、原签名的包装函数，调用处不变；Rust 内部和测试的调用同步改。新增 `scripts/ffi-abi-check.py`（CI 的 rust-linux 与 local-checks 都跑）：任何 `@_silgen_name` 声明或被 Swift 声明的 Rust `extern "C" fn` 再出现 Bool 或 8/16 位整数参数就失败。对旧代码做的反向对照能报出原来的问题声明。
+- 开销：每次调用多一个可内联的 Swift 包装和一次整数转换，不分配内存、不加计时器；真机开销对照未做，归入 N6。
+- 同批：进程清扫用例在 Intel 构建机上 0.5 秒内还没执行到 `exec`，改为最多等 5 秒。另外 macos-intel 是 CI 里唯一跑在 macOS 15 上的 job（其余 macOS job 是 macOS 26），兼顾了 macOS 15 的回归。
+
+### 79.4 验证级别
+- CI 编译与 harness：见 79.3，以 PR #32 的 CI 结果为准。
+- 发布流程（package-intel、双包核对、五个附件）只有打标签发版时才实跑；脚本级断言只覆盖 release-ci.py 的附件规则。
+- 脚本级断言：ffi-abi-check.py（静态）；Swift→Rust 边界修正由 macos-intel 的整套本机断言在 Intel 上覆盖，Apple Silicon 由原有 job 覆盖。
+- 需实测（Intel 真机，mac-proof N1–N6）：一行命令安装与选包、后台服务安装与更新、两种连法的真实连接、断线保护与恢复、出口闸门与代理、一键更新。
 
 ## 八十、无主直连路由、换网后的自愈与断开后的重连（0.6.4，2026-12-02）
 

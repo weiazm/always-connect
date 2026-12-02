@@ -235,8 +235,9 @@ func ac_guard_init(_ supportDir: UnsafePointer<CChar>, _ boot: UnsafePointer<CCh
                    _ pfctl: UnsafePointer<CChar>?, _ graceExpired: (@convention(c) () -> Void)?)
 @_silgen_name("ac_guard_new_own_holder") func ac_guard_new_own_holder() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_arm_login_deadline")
-func ac_guard_arm_login_deadline(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>,
-                                 _ port: UInt16, _ cisco: Bool, _ deadline: UInt64) -> UInt64
+private func ac_guard_arm_login_deadline_c32(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ port: UInt32, _ cisco: UInt32, _ deadline: UInt64) -> UInt64
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_guard_arm_login_deadline(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ port: UInt16, _ cisco: Bool, _ deadline: UInt64) -> UInt64 { ac_guard_arm_login_deadline_c32(holder, physical, UInt32(port), cisco ? 1 : 0, deadline) }
 @_silgen_name("ac_guard_finish_login_deadline")
 func ac_guard_finish_login_deadline(_ token: UInt64, _ gateways: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_login_deadline_status") func ac_guard_login_deadline_status(_ token: UInt64) -> Int32
@@ -244,7 +245,9 @@ func ac_guard_finish_login_deadline(_ token: UInt64, _ gateways: UnsafePointer<C
 @_silgen_name("ac_guard_has_pending_login_deadline") func ac_guard_has_pending_login_deadline() -> Bool
 @_silgen_name("ac_guard_cancel_login_deadline") func ac_guard_cancel_login_deadline(_ token: UInt64)
 @_silgen_name("ac_guard_apply")
-func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+private func ac_guard_apply_c32(_ holder: UnsafePointer<CChar>, _ connected: UInt32, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { ac_guard_apply_c32(holder, connected ? 1 : 0, inputs) }
 @_silgen_name("ac_guard_release") func ac_guard_release(_ holder: UnsafePointer<CChar>?, _ reason: UnsafePointer<CChar>)
 @_silgen_name("ac_guard_is_holding") func ac_guard_is_holding() -> Bool
 @_silgen_name("ac_guard_held") func ac_guard_held() -> UnsafeMutablePointer<CChar>?
@@ -258,12 +261,17 @@ func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs:
 @_silgen_name("ac_guard_direct_addresses") func ac_guard_direct_addresses() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_last_release") func ac_guard_last_release() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_owner_attached") func ac_guard_owner_attached()
-@_silgen_name("ac_guard_owner_lost") func ac_guard_owner_lost(_ sessionActive: Bool)
+@_silgen_name("ac_guard_owner_lost") private func ac_guard_owner_lost_c32(_ sessionActive: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_guard_owner_lost(_ sessionActive: Bool) { ac_guard_owner_lost_c32(sessionActive ? 1 : 0) }
 @_silgen_name("ac_guard_adopt_at_start") func ac_guard_adopt_at_start()
 @_silgen_name("ac_guard_text")
-func ac_guard_text(_ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+private func ac_guard_text_c32(_ connected: UInt32, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_guard_text(_ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { ac_guard_text_c32(connected ? 1 : 0, inputs) }
 
 
 @_silgen_name("ac_guard_login")
-private func ac_guard_login(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>,
-                            _ gateways: UnsafePointer<CChar>, _ port: UInt16, _ cisco: Bool, _ verify: Bool) -> UnsafeMutablePointer<CChar>?
+private func ac_guard_login_c32(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ gateways: UnsafePointer<CChar>, _ port: UInt32, _ cisco: UInt32, _ verify: UInt32) -> UnsafeMutablePointer<CChar>?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_guard_login(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ gateways: UnsafePointer<CChar>, _ port: UInt16, _ cisco: Bool, _ verify: Bool) -> UnsafeMutablePointer<CChar>? { ac_guard_login_c32(holder, physical, gateways, UInt32(port), cisco ? 1 : 0, verify ? 1 : 0) }

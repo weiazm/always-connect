@@ -28,8 +28,10 @@ fn gateway(host: *const c_char, port: u16) -> Option<Gateway> {
 extern "C" fn ac_login_cache_lookup(
     dir: *const c_char,
     host: *const c_char,
-    port: u16,
+    port: u32,
 ) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
     let peers = string_ptr(dir, |dir| {
         string_ptr(host, |host| checked_lookup(Path::new(dir), host, port).ok()).flatten()
     })
@@ -41,9 +43,11 @@ extern "C" fn ac_login_cache_lookup(
 extern "C" fn ac_login_cache_remember(
     dir: *const c_char,
     host: *const c_char,
-    port: u16,
+    port: u32,
     address: *const c_char,
 ) -> bool {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
     let result = string_ptr(dir, |dir| {
         string_ptr(host, |host| {
             string_ptr(address, |address| {
@@ -77,8 +81,10 @@ extern "C" fn ac_login_preparation_confirm_direct(preparation: *mut Preparation)
 extern "C" fn ac_login_preparation_begin(
     preparation: *mut Preparation,
     host: *const c_char,
-    port: u16,
+    port: u32,
 ) -> u64 {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
     let (Some(preparation), Some(gateway)) = (unsafe { preparation.as_mut() }, gateway(host, port))
     else {
         return 0;
@@ -90,8 +96,10 @@ extern "C" fn ac_login_preparation_begin(
 extern "C" fn ac_login_preparation_status(
     preparation: *const Preparation,
     host: *const c_char,
-    port: u16,
+    port: u32,
 ) -> i32 {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
     let (Some(preparation), Some(gateway)) = (unsafe { preparation.as_ref() }, gateway(host, port))
     else {
         return PreparationStatus::Idle as i32;
@@ -104,8 +112,10 @@ extern "C" fn ac_login_preparation_finish(
     preparation: *mut Preparation,
     request: u64,
     address: *const c_char,
-    certificate_rejected: bool,
+    certificate_rejected: u32,
 ) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let certificate_rejected = certificate_rejected != 0;
     if let Some(preparation) = unsafe { preparation.as_mut() } {
         let result = if certificate_rejected {
             Some(PreparedGateway::CertificateRejected)
@@ -119,7 +129,9 @@ extern "C" fn ac_login_preparation_finish(
 }
 
 #[no_mangle]
-extern "C" fn ac_login_preparation_transport_failure(preparation: *mut Preparation, request: u64, timed_out: bool) {
+extern "C" fn ac_login_preparation_transport_failure(preparation: *mut Preparation, request: u64, timed_out: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let timed_out = timed_out != 0;
     if let Some(preparation) = unsafe { preparation.as_mut() } {
         let reason = if timed_out { PreparedGateway::TimedOut } else { PreparedGateway::DnsFailed };
         preparation.finish(request, Some(reason), Instant::now());
@@ -130,9 +142,11 @@ extern "C" fn ac_login_preparation_transport_failure(preparation: *mut Preparati
 extern "C" fn ac_login_preparation_take_result_for_intent(
     preparation: *mut Preparation,
     host: *const c_char,
-    port: u16,
+    port: u32,
     certificate_rejected: *mut bool,
 ) -> *mut c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
     let result = unsafe { preparation.as_mut() }.and_then(|preparation| {
         preparation.take_for_intent(gateway(host, port).as_ref(), Instant::now())
     });

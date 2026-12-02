@@ -369,7 +369,9 @@ pub extern "C" fn ac_geodata_rule_count(name: *const libc::c_char, attribute: *c
 
 /// Newline-joined rule lines in, newline-joined entries out.
 #[no_mangle]
-pub extern "C" fn ac_geodata_expand(lines: *const libc::c_char, networks: bool) -> *mut libc::c_char {
+pub extern "C" fn ac_geodata_expand(lines: *const libc::c_char, networks: u32) -> *mut libc::c_char {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let networks = networks != 0;
     let lines = c_str(lines).unwrap_or_default();
     out(expand(lines.lines(), networks).join("\n"))
 }

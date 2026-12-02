@@ -72,7 +72,9 @@ final class DirectRoutes {
 }
 
 @_silgen_name("ac_routes_new")
-func ac_routes_new(_ journal: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool) -> OpaquePointer?
+private func ac_routes_new_c32(_ journal: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: UInt32) -> OpaquePointer?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_routes_new(_ journal: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool) -> OpaquePointer? { ac_routes_new_c32(journal, boot, noRoutes ? 1 : 0) }
 @_silgen_name("ac_routes_free")
 func ac_routes_free(_ r: OpaquePointer)
 @_silgen_name("ac_routes_add")
@@ -86,8 +88,9 @@ func ac_routes_remove_all(_ r: OpaquePointer)
 @_silgen_name("ac_routes_addresses")
 func ac_routes_addresses(_ r: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_routes_undo_at_start")
-func ac_routes_undo_at_start(_ journal: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>?,
-                             _ noRoutes: Bool) -> UnsafeMutablePointer<CChar>?
+private func ac_routes_undo_at_start_c32(_ journal: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>?, _ noRoutes: UInt32) -> UnsafeMutablePointer<CChar>?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_routes_undo_at_start(_ journal: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>?, _ noRoutes: Bool) -> UnsafeMutablePointer<CChar>? { ac_routes_undo_at_start_c32(journal, boot, noRoutes ? 1 : 0) }
 @_silgen_name("ac_routes_attached")
 func ac_routes_attached() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_routes_networks_to_route")
@@ -199,4 +202,6 @@ func ac_dhcp_dns(_ bytes: UnsafePointer<UInt8>?, _ count: Int) -> UnsafeMutableP
 @_silgen_name("SCDynamicStoreCopyDHCPInfo")
 private func ac_sc_copy_dhcp(_ store: OpaquePointer?, _ service: CFString?) -> Unmanaged<CFDictionary>?
 @_silgen_name("DHCPInfoGetOptionData")
-private func ac_sc_dhcp_option(_ info: CFDictionary, _ code: UInt8) -> Unmanaged<CFData>?
+private func ac_sc_dhcp_option_c32(_ info: CFDictionary, _ code: UInt32) -> Unmanaged<CFData>?
+/// A C function: pass the UInt8 widened to 32 bits, as C callers do (DESIGN.md §79.5).
+private func ac_sc_dhcp_option(_ info: CFDictionary, _ code: UInt8) -> Unmanaged<CFData>? { ac_sc_dhcp_option_c32(info, UInt32(code)) }

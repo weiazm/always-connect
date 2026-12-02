@@ -341,10 +341,14 @@ struct AcEngineHooks {
 func ac_oc_new(_ config: UnsafePointer<CChar>, _ hooks: UnsafePointer<AcEngineHooks>) -> OpaquePointer?
 @_silgen_name("ac_oc_free") func ac_oc_free(_ e: OpaquePointer)
 @_silgen_name("ac_oc_start") func ac_oc_start(_ e: OpaquePointer)
-@_silgen_name("ac_oc_stop") func ac_oc_stop(_ e: OpaquePointer, _ keepSession: Bool, _ notify: Bool)
+@_silgen_name("ac_oc_stop") private func ac_oc_stop_c32(_ e: OpaquePointer, _ keepSession: UInt32, _ notify: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_oc_stop(_ e: OpaquePointer, _ keepSession: Bool, _ notify: Bool) { ac_oc_stop_c32(e, keepSession ? 1 : 0, notify ? 1 : 0) }
 @_silgen_name("ac_oc_kill_child") func ac_oc_kill_child(_ e: OpaquePointer)
 @_silgen_name("ac_oc_update_direct_domains") func ac_oc_update_direct_domains(_ e: OpaquePointer, _ d: UnsafePointer<CChar>)
-@_silgen_name("ac_oc_update_drop_protection") func ac_oc_update_drop_protection(_ e: OpaquePointer, _ on: Bool)
+@_silgen_name("ac_oc_update_drop_protection") private func ac_oc_update_drop_protection_c32(_ e: OpaquePointer, _ on: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_oc_update_drop_protection(_ e: OpaquePointer, _ on: Bool) { ac_oc_update_drop_protection_c32(e, on ? 1 : 0) }
 @_silgen_name("ac_oc_set_egress_probe_with_peer")
 func ac_oc_set_egress_probe_with_peer(_ e: OpaquePointer, _ ctx: UnsafeMutableRawPointer?,
     _ probe: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<Int>?, UnsafeMutablePointer<UInt8>?, Int) -> UnsafeMutablePointer<UInt8>?)
@@ -369,15 +373,18 @@ func ac_egress_config_valid(_ json: UnsafePointer<CChar>) -> Bool
 func ac_oc_connections_json(_ e: OpaquePointer?, _ fallback: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_redact") func ac_oc_redact(_ line: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_run_script")
-func ac_oc_run_script(_ reason: UnsafePointer<CChar>, _ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>,
-                      _ noRoutes: Bool, _ testActive: Bool)
+private func ac_oc_run_script_c32(_ reason: UnsafePointer<CChar>, _ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ noRoutes: UInt32, _ testActive: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_oc_run_script(_ reason: UnsafePointer<CChar>, _ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ noRoutes: Bool, _ testActive: Bool) { ac_oc_run_script_c32(reason, script, support, noRoutes ? 1 : 0, testActive ? 1 : 0) }
 @_silgen_name("ac_oc_local_network_held") func ac_oc_local_network_held(_ support: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_oc_undo_journal_at_start")
-func ac_oc_undo_journal_at_start(_ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>,
-                                 _ boot: UnsafePointer<CChar>, _ testActive: Bool) -> UnsafeMutablePointer<CChar>?
+private func ac_oc_undo_journal_at_start_c32(_ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32) -> UnsafeMutablePointer<CChar>?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_oc_undo_journal_at_start(_ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) -> UnsafeMutablePointer<CChar>? { ac_oc_undo_journal_at_start_c32(script, support, boot, testActive ? 1 : 0) }
 @_silgen_name("ac_oc_restore_without_engine")
-func ac_oc_restore_without_engine(_ script: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>,
-                                  _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool)
+private func ac_oc_restore_without_engine_c32(_ script: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_oc_restore_without_engine(_ script: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) { ac_oc_restore_without_engine_c32(script, reason, support, boot, testActive ? 1 : 0) }
 
 /// macOS's root certificates as a PEM file for openconnect's --cafile
 /// (§27.3), refreshed once a day from the system keychain.

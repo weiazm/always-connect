@@ -528,3 +528,16 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
   - 账号页能改登录证书，改后分流照常连上。
 - [ ] L11（DESIGN §69.13）从 0.3.1 点「更新」装上 0.3.2：按一次指纹后后台服务自动换成新版，不用手动安装；连接页里经代理的网站显示走向「代理」和代理名，筛选「走代理」只剩这些。
 - [ ] L10（DESIGN §69.12）设置导航与分流卡：从面板点分流代理打开对应分段，键盘可操作总开关与代理开关。增删代理时数量即时变化，改登录证书后代理列表仍保留。连接中拨动总开关，取消时保持连接，确认后才重新连接。
+
+## N. Intel Mac（DESIGN §七十九，全部需 Intel 真机实测）
+
+给帮忙测试的 Intel Mac 使用者：每项做完记下 macOS 版本、机型年份和结果；出问题时在 App 的设置 → 诊断导出诊断包（只留本地，发给维护者前先看一眼没有账号密码）。
+随时可以恢复网络：面板「恢复网络」，或终端 `sudo /Applications/AlwaysConnect.app/Contents/Resources/reset-network.sh`。
+
+- [ ] N1 安装与选包：用 README 的一行命令安装，终端输出的包名是 `-macos-x86_64.zip`；`lipo -archs /Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect` 显示 x86_64；App 能打开、菜单栏出现图标。
+- [ ] N2 后台服务：App 里安装后台服务（管理员密码一次），面板不再提示安装；`/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect --version` 显示 GnuTLS 且有 DTLS（仅 macOS 15+）。
+- [ ] N3 经 Cisco（macOS 13+）：自动登录、手机确认、连上；断开 Wi-Fi 10 秒再连回，期间网页打不开（断线保护），恢复后自动重连；面板「断开」后立即恢复直连。
+- [ ] N4 自建连接（macOS 15+）：设置 → 分流打开自建连接，连上后分流直连的网站走本地网络、其余走 VPN；睡眠唤醒、换 Wi-Fi 后自动恢复。
+- [ ] N5 代理与出口闸门：加一个 SOCKS5 或 Hysteria2 代理规则，命中的网站经代理打开；开出口保护时受保护 App 的连接照常放行或拦截。
+- [ ] N6 更新与退出：之后有新版本时点「更新」装上 x86_64 新版并自动重连；退出 App 后网络直连、没有残留封网；开销与 Apple Silicon 同口径采样（`footprint`、`top -stats cpu,idlew`）无异常。
+

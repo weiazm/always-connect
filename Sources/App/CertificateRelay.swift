@@ -716,10 +716,13 @@ func ac_relay_stream_set_path(_ s: OpaquePointer, _ localIp: UnsafePointer<CChar
 private func ac_relay_handshake_uses_old_route(_ interfaces: UnsafePointer<CChar>, _ gateways: UnsafePointer<CChar>,
                                               _ newInterfaces: UnsafePointer<CChar>, _ newGateways: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_relay_stream_feed")
-func ac_relay_stream_feed(_ s: OpaquePointer, _ fromClient: Bool, _ data: UnsafePointer<UInt8>?, _ len: Int) -> Int32
+private func ac_relay_stream_feed_c32(_ s: OpaquePointer, _ fromClient: UInt32, _ data: UnsafePointer<UInt8>?, _ len: Int) -> Int32
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_relay_stream_feed(_ s: OpaquePointer, _ fromClient: Bool, _ data: UnsafePointer<UInt8>?, _ len: Int) -> Int32 { ac_relay_stream_feed_c32(s, fromClient ? 1 : 0, data, len) }
 @_silgen_name("ac_relay_stream_chunk")
-func ac_relay_stream_chunk(_ s: OpaquePointer, _ fromClient: Bool, _ index: Int,
-                           _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int
+private func ac_relay_stream_chunk_c32(_ s: OpaquePointer, _ fromClient: UInt32, _ index: Int, _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_relay_stream_chunk(_ s: OpaquePointer, _ fromClient: Bool, _ index: Int, _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int { ac_relay_stream_chunk_c32(s, fromClient ? 1 : 0, index, data) }
 @_silgen_name("ac_relay_datagram_flow") private func ac_relay_datagram_flow(_ s: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_relay_stream_close")
 func ac_relay_stream_close(_ s: OpaquePointer) -> UnsafeMutablePointer<CChar>?

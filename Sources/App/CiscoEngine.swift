@@ -292,7 +292,9 @@ func ac_cisco_disconnect(_ e: OpaquePointer)
 @_silgen_name("ac_cisco_protection_pending")
 func ac_cisco_protection_pending(_ e: OpaquePointer, _ request: UInt64) -> Bool
 @_silgen_name("ac_cisco_protection_reply")
-func ac_cisco_protection_reply(_ e: OpaquePointer, _ request: UInt64, _ applied: Bool)
+private func ac_cisco_protection_reply_c32(_ e: OpaquePointer, _ request: UInt64, _ applied: UInt32)
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+func ac_cisco_protection_reply(_ e: OpaquePointer, _ request: UInt64, _ applied: Bool) { ac_cisco_protection_reply_c32(e, request, applied ? 1 : 0) }
 @_silgen_name("ac_cisco_rearm")
 func ac_cisco_rearm(_ e: OpaquePointer)
 @_silgen_name("ac_cisco_retry_now")

@@ -9,7 +9,7 @@
   <a href="https://github.com/weiazm/always-connect/actions/workflows/ci.yml"><img src="https://github.com/weiazm/always-connect/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/weiazm/always-connect/releases/latest"><img src="https://img.shields.io/github/v/release/weiazm/always-connect?include_prereleases&label=release" alt="最新版本"></a>
   <img src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple" alt="macOS 13+">
-  <img src="https://img.shields.io/badge/Apple%20Silicon-native-black" alt="Apple Silicon">
+  <img src="https://img.shields.io/badge/Apple%20Silicon%20%7C%20Intel-native-black" alt="Apple Silicon | Intel">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"></a>
 </p>
 
@@ -161,7 +161,7 @@ curl -fsSL https://raw.githubusercontent.com/weiazm/always-connect/main/install.
 
 这是没有经过苹果公证的个人构建，用浏览器下载的 App 第一次打开会被系统拦下，提示「无法验证开发者」或「Apple 无法检查其是否包含恶意软件」。
 
-1. 从 [Releases](https://github.com/weiazm/always-connect/releases) 下载 `AlwaysConnect-版本号-macos-arm64.zip`，解压后把 `AlwaysConnect.app` 拖进「应用程序」。
+1. 从 [Releases](https://github.com/weiazm/always-connect/releases) 下载对应芯片的包：Apple 芯片（M 系列）选 `AlwaysConnect-版本号-macos-arm64.zip`，Intel 芯片选 `-macos-x86_64.zip`（「关于本机」里能看到芯片）。解压后把 `AlwaysConnect.app` 拖进「应用程序」。一行命令安装会自动选对。
 2. 双击打开一次，看到拦截提示后点「完成」或「取消」。
 3. 打开「系统设置 → 隐私与安全性」，拉到「安全性」，点 AlwaysConnect 旁边的 **仍要打开**，输入开机密码，再点「打开」。只需要做一次。
 
@@ -199,7 +199,7 @@ xattr -dr com.apple.quarantine /Applications/AlwaysConnect.app
 - 按网站分流只按网站和网段分，不按应用分。
 - 多用户 Mac 的后台服务归第一个连接它的登录用户；切换用户不会转交 VPN 控制权。其他用户需等原用户退出 App、后台服务空闲退出后再连接。
 - 这是个人构建，没有苹果开发者签名与公证：用浏览器下载需要手动解除一次系统拦截（用上面的一行命令安装则不需要），后台服务要用管理员密码安装。
-- 目前只在 Apple Silicon 上构建和测试过。
+- Apple 芯片与 Intel 芯片各有一份安装包。Intel 版在 CI 的 Intel 机器上构建和跑自动测试，真机实测还在进行（DESIGN §七十九）。
 - 单位 VPN 怎么用由单位说了算：使用前请确认单位允许这类第三方客户端，尤其是"按网站分流"这种自建连接方式；
   并遵守所在地的法律法规。详见 [使用须知与责任声明](RESPONSIBLE-USE.md)。
 - 发现安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 Issue；反馈问题前请先把服务器地址、账号、内网地址换成示例值。

@@ -171,7 +171,9 @@ private func ac_geodata_has_list(_ name: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_geodata_rule_count")
 private func ac_geodata_rule_count(_ name: UnsafePointer<CChar>, _ attribute: UnsafePointer<CChar>?) -> Int64
 @_silgen_name("ac_geodata_expand")
-private func ac_geodata_expand(_ lines: UnsafePointer<CChar>, _ networks: Bool) -> UnsafeMutablePointer<CChar>?
+private func ac_geodata_expand_c32(_ lines: UnsafePointer<CChar>, _ networks: UInt32) -> UnsafeMutablePointer<CChar>?
+/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
+private func ac_geodata_expand(_ lines: UnsafePointer<CChar>, _ networks: Bool) -> UnsafeMutablePointer<CChar>? { ac_geodata_expand_c32(lines, networks ? 1 : 0) }
 @_silgen_name("ac_geodata_split_networks")
 private func ac_geodata_split_networks(_ networks: UnsafePointer<CChar>, _ exceptions: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_string_free")

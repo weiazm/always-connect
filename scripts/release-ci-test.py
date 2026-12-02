@@ -60,11 +60,12 @@ class GateTests(unittest.TestCase):
             release.validate_ci([ci(), ci(id=2, conclusion="failure")], SHA)
         self.assertEqual(release.validate_ci([ci()], SHA), 1)
 
-    def test_both_required_jobs_must_pass(self):
+    def test_every_required_job_must_pass(self):
         good = [{"name": n, "conclusion": "success"}
-                for n in ("macos", "macos-harness", "macos-openconnect", "rust-linux")]
+                for n in ("macos", "macos-harness", "macos-openconnect", "macos-intel", "rust-linux")]
         release.validate_jobs(good)
-        for jobs in (good[:1], good[:3], good[:3] + [{"name": "rust-linux", "conclusion": "skipped"}]):
+        for jobs in (good[:1], good[:4], good[:4] + [{"name": "rust-linux", "conclusion": "skipped"}],
+                     good[:3] + good[4:], good[:3] + [{"name": "macos-intel", "conclusion": "skipped"}] + good[4:]):
             with self.assertRaises(ValueError):
                 release.validate_jobs(jobs)
 
@@ -139,7 +140,7 @@ class SameCodeTests(unittest.TestCase):
                 os.chdir(scratch)
                 Path("Sources/App").mkdir(parents=True)
                 Path("Sources/App/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.2.7"}))
-                jobs = [{"name": n, "conclusion": "success"} for n in ("rust-linux", "macos", "macos-harness", "macos-openconnect")]
+                jobs = [{"name": n, "conclusion": "success"} for n in ("rust-linux", "macos", "macos-harness", "macos-openconnect", "macos-intel")]
                 def remote(path, *args):
                     if path.endswith("/commits/v0.2.7"):
                         return {"sha": SHA}
@@ -179,6 +180,7 @@ class PublishTests(unittest.TestCase):
         folder = Path(".local-build")
         folder.mkdir()
         names = ["AlwaysConnect-0.2.7-macos-arm64.zip", "AlwaysConnect-0.2.7-macos-arm64.zip.sha256",
+                 "AlwaysConnect-0.2.7-macos-x86_64.zip", "AlwaysConnect-0.2.7-macos-x86_64.zip.sha256",
                  "AlwaysConnect-0.2.7-third-party-sources.tar.gz"]
         self.files = [folder / name for name in names]
         for file in self.files:
@@ -223,6 +225,16 @@ class PublishTests(unittest.TestCase):
         publish = next(i for i, c in enumerate(self.calls) if c[0] == "PATCH")
         self.assertLess(download, publish)
         self.assertFalse(self.draft["draft"])
+
+    def test_a_missing_architecture_never_uploads(self):
+        for name in ("AlwaysConnect-0.2.7-macos-x86_64.zip", "AlwaysConnect-0.2.7-macos-x86_64.zip.sha256"):
+            path = Path(".local-build") / name
+            kept = path.read_bytes()
+            path.unlink()
+            with self.assertRaises(ValueError):
+                self.publish()
+            path.write_bytes(kept)
+        self.assertFalse(any(c[:3] == ("gh", "release", "upload") for c in self.calls))
 
     def test_corrupt_download_never_publishes(self):
         self.corrupt = True
