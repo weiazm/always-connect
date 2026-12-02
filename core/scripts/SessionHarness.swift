@@ -300,6 +300,37 @@ struct SessionHarness {
             check(loads() == (NetworkGuard.shared.held?.inputs.tunnelIf.isEmpty == false ? 2 : 1), "strict hold precedes any connected Cisco rules")
             check(disconnect(session), "disconnect replied")
             assertReleased("cisco-disconnect")
+        case "own-disconnect-proxy-handover":
+            let signalLog = root.appendingPathComponent("signals")
+            setenv("FAKE_SIGNAL_LOG", signalLog.path, 1)
+            setenv("FAKE_STOP_DELAY", "2", 1)
+            let connected = SessionDriverClient.State.connected.rawValue
+            let disconnected = SessionDriverClient.State.disconnected.rawValue
+            func proxyRunning() -> Bool {
+                let text: String? = sync { reply in session.getSplitStatus(withReply: reply) }
+                return text?.contains("\"proxyOnly\":true") == true
+            }
+            let started: Bool? = sync { reply in
+                session.setProxyOnly(true) { running, _ in reply(running) }
+            }
+            check(started == true, "proxy-only runs before connecting")
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == connected }, "own connection takes over split DNS")
+            check(!proxyRunning(), "proxy-only handed its resources to the connection")
+            check(disconnect(session), "disconnect acknowledged")
+            check(waitFor(1) { FileManager.default.fileExists(atPath: signalLog.path) }, "child is still finishing logout")
+            check(status(session) == connected, "disconnect is not published while logout is running")
+            check(waitFor(12) { status(session) == disconnected }, "disconnect is published after cleanup")
+            check(!CLIOrchestrator.localNetworkHeld(), "the first disconnected state has no hold")
+            check(proxyRunning(), "the first disconnected state sees proxy-only ready")
+            let detail: String? = sync { reply in session.getStatus { _, detail in reply(detail) } }
+            check(detail == "", "normal disconnect carries no error detail")
+            let proxyLedger = CLIOrchestrator.defaultSupportDir.appendingPathComponent("proxy-routes")
+            try! "boot \(BootSession.id ?? "")\n198.19.128.0/17 127.0.0.1\n"
+                .write(to: proxyLedger, atomically: true, encoding: .utf8)
+            check(disconnect(session), "repeated disconnect acknowledged")
+            check(proxyRunning() && FileManager.default.fileExists(atPath: proxyLedger.path),
+                  "a repeated disconnect leaves the active proxy-only session and its route alone")
         case "protection-off":
             check(arm(session, 1), "Cisco hold armed")
             check(arm(session, 0), "kill switch set off")

@@ -61,10 +61,10 @@ enum NetworkNeighbors {
     }
 
     /// Reads the Mac's current state. Cheap enough for each panel open.
-    static func observe(oursActive: Bool, ciscoTunnel: Bool, splitOn: Bool, proxyOnlyRunning: Bool) -> Observation {
+    static func observe(oursActive: Bool, ciscoTunnel: Bool, splitOn: Bool, proxyOnlyManagesDNS: Bool) -> Observation {
         Observation(defaultInterface: defaultInterface(), oursActive: oursActive, ciscoTunnel: ciscoTunnel,
                     apps: runningClients(), systemProxy: systemProxy(),
-                    port53Busy: (oursActive || proxyOnlyRunning) ? false : port53Busy(), splitOn: splitOn)
+                    port53Busy: (oursActive || proxyOnlyManagesDNS) ? false : port53Busy(), splitOn: splitOn)
     }
 
     private static func runningClients() -> [String] {

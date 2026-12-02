@@ -34,7 +34,7 @@ pub const DNS_SERVICE: &str = "AlwaysConnect-Proxy";
 /// The same ledger as the split session's: only one of the two owns the
 /// proxied sites at a time.
 const ROUTES: &str = crate::oc_engine::PROXY_ROUTES;
-pub const PORT_BUSY: &str = "本机 53 端口被其他程序占用，只开代理暂时不能用";
+pub const PORT_BUSY: &str = "本机 DNS 端口 53 暂不可用，只开代理没能启动";
 pub const REDIRECT_FAILED: &str = "代理转发没能接通，走代理的网站暂时打不开（不会改走直连）";
 pub const DNS_FAILED: &str = "没能让系统经过本机的 DNS 转发，走代理的网站暂时可能直连；已停止只开代理";
 

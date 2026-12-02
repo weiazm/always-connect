@@ -300,10 +300,10 @@ final class CLIOrchestrator {
     }
 
     /// Release with no engine running (§20.4, §25.2).
-    static func restoreLocalNetworkWithoutEngine(reason: String) {
+    static func restoreLocalNetworkWithoutEngine(reason: String, proxyOnlyActive: Bool) {
         _ = NetworkGuard.shared
         ac_oc_restore_without_engine(reason, defaultSupportDir.path, BootSession.id ?? "",
-                                     TestSeam.isActive)
+                                     TestSeam.isActive ? 1 : 0, proxyOnlyActive ? 1 : 0)
     }
 
     static func shellQuoted(_ value: String) -> String {
@@ -368,9 +368,8 @@ private func ac_oc_undo_journal_at_start_c32(_ support: UnsafePointer<CChar>, _ 
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_oc_undo_journal_at_start(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) -> UnsafeMutablePointer<CChar>? { ac_oc_undo_journal_at_start_c32(support, boot, testActive ? 1 : 0) }
 @_silgen_name("ac_oc_restore_without_engine")
-private func ac_oc_restore_without_engine_c32(_ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32)
+private func ac_oc_restore_without_engine(_ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32, _ proxyOnlyActive: UInt32)
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-func ac_oc_restore_without_engine(_ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) { ac_oc_restore_without_engine_c32(reason, support, boot, testActive ? 1 : 0) }
 
 /// macOS's root certificates as a PEM file for openconnect's --cafile
 /// (§27.3), refreshed once a day from the system keychain.

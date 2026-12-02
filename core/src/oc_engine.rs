@@ -269,7 +269,7 @@ pub fn local_network_held(support: &Path) -> bool {
 /// Release with no engine running (§20.4, §25.2, §30.1): the gate, the
 /// split's routes of the session that left the set, and — only when an
 /// own session changed routes — the script's restore.
-pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, test_active: bool) {
+pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, test_active: bool, proxy_only_active: bool) {
     if let Some(g) = network_guard::shared() {
         g.release(None, reason);
     }
@@ -277,6 +277,8 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     if result != "none" {
         network_guard::log(&format!("route journal on release: {result}"));
     }
+    // A running proxy-only session owns this route and redirect now.
+    if proxy_only_active { return; }
     let proxied = direct_routes::undo_at_start(&support.join(PROXY_ROUTES), boot, test_active);
     if proxied != "none" {
         network_guard::log(&format!("proxy route on release: {proxied}"));
@@ -1213,6 +1215,12 @@ impl Shared {
     }
 
     fn report(&self, c: &Core, detail: &str) {
+        if c.stop_requested && c.last_terminal.is_none() {
+            // Disconnect is not externally complete until the child, DNS,
+            // tunnel routes and firewall have finished winding down.
+            self.publish(c);
+            return;
+        }
         let mut state = c.driver.state;
         if c.recovery_suspended() && !c.stop_requested && !c.finished {
             state = SessionStatus::Reconnecting;
@@ -1307,7 +1315,7 @@ impl Shared {
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ForceKill);
         c.driver.on_manual_disconnect();
-        self.report(c, "manual disconnect");
+        self.publish(c);
         // Flag file first: the script's disconnect path reads it.
         self.install_manual_flag(c);
         if c.child_alive() {
@@ -1558,10 +1566,12 @@ impl Shared {
         self.restore_tunnel_routes(c);
     }
 
-    fn restore_tunnel_routes(&self, c: &Core) {
-        if !crate::route_owner::restore_tunnel(&c.support(), &c.config.boot_session, c.config.no_routes || c.config.test_active) {
+    fn restore_tunnel_routes(&self, c: &Core) -> bool {
+        let restored = crate::route_owner::restore_tunnel(&c.support(), &c.config.boot_session, c.config.no_routes || c.config.test_active);
+        if !restored {
             network_guard::log("CLIOrchestrator: tunnel route cleanup remains pending");
         }
+        restored
     }
 
     /// The direct networks (the App's list, the local network, the
@@ -2664,7 +2674,7 @@ impl Shared {
         self.stop_split(c);
         // Idempotent restore (a child stopped between retries never ran
         // the script's manual path).
-        self.restore_tunnel_routes(c);
+        let restored = self.restore_tunnel_routes(c);
         self.guard.release(Some(&self.holder), network_guard::reason::USER);
         // Disconnected means the local network works: nothing dead in front
         // of DNS or the default route (§81).
@@ -2672,7 +2682,12 @@ impl Shared {
         c.last_pf = None;
         c.pf_needs_load = false;
         self.remove_manual_flag(c);
-        self.finish_terminal(c, Terminal::StoppedManual, "manual disconnect");
+        let detail = if restored && !self.guard.is_holding() {
+            ""
+        } else {
+            "本地网络恢复未确认，可点「恢复网络」"
+        };
+        self.finish_terminal(c, Terminal::StoppedManual, detail);
         for _ in 0..std::mem::take(&mut c.pending_stop_notices) {
             (self.hooks.stopped)();
         }

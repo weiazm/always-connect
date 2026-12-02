@@ -1919,11 +1919,11 @@ pub extern "C" fn ac_oc_undo_journal_at_start(support: *const c_char, boot: *con
 }
 #[no_mangle]
 pub extern "C" fn ac_oc_restore_without_engine(reason: *const c_char, support: *const c_char,
-                                                   boot: *const c_char, test_active: u32) {
+                                                   boot: *const c_char, test_active: u32, proxy_only_active: u32) {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let test_active = test_active != 0;
     if let (Some(reason), Some(dir)) = (c_str(reason), c_str(support)) {
-        oc_engine::restore_without_engine(&reason, std::path::Path::new(&dir), c_str(boot).as_deref(), test_active);
+        oc_engine::restore_without_engine(&reason, std::path::Path::new(&dir), c_str(boot).as_deref(), test_active, proxy_only_active != 0);
     }
 }
 

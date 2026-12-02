@@ -252,6 +252,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     private var egressJSON = ""
     private var egressConfigured = false
     private var lastStateCode = 0
+    private var terminalDetail: String?
     private var lastDetail = ""
     /// Last terminal reason code + drop-episode retries, for
     /// getSessionInfo (DESIGN.md §十九): 0 = none/ongoing,
@@ -402,6 +403,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let ciscoActive = !KillSwitch.shared.isOff
         let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive, ciscoActive: ciscoActive)
         if run, proxyOnly == nil {
+            guard !CLIOrchestrator.localNetworkHeld() else {
+                proxyOnlyError = "本地网络恢复未确认，可点「恢复网络」"
+                return
+            }
             let (session, error) = ProxyOnlySession.start(rules: directRuleText,
                                                           egressJSON: egress.isActive && !egressJSON.isEmpty ? egressJSON : nil)
             proxyOnly = session
@@ -617,12 +622,17 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"
         Self.trimLog()
         let engine = CLIOrchestrator(config: config)
+        terminalDetail = nil
         engine.onState = { [weak self, weak engine] state, detail in
             guard let self, let engine else { return }
             let retries = engine.episodeRetries
             Self.log("state=\(state.rawValue) \(detail)")
             self.queue.async {
                 guard self.engine === engine else { return }
+                if state == .disconnected {
+                    self.terminalDetail = detail
+                    return
+                }
                 self.lastStateCode = state.rawValue
                 self.lastDetail = detail
                 self.lastRetryCount = retries
@@ -649,13 +659,17 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 case .approvalDeclined: self.lastReasonCode = 5
                 }
                 self.lastRetryCount = retries
-                // Terminal state is already reflected by the last pushed
-                // state + detail; the App maps authFailure to its error row.
+                var detail = self.terminalDetail ?? ""
+                self.terminalDetail = nil
                 if reason == .authFailure || reason == .approvalDeclined, let error {
-                    self.push(state: self.lastStateCode, detail: error)
+                    detail = error
                 }
-                // The proxies come back to the proxy-only session (§69.20).
+                // The App reads proxy status in response to disconnected.
+                // Hand back the DNS listener and redirect before publishing it.
                 self.reconcileProxyOnly()
+                self.lastStateCode = SessionDriverClient.State.disconnected.rawValue
+                self.lastDetail = detail
+                self.push(state: self.lastStateCode, detail: detail)
             }
         }
         self.engine = engine
@@ -710,7 +724,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             activeParameters = nil
             // No engine running: a Cisco session, or a service
             // restarted under a held set (DESIGN.md §20.4, §二十一).
-            CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: reason)
+            CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: reason, proxyOnlyActive: proxyOnly != nil)
+            reconcileProxyOnly()
         }
     }
 
@@ -758,7 +773,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 // Switched off with no engine to ask: a set a restarted
                 // service adopted or a refused login left (§30.1) goes
                 // now, as the switch promises.
-                CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: NetworkGuard.Reason.user)
+                CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: NetworkGuard.Reason.user,
+                                                                 proxyOnlyActive: self.proxyOnly != nil)
+                self.reconcileProxyOnly()
             }
             reply(true)
         }

@@ -277,10 +277,11 @@ struct PanelView: View {
             let active = manager.state != .disconnected
             let cisco = manager.usesCisco
             let split = manager.ownConnection
-            let proxyOnly = manager.proxyOnlyRunning
+            let proxyOnlyManagesDNS = manager.proxyOnlyRunning || manager.proxyOnlyWanted
             DispatchQueue.global(qos: .userInitiated).async {
                 let found = NetworkNeighbors.notices(NetworkNeighbors.observe(
-                    oursActive: active && !cisco, ciscoTunnel: active && cisco, splitOn: split, proxyOnlyRunning: proxyOnly))
+                    oursActive: active && !cisco, ciscoTunnel: active && cisco, splitOn: split,
+                    proxyOnlyManagesDNS: proxyOnlyManagesDNS))
                 DispatchQueue.main.async { neighbors = found }
             }
         }
