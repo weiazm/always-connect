@@ -81,7 +81,12 @@ final class CLIOrchestrator {
         var onState: ((SessionDriverClient.State, String) -> Void)?
         var onTerminal: ((TerminalReason) -> Void)?
         var completions: [() -> Void] = []
+        var stopRequested = false
     }
+
+    /// A stop was asked for (the user's disconnect, a replacement). The
+    /// engine may still be taking its routes and firewall back.
+    var stopRequested: Bool { box.lock.lock(); defer { box.lock.unlock() }; return box.stopRequested }
 
     private let box = Box()
     private var networkChanges: PhysicalNetworkChanges?
@@ -188,9 +193,10 @@ final class CLIOrchestrator {
     func stop(keepSession: Bool = false, completion: (() -> Void)? = nil) {
         networkChanges?.cancel()
         networkChanges = nil
-        if let completion {
-            box.lock.lock(); box.completions.append(completion); box.lock.unlock()
-        }
+        box.lock.lock()
+        box.stopRequested = true
+        if let completion { box.completions.append(completion) }
+        box.lock.unlock()
         ac_oc_stop(handle, keepSession, completion != nil)
     }
 

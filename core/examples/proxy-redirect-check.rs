@@ -143,8 +143,9 @@ mod macos {
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         let guard = Guard::new(Settings { support_dir: work.clone(), boot: Some("check".into()), grace: Duration::from_secs(120), pfctl: Some("/sbin/pfctl".into()) });
         let routes = DirectRoutes::new(work.join("proxy-routes"), "check".into(), false);
-        let result = check(&guard, &routes, &work);
+        let result = check(&guard, &routes, &work).and_then(|()| stranded(&work));
         stage("cleanup");
+        let _ = command("/sbin/route", &["-n", "delete", "-host", STRANDED]);
         // Always taken out, also after a failure.
         let pf = guard.proxy_redirect(None);
         let route = routes.remove_all();
@@ -156,6 +157,7 @@ mod macos {
         if !route { return Err("route removal not confirmed".into()); }
         if left.contains("rdr") { return Err(format!("anchor still has rules: {left}")); }
         if table.lines().any(|l| l.starts_with("198.19.128/17") || l.starts_with("203.0.113/24")) { return Err("route still present".into()); }
+        if table.lines().any(|l| l.split_whitespace().next() == Some(STRANDED)) { return Err("stranded fixture route still present".into()); }
         Ok(())
     }
 
@@ -192,6 +194,44 @@ mod macos {
 
     /// TEST-NET-3: never a real destination, safe to route on the runner.
     const NETWORK: &str = "203.0.113.0/24";
+    /// TEST-NET-2 host left on a TEST-NET-1 next hop: a route stranded by a
+    /// previous network (§80), on the runner's real physical interface.
+    const STRANDED: &str = "198.51.100.200";
+
+    /// The kernel's own echo and flags for a route a previous process left
+    /// on a next hop that is on no attached network: an exclusive add is
+    /// refused, the route is taken over (moved to the live router, read
+    /// back) and leaves with the session.
+    fn stranded(work: &std::path::Path) -> Result<(), String> {
+        stage("stranded route takeover");
+        let default = command("/sbin/route", &["-n", "get", "default"]);
+        let field = |name: &str| default.lines().find_map(|l| l.trim().strip_prefix(name).map(|v| v.trim().to_owned()));
+        let (Some(gateway), Some(interface)) = (field("gateway:"), field("interface:")) else {
+            println!("no default route on this runner; stranded check skipped"); return Ok(());
+        };
+        if !interface.starts_with("en") || gateway.parse::<std::net::Ipv4Addr>().is_err() {
+            println!("default route {gateway} on {interface} is not a physical IPv4 router; stranded check skipped"); return Ok(());
+        }
+        let leftover = command("/sbin/route", &["-n", "add", "-host", STRANDED, "192.0.2.77"]);
+        let table = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
+        let row = table.lines().find(|l| l.split_whitespace().next() == Some(STRANDED)).unwrap_or_default().to_owned();
+        if !row.contains("192.0.2.77") || !row.contains(&interface) {
+            return Err(format!("could not create the stranded fixture: {leftover} / {row}"));
+        }
+        let session = DirectRoutes::new(work.join("stranded-routes"), "check".into(), false);
+        if !session.add(&[STRANDED.to_owned()], &gateway) || session.addresses() != [STRANDED] {
+            return Err(format!("stranded route was not taken over: {}", command("/usr/sbin/netstat", &["-rn", "-f", "inet"])
+                .lines().find(|l| l.split_whitespace().next() == Some(STRANDED)).unwrap_or("absent")));
+        }
+        let moved = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
+        if !moved.lines().any(|l| l.split_whitespace().next() == Some(STRANDED) && l.contains(gateway.as_str())) {
+            return Err("taken-over route does not use the live router".into());
+        }
+        if !session.remove_all() { return Err("taken-over route removal not confirmed".into()); }
+        let after = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
+        if after.lines().any(|l| l.split_whitespace().next() == Some(STRANDED)) { return Err("taken-over route left behind".into()); }
+        Ok(())
+    }
 
     fn check(guard: &Guard, routes: &DirectRoutes, work: &std::path::Path) -> Result<(), String> {
         let site = echo_site().map_err(|e| e.to_string())?;

@@ -13,7 +13,13 @@ pub struct Expected {
     pub physical: String, pub gateway: Option<String>, pub vpn_gateways: Vec<String>,
     pub dns: Vec<String>, pub split: bool, pub protection: bool,
     pub rules: Option<String>, pub proxy_rules: Option<String>, pub direct: Vec<String>, pub routes: Vec<String>,
+    /// Firewall problems only; direct-route problems are `route_error`
+    /// and belong to the route item (§80).
     pub error: Option<String>, pub epoch: u64,
+    pub route_error: Option<String>,
+    /// The networks the Mac sits on, to recognise a route stranded on a
+    /// previous network's next hop.
+    pub attached: Vec<(u32, u32)>,
     /// The physical network's own DNS servers, for the active probe.
     pub local_dns: Vec<String>,
 }
@@ -172,20 +178,25 @@ fn route_check(output: &Output, expected: &Expected) -> Item {
     };
     if expected.routes.is_empty() { return item(name, true, "当前没有需要核对的直连路由"); }
     let Some(gateway) = expected.gateway.as_deref() else { return item(name, false, "当前物理网关尚未确认"); };
-    let mut counts = [0; 5];
+    let mut counts = [0; 6];
     for entry in &expected.routes {
         let index = match table.path(entry, gateway, Some(&expected.physical)) {
             Path::Matches => continue,
+            // Left on a previous network's next hop: the service takes it
+            // over at its next attempt (§80).
+            _ if table.stranded(entry, &expected.attached) => 5,
             Path::Missing => 0, Path::Gateway => 1, Path::Interface => 2,
             Path::Unusable => 3, Path::Unknown => 4,
         };
         counts[index] += 1;
     }
     let mut detail = format!("已核对 {} 条直连路由", expected.routes.len());
-    for (label, count) in ["缺少路由", "下一跳网关不符", "网卡不符", "路由不可用", "归属未确认"].into_iter().zip(counts) {
+    for (label, count) in ["缺少路由", "下一跳网关不符", "网卡不符", "路由不可用", "归属未确认", "仍指向之前网络的网关，下次重试时接管"].into_iter().zip(counts) {
         if count != 0 { detail.push_str(&format!("，{count} 条{label}")); }
     }
-    item(name, counts.iter().all(|&n| n == 0), &detail)
+    let healthy = counts.iter().all(|&n| n == 0);
+    if let Some(error) = expected.route_error.as_deref().filter(|_| !healthy) { detail.push_str(&format!("；后台服务：{error}")); }
+    item(name, healthy, &detail)
 }
 
 // Only attest to unambiguous local states. Floating, NAT and unfamiliar
@@ -397,7 +408,7 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         let config_detail = if !pf.ok { "未能读取实际防火墙规则" }
             else if actual_rules.is_none() { "实际规则中的地址表未能核对" }
             else if !configured { "实际加载的规则与当前策略不一致" }
-            else if expected.error.is_some() { "后台服务报告规则或路由操作未完成" }
+            else if expected.error.is_some() { "后台服务报告防火墙规则操作未完成" }
             else if !enabled { "规则内容匹配，防火墙启用状态未确认" }
             else if !reachable { "规则内容匹配，但系统调用链未确认" }
             else { "已核对实际加载的规则及系统调用链" };
@@ -484,7 +495,7 @@ mod tests {
     use super::*;
     fn expected() -> Expected {
         let rules = crate::pf::generate(&crate::pf::PfInput { tunnel_if:"utun5".into(), physical_if:"en0".into(), gateway_ips:vec!["203.0.113.1".into()], allow_networks:vec!["192.168.0.0/16".into()], allow_direct_egress:false, allow_dns:false, dns_servers:vec!["192.168.1.1".into()],tunnel_dns_servers:vec!["10.1.1.1".into()],direct_table:true,strict_dns:false,block_direct:false }).unwrap();
-        Expected { tunnel:Some("utun5".into()),dns_interface:Some("utun5".into()),physical:"en0".into(),gateway:Some("192.168.1.1".into()),vpn_gateways:vec!["203.0.113.1".into()],dns:vec!["10.1.1.1".into()],split:true,protection:true,rules:Some(rules),proxy_rules:None,direct:vec!["198.51.100.9".into()],routes:vec!["198.51.100.9".into()],error:None,epoch:1,local_dns:vec![] }
+        Expected { route_error:None,attached:vec![(0xC0A8_0100,0xC0A8_01FF)],tunnel:Some("utun5".into()),dns_interface:Some("utun5".into()),physical:"en0".into(),gateway:Some("192.168.1.1".into()),vpn_gateways:vec!["203.0.113.1".into()],dns:vec!["10.1.1.1".into()],split:true,protection:true,rules:Some(rules),proxy_rules:None,direct:vec!["198.51.100.9".into()],routes:vec!["198.51.100.9".into()],error:None,epoch:1,local_dns:vec![] }
     }
     fn fixture(e:&Expected, path:&str,args:&[String]) -> Output {
         let text = if args==["-s","rules"] {"anchor \"com.apple/*\" all".into()}
@@ -633,6 +644,13 @@ mod tests {
         assert!(!proof.passed && proof.detail.contains("1 条下一跳网关不符") && proof.detail.contains("1 条网卡不符")
                 && proof.detail.contains("1 条缺少路由") && !proof.detail.contains("203.0.113"));
         assert!(route_check(&Output::default(), &e).detail.contains("未能完整读取"));
+        // A route left on a previous network's next hop is named as such,
+        // with the service's own words; it is still a failure.
+        e.routes = vec!["203.0.113.4".into()];
+        e.route_error = Some("部分直连路由安装失败".into());
+        let stranded = Output { ok: true, text: "Destination Gateway Flags Netif Expire\n203.0.113.4 192.0.2.1 UGHS en0\n".into() };
+        let proof = route_check(&stranded, &e);
+        assert!(!proof.passed && proof.detail.contains("1 条仍指向之前网络的网关") && proof.detail.contains("后台服务：部分直连路由安装失败"));
     }
 
     #[test]
