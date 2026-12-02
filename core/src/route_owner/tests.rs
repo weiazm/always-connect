@@ -204,14 +204,19 @@ fn connects_moves_and_restores_in_order_including_configd_default() {
     );
     let path = Physical::parse("en1", "198.51.100.1").unwrap();
     fake.state.borrow_mut().physical = Some(path.clone());
+    // During wake, configd can reinstate the physical default even with
+    // the original tunnel still alive. The subsequent hook must repair it.
+    fake.put("default", None, "198.51.100.1", "UGScg", "en1");
     let owner = fixture.owner(&fake);
     owner
         .reconcile(Desired::Follow {
             tunnel: None,
             path: Some(path),
+            require_tunnel: true,
         })
         .unwrap();
     assert_eq!(fake.row("203.0.113.5", None).unwrap().0, "198.51.100.1");
+    assert_eq!(fake.row("default", None).unwrap().2, "utun7");
 
     // configd can install this form after the hook publishes OverridePrimary.
     fake.put("default", None, "198.51.100.44", "UGScg", "utun7");
@@ -247,7 +252,8 @@ fn reconnects_after_drop_on_a_new_network_and_rejects_a_late_hook() {
         .owner(&fake)
         .reconcile(Desired::Follow {
             tunnel: Some("utun7".into()),
-            path: None
+            path: None,
+            require_tunnel: false,
         })
         .unwrap()
         .is_none());

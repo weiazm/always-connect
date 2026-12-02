@@ -430,9 +430,17 @@ impl<K: Kernel> RouteOwner<'_, K> {
                 }
                 Ok(None)
             }
-            Desired::Follow { tunnel, path } => {
+            Desired::Follow {
+                tunnel,
+                path,
+                require_tunnel,
+            } => {
                 let Some(mut session) = saved else {
-                    return Ok(None);
+                    return if require_tunnel {
+                        Err(invalid())
+                    } else {
+                        Ok(None)
+                    };
                 };
                 if tunnel.as_ref().is_some_and(|name| {
                     session
@@ -448,6 +456,15 @@ impl<K: Kernel> RouteOwner<'_, K> {
                     return Ok(None);
                 };
                 self.pin_gateway(&mut session, &path)?;
+                if session
+                    .tunnel
+                    .as_ref()
+                    .is_some_and(|tunnel| self.kernel.identities(tunnel) == Identity::Matches)
+                {
+                    self.install_defaults(&session)?;
+                } else if require_tunnel {
+                    return Err(invalid());
+                }
                 Ok(Some(path))
             }
             Desired::Connect { tunnel, gateway } => {
@@ -724,6 +741,7 @@ enum Desired {
     Follow {
         tunnel: Option<String>,
         path: Option<Physical>,
+        require_tunnel: bool,
     },
     Restore,
 }
@@ -841,9 +859,18 @@ pub(crate) fn held(dir: &Path) -> bool {
     }
 }
 
-pub(crate) fn follow(dir: &Path, boot: &str, interface: &str, gateway: &str) -> bool {
-    if boot.is_empty() || !held(dir) {
-        return true;
+pub(crate) fn follow(
+    dir: &Path,
+    boot: &str,
+    interface: &str,
+    gateway: &str,
+    require_tunnel: bool,
+) -> bool {
+    if boot.is_empty() {
+        return false;
+    }
+    if !held(dir) {
+        return !require_tunnel;
     }
     let Some(path) = Physical::parse(interface, gateway) else {
         return false;
@@ -857,6 +884,7 @@ pub(crate) fn follow(dir: &Path, boot: &str, interface: &str, gateway: &str) -> 
         .reconcile(Desired::Follow {
             tunnel: None,
             path: Some(path),
+            require_tunnel,
         })
         .is_ok()
 }
@@ -942,6 +970,7 @@ pub(crate) fn command(dir: &Path, boot: &str, action: &str, args: &str) -> Optio
         ("follow", [name]) if is_tunnel(name) => Desired::Follow {
             tunnel: Some((*name).into()),
             path: None,
+            require_tunnel: false,
         },
         ("restore", []) => Desired::Restore,
         ("recover", []) => {

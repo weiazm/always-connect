@@ -1675,7 +1675,7 @@ impl Shared {
 
     fn follow_gateway(&self, c: &Core, gateway: &str, interface: &str) -> bool {
         c.config.no_routes || c.config.test_active
-            || crate::route_owner::follow(&c.support(), &c.config.boot_session, interface, gateway)
+            || crate::route_owner::follow(&c.support(), &c.config.boot_session, interface, gateway, false)
     }
 
     /// When the Mac's physical network changes, the session follows it,
@@ -2377,6 +2377,13 @@ impl Shared {
                     c.tunnel_dns = dns.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
                 }
                 self.remember_tunnel(c);
+                if !self.confirm_routes(c) {
+                    c.tunnel_if = None;
+                    self.require_login_hold(c);
+                    self.update_forwarder(c);
+                    self.report(c, "隧道已重连，正在核对路由；断线保护保持");
+                    return;
+                }
                 self.update_forwarder(c);
                 if let Some((_, gateways)) = c.last_pf.clone() {
                     let allow = c.last_allow_direct_egress;
@@ -2693,10 +2700,18 @@ impl Shared {
             return false;
         }
         if c.tunnel_if.as_ref() == Some(&lease.name) { return false; }
+        if !self.confirm_routes(c) { return false; }
         c.tunnel_if = Some(lease.name.clone());
         if c.last_error.as_deref()==Some(TUNNEL_RECONFIRM_ERROR) { c.last_error=None; }
         self.update_forwarder(c);
         true
+    }
+
+    fn confirm_routes(&self, c: &Core) -> bool {
+        c.config.no_routes || c.config.test_active || c.physical_gateway.as_ref()
+            .is_some_and(|gateway| crate::route_owner::follow(
+                &c.support(), &c.config.boot_session, &c.config.physical_if, gateway, true,
+            ))
     }
 
     /// Use the existing network watcher and fallback, never a packet or DNS
