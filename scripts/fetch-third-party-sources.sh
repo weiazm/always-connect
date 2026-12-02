@@ -29,6 +29,18 @@ for c in "$ROOT/.local-build/AlwaysConnect.app/Contents/Resources/openconnect/SO
 done
 [ -n "$LIST" ] && [ -f "$LIST" ] || { echo "no SOURCES file (build the App first or pass one)" >&2; exit 2; }
 
+# ALWAYSCONNECT_SOURCES_CACHE: a folder with an earlier release's archives
+# (the release workflow unpacks the previous Release's source archive
+# there). Used only when the upstream download fails, and only for a file
+# whose SHA-256 the list gives and the copy matches: v0.6.8's release found
+# the openconnect host unresolvable (its DNSSEC signatures had expired).
+from_cache() { # file sha256
+    local copy
+    copy=${ALWAYSCONNECT_SOURCES_CACHE:-}/$(basename "$1")
+    [ -n "${ALWAYSCONNECT_SOURCES_CACHE:-}" ] && [ "$2" != "-" ] && [ -f "$copy" ] || return 1
+    [ "$(shasum -a 256 "$copy" | cut -d' ' -f1)" = "$2" ] || return 1
+    cp "$copy" "$1" && echo "   $(basename "$1"): upstream download failed, used the earlier release's identical copy"
+}
 get() { curl -fsSL --retry 2 --connect-timeout 20 --max-time "${FETCH_MAX_TIME:-900}" -o "$2.part" "$1" && mv "$2.part" "$2"; }
 mkdir -p "$OUT"
 cp "$LIST" "$OUT/SOURCES"
@@ -44,6 +56,7 @@ while read -r formula version url sum; do
         # back to the main GNU server.
         get "$url" "$file" || { case "$url" in *ftpmirror.gnu.org/*)
             get "https://ftp.gnu.org/gnu/${url#*ftpmirror.gnu.org/}" "$file";; *) false;; esac; } ||
+            from_cache "$file" "$sum" ||
             { echo "!! $formula $version: download failed ($url)" >&2; bad=1; continue; }
     fi
     if [ "$sum" != "-" ] && [ "$(shasum -a 256 "$file" | cut -d' ' -f1)" != "$sum" ]; then
@@ -55,6 +68,7 @@ done < "$LIST"
 # Homebrew patches applied on top, if any (listed as "#  patch" lines).
 grep '^#  patch' "$LIST" | while read -r _ _ formula url sum; do
     [ "$url" = inline ] && { echo "note: $formula has an inline Homebrew patch, see its formula" ; continue; }
-    get "$url" "$OUT/$formula-$(basename "${url%%\?*}")" && echo "ok patch $formula $(basename "$url")"
+    patch="$OUT/$formula-$(basename "${url%%\?*}")"
+    { get "$url" "$patch" || from_cache "$patch" "$sum"; } && echo "ok patch $formula $(basename "$url")"
 done || true
 exit $bad
