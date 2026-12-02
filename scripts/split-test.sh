@@ -40,8 +40,8 @@ if [ "${1:-}" = "--after-disconnect" ]; then
     echo "== after 断开: nothing of the session may be left"
     check "no openconnect of ours" "$([ -z "$(oc)" ] && echo yes || echo no)"
     check "forwarder no longer listens on 127.0.0.1:53" "$(lsof -nP -iUDP@127.0.0.1:53 2>/dev/null | grep -q . && echo no || echo yes)"
-    check "route journal undone" "$([ -e "$SUPPORT/route-state" ] && echo no || echo yes)"
-    check "direct-route journal undone" "$([ -e "$SUPPORT/direct-routes" ] && echo no || echo yes)"
+    check "route ledger undone" "$([ -e "$SUPPORT/route-ledger" ] && echo no || echo yes)"
+    check "legacy route journals gone" "$([ -e "$SUPPORT/route-state" ] || [ -e "$SUPPORT/direct-routes" ] && echo no || echo yes)"
     KEYS=$(printf 'list State:/Network/Service/utun[0-9]*/.*\nquit\n' | scutil | grep -c subKey || true)
     check "no tunnel DNS entries left ($KEYS)" "$([ "$KEYS" = 0 ] && echo yes || echo no)"
     check "default route on the physical interface" "$(case "$(ifc default)" in en*) echo yes;; *) echo no;; esac)"

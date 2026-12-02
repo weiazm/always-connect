@@ -1202,8 +1202,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// totals (§69.18).
     private var lastSplitRead = Date.distantPast
 
+    private var canReadSplitActivity: Bool {
+        (!usesCisco && state == .connected) || proxyOnlyRunning || (state == .disconnected && proxyOnlyWanted)
+    }
+
     func refreshSplitActivity(then done: (() -> Void)? = nil) {
-        guard (!usesCisco && state == .connected) || proxyOnlyRunning else {
+        guard canReadSplitActivity else {
             splitActivity = nil; proxyBytes = nil; splitWarning = nil; dnsNotice = nil; done?(); return
         }
         // A visible panel already reads this status for its speed card.
@@ -1233,8 +1237,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 proxy.getSplitStatus { text in
                     DispatchQueue.main.async {
                         defer { finish() }
-                        guard !finished, self.connectedSince == sessionStarted,
-                              (self.state == .connected && !self.usesCisco) || self.proxyOnlyRunning else { return }
+                        guard !finished, self.connectedSince == sessionStarted, self.canReadSplitActivity else { return }
                         finished = true
                         struct Status: Decodable {
                             var splitHits: [String]; var splitAddresses: Int
@@ -1249,8 +1252,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                             ProxyHealth.shared.merge(rows, routes: ProfileStore.loadAppSettings().activeProxyRoutes)
                         }
                         self.splitActivity = status?.splitRunning == true ? (status!.splitHits, status!.splitAddresses) : nil
-                        if let status, self.state == .disconnected {
-                            let running = status.proxyOnly == true
+                        if let running = status?.proxyOnly, self.state == .disconnected {
+                            if running { self.proxyOnlyError = nil }
                             if self.proxyOnlyRunning != running {
                                 self.proxyOnlyRunning = running
                                 self.updateEgressMonitoring()

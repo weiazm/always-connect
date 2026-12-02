@@ -332,11 +332,8 @@ jobs:
           "$SCRIPT" attempt-reconnect
           "$SCRIPT" bogus-reason
       - name: Test vpnc-script route plan (stubbed system commands)
-        # Routes ON, but route/ifconfig/scutil are PATH stubs that only
-        # log (DESIGN.md §20.4): fresh connect, held drop, reconnect on
-        # a new utun with no default route, manual restore, idempotent
-        # second restore, configd-installed default kept, no-gateway
-        # failure without the hook. Plan only; effect is Mac proof B1/B2.
+        # Stub the installed service, ifconfig and scutil. Check the hook
+        # delegates before publishing DNS or reporting the tunnel as ready.
         run: |
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           test -n "$HELPER"
@@ -406,6 +403,19 @@ jobs:
       - name: Rust tests (macOS, default features)
         working-directory: core
         run: cargo test
+      - name: Unified route owner against the runner's IPv4 route table
+        timeout-minutes: 2
+        working-directory: core
+        run: |
+          test_bin=$(cargo test --lib --no-run --message-format=json | python3 -c '
+          import json, sys
+          for line in sys.stdin:
+              item = json.loads(line)
+              if item.get("executable") and item.get("profile", {}).get("test"):
+                  print(item["executable"])
+          ')
+          test -x "$test_bin"
+          sudo env GITHUB_ACTIONS=true "$test_bin" route_owner::tests::runner_real_route_owner --exact --ignored
       - name: Proxied sites through real pf (route, rdr, original address; DESIGN §69)
         timeout-minutes: 5
         # Root on the runner: the loopback route, the pf redirect and the

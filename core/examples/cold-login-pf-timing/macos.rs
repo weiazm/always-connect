@@ -262,6 +262,7 @@ fn no_product_owner(support: &Path) -> Result<()> {
         "guard.json",
         "guard.json.tmp",
         "pf-state.json",
+        "route-ledger",
         "route-state",
         "direct-routes",
         "dns-state",

@@ -37,7 +37,13 @@ fi
 # orphaned sleep would keep the caller's output pipe open.
 sleep "${FAKE_UP_SECONDS:-1}" &
 up=$!
-trap 'kill $up 2>/dev/null; [ -n "${FAKE_SIGNAL_LOG:-}" ] && echo TERM >> "$FAKE_SIGNAL_LOG"; exit 143' TERM
+stop_on_term() {
+  kill "$up" 2>/dev/null || true
+  [ -n "${FAKE_SIGNAL_LOG:-}" ] && echo TERM >> "$FAKE_SIGNAL_LOG"
+  [ -n "${FAKE_STOP_DELAY:-}" ] && sleep "$FAKE_STOP_DELAY"
+  exit 143
+}
+trap stop_on_term TERM
 [ -n "${FAKE_SIGNAL_LOG:-}" ] && trap 'kill $up 2>/dev/null; echo HUP >> "$FAKE_SIGNAL_LOG"; exit 129' HUP
 wait $up
 trap - TERM

@@ -22,12 +22,28 @@ fn prefix(value: &str) -> Option<Prefix> {
 }
 
 #[derive(Clone, Copy)]
-struct Row<'a> { gateway: &'a str, interface: &'a str, usable: bool, is_static: bool, forwards: bool }
+struct Row<'a> { gateway: &'a str, interface: &'a str, flags: &'a str, usable: bool, is_static: bool, forwards: bool }
 
 #[derive(Default)]
 struct Entry<'a> { unscoped: Option<Row<'a>>, ambiguous: bool }
 
-pub(crate) struct Table<'a> { entries: HashMap<Prefix, Entry<'a>> }
+pub(crate) struct Table<'a> {
+    entries: HashMap<Prefix, Entry<'a>>,
+    scoped_defaults: Vec<Row<'a>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DefaultRoute<'a> {
+    pub gateway: &'a str,
+    pub interface: &'a str,
+    pub flags: &'a str,
+}
+
+impl<'a> From<Row<'a>> for DefaultRoute<'a> {
+    fn from(row: Row<'a>) -> Self {
+        Self { gateway: row.gateway, interface: row.interface, flags: row.flags }
+    }
+}
 
 /// One route as the kernel would use it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +86,7 @@ impl<'a> Table<'a> {
         let flags = column("Flags")?;
         let interface = column("Netif")?;
         let mut entries = HashMap::new();
+        let mut scoped_defaults = Vec::new();
         for line in lines {
             let mut fields = line.split_whitespace();
             let dst = fields.next()?;
@@ -88,13 +105,33 @@ impl<'a> Table<'a> {
             let (via, mode, dev) = (via?, mode?, dev?);
             if only.is_some_and(|wanted| wanted != key) { continue; }
             let entry = entries.entry(key).or_insert_with(Entry::default);
-            if mode.contains('I') { continue; }
             let forwards = mode.contains('G') && !mode.contains('R') && !mode.contains('B');
-            let row = Row { gateway: via, interface: dev, usable: forwards && mode.contains('U'), forwards,
+            let row = Row { gateway: via, interface: dev, flags: mode, usable: forwards && mode.contains('U'), forwards,
                 is_static: mode.contains('S') && !mode.contains('D') };
+            if mode.contains('I') {
+                if key.1 == 0 { scoped_defaults.push(row); }
+                continue;
+            }
             entry.ambiguous |= entry.unscoped.replace(row).is_some();
         }
-        Some(Self { entries })
+        Some(Self { entries, scoped_defaults })
+    }
+
+    pub(crate) fn default_route(&self, scope: Option<&str>) -> Option<Option<DefaultRoute<'a>>> {
+        if let Some(interface) = scope {
+            let mut rows = self.scoped_defaults.iter().filter(|row| row.interface == interface);
+            let row = rows.next().copied();
+            return rows.next().is_none().then(|| row.map(Into::into));
+        }
+        let entry = self.entries.get(&(Ipv4Addr::UNSPECIFIED, 0));
+        if entry.is_some_and(|entry| entry.ambiguous) { return None; }
+        Some(entry.and_then(|entry| entry.unscoped).map(Into::into))
+    }
+
+    pub(crate) fn host_signature(&self, host: Ipv4Addr) -> Option<Option<DefaultRoute<'a>>> {
+        let entry = self.entries.get(&(host, 32));
+        if entry.is_some_and(|entry| entry.ambiguous) { return None; }
+        Some(entry.and_then(|entry| entry.unscoped).map(Into::into))
     }
 
     pub(crate) fn contains(&self, dst: &str) -> Option<bool> { Some(self.entries.contains_key(&prefix(dst)?)) }

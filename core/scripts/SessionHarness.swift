@@ -300,6 +300,37 @@ struct SessionHarness {
             check(loads() == (NetworkGuard.shared.held?.inputs.tunnelIf.isEmpty == false ? 2 : 1), "strict hold precedes any connected Cisco rules")
             check(disconnect(session), "disconnect replied")
             assertReleased("cisco-disconnect")
+        case "own-disconnect-proxy-handover":
+            let signalLog = root.appendingPathComponent("signals")
+            setenv("FAKE_SIGNAL_LOG", signalLog.path, 1)
+            setenv("FAKE_STOP_DELAY", "2", 1)
+            let connected = SessionDriverClient.State.connected.rawValue
+            let disconnected = SessionDriverClient.State.disconnected.rawValue
+            func proxyRunning() -> Bool {
+                let text: String? = sync { reply in session.getSplitStatus(withReply: reply) }
+                return text?.contains("\"proxyOnly\":true") == true
+            }
+            let started: Bool? = sync { reply in
+                session.setProxyOnly(true) { running, _ in reply(running) }
+            }
+            check(started == true, "proxy-only runs before connecting")
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == connected }, "own connection takes over split DNS")
+            check(!proxyRunning(), "proxy-only handed its resources to the connection")
+            check(disconnect(session), "disconnect acknowledged")
+            check(waitFor(1) { FileManager.default.fileExists(atPath: signalLog.path) }, "child is still finishing logout")
+            check(status(session) == connected, "disconnect is not published while logout is running")
+            check(waitFor(12) { status(session) == disconnected }, "disconnect is published after cleanup")
+            check(!CLIOrchestrator.localNetworkHeld(), "the first disconnected state has no hold")
+            check(proxyRunning(), "the first disconnected state sees proxy-only ready")
+            let detail: String? = sync { reply in session.getStatus { _, detail in reply(detail) } }
+            check(detail == "", "normal disconnect carries no error detail")
+            let proxyLedger = CLIOrchestrator.defaultSupportDir.appendingPathComponent("proxy-routes")
+            try! "boot \(BootSession.id ?? "")\n198.19.128.0/17 127.0.0.1\n"
+                .write(to: proxyLedger, atomically: true, encoding: .utf8)
+            check(disconnect(session), "repeated disconnect acknowledged")
+            check(proxyRunning() && FileManager.default.fileExists(atPath: proxyLedger.path),
+                  "a repeated disconnect leaves the active proxy-only session and its route alone")
         case "protection-off":
             check(arm(session, 1), "Cisco hold armed")
             check(arm(session, 0), "kill switch set off")
@@ -332,7 +363,7 @@ struct SessionHarness {
             setenv("FAKE_CONNECT_HOOK",
                    "connect tun=utun99 gateway=198.51.100.7 lanex=172.31.240.0/20 phys=en0 physgw=192.0.2.1", 1)
             defer { unsetenv("FAKE_CONNECT_HOOK") }
-            let journal = TestSeam.supportDir!.appendingPathComponent("direct-routes")
+            let journal = TestSeam.supportDir!.appendingPathComponent("route-ledger")
             let journalled = { ((try? String(contentsOf: journal, encoding: .utf8)) ?? "").split(separator: "\n") }
             check(connect(session) == true, "own connection accepted")
             check(waitFor(10) { journalled().contains("172.31.240.0/20 192.0.2.1") },
@@ -489,28 +520,19 @@ struct SessionHarness {
             // start when it is from this boot, dropped when it is not.
             let support = TestSeam.supportDir!
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            let journal = CLIOrchestrator.routeStateURL(support)
-            let stub = root.appendingPathComponent("restore-stub.sh")
-            try! "#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/restore.log\"\nrm -f \"$ALWAYSCONNECT_ROUTE_STATE_PATH\"\n"
-                .write(to: stub, atomically: true, encoding: .utf8)
-            chmod(stub.path, 0o755)
-            check(CLIOrchestrator.undoJournalAtStart(scriptPath: stub.path, supportDir: support) == "none",
+            let journal = support.appendingPathComponent("route-state")
+            check(CLIOrchestrator.undoJournalAtStart(supportDir: support) == "none",
                   "nothing to do without a journal")
-            try! "AC_BOOT=\(BootSession.id ?? "")\nAC_TUN=utun7\nAC_TUNS=\"utun7\"\n"
+            try! "AC_BOOT=\(BootSession.id ?? "")\nAC_TUN=utun7\n"
                 .write(to: journal, atomically: true, encoding: .utf8)
-            check(CLIOrchestrator.undoJournalAtStart(scriptPath: stub.path, supportDir: support) == "restored",
-                  "journal from this boot undone")
-            let log = (try? String(contentsOf: root.appendingPathComponent("restore.log"), encoding: .utf8)) ?? ""
-            check(log.contains("restore"), "the script's restore ran")
+            check(CLIOrchestrator.undoJournalAtStart(supportDir: support) == "restored",
+                  "journal from this boot undone in the no-routes seam")
             check(!FileManager.default.fileExists(atPath: journal.path), "journal gone after the restore")
             try! "AC_BOOT=00000000-0000-0000-0000-000000000000\nAC_TUN=utun7\n"
                 .write(to: journal, atomically: true, encoding: .utf8)
-            check(CLIOrchestrator.undoJournalAtStart(scriptPath: stub.path, supportDir: support) == "dropped",
+            check(CLIOrchestrator.undoJournalAtStart(supportDir: support) == "dropped",
                   "journal from another boot dropped, not replayed")
             check(!FileManager.default.fileExists(atPath: journal.path), "stale journal removed")
-            let runs = ((try? String(contentsOf: root.appendingPathComponent("restore.log"), encoding: .utf8)) ?? "")
-                .split(separator: "\n").count
-            check(runs == 1, "restore ran only for this boot's journal")
         case "direct-routes-journal":
             // §26.5: every direct host route is journalled before it is
             // added and taken out on stop, at start or by the reset.

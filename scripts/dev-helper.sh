@@ -20,7 +20,7 @@
 #                                         password dialog (DESIGN.md §21.8)
 #   sudo scripts/dev-helper.sh uninstall  restore network, unload, remove files
 #   sudo scripts/dev-helper.sh recover    restore the local network only:
-#                                         routes/DNS from route-state, empty the
+#                                         routes/DNS from the ledger, empty the
 #                                         pf anchor, clear held state
 #   scripts/dev-helper.sh status          daemon state + held-network files
 #   scripts/dev-helper.sh log             follow the daemon log
@@ -137,25 +137,10 @@ swap_service() {
 # <<< service-swap
 
 recover() {
-    # Same order as a manual disconnect: routes/DNS, then pf.
-    local script="$SUPPORT/alwaysconnect-vpnc.sh"
-    if [ -x "$script" ]; then
-        ALWAYSCONNECT_ROUTE_STATE_PATH="$SUPPORT/route-state" "$script" restore >/dev/null || true
-    fi
-    pfctl -a "$ANCHOR" -F rules 2>/dev/null || true
-    # The network gate's pf enable reference (DESIGN.md §25.2), so pf is
-    # not left enabled on our account.
-    local token
-    token=$(plutil -extract token raw -o - "$SUPPORT/guard.json" 2>/dev/null || true)
-    [ -n "$token" ] && pfctl -X "$token" >/dev/null 2>&1 || true
-    rm -f "$SUPPORT/guard.json" "$SUPPORT/pf-state.json" "$SUPPORT/route-state" \
-        "$SUPPORT/manual-disconnect"
-    # A live but slow service still believes it holds that reference;
-    # restart it so its state matches (a stopped one just stays idle).
-    if launchctl print "system/$LABEL" >/dev/null 2>&1; then
-        launchctl kickstart -k "system/$LABEL" >/dev/null 2>&1 || true
-    fi
-    echo "local network restored (pf anchor emptied, our pf enable reference released)"
+    # Both recovery entry points stop the writer before replaying cleanup.
+    local reset
+    reset="$(cd "$(dirname "$0")" && pwd)/reset-network.sh"
+    /bin/bash "$reset" --from-app
 }
 
 case "${1:-}" in
@@ -286,7 +271,7 @@ recover)
     ;;
 status)
     launchctl print system/$LABEL 2>/dev/null | grep -E "^\s*(state|pid|last exit code) =" || echo "daemon not loaded"
-    for f in guard.json pf-state.json route-state; do
+    for f in guard.json pf-state.json route-state route-ledger; do
         [ -e "$SUPPORT/$f" ] && echo "held: $SUPPORT/$f present" || true
     done
     ;;

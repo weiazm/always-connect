@@ -44,7 +44,7 @@ setup() {
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc/config.json" \
         "$S/login-gateway-cache.json" "$S/.login-gateway-cache.interrupted" \
-        "$S/direct-routes.pending.crash" "$S/direct-routes.retire-crash" "$S/guard.json" "$S/route-state" "$S/session.json" "$S/relay/client.key" \
+        "$S/route-ledger" "$S/route-ledger.retire-crash" "$S/direct-routes.pending.crash" "$S/direct-routes.retire-crash" "$S/guard.json" "$S/route-state" "$S/session.json" "$S/relay/client.key" \
         "$R/Library/Logs/AlwaysConnect/helper.log" \
         "$H/Library/Logs/AlwaysConnect/relay.log" "$H/Library/Logs/AlwaysConnect/update.log" \
         "$H/Library/Application Support/AlwaysConnect/alwaysconnect-vpnc.sh" \

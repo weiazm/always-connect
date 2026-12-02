@@ -1,0 +1,1091 @@
+//! One durable ledger for the IPv4 routes of the self-managed connection.
+//! The vpnc hook and the engine share the lock with direct-route batches.
+use crate::direct_routes::{
+    self,
+    table::{DefaultRoute, Table},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub(crate) const LEDGER: &str = "route-ledger";
+const TUNNEL_ROW: &str = "tunnel ";
+
+pub(crate) fn lock(dir: &Path) -> io::Result<File> {
+    let file = File::open(dir)?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn read(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+fn tunnel_row(rows: &[String]) -> io::Result<Option<Session>> {
+    rows.iter()
+        .find_map(|line| line.strip_prefix(TUNNEL_ROW))
+        .map(|json| serde_json::from_str(json).map_err(io::Error::other))
+        .transpose()
+}
+
+pub(crate) fn direct_gateway(
+    rows: &[String],
+    gateway: &str,
+    interface: Option<&str>,
+) -> io::Result<Option<Ipv4Addr>> {
+    let Some(session) = tunnel_row(rows)? else {
+        return Ok(None);
+    };
+    if let Some((path, interface)) = session.physical.as_ref().zip(interface) {
+        if path.interface != interface || gateway.parse() != Ok(path.router) {
+            return Err(invalid());
+        }
+    }
+    Ok(session.gateway)
+}
+
+pub(crate) struct Converged {
+    pub removed: bool,
+    pub attempted: HashSet<String>,
+}
+
+/// Reconcile both families of direct routes in batches. The engine revokes
+/// packet-filter exceptions first and supplies the targets due for retry.
+pub(crate) fn converge_direct(
+    routes: &direct_routes::DirectRoutes,
+    wanted: &HashSet<String>,
+    current: &HashSet<String>,
+    ready: impl Fn(&str) -> bool,
+    install: Option<(&str, &str)>,
+) -> Converged {
+    let gone: Vec<_> = current.difference(wanted).cloned().collect();
+    let removed = routes.remove(&gone);
+    let mut attempted = HashSet::new();
+    if let Some((gateway, interface)) = install.filter(|_| removed) {
+        let new: Vec<_> = wanted
+            .difference(current)
+            .filter(|target| ready(target))
+            .cloned()
+            .collect();
+        if !new.is_empty() {
+            routes.add_via(&new, gateway, Some(interface));
+        }
+        attempted.extend(new);
+    }
+    Converged { removed, attempted }
+}
+
+fn recorded_boot(text: &str) -> Option<&str> {
+    text.lines()
+        .next()?
+        .strip_prefix("boot ")
+        .filter(|boot| !boot.is_empty())
+}
+
+pub(crate) fn current_rows(path: &Path, boot: &str) -> io::Result<Vec<String>> {
+    let text = read(path)?;
+    if recorded_boot(&text) == Some(boot) {
+        Ok(text.lines().map(str::to_owned).collect())
+    } else {
+        Ok(vec![format!("boot {boot}")])
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Physical {
+    interface: String,
+    router: Ipv4Addr,
+}
+
+impl Physical {
+    fn parse(interface: &str, router: &str) -> Option<Self> {
+        let physical = interface
+            .strip_prefix("en")
+            .or_else(|| interface.strip_prefix("bridge"))?;
+        if physical.is_empty() || !physical.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let router = router
+            .parse()
+            .ok()
+            .filter(|ip| direct_routes::ordinary_unicast(*ip))?;
+        Some(Self {
+            interface: interface.into(),
+            router,
+        })
+    }
+
+    fn matches(&self, route: DefaultRoute<'_>) -> bool {
+        self.interface == route.interface
+            && route.gateway.parse() == Ok(self.router)
+            && route.flags.contains('G')
+            && !route.flags.contains(['R', 'B', 'D'])
+    }
+
+    fn display(&self) -> String {
+        format!("{} {}", self.interface, self.router)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Tunnel {
+    name: String,
+    index: u32,
+    address: Ipv4Addr,
+}
+
+fn is_tunnel(name: &str) -> bool {
+    name.strip_prefix("utun")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Identity {
+    Matches,
+    Gone,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Session {
+    tunnel: Option<Tunnel>,
+    physical: Option<Physical>,
+    gateway: Option<Ipv4Addr>,
+    // At most two signatures while a move is pending. A borrowed gateway
+    // contributes no signature and is left to the owner who installed it.
+    #[serde(default)]
+    gateway_owners: Vec<Physical>,
+    #[serde(default)]
+    dns_tunnels: Vec<String>,
+}
+
+impl Session {
+    fn new(
+        tunnel: Tunnel,
+        physical: Physical,
+        gateway: Ipv4Addr,
+        gateway_owners: Vec<Physical>,
+    ) -> Self {
+        Self {
+            dns_tunnels: vec![tunnel.name.clone()],
+            tunnel: Some(tunnel),
+            physical: Some(physical),
+            gateway: Some(gateway),
+            gateway_owners,
+        }
+    }
+}
+
+trait Kernel {
+    fn table(&self) -> Option<String>;
+    fn interface_exists(&self, interface: &str) -> bool;
+    fn identities(&self, tunnel: &Tunnel) -> Identity;
+    fn physical(&self, table: &Table<'_>, preferred: Option<&Physical>) -> Option<Physical>;
+    fn route(&self, args: &[&str]) -> bool;
+    fn remove_dns(&self, tunnel: &str) -> bool;
+}
+
+struct System;
+
+impl Kernel for System {
+    fn table(&self) -> Option<String> {
+        let result = crate::network_check::read_routes(Duration::from_millis(400));
+        result.ok.then_some(result.text)
+    }
+
+    fn interface_exists(&self, interface: &str) -> bool {
+        interface_index(interface).is_some()
+    }
+
+    fn identities(&self, tunnel: &Tunnel) -> Identity {
+        use std::ffi::{CStr, CString};
+        let Ok(name) = CString::new(tunnel.name.as_str()) else {
+            return Identity::Unknown;
+        };
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 || index != tunnel.index {
+            return Identity::Gone;
+        }
+        let mut list = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut list) } != 0 {
+            return Identity::Unknown;
+        }
+        let mut at = list;
+        let mut result = Identity::Unknown;
+        while !at.is_null() {
+            let entry = unsafe { &*at };
+            at = entry.ifa_next;
+            if unsafe { CStr::from_ptr(entry.ifa_name) } != name.as_c_str()
+                || entry.ifa_addr.is_null()
+                || unsafe { (*entry.ifa_addr).sa_family } as i32 != libc::AF_INET
+            {
+                continue;
+            }
+            let address = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
+            if Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)) == tunnel.address {
+                result = Identity::Matches;
+                break;
+            }
+            result = Identity::Gone;
+        }
+        unsafe { libc::freeifaddrs(list) };
+        result
+    }
+
+    fn physical(&self, table: &Table<'_>, preferred: Option<&Physical>) -> Option<Physical> {
+        let attached = direct_routes::attached_interfaces();
+        let read = |route: DefaultRoute<'_>| {
+            let path = Physical::parse(route.interface, route.gateway)?;
+            let router = u32::from(path.router);
+            (path.matches(route)
+                && route.flags.contains('U')
+                && attached.iter().any(|(interface, (lo, hi))| {
+                    *interface == path.interface && *lo <= router && router <= *hi
+                }))
+            .then_some(path)
+        };
+        table
+            .default_route(None)
+            .flatten()
+            .and_then(read)
+            .or_else(|| {
+                preferred
+                    .and_then(|p| table.default_route(Some(&p.interface)).flatten())
+                    .and_then(read)
+            })
+            .or_else(|| {
+                attached.iter().find_map(|(interface, _)| {
+                    table
+                        .default_route(Some(interface))
+                        .flatten()
+                        .and_then(read)
+                })
+            })
+            .or_else(|| {
+                preferred
+                    .filter(|p| {
+                        attached.iter().any(|(interface, (lo, hi))| {
+                            let router = u32::from(p.router);
+                            *interface == p.interface && *lo <= router && router <= *hi
+                        })
+                    })
+                    .cloned()
+            })
+            .or_else(|| {
+                attached.iter().find_map(|(interface, (lo, hi))| {
+                    let args = ["getoption".into(), interface.clone(), "router".into()];
+                    let output = crate::network_check::read_command(
+                        "/usr/sbin/ipconfig",
+                        &args,
+                        Duration::from_millis(250),
+                    );
+                    let path = Physical::parse(interface, output.text.trim())?;
+                    let router = u32::from(path.router);
+                    (output.ok && *lo <= router && router <= *hi).then_some(path)
+                })
+            })
+    }
+
+    fn route(&self, args: &[&str]) -> bool {
+        direct_routes::route(args) == 0
+    }
+
+    fn remove_dns(&self, tunnel: &str) -> bool {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut command = Command::new("/usr/sbin/scutil");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(mut child) = crate::child_io::spawn(&mut command) else {
+            return false;
+        };
+        let input = format!("open\nremove State:/Network/Service/{tunnel}/IPv4\nremove State:/Network/Service/{tunnel}/DNS\nclose\n");
+        let written = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(input.as_bytes()).is_ok());
+        child.wait().is_ok_and(|status| status.success()) && written
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::other("routing state or readback unavailable")
+}
+
+struct RouteOwner<'a, K> {
+    dir: &'a Path,
+    boot: &'a str,
+    kernel: &'a K,
+}
+
+impl<K: Kernel> RouteOwner<'_, K> {
+    fn path(&self) -> PathBuf {
+        self.dir.join(LEDGER)
+    }
+
+    fn saved(&self) -> io::Result<Option<Session>> {
+        tunnel_row(&current_rows(&self.path(), self.boot)?)
+    }
+
+    fn save(&self, session: Option<&Session>) -> io::Result<()> {
+        let path = self.path();
+        let mut rows = current_rows(&path, self.boot)?;
+        if let Some(session) = session {
+            let row = format!("{TUNNEL_ROW}{}", serde_json::to_string(session)?);
+            if rows.get(1) == Some(&row) {
+                return Ok(());
+            }
+            rows.retain(|line| !line.starts_with(TUNNEL_ROW));
+            rows.insert(1, row);
+        } else {
+            rows.retain(|line| !line.starts_with(TUNNEL_ROW));
+        }
+        if rows.len() == 1 {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            return Ok(());
+        }
+        direct_routes::atomic_journal(&path, &(rows.join("\n") + "\n"))
+    }
+
+    fn table<T>(&self, inspect: impl FnOnce(&Table<'_>) -> Option<T>) -> io::Result<T> {
+        let text = self.kernel.table().ok_or_else(invalid)?;
+        inspect(&Table::parse(&text).ok_or_else(invalid)?).ok_or_else(invalid)
+    }
+
+    fn clear_old_dns(&self, session: &mut Session, keep: Option<&str>) -> io::Result<()> {
+        let active = session
+            .tunnel
+            .as_ref()
+            .map(|t| (t.name.as_str(), self.kernel.identities(t)));
+        for name in &session.dns_tunnels {
+            if Some(name.as_str()) == keep || !is_tunnel(name) {
+                continue;
+            }
+            let may_remove = match active {
+                Some((owned, Identity::Matches)) if owned == name => true,
+                _ => !self.kernel.interface_exists(name),
+            };
+            if may_remove && !self.kernel.remove_dns(name) {
+                return Err(invalid());
+            }
+        }
+        session
+            .dns_tunnels
+            .retain(|name| Some(name.as_str()) == keep);
+        Ok(())
+    }
+
+    fn retire_scope(&self, tunnel: &Tunnel) -> io::Result<()> {
+        let scope = Some(tunnel.name.as_str());
+        if !self.table(|table| {
+            table
+                .default_route(scope)
+                .map(|row| row.is_some_and(|row| tunnel_route(row, tunnel)))
+        })? {
+            return Ok(());
+        }
+        match self.kernel.identities(tunnel) {
+            Identity::Gone => return Ok(()),
+            Identity::Unknown => return Err(invalid()),
+            Identity::Matches => {}
+        }
+        self.kernel
+            .route(&["-n", "delete", "-ifscope", &tunnel.name, "default"]);
+        self.table(|table| {
+            table
+                .default_route(scope)
+                .map(|row| !row.is_some_and(|row| tunnel_route(row, tunnel)))
+        })?
+        .then_some(())
+        .ok_or_else(invalid)
+    }
+
+    fn reconcile(&self, desired: Desired) -> io::Result<Option<Physical>> {
+        let _lock = lock(self.dir)?;
+        self.migrate()?;
+        let saved = self.saved()?;
+        match desired {
+            Desired::Restore => {
+                if let Some(session) = saved {
+                    self.restore(session)?;
+                }
+                Ok(None)
+            }
+            Desired::Follow {
+                tunnel,
+                path,
+                require_tunnel,
+            } => {
+                let Some(mut session) = saved else {
+                    return if require_tunnel {
+                        Err(invalid())
+                    } else {
+                        Ok(None)
+                    };
+                };
+                if tunnel.as_ref().is_some_and(|name| {
+                    session
+                        .tunnel
+                        .as_ref()
+                        .is_none_or(|current| *name != current.name)
+                }) {
+                    return Ok(None);
+                }
+                let Some(path) = path
+                    .or(self.table(|t| Some(self.kernel.physical(t, session.physical.as_ref())))?)
+                else {
+                    return Ok(None);
+                };
+                self.pin_gateway(&mut session, &path)?;
+                if session
+                    .tunnel
+                    .as_ref()
+                    .is_some_and(|tunnel| self.kernel.identities(tunnel) == Identity::Matches)
+                {
+                    self.install_defaults(&session)?;
+                } else if require_tunnel {
+                    return Err(invalid());
+                }
+                Ok(Some(path))
+            }
+            Desired::Connect { tunnel, gateway } => {
+                if self.kernel.identities(&tunnel) != Identity::Matches {
+                    return Err(invalid());
+                }
+                let path = self.table(|table| {
+                    self.kernel
+                        .physical(table, saved.as_ref().and_then(|s| s.physical.as_ref()))
+                })?;
+                let mut owners = Vec::new();
+                if let Some(mut old) = saved {
+                    if old.tunnel.as_ref().is_some_and(|prior| *prior != tunnel) {
+                        self.retire_scope(old.tunnel.as_ref().unwrap())?;
+                        // A live old tunnel must finish before its successor.
+                        if old
+                            .tunnel
+                            .as_ref()
+                            .is_some_and(|prior| self.kernel.identities(prior) == Identity::Matches)
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    self.clear_old_dns(&mut old, Some(&tunnel.name))?;
+                    if old.gateway == Some(gateway) {
+                        owners = old.gateway_owners;
+                    } else {
+                        self.retire_gateway(&old)?;
+                    }
+                }
+                let mut session = Session::new(tunnel, path.clone(), gateway, owners);
+                self.pin_gateway(&mut session, &path)?;
+                self.install_defaults(&session)?;
+                Ok(Some(path))
+            }
+        }
+    }
+
+    fn pin_gateway(&self, session: &mut Session, path: &Physical) -> io::Result<()> {
+        let Some(gateway) = session.gateway else {
+            return Ok(());
+        };
+        enum Change {
+            Borrow,
+            Retain,
+            Add,
+            Move,
+        }
+        let operation = self.table(|table| {
+            let Some(row) = table.host_signature(gateway)? else {
+                return Some(Change::Add);
+            };
+            let owned = row.flags.contains('S')
+                && session.gateway_owners.iter().any(|old| old.matches(row));
+            if path.matches(row) && row.flags.contains('U') {
+                return Some(if owned {
+                    Change::Retain
+                } else {
+                    Change::Borrow
+                });
+            }
+            if owned || table.stranded(&gateway.to_string(), &direct_routes::attached_networks()) {
+                return Some(Change::Move);
+            }
+            None
+        })?;
+        session.physical = Some(path.clone());
+        match operation {
+            Change::Borrow => session.gateway_owners.clear(),
+            Change::Retain => session.gateway_owners = vec![path.clone()],
+            Change::Add | Change::Move => {
+                if !session.gateway_owners.contains(path) {
+                    session.gateway_owners.push(path.clone());
+                }
+                self.save(Some(session))?;
+                let verb = if matches!(operation, Change::Add) {
+                    "add"
+                } else {
+                    "change"
+                };
+                let acknowledged = self.kernel.route(&[
+                    "-n",
+                    verb,
+                    "-host",
+                    &gateway.to_string(),
+                    &path.router.to_string(),
+                ]);
+                let visible = self.table(|table| {
+                    table.host_signature(gateway).map(|row| {
+                        row.is_some_and(|row| path.matches(row) && row.flags.contains('U'))
+                    })
+                })?;
+                if !visible {
+                    return Err(invalid());
+                }
+                session.gateway_owners = if acknowledged {
+                    vec![path.clone()]
+                } else {
+                    Vec::new()
+                };
+            }
+        }
+        self.save(Some(session))
+    }
+
+    fn install_defaults(&self, session: &Session) -> io::Result<()> {
+        let tunnel = session.tunnel.as_ref().ok_or_else(invalid)?;
+        let name = tunnel.name.as_str();
+        for scope in [Some(name), None] {
+            let (present, ours, swappable) = self.table(|table| {
+                table.default_route(scope).map(|row| {
+                    (
+                        row.is_some(),
+                        row.is_some_and(|row| tunnel_route(row, tunnel)),
+                        row.is_some_and(|row| {
+                            Physical::parse(row.interface, row.gateway)
+                                .is_some_and(|path| path.matches(row))
+                        }),
+                    )
+                })
+            })?;
+            if ours {
+                continue;
+            }
+            if let Some(scope) = scope {
+                if present {
+                    return Err(invalid());
+                }
+                self.kernel.route(&[
+                    "-n",
+                    "add",
+                    "-ifscope",
+                    scope,
+                    "default",
+                    "-interface",
+                    name,
+                ]);
+            } else {
+                if present && !swappable {
+                    return Err(invalid());
+                }
+                if present {
+                    self.kernel.route(&["-n", "delete", "default"]);
+                    if !self.table(|table| table.default_route(None).map(|row| row.is_none()))? {
+                        return Err(invalid());
+                    }
+                }
+                self.kernel
+                    .route(&["-n", "add", "default", "-interface", name]);
+            }
+            if !self.table(|table| {
+                table
+                    .default_route(scope)
+                    .map(|row| row.is_some_and(|row| tunnel_route(row, tunnel)))
+            })? {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_gateway(&self, session: &Session) -> io::Result<()> {
+        let Some(gateway) = session
+            .gateway
+            .filter(|_| !session.gateway_owners.is_empty())
+        else {
+            return Ok(());
+        };
+        let ours = |row: DefaultRoute<'_>| {
+            row.flags.contains('S') && session.gateway_owners.iter().any(|path| path.matches(row))
+        };
+        if self.table(|table| {
+            table
+                .host_signature(gateway)
+                .map(|row| row.is_some_and(ours))
+        })? {
+            self.kernel
+                .route(&["-n", "delete", "-host", &gateway.to_string()]);
+            if self.table(|table| {
+                table
+                    .host_signature(gateway)
+                    .map(|row| row.is_some_and(ours))
+            })? {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(&self, mut session: Session) -> io::Result<()> {
+        if let Some(tunnel) = &session.tunnel {
+            self.retire_scope(tunnel)?;
+        }
+        self.clear_old_dns(&mut session, None)?;
+        let (missing, ours, physical) = self.table(|table| {
+            table.default_route(None).map(|row| {
+                let ours = row
+                    .zip(session.tunnel.as_ref())
+                    .is_some_and(|(row, tunnel)| {
+                        tunnel_route(row, tunnel)
+                            && self.kernel.identities(tunnel) == Identity::Matches
+                    });
+                (
+                    row.is_none(),
+                    ours,
+                    self.kernel.physical(table, session.physical.as_ref()),
+                )
+            })
+        })?;
+        if ours {
+            self.kernel.route(&["-n", "delete", "default"]);
+            if self.table(|table| {
+                table.default_route(None).map(|row| {
+                    row.is_some_and(|row| {
+                        session
+                            .tunnel
+                            .as_ref()
+                            .is_some_and(|t| tunnel_route(row, t))
+                    })
+                })
+            })? {
+                return Err(invalid());
+            }
+        }
+        if (missing || ours)
+            && self.table(|table| table.default_route(None).map(|row| row.is_none()))?
+        {
+            self.add_physical_default(physical)?;
+        }
+        self.retire_gateway(&session)?;
+        self.save(None)
+    }
+
+    fn add_physical_default(&self, physical: Option<Physical>) -> io::Result<()> {
+        let Some(path) = physical else { return Ok(()) };
+        self.kernel
+            .route(&["-n", "add", "default", &path.router.to_string()]);
+        self.table(|table| {
+            table
+                .default_route(None)
+                .map(|row| row.is_some_and(|row| path.matches(row) && row.flags.contains('U')))
+        })?
+        .then_some(())
+        .ok_or_else(invalid)
+    }
+
+    fn recover_missing_default(&self) -> io::Result<()> {
+        let _lock = lock(self.dir)?;
+        let physical = self.table(|table| {
+            table.default_route(None).map(|row| {
+                if row.is_none() {
+                    self.kernel.physical(table, None)
+                } else {
+                    None
+                }
+            })
+        })?;
+        self.add_physical_default(physical)
+    }
+}
+
+fn tunnel_route(row: DefaultRoute<'_>, tunnel: &Tunnel) -> bool {
+    row.interface == tunnel.name
+        && row.flags.contains('S')
+        && !row.flags.contains(['R', 'B', 'D'])
+        && (!row.flags.contains('G') || row.gateway.parse() == Ok(tunnel.address))
+}
+
+enum Desired {
+    Connect {
+        tunnel: Tunnel,
+        gateway: Ipv4Addr,
+    },
+    Follow {
+        tunnel: Option<String>,
+        path: Option<Physical>,
+        require_tunnel: bool,
+    },
+    Restore,
+}
+
+fn interface_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+impl<K: Kernel> RouteOwner<'_, K> {
+    fn migrate(&self) -> io::Result<()> {
+        let path = self.path();
+        let legacy_tunnel = self.dir.join("route-state");
+        let legacy_direct = self.dir.join("direct-routes");
+        let tunnel = read(&legacy_tunnel)?;
+        let direct = read(&legacy_direct)?;
+        if !legacy_tunnel.exists() && !legacy_direct.exists() {
+            return Ok(());
+        }
+
+        let mut rows = current_rows(&path, self.boot)?;
+        if !rows.iter().any(|row| row.starts_with(TUNNEL_ROW)) {
+            if let Some(session) = legacy_session(&tunnel, self.boot) {
+                rows.insert(
+                    1,
+                    format!("{TUNNEL_ROW}{}", serde_json::to_string(&session)?),
+                );
+            }
+        }
+        if recorded_boot(&direct) == Some(self.boot) {
+            for line in direct
+                .lines()
+                .skip(1)
+                .filter(|line| direct_routes::DirectRoutes::row(line).is_some())
+            {
+                if !rows.iter().any(|row| row == line) {
+                    rows.push(line.into());
+                }
+            }
+        }
+        if rows.len() > 1 {
+            direct_routes::atomic_journal(&path, &(rows.join("\n") + "\n"))?;
+        }
+        for old in [legacy_tunnel, legacy_direct] {
+            if old.exists() {
+                fs::remove_file(old)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn legacy_session(text: &str, boot: &str) -> Option<Session> {
+    let value = |key: &str| {
+        text.lines().find_map(|line| {
+            let (lhs, rhs) = line.split_once('=')?;
+            (lhs == key).then_some(rhs.trim_matches('"'))
+        })
+    };
+    if boot.is_empty() || value("AC_BOOT")? != boot {
+        return None;
+    }
+    let physical = value("AC_PHYS_IF")
+        .zip(value("AC_PHYS_GW"))
+        .and_then(|(interface, router)| Physical::parse(interface, router));
+    let tunnel = (|| {
+        let name = value("AC_SCOPED_TUN").filter(|name| is_tunnel(name))?;
+        let index = value("AC_SCOPED_INDEX")?
+            .parse()
+            .ok()
+            .filter(|index| *index != 0)?;
+        let address = value("AC_SCOPED_ADDR")?.parse().ok()?;
+        Some(Tunnel {
+            name: name.into(),
+            index,
+            address,
+        })
+    })();
+    let gateway = value("AC_VPN_GW")
+        .and_then(|ip| ip.parse().ok())
+        .filter(|ip| direct_routes::ordinary_unicast(*ip));
+    let dns_tunnels = value("AC_TUNS")
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .chain(value("AC_TUN"))
+        .filter(|name| is_tunnel(name))
+        .map(str::to_owned)
+        .collect();
+    let gateway_owners = physical
+        .clone()
+        .filter(|_| gateway.is_some())
+        .into_iter()
+        .collect();
+    Some(Session {
+        tunnel,
+        physical,
+        gateway,
+        gateway_owners,
+        dns_tunnels,
+    })
+}
+
+pub(crate) fn held(dir: &Path) -> bool {
+    use std::io::BufRead;
+    if dir.join("route-state").exists() {
+        return true;
+    }
+    match File::open(dir.join(LEDGER)) {
+        Ok(file) => std::io::BufReader::new(file)
+            .lines()
+            .nth(1)
+            .is_some_and(|row| row.is_err() || row.is_ok_and(|row| row.starts_with(TUNNEL_ROW))),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+pub(crate) fn follow(
+    dir: &Path,
+    boot: &str,
+    interface: &str,
+    gateway: &str,
+    require_tunnel: bool,
+) -> bool {
+    if boot.is_empty() {
+        return false;
+    }
+    if !held(dir) {
+        return !require_tunnel;
+    }
+    let Some(path) = Physical::parse(interface, gateway) else {
+        return false;
+    };
+    let owner = RouteOwner {
+        dir,
+        boot,
+        kernel: &System,
+    };
+    owner
+        .reconcile(Desired::Follow {
+            tunnel: None,
+            path: Some(path),
+            require_tunnel,
+        })
+        .is_ok()
+}
+
+pub(crate) fn restore_tunnel(dir: &Path, boot: &str, no_routes: bool) -> bool {
+    if no_routes || !held(dir) {
+        return true;
+    }
+    if boot.is_empty() {
+        return false;
+    }
+    let owner = RouteOwner {
+        dir,
+        boot,
+        kernel: &System,
+    };
+    owner.reconcile(Desired::Restore).is_ok()
+}
+
+pub(crate) fn restore_at_start(dir: &Path, boot: Option<&str>, no_routes: bool) -> String {
+    let ledger = dir.join(LEDGER);
+    if !held(dir) && !ledger.exists() && !dir.join("direct-routes").exists() {
+        return "none".into();
+    }
+    let Some(boot) = boot.filter(|b| !b.is_empty()) else {
+        return "pending".into();
+    };
+    if no_routes {
+        let legacy = read(&dir.join("route-state")).unwrap_or_default();
+        let current = legacy
+            .lines()
+            .any(|line| line.strip_prefix("AC_BOOT=") == Some(boot))
+            || read(&ledger).is_ok_and(|text| recorded_boot(&text) == Some(boot));
+        for file in [ledger, dir.join("route-state"), dir.join("direct-routes")] {
+            match fs::remove_file(file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return "pending".into(),
+            }
+        }
+        return if current { "restored" } else { "dropped" }.into();
+    }
+    let owner = RouteOwner {
+        dir,
+        boot,
+        kernel: &System,
+    };
+    let restored = owner.reconcile(Desired::Restore).is_ok();
+    let direct = direct_routes::undo_at_start(&ledger, Some(boot), false);
+    if direct != "none" {
+        crate::network_guard::log(&format!("direct routes at start: {direct}"));
+    }
+    if restored && !direct.starts_with("pending") {
+        "restored".into()
+    } else {
+        "pending".into()
+    }
+}
+
+pub(crate) fn command(dir: &Path, boot: &str, action: &str, args: &str) -> Option<String> {
+    if unsafe { libc::geteuid() } != 0 || boot.is_empty() {
+        return None;
+    }
+    let owner = RouteOwner {
+        dir,
+        boot,
+        kernel: &System,
+    };
+    let args: Vec<_> = args.split_whitespace().collect();
+    let desired = match (action, args.as_slice()) {
+        ("connect", [gateway, name, address]) if is_tunnel(name) => {
+            let gateway = gateway
+                .parse()
+                .ok()
+                .filter(|ip| direct_routes::ordinary_unicast(*ip))?;
+            let tunnel = Tunnel {
+                name: (*name).into(),
+                index: interface_index(name)?,
+                address: address.parse().ok()?,
+            };
+            Desired::Connect { tunnel, gateway }
+        }
+        ("follow", [name]) if is_tunnel(name) => Desired::Follow {
+            tunnel: Some((*name).into()),
+            path: None,
+            require_tunnel: false,
+        },
+        ("restore", []) => Desired::Restore,
+        ("recover", []) => {
+            let result = restore_at_start(dir, Some(boot), false);
+            return (result != "pending"
+                && (!dir.exists() || owner.recover_missing_default().is_ok()))
+            .then(String::new);
+        }
+        _ => return None,
+    };
+    if action == "restore" && !held(dir) {
+        return Some(String::new());
+    }
+    owner
+        .reconcile(desired)
+        .ok()
+        .map(|result| result.map_or_else(String::new, |path| path.display()))
+}
+
+/// Repair dead routes once per observed failure. Entries in the ledger are
+/// moved by their owners, so this repair cannot leave their signatures stale.
+pub(crate) fn check_paths(
+    direct: &direct_routes::DirectRoutes,
+    support: &Path,
+    boot: &str,
+    critical: &[(crate::route_health::Role, Ipv4Addr)],
+    router: Option<&str>,
+    interface: &str,
+    reason: &str,
+    sweep: bool,
+) {
+    use crate::route_health::Fix;
+
+    let owner = RouteOwner {
+        dir: support,
+        boot,
+        kernel: &System,
+    };
+    let targets: std::collections::HashSet<_> = direct.tracked_targets().into_iter().collect();
+    let Ok(lock) = lock(support) else { return };
+    let output = direct.kernel_table();
+    let Some(table) = output.ok.then(|| Table::parse(&output.text)).flatten() else {
+        crate::network_guard::log(&format!("path check ({reason}): routing table unreadable"));
+        return;
+    };
+    let attached = direct.kernel_attached();
+    let check = crate::route_health::plan(
+        &table,
+        critical,
+        &attached,
+        router,
+        &|prefix| targets.contains(prefix),
+        sweep,
+    );
+    let mut repaired = 0;
+    let mut failed = 0;
+    let mut direct_moves = 0;
+    for fix in &check.fixes {
+        let done = match fix {
+            Fix::Change { prefix, router } if prefix == "default" => {
+                direct.kernel_command(&["-n", "change", "default", router])
+            }
+            Fix::Change { prefix, router } => {
+                let gateway = prefix.parse::<Ipv4Addr>().ok();
+                match owner.saved() {
+                    Ok(Some(mut session)) if session.gateway == gateway => {
+                        Physical::parse(interface, router)
+                            .is_some_and(|path| owner.pin_gateway(&mut session, &path).is_ok())
+                    }
+                    Ok(_) => direct.kernel_command(&[
+                        "-n",
+                        "change",
+                        direct_routes::kind(prefix),
+                        prefix,
+                        router,
+                    ]),
+                    Err(_) => false,
+                }
+            }
+            Fix::Delete(prefix) => {
+                direct.kernel_command(&["-n", "delete", direct_routes::kind(prefix), prefix])
+            }
+            Fix::Ours(_) => {
+                direct_moves += 1;
+                continue;
+            }
+        };
+        if done {
+            repaired += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    drop(lock);
+    if direct_moves > 0 {
+        if router.is_some_and(|router| direct.repoint_via(router, Some(interface))) {
+            repaired += direct_moves;
+        } else {
+            failed += direct_moves;
+        }
+    }
+    if !check.fixes.is_empty() || sweep || reason == "换网" {
+        let outcome = if check.fixes.is_empty() {
+            String::new()
+        } else {
+            format!("；修复 {repaired} 条，{failed} 条未成")
+        };
+        let summary = if check.summary.is_empty() {
+            "无关键目标"
+        } else {
+            &check.summary
+        };
+        crate::network_guard::log(&format!("path check ({reason}): {summary}{outcome}"));
+    }
+}
+
+#[cfg(test)]
+mod tests;

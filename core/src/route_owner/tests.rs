@@ -1,0 +1,484 @@
+use super::*;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ac-route-owner-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn owner<'a>(&'a self, kernel: &'a Fake) -> RouteOwner<'a, Fake> {
+        RouteOwner {
+            dir: &self.0,
+            boot: "current-boot",
+            kernel,
+        }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+type Row = (String, String, String);
+
+#[derive(Default)]
+struct State {
+    rows: BTreeMap<(String, Option<String>), Row>,
+    identities: BTreeMap<String, Tunnel>,
+    physical: Option<Physical>,
+    commands: Vec<String>,
+    removed_dns: Vec<String>,
+    refuse: Option<String>,
+}
+
+struct Fake {
+    state: RefCell<State>,
+    ledger: PathBuf,
+}
+
+impl Fake {
+    fn new(dir: &Fixture) -> Self {
+        let physical = Physical::parse("en0", "192.0.2.1").unwrap();
+        let start = State {
+            physical: Some(physical.clone()),
+            ..State::default()
+        };
+        let fake = Self {
+            state: RefCell::new(start),
+            ledger: dir.0.join(LEDGER),
+        };
+        fake.put(
+            "default",
+            None,
+            &physical.router.to_string(),
+            "UGScg",
+            &physical.interface,
+        );
+        fake
+    }
+
+    fn put(&self, prefix: &str, scope: Option<&str>, via: &str, flags: &str, interface: &str) {
+        self.state.borrow_mut().rows.insert(
+            (prefix.into(), scope.map(str::to_owned)),
+            (via.into(), flags.into(), interface.into()),
+        );
+    }
+
+    fn row(&self, prefix: &str, scope: Option<&str>) -> Option<Row> {
+        self.state
+            .borrow()
+            .rows
+            .get(&(prefix.into(), scope.map(str::to_owned)))
+            .cloned()
+    }
+
+    fn tunnel(&self, name: &str, index: u32, address: &str) -> Tunnel {
+        let tunnel = Tunnel {
+            name: name.into(),
+            index,
+            address: address.parse().unwrap(),
+        };
+        self.state
+            .borrow_mut()
+            .identities
+            .insert(name.into(), tunnel.clone());
+        tunnel
+    }
+
+    fn connect(&self, fixture: &Fixture, tunnel: Tunnel) -> io::Result<Option<Physical>> {
+        fixture.owner(self).reconcile(Desired::Connect {
+            tunnel,
+            gateway: "203.0.113.5".parse().unwrap(),
+        })
+    }
+}
+
+impl Kernel for Fake {
+    fn table(&self) -> Option<String> {
+        let mut text = String::from("Destination Gateway Flags Netif Expire\n");
+        for ((destination, _), (gateway, flags, interface)) in &self.state.borrow().rows {
+            text.push_str(&format!("{destination} {gateway} {flags} {interface}\n"));
+        }
+        Some(text)
+    }
+
+    fn identities(&self, tunnel: &Tunnel) -> Identity {
+        if self.state.borrow().identities.get(&tunnel.name) == Some(tunnel) {
+            Identity::Matches
+        } else {
+            Identity::Gone
+        }
+    }
+
+    fn interface_exists(&self, interface: &str) -> bool {
+        self.state.borrow().identities.contains_key(interface)
+    }
+
+    fn physical(&self, _: &Table<'_>, _: Option<&Physical>) -> Option<Physical> {
+        self.state.borrow().physical.clone()
+    }
+
+    fn route(&self, args: &[&str]) -> bool {
+        let action = args[1];
+        let line = args[1..].join(" ");
+        assert!(fs::read_to_string(&self.ledger)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with(TUNNEL_ROW));
+        let mut state = self.state.borrow_mut();
+        state.commands.push(line.clone());
+        if state.refuse.as_ref() == Some(&line) {
+            return false;
+        }
+        let (scope, prefix, tail) = match &args[2..] {
+            ["-ifscope", scope, prefix, tail @ ..] => (Some((*scope).into()), *prefix, tail),
+            ["-host", prefix, tail @ ..] | [prefix, tail @ ..] => (None, *prefix, tail),
+            _ => return false,
+        };
+        let key = (prefix.to_owned(), scope);
+        match action {
+            "delete" => state.rows.remove(&key).is_some(),
+            "add" | "change" => {
+                if state.rows.contains_key(&key) == (action == "add") {
+                    return false;
+                }
+                let row = match tail {
+                    ["-interface", interface] => (
+                        "link#7".into(),
+                        if key.1.is_some() { "UScI" } else { "USc" }.into(),
+                        (*interface).into(),
+                    ),
+                    [gateway] => (
+                        (*gateway).into(),
+                        "UGHS".into(),
+                        state.physical.as_ref().unwrap().interface.clone(),
+                    ),
+                    _ => return false,
+                };
+                state.rows.insert(key, row);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn remove_dns(&self, tunnel: &str) -> bool {
+        self.state.borrow_mut().removed_dns.push(tunnel.into());
+        true
+    }
+}
+
+#[test]
+fn connects_moves_and_restores_in_order_including_configd_default() {
+    let fixture = Fixture::new();
+    let fake = Fake::new(&fixture);
+    let tunnel = fake.tunnel("utun7", 107, "198.51.100.44");
+    assert_eq!(
+        fake.connect(&fixture, tunnel.clone())
+            .unwrap()
+            .unwrap()
+            .display(),
+        "en0 192.0.2.1"
+    );
+    assert_eq!(
+        fake.state.borrow().commands,
+        [
+            "add -host 203.0.113.5 192.0.2.1",
+            "add -ifscope utun7 default -interface utun7",
+            "delete default",
+            "add default -interface utun7"
+        ]
+    );
+    let path = Physical::parse("en1", "198.51.100.1").unwrap();
+    fake.state.borrow_mut().physical = Some(path.clone());
+    // During wake, configd can reinstate the physical default even with
+    // the original tunnel still alive. The subsequent hook must repair it.
+    fake.put("default", None, "198.51.100.1", "UGScg", "en1");
+    let owner = fixture.owner(&fake);
+    owner
+        .reconcile(Desired::Follow {
+            tunnel: None,
+            path: Some(path),
+            require_tunnel: true,
+        })
+        .unwrap();
+    assert_eq!(fake.row("203.0.113.5", None).unwrap().0, "198.51.100.1");
+    assert_eq!(fake.row("default", None).unwrap().2, "utun7");
+
+    // configd can install this form after the hook publishes OverridePrimary.
+    fake.put("default", None, "198.51.100.44", "UGScg", "utun7");
+    owner.reconcile(Desired::Restore).unwrap();
+    assert_eq!(fake.row("default", None).unwrap().2, "en1");
+    assert!(fake.row("default", Some("utun7")).is_none());
+    assert!(fake.row("203.0.113.5", None).is_none());
+    assert_eq!(fake.state.borrow().removed_dns, ["utun7"]);
+    assert!(!fake.ledger.exists());
+    let commands = fake.state.borrow().commands.len();
+    owner.reconcile(Desired::Restore).unwrap();
+    assert_eq!(fake.state.borrow().commands.len(), commands);
+}
+
+#[test]
+fn reconnects_after_drop_on_a_new_network_and_rejects_a_late_hook() {
+    let fixture = Fixture::new();
+    let fake = Fake::new(&fixture);
+    let first = fake.tunnel("utun7", 107, "198.51.100.44");
+    fake.connect(&fixture, first).unwrap();
+    {
+        let mut state = fake.state.borrow_mut();
+        state.identities.clear();
+        state.rows.retain(|_, row| row.2 != "utun7");
+        state.physical = Physical::parse("en1", "198.51.100.1");
+    }
+    let next = fake.tunnel("utun8", 108, "198.51.100.45");
+    fake.connect(&fixture, next).unwrap();
+    assert_eq!(fake.row("default", None).unwrap().2, "utun8");
+    assert_eq!(fake.row("203.0.113.5", None).unwrap().2, "en1");
+    let commands = fake.state.borrow().commands.len();
+    assert!(fixture
+        .owner(&fake)
+        .reconcile(Desired::Follow {
+            tunnel: Some("utun7".into()),
+            path: None,
+            require_tunnel: false,
+        })
+        .unwrap()
+        .is_none());
+    assert_eq!(fake.state.borrow().commands.len(), commands);
+}
+
+#[test]
+fn a_reused_tunnel_name_and_a_borrowed_gateway_are_never_removed() {
+    let fixture = Fixture::new();
+    let fake = Fake::new(&fixture);
+    fake.put("203.0.113.5", None, "192.0.2.1", "UGHS", "en0");
+    let first = fake.tunnel("utun7", 107, "198.51.100.44");
+    fake.connect(&fixture, first).unwrap();
+    fake.tunnel("utun7", 110, "198.51.100.55");
+    fake.put("default", None, "198.51.100.55", "UGScg", "utun7");
+    let before = fake.state.borrow().commands.len();
+    fixture.owner(&fake).reconcile(Desired::Restore).unwrap();
+    assert_eq!(fake.state.borrow().commands.len(), before);
+    assert!(fake.row("203.0.113.5", None).is_some());
+    assert!(fake.row("default", Some("utun7")).is_some());
+    assert!(fake.state.borrow().removed_dns.is_empty());
+}
+
+#[test]
+fn failed_default_install_after_delete_can_be_restored_by_a_new_owner() {
+    let fixture = Fixture::new();
+    let fake = Fake::new(&fixture);
+    let tunnel = fake.tunnel("utun7", 107, "198.51.100.44");
+    fake.state.borrow_mut().refuse = Some("add default -interface utun7".into());
+    assert!(fake.connect(&fixture, tunnel).is_err());
+    assert!(fake.row("default", None).is_none());
+    assert!(held(&fixture.0));
+    fake.state.borrow_mut().refuse = None;
+    fixture.owner(&fake).reconcile(Desired::Restore).unwrap();
+    assert_eq!(fake.row("default", None).unwrap().2, "en0");
+    assert!(!fake.ledger.exists());
+}
+
+#[test]
+fn same_boot_migrates_both_journals_and_keeps_every_direct_row() {
+    let fixture = Fixture::new();
+    let fake = Fake::new(&fixture);
+    let owner = fixture.owner(&fake);
+    let tunnel = fixture.0.join("route-state");
+    let direct = fixture.0.join("direct-routes");
+    fs::write(&tunnel, "AC_BOOT=current-boot\nAC_PHYS_GW=192.0.2.1\nAC_PHYS_IF=en0\nAC_VPN_GW=203.0.113.5\nAC_TUNS=\"utun7 utun8\"\n").unwrap();
+    fs::write(
+        &direct,
+        "boot current-boot\n203.0.113.9 192.0.2.1\nretire 203.0.113.6 192.0.2.1\n",
+    )
+    .unwrap();
+    owner.migrate().unwrap();
+    let session = owner.saved().unwrap().unwrap();
+    assert_eq!(session.gateway.unwrap().to_string(), "203.0.113.5");
+    assert_eq!(session.dns_tunnels, ["utun7", "utun8"]);
+    assert!(!tunnel.exists() && !direct.exists());
+    let routes = direct_routes::DirectRoutes::new(fake.ledger.clone(), "current-boot".into(), true);
+    assert!(routes.add(&["203.0.113.5".into(), "203.0.113.7".into()], "192.0.2.1"));
+    assert_eq!(
+        routes.addresses(),
+        ["203.0.113.7"],
+        "the gateway belongs to the tunnel section only"
+    );
+    assert!(routes.remove_all());
+    assert!(
+        owner.saved().unwrap().is_some(),
+        "direct cleanup retains the tunnel section"
+    );
+}
+
+#[test]
+fn another_boot_never_replays_tunnel_or_direct_mutations() {
+    let fixture = Fixture::new();
+    let fake = Fake::new(&fixture);
+    fs::write(
+        fixture.0.join("route-state"),
+        "AC_BOOT=old-boot\nAC_PHYS_GW=192.0.2.1\nAC_VPN_GW=203.0.113.5\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("direct-routes"),
+        "boot old-boot\n203.0.113.9 192.0.2.1\n",
+    )
+    .unwrap();
+    fixture.owner(&fake).reconcile(Desired::Restore).unwrap();
+    assert!(fake.state.borrow().commands.is_empty());
+    assert!(!fake.ledger.exists());
+}
+
+/// Exercises the real system commands on an isolated GitHub runner only.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "temporarily changes the disposable runner's IPv4 default route"]
+fn runner_real_route_owner() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::Command;
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(unsafe { libc::geteuid() }, 0);
+
+    let socket = unsafe {
+        let socket = libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL);
+        assert!(socket >= 0);
+        let socket = OwnedFd::from_raw_fd(socket);
+        assert_eq!(
+            libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
+            0
+        );
+        let mut info: libc::ctl_info = std::mem::zeroed();
+        for (target, value) in info.ctl_name.iter_mut().zip(b"com.apple.net.utun_control") {
+            *target = *value as _;
+        }
+        assert_eq!(
+            libc::ioctl(socket.as_raw_fd(), libc::CTLIOCGINFO, &mut info),
+            0
+        );
+        let mut addr: libc::sockaddr_ctl = std::mem::zeroed();
+        addr.sc_len = std::mem::size_of_val(&addr) as u8;
+        addr.sc_family = libc::AF_SYSTEM as u8;
+        addr.ss_sysaddr = libc::AF_SYS_CONTROL as u16;
+        addr.sc_id = info.ctl_id;
+        assert_eq!(
+            libc::connect(
+                socket.as_raw_fd(),
+                (&addr as *const libc::sockaddr_ctl).cast(),
+                addr.sc_len.into()
+            ),
+            0
+        );
+        socket
+    };
+    let mut name = [0u8; 32];
+    let mut size = name.len() as libc::socklen_t;
+    assert_eq!(
+        unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SYSPROTO_CONTROL,
+                libc::UTUN_OPT_IFNAME,
+                name.as_mut_ptr().cast(),
+                &mut size,
+            )
+        },
+        0
+    );
+    let name = std::str::from_utf8(&name[..size.saturating_sub(1) as usize]).unwrap();
+    let address = "198.51.100.238";
+    let gateway: Ipv4Addr = "203.0.113.252".parse().unwrap();
+    assert!(Command::new("/sbin/ifconfig")
+        .args([
+            name,
+            "inet",
+            address,
+            address,
+            "netmask",
+            "255.255.255.255",
+            "mtu",
+            "1300",
+            "up"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let tunnel = Tunnel {
+        name: name.into(),
+        index: interface_index(name).unwrap(),
+        address: address.parse().unwrap(),
+    };
+    let fixture = Fixture::new();
+    let owner = RouteOwner {
+        dir: &fixture.0,
+        boot: "ci-run",
+        kernel: &System,
+    };
+    let initial = owner
+        .table(|table| {
+            table
+                .default_route(None)
+                .and_then(|row| row.and_then(|row| Physical::parse(row.interface, row.gateway)))
+        })
+        .unwrap();
+    assert!(owner
+        .table(|table| table.host_signature(gateway).map(|row| row.is_none()))
+        .unwrap());
+
+    struct Restore<'a>(&'a RouteOwner<'a, System>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.reconcile(Desired::Restore);
+            let _ = self.0.recover_missing_default();
+        }
+    }
+    let rollback = Restore(&owner);
+    owner
+        .reconcile(Desired::Connect {
+            tunnel: tunnel.clone(),
+            gateway,
+        })
+        .unwrap();
+    assert!(owner
+        .table(|table| Some(
+            table
+                .default_route(None)
+                .flatten()
+                .is_some_and(|row| tunnel_route(row, &tunnel))
+                && table
+                    .default_route(Some(name))
+                    .flatten()
+                    .is_some_and(|row| tunnel_route(row, &tunnel))
+                && table
+                    .host_signature(gateway)
+                    .flatten()
+                    .is_some_and(|row| initial.matches(row))
+        ))
+        .unwrap());
+    owner.reconcile(Desired::Restore).unwrap();
+    assert!(owner
+        .table(|table| Some(
+            table
+                .default_route(None)
+                .flatten()
+                .is_some_and(|row| initial.matches(row))
+                && table.default_route(Some(name)) == Some(None)
+                && table.host_signature(gateway) == Some(None)
+        ))
+        .unwrap());
+    assert!(!owner.path().exists());
+    drop(rollback);
+}

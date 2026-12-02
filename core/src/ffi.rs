@@ -1907,34 +1907,33 @@ pub extern "C" fn ac_oc_redact(line: *const c_char) -> *mut c_char {
     owned(oc_engine::redact(&c_str(line).unwrap_or_default()))
 }
 #[no_mangle]
-pub extern "C" fn ac_oc_run_script(reason: *const c_char, script: *const c_char, support: *const c_char,
-                                       no_routes: u32, test_active: u32) {
-    // 32-bit at the Swift boundary (DESIGN.md §79.5).
-    let no_routes = no_routes != 0;
-    let test_active = test_active != 0;
-    if let (Some(r), Some(s), Some(d)) = (c_str(reason), c_str(script), c_str(support)) {
-        oc_engine::run_script(&r, &s, std::path::Path::new(&d), no_routes, test_active);
-    }
+pub extern "C" fn ac_route_owner_command(support: *const c_char, boot: *const c_char,
+    action: *const c_char, args: *const c_char) -> *mut c_char {
+    let (Some(dir), Some(boot), Some(action), Some(args)) = (c_str(support), c_str(boot), c_str(action), c_str(args))
+        else { return std::ptr::null_mut() };
+    crate::route_owner::command(std::path::Path::new(&dir), &boot, &action, &args)
+        .map_or(std::ptr::null_mut(), owned)
 }
+
 #[no_mangle]
 pub extern "C" fn ac_oc_local_network_held(support: *const c_char) -> bool {
     c_str(support).is_some_and(|d| oc_engine::local_network_held(std::path::Path::new(&d)))
 }
 #[no_mangle]
-pub extern "C" fn ac_oc_undo_journal_at_start(script: *const c_char, support: *const c_char, boot: *const c_char,
+pub extern "C" fn ac_oc_undo_journal_at_start(support: *const c_char, boot: *const c_char,
                                                   test_active: u32) -> *mut c_char {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let test_active = test_active != 0;
-    let (Some(s), Some(d)) = (c_str(script), c_str(support)) else { return owned("none".into()) };
-    owned(oc_engine::undo_journal_at_start(&s, std::path::Path::new(&d), c_str(boot).filter(|b| !b.is_empty()).as_deref(), test_active))
+    let Some(dir) = c_str(support) else { return owned("none".into()) };
+    owned(crate::route_owner::restore_at_start(std::path::Path::new(&dir), c_str(boot).as_deref(), test_active))
 }
 #[no_mangle]
-pub extern "C" fn ac_oc_restore_without_engine(script: *const c_char, reason: *const c_char, support: *const c_char,
-                                                   boot: *const c_char, test_active: u32) {
+pub extern "C" fn ac_oc_restore_without_engine(reason: *const c_char, support: *const c_char,
+                                                   boot: *const c_char, test_active: u32, proxy_only_active: u32) {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let test_active = test_active != 0;
-    if let (Some(s), Some(r), Some(d)) = (c_str(script), c_str(reason), c_str(support)) {
-        oc_engine::restore_without_engine(&s, &r, std::path::Path::new(&d), c_str(boot).filter(|b| !b.is_empty()).as_deref(), test_active);
+    if let (Some(reason), Some(dir)) = (c_str(reason), c_str(support)) {
+        oc_engine::restore_without_engine(&reason, std::path::Path::new(&dir), c_str(boot).as_deref(), test_active, proxy_only_active != 0);
     }
 }
 

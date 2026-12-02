@@ -25,7 +25,8 @@ for token in list(lexer)+['\n']:
 start=s.index('scope_interface_identity() {'); reader=s.index('restore_scoped_routes_from_journal() {'); end=s.index('\n}',reader)+2
 native=s.index('native_route_entry() {'); native_end=s.index('\n}',native)+2
 retire=s.index('direct_route_table() {'); retire_fn=s.index('retire_direct_routes() {'); retire_end=s.index('\n}',retire_fn)+2
-Path(sys.argv[2]).write_text(s[native:native_end]+'\n'+s[retire:retire_end]+'\n'+s[start:end]+'\n')
+fallback=s.index('restore_ledger_without_helper() {'); fallback_end=s.index('\n}',fallback)+2
+Path(sys.argv[2]).write_text(s[native:native_end]+'\n'+s[retire:retire_end]+'\n'+s[start:end]+'\n'+s[fallback:fallback_end]+'\n')
 Path(sys.argv[2]).with_name('verify.sh').write_text(s[s.index('# 6 verify'):])
 anchor=s.index('clear_our_anchor() {'); anchor_end=s.index('\n}',anchor)+2
 Path(sys.argv[2]).with_name('anchor.sh').write_text(s[anchor:anchor_end]+'\n')
@@ -57,6 +58,23 @@ restore_scoped_routes_from_journal "$WORK/missing" boot-1
 printf 'AC_BOOT=boot-1\nAC_SCOPED_TUN="utun5;evil"\nAC_SCOPED_INDEX=107\nAC_SCOPED_ADDR=10.8.0.2\n' > "$WORK/journal"
 restore_scoped_routes_from_journal "$WORK/journal" boot-1
 [ ! -s "$WORK/calls" ]
+# Without the installed binary, the current ledger still protects a reused
+# utun and removes only its confirmed gateway and default routes.
+DRY=1
+say() { :; }
+collect_direct_addresses() { own_known=1; own_addresses=""; }
+direct_route_table() {
+  printf 'Destination Gateway Flags Netif Expire\ndefault 10.8.0.2 UGScg utun8\ndefault link#8 UScIg utun8\n203.0.113.5 192.0.2.1 UGHS en0\n'
+}
+printf '%s\n' 'boot boot-1' 'tunnel {"tunnel":{"name":"utun8","index":107,"address":"10.8.0.2"},"gateway":"203.0.113.5","gateway_owners":[{"interface":"en0","router":"192.0.2.1"}]}' > "$WORK/ledger"
+restore_ledger_without_helper "$WORK/ledger" boot-1
+grep -Fxq '/sbin/route -n delete default' "$WORK/calls"
+grep -Fxq '/sbin/route -n delete -ifscope utun8 default' "$WORK/calls"
+grep -Fxq '/sbin/route -n delete -host 203.0.113.5' "$WORK/calls"
+: > "$WORK/calls"
+TEST_IDENTITY='119 10.8.0.3' restore_ledger_without_helper "$WORK/ledger" boot-1
+! grep -q 'delete.*default' "$WORK/calls"
+test -f "$WORK/ledger"
 # Unknown facts and actual delete errors preserve only unfinished entries.
 direct_route_table() {
  printf 'Destination Gateway Flags Netif Expire\n'
