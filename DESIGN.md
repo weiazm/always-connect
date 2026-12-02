@@ -5275,3 +5275,37 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 - **本机检查**：`build-local.sh --tests`、Cisco 引擎和证书转接 harness 全部通过。
 - **开销**：空闲时不变，没有新增常驻线程或定时器；只在上述事件发生时读一次路由表。
 - **整机实测**：需要用户在场，见 L42。
+## 八十二、加快 CI 与发布（2026-12-02）
+
+用户提出：「现在这个CI流程 执行太慢了，而且最近也做了支持intel平台的改造，尤其是intel的流水线，这里能优化下吗？ 能不能精简一下 或者 提高并行度， 加速CI与发布流程啊」。
+
+### 82.1 慢在哪里（2026-12-02 的几次 run）
+
+- **单个 PR 的 CI。** 时长由 macos-intel 决定，约 23 分钟；其余四个 job 是 2–9 分钟。macos-intel 里的「构建 x86_64 App 并跑全部本机检查」一步就占了 18.4 分钟：编译约 5 分钟，50 项本机检查在 4 核的 Intel runner 上一项接一项串行，共 13.5 分钟。其中大头是各检查自带的 Swift harness 编译，比如 geo-update 136 秒、connections-ui 110 秒、session 69 秒。
+- **合并以后。** 每次合并，main 的 push 又把五个 job 原样重跑一遍，又是约 23 分钟。这份代码在 PR 上刚刚全绿过，发布闸门（§47.4）也已经承认 PR 的结果。重跑占用的是共享的 macOS runner，会让别的 PR 排队，甚至排到被取消（§80 的 PR 有两次 job 没分到 runner 就被取消）。
+- **发版。** arm64 包要等 Intel 包打完才开始打，原因只是要用 Intel 包的 SOURCES 清单一起做源码包。两次打包是串行的。
+
+### 82.2 改法
+
+- **本机检查并行跑（scripts/local-checks.sh）。**
+  - 每项检查改为一个具名函数。互不冲突的检查（各自用 mktemp 目录、没有固定端口、不测时长）交给 `xargs -P` 并行跑，工作进程数等于 CPU 核数，最多 6 个。
+  - 用到固定端口或固定 /tmp 路径的检查，以及测等待时长的检查，在并行部分结束后按原顺序串行跑，让它们在空闲的机器上运行。前者包括：模拟网关 4444、证书转接 4463/4464、`/tmp/ac-pf.conf`、导出的 vpnc-script；后者包括：进程清扫、会话生命周期、手机批准等待。
+  - 输出仍按原顺序打印，断言一条未改。`ALWAYSCONNECT_CHECK_JOBS=1` 恢复完全串行。
+  - macos-intel 的这一步超时从 55 分钟降到 45 分钟。
+- **合并后 main 不重跑同一份代码（ci.yml 新增 reuse job）。**
+  - 只在 push 时运行：用 release-ci.py 与发布闸门共用的同一判断 `passed_on_pull_request` 检查。条件是：这次 push 是某个 PR 合进 main 的结果，PR 的头已经包含当时的 main，树完全相同，并且该 PR 的 CI 五个必需 job 全部成功。满足则输出 `skip=true`，五个 job 都跳过。
+  - 判断不出、API 出错或条件不满足时照常全跑（`!cancelled()` 保证 reuse 失败也不挡 CI）。PR 和手动触发总是全跑。
+  - 新增 `workflow_dispatch`，需要时可以手动对 main 跑整套 CI。
+- **发版两份包并行打（release.yml）。**
+  - 新增 `package-arm64` job，与 `package-intel` 同时打包、签名并各自核对。两者都设 `ALWAYSCONNECT_SOURCES_ELSEWHERE=1`，源码包留到最后统一做。
+  - `publish` 不再编译、不再签名：取回两份包，用新的 `scripts/package-sources.sh` 按两份 SOURCES 清单做一个源码包，再对两份包和源码包一起核对，然后上传。
+  - package-release.sh 本机打包时也调用同一个 package-sources.sh，源码包的做法只保留一份实现。
+
+### 82.3 验证级别与效果
+
+- **本机（Apple Silicon，10 核，同一份构建产物）**：local-checks 串行 324 秒，并行 132 秒（6 个工作进程）。两次输出的 PASS 行逐行相同、顺序相同，FAILS=0。
+- **脚本级**：
+  - release-ci-test.py 新增两项：只有同一份代码、PR 头已包含 main、目标是 main、五个 job 全部成功时才判定跳过，缺 job 或有 job 被跳过都不算；ci.yml 的五个必需 job 都依赖 reuse，并且只在不跳过时运行。
+  - package-sources.sh 的参数检查。
+  - 两个 workflow 能正确解析，job 依赖正确。
+- **CI 实跑**：本节所在 PR 的 macos-intel 用时即为新数据，与改动前的 23 分钟对照。合并后 main 是否跳过、发版两包是否并行，要等下一次合并和下一次打标签才能实测，到时补记。
