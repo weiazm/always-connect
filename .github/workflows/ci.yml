@@ -323,6 +323,8 @@ jobs:
         run: scripts/helper-client-test.sh
       - name: Administrator child authenticates its parent
         run: scripts/admin-parent-test.sh
+      - name: Release signing keychain script (throwaway identity, no secrets; DESIGN §79.3)
+        run: scripts/release-keychain-test.sh
       - name: Boot staleness (no blocking set from an earlier boot)
         # Sources/Helper/BootSession.swift (DESIGN.md §23.12). The
         # real reboot is Mac proof.

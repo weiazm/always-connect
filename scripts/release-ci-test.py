@@ -272,5 +272,16 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(self.draft["draft"])
 
 
+class ScriptModeTests(unittest.TestCase):
+    def test_shell_scripts_are_executable(self):
+        # The workflows run scripts/*.sh directly; 0.6.5's release stopped at
+        # "Permission denied" on a new script committed without +x (§79.3).
+        root = Path(__file__).resolve().parent.parent
+        missing = [str(p.relative_to(root)) for folder in ("scripts", "core/scripts")
+                   for p in sorted((root / folder).glob("*.sh"))
+                   if p.read_bytes().startswith(b"#!") and not os.access(p, os.X_OK)]
+        self.assertEqual(missing, [])
+
+
 if __name__ == "__main__":
     unittest.main()
