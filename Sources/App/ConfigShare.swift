@@ -34,6 +34,7 @@ enum ConfigShare {
         var hop_seconds: Int?
         var sites: [String]
         var exceptions: [String]
+        var dns: DNSOverride?
     }
 
     struct WireServer: Codable {
@@ -77,7 +78,7 @@ enum ConfigShare {
                       ports: r.hysteriaPorts, sni: r.sni, pin_sha256: r.pinSHA256, obfs: r.obfs,
                       obfs_password: secrets ? ProxyPasswords.obfsPassword(for: r) : nil, ech: r.ech,
                       up_mbps: r.upMbps, down_mbps: r.downMbps, hop_seconds: r.hopSeconds,
-                      sites: r.sites, exceptions: r.exceptions ?? [])
+                      sites: r.sites, exceptions: r.exceptions ?? [], dns: r.dns)
         }
         let egress = (settings.egressProtection ?? EgressProtection()).withoutExpandedMatches.groups
         return Local(
@@ -234,6 +235,7 @@ enum ConfigShare {
         var kind: String
         var sites: [String]
         var exceptions: [String]
+        var dns: DNSOverride?
     }
 
     private struct Applied: Decodable {
@@ -309,6 +311,7 @@ enum ConfigShare {
             var route = ProxyRoute(name: np.name, kind: ProxyRoute.Kind(rawValue: np.kind) ?? .socks5,
                                    host: "", port: 0, sites: np.sites, enabled: false)
             route.exceptions = np.exceptions.isEmpty ? nil : np.exceptions
+            route.dns = np.dns
             if let parsed = choices.links[np.index].flatMap(parseLink), let l = parsed.link {
                 route.kind = l.kind
                 route.host = l.host

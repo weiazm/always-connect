@@ -32,6 +32,7 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
     var port: Int
     var sites: [String]
     var exceptions: [String]? = nil
+    var dns: DNSOverride? = nil
     var enabled: Bool = true
     /// Username for SOCKS5/HTTP; the password is in the keychain.
     var username: String?
@@ -100,6 +101,7 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
         sites = try c.decodeIfPresent([String].self, forKey: .sites) ?? []
         exceptions = try c.decodeIfPresent([String].self, forKey: .exceptions)
+        dns = try c.decodeIfPresent(DNSOverride.self, forKey: .dns)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         username = try c.decodeIfPresent(String.self, forKey: .username)
         passwordStamp = try c.decodeIfPresent(String.self, forKey: .passwordStamp)
@@ -260,6 +262,7 @@ extension AppSettings {
                                         obfsPassword: ProxyPasswords.obfsPassword(for: route))
             out.append("proxy:\(index) " + line)
             out.append("proxyhealth:\(index) " + route.healthKey.uuidString)
+            if let dns = route.dns?.wire { out.append("proxydns:\(index) " + dns) }
             let rules = route.sites.compactMap(ListRule.parse)
             for rule in rules {
                 if case .network(let cidr) = rule { out.append("vianet:\(index):\(cidr)") }

@@ -149,6 +149,8 @@ pub struct Group {
     pub matches: Option<Arc<Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exception_matches: Option<Arc<Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::rule_dns::Config>,
 }
 
 impl<'de> Deserialize<'de> for Group {
@@ -174,6 +176,7 @@ impl<'de> Deserialize<'de> for Group {
             matches: Option<Arc<Vec<String>>>,
             #[serde(rename = "exceptionMatches")]
             exception_matches: Option<Arc<Vec<String>>>,
+            dns: Option<crate::rule_dns::Config>,
         }
         let f = Fields::deserialize(deserializer)?;
         let mut sites = f.sites;
@@ -189,7 +192,7 @@ impl<'de> Deserialize<'de> for Group {
         Ok(Group {
             id: f.id, name: f.name, enabled: f.enabled, sites, expect: f.expect,
             unverified: f.unverified, matches: f.matches, exceptions: f.exceptions,
-            exception_matches: f.exception_matches,
+            exception_matches: f.exception_matches, dns: f.dns,
         })
     }
 }
@@ -253,7 +256,7 @@ impl EgressConfig {
             && self.prefetch.is_none_or(|n| n <= MAX_PREFETCH)
             && self.half_life.is_none_or(|m| (1..=MAX_HALF_LIFE_MIN).contains(&m))
             && self.groups.iter().all(|g| {
-                g.sites.len() <= MAX_SITES
+                g.sites.len() <= MAX_SITES && g.dns.as_ref().is_none_or(crate::rule_dns::Config::valid)
                     && g.sites.iter().all(|site| valid_rule(site, false))
                     && g.exceptions.as_ref().is_none_or(|entries| entries.len() <= MAX_SITES
                         && entries.iter().all(|entry| valid_rule(entry, false)))
@@ -281,7 +284,13 @@ impl EgressConfig {
     }
 
     pub fn protected_sites(&self) -> ProtectedSites {
-        ProtectedSites::new(&self.site_groups())
+        let mut sites = ProtectedSites::new(&self.site_groups());
+        if self.enabled {
+            sites.set_dns(self.groups.iter().filter(|group| group.enabled && !group.sites.is_empty())
+                .filter_map(|group| Some((group.id, Arc::new(group.dns.as_ref()?.compile()?))))
+                .collect());
+        }
+        sites
     }
 
     pub fn group(&self, id: u32) -> Option<&Group> {

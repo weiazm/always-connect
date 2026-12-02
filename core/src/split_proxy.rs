@@ -167,6 +167,7 @@ pub struct Table {
     /// Managed Hysteria2 proxies, keyed by the App's proxy index (§七十).
     hysteria: BTreeMap<usize, HysteriaSpec>,
     health_keys: BTreeMap<usize, u128>,
+    dns: BTreeMap<usize, Arc<crate::rule_dns::Policy>>,
     groups: Vec<(usize, SplitRules)>,
     /// Networks the user wrote, routed here for connections by address.
     networks: Vec<(usize, String, (u32, u32))>,
@@ -179,6 +180,7 @@ impl Table {
         let mut rules: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         let mut networks = Vec::new();
         let mut health_keys = BTreeMap::new();
+        let mut dns = BTreeMap::new();
         for raw in list {
             let line = raw.as_ref().trim();
             if let Some(rest) = line.strip_prefix("proxy:") {
@@ -196,6 +198,12 @@ impl Table {
                 if let Some((index, key)) = rest.split_once(' ') {
                     if let (Some(n), Some(key)) = (proxy_index(index), parse_health_key(key)) {
                         health_keys.insert(n, key);
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("proxydns:") {
+                if let Some((index, config)) = rest.split_once(' ') {
+                    if let (Some(index), Ok(config)) = (proxy_index(index), serde_json::from_str::<crate::rule_dns::Config>(config)) {
+                        if let Some(policy) = config.compile() { dns.insert(index, Arc::new(policy)); }
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("vianet:") {
@@ -222,7 +230,7 @@ impl Table {
                     Some((*index, cidr, range))
                 }));
         }
-        let mut table = Table { servers: vec![None; size], hysteria, health_keys, groups, networks: routed };
+        let mut table = Table { servers: vec![None; size], hysteria, health_keys, dns, groups, networks: routed };
         for (n, server) in servers { table.servers[n] = server; }
         table
     }
@@ -238,6 +246,20 @@ impl Table {
         self.groups.iter().find(|(_, rules)| rules.matches_name(name)
             && !addresses.iter().any(|ip| rules.excludes_ip(*ip)))
             .map(|(n, rules)| (*n, rules.has_ip_exceptions()))
+    }
+
+    fn dns_for_name(&self, name: &str) -> Option<(usize, &Arc<crate::rule_dns::Policy>)> {
+        if self.dns.is_empty() { return None; }
+        let (index, needs_addresses) = self.named_route(name, &[])?;
+        if needs_addresses { return None; }
+        Some((index, self.dns.get(&index)?))
+    }
+
+    pub(crate) fn needs_dns_to_route(&self, name: &str) -> bool {
+        match self.named_route(name, &[]) {
+            Some((_, needs_addresses)) => needs_addresses,
+            None => self.groups.iter().any(|(_, rules)| rules.has_ranges() && !rules.excludes_name(name)),
+        }
     }
 
     #[cfg(test)]
@@ -306,7 +328,15 @@ impl Table {
     }
 }
 
-struct Entry { name: String, addresses: Vec<Ipv4Addr>, used: Instant }
+struct Entry { name: String, addresses: Vec<Ipv4Addr>, used: Instant, pin: Option<Pin> }
+
+#[derive(Clone)]
+struct Pin {
+    policy: std::sync::Weak<crate::rule_dns::Policy>,
+    expires: Instant,
+    /// None records an explicit fallback to the proxy's own DNS.
+    ip: Option<Ipv4Addr>,
+}
 
 #[derive(Default)]
 struct Pool {
@@ -319,10 +349,15 @@ impl Pool {
     /// `addresses`: the real answer when the name was matched by address
     /// (empty for a name rule).
     fn assign(&mut self, name: &str, addresses: &[Ipv4Addr], now: Instant) -> Ipv4Addr {
+        self.assign_with_pin(name, addresses, now, None)
+    }
+
+    fn assign_with_pin(&mut self, name: &str, addresses: &[Ipv4Addr], now: Instant, pin: Option<Pin>) -> Ipv4Addr {
         if let Some(&offset) = self.by_name.get(name) {
             if let Some(entry) = self.by_offset.get_mut(&offset) {
                 entry.used = now;
-                if !addresses.is_empty() { entry.addresses = addresses.to_vec(); }
+                if pin.is_some() || !addresses.is_empty() { entry.addresses = addresses.to_vec(); }
+                entry.pin = pin;
             }
             return Ipv4Addr::from(FAKE_BASE + offset);
         }
@@ -341,15 +376,15 @@ impl Pool {
             if !self.by_offset.contains_key(&self.next) { break self.next; }
         };
         self.by_name.insert(name.to_owned(), offset);
-        self.by_offset.insert(offset, Entry { name: name.to_owned(), addresses: addresses.to_vec(), used: now });
+        self.by_offset.insert(offset, Entry { name: name.to_owned(), addresses: addresses.to_vec(), used: now, pin });
         Ipv4Addr::from(FAKE_BASE + offset)
     }
 
-    fn entry(&mut self, ip: Ipv4Addr, now: Instant) -> Option<(String, Vec<Ipv4Addr>)> {
+    fn entry(&mut self, ip: Ipv4Addr, now: Instant) -> Option<(String, Vec<Ipv4Addr>, Option<Pin>)> {
         if !is_fake(ip) { return None; }
         let entry = self.by_offset.get_mut(&(u32::from(ip) - FAKE_BASE))?;
         entry.used = now;
-        Some((entry.name.clone(), entry.addresses.clone()))
+        Some((entry.name.clone(), entry.addresses.clone(), entry.pin.clone()))
     }
 
     fn knows(&self, name: &str) -> bool { self.by_name.contains_key(name) }
@@ -379,8 +414,18 @@ pub(crate) enum RouteVia {
 pub(crate) struct ResolvedTarget {
     pub target: Target,
     pub via: RouteVia,
+    pub pin: Option<Ipv4Addr>,
     /// Real IPv4 addresses known from DNS (address rules or local protected).
     pub resolved_ips: Vec<Ipv4Addr>,
+}
+
+impl ResolvedTarget {
+    pub(crate) fn dial_target(&self) -> std::borrow::Cow<'_, Target> {
+        match self.pin {
+            Some(ip) => std::borrow::Cow::Owned(Target::Ip(ip)),
+            None => std::borrow::Cow::Borrowed(&self.target),
+        }
+    }
 }
 
 /// Shared by the DNS forwarder (answers) and the listener (connections).
@@ -444,10 +489,23 @@ impl Routing {
         Arc::new(routing)
     }
 
-    pub fn set_table(&self, table: Table) {
+    pub fn set_table(&self, mut table: Table) {
         let active: std::collections::HashSet<usize> = table.hysteria.keys().copied().collect();
         self.managed.lock().unwrap().retain(|k, _| active.contains(k));
-        *self.table.write().unwrap() = Arc::new(table);
+        {
+            let mut current = self.table.write().unwrap();
+            for (index, policy) in &mut table.dns {
+                if let Some(previous) = current.dns.get(index).filter(|previous| previous.config == policy.config) {
+                    if current.health_keys.get(index) == table.health_keys.get(index)
+                        && current.servers.get(*index) == table.servers.get(*index)
+                        && current.hysteria.get(index) == table.hysteria.get(index)
+                    {
+                        *policy = previous.clone();
+                    }
+                }
+            }
+            *current = Arc::new(table);
+        }
         if let Some(gate) = self.egress.read().unwrap().as_ref() {
             gate.invalidate_all();
         }
@@ -503,10 +561,10 @@ impl Routing {
         match path {
             EgressPath::Proxy(n) => {
                 let server = self.resolve_server(*n)?;
-                let target = if !host.is_empty() {
-                    Target::Name(host.to_owned())
-                } else if let Some(std::net::IpAddr::V4(ip)) = peer_ip {
+                let target = if let Some(std::net::IpAddr::V4(ip)) = peer_ip {
                     Target::Ip(ip)
+                } else if !host.is_empty() {
+                    Target::Name(host.to_owned())
                 } else {
                     return Err("看不到网站名".into());
                 };
@@ -568,17 +626,18 @@ impl Routing {
         use crate::egress_control::{EgressPath, LocalPolicy, RelayVerdict};
         let gate = self.egress.read().unwrap().clone();
         let host = match &resolved.target { Target::Name(n) => n.as_str(), Target::Ip(_) => "" };
-        let ips: Vec<std::net::IpAddr> = match &resolved.target {
-            Target::Ip(ip) => vec![std::net::IpAddr::V4(*ip)],
-            Target::Name(_) => resolved.resolved_ips.iter().copied().map(std::net::IpAddr::V4).collect(),
+        let ips: Vec<std::net::IpAddr> = match (&resolved.target, resolved.pin) {
+            (Target::Ip(ip), _) => vec![std::net::IpAddr::V4(*ip)],
+            (_, Some(ip)) => vec![std::net::IpAddr::V4(ip)],
+            (Target::Name(_), None) => resolved.resolved_ips.iter().copied().map(std::net::IpAddr::V4).collect(),
         };
         match &resolved.via {
             RouteVia::Proxy { index, .. } => {
                 if let Some(gate) = gate {
-                    let peer_ip = match &resolved.target {
+                    let peer_ip = resolved.pin.map(std::net::IpAddr::V4).or_else(|| match &resolved.target {
                         Target::Name(_) => None,
                         Target::Ip(ip) => Some(std::net::IpAddr::V4(*ip)),
-                    };
+                    });
                     if let Some(verdict) = gate.check_connection(host, &ips, EgressPath::Proxy(*index), peer_ip) {
                         if verdict == RelayVerdict::Block {
                             return Err(None);
@@ -661,6 +720,44 @@ impl Routing {
 
     pub fn is_empty(&self) -> bool { self.table.read().unwrap().is_empty() }
 
+    pub(crate) fn dns_for_name(&self, name: &str) -> Option<(usize, Arc<crate::rule_dns::Policy>)> {
+        self.table.read().unwrap().dns_for_name(name).map(|(index, policy)| (index, policy.clone()))
+    }
+
+    pub(crate) fn dns_is_current(&self, name: &str, index: usize, policy: &Arc<crate::rule_dns::Policy>) -> bool {
+        self.table.read().unwrap().dns_for_name(name)
+            .is_some_and(|(current, config)| current == index && Arc::ptr_eq(config, policy))
+    }
+
+    pub(crate) fn query_dns(&self, index: usize, policy: &Arc<crate::rule_dns::Policy>,
+                            endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant) -> Option<Vec<u8>> {
+        use crate::rule_dns::{https_query, tcp_query, Endpoint};
+        let table = self.table();
+        if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return None; }
+        let mut server = self.resolve_server(index).ok()?;
+        if server.host.parse::<std::net::IpAddr>().is_err() {
+            // The proxy's own address uses the existing unproxied lookup.
+            // Resolving it via the OS can re-enter this very DNS rule.
+            server.host = self.passthrough(&Target::Name(server.host.clone()))?.to_string();
+        }
+        match endpoint {
+            Endpoint::Plain(ip) => tcp_query(protocol::open_dns_stream(&server, &Target::Ip(*ip), 53, deadline)?, query),
+            Endpoint::Https { host, port, path } => {
+                let target = host.parse().map(Target::Ip).unwrap_or_else(|_| Target::Name(host.clone()));
+                https_query(protocol::open_dns_stream(&server, &target, *port, deadline)?, host, *port, path, query)
+            }
+        }
+    }
+
+    pub(crate) fn answer_with_dns(&self, name: &str, policy: &Arc<crate::rule_dns::Policy>, ip: Option<Ipv4Addr>, ttl: u32) -> Option<Ipv4Addr> {
+        let table = self.table.read().unwrap();
+        let (_, current) = table.dns_for_name(name)?;
+        if !Arc::ptr_eq(current, policy) { return None; }
+        let now = Instant::now();
+        let pin = Pin { policy: Arc::downgrade(policy), expires: now + Duration::from_secs(u64::from(ttl.max(1))), ip };
+        Some(self.pool.lock().unwrap().assign_with_pin(name, ip.as_slice(), now, Some(pin)))
+    }
+
     /// Before any DNS server is asked: our address for a name a proxy's
     /// name rules take, or None (then the ordinary split decides).
     pub fn answer(&self, name: &str) -> Option<Ipv4Addr> {
@@ -735,7 +832,7 @@ impl Routing {
 
     /// The name behind one of our addresses (the connections panel).
     pub fn name_for(&self, ip: Ipv4Addr) -> Option<String> {
-        self.pool.lock().unwrap().entry(ip, Instant::now()).map(|(name, _)| name)
+        self.pool.lock().unwrap().entry(ip, Instant::now()).map(|(name, _, _)| name)
     }
 
     /// The target and route (proxy or local-protected) for a connection to `ip`,
@@ -744,14 +841,21 @@ impl Routing {
     pub(crate) fn target(&self, ip: Ipv4Addr) -> Result<ResolvedTarget, Refusal> {
         let table = self.table();
         if is_fake(ip) {
-            let (name, addresses) = self.pool.lock().unwrap().entry(ip, Instant::now())
+            let now = Instant::now();
+            let (name, addresses, pin) = self.pool.lock().unwrap().entry(ip, now)
                 .ok_or_else(|| (ip.to_string(), "这个地址的记录已过期，请重新打开网页".to_owned()))?;
+            let pin = match (table.dns_for_name(&name), pin) {
+                (Some((_, policy)), Some(pin)) if pin.expires >= now && pin.policy.ptr_eq(&Arc::downgrade(policy)) => pin.ip,
+                (None, None) => None,
+                _ => return Err((name, "代理的 DNS 设置已变化或应答已过期，请重新打开网页".into())),
+            };
             if let Some(n) = table.route_target(&name, &addresses, true) {
                 let server = self.resolve_server(n).map_err(|reason| (name.clone(), reason))?;
                 return Ok(ResolvedTarget {
                     target: Target::Name(name),
                     via: RouteVia::Proxy { server, index: n, health_key: self.health_tag(&table, n) },
                     resolved_ips: addresses,
+                    pin,
                 });
             }
             if self.local_egress_active() {
@@ -761,6 +865,7 @@ impl Routing {
                         target,
                         via: RouteVia::Local,
                         resolved_ips: addresses,
+                        pin: None,
                     });
                 }
             }
@@ -772,6 +877,7 @@ impl Routing {
             target: Target::Ip(ip),
             via: RouteVia::Proxy { server, index: n, health_key: self.health_tag(&table, n) },
             resolved_ips: vec![ip],
+            pin: None,
         })
     }
 

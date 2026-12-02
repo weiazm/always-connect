@@ -68,6 +68,8 @@ struct ConfigShareTest {
 
     static func main() {
         precondition(AppGroups.suiteName.hasPrefix("com.example."), "the test must not use the App's own settings")
+        let legacyDNS = try? JSONDecoder().decode(DNSOverride.self, from: Data(#"{"primary":"203.0.113.53","companyFallback":true}"#.utf8))
+        check("the old fallback preference selects tunnel DNS", legacyDNS?.fallback?.target == .tunnel)
         SecretVault.load = { vaultReadCount += 1; return vault.isEmpty ? .missing : .found(vault) }
         SecretVault.save = { all, _ in vault = all; return true }
         SecretVault.names = { Array(vault.keys) }
@@ -84,6 +86,8 @@ struct ConfigShareTest {
         ProfileStore.saveProfile(profile)
         var socks = ProxyRoute(name: "示例 SOCKS5", kind: .socks5, host: "198.51.100.9", port: 1080,
                                sites: ["full:api.example.net", "geosite:github"], username: "alice")
+        socks.dns = DNSOverride(primary: "203.0.113.53", backup: nil, doh: false,
+                                fallback: .init(target: .custom, server: "203.0.113.54"))
         socks.passwordStamp = ProxyPasswords.save("p@ss word", for: socks) ? "s1" : nil
         var hy = ProxyRoute(name: "示例 Hysteria2", kind: .hysteria2, host: "proxy.example.net", port: 443,
                             sites: ["198.51.100.0/24"], hysteriaPorts: "443,20000-30000", sni: "proxy.example.net",
@@ -179,6 +183,7 @@ struct ConfigShareTest {
         let linked = routes.first { $0.name == "示例 SOCKS5（导入）" }
         check("a pasted link makes a working proxy with its rules", linked?.enabled == true && linked?.host == "198.51.100.30"
               && linked?.username == "bob" && linked?.sites == ["full:api.example.net", "geosite:github"])
+        check("import keeps the selected DNS fallback target", linked?.dns == socks.dns)
         check("its password went to the keychain, not the settings", linked.map { vault["proxy@\($0.keychainServer)"] } == "pw"
               && !String(decoding: try! JSONEncoder().encode(after), as: UTF8.self).contains("\"pw\""))
         let empty = routes.first { $0.name == "示例 Hysteria2" }

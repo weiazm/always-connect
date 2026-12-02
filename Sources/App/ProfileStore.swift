@@ -295,6 +295,7 @@ struct AppSettings: Codable, Equatable {
     var onDemandEnabled: Bool?
     var onDemandRules: [OnDemandRule]?
     var egressProtection: EgressProtection?
+    var tunnelDNS: TunnelDNSSettings?
     /// Sites that go through the user's SOCKS5 / HTTP proxies (DESIGN.md
     /// §69), in order. Nil in settings from before proxies.
     var proxyRoutes: [ProxyRoute]?

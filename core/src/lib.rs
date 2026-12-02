@@ -33,6 +33,7 @@ pub mod relay;
 pub mod relay_log;
 pub mod route_watch;
 pub(crate) mod route_health;
+pub mod rule_dns;
 pub mod rules;
 pub mod session;
 pub mod split_policy;

@@ -13,7 +13,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
 pub const KIND: &str = "alwaysconnect-share";
-pub const FORMAT: i64 = 1;
+pub const FORMAT: i64 = 2;
 const MAX_BYTES: usize = 1 << 20;
 const MAX_ITEMS: usize = 64;
 const MAX_RULES: usize = 10_000;
@@ -66,6 +66,7 @@ pub struct LocalProxy {
     pub hop_seconds: Option<i64>,
     pub sites: Vec<String>,
     pub exceptions: Vec<String>,
+    pub dns: Option<crate::rule_dns::Config>,
 }
 
 /// An exit protection rule, in the App's own keys (EgressProtection.Group).
@@ -80,6 +81,7 @@ pub struct EgressGroup {
     pub expect: Vec<String>,
     /// "allow", "whenWrong" or "block".
     pub unverified: String,
+    pub dns: Option<crate::rule_dns::Config>,
 }
 
 #[derive(Deserialize, Serialize, Default, Clone, Debug, PartialEq)]
@@ -176,6 +178,7 @@ pub fn export(req: &ExportRequest) -> ExportResult {
     let proxies: Vec<&LocalProxy> = local.proxies.iter().filter(|p| req.proxies.contains(&p.id)).collect();
     let egress: Vec<&EgressGroup> = local.egress.iter().filter(|g| req.egress.contains(&g.id)).collect();
     let links: Vec<String> = proxies.iter().map(|p| proxy_link(p, req.full_links)).collect();
+    let includes_dns = proxies.iter().any(|p| p.dns.is_some()) || egress.iter().any(|g| g.dns.is_some());
     let to_fill = links.iter().filter(|l| l.contains('{')).count();
     let contains_secrets = req.full_links
         && proxies.iter().any(|p| p.password.as_deref().is_some_and(|s| !s.is_empty())
@@ -188,11 +191,13 @@ pub fn export(req: &ExportRequest) -> ExportResult {
     } else if to_fill > 0 {
         t.push_str("# 代理链接里的 {host}、{password} 这类是分享者没导出的部分，导入时粘贴你自己的完整链接即可。\n");
     }
+    if includes_dns { t.push_str("# 文件包含选中规则的自定义 DNS 地址。\n"); }
     t.push_str("# 导入只加不删；没填链接的代理先停用，出口保护先暂停。\n\n");
 
     t.push_str("[file]\n");
     t.push_str(&format!("kind = {}\n", q(KIND)));
-    t.push_str(&format!("format = {FORMAT}\n"));
+    let format = if includes_dns { FORMAT } else { 1 };
+    t.push_str(&format!("format = {format}\n"));
     t.push_str(&format!("app_version = {}\n", q(&req.app_version)));
     t.push_str(&format!("exported = {}\n", q(&req.date)));
     t.push_str(&format!("contains_secrets = {contains_secrets}\n"));
@@ -260,6 +265,7 @@ pub fn export(req: &ExportRequest) -> ExportResult {
             t.push_str(&format!("link = {}\n", q(link)));
             t.push_str(&format!("rules = {}\n", array(&p.sites)));
             t.push_str(&format!("exceptions = {}\n", array(&p.exceptions)));
+            write_dns(&mut t, p.dns.as_ref());
         }
     }
 
@@ -278,10 +284,54 @@ pub fn export(req: &ExportRequest) -> ExportResult {
                 "when_unverified = {}   # allow 放行 / when_wrong 有异常就拦 / block 一律拦\n",
                 q(unverified_to_file(&g.unverified))
             ));
+            write_dns(&mut t, g.dns.as_ref());
         }
     }
 
     ExportResult { text: t, to_fill, contains_secrets, renamed }
+}
+
+fn write_dns(text: &mut String, config: Option<&crate::rule_dns::Config>) {
+    use crate::rule_dns::Fallback;
+    let Some(dns) = config else { return };
+    let backup = dns.backup.as_ref().map_or(String::new(), |backup| format!(", backup = {}", q(backup)));
+    let fallback = match &dns.fallback {
+        None => String::new(),
+        Some(Fallback::RouteDefault) => r#", fallback = { target = "routeDefault" }"#.to_owned(),
+        Some(Fallback::Tunnel) => r#", fallback = { target = "tunnel" }"#.to_owned(),
+        Some(Fallback::Custom { server }) => format!(r#", fallback = {{ target = "custom", server = {} }}"#, q(server)),
+    };
+    text.push_str(&format!("dns = {{ primary = {}{backup}, doh = {}{fallback} }}\n", q(&dns.primary), dns.doh));
+}
+
+fn parse_dns(value: &toml::Value) -> Option<crate::rule_dns::Config> {
+    use crate::rule_dns::Fallback;
+    let table = value.as_table()?;
+    let flag = |key: &str| match table.get(key) {
+        None => Some(false),
+        Some(value) => value.as_bool(),
+    };
+    let dns = crate::rule_dns::Config {
+        primary: string(table.get("primary"))?,
+        backup: match table.get("backup") {
+            None => None,
+            Some(value) => Some(string(Some(value))?),
+        },
+        doh: flag("doh")?,
+        fallback: match table.get("fallback") {
+            None => flag("company_fallback")?.then_some(Fallback::Tunnel),
+            Some(value) => {
+                let target = value.as_table()?;
+                Some(match target.get("target")?.as_str()? {
+                    "routeDefault" => Fallback::RouteDefault,
+                    "tunnel" => Fallback::Tunnel,
+                    "custom" => Fallback::Custom { server: string(target.get("server"))? },
+                    _ => return None,
+                })
+            }
+        },
+    };
+    dns.valid().then_some(dns)
 }
 
 /// A proxy as one standard link; without `full`, the address, account and
@@ -457,6 +507,7 @@ pub struct FileProxy {
     pub kind: String,
     pub rules: Vec<String>,
     pub exceptions: Vec<String>,
+    pub dns: Option<crate::rule_dns::Config>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -467,6 +518,7 @@ pub struct FileEgress {
     pub countries: Vec<String>,
     /// The App's raw value.
     pub unverified: String,
+    pub dns: Option<crate::rule_dns::Config>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -602,7 +654,12 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
         };
         let rules = rule_list(&mut f, p.get("rules"), &label, MAX_PROXY_RULES)?;
         let exceptions = rule_list(&mut f, p.get("exceptions"), &format!("{label}的例外"), MAX_PROXY_RULES)?;
-        f.proxies.push(FileProxy { name, link, kind: kind.into(), rules, exceptions });
+        let dns = p.get("dns").and_then(parse_dns);
+        if p.contains_key("dns") && dns.is_none() {
+            f.skip(format!("{label}的自定义 DNS 无效，已跳过"));
+            continue;
+        }
+        f.proxies.push(FileProxy { name, link, kind: kind.into(), rules, exceptions, dns });
     }
 
     if let Some(egress) = table.get("egress").and_then(|v| v.as_table()) {
@@ -620,6 +677,11 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
             let exceptions = rule_list(&mut f, r.get("exceptions"), &format!("{label}的例外"), MAX_RULES)?;
             let countries = countries(r.get("countries"));
             let unverified = r.get("when_unverified").and_then(|v| v.as_str()).unwrap_or("when_wrong");
+            let dns = r.get("dns").and_then(parse_dns);
+            if r.contains_key("dns") && dns.is_none() {
+                f.skip(format!("{label}的自定义 DNS 无效，已跳过"));
+                continue;
+            }
             match (sites.is_empty(), countries.is_empty(), unverified_from_file(unverified)) {
                 (true, _, _) => f.skip(format!("{label}没有有效的网站，已跳过")),
                 (_, true, _) => f.skip(format!("{label}没有允许的国家，已跳过")),
@@ -630,6 +692,7 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
                     exceptions,
                     countries,
                     unverified: u.into(),
+                    dns,
                 }),
             }
         }
@@ -679,7 +742,14 @@ fn parse_egress_backup(text: &str) -> Result<ShareFile, String> {
             f.skip(format!("{label}没有有效的网站或国家，已跳过"));
             continue;
         }
-        f.egress.push(FileEgress { name, rules: sites, exceptions, countries, unverified: unverified.into() });
+        let dns = g.get("dns").filter(|value| !value.is_null()).cloned()
+            .and_then(|value| serde_json::from_value::<crate::rule_dns::Config>(value).ok())
+            .filter(crate::rule_dns::Config::valid);
+        if g.get("dns").is_some_and(|value| !value.is_null()) && dns.is_none() {
+            f.skip(format!("{label}的自定义 DNS 无效，已跳过"));
+            continue;
+        }
+        f.egress.push(FileEgress { name, rules: sites, exceptions, countries, unverified: unverified.into(), dns });
     }
     Ok(f)
 }
@@ -1073,6 +1143,7 @@ pub struct NewProxy {
     pub kind: String,
     pub sites: Vec<String>,
     pub exceptions: Vec<String>,
+    pub dns: Option<crate::rule_dns::Config>,
 }
 
 #[derive(Serialize, Debug, Default, PartialEq)]
@@ -1148,12 +1219,13 @@ pub fn apply(req: &ApplyRequest) -> Applied {
             kind: x.kind.clone(),
             sites: x.rules.clone(),
             exceptions: x.exceptions.clone(),
+            dns: file.proxies[x.index].dns.clone(),
         });
     }
 
     if req.egress {
         let mut next = local.egress.iter().map(|g| g.id).max().unwrap_or(0);
-        for e in &p.egress {
+        for (e, imported) in p.egress.iter().zip(&file.egress) {
             next = next.saturating_add(1);
             out.egress_groups.push(EgressGroup {
                 id: next,
@@ -1163,6 +1235,7 @@ pub fn apply(req: &ApplyRequest) -> Applied {
                 exceptions: e.exceptions.clone(),
                 expect: e.countries.clone(),
                 unverified: e.unverified.clone(),
+                dns: imported.dns.clone(),
             });
         }
     }
@@ -1305,6 +1378,7 @@ mod tests {
                 exceptions: vec!["full:cdn.shop.example.com".into()],
                 expect: vec!["US".into()],
                 unverified: "whenWrong".into(),
+                dns: None,
             }],
             cisco: Cisco {
                 servers: vec![
@@ -1351,6 +1425,24 @@ mod tests {
         assert_eq!(r.to_fill, 2);
         assert!(!r.contains_secrets);
         assert!(r.text.contains("contains_secrets = false"));
+    }
+
+    #[test]
+    fn share_keeps_dns_options_with_each_selected_rule() {
+        let mut request = everything(false);
+        let dns = crate::rule_dns::Config { primary: "https://dns.example.com/dns-query".into(),
+            backup: None, doh: true, fallback: Some(crate::rule_dns::Fallback::Custom {
+                server: "https://backup.example.com/dns-query".into(),
+            }) };
+        request.local.proxies[0].dns = Some(dns.clone());
+        request.local.egress[0].dns = Some(dns.clone());
+        let exported = export(&request);
+        assert!(exported.text.contains("format = 2"));
+        assert!(!exported.contains_secrets);
+        let parsed = parse(&exported.text).unwrap();
+        assert_eq!(parsed.proxies[0].dns.as_ref(), Some(&dns));
+        assert_eq!(parsed.egress[0].dns.as_ref(), Some(&dns));
+        assert!(parsed.proxies[1].dns.is_none());
     }
 
     #[test]
@@ -1443,7 +1535,7 @@ mod tests {
     fn whole_file_errors() {
         assert!(parse("not = [toml").unwrap_err().contains("读不出来"));
         assert!(parse("[file]\nkind = \"other\"\nformat = 1\n").unwrap_err().contains("不是"));
-        assert!(parse("[file]\nkind = \"alwaysconnect-share\"\nformat = 2\n").unwrap_err().contains("更新"));
+        assert!(parse("[file]\nkind = \"alwaysconnect-share\"\nformat = 3\n").unwrap_err().contains("更新"));
         assert!(parse(&"#".repeat(MAX_BYTES + 1)).unwrap_err().contains("太大"));
         let mut many = String::from("[file]\nkind = \"alwaysconnect-share\"\nformat = 1\n");
         for i in 0..70 {

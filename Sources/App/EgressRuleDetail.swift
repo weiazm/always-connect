@@ -15,6 +15,7 @@ struct EgressRuleDetail: View {
     @State private var originalRules: EgressRuleChange.Rules
     @State private var input: String
     @State private var exceptions: String
+    @State private var dns: RouteDNSDraft
     @State private var exceptionNotice: String?
     @State private var issues: [EgressRuleInput.Issue] = []
     @State private var saveError: String?
@@ -39,6 +40,7 @@ struct EgressRuleDetail: View {
         _originalRules = State(initialValue: EgressRuleChange.Rules(rule))
         _input = State(initialValue: rule.sites.joined(separator: "\n"))
         _exceptions = State(initialValue: (rule.exceptions ?? []).joined(separator: "\n"))
+        _dns = State(initialValue: RouteDNSDraft(rule.dns))
     }
 
     private var state: EgressProtection.GroupState? { status?.groups.first { $0.id == rule.id } }
@@ -94,6 +96,13 @@ struct EgressRuleDetail: View {
                 } footer: {
                     Text("直接在框里增删改，点「完成」保存。网址、*.example.com、粘贴的 Clash 规则行会统一成上面这种写法。")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                Section {
+                    RouteDNSFields(draft: $dns, automatic: "隧道 DNS")
+                } footer: {
+                    if dns.provider != .automatic {
+                        Text("通过自建连接查询。网站走代理时使用对应代理的 DNS。").font(.caption)
+                    }
                 }
 
                 Section {
@@ -196,7 +205,7 @@ struct EgressRuleDetail: View {
 
     private func finish() {
         if input == originalRules.sites.joined(separator: "\n"),
-           exceptions == originalRules.exceptions.joined(separator: "\n") {
+           exceptions == originalRules.exceptions.joined(separator: "\n"), dns.value == originalRules.dns {
             dismiss()
             return
         }
@@ -217,7 +226,12 @@ struct EgressRuleDetail: View {
             saveError = "例外中有无效规则，请修正后保存。"
             return
         }
-        let replacement = EgressRuleChange.Rules(sites: sites, exceptions: excluded.sites)
+        guard dns.valid else { saveError = "请检查 DNS 地址和备用地址。"; return }
+        guard dns.value == nil || HelperInstaller.installedHelperMatchesBundle else {
+            saveError = RouteDNSDraft.updateMessage
+            return
+        }
+        let replacement = EgressRuleChange.Rules(sites: sites, exceptions: excluded.sites, dns: dns.value)
         if replacement == originalRules {
             dismiss()
             return
