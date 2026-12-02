@@ -65,13 +65,18 @@ jobs:
         run: |
           scripts/package-release.sh "$GITHUB_REF_NAME"
           scripts/verify-release.sh "$GITHUB_REF_NAME" x86_64
+      - name: Stage the package outside the hidden build folder
+        # upload-artifact skips hidden paths such as .local-build (v0.6.7).
+        run: |
+          mkdir -p "$RUNNER_TEMP/intel-package"
+          cp ".local-build/AlwaysConnect-${GITHUB_REF_NAME#v}-macos-x86_64.zip" \
+             ".local-build/AlwaysConnect-${GITHUB_REF_NAME#v}-macos-x86_64.zip.sha256" "$RUNNER_TEMP/intel-package/"
+          ls -l "$RUNNER_TEMP/intel-package"
       - name: Hand the package to the publish job
         uses: actions/upload-artifact@v7
         with:
           name: intel-package
-          path: |
-            .local-build/AlwaysConnect-*-macos-x86_64.zip
-            .local-build/AlwaysConnect-*-macos-x86_64.zip.sha256
+          path: ${{ runner.temp }}/intel-package/
           if-no-files-found: error
           retention-days: 3
       - name: Delete the temporary signing keychain
