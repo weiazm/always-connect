@@ -134,7 +134,7 @@ fn acknowledged(args: &[&str], success: bool, stdout: &[u8], stderr: &[u8]) -> b
         stdout == format!("{verb} net {ip}{gateway}\n").as_bytes())
 }
 
-fn route(args: &[&str]) -> i32 {
+pub(crate) fn route(args: &[&str]) -> i32 {
     let mut command = Command::new("/sbin/route");
     command.args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let output = crate::child_io::spawn(&mut command).and_then(|child| child.wait_with_output());
@@ -188,11 +188,11 @@ fn conflict(table: Option<&Table>, entry: &str, gateway: &str, interface: Option
 
 #[derive(Default)]
 struct Cleanup { retired: usize, pending: usize }
-fn atomic_journal(journal: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn atomic_journal(journal: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Read;
     let mut random=[0;8]; fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let suffix=random.iter().map(|v|format!("{v:02x}")).collect::<String>();
-    let temporary=journal.with_file_name(format!("direct-routes.retire-{suffix}"));
+    let temporary=journal.with_extension(format!("retire-{suffix}"));
     let result=(|| {
         let mut file=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
         file.write_all(contents.as_bytes())?; file.sync_all()?; fs::rename(&temporary,journal)
@@ -263,8 +263,8 @@ fn undo_with_routes(journal:&Path,recovery:&DirectRoutes)->Cleanup {
     }
     let _=recovery.reconcile_metadata();
     let remaining=match fs::read_to_string(journal){Ok(text)=>text.lines().filter_map(DirectRoutes::row).count(),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>0,Err(_)=>1};
-    if remaining==0 {
-        if fs::remove_file(journal).is_err()&&journal.exists(){return Cleanup{retired:rows.len(),pending:1};}
+    if remaining==0 && recovery.forget_empty().is_err() {
+        return Cleanup{retired:rows.len(),pending:1};
     }
     Cleanup{retired:rows.len().saturating_sub(remaining),pending:remaining}
 }
@@ -355,10 +355,26 @@ impl DirectRoutes {
         atomic_journal(&self.journal,text)
     }
     fn rows(&self)->std::io::Result<Vec<String>> {
+        if self.shared_ledger() { return crate::route_owner::current_rows(&self.journal, &self.boot); }
         match fs::read_to_string(&self.journal){Ok(s)=>Ok(s.lines().filter(|s|!s.is_empty()).map(str::to_owned).collect()),
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(vec![format!("boot {}",self.boot)]),Err(e)=>Err(e)}
     }
-    fn row(line:&str)->Option<(&str,&str,&str)> {
+    fn shared_ledger(&self) -> bool {
+        self.journal.file_name().is_some_and(|name| name == crate::route_owner::LEDGER)
+    }
+    fn ledger_lock(&self) -> std::io::Result<Option<fs::File>> {
+        if !self.shared_ledger() { return Ok(None); }
+        crate::route_owner::lock(self.journal.parent().ok_or_else(|| std::io::Error::other("missing route ledger directory"))?).map(Some)
+    }
+    fn forget_empty(&self) -> std::io::Result<()> {
+        let _lock = self.ledger_lock()?;
+        if self.shared_ledger() && self.rows()?.len() > 1 { return Ok(()); }
+        match fs::remove_file(&self.journal) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+    pub(crate) fn row(line:&str)->Option<(&str,&str,&str)> {
         let mut fields=line.split_whitespace();let first=fields.next()?;
         if first=="boot"{return None;}
         let (kind,entry)=if first=="retire"||first=="install"{(first,fields.next()?)}else{("active",first)};
@@ -389,7 +405,12 @@ impl DirectRoutes {
         if self.write(&(rendered.join("\n")+"\n")).is_err(){return false;}
         state.retired.clear();state.dirty=false;true
     }
-    pub fn reconcile_metadata(&self)->bool {self.flush(&mut self.state.lock().unwrap())}
+    pub fn reconcile_metadata(&self)->bool {
+        let mut state = self.state.lock().unwrap();
+        if !state.dirty { return true; }
+        let Ok(_lock) = self.ledger_lock() else { return false; };
+        self.flush(&mut state)
+    }
     pub fn add(&self, entries: &[String], gateway: &str) -> bool {
         self.add_via(entries, gateway, None)
     }
@@ -398,9 +419,19 @@ impl DirectRoutes {
     /// read for the group's conflicts, then the journal. A process killed
     /// mid-way spends the authority of at most one group.
     pub(crate) fn add_via(&self, entries: &[String], gateway: &str, interface: Option<&str>) -> bool {
-        let mut state=self.state.lock().unwrap();if !self.flush(&mut state){return false;}
+        let mut state=self.state.lock().unwrap();
+        let Ok(_lock) = self.ledger_lock() else { return false; };
+        if !self.flush(&mut state){return false;}
         let Some(own)=assigned_ipv4() else{return false;};
-        let fresh:Vec<_>=entries.iter().filter(|e|is_entry(e)&&gateway_entry(e,&own)&&!state.active.contains_key(*e)).cloned().map(|e|(e,gateway.to_owned())).collect();
+        let tunnel_gateway = if self.shared_ledger() {
+            let Ok(rows) = self.rows() else { return false; };
+            let Ok(ip) = crate::route_owner::direct_gateway(&rows, gateway, interface) else { return false; };
+            ip
+        } else { None };
+        let fresh:Vec<_>=entries.iter().filter(|e|is_entry(e)&&gateway_entry(e,&own)&&!state.active.contains_key(*e)
+            && !tunnel_gateway.is_some_and(|gateway| e.split('/').next().is_some_and(|ip| ip.parse() == Ok(gateway))
+                && (!is_network(e) || e.ends_with("/32"))))
+            .cloned().map(|e|(e,gateway.to_owned())).collect();
         if fresh.is_empty(){return true;}if ipv4(gateway).is_none(){return false;}
         let mut ok = true;
         let mut attached = None;
@@ -477,7 +508,12 @@ impl DirectRoutes {
     /// bounded group of intents, so a crash cannot consume the authority of
     /// hundreds of entries that have not even been processed.
     pub(crate) fn repoint_entries(&self, entries: &[String], gateway: &str, interface: Option<&str>) -> bool {
+        if entries.is_empty() { return self.reconcile_metadata(); }
         let mut state = self.state.lock().unwrap();
+        let Ok(_lock) = self.ledger_lock() else { return false; };
+        if self.shared_ledger() && self.rows().and_then(|rows| crate::route_owner::direct_gateway(&rows, gateway, interface)).is_err() {
+            return false;
+        }
         if ipv4(gateway).is_none() || !self.flush(&mut state) { return false; }
         let Some(own) = assigned_ipv4() else { return false; };
         let mut ok = true;
@@ -546,7 +582,10 @@ impl DirectRoutes {
     /// most one group of spent retirement intents, and the routing table is
     /// read once per group instead of once per route (§80).
     pub fn remove(&self,entries:&[String])->bool {
-        let mut state=self.state.lock().unwrap();if !self.flush(&mut state){return false;}
+        let mut state=self.state.lock().unwrap();
+        if entries.is_empty() && !state.dirty { return true; }
+        let Ok(_lock) = self.ledger_lock() else { return false; };
+        if !self.flush(&mut state){return false;}
         let targets:Vec<_>=entries.iter().filter_map(|e|state.active.get(e).map(|r|(e.clone(),r.clone()))).collect();
         let mut ok=true;
         for chunk in targets.chunks(32) {
@@ -589,7 +628,8 @@ impl DirectRoutes {
         // Live memory knows which mutations completed even if the final
         // journal update failed. Resolve it before reconstructing recovery.
         if !self.remove(&self.tracked_targets()) { return false; }
-        let mut state=self.state.lock().unwrap();if !self.flush(&mut state){return false;}
+        if !self.reconcile_metadata() { return false; }
+        let mut state=self.state.lock().unwrap();
         #[cfg(test)] let fake=self.test_system.lock().unwrap().is_some();
         #[cfg(not(test))] let fake=false;
         let result=undo(&self.journal,self.no_routes||fake);

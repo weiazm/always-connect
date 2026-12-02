@@ -66,13 +66,8 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         // Routes and DNS entries a dead session left (§26.3, §26.5), the
         // proxy-only DNS entry among them (§69.20).
         if !TestSeam.isActive { ProxyOnlySession.removeLeftover() }
-        let direct = DirectRoutes.undoAtStart(supportDir: CLIOrchestrator.defaultSupportDir,
-                                              noRoutes: TestSeam.isActive)
-        if direct != "none" { HelperSession.log("direct routes at start: \(direct)") }
-        if let script = try? VpncScript.install() {
-            let done = CLIOrchestrator.undoJournalAtStart(scriptPath: script)
-            if done != "none" { HelperSession.log("route journal at start: \(done)") }
-        }
+        let routes = CLIOrchestrator.undoJournalAtStart()
+        if routes != "none" { HelperSession.log("route journal at start: \(routes)") }
         listener.resume()
         startIdleExit()
     }
@@ -715,9 +710,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             activeParameters = nil
             // No engine running: a Cisco session, or a service
             // restarted under a held set (DESIGN.md §20.4, §二十一).
-            if let script = try? VpncScript.install() {
-                CLIOrchestrator.restoreLocalNetworkWithoutEngine(scriptPath: script, reason: reason)
-            }
+            CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: reason)
         }
     }
 
@@ -765,10 +758,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 // Switched off with no engine to ask: a set a restarted
                 // service adopted or a refused login left (§30.1) goes
                 // now, as the switch promises.
-                if let script = try? VpncScript.install() {
-                    CLIOrchestrator.restoreLocalNetworkWithoutEngine(scriptPath: script,
-                                                                     reason: NetworkGuard.Reason.user)
-                }
+                CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: NetworkGuard.Reason.user)
             }
             reply(true)
         }

@@ -40,6 +40,7 @@ if [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then
 fi
 
 LABEL=com.alwaysconnect.app.helper
+ROUTE_HELPER=/Library/PrivilegedHelperTools/$LABEL
 SUPPORT="/Library/Application Support/AlwaysConnect"
 ANCHOR=com.apple/300.AlwaysConnect
 # Proxied sites (DESIGN.md §69): their own anchor, route journal and pf reference.
@@ -75,7 +76,7 @@ direct_route_table() { /usr/sbin/netstat -rn -f inet; }
 # 0 = matching owned signature; 1 = absent/foreign; 2 = unknown.
 direct_route_owner() {
     table=$(direct_route_table 2>/dev/null) || return 2
-    printf '%s\n' "$table" | /usr/bin/awk -v entry="$1" -v gateway="$2" '
+    printf '%s\n' "$table" | /usr/bin/awk -v entry="$1" -v gateway="$2" -v interface="${3:-}" '
       function network(v, a,o,n,b,i,ip,size,lo) {
         if(v=="default") return ""
         n=split(v,a,"/");i=split(a[1],o,".");if(n>2 || i>4)return "";b=n==2?a[2]:i*8
@@ -90,7 +91,7 @@ direct_route_owner() {
       header && NF {
         if(NF<4){bad=1;next} if($1=="default")next
         range=network($1);if(range==""){bad=1;next}
-        if(index($3,"I")==0 && range==wanted){count++;same=($2==gateway && index($3,"U") && index($3,"G") && index($3,"S") && $3 !~ /[DBR]/)}
+        if(index($3,"I")==0 && range==wanted){count++;same=($2==gateway && (interface=="" ? index($3,"U") : $4==interface) && index($3,"G") && index($3,"S") && $3 !~ /[DBR]/)}
       }
       END {if(!header || bad || wanted=="" || count>1)exit 2; if(count==1 && same)exit 0;exit 1}'
 }
@@ -109,12 +110,17 @@ retire_direct_routes() {
     IFS=' ' read -r marker saved_boot extra < "$journal" || return 1
     if [ "$marker" != boot ] || [ -z "$saved_boot" ] || [ "$saved_boot" != "$current_boot" ]; then run /bin/rm -f "$journal";return $?;fi
     original=$(/bin/cat "$journal") || return 1
-    intents=$(printf '%s\n' "$original" | /usr/bin/awk '$1=="boot"{next} $1=="retire"||$1=="install"{print;next} NF>=2{print "retire " $0}')
+    intents=$(printf '%s\n' "$original" | /usr/bin/awk '$1=="boot"{next} $1=="tunnel"||$1=="retire"||$1=="install"{print;next} NF>=2{print "retire " $0}')
     [ "$DRY" = 1 ] || write_direct_journal "$journal" "$saved_boot" "$intents" || return 1
     pending="";retired=0
     while read -r first second third; do
         [ "$first" = boot ] && continue
         [ -n "$first" ] || continue
+        if [ "$first" = tunnel ]; then
+            [ "$DRY" = 1 ] || pending="$pending$first $second $third
+"
+            continue
+        fi
         kind=active;ip=$first;gw=$second
         case "$first" in retire|install)kind=$first;ip=$second;gw=$third;;esac
         line="$ip $gw";[ "$kind" = active ] || line="$kind $line"
@@ -174,6 +180,71 @@ restore_scoped_routes_from_journal() {
     [ "$status" != 2 ] || return 1
     [ "$identity" = "$index_value $address" ] || return 0
     run /sbin/route -n delete -ifscope "$tun" default
+}
+
+restore_ledger_without_helper() {
+    local ledger=$1 boot=$2 json tun index address identity status gateway i router interface table marker rows
+    [ -f "$ledger" ] || return 0
+    [ -n "$boot" ] || return 1
+    IFS= read -r marker < "$ledger" || return 1
+    [ "$marker" = "boot $boot" ] || { run /bin/rm -f "$ledger"; return $?; }
+    json=$(/usr/bin/sed -n 's/^tunnel //p' "$ledger")
+    if [ -n "$json" ]; then
+        printf '%s' "$json" | /usr/bin/plutil -convert json -o - - >/dev/null || return 1
+        tun=$(printf '%s' "$json" | /usr/bin/plutil -extract tunnel.name raw -o - - 2>/dev/null) || tun=""
+        if [[ "$tun" =~ ^utun[0-9]+$ ]]; then
+            index=$(printf '%s' "$json" | /usr/bin/plutil -extract tunnel.index raw -o - -) || return 1
+            address=$(printf '%s' "$json" | /usr/bin/plutil -extract tunnel.address raw -o - -) || return 1
+            if identity=$(scope_interface_identity "$tun"); then status=0; else status=$?; fi
+            [ "$status" != 2 ] || return 1
+            if [ "$identity" = "$index $address" ]; then
+                table=$(direct_route_table) || return 1
+                if printf '%s\n' "$table" | /usr/bin/awk -v t="$tun" -v a="$address" '
+                    $1=="default" && $4==t && $3 !~ /[RBDI]/ && $3 ~ /S/ && ($3 !~ /G/ || $2==a){found=1}
+                    END {exit !found}'; then
+                    run /sbin/route -n delete default || return 1
+                fi
+                if printf '%s\n' "$table" | /usr/bin/awk -v t="$tun" '
+                    $1=="default" && $4==t && $3 ~ /I/ && $3 !~ /[RBDG]/ && $3 ~ /S/{found=1}
+                    END {exit !found}'; then
+                    run /sbin/route -n delete -ifscope "$tun" default || return 1
+                fi
+                if [ "$DRY" = 0 ]; then
+                    printf 'open\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s/DNS\nclose\n' \
+                        "$tun" "$tun" | /usr/sbin/scutil >/dev/null || return 1
+                fi
+            fi
+        fi
+        gateway=$(printf '%s' "$json" | /usr/bin/plutil -extract gateway raw -o - - 2>/dev/null) || gateway=""
+        if [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            for i in 0 1; do
+                router=$(printf '%s' "$json" | /usr/bin/plutil -extract "gateway_owners.$i.router" raw -o - - 2>/dev/null) || break
+                interface=$(printf '%s' "$json" | /usr/bin/plutil -extract "gateway_owners.$i.interface" raw -o - -) || return 1
+                if direct_route_owner "$gateway" "$router" "$interface"; then status=0; else status=$?; fi
+                [ "$status" != 2 ] || return 1
+                [ "$status" != 0 ] || run /sbin/route -n delete -host "$gateway" || return 1
+                if [ "$status" = 0 ] && [ "$DRY" = 0 ]; then
+                    if direct_route_owner "$gateway" "$router" "$interface"; then return 1
+                    elif [ "$?" != 1 ]; then return 1; fi
+                fi
+            done
+        fi
+        if [ "$DRY" = 0 ]; then
+            rows=$(/usr/bin/awk '$1!="boot" && $1!="tunnel"' "$ledger") || return 1
+            write_direct_journal "$ledger" "$boot" "$rows" || return 1
+        fi
+    fi
+    collect_direct_addresses
+    retire_direct_routes "$ledger" "$boot" "$own_known" "$own_addresses"
+}
+
+collect_direct_addresses() {
+    own_known=0
+    own_addresses=""
+    if interface_output=$(/sbin/ifconfig -a 2>/dev/null); then
+        own_known=1
+        own_addresses=$(printf '%s\n' "$interface_output" | /usr/bin/awk '/inet / { print $2 }')
+    fi
 }
 
 # 0 = our anchor flushed and read back without rules (an anchor that no
@@ -237,39 +308,47 @@ done
 [ $DRY = 1 ] || sleep 1
 
 # 2 held state (and our pf enable reference, released in step 5).
-# The route journal is undone by the script that wrote it first
-# (DESIGN.md §26.3): gateway host route, default route, tunnel DNS.
-SCOPED_PENDING=0; DIRECT_PENDING=0; PROXY_PENDING=0
-restore_scoped_routes_from_journal "$SUPPORT/route-state" "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)" || SCOPED_PENDING=1
+BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)
+SCOPED_PENDING=0; DIRECT_PENDING=0; PROXY_PENDING=0; ROUTE_PENDING=0; USE_FALLBACK=0
+if [ -x "$ROUTE_HELPER" ]; then
+    say "restore the route ledger"
+    run "$ROUTE_HELPER" routes recover
+    case "$?" in
+        0) ;;
+        2|126|127) USE_FALLBACK=1 ;;
+        *) ROUTE_PENDING=1; say "route cleanup unconfirmed; keep the ledger for retry" ;;
+    esac
+else
+    USE_FALLBACK=1
+fi
+if [ "$USE_FALLBACK" = 1 ]; then
+    restore_ledger_without_helper "$SUPPORT/route-ledger" "$BOOT" || ROUTE_PENDING=1
+    # Compatibility with recovery of builds that used separate journals.
+    restore_scoped_routes_from_journal "$SUPPORT/route-state" "$BOOT" || SCOPED_PENDING=1
+    if [ -f "$SUPPORT/route-state" ] && [ -x "$SUPPORT/alwaysconnect-vpnc.sh" ]; then
+        say "undo the legacy route journal"
+        run env ALWAYSCONNECT_ROUTE_STATE_PATH="$SUPPORT/route-state" "$SUPPORT/alwaysconnect-vpnc.sh" restore || SCOPED_PENDING=1
+    fi
+    if [ -f "$SUPPORT/direct-routes" ]; then
+        collect_direct_addresses
+        retire_direct_routes "$SUPPORT/direct-routes" "$BOOT" "$own_known" "$own_addresses" || DIRECT_PENDING=1
+        # A LAN may have moved under a removed direct route. Restore its
+        # interface route if configd did not get to install it.
+        for i in $(ifconfig -l 2>/dev/null | tr ' ' '\n' | grep '^en'); do
+            NET=$(ifconfig "$i" 2>/dev/null | awk '/inet / && $2 !~ /^169\.254\./ {
+                split($2, a, "."); h = tolower($4); sub(/^0x/, "", h); bits = 0
+                for (k = 1; k <= length(h); k++) { d = index("0123456789abcdef", substr(h, k, 1)) - 1
+                    for (b = 3; b >= 0; b--) if (int(d / 2^b) % 2) bits++ }
+                ip = ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
+                net = ip - ip % 2^(32 - bits)
+                printf "%d.%d.%d.%d/%d\n", int(net / 16777216) % 256, int(net / 65536) % 256, int(net / 256) % 256, net % 256, bits
+                exit }')
+            [ -n "$NET" ] && run route -n add -net "$NET" -interface "$i"
+        done
+    fi
+fi
 TOKEN=$(plutil -extract token raw -o - "$SUPPORT/guard.json" 2>/dev/null || true)
 PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
-if [ -f "$SUPPORT/route-state" ] && [ -x "$SUPPORT/alwaysconnect-vpnc.sh" ]; then
-    say "undo the route journal"
-    run env ALWAYSCONNECT_ROUTE_STATE_PATH="$SUPPORT/route-state" "$SUPPORT/alwaysconnect-vpnc.sh" restore || SCOPED_PENDING=1
-fi
-# The domain split's host routes, from their own journal (§26.5).
-if [ -f "$SUPPORT/direct-routes" ]; then
-    own_known=0; own_addresses=""
-    if interface_output=$(/sbin/ifconfig -a 2>/dev/null); then
-        own_known=1
-        own_addresses=$(printf '%s\n' "$interface_output" | /usr/bin/awk '/inet / { print $2 }')
-    fi
-    retire_direct_routes "$SUPPORT/direct-routes" "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)" "$own_known" "$own_addresses" || DIRECT_PENDING=1
-    # A network of ours that the Mac has since moved onto kept the
-    # system from adding that LAN's own route: put it back (harmless
-    # when it exists, DESIGN.md §30.2).
-    for i in $(ifconfig -l 2>/dev/null | tr ' ' '\n' | grep '^en'); do
-        NET=$(ifconfig "$i" 2>/dev/null | awk '/inet / && $2 !~ /^169\.254\./ {
-            split($2, a, "."); h = tolower($4); sub(/^0x/, "", h); bits = 0
-            for (k = 1; k <= length(h); k++) { d = index("0123456789abcdef", substr(h, k, 1)) - 1
-                for (b = 3; b >= 0; b--) if (int(d / 2^b) % 2) bits++ }
-            ip = ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
-            net = ip - ip % 2^(32 - bits)
-            printf "%d.%d.%d.%d/%d\n", int(net / 16777216) % 256, int(net / 65536) % 256, int(net / 256) % 256, net % 256, bits
-            exit }')
-        [ -n "$NET" ] && run route -n add -net "$NET" -interface "$i"
-    done
-fi
 # The proxied range's loopback route, from its own journal (§69).
 if [ -f "$SUPPORT/proxy-routes" ]; then
     own_known=0; own_addresses=""
@@ -292,6 +371,7 @@ for f in guard.json pf-state.json route-state manual-disconnect direct-routes pr
         say "direct route cleanup unconfirmed; keep its journal for retry"
         continue
     fi
+    if [ "$USE_FALLBACK" = 0 ] && [[ "$f" == route-state || "$f" == direct-routes ]]; then continue; fi
     [ -e "$SUPPORT/$f" ] && { say "forget held state $f"; run rm -f "$SUPPORT/$f"; }
 done
 if [ -d "/Library/Application Support/AlwaysConnect-hysteria" ]; then
@@ -345,6 +425,7 @@ set_default_route() {
         break
     done
 }
+if [ "$USE_FALLBACK" = 1 ]; then
 case "$DEF_IF" in
     en[0-9]*|bridge*) say "default route via $DEF_IF (local network)";;
     utun[0-9]*)
@@ -357,6 +438,7 @@ case "$DEF_IF" in
         fi;;
     *) set_default_route;;
 esac
+fi
 
 say "flush DNS cache"
 run dscacheutil -flushcache
@@ -386,6 +468,10 @@ if webok; then
     # Success also needs our anchor confirmed clear: a working page alone
     # does not prove our rules are gone (they may bite after a network change).
     if [ "${ANCHOR_CONFIRMED:-0}" = 1 ]; then
+        if [ "${ROUTE_PENDING:-0}${SCOPED_PENDING:-0}${DIRECT_PENDING:-0}${PROXY_PENDING:-0}" != 0000 ]; then
+            echo "== 网页可以打开，但仍有路由未确认清除，已保留台账供重试。"
+            exit 1
+        fi
         echo "== 网络已恢复：默认路由 $(route -n get default 2>/dev/null | awk '/interface:/{print $2}')，网页可以打开。"
         exit 0
     fi

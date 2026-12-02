@@ -253,64 +253,35 @@ pub fn egress_socket(support: &Path) -> PathBuf {
     support.join("egress.sock")
 }
 
-pub fn route_state_path(support: &Path) -> PathBuf {
+#[cfg(test)]
+fn route_state_path(support: &Path) -> PathBuf {
     support.join("route-state")
 }
 
-/// `<script> <reason>` against this session's route-state journal.
-pub fn run_script(reason: &str, script: &str, support: &Path, no_routes: bool, test_active: bool) -> bool {
-    let mut cmd = Command::new(script);
-    crate::reset_child_signals(&mut cmd);
-    cmd.arg(reason).env("ALWAYSCONNECT_ROUTE_STATE_PATH", route_state_path(support)).stdout(Stdio::null());
-    if no_routes || test_active {
-        cmd.env("ALWAYSCONNECT_NO_ROUTES", "1");
-    }
-    let success=crate::child_io::status(&mut cmd).is_ok_and(|status|status.success());
-    if !success { network_guard::log("CLIOrchestrator: route operation did not complete"); }
-    success
-}
-
 /// "The local network is still held closed": the gate holds a set, or
-/// the script changed routes and no restore has undone them yet.
+/// the tunnel section records route changes that still need restoring.
 pub fn local_network_held(support: &Path) -> bool {
     // Direct host-route cleanup does not close the physical default path.
     // Keep that journal for diagnosis without stranding UI or idle shutdown.
-    network_guard::shared().is_some_and(|g| g.is_holding()) || route_state_path(support).exists()
-}
-
-/// Daemon start (§26.3): a route-state journal from this boot is
-/// restored, one from another boot dropped. "none", "dropped", "restored".
-pub fn undo_journal_at_start(script: &str, support: &Path, boot: Option<&str>, test_active: bool) -> String {
-    let path = route_state_path(support);
-    let Ok(text) = std::fs::read_to_string(&path) else { return "none".into() };
-    let recorded = text.lines().find_map(|l| l.strip_prefix("AC_BOOT="));
-    let current = matches!((recorded, boot), (Some(r), Some(b)) if r == b);
-    if !current {
-        let _ = std::fs::remove_file(&path);
-        return "dropped".into();
-    }
-    if run_script("restore", script, support, false, test_active) {"restored".into()} else {"pending".into()}
+    network_guard::shared().is_some_and(|g| g.is_holding()) || crate::route_owner::held(support)
 }
 
 /// Release with no engine running (§20.4, §25.2, §30.1): the gate, the
 /// split's routes of the session that left the set, and — only when an
 /// own session changed routes — the script's restore.
-pub fn restore_without_engine(script: &str, reason: &str, support: &Path, boot: Option<&str>, test_active: bool) {
+pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, test_active: bool) {
     if let Some(g) = network_guard::shared() {
         g.release(None, reason);
     }
-    let direct = direct_routes::undo_at_start(&support.join("direct-routes"), boot, test_active);
-    if direct != "none" {
-        network_guard::log(&format!("direct routes on release: {direct}"));
+    let result = crate::route_owner::restore_at_start(support, boot, test_active);
+    if result != "none" {
+        network_guard::log(&format!("route journal on release: {result}"));
     }
     let proxied = direct_routes::undo_at_start(&support.join(PROXY_ROUTES), boot, test_active);
     if proxied != "none" {
         network_guard::log(&format!("proxy route on release: {proxied}"));
     }
     if let Some(g) = network_guard::shared() { let _ = g.proxy_redirect(None); }
-    if route_state_path(support).exists() {
-        run_script("restore", script, support, false, test_active);
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -403,14 +374,13 @@ struct Child {
 #[derive(Clone, PartialEq, Eq)]
 struct TunnelLease { name: String, index: u32, generation: u64, confirmed_at: Instant }
 
-/// The proxied range's route journal (§69), next to direct-routes.
+/// The proxied range's route journal (§69), next to the physical route ledger.
 pub const PROXY_ROUTES: &str = "proxy-routes";
 const PROXY_START_ERROR: &str = "代理转发没能接通，走代理的网站暂时打不开（不会改走直连）；可重新连接再试";
 
 const TUNNEL_RECONFIRM_ERROR: &str = "VPN 接口已变化，请重新连接；断线保护保持";
 const SPLIT_CAPACITY_ERROR: &str = "近一小时访问的网站过多，按网站分流暂时全部走 VPN；约一小时内自动恢复，无需重新连接";
 enum SplitSync { Complete, PendingAdditions, Blocked }
-struct Converged { removed: bool, attempted: HashSet<String> }
 struct DirectRetry { until:Instant, delay:Duration }
 
 /// The one backoff for direct routes, host addresses and networks alike
@@ -569,7 +539,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(config: Config, hooks: Hooks, guard: Arc<Guard>) -> Engine {
         let support = PathBuf::from(&config.support_dir);
-        let routes = DirectRoutes::new(support.join("direct-routes"), config.boot_session.clone(), config.no_routes);
+        let routes = DirectRoutes::new(support.join(crate::route_owner::LEDGER), config.boot_session.clone(), config.no_routes);
         let proxy_routes = DirectRoutes::new(support.join(PROXY_ROUTES), config.boot_session.clone(), config.no_routes);
         let holder = guard.new_own_holder();
         guard.own_engine_started(&holder);
@@ -1464,28 +1434,6 @@ impl Shared {
         true
     }
 
-    /// The one route reconciliation for both families of direct routes,
-    /// host addresses and networks (§80): withdraw what is no longer wanted,
-    /// then install what is wanted and due under the family's retry book.
-    /// Firewall work stays with the caller (hosts only).
-    fn converge_routes(&self, wanted: &HashSet<String>, current: &HashSet<String>, ready: impl Fn(&str) -> bool,
-                       install: Option<(&str, &str)>) -> Converged {
-        let gone: Vec<_> = current.difference(wanted).cloned().collect();
-        let removed = self.routes.remove(&gone);
-        let mut attempted = HashSet::new();
-        // An unconfirmed withdrawal blocks additions until it is resolved.
-        if let Some((gateway, interface)) = install.filter(|_| removed) {
-            let new: Vec<_> = wanted.difference(current).filter(|target| ready(target)).cloned().collect();
-            if !new.is_empty() {
-                // DirectRoutes records exact per-target outcomes, so one batch
-                // avoids repeating fsync and rewriting the journal per target.
-                self.routes.add_via(&new, gateway, Some(interface));
-            }
-            attempted.extend(new);
-        }
-        Converged { removed, attempted }
-    }
-
     fn try_sync_split_routes(&self, c: &mut Core) -> SplitSync {
         let recovering=c.pf_error.is_some()||c.route_error.is_some();
         if c.pf_needs_load && !self.apply_base_pf(c) { return SplitSync::Blocked; }
@@ -1516,7 +1464,7 @@ impl Shared {
         // waiting for exit. Route/table additions and rearm wait for a new
         // usable session; retain the deferred convergence intent.
         let install = c.physical_gateway.as_deref().filter(|_| !suspended).map(|gateway| (gateway, c.config.physical_if.as_str()));
-        let step = self.converge_routes(&routable, &routed, |ip| ip.parse().is_ok_and(|ip| attempting.contains(&ip)), install);
+        let step = crate::route_owner::converge_direct(&self.routes, &routable, &routed, |ip| ip.parse().is_ok_and(|ip| attempting.contains(&ip)), install);
         if !firewall_ok || !step.removed {
             let e = "直连例外清理失败，网络保护状态未确认；可使用恢复网络".to_string();
             if firewall_ok { c.route_error = Some(e.clone()); } else { c.pf_error = Some(e.clone()); }
@@ -1607,8 +1555,12 @@ impl Shared {
     /// default route and local DNS back.
     fn give_back_local_network(&self, c: &Core) {
         self.guard.release(Some(&self.holder), network_guard::reason::USER);
-        if route_state_path(&c.support()).exists() {
-            run_script("restore", &c.config.script_path, &c.support(), c.config.no_routes, c.config.test_active);
+        self.restore_tunnel_routes(c);
+    }
+
+    fn restore_tunnel_routes(&self, c: &Core) {
+        if !crate::route_owner::restore_tunnel(&c.support(), &c.config.boot_session, c.config.no_routes || c.config.test_active) {
+            network_guard::log("CLIOrchestrator: tunnel route cleanup remains pending");
         }
     }
 
@@ -1621,38 +1573,12 @@ impl Shared {
     /// whoever wrote it (§81): one table read, repairs, one log line. `sweep`
     /// also repairs dead routes no critical destination uses.
     fn check_paths(&self, c: &mut Core, reason: &str, sweep: bool) {
-        use crate::route_health::Fix;
         if !self.routes.kernel_live() { return; }
         c.last_path_check = Some(Instant::now());
-        let output = self.routes.kernel_table();
-        let Some(table) = output.ok.then(|| crate::direct_routes::table::Table::parse(&output.text)).flatten() else {
-            network_guard::log(&format!("path check ({reason}): routing table unreadable"));
-            return;
-        };
-        let attached = self.routes.kernel_attached();
-        let critical = c.critical_paths();
-        let check = crate::route_health::plan(&table, &critical, &attached, c.physical_gateway.as_deref(),
-                                              &|prefix| self.routes.contains_address(prefix), sweep);
-        let (mut repaired, mut failed, mut ours) = (0, 0, 0);
-        for fix in &check.fixes {
-            let done = match fix {
-                Fix::Change { prefix, router } if prefix == "default" => self.routes.kernel_command(&["-n", "change", "default", router]),
-                Fix::Change { prefix, router } => self.routes.kernel_command(&["-n", "change", direct_routes::kind(prefix), prefix, router]),
-                Fix::Delete(prefix) => self.routes.kernel_command(&["-n", "delete", direct_routes::kind(prefix), prefix]),
-                Fix::Ours(_) => { ours += 1; continue; }
-            };
-            if done { repaired += 1; } else { failed += 1; }
-        }
-        if ours > 0 {
-            // Our own: the journal moves them with readback (§78, §80).
-            let moved = c.physical_gateway.clone().is_some_and(|router| self.routes.repoint_via(&router, Some(&c.config.physical_if)));
-            if moved { repaired += ours; } else { failed += ours; }
-        }
-        if !check.fixes.is_empty() || sweep || reason == "换网" {
-            let outcome = if check.fixes.is_empty() { String::new() } else { format!("；修复 {repaired} 条，{failed} 条未成") };
-            let summary = if check.summary.is_empty() { "无关键目标".to_string() } else { check.summary };
-            network_guard::log(&format!("path check ({reason}): {summary}{outcome}"));
-        }
+        crate::route_owner::check_paths(
+            &self.routes, &c.support(), &c.config.boot_session, &c.critical_paths(),
+            c.physical_gateway.as_deref(), &c.config.physical_if, reason, sweep,
+        );
     }
 
     /// After attempts that never reached the connect hook: does the gateway
@@ -1713,7 +1639,7 @@ impl Shared {
         // Withdraw obsolete routes without needing a usable router. New
         // routes/repoints stay pending until the replacement session.
         let install=c.physical_gateway.as_deref().filter(|_|!suspended).map(|gateway|(gateway,c.config.physical_if.as_str()));
-        let step=self.converge_routes(&wanted,&actual,|n|c.network_retries.ready(&n.to_owned(),now),install);
+        let step=crate::route_owner::converge_direct(&self.routes, &wanted,&actual,|n|c.network_retries.ready(&n.to_owned(),now),install);
         if suspended {
             let persisted = self.routes.reconcile_metadata();
             c.routed_networks=self.routes.addresses().into_iter().filter(|s|direct_routes::is_network(s)).collect();
@@ -1736,12 +1662,20 @@ impl Shared {
 
     fn repoint_routes(&self, c: &mut Core) -> bool {
         if !c.routes_need_repoint { return true; }
-        if !c.physical_gateway.as_ref().is_some_and(|gateway| self.routes.repoint_via(gateway, Some(&c.config.physical_if))) {
-            let error="直连路由仍待切换到当前网关；基础保护保持";
+        if !c.physical_gateway.as_ref().is_some_and(|gateway| {
+            self.follow_gateway(c, gateway, &c.config.physical_if)
+                && self.routes.repoint_via(gateway, Some(&c.config.physical_if))
+        }) {
+            let error="路由仍待切换到当前网关；基础保护保持";
             c.network_routes_error=Some(error.into()); self.report(c,error); return false;
         }
         c.routes_need_repoint=false;
         true
+    }
+
+    fn follow_gateway(&self, c: &Core, gateway: &str, interface: &str) -> bool {
+        c.config.no_routes || c.config.test_active
+            || crate::route_owner::follow(&c.support(), &c.config.boot_session, interface, gateway)
     }
 
     /// When the Mac's physical network changes, the session follows it,
@@ -2114,8 +2048,6 @@ impl Shared {
             // The script's disconnect branch reads a FILE (stop() creates
             // it before terminating the child); a stale one is removed now.
             .env("ALWAYSCONNECT_MANUAL_FLAG_PATH", c.manual_flag_path())
-            .env("ALWAYSCONNECT_ROUTE_STATE_PATH", route_state_path(&support))
-            .env("ALWAYSCONNECT_BOOT_SESSION", &c.config.boot_session)
             .env_remove("ALWAYSCONNECT_GATEWAY_IP")
             .env_remove("ALWAYSCONNECT_DNS_FIRST")
             .stdin(Stdio::piped())
@@ -2725,7 +2657,7 @@ impl Shared {
         self.stop_split(c);
         // Idempotent restore (a child stopped between retries never ran
         // the script's manual path).
-        run_script("restore", &c.config.script_path, &c.support(), c.config.no_routes, c.config.test_active);
+        self.restore_tunnel_routes(c);
         self.guard.release(Some(&self.holder), network_guard::reason::USER);
         // Disconnected means the local network works: nothing dead in front
         // of DNS or the default route (§81).
@@ -2865,8 +2797,8 @@ impl Shared {
         network_guard::log(&format!("network changed: now via {interface}"));
         c.physical_gateway = Some(gateway.to_string());
         c.config.physical_if = interface.to_string();
-        if move_gateway_route {
-            run_script("follow-network", &c.config.script_path, &c.support(), c.config.no_routes, c.config.test_active);
+        if move_gateway_route && c.recovery_suspended() && !self.follow_gateway(c, gateway, interface) {
+            network_guard::log("CLIOrchestrator: gateway route move remains pending");
         }
         // The session's direct routes (the split's addresses and the
         // direct networks, §40.1) go via the new router.
@@ -3097,7 +3029,7 @@ mod tests {
         assert!(!dns_event(&engine, epoch, "direct.example", true), "old query must stay invalid after removal");
         assert!(engine.shared.routes.addresses().is_empty());
         assert!(engine.shared.guard.direct_addresses().is_empty());
-        assert!(!std::fs::read_to_string(support.join("direct-routes")).unwrap().contains("203.0.113.9"));
+        assert!(!std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9"));
         engine.stop(false, false);
         assert!(!dns_event(&engine, epoch, "direct.example", true));
         drop(engine);
@@ -3225,7 +3157,7 @@ mod tests {
                     let late = pending.join().unwrap();
                     let stale_route = engine.shared.routes.addresses().contains(&"203.0.113.19".into());
                     let stale_permit = engine.shared.guard.direct_addresses().contains(&"203.0.113.19".into());
-                    let journal = std::fs::read_to_string(support.join("direct-routes")).unwrap();
+                    let journal = std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap();
                     let withdrawn = !engine.shared.routes.addresses().contains(&"203.0.113.9".into());
                     let fresh = request(client_tcp, &query);
                     upstream.join().unwrap();
@@ -3550,7 +3482,7 @@ mod tests {
             fail.store(false,Ordering::SeqCst);
             assert!(engine.shared.sync_split_routes(&mut c));assert!(!c.routes_need_repoint);
             engine.shared.route_networks_direct(&mut c);assert!(c.network_routes_error.is_none());
-            assert!(std::fs::read_to_string(support.join("direct-routes")).unwrap().contains("203.0.113.9 192.168.2.1"));
+            assert!(std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9 192.168.2.1"));
         }
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
     }
@@ -3617,10 +3549,10 @@ mod tests {
             let mut c=engine.shared.core.lock().unwrap();c.physical_gateway=None;
             engine.shared.handle_hook(&mut c,"connect tun=lo0 gateway=198.51.100.1 phys=en0 physgw=192.168.2.1");
             assert!(!c.routes_need_repoint);
-            assert!(std::fs::read_to_string(support.join("direct-routes")).unwrap().contains("203.0.113.9 192.168.2.1"));
+            assert!(std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9 192.168.2.1"));
             // Same gateway, different physical interface: the journal must
             // be checked again, not skipped because the address is unchanged.
-            let path=support.join("direct-routes");std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
+            let path=support.join(crate::route_owner::LEDGER);std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
             engine.shared.handle_hook(&mut c,"connect tun=lo0 gateway=198.51.100.1 phys=en5 physgw=192.168.2.1");
             assert!(c.routes_need_repoint);assert!(c.network_routes_error.is_some());
             std::fs::remove_dir(&path).unwrap();
@@ -3756,7 +3688,7 @@ mod tests {
         let dir=std::env::temp_dir().join(format!("ac-pending-{}",std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(route_state_path(&dir),"AC_BOOT=B1\n").unwrap();
-        assert_eq!(undo_journal_at_start("/usr/bin/false",&dir,Some("B1"),true),"pending");
+        assert_eq!(crate::route_owner::restore_at_start(&dir,None,true),"pending");
         assert!(route_state_path(&dir).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4306,9 +4238,9 @@ exit 1
         let support=std::env::temp_dir().join(format!("ac-held-intent-{}",std::process::id()));
         std::fs::create_dir_all(&support).unwrap();
         for row in ["install 203.0.113.9 192.168.1.1","retire 203.0.113.9 192.168.1.1","203.0.113.9 192.168.1.1"] {
-            std::fs::write(support.join("direct-routes"),format!("boot B1\n{row}\n")).unwrap();
+            std::fs::write(support.join(crate::route_owner::LEDGER),format!("boot B1\n{row}\n")).unwrap();
             assert!(!local_network_held(&support),"a cleanup-only host route journal is not a blocking policy");
-            assert!(support.join("direct-routes").exists(),"diagnostic ownership evidence must remain intact");
+            assert!(support.join(crate::route_owner::LEDGER).exists(),"diagnostic ownership evidence must remain intact");
         }
         std::fs::write(route_state_path(&support),"AC_BOOT=B1\n").unwrap();
         assert!(local_network_held(&support),"the default-route/DNS journal still indicates unrestored network state");

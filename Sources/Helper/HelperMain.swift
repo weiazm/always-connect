@@ -48,6 +48,12 @@ struct HelperMain {
             daemon()
         case "dump-script":
             dumpScript()
+        case "routes":
+            guard let action = args.first, let boot = BootSession.id,
+                  let result = NetworkGuard.take(ac_route_owner_command(
+                    CLIOrchestrator.defaultSupportDir.path, boot, action, args.dropFirst().joined(separator: " ")
+                  )) else { exit(1) }
+            if !result.isEmpty { print(result) }
         case "relay-client-cert":
             relayClientCert(args: args)
         case "leak-probe":
@@ -370,6 +376,10 @@ struct HelperMain {
         fputs("  AlwaysConnectHelper dump-script\n", stderr)
     }
 }
+
+@_silgen_name("ac_route_owner_command")
+private func ac_route_owner_command(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>,
+                                    _ action: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("ac_leak_probe_child")
 func ac_leak_probe_child(_ plan: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

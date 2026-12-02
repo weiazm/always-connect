@@ -5,7 +5,7 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -35,9 +35,6 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
 /// New spawns cannot copy a descriptor the parent has already closed.
 pub(crate) fn after_close() {
     PROCESS_WINDOW.within(|| ());
-}
-pub(crate) fn status(command: &mut Command) -> io::Result<ExitStatus> {
-    spawn(command)?.wait()
 }
 pub(crate) fn socket(domain: Domain, kind: Type, protocol: Option<Protocol>) -> io::Result<Socket> {
     creation(|| Socket::new(domain, kind, protocol))

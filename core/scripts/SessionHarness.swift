@@ -332,7 +332,7 @@ struct SessionHarness {
             setenv("FAKE_CONNECT_HOOK",
                    "connect tun=utun99 gateway=198.51.100.7 lanex=172.31.240.0/20 phys=en0 physgw=192.0.2.1", 1)
             defer { unsetenv("FAKE_CONNECT_HOOK") }
-            let journal = TestSeam.supportDir!.appendingPathComponent("direct-routes")
+            let journal = TestSeam.supportDir!.appendingPathComponent("route-ledger")
             let journalled = { ((try? String(contentsOf: journal, encoding: .utf8)) ?? "").split(separator: "\n") }
             check(connect(session) == true, "own connection accepted")
             check(waitFor(10) { journalled().contains("172.31.240.0/20 192.0.2.1") },
@@ -489,28 +489,19 @@ struct SessionHarness {
             // start when it is from this boot, dropped when it is not.
             let support = TestSeam.supportDir!
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            let journal = CLIOrchestrator.routeStateURL(support)
-            let stub = root.appendingPathComponent("restore-stub.sh")
-            try! "#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/restore.log\"\nrm -f \"$ALWAYSCONNECT_ROUTE_STATE_PATH\"\n"
-                .write(to: stub, atomically: true, encoding: .utf8)
-            chmod(stub.path, 0o755)
-            check(CLIOrchestrator.undoJournalAtStart(scriptPath: stub.path, supportDir: support) == "none",
+            let journal = support.appendingPathComponent("route-state")
+            check(CLIOrchestrator.undoJournalAtStart(supportDir: support) == "none",
                   "nothing to do without a journal")
-            try! "AC_BOOT=\(BootSession.id ?? "")\nAC_TUN=utun7\nAC_TUNS=\"utun7\"\n"
+            try! "AC_BOOT=\(BootSession.id ?? "")\nAC_TUN=utun7\n"
                 .write(to: journal, atomically: true, encoding: .utf8)
-            check(CLIOrchestrator.undoJournalAtStart(scriptPath: stub.path, supportDir: support) == "restored",
-                  "journal from this boot undone")
-            let log = (try? String(contentsOf: root.appendingPathComponent("restore.log"), encoding: .utf8)) ?? ""
-            check(log.contains("restore"), "the script's restore ran")
+            check(CLIOrchestrator.undoJournalAtStart(supportDir: support) == "restored",
+                  "journal from this boot undone in the no-routes seam")
             check(!FileManager.default.fileExists(atPath: journal.path), "journal gone after the restore")
             try! "AC_BOOT=00000000-0000-0000-0000-000000000000\nAC_TUN=utun7\n"
                 .write(to: journal, atomically: true, encoding: .utf8)
-            check(CLIOrchestrator.undoJournalAtStart(scriptPath: stub.path, supportDir: support) == "dropped",
+            check(CLIOrchestrator.undoJournalAtStart(supportDir: support) == "dropped",
                   "journal from another boot dropped, not replayed")
             check(!FileManager.default.fileExists(atPath: journal.path), "stale journal removed")
-            let runs = ((try? String(contentsOf: root.appendingPathComponent("restore.log"), encoding: .utf8)) ?? "")
-                .split(separator: "\n").count
-            check(runs == 1, "restore ran only for this boot's journal")
         case "direct-routes-journal":
             // §26.5: every direct host route is journalled before it is
             // added and taken out on stop, at start or by the reset.

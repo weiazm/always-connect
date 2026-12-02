@@ -127,11 +127,11 @@ AlwaysConnect 由两个程序组成：**菜单栏 App** 和**后台服务**。�
 | 替你登录 Cisco（方式一） | `core/src/cisco.rs` |
 | 证书转接 | `Sources/App/CertificateRelay.swift`（钥匙串证书与 TLS 握手）+ `core/src/relay.rs`（分包与 DTLS 转发） |
 | App 给后台服务发指令 | XPC：`Sources/Shared/HelperXPC.swift`；后台服务外壳在 `Sources/Helper/` |
-| 运行 openconnect、掉线重连 | `core/src/oc_engine.rs`；改路由与 DNS 的 vpnc-script 在 `Sources/Helper/VpncScript.swift` |
+| 运行 openconnect、掉线重连 | `core/src/oc_engine.rs`；配置隧道接口和 DNS 的 vpnc-script 在 `Sources/Helper/VpncScript.swift` |
 | 按网站分流 | `core/src/dns_forwarder.rs`（本机 DNS 转发）、`core/src/direct_routes.rs`（直连路由）；名单写法的解析在 `Sources/App/ListRules.swift` |
 | 分流代理 | `core/src/split_proxy/`（SOCKS5 / HTTP CONNECT 客户端、接收被重定向的连接、代理检测）；一行地址的解析在 `Sources/App/ProxyRoutes.swift` |
 | 断线保护 | `core/src/network_guard.rs`（全项目唯一修改 pf 的地方）、`core/src/kill_switch.rs`（经 Cisco 时的掉线监视） |
-| 断开时还原网络设置 | 直连路由的台账（`core/src/direct_routes.rs`）与 vpnc-script 的 route-state |
+| 路由设置与恢复 | Rust 的 `core/src/route_owner.rs`；自建连接与分流直连共用一本路由台账 |
 
 长时间运行的逻辑都用 Rust 写在 `core/` 里，Swift 只负责界面和系统接口。这张图由 `scripts/make-overview-diagram.py` 生成，改图请改脚本再运行。
 完整设计和每一条实测结论见 [DESIGN.md](DESIGN.md)。
@@ -181,6 +181,8 @@ xattr -dr com.apple.quarantine /Applications/AlwaysConnect.app
 也可以在 设置 → 通用 →「关于 AlwaysConnect」里点「检查更新」，或者在终端再执行一次上面的安装命令。
 
 ## 网络出问题时
+
+自建连接换网时会核对 VPN 网关、本地 DNS 和代理服务器当前使用的路由，并修复仍指向旧网络的路径。
 
 - 在面板上点 **恢复网络**（输一次开机密码），会断开 VPN，清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连。
 - App 打不开时，在终端执行下面这条命令，效果相同，而且不需要联网：

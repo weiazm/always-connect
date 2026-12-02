@@ -287,34 +287,22 @@ final class CLIOrchestrator {
         CookieStore.defaultFileURL.deletingLastPathComponent()
     }
 
-    static func routeStateURL(_ supportDir: URL) -> URL {
-        supportDir.appendingPathComponent("route-state")
-    }
-
     static func localNetworkHeld() -> Bool {
         _ = NetworkGuard.shared
         return ac_oc_local_network_held(defaultSupportDir.path)
     }
 
-    static func runScriptRestore(scriptPath: String, supportDir: URL, noRoutes: Bool) {
-        runScript("restore", scriptPath: scriptPath, supportDir: supportDir, noRoutes: noRoutes)
-    }
-
-    static func runScript(_ reason: String, scriptPath: String, supportDir: URL, noRoutes: Bool) {
-        ac_oc_run_script(reason, scriptPath, supportDir.path, noRoutes, TestSeam.isActive)
-    }
-
     /// Daemon start (§26.3): "none", "dropped" or "restored".
     @discardableResult
-    static func undoJournalAtStart(scriptPath: String, supportDir: URL = defaultSupportDir) -> String {
-        NetworkGuard.take(ac_oc_undo_journal_at_start(scriptPath, supportDir.path, BootSession.id ?? "",
+    static func undoJournalAtStart(supportDir: URL = defaultSupportDir) -> String {
+        NetworkGuard.take(ac_oc_undo_journal_at_start(supportDir.path, BootSession.id ?? "",
                                                       TestSeam.isActive)) ?? "none"
     }
 
     /// Release with no engine running (§20.4, §25.2).
-    static func restoreLocalNetworkWithoutEngine(scriptPath: String, reason: String) {
+    static func restoreLocalNetworkWithoutEngine(reason: String) {
         _ = NetworkGuard.shared
-        ac_oc_restore_without_engine(scriptPath, reason, defaultSupportDir.path, BootSession.id ?? "",
+        ac_oc_restore_without_engine(reason, defaultSupportDir.path, BootSession.id ?? "",
                                      TestSeam.isActive)
     }
 
@@ -372,19 +360,17 @@ func ac_egress_config_valid(_ json: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_oc_connections_json")
 func ac_oc_connections_json(_ e: OpaquePointer?, _ fallback: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_redact") func ac_oc_redact(_ line: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_oc_run_script")
-private func ac_oc_run_script_c32(_ reason: UnsafePointer<CChar>, _ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ noRoutes: UInt32, _ testActive: UInt32)
-/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-func ac_oc_run_script(_ reason: UnsafePointer<CChar>, _ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ noRoutes: Bool, _ testActive: Bool) { ac_oc_run_script_c32(reason, script, support, noRoutes ? 1 : 0, testActive ? 1 : 0) }
-@_silgen_name("ac_oc_local_network_held") func ac_oc_local_network_held(_ support: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ac_oc_local_network_held")
+private func ac_oc_local_network_held(_ support: UnsafePointer<CChar>) -> Bool
+
 @_silgen_name("ac_oc_undo_journal_at_start")
-private func ac_oc_undo_journal_at_start_c32(_ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32) -> UnsafeMutablePointer<CChar>?
+private func ac_oc_undo_journal_at_start_c32(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32) -> UnsafeMutablePointer<CChar>?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-func ac_oc_undo_journal_at_start(_ script: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) -> UnsafeMutablePointer<CChar>? { ac_oc_undo_journal_at_start_c32(script, support, boot, testActive ? 1 : 0) }
+func ac_oc_undo_journal_at_start(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) -> UnsafeMutablePointer<CChar>? { ac_oc_undo_journal_at_start_c32(support, boot, testActive ? 1 : 0) }
 @_silgen_name("ac_oc_restore_without_engine")
-private func ac_oc_restore_without_engine_c32(_ script: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32)
+private func ac_oc_restore_without_engine_c32(_ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32)
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-func ac_oc_restore_without_engine(_ script: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) { ac_oc_restore_without_engine_c32(script, reason, support, boot, testActive ? 1 : 0) }
+func ac_oc_restore_without_engine(_ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) { ac_oc_restore_without_engine_c32(reason, support, boot, testActive ? 1 : 0) }
 
 /// macOS's root certificates as a PEM file for openconnect's --cafile
 /// (§27.3), refreshed once a day from the system keychain.
