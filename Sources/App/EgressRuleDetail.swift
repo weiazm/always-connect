@@ -69,7 +69,7 @@ struct EgressRuleDetail: View {
                             }
                             Button(rechecking ? "正在检查…" : "重新检查") {
                                 rechecking = true
-                                HelperClient.shared.recheckEgressRule(rule.id) { _ in
+                                ActionDispatcher.uiEgressRecheck(rule.id) { _ in
                                     rechecking = false
                                     refresh()
                                 }

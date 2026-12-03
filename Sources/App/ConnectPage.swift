@@ -16,11 +16,7 @@ struct ConnectPage: View {
                 Toggle(isOn: Binding(
                     get: { autoConnect },
                     set: { on in
-                        // The latest profile: 账号 may have changed it meanwhile.
-                        var profile = ProfileStore.loadProfile()
-                        profile.autoConnectOnLaunch = on
-                        ProfileStore.saveProfile(profile)
-                        autoConnect = on
+                        ActionDispatcher.uiConfig("general.auto_connect_on_launch", on)
                     })) {
                     IconLabel(title: "打开 App 时自动连接", symbol: "bolt.fill", color: SettingsTone.vpn)
                 }
@@ -29,7 +25,7 @@ struct ConnectPage: View {
                     let look = self.look
                     PageHeader(symbol: "power", color: look.color, title: "连接", status: look.line, dot: look.dot) {
                         if manager.state == .disconnected, !manager.networkHeld, manager.hasCredentials {
-                            Button("连接") { _ = manager.connectWithStoredCredentials(manual: true) }
+                            Button("连接") { ActionDispatcher.ui("connect") }
                                 .buttonStyle(.borderedProminent)
                         }
                     }
@@ -46,13 +42,9 @@ struct ConnectPage: View {
                 Toggle(isOn: Binding(
                     get: { settings.isDropProtectionOn },
                     set: { on in
-                        var latest = ProfileStore.loadAppSettings()
-                        latest.dropProtection = on
-                        egressDisabledWithDrop = !on && latest.egressProtection?.enabled == true
-                        if !on { latest.egressProtection?.enabled = false }
-                        settings = latest
-                        ProfileStore.saveAppSettings(settings, updatingEgress: !on)
-                        HelperClient.shared.dropProtectionChanged()
+                        ActionDispatcher.ui("drop-protection.set", ["on": on]) { reply in
+                            egressDisabledWithDrop = reply.result["egress_disabled"] as? Bool == true
+                        }
                     })) {
                     IconLabel(title: "断线保护", subtitle: dropLine, symbol: "lock.fill", color: SettingsTone.vpn)
                 }
@@ -66,10 +58,13 @@ struct ConnectPage: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear {
-            autoConnect = ProfileStore.loadProfile().autoConnectOnLaunch
-            settings = ProfileStore.loadAppSettings()
-        }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in refreshPreferences() }
+        .onAppear(perform: refreshPreferences)
+    }
+
+    private func refreshPreferences() {
+        autoConnect = ProfileStore.loadProfile().autoConnectOnLaunch
+        settings = ProfileStore.loadAppSettings()
     }
 
     /// The card's colour and line follow the panel's VPN card: green

@@ -70,7 +70,7 @@ struct ShareSection: View {
 
     private func revert(_ change: ConfigShare.Undo) {
         undoing = true
-        ConfigShare.undo(change) { ok in
+        ActionDispatcher.undoImportFromUI(change) { ok in
             undoing = false
             undo = nil
             message = ok ? "已撤销这次导入。" : "已撤销，但出口保护没能改回去，请到「出口保护」页看一下。"
@@ -328,7 +328,7 @@ struct ShareImportSheet: View {
         _direct = State(initialValue: (d?.added_rules ?? 0) + (d?.added_exceptions ?? 0) > 0)
         _egress = State(initialValue: !preview.egress.isEmpty)
         _cisco = State(initialValue: (preview.cisco?.added ?? 0) > 0 || preview.cisco?.group != nil || preview.cisco?.selected != nil)
-        _tunnelDNS = State(initialValue: preview.tunnel_dns.map { !$0.same && !$0.replaces } ?? false)
+        _tunnelDNS = State(initialValue: preview.tunnel_dns?.shouldImport() ?? false)
         _links = State(initialValue: Dictionary(uniqueKeysWithValues: preview.proxies.map { ($0.index, $0.complete ? $0.link : "") }))
     }
 
@@ -593,7 +593,7 @@ struct ShareImportSheet: View {
         working = true
         let choices = ConfigShare.Choices(direct: direct, proxies: true, egress: egress, cisco: cisco, general: general,
                                           tunnelDNS: tunnelDNS, links: links)
-        ConfigShare.importNow(text, choices: choices) { outcome in
+        ActionDispatcher.importFromUI(text, choices: choices) { outcome in
             working = false
             done(outcome)
             dismiss()

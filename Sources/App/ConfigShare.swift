@@ -182,6 +182,10 @@ enum ConfigShare {
             var replaces: Bool
             var same: Bool
             var rules: [Item]
+
+            func shouldImport(allowReplacement: Bool = false) -> Bool {
+                !same && (!replaces || allowReplacement)
+            }
         }
         struct Server: Decodable, Hashable {
             var name: String
@@ -306,6 +310,7 @@ enum ConfigShare {
     struct Outcome {
         var line: String
         var undo: Undo?
+        var partial = false
     }
 
     /// Writes what the core computed. Only adds: nothing this Mac had is
@@ -429,7 +434,7 @@ enum ConfigShare {
             var line = ([imported].compactMap { $0 } + notes).joined(separator: "；")
             if line.isEmpty { line = "没有可以加的：文件里的内容你都有了。" }
             if !newRoutes.isEmpty || !applied.egress_groups.isEmpty, let hint = hiddenHint(settings) { line += "。" + hint }
-            completion(Outcome(line: line, undo: undo))
+            completion(Outcome(line: line, undo: undo, partial: !notes.isEmpty))
         }
         guard !applied.egress_groups.isEmpty else { finish(); return }
         var egress = ProfileStore.loadAppSettings().egressProtection ?? EgressProtection()

@@ -23,6 +23,105 @@ private struct FixtureSettings: View {
 
 @main
 struct ConnectionsUITest {
+    /// The harness runs with --settings and a scratch preference suite.
+    /// No live network, administrator dialog, or stored credentials.
+    private static func checkActionDispatch() {
+        func run(_ action: String, _ args: [String: Any] = [:]) -> ActionDispatcher.Reply {
+            var result: ActionDispatcher.Reply?
+            ActionDispatcher.dispatch(action, args: args, source: .cli) { result = $0 }
+            return result ?? .failure("failed", "unexpected asynchronous action")
+        }
+
+        let original = ProfileStore.loadProfile()
+        let originalSettings = ProfileStore.loadAppSettings()
+        defer {
+            ProfileStore.saveProfile(original)
+            ProfileStore.saveAppSettings(originalSettings, updatingEgress: true)
+        }
+        var profile = Profile()
+        profile.servers = [ServerEntry(name: "VPN-A", address: "vpn-a.example.com"),
+                           ServerEntry(name: "VPN-B", address: "vpn-b.example.com")]
+        profile.server = profile.servers[0].target
+        ProfileStore.saveProfile(profile)
+        check(run("server.select", ["name": "VPN-B"]).ok
+              && ProfileStore.loadProfile().server == "vpn-b.example.com", "server select stores the next target")
+        check(run("server.switch", ["name": "missing"]).code == "usage", "server switch rejects an unknown target")
+        check(run("connect", ["server": "missing"]).code == "usage", "connect cannot select an unknown target")
+        check(run("mode.set", ["mode": "invalid"]).code == "usage", "mode only accepts the registered engines")
+        check(run("split.direct.set", ["on": 1]).code == "usage", "a JSON number is not a switch")
+        check(run("split.direct.set", ["on": false]).ok && !ProfileStore.loadAppSettings().directOn,
+              "the direct switch commits through the dispatcher")
+        check(run("split.proxy.set", ["on": false]).ok && !ProfileStore.loadAppSettings().proxiesOn,
+              "the proxy switch commits through the dispatcher")
+        check(run("drop-protection.set", ["on": true]).ok
+              && ProfileStore.loadAppSettings().isDropProtectionOn, "drop protection writes the same stored preference")
+        check(run("egress.set", ["on": true]).code == "failed", "egress cannot enable an empty configuration")
+        check(run("egress.recheck", ["rule": "missing"]).code == "usage", "recheck resolves an existing rule")
+        check(run("egress.rule.set", ["rule": "missing", "on": false]).code == "usage",
+              "rule switch resolves an existing rule")
+        check(run("drops.delete", ["id": "invalid"]).code == "usage", "record deletion validates its identifier")
+        check(run("config.set", ["key": "local.password", "value": "unused"]).code == "usage",
+              "configuration cannot write a credential key")
+        check(run("config.set", ["key": "general.auto_connect_on_launch", "value": "off"]).ok
+              && !ProfileStore.loadProfile().autoConnectOnLaunch, "configuration uses the sharing key")
+        check(run("config.set", ["key": "split.direct.rules", "value": "[\"example.com\"]"]).ok,
+              "configuration accepts the direct-rules JSON list")
+        check(DirectSites.sites(ProfileStore.loadAppSettings()).contains { $0.domains == ["example.com"] },
+              "configuration saves the rules in the settings model")
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let path = directory.appendingPathComponent("snapshot.json").path
+            let link = directory.appendingPathComponent("snapshot-link.json").path
+            check(ActionDispatcher.exportSnapshot(path: path).ok, "snapshot creates a new file")
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            check(attributes[.posixPermissions] as? Int == 0o600, "snapshot permissions are private")
+            check(!ActionDispatcher.exportSnapshot(path: path).ok, "snapshot never overwrites an existing file")
+            try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: path)
+            check(run("config.import", ["path": link, "snapshot": true]).code == "failed",
+                  "snapshot import rejects a symlink")
+            check(run("config.import", ["path": path, "snapshot": true, "replace_dns": true]).code == "usage",
+                  "snapshot import rejects the sharing-only DNS option")
+            check(run("split.direct.set", ["on": true]).ok, "direct can be enabled again")
+            check(run("config.set", ["key": "split.direct.rules", "value": "[\"example.net\"]"]).ok,
+                  "replace the saved rules before rollback")
+            check(run("config.import", ["path": path, "snapshot": true]).ok, "restore the private snapshot")
+            let restored = ProfileStore.loadAppSettings()
+            check(!restored.directOn && DirectSites.sites(restored).map(\.name) == ["example.com"],
+                  "snapshot replaces changed rules and restores paused state")
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+            check(run("config.import", ["path": path, "snapshot": true]).code == "failed",
+                  "snapshot import rejects shared permissions")
+
+            let share = directory.appendingPathComponent("share.toml")
+            let file = """
+            [file]
+            kind = "alwaysconnect-share"
+            format = 2
+            [tunnel_dns]
+            dns = { primary = "198.51.100.53", doh = false }
+            rules = ["example.net"]
+            """
+            try Data(file.utf8).write(to: share)
+            let localDNS = TunnelDNSSettings(
+                dns: DNSOverride(primary: "192.0.2.53", backup: nil, doh: false, fallback: nil),
+                rules: ["example.org"])
+            var settings = ProfileStore.loadAppSettings()
+            settings.tunnelDNS = localDNS
+            ProfileStore.saveAppSettings(settings)
+            let imported = run("config.import", ["path": share.path])
+            check(imported.ok && imported.result["tunnel_dns_preserved"] as? Bool == true
+                  && ProfileStore.loadAppSettings().tunnelDNS == localDNS,
+                  "ordinary CLI import preserves different local DNS and identifies the skipped section")
+        } catch {
+            check(false, "scratch snapshot fixture")
+        }
+        check(run("config.import", ["path": "/dev/null"]).code == "failed", "import rejects a non-regular file")
+        check(run("unknown").code == "unknown_action", "dispatcher rejects unregistered actions")
+    }
+
     @MainActor static func main() {
         _ = NSApplication.shared
         if let marker = ProcessInfo.processInfo.environment["AC_PROXY_HEALTH_MARKER"] {
@@ -40,6 +139,7 @@ struct ConnectionsUITest {
         checkEgressEditing()
         checkEgressDomainException()
         checkTextTrim()
+        checkActionDispatch()
         if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output) }
         // Use the real settings process' snapshot entry. A late engine state
         // can still say connected while the menu App reports a trust failure.

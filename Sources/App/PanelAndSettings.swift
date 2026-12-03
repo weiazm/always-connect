@@ -52,7 +52,7 @@ struct PanelView: View {
     @ObservedObject private var proxyHealth = ProxyHealth.shared
     @State private var settings = ProfileStore.loadAppSettings()
     /// The 出口保护 switch asked for a reconnect: the change waits here.
-    @State private var egressSwitch: (change: EgressRuleChange, paused: [UInt32])?
+    @State private var egressSwitch: (change: EgressRuleChange, on: Bool)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -128,19 +128,8 @@ struct PanelView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                     Button("强制恢复网络（需电脑密码）") {
-                        manager.prepareForForcedRestore()
-                        HelperInstaller.forceRecover { result in
-                            switch result {
-                            case .success:
-                                installMessage = "网络已恢复直连"
-                                manager.forcedRestoreDone()
-                            case .failure(HelperInstaller.InstallError.cancelled):
-                                installMessage = "已取消：需要输入电脑密码才能强制恢复"
-                                manager.forcedRestoreAbandoned()
-                            case .failure(let error):
-                                installMessage = "强制恢复失败：\(error.localizedDescription)"
-                                manager.forcedRestoreAbandoned()
-                            }
+                        ActionDispatcher.ui("recover.force") { reply in
+                            installMessage = reply.result["message"] as? String ?? reply.message
                         }
                     }
                     if let installMessage {
@@ -170,14 +159,8 @@ struct PanelView: View {
                         .foregroundStyle(.red)
                     Spacer()
                     Button("安装后台服务") {
-                        HelperInstaller.install { result in
-                            switch result {
-                            case .success:
-                                installMessage = "后台服务已安装"
-                                manager.refreshStatus()
-                            case .failure(let error):
-                                installMessage = HelperInstaller.failureText(error)
-                            }
+                        ActionDispatcher.ui("helper.install") { reply in
+                            installMessage = reply.ok ? "后台服务已安装" : reply.message
                         }
                     }
                 }
@@ -199,14 +182,9 @@ struct PanelView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("更新") {
-                        manager.installHelper { result in
-                            switch result {
-                            case .success:
-                                helperOutdated = false
-                                installMessage = "后台服务已更新"
-                            case .failure(let error):
-                                installMessage = HelperInstaller.failureText(error)
-                            }
+                        ActionDispatcher.ui("helper.install") { reply in
+                            if reply.ok { helperOutdated = false }
+                            installMessage = reply.ok ? "后台服务已更新" : reply.message
                         }
                     }
                     .disabled(manager.helperUpdatePending)
@@ -246,7 +224,7 @@ struct PanelView: View {
                     if manager.switchIsOn {
                         showConfirmQuit = true
                     } else {
-                        AppQuit.request()
+                        ActionDispatcher.ui("app.quit")
                     }
                 }
                 .help("断开 Cisco、恢复直连网络，并退出 AlwaysConnect")
@@ -258,7 +236,7 @@ struct PanelView: View {
                     Spacer()
                     Button("断开并退出") {
                         showConfirmQuit = false
-                        AppQuit.request()
+                        ActionDispatcher.ui("app.quit")
                     }
                     Button("取消") { showConfirmQuit = false }
                 }
@@ -293,6 +271,15 @@ struct PanelView: View {
         }
         .onReceive(proxyHealth.$keys.dropFirst()) { _ in
             if preview == nil { settings = ProfileStore.loadAppSettings() }
+        }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            guard preview == nil else { return }
+            settings = ProfileStore.loadAppSettings()
+            protectionOn = settings.isDropProtectionOn
+            siteCount = DirectSites.sites(settings).count
+            let profile = ProfileStore.loadProfile()
+            servers = profile.servers
+            selectedServer = profile.server
         }
         .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
         .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
@@ -379,15 +366,10 @@ struct PanelView: View {
                         showConfirmReset = false
                         resettingNetwork = true
                         resetMessage = nil
-                        manager.prepareForNetworkReset()
-                        NetworkReset.run { outcome in
+                        ActionDispatcher.ui("recover") { reply in
                             resettingNetwork = false
-                            manager.networkResetFinished()
-                            switch outcome {
-                            case .restored(let text): resetMessage = text
-                            case .failed(let text): resetMessage = "没有完全恢复：\(text)"
-                            case .cancelled: resetMessage = nil
-                            }
+                            resetMessage = reply.result["message"] as? String
+                                ?? (reply.code == "needs_human" ? nil : reply.message)
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -486,8 +468,7 @@ struct PanelView: View {
                 Menu {
                     ForEach(servers) { entry in
                         Button {
-                            selectedServer = entry.target
-                            manager.switchServer(to: entry.target)
+                            ActionDispatcher.ui("server.switch", ["name": entry.target])
                         } label: {
                             if entry.target == selectedServer {
                                 Label(entry.name, systemImage: "checkmark")
@@ -578,12 +559,7 @@ struct PanelView: View {
             Spacer(minLength: 8)
             AlwaysSwitchTrack(isOn: Binding(get: { on }, set: { turnOn in
                 if all.isEmpty { onOpenSettings("proxy"); return }
-                var stored = ProfileStore.loadAppSettings()
-                stored.proxiesPaused = turnOn ? nil : true
-                ProfileStore.saveAppSettings(stored)
-                settings = stored
-                manager.syncProxyOnly()
-                if turnOn { proxyHealth.check(all, force: true) }
+                ActionDispatcher.ui("split.proxy.set", ["on": turnOn])
             }), width: 42, height: 25)
             .accessibilityLabel("分流代理")
         }
@@ -618,12 +594,7 @@ struct PanelView: View {
         }()
         return PanelOptionRow(symbol: "arrow.turn.up.right", title: "分流直连", caption: caption, tint: tint, isOn: on,
                               enabled: own, resting: resting, help: splitHelp) { turnOn in
-            var stored = ProfileStore.loadAppSettings()
-            stored.directPaused = turnOn ? nil : true
-            ProfileStore.saveAppSettings(stored)
-            settings = stored
-            DirectList.pushNetworks()
-            if !manager.usesCisco { manager.pushDirectDomains() }
+            ActionDispatcher.ui("split.direct.set", ["on": turnOn])
         } open: { onOpenSettings("split") }
     }
 
@@ -667,14 +638,9 @@ struct PanelView: View {
                        caption: protectionOn ? "掉线时暂停上网" : "关 · 掉线走本地网络",
                        tint: .secondary, isOn: protectionOn, resting: resting,
                        help: protectionOn ? "掉线时暂停上网，不漏走直连" : "掉线时改走本地网络") { on in
-            protectionOn = on
-            var stored = ProfileStore.loadAppSettings()
-            stored.dropProtection = on
-            egressDisabledWithDrop = !on && stored.egressProtection?.enabled == true
-            if !on { stored.egressProtection?.enabled = false }
-            ProfileStore.saveAppSettings(stored, updatingEgress: !on)
-            settings = ProfileStore.loadAppSettings()
-            manager.dropProtectionChanged()
+            ActionDispatcher.ui("drop-protection.set", ["on": on]) { reply in
+                egressDisabledWithDrop = reply.result["egress_disabled"] as? Bool == true
+            }
         } open: { onOpenSettings("connect") }
     }
 
@@ -692,40 +658,21 @@ struct PanelView: View {
     /// remembers which; on brings those back (or, if none were noted,
     /// every protection that has sites and countries).
     private func setEgress(on: Bool) {
-        let stored = ProfileStore.loadAppSettings()
-        let config = stored.egressProtection ?? EgressProtection()
-        let paused = config.enabled ? config.groups.filter(\.enabled).map(\.id) : []
-        let wanted = Set(stored.egressPausedRules ?? [])
-        let change = EgressRuleChange(config: config) { result in
-            for index in result.groups.indices {
-                let group = result.groups[index]
-                let ready = !group.sites.isEmpty && !group.expect.isEmpty
-                result.groups[index].enabled = on && ready && (wanted.isEmpty || wanted.contains(group.id))
-            }
-        }
-        guard !on || change.after.isActive else {
+        guard let change = ActionDispatcher.egressSwitch(on: on, settings: ProfileStore.loadAppSettings()) else {
             egressActionError = "没有能打开的保护（要有网站和允许的国家）。"
             onOpenSettings("egress")
             return
         }
-        guard change.after.permitsActivation(comparedTo: config) else { egressActionError = "这组保护还不能打开。"; return }
         if change.needsReconnect(connected: manager.showsConnected) {
-            egressSwitch = (change, paused)
+            egressSwitch = (change, on)
         } else {
-            applyEgressSwitch(change, paused: paused)
+            applyEgressSwitch(on: on, expected: change.before)
         }
     }
 
-    private func applyEgressSwitch(_ change: EgressRuleChange, paused: [UInt32]) {
-        manager.saveEgress(change.after, replacing: change.before) { ok in
-            if ok {
-                var latest = ProfileStore.loadAppSettings()
-                latest.egressPausedRules = change.after.isActive ? nil : paused
-                ProfileStore.saveAppSettings(latest)
-            }
-            egressActionError = ok ? nil : "没有改成。请在出口保护页重试。"
-            settings = ProfileStore.loadAppSettings()
-            manager.refreshEgress()
+    private func applyEgressSwitch(on: Bool, expected: EgressProtection) {
+        ActionDispatcher.ui("egress.set", ["on": on, "expected": ActionDispatcher.encodedSetting(expected) ?? ""]) {
+            egressActionError = $0.message
         }
     }
 
@@ -739,7 +686,7 @@ struct PanelView: View {
                     Button("取消") { egressSwitch = nil }
                     Button(pending.change.confirmationTitle) {
                         egressSwitch = nil
-                        applyEgressSwitch(pending.change, paused: pending.paused)
+                        applyEgressSwitch(on: pending.on, expected: pending.change.before)
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -752,9 +699,9 @@ struct PanelView: View {
                 if let id = manager.egressRecheckRule {
                     Button(egressRechecking ? "正在重新检查…" : "重新检查出口") {
                         egressRechecking = true
-                        manager.recheckEgressRule(id) { ok in
+                        ActionDispatcher.ui("egress.recheck", ["rule": String(id)]) { reply in
                             egressRechecking = false
-                            egressActionError = ok ? "重新检查已完成，请查看当前状态。" : "这次未完成重新检查。"
+                            egressActionError = reply.ok ? "重新检查已完成，请查看当前状态。" : "这次未完成重新检查。"
                         }
                     }.disabled(egressRechecking)
                 }
@@ -793,8 +740,8 @@ struct PanelView: View {
     }
 
     private func disableEgressGroup(_ id: UInt32) {
-        manager.disableEgressGroup(id) { ok in
-            egressActionError = ok ? nil : "这组未停用。请在分流设置重试。"
+        ActionDispatcher.ui("egress.rule.set", ["rule": String(id), "on": false]) { reply in
+            egressActionError = reply.ok ? nil : "这组未停用。请在分流设置重试。"
         }
     }
 
@@ -961,7 +908,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             manager: manager,
             profile: ProfileStore.loadProfile(),
             onStart: { [weak self] in self?.startTapped() },
-            onStop: { [weak self] in self?.manager.disconnectByUser() },
+            onStop: { ActionDispatcher.ui("disconnect") },
             onOpenSettings: { [weak self] tab in
                 self?.panel?.close()
                 SettingsWindow.shared.show(tab: tab)
@@ -1046,7 +993,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private func startTapped() {
         // Credentials come from the Keychain; without them the panel
         // switch is disabled, so this guard is a second line only.
-        _ = manager.connectWithStoredCredentials(manual: true)
+        ActionDispatcher.ui("connect")
     }
 }
 

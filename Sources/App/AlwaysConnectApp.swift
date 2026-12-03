@@ -55,6 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             other.activate(options: [])
             exit(0)
         }
+        ControlServer.writeHandler = { action, args in
+            await ActionDispatcher.perform(action, args: args, source: .cli)
+        }
+        ControlServer.snapshotExporter = { path in
+            ActionDispatcher.exportSnapshot(path: path)
+        }
         let control = ControlServer(snapshot: ControlStatus.snapshot, observe: ControlStatus.observe,
                                     read: ControlStatus.perform)
         if control.start() { controlServer = control }
@@ -130,9 +136,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         HotkeyManager.shared.onHotkey = {
             guard !SettingsLink.shared.settingsInFront else { return }
             if HelperClient.shared.switchIsOn {
-                HelperClient.shared.disconnectByUser()
+                ActionDispatcher.ui("disconnect")
             } else {
-                _ = HelperClient.shared.connectWithStoredCredentials(manual: true)
+                ActionDispatcher.ui("connect")
             }
         }
         HotkeyManager.shared.apply(ProfileStore.loadAppSettings())

@@ -14,6 +14,8 @@ final class ControlServer {
     private(set) static var health = "stopped"
     private(set) static var lastChangeSource: String?
 
+    static func noteChange(_ source: String) { lastChangeSource = source }
+
     private let snapshot: () -> [String: Any]
     private let observe: () -> AnyPublisher<Void, Never>
     private let read: Handler
@@ -109,13 +111,12 @@ final class ControlServer {
             } else if kind == "read" {
                 result = await read(action, args)
             } else if let handler = Self.writeHandler {
-                NSLog("AlwaysConnect: source=cli action=%@", action)
                 result = await handler(action, args)
-                if case .success = result { Self.lastChangeSource = "cli" }
             } else {
                 result = .failure(code: "not_implemented", message: "这个修改动作尚未接入 App")
             }
             peer?.reply(result)
+            if action == "app.quit", case .success = result { AppQuit.request() }
         }
     }
 

@@ -79,6 +79,8 @@
 
 打开菜单栏 App 后，可从仓库运行 `scripts/alwaysconnect status --json`、`scripts/alwaysconnect watch --json` 或 `scripts/alwaysconnect checkup`。也可以直接执行 `/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect ctl --help` 查看命令。
 
+可以用 `scripts/alwaysconnect connect` 发起连接、`scripts/alwaysconnect disconnect` 断开，或用 `scripts/alwaysconnect split direct on` 打开分流直连。配置键和快照回滚的用法见 [命令行修改动作](DESIGN.md#894-修改命令与按钮走动作表)。
+
 ## 截图
 
 <table>

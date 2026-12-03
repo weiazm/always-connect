@@ -143,32 +143,21 @@ struct GeneralPage: View {
                 Toggle(isOn: Binding(
                     get: { loginItemOn },
                     set: { on in
-                        do {
-                            if on {
-                                try SMAppService.mainApp.register()
-                            } else {
-                                try SMAppService.mainApp.unregister()
-                            }
-                            loginItemOn = on
-                            loginError = nil
-                        } catch {
-                            loginError = "设置失败：\(error.localizedDescription)"
+                        ActionDispatcher.uiConfig("local.login_item", on) { reply in
+                            if reply.ok { loginItemOn = on }
+                            loginError = reply.message
                         }
                     })) {
                     IconLabel(title: "开机时自动打开", symbol: "power", color: SettingsTone.neutral)
                 }
-                Toggle(isOn: $settings.notificationAggregation) {
+                Toggle(isOn: Binding(get: { settings.notificationAggregation },
+                                     set: { ActionDispatcher.uiConfig("local.notification_aggregation", $0) })) {
                     IconLabel(title: "掉线和恢复时发通知", symbol: "bell.fill", color: .red)
-                }
-                .onChange(of: settings.notificationAggregation) { _ in
-                    ProfileStore.saveAppSettings(settings)
                 }
                 Toggle(isOn: Binding(
                     get: { settings.isApprovalCardOn },
                     set: { on in
-                        settings.approvalCard = on
-                        ProfileStore.saveAppSettings(settings)
-                        ApprovalPrompt.shared.settingsChanged()
+                        ActionDispatcher.uiConfig("general.approval_card", on)
                     })) {
                     IconLabel(title: "等手机批准时在菜单栏下提醒", symbol: "iphone", color: SettingsTone.account)
                 }
@@ -181,12 +170,9 @@ struct GeneralPage: View {
             }
 
             Section {
-                Toggle(isOn: $settings.globalHotkeyEnabled) {
+                Toggle(isOn: Binding(get: { settings.globalHotkeyEnabled },
+                                     set: { ActionDispatcher.uiConfig("local.global_hotkey_enabled", $0) })) {
                     IconLabel(title: "全局快捷键", symbol: "command", color: .indigo)
-                }
-                .onChange(of: settings.globalHotkeyEnabled) { _ in
-                    ProfileStore.saveAppSettings(settings)
-                    HotkeyManager.shared.apply(settings)
                 }
                 LabeledContent {
                     HStack(spacing: 8) {
@@ -209,6 +195,10 @@ struct GeneralPage: View {
             AboutSection()
         }
         .formStyle(.grouped)
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            settings = ProfileStore.loadAppSettings()
+            loginItemOn = SMAppService.mainApp.status == .enabled
+        }
         .onDisappear { HotkeyManager.shared.stopRecording() }
     }
 
@@ -225,11 +215,7 @@ struct GeneralPage: View {
         }
         recording = true
         HotkeyManager.shared.startRecording { code, mods, chars in
-            settings.hotkeyKeyCode = code
-            settings.hotkeyModifiers = mods
-            settings.hotkeyCharacters = chars
-            ProfileStore.saveAppSettings(settings)
-            HotkeyManager.shared.apply(settings)
+            ActionDispatcher.uiConfig("local.hotkey", ActionDispatcher.Hotkey(code: code, modifiers: mods, characters: chars))
             HotkeyManager.shared.stopRecording()
             recording = false
         }
@@ -389,6 +375,11 @@ struct ServerListSection: View {
                 .foregroundStyle(.secondary)
         }
         .onAppear { sync(force: false) }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            let profile = ProfileStore.loadProfile()
+            servers = profile.servers
+            selected = profile.server
+        }
     }
 
     private var footer: String {
@@ -410,10 +401,13 @@ struct ServerListSection: View {
     /// quietly on appear when something changed; the button always says
     /// what happened.
     private func sync(force: Bool) {
-        let report = ProfileStore.syncWithCisco(force: force)
-        servers = ProfileStore.loadProfile().servers
-        selected = ProfileStore.loadProfile().server
-        importNote = Self.note(report, asked: force)
+        ActionDispatcher.ui("server.sync", ["force": force]) { reply in
+            let report = (reply.result["report"] as? String).flatMap { ActionDispatcher.decode(ProfileStore.CiscoSync.self, $0) }
+            let profile = ProfileStore.loadProfile()
+            servers = profile.servers
+            selected = profile.server
+            importNote = Self.note(report, asked: force)
+        }
     }
 
     static func note(_ report: ProfileStore.CiscoSync?, asked: Bool) -> String? {
@@ -435,8 +429,7 @@ struct ServerListSection: View {
         let isSelected = entry.target == selected
         return HStack(spacing: 10) {
             Button {
-                selected = entry.target
-                ProfileStore.saveServers(servers, selected: entry.target)
+                ActionDispatcher.ui("server.select", ["name": entry.target])
             } label: {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
@@ -509,7 +502,7 @@ struct ServerListSection: View {
         servers.append(entry)
         adding = false
         if servers.count == 1 { selected = entry.target }
-        ProfileStore.saveServers(servers, selected: selected)
+        saveList()
     }
 
     private func update(_ entry: ServerEntry) {
@@ -517,24 +510,27 @@ struct ServerListSection: View {
         let (name, address) = cleaned()
         let wasSelected = entry.target == selected
         servers[index].name = name
+        let detached = address != entry.address ? entry.ciscoName : nil
         if address != entry.address {
-            // A hand-edited address is ours, no longer Cisco's entry; the
-            // sync must not add Cisco's entry back beside it.
-            if let ciscoName = entry.ciscoName { ProfileStore.dismissCisco([ciscoName]) }
+            // A hand-edited address is ours, no longer Cisco's entry.
             servers[index].address = address
             servers[index].ciscoName = nil
         }
         if wasSelected { selected = servers[index].target }
         editingID = nil
-        ProfileStore.saveServers(servers, selected: selected)
+        saveList(dismissing: detached)
     }
 
     private func remove(_ entry: ServerEntry) {
         // Removed stays removed: the sync with Cisco skips it (§三十八).
-        ProfileStore.dismissCisco([entry.ciscoName ?? entry.address])
         servers.removeAll { $0.id == entry.id }
         if entry.target == selected { selected = servers.first?.target ?? "" }
-        ProfileStore.saveServers(servers, selected: selected)
+        saveList(dismissing: entry.ciscoName ?? entry.address)
+    }
+
+    private func saveList(dismissing entry: String? = nil) {
+        let edit = ActionDispatcher.ServerListEdit(entries: servers, selected: selected, dismissed: entry.map { [$0] } ?? [])
+        ActionDispatcher.uiConfig("local.server_list", edit)
     }
 }
 
@@ -578,7 +574,7 @@ struct CredentialForm: View {
                     Spacer()
                     if showsStatus {
                         Button("保存并连接") {
-                            if save() { _ = HelperClient.shared.connectWithStoredCredentials(manual: true) }
+                            if save() { ActionDispatcher.ui("connect") }
                         }
                     }
                     Button("保存") { _ = save() }
@@ -632,28 +628,12 @@ struct CredentialForm: View {
 
     @discardableResult
     private func save() -> Bool {
-        var profile = ProfileStore.loadProfile()
-        profile.server = server
-        profile.group = group
-        ProfileStore.saveProfile(profile)
-        ProfileStore.saveUsername(username)
-        if password.isEmpty {
-            let has = HelperClient.shared.hasCredentials
-            message = has ? "已保存" : "请填写密码"
-            messageIsError = !has
-            if !has { return false }
-        } else {
-            guard KeychainStore.save(server: KeychainStore.accountKey, username: username,
-                                     password: password) else {
-                message = "保存失败，请重试"
-                messageIsError = true
-                return false
-            }
-            message = "已保存"
-            messageIsError = false
-            password = ""
-        }
-        HelperClient.shared.credentialsChanged()
+        let reply = ActionDispatcher.saveCredentialsFromUI(server: server, group: group,
+                                                           username: username, password: password)
+        message = reply.ok ? "已保存" : reply.message
+        messageIsError = !reply.ok
+        guard reply.ok else { return false }
+        password = ""
         onSaved?()
         return true
     }
@@ -713,10 +693,9 @@ struct LoginCertificateSection: View {
 
     private func set(_ value: String?) {
         guard !preview else { return }
-        var stored = ProfileStore.loadAppSettings()
-        stored.clientCertificate = value
-        ProfileStore.saveAppSettings(stored)
-        settings = stored
+        ActionDispatcher.uiConfig("local.login_certificate", value) { _ in
+            settings = ProfileStore.loadAppSettings()
+        }
     }
 }
 
@@ -834,42 +813,6 @@ struct LocalLanStatus: View {
 /// page and the 连接 page alike (DESIGN.md §26.12, §四十四): stored,
 /// networks to the drop-protection allowlist in either mode, names to
 /// the split forwarder unless Cisco carries the traffic.
-enum DirectList {
-    /// Networks (and the local one) to the drop-protection allowlist.
-    static func pushNetworks() {
-        HelperClient.shared.updateAllowNetworks(ProfileStore.loadAppSettings().effectiveAllowNetworks) { _ in }
-    }
-
-    /// Stores `sites`, pushes them, and returns the stored settings.
-    /// `note` gets a line for the user when the background service is
-    /// too old to take the names (nil when it took them).
-    @discardableResult
-    static func save(_ sites: [DirectSite], note: ((String?) -> Void)? = nil) -> AppSettings {
-        var stored = ProfileStore.loadAppSettings()
-        stored.directSites = sites
-        stored.directGroups = nil
-        stored.directCustom = nil
-        return apply(stored, note: note)
-    }
-
-    static func saveExceptions(_ rules: [String], note: ((String?) -> Void)? = nil) -> AppSettings {
-        var stored = ProfileStore.loadAppSettings()
-        stored.directExceptions = rules.isEmpty ? nil : rules
-        return apply(stored, note: note)
-    }
-
-    private static func apply(_ settings: AppSettings, note: ((String?) -> Void)?) -> AppSettings {
-        ProfileStore.saveAppSettings(settings)
-        pushNetworks()
-        if !HelperClient.shared.usesCisco {
-            HelperClient.shared.pushDirectDomains { taken in
-                note?(taken == nil ? "已保存；后台服务版本过旧，更新后生效。" : nil)
-            }
-        }
-        return settings
-    }
-}
-
 /// Fixed data instead of the live state (offscreen screenshots).
 struct SplitPagePreview {
     var ownConnection = true
@@ -909,7 +852,7 @@ struct SplitPage: View {
                         Button("取消") { confirmSwitch = nil }
                         Button("重新连接") {
                             confirmSwitch = nil
-                            manager.setSplit(on: on)
+                            ActionDispatcher.ui("mode.set", ["mode": on ? "own" : "cisco"])
                         }
                     }
                 }
@@ -932,7 +875,8 @@ struct SplitPage: View {
                         get: { own },
                         set: { on in
                             guard preview == nil else { return }
-                            if manager.switchIsOn { confirmSwitch = on } else { manager.setSplit(on: on) }
+                            if manager.switchIsOn { confirmSwitch = on }
+                            else { ActionDispatcher.ui("mode.set", ["mode": on ? "own" : "cisco"]) }
                         }))
                         .disabled(manager.splitSwitchPending)
                         .accessibilityLabel("按网站分流")
@@ -949,11 +893,7 @@ struct SplitPage: View {
                 Toggle(isOn: Binding(
                     get: { settings.isAutoLANOn },
                     set: { on in
-                        var stored = ProfileStore.loadAppSettings()
-                        stored.autoLAN = on
-                        ProfileStore.saveAppSettings(stored)
-                        settings = stored
-                        pushNetworks()
+                        ActionDispatcher.uiConfig("general.auto_lan", on)
                     })) {
                     IconLabel(title: "本地局域网直连",
                               subtitle: localNetworks.isEmpty ? "自动识别你当前连着的网段（现在没有）"
@@ -1024,7 +964,7 @@ struct SplitPage: View {
                 EgressRuleExceptions(input: $exceptions, parsed: excluded,
                                      explanation: "命中例外的网站跳过分流直连，连着 Cisco 时按默认路线走。") {
                     Button("保存例外") {
-                        settings = DirectList.saveExceptions(excluded.sites) { note in siteNote = note }
+                        ActionDispatcher.uiConfig("split.direct.exceptions", excluded.sites) { siteNote = $0.message }
                         exceptions = excluded.sites.joined(separator: "\n")
                     }
                     .disabled(preview != nil || !excluded.issues.isEmpty || excluded.sites == (settings.directExceptions ?? []))
@@ -1042,6 +982,15 @@ struct SplitPage: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            guard preview == nil else { return }
+            let latest = ProfileStore.loadAppSettings()
+            if settings.directExceptions != latest.directExceptions {
+                exceptions = (latest.directExceptions ?? []).joined(separator: "\n")
+            }
+            settings = latest
+            sites = DirectSites.sites(latest)
+        }
         .onAppear {
             if let preview {
                 sites = preview.sites
@@ -1103,21 +1052,14 @@ struct SplitPage: View {
         saveSites()
     }
 
-    private func pushNetworks() { DirectList.pushNetworks() }
-
     /// The 分流直连 switch (also on the panel): the list rests or applies,
     /// live, without reconnecting (§69.9).
     private func setDirect(on: Bool) {
-        var stored = ProfileStore.loadAppSettings()
-        stored.directPaused = on ? nil : true
-        ProfileStore.saveAppSettings(stored)
-        settings = stored
-        DirectList.pushNetworks()
-        if !manager.usesCisco { manager.pushDirectDomains() }
+        ActionDispatcher.ui("split.direct.set", ["on": on])
     }
 
     private func saveSites() {
-        settings = DirectList.save(sites) { note in siteNote = note }
+        ActionDispatcher.uiConfig("local.direct_sites", sites) { siteNote = $0.message }
     }
 
 }
@@ -1151,25 +1093,26 @@ struct SiteListsSection: View {
                 Button(updater.version == nil ? "立即下载" : "立即更新") {
                     let before = updater.version
                     result = nil
-                    updater.check { error in
-                        guard error == nil else { return }
+                    ActionDispatcher.ui("geo.update") { reply in
+                        updater.reload()
+                        guard reply.ok else { result = reply.message; return }
                         result = updater.version == before ? "已经是最新" : "已更新，规则已按新清单生效"
                     }
                 }
                 .disabled(updater.checking)
             }
-            Toggle("每天自动更新", isOn: $autoUpdate)
-                .onChange(of: autoUpdate) { on in
-                    var settings = ProfileStore.loadAppSettings()
-                    settings.siteListsAutoUpdate = on
-                    ProfileStore.saveAppSettings(settings)
-                }
+            Toggle("每天自动更新", isOn: Binding(get: { autoUpdate },
+                                          set: { ActionDispatcher.uiConfig("general.site_lists_auto_update", $0) }))
         } header: {
             Text("网站清单（geosite）")
         } footer: {
             Footnote("分流名单和出口保护里的 geosite: 都按这份清单展开。清单来自 v2fly/domain-list-community，第一次启动时自动下载、存在本机；开着自动更新时每天看一次有没有新版，内容变了才下载，校验通过才换上。")
         }
         .onAppear { updater.reload() }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            autoUpdate = ProfileStore.loadAppSettings().isSiteListsAutoUpdateOn
+            updater.reload()
+        }
     }
 }
 
@@ -1307,7 +1250,7 @@ struct DiagnosticsPage: View {
                                 .font(.callout)
                                 .foregroundStyle(dropOutcomeColor(drop.resolvedOutcome))
                             Button {
-                                manager.deleteDrop(drop.id)
+                                ActionDispatcher.ui("drops.delete", ["id": drop.id.uuidString])
                             } label: {
                                 Image(systemName: "minus.circle.fill").foregroundStyle(.red)
                             }
@@ -1324,7 +1267,7 @@ struct DiagnosticsPage: View {
                         .buttonStyle(.borderless)
                         .disabled(manager.dropHistory.isEmpty)
                         .confirmationDialog("清空全部掉线记录？", isPresented: $confirmClearDrops) {
-                            Button("清空", role: .destructive) { manager.clearDropHistory() }
+                            Button("清空", role: .destructive) { ActionDispatcher.ui("drops.clear") }
                         } message: {
                             Text("只删除这里的记录，不影响连接。")
                         }

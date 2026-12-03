@@ -14,6 +14,8 @@ enum ProfileStore {
         UserDefaults(suiteName: suite)
     }
 
+    static func syncPreferences() { defaults?.synchronize() }
+
     static func loadProfile() -> Profile {
         guard let data = defaults?.data(forKey: profileKey),
               let profile = try? JSONDecoder().decode(Profile.self, from: data) else {
@@ -37,7 +39,7 @@ enum ProfileStore {
     }
 
     /// What one sync with Cisco did (names as the list shows them).
-    struct CiscoSync {
+    struct CiscoSync: Codable {
         var added: [String]
         var updated: [String]
         var detached: [String]

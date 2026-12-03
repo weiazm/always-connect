@@ -229,7 +229,7 @@ final class ApprovalPrompt {
                 self?.userHid()
                 self?.openPanel()
             },
-            onRetry: { HelperClient.shared.retryLoginNow() })
+            onRetry: { ActionDispatcher.ui("retry-login") })
         let host = FirstClickHostingView(rootView: view)
         host.frame.size = NSSize(width: ApprovalBubbleMetrics.windowWidth,
                                  height: ApprovalBubbleMetrics.windowHeight)

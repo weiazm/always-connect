@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import ServiceManagement
 
 /// Only fixed labels, booleans and numeric model fields enter status/watch.
 @MainActor
@@ -51,7 +52,8 @@ enum ControlStatus {
         let notifications = NotificationCenter.default
         return HelperClient.shared.objectWillChange.merge(
             with: notifications.publisher(for: UserDefaults.didChangeNotification).map { _ in () },
-            notifications.publisher(for: ControlPrompt.changed).map { _ in () }
+            notifications.publisher(for: ControlPrompt.changed).map { _ in () },
+            ActionDispatcher.preferencesChanged
         ).eraseToAnyPublisher()
     }
 
@@ -151,9 +153,16 @@ enum ControlStatus {
             case "local.connection_mode": value = settings.usesOwnConnection ? "own" : "cisco"
             case "local.direct_paused": value = settings.directPaused ?? false
             case "local.proxies_paused": value = settings.proxiesPaused ?? false
+            case "local.split_direct": value = settings.directOn
+            case "local.split_proxy": value = settings.proxiesOn
             case "local.egress_enabled": value = settings.egressProtection?.enabled ?? false
+            case "local.egress_prefetch": value = settings.egressProtection?.prefetch ?? EgressProtection.defaultPrefetch
+            case "local.egress_half_life": value = settings.egressProtection?.halfLife ?? EgressProtection.defaultHalfLife
+            case "local.egress_steer": value = settings.egressProtection?.steer ?? true
             case "local.on_demand_enabled": value = settings.onDemandEnabled ?? false
             case "local.global_hotkey_enabled": value = settings.globalHotkeyEnabled
+            case "local.notification_aggregation": value = settings.notificationAggregation
+            case "local.login_item": value = SMAppService.mainApp.status == .enabled
             default: return .failure(code: "usage", message: "不认识这个设置键")
             }
             return .success(["key": key, "value": value])

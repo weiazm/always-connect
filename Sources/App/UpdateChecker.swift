@@ -437,7 +437,7 @@ final class UpdateChecker: ObservableObject {
     /// The stored find, run through the core again with this App's
     /// version and the skip: after the user installed it, or skipped it
     /// (in either process), it no longer shows.
-    private func reload() {
+    func reload() {
         var shown: Available?
         if let found = defaults.stringArray(forKey: Key.found), found.count == 3 {
             let release: [String: Any] = ["tag_name": found[0], "html_url": found[1],

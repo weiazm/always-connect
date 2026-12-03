@@ -1,11 +1,35 @@
 actions	read	none	cli-control	actions
+app.quit	write	none	cli-control	app quit
+app.update.check	write	none	app-update	app update check
+app.update.install	write	none	app-update	app update install
+app.update.skip	write	none	app-update	app update skip
 checkup	read	none	diagnostics	checkup
 config.export	read	none	config-share	config export <path> [--snapshot]
 config.get	read	none	config-share	config get [<key>]
+config.import	write	none	config-share	config import <path> [--snapshot] [--replace-dns]
+config.set	write	none	config-share	config set <key> <value>
+connect	write	phone	cisco	connect [--server <server>]
 connections	read	none	cisco	connections
 diag.export	read	none	diagnostics	diag export <path>
+disconnect	write	none	cisco	disconnect
+drop-protection.set	write	none	drop-protection	drop-protection <on|off>
 drops	read	none	sleep-drop-history	drops
+drops.clear	write	none	sleep-drop-history	drops clear
+drops.delete	write	none	sleep-drop-history	drops delete <id>
+egress.recheck	write	none	egress	egress recheck <rule>
+egress.rule.set	write	none	egress	egress rule set <rule> <on|off>
+egress.set	write	none	egress	egress set <on|off>
 egress.status	read	none	egress	egress status
+geo.update	write	none	site-lists	geo update
+helper.install	write	admin	background-service	helper install
+mode.set	write	phone	own-connection	mode set <cisco|own>
+recover	write	admin	network-recovery	recover
+retry-login	write	phone	phone-approval	retry-login
+server.select	write	none	cisco	server select <name>
+server.switch	write	phone	cisco	server switch <name>
+server.sync	write	none	cisco-import	server sync
+split.direct.set	write	none	split-direct	split direct <on|off>
+split.proxy.set	write	none	split-proxy	split proxy <on|off>
 split.status	read	none	split-direct	split status
 status	read	none	cli-control	status
 version	read	none	cli-control	version

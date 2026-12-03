@@ -2,93 +2,11 @@
 # Relative path, member name, and normalized Swift code, separated by tabs.
 # Remove an entry when its call is migrated.
 Sources/App/AlwaysConnectApp.swift	checkLastRelease	HelperClient.shared.checkLastRelease()
-Sources/App/AlwaysConnectApp.swift	connectWithStoredCredentials	_ = HelperClient.shared.connectWithStoredCredentials(manual: true)
-Sources/App/AlwaysConnectApp.swift	disconnectByUser	HelperClient.shared.disconnectByUser()
 Sources/App/AlwaysConnectApp.swift	shutdownForQuit	HelperClient.shared.shutdownForQuit { reply() }
 Sources/App/AlwaysConnectApp.swift	syncWithCisco	ProfileStore.syncWithCisco()
 Sources/App/AlwaysConnectApp.swift	updateHelperAtLaunch	HelperClient.shared.updateHelperAtLaunch(thenConnect: profile.autoConnectOnLaunch)
-Sources/App/ApprovalPrompt.swift	retryLoginNow	onRetry: { HelperClient.shared.retryLoginNow() })
 Sources/App/ApprovalPrompt.swift	send	if AppRole.isSettings { SettingsLink.shared.send( ); return }
-Sources/App/ConfigShareViews.swift	importNow	ConfigShare.importNow(text, choices: choices) { outcome in
-Sources/App/ConfigShareViews.swift	undo	ConfigShare.undo(change) { ok in
-Sources/App/ConnectPage.swift	connectWithStoredCredentials	Button( ) { _ = manager.connectWithStoredCredentials(manual: true) }
-Sources/App/ConnectPage.swift	dropProtectionChanged	HelperClient.shared.dropProtectionChanged()
-Sources/App/ConnectPage.swift	saveAppSettings	ProfileStore.saveAppSettings(settings, updatingEgress: !on)
-Sources/App/ConnectPage.swift	saveProfile	ProfileStore.saveProfile(profile)
-Sources/App/ConnectionsPage.swift	saveEgress	manager.saveEgress(action.change.after, replacing: action.change.before) { ok in
-Sources/App/EgressPage.swift	dropProtectionChanged	manager.dropProtectionChanged()
-Sources/App/EgressPage.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/EgressPage.swift	saveEgress	manager.saveEgress(change.after, replacing: change.before) { ok in
-Sources/App/EgressRuleDetail.swift	recheckEgressRule	HelperClient.shared.recheckEgressRule(rule.id) { _ in
-Sources/App/EgressViews.swift	allowEgressCountry	manager.allowEgressCountry(approval) { ok in
-Sources/App/EgressViews.swift	recheckEgressRule	manager.recheckEgressRule(id) { ok in
-Sources/App/EgressViews.swift	saveEgress	manager.saveEgress(change.after, replacing: change.before) { ok in
-Sources/App/OnDemandSettings.swift	onDemandSettingsChanged	HelperClient.shared.onDemandSettingsChanged()
-Sources/App/OnDemandSettings.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/PanelAndSettings.swift	connectWithStoredCredentials	_ = manager.connectWithStoredCredentials(manual: true)
-Sources/App/PanelAndSettings.swift	disableEgressGroup	manager.disableEgressGroup(id) { ok in
-Sources/App/PanelAndSettings.swift	disconnectByUser	onStop: { [weak self] in self?.manager.disconnectByUser() },
-Sources/App/PanelAndSettings.swift	dropProtectionChanged	manager.dropProtectionChanged()
 Sources/App/PanelAndSettings.swift	expireGatewayPreparation	.onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
-Sources/App/PanelAndSettings.swift	forceRecover	HelperInstaller.forceRecover { result in
-Sources/App/PanelAndSettings.swift	forcedRestoreAbandoned	manager.forcedRestoreAbandoned()
-Sources/App/PanelAndSettings.swift	forcedRestoreAbandoned	manager.forcedRestoreAbandoned()
-Sources/App/PanelAndSettings.swift	forcedRestoreDone	manager.forcedRestoreDone()
-Sources/App/PanelAndSettings.swift	install	HelperInstaller.install { result in
-Sources/App/PanelAndSettings.swift	installHelper	manager.installHelper { result in
-Sources/App/PanelAndSettings.swift	networkResetFinished	manager.networkResetFinished()
-Sources/App/PanelAndSettings.swift	prepareForForcedRestore	manager.prepareForForcedRestore()
-Sources/App/PanelAndSettings.swift	prepareForNetworkReset	manager.prepareForNetworkReset()
 Sources/App/PanelAndSettings.swift	prepareGatewayWhileDirect	manager.prepareGatewayWhileDirect()
-Sources/App/PanelAndSettings.swift	pushDirectDomains	if !manager.usesCisco { manager.pushDirectDomains() }
-Sources/App/PanelAndSettings.swift	recheckEgressRule	manager.recheckEgressRule(id) { ok in
-Sources/App/PanelAndSettings.swift	request	AppQuit.request()
-Sources/App/PanelAndSettings.swift	request	AppQuit.request()
-Sources/App/PanelAndSettings.swift	run	NetworkReset.run { outcome in
-Sources/App/PanelAndSettings.swift	saveAppSettings	ProfileStore.saveAppSettings(latest)
-Sources/App/PanelAndSettings.swift	saveAppSettings	ProfileStore.saveAppSettings(stored)
-Sources/App/PanelAndSettings.swift	saveAppSettings	ProfileStore.saveAppSettings(stored)
-Sources/App/PanelAndSettings.swift	saveAppSettings	ProfileStore.saveAppSettings(stored, updatingEgress: !on)
-Sources/App/PanelAndSettings.swift	saveEgress	manager.saveEgress(change.after, replacing: change.before) { ok in
-Sources/App/PanelAndSettings.swift	switchServer	manager.switchServer(to: entry.target)
-Sources/App/PanelAndSettings.swift	syncProxyOnly	manager.syncProxyOnly()
-Sources/App/ProxyPage.swift	pushDirectDomains	HelperClient.shared.pushDirectDomains { taken in
-Sources/App/ProxyPage.swift	saveAppSettings	ProfileStore.saveAppSettings(stored)
-Sources/App/ProxyPage.swift	saveAppSettings	ProfileStore.saveAppSettings(stored)
 Sources/App/ProxyPage.swift	send	SettingsLink.shared.send( , )
 Sources/App/ProxyPage.swift	send	defer { SettingsLink.shared.send( , ) }
-Sources/App/ProxyPage.swift	syncProxyOnly	HelperClient.shared.syncProxyOnly()
-Sources/App/ProxyPage.swift	updateAllowNetworks	HelperClient.shared.updateAllowNetworks(stored.effectiveAllowNetworks) { _ in }
-Sources/App/RouteDNSFields.swift	pushDirectDomains	HelperClient.shared.pushDirectDomains { result in
-Sources/App/RouteDNSFields.swift	saveAppSettings	ProfileStore.saveAppSettings(latest)
-Sources/App/SettingsPages.swift	clearDropHistory	Button( , role: .destructive) { manager.clearDropHistory() }
-Sources/App/SettingsPages.swift	connectWithStoredCredentials	if save() { _ = HelperClient.shared.connectWithStoredCredentials(manual: true) }
-Sources/App/SettingsPages.swift	credentialsChanged	HelperClient.shared.credentialsChanged()
-Sources/App/SettingsPages.swift	deleteDrop	manager.deleteDrop(drop.id)
-Sources/App/SettingsPages.swift	dismissCisco	ProfileStore.dismissCisco([entry.ciscoName ?? entry.address])
-Sources/App/SettingsPages.swift	dismissCisco	if let ciscoName = entry.ciscoName { ProfileStore.dismissCisco([ciscoName]) }
-Sources/App/SettingsPages.swift	pushDirectDomains	HelperClient.shared.pushDirectDomains { taken in
-Sources/App/SettingsPages.swift	pushDirectDomains	if !manager.usesCisco { manager.pushDirectDomains() }
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(settings)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(stored)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(stored)
-Sources/App/SettingsPages.swift	saveAppSettings	ProfileStore.saveAppSettings(stored)
-Sources/App/SettingsPages.swift	saveProfile	ProfileStore.saveProfile(profile)
-Sources/App/SettingsPages.swift	saveServers	ProfileStore.saveServers(servers, selected: entry.target)
-Sources/App/SettingsPages.swift	saveServers	ProfileStore.saveServers(servers, selected: selected)
-Sources/App/SettingsPages.swift	saveServers	ProfileStore.saveServers(servers, selected: selected)
-Sources/App/SettingsPages.swift	saveServers	ProfileStore.saveServers(servers, selected: selected)
-Sources/App/SettingsPages.swift	saveUsername	ProfileStore.saveUsername(username)
-Sources/App/SettingsPages.swift	setSplit	if manager.switchIsOn { confirmSwitch = on } else { manager.setSplit(on: on) }
-Sources/App/SettingsPages.swift	setSplit	manager.setSplit(on: on)
-Sources/App/SettingsPages.swift	syncWithCisco	let report = ProfileStore.syncWithCisco(force: force)
-Sources/App/SettingsPages.swift	updateAllowNetworks	HelperClient.shared.updateAllowNetworks(ProfileStore.loadAppSettings().effectiveAllowNetworks) { _ in }
-Sources/App/SettingsViews.swift	connectWithStoredCredentials	_ = HelperClient.shared.connectWithStoredCredentials(manual: true)
-Sources/App/SettingsViews.swift	install	HelperInstaller.install { result in
-Sources/App/SettingsViews.swift	saveProfile	ProfileStore.saveProfile(profile)
-Sources/App/UpdateViews.swift	send	SettingsLink.shared.send( )

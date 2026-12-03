@@ -116,6 +116,7 @@ struct EgressProtectionPage: View {
         .formStyle(.grouped)
         .onAppear { visible = true; refresh(); openRequestedRule() }
         .onDisappear { visible = false; status = nil }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in refresh() }
         .onChange(of: window.egressRuleToOpen) { _ in openRequestedRule() }
         .onChange(of: manager.showsConnected) { _ in refresh() }
         .onChange(of: manager.proxyOnlyRunning) { _ in refresh() }
@@ -152,10 +153,7 @@ struct EgressProtectionPage: View {
         .alert("打开断线保护？", isPresented: $confirmDropProtection) {
             Button("取消", role: .cancel) {}
             Button("打开") {
-                var settings = ProfileStore.loadAppSettings()
-                settings.dropProtection = true
-                ProfileStore.saveAppSettings(settings)
-                manager.dropProtectionChanged()
+                ActionDispatcher.ui("drop-protection.set", ["on": true])
             }
         } message: { Text("Cisco 断开时会暂时拦住网络，直到重新连上或你手动断开。") }
     }
@@ -514,11 +512,11 @@ struct EgressProtectionPage: View {
 
     private func apply(_ change: EgressRuleChange, completion: ((Bool) -> Void)? = nil) {
         busy = true
-        manager.saveEgress(change.after, replacing: change.before) { ok in
+        ActionDispatcher.uiEgress(change) { reply in
             busy = false
-            message = ok ? nil : "没有保存。设置可能刚被改过，请关掉设置窗口再打开试试。"
+            message = reply.ok ? nil : "没有保存。设置可能刚被改过，请关掉设置窗口再打开试试。"
             refresh()
-            completion?(ok)
+            completion?(reply.ok)
         }
     }
 

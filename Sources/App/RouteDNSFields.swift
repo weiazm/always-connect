@@ -65,8 +65,11 @@ struct RouteDNSDraft {
 
     var valid: Bool {
         guard let value else { return true }
-        guard let json = value.wire else { return false }
-        return json.withCString { ac_route_dns_valid($0, 0) == 1 }
+        return Self.valid(value)
+    }
+
+    static func valid(_ dns: DNSOverride) -> Bool {
+        dns.wire?.withCString { ac_route_dns_valid($0, 0) == 1 } == true
     }
 
     static func valid(_ settings: TunnelDNSSettings) -> Bool {
@@ -114,6 +117,13 @@ struct TunnelDNSSection: View {
             Text("经自建连接访问时，网关下发的后缀、短域名和这里匹配的网站使用公司 DNS。其余符合条件的网站使用上面的自定义 DNS。")
                 .font(.caption)
         }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            let latest = ProfileStore.loadAppSettings().tunnelDNS
+            guard stored != latest else { return }
+            stored = latest
+            draft = RouteDNSDraft(latest?.dns)
+            rules = latest?.rules.joined(separator: "\n") ?? ""
+        }
     }
 
     private func apply(_ updated: TunnelDNSSettings?) {
@@ -121,14 +131,10 @@ struct TunnelDNSSection: View {
             note = RouteDNSDraft.updateMessage
             return
         }
-        var latest = ProfileStore.loadAppSettings()
-        latest.tunnelDNS = updated
-        ProfileStore.saveAppSettings(latest)
-        stored = updated
         applying = true
-        HelperClient.shared.pushDirectDomains { result in
+        ActionDispatcher.uiConfig("tunnel_dns", updated) { reply in
             applying = false
-            note = result == true ? "已应用" : "已保存。后台服务重新连接时生效。"
+            note = reply.ok ? "已应用" : reply.message
         }
     }
 }
