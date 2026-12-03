@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swift -> Rust calls must not pass Bool or 8/16-bit integers (DESIGN.md §79.5).
+"""Check Swift -> Rust parameters for incompatible ABI types (DESIGN.md §79.5).
 
 Swift declares the Rust functions with @_silgen_name, i.e. with Swift's
 own calling convention, while Rust defines them extern "C". For Bool and
@@ -7,6 +7,8 @@ own calling convention, while Rust defines them extern "C". For Bool and
 zero- or sign-extended the value, Swift does not. On Apple Silicon this
 happened to work; on Intel a Bool arrived as false (CI, 2026-12-01).
 So such values cross as 32-bit integers on both sides.
+Swift String also cannot be passed as a C string. Use withCString and declare
+an UnsafePointer<CChar> for a Rust *const c_char parameter.
 
 Fails if any @_silgen_name declaration in Sources/ or core/scripts/ has
 such a parameter, or any Rust extern "C" fn that Swift declares has one.
@@ -69,7 +71,7 @@ for folder in ("Sources", "core/scripts"):
         for m in silgen.finditer(text):
             declared.add(m.group(1))
             for p in split_top(params_after(text, m.end())):
-                if param_type(p) in SWIFT_NARROW:
+                if param_type(p) in SWIFT_NARROW | {"String", "Swift.String"}:
                     line = text[:m.start()].count("\n") + 1
                     problems.append(f"{path.relative_to(ROOT)}:{line}: {m.group(1)} takes {p}")
 
@@ -86,7 +88,7 @@ for path in sorted((ROOT / "core/src").rglob("*.rs")):
 
 if problems:
     print("\n".join(problems))
-    print(f"{len(problems)} Swift -> Rust parameter(s) narrower than 32 bits: "
-          "pass UInt32/Int32 and convert on both sides (DESIGN.md §79.5)", file=sys.stderr)
+    print(f"{len(problems)} incompatible Swift -> Rust parameter(s): "
+          "use 32-bit integers for narrow values and C pointers for strings", file=sys.stderr)
     sys.exit(1)
-print(f"ffi abi: {len(declared)} Swift declarations, no Bool or 8/16-bit parameters")
+print(f"ffi abi: {len(declared)} Swift declarations checked for incompatible parameters")

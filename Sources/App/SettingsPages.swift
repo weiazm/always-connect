@@ -1497,7 +1497,7 @@ enum DiagnosticCheckup {
 
     private static func localCheckup(certChoice: String?, cisco: Bool, listAvailable: Bool,
                                      lastListCheck: Date?, autoUpdate: Bool) -> [LeakCheckItem] {
-        let installed = FileManager.default.isExecutableFile(atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper")
+        let installed = HelperInstaller.isInstalled
         let same = installed && HelperInstaller.installedHelperMatchesBundle
         let helper = LeakCheckItem(id: "helper.version", warning: installed && !same, item: "后台服务版本", passed: same,
                                    detail: same ? "与 App 版本一致" : (installed ? "与 App 版本不一致" : "后台服务未安装"))

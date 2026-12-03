@@ -290,7 +290,9 @@ if launchctl print "system/$LABEL" >/dev/null 2>&1; then
     run launchctl kill SIGTERM "system/$LABEL"
     [ $DRY = 1 ] || sleep 2
 fi
-for p in $(pgrep -f "^/Library/PrivilegedHelperTools/$LABEL( |$)"); do
+# The independent deadline worker uses the same binary with a different
+# subcommand and can be waiting for this very script to finish.
+for p in $(pgrep -fx '/Library/PrivilegedHelperTools/com\.alwaysconnect\.app\.helper daemon'); do
     say "background service still running (pid $p): kill"; run kill -9 "$p"
 done
 for p in $(pgrep -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh"); do

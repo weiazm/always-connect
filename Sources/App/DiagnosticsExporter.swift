@@ -97,7 +97,7 @@ enum DiagnosticsExporter {
         let arch = ""
         #endif
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-        let installed = FileManager.default.isExecutableFile(atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper")
+        let installed = manager.helperAvailable || HelperInstaller.isInstalled
         let activeProxies = settings.activeProxyRoutes.enumerated().reduce(into: [UUID: Int]()) {
             $0[$1.element.id] = $1.offset
         }

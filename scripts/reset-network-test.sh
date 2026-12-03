@@ -259,5 +259,13 @@ done
 bash "$WORK/verify-harness.sh" "$WORK" 1 1 > "$WORK/verify-output"
 [ ! -s "$WORK/probe-calls" ]
 [ ! -s "$WORK/pf-calls" ]
+# The deadline worker runs the same binary and waits for reset-network.sh.
+daemon_pattern=$(sed -n "s/^for p in \\\$(pgrep -fx '\(.*\)'); do$/\1/p" "$ROOT/scripts/reset-network.sh")
+[ -n "$daemon_pattern" ]
+printf '%s\n' '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper daemon' | grep -Exq "$daemon_pattern"
+if printf '%s\n' '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper network-fallback' | grep -Exq "$daemon_pattern"; then
+    echo "reset would stop its own deadline worker" >&2
+    exit 1
+fi
 bash -n "$ROOT/scripts/reset-network.sh"
 echo 'PASS emergency recovery: journal ownership, failure handling and shared PF preservation (stubbed)'
