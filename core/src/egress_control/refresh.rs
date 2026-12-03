@@ -14,7 +14,9 @@
 //! minutes). A background thread re-probes the top N servers by score
 //! (N set on the 出口保护 page, default 5, 0 = off) every
 //! [`REFRESH_EVERY`], so a new connection to a busy server finds a fresh
-//! result instead of waiting for a probe. A server whose score fell below
+//! result instead of waiting for a probe. New tunnel connections permit
+//! one refresh, so an old score cannot keep a departed site probing.
+//! A server whose score fell below
 //! [`MIN_SCORE`] is not refreshed, and one whose last probe could not read
 //! an exit is not either (re-probing it reads nothing new). With nothing to
 //! refresh the thread sleeps until the next check.
@@ -30,10 +32,8 @@ pub(super) const REFRESH_EVERY: Duration = Duration::from_millis(600);
 pub(super) const PROXY_BLOCK_REUSE: Duration = Duration::from_secs(10);
 /// Minimum interval between background refreshes on a proxy/local path.
 const PROXY_REFRESH_MIN: Duration = Duration::from_secs(30);
-/// Two minutes: while a site is in use its connections keep it on top;
-/// after leaving it, one visit stops being refreshed after about two
-/// minutes and a busy session after about ten (user 2026-11-25: defaults
-/// "按实际情况优化", the half-life adjustable).
+/// Two minutes is the default decay for ranking targets and reusing
+/// verified proxy/local exits. It is adjustable.
 pub const DEFAULT_HALF_LIFE_MIN: u32 = 2;
 pub const MAX_HALF_LIFE_MIN: u32 = 30;
 pub(super) const MIN_SCORE: f64 = 0.5;
@@ -56,8 +56,14 @@ pub(super) struct Cache {
     pub fresh: HashMap<Key, Fresh>,
     /// Probes running now, with the gate requests waiting for them.
     pub running: HashMap<Key, Vec<(u64, u64)>>,
-    scores: HashMap<Key, (f64, Instant)>,
+    scores: HashMap<Key, Demand>,
     pub half_life: Duration,
+}
+
+struct Demand {
+    score: f64,
+    last_connection: Instant,
+    refresh_pending: bool,
 }
 
 impl Default for Cache {
@@ -83,14 +89,18 @@ impl Cache {
     /// One more connection to this server.
     pub fn bump(&mut self, key: &Key, now: Instant) {
         let half_life = self.half_life;
-        let entry = self.scores.entry(key.clone()).or_insert((0.0, now));
-        *entry = (decayed_by(half_life, entry.0, entry.1, now) + 1.0, now);
+        let entry = self.scores.entry(key.clone()).or_insert(Demand {
+            score: 0.0, last_connection: now, refresh_pending: false,
+        });
+        entry.score = decayed_by(half_life, entry.score, entry.last_connection, now) + 1.0;
+        entry.last_connection = now;
+        entry.refresh_pending = true;
         if self.scores.len() > MAX_SCORED {
-            self.scores.retain(|_, (s, at)| decayed_by(half_life, *s, *at, now) >= MIN_SCORE / 4.0);
+            let score = |d: &Demand| decayed_by(half_life, d.score, d.last_connection, now);
+            self.scores.retain(|_, demand| score(demand) >= MIN_SCORE / 4.0);
             while self.scores.len() > MAX_SCORED {
                 let lowest = self.scores.iter()
-                    .min_by(|a, b| decayed_by(half_life, a.1 .0, a.1 .1, now)
-                        .total_cmp(&decayed_by(half_life, b.1 .0, b.1 .1, now)))
+                    .min_by(|a, b| score(a.1).total_cmp(&score(b.1)))
                     .map(|(k, _)| k.clone());
                 match lowest { Some(k) => { self.scores.remove(&k); } None => break }
             }
@@ -131,31 +141,39 @@ impl Cache {
         }
     }
 
-    /// The servers to re-probe now: the top `limit` by score that are busy
-    /// enough, last read a country, and are not being probed.
-    pub fn due(&self, limit: usize, epoch: u64, now: Instant) -> Vec<Key> {
-        let mut ranked: Vec<(&Key, f64)> = self.scores.iter()
-            .map(|(k, (s, at))| (k, self.decayed(*s, *at, now)))
-            .filter(|(_, s)| *s >= MIN_SCORE)
+    /// Plan only the top targets, returning due work and the next deadline.
+    fn schedule(&self, limit: usize, epoch: u64, now: Instant, available: impl Fn(&Key) -> bool)
+        -> (Vec<Key>, Option<Instant>)
+    {
+        if limit == 0 { return (Vec::new(), None); }
+        let mut ranked: Vec<_> = self.scores.iter()
+            .map(|(key, d)| (key, self.decayed(d.score, d.last_connection, now), d.refresh_pending))
+            .filter(|(_, score, _)| *score >= MIN_SCORE)
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ranked.into_iter().take(limit)
-            .filter(|(k, _)| !self.running.contains_key(*k))
-            .filter(|(k, _)| self.fresh.get(*k).is_some_and(|f| f.epoch == epoch && f.read
-                && now.duration_since(f.at) >= self.refresh_interval(k.1)))
-            .map(|(k, _)| k.clone())
-            .collect()
+        let mut due = Vec::new();
+        let mut next: Option<Instant> = None;
+        for (key, _, pending) in ranked.into_iter().take(limit) {
+            if (key.1.is_cisco() && !pending) || !available(key) || self.running.contains_key(key) {
+                continue;
+            }
+            let Some(fresh) = self.fresh.get(key).filter(|fresh| fresh.epoch == epoch && fresh.read) else {
+                continue;
+            };
+            let at = fresh.at + self.refresh_interval(key.1);
+            if at <= now {
+                due.push(key.clone());
+            } else {
+                next = Some(next.map_or(at, |earliest| earliest.min(at)));
+            }
+        }
+        (due, next)
     }
 
-    /// Anything worth waking up for (busy servers with a readable exit).
-    pub fn any_hot(&self, epoch: u64, now: Instant) -> bool {
-        self.scores.iter().any(|(k, (s, at))| self.decayed(*s, *at, now) >= MIN_SCORE
-            && self.fresh.get(k).is_some_and(|f| f.epoch == epoch && f.read))
-    }
-
-    pub fn any_hot_cisco(&self, epoch: u64, now: Instant) -> bool {
-        self.scores.iter().any(|(k, (s, at))| k.1.is_cisco() && self.decayed(*s, *at, now) >= MIN_SCORE
-            && self.fresh.get(k).is_some_and(|f| f.epoch == epoch && f.read))
+    fn refreshed(&mut self, key: &Key) {
+        if let Some(demand) = self.scores.get_mut(key) {
+            demand.refresh_pending = false;
+        }
     }
 
     pub fn note(&mut self, key: Key, answer: &'static str, obs: &Observation, epoch: u64, now: Instant) {
@@ -190,12 +208,14 @@ pub(super) fn refresh_loop(shared: Arc<Shared>) {
         let limit = state.config.prefetch_limit();
         let cisco_ready = limit > 0 && state.peer.is_some() && !state.interface.is_empty();
         let relay_ready = limit > 0 && state.relay_opener.is_some();
-        let ready = cisco_ready || relay_ready;
-        let due = if ready { state.cache.due(limit, state.epoch, now) } else { Vec::new() };
+        let (due, mut next) = state.cache.schedule(limit, state.epoch, now, |key| {
+            state.config.enabled_group(key.0).is_some() && if key.1.is_cisco() {
+                cisco_ready
+            } else {
+                relay_ready && !state.relay_running.contains_key(key)
+            }
+        });
         for key in due {
-            if key.1.is_cisco() && !cisco_ready { continue; }
-            if !key.1.is_cisco() && !relay_ready { continue; }
-            if !key.1.is_cisco() && state.relay_running.contains_key(&key) { continue; }
             let Some(rule) = state.config.enabled_group(key.0).cloned() else { continue };
             state.cache.running.insert(key.clone(), Vec::new());
             let (worker, interface, opener, epoch) = (
@@ -209,16 +229,14 @@ pub(super) fn refresh_loop(shared: Arc<Shared>) {
                 .spawn(move || run_refresh(&worker, rule, run_key, &interface, opener, epoch));
             if spawned.is_err() {
                 state.cache.running.remove(&key);
+                let retry = now + REFRESH_EVERY;
+                next = Some(next.map_or(retry, |at| at.min(retry)));
                 break;
             }
+            state.cache.refreshed(&key);
         }
-        state = if ready && state.cache.any_hot(state.epoch, now) {
-            let wait = if cisco_ready && state.cache.any_hot_cisco(state.epoch, now) {
-                REFRESH_EVERY / 3
-            } else {
-                Duration::from_secs(10)
-            };
-            shared.bell.0.wait_timeout(state, wait).expect("controller").0
+        state = if let Some(at) = next {
+            shared.bell.0.wait_timeout(state, at.saturating_duration_since(Instant::now())).expect("controller").0
         } else {
             shared.bell.0.wait(state).expect("controller")
         };
@@ -235,8 +253,8 @@ fn run_refresh(shared: &Arc<Shared>, rule: Group, key: Key, interface: &str, ope
         return;
     };
     let mut state = shared.state.lock().expect("controller");
-    let waiting = state.cache.running.remove(&key).unwrap_or_default();
     if state.epoch != epoch || state.config.enabled_group(rule.id).is_none() { return; }
+    let Some(waiting) = state.cache.running.remove(&key) else { return; };
     let wrong_cloudflare = key.1.is_cisco() && obs.country.is_some()
         && matches!(key.3, IpAddr::V4(ip) if steer::cloudflare(ip));
     let target = Target { host: key.2.clone(), ip: key.3, path: key.1 };
@@ -244,6 +262,7 @@ fn run_refresh(shared: &Arc<Shared>, rule: Group, key: Key, interface: &str, ope
     // A refresh is not a connection: an unreadable exit is not counted again.
     let answer = state.record_probe(&rule, target, obs.clone(), false);
     state.cache.note(key.clone(), answer, &obs, epoch, Instant::now());
+    shared.bell.0.notify_one();
     for (peer, id) in waiting {
         if peer == state.peer_id { state.send(&verdict(rule.id, id, answer, at)); }
     }
@@ -276,15 +295,20 @@ mod tests {
         cache.bump(&key(3), start);
         for n in 1..=3 { read(&mut cache, &key(n), start); }
         let later = start + REFRESH_EVERY;
-        assert_eq!(cache.due(2, 0, later), vec![key(1), key(2)], "top N by score");
-        assert_eq!(cache.due(5, 0, later).len(), 3);
-        assert!(cache.due(5, 0, start).is_empty(), "a result younger than the interval is not re-probed");
-        // One connection, then quiet: below the floor after about one half-life.
-        let quiet = start + cache.half_life + Duration::from_secs(1);
-        let due = cache.due(5, 0, quiet);
-        assert!(due.contains(&key(1)) && !due.contains(&key(3)));
+        assert_eq!(cache.schedule(2, 0, later, |_| true).0, vec![key(1), key(2)], "top N by score");
+        assert_eq!(cache.schedule(5, 0, later, |_| true).0.len(), 3);
+        assert_eq!(cache.schedule(5, 0, start, |_| true), (vec![], Some(later)));
         cache.running.insert(key(1), Vec::new());
-        assert!(!cache.due(5, 0, quiet).contains(&key(1)), "a server being probed is not probed twice");
+        assert!(!cache.schedule(5, 0, later, |_| true).0.contains(&key(1)), "a server being probed is not probed twice");
+        cache.running.remove(&key(1));
+        for n in 1..=3 {
+            cache.refreshed(&key(n));
+            read(&mut cache, &key(n), later);
+        }
+        let quiet = later + REFRESH_EVERY;
+        assert_eq!(cache.schedule(5, 0, quiet, |_| true), (vec![], None), "the refresher sleeps after serving demand");
+        cache.bump(&key(1), quiet);
+        assert_eq!(cache.schedule(5, 0, quiet, |_| true).0, vec![key(1)], "a new connection makes the target eligible again");
     }
 
     #[test]
@@ -293,12 +317,12 @@ mod tests {
         let mut short = Cache::default();
         let mut long = Cache { half_life: Duration::from_secs(600), ..Cache::default() };
         for cache in [&mut short, &mut long] {
-            cache.bump(&key(1), start);
-            read(cache, &key(1), start);
+            cache.bump(&proxy_key(0, 1), start);
+            read(cache, &proxy_key(0, 1), start);
         }
         let later = start + Duration::from_secs(300);
-        assert!(short.due(5, 0, later).is_empty(), "two minutes: gone after five");
-        assert_eq!(long.due(5, 0, later), vec![key(1)], "ten minutes: still refreshed after five");
+        assert!(short.schedule(5, 0, later, |_| true).0.is_empty(), "two minutes: gone after five");
+        assert_eq!(long.schedule(5, 0, later, |_| true).0, vec![proxy_key(0, 1)], "ten minutes: still refreshed after five");
     }
 
     #[test]
@@ -316,8 +340,8 @@ mod tests {
         let unreadable = Observation { error: Some("x".into()), ..Default::default() };
         cache.bump(&key(2), start);
         cache.note(key(2), "unverified", &unreadable, 0, start);
-        assert!(!cache.due(5, 0, start + REFRESH_EVERY).contains(&key(2)), "an unreadable exit is not polled");
-        assert!(!cache.any_hot(0, start + REFRESH_EVERY) || cache.due(5, 0, start + REFRESH_EVERY).is_empty());
+        assert_eq!(cache.schedule(5, 0, start + REFRESH_EVERY, |_| true), (vec![], None),
+                   "an unreadable exit does not schedule work or a wake");
     }
 
     #[test]

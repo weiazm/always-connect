@@ -3,6 +3,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -122,7 +123,7 @@ pub(crate) fn uses_company_dns(name: &str, domains: &[String]) -> bool {
         })
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Endpoint {
     Plain(Ipv4Addr),
     Https { host: String, port: u16, path: String },
@@ -383,6 +384,109 @@ pub(crate) fn exchange_endpoint(query: &[u8], endpoint: &Endpoint, duration: Dur
     }
 }
 
+const HTTPS_IDLE: Duration = Duration::from_secs(4);
+const HTTPS_MAX_AGE: Duration = Duration::from_secs(20);
+const HTTPS_REUSE_BUDGET: Duration = Duration::from_millis(500);
+const MAX_IDLE_HTTPS: usize = 2;
+pub(crate) type HttpsStream = BufReader<native_tls::TlsStream<DeadlineStream>>;
+
+struct IdleHttps {
+    endpoint: Endpoint,
+    stream: HttpsStream,
+    opened: Instant,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct HttpsState {
+    epoch: u64,
+    idle: Vec<IdleHttps>,
+}
+
+/// Idle connections belong to one forwarder and one bound tunnel epoch.
+/// A query owns its socket until the complete response has been read.
+#[derive(Default)]
+pub(crate) struct HttpsPool {
+    state: Mutex<HttpsState>,
+    has_idle: AtomicBool,
+}
+
+impl HttpsPool {
+    pub fn reset(&self, epoch: u64) {
+        let mut state = self.state.lock().unwrap();
+        *state = HttpsState { epoch, idle: Vec::new() };
+        self.has_idle.store(false, Ordering::Release);
+    }
+
+    pub fn expire(&self) -> Option<Instant> {
+        if !self.has_idle.load(Ordering::Acquire) {
+            return None;
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.idle.retain(|entry| now < entry.expires);
+        self.has_idle.store(!state.idle.is_empty(), Ordering::Release);
+        state.idle.iter().map(|entry| entry.expires).min()
+    }
+
+    pub fn query(
+        &self, epoch: u64, endpoint: &Endpoint, query: &[u8], deadline: Instant,
+        connect: impl FnOnce() -> Result<HttpsStream, QueryError>,
+    ) -> Result<Vec<u8>, QueryError> {
+        let Endpoint::Https { host, port, path } = endpoint else { return Err(QueryError::ServerFailure) };
+        let now = Instant::now();
+        let cached = {
+            let mut state = self.state.lock().unwrap();
+            if state.epoch != epoch { return Err(QueryError::ServerFailure); }
+            state.idle.retain(|entry| now < entry.expires);
+            let cached = state.idle.iter().position(|entry| &entry.endpoint == endpoint)
+                .map(|index| state.idle.swap_remove(index));
+            self.has_idle.store(!state.idle.is_empty(), Ordering::Release);
+            cached
+        };
+        if let Some(mut entry) = cached {
+            // A peer may have closed an idle socket. Keep time for a fresh
+            // attempt to the same endpoint within the original budget.
+            entry.stream.get_mut().get_mut().1 = deadline.min(now + HTTPS_REUSE_BUDGET);
+            if let Ok(reply) = send_http_query(&mut entry.stream, host, *port, path, query, true) {
+                if crate::dns_forwarder::same_id(&reply.packet, query) {
+                    return Ok(self.finish(epoch, entry, reply));
+                }
+            }
+        }
+        if self.state.lock().unwrap().epoch != epoch { return Err(QueryError::ServerFailure); }
+        let mut stream = connect()?;
+        if self.state.lock().unwrap().epoch != epoch { return Err(QueryError::ServerFailure); }
+        let reply = send_http_query(&mut stream, host, *port, path, query, true)?;
+        if !crate::dns_forwarder::same_id(&reply.packet, query) { return Err(QueryError::InvalidReply); }
+        if !reply.keep_alive || !stream.buffer().is_empty() {
+            return Ok(reply.packet);
+        }
+        let entry = IdleHttps { endpoint: endpoint.clone(), stream, opened: now, expires: now };
+        Ok(self.finish(epoch, entry, reply))
+    }
+
+    fn finish(&self, epoch: u64, mut entry: IdleHttps, reply: HttpReply) -> Vec<u8> {
+        let now = Instant::now();
+        let expires = (now + HTTPS_IDLE).min(entry.opened + HTTPS_MAX_AGE);
+        if reply.keep_alive && entry.stream.buffer().is_empty() && expires > now {
+            let mut state = self.state.lock().unwrap();
+            if state.epoch == epoch {
+                state.idle.retain(|other| now < other.expires && other.endpoint != entry.endpoint);
+                if state.idle.len() == MAX_IDLE_HTTPS {
+                    let oldest = state.idle.iter().enumerate()
+                        .min_by_key(|(_, other)| other.expires).unwrap().0;
+                    state.idle.swap_remove(oldest);
+                }
+                entry.expires = expires;
+                state.idle.push(entry);
+                self.has_idle.store(true, Ordering::Release);
+            }
+        }
+        reply.packet
+    }
+}
+
 fn timed_out() -> io::Error { io::ErrorKind::TimedOut.into() }
 fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
 
@@ -419,25 +523,42 @@ pub(crate) fn tcp_query(mut stream: DeadlineStream, query: &[u8]) -> Result<Vec<
 }
 
 pub(crate) fn https_query(stream: DeadlineStream, host: &str, port: u16, path: &str, query: &[u8]) -> Result<Vec<u8>, QueryError> {
-    static TLS: OnceLock<Result<native_tls::TlsConnector, native_tls::Error>> = OnceLock::new();
-    let connector = TLS.get_or_init(native_tls::TlsConnector::new).as_ref().map_err(|_| QueryError::ServerFailure)?;
-    https_query_with(connector, stream, host, port, path, query)
+    https_query_with(tls_connector()?, stream, host, port, path, query)
 }
 
-fn https_query_with(connector: &native_tls::TlsConnector, stream: DeadlineStream, host: &str, port: u16, path: &str, query: &[u8]) -> Result<Vec<u8>, QueryError> {
+pub(crate) fn connect_https(stream: DeadlineStream, host: &str) -> Result<HttpsStream, QueryError> {
+    connect_https_with(tls_connector()?, stream, host)
+}
+
+fn tls_connector() -> Result<&'static native_tls::TlsConnector, QueryError> {
+    static TLS: OnceLock<Result<native_tls::TlsConnector, native_tls::Error>> = OnceLock::new();
+    TLS.get_or_init(native_tls::TlsConnector::new).as_ref().map_err(|_| QueryError::ServerFailure)
+}
+
+fn connect_https_with(connector: &native_tls::TlsConnector, stream: DeadlineStream, host: &str) -> Result<HttpsStream, QueryError> {
     let deadline = stream.1;
-    let mut stream = connector.connect(host, stream).map_err(|error| {
+    let stream = connector.connect(host, stream).map_err(|error| {
         use native_tls::HandshakeError;
         match error {
             HandshakeError::WouldBlock(_) => QueryError::Timeout,
             HandshakeError::Failure(error) => tls_failure(&error, deadline),
         }
     })?;
+    Ok(BufReader::new(stream))
+}
+
+fn https_query_with(connector: &native_tls::TlsConnector, stream: DeadlineStream, host: &str, port: u16, path: &str, query: &[u8]) -> Result<Vec<u8>, QueryError> {
+    let mut stream = connect_https_with(connector, stream, host)?;
+    send_http_query(&mut stream, host, port, path, query, false).map(|reply| reply.packet)
+}
+
+fn send_http_query(stream: &mut HttpsStream, host: &str, port: u16, path: &str, query: &[u8], keep_alive: bool) -> Result<HttpReply, QueryError> {
     let authority = if port == 443 { host.to_owned() } else { format!("{host}:{port}") };
-    write!(stream, "POST {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", query.len())?;
-    stream.write_all(query)?;
-    stream.flush()?;
-    read_http_reply(&mut BufReader::new(stream))
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    write!(stream.get_mut(), "POST {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", query.len())?;
+    stream.get_mut().write_all(query)?;
+    stream.get_mut().flush()?;
+    read_http_reply(stream)
 }
 
 fn tls_failure(error: &native_tls::Error, deadline: Instant) -> QueryError {
@@ -469,7 +590,12 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io:
     Ok(())
 }
 
-fn read_http_reply(reader: &mut impl BufRead) -> Result<Vec<u8>, QueryError> {
+struct HttpReply {
+    packet: Vec<u8>,
+    keep_alive: bool,
+}
+
+fn read_http_reply(reader: &mut impl BufRead) -> Result<HttpReply, QueryError> {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         let limit = MAX_HEADERS - bytes.len();
@@ -489,6 +615,7 @@ fn read_http_reply(reader: &mut impl BufRead) -> Result<Vec<u8>, QueryError> {
     let mut length = None;
     let mut chunked = false;
     let mut dns_type = false;
+    let mut close = false;
     for header in response.headers {
         if header.name.eq_ignore_ascii_case("Content-Length") {
             let value = std::str::from_utf8(header.value).map_err(|_| invalid())?;
@@ -500,22 +627,27 @@ fn read_http_reply(reader: &mut impl BufRead) -> Result<Vec<u8>, QueryError> {
         } else if header.name.eq_ignore_ascii_case("Content-Type") {
             dns_type = header.value.split(|b| *b == b';').next()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case(b"application/dns-message"));
+        } else if header.name.eq_ignore_ascii_case("Connection") {
+            close |= header.value.split(|b| *b == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"));
         }
     }
     if !dns_type || (chunked && length.is_some()) { return Err(QueryError::InvalidReply); }
-    if chunked {
-        return Ok(read_chunks(reader)?);
-    }
-    if let Some(length) = length {
+    let keep_alive = response.version == Some(1) && !close && (chunked || length.is_some());
+    let packet = if chunked {
+        read_chunks(reader)?
+    } else if let Some(length) = length {
         if length > MAX_PACKET { return Err(QueryError::InvalidReply); }
         let mut packet = vec![0; length];
         reader.read_exact(&mut packet)?;
-        return Ok(packet);
-    }
-    let mut packet = Vec::new();
-    reader.take((MAX_PACKET + 1) as u64).read_to_end(&mut packet)?;
-    if packet.len() > MAX_PACKET { return Err(QueryError::InvalidReply); }
-    Ok(packet)
+        packet
+    } else {
+        let mut packet = Vec::new();
+        reader.take((MAX_PACKET + 1) as u64).read_to_end(&mut packet)?;
+        if packet.len() > MAX_PACKET { return Err(QueryError::InvalidReply); }
+        packet
+    };
+    Ok(HttpReply { packet, keep_alive })
 }
 
 fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
@@ -653,17 +785,24 @@ mod tests {
     fn http_dns_reply_has_a_bounded_and_unambiguous_body() {
         for body in ["Content-Length: 3\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"] {
             let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n{body}");
-            assert_eq!(read_http_reply(&mut http.as_bytes()).unwrap(), b"abc");
+            let reply = read_http_reply(&mut http.as_bytes()).unwrap();
+            assert_eq!(reply.packet, b"abc");
+            assert!(reply.keep_alive);
         }
         for body in ["Content-Length: 65536\r\n\r\n", "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"] {
             let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n{body}");
             assert!(read_http_reply(&mut http.as_bytes()).is_err());
         }
+        for (status, error) in [
+            ("403 Forbidden", QueryError::ConnectionRefused),
+            ("503 Service Unavailable", QueryError::ServerFailure),
+        ] {
+            let http = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            assert_eq!(read_http_reply(&mut http.as_bytes()).err(), Some(error));
+        }
     }
 
-    #[test]
-    fn do_h_validates_the_configured_host_on_the_open_socket() {
-        use std::net::TcpListener;
+    fn tls_fixture() -> (native_tls::TlsConnector, native_tls::TlsAcceptor) {
         use std::process::Command;
 
         let work = tempfile::tempdir().unwrap();
@@ -680,6 +819,13 @@ mod tests {
         let identity = native_tls::Identity::from_pkcs12(&std::fs::read(work.path().join("identity.p12")).unwrap(), "fixture").unwrap();
         let connector = native_tls::TlsConnector::builder().add_root_certificate(cert).build().unwrap();
         let acceptor = native_tls::TlsAcceptor::new(identity).unwrap();
+        (connector, acceptor)
+    }
+
+    #[test]
+    fn do_h_validates_the_configured_host_on_the_open_socket() {
+        use std::net::TcpListener;
+        let (connector, acceptor) = tls_fixture();
         for host in ["dns.example.com", "wrong.example.com"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
@@ -719,5 +865,74 @@ mod tests {
                 assert_eq!(reply, Err(QueryError::Certificate));
             }
         }
+    }
+
+    #[test]
+    fn tunnel_https_reuses_one_socket_retries_closed_peers_and_resets_by_epoch() {
+        use std::net::TcpListener;
+        let (connector, acceptor) = tls_fixture();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let query = crate::on_demand::dns_query("site.example").unwrap();
+        let size = query.len();
+        let server = std::thread::spawn(move || {
+            for (requests, close) in [(2, false), (1, false), (1, true)] {
+                let (socket, _) = listener.accept().unwrap();
+                let tls = acceptor.accept(DeadlineStream(socket, Instant::now() + Duration::from_secs(5))).unwrap();
+                let mut input = BufReader::new(tls);
+                for _ in 0..requests {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let left = MAX_HEADERS - head.len();
+                        read_line(&mut input, &mut head, left).unwrap();
+                    }
+                    let mut query = vec![0; size];
+                    input.read_exact(&mut query).unwrap();
+                    let packet = empty_answer(&query).unwrap();
+                    let connection = if close { "close" } else { "keep-alive" };
+                    write!(input.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", packet.len()).unwrap();
+                    input.get_mut().write_all(&packet).unwrap();
+                }
+                // The first peer closes without a header. After the retry,
+                // the next peer stays open until we invalidate the epoch.
+                if requests == 1 && !close {
+                    assert!(matches!(input.read(&mut [0; 1]), Ok(0) | Err(_)));
+                }
+            }
+        });
+        std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+            let host = "dns.example.com";
+            let endpoint = Endpoint::Https { host: host.into(), port: address.port(), path: "/dns-query".into() };
+            let pool = HttpsPool::default();
+            let connects = std::cell::Cell::new(0);
+            let ask = |epoch, id| {
+                let mut query = query.clone();
+                query[1] = id;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let reply = pool.query(epoch, &endpoint, &query, deadline, || {
+                    connects.set(connects.get() + 1);
+                    let socket = TcpStream::connect(address).unwrap();
+                    connect_https_with(&connector, DeadlineStream(socket, deadline), host)
+                });
+                if let Ok(reply) = reply.as_ref() {
+                    assert!(crate::dns_forwarder::same_id(reply, &query));
+                }
+                reply
+            };
+            pool.reset(1);
+            assert!(ask(1, 1).is_ok());
+            assert!(ask(1, 2).is_ok());
+            assert_eq!(connects.get(), 1, "two requests used the same socket");
+            assert!(ask(1, 3).is_ok());
+            assert_eq!(connects.get(), 2, "the closed idle connection was replaced");
+            assert!(pool.expire().is_some());
+            pool.reset(2);
+            assert!(pool.expire().is_none(), "old idle sockets are dropped immediately");
+            assert_eq!(ask(1, 4), Err(QueryError::ServerFailure), "a retired query cannot open a socket");
+            assert!(ask(2, 5).is_ok());
+            assert_eq!(connects.get(), 3);
+            assert!(pool.expire().is_none(), "Connection: close is not pooled");
+        }).unwrap().join().unwrap();
+        server.join().unwrap();
     }
 }

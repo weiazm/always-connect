@@ -992,6 +992,7 @@ impl RelayGate {
                 let target = Target { host: clean_host.clone(), ip: key.3, path };
                 let ans = state.record(&rule, target, obs.clone());
                 state.cache.note(key, ans, &obs, epoch, Instant::now());
+                self.shared.bell.0.notify_one();
                 if ans == "block" {
                     state.note_relay_denied(&rule, &clean_host, &path);
                 }
@@ -1390,6 +1391,7 @@ fn run_check(shared: &Arc<Shared>, group: u32, targets: Vec<Target>, interface: 
     for ((peer, id), answer, at) in joined {
         if peer == state.peer_id { state.send(&verdict(group, id, answer, at)); }
     }
+    shared.bell.0.notify_one();
     drop(state);
     for job in searches {
         let _ = std::thread::Builder::new().name("egress-steer".into()).spawn(job);

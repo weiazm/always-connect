@@ -918,8 +918,9 @@ fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
 }
 
 fn tunnel_dns_query(endpoint: &crate::rule_dns::Endpoint, query: &[u8], binding: &InterfaceBinding,
-                    servers: &[String], port: u16, deadline: Instant) -> Result<Vec<u8>, QueryError> {
-    use crate::rule_dns::{https_query, tcp_query, DeadlineStream, Endpoint};
+                    servers: &[String], port: u16, deadline: Instant, https: &crate::rule_dns::HttpsPool,
+                    epoch: u64) -> Result<Vec<u8>, QueryError> {
+    use crate::rule_dns::{connect_https, tcp_query, DeadlineStream, Endpoint};
     match endpoint {
         Endpoint::Plain(ip) => {
             let address = SocketAddrV4::new(*ip, 53);
@@ -931,7 +932,7 @@ fn tunnel_dns_query(endpoint: &crate::rule_dns::Endpoint, query: &[u8], binding:
             socket.connect_timeout(&SockAddr::from(address), remaining(deadline).ok_or(QueryError::Timeout)?)?;
             tcp_query(DeadlineStream(socket.into(), deadline), query)
         }
-        Endpoint::Https { host, port: https_port, path } => {
+        Endpoint::Https { host, port: https_port, .. } => https.query(epoch, endpoint, query, deadline, || {
             let address = host.parse::<Ipv4Addr>().ok().or_else(|| {
                 let bootstrap = address_query(host)?;
                 servers.iter().find_map(|server| {
@@ -946,8 +947,8 @@ fn tunnel_dns_query(endpoint: &crate::rule_dns::Endpoint, query: &[u8], binding:
             }).ok_or(QueryError::ServerFailure)?;
             let socket = upstream_socket(Type::STREAM, Some(binding))?;
             socket.connect_timeout(&SockAddr::from(SocketAddrV4::new(address, *https_port)), remaining(deadline).ok_or(QueryError::Timeout)?)?;
-            https_query(DeadlineStream(socket.into(), deadline), host, *https_port, path, query)
-        }
+            connect_https(DeadlineStream(socket.into(), deadline), host)
+        }),
     }
 }
 fn strict_answer_addresses(answer: &[u8], query: &[u8]) -> Option<Vec<Ipv4Addr>> {
@@ -1254,6 +1255,7 @@ pub struct Inner {
     inflight: AtomicUsize,
     /// [company DNS, direct/local DNS, proxy DNS] exchanges in progress.
     path_inflight: [AtomicUsize; 3],
+    tunnel_https: crate::rule_dns::HttpsPool,
     pool: Pool,
 }
 
@@ -1491,7 +1493,8 @@ impl Inner {
             let duration = if policy.config.doh { Duration::from_secs(2) } else { Duration::from_millis(700) };
             let send = |endpoint: &Endpoint, deadline: Instant| {
                 if !self.current(epoch, session) { return Err(QueryError::ServerFailure); }
-                tunnel_dns_query(endpoint, query, binding, &up.tunnel, self.upstream_port, deadline)
+                tunnel_dns_query(endpoint, query, binding, &up.tunnel, self.upstream_port,
+                    deadline, &self.tunnel_https, epoch)
             };
             let answer = policy.exchange(query, epoch, duration, send);
             if let Some(target) = policy.fallback.as_ref().filter(|_| needs_fallback(query, answer.as_deref()) && self.current(epoch, session)) {
@@ -1634,19 +1637,31 @@ impl Inner {
 
     fn work(&self) {
         let mut state = self.pool.state.lock().unwrap();
+        let mut idle_deadline = None;
         loop {
             if let Some(job) = state.jobs.pop_front() {
                 drop(state);
+                idle_deadline = None;
                 job(self);
+                self.tunnel_https.expire();
                 self.inflight.fetch_sub(1, Ordering::AcqRel);
                 state = self.pool.state.lock().unwrap();
                 continue;
             }
+            let now = Instant::now();
+            let retire_at = *idle_deadline.get_or_insert(now + WORKER_IDLE);
             state.idle += 1;
-            let (next, timeout) = self.pool.ready.wait_timeout(state, WORKER_IDLE).unwrap();
+            // The last busy worker closes idle HTTPS sockets while the
+            // forwarder is quiet, using the existing DNS worker wait.
+            let wake_at = if state.idle == state.workers {
+                self.tunnel_https.expire().map_or(retire_at, |expires| expires.min(retire_at))
+            } else {
+                retire_at
+            };
+            let (next, _) = self.pool.ready.wait_timeout(state, wake_at.saturating_duration_since(now)).unwrap();
             state = next;
             state.idle -= 1;
-            if timeout.timed_out() && state.jobs.is_empty() {
+            if Instant::now() >= retire_at && state.jobs.is_empty() {
                 state.workers -= 1;
                 return;
             }
@@ -1710,11 +1725,14 @@ impl Forwarder {
         direct: Vec<String>, upstreams: Upstreams, on_direct: Option<DirectHook>, on_answer: Option<AnswerHook>) -> Self {
         let physical_binding = upstreams.physical_if.as_deref().and_then(InterfaceBinding::new);
         let tunnel_binding = upstreams.tunnel_if.as_deref().and_then(InterfaceBinding::new);
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let tunnel_https = crate::rule_dns::HttpsPool::default();
+        tunnel_https.reset(epoch);
         Forwarder {
             inner: Arc::new(Inner {
                 upstream_port,
                 timeout,
-                settings: RwLock::new(Settings { epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
+                settings: RwLock::new(Settings { epoch,
                     rules: Arc::new(SplitRules::new(&direct)), upstreams, enabled: true, physical_binding, tunnel_binding,
                     tunnel_domains: Arc::default() }),
                 on_answer,
@@ -1727,6 +1745,7 @@ impl Forwarder {
                 proxy: RwLock::new(None),
                 inflight: AtomicUsize::new(0),
                 path_inflight: Default::default(),
+                tunnel_https,
                 pool: Pool::default(),
             }),
             listen,
@@ -1756,6 +1775,7 @@ impl Forwarder {
         settings.rules = Arc::new(parsed);
         self.inner.acknowledged.lock().unwrap().clear();
         settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.inner.tunnel_https.reset(settings.epoch);
     }
 
     pub fn set_upstreams(&self, upstreams: Upstreams) {
@@ -1776,6 +1796,7 @@ impl Forwarder {
             settings.tunnel_domains = Arc::new(domains.to_vec());
         }
         settings.upstreams=upstreams; settings.epoch=NEXT_EPOCH.fetch_add(1,Ordering::Relaxed);
+        self.inner.tunnel_https.reset(settings.epoch);
     }
 
     pub(crate) fn plain_tunnel_dns(&self) -> Vec<String> {
@@ -1899,6 +1920,7 @@ impl Forwarder {
             let mut settings = self.inner.settings.write().unwrap();
             settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
             settings.enabled = false;
+            self.inner.tunnel_https.reset(settings.epoch);
         }
         *self.inner.acknowledged.lock().unwrap() = HashMap::new();
         *self.inner.names.lock().unwrap() = HashMap::new();

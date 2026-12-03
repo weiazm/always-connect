@@ -631,12 +631,13 @@ private final class Pair {
         source.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, end, error in
             guard let self, !self.closed else { return }
             if let error { self.close("receive from \(self.side(fromClient)): \(error)"); return }
-            var chunks: [Data] = []
+            var batch = Data()
+            var count = 0
             if let data, !data.isEmpty {
-                let count = data.withUnsafeBytes { raw in
+                count = Int(data.withUnsafeBytes { raw in
                     ac_relay_stream_feed(self.stream, fromClient,
                                          raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count)
-                }
+                })
                 guard count >= 0 else {
                     let why = count == -2 ? "oversized" : "invalid"
                     self.close("framing \(self.side(fromClient)) -> \(self.side(!fromClient)): \(why)")
@@ -647,14 +648,15 @@ private final class Pair {
                     notify(String(cString: raw))
                     ac_string_free(raw)
                 }
-                chunks.reserveCapacity(Int(count))
-                for index in 0..<Int(count) {
+                if count > 0 {
                     var bytes: UnsafePointer<UInt8>?
-                    let length = ac_relay_stream_chunk(self.stream, fromClient, index, &bytes)
-                    if let bytes { chunks.append(Data(bytes: bytes, count: length)) }
+                    let length = ac_relay_stream_batch(self.stream, fromClient ? 1 : 0, &bytes)
+                    guard let bytes else { self.close("missing frame batch"); return }
+                    batch = Data(bytes: bytes, count: length)
                 }
             }
-            self.send(chunks, at: 0, to: destination, end: end) { [weak self] error in
+            self.send(batch, fromClient: fromClient, count: count, index: 0, offset: 0,
+                      to: destination, end: end) { [weak self] error in
                 guard let self, !self.closed else { return }
                 if let error {
                     self.close("send to \(self.side(!fromClient)): \(error)")
@@ -667,15 +669,21 @@ private final class Pair {
         }
     }
 
-    private func send(_ chunks: [Data], at index: Int, to destination: NWConnection, end: Bool,
+    private func send(_ batch: Data, fromClient: Bool, count: Int, index: Int, offset: Int,
+                      to destination: NWConnection, end: Bool,
                       completion: @escaping (NWError?) -> Void) {
-        guard index < chunks.count else { completion(nil); return }
-        let last = end && index == chunks.count - 1
+        guard !closed else { return }
+        guard index < count else { completion(nil); return }
+        var bytes: UnsafePointer<UInt8>?
+        let next = offset + ac_relay_stream_chunk(stream, fromClient ? 1 : 0, index, &bytes)
+        let last = end && index == count - 1
+        // This direction is fed again only after all these sends complete.
         // One TLS write per chunk: after CONNECT a chunk is one packet.
-        destination.send(content: chunks[index], contentContext: last ? .finalMessage : .defaultMessage,
+        destination.send(content: batch[offset..<next], contentContext: last ? .finalMessage : .defaultMessage,
                          isComplete: true, completion: .contentProcessed { [weak self] error in
             if let error { completion(error); return }
-            self?.send(chunks, at: index + 1, to: destination, end: end, completion: completion)
+            self?.send(batch, fromClient: fromClient, count: count, index: index + 1, offset: next,
+                       to: destination, end: end, completion: completion)
         })
     }
 
@@ -719,10 +727,11 @@ private func ac_relay_handshake_uses_old_route(_ interfaces: UnsafePointer<CChar
 private func ac_relay_stream_feed_c32(_ s: OpaquePointer, _ fromClient: UInt32, _ data: UnsafePointer<UInt8>?, _ len: Int) -> Int32
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_relay_stream_feed(_ s: OpaquePointer, _ fromClient: Bool, _ data: UnsafePointer<UInt8>?, _ len: Int) -> Int32 { ac_relay_stream_feed_c32(s, fromClient ? 1 : 0, data, len) }
+@_silgen_name("ac_relay_stream_batch")
+private func ac_relay_stream_batch(_ s: OpaquePointer, _ fromClient: UInt32, _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int
 @_silgen_name("ac_relay_stream_chunk")
-private func ac_relay_stream_chunk_c32(_ s: OpaquePointer, _ fromClient: UInt32, _ index: Int, _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int
-/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-func ac_relay_stream_chunk(_ s: OpaquePointer, _ fromClient: Bool, _ index: Int, _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int { ac_relay_stream_chunk_c32(s, fromClient ? 1 : 0, index, data) }
+private func ac_relay_stream_chunk(_ s: OpaquePointer, _ fromClient: UInt32, _ index: Int,
+                                   _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int
 @_silgen_name("ac_relay_datagram_flow") private func ac_relay_datagram_flow(_ s: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_relay_stream_close")
 func ac_relay_stream_close(_ s: OpaquePointer) -> UnsafeMutablePointer<CChar>?
