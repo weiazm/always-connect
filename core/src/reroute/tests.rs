@@ -70,7 +70,7 @@ fn gen() -> Vec<u8> {
 #[test]
 fn reads_the_kernel_table() {
     let a = (Ipv4Addr::new(10, 12, 0, 2), 50000);
-    let b = (Ipv4Addr::new(172, 217, 0, 4), 443);
+    let b = (Ipv4Addr::new(203, 0, 113, 4), 443);
     let mut buf = gen();
     buf.extend(record(Proto::Tcp, a, b, 501, 4, 77));
     buf.extend(record(Proto::Tcp, a, (b.0, 80), 501, 1, 0)); // listening/other state: skipped
@@ -207,15 +207,15 @@ fn settles_a_change_flushing_dns_and_resetting_the_wrong_roads() {
     let mut mac = FakeMac::default();
     mac.interfaces.insert(tunnel_ip, "utun4".into());
     mac.interfaces.insert(lan_ip, "en0".into());
-    for ip in ["203.0.113.4", "203.0.113.5", "8.8.8.8", "9.9.9.9"] { mac.routes.insert(ip.parse().unwrap(), "utun4".into()); }
-    mac.routes.insert("1.1.1.1".parse().unwrap(), "en0".into());
+    for ip in ["203.0.113.4", "203.0.113.5", "198.51.100.8", "198.51.100.9"] { mac.routes.insert(ip.parse().unwrap(), "utun4".into()); }
+    mac.routes.insert("198.51.100.1".parse().unwrap(), "en0".into());
     *mac.sockets.borrow_mut() = vec![
         sock(Proto::Tcp, "10.0.0.2:50001", "203.0.113.4:443", 501), // proxied now: app-a
         sock(Proto::Tcp, "10.0.0.2:50002", "203.0.113.4:443", 501), // proxied now: a local proxy's own (exempt)
         sock(Proto::Udp, "10.0.0.2:50003", "203.0.113.5:443", 501), // proxied now: Chrome QUIC
-        sock(Proto::Tcp, "10.0.0.2:50004", "8.8.8.8:443", 501),     // right: tunnel
-        sock(Proto::Tcp, "192.168.1.20:50005", "9.9.9.9:443", 501),  // road gone: LAN, now tunnel
-        sock(Proto::Tcp, "192.168.1.20:50006", "1.1.1.1:443", 501),  // right: direct
+        sock(Proto::Tcp, "10.0.0.2:50004", "198.51.100.8:443", 501),     // right: tunnel
+        sock(Proto::Tcp, "192.168.1.20:50005", "198.51.100.9:443", 501),  // road gone: LAN, now tunnel
+        sock(Proto::Tcp, "192.168.1.20:50006", "198.51.100.1:443", 501),  // right: direct
         sock(Proto::Tcp, "10.0.0.2:50007", "203.0.113.4:443", 0),   // root: never
         sock(Proto::Tcp, "10.0.0.2:50008", "203.0.113.4:443", 501), // this App: never
     ];
@@ -260,8 +260,8 @@ fn reports_connections_that_would_not_end() {
 fn without_a_split_only_roads_that_went_away_are_reset() {
     let mut mac = FakeMac::default();
     mac.interfaces.insert("192.168.1.20".parse().unwrap(), "en0".into());
-    mac.routes.insert("9.9.9.9".parse().unwrap(), "utun7".into());
-    *mac.sockets.borrow_mut() = vec![sock(Proto::Tcp, "192.168.1.20:50005", "9.9.9.9:443", 501)];
+    mac.routes.insert("198.51.100.9".parse().unwrap(), "utun7".into());
+    *mac.sockets.borrow_mut() = vec![sock(Proto::Tcp, "192.168.1.20:50005", "198.51.100.9:443", 501)];
     let out = settle(&BTreeSet::new(), false, None, &mac);
     assert_eq!(out.cut, 1);
 }
