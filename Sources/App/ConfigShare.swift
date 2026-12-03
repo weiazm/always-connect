@@ -65,6 +65,8 @@ enum ConfigShare {
         var egress: [EgressProtection.Group]
         var cisco: WireCisco
         var general: WireGeneral
+        /// 「连接」: the own connection's DNS and internal suffixes (§83).
+        var tunnel_dns: TunnelDNSSettings?
     }
 
     /// `secrets`: the proxies' passwords, read from the keychain (only for
@@ -92,7 +94,8 @@ enum ConfigShare {
             general: WireGeneral(drop_protection: settings.isDropProtectionOn, auto_lan: settings.isAutoLANOn,
                                  auto_connect_on_launch: profile.autoConnectOnLaunch,
                                  approval_card: settings.isApprovalCardOn,
-                                 site_lists_auto_update: settings.isSiteListsAutoUpdateOn))
+                                 site_lists_auto_update: settings.isSiteListsAutoUpdateOn),
+            tunnel_dns: settings.tunnelDNS)
     }
 
     // MARK: Export
@@ -104,6 +107,7 @@ enum ConfigShare {
         var egress: [UInt32]
         var cisco: Bool
         var general: Bool
+        var tunnel_dns: Bool
         var full_links: Bool
         var app_version: String
         var date: String
@@ -157,6 +161,8 @@ enum ConfigShare {
             var hint: String
             var rules: [String]
             var exceptions: [String]
+            /// The proxy's own DNS in words; nil = 代理端解析.
+            var dns: String?
             var id: Int { index }
         }
         struct Egress: Decodable, Hashable {
@@ -166,6 +172,16 @@ enum ConfigShare {
             var exceptions: [String]
             var countries: [String]
             var unverified: String
+            /// The rule's own DNS in words; nil = 隧道 DNS.
+            var dns: String?
+        }
+        /// 「连接」's DNS from the file against this Mac's.
+        struct Tunnel: Decodable {
+            var dns: String
+            var local: String?
+            var replaces: Bool
+            var same: Bool
+            var rules: [Item]
         }
         struct Server: Decodable, Hashable {
             var name: String
@@ -190,6 +206,7 @@ enum ConfigShare {
         var egress: [Egress]
         var cisco: Cisco?
         var general: [GeneralChange]
+        var tunnel_dns: Tunnel?
         var skipped: [String]
     }
 
@@ -226,6 +243,7 @@ enum ConfigShare {
         var egress: Bool
         var cisco: Bool
         var general: Bool
+        var tunnel_dns: Bool
         var proxies: [Int]
     }
 
@@ -249,6 +267,7 @@ enum ConfigShare {
         var selected: String?
         var group: String?
         var general: [GeneralChange]
+        var tunnel_dns: TunnelDNSSettings?
         var added_rules: Int
         var added_exceptions: Int
         var added_servers: Int
@@ -261,6 +280,8 @@ enum ConfigShare {
         var egress = true
         var cisco = true
         var general = false
+        /// 「连接」's DNS and company DNS rules.
+        var tunnelDNS = false
         /// The link pasted for each proxy (file index), maybe empty.
         var links: [Int: String] = [:]
     }
@@ -293,7 +314,7 @@ enum ConfigShare {
         GeoData.prepare()
         let before = local()
         let request = ApplyRequest(text: text, local: before, direct: choices.direct, egress: choices.egress,
-                                   cisco: choices.cisco, general: choices.general,
+                                   cisco: choices.cisco, general: choices.general, tunnel_dns: choices.tunnelDNS,
                                    proxies: choices.proxies ? Array(choices.links.keys).sorted() : [])
         guard let applied: Applied = CiscoProfiles.callJSON(ac_share_apply, request), applied.ok else {
             completion(Outcome(line: "没有导入：这个文件读不出来了，请重新选一次。", undo: nil))
@@ -365,6 +386,16 @@ enum ConfigShare {
             default: break
             }
         }
+        // The own connection's DNS: an older background service cannot read
+        // it (the 「连接」 page checks the same before saving).
+        var tunnelNote: String?
+        if let tunnel = applied.tunnel_dns {
+            if HelperInstaller.installedHelperMatchesBundle {
+                settings.tunnelDNS = tunnel
+            } else {
+                tunnelNote = "自建连接的 DNS 没有导入（先在「通用」里更新后台服务，再导入一次）"
+            }
+        }
         ProfileStore.saveAppSettings(settings, updatingEgress: egressOffWithDrop)
 
         if let servers = applied.cisco_servers {
@@ -387,22 +418,27 @@ enum ConfigShare {
         }
         if applied.added_servers > 0 { parts.append("\(applied.added_servers) 台 Cisco 服务器") }
         if !applied.general.isEmpty { parts.append("\(applied.general.count) 项通用开关") }
+        if applied.tunnel_dns != nil && tunnelNote == nil { parts.append("自建连接的 DNS") }
         let undo = Undo(profile: oldProfile, settings: oldSettings, egress: oldEgress, newProxies: newRoutes)
 
-        func finish(_ egressNote: String?) {
-            var line = parts.isEmpty && egressNote == nil ? "没有可以加的：文件里的内容你都有了。" : "已导入：" + parts.joined(separator: "、")
-            if let egressNote { line += parts.isEmpty ? egressNote : "；" + egressNote }
+        func finish(egressImported: Bool = false, egressNote: String? = nil) {
+            let notes = [egressNote, tunnelNote].compactMap { $0 }
+            var saved = parts
+            if egressImported { saved.append("\(applied.egress_groups.count) 条出口保护（已暂停）") }
+            let imported = saved.isEmpty ? nil : "已导入：" + saved.joined(separator: "、")
+            var line = ([imported].compactMap { $0 } + notes).joined(separator: "；")
+            if line.isEmpty { line = "没有可以加的：文件里的内容你都有了。" }
             if !newRoutes.isEmpty || !applied.egress_groups.isEmpty, let hint = hiddenHint(settings) { line += "。" + hint }
             completion(Outcome(line: line, undo: undo))
         }
-        guard !applied.egress_groups.isEmpty else { finish(nil); return }
+        guard !applied.egress_groups.isEmpty else { finish(); return }
         var egress = ProfileStore.loadAppSettings().egressProtection ?? EgressProtection()
         let previous = egress
         egress.groups += applied.egress_groups
         HelperClient.shared.saveEgress(egress, replacing: previous) { ok in
             DispatchQueue.main.async {
-                finish(ok ? "\(applied.egress_groups.count) 条出口保护（已暂停）"
-                          : "出口保护没有导入（现在不能改出口保护，断开 Cisco 后再导入一次即可）")
+                finish(egressImported: ok,
+                       egressNote: ok ? nil : "出口保护没有导入（现在不能改出口保护，断开 Cisco 后再导入一次即可）")
             }
         }
     }

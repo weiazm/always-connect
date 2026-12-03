@@ -39,6 +39,10 @@ enum DirectList {
     static func pushNetworks() { HelperClient.shared.calls.append("pushNetworks") }
 }
 
+enum HelperInstaller {
+    static var installedHelperMatchesBundle = true
+}
+
 final class ApprovalPrompt {
     static let shared = ApprovalPrompt()
     func settingsChanged() { HelperClient.shared.calls.append("approvalChanged") }
@@ -70,6 +74,12 @@ struct ConfigShareTest {
         precondition(AppGroups.suiteName.hasPrefix("com.example."), "the test must not use the App's own settings")
         let legacyDNS = try? JSONDecoder().decode(DNSOverride.self, from: Data(#"{"primary":"203.0.113.53","companyFallback":true}"#.utf8))
         check("the old fallback preference selects tunnel DNS", legacyDNS?.fallback?.target == .tunnel)
+        let legacyTunnel = try? JSONDecoder().decode(TunnelDNSSettings.self,
+            from: Data(#"{"dns":{"primary":"203.0.113.53"},"companyDomains":[".Old.Example.","Internal"]}"#.utf8))
+        check("the old settings keep their suffix meaning and re-encode as rules",
+              legacyTunnel?.rules == ["old.example", "domain:internal"]
+              && legacyTunnel?.wire?.contains("\"rules\"") == true
+              && legacyTunnel?.wire?.contains("companyDomains") == false)
         SecretVault.load = { vaultReadCount += 1; return vault.isEmpty ? .missing : .found(vault) }
         SecretVault.save = { all, _ in vault = all; return true }
         SecretVault.names = { Array(vault.keys) }
@@ -100,24 +110,40 @@ struct ConfigShareTest {
                                 DirectSite(name: "203.0.113.0/24", domains: ["203.0.113.0/24"])]
         settings.directExceptions = ["full:login.example.com"]
         settings.proxyRoutes = [socks, hy]
+        let tunnel = TunnelDNSSettings(
+            dns: DNSOverride(primary: "https://dns.example.com/dns-query", backup: nil, doh: true, fallback: nil),
+            rules: ["internal.example", "domain:intranet", "full:help.example.net", "geosite:github"])
+        settings.tunnelDNS = tunnel
         ProfileStore.saveAppSettings(settings)
         var egress = EgressProtection()
         egress.enabled = true
         egress.groups = [EgressProtection.Group(id: 3, name: "示例：只从美国出口", enabled: true, sites: ["shop.example.com"],
                                                 exceptions: ["full:cdn.shop.example.com"], expect: ["US"], unverified: .whenWrong)]
+        egress.groups[0].dns = DNSOverride(primary: "192.0.2.53", backup: nil, doh: false, fallback: nil)
         settings = ProfileStore.loadAppSettings()
         settings.egressProtection = egress
         ProfileStore.saveAppSettings(settings, updatingEgress: true)
         check("the sharer's passwords are in the stand-in keychain", vault.count == 3)
 
         let local = ConfigShare.local()
-        func request(_ l: ConfigShare.Local, full: Bool) -> ConfigShare.ExportRequest {
+        func request(_ l: ConfigShare.Local, full: Bool, tunnelDNS: Bool = true) -> ConfigShare.ExportRequest {
             ConfigShare.ExportRequest(local: l, direct: true, proxies: l.proxies.map(\.id), egress: l.egress.map(\.id),
-                                      cisco: true, general: true, full_links: full, app_version: "0.6.0", date: "2026-11-28")
+                                      cisco: true, general: true, tunnel_dns: tunnelDNS,
+                                      full_links: full, app_version: "0.6.0", date: "2026-11-28")
         }
         let vaultReadsBefore = vaultReads
         guard let hidden = ConfigShare.export(request(local, full: false)) else { check("export answers", false); exit(1) }
+        check("export includes the custom tunnel DNS only when selected",
+              hidden.text.contains("[tunnel_dns]") && hidden.text.contains("format = 2")
+              && hidden.text.contains("\"full:help.example.net\"") && !hidden.text.contains("company_domains")
+              && ConfigShare.export(request(local, full: false, tunnelDNS: false))?.text.contains("[tunnel_dns]") == false)
         check("export without full links reads no keychain", vaultReads == vaultReadsBefore)
+        let liveTunnelRule = ProfileStore.loadAppSettings().directRuleText.split(separator: "\n")
+            .first { $0.hasPrefix("tunneldns:") }
+        check("the App sends both the original rules and a verified site-list expansion to the service",
+              liveTunnelRule?.contains("domain:intranet") == true
+              && liveTunnelRule?.contains("expandedSites") == true
+              && liveTunnelRule?.contains("github.com") == true)
         check("hidden export has no address, account or password",
               !["198.51.100.9", "alice", "p@ss", "s3cret", "ob fs", "\"proxy.example.net"].contains { hidden.text.contains($0) })
         check("hidden export keeps every rule and exception",
@@ -167,11 +193,16 @@ struct ConfigShareTest {
         check("preview: the same-named proxy is renamed", preview.proxies.first?.import_name == "示例 SOCKS5（导入）")
         check("preview: the link box hint is in words", preview.proxies.first?.hint == "socks5://用户名:密码@地址:1080")
         check("preview: only differing switches are offered", preview.general.map(\.key) == ["auto_lan"])
+        check("preview: the tunnel, proxy and exit protection each show their selected DNS",
+              preview.tunnel_dns?.dns.contains("dns.example.com") == true && preview.tunnel_dns?.rules.count == 4
+              && preview.tunnel_dns?.replaces == false && preview.tunnel_dns?.same == false
+              && preview.proxies.first?.dns?.contains("203.0.113.53") == true
+              && preview.egress.first?.dns?.contains("192.0.2.53") == true)
         check("preview: a link with placeholders is refused",
               ConfigShare.parseLink("socks5://{host}:1080")?.problem != nil && ConfigShare.parseLink("  ") == nil)
 
         HelperClient.shared.calls = []
-        var choices = ConfigShare.Choices(direct: true, proxies: true, egress: true, cisco: true, general: true)
+        var choices = ConfigShare.Choices(direct: true, proxies: true, egress: true, cisco: true, general: true, tunnelDNS: true)
         choices.links = [0: "socks5://bob:pw@198.51.100.30:1080", 1: ""]
         let outcome = wait { done in ConfigShare.importNow(hidden.text, choices: choices, completion: done) }
         let after = ProfileStore.loadAppSettings()
@@ -197,6 +228,7 @@ struct ConfigShareTest {
               afterProfile.servers.map(\.name) == ["VPN-A", "VPN-B"] && afterProfile.server == "VPN-A" && afterProfile.group == "Staff"
               && afterProfile.servers[0].id == mine.servers[0].id)
         check("the ticked switch changed", after.autoLAN == true)
+        check("import sets the tunnel DNS and reports it", after.tunnelDNS == tunnel && outcome.line.contains("自建连接的 DNS"))
         let calls = HelperClient.shared.calls
         check("the service was told as the pages tell it", calls.contains("pushNetworks") && calls.contains("pushDirectDomains")
               && calls.contains("saveEgress") && !calls.contains("dropProtectionChanged"))
@@ -218,7 +250,34 @@ struct ConfigShareTest {
               && back.directExceptions == beforeSettings.directExceptions && back.proxyRoutes == beforeSettings.proxyRoutes
               && back.autoLAN == false && (back.egressProtection ?? EgressProtection()) == ownEgress)
         check("undo puts the Cisco servers back", ProfileStore.loadProfile() == beforeProfile)
+        check("undo puts the tunnel DNS back", back.tunnelDNS == beforeSettings.tunnelDNS)
         check("undo removes the passwords it wrote", vault.isEmpty)
+
+        var alternate = ProfileStore.loadAppSettings()
+        alternate.tunnelDNS = TunnelDNSSettings(dns: socks.dns!, rules: ["lab.example", "full:help.example.net"])
+        ProfileStore.saveAppSettings(alternate)
+        let differs = ConfigShare.preview(hidden.text)?.tunnel_dns
+        check("preview distinguishes a DNS replacement and already installed rules",
+              differs?.replaces == true && differs?.local?.contains("203.0.113.53") == true
+              && differs?.rules.first { $0.text == "full:help.example.net" }?.new == false)
+        var tunnelOnly = ConfigShare.Choices(direct: false, proxies: false, egress: false, cisco: false)
+        _ = wait { done in ConfigShare.importNow(hidden.text, choices: tunnelOnly, completion: done) }
+        check("leaving the replacement unchecked keeps the original DNS and rules",
+              ProfileStore.loadAppSettings().tunnelDNS == alternate.tunnelDNS)
+
+        tunnelOnly.tunnelDNS = true
+        HelperInstaller.installedHelperMatchesBundle = false
+        let outdated = wait { done in ConfigShare.importNow(hidden.text, choices: tunnelOnly, completion: done) }
+        check("a mismatched service is explained without touching DNS settings",
+              outdated.line.contains("更新后台服务") && ProfileStore.loadAppSettings().tunnelDNS == alternate.tunnelDNS)
+        HelperInstaller.installedHelperMatchesBundle = true
+        HelperClient.shared.calls = []
+        _ = wait { done in ConfigShare.importNow(hidden.text, choices: tunnelOnly, completion: done) }
+        check("a selected replacement merges rules and sends the updated configuration",
+              ProfileStore.loadAppSettings().tunnelDNS?.dns == tunnel.dns
+              && ProfileStore.loadAppSettings().tunnelDNS?.rules == ["lab.example", "full:help.example.net",
+                                                                   "internal.example", "domain:intranet", "geosite:github"]
+              && HelperClient.shared.calls.contains("pushDirectDomains"))
 
         // MARK: The service refuses the exit protection save
         HelperClient.shared.refuseEgress = true

@@ -32,6 +32,10 @@ enum ListRule: Equatable {
     case network(String)
 
     static func parse(_ input: String) -> ListRule? {
+        parse(input, allowSingleLabelSuffix: false)
+    }
+
+    static func parse(_ input: String, allowSingleLabelSuffix: Bool) -> ListRule? {
         var s = input.trimmingCharacters(in: .whitespacesAndNewlines)
         // A pasted Clash/Surge line is only an input: it is stored and shown
         // in this syntax (user, 2026-11-24: "保存时做格式归一化，转成 v2fly 格式").
@@ -65,8 +69,13 @@ enum ListRule: Equatable {
             guard !pattern.isEmpty else { return nil }
             rule = .regexp(pattern)
         } else if let name = value("domain:") {
-            guard let name = domainName(name) else { return nil }
-            rule = .domain(name)
+            if let cleaned = domainName(name) {
+                rule = .domain(cleaned)
+            } else if allowSingleLabelSuffix && !name.contains(".") {
+                rule = .domain(name.lowercased())
+            } else {
+                return nil
+            }
         } else if isValidCIDR(s) {
             rule = .network(s)
         } else if isValidIPv4Address(s) {
@@ -123,7 +132,7 @@ enum ListRule: Equatable {
     /// The stored and shown form.
     var text: String {
         switch self {
-        case .domain(let d): return d
+        case .domain(let d): return d.contains(".") ? d : "domain:" + d
         case .full(let d): return "full:" + d
         case .keyword(let k): return "keyword:" + k
         case .regexp(let r): return "regexp:" + r

@@ -470,7 +470,19 @@ pub struct SplitRules {
     direct_servers: Vec<String>,
     protected: Option<Arc<crate::egress_gate::ProtectedSites>>,
     tunnel_policy: Option<Arc<crate::rule_dns::Policy>>,
-    company_domains: Arc<Vec<String>>,
+    company_rules: Option<Arc<CompanyDnsRules>>,
+}
+
+#[derive(Debug)]
+struct CompanyDnsRules {
+    matcher: SplitRules,
+    status: CompanyDnsRulesStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CompanyDnsRulesStatus {
+    pub rule_count: usize,
+    pub site_lists_pending: bool,
 }
 
 fn trim_domain(s: &str) -> String {
@@ -541,6 +553,16 @@ pub fn site_name(name: &str) -> String {
 
 impl SplitRules {
     pub fn new<S: AsRef<str>>(list: &[S]) -> Self {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TunnelDnsWire {
+            #[serde(flatten)]
+            config: crate::rule_dns::TunnelConfig,
+            expanded_sites: Option<String>,
+            #[serde(default)]
+            site_lists_pending: bool,
+        }
+
         let mut exceptions = Vec::new();
         let mut servers = Vec::new();
         let mut tunnel_policy = None;
@@ -553,8 +575,13 @@ impl SplitRules {
                 servers.push(server.to_ascii_lowercase());
                 None
             } else if let Some(policy) = line.strip_prefix("tunneldns:") {
-                tunnel_policy = serde_json::from_str::<crate::rule_dns::TunnelConfig>(policy).ok()
-                    .filter(crate::rule_dns::TunnelConfig::valid);
+                tunnel_policy = serde_json::from_str::<TunnelDnsWire>(policy).ok().and_then(|wire| {
+                    if wire.config.rules.len() > crate::rule_dns::MAX_COMPANY_RULES { return None; }
+                    let names = wire.config.rules.iter().map(|rule| crate::rule_dns::company_rule(rule))
+                        .collect::<Option<Vec<_>>>()?;
+                    let policy = wire.config.dns.compile()?;
+                    Some((wire, names, policy))
+                });
                 None
             } else {
                 Some(line)
@@ -565,9 +592,24 @@ impl SplitRules {
         }
         servers.sort_unstable();
         rules.direct_servers = servers;
-        if let Some(policy) = tunnel_policy {
-            rules.company_domains = Arc::new(policy.company_domains);
-            rules.tunnel_policy = policy.dns.compile().map(Arc::new);
+        if let Some((wire, names, policy)) = tunnel_policy {
+            if !names.is_empty() {
+                let uses_lists = names.iter().any(|name| name.starts_with("geosite:"));
+                let status = CompanyDnsRulesStatus {
+                    rule_count: names.len(),
+                    site_lists_pending: wire.site_lists_pending || (uses_lists && wire.expanded_sites.is_none()),
+                };
+                // Only names can select a resolver. Expanded address entries
+                // are ignored even if imported site data contains any.
+                let names = names.iter().map(String::as_str).filter(|name| !name.starts_with("geosite:"));
+                let expanded = wire.expanded_sites.as_deref().unwrap_or("").lines()
+                    .filter(|line| !line.starts_with("ipcidr:"));
+                rules.company_rules = Some(Arc::new(CompanyDnsRules {
+                    matcher: Self::from_entries(names.chain(expanded)),
+                    status,
+                }));
+            }
+            rules.tunnel_policy = Some(Arc::new(policy));
         }
         rules
     }
@@ -576,6 +618,12 @@ impl SplitRules {
         self.tunnel_policy.iter().flat_map(|policy| policy.plain_servers())
             .chain(self.protected.iter().flat_map(|sites| sites.plain_dns_servers()))
             .map(|ip| ip.to_string()).collect()
+    }
+
+    pub(crate) fn uses_company_dns(&self, name: &str, gateway_suffixes: &[String]) -> bool {
+        self.company_rules.as_ref().is_some_and(|rules| rules.status.site_lists_pending
+            || rules.matcher.named_rule(name).is_some() || rules.matcher.matches_pattern(name))
+            || crate::rule_dns::uses_company_dns(name, gateway_suffixes)
     }
 
     fn requires_address_route(&self, name: &str) -> bool {
@@ -1320,8 +1368,6 @@ impl Inner {
             let binding = company?;
             exchange_bound(query, &up.tunnel, self.upstream_port, Some(binding), self.timeout, 0).map(|(_, reply)| reply)
         };
-        let private_name = || crate::rule_dns::uses_company_dns(&clean_name, &tunnel_domains)
-            || crate::rule_dns::uses_company_dns(&clean_name, &rules.company_domains);
         if let Some(proxy) = &proxy {
             if let Some((index, policy)) = proxy.dns_for_name(&clean_name) {
                 if q.qtype != TYPE_A { return empty_answer(query); }
@@ -1383,7 +1429,7 @@ impl Inner {
             } else {
                 rules.tunnel_policy.as_deref()
             };
-            dns.filter(|_| !private_name() && !rules.requires_address_route(&clean_name)
+            dns.filter(|_| !rules.uses_company_dns(&clean_name, &tunnel_domains) && !rules.requires_address_route(&clean_name)
                 && !proxy.as_ref().is_some_and(|proxy| proxy.table().needs_dns_to_route(&clean_name)))
         } else {
             None
@@ -1706,6 +1752,13 @@ impl Forwarder {
         self.inner.settings.read().unwrap().rules.plain_tunnel_dns()
     }
 
+    /// Configuration counts for diagnostics. The live matcher and rule text
+    /// stay private to the forwarder.
+    pub fn company_dns_rules_status(&self) -> CompanyDnsRulesStatus {
+        self.inner.settings.read().unwrap().rules.company_rules.as_ref()
+            .map_or_else(CompanyDnsRulesStatus::default, |rules| rules.status)
+    }
+
     /// Loaded binding, not the engine's intended interface name. Used only by
     /// the on-demand check, including detecting interface-index replacement.
     pub fn bound_tunnel_interface(&self) -> Option<String> {
@@ -1940,6 +1993,43 @@ mod tests {
             assert_eq!(ipv4_answers(&answer), [Ipv4Addr::new(192, 0, 2, 31)]);
         }
         assert_eq!(seen.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn company_dns_rules_reach_the_bound_tunnel_resolver() {
+        let (port, seen) = fake_udp([192, 0, 2, 31], false);
+        let lines = vec![r#"tunneldns:{"dns":{"primary":"203.0.113.53"},
+            "rules":["full:host.example","domain:intranet","s0.example","geosite:sample"],
+            "expandedSites":"keyword:private"}"#.into()];
+        let upstreams = Upstreams { tunnel: vec![format!("127.0.0.1:{port}")], local: vec![],
+            physical_if: None, tunnel_if: Some(loopback_interface().into()) };
+        let fwd = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_millis(700), lines, upstreams, None);
+        assert_eq!(fwd.company_dns_rules_status(), CompanyDnsRulesStatus { rule_count: 4, site_lists_pending: false });
+        for name in ["host.example", "nested.intranet", "www.s0.example", "a.private.example"] {
+            let reply = fwd.inner().resolve(&query(name, TYPE_A, 1)).unwrap();
+            assert_eq!(ipv4_answers(&reply), [Ipv4Addr::new(192, 0, 2, 31)], "{name}");
+        }
+        assert_eq!(seen.load(Ordering::Acquire), 4);
+        fwd.set_rules(&[r#"tunneldns:{"dns":{"primary":"203.0.113.53"},"rules":["geosite:sample"]}"#.into()]);
+        assert_eq!(fwd.company_dns_rules_status(), CompanyDnsRulesStatus { rule_count: 1, site_lists_pending: true });
+    }
+
+    #[test]
+    fn company_dns_rules_match_names_and_keep_gateway_suffixes() {
+        let rules = SplitRules::new(&[r#"tunneldns:{"dns":{"primary":"203.0.113.53"},
+            "rules":["team.example","full:one.example","keyword:private","regexp:^svc[0-9]{2}\\.example$","geosite:sample"],
+            "expandedSites":"full:from-list.example\nipcidr:192.0.2.0/24"}"#]);
+        let gateway = ["gateway.example".into()];
+        for query in ["host.gateway.example", "single", "host.team.example", "one.example", "a.private.test",
+                      "svc23.example", "from-list.example"] {
+            assert!(rules.uses_company_dns(query, &gateway), "{query}");
+        }
+        for query in ["notteam.example", "sub.one.example", "svc2.example", "public.example", "192.0.2.4"] {
+            assert!(!rules.uses_company_dns(query, &gateway), "{query}");
+        }
+        let pending = SplitRules::new(&[r#"tunneldns:{"dns":{"primary":"203.0.113.53"},"rules":["geosite:sample"]}"#]);
+        assert!(pending.uses_company_dns("potentially-private.example", &[]));
+        assert!(pending.tunnel_policy.is_some(), "the DNS policy is retained for when the list arrives");
     }
 
     #[test]

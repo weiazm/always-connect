@@ -45,7 +45,29 @@ struct DNSOverride: Codable, Hashable {
 
 struct TunnelDNSSettings: Codable, Equatable {
     var dns: DNSOverride
-    var companyDomains: [String]
+    var rules: [String]
+
+    init(dns: DNSOverride, rules: [String]) {
+        self.dns = dns
+        self.rules = rules
+    }
+
+    private enum LegacyKeys: String, CodingKey { case companyDomains }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        dns = try values.decode(DNSOverride.self, forKey: .dns)
+        if let rules = try values.decodeIfPresent([String].self, forKey: .rules) {
+            self.rules = rules
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            let suffixes = try legacy.decodeIfPresent([String].self, forKey: .companyDomains) ?? []
+            rules = suffixes.map {
+                let suffix = $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                return suffix.contains(".") ? suffix : "domain:" + suffix
+            }
+        }
+    }
 
     var wire: String? {
         (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) }
