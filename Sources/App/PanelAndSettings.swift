@@ -533,7 +533,7 @@ struct PanelView: View {
             if all.isEmpty { return ((settings.proxyRoutes ?? []).isEmpty ? "未添加，点这里添加" : "未启用", .secondary) }
             if !settings.proxiesOn { return ("关", .secondary) }
             if manager.usesCisco && manager.state != .disconnected { return ("Cisco 连着时由 Cisco 管，断开后恢复", .secondary) }
-            if let error = manager.proxyOnlyError { return (error, .orange) }
+            if let error = manager.proxyOnlyStartupWarning { return (error, .orange) }
             let ownSplit = !manager.usesCisco && manager.showsConnected
             guard manager.proxyOnlyRunning || ownSplit else {
                 return (manager.state == .disconnected ? "正在启用…" : "Cisco 连上后接着用", .secondary)

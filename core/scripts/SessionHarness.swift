@@ -300,6 +300,43 @@ struct SessionHarness {
             check(loads() == (NetworkGuard.shared.held?.inputs.tunnelIf.isEmpty == false ? 2 : 1), "strict hold precedes any connected Cisco rules")
             check(disconnect(session), "disconnect replied")
             assertReleased("cisco-disconnect")
+        case "proxy-only-warning-lifecycle":
+            let warning = "本地网络恢复未确认，可点「恢复网络」"
+            func proxyOnly(_ on: Bool) -> (Bool, String)? {
+                sync { reply in session.setProxyOnly(on) { running, error in reply((running, error)) } }
+            }
+            func adoptHold() {
+                writeOwnRecord(connected: false)
+                NetworkGuard.shared.adoptAtStart()
+                check(CLIOrchestrator.localNetworkHeld(), "restored hold is present")
+            }
+            func checkBlocked() {
+                let result = proxyOnly(true)
+                check(result?.0 == false && result?.1 == warning, "current startup failure is reported")
+            }
+            func checkInactive() {
+                let result = proxyOnly(false)
+                check(result?.0 == false && result?.1 == "", "disabled proxy-only retires its failure")
+            }
+
+            adoptHold()
+            checkBlocked()
+            checkInactive()
+            checkBlocked()
+            check(disconnect(session), "releasing the hold restores local networking")
+            let recovered = proxyOnly(true)
+            check(recovered?.0 == true && recovered?.1 == "", "standalone recovery clears the startup warning")
+            checkInactive()
+
+            adoptHold()
+            checkBlocked()
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "own connection takes over")
+            let takenOver = proxyOnly(true)
+            check(takenOver?.0 == false && takenOver?.1 == "", "own connection retires the standalone startup warning")
+            checkInactive()
+            check(disconnect(session), "own connection disconnect acknowledged")
         case "own-disconnect-proxy-handover":
             let signalLog = root.appendingPathComponent("signals")
             setenv("FAKE_SIGNAL_LOG", signalLog.path, 1)

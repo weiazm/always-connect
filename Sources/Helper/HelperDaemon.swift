@@ -261,13 +261,22 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     private var lastReasonCode = 0
     private var lastRetryCount = 0
     /// Proxies with Cisco off (DESIGN.md §69.20): what the App asked for,
-    /// the running session, its network watch, and the clock that ends it
+    /// the current standalone state, its network watch, and the clock that ends it
     /// when the App went away without saying so and never came back.
+    private enum ProxyOnlyState {
+        case inactive
+        case failed(String)
+        case running(ProxyOnlySession)
+    }
+
     private var proxyOnlyWanted = false
-    private var proxyOnly: ProxyOnlySession?
+    private var proxyOnlyState: ProxyOnlyState = .inactive
+    private var proxyOnly: ProxyOnlySession? {
+        if case .running(let session) = proxyOnlyState { return session }
+        return nil
+    }
     private var proxyOnlyNetwork: PhysicalNetworkChanges?
     private var proxyOnlyOrphan: DispatchWorkItem?
-    private var proxyOnlyError: String?
     /// Bounded in-memory table of async Hysteria2 pre-save probes (§七十).
     private var nextProbeTicket: UInt64 = 1
     private var proxyProbes: [UInt64: (done: Bool, json: String, at: Date)] = [:]
@@ -390,7 +399,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.async {
             self.proxyOnlyWanted = on
             self.reconcileProxyOnly()
-            reply(self.proxyOnly != nil, self.proxyOnlyError ?? "")
+            switch self.proxyOnlyState {
+            case .inactive: reply(false, "")
+            case .failed(let reason): reply(false, reason)
+            case .running: reply(true, "")
+            }
         }
     }
 
@@ -404,15 +417,19 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive, ciscoActive: ciscoActive)
         if run, proxyOnly == nil {
             guard !CLIOrchestrator.localNetworkHeld() else {
-                proxyOnlyError = "本地网络恢复未确认，可点「恢复网络」"
+                proxyOnlyState = .failed("本地网络恢复未确认，可点「恢复网络」")
                 return
             }
             let (session, error) = ProxyOnlySession.start(rules: directRuleText,
                                                           egressJSON: egress.isActive && !egressJSON.isEmpty ? egressJSON : nil)
-            proxyOnly = session
-            proxyOnlyError = error
-            if let error { Self.log("proxy only: " + error) }
-            if session != nil, proxyOnlyNetwork == nil {
+            guard let session else {
+                let reason = error ?? "只开代理没能启动"
+                proxyOnlyState = .failed(reason)
+                Self.log("proxy only: " + reason)
+                return
+            }
+            proxyOnlyState = .running(session)
+            if proxyOnlyNetwork == nil {
                 proxyOnlyNetwork = PhysicalNetworkChanges { [weak self] in
                     self?.queue.async { self?.proxyOnly?.networkChanged() }
                 }
@@ -425,12 +442,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     /// On `queue`.
     private func stopProxyOnly(handover: Bool = false) {
-        guard let session = proxyOnly else { return }
-        proxyOnly = nil
-        proxyOnlyError = nil
+        let session = proxyOnly
+        proxyOnlyState = .inactive
         proxyOnlyNetwork?.cancel()
         proxyOnlyNetwork = nil
-        session.stop(handover: handover)
+        session?.stop(handover: handover)
     }
 
     func startProxyProbe(_ serverLine: String, rules: String, withReply reply: @escaping (UInt64, String) -> Void) {
@@ -514,8 +530,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         // redirect before the engine's forwarder needs them.
         if proxyOnly != nil {
             Self.log("proxy only: handed over to the connection")
-            stopProxyOnly(handover: true)
         }
+        stopProxyOnly(handover: true)
         startGeneration += 1
         userReleased = false
         let generation = startGeneration
