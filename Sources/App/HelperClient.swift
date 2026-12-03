@@ -1047,8 +1047,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     /// The service runs the proxies by themselves (no connection owns them).
     @Published private(set) var proxyOnlyRunning = false
-    /// Why it does not, when it should.
-    @Published private(set) var proxyOnlyError: String?
+    @Published private var proxyOnlyError: String?
+    private var proxyOnlyStatusVersion: UInt64 = 0
+
+    /// A startup failure belongs to the standalone mode displayed now.
+    var proxyOnlyStartupWarning: String? {
+        guard let warning = proxyOnlyError, panelConnectionState == .disconnected, proxyOnlyWanted else { return nil }
+        return warning
+    }
 
     /// Proxies or exit protection on while no connection owns them (§69.20, §71).
     /// Cisco's own client decides while connected; the own connection takes
@@ -1075,6 +1081,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// this App (an unknown method drops the connection, §26.14).
     private func sendProxyOnly() {
         guard !AppRole.isSettings else { return }
+        proxyOnlyStatusVersion &+= 1
+        let version = proxyOnlyStatusVersion
         let settings = ProfileStore.loadAppSettings()
         guard HelperInstaller.installedHelperMatchesBundle else {
             proxyOnlyRunning = false
@@ -1084,12 +1092,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         let on = proxyOnlyWanted
         let sendFlag: () -> Void = {
+            guard self.proxyOnlyStatusVersion == version else { return }
             self.ensureConnection { proxy in
                 var finished = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finished = true }
                 proxy.setProxyOnly(on) { running, error in
                     DispatchQueue.main.async {
-                        guard !finished else { return }
+                        guard !finished, self.proxyOnlyStatusVersion == version else { return }
                         finished = true
                         self.proxyOnlyRunning = running
                         self.proxyOnlyError = on && !running && !error.isEmpty ? error : nil
@@ -1266,6 +1275,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             splitActivity = nil; proxyBytes = nil; splitWarning = nil; dnsNotice = nil; done?(); return
         }
         let sessionStarted = connectedSince
+        let standaloneVersion = proxyOnlyStatusVersion
         var answered = false
         let finish = { guard !answered else { return }; answered = true; done?() }
         ensureConnection { proxy in
@@ -1297,8 +1307,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                             ProxyHealth.shared.merge(rows, routes: ProfileStore.loadAppSettings().activeProxyRoutes)
                         }
                         self.splitActivity = status?.splitRunning == true ? (status!.splitHits, status!.splitAddresses) : nil
-                        if let running = status?.proxyOnly, self.state == .disconnected {
-                            if running { self.proxyOnlyError = nil }
+                        if let running = status?.proxyOnly, self.state == .disconnected,
+                           self.proxyOnlyWanted, self.proxyOnlyStatusVersion == standaloneVersion {
+                            if running {
+                                // A successful observation supersedes any earlier startup reply.
+                                self.proxyOnlyStatusVersion &+= 1
+                                self.proxyOnlyError = nil
+                            }
                             if self.proxyOnlyRunning != running {
                                 self.proxyOnlyRunning = running
                                 self.updateEgressMonitoring()
@@ -2275,7 +2290,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         state = parsed
         if parsed != .disconnected && old == .disconnected { watchLogin("started") }
         // Cisco on or off: the proxies run by themselves or not (§69.20).
-        if (parsed == .disconnected) != (old == .disconnected), !AppRole.isSettings { syncProxyOnly() }
+        if (parsed == .disconnected) != (old == .disconnected), !AppRole.isSettings {
+            proxyOnlyRunning = false
+            proxyOnlyError = nil
+            syncProxyOnly()
+        }
         if parsed != .disconnected && loginGatewayReadiness != .idle { resetGatewayPreparation() }
         if parsed != old { updateEgressMonitoring() }
         if !AppRole.isSettings && (parsed == .connected) != (old == .connected) { ProxyHealth.shared.invalidate() }
