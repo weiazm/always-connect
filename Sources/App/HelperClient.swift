@@ -2554,6 +2554,37 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
     }
 
+    /// §89.2. Call from the main App on its main queue.
+    func armNetworkFallback(_ deadline: Int64, completion: @escaping (Bool, String) -> Void) {
+        networkFallbackRPC({ $0.armNetworkFallback(deadline, withReply: $1) }, completion: completion)
+    }
+
+    func disarmNetworkFallback(completion: @escaping (Bool, String) -> Void) {
+        networkFallbackRPC({ $0.disarmNetworkFallback(withReply: $1) }, completion: completion)
+    }
+
+    private func networkFallbackRPC(
+        _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Bool, String) -> Void) -> Void,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        guard HelperInstaller.installedHelperMatchesBundle else {
+            completion(false, "要先安装或更新后台服务")
+            return
+        }
+        var pending = true
+        func finish(_ ok: Bool, _ message: String) {
+            guard pending else { return }
+            pending = false
+            completion(ok, message)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            finish(false, "后台服务 3 秒内没有确认断网兜底")
+        }
+        ensureConnection { proxy in
+            call(proxy) { ok, message in DispatchQueue.main.async { finish(ok, message) } }
+        }
+    }
+
     private func egressRPC<Value>(_ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
                                   completion: @escaping (Value?) -> Void) {
         guard !HelperInstaller.installedHelperOutdated, HelperInstaller.installedHelperMatchesBundle else {

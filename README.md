@@ -192,6 +192,7 @@ xattr -dr com.apple.quarantine /Applications/AlwaysConnect.app
 
 自建连接换网时会核对 VPN 网关、本地 DNS 和代理服务器当前使用的路由，并修复仍指向旧网络的路径。
 
+- 命令行测试登记的断网兜底随后台服务安装。到截止时间外网仍不通时，macOS 的独立任务会尝试恢复网络。
 - 在面板上点 **恢复网络**（输一次开机密码），会断开 VPN，清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连。
 - App 打不开时，在终端执行下面这条命令，效果相同，而且不需要联网：
   ```bash

@@ -43,7 +43,7 @@ enum RootBootstrap {
             echo 'App 副本签名校验失败或签名证书不符，已停止。请重新下载可信版本。' >&2
             exit 1
         }\(floor)
-        /bin/bash "$app/Contents/Resources/\(resource)" \(args)\(helper ? " \"$app/Contents/Library/LaunchDaemons/AlwaysConnectHelper\"" : "")
+        /bin/bash "$app/Contents/Resources/\(resource)" \(args)\(helper ? " \"$app/Contents/Library/LaunchDaemons/AlwaysConnectHelper\" --verified-snapshot" : "")
         """
     }
 

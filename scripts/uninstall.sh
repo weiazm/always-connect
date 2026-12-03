@@ -169,6 +169,8 @@ elif [ $TESTING = 0 ] && pgrep -x AlwaysConnect >/dev/null 2>&1; then
 fi
 
 # ---- 2 network back to direct, the background service kept unloaded
+FALLBACK_LABEL=com.alwaysconnect.app.network-fallback
+sys launchctl bootout "system/$FALLBACK_LABEL"
 NET_OK=1
 RESET="${STAGE:+$STAGE/reset-network.sh}"
 [ -n "$RESET" ] && [ -f "$RESET" ] || RESET="$(cd "$(dirname "$0")" && pwd)/reset-network.sh"
@@ -197,6 +199,7 @@ sys launchctl bootout "system/com.alwaysconnect.app.service-swap"
 
 # ---- 3 system files
 remove "$R/Library/LaunchDaemons/$LABEL.plist"
+remove "$R/Library/LaunchDaemons/$FALLBACK_LABEL.plist"
 remove "$R/Library/PrivilegedHelperTools/$LABEL"
 # Includes the signed tunnel gate and its root-private controller socket.
 remove "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"

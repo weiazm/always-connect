@@ -318,16 +318,16 @@ mac_proof = "I17"
 [[feature]]
 id = "network-recovery"
 title = "一键恢复网络"
-design = ["25", "30", "35"]
+design = ["25", "30", "35", "89.2"]
 settings = "none: 恢复是一次性操作，面板与独立恢复工具提供入口"
 panel = "恢复网络按钮"
 checkup = ["protection.rules", "split.direct_routes", "dns.forwarder"]
 diagnostics_bundle = ["connection", "split"]
 share = "none: 恢复是针对当前网络状态的一次性操作"
-uninstall = "恢复脚本可独立运行，卸载清除 App 管理的桌面快捷方式"
+uninstall = "卸载清除桌面快捷方式，停止测试兜底任务并删除其私有脚本和截止记录"
 cli = "todo: W4 接入恢复网络"
-tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh"]
-mac_proof = "L44"
+tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "scripts/uninstall-test.sh"]
+mac_proof = "L58"
 
 [[feature]]
 id = "diagnostics"

@@ -21,6 +21,36 @@ pub extern "C" fn ac_version() -> *const c_char {
     b"0.1.0\0".as_ptr() as *const c_char
 }
 
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn ac_network_fallback_arm(boot: *const c_char, uid: u32, deadline: i64) -> c_int {
+    network_fallback_reply(boot, |boot| crate::network_fallback::macos::arm(boot, uid, deadline))
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn ac_network_fallback_disarm(boot: *const c_char, uid: u32) -> c_int {
+    network_fallback_reply(boot, |boot| crate::network_fallback::macos::disarm(boot, uid))
+}
+
+#[cfg(target_os = "macos")]
+fn network_fallback_reply(boot: *const c_char, call: impl FnOnce(&str) -> std::io::Result<()>) -> c_int {
+    use std::io::ErrorKind;
+    let Some(boot) = read_cstr(boot).filter(|boot| !boot.is_empty()) else { return 3 };
+    match call(&boot).map_err(|error| error.kind()) {
+        Ok(()) => 0,
+        Err(ErrorKind::InvalidInput) => 1,
+        Err(ErrorKind::AlreadyExists | ErrorKind::WouldBlock) => 2,
+        Err(_) => 3,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn ac_network_fallback_run(boot: *const c_char) -> c_int {
+    read_cstr(boot).map_or(1, |boot| crate::network_fallback::macos::run(&boot))
+}
+
 /// default_mode: 0 = secure (default VPN), 1 = split (default direct).
 /// Returns a null pointer on an invalid mode.
 #[no_mangle]
