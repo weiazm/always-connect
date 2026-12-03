@@ -124,9 +124,9 @@ func isValidIPv4(_ value: String) -> Bool {
     return inet_pton(AF_INET, value, &v4) == 1
 }
 
-/// The local network's own DNS servers: the ones configd keeps for the
-/// service on the physical interface (our tunnel entries are separate
-/// keys, so they are never mistaken for these), else DHCP's.
+/// Respect manual DNS for the physical service before the addresses
+/// supplied by the network. The global resolver can contain our own
+/// forwarder or a tunnel, so it cannot supply this list.
 enum LocalDNS {
     static func servers(for interface: String) -> [String] {
         var serviceID: String?
@@ -134,13 +134,16 @@ enum LocalDNS {
            let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] {
             for key in keys {
                 guard let ipv4 = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
-                      ipv4["InterfaceName"] as? String == interface else { continue }
-                serviceID = key.components(separatedBy: "/").dropFirst(3).first
-                let dnsKey = key.replacingOccurrences(of: "/IPv4", with: "/DNS")
-                if let dns = SCDynamicStoreCopyValue(store, dnsKey as CFString) as? [String: Any],
-                   let servers = dns["ServerAddresses"] as? [String] {
-                    let v4 = servers.filter(isValidIPv4)
-                    if !v4.isEmpty { return v4 }
+                      ipv4["InterfaceName"] as? String == interface,
+                      let id = key.components(separatedBy: "/").dropFirst(3).first else { continue }
+                serviceID = id
+                for scope in ["Setup", "State"] {
+                    let dnsKey = "\(scope):/Network/Service/\(id)/DNS"
+                    if let dns = SCDynamicStoreCopyValue(store, dnsKey as CFString) as? [String: Any],
+                       let servers = dns["ServerAddresses"] as? [String] {
+                        let v4 = servers.filter(isValidIPv4)
+                        if !v4.isEmpty { return v4 }
+                    }
                 }
             }
         }
@@ -182,7 +185,8 @@ final class PhysicalNetworkChanges {
             Unmanaged<Callback>.fromOpaque(info).takeUnretainedValue().changed()
         }, &context) else { return nil }
         let patterns = ["State:/Network/Service/[^/]+/IPv4", "State:/Network/Service/[^/]+/IPv6",
-                        "State:/Network/Service/[^/]+/DNS", "State:/Network/Global/IPv4"]
+                        "State:/Network/Service/[^/]+/DNS", "Setup:/Network/Service/[^/]+/DNS",
+                        "State:/Network/Global/IPv4"]
         guard SCDynamicStoreSetNotificationKeys(store, nil, patterns as CFArray),
               SCDynamicStoreSetDispatchQueue(store, DispatchQueue.global(qos: .utility)) else { return nil }
         self.store = store
