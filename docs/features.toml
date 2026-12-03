@@ -480,13 +480,13 @@ server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server / tunnel_d
 [[feature]]
 id = "cli-control"
 title = "命令行操作入口"
-design = ["89", "89.1", "89.3", "89.4"]
+design = ["89", "89.1", "89.3", "89.4", "89.5"]
 settings = "none: 默认开启，不设开关（维护者 2026-12-03 选定）"
 panel = "none: 命令行的改动经同一套动作直接反映在面板上，不另加提示"
 checkup = "control"
 diagnostics_bundle = "control.diagnostics"
 share = "none: 命令行入口没有可分享的设置；回滚快照仅用于本机恢复"
-uninstall = "scripts/uninstall.sh 删除用户支持目录（含 control）；兜底任务由 W2 单独登记"
-cli = ["actions", "app.quit", "status", "version", "wait", "watch", "todo: W5 接入 run"]
+uninstall = "scripts/uninstall.sh 删除用户支持目录（含 control 及测试锁）；兜底任务见 network-recovery"
+cli = ["actions", "app.quit", "run", "status", "version", "wait", "watch"]
 tests = ["scripts/control-test.sh", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh"]
-mac_proof = "O1"
+mac_proof = "O2"

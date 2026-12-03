@@ -19,16 +19,18 @@ final class ControlServer {
     private let snapshot: () -> [String: Any]
     private let observe: () -> AnyPublisher<Void, Never>
     private let read: Handler
+    private let runFallback: Handler?
 
     private var listener: OpaquePointer?
     private var source: DispatchSourceRead?
     private var peers: [Int32: ControlPeer] = [:]
 
     init(snapshot: @escaping () -> [String: Any], observe: @escaping () -> AnyPublisher<Void, Never>,
-         read: @escaping Handler) {
+         runFallback: Handler? = nil, read: @escaping Handler) {
         self.snapshot = snapshot
         self.observe = observe
         self.read = read
+        self.runFallback = runFallback
     }
 
     @discardableResult
@@ -110,6 +112,9 @@ final class ControlServer {
                 result = await Self.exportSnapshot(args)
             } else if kind == "read" {
                 result = await read(action, args)
+            } else if action == "run", let runFallback {
+                NSLog("AlwaysConnect: source=cli action=run")
+                result = await runFallback(action, args)
             } else if let handler = Self.writeHandler {
                 result = await handler(action, args)
             } else {

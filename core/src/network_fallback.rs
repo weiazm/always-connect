@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const MAX_LEASE_SECONDS: i64 = 24 * 60 * 60;
+pub(crate) const MAX_LEASE_SECONDS: i64 = 24 * 60 * 60;
 const MAX_RECORD_BYTES: u64 = 512;
 
 #[derive(Deserialize, Serialize)]

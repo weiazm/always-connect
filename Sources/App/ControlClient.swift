@@ -103,6 +103,14 @@ enum ControlClient {
             }
             return 0
         }
+        if argv.first == "run" {
+            guard let encoded = ControlWire.text(Array(argv.dropFirst())) else {
+                return fail("usage", "无法读取测试命令参数", 2, jsonMode)
+            }
+            return withUnsafePointer(to: socket) { pointer in
+                ac_control_run(encoded, socket, jsonMode ? 1 : 0, UnsafeRawPointer(pointer), runExchange)
+            }
+        }
         guard let encoded = ControlWire.text(argv),
               let parsed = ControlWire.owned(ac_control_parse_argv(encoded)),
               var request = ControlWire.object(parsed) else {
@@ -124,23 +132,45 @@ enum ControlClient {
         guard let wire = ControlWire.text(request), wire.utf8.count <= ControlWire.maxMessage else {
             return fail("usage", "请求超过 1 MiB", 2, jsonMode)
         }
+        let timeout = action == "wait" ? (args["timeout"] as? Int ?? 0) + 10 : 130
+        let response = exchange(wire, socket: socket, timeoutMS: action == "watch" ? nil : UInt32(timeout * 1000)) { line, response in
+            guard action == "watch", response["event"] as? String == "status" else { return false }
+            print(render(action, line, jsonMode))
+            fflush(stdout)
+            return true
+        }
+        guard let response else { return 0 }
+        return finish(action, args: args, response: response, jsonMode: jsonMode)
+    }
+
+    private static func exchange(_ request: String, socket: String, timeoutMS: UInt32?,
+                                 onEvent: (String, [String: Any]) -> Bool = { _, _ in false }) -> [String: Any]? {
+        func failed(_ code: String, _ message: String) -> [String: Any] {
+            ControlResult.failure(code: code, message: message).json
+        }
+        guard request.utf8.count <= ControlWire.maxMessage else {
+            return failed("usage", "请求超过 1 MiB")
+        }
         let fd = ac_control_connect(socket)
         guard fd >= 0 else {
             let message = fd == -ENAMETOOLONG ? "控制套接字路径过长" : "菜单栏 App 未运行，或控制通道不可用"
-            return fail("unavailable", message, 3, jsonMode)
+            return failed("unavailable", message)
         }
         defer { Darwin.close(fd) }
         guard ClientRequirement.verifiesControlPeer(fd) else {
-            return fail("rejected", "控制通道对端的用户或签名不符", 4, jsonMode)
+            return failed("rejected", "控制通道对端的用户或签名不符")
         }
 
-        let timeout = action == "wait" ? (args["timeout"] as? Int ?? 0) + 10 : 130
-        if action != "watch" {
-            var limit = timeval(tv_sec: timeout, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout.size(ofValue: limit)))
+        if let timeoutMS {
+            var limit = timeval(tv_sec: Int(timeoutMS / 1000), tv_usec: Int32(timeoutMS % 1000) * 1000)
+            let size = socklen_t(MemoryLayout.size(ofValue: limit))
+            guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, size) == 0,
+                  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, size) == 0 else {
+                return failed("unavailable", "无法设置控制通道时限")
+            }
         }
-        let payload = Data((wire + "\n").utf8)
-        guard sendAll(fd, payload) else { return fail("unavailable", "控制通道写入失败", 3, jsonMode) }
+        let payload = Data((request + "\n").utf8)
+        guard sendAll(fd, payload) else { return failed("unavailable", "控制通道写入失败") }
 
         var input = ControlLines()
         var watched = false
@@ -148,20 +178,26 @@ enum ControlClient {
             switch input.read(fd, nonblocking: false) {
             case .line(let line):
                 guard let response = ControlWire.object(line) else {
-                    return fail("failed", "无法读取 App 回复", 1, jsonMode)
+                    return failed("failed", "无法读取 App 回复")
                 }
-                if action == "watch", response["event"] as? String == "status" {
-                    print(render(action, line, jsonMode))
-                    fflush(stdout)
+                if onEvent(line, response) {
                     watched = true
                     continue
                 }
-                return finish(action, args: args, response: response, jsonMode: jsonMode)
-            case .closed: return watched ? 0 : fail("unavailable", "控制通道已关闭", 3, jsonMode)
-            case .invalid, .pending: return fail("failed", "App 回复无效或超过 1 MiB", 1, jsonMode)
-            case .timedOut: return fail("timeout", "等候 App 回复超时", 5, jsonMode)
+                return response
+            case .closed: return watched ? nil : failed("unavailable", "控制通道已关闭")
+            case .invalid, .pending: return failed("failed", "App 回复无效或超过 1 MiB")
+            case .timedOut: return failed("timeout", "等候 App 回复超时")
             }
         }
+    }
+
+    private static let runExchange: RunExchange = { context, request, timeoutMS in
+        guard let context, let request else { return nil }
+        let socket = context.assumingMemoryBound(to: String.self).pointee
+        guard let response = exchange(String(cString: request), socket: socket, timeoutMS: timeoutMS),
+              let text = ControlWire.text(response) else { return nil }
+        return text.withCString { strdup($0) }
     }
 
     private static func sendAll(_ fd: Int32, _ data: Data) -> Bool {
@@ -221,6 +257,11 @@ enum ControlClient {
         return exitCode
     }
 }
+
+private typealias RunExchange = @convention(c) (UnsafeRawPointer?, UnsafePointer<CChar>?, UInt32) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_control_run")
+private func ac_control_run(_ argv: UnsafePointer<CChar>, _ socket: UnsafePointer<CChar>, _ jsonMode: UInt32,
+                            _ context: UnsafeRawPointer, _ exchange: RunExchange) -> Int32
 
 @_silgen_name("ac_control_actions_json")
 func ac_control_actions_json() -> UnsafeMutablePointer<CChar>?

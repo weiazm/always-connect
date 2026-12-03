@@ -95,6 +95,24 @@ enum ControlStatus {
         }
     }
 
+    static func runFallback(_ action: String, _ args: [String: Any]) async -> ControlResult {
+        await withCheckedContinuation { continuation in
+            let reply: (Bool, String) -> Void = { ok, message in
+                continuation.resume(returning: ok ? .success([:]) : .failure(code: "failed", message: message))
+            }
+            switch args["operation"] as? String {
+            case "arm":
+                guard let deadline = args["deadline"] as? Int64 else {
+                    continuation.resume(returning: .failure(code: "usage", message: "缺少断网兜底截止时间"))
+                    return
+                }
+                HelperClient.shared.armNetworkFallback(deadline, completion: reply)
+            case "disarm": HelperClient.shared.disarmNetworkFallback(completion: reply)
+            default: continuation.resume(returning: .failure(code: "usage", message: "无效的断网兜底请求"))
+            }
+        }
+    }
+
     private static var version: String {
         let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         return ControlWire.owned(ac_control_status_label("version", raw)) ?? "未提供"

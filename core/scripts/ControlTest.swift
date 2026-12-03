@@ -54,7 +54,8 @@ enum ControlTest {
             if id == "app.quit" { return .failure(code: "failed", message: "quit fixture") }
             return .success(["action": id, "args": args])
         }
-        let server = ControlServer(snapshot: snapshot, observe: { changed.eraseToAnyPublisher() }) { id, _ in
+        let server = ControlServer(snapshot: snapshot, observe: { changed.eraseToAnyPublisher() },
+                                   runFallback: { _, args in .success(args) }) { id, _ in
             switch id {
             case "status": return .success(snapshot())
             case "version": return .success(["version": "0.0.1"])

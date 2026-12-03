@@ -1,22 +1,42 @@
 //! Bounded test execution. The CLI supplies its existing control transport;
 //! this module owns the order of operations and recovery deadlines.
 
-use std::ffi::{CStr, CString, OsStr};
+use super::{input, Arg, PROTOCOL};
+use serde_json::{json, Value};
+use std::ffi::{c_char, c_void, CStr, CString, OsStr};
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const USAGE: &str =
     "run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>";
+pub(super) const CLI_ARGS: &[Arg] = &[
+    Arg {
+        flag: Some("--max-offline"),
+        ..Arg::positional("max_offline", "int", false)
+    },
+    Arg {
+        flag: Some("--probe"),
+        ..Arg::positional("https_url", "string", false)
+    },
+    Arg {
+        flag: Some("--timeout"),
+        ..Arg::positional("timeout", "int", false)
+    },
+    Arg::positional("command", "string", true),
+];
 const DEFAULT_PROBE: &str = "https://www.apple.com";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunError {
@@ -56,12 +76,18 @@ impl<'a> RunOptions<'a> {
                 if command.first().is_none_or(String::is_empty) {
                     return Err(usage("请在 -- 后指定测试命令。"));
                 }
-                return Ok(Self {
+                let options = Self {
                     max_offline: max_offline.unwrap_or(Duration::from_secs(150)),
                     timeout: timeout.unwrap_or(Duration::from_secs(300)),
                     probe: probe.unwrap_or(DEFAULT_PROBE),
                     command,
-                });
+                };
+                if (options.timeout + options.max_offline).as_secs()
+                    >= crate::network_fallback::MAX_LEASE_SECONDS as u64
+                {
+                    return Err(usage("测试时限加恢复时限须小于 24 小时。"));
+                }
+                return Ok(options);
             }
             let value = args.next().ok_or_else(|| usage("命令选项缺少值。"))?;
             match flag.as_str() {
@@ -184,6 +210,255 @@ pub(crate) fn run(
         exit_code,
         warnings,
     })
+}
+
+// The Swift client performs the same signed exchange as every other ctl
+// action. A test command never gets a control descriptor or a privileged API.
+type Exchange = extern "C" fn(*const c_void, *const c_char, u32) -> *mut c_char;
+
+struct ControlBackend {
+    exchange: Exchange,
+    context: *const c_void,
+    interrupts: Interrupts,
+}
+
+impl ControlBackend {
+    fn request(&mut self, action: &str, args: Value, timeout: Duration) -> Result<Value, RunError> {
+        if timeout.is_zero() {
+            return Err(RunError {
+                exit_code: 5,
+                message: "已超过恢复时限".into(),
+            });
+        }
+        let message = json!({"v": PROTOCOL, "action": action, "args": args});
+        let message = CString::new(message.to_string()).expect("JSON escapes NUL bytes");
+        let response = (self.exchange)(
+            self.context,
+            message.as_ptr(),
+            timeout.as_millis().max(1) as u32,
+        );
+        let decoded = input(response).and_then(|text| serde_json::from_str::<Value>(text).ok());
+        // The callback returns a C strdup allocation, including on error.
+        unsafe { libc::free(response.cast()) };
+        let Some(response) = decoded else {
+            return Err(RunError {
+                exit_code: 1,
+                message: "无法读取 App 回复".into(),
+            });
+        };
+        if response["ok"].as_bool() == Some(true) && response["result"].is_object() {
+            return Ok(response["result"].clone());
+        }
+        let error = &response["error"];
+        let exit_code = match error["code"].as_str() {
+            Some("usage" | "unknown_action") => 2,
+            Some("unavailable") => 3,
+            Some("rejected") => 4,
+            Some("timeout" | "needs_human") => 5,
+            _ => 1,
+        };
+        Err(RunError {
+            exit_code,
+            message: error["message"].as_str().unwrap_or("动作失败").into(),
+        })
+    }
+
+    fn snapshot(&mut self, action: &str, path: &Path, timeout: Duration) -> Result<(), RunError> {
+        let path = path.to_str().ok_or_else(|| RunError {
+            exit_code: 1,
+            message: "配置快照路径须为 UTF-8".into(),
+        })?;
+        self.request(action, json!({"path":path,"snapshot":true}), timeout)?;
+        Ok(())
+    }
+}
+
+impl RunBackend for ControlBackend {
+    type Lease = ();
+
+    fn export_snapshot(&mut self, path: &Path) -> Result<(), RunError> {
+        let actions = self.request("actions", json!({}), CONTROL_TIMEOUT)?;
+        let supports = |id| {
+            actions["actions"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["id"].as_str() == Some(id)))
+        };
+        if !(supports("config.import") && supports("recover") && supports("run")) {
+            return Err(RunError {
+                exit_code: 1,
+                message: "请更新菜单栏 App，当前版本缺少测试回滚或恢复命令".into(),
+            });
+        }
+        self.snapshot("config.export", path, SNAPSHOT_TIMEOUT)
+    }
+
+    fn arm(&mut self, duration: Duration) -> Result<(), RunError> {
+        let deadline = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| RunError {
+                exit_code: 1,
+                message: "系统时间无效，无法登记断网兜底".into(),
+            })?
+            + duration;
+        let deadline = deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0);
+        self.request(
+            "run",
+            json!({"operation":"arm","deadline":deadline}),
+            CONTROL_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    fn run_child(&mut self, command: &[String], deadline: Instant) -> Result<i32, RunError> {
+        let mut child = Command::new(&command[0]);
+        child.args(&command[1..]);
+        // A separate process group cannot read a foreground terminal. Pipes
+        // and redirected stdin are still passed through to the test command.
+        if unsafe { libc::isatty(libc::STDIN_FILENO) } != 0 {
+            child.stdin(Stdio::null());
+        }
+        match run_command(&mut child, deadline, || self.interrupts.pending()) {
+            Ok(ChildOutcome::Exited(code)) => Ok(code),
+            Ok(ChildOutcome::Interrupted(signal)) => Err(RunError {
+                exit_code: 128 + signal,
+                message: "测试已中断".into(),
+            }),
+            Ok(ChildOutcome::TimedOut) => Err(RunError {
+                exit_code: 5,
+                message: "测试命令超过运行时限".into(),
+            }),
+            Err(error) => Err(RunError {
+                exit_code: 1,
+                message: format!("无法运行测试命令：{error}"),
+            }),
+        }
+    }
+
+    fn import_snapshot(&mut self, path: &Path, budget: Duration) -> Result<(), RunError> {
+        self.snapshot("config.import", path, budget.min(SNAPSHOT_TIMEOUT))
+    }
+
+    fn probe(&mut self, url: &str, budget: Duration) -> bool {
+        probe_https(url, budget)
+    }
+
+    fn recover(&mut self, budget: Duration) -> Result<(), RunError> {
+        self.request("recover", json!({}), budget.min(SNAPSHOT_TIMEOUT))?;
+        Ok(())
+    }
+
+    fn disarm(&mut self, (): ()) -> Result<(), RunError> {
+        self.request("run", json!({"operation":"disarm"}), CONTROL_TIMEOUT)?;
+        Ok(())
+    }
+}
+
+fn lock_run(socket: &Path) -> Result<fs::File, RunError> {
+    let unavailable = || RunError {
+        exit_code: 3,
+        message: "菜单栏 App 未运行，或控制通道不可用".into(),
+    };
+    let dir = socket.parent().ok_or_else(unavailable)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|_| unavailable())?;
+    let owner = file.metadata().map_err(|_| unavailable())?;
+    if owner.uid() != unsafe { libc::geteuid() } || owner.mode() & 0o077 != 0 {
+        return Err(unavailable());
+    }
+    // The listener locks the directory itself. A separate file serializes
+    // tests without blocking startup if the menu-bar App needs to restart.
+    let fd = unsafe {
+        libc::openat(
+            file.as_raw_fd(),
+            c"run.lock".as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600 as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        return Err(unavailable());
+    }
+    let lock = unsafe { fs::File::from_raw_fd(fd) };
+    let metadata = lock.metadata().map_err(|_| unavailable())?;
+    if !metadata.is_file()
+        || metadata.uid() != owner.uid()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(unavailable());
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(RunError {
+            exit_code: 1,
+            message: "另一个命令行测试正在执行，或无法锁定测试入口".into(),
+        });
+    }
+    Ok(lock)
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_run(
+    argv: *const c_char,
+    socket: *const c_char,
+    json_mode: u32,
+    context: *const c_void,
+    exchange: Exchange,
+) -> i32 {
+    let execute = || {
+        let args = input(argv)
+            .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+            .ok_or_else(|| RunError {
+                exit_code: 2,
+                message: "无法读取测试命令参数".into(),
+            })?;
+        let options = RunOptions::parse(&args)?;
+        let socket = input(socket).ok_or_else(|| RunError {
+            exit_code: 3,
+            message: "无法读取控制通道路径".into(),
+        })?;
+        let _lock = lock_run(Path::new(socket))?;
+        let interrupts = Interrupts::install().map_err(|error| RunError {
+            exit_code: 1,
+            message: format!("无法准备测试中断收尾：{error}"),
+        })?;
+        run(
+            &options,
+            &mut ControlBackend {
+                exchange,
+                context,
+                interrupts,
+            },
+        )
+    };
+    match execute() {
+        Ok(outcome) => {
+            for warning in outcome.warnings {
+                eprintln!("{warning}");
+            }
+            outcome.exit_code
+        }
+        Err(error) => {
+            if json_mode == 0 {
+                eprintln!("{}", error.message);
+            } else {
+                let code = match error.exit_code {
+                    2 => "usage",
+                    3 => "unavailable",
+                    4 => "rejected",
+                    5 => "timeout",
+                    _ => "failed",
+                };
+                println!(
+                    "{}",
+                    json!({"ok":false,"error":{"code":code,"message":error.message}})
+                );
+            }
+            error.exit_code
+        }
+    }
 }
 
 struct Snapshot {

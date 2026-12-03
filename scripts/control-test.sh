@@ -21,6 +21,8 @@ codesign --force --sign "$TEST_SIGN_NAME" --identifier com.example.other "$WORK/
 
 python3 - "$WORK" "${1:-}" <<'PY'
 import json
+import fcntl
+import os
 import select
 from pathlib import Path
 import signal
@@ -84,6 +86,10 @@ if sys.argv[2] == "--measure":
     sys.exit()
 
 assert ctl("status", want=3)["error"]["code"] == "unavailable"
+marker = root / "ran-child"
+assert ctl("run", "--", "/usr/bin/touch", str(marker), want=3)["error"]["code"] == "unavailable"
+assert ctl("run", "--timeout", "0", "--", "/usr/bin/true", want=2)["error"]["code"] == "usage"
+assert not marker.exists()
 assert ctl("does-not-exist", want=2)["error"]["code"] == "unknown_action"
 long_name = root / ("x" * 104)
 assert "过长" in invoke("--json", "status", want=3, path=long_name)
@@ -107,7 +113,8 @@ try:
     assert ctl("status")["connection"]["state"] == "disconnected"
     assert ctl("version")["result"]["version"] == "0.0.1"
     actions = ctl("actions")["result"]["actions"]
-    assert any(action["id"] == "watch" for action in actions)
+    action_ids = {action["id"] for action in actions}
+    assert {"watch", "run"} <= action_ids
     assert ctl("config", "import", "snapshot.json", "--snapshot")["result"]["args"] == {
         "path": str(root.resolve() / "snapshot.json"), "snapshot": True,
     }
@@ -115,7 +122,7 @@ try:
         "path": str(root.resolve() / "share.toml"), "replace_dns": True,
     }
     for action in actions:
-        if action["kind"] != "write":
+        if action["kind"] != "write" or action["id"] == "run":
             continue
         command = list(action["cli"])
         for arg in action["args"]:
@@ -138,9 +145,21 @@ try:
         assert reply["error"]["code"] == "rejected", reply
         assert json.loads(invoke("--json", "status", want=4, binary=other))["error"]["code"] == "rejected"
     for raw in ['{"v":2,"action":"status","args":{}}',
-                '{"v":1,"action":"status","args":{"extra":true}}']:
+                '{"v":1,"action":"status","args":{"extra":true}}',
+                '{"v":1,"action":"run","args":{"operation":"arm"}}',
+                '{"v":1,"action":"run","args":{"operation":"disarm","deadline":20}}',
+                '{"v":1,"action":"run","args":{"command":"ignored"}}']:
         assert json.loads(invoke(raw, role="raw"))["error"]["code"] == "usage"
     assert json.loads(invoke(role="oversized"))["error"]["code"] == "usage"
+    raw = '{"v":1,"action":"run","args":{"operation":"arm","deadline":20}}'
+    assert json.loads(invoke(raw, role="raw"))["result"] == {"operation": "arm", "deadline": 20}
+    lock = os.open(sock.parent / "run.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert "另一个" in ctl("run", "--", "/usr/bin/touch", str(marker), want=1)["error"]["message"]
+        assert not marker.exists()
+    finally:
+        os.close(lock)
 
     # A multi-write reply reaches the requested path, with private mode
     # and no clobber if the name exists or points at another file.
