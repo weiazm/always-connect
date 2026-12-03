@@ -1259,7 +1259,9 @@ pub struct Inner {
     recent_failure: Mutex<Option<DnsFailure>>,
     preferred_server: [Mutex<Option<(u64, usize, Instant)>>; 2],
     acknowledged: Mutex<HashMap<String, Acknowledged>>,
-    names: Mutex<HashMap<Ipv4Addr, Vec<String>>>,
+    // The last four names share one allocation, separated by NUL. Most
+    // addresses still have exactly one name.
+    names: Mutex<HashMap<Ipv4Addr, String>>,
     on_direct: Option<DirectHook>,
     protected_answer: RwLock<Option<ProtectedAnswerHook>>,
     /// Names that go through a proxy (§69): answered from its own range.
@@ -1304,19 +1306,27 @@ impl Inner {
             return;
         }
         let clean = trim_dots(name);
+        if clean.contains('\0') { return; }
         let mut names = self.names.lock().unwrap();
         for ip in ips {
             if names.len() >= NAME_CACHE_LIMIT && !names.contains_key(ip) {
                 names.clear();
             }
             let recent = names.entry(*ip).or_default();
-            if let Some(index) = recent.iter().position(|name| *name == clean) {
-                let name = recent.remove(index);
-                recent.push(name);
-            } else {
-                if recent.len() == 4 { recent.remove(0); }
-                recent.push(clean.clone());
+            if recent.rsplit('\0').next() == Some(clean.as_str()) { continue; }
+            let mut offset = 0;
+            let previous = recent.split_inclusive('\0').find_map(|name| {
+                let start = offset;
+                offset += name.len();
+                (name.strip_suffix('\0') == Some(clean.as_str())).then_some(start..offset)
+            });
+            if let Some(range) = previous {
+                recent.drain(range);
+            } else if recent.bytes().filter(|byte| *byte == 0).count() >= 3 {
+                recent.drain(..=recent.find('\0').expect("at least three separators"));
             }
+            if !recent.is_empty() { recent.push('\0'); }
+            recent.push_str(&clean);
         }
     }
 
@@ -1328,10 +1338,10 @@ impl Inner {
         };
         let proxy = self.proxy.read().unwrap().clone();
         let known = self.names.lock().unwrap();
-        let names = known.get(&ip).map(Vec::as_slice).unwrap_or_default();
-        let protected = rules.protects_ip(ip) || names.iter().any(|name| rules.protects_name(name));
-        let relay = proxy.as_ref().is_some_and(|proxy| proxy.takes_real_address(ip, names, &rules, protected));
-        let direct = !relay && !protected && names.iter().any(|name| rules.directs_address(name, rules.direct_name(name).is_some(), ip));
+        let mut names = known.get(&ip).into_iter().flat_map(|names| names.split('\0'));
+        let protected = rules.protects_ip(ip) || names.clone().any(|name| rules.protects_name(name));
+        let relay = proxy.as_ref().is_some_and(|proxy| proxy.takes_real_address(ip, names.clone(), &rules, protected));
+        let direct = !relay && !protected && names.any(|name| rules.directs_address(name, rules.direct_name(name).is_some(), ip));
         crate::reroute::Intent { relay, direct, protected }
     }
 
@@ -1973,7 +1983,7 @@ impl Forwarder {
         if crate::split_proxy::is_fake(ip) {
             return self.inner.proxy.read().unwrap().as_ref().and_then(|p| p.name_for(ip));
         }
-        self.inner.names.lock().unwrap().get(&ip).and_then(|recent| recent.last()).cloned()
+        self.inner.names.lock().unwrap().get(&ip).and_then(|recent| recent.rsplit('\0').next()).map(str::to_owned)
     }
 
     pub(crate) fn register_reroute(&self, has_tunnel: bool) -> crate::reroute::Registration {
@@ -2116,6 +2126,8 @@ mod tests {
         forwarder.set_proxy(Some(crate::split_proxy::Routing::new(table)));
         assert!(forwarder.inner().reroute_intent(ip).relay);
 
+        forwarder.inner().remember(&[ip], "proxied.example");
+        assert_eq!(forwarder.name_for(ip).as_deref(), Some("proxied.example"));
         for name in ["one.example", "two.example", "three.example", "four.example"] {
             forwarder.inner().remember(&[ip], name);
         }

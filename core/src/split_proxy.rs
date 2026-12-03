@@ -512,13 +512,13 @@ impl Routing {
         self.relay_connections.lock().unwrap().as_ref().map_or_else(Default::default, |snapshot| snapshot())
     }
 
-    pub(crate) fn takes_real_address(
-        &self, ip: Ipv4Addr, names: &[String], rules: &crate::dns_forwarder::SplitRules, protected: bool,
+    pub(crate) fn takes_real_address<'a>(
+        &self, ip: Ipv4Addr, mut names: impl Iterator<Item = &'a str>, rules: &crate::dns_forwarder::SplitRules, protected: bool,
     ) -> bool {
         let table = self.table();
         if table.server_addresses().contains(&ip) { return false; }
         table.route_ip(ip).is_some() || (protected && self.local_egress_active())
-            || names.iter().any(|name| table.route_target(name, &[ip], rules.direct_name(name).is_none()).is_some())
+            || names.any(|name| table.route_target(name, &[ip], rules.direct_name(name).is_none()).is_some())
     }
 
     pub fn new(table: Table) -> Arc<Routing> {
