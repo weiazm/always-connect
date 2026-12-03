@@ -180,36 +180,14 @@ enum ControlStatus {
         checking = true
         defer { checking = false }
 
-        let connected = manager.showsConnected
-        let active = manager.state != .disconnected
-        let cisco = manager.usesCisco
-        let split = manager.ownConnection
-        let proxy = manager.proxyOnlyRunning || manager.proxyOnlyWanted
-        async let local = withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let neighbors = NetworkNeighbors.notices(NetworkNeighbors.observe(
-                    oursActive: active && !cisco, ciscoTunnel: active && cisco, splitOn: split,
-                    proxyOnlyManagesDNS: proxy))
-                continuation.resume(returning: (neighbors, HomeLanCheck.run()))
-            }
-        } as ([NeighborNotice], [HomeLanCheck.Result])
-        let leak: [LeakCheckItem]? = if connected {
-            await withCheckedContinuation { continuation in
-                manager.runLeakCheck { continuation.resume(returning: $0) }
-            }
-        } else { nil }
-        let (neighbors, lan) = await local
-        let leakRows = (leak ?? []).map { item in
-            // The item id is a fixed diagnostic label. Detail is produced
-            // by network checks and can contain addresses and route names.
-            ["item": item.item, "passed": item.passed, "informational": item.informational] as [String: Any]
+        let rows: [LeakCheckItem] = await withCheckedContinuation { continuation in
+            DiagnosticCheckup.run(manager: manager) { continuation.resume(returning: $0) }
         }
-        return .success([
-            "control": ControlServer.health,
-            "neighbors": ["warnings": neighbors.filter { $0.level == .warning }.count, "notices": neighbors.count],
-            "lan": lan.map { ["reachable": $0.reachable, "via_tunnel": $0.routeInterface.hasPrefix("utun")] },
-            "leak": ["status": leak != nil ? "checked" : (connected ? "unavailable" : "disconnected"), "items": leakRows],
-        ])
+        let results = rows.map { row -> [String: Any] in
+            let id = ControlWire.owned(ac_control_checkup_id(row.id ?? "")) ?? "unknown"
+            return ["id": id, "passed": row.passed, "informational": row.informational, "warning": row.warning == true]
+        }
+        return .success(["control": ControlServer.health, "items": results])
     }
 }
 
@@ -251,3 +229,6 @@ enum ControlPrompt {
 private func ac_control_config_value(_ text: UnsafePointer<CChar>, _ key: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_control_status_label")
 private func ac_control_status_label(_ kind: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("ac_control_checkup_id")
+private func ac_control_checkup_id(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

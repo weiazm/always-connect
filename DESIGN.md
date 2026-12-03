@@ -5431,7 +5431,7 @@ Rust 记录实际发出的自定义 DNS 查询。自建连接汇总隧道、分�
 
 `scripts/alwaysconnect` 先查「应用程序」，再查本机构建，以包内协议标记识别支持命令行的 App。给可执行文件传 `ctl` 时，在构建 AppKit 界面之前进入客户端。Rust 动作表生成帮助、参数校验和机器可读动作清单。`status --json` 直接输出状态对象，其他命令的 `--json` 输出协议回执。`watch --json` 每个事件输出一行 JSON，毫秒时间为 Unix 时间。`watch` 和 `wait` 只在有订阅时监听现有状态模型，先发当前状态再发变化。等待钥匙串期间暂停登录重试计时，读完后恢复，手动停止可撤销这次登录。
 
-`status`、`watch`、`drops`、`connections`、`egress status`、`split status` 用固定字段呈现面板及设置的数据。状态、掉线和诊断包里隐去地址、账号、证书和本机线路名。需要选定线路时，`config get cisco.server` 从本机分享配置读取服务器列表。体检复用诊断页的共存检查、本地路由器及主动防漏探测，并返回控制通道状态。诊断包沿用脱敏文本，附控制通道和最近命令行修改来源。
+`status`、`watch`、`drops`、`connections`、`egress status`、`split status` 用固定字段呈现面板及设置的数据。状态、掉线和诊断包里隐去地址、账号、证书和本机线路名。需要选定线路时，`config get cisco.server` 从本机分享配置读取服务器列表。命令行与诊断页共用 §九十二 的体检。命令行返回诊断包允许的项目标识、判定和控制通道状态。诊断包沿用脱敏文本，附控制通道和最近命令行修改来源。
 
 `config get` 默认输出分享 TOML，可指定段或键，数组以从零开始的下标取值（如 `proxy.0.rules`）。本机键为 `local.connection_mode`、`local.direct_paused`、`local.proxies_paused`、`local.egress_enabled`、`local.on_demand_enabled` 和 `local.global_hotkey_enabled`。配置导出沿用分享格式，代理链接为占位模板，配置文件可包含用于分享的地址及名单。两种导出都由客户端从当前目录解析相对路径，以 0600 创建指定的文件，已存在的文件保留。退出码 0 为成功，1 为动作失败，2 为参数错误，3 为 App 或通道不可用，4 为对端校验拒绝，5 为等待超时。命令行用 `--help` 查看写法。
 

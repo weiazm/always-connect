@@ -461,6 +461,12 @@ pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_ch
 }
 
 #[no_mangle]
+pub extern "C" fn ac_control_checkup_id(id: *const c_char) -> *mut c_char {
+    let id = Value::from(input(id).unwrap_or_default());
+    output(crate::diagnostics::checkup_id(&id, &Value::Null))
+}
+
+#[no_mangle]
 pub extern "C" fn ac_control_config_value(text: *const c_char, key: *const c_char) -> *mut c_char {
     match input(text)
         .zip(input(key))
@@ -613,6 +619,19 @@ mod tests {
             false
         )
         .contains("config export <path> [--snapshot]"));
+    }
+
+    #[test]
+    fn checkup_returns_only_known_ids() {
+        let label = |id: &str| {
+            let id = CString::new(id).unwrap();
+            let result = ac_control_checkup_id(id.as_ptr());
+            let text = input(result).unwrap().to_owned();
+            crate::ffi::ac_string_free(result);
+            text
+        };
+        assert_eq!(label("dns.custom"), "dns.custom");
+        assert_eq!(label("unknown-label.example"), "unknown");
     }
 
     #[test]

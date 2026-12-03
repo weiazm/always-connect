@@ -516,7 +516,7 @@ fn checkup(data: &Value, out: &mut String) {
     }
 }
 
-fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
+pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
     const IDS: &[&str] = &[
         "connection.tunnel",
         "connection.default_route",
