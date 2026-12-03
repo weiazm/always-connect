@@ -109,7 +109,7 @@ try:
     actions = ctl("actions")["result"]["actions"]
     assert any(action["id"] == "watch" for action in actions)
     assert ctl("config", "import", "snapshot.json", "--snapshot")["result"]["args"] == {
-        "path": str(root / "snapshot.json"), "snapshot": True,
+        "path": str(root.resolve() / "snapshot.json"), "snapshot": True,
     }
     for action in actions:
         if action["kind"] != "write":

@@ -11,16 +11,18 @@ extension ActionDispatcher {
         let invalid = Reply.failure("usage", "这个设置键或值无效。")
 
         switch key {
-        case "general.drop_protection", "local.split_direct", "local.split_proxy", "local.egress_enabled":
+        case "general.drop_protection", "local.direct_paused", "local.proxies_paused",
+             "local.split_direct", "local.split_proxy", "local.egress_enabled":
             guard let on else { finish(invalid); return }
             let action: String
             switch key {
             case "general.drop_protection": action = "drop-protection.set"
-            case "local.split_direct": action = "split.direct.set"
-            case "local.split_proxy": action = "split.proxy.set"
+            case "local.direct_paused", "local.split_direct": action = "split.direct.set"
+            case "local.proxies_paused", "local.split_proxy": action = "split.proxy.set"
             default: action = "egress.set"
             }
-            dispatch(action, args: ["on": on], source: source, completion: finish)
+            let pausedKey = key == "local.direct_paused" || key == "local.proxies_paused"
+            dispatch(action, args: ["on": pausedKey ? !on : on], source: source, completion: finish)
             return
         case "cisco.selected":
             dispatch("server.switch", args: ["name": value], source: source, completion: finish)
