@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Check the feature registry against the source tree (Python 3.11+)."""
+
+import argparse
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+
+SURFACES = ("settings", "panel", "checkup", "diagnostics_bundle", "share", "uninstall")
+# Main as of the initial inventory. Historical chapters need no new entry.
+LEGACY_DESIGN_MAX = 84
+SETTINGS_MODELS = {
+    "AppSettings": "Sources/App/ProfileStore.swift",
+    "Profile": "Sources/Shared/Models.swift",
+    "ProxyRoute": "Sources/App/ProxyRoutes.swift",
+    "EgressProtection": "Sources/Shared/EgressProtection.swift",
+    "EgressProtection.Group": "Sources/Shared/EgressProtection.swift",
+    "TunnelDNSSettings": "Sources/Shared/EgressProtection.swift",
+    "DNSOverride": "Sources/Shared/EgressProtection.swift",
+    "DNSOverride.Fallback": "Sources/Shared/EgressProtection.swift",
+}
+IDENTIFIER = r"[a-z][a-z0-9_.-]*"
+SWIFT_TEXT = re.compile(r'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\\n])*"', re.S)
+SWIFT_PROPERTY = re.compile(
+    r"(?:^|(?<=;))[ \t]*"
+    r"(?P<modifiers>(?:(?:\w+(?:\(set\))?|@\w+(?:\([^\n]*?\))?)[ \t]+)*)"
+    r"(?:var|let)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b[ \t]*(?P<remainder>[^\n;{=]*)",
+    re.M,
+)
+
+
+def mask(match):
+    return re.sub(r"[^\n]", " ", match.group())
+
+
+def closing_brace(source, opening):
+    depth = 1
+    for token in re.finditer(r"[{}]", source[opening + 1:]):
+        depth += 1 if token.group() == "{" else -1
+        if depth == 0:
+            return opening + 1 + token.start()
+    raise ValueError("unbalanced Swift declaration")
+
+
+def stored_properties(source, model):
+    # Scan the declaration itself so nested types, accessor bodies and method
+    # locals cannot count as settings. Keep line breaks when masking strings.
+    source = SWIFT_TEXT.sub(mask, source)
+    for name in model.split("."):
+        declaration = re.search(rf"\bstruct\s+{name}\b[^{{}}]*\{{", source)
+        if declaration is None:
+            raise ValueError(f"Swift struct {model} not found")
+        opening = declaration.end() - 1
+        source = source[opening + 1:closing_brace(source, opening)]
+
+    properties = set()
+    position = 0
+    while position < len(source):
+        block = source.find("{", position)
+        if block < 0:
+            block = len(source)
+        for prop in SWIFT_PROPERTY.finditer(source, position, block):
+            if {"static", "class"}.intersection(prop["modifiers"].split()):
+                continue
+            # A brace immediately after the type is a computed accessor,
+            # unless it contains observers on a stored property.
+            following = source[prop.end():].lstrip()
+            has_accessor = following.startswith("{") and not re.match(
+                r"\{\s*(?:willSet|didSet)\b", following
+            )
+            if not has_accessor:
+                properties.add(prop["name"])
+        position = len(source) if block == len(source) else closing_brace(source, block) + 1
+    return properties
+
+
+def chapter_number(number):
+    if number.isascii():
+        return int(number)
+    digits = "零一二三四五六七八九"
+    units = {"十": 10, "百": 100, "千": 1000}
+    total = digit = 0
+    for character in number:
+        if character in units:
+            total += (digit or 1) * units[character]
+            digit = 0
+        else:
+            digit = digits.index(character)
+    return total + digit
+
+
+def code_ids(source, *prefixes):
+    # Inspect tokens in code, not examples in comments or inside strings.
+    lexemes = re.finditer(
+        r'//[^\n]*|/\*.*?\*/|r(?P<hash>#+)".*?"(?P=hash)'
+        r"|'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'"
+        r'|"(?:\\.|[^"\\])*"|\w+|\S', source, re.S,
+    )
+    tokens = [token.group() for token in lexemes if not token.group().startswith(("//", "/*"))]
+    return {
+        value[1:-1] for index, value in enumerate(tokens)
+        if re.fullmatch(rf'"{IDENTIFIER}"', value)
+        and any(tokens[max(0, index - len(prefix)):index] == prefix for prefix in prefixes)
+    }
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+class RegistryCheck:
+    def __init__(self, root):
+        self.root = root
+        self.errors = []
+        self.todos = 0
+
+    def read(self, path):
+        return (self.root / path).read_text(encoding="utf-8")
+
+    def reason_or_reference(self, label, value):
+        if not nonempty(value):
+            self.errors.append(f"{label}: expected a reference, none: reason, or todo: reason")
+            return None
+        value = value.strip()
+        prefix, _, reason = value.partition(":")
+        if prefix in ("none", "todo"):
+            if not nonempty(reason):
+                self.errors.append(f"{label}: {prefix}: requires a reason")
+            elif prefix == "todo":
+                self.todos += 1
+            return None
+        return value
+
+    def check_features(self, features, non_features):
+        design = self.read("DESIGN.md")
+        chapters = [
+            chapter_number(number) for number in re.findall(
+                r"^##[ \t]+([0-9]+|[零一二三四五六七八九十百千]+)、", design, re.M
+            )
+        ]
+        major_sections = {str(number) for number in chapters}
+        sections = set(major_sections)
+        sections.update(re.findall(r"^#{3,6}[ \t]+(\d+(?:\.\d+)+)\b", design, re.M))
+        mac_proof = set(re.findall(
+            r"^(?:[ \t]*[-*] \[[xX ]\] |#{2,6}[ \t]+)([A-Z]+\d+)\b",
+            self.read("docs/mac-proof-checklist.md"), re.M,
+        ))
+        field = ["id", ":"]
+        item = ["Item", ":", ":", "new", "("]
+        ids_by_surface = {
+            "checkup": (
+                code_ids(self.read("core/src/network_check.rs"), field, item)
+                | code_ids(self.read("core/src/leak_probe.rs"), field, item, ["row", "("],
+                           ["verdict", "(", "&", "mut", "out", ",", "reference", ",", "protection", ","])
+                | code_ids(self.read("Sources/App/SettingsPages.swift"), ["LeakCheckItem", "(", "id", ":"])
+            ),
+            "diagnostics_bundle": code_ids(self.read("core/src/diagnostics.rs"), field),
+        }
+        feature_ids = set()
+        references = set()
+        for feature in features:
+            feature_id = feature.get("id")
+            if not isinstance(feature_id, str) or not re.fullmatch(IDENTIFIER, feature_id):
+                self.errors.append("feature: missing or invalid id")
+                continue
+            if feature_id in feature_ids:
+                self.errors.append(f"{feature_id}: duplicate feature id")
+            feature_ids.add(feature_id)
+            if not nonempty(feature.get("title")):
+                self.errors.append(f"{feature_id}: missing title")
+            for section in self.check_list(feature, "design"):
+                if section not in sections:
+                    self.errors.append(f"{feature_id}: unknown DESIGN section {section}")
+                references.add(section.split(".")[0])
+            for surface in SURFACES:
+                label = f"{feature_id}.{surface}"
+                value = feature.get(surface)
+                entries = value if surface in ids_by_surface and isinstance(value, list) and value else [value]
+                for entry in entries:
+                    reference = self.reason_or_reference(label, entry)
+                    if reference and surface in ids_by_surface and reference not in ids_by_surface[surface]:
+                        self.errors.append(f"{label}: unknown id {reference}")
+            for path in self.check_list(feature, "tests"):
+                test = Path(path)
+                if test.is_absolute() or ".." in test.parts or not (self.root / test).is_file():
+                    self.errors.append(f"{feature_id}: test file not found: {path}")
+            proof = feature.get("mac_proof")
+            if isinstance(proof, str) and proof.startswith("none:"):
+                self.reason_or_reference(f"{feature_id}.mac_proof", proof)
+            elif not isinstance(proof, str) or proof not in mac_proof:
+                self.errors.append(f"{feature_id}.mac_proof: expected a checklist id or none: reason")
+
+        for section, reason in non_features.items():
+            if section not in major_sections or not nonempty(reason):
+                self.errors.append(f"non_features.{section}: expected a DESIGN chapter and a reason")
+            elif section in references:
+                self.errors.append(f"non_features.{section}: already referenced by a feature")
+        for number in sorted(set(chapters)):
+            if number <= LEGACY_DESIGN_MAX:
+                continue
+            section = str(number)
+            if chapters.count(number) > 1:
+                self.errors.append(f"DESIGN section {section}: duplicate chapter")
+            if section not in references and section not in non_features:
+                self.errors.append(f"DESIGN section {section}: register in a feature or non_features")
+
+    def check_list(self, feature, key):
+        values = feature.get(key)
+        if isinstance(values, list) and values and all(map(nonempty, values)):
+            return [value.strip() for value in values]
+        self.errors.append(f"{feature['id']}.{key}: expected a non-empty list of references")
+        return []
+
+    def check_settings(self, registry):
+        for model in sorted(registry.keys() - SETTINGS_MODELS.keys()):
+            self.errors.append(f"settings_fields.{model}: unknown Swift model")
+        for model, path in SETTINGS_MODELS.items():
+            fields = stored_properties(self.read(path), model)
+            recorded = registry.get(model, {})
+            if not isinstance(recorded, dict):
+                self.errors.append(f"settings_fields.{model}: expected a table")
+                continue
+            for name in sorted(fields - recorded.keys()):
+                self.errors.append(f"settings_fields.{model}.{name}: missing share decision")
+            for name in sorted(recorded.keys() - fields):
+                self.errors.append(f"settings_fields.{model}.{name}: no stored Swift property")
+            for name, value in recorded.items():
+                self.reason_or_reference(f"settings_fields.{model}.{name}", value)
+
+    def run(self):
+        registry = tomllib.loads(self.read("docs/features.toml"))
+        features = registry.get("feature")
+        non_features = registry.get("non_features")
+        settings = registry.get("settings_fields")
+        if not (isinstance(features, list) and features and all(isinstance(f, dict) for f in features)):
+            raise ValueError("expected at least one [[feature]] in docs/features.toml")
+        if not isinstance(non_features, dict) or not isinstance(settings, dict):
+            raise ValueError("expected [non_features] and [settings_fields] in docs/features.toml")
+        self.check_features(features, non_features)
+        self.check_settings(settings)
+        if self.errors:
+            for error in self.errors:
+                print(f"FAIL {error}", file=sys.stderr)
+            return 1
+        print(f"PASS feature coverage ({len(features)} features, {self.todos} pending entries)")
+        return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="check a different source tree (used by the fixture tests)")
+    try:
+        return RegistryCheck(parser.parse_args().root).run()
+    except (OSError, ValueError) as error:
+        print(f"FAIL feature coverage: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

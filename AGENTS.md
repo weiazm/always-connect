@@ -16,6 +16,7 @@ macOS 菜单栏 App：借本机 Cisco Secure Client 连公司 VPN（证书由 Ci
 scripts/build-local.sh --tests      # 只需 Command Line Tools：编 Rust + App 与后台服务两个 Swift 目标，
                                     # 组装 .local-build/AlwaysConnect.app，跑本机断言（local-checks）
 scripts/cisco-engine-test.sh        # Cisco 引擎逻辑（假 Cisco CLI，9 个场景）
+scripts/feature-coverage-check-test.sh  # 功能注册表与反例（Python 3.11+，也随本机检查和 Linux CI 运行）
 scripts/relay-test.sh               # 自建连接的证书转接（测试证书 + 要求客户端证书的模拟网关）
 cd core && cargo test               # Rust 核心
 scripts/drop-test.sh                # 真实断线测：需已连 VPN、App 在跑、用户手机批准一次
@@ -67,6 +68,9 @@ scripts/drop-test.sh                # 真实断线测：需已连 VPN、App 在�
 
 ## 硬规则（违反即返工）
 
+- **功能六面登记**：新增或改动功能时，同批更新 `docs/features.toml`，核对设置、面板、体检、诊断包、配置分享、卸载。
+  缺口登记负责补齐的工作包，其余填写实现标识或 `none: 理由`。凡是会改变用户可见行为的 `none:`
+  （如某项新设置不随配置分享），先由维护者确认。新增持久化设置时逐字段登记分享去向或理由，新增 DESIGN 章节登记到功能或 `[non_features]`。
 - **常驻逻辑用 Rust，Swift 只做界面与系统外壳**（用户约定，2026-11-06 重申："后续不要再犯，不要劣化"）：长时间运行、
   逐包/逐请求执行的逻辑（转发、分包、解析、规则匹配、DNS、编排决策，包括暂停/恢复、代次、重试、收尾核验这类状态机）写在 `core/`（Rust，经 C ABI 调用），由 cargo test 覆盖；
   Swift 只放 SwiftUI/AppKit 界面、XPC、钥匙串与 Security.framework（证书私钥签名、TLS 握手）、Network.framework/系统 API 的薄壳。
