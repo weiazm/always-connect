@@ -436,3 +436,16 @@ fallback = "proxy.dns.fallback / egress.rule.dns.fallback / tunnel_dns.dns.fallb
 [settings_fields."DNSOverride.Fallback"]
 target = "proxy.dns.fallback.target / egress.rule.dns.fallback.target / tunnel_dns.dns.fallback.target"
 server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server / tunnel_dns.dns.fallback.server"
+
+[[feature]]
+id = "cli-control"
+title = "命令行操作入口"
+design = ["89"]
+settings = "none: 默认开启，不设开关（维护者 2026-12-03 选定）"
+panel = "none: 命令行的改动经同一套动作直接反映在面板上，不另加提示"
+checkup = "todo: W1 视实现决定是否加控制通道可用的体检项"
+diagnostics_bundle = "todo: W1 记录控制通道状态与最近的命令行修改来源"
+share = "none: 命令行入口没有可分享的设置"
+uninstall = "todo: W1 删除控制套接字目录，W2 删除兜底的 launchd 任务与 root 私有副本"
+tests = ["scripts/feature-coverage-check-test.sh"]
+mac_proof = "none: 实现后由 W1、W2 登记实测条目"
