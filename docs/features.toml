@@ -23,14 +23,14 @@ mac_proof = "H1"
 [[feature]]
 id = "own-connection"
 title = "自建连接与证书转接"
-design = ["23", "26", "45"]
+design = ["23", "26", "45", "91"]
 settings = "账号页选择证书、连接页选择模式"
 panel = "连接开关、转接阶段与错误"
 checkup = "todo: 工作包 5 接上 connection.tunnel、certificate.expiry"
 diagnostics_bundle = ["connection", "certificate"]
 share = "none: 连接方式留在本机，登录证书选项绑定本机钥匙串"
 uninstall = "停止引擎与转接，清除 App 证书选择和会话状态，保留系统登录证书"
-tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh"]
+tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs"]
 mac_proof = "I1"
 
 [[feature]]
@@ -88,14 +88,14 @@ mac_proof = "L18"
 [[feature]]
 id = "egress"
 title = "出口保护"
-design = ["66", "71", "76", "77"]
-settings = "出口保护页"
+design = ["66", "71", "76", "77", "91"]
+settings = "出口保护页及检查方式"
 panel = "保护开关、状态和拦截通知"
 checkup = "todo: 工作包 5 接上 egress.state"
 diagnostics_bundle = "egress"
 share = "egress.rule"
 uninstall = "停止出口检查，清除设置和拦截记录"
-tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh"]
+tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs"]
 mac_proof = "L31"
 
 [[feature]]
@@ -114,7 +114,7 @@ mac_proof = "L43"
 [[feature]]
 id = "tunnel-dns"
 title = "自建连接 DNS 与内网域名规则"
-design = ["83", "86", "87"]
+design = ["83", "86", "87", "91"]
 settings = "连接页自建连接的 DNS 与走公司 DNS 的网站规则框"
 panel = "自建连接的自定义 DNS 故障提示（L46）"
 checkup = "todo: 工作包 5 接上 dns.custom、dns.company"

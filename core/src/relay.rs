@@ -116,6 +116,9 @@ impl Chunks {
     pub fn bytes(&self) -> usize {
         self.data.len()
     }
+    pub(crate) fn batch(&self) -> &[u8] {
+        &self.data
+    }
     pub fn to_vecs(&self) -> Vec<Vec<u8>> {
         (0..self.len()).map(|i| self.get(i).to_vec()).collect()
     }
@@ -271,7 +274,10 @@ impl AuthTrace {
     }
 
     pub fn observe(&mut self, data: &[u8], from_client: bool) {
-        let text = String::from_utf8_lossy(&data[..data.len().min(16384)]).into_owned();
+        if !from_client && (self.sent_at.is_none() || self.logged) {
+            return;
+        }
+        let text = String::from_utf8_lossy(&data[..data.len().min(16384)]);
         if from_client {
             if let Some(method) = ["POST ", "GET "].iter().find(|m| text.starts_with(**m)) {
                 self.flush();
@@ -288,9 +294,6 @@ impl AuthTrace {
             return;
         }
         let Some(sent) = self.sent_at else { return };
-        if self.logged {
-            return;
-        }
         if self.answer.is_none() {
             let status = if text.starts_with("HTTP/") {
                 text.split("\r\n").next().and_then(|l| l.split(' ').filter(|s| !s.is_empty()).nth(1)).unwrap_or("?").to_string()
@@ -299,11 +302,8 @@ impl AuthTrace {
             };
             self.answer = Some((format!("{:.1}", sent.elapsed().as_secs_f64()), status, String::new()));
         }
-        let body = {
-            let answer = self.answer.as_mut().unwrap();
-            answer.2.push_str(&text);
-            answer.2.clone()
-        };
+        let body = &mut self.answer.as_mut().unwrap().2;
+        body.push_str(&text);
         // An XML answer is logged once its form is in; anything else as
         // soon as its header is.
         let Some(header_end) = body.find("\r\n\r\n") else { return };
@@ -318,7 +318,7 @@ impl AuthTrace {
         if self.logged {
             return;
         }
-        let Some((wait, status, body)) = self.answer.clone() else { return };
+        let Some((wait, status, body)) = self.answer.take() else { return };
         self.logged = true;
         let mut form = String::new();
         if let Some(id) = attribute("id", "auth", &body) {
@@ -560,8 +560,7 @@ pub struct Stream {
     gateway: Ipv4Addr,
     interface: Option<String>,
     log: Option<Log>,
-    requests: HttpRequests,
-    auth: AuthTrace,
+    login: Option<(HttpRequests, AuthTrace)>,
     connect_requested: bool,
     response_header: Vec<u8>,
     cstp_since: Option<Instant>,
@@ -580,9 +579,8 @@ impl Stream {
             pair,
             gateway,
             interface: None,
-            auth: AuthTrace::new(pair, log.clone()),
+            login: Some((HttpRequests::default(), AuthTrace::new(pair, log.clone()))),
             log,
-            requests: HttpRequests::default(),
             connect_requested: false,
             response_header: Vec::new(),
             cstp_since: None,
@@ -634,9 +632,10 @@ impl Stream {
         if self.in_tunnel() {
             return if from_client { self.client_frames.feed(data, out) } else { self.server_frames.feed(data, out) };
         }
-        self.auth.observe(data, from_client);
+        let (requests, auth) = self.login.as_mut().expect("before CSTP");
+        auth.observe(data, from_client);
         if from_client {
-            let connect = self.requests.pass(data, out)?;
+            let connect = requests.pass(data, out)?;
             self.connect_requested = connect || self.connect_requested;
             return Ok(());
         }
@@ -654,6 +653,7 @@ impl Stream {
         let status_line = String::from_utf8_lossy(&header).split("\r\n").next().unwrap_or("").to_string();
         let ok = status_line.split(' ').filter(|s| !s.is_empty()).nth(1) == Some("200");
         if ok {
+            self.login = None;
             self.cstp_since = Some(Instant::now());
             header = self.open_datagrams(&header);
         }

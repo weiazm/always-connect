@@ -519,7 +519,7 @@ fn a_busy_server_is_refreshed_in_the_background_and_new_connections_do_not_wait(
     assert_eq!(gate.check(1, "b.a.example", "192.0.2.11", 3)["result"], "allow");
     // Only the top server (limit 1) is refreshed in the background.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while probes("www.a.example") < 3 {
+    while probes("www.a.example") < 2 {
         assert!(Instant::now() < deadline, "the busy server was not refreshed: {} probes", probes("www.a.example"));
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -527,6 +527,13 @@ fn a_busy_server_is_refreshed_in_the_background_and_new_connections_do_not_wait(
     let answered = Instant::now();
     assert_eq!(gate.check(1, "www.a.example", "192.0.2.10", 4)["result"], "allow");
     assert!(answered.elapsed() < Duration::from_millis(200), "answered from the refreshed result");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probes("www.a.example") < 3 {
+        assert!(Instant::now() < deadline, "the new connection did not schedule a refresh");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(probes("www.a.example"), 3, "background probes do not trigger more probes");
     assert_eq!(status(&ctl)["groups"][0]["unverifiedCount"].as_u64().unwrap_or(0), 0);
     // A network change forgets the results; the limit 0 stops refreshing.
     ctl.invalidate();

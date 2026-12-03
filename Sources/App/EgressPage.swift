@@ -253,7 +253,7 @@ struct EgressProtectionPage: View {
                     Text("\(m) 分钟" + (m == EgressProtection.defaultHalfLife ? "（默认）" : "")).tag(m)
                 }
             } label: {
-                settingLabel("不用后多快停", "网站不用了，热度每过这么久减半，降下来就不再提前查。")
+                settingLabel("访问热度减半", "热度高的服务器优先提前查。走 Cisco 时，有新连接才继续提前查。")
             }
             .disabled(prefetch == 0)
             Toggle(isOn: Binding(get: { config.steer ?? true }, set: { on in change { $0.steer = on } })) {

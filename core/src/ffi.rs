@@ -960,7 +960,7 @@ pub extern "C" fn ac_relay_handshake_uses_old_route(interfaces: *const c_char, g
 
 /// One read from openconnect (`from_client`) or the gateway. Returns the
 /// number of chunks to send, each as its own write (read them with
-/// ac_relay_stream_chunk before the next feed in the same direction);
+/// ac_relay_stream_batch before the next feed in the same direction);
 /// -1 = not CSTP / bad request, -2 = oversized.
 #[no_mangle]
 pub extern "C" fn ac_relay_stream_feed(s: *mut Stream, from_client: u32, data: *const u8, len: usize) -> c_int {
@@ -989,6 +989,15 @@ pub extern "C" fn ac_relay_stream_chunk(s: *const Stream, from_client: u32, inde
     let chunk = chunks.get(index);
     unsafe { *data = chunk.as_ptr() };
     chunk.len()
+}
+
+/// Borrow the previous read as one byte buffer until the next feed in this direction.
+#[no_mangle]
+pub extern "C" fn ac_relay_stream_batch(s: *const Stream, from_client: u32, data: *mut *const u8) -> usize {
+    let (Some(s), Some(data)) = (unsafe { s.as_ref() }, unsafe { data.as_mut() }) else { return 0 };
+    let bytes = s.out[usize::from(from_client == 0)].batch();
+    *data = bytes.as_ptr();
+    bytes.len()
 }
 
 /// True once the CONNECT was answered 200 (whole CSTP packets since).
