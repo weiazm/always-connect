@@ -31,6 +31,7 @@ pub mod proxy_only;
 pub mod proxy_health;
 pub mod relay;
 pub mod relay_log;
+pub mod reroute;
 pub mod route_watch;
 pub(crate) mod route_health;
 mod route_owner;

@@ -1259,7 +1259,7 @@ pub struct Inner {
     recent_failure: Mutex<Option<DnsFailure>>,
     preferred_server: [Mutex<Option<(u64, usize, Instant)>>; 2],
     acknowledged: Mutex<HashMap<String, Acknowledged>>,
-    names: Mutex<HashMap<Ipv4Addr, String>>,
+    names: Mutex<HashMap<Ipv4Addr, Vec<String>>>,
     on_direct: Option<DirectHook>,
     protected_answer: RwLock<Option<ProtectedAnswerHook>>,
     /// Names that go through a proxy (§69): answered from its own range.
@@ -1305,11 +1305,40 @@ impl Inner {
         }
         let clean = trim_dots(name);
         let mut names = self.names.lock().unwrap();
-        if names.len() > NAME_CACHE_LIMIT {
-            names.clear();
+        for ip in ips {
+            if names.len() >= NAME_CACHE_LIMIT && !names.contains_key(ip) {
+                names.clear();
+            }
+            let recent = names.entry(*ip).or_default();
+            if let Some(index) = recent.iter().position(|name| *name == clean) {
+                let name = recent.remove(index);
+                recent.push(name);
+            } else {
+                if recent.len() == 4 { recent.remove(0); }
+                recent.push(clean.clone());
+            }
         }
-        if let [ip]=ips { names.insert(*ip,clean); }
-        else { for ip in ips { names.insert(*ip,clean.clone()); } }
+    }
+
+    fn reroute_intent(&self, ip: Ipv4Addr) -> crate::reroute::Intent {
+        let rules = {
+            let settings = self.settings.read().unwrap();
+            if !settings.enabled { return Default::default(); }
+            settings.rules.clone()
+        };
+        let proxy = self.proxy.read().unwrap().clone();
+        let known = self.names.lock().unwrap();
+        let names = known.get(&ip).map(Vec::as_slice).unwrap_or_default();
+        let protected = rules.protects_ip(ip) || names.iter().any(|name| rules.protects_name(name));
+        let relay = proxy.as_ref().is_some_and(|proxy| proxy.takes_real_address(ip, names, &rules, protected));
+        let direct = !relay && !protected && names.iter().any(|name| rules.directs_address(name, rules.direct_name(name).is_some(), ip));
+        crate::reroute::Intent { relay, direct, protected }
+    }
+
+    fn reroute_tunnel(&self) -> Option<String> {
+        let settings = self.settings.read().unwrap();
+        if !settings.enabled || settings.tunnel_binding.is_none() { return None; }
+        settings.upstreams.tunnel_if.clone()
     }
 
     fn direct(&self, entry: &str, ips: &[Ipv4Addr]) {
@@ -1601,7 +1630,11 @@ impl Inner {
         if !direct.is_empty() {
             self.direct(entry.as_deref().unwrap_or(&site_name(&q.name)), &direct);
         }
-        self.remember(&addresses, &q.name);
+        if let Some(reply) = &protected_answer {
+            self.remember(&ipv4_answers(reply), &q.name);
+        } else {
+            self.remember(&addresses, &q.name);
+        }
         let bytes = if is_service(q.qtype) {
             if rules.protected.is_some() {
                 service_reply(query, answer, uses_local_dns, protected)
@@ -1775,7 +1808,10 @@ impl Forwarder {
 
     /// Proxied names (§69); None = no proxy rules.
     pub fn set_proxy(&self, routing: Option<Arc<crate::split_proxy::Routing>>) {
+        let mut settings = self.inner.settings.write().unwrap();
         *self.inner.proxy.write().unwrap() = routing;
+        self.inner.acknowledged.lock().unwrap().clear();
+        settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_rules(&self, direct: &[String]) {
@@ -1937,7 +1973,22 @@ impl Forwarder {
         if crate::split_proxy::is_fake(ip) {
             return self.inner.proxy.read().unwrap().as_ref().and_then(|p| p.name_for(ip));
         }
-        self.inner.names.lock().unwrap().get(&ip).cloned()
+        self.inner.names.lock().unwrap().get(&ip).and_then(|recent| recent.last()).cloned()
+    }
+
+    pub(crate) fn register_reroute(&self, has_tunnel: bool) -> crate::reroute::Registration {
+        let intent = Arc::downgrade(&self.inner);
+        let tunnel = intent.clone();
+        let proxy = intent.clone();
+        let relay = intent.clone();
+        crate::reroute::register(Arc::new(crate::reroute::Policy {
+            intent: Box::new(move |ip| intent.upgrade().map_or_else(Default::default, |inner| inner.reroute_intent(ip))),
+            tunnel_if: Box::new(move || has_tunnel.then(|| tunnel.upgrade()?.reroute_tunnel()).flatten()),
+            exempt_pids: Box::new(move || proxy.upgrade().and_then(|inner| inner.proxy.read().unwrap().clone())
+                .map_or_else(Vec::new, |routing| routing.local_proxy_pids())),
+            relay_connections: Box::new(move || relay.upgrade().and_then(|inner| inner.proxy.read().unwrap().clone())
+                .map_or_else(Default::default, |routing| routing.relay_connections())),
+        }))
     }
 
     /// Listens on UDP and TCP; Err when the port is taken.
@@ -2048,6 +2099,28 @@ impl Drop for Forwarder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remembered_names_keep_proxy_intent_for_a_shared_real_address() {
+        let ip = Ipv4Addr::new(192, 0, 2, 7);
+        let forwarder = Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 53,
+            Duration::from_millis(10), Vec::new(),
+            Upstreams { tunnel: Vec::new(), local: Vec::new(), physical_if: None, tunnel_if: None }, None);
+        forwarder.inner().remember(&[ip], "proxied.example");
+        forwarder.inner().remember(&[ip], "other.example");
+        assert_eq!(forwarder.name_for(ip).as_deref(), Some("other.example"));
+        assert!(!forwarder.inner().reroute_intent(ip).relay);
+
+        let table = crate::split_proxy::Table::parse(&[
+            "proxy:0 socks5 127.0.0.1 1080", "via:0:full:proxied.example",
+        ]);
+        forwarder.set_proxy(Some(crate::split_proxy::Routing::new(table)));
+        assert!(forwarder.inner().reroute_intent(ip).relay);
+
+        for name in ["one.example", "two.example", "three.example", "four.example"] {
+            forwarder.inner().remember(&[ip], name);
+        }
+        assert!(!forwarder.inner().reroute_intent(ip).relay, "four recent names per address");
+    }
     use super::*;
     use std::sync::mpsc;
     static GATEWAY_TEST_LOCK: Mutex<()> = Mutex::new(());

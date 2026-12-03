@@ -1205,6 +1205,36 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     private(set) var proxyBytes: String?
     @Published private(set) var splitWarning: String?
     @Published private(set) var dnsNotice: String?
+    @Published private(set) var routingChange: RoutingChange?
+
+    struct RoutingChange: Decodable, Equatable {
+        let at: UInt64
+        let reasons: [String]
+        let dnsFlushed: Bool
+        let connectionsChecked: Bool
+        let cut: Int
+        let failed: Int
+        let udpNotified: Int
+        let programs: [String]
+        let failedPrograms: [String]
+
+        var isWarning: Bool { failed > 0 || !dnsFlushed || !connectionsChecked }
+
+        var notice: String? {
+            let age = Date().timeIntervalSince1970 - Double(at)
+            guard (0..<60).contains(age) else { return nil }
+            if !dnsFlushed { return "DNS 缓存刷新未确认，部分网站可能仍走旧线路" }
+            if !connectionsChecked { return "未能核对旧连接，部分程序可能仍走旧线路" }
+            if failed > 0 {
+                let names = failedPrograms.isEmpty ? "相关程序" : failedPrograms.joined(separator: "、")
+                return "有 \(failed) 条旧连接未断开，可重启\(names)"
+            }
+            if cut == 0 && udpNotified > 0 { return "已通知 \(udpNotified) 条 UDP 连接切换线路" }
+            guard cut > 0 else { return nil }
+            let names = programs.isEmpty ? "" : "（\(programs.joined(separator: "、"))）"
+            return "已断开 \(cut) 条旧连接\(names)，程序可重连"
+        }
+    }
 
     private struct DNSHealth: Decodable {
         let route: String
@@ -1260,7 +1290,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     }
 
     func refreshSplitActivity(then done: (() -> Void)? = nil) {
-        guard canReadSplitActivity else {
+        guard canReadSplitActivity || (done != nil && helperAvailable && HelperInstaller.installedHelperMatchesBundle) else {
+            routingChange = nil
             splitActivity = nil; proxyBytes = nil; splitWarning = nil; dnsNotice = nil; done?(); return
         }
         // A visible panel already reads this status for its speed card.
@@ -1272,6 +1303,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         // every 3 s, the panel flickered between 后台服务未运行 and 有新版本
         // (2026-11-05). Ask only a service built from this App.
         guard !HelperInstaller.installedHelperOutdated else {
+            routingChange = nil
             splitActivity = nil; proxyBytes = nil; splitWarning = nil; dnsNotice = nil; done?(); return
         }
         let sessionStarted = connectedSince
@@ -1286,27 +1318,44 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 finished = true
                 self.splitWarning = nil
                 self.dnsNotice = nil
+                self.routingChange = nil
             }
             if HelperInstaller.installedHelperMatchesBundle {
                 proxy.getSplitStatus { text in
                     DispatchQueue.main.async {
                         defer { finish() }
-                        guard !finished, self.connectedSince == sessionStarted, self.canReadSplitActivity else { return }
+                        guard !finished, self.connectedSince == sessionStarted else { return }
                         finished = true
                         struct Status: Decodable {
-                            var splitHits: [String]; var splitAddresses: Int
-                            var splitRunning: Bool; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
+                            var splitHits: [String]?; var splitAddresses: Int?
+                            var splitRunning: Bool?; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
                             var dnsHealth: [DNSHealth]?
+                            struct Reroute: Decodable { let last: RoutingChange? }
+                            var reroute: Reroute?
                             var proxyHealth: [ProxyTraffic]?
                             struct Bytes: Codable { var direct: [UInt64]; var vpn: [UInt64]; var local: [UInt64] }
                             var proxyBytes: Bytes?
                             var proxyOnly: Bool?
                         }
                         let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
+                        let change = status?.reroute?.last
+                        let visibleChange = change?.notice == nil ? nil : change
+                        if self.routingChange != visibleChange { self.routingChange = visibleChange }
+                        guard self.canReadSplitActivity else {
+                            self.splitActivity = nil
+                            self.proxyBytes = nil
+                            self.splitWarning = nil
+                            self.dnsNotice = nil
+                            return
+                        }
                         if let rows = status?.proxyHealth, !rows.isEmpty {
                             ProxyHealth.shared.merge(rows, routes: ProfileStore.loadAppSettings().activeProxyRoutes)
                         }
-                        self.splitActivity = status?.splitRunning == true ? (status!.splitHits, status!.splitAddresses) : nil
+                        if let status, status.splitRunning == true, let hits = status.splitHits, let addresses = status.splitAddresses {
+                            self.splitActivity = (hits, addresses)
+                        } else {
+                            self.splitActivity = nil
+                        }
                         if let running = status?.proxyOnly, self.state == .disconnected,
                            self.proxyOnlyWanted, self.proxyOnlyStatusVersion == standaloneVersion {
                             if running {

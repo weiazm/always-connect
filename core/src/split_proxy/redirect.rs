@@ -4,12 +4,16 @@
 //! or the proxy-only session (Cisco off); both use these two functions, so
 //! the order of steps and the fail-closed rule are the same.
 
-use super::{Listener, Routing, Table};
+use super::{Listener, Pool, Routing, Table};
 use crate::direct_routes::{self, DirectRoutes};
 use crate::dns_forwarder::Forwarder;
 use crate::network_guard::{self, Guard};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+// Keep addresses advertised during this service's lifetime tied to their
+// names across a stop or handover. The pool itself enforces the size limit.
+static RETIRED_POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
 /// One owner's proxied sites.
 pub struct RedirectSession {
@@ -26,7 +30,7 @@ pub struct RedirectSession {
 /// reached another way. `no_routes`: tests and the session harness, answers only.
 pub fn sync(session: &mut Option<RedirectSession>, table: Table, forwarder: &Forwarder, routes: &DirectRoutes,
             guard: Option<&Guard>, no_routes: bool) -> bool {
-    sync_with_egress(session, table, forwarder, routes, guard, no_routes, None, false, Some(("", "")))
+    sync_with_egress(session, table, forwarder, routes, guard, no_routes, None, false, Some(("", "")), None)
 }
 
 /// Like `sync`, attaching an optional exit-protection gate (`egress`). When
@@ -44,6 +48,7 @@ pub fn sync_with_egress(
     egress: Option<crate::egress_control::RelayGate>,
     local_egress: bool,
     physical_path: Option<(&str, &str)>,
+    change: Option<&'static str>,
 ) -> bool {
     if table.is_empty() && !local_egress {
         stop(session, Some(forwarder), routes, guard, no_routes);
@@ -59,7 +64,15 @@ pub fn sync_with_egress(
     let hysteria_specs = table.hysteria_specs();
     match session {
         Some(s) => s.routing.set_table(table),
-        None => *session = Some(RedirectSession { routing: Routing::new(table), listener: None, loaded: None }),
+        None => {
+            let routing = Routing::new(table);
+            if !no_routes {
+                if let Some(pool) = RETIRED_POOL.lock().unwrap().take() {
+                    *routing.pool.lock().unwrap() = pool;
+                }
+            }
+            *session = Some(RedirectSession { routing, listener: None, loaded: None });
+        }
     }
     let s = session.as_mut().expect("just set");
     s.routing.set_egress(egress, local_egress);
@@ -97,6 +110,10 @@ pub fn sync_with_egress(
             None => { s.loaded = None; network_guard::log("split proxy: no network guard for the redirect"); }
         }
     }
+    if let (Some(listener), Some(change)) = (&s.listener, change) {
+        let cut = listener.reroute(&s.routing, change == crate::reroute::PROTECTION);
+        crate::reroute::note_relay_cut(cut);
+    }
     tcp.is_some() && routed == wanted && s.loaded.as_deref() == Some(text.as_str())
 }
 
@@ -124,7 +141,12 @@ pub fn stop_with_handover(session: &mut Option<RedirectSession>, forwarder: Opti
         }
         if !routes.remove_all() { network_guard::log("split proxy: loopback route removal not confirmed"); }
     }
-    if let Some(listener) = s.listener.as_mut() { listener.stop(); }
+    if let Some(listener) = s.listener.as_mut() {
+        crate::reroute::note_relay_cut(listener.stop());
+    }
+    if !no_routes {
+        *RETIRED_POOL.lock().unwrap() = Some(s.routing.retire_pool());
+    }
 }
 
 /// `networks` with each of `addresses` cut out: a network holding one is

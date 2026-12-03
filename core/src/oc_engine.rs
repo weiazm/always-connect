@@ -428,6 +428,7 @@ const TUNNEL_NEGOTIATED: &str = "tunnel negotiation accepted";
 mod cstp_dns;
 
 struct Core {
+    reroute: Option<crate::reroute::Registration>,
     /// A retry is scheduled and no attempt is running.
     respawn_waiting: bool,
     /// Bumped by RetryNow so the retired backoff timers do nothing.
@@ -594,6 +595,7 @@ impl Engine {
                 pf_error: None,
                 pf_needs_load: false,
                 forwarder: None,
+                reroute: None,
                 proxy: None,
                 physical_gateway: None,
                 local_dns: Vec::new(),
@@ -714,6 +716,9 @@ impl Engine {
         let cfg = controller.as_ref()?.allow_country(expected, group, started, country, evidence)?;
         let countries = cfg.group(group)?.expect.clone();
         c.config.egress = Some(cfg);
+        drop(controller);
+        self.shared.sync_proxy_for_change(&mut c, Some(crate::reroute::PROTECTION));
+        c.request_reroute(crate::reroute::PROTECTION);
         Some(countries)
     }
 
@@ -791,6 +796,7 @@ impl Engine {
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),
+            "reroute": crate::reroute::status_value(),
         }).to_string()
     }
 
@@ -885,6 +891,11 @@ impl Drop for Engine {
 }
 
 impl Core {
+    fn request_reroute(&self, reason: &'static str) {
+        if !self.config.no_routes && !self.config.test_active {
+            crate::reroute::request(reason);
+        }
+    }
     fn retry_now_allowed(&self) -> bool {
         self.respawn_waiting && !self.stop_requested && self.child.is_none() && !self.finished && !self.network.paused
     }
@@ -1069,13 +1080,15 @@ impl Shared {
                     }
                 }
                 Event::DirectDomains(d) => {
+                    let change = (c.config.direct_domains.as_ref() != Some(&d)).then_some(crate::reroute::RULES);
                     c.config.direct_domains = Some(d);
                     c.reset_direct_retries();
                     let rules = c.split_rules();
                     c.install_dns_rules(&rules);
                     c.split_policy.revalidate(&rules);
                     self.sync_split_routes(&mut c);
-                    self.sync_proxy(&mut c);
+                    self.sync_proxy_for_change(&mut c, change);
+                    if let Some(reason) = change { c.request_reroute(reason); }
                 }
                 Event::DropProtection(on) => self.update_drop_protection(&mut c, on),
                 Event::EgressGateLost(generation) => self.recover_lost_gate(&mut c, generation),
@@ -1095,17 +1108,23 @@ impl Shared {
                         c.split_policy.revalidate(&rules);
                         c.reset_direct_retries();
                         self.sync_split_routes(&mut c);
+                        self.sync_proxy_for_change(&mut c, Some(crate::reroute::PROTECTION));
+                        c.request_reroute(crate::reroute::PROTECTION);
                     }
                 }
                 Event::AllowNetworks(n) => {
+                    let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())
+                        .filter(|x| crate::kill_switch::is_cidr(x)).collect();
+                    let changed = c.config.allow_networks != networks;
                     c.reset_direct_retries();
-                    c.config.allow_networks = n.iter().map(|x| x.trim().to_string()).filter(|x| crate::kill_switch::is_cidr(x)).collect();
+                    c.config.allow_networks = networks;
                     self.sync_split_routes(&mut c);
                     self.route_networks_direct(&mut c);
                     if let Some((tun, gws)) = c.last_pf.clone() {
                         let allow = c.last_allow_direct_egress;
                         self.load_pf(&mut c, Some(tun), gws, allow);
                     }
+                    if changed { c.request_reroute(crate::reroute::DROP_PROTECTION); }
                 }
                 Event::DnsAnswer(answer, reply) => {
                     // Do not acknowledge cancelled-session work, even if a
@@ -1410,7 +1429,13 @@ impl Shared {
             controller.as_ref()?.steer(name, answer)
         })));
         match forwarder.start() {
-            Ok(()) => { c.forwarder = Some(forwarder); self.sync_proxy(c); }
+            Ok(()) => {
+                if !c.config.no_routes && !c.config.test_active {
+                    c.reroute = Some(forwarder.register_reroute(true));
+                }
+                c.forwarder = Some(forwarder);
+                self.sync_proxy(c);
+            }
             Err(_) => {
                 let e = "本机 53 端口被其他程序占用，暂时不能按域名分流（全部走 VPN）".to_string();
                 c.last_error = Some(e.clone());
@@ -1424,13 +1449,18 @@ impl Shared {
     /// redirect is in place: until then (or when it fails) a proxied site
     /// cannot be reached at all, never reached another way.
     fn sync_proxy(&self, c: &mut Core) {
+        self.sync_proxy_for_change(c, None);
+    }
+
+    fn sync_proxy_for_change(&self, c: &mut Core, change: Option<&'static str>) {
         let table = crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default());
         let Some(forwarder) = c.forwarder.as_ref() else { self.stop_proxy(c); return; };
         let gate = self.egress.lock().expect("egress").as_ref().map(|ctl| ctl.relay_gate());
         let path = c.physical_gateway.as_deref().filter(|_| c.proxy_routes_ready && !c.recovery_suspended())
             .map(|gateway| (c.config.physical_if.as_str(), gateway));
         let redirected = crate::split_proxy::redirect::sync_with_egress(
-            &mut c.proxy, table, forwarder, &self.proxy_routes, Some(&self.guard), c.config.no_routes, gate, false, path);
+            &mut c.proxy, table, forwarder, &self.proxy_routes, Some(&self.guard), c.config.no_routes, gate, false, path,
+            change);
         if !redirected {
             c.last_error = Some(PROXY_START_ERROR.into());
             self.report(c, PROXY_START_ERROR);
@@ -1597,6 +1627,7 @@ impl Shared {
                 self.give_back_local_network(c);
             }
         }
+        c.request_reroute(crate::reroute::DROP_PROTECTION);
     }
 
     /// Drop protection off, tunnel down (§26.19): no pf set, the saved
@@ -1844,6 +1875,7 @@ impl Shared {
         c.routed_networks.clear();
         c.network_routes_error=None;
         self.stop_proxy(c);
+        c.reroute.take();
         if let Some(f) = c.forwarder.take() {
             f.stop();
         }
@@ -2398,6 +2430,10 @@ impl Shared {
                 self.retire_datagram(c);
                 self.report(c, c.problem().unwrap_or("tunnel up"));
                 self.route_networks_direct(c);
+                c.request_reroute(crate::reroute::CONNECTION);
+                if c.protected_sites.is_some() {
+                    c.request_reroute(crate::reroute::PROTECTION);
+                }
             }
             "attempt-reconnect" => {
                 // openconnect is retrying inside the same process (§28.1).
@@ -2417,6 +2453,7 @@ impl Shared {
                 }
                 if !c.config.no_routes { self.refresh_network(c); }
                 self.report(c, "隧道断了，正在重连…");
+                c.request_reroute(crate::reroute::CONNECTION);
             }
             "reconnect" => {
                 c.tunnel_retrying = false;
@@ -2448,6 +2485,7 @@ impl Shared {
                 }
                 self.route_networks_direct(c);
                 self.report(c, "tunnel up");
+                c.request_reroute(crate::reroute::CONNECTION);
             }
             _ => {}
         }
@@ -2605,6 +2643,7 @@ impl Shared {
                     // The drop window is fail-closed again (§17.5).
                     self.load_pf(c, Some(tun), gws, false);
                 }
+                c.request_reroute(crate::reroute::CONNECTION);
                 self.respawn_after(c, delay.as_secs_f64());
                 return;
             }
@@ -2725,6 +2764,7 @@ impl Shared {
         // Disconnected means the local network works: nothing dead in front
         // of DNS or the default route (§81).
         self.check_paths(c, "断开", false);
+        c.request_reroute(crate::reroute::CONNECTION);
         c.last_pf = None;
         c.pf_needs_load = false;
         self.remove_manual_flag(c);
@@ -2828,11 +2868,13 @@ impl Shared {
                     self.load_pf(c, Some(tun), gws, false);
                 }
                 self.report(c, "正在重新确认网络；断线保护保持");
+                c.request_reroute(crate::reroute::NETWORK);
             }
             return;
         };
         if c.physical_gateway.as_ref() != Some(&gateway) || c.config.physical_if != interface {
             self.follow_network(c, &gateway, &interface, true);
+            c.request_reroute(crate::reroute::NETWORK);
             return;
         }
         let reconfirmed = self.reconfirm_tunnel(c);
@@ -2858,10 +2900,12 @@ impl Shared {
                     let allow = c.last_allow_direct_egress;
                     self.load_pf(c, Some(tun), gws, allow);
                 }
+                c.request_reroute(crate::reroute::NETWORK);
             }
         }
         if reconfirmed {
             self.report(c, c.problem().unwrap_or("网络已恢复，继续使用当前 VPN"));
+            c.request_reroute(crate::reroute::CONNECTION);
         }
     }
 

@@ -205,6 +205,7 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
             fputs("HelperDaemon: refused client from another login session\n", stderr)
             return false
         }
+        if !TestSeam.isActive { ac_reroute_enable(connection.effectiveUserIdentifier) }
         connection.exportedInterface = NSXPCInterface(with: AlwaysConnectHelperProtocol.self)
         connection.exportedObject = session
         connection.remoteObjectInterface = NSXPCInterface(
@@ -770,6 +771,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     func setDropProtection(_ on: Bool, withReply reply: @escaping (Bool) -> Void) {
         queue.async {
+            let changed = self.dropProtection != on
             let wasGated = self.dropProtection && self.egress.isActive
             self.dropProtection = on
             if !on {
@@ -793,6 +795,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                                                                  proxyOnlyActive: self.proxyOnly != nil)
                 self.reconcileProxyOnly()
             }
+            if changed && self.engine == nil { ac_reroute_drop_protection_changed() }
             reply(true)
         }
     }
@@ -937,7 +940,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     func getSplitStatus(withReply reply: @escaping (String) -> Void) {
         queue.async {
-            let status = self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON ?? "{}"
+            let status = self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON
+                ?? NetworkGuard.take(ac_reroute_status()) ?? "{}"
             guard let version = self.diagnosticsVersionField, status.last == "}" else {
                 reply(status)
                 return
@@ -962,6 +966,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func updateAllowNetworks(_ networks: [String], withReply reply: @escaping (Bool) -> Void) {
         queue.async {
             let valid = networks.map { $0.trimmingCharacters(in: .whitespaces) }.filter { isValidCIDR($0) }
+            let changed = self.allowNetworks != valid
             if NetworkGuard.shared.held?.inputs.loginPort == nil {
                 KillSwitch.shared.updateAllowNetworks(networks)
             }
@@ -970,6 +975,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 // Held with no engine (a refused login, §30.1): the new
                 // LAN gets through the held set too.
                 NetworkGuard.shared.updateHeldAllowNetworks(valid)
+                if changed { ac_reroute_drop_protection_changed() }
                 reply(true)
                 return
             }
@@ -1354,3 +1360,10 @@ private func ac_hysteria_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@
 private func ac_cisco_network_check() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_proxy_only_network_check_run")
 private func ac_proxy_only_network_check_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("ac_reroute_enable")
+private func ac_reroute_enable(_ uid: UInt32)
+@_silgen_name("ac_reroute_status")
+private func ac_reroute_status() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_reroute_drop_protection_changed")
+private func ac_reroute_drop_protection_changed()

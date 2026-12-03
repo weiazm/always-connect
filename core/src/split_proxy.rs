@@ -412,13 +412,14 @@ enum ManagedProxy {
 }
 
 /// Where the relay sends one redirected connection (§69, §71).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RouteVia {
     Proxy { server: Server, index: usize, health_key: Option<(u128, u64)> },
     /// Proxy-only mode: a protected site not matched by any proxy (§71 D2).
     Local,
 }
 
+#[derive(Clone)]
 pub(crate) struct ResolvedTarget {
     pub target: Target,
     pub via: RouteVia,
@@ -436,10 +437,22 @@ impl ResolvedTarget {
     }
 }
 
+impl Routing {
+    fn retire_pool(&self) -> Pool {
+        let mut pool = std::mem::take(&mut *self.pool.lock().unwrap());
+        for entry in pool.by_offset.values_mut() {
+            entry.pin = None;
+            entry.addresses = Vec::new();
+        }
+        pool
+    }
+}
+
 /// Shared by the DNS forwarder (answers) and the listener (connections).
 #[derive(Default)]
 pub struct Routing {
     table: RwLock<Arc<Table>>,
+    relay_connections: Mutex<Option<crate::reroute::RelayConnections>>,
     /// Runtime backends for managed Hysteria2 proxies (local SOCKS5 + remote IP).
     managed: Mutex<HashMap<usize, ManagedProxy>>,
     resolver: RwLock<Option<Resolver>>,
@@ -491,6 +504,23 @@ struct Health { key: Option<u128>, ok: Option<f64>, failed: Option<(f64, String)
 pub(crate) type Refusal = (String, String);
 
 impl Routing {
+    fn set_relay_connections(&self, connections: crate::reroute::RelayConnections) {
+        *self.relay_connections.lock().unwrap() = Some(connections);
+    }
+
+    pub(crate) fn relay_connections(&self) -> crate::reroute::RelayedSockets {
+        self.relay_connections.lock().unwrap().as_ref().map_or_else(Default::default, |snapshot| snapshot())
+    }
+
+    pub(crate) fn takes_real_address(
+        &self, ip: Ipv4Addr, names: &[String], rules: &crate::dns_forwarder::SplitRules, protected: bool,
+    ) -> bool {
+        let table = self.table();
+        if table.server_addresses().contains(&ip) { return false; }
+        table.route_ip(ip).is_some() || (protected && self.local_egress_active())
+            || names.iter().any(|name| table.route_target(name, &[ip], rules.direct_name(name).is_none()).is_some())
+    }
+
     pub fn new(table: Table) -> Arc<Routing> {
         let routing = Routing::default();
         *routing.table.write().unwrap() = Arc::new(table);
@@ -697,8 +727,12 @@ impl Routing {
     /// through the same resolver). Looked up only when such a proxy exists.
     pub(crate) fn from_local_proxy(&self, proto: Proto, port: u16) -> bool {
         if self.same_process_proxies.load(Ordering::Relaxed) { return false; }
+        self.local_proxy_pids().iter().any(|pid| owner::owns(*pid, proto, port))
+    }
+
+    pub(crate) fn local_proxy_pids(&self) -> Vec<i32> {
         let ports = self.table().local_ports();
-        if ports.is_empty() { return false; }
+        if ports.is_empty() { return Vec::new(); }
         let lookup = |ports: &[u16]| -> Vec<i32> { ports.iter().flat_map(|p| owner::listeners(*p)).collect() };
         let alive = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
         let mut cached = self.local_pids.lock().unwrap();
@@ -711,9 +745,7 @@ impl Routing {
                 || (pids.is_empty() && at.elapsed() >= Duration::from_secs(5)),
         };
         if stale { *cached = Some((Instant::now(), ports.clone(), lookup(&ports))); }
-        let pids = cached.as_ref().map(|c| c.2.clone()).unwrap_or_default();
-        drop(cached);
-        pids.iter().any(|pid| owner::owns(*pid, proto, port))
+        cached.as_ref().map(|c| c.2.clone()).unwrap_or_default()
     }
 
     /// Where a local proxy's own connection to `target` really goes: the
