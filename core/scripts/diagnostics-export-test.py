@@ -134,10 +134,13 @@ enum CiscoProfiles {
                       {"host":"egress-canary.example.com","country":"ZZ","error":"EGRESS_ERROR_CANARY"}],
           "expected":["YY"]}]}
         """#
-        let checkup = DiagnosticsExporter.Checkup(leakItems: [
-            LeakCheckItem(item: "默认路由指向隧道", passed: true, detail: "CHECKUP_DETAIL_CANARY"),
-            LeakCheckItem(item: "CHECKUP_ITEM_CANARY", passed: false, detail: "CHECKUP_DETAIL_CANARY"),
-        ], failedToRead: false, neighborWarning: true, lan: .init(routerFound: false, allReachable: true))
+        let checkup = [
+            LeakCheckItem(id: "connection.default_route", item: "默认路由指向隧道", passed: true, detail: "CHECKUP_DETAIL_CANARY"),
+            LeakCheckItem(id: "dns.custom", warning: true, item: "自定义 DNS", passed: false, detail: "CHECKUP_DETAIL_CANARY"),
+            LeakCheckItem(id: "CHECKUP_ID_CANARY", item: "CHECKUP_ITEM_CANARY", passed: false, detail: "CHECKUP_DETAIL_CANARY"),
+            LeakCheckItem(id: "connection.neighbors", warning: true, item: "其他 VPN 与代理", passed: false, detail: ""),
+            LeakCheckItem(id: "connection.lan", item: "访问本地路由器", passed: false, informational: true, detail: ""),
+        ]
 
         CiscoEngine.cliPath = CommandLine.arguments[1]
         CiscoEngine.physicalAvailability = { true }
@@ -155,7 +158,7 @@ enum CiscoProfiles {
         let deadline = Date().addingTimeInterval(10)
         while !got && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
         let timeline = engine.timelineText
-        func render(_ timeline: String, run: DiagnosticsExporter.Checkup?) -> String {
+        func render(_ timeline: String, run: [LeakCheckItem]?) -> String {
             DiagnosticsExporter.fixtureText(client, settings, profile, timeline, egressJSON, splitJSON, run)
         }
         let exported = render(timeline, run: checkup)
@@ -165,7 +168,7 @@ enum CiscoProfiles {
             "exception-canary.example.com", "proxy-canary.example.com", "PROXY_NAME_CANARY", "PROXY_USER_CANARY",
             "PROXY_ERROR_CANARY", "doh-canary.example.com", "backup-canary.example.com", "fallback-canary.example.com",
             "internal-canary.example.com", "192.0.2.171", "192.0.2.172", "DNS_NOTICE_CANARY", "DNS_ERROR_CANARY",
-            "CERTIFICATE_CANARY", "ON_DEMAND_CANARY", "CHECKUP_ITEM_CANARY", "CHECKUP_DETAIL_CANARY",
+            "CERTIFICATE_CANARY", "ON_DEMAND_CANARY", "CHECKUP_ID_CANARY", "CHECKUP_ITEM_CANARY", "CHECKUP_DETAIL_CANARY",
             "EGRESS_GROUP_CANARY", "egress-canary.example.com", "198.51.100.77", "2001:db8:9::7",
             "EGRESS_ERROR_CANARY", "ZZ", "YY", proxyKey]
         let expected = [
@@ -180,7 +183,8 @@ enum CiscoProfiles {
             "on_demand": ["按需连接：开", "规则：1 条", "按需连接已暂停：是"],
             "geodata": ["网站清单版本：20261124090120", "自动更新：关"],
             "certificate": ["已选登录证书：是", "证书有效期：7–30 天"],
-            "checkup": ["connection.default_route：通过", "unknown：失败", "connection.neighbors：留意", "connection.lan：信息"],
+            "checkup": ["connection.default_route：通过", "dns.custom：留意", "unknown：失败",
+                        "connection.neighbors：留意", "connection.lan：信息"],
             "drops": ["Cisco 引擎时间线：", "request-connect", "连接重试 2 轮，等待登录确认 1 次"],
         ]
         for (section, values) in expected.sorted(by: { $0.key < $1.key }) {
@@ -245,7 +249,7 @@ def main():
         exporter.write_text(source + '''
 extension DiagnosticsExporter {
     static func fixtureText(_ manager: HelperClient, _ settings: AppSettings, _ profile: Profile,
-                            _ timeline: String, _ egress: String, _ split: String, _ checkup: Checkup?) -> String {
+                            _ timeline: String, _ egress: String, _ split: String, _ checkup: [LeakCheckItem]?) -> String {
         let captured = snapshot(manager: manager, settings: settings, profile: profile,
             at: Date(timeIntervalSince1970: 480), timeline: timeline, egressJSON: egress, splitJSON: split,
             certificate: ["selected": true, "daysRemaining": 15, "name": settings.clientCertificate!],
