@@ -1196,6 +1196,9 @@ struct RuleExamples: View {
 
 // MARK: - Diagnostics (with the former Statistics page)
 
+@_silgen_name("ac_lan_network_check")
+private func ac_lan_network_check() -> UnsafeMutablePointer<CChar>?
+
 struct DiagnosticsPage: View {
     @ObservedObject private var manager = HelperClient.shared
     @State private var stats: (bytesIn: Int64, bytesOut: Int64, tunnelIf: String)?
@@ -1203,83 +1206,47 @@ struct DiagnosticsPage: View {
     @State private var statsRunning = false
     @State private var statsRequest = UUID()
     @State private var leakItems: [LeakCheckItem]?
-    @State private var leakMessage: String?
-    @State private var lanResult: String?
-    @State private var lanDiagnostic: DiagnosticsExporter.Checkup.LAN?
-    @State private var lanRunning = false
+    @State private var checkRows: [LeakCheckItem] = []
+    @State private var checkupMode: String?
+    @State private var pendingChecks = 0
     @State private var confirmClearDrops = false
-    @State private var neighbors: [NeighborNotice]?
-    @State private var leakRunning = false
-    /// "一键体检" was pressed while this page was open.
-    @State private var checkupRan = false
 
-    private func checkNeighbors() {
-        let manager = HelperClient.shared
-        let active = manager.state != .disconnected
-        let cisco = manager.usesCisco
-        let split = manager.ownConnection
-        let proxyOnlyManagesDNS = manager.proxyOnlyRunning || manager.proxyOnlyWanted
-        DispatchQueue.global(qos: .userInitiated).async {
-            let found = NetworkNeighbors.notices(NetworkNeighbors.observe(
-                oursActive: active && !cisco, ciscoTunnel: active && cisco, splitOn: split,
-                proxyOnlyManagesDNS: proxyOnlyManagesDNS))
-            DispatchQueue.main.async { neighbors = found }
-        }
+    private var currentMode: String {
+        if manager.proxyOnlyRunning { return "只开代理" }
+        if manager.showsConnected { return manager.usesCisco ? "Cisco" : "自建连接" }
+        if manager.state != .disconnected { return "连接中" }
+        return "未连接"
     }
 
     var body: some View {
         Form {
-            // One click checks everything that can be checked here (§69.14,
-            // was three buttons in three places).
             Section {
-                checkRow("其他 VPN 与代理", symbol: "rectangle.connected.to.line.below", color: .purple,
-                         state: neighbors == nil ? .running : (neighbors!.contains { $0.level == .warning } ? .warning : .passed)) {
-                    if let neighbors {
-                        if neighbors.isEmpty {
-                            Text("没有发现").font(.caption).foregroundStyle(.secondary)
-                        }
-                        ForEach(neighbors, id: \.text) { notice in
-                            Text(notice.text).font(.caption)
-                                .foregroundStyle(notice.level == .warning ? Color.orange : Color.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                checkRow("泄漏自检", symbol: "drop.fill", color: .blue, state: leakState) {
-                    if let leakMessage {
-                        Text(leakMessage).font(.caption).foregroundStyle(manager.showsConnected ? Color.red : Color.secondary)
-                    }
-                    ForEach(leakItems ?? [], id: \.item) { item in
-                        Label {
-                            Text("\(item.item)：\(item.detail)").font(.caption)
-                        } icon: {
-                            Image(systemName: item.informational ? "info.circle"
-                                  : (item.passed ? "checkmark.circle.fill" : "xmark.circle.fill"))
-                                .foregroundStyle(item.informational ? Color.secondary
-                                                 : (item.passed ? Color.green : Color.red))
-                        }
-                    }
-                }
-                checkRow("访问本地路由器", symbol: "wifi.router.fill", color: SettingsTone.direct,
-                         state: lanRunning ? .running : (lanResult == nil ? .idle : .done)) {
-                    if let lanResult {
-                        Text(lanResult).font(.caption).textSelection(.enabled)
-                    }
+                if pendingChecks > 0 {
+                    Text("正在检查当前网络和配置…").foregroundStyle(.secondary)
+                } else if let leakItems {
+                    Text(checkSummary(leakItems)).foregroundStyle(.secondary)
                 }
             } header: {
-                PageHeader(symbol: "stethoscope", color: SettingsTone.diagnostics, title: "诊断",
-                         status: dropLine, dot: lastDropColor) {
-                    Button(checking ? "正在体检…" : "一键体检") { runCheckup() }
+                PageHeader(symbol: "stethoscope", color: SettingsTone.diagnostics,
+                           title: checkupMode.map { "诊断 · \($0)" } ?? "诊断",
+                           status: dropLine, dot: lastDropColor) {
+                    Button(pendingChecks > 0 ? "正在体检…" : "一键体检") { runCheckup() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(checking)
+                        .disabled(pendingChecks > 0)
                 }
-            } footer: {
-                Footnote("Clash、sing-box 等只开系统代理时可以和 Cisco 共存，开 TUN/增强模式会抢网络。连着 Cisco 却打不开家里的设备时，把体检结果截图发给维护者。")
             }
-            .onAppear { checkNeighbors() }
-            // Our own tunnel and DNS forwarder must never read as someone
-            // else's: look again when the session's state changes.
-            .onChange(of: HelperClient.shared.state) { _ in checkNeighbors() }
+            ForEach(CheckGroup.allCases, id: \.self) { group in
+                let rows = (leakItems ?? []).filter { group.contains($0) }
+                if !rows.isEmpty {
+                    Section {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                            checkRow(row, group: group)
+                        }
+                    } header: {
+                        Text(group.rawValue)
+                    }
+                }
+            }
 
             Section("本次连接") {
                 LabeledContent("状态") { Text(manager.stateLine).foregroundStyle(manager.gatewayTrustFailed ? Color.red : Color.secondary) }
@@ -1370,13 +1337,7 @@ struct DiagnosticsPage: View {
             Section {
                 LabeledContent {
                     Button("导出…") {
-                        let result = checkupRan ? DiagnosticsExporter.Checkup(
-                            leakItems: leakItems ?? [],
-                            failedToRead: (manager.showsConnected || manager.proxyOnlyRunning) && !leakRunning && leakMessage != nil,
-                            neighborWarning: neighbors?.contains { $0.level == .warning },
-                            lan: lanDiagnostic
-                        ) : nil
-                        DiagnosticsExporter.export(manager: manager, checkup: result)
+                        DiagnosticsExporter.export(manager: manager, checkup: leakItems)
                     }
                 } label: {
                     IconLabel(title: "诊断包", subtitle: "状态与体检结果，不含密码、账号和地址", symbol: "archivebox.fill", color: SettingsTone.neutral)
@@ -1385,47 +1346,64 @@ struct DiagnosticsPage: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: refreshStats)
-        .onChange(of: manager.showsConnected) { _ in
-            refreshStats()
+        .onChange(of: manager.showsConnected) { _ in refreshStats() }
+        .onChange(of: currentMode) { _ in
             leakItems = nil
-            leakMessage = nil
+            checkRows = []
+            checkupMode = nil
         }
     }
 
-    private enum CheckState { case idle, running, passed, warning, failed, done }
+    private enum CheckGroup: String, CaseIterable {
+        case connection = "连接与防漏"
+        case split = "分流与代理"
+        case egress = "出口保护"
+        case dns = "DNS"
+        case system = "后台服务与版本"
 
-    /// Only while a check the user started still runs (the automatic look
-    /// for other VPNs on opening the page is not one).
-    private var checking: Bool { lanRunning || leakRunning || (checkupRan && neighbors == nil) }
-
-    private var leakState: CheckState {
-        if leakRunning { return .running }
-        if let items = leakItems {
-            return items.contains { !$0.passed && !$0.informational } ? .failed : .passed
-        }
-        if leakMessage != nil { return checkupRan && !manager.showsConnected ? .idle : .failed }
-        return .idle
-    }
-
-    /// One check: its name and result on the first line, details under it.
-    private func checkRow<Details: View>(_ title: String, symbol: String, color: Color, state: CheckState,
-                                         @ViewBuilder details: () -> Details) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                IconTile(symbol: symbol, color: color)
-                Text(title)
-                Spacer()
-                switch state {
-                case .running: ProgressView().controlSize(.small)
-                case .passed: Label("正常", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.callout)
-                case .warning: Label("留意", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
-                case .failed: Label("有问题", systemImage: "xmark.circle.fill").foregroundStyle(.red).font(.callout)
-                case .done: Label("已完成", systemImage: "checkmark.circle").foregroundStyle(.secondary).font(.callout)
-                case .idle: Text("未检查").foregroundStyle(.tertiary).font(.callout)
-                }
+        func contains(_ row: LeakCheckItem) -> Bool {
+            switch row.id?.split(separator: ".").first {
+            case "split", "proxy": return self == .split
+            case "egress": return self == .egress
+            case "dns": return self == .dns
+            case "helper", "certificate", "geodata": return self == .system
+            default: return self == .connection
             }
-            VStack(alignment: .leading, spacing: 3) { details() }
-                .padding(.leading, 32)
+        }
+
+        var symbol: String {
+            switch self {
+            case .connection: return "network"
+            case .split: return "arrow.triangle.branch"
+            case .egress: return "shield"
+            case .dns: return "server.rack"
+            case .system: return "gearshape"
+            }
+        }
+    }
+
+    private func checkSummary(_ rows: [LeakCheckItem]) -> String {
+        let passed = rows.filter { $0.passed && !$0.informational }.count
+        let needsAttention = rows.filter { !$0.passed && !$0.informational }.count
+        let informational = rows.filter(\.informational).count
+        return "\(passed) 项通过 · \(needsAttention) 项需留意 · \(informational) 项仅供参考"
+    }
+
+    private func checkRow(_ row: LeakCheckItem, group: CheckGroup) -> some View {
+        let result: (String, String, Color) =
+            if row.informational { ("信息", "info.circle", .secondary) }
+            else if row.warning == true { ("留意", "exclamationmark.triangle.fill", .orange) }
+            else if row.passed { ("通过", "checkmark.circle.fill", .green) }
+            else { ("有问题", "xmark.circle.fill", .red) }
+        return HStack(alignment: .top, spacing: 10) {
+            IconTile(symbol: group.symbol, color: SettingsTone.diagnostics)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.item)
+                Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Label(result.0, systemImage: result.1).font(.callout).foregroundStyle(result.2)
         }
     }
 
@@ -1440,16 +1418,97 @@ struct DiagnosticsPage: View {
     }
 
     private func runCheckup() {
-        checkupRan = true
-        neighbors = nil
-        checkNeighbors()
-        runLanCheck()
-        if manager.showsConnected {
-            runLeakCheck()
-        } else {
-            leakItems = nil
-            leakMessage = "没连 Cisco，连上后再查"
+        let mode = currentMode
+        let vpn = manager.showsConnected
+        let cisco = manager.usesCisco
+        let proxyOnly = manager.proxyOnlyRunning
+        let split = manager.ownConnection
+        let settings = ProfileStore.loadAppSettings()
+        let needsHelper = vpn || proxyOnly || manager.networkHeld
+        checkupMode = mode
+        leakItems = nil
+        checkRows = []
+        pendingChecks = needsHelper ? 3 : 2
+        func finish(_ rows: [LeakCheckItem]) {
+            if checkupMode == mode && currentMode == mode { checkRows.append(contentsOf: rows) }
+            pendingChecks -= 1
+            if pendingChecks == 0 && checkupMode == mode && currentMode == mode {
+                leakItems = checkRows.sorted { ($0.id ?? "", $0.item) < ($1.id ?? "", $1.item) }
+                checkRows = []
+            }
         }
+
+        let geo = GeoUpdater.shared
+        geo.reload()
+        let listAvailable = geo.version != nil
+        let lastListCheck = geo.lastSuccess
+        DispatchQueue.global(qos: .utility).async {
+            let rows = Self.localCheckup(certChoice: settings.clientCertificate, cisco: cisco,
+                                         listAvailable: listAvailable, lastListCheck: lastListCheck,
+                                         autoUpdate: settings.isSiteListsAutoUpdateOn)
+            DispatchQueue.main.async { finish(rows) }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            var observation = NetworkNeighbors.observe(oursActive: vpn && !cisco, ciscoTunnel: vpn && cisco,
+                                                       splitOn: split, proxyOnlyManagesDNS: proxyOnly)
+            // Only the protocol is needed in a shareable result.
+            observation.systemProxy = observation.systemProxy?.split(separator: " ").first.map(String.init)
+            let notices = NetworkNeighbors.notices(observation)
+            let other = LeakCheckItem(id: "connection.neighbors", warning: notices.contains { $0.level == .warning },
+                                      item: "其他 VPN 与代理", passed: notices.isEmpty,
+                                      informational: !notices.isEmpty && notices.allSatisfy { $0.level == .info },
+                                      detail: notices.isEmpty ? "没有发现已知冲突" : notices.map(\.text).joined(separator: "\n"))
+            var rows = [other]
+            if let raw = ac_lan_network_check() {
+                defer { ac_string_free(raw) }
+                if let row = try? JSONDecoder().decode(LeakCheckItem.self, from: Data(String(cString: raw).utf8)) {
+                    rows.append(row)
+                }
+            }
+            if !needsHelper {
+                rows.append(LeakCheckItem(id: "connection.tunnel", item: "VPN 与分流代理", passed: false,
+                                          informational: true, detail: "当前无活动连接，已检查本机网络和配置"))
+            }
+            let result = rows
+            DispatchQueue.main.async { finish(result) }
+        }
+        if needsHelper {
+            manager.runLeakCheck { items in
+                if let items, !items.isEmpty, items.allSatisfy({ $0.id != nil }) {
+                    finish(items)
+                } else {
+                    finish([LeakCheckItem(id: "checkup.service", item: "线路体检", passed: false,
+                                          detail: "后台服务未返回新版体检结果，请在「通用」确认后台服务状态")])
+                }
+            }
+        }
+    }
+
+    private static func localCheckup(certChoice: String?, cisco: Bool, listAvailable: Bool,
+                                     lastListCheck: Date?, autoUpdate: Bool) -> [LeakCheckItem] {
+        let installed = FileManager.default.isExecutableFile(atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper")
+        let same = installed && HelperInstaller.installedHelperMatchesBundle
+        let helper = LeakCheckItem(id: "helper.version", warning: installed && !same, item: "后台服务版本", passed: same,
+                                   detail: same ? "与 App 版本一致" : (installed ? "与 App 版本不一致" : "后台服务未安装"))
+        let stale = autoUpdate && (lastListCheck.map { Date().timeIntervalSince($0) > 14 * GeoUpdater.dayInterval } ?? true)
+        let list = LeakCheckItem(id: "geodata.version", warning: !listAvailable || stale, item: "网站清单",
+                                 passed: listAvailable && !stale,
+                                 detail: !listAvailable ? "本机缺少网站清单" : (stale ? "自动更新已开启，近 14 天未确认清单更新状态" : "本机已下载网站清单"))
+        let cert: LeakCheckItem
+        if cisco || certChoice == "none" {
+            cert = LeakCheckItem(id: "certificate.expiry", item: "登录证书", passed: false, informational: true,
+                                 detail: cisco ? "登录证书由 Cisco 管理" : "自建连接未选用登录证书")
+        } else if let expiry = CertificateRelay.selectedIdentity(digest: certChoice)?.expires {
+            let remaining = expiry.timeIntervalSinceNow
+            let days = max(1, Int(ceil(remaining / 86_400)))
+            let soon = remaining <= 30 * 86_400
+            cert = LeakCheckItem(id: "certificate.expiry", warning: remaining > 0 && soon, item: "登录证书",
+                                 passed: !soon, detail: remaining > 0 ? "约 \(days) 天后到期" : "已过期")
+        } else {
+            cert = LeakCheckItem(id: "certificate.expiry", warning: true, item: "登录证书", passed: false,
+                                 detail: "未读到自建连接登录证书的有效期")
+        }
+        return [helper, list, cert]
     }
 
     private func dropOutcomeColor(_ outcome: DropRecord.Outcome) -> Color {
@@ -1475,37 +1534,6 @@ struct DiagnosticsPage: View {
             } else {
                 statsMessage = manager.usesCisco ? "未读到 Cisco 流量，请刷新重试"
                     : "未读到隧道流量，请检查后台服务"
-            }
-        }
-    }
-
-    private func runLeakCheck() {
-        leakMessage = nil
-        leakItems = nil
-        leakRunning = true
-        HelperClient.shared.runLeakCheck { items in
-            leakRunning = false
-            if let items {
-                leakItems = items
-            } else {
-                leakMessage = "后台服务未回应（版本过旧或未运行）"
-            }
-        }
-    }
-
-    private func runLanCheck() {
-        lanRunning = true
-        lanResult = nil
-        lanDiagnostic = nil
-        DispatchQueue.global().async {
-            let results = HomeLanCheck.run()
-            let text = HomeLanCheck.describe(results)
-            let diagnostic = DiagnosticsExporter.Checkup.LAN(
-                routerFound: !results.isEmpty, allReachable: results.allSatisfy(\.reachable))
-            DispatchQueue.main.async {
-                lanResult = text
-                lanDiagnostic = diagnostic
-                lanRunning = false
             }
         }
     }

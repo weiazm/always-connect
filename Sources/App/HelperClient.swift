@@ -2723,13 +2723,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             self?.endReadOnlyConnection()
             completion(result)
         }
+        var finished = false
+        // Start the fallback even when the XPC proxy cannot be created.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            if !finished { finished = true; done(nil) }
+        }
         ensureConnection { proxy in
-            var finished = false
-            // Read-only checks (≤2 s) plus the active probes run in parallel
-            // (§63); an older service still answers well within this limit.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-                if !finished { finished = true; done(nil) }
-            }
             proxy.runLeakCheck { json in
                 DispatchQueue.main.async {
                     if !finished {

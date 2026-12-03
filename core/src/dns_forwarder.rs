@@ -951,6 +951,18 @@ fn tunnel_dns_query(endpoint: &crate::rule_dns::Endpoint, query: &[u8], binding:
         }),
     }
 }
+// A single absolute deadline, including retries and proxy bootstrap.
+fn check_bound_dns(query: &[u8], servers: &[String], binding: &InterfaceBinding,
+                   port: u16, deadline: Instant) -> Option<Vec<u8>> {
+    servers.iter().find_map(|server| {
+        let quick = deadline.min(Instant::now() + Duration::from_millis(200));
+        udp_exchange_until(query, server, port, Some(binding), quick)
+            .filter(|answer| !is_truncated(answer))
+            .or_else(|| tcp_exchange_until(query, server, port, Some(binding), deadline))
+            .filter(|answer| matches!(answer[3] & 0xf, 0 | 3))
+    })
+}
+
 fn strict_answer_addresses(answer: &[u8], query: &[u8]) -> Option<Vec<Ipv4Addr>> {
     let (_,end)=read_labels(query,12)?;
     let mut question=query.get(..end+4)?.to_vec(); question[6..12].fill(0);
@@ -1363,7 +1375,7 @@ impl Inner {
         self.resolve_with(&query, None, true).map(|answer| ipv4_answers(&answer)).unwrap_or_default()
     }
 
-    fn current(&self, epoch: u64, session: Option<&AtomicBool>) -> bool {
+    pub(crate) fn current(&self, epoch: u64, session: Option<&AtomicBool>) -> bool {
         let settings = self.settings.read().unwrap();
         settings.enabled && settings.epoch == epoch && session.is_none_or(|live| live.load(Ordering::Acquire))
     }
@@ -1820,6 +1832,101 @@ impl Forwarder {
         (InterfaceBinding::new(name).as_ref() == Some(binding)).then(|| name.clone())
     }
 
+    /// Capture the live binding and policies on demand. The resulting jobs
+    /// never enter the normal resolver, install routes, or record DNS health.
+    pub(crate) fn dns_check_jobs(&self, own_tunnel: bool) -> Vec<crate::network_check::DnsJob> {
+        use crate::network_check::{dns_job, DnsJob, Item};
+        let (epoch, rules, upstreams, physical, tunnel, domains) = {
+            let settings = self.inner.settings.read().unwrap();
+            if !settings.enabled { return Vec::new(); }
+            (settings.epoch, settings.rules.clone(), settings.upstreams.clone(), settings.physical_binding.clone(),
+                settings.tunnel_binding.clone(), settings.tunnel_domains.clone())
+        };
+        let port = self.inner.upstream_port;
+        let mut jobs = Vec::<DnsJob>::new();
+        if own_tunnel {
+            let tunnel_job = |name, policy| {
+                let inner = self.inner.clone();
+                let tunnel = tunnel.clone();
+                let servers = upstreams.tunnel.clone();
+                let upstream_is_physical = upstreams.tunnel_if == upstreams.physical_if;
+                // Probe sockets close when the check ends. Live DoH reuse and
+                // its generation remain owned by the normal query path.
+                let https = crate::rule_dns::HttpsPool::default();
+                https.reset(epoch);
+                dns_job(name, policy, epoch, move |endpoint, query, deadline| {
+                    if !inner.current(epoch, None) || upstream_is_physical { return None; }
+                    tunnel_dns_query(endpoint, query, tunnel.as_ref()?, &servers, port, deadline, &https, epoch).ok()
+                })
+            };
+            if let Some(policy) = &rules.tunnel_policy {
+                jobs.push(tunnel_job("自建连接".to_owned(), policy.clone()));
+            }
+            if let Some(sites) = &rules.protected {
+                jobs.extend(sites.dns_policies().map(|(index, policy)|
+                    tunnel_job(format!("出口保护规则 {}", index + 1), policy)));
+            }
+            if let Some(company) = &rules.company_rules {
+                let inner = self.inner.clone();
+                let status = company.status;
+                // Suffix and exact-name rules have known matching names.
+                // Regex and site-list matching use the same live matcher.
+                let selected = rules.uses_company_dns("checkup", &domains)
+                    && company.matcher.suffixes.iter().chain(&company.matcher.fulls)
+                        .all(|name| rules.uses_company_dns(name, &domains));
+                let binding = tunnel.clone().filter(|_| upstreams.tunnel_if != upstreams.physical_if);
+                let servers = upstreams.tunnel.clone();
+                jobs.push(Box::new(move || {
+                    let Some(query) = crate::network_check::dns_test_query() else {
+                        return Item::new("dns.company", "走公司 DNS 的网站", false, "未能准备 DNS 探测").info();
+                    };
+                    let reachable = binding.as_ref().is_some_and(|binding| inner.current(epoch, None)
+                        && check_bound_dns(&query, &servers, binding, port, Instant::now() + Duration::from_millis(800)).is_some());
+                    let name = "走公司 DNS 的网站";
+                    if !selected {
+                        Item::new("dns.company", name, false, "本机规则的 DNS 路径未通过核对")
+                    } else if !reachable {
+                        Item::new("dns.company", name, false, "规则已加载，公司 DNS 未在隧道内应答")
+                    } else if status.site_lists_pending {
+                        Item::new("dns.company", name, false, "公司 DNS 经隧道应答，网站清单就绪后恢复分流").warn()
+                    } else {
+                        Item::new("dns.company", name, true, format!("已加载 {} 条规则，公司 DNS 经隧道应答", status.rule_count))
+                    }
+                }));
+            }
+        }
+        if let Some(proxy) = self.inner.proxy.read().unwrap().clone() {
+            jobs.extend(proxy.table().dns_policies().map(|(index, policy)| {
+                let inner = self.inner.clone();
+                let proxy = proxy.clone();
+                let upstreams = upstreams.clone();
+                let rules = rules.clone();
+                let physical = physical.clone();
+                let tunnel = tunnel.clone();
+                let live_policy = policy.clone();
+                dns_job(format!("分流代理 {}", index + 1), policy, epoch, move |endpoint, query, deadline| {
+                    if !inner.current(epoch, None) { return None; }
+                    proxy.query_dns_resolving(index, &live_policy, endpoint, query, deadline, |host| {
+                        let bootstrap = address_query(host)?;
+                        let local = rules.is_direct_server(host)
+                            || (rules.direct_name(host).is_some() && !rules.protects_name(host) && !rules.has_ip_exceptions());
+                        let (servers, binding) = if local {
+                            (&upstreams.local, physical.as_ref()?)
+                        } else {
+                            (&upstreams.tunnel, tunnel.as_ref()?)
+                        };
+                        let answer = check_bound_dns(&bootstrap, servers, binding, port, deadline)?;
+                        let table = proxy.table();
+                        answer_addresses(&answer, &bootstrap)?.into_iter()
+                            .find(|ip| crate::direct_routes::ordinary_unicast(*ip) && !crate::split_proxy::is_fake(*ip)
+                                && table.route_ip(*ip).is_none()).map(|ip| ip.to_string())
+                    }).ok()
+                })
+            }));
+        }
+        jobs
+    }
+
     pub fn epoch(&self) -> u64 { self.inner.settings.read().unwrap().epoch }
 
     pub fn is_current(&self, epoch: u64) -> bool {
@@ -1947,6 +2054,52 @@ mod tests {
 
     fn loopback_interface() -> &'static str {
         if cfg!(target_os = "macos") { "lo0" } else { "lo" }
+    }
+
+    #[test]
+    fn checkup_queries_the_configured_proxy_without_allocating_a_site_address() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        proxy.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            let limit = Instant::now() + Duration::from_secs(2);
+            let mut stream = loop {
+                match proxy.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < limit =>
+                        std::thread::sleep(Duration::from_millis(1)),
+                    Err(error) => panic!("missing proxy handshake: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            let mut connect = [0; 10];
+            stream.read_exact(&mut connect).unwrap();
+            assert_eq!(connect, [5, 1, 0, 1, 203, 0, 113, 53, 0, 53]);
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let query = read_framed(&mut stream).unwrap();
+            assert_eq!(question(&query).unwrap().name, "example.com");
+            write_framed(&mut stream, &answer(&query, [192, 0, 2, 62], false)).unwrap();
+        });
+        let rules = [
+            format!("proxy:0 socks5 127.0.0.1 {port}"),
+            r#"proxydns:0 {"primary":"203.0.113.53"}"#.into(),
+            "via:0:full:site.example".into(),
+        ];
+        let proxy = crate::split_proxy::Routing::new(crate::split_proxy::Table::parse(&rules));
+        let forwarder = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_millis(700),
+                                      vec![], Upstreams { tunnel: vec![], local: vec![], physical_if: None, tunnel_if: None }, None);
+        forwarder.set_proxy(Some(proxy.clone()));
+        let rows = crate::network_check::run_dns(forwarder.dns_check_jobs(false));
+        worker.join().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "dns.custom");
+        assert!(rows[0].passed);
+        assert!(!proxy.knows("example.com"));
     }
 
     #[test]

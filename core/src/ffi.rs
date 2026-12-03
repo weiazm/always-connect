@@ -2083,6 +2083,42 @@ pub extern "C" fn ac_oc_network_changed(engine: *const crate::oc_engine::Engine)
 
 /// Existing leak-check RPC uses this read-only Rust implementation.
 #[no_mangle]
+pub extern "C" fn ac_lan_network_check() -> *mut c_char {
+    owned(serde_json::to_string(&crate::network_check::run_lan()).unwrap_or_default())
+}
+
+#[no_mangle]
+pub extern "C" fn ac_cisco_network_check() -> *mut c_char {
+    let guard = crate::network_guard::shared();
+    let snapshot = || guard.as_ref().and_then(|g| g.held())
+        .filter(|(holder, _)| holder == crate::network_guard::CISCO_HOLDER);
+    let before = snapshot();
+    let expected = before.as_ref().map(|(_, i)| crate::network_check::cisco_expected(i)).unwrap_or_default();
+    let mut rows = crate::network_check::run_cisco(&expected);
+    if before != snapshot() { rows = crate::network_check::changed(); }
+    owned(serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into()))
+}
+
+pub struct ProxyCheckJob(Box<dyn FnOnce() -> Vec<crate::network_check::Item> + Send>);
+
+/// Take a snapshot on the session queue. The job owns everything required to
+/// run after the proxy-only handle has been stopped or released.
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_network_check_job(handle: *const ProxyOnlyHandle) -> *mut ProxyCheckJob {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return std::ptr::null_mut(); };
+    let job = handle.0.lock().unwrap().network_check_job();
+    Box::into_raw(Box::new(ProxyCheckJob(Box::new(job))))
+}
+
+/// Consumes the job; call exactly once, on the background queue.
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *mut c_char {
+    if job.is_null() { return std::ptr::null_mut(); }
+    let job = unsafe { Box::from_raw(job) };
+    owned(serde_json::to_string(&(job.0)()).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
 pub extern "C" fn ac_oc_network_check(engine: *const crate::oc_engine::Engine) -> *mut c_char {
     let Some(engine) = (unsafe { engine.as_ref() }) else { return std::ptr::null_mut() };
     CString::new(engine.run_network_check()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())

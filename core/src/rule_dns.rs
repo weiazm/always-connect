@@ -295,6 +295,11 @@ impl Config {
 }
 
 impl Policy {
+    pub(crate) fn check_endpoints(&self, epoch: u64) -> (&Endpoint, Option<&Endpoint>, bool) {
+        let using_backup = self.health(epoch).using == Peer::Backup;
+        (&self.primary, self.backup.as_ref(), using_backup)
+    }
+
     pub(crate) fn plain_servers(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
         let fallback = match &self.fallback {
             Some(FallbackTarget::Custom(endpoint)) => Some(endpoint),

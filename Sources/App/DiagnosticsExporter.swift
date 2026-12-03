@@ -7,34 +7,7 @@ import UniformTypeIdentifiers
 /// Both export buttons collect the same on-demand snapshot. Only the
 /// diagnostics page has results from a check the user already ran.
 enum DiagnosticsExporter {
-    struct Checkup {
-        var leakItems: [LeakCheckItem]
-        var failedToRead: Bool
-        var neighborWarning: Bool?
-        var lan: LAN?
-
-        struct LAN {
-            var routerFound: Bool
-            var allReachable: Bool
-        }
-
-        var rows: [[String: Any]] {
-            // The encoded input may include local display text. Rust only
-            // exports recognized identifiers and the structured verdict.
-            var rows = (try? JSONEncoder().encode(leakItems))
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
-            if failedToRead { rows.append(["id": "checkup.service", "passed": false]) }
-            if let neighborWarning {
-                rows.append(["id": "connection.neighbors", "passed": !neighborWarning, "warning": neighborWarning])
-            }
-            if let lan {
-                rows.append(["id": "connection.lan", "passed": lan.allReachable, "informational": !lan.routerFound])
-            }
-            return rows
-        }
-    }
-
-    static func export(manager: HelperClient, checkup: Checkup? = nil) {
+    static func export(manager: HelperClient, checkup: [LeakCheckItem]? = nil) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = diagnosticsFileName()
         panel.allowedContentTypes = [.plainText]
@@ -91,7 +64,7 @@ enum DiagnosticsExporter {
 
     private static func snapshot(
         manager: HelperClient, settings: AppSettings, profile: Profile, at: Date,
-        timeline: String, egressJSON: String?, splitJSON: String?, certificate: [String: Any], checkup: Checkup?
+        timeline: String, egressJSON: String?, splitJSON: String?, certificate: [String: Any], checkup: [LeakCheckItem]?
     ) -> [String: Any] {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         #if arch(arm64)
@@ -156,7 +129,10 @@ enum DiagnosticsExporter {
                 "autoUpdate": settings.isSiteListsAutoUpdateOn,
             ],
             "certificate": certificate,
-            "checkup": checkup?.rows as Any? ?? NSNull(),
+            "checkup": checkup?.map { row -> [String: Any] in
+                ["id": row.id ?? "", "passed": row.passed,
+                 "informational": row.informational, "warning": row.warning == true]
+            } as Any? ?? NSNull(),
             "timeline": timeline,
             "drops": manager.dropHistory.suffix(ProfileStore.dropHistoryLimit).map { drop in
                 [

@@ -15,8 +15,12 @@ pub const EXTERNAL_V4: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new
 pub const EXTERNAL_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 const NAME: &str = "example.com";
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode { #[default] Tunnel, Cisco, ProxyOnly }
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
+    #[serde(default)] pub mode: Mode,
     pub physical: String,
     pub local_dns: Vec<String>,
     /// Test seams; production uses the public constants and ports 53/443.
@@ -152,13 +156,13 @@ pub fn probe(plan: &Plan) -> Report {
     type Job<'a> = Box<dyn FnOnce() -> Outcome + Send + 'a>;
     let first = v4[0];
     let external_target = SocketAddr::new(first, dns_port);
-    let mut external: Vec<Job> = vec![
+    let mut external: Vec<Job> = if plan.mode == Mode::Tunnel { vec![
         Box::new(move || dns_udp(external_target, None, timeout, 0x4143)),
         Box::new(move || dns_tcp(external_target, None, timeout, 0x4144)),
-    ];
+    ] } else { Vec::new() };
     let mut local_jobs: Vec<Job> = Vec::new();
     let mut direct: Vec<Job> = Vec::new();
-    if physical.is_some() {
+    if physical.is_some() && plan.mode == Mode::Tunnel {
         // Bound to the physical card: the shape of a leak around the tunnel.
         external.push(Box::new(move || dns_udp(external_target, physical, timeout, 0x4145)));
         for (n, ip) in local.iter().take(2).enumerate() {
@@ -169,9 +173,11 @@ pub fn probe(plan: &Plan) -> Report {
         direct.push(Box::new(move || tcp_open(SocketAddr::new(first, tcp_port), physical, timeout)));
     }
     let mut v6_jobs: Vec<Job> = Vec::new();
-    if ipv6_global {
+    if ipv6_global && plan.mode != Mode::ProxyOnly {
         v6_jobs.push(Box::new(move || tcp_open(SocketAddr::new(v6, tcp_port), None, timeout)));
-        v6_jobs.push(Box::new(move || dns_udp(SocketAddr::new(v6, dns_port), None, timeout, 0x4170)));
+        if plan.mode == Mode::Tunnel {
+            v6_jobs.push(Box::new(move || dns_udp(SocketAddr::new(v6, dns_port), None, timeout, 0x4170)));
+        }
     }
     let control_targets: Vec<SocketAddr> = v4.iter().map(|ip| SocketAddr::new(*ip, tcp_port)).collect();
     std::thread::scope(|scope| {
@@ -191,50 +197,75 @@ pub fn probe(plan: &Plan) -> Report {
     })
 }
 
-fn row(name: &str, passed: bool, informational: bool, detail: &str) -> Item {
-    Item { item: name.into(), passed, informational, detail: detail.into() }
+fn row(id: &'static str, name: &str, passed: bool, informational: bool, detail: &str) -> Item {
+    let mut item = Item::new(id, name, passed, detail);
+    item.informational = informational;
+    item
 }
 fn leaked(outcomes: &[Outcome]) -> bool { outcomes.contains(&Outcome::Answered) }
-fn verdict(out: &mut Vec<Item>, reference: bool, protection: bool, name: &str, passed: bool, ok: &str, bad: &str) {
+fn verdict(out: &mut Vec<Item>, reference: bool, protection: bool, id: &'static str, name: &str, passed: bool, ok: &str, bad: &str) {
     let text = if passed { ok } else { bad };
     let detail = if protection { text.to_string() } else { format!("断线保护已关闭，只作参考：{text}") };
-    out.push(Item { item: name.into(), passed, informational: reference, detail });
+    let mut item = Item::new(id, name, passed, detail);
+    item.informational = reference;
+    out.push(item);
 }
 
 /// Verdicts. Without drop protection, or when even the ordinary path cannot
 /// reach the Internet, the results are shown for reference only.
 pub fn items(report: Option<&Report>, protection: bool) -> Vec<Item> {
     let Some(r) = report else {
-        return vec![row("主动探测", false, true, "未能运行主动探测（后台服务版本或权限问题），以上配置核对仍有效")];
+        return vec![row("probe.unavailable", "主动探测", false, true, "未能运行主动探测（后台服务版本或权限问题），以上配置核对仍有效")];
     };
     let mut out = Vec::new();
     let reference = !protection || !r.control || r.uid == 0;
-    out.push(row("主动探测：普通程序经 VPN 上网", r.control, true,
+    out.push(row("probe.control", "主动探测：普通程序经 VPN 上网", r.control, true,
         if r.uid == 0 { "探测未能以普通身份运行，结果只作参考" }
         else if r.control { "以普通程序身份经正常路径连外网成功，下列\"被拦下\"不是因为断网" }
         else { "普通程序经正常路径连不上外网，下列结果只作参考" }));
-    verdict(&mut out, reference, protection, "主动探测：DNS 不能绕过本机转发器", !leaked(&r.external_dns),
+    verdict(&mut out, reference, protection, "probe.dns", "主动探测：DNS 不能绕过本机转发器", !leaked(&r.external_dns),
         "普通程序直接问外部 DNS（UDP/TCP，经 VPN 或物理网卡）都没有得到回应",
         "普通程序直接问外部 DNS 得到了回应：DNS 可能绕过 VPN 泄漏");
-    verdict(&mut out, reference, protection, "主动探测：物理网卡不能直连外网", !leaked(&r.physical_tcp),
+    verdict(&mut out, reference, protection, "probe.physical", "主动探测：物理网卡不能直连外网", !leaked(&r.physical_tcp),
         "普通程序绑定物理网卡连外网被拦下",
         "普通程序绑定物理网卡能连上外网：断线保护没有拦住");
     if !r.ipv6_global {
-        out.push(row("主动探测：IPv6 外网", true, true, "当前网络没有公网 IPv6，无需拦截"));
+        out.push(row("probe.ipv6", "主动探测：IPv6 外网", true, true, "当前网络没有公网 IPv6，无需拦截"));
     } else {
-        verdict(&mut out, reference, protection, "主动探测：IPv6 外网被拦", !leaked(&r.ipv6),
+        verdict(&mut out, reference, protection, "probe.ipv6", "主动探测：IPv6 外网被拦", !leaked(&r.ipv6),
             "当前网络有公网 IPv6；普通程序连 IPv6 外网（TCP/DNS）都被拦下",
             "普通程序能经 IPv6 连外网：IPv6 可能绕过 VPN 泄漏");
     }
     if r.local_dns.is_empty() {
-        out.push(row("主动探测：本地 DNS", true, true, "没有取得本地 DNS 地址，未探测"));
+        out.push(row("probe.local_dns", "主动探测：本地 DNS", true, true, "没有取得本地 DNS 地址，未探测"));
     } else if leaked(&r.local_dns) {
         // PF only lets root reach the local DNS; an ordinary program getting
         // an answer means another component re-sent it as root (§61.1).
-        out.push(row("主动探测：本地 DNS", false, true,
+        out.push(row("probe.local_dns", "主动探测：本地 DNS", false, true,
             "普通程序手工指定本地 DNS 能得到回应：本项目只放行管理员身份，通常是其他网络组件以管理员身份代发；正常上网的查询仍经本机转发器走 VPN"));
     } else {
-        verdict(&mut out, reference, protection, "主动探测：本地 DNS", true, "普通程序手工指定本地 DNS 被拦下", "");
+        verdict(&mut out, reference, protection, "probe.local_dns", "主动探测：本地 DNS", true, "普通程序手工指定本地 DNS 被拦下", "");
+    }
+    out
+}
+
+/// Cisco's allowed routes are managed by Cisco. Only exercise its normal
+/// path, and show IPv6 reachability without treating policy as a leak.
+pub(crate) fn mode_items(mode: Mode, report: Option<&Report>, protection: bool) -> Vec<Item> {
+    if mode == Mode::Tunnel || report.is_none() { return items(report, protection); }
+    let Some(report) = report.filter(|r| r.uid != 0) else { return items(None, protection) };
+    let mut out = vec![Item::new("probe.control", "普通程序访问外网", report.control,
+        if report.control { "经系统正常路径连通" } else { "经系统正常路径未能连通" })];
+    match mode {
+        Mode::Cisco => {
+            let detail = if !report.ipv6_global { "物理网卡未发现公网 IPv6" }
+                else if leaked(&report.ipv6) { "正常路径有 IPv6 应答，流量按 Cisco 策略处理" }
+                else { "正常路径未收到 IPv6 应答" };
+            out.push(Item::new("probe.ipv6", "公网 IPv6", false, detail).info());
+        }
+        Mode::ProxyOnly => out.push(Item::new("connection.tunnel", "VPN 防漏", false,
+            "只开代理时，名单外网站经本地网络访问").info()),
+        Mode::Tunnel => {}
     }
     out
 }
@@ -363,7 +394,7 @@ mod tests {
     fn probe_reports_loopback_targets_and_child_refuses_root_plans() {
         let (port, handle) = answering_dns();
         let open = TcpListener::bind("127.0.0.1:0").unwrap();
-        let plan = Plan { physical: "ac-missing".into(), local_dns: vec![], external_v4: vec!["127.0.0.1".into()],
+        let plan = Plan { mode: Mode::Tunnel, physical: "ac-missing".into(), local_dns: vec![], external_v4: vec!["127.0.0.1".into()],
             external_v6: None, dns_port: Some(port), tcp_port: Some(open.local_addr().unwrap().port()), timeout_ms: 500 };
         let r = probe(&plan);
         handle.join().unwrap();

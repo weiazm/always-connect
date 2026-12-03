@@ -248,6 +248,14 @@ impl Table {
             .map(|(n, rules)| (*n, rules.has_ip_exceptions()))
     }
 
+    pub(crate) fn check_proxies(&self) -> Vec<usize> {
+        self.groups.iter().map(|(index, _)| *index).collect()
+    }
+
+    pub(crate) fn dns_policies(&self) -> impl Iterator<Item = (usize, Arc<crate::rule_dns::Policy>)> + '_ {
+        self.groups.iter().filter_map(|(index, _)| self.dns.get(index).map(|policy| (*index, policy.clone())))
+    }
+
     fn dns_for_name(&self, name: &str) -> Option<(usize, &Arc<crate::rule_dns::Policy>)> {
         if self.dns.is_empty() { return None; }
         let (index, needs_addresses) = self.named_route(name, &[])?;
@@ -283,7 +291,7 @@ impl Table {
 
     /// Which proxy takes a connection made straight to `ip` (only the
     /// networks the user wrote are routed here).
-    fn route_ip(&self, ip: Ipv4Addr) -> Option<usize> {
+    pub(crate) fn route_ip(&self, ip: Ipv4Addr) -> Option<usize> {
         let v = u32::from(ip);
         self.networks.iter().find(|(_, _, (lo, hi))| *lo <= v && v <= *hi).map(|(n, _, _)| *n)
     }
@@ -740,6 +748,13 @@ impl Routing {
 
     pub(crate) fn query_dns(&self, index: usize, policy: &Arc<crate::rule_dns::Policy>,
                             endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant) -> Result<Vec<u8>, crate::rule_dns::QueryError> {
+        self.query_dns_resolving(index, policy, endpoint, query, deadline, |host|
+            self.passthrough(&Target::Name(host.to_owned())).map(|ip| ip.to_string()))
+    }
+
+    pub(crate) fn query_dns_resolving(&self, index: usize, policy: &Arc<crate::rule_dns::Policy>,
+        endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant,
+        resolve: impl FnOnce(&str) -> Option<String>) -> Result<Vec<u8>, crate::rule_dns::QueryError> {
         use crate::rule_dns::{https_query, tcp_query, Endpoint, QueryError};
         let table = self.table();
         if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return Err(QueryError::ServerFailure); }
@@ -747,7 +762,7 @@ impl Routing {
         if server.host.parse::<std::net::IpAddr>().is_err() {
             // The proxy's own address uses the existing unproxied lookup.
             // Resolving it via the OS can re-enter this very DNS rule.
-            server.host = self.passthrough(&Target::Name(server.host.clone())).ok_or(QueryError::ServerFailure)?.to_string();
+            server.host = resolve(&server.host).ok_or(QueryError::ServerFailure)?;
         }
         match endpoint {
             Endpoint::Plain(ip) => tcp_query(protocol::open_dns_stream(&server, &Target::Ip(*ip), 53, deadline)?, query),
