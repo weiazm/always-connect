@@ -80,6 +80,33 @@ mod imp {
         let wanted = if proto == Proto::Tcp { libc::IPPROTO_TCP } else { libc::IPPROTO_UDP };
         sockets(pid).iter().any(|s| s.proto == wanted && s.local_port == local_port && s.state != TSI_S_LISTEN)
     }
+
+    pub fn name(pid: i32) -> String {
+        let mut buf = [0u8; 256];
+        let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n <= 0 { return String::new(); }
+        String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+    }
+
+    pub fn owners(wanted: &[(bool, u16)]) -> HashMap<(bool, u16), (i32, String)> {
+        let mut out = HashMap::new();
+        if wanted.is_empty() { return out; }
+        for pid in pids() {
+            for s in sockets(pid) {
+                if s.state == TSI_S_LISTEN { continue; }
+                let key = (s.proto == libc::IPPROTO_TCP, s.local_port);
+                if wanted.contains(&key) && !out.contains_key(&key) { out.insert(key, (pid, name(pid))); }
+            }
+            if out.len() == wanted.len() { break; }
+        }
+        out
+    }
+
+    pub fn pids_named(wanted: &str) -> Vec<i32> {
+        pids().into_iter().filter(|pid| name(*pid) == wanted).collect()
+    }
+
+    use std::collections::HashMap;
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -87,6 +114,8 @@ mod imp {
     use super::Proto;
     pub fn listeners(_port: u16) -> Vec<i32> { Vec::new() }
     pub fn owns(_pid: i32, _proto: Proto, _local_port: u16) -> bool { false }
+    pub fn owners(_wanted: &[(bool, u16)]) -> std::collections::HashMap<(bool, u16), (i32, String)> { Default::default() }
+    pub fn pids_named(_wanted: &str) -> Vec<i32> { Vec::new() }
 }
 
 /// Processes listening on TCP `port` (a proxy's own port).
@@ -94,6 +123,13 @@ pub fn listeners(port: u16) -> Vec<i32> { imp::listeners(port) }
 
 /// Whether `pid` has a (non-listening) socket of `proto` on `local_port`.
 pub fn owns(pid: i32, proto: Proto, local_port: u16) -> bool { imp::owns(pid, proto, local_port) }
+
+/// The process (pid, name) holding each wanted (is TCP, local port)
+/// socket: one pass over every process (DESIGN §八十八, only on a change).
+pub fn owners(wanted: &[(bool, u16)]) -> std::collections::HashMap<(bool, u16), (i32, String)> { imp::owners(wanted) }
+
+/// The processes with this name (mDNSResponder, §八十八).
+pub fn pids_named(name: &str) -> Vec<i32> { imp::pids_named(name) }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

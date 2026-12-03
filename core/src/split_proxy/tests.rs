@@ -405,6 +405,47 @@ fn http_connect_carries_the_name_and_early_bytes() {
 }
 
 #[test]
+fn changed_routes_close_only_their_existing_streams() {
+    let site = origin();
+    let first = socks_proxy(site.address, Behaviour::default());
+    let second = socks_proxy(site.address, Behaviour::default());
+    let first_line = format!("proxy:0 socks5 127.0.0.1 {}", first.port);
+    let second_line = format!("proxy:1 socks5 127.0.0.1 {}", second.port);
+    let rig = rig(&list(&[&first_line, "via:0:full:a.example", "via:0:full:b.example"]));
+    let mut moved = rig.open("a.example", 443);
+    moved.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut same = rig.open("b.example", 443);
+    round_trip(&mut moved, "");
+    round_trip(&mut same, "");
+
+    rig.routing.set_table(Table::parse(&list(&[
+        &first_line, &second_line, "via:1:full:a.example", "via:0:full:b.example",
+    ])));
+    assert_eq!(rig.listener.reroute(&rig.routing, false), 1);
+    match moved.read(&mut [0; 1]) {
+        Ok(0) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+        other => panic!("old connection still open: {other:?}"),
+    }
+    round_trip(&mut same, "");
+    round_trip(&mut rig.open("a.example", 443), "");
+    assert_eq!(second.asked.recv_timeout(Duration::from_secs(1)).unwrap(), "a.example:443");
+}
+
+#[test]
+fn retired_pool_reuses_names_without_carrying_old_answers() {
+    let routing = Routing::new(Table::default());
+    let address = routing.pool.lock().unwrap()
+        .assign("old.example", &[Ipv4Addr::new(192, 0, 2, 1)], Instant::now());
+    let mut pool = routing.retire_pool();
+    let (name, ips, pin) = pool.entry(address, Instant::now()).unwrap();
+    assert_eq!(name, "old.example");
+    assert!(ips.is_empty() && pin.is_none());
+    assert_ne!(pool.assign("new.example", &[], Instant::now()), address);
+    assert_eq!(pool.assign("old.example", &[], Instant::now()), address);
+}
+
+#[test]
 fn sites_matched_by_address_and_networks_go_through_the_proxy() {
     let site = origin();
     let proxy = socks_proxy(site.address, Behaviour::default());

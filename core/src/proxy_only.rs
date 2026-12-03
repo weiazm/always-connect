@@ -85,6 +85,7 @@ fn upstreams(network: &Network) -> Upstreams {
 
 pub struct ProxyOnly {
     forwarder: Forwarder,
+    reroute: Option<crate::reroute::Registration>,
     session: Option<RedirectSession>,
     routes: DirectRoutes,
     network: Network,
@@ -119,15 +120,19 @@ impl ProxyOnly {
                                        lines.clone(), upstreams(&network), None);
         forwarder.start().map_err(|_| PORT_BUSY)?;
         let mut me = ProxyOnly {
-            forwarder, session: None,
+            forwarder, session: None, reroute: None,
             routes: DirectRoutes::new(support.join(ROUTES), boot, no_routes),
             network, lines: lines.clone(), no_routes, error: None,
             egress_cfg, egress_probe, egress: None,
         };
-        me.sync_all();
+        me.sync_all(None);
         if !no_routes && !set_dns(true) {
             me.stop();
             return Err(DNS_FAILED);
+        }
+        if !no_routes {
+            me.reroute = Some(me.forwarder.register_reroute(false));
+            crate::reroute::request(crate::reroute::CONNECTION);
         }
         network_guard::log("proxy only: started");
         Ok(me)
@@ -135,15 +140,18 @@ impl ProxyOnly {
 
     /// New rules from the App (the split list with the proxies in it).
     pub fn update_rules(&mut self, lines: Vec<String>) {
+        let change = (self.lines != lines).then_some(crate::reroute::RULES);
         self.lines = lines;
-        self.sync_all();
+        self.sync_all(change);
+        if let Some(reason) = change { self.request_reroute(reason); }
     }
 
     /// Update exit-protection configuration in place (§71).
     pub fn update_egress(&mut self, cfg: Option<EgressConfig>) {
         if self.egress_cfg == cfg { return; }
         self.egress_cfg = cfg;
-        self.sync_all();
+        self.sync_all(Some(crate::reroute::PROTECTION));
+        self.request_reroute(crate::reroute::PROTECTION);
     }
 
     /// The Mac moved to another network or its DNS servers changed.
@@ -158,10 +166,15 @@ impl ProxyOnly {
             else { s.routing.reset_health(); }
         }
         self.network = network;
-        self.sync_all();
+        self.sync_all(Some(crate::reroute::NETWORK));
+        self.request_reroute(crate::reroute::NETWORK);
     }
 
-    fn sync_all(&mut self) {
+    fn request_reroute(&self, reason: &'static str) {
+        if !self.no_routes { crate::reroute::request(reason); }
+    }
+
+    fn sync_all(&mut self, change: Option<&'static str>) {
         let active_egress = self.egress_cfg.as_ref().filter(|e| e.active()).cloned();
         let protected = active_egress.as_ref().map(|e| Arc::new(e.protected_sites()));
         let rules = SplitRules::new(&self.lines).with_protection(protected);
@@ -189,7 +202,8 @@ impl ProxyOnly {
         let gate = self.egress.as_ref().map(|c| c.relay_gate());
         let ok = redirect::sync_with_egress(
             &mut self.session, table, &self.forwarder, &self.routes, guard.as_deref(), self.no_routes, gate, local_egress,
-            self.network.interface.as_deref().map(|interface| (interface, self.network.gateway.as_deref().unwrap_or(""))));
+            self.network.interface.as_deref().map(|interface| (interface, self.network.gateway.as_deref().unwrap_or(""))),
+            change);
         self.error = (!ok).then_some(REDIRECT_FAILED);
         if !ok { network_guard::log(REDIRECT_FAILED); }
     }
@@ -216,6 +230,12 @@ impl ProxyOnly {
         let cfg = self.egress.as_ref()?.allow_country(expected, group, started, country, evidence)?;
         let countries = cfg.group(group)?.expect.clone();
         self.egress_cfg = Some(cfg);
+        if let Some(session) = &self.session {
+            if let Some(listener) = &session.listener {
+                crate::reroute::note_relay_cut(listener.reroute(&session.routing, true));
+            }
+        }
+        self.request_reroute(crate::reroute::PROTECTION);
         Some(countries)
     }
 
@@ -231,8 +251,10 @@ impl ProxyOnly {
         if !self.no_routes && !set_dns(false) { network_guard::log("proxy only: DNS entry removal not confirmed"); }
         let guard = network_guard::shared();
         redirect::stop_with_handover(&mut self.session, Some(&self.forwarder), &self.routes, guard.as_deref(), self.no_routes, handover);
+        let was_active = self.reroute.take().is_some();
         self.egress = None;
         self.forwarder.stop();
+        if was_active { self.request_reroute(crate::reroute::CONNECTION); }
         network_guard::log("proxy only: stopped");
     }
 
@@ -287,6 +309,7 @@ impl ProxyOnly {
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),
+            "reroute": crate::reroute::status_value(),
         }).to_string()
     }
 

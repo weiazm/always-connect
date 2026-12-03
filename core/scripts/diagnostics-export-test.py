@@ -120,6 +120,8 @@ enum CiscoProfiles {
         let proxyKey = proxy.healthKey.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let splitJSON = #"""
         {"proxyOnly":true,"helperVersion":"0.6.12","dnsNotice":"DNS_NOTICE_CANARY",
+         "reroute":{"recent":[{"at":42,"reasons":["分流规则改变","REASON_CANARY"],"programs":["PROGRAM_CANARY"],
+                              "dnsFlushed":true,"connectionsChecked":true,"cut":2,"failed":1,"udpNotified":0}]},
          "proxyHealth":[{"key":"\#(proxyKey)","okAt":2,"reason":"PROXY_ERROR_CANARY"}],
          "dnsHealth":[
             {"route":"tunnel","protocol":"doh","using":"backup","allFailing":false,"lastError":"certificate",
@@ -170,7 +172,7 @@ enum CiscoProfiles {
             "internal-canary.example.com", "192.0.2.171", "192.0.2.172", "DNS_NOTICE_CANARY", "DNS_ERROR_CANARY",
             "CERTIFICATE_CANARY", "ON_DEMAND_CANARY", "CHECKUP_ID_CANARY", "CHECKUP_ITEM_CANARY", "CHECKUP_DETAIL_CANARY",
             "EGRESS_GROUP_CANARY", "egress-canary.example.com", "198.51.100.77", "2001:db8:9::7",
-            "EGRESS_ERROR_CANARY", "ZZ", "YY", proxyKey]
+            "EGRESS_ERROR_CANARY", "PROGRAM_CANARY", "REASON_CANARY", "ZZ", "YY", proxyKey]
         let expected = [
             "app": ["系统：macOS", "后台服务版本：0.6.12"],
             "connection": ["经 Cisco", "认证中", "启动自动连接：开"],
@@ -180,6 +182,7 @@ enum CiscoProfiles {
             "dns": ["走公司 DNS 的本地规则：1 条", "自建连接：自定义DoH，备用：是，回落：指定 DNS；当前：备用",
                     "最近错误：证书错误", "代理 1：自定义普通 DNS", "代理 2：使用线路默认 DNS",
                     "近期全失败：是，最近错误：未知", "出口保护规则 1：自定义普通 DNS"],
+            "routing.changes": ["分流规则改变，DNS 刷新已执行，关闭 2 条，未关闭 1 条，通知 UDP 0 条"],
             "on_demand": ["按需连接：开", "规则：1 条", "按需连接已暂停：是"],
             "geodata": ["网站清单版本：20261124090120", "自动更新：关"],
             "certificate": ["已选登录证书：是", "证书有效期：7–30 天"],

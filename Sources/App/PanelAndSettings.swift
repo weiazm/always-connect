@@ -67,6 +67,12 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let change = manager.routingChange, let notice = change.notice {
+                Label(notice, systemImage: change.isWarning ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
+                    .font(.caption)
+                    .foregroundStyle(change.isWarning ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if primaryButtonNeeded { primaryButton }
             options
             if showConfirmDisconnect {

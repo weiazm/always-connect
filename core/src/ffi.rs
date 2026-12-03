@@ -1627,11 +1627,29 @@ fn kill_switch() -> Option<std::sync::Arc<kill_switch::KillSwitch>> {
 #[no_mangle]
 pub extern "C" fn ac_ks_set(mode: c_int, tunnel_if: *const c_char, gateways: *const c_char, ok: *mut bool) -> *mut c_char {
     let Some(ks) = kill_switch() else { return owned("pf 兜底未生效".into()) };
-    let (applied, message) = ks.set(mode, &c_str(tunnel_if).unwrap_or_default(), &c_list(gateways, ','));
+    let tunnel = c_str(tunnel_if).unwrap_or_default();
+    let (applied, message) = ks.set(mode, &tunnel, &c_list(gateways, ','));
+    // The App still reports the real tunnel when its guard is disabled.
+    crate::reroute::cisco_path(&tunnel);
     if !ok.is_null() {
         unsafe { *ok = applied };
     }
     owned(message)
+}
+
+#[no_mangle]
+pub extern "C" fn ac_reroute_enable(uid: u32) {
+    crate::reroute::enable_for_user(uid);
+}
+
+#[no_mangle]
+pub extern "C" fn ac_reroute_drop_protection_changed() {
+    crate::reroute::request(crate::reroute::DROP_PROTECTION);
+}
+
+#[no_mangle]
+pub extern "C" fn ac_reroute_status() -> *mut c_char {
+    owned(serde_json::json!({ "reroute": crate::reroute::status_value() }).to_string())
 }
 
 #[no_mangle]
@@ -1660,6 +1678,7 @@ pub extern "C" fn ac_ks_disarm() {
     if let Some(k) = kill_switch() {
         k.disarm();
     }
+    crate::reroute::cisco_path("");
 }
 
 // MARK: - openconnect engine (DESIGN.md §32.13)

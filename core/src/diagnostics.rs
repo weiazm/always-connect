@@ -48,6 +48,11 @@ const SECTIONS: &[Section] = &[
         render: dns,
     },
     Section {
+        id: "routing.changes",
+        title: "规则生效记录（最近 10 次）",
+        render: routing_changes,
+    },
+    Section {
         id: "on_demand",
         title: "按需连接",
         render: on_demand,
@@ -374,6 +379,36 @@ fn dns_line(out: &mut String, route: &str, config: &Value, health: Option<&Value
             count(&h["backupOk"]), count(&h["backupFail"]), count(&h["fallbackUsed"])).unwrap();
     } else {
         out.push_str("；运行状态未提供\n");
+    }
+}
+
+fn routing_changes(data: &Value, out: &mut String) {
+    let history = data["splitStatus"]["reroute"]["recent"].as_array();
+    let entries = history.map_or(&[][..], |rows| &rows[rows.len().saturating_sub(10)..]);
+    let labels = [
+        crate::reroute::RULES,
+        crate::reroute::PROTECTION,
+        crate::reroute::CONNECTION,
+        crate::reroute::NETWORK,
+        crate::reroute::DROP_PROTECTION,
+    ];
+    if entries.is_empty() {
+        out.push_str("无记录\n");
+    }
+    for entry in entries {
+        let time = timestamp(&entry["at"]).unwrap_or_else(|| UNKNOWN.into());
+        let reasons = list(&entry["reasons"]);
+        let reason = labels.iter().copied()
+            .filter(|label| reasons.iter().any(|item| item.as_str() == Some(*label)))
+            .collect::<Vec<_>>().join("、");
+        let reason = if reason.is_empty() { UNKNOWN } else { &reason };
+        let dns = if entry["dnsFlushed"].as_bool() == Some(true) { "已执行" } else { "未确认" };
+        let check = if entry["connectionsChecked"].as_bool() == Some(true) { "" } else { "，连接表未确认" };
+        writeln!(
+            out,
+            "- {time} {reason}，DNS 刷新{dns}，关闭 {} 条，未关闭 {} 条，通知 UDP {} 条{check}",
+            count(&entry["cut"]), count(&entry["failed"]), count(&entry["udpNotified"]),
+        ).unwrap();
     }
 }
 

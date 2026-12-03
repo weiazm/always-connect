@@ -313,7 +313,7 @@ design = ["63", "64.4", "64.5", "74", "90", "92"]
 settings = "诊断页体检、诊断包与历史"
 panel = "面板显示当前状态并可导出诊断包"
 checkup = ["connection.tunnel", "connection.neighbors", "connection.lan", "dns.custom"]
-diagnostics_bundle = ["app", "connection", "split", "proxy", "egress", "dns", "on_demand", "geodata", "certificate", "checkup", "drops"]
+diagnostics_bundle = ["app", "connection", "split", "proxy", "egress", "dns", "on_demand", "geodata", "certificate", "checkup", "drops", "routing.changes"]
 share = "none: 诊断结果是当前机器的运行数据"
 uninstall = "卸载清除 App 保存的诊断历史，手动导出到其他位置的文件由使用者管理"
 tests = ["scripts/diagnostics-redaction-test.sh", "scripts/dns-forwarder-test.sh"]
@@ -344,6 +344,19 @@ share = "none: 当前连接和流量由本机产生，菜单栏显示属于本�
 uninstall = "关闭统计，清除偏好与 App 数据"
 tests = ["scripts/cisco-traffic-test.sh", "scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
 mac_proof = "L15"
+
+[[feature]]
+id = "immediate-routing"
+title = "规则和开关立即生效"
+design = ["93"]
+settings = "随分流、DNS、出口保护和断线保护的保存或开关自动执行"
+panel = "最近一次线路切换结果"
+checkup = "none: 体检检查当前 DNS 和路由，单次变更结果由面板与诊断包提供"
+diagnostics_bundle = "routing.changes"
+share = "none: 各项规则随既有配置分享，单次变更结果属于本机"
+uninstall = "none: 仅后台服务进程内状态"
+tests = ["core/src/reroute/tests.rs", "core/src/split_proxy/tests.rs", "scripts/diagnostics-redaction-test.sh"]
+mac_proof = "L53"
 
 [settings_fields."AppSettings"]
 notificationAggregation = "todo: 工作包 6 复核掉线通知开关的分享取舍"

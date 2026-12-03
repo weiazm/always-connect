@@ -203,8 +203,12 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(probe(ip("127.0.0.1"), port, "lo0", Duration::from_secs(2)));
-        drop(listener);
-        assert!(!probe(ip("127.0.0.1"), port, "lo0", Duration::from_secs(2)));
+        // Reserve a port without listening so another parallel test cannot
+        // take it between closing the listener and the negative probe.
+        let closed = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        closed.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+        let closed_port = closed.local_addr().unwrap().as_socket().unwrap().port();
+        assert!(!probe(ip("127.0.0.1"), closed_port, "lo0", Duration::from_secs(2)));
         assert!(!probe(ip("127.0.0.1"), port, "nonexistent9", Duration::from_secs(1)));
     }
 }
