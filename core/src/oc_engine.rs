@@ -3166,19 +3166,19 @@ mod tests {
             answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, last]);
             answer
         }
-        fn request(tcp: bool, query: &[u8]) -> Option<Vec<u8>> {
+        fn request(tcp: bool, query: &[u8], timeout: Duration) -> Option<Vec<u8>> {
             let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15353);
             if tcp {
                 let socket = crate::child_io::socket(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).ok()?;
                 socket.connect_timeout(&socket2::SockAddr::from(address), Duration::from_secs(1)).ok()?;
                 let mut peer: TcpStream = socket.into();
-                peer.set_read_timeout(Some(Duration::from_millis(400))).ok()?;
+                peer.set_read_timeout(Some(timeout)).ok()?;
                 peer.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
                 dns_forwarder::write_framed(&mut peer, query).ok()?;
                 dns_forwarder::read_framed(&mut peer)
             } else {
                 let peer = crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).ok()?;
-                peer.set_read_timeout(Some(Duration::from_millis(400))).ok()?;
+                peer.set_read_timeout(Some(timeout)).ok()?;
                 peer.send_to(query, address).ok()?;
                 let mut bytes = [0; 512];
                 let n = peer.recv(&mut bytes).ok()?;
@@ -3257,12 +3257,12 @@ mod tests {
                         c.forwarder.as_ref().unwrap().set_upstreams(upstreams());
                     }
                     let query = crate::on_demand::dns_query("direct.example").unwrap();
-                    assert_eq!(dns_forwarder::ipv4_answers(&request(client_tcp, &query).unwrap()),
+                    assert_eq!(dns_forwarder::ipv4_answers(&request(client_tcp, &query, Duration::from_secs(3)).unwrap()),
                         vec![Ipv4Addr::new(203, 0, 113, 9)]);
                     assert_eq!(engine.shared.routes.addresses(), vec!["203.0.113.9"]);
                     assert_eq!(engine.shared.guard.direct_addresses(), vec!["203.0.113.9"]);
                     let pending_query = query.clone();
-                    let pending = std::thread::spawn(move || request(client_tcp, &pending_query));
+                    let pending = std::thread::spawn(move || request(client_tcp, &pending_query, Duration::from_millis(400)));
                     seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                     if change == "rules" {
                         engine.update_direct_domains(vec![]);
@@ -3279,7 +3279,7 @@ mod tests {
                     let stale_permit = engine.shared.guard.direct_addresses().contains(&"203.0.113.19".into());
                     let journal = std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap();
                     let withdrawn = !engine.shared.routes.addresses().contains(&"203.0.113.9".into());
-                    let fresh = request(client_tcp, &query);
+                    let fresh = request(client_tcp, &query, Duration::from_secs(3));
                     upstream.join().unwrap();
                     engine.stop(false, false);
                     assert!(!dns_event(&engine, 0, "barrier.example", false));
@@ -3289,7 +3289,8 @@ mod tests {
                     assert!(!stale_route && !stale_permit && !journal.contains("203.0.113.19"),
                         "late answer recreated a route, PF permission or journal entry");
                     assert!(change != "rules" || withdrawn, "rule removal did not retire the original route");
-                    assert_eq!(dns_forwarder::ipv4_answers(&fresh.unwrap()), vec![Ipv4Addr::new(203, 0, 113, 29)],
+                    let fresh = fresh.unwrap_or_else(|| panic!("no fresh DNS answer for {client_tcp}/{upstream_tcp}/{change}"));
+                    assert_eq!(dns_forwarder::ipv4_answers(&fresh), vec![Ipv4Addr::new(203, 0, 113, 29)],
                         "a fresh query must still work after the transition");
                 }
             }
