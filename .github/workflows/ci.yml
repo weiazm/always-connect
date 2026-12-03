@@ -64,6 +64,8 @@ jobs:
         run: python3 scripts/release-ci-test.py
       - name: Swift -> Rust parameters are 32-bit or wider (DESIGN §79.5)
         run: python3 scripts/ffi-abi-check.py
+      - name: Feature coverage registry and rejection cases
+        run: scripts/feature-coverage-check-test.sh
       - name: Install system deps
         # No recommended extras (dnsmasq, docs, test tools: ~55 -> fewer
         # packages), and a stalled mirror fetch times out and retries

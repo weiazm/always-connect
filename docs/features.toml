@@ -1,0 +1,438 @@
+# 每个 [[feature]] 登记设置、面板、体检、诊断包、配置分享和卸载。
+# checkup / diagnostics_bundle 使用 Rust 的固定 id（多项可写数组），其余面写实现入口或分享键。
+# none: 写不适用的原因。todo: 标出本轮补齐工作的工作包及缺口。
+# design 使用 DESIGN.md 的节号。mac_proof 使用实测清单编号或 none: 理由。
+# settings_fields 的值写分享目的地、none: 理由或 todo: 工作包与缺口。
+
+[non_features]
+"85" = "功能登记、CI 与评审机制，属于仓库维护流程。"
+
+[[feature]]
+id = "cisco"
+title = "Cisco 连接"
+design = ["21", "64.4"]
+settings = "账号 / 连接"
+panel = "Cisco 开关、服务器、进度与错误"
+checkup = "todo: 工作包 5 接上 connection.tunnel、dns.cisco 与主动防漏探测"
+diagnostics_bundle = "todo: 工作包 4 补齐连接方式、状态与时长"
+share = "cisco / general.auto_connect_on_launch"
+uninstall = "停止本项目的 Cisco 会话并清除本项目的账号偏好和钥匙串"
+tests = ["scripts/cisco-engine-test.sh", "scripts/cisco-traffic-test.sh"]
+mac_proof = "H1"
+
+[[feature]]
+id = "own-connection"
+title = "自建连接与证书转接"
+design = ["23", "26", "45"]
+settings = "账号页选择证书、连接页选择模式"
+panel = "连接开关、转接阶段与错误"
+checkup = "todo: 工作包 5 接上 connection.tunnel、certificate.expiry"
+diagnostics_bundle = "todo: 工作包 4 补连接状态和证书有效期分档"
+share = "none: 连接方式留在本机，登录证书选项绑定本机钥匙串"
+uninstall = "停止引擎与转接，清除 App 证书选择和会话状态，保留系统登录证书"
+tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh"]
+mac_proof = "I1"
+
+[[feature]]
+id = "drop-protection"
+title = "断线保护"
+design = ["21.6", "25", "68"]
+settings = "连接页断线保护"
+panel = "断线保护开关及重连状态"
+checkup = "todo: 工作包 5 接上 protection.rules、protection.anchor 和主动防漏探测"
+diagnostics_bundle = "todo: 工作包 4 补断线保护开关"
+share = "general.drop_protection"
+uninstall = "恢复网络，清除防火墙锚点及持有记录"
+tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh"]
+mac_proof = "H8"
+
+[[feature]]
+id = "split-direct"
+title = "分流直连"
+design = ["26.12", "26.13", "71.6", "78"]
+settings = "分流 / 分流直连"
+panel = "分流直连开关、路由异常提示"
+checkup = "todo: 工作包 5 接上 split.direct_table、split.direct_routes"
+diagnostics_bundle = "todo: 工作包 4 补直连规则、例外的数量及暂停状态"
+share = "split.direct"
+uninstall = "清除直连设置与路由"
+tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
+mac_proof = "L40"
+
+[[feature]]
+id = "lan"
+title = "局域网直连"
+design = ["40"]
+settings = "分流 / 局域网"
+panel = "直连流量与连接详情"
+checkup = "todo: 工作包 5 接上 connection.local"
+diagnostics_bundle = "todo: 工作包 4 补局域网直连开关"
+share = "general.auto_lan"
+uninstall = "恢复网络并清除本项目的局域网直连设置"
+tests = ["scripts/uninstall-test.sh", "scripts/reset-network-test.sh"]
+mac_proof = "I31"
+
+[[feature]]
+id = "split-proxy"
+title = "分流代理（SOCKS5 / HTTP / Hysteria2）"
+design = ["69", "70", "72", "74"]
+settings = "分流 / 分流代理"
+panel = "代理开关、健康汇总和只开代理状态"
+checkup = "todo: 工作包 5 接上 proxy.anchor、proxy.health 与只开代理体检"
+diagnostics_bundle = "todo: 工作包 4 补代理数量、类型和健康摘要"
+share = "proxy"
+uninstall = "停止受管代理，清除代理和 DNS 接管状态及本项目的钥匙串项"
+tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh"]
+mac_proof = "L18"
+
+[[feature]]
+id = "egress"
+title = "出口保护"
+design = ["66", "71", "76", "77"]
+settings = "出口保护页"
+panel = "保护开关、状态和拦截通知"
+checkup = "todo: 工作包 5 接上 egress.state"
+diagnostics_bundle = "todo: 工作包 4 扩展已有拦截记录，补规则数量与状态"
+share = "egress.rule"
+uninstall = "停止出口检查，清除设置和拦截记录"
+tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh"]
+mac_proof = "L31"
+
+[[feature]]
+id = "route-dns"
+title = "按线路配置 DNS"
+design = ["83"]
+settings = "分流代理与出口保护规则编辑框"
+panel = "todo: 工作包 2 补自定义 DNS 全部失败提示"
+checkup = "todo: 工作包 5 接上 dns.custom 的按线路探测"
+diagnostics_bundle = "todo: 工作包 4 补每条线路的 DNS 配置和健康摘要"
+share = "todo: 工作包 1 补导入预览和 App 级测试，现已随代理及出口保护规则导出"
+uninstall = "随所属规则和 DNS 转发状态清理"
+tests = ["core/src/rule_dns.rs", "core/src/config_share.rs"]
+mac_proof = "L43"
+
+[[feature]]
+id = "tunnel-dns"
+title = "自建连接 DNS 与内网域名规则"
+design = ["83"]
+settings = "连接页 DNS 设置"
+panel = "todo: 工作包 2 补自建 DNS 全部失败提示"
+checkup = "todo: 工作包 5 接上 dns.custom、dns.company"
+diagnostics_bundle = "todo: 工作包 4 补协议、备用、回落与内网规则数"
+share = "todo: 工作包 1 补自建连接 DNS 和内网规则的导入导出"
+uninstall = "随 App 偏好及隧道 DNS 状态清理"
+tests = ["core/src/rule_dns.rs", "scripts/dns-forwarder-test.sh"]
+mac_proof = "L43"
+
+[[feature]]
+id = "route-ownership"
+title = "自建连接路由统一及自愈"
+design = ["78", "80", "81", "84"]
+settings = "none: 内部机制"
+panel = "连接状态及直连路由异常"
+checkup = "todo: 工作包 5 接上 connection.bound_route、split.direct_routes"
+diagnostics_bundle = "todo: 工作包 6 复核路由台账和待清理记录的诊断覆盖"
+share = "none: 路由台账和下一跳是当前网络的运行状态"
+uninstall = "清除自建连接路由与运行台账"
+tests = ["core/src/route_owner.rs", "scripts/reset-network-test.sh"]
+mac_proof = "L44"
+
+[[feature]]
+id = "on-demand"
+title = "按需连接"
+design = ["46"]
+settings = "连接页按需连接规则"
+panel = "按需暂停、命中规则、仍然连接"
+checkup = "none: 规则可在连接页单独测试，体检检查当前网络通路"
+diagnostics_bundle = "todo: 工作包 4 补开关和规则数"
+share = "none: 规则可能主动断开连接，由使用者在本机开启"
+uninstall = "随本机设置清除，不留探测进程"
+tests = ["scripts/on-demand-test.sh"]
+mac_proof = "I35"
+
+[[feature]]
+id = "offline-pause"
+title = "无物理网络时暂停重试"
+design = ["64"]
+settings = "none: 自动判定物理网络状态"
+panel = "离线暂停和重新连接状态"
+checkup = "none: 暂停发生在可测网络通路消失时"
+diagnostics_bundle = "todo: 工作包 4 由连接状态段记录暂停分类"
+share = "none: 物理网络状态随本机网络变化"
+uninstall = "停止网络监视与重试"
+tests = ["scripts/on-demand-test.sh", "scripts/session-test.sh"]
+mac_proof = "I40"
+
+[[feature]]
+id = "site-lists"
+title = "网站清单更新"
+design = ["66.30"]
+settings = "分流页自动更新开关、清单版本"
+panel = "none: 清单版本和状态在分流页查看"
+checkup = "todo: 工作包 5 接上 geodata.version"
+diagnostics_bundle = "todo: 工作包 4 补清单版本和自动更新开关"
+share = "general.site_lists_auto_update"
+uninstall = "清除本机下载的清单和更新偏好"
+tests = ["scripts/geo-update-test.sh", "scripts/list-rules-test.sh", "scripts/uninstall-test.sh"]
+mac_proof = "I12"
+
+[[feature]]
+id = "app-update"
+title = "检查和安装 App 更新"
+design = ["33", "35", "69.16", "79"]
+settings = "通用页版本和检查更新"
+panel = "更新提示和入口"
+checkup = "none: 版本更新在通用页检查，体检面向当前运行状态"
+diagnostics_bundle = "todo: 工作包 4 在 App 段登记版本"
+share = "none: 安装版本由正在运行的 App 决定"
+uninstall = "删掉 App 及其缓存，保留卸载选项所选择的数据"
+tests = ["scripts/update-check-test.sh", "scripts/install-test.sh", "scripts/uninstall-test.sh"]
+mac_proof = "I19"
+
+[[feature]]
+id = "background-service"
+title = "后台服务安装与更新"
+design = ["30", "36.3", "69.15"]
+settings = "通用页后台服务安装和更新"
+panel = "安装及更新失败提示"
+checkup = "todo: 工作包 5 接上 helper.version"
+diagnostics_bundle = "todo: 工作包 4 补后台服务安装、版本与匹配状态"
+share = "none: 安装状态由本机系统决定"
+uninstall = "卸载系统服务和内置组件并清除其文件"
+tests = ["scripts/service-swap-test.sh", "scripts/privileged-bundle-test.sh", "scripts/uninstall-test.sh"]
+mac_proof = "I15"
+
+[[feature]]
+id = "hotkey"
+title = "全局热键"
+design = ["18"]
+settings = "通用页热键开关与录制"
+panel = "none: 热键直接切换连接，结果由连接状态显示"
+checkup = "none: 热键触发由 macOS 处理，可在通用页配置"
+diagnostics_bundle = "none: 热键组合属于本机界面偏好"
+share = "none: 热键组合由使用者本机选择"
+uninstall = "随 App 偏好清除，退出时取消注册"
+tests = ["scripts/on-demand-test.sh"]
+mac_proof = "D4"
+
+[[feature]]
+id = "notifications"
+title = "连接通知"
+design = ["18", "29", "43"]
+settings = "通用页掉线通知偏好"
+panel = "none: macOS 通知独立送达，面板已有连接状态"
+checkup = "none: 通知送达由 macOS 控制，体检核对网络"
+diagnostics_bundle = "none: 连接和掉线状态在连接、掉线段汇总"
+share = "todo: 工作包 6 复核掉线通知开关的分享取舍"
+uninstall = "清除本项目的通知偏好"
+tests = ["scripts/approval-prompt-test.sh", "scripts/drop-history-test.sh"]
+mac_proof = "D4"
+
+[[feature]]
+id = "phone-approval"
+title = "手机批准提醒"
+design = ["29", "30.9", "43"]
+settings = "通用页手机批准提示开关"
+panel = "正在等待批准及失败提示"
+checkup = "none: 等待批准时没有可检查的已建立隧道"
+diagnostics_bundle = "todo: 工作包 4 在连接和掉线状态中保留等待阶段"
+share = "general.approval_card"
+uninstall = "随 App 偏好清除并结束等待流程"
+tests = ["scripts/approval-prompt-test.sh", "scripts/approval-wait-test.sh"]
+mac_proof = "D7"
+
+[[feature]]
+id = "sleep-drop-history"
+title = "睡眠断线合并"
+design = ["41"]
+settings = "诊断页掉线记录"
+panel = "断开与恢复由同一连接状态反馈"
+checkup = "none: 合并的是历史事件，体检检查当前通路"
+diagnostics_bundle = "todo: 工作包 4 保留已聚合的掉线记录"
+share = "none: 历史记录属于本机运行数据"
+uninstall = "清除本机保存的历史记录"
+tests = ["scripts/drop-history-test.sh"]
+mac_proof = "D8"
+
+[[feature]]
+id = "add-direct"
+title = "从连接详情一键加直连"
+design = ["44"]
+settings = "流量页连接详情"
+panel = "none: 操作入口和结果都在连接详情"
+checkup = "todo: 工作包 5 复用 split.direct_table、split.direct_routes"
+diagnostics_bundle = "todo: 工作包 4 并入直连规则数量"
+share = "split.direct（添加后的规则）"
+uninstall = "随分流规则及对应路由清理"
+tests = ["scripts/connections-test.sh", "scripts/list-rules-test.sh"]
+mac_proof = "I33"
+
+[[feature]]
+id = "cisco-import"
+title = "从 Cisco 自动导入服务器"
+design = ["38"]
+settings = "账号页与首次设置向导"
+panel = "服务器选择"
+checkup = "none: 导入发生在建立会话之前，体检验证已建立的通路"
+diagnostics_bundle = "none: 服务器名单是配置数据，诊断只描述连接状态"
+share = "cisco.server"
+uninstall = "清除本项目的导入记录，保留 Cisco 本身的设置"
+tests = ["scripts/config-share-test.sh", "scripts/cisco-engine-test.sh"]
+mac_proof = "I22"
+
+[[feature]]
+id = "uninstall"
+title = "干净卸载"
+design = ["31", "37"]
+settings = "通用页卸载入口及保留选项"
+panel = "none: 卸载入口在通用页"
+checkup = "none: 卸载会退出 App，卸载前的体检不代表清理结果"
+diagnostics_bundle = "none: 卸载不生成诊断包"
+share = "none: 卸载保留选项在当次操作中选择"
+uninstall = "scripts/uninstall.sh"
+tests = ["scripts/uninstall-test.sh", "scripts/quit-test.sh"]
+mac_proof = "I17"
+
+[[feature]]
+id = "network-recovery"
+title = "一键恢复网络"
+design = ["25", "30", "35"]
+settings = "none: 恢复是一次性操作，面板与独立恢复工具提供入口"
+panel = "恢复网络按钮"
+checkup = "todo: 工作包 5 用保护、路由和 DNS 行核对恢复前后的状态"
+diagnostics_bundle = "todo: 工作包 4 用连接和分流摘要记录导出时的状态"
+share = "none: 恢复是针对当前网络状态的一次性操作"
+uninstall = "恢复脚本可独立运行，卸载清除 App 管理的桌面快捷方式"
+tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh"]
+mac_proof = "L44"
+
+[[feature]]
+id = "diagnostics"
+title = "体检与诊断包"
+design = ["63", "64.4", "64.5", "74"]
+settings = "诊断页体检、诊断包与历史"
+panel = "none: 面板显示当前状态，体检和导出入口在诊断页"
+checkup = "todo: 工作包 5 统一 Cisco、自建和只开代理三种模式"
+diagnostics_bundle = "todo: 工作包 4 按段输出脱敏状态与已有体检结果"
+share = "none: 诊断结果是当前机器的运行数据"
+uninstall = "卸载清除 App 保存的诊断历史，手动导出到其他位置的文件由使用者管理"
+tests = ["scripts/diagnostics-redaction-test.sh", "scripts/dns-forwarder-test.sh"]
+mac_proof = "I39"
+
+[[feature]]
+id = "config-share"
+title = "配置分享"
+design = ["75"]
+settings = "通用页分享配置，提供导出、导入和撤销"
+panel = "none: 分享、预览、确认和撤销在设置窗口完成"
+checkup = "none: 分享是文件操作，不改变体检的执行路径"
+diagnostics_bundle = "none: 诊断包描述导出当时的运行状态，不记录分享文件内容"
+share = "file / general / cisco / split.direct / proxy / egress.rule"
+uninstall = "随设置清理导入的数据，手动导出的文件由使用者管理"
+tests = ["scripts/config-share-test.sh"]
+mac_proof = "L36"
+
+[[feature]]
+id = "traffic"
+title = "流量和连接详情"
+design = ["28.7", "45", "69.17"]
+settings = "流量页及通用页菜单栏网速偏好"
+panel = "网速卡，菜单栏网速可选"
+checkup = "none: 流量展示统计已发生的连接，体检判断实际通路"
+diagnostics_bundle = "none: 详细的流量记录留在流量页，诊断包只留功能状态"
+share = "none: 当前连接和流量由本机产生，菜单栏显示属于本机偏好"
+uninstall = "关闭统计，清除偏好与 App 数据"
+tests = ["scripts/cisco-traffic-test.sh", "scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
+mac_proof = "L15"
+
+[settings_fields."AppSettings"]
+notificationAggregation = "todo: 工作包 6 复核掉线通知开关的分享取舍"
+globalHotkeyEnabled = "none: 热键在本机设置（§75.2）"
+hotkeyKeyCode = "none: 本机登记的快捷键键码"
+hotkeyModifiers = "none: 本机登记的快捷键修饰键"
+hotkeyCharacters = "none: 本机登记的快捷键显示文字"
+dropProtection = "general.drop_protection"
+connectionMode = "none: 连接方式由接收者选择（§75.2）"
+clientCertificate = "none: 证书选择绑定本机钥匙串（§75.2）"
+directGroups = "none: 只用于迁移旧设置，分享迁移后的直连规则"
+directCustom = "none: 只用于迁移旧设置，分享迁移后的直连规则"
+directSites = "split.direct.rules / split.direct.group"
+directExceptions = "split.direct.exceptions"
+autoLAN = "general.auto_lan"
+networksMigrated = "none: 本机旧网段设置迁移标记"
+presetsDropped = "none: 本机旧预设迁移标记"
+approvalCard = "general.approval_card"
+onDemandEnabled = "none: 自动断开由使用者在本机开启（§75.2）"
+onDemandRules = "none: 自动断开的条件由使用者在本机配置（§75.2）"
+egressProtection = "egress.rule（共享规则，顶层调优分别登记）"
+tunnelDNS = "todo: 工作包 1 接入 tunnel_dns 的导入导出"
+proxyRoutes = "proxy"
+directPaused = "none: 面板暂时停用状态（§75.2）"
+proxiesPaused = "none: 面板暂时停用状态（§75.2）"
+egressPausedRules = "none: 面板暂停前的本机规则编号（§75.2）"
+siteListsAutoUpdate = "general.site_lists_auto_update"
+
+[settings_fields."Profile"]
+server = "cisco.selected"
+group = "cisco.group"
+autoConnectOnLaunch = "general.auto_connect_on_launch"
+defaultMode = "none: 第一阶段旧路由模式，当前分享直连规则"
+allowNetworks = "none: 旧网段设置已迁入直连规则"
+servers = "cisco.server"
+dismissedCisco = "none: 本机 Cisco 同步的排除记录"
+
+[settings_fields."ProxyRoute"]
+id = "none: 只用于选择要导出的代理，导入分配本机标识"
+healthRevision = "none: 本机代理健康缓存的代次"
+name = "proxy.name（隐去时可替换含地址或账号的名称）"
+kind = "proxy.kind / proxy.link 协议"
+host = "proxy.link（完整链接选项开启时）"
+port = "proxy.link"
+sites = "proxy.rules"
+exceptions = "proxy.exceptions"
+dns = "proxy.dns"
+enabled = "none: 导入时是否启用取决于是否有可用链接（§75.3）"
+username = "proxy.link（完整链接选项开启时）"
+passwordStamp = "none: 本机钥匙串读取的缓存代次"
+hysteriaPorts = "proxy.link 端口"
+sni = "proxy.link sni（完整链接选项开启时）"
+pinSHA256 = "proxy.link pinSHA256（完整链接选项开启时）"
+obfs = "proxy.link obfs"
+obfsPasswordStamp = "none: 本机混淆密码读取的缓存代次"
+ech = "proxy.link ech（完整链接选项开启时）"
+upMbps = "proxy.link upmbps"
+downMbps = "proxy.link downmbps"
+hopSeconds = "proxy.link hop"
+
+[settings_fields."EgressProtection"]
+enabled = "none: 导入的规则先暂停（§75.3）"
+groups = "egress.rule"
+prefetch = "none: 保留本机的出口保护调优（§75.1）"
+steer = "none: 保留本机的出口保护调优（§75.1）"
+halfLife = "none: 保留本机的出口保护调优（§75.1）"
+
+[settings_fields."EgressProtection.Group"]
+id = "none: 仅用于选择要导出的规则，导入时重新编号（§75.3）"
+name = "egress.rule.name"
+enabled = "none: 导入的规则先暂停（§75.3）"
+sites = "egress.rule.rules"
+exceptions = "egress.rule.exceptions"
+expect = "egress.rule.countries"
+unverified = "egress.rule.when_unverified"
+matches = "none: 后台服务使用的展开结果，持久化和分享原始规则"
+exceptionMatches = "none: 后台服务使用的展开例外，持久化和分享原始例外"
+dns = "egress.rule.dns"
+
+[settings_fields."TunnelDNSSettings"]
+dns = "todo: 工作包 1 接入 tunnel_dns 的 DNS 设置"
+companyDomains = "todo: 工作包 1 接入 tunnel_dns 的内网名单并迁移旧键"
+
+[settings_fields."DNSOverride"]
+primary = "proxy.dns.primary / egress.rule.dns.primary"
+backup = "proxy.dns.backup / egress.rule.dns.backup"
+doh = "proxy.dns.doh / egress.rule.dns.doh"
+fallback = "proxy.dns.fallback / egress.rule.dns.fallback"
+
+[settings_fields."DNSOverride.Fallback"]
+target = "proxy.dns.fallback.target / egress.rule.dns.fallback.target"
+server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server"
