@@ -48,7 +48,10 @@ enum ProfileStore {
     static func loadAppSettings() -> AppSettings { AppSettings() }
     static func loadProfile() -> Profile { Profile() }
 }
-enum HelperInstaller { static let installedHelperMatchesBundle = true }
+enum HelperInstaller {
+    static let isInstalled = true
+    static let installedHelperMatchesBundle = true
+}
 enum AppRole { static let isSettings = false }
 enum ControlServer {
     static let health = "listening"
