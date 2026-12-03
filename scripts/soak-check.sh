@@ -19,10 +19,10 @@ proc() { # pattern -> "rssMB/cpu%" or "-"
 echo "time                 connection         web(code,s)        default  app         service     openconnect" | tee -a "$OUT"
 while true; do
     connection=unavailable
-    if status=$("$AC" status --json); then
-        engine=$(/usr/bin/plutil -extract connection.engine raw - <<<"$status")
-        state=$(/usr/bin/plutil -extract connection.state raw - <<<"$status")
-        [ -z "$engine" ] || [ -z "$state" ] || connection=$engine/$state
+    if status=$("$AC" status --json) &&
+       engine=$(/usr/bin/plutil -extract connection.engine raw - <<<"$status") &&
+       state=$(/usr/bin/plutil -extract connection.state raw - <<<"$status"); then
+        connection=$engine/$state
     fi
     web=$(curl -s -m 10 -o /dev/null -w '%{http_code},%{time_total}' https://www.wikipedia.org/ || echo "000,-")
     def=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')

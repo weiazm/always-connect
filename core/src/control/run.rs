@@ -141,8 +141,9 @@ pub(crate) struct RunOutcome {
 pub(crate) fn run(
     options: &RunOptions<'_>,
     backend: &mut impl RunBackend,
+    snapshot_root: &Path,
 ) -> Result<RunOutcome, RunError> {
-    let mut snapshot = Snapshot::new().map_err(|error| RunError {
+    let mut snapshot = Snapshot::new(snapshot_root).map_err(|error| RunError {
         exit_code: 1,
         message: format!("无法创建本机配置快照目录：{error}"),
     })?;
@@ -353,12 +354,14 @@ impl RunBackend for ControlBackend {
     }
 }
 
-fn lock_run(socket: &Path) -> Result<fs::File, RunError> {
-    let unavailable = || RunError {
+fn unavailable() -> RunError {
+    RunError {
         exit_code: 3,
         message: "菜单栏 App 未运行，或控制通道不可用".into(),
-    };
-    let dir = socket.parent().ok_or_else(unavailable)?;
+    }
+}
+
+fn lock_run(dir: &Path) -> Result<fs::File, RunError> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -419,7 +422,8 @@ pub extern "C" fn ac_control_run(
             exit_code: 3,
             message: "无法读取控制通道路径".into(),
         })?;
-        let _lock = lock_run(Path::new(socket))?;
+        let control_directory = Path::new(socket).parent().ok_or_else(unavailable)?;
+        let _lock = lock_run(control_directory)?;
         let interrupts = Interrupts::install().map_err(|error| RunError {
             exit_code: 1,
             message: format!("无法准备测试中断收尾：{error}"),
@@ -431,6 +435,7 @@ pub extern "C" fn ac_control_run(
                 context,
                 interrupts,
             },
+            control_directory,
         )
     };
     match execute() {
@@ -468,8 +473,8 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new() -> io::Result<Self> {
-        let template = fs::canonicalize(std::env::temp_dir())?.join("alwaysconnect-run-XXXXXX");
+    fn new(root: &Path) -> io::Result<Self> {
+        let template = fs::canonicalize(root)?.join("alwaysconnect-run-XXXXXX");
         let mut bytes = CString::new(template.as_os_str().as_bytes())?.into_bytes_with_nul();
         // mkdtemp atomically creates a private directory with mode 0700.
         let directory = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
@@ -764,7 +769,11 @@ mod tests {
 
     fn exercise(backend: &mut Stub) -> Result<RunOutcome, RunError> {
         let args = ["--", "/bin/false", "--child-option"].map(String::from);
-        run(&RunOptions::parse(&args).unwrap(), backend)
+        run(
+            &RunOptions::parse(&args).unwrap(),
+            backend,
+            &std::env::temp_dir(),
+        )
     }
 
     #[test]

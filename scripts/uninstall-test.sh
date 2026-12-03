@@ -33,7 +33,7 @@ setup() {
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc" \
         "$S/relay" "$S/network-fallback/pending" "$R/Library/Logs/AlwaysConnect" \
         "$H/Library/Logs/AlwaysConnect" "$H/Library/Application Support/AlwaysConnect/GeoData" \
-        "$H/Library/Application Support/AlwaysConnect/control" \
+        "$H/Library/Application Support/AlwaysConnect/control/alwaysconnect-run-fixture" \
         "$H/Library/Caches/com.alwaysconnect.app" "$H/Library/Preferences" "$H/Desktop" \
         "$H/Library/Saved Application State/com.alwaysconnect.app.savedState" \
         "$R/opt/cisco/secureclient/bin" "$R/Applications/Cisco"
@@ -51,6 +51,8 @@ setup() {
         "$R/Library/Logs/AlwaysConnect/helper.log" \
         "$H/Library/Logs/AlwaysConnect/relay.log" "$H/Library/Logs/AlwaysConnect/update.log" \
         "$H/Library/Application Support/AlwaysConnect/control/control.sock" \
+        "$H/Library/Application Support/AlwaysConnect/control/run.lock" \
+        "$H/Library/Application Support/AlwaysConnect/control/alwaysconnect-run-fixture/snapshot.json" \
         "$H/Library/Application Support/AlwaysConnect/alwaysconnect-vpnc.sh" \
         "$H/Library/Application Support/AlwaysConnect/GeoData/geosite.txt" "$H/Library/Application Support/AlwaysConnect/GeoData/version" \
         "$H/Library/Preferences/com.alwaysconnect.app.plist" \

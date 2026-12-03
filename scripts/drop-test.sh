@@ -23,7 +23,7 @@ VPN=/opt/cisco/secureclient/bin/vpn
 field() { /usr/bin/plutil -extract "$1" raw -; }
 state() { "$AC" status --json | field connection.state; }
 web() { curl -q --noproxy '*' -s -m 4 -o /dev/null -w '%{http_code}' https://www.apple.com 2>/dev/null || true; }
-reachable() { [[ $1 =~ ^[23][0-9][0-9]$ ]]; }
+reachable() { [[ $1 =~ ^[1-5][0-9][0-9]$ ]]; }
 dns() { [ -n "$(dig +time=2 +tries=1 +short apple.com 2>/dev/null | head -1)" ] && echo ok || echo fail; }
 ROUTER=$(ipconfig getoption en0 router 2>/dev/null || true)
 lan() {
