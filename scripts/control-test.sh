@@ -217,5 +217,31 @@ finally:
     if watch is not None:
         stop(watch)
 
-print("PASS control socket, signatures, read/write dispatch, wait/watch, share export and local snapshot")
+server = start("server-run-old")
+try:
+    error = ctl("run", "--", "/usr/bin/touch", str(marker), want=1)["error"]
+    assert "更新后台服务" in error["message"] and not marker.exists()
+    assert ctl("status")["fixture_run_events"] == ["config.export", "arm"]
+    assert not list(sock.parent.glob("alwaysconnect-run-*"))
+finally:
+    stop(server)
+
+server = start("server-run")
+try:
+    # A loopback port we own without a listener deterministically refuses
+    # the HTTPS probe. The fixture, not the installed App, handles recover.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocked:
+        blocked.bind(("127.0.0.1", 0))
+        url = f"https://127.0.0.1:{blocked.getsockname()[1]}"
+        invoke("run", "--timeout", "6", "--max-offline", "2", "--probe", url,
+               "--", "/bin/sh", "-c", '"$1" client "$2" config set local.fixture changed && exit 23',
+               "sh", str(fixture), str(sock), want=23)
+    state = ctl("status")
+    assert state["fixture_setting"] == "original"
+    assert state["fixture_run_events"] == ["config.export", "arm", "config.set", "config.import", "recover"]
+    assert not list(sock.parent.glob("alwaysconnect-run-*"))
+finally:
+    stop(server)
+
+print("PASS control socket, signatures, read/write dispatch, snapshots and guarded tests")
 PY

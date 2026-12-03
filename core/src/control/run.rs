@@ -418,6 +418,12 @@ pub extern "C" fn ac_control_run(
                 message: "无法读取测试命令参数".into(),
             })?;
         let options = RunOptions::parse(&args)?;
+        if unsafe { libc::geteuid() } == 0 {
+            return Err(RunError {
+                exit_code: 4,
+                message: "请用当前登录用户运行测试，无需 sudo。".into(),
+            });
+        }
         let socket = input(socket).ok_or_else(|| RunError {
             exit_code: 3,
             message: "无法读取控制通道路径".into(),

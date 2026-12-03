@@ -81,7 +81,7 @@
 
 可以用 `scripts/alwaysconnect connect` 发起连接、`scripts/alwaysconnect disconnect` 断开，或用 `scripts/alwaysconnect split direct on` 打开分流直连。配置键和快照回滚的用法见 [命令行修改动作](DESIGN.md#894-修改命令与按钮走动作表)。
 
-可能影响网络的测试用 `scripts/alwaysconnect run -- <命令>` 包起来。测试前保存本机设置并登记断网兜底，测试结束后恢复设置、确认外网可用。`scripts/drop-test.sh` 已使用这个入口。
+可能影响网络的测试用 `scripts/alwaysconnect run -- <命令>` 包起来。它需要支持配置回滚和恢复网络的 App，以及与其匹配的后台服务。测试前保存本机设置并登记断网兜底，测试结束后恢复设置、确认外网可用。`scripts/drop-test.sh` 已使用这个入口。
 
 ## 截图
 
