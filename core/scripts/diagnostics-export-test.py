@@ -49,6 +49,16 @@ enum ProfileStore {
     static func loadProfile() -> Profile { Profile() }
 }
 enum HelperInstaller { static let installedHelperMatchesBundle = true }
+enum AppRole { static let isSettings = false }
+enum ControlServer {
+    static let health = "listening"
+    static let lastChangeSource: String? = "cli"
+}
+final class SettingsLink {
+    static let shared = SettingsLink()
+    func send(_ action: String, done: (String?) -> Void) { done(nil) }
+}
+
 struct TestIdentity { var expires: Date? }
 enum CertificateRelay {
     static func selectedIdentity(digest: String?) -> TestIdentity? { nil }
@@ -172,7 +182,7 @@ enum CiscoProfiles {
             "internal-canary.example.com", "192.0.2.171", "192.0.2.172", "DNS_NOTICE_CANARY", "DNS_ERROR_CANARY",
             "CERTIFICATE_CANARY", "ON_DEMAND_CANARY", "CHECKUP_ID_CANARY", "CHECKUP_ITEM_CANARY", "CHECKUP_DETAIL_CANARY",
             "EGRESS_GROUP_CANARY", "egress-canary.example.com", "198.51.100.77", "2001:db8:9::7",
-            "EGRESS_ERROR_CANARY", "PROGRAM_CANARY", "REASON_CANARY", "ZZ", "YY", proxyKey]
+            "EGRESS_ERROR_CANARY", "PROGRAM_CANARY", "REASON_CANARY", "CONTROL_CANARY", "ZZ", "YY", proxyKey]
         let expected = [
             "app": ["系统：macOS", "后台服务版本：0.6.12"],
             "connection": ["经 Cisco", "认证中", "启动自动连接：开"],
@@ -188,6 +198,7 @@ enum CiscoProfiles {
             "certificate": ["已选登录证书：是", "证书有效期：7–30 天"],
             "checkup": ["connection.default_route：通过", "dns.custom：留意", "unknown：失败",
                         "connection.neighbors：留意", "connection.lan：信息"],
+            "control.diagnostics": ["控制通道：可用", "最近记录的命令行修改来源：cli"],
             "drops": ["Cisco 引擎时间线：", "request-connect", "连接重试 2 轮，等待登录确认 1 次"],
         ]
         for (section, values) in expected.sorted(by: { $0.key < $1.key }) {
@@ -256,7 +267,7 @@ extension DiagnosticsExporter {
         let captured = snapshot(manager: manager, settings: settings, profile: profile,
             at: Date(timeIntervalSince1970: 480), timeline: timeline, egressJSON: egress, splitJSON: split,
             certificate: ["selected": true, "daysRemaining": 15, "name": settings.clientCertificate!],
-            checkup: checkup)
+            checkup: checkup, control: ["state": "listening", "source": "cli", "extra": "CONTROL_CANARY"])
         return DiagnosticsRedaction.report(captured) ?? ""
     }
 }

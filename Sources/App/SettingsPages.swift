@@ -1206,9 +1206,8 @@ struct DiagnosticsPage: View {
     @State private var statsRunning = false
     @State private var statsRequest = UUID()
     @State private var leakItems: [LeakCheckItem]?
-    @State private var checkRows: [LeakCheckItem] = []
     @State private var checkupMode: String?
-    @State private var pendingChecks = 0
+    @State private var checking = false
     @State private var confirmClearDrops = false
 
     private var currentMode: String {
@@ -1221,7 +1220,7 @@ struct DiagnosticsPage: View {
     var body: some View {
         Form {
             Section {
-                if pendingChecks > 0 {
+                if checking {
                     Text("正在检查当前网络和配置…").foregroundStyle(.secondary)
                 } else if let leakItems {
                     Text(checkSummary(leakItems)).foregroundStyle(.secondary)
@@ -1230,9 +1229,9 @@ struct DiagnosticsPage: View {
                 PageHeader(symbol: "stethoscope", color: SettingsTone.diagnostics,
                            title: checkupMode.map { "诊断 · \($0)" } ?? "诊断",
                            status: dropLine, dot: lastDropColor) {
-                    Button(pendingChecks > 0 ? "正在体检…" : "一键体检") { runCheckup() }
+                    Button(checking ? "正在体检…" : "一键体检") { runCheckup() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(pendingChecks > 0)
+                        .disabled(checking)
                 }
             }
             ForEach(CheckGroup.allCases, id: \.self) { group in
@@ -1349,7 +1348,6 @@ struct DiagnosticsPage: View {
         .onChange(of: manager.showsConnected) { _ in refreshStats() }
         .onChange(of: currentMode) { _ in
             leakItems = nil
-            checkRows = []
             checkupMode = nil
         }
     }
@@ -1419,96 +1417,13 @@ struct DiagnosticsPage: View {
 
     private func runCheckup() {
         let mode = currentMode
-        let vpn = manager.showsConnected
-        let cisco = manager.usesCisco
-        let proxyOnly = manager.proxyOnlyRunning
-        let split = manager.ownConnection
-        let settings = ProfileStore.loadAppSettings()
-        let needsHelper = vpn || proxyOnly || manager.networkHeld
         checkupMode = mode
         leakItems = nil
-        checkRows = []
-        pendingChecks = needsHelper ? 3 : 2
-        func finish(_ rows: [LeakCheckItem]) {
-            if checkupMode == mode && currentMode == mode { checkRows.append(contentsOf: rows) }
-            pendingChecks -= 1
-            if pendingChecks == 0 && checkupMode == mode && currentMode == mode {
-                leakItems = checkRows.sorted { ($0.id ?? "", $0.item) < ($1.id ?? "", $1.item) }
-                checkRows = []
-            }
+        checking = true
+        DiagnosticCheckup.run(manager: manager) { rows in
+            checking = false
+            if checkupMode == mode && currentMode == mode { leakItems = rows }
         }
-
-        let geo = GeoUpdater.shared
-        geo.reload()
-        let listAvailable = geo.version != nil
-        let lastListCheck = geo.lastSuccess
-        DispatchQueue.global(qos: .utility).async {
-            let rows = Self.localCheckup(certChoice: settings.clientCertificate, cisco: cisco,
-                                         listAvailable: listAvailable, lastListCheck: lastListCheck,
-                                         autoUpdate: settings.isSiteListsAutoUpdateOn)
-            DispatchQueue.main.async { finish(rows) }
-        }
-        DispatchQueue.global(qos: .utility).async {
-            var observation = NetworkNeighbors.observe(oursActive: vpn && !cisco, ciscoTunnel: vpn && cisco,
-                                                       splitOn: split, proxyOnlyManagesDNS: proxyOnly)
-            // Only the protocol is needed in a shareable result.
-            observation.systemProxy = observation.systemProxy?.split(separator: " ").first.map(String.init)
-            let notices = NetworkNeighbors.notices(observation)
-            let other = LeakCheckItem(id: "connection.neighbors", warning: notices.contains { $0.level == .warning },
-                                      item: "其他 VPN 与代理", passed: notices.isEmpty,
-                                      informational: !notices.isEmpty && notices.allSatisfy { $0.level == .info },
-                                      detail: notices.isEmpty ? "没有发现已知冲突" : notices.map(\.text).joined(separator: "\n"))
-            var rows = [other]
-            if let raw = ac_lan_network_check() {
-                defer { ac_string_free(raw) }
-                if let row = try? JSONDecoder().decode(LeakCheckItem.self, from: Data(String(cString: raw).utf8)) {
-                    rows.append(row)
-                }
-            }
-            if !needsHelper {
-                rows.append(LeakCheckItem(id: "connection.tunnel", item: "VPN 与分流代理", passed: false,
-                                          informational: true, detail: "当前无活动连接，已检查本机网络和配置"))
-            }
-            let result = rows
-            DispatchQueue.main.async { finish(result) }
-        }
-        if needsHelper {
-            manager.runLeakCheck { items in
-                if let items, !items.isEmpty, items.allSatisfy({ $0.id != nil }) {
-                    finish(items)
-                } else {
-                    finish([LeakCheckItem(id: "checkup.service", item: "线路体检", passed: false,
-                                          detail: "后台服务未返回新版体检结果，请在「通用」确认后台服务状态")])
-                }
-            }
-        }
-    }
-
-    private static func localCheckup(certChoice: String?, cisco: Bool, listAvailable: Bool,
-                                     lastListCheck: Date?, autoUpdate: Bool) -> [LeakCheckItem] {
-        let installed = FileManager.default.isExecutableFile(atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper")
-        let same = installed && HelperInstaller.installedHelperMatchesBundle
-        let helper = LeakCheckItem(id: "helper.version", warning: installed && !same, item: "后台服务版本", passed: same,
-                                   detail: same ? "与 App 版本一致" : (installed ? "与 App 版本不一致" : "后台服务未安装"))
-        let stale = autoUpdate && (lastListCheck.map { Date().timeIntervalSince($0) > 14 * GeoUpdater.dayInterval } ?? true)
-        let list = LeakCheckItem(id: "geodata.version", warning: !listAvailable || stale, item: "网站清单",
-                                 passed: listAvailable && !stale,
-                                 detail: !listAvailable ? "本机缺少网站清单" : (stale ? "自动更新已开启，近 14 天未确认清单更新状态" : "本机已下载网站清单"))
-        let cert: LeakCheckItem
-        if cisco || certChoice == "none" {
-            cert = LeakCheckItem(id: "certificate.expiry", item: "登录证书", passed: false, informational: true,
-                                 detail: cisco ? "登录证书由 Cisco 管理" : "自建连接未选用登录证书")
-        } else if let expiry = CertificateRelay.selectedIdentity(digest: certChoice)?.expires {
-            let remaining = expiry.timeIntervalSinceNow
-            let days = max(1, Int(ceil(remaining / 86_400)))
-            let soon = remaining <= 30 * 86_400
-            cert = LeakCheckItem(id: "certificate.expiry", warning: remaining > 0 && soon, item: "登录证书",
-                                 passed: !soon, detail: remaining > 0 ? "约 \(days) 天后到期" : "已过期")
-        } else {
-            cert = LeakCheckItem(id: "certificate.expiry", warning: true, item: "登录证书", passed: false,
-                                 detail: "未读到自建连接登录证书的有效期")
-        }
-        return [helper, list, cert]
     }
 
     private func dropOutcomeColor(_ outcome: DropRecord.Outcome) -> Color {
@@ -1568,3 +1483,99 @@ struct DiagnosticsPage: View {
     }
 }
 
+/// One on-demand check shared by Settings and the authenticated control channel.
+enum DiagnosticCheckup {
+    @MainActor
+    static func run(manager: HelperClient, completion: @escaping ([LeakCheckItem]) -> Void) {
+        let vpn = manager.showsConnected
+        let cisco = manager.usesCisco
+        let proxyOnly = manager.proxyOnlyRunning
+        let split = manager.ownConnection
+        let settings = ProfileStore.loadAppSettings()
+        let needsHelper = vpn || proxyOnly || manager.networkHeld
+        let group = DispatchGroup()
+        var rows: [LeakCheckItem] = []
+        func finish(_ result: [LeakCheckItem]) {
+            rows.append(contentsOf: result)
+            group.leave()
+        }
+
+        let geo = GeoUpdater.shared
+        geo.reload()
+        let listAvailable = geo.version != nil
+        let lastListCheck = geo.lastSuccess
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let rows = Self.localCheckup(certChoice: settings.clientCertificate, cisco: cisco,
+                                         listAvailable: listAvailable, lastListCheck: lastListCheck,
+                                         autoUpdate: settings.isSiteListsAutoUpdateOn)
+            DispatchQueue.main.async { finish(rows) }
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            var observation = NetworkNeighbors.observe(oursActive: vpn && !cisco, ciscoTunnel: vpn && cisco,
+                                                       splitOn: split, proxyOnlyManagesDNS: proxyOnly)
+            // Only the protocol is needed in a shareable result.
+            observation.systemProxy = observation.systemProxy?.split(separator: " ").first.map(String.init)
+            let notices = NetworkNeighbors.notices(observation)
+            let other = LeakCheckItem(id: "connection.neighbors", warning: notices.contains { $0.level == .warning },
+                                      item: "其他 VPN 与代理", passed: notices.isEmpty,
+                                      informational: !notices.isEmpty && notices.allSatisfy { $0.level == .info },
+                                      detail: notices.isEmpty ? "没有发现已知冲突" : notices.map(\.text).joined(separator: "\n"))
+            var rows = [other]
+            if let raw = ac_lan_network_check() {
+                defer { ac_string_free(raw) }
+                if let row = try? JSONDecoder().decode(LeakCheckItem.self, from: Data(String(cString: raw).utf8)) {
+                    rows.append(row)
+                }
+            }
+            if !needsHelper {
+                rows.append(LeakCheckItem(id: "connection.tunnel", item: "VPN 与分流代理", passed: false,
+                                          informational: true, detail: "当前无活动连接，已检查本机网络和配置"))
+            }
+            let result = rows
+            DispatchQueue.main.async { finish(result) }
+        }
+        if needsHelper {
+            group.enter()
+            manager.runLeakCheck { items in
+                if let items, !items.isEmpty, items.allSatisfy({ $0.id != nil }) {
+                    finish(items)
+                } else {
+                    finish([LeakCheckItem(id: "checkup.service", item: "线路体检", passed: false,
+                                          detail: "后台服务未返回新版体检结果，请在「通用」确认后台服务状态")])
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            completion(rows.sorted { ($0.id ?? "", $0.item) < ($1.id ?? "", $1.item) })
+        }
+    }
+
+    private static func localCheckup(certChoice: String?, cisco: Bool, listAvailable: Bool,
+                                     lastListCheck: Date?, autoUpdate: Bool) -> [LeakCheckItem] {
+        let installed = FileManager.default.isExecutableFile(atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper")
+        let same = installed && HelperInstaller.installedHelperMatchesBundle
+        let helper = LeakCheckItem(id: "helper.version", warning: installed && !same, item: "后台服务版本", passed: same,
+                                   detail: same ? "与 App 版本一致" : (installed ? "与 App 版本不一致" : "后台服务未安装"))
+        let stale = autoUpdate && (lastListCheck.map { Date().timeIntervalSince($0) > 14 * GeoUpdater.dayInterval } ?? true)
+        let list = LeakCheckItem(id: "geodata.version", warning: !listAvailable || stale, item: "网站清单",
+                                 passed: listAvailable && !stale,
+                                 detail: !listAvailable ? "本机缺少网站清单" : (stale ? "自动更新已开启，近 14 天未确认清单更新状态" : "本机已下载网站清单"))
+        let cert: LeakCheckItem
+        if cisco || certChoice == "none" {
+            cert = LeakCheckItem(id: "certificate.expiry", item: "登录证书", passed: false, informational: true,
+                                 detail: cisco ? "登录证书由 Cisco 管理" : "自建连接未选用登录证书")
+        } else if let expiry = CertificateRelay.selectedIdentity(digest: certChoice)?.expires {
+            let remaining = expiry.timeIntervalSinceNow
+            let days = max(1, Int(ceil(remaining / 86_400)))
+            let soon = remaining <= 30 * 86_400
+            cert = LeakCheckItem(id: "certificate.expiry", warning: remaining > 0 && soon, item: "登录证书",
+                                 passed: !soon, detail: remaining > 0 ? "约 \(days) 天后到期" : "已过期")
+        } else {
+            cert = LeakCheckItem(id: "certificate.expiry", warning: true, item: "登录证书", passed: false,
+                                 detail: "未读到自建连接登录证书的有效期")
+        }
+        return [helper, list, cert]
+    }
+}

@@ -1,11 +1,19 @@
 import Combine
 import SwiftUI
 
+@main
+enum AlwaysConnectEntry {
+    static func main() {
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.first == "ctl" { exit(ControlClient.run(Array(arguments.dropFirst()))) }
+        AlwaysConnectApp.main()
+    }
+}
+
 /// Menu-bar-only app (LSUIElement): no Dock icon.
 /// The menu bar panel is the primary interface; the main window remains as
 /// the second entry point for Settings and rule editing (per Apple HIG,
 /// a menu bar extra must not be the sole route to a feature).
-@main
 struct AlwaysConnectApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
@@ -28,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: PanelController?
     private var cancellables = Set<AnyCancellable>()
     private var wizardWindow: NSWindow?
+    private var controlServer: ControlServer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // One administrator AppleScript for the App, then gone (§32.16).
@@ -46,6 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             other.activate(options: [])
             exit(0)
         }
+        let control = ControlServer(snapshot: ControlStatus.snapshot, observe: ControlStatus.observe,
+                                    read: ControlStatus.perform)
+        if control.start() { controlServer = control }
         panelController = PanelController(manager: HelperClient.shared)
         // On a notched display the space right of the notch is shared
         // with the frontmost app's overflowing menus; the newest status
@@ -269,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        controlServer?.stop()
         // The VPN was already ended in applicationShouldTerminate.
         // A crash never gets here: then the Helper keeps whatever kill
         // switch was in force (fail closed), and reopening the App

@@ -1,0 +1,647 @@
+//! The action table is the source for argv, wire validation, and help.
+mod read_actions;
+#[cfg(target_os = "macos")]
+mod socket;
+mod write_actions;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::ffi::{c_char, CStr, CString};
+
+pub const MAX_MESSAGE: usize = 1024 * 1024;
+const PROTOCOL: u32 = 1;
+
+#[derive(Debug, Serialize)]
+pub struct Arg {
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub required: bool,
+    pub flag: Option<&'static str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub values: &'static [&'static str],
+}
+
+impl Arg {
+    pub const fn positional(name: &'static str, kind: &'static str, required: bool) -> Self {
+        Self {
+            name,
+            kind,
+            required,
+            flag: None,
+            values: &[],
+        }
+    }
+
+    fn parse(&self, value: &str) -> Option<Value> {
+        match self.kind {
+            "bool" => match value {
+                "on" | "true" => Some(json!(true)),
+                "off" | "false" => Some(json!(false)),
+                _ => None,
+            },
+            "int" => value.parse::<i64>().ok().map(Value::from),
+            "path" | "string" | "enum" => Some(json!(value)),
+            _ => None,
+        }
+        .filter(|value| self.accepts(value))
+    }
+
+    fn accepts(&self, value: &Value) -> bool {
+        match self.kind {
+            "bool" => value.is_boolean(),
+            "int" => value.as_i64().is_some(),
+            "path" | "string" => value
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !s.contains('\0')),
+            "enum" => value.as_str().is_some_and(|s| self.values.contains(&s)),
+            _ => false,
+        }
+    }
+
+    fn is_switch(&self) -> bool {
+        self.kind == "bool" && !self.required && self.flag.is_some()
+    }
+
+    fn usage(&self) -> String {
+        if let Some(flag) = self.flag.filter(|_| self.is_switch()) {
+            return format!("[{flag}]");
+        }
+        let value = match self.kind {
+            "bool" => "on|off".into(),
+            "enum" => self.values.join("|"),
+            _ => self.name.to_owned(),
+        };
+        let text = match self.flag {
+            Some(flag) => format!("{flag} <{value}>"),
+            None => format!("<{value}>"),
+        };
+        if self.required {
+            text
+        } else {
+            format!("[{text}]")
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Action {
+    pub id: &'static str,
+    pub cli: &'static [&'static str],
+    pub args: &'static [Arg],
+    pub kind: &'static str,
+    pub human: &'static str,
+    pub feature: &'static str,
+    pub summary: &'static str,
+}
+
+impl Action {
+    pub const fn read(
+        id: &'static str,
+        cli: &'static [&'static str],
+        args: &'static [Arg],
+        feature: &'static str,
+        summary: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            cli,
+            args,
+            kind: "read",
+            human: "none",
+            feature,
+            summary,
+        }
+    }
+
+    fn usage(&self) -> String {
+        self.cli
+            .iter()
+            .map(|s| (*s).to_owned())
+            .chain(self.args.iter().map(Arg::usage))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn validate(&self, args: &Map<String, Value>) -> Result<(), Error> {
+        for (key, value) in args {
+            let Some(arg) = self.args.iter().find(|arg| arg.name == key) else {
+                return Err(Error::usage(format!("不认识参数 {key}")));
+            };
+            if !arg.accepts(value) {
+                return Err(Error::usage(format!(
+                    "参数格式错误，请使用 {}",
+                    arg.usage()
+                )));
+            }
+        }
+        for arg in self.args.iter().filter(|arg| arg.required) {
+            if !args.contains_key(arg.name) {
+                return Err(Error::usage(format!("缺少参数 {}", arg.usage())));
+            }
+        }
+        if self.id == "wait"
+            && !args["timeout"]
+                .as_i64()
+                .is_some_and(|n| (0..=86400).contains(&n))
+        {
+            return Err(Error::usage("等待时间须为 0 到 86400 秒"));
+        }
+        Ok(())
+    }
+}
+
+fn actions() -> impl Iterator<Item = &'static Action> {
+    read_actions::ACTIONS.iter().chain(write_actions::ACTIONS)
+}
+
+#[derive(Debug, Serialize)]
+struct Error {
+    code: &'static str,
+    message: String,
+}
+
+impl Error {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: "usage",
+            message: message.into(),
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            code: "unknown_action",
+            message: "不认识该动作，可用 --help 查看命令".into(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    v: u32,
+    action: String,
+    args: Map<String, Value>,
+}
+
+fn parse_argv(argv: &[String]) -> Result<Request, Error> {
+    let action = actions()
+        .filter(|action| {
+            argv.first().is_some_and(|word| word == action.id)
+                || argv.starts_with(
+                    &action
+                        .cli
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect::<Vec<_>>(),
+                )
+        })
+        .max_by_key(|action| action.cli.len())
+        .ok_or_else(Error::unknown)?;
+    let prefix = if argv[0] == action.id {
+        1
+    } else {
+        action.cli.len()
+    };
+    let mut positional = action.args.iter().filter(|arg| arg.flag.is_none());
+    let mut args = Map::new();
+    let mut rest = argv[prefix..].iter();
+    let mut flags = true;
+    while let Some(word) = rest.next() {
+        if flags && word == "--" {
+            flags = false;
+            continue;
+        }
+        let (arg, value) = if flags && word.starts_with("--") {
+            let (flag, inline) = word
+                .split_once('=')
+                .map_or((word.as_str(), None), |(f, v)| (f, Some(v)));
+            let arg = action
+                .args
+                .iter()
+                .find(|arg| arg.flag == Some(flag))
+                .ok_or_else(|| Error::usage(format!("不认识选项 {flag}")))?;
+            let value = inline
+                .or_else(|| {
+                    if arg.is_switch() {
+                        Some("true")
+                    } else {
+                        rest.next().map(String::as_str)
+                    }
+                })
+                .ok_or_else(|| Error::usage(format!("缺少参数 {}", arg.usage())))?;
+            (arg, value)
+        } else {
+            let arg = positional
+                .next()
+                .ok_or_else(|| Error::usage(format!("用法：{}", action.usage())))?;
+            (arg, word.as_str())
+        };
+        let value = arg
+            .parse(value)
+            .ok_or_else(|| Error::usage(format!("参数格式错误，请使用 {}", arg.usage())))?;
+        if args.insert(arg.name.into(), value).is_some() {
+            return Err(Error::usage(format!("参数 {} 重复", arg.name)));
+        }
+    }
+    action.validate(&args)?;
+    Ok(Request {
+        v: PROTOCOL,
+        action: action.id.into(),
+        args,
+    })
+}
+
+fn validate_wire(input: &str) -> Result<(&'static Action, Request), Error> {
+    let bad_json = || Error::usage("请求须为一行 JSON");
+    if input.len() > MAX_MESSAGE || input.contains('\n') {
+        return Err(bad_json());
+    }
+    let request: Request = serde_json::from_str(input).map_err(|_| bad_json())?;
+    if request.v != PROTOCOL {
+        return Err(Error::usage("控制协议版本不兼容"));
+    }
+    let action = actions()
+        .find(|action| action.id == request.action)
+        .ok_or_else(Error::unknown)?;
+    action.validate(&request.args)?;
+    Ok((action, request))
+}
+
+fn action_help(values: &[Value]) -> String {
+    values
+        .iter()
+        .filter_map(|value| {
+            let usage = value["usage"].as_str()?;
+            let summary = value["summary"].as_str()?;
+            Some(format!("  {usage}\n      {summary}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn action_catalog() -> Vec<Value> {
+    actions()
+        .map(|action| {
+            let mut value = json!(action);
+            value["usage"] = json!(action.usage());
+            value
+        })
+        .collect()
+}
+
+fn render(action: &str, value: &Value, json_mode: bool) -> String {
+    if json_mode {
+        if action == "status" && value["ok"] == true {
+            return value["result"].to_string();
+        }
+        return value.to_string();
+    }
+    if let Some(message) = value["error"]["message"].as_str() {
+        return message.into();
+    }
+    if action == "actions" {
+        return action_help(
+            value["result"]["actions"]
+                .as_array()
+                .map_or(&[], Vec::as_slice),
+        );
+    }
+    if action == "version" {
+        return value["result"]["version"]
+            .as_str()
+            .unwrap_or("未知版本")
+            .into();
+    }
+    if let Some(status) = value
+        .get("status")
+        .or_else(|| matches!(action, "status" | "wait").then(|| &value["result"]))
+    {
+        let state = match status["connection"]["state"].as_str() {
+            Some("connected") => "已连接",
+            Some("disconnected") => "已断开",
+            Some("connecting") => "连接中",
+            Some("authenticating") => "正在登录",
+            Some("awaiting_approval") => "等手机确认",
+            Some("reconnecting") => "正在重连",
+            Some("certificate_rejected") => "证书校验失败",
+            _ => "连接状态未知",
+        };
+        let engine = if status["connection"]["engine"] == "own" {
+            "自建连接"
+        } else {
+            "Cisco"
+        };
+        let holding = if status["drop_protection"]["holding"] == true {
+            " · 网络已拦截"
+        } else {
+            ""
+        };
+        let waiting = match status["waiting"].as_str() {
+            Some("phone") if state != "等手机确认" => " · 等手机确认",
+            Some("admin") => " · 等管理员授权",
+            Some("keychain") => " · 等钥匙串授权",
+            _ => "",
+        };
+        return format!("{engine} · {state}{holding}{waiting}");
+    }
+    if let Some(path) = value["result"]["path"].as_str() {
+        return format!("已导出到 {path:?}");
+    }
+    if let Some(config) = value["result"]["toml"].as_str() {
+        return config.trim_end().into();
+    }
+    serde_json::to_string_pretty(&value["result"]).unwrap_or_default()
+}
+
+/// Wait predicates use the same snapshot as status/watch. In particular,
+/// disconnected and a known direct path are different while protection holds.
+fn matches_wait(status: &Value, until: &str) -> bool {
+    let state = status["connection"]["state"].as_str();
+    let holding = status["drop_protection"]["holding"].as_bool();
+    match until {
+        "connected" => state == Some("connected"),
+        "disconnected" => state == Some("disconnected"),
+        "holding" => holding == Some(true),
+        "direct" => state == Some("disconnected") && holding == Some(false),
+        _ => false,
+    }
+}
+
+fn config_value(text: &str, key: &str) -> Option<Value> {
+    let config = toml::Value::Table(text.parse::<toml::Table>().ok()?);
+    let mut node = &config;
+    for segment in key.split('.') {
+        node = if let Some(list) = node.as_array() {
+            list.get(segment.parse::<usize>().ok()?)?
+        } else {
+            node.get(segment)?
+        };
+    }
+    serde_json::to_value(node).ok()
+}
+
+fn input<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    // The FFI caller keeps the NUL-terminated buffer alive for this call.
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+fn output(text: impl Into<Vec<u8>>) -> *mut c_char {
+    CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_actions_json() -> *mut c_char {
+    output(json!(action_catalog()).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_parse_argv(argv_json: *const c_char) -> *mut c_char {
+    let parsed = input(argv_json)
+        .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        .ok_or_else(|| Error::usage("无法读取命令参数"))
+        .and_then(|argv| parse_argv(&argv));
+    output(
+        match parsed {
+            Ok(request) => json!(request),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_validate(request: *const c_char) -> *mut c_char {
+    output(
+        match validate_wire(input(request).unwrap_or_default()) {
+            Ok((action, request)) => {
+                json!({ "kind": action.kind, "action": request.action, "args": request.args })
+            }
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_render(
+    action: *const c_char,
+    response_json: *const c_char,
+    json_mode: u32,
+) -> *mut c_char {
+    let Some(response) = input(response_json).and_then(|text| serde_json::from_str(text).ok())
+    else {
+        return std::ptr::null_mut();
+    };
+    output(render(
+        input(action).unwrap_or_default(),
+        &response,
+        json_mode != 0,
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_wait_matches(status: *const c_char, until: *const c_char) -> u32 {
+    let status = input(status).and_then(|text| serde_json::from_str(text).ok());
+    u32::from(status.is_some_and(|status| matches_wait(&status, input(until).unwrap_or_default())))
+}
+
+/// Status uses the same allowlists as the diagnostic report.
+#[no_mangle]
+pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_char) -> *mut c_char {
+    let text = Value::from(input(text).unwrap_or_default());
+    match input(kind) {
+        Some("version") => output(crate::diagnostics::version(&text)),
+        Some("detail") => output(crate::diagnostics::detail(&text)),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_checkup_id(id: *const c_char) -> *mut c_char {
+    let id = Value::from(input(id).unwrap_or_default());
+    output(crate::diagnostics::checkup_id(&id, &Value::Null))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_config_value(text: *const c_char, key: *const c_char) -> *mut c_char {
+    match input(text)
+        .zip(input(key))
+        .and_then(|(text, key)| config_value(text, key))
+    {
+        Some(value) => output(json!({ "value": value }).to_string()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_control_max_message() -> u32 {
+    MAX_MESSAGE as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn argv(words: &[&str]) -> Result<Request, Error> {
+        parse_argv(&words.iter().map(|word| (*word).into()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn catalog_matches_checked_in_baseline() {
+        let mut ids = HashSet::new();
+        let mut commands = HashSet::new();
+        let mut lines = Vec::new();
+        for action in actions() {
+            assert!(ids.insert(action.id), "重复的动作 id {}", action.id);
+            assert!(commands.insert(action.cli), "重复的命令 {:?}", action.cli);
+            lines.push(format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                action.id,
+                action.kind,
+                action.human,
+                action.feature,
+                action.usage()
+            ));
+        }
+        lines.sort();
+        let baseline =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/cli-actions.txt");
+        if std::env::var("UPDATE_CLI_ACTIONS").as_deref() == Ok("1") {
+            std::fs::write(&baseline, lines.concat()).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(baseline).unwrap(), lines.concat());
+    }
+
+    #[test]
+    fn argv_and_wire_share_schema() {
+        let request = argv(&["wait", "--timeout=2", "--until", "holding"]).unwrap();
+        assert_eq!(request.args["timeout"], 2);
+        assert_eq!(
+            validate_wire(&json!(request).to_string()).unwrap().0.id,
+            "wait"
+        );
+        assert_eq!(argv(&["split.status"]).unwrap().action, "split.status");
+        assert_eq!(
+            argv(&["config", "export", "--", "--path"]).unwrap().args["path"],
+            "--path"
+        );
+        assert_eq!(
+            argv(&["wait", "--until", "direct", "--timeout", "-1"])
+                .unwrap_err()
+                .code,
+            "usage"
+        );
+        assert_eq!(
+            argv(&["wait", "--until", "direct", "--until", "holding"])
+                .unwrap_err()
+                .code,
+            "usage"
+        );
+        assert_eq!(argv(&["bogus"]).unwrap_err().code, "unknown_action");
+        assert_eq!(
+            validate_wire(r#"{"v":2,"action":"status","args":{}}"#)
+                .unwrap_err()
+                .code,
+            "usage"
+        );
+        assert_eq!(
+            validate_wire(r#"{"v":1,"action":"wait","args":{"until":"direct","timeout":"2"}}"#)
+                .unwrap_err()
+                .code,
+            "usage"
+        );
+        assert_eq!(
+            validate_wire(r#"{"v":1,"action":"status","args":{"extra":false}}"#)
+                .unwrap_err()
+                .code,
+            "usage"
+        );
+        assert!(validate_wire(&" ".repeat(MAX_MESSAGE + 1)).is_err());
+    }
+
+    #[test]
+    fn snapshot_switch_does_not_consume_the_file_path() {
+        let with_path_last = argv(&["config", "export", "--snapshot", "off"]).unwrap();
+        assert_eq!(with_path_last.args["path"], "off");
+        assert_eq!(with_path_last.args["snapshot"], true);
+        let with_path_first = argv(&["config", "export", "settings.json", "--snapshot"]).unwrap();
+        assert_eq!(
+            validate_wire(&json!(with_path_first).to_string())
+                .unwrap()
+                .1
+                .args["snapshot"],
+            true
+        );
+        assert_eq!(
+            argv(&["config", "export", "settings.toml", "--snapshot=false"])
+                .unwrap()
+                .args["snapshot"],
+            false
+        );
+        assert!(argv(&["config", "export", "--snapshot"]).is_err());
+        assert!(argv(&[
+            "config",
+            "export",
+            "settings.json",
+            "--snapshot",
+            "--snapshot"
+        ])
+        .is_err());
+        assert!(validate_wire(
+            r#"{"v":1,"action":"config.export","args":{"path":"/tmp/file","snapshot":"true"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn status_rendering_and_wait_use_the_same_fields() {
+        let status = json!({"connection":{"engine":"own","state":"disconnected"},"drop_protection":{"holding":true}});
+        assert!(matches_wait(&status, "holding"));
+        assert!(matches_wait(&status, "disconnected"));
+        assert!(!matches_wait(&status, "direct"));
+        let response = json!({"ok":true,"result":status});
+        assert_eq!(
+            render("status", &response, false),
+            "自建连接 · 已断开 · 网络已拦截"
+        );
+        assert_eq!(
+            render("status", &response, true),
+            response["result"].to_string()
+        );
+        assert!(render(
+            "actions",
+            &json!({"result":{"actions":action_catalog()}}),
+            false
+        )
+        .contains("config export <path> [--snapshot]"));
+    }
+
+    #[test]
+    fn checkup_returns_only_known_ids() {
+        let label = |id: &str| {
+            let id = CString::new(id).unwrap();
+            let result = ac_control_checkup_id(id.as_ptr());
+            let text = input(result).unwrap().to_owned();
+            crate::ffi::ac_string_free(result);
+            text
+        };
+        assert_eq!(label("dns.custom"), "dns.custom");
+        assert_eq!(label("unknown-label.example"), "unknown");
+    }
+
+    #[test]
+    fn config_get_uses_share_keys() {
+        let text = "[general]\ndrop_protection = true\n[[proxy]]\nname = 'Example'\n";
+        assert_eq!(
+            config_value(text, "general.drop_protection"),
+            Some(json!(true))
+        );
+        assert_eq!(config_value(text, "proxy.0.name"), Some(json!("Example")));
+        assert_eq!(config_value(text, "proxy.3"), None);
+    }
+}

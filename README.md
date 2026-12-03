@@ -75,6 +75,10 @@
 
 分流时 DNS、路由、WebRTC 与已知限制的细节见 [DESIGN.md](DESIGN.md)，各项的真机验证进度见 [实测清单](docs/mac-proof-checklist.md)。
 
+## 命令行
+
+打开菜单栏 App 后，可从仓库运行 `scripts/alwaysconnect status --json`、`scripts/alwaysconnect watch --json` 或 `scripts/alwaysconnect checkup`。也可以直接执行 `/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect ctl --help` 查看命令。
+
 ## 截图
 
 <table>

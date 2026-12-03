@@ -329,15 +329,17 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         passwordLock.lock()
         defer { passwordLock.unlock() }
         if let cached = cachedPassword, cached.key == key { return cached.value }
-        if let password = KeychainStore.read(server: KeychainStore.accountKey, username: username) {
+        return ControlPrompt.during("keychain") {
+            if let password = KeychainStore.read(server: KeychainStore.accountKey, username: username) {
+                cachedPassword = (key, password)
+                return password
+            }
+            // Saved per server by an older build: move it to the account.
+            guard let password = KeychainStore.read(server: server, username: username, moveToVault: false) else { return nil }
+            _ = KeychainStore.save(server: KeychainStore.accountKey, username: username, password: password)
             cachedPassword = (key, password)
             return password
         }
-        // Saved per server by an older build: move it to the account.
-        guard let password = KeychainStore.read(server: server, username: username, moveToVault: false) else { return nil }
-        _ = KeychainStore.save(server: KeychainStore.accountKey, username: username, password: password)
-        cachedPassword = (key, password)
-        return password
     }
 
     /// Panel / Settings server switch (DESIGN.md §21.13): select it, and
@@ -1710,10 +1712,30 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             cisco.connect()
             return true
         }
-        guard let password = storedPassword(server: profile.server, username: username) else {
-            return false
-        }
         preparingEngine = true
+        let target = profile.server
+        watchLogin("keychain_started")
+        // A system keychain dialog can block this read; keep the panel and
+        // control channel active, and recheck the existing session ticket.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let password = self?.storedPassword(server: target, username: username)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.protection.isSessionCurrent(session), self.onDemand.permitsConnection() else { return }
+                self.watchLogin("keychain_finished")
+                guard let password else {
+                    self.preparingEngine = false
+                    self.loginStepFailed("未能读取钥匙串中的登录密码")
+                    return
+                }
+                self.startOwnConnection(profile, username: username, password: password,
+                                        server: server, addresses: addresses, session: session)
+            }
+        }
+        return true
+    }
+
+    private func startOwnConnection(_ profile: Profile, username: String, password: String,
+                                    server: String, addresses: [String]?, session: UInt64) {
         // Keychain stays keyed by the entry name the user typed; only
         // the Helper gets the resolved address (DESIGN.md §20.6).
         prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] error in
@@ -1769,7 +1791,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 begin()
             }
         }
-        return true
     }
 
     /// nil permits system bootstrap only after a fresh unheld reply; empty

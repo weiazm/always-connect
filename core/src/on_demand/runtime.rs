@@ -487,6 +487,7 @@ pub struct LoginWatch {
     /// Identity of the current watch; a timer for an older one is stale.
     pub token: u64,
     pub armed: bool,
+    awaiting_keychain: bool,
     /// Fresh starts made by the watch for this login.
     pub retries: u32,
 }
@@ -530,6 +531,14 @@ impl LoginWatch {
                 }
                 self.arm(actions);
             }
+            "keychain_started" if self.armed => {
+                self.disarm();
+                self.awaiting_keychain = true;
+            }
+            "keychain_finished" if self.awaiting_keychain => {
+                self.awaiting_keychain = false;
+                self.arm(actions);
+            }
             "progress" if self.armed => self.arm(actions),
             "failed" if self.armed => self.stuck(actions),
             "due" if self.armed && event["token"].as_u64() == Some(self.token) => {
@@ -542,6 +551,7 @@ impl LoginWatch {
             // The engine moved, or the login ended (stop, quit, restore).
             "started" | "stopped" => {
                 self.disarm();
+                self.awaiting_keychain = false;
                 self.retries = 0;
             }
             _ => (),
@@ -1205,6 +1215,20 @@ mod login_watch_tests {
     }
     fn token(out: &[Value]) -> u64 {
         out.iter().find(|a| a["kind"] == "arm").unwrap()["token"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn keychain_dialog_pauses_protected_login_watch_until_the_read_finishes() {
+        let mut watch = LoginWatch::default();
+        send(&mut watch, json!({"kind":"held"}));
+        let old_token = watch.token;
+        assert!(send(&mut watch, json!({"kind":"keychain_started"})).is_empty());
+        assert!(send(&mut watch, json!({"kind":"due","token":old_token,"waiting":true})).is_empty());
+        assert_eq!(watch.retries, 0);
+        assert_eq!(send(&mut watch, json!({"kind":"keychain_finished"}))[0]["kind"], "arm");
+        send(&mut watch, json!({"kind":"keychain_started"}));
+        send(&mut watch, json!({"kind":"stopped"}));
+        assert!(send(&mut watch, json!({"kind":"keychain_finished"})).is_empty());
     }
 
     #[test]

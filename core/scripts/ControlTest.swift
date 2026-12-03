@@ -1,0 +1,86 @@
+import Combine
+import Darwin
+import Foundation
+
+@main
+enum ControlTest {
+    @MainActor
+    static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        let role = args[0]
+        let path = args[1]
+        switch role {
+        case "client":
+            exit(ControlClient.run(Array(args.dropFirst(2)), socket: path))
+        case "raw", "oversized":
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            let chars = path.utf8CString
+            withUnsafeMutableBytes(of: &address.sun_path) { raw in
+                for (index, byte) in chars.enumerated() { raw[index] = UInt8(bitPattern: byte) }
+            }
+            let size = socklen_t(MemoryLayout.size(ofValue: address))
+            let connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, size) }
+            }
+            guard connected == 0 else { exit(3) }
+            var noSignal: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+            // Untrusted peers are refused before sending a request.
+            if role == "oversized" {
+                let data = Data(repeating: 65, count: ControlWire.maxMessage + 1)
+                data.withUnsafeBytes { _ = Darwin.write(fd, $0.baseAddress, $0.count) }
+            } else if let line = args.dropFirst(2).first, line != "{}" {
+                let data = Data((line + "\n").utf8)
+                data.withUnsafeBytes { _ = Darwin.write(fd, $0.baseAddress, $0.count) }
+            }
+            var input = ControlLines()
+            if case .line(let reply) = input.read(fd, nonblocking: false) { print(reply); exit(0) }
+            exit(1)
+        default: break
+        }
+
+        var connected = false
+        let changed = PassthroughSubject<Void, Never>()
+        let snapshot: () -> [String: Any] = {
+            [
+                "connection": ["engine": "own", "state": connected ? "connected" : "disconnected"],
+                "drop_protection": ["on": true, "holding": false],
+                "waiting": NSNull(),
+            ]
+        }
+        let server = ControlServer(snapshot: snapshot, observe: { changed.eraseToAnyPublisher() }) { id, _ in
+            switch id {
+            case "status": return .success(snapshot())
+            case "version": return .success(["version": "0.0.1"])
+            case "config.export", "diag.export": return .success(["text": String(repeating: "x", count: 256 * 1024)])
+            case "actions":
+                let data = Data((ControlWire.owned(ac_control_actions_json()) ?? "[]").utf8)
+                return .success(["actions": (try? JSONSerialization.jsonObject(with: data)) ?? []])
+            default: return .failure(code: "failed", message: "test action")
+            }
+        }
+        if role == "server" {
+            ControlServer.snapshotExporter = { path in
+                if let error = ControlWire.writeExport(path, text: "{\"snapshot_fixture\":true}") {
+                    return .failure(code: "failed", message: error)
+                }
+                return .success(["path": path])
+            }
+        }
+        if role != "baseline", !server.start(path: path) { exit(3) }
+
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGUSR1, SIG_IGN)
+        let stop = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        stop.setEventHandler { server.stop(); exit(0) }
+        stop.resume()
+        let update = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        update.setEventHandler { connected.toggle(); changed.send() }
+        update.resume()
+        print("ready")
+        fflush(stdout)
+        withExtendedLifetime((stop, update)) { dispatchMain() }
+    }
+}

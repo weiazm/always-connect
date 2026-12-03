@@ -68,7 +68,7 @@
 - 每个动作登记以下字段：
   - `id`：例如 `split.direct.set`。
   - `cli`：命令行写法，例如 `["split","direct"]` 加上位置参数 `on|off`。
-  - `args`：参数名、类型（bool / string / int / path / enum）、是否必填。
+  - `args`：参数名、类型（bool / string / int / path / enum）、是否必填。可选的布尔选项裸写时表示 true，不消费后面的参数。
   - `kind`：`read` 或 `write`。
   - `human`：可能需要人参与的步骤，取值 `none`、`phone`、`admin`、`keychain`。
   - `feature`：对应 `docs/features.toml` 的功能 id。
@@ -108,10 +108,10 @@ alwaysconnect run [--max-offline 150] [--probe https://www.apple.com] -- <命令
 ```
 
 依次执行：
-1. 执行 `config.export`，导出到临时文件（权限 0600）。
+1. 执行 `config export <临时文件> --snapshot`，由 App 写入本机回滚快照（权限 0600）。
 2. 经 App 调后台服务新增的 XPC 方法 `armNetworkFallback(deadline)`，截止时间 = 现在 + 命令时长上限 + `max-offline`。App 侧照规定 3 秒超时回落；旧版后台服务不认识这个方法时，提示先更新后台服务再退出。
 3. 运行命令。
-4. 无论成败，执行 `config.import` 导回设置。
+4. 无论成败，执行 `config import <临时文件> --snapshot` 导回设置。
 5. 探测外网；不通就执行 `recover`，再探测，直到恢复或超过 `max-offline`。
 6. 调 `disarmNetworkFallback`，以子命令的退出码退出。
 
@@ -135,7 +135,7 @@ root 侧兜底（W2）：
 | 类别 | 动作 id 与命令行写法 | 负责 |
 |---|---|---|
 | 状态 | `status`、`watch`、`wait --until <connected/disconnected/holding/direct> --timeout <秒>`、`version`、`actions` | W1 |
-| 读数据 | `connections`（连接页）、`drops`（掉线记录）、`egress.status`、`split.status`、`config.get [键]`、`config.export <文件>` | W1 |
+| 读数据 | `connections`（连接页）、`drops`（掉线记录）、`egress.status`、`split.status`、`config.get [键]`、`config.export <文件> [--snapshot]` | W1 |
 | 检查 | `checkup [--json]`（一键体检，含主动防漏）、`diag.export <路径>` | W1 |
 | 连接 | `connect [--server]`、`disconnect`、`retry-login`、`server.switch <名>`、`mode.set <cisco/own>` | W4 |
 | 开关 | `split.direct.set`、`split.proxy.set`、`drop-protection.set`、`egress.set`、`egress.recheck <规则>`，以及面板上其余每个开关 | W4 |
@@ -149,6 +149,8 @@ W4 负责把面板和设置窗口里其余每个会改状态的控件都登记�
 - 读写密码等机密：会留在 shell 历史、agent 日志和对话记录里。
 - 卸载：不可逆；已有 `uninstall.sh`。
 - 手机确认登录：只能人来做；`status` 中的 `waiting` 字段会告诉 agent 去叫人。
+
+`config export <文件> --snapshot` 将 `path`（绝对路径）和 `snapshot: true` 一并传给 App。W1 调用快照导出入口，W4 提供 `ActionDispatcher.exportSnapshot(path:)` 负责写入。快照只记录可经命令行修改的本机配置，回执报告导出路径。
 
 ## 五、防漂移
 

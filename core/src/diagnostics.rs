@@ -73,6 +73,11 @@ const SECTIONS: &[Section] = &[
         render: checkup,
     },
     Section {
+        id: "control.diagnostics",
+        title: "命令行控制通道",
+        render: control,
+    },
+    Section {
         id: "drops",
         title: "掉线历史",
         render: drops,
@@ -124,6 +129,23 @@ fn app(data: &Value, out: &mut String) {
         version(&data["splitStatus"]["helperVersion"])
     )
     .unwrap();
+}
+
+fn control(data: &Value, out: &mut String) {
+    let control = &data["control"];
+    let state = match control["state"].as_str() {
+        Some("listening") => "可用",
+        Some("stopped" | "unavailable") => "未监听",
+        Some("unsigned") => "缺少签名证书",
+        _ => UNKNOWN,
+    };
+    let source = match control["source"].as_str() {
+        Some("cli") => "cli",
+        Some("ui") => "ui",
+        Some("none") => "无",
+        _ => UNKNOWN,
+    };
+    writeln!(out, "控制通道：{state}\n最近记录的命令行修改来源：{source}").unwrap();
 }
 
 fn connection(data: &Value, out: &mut String) {
@@ -494,7 +516,7 @@ fn checkup(data: &Value, out: &mut String) {
     }
 }
 
-fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
+pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
     const IDS: &[&str] = &[
         "connection.tunnel",
         "connection.default_route",
@@ -639,7 +661,7 @@ fn count(value: &Value) -> String {
         .map_or_else(|| UNKNOWN.into(), |n| n.to_string())
 }
 
-fn version(value: &Value) -> String {
+pub(crate) fn version(value: &Value) -> String {
     let parsed = value.as_str().filter(|s| s.len() <= 20).and_then(|s| {
         let mut parts = s.split('.');
         let mut numbers = [0u16; 3];
@@ -667,7 +689,7 @@ fn engine(value: &Value) -> &'static str {
     }
 }
 
-fn detail(value: &Value) -> &'static str {
+pub(crate) fn detail(value: &Value) -> &'static str {
     match value.as_str() {
         Some("等待网络恢复") => "等待网络恢复",
         other => crate::cisco::diagnostic_detail(other.unwrap_or("")),
