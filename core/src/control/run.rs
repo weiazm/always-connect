@@ -83,7 +83,7 @@ impl<'a> RunOptions<'a> {
                     command,
                 };
                 if (options.timeout + options.max_offline).as_secs()
-                    >= crate::network_fallback::MAX_LEASE_SECONDS as u64
+                    >= crate::MAX_NETWORK_FALLBACK_LEASE_SECONDS as u64
                 {
                     return Err(usage("测试时限加恢复时限须小于 24 小时。"));
                 }
