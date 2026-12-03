@@ -661,7 +661,7 @@ fn count(value: &Value) -> String {
         .map_or_else(|| UNKNOWN.into(), |n| n.to_string())
 }
 
-fn version(value: &Value) -> String {
+pub(crate) fn version(value: &Value) -> String {
     let parsed = value.as_str().filter(|s| s.len() <= 20).and_then(|s| {
         let mut parts = s.split('.');
         let mut numbers = [0u16; 3];
@@ -689,7 +689,7 @@ fn engine(value: &Value) -> &'static str {
     }
 }
 
-fn detail(value: &Value) -> &'static str {
+pub(crate) fn detail(value: &Value) -> &'static str {
     match value.as_str() {
         Some("等待网络恢复") => "等待网络恢复",
         other => crate::cisco::diagnostic_detail(other.unwrap_or("")),

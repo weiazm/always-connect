@@ -33,7 +33,7 @@ enum ControlStatus {
             "connection": [
                 "engine": manager.usesCisco ? "cisco" : "own",
                 "state": state,
-                "server": profile.server.isEmpty ? null as Any : DiagnosticsRedaction.placeholder,
+                "server": profile.server.isEmpty ? null as Any : "<已隐去>",
                 "since": manager.showsConnected ? date(manager.connectedSince) : null,
             ],
             "waiting": waiting as Any? ?? null,
@@ -94,7 +94,8 @@ enum ControlStatus {
     }
 
     private static var version: String {
-        DiagnosticsRedaction.classify(.version, Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        return ControlWire.owned(ac_control_status_label("version", raw)) ?? "未提供"
     }
 
     private static func date(_ value: Date?) -> Any {
@@ -105,7 +106,7 @@ enum ControlStatus {
 
     private static func redactedDetail(_ text: String?) -> Any {
         guard let text, !text.isEmpty else { return null }
-        return DiagnosticsRedaction.classify(.detail, text)
+        return ControlWire.owned(ac_control_status_label("detail", text)) ?? "状态未知"
     }
 
     private static func drop(_ item: DropRecord) -> [String: Any] {
@@ -248,3 +249,5 @@ enum ControlPrompt {
 
 @_silgen_name("ac_control_config_value")
 private func ac_control_config_value(_ text: UnsafePointer<CChar>, _ key: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_control_status_label")
+private func ac_control_status_label(_ kind: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

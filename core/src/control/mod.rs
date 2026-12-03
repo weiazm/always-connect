@@ -449,6 +449,17 @@ pub extern "C" fn ac_control_wait_matches(status: *const c_char, until: *const c
     u32::from(status.is_some_and(|status| matches_wait(&status, input(until).unwrap_or_default())))
 }
 
+/// Status uses the same allowlists as the diagnostic report.
+#[no_mangle]
+pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_char) -> *mut c_char {
+    let text = Value::from(input(text).unwrap_or_default());
+    match input(kind) {
+        Some("version") => output(crate::diagnostics::version(&text)),
+        Some("detail") => output(crate::diagnostics::detail(&text)),
+        _ => std::ptr::null_mut(),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn ac_control_config_value(text: *const c_char, key: *const c_char) -> *mut c_char {
     match input(text)
