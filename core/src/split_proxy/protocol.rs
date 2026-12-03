@@ -3,6 +3,7 @@
 //! Basic authentication. Every step has a timeout and a plain reason.
 
 use super::{is_fake, Kind, Server, Target};
+use crate::rule_dns::{DeadlineStream, QueryError};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
@@ -12,16 +13,39 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const PROXY_CLOSED: &str = "代理关闭了连接";
 pub(super) const HTTP_NOT_A_PROXY: &str = "对方不是 HTTP 代理";
 
-fn read_exact(stream: &mut impl Read, bytes: &mut [u8]) -> Result<(), String> {
-    stream.read_exact(bytes).map_err(|e| match e.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "代理没有回应（超时）".to_owned(),
-        io::ErrorKind::UnexpectedEof => PROXY_CLOSED.to_owned(),
-        _ => format!("与代理通信出错（{e}）"),
-    })
+struct ProxyError {
+    category: QueryError,
+    message: String,
 }
 
-fn write_all(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
-    stream.write_all(bytes).map_err(|e| format!("与代理通信出错（{e}）"))
+impl ProxyError {
+    fn new(category: QueryError, message: impl Into<String>) -> Self {
+        Self { category, message: message.into() }
+    }
+}
+
+impl From<&str> for ProxyError {
+    fn from(message: &str) -> Self { Self::new(QueryError::InvalidReply, message) }
+}
+
+fn read_error(error: io::Error) -> ProxyError {
+    let message = match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "代理没有回应（超时）".to_owned(),
+        io::ErrorKind::UnexpectedEof => PROXY_CLOSED.to_owned(),
+        _ => format!("与代理通信出错（{error}）"),
+    };
+    ProxyError::new(error.into(), message)
+}
+
+fn read_exact(stream: &mut impl Read, bytes: &mut [u8]) -> Result<(), ProxyError> {
+    stream.read_exact(bytes).map_err(read_error)
+}
+
+fn write_all(stream: &mut impl Write, bytes: &[u8]) -> Result<(), ProxyError> {
+    stream.write_all(bytes).map_err(|error| {
+        let message = format!("与代理通信出错（{error}）");
+        ProxyError::new(error.into(), message)
+    })
 }
 
 /// A reset peer must cost one connection, never the service (SIGPIPE).
@@ -50,6 +74,10 @@ fn socks_address(target: &Target, port: u16) -> Result<Vec<u8>, String> {
 
 /// Method negotiation and, when the proxy asks for it, RFC 1929.
 pub(super) fn socks5_hello(stream: &mut (impl Read + Write), auth: Option<&(String, String)>) -> Result<(), String> {
+    socks5_negotiate(stream, auth).map_err(|error| error.message)
+}
+
+fn socks5_negotiate(stream: &mut (impl Read + Write), auth: Option<&(String, String)>) -> Result<(), ProxyError> {
     write_all(stream, if auth.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] })?;
     let mut choice = [0u8; 2];
     read_exact(stream, &mut choice)?;
@@ -64,33 +92,38 @@ pub(super) fn socks5_hello(stream: &mut (impl Read + Write), auth: Option<&(Stri
             write_all(stream, &request)?;
             let mut status = [0u8; 2];
             read_exact(stream, &mut status)?;
-            if status[1] == 0 { Ok(()) } else { Err("代理拒绝了用户名或密码".into()) }
+            if status[1] == 0 { Ok(()) } else { Err(ProxyError::new(QueryError::ConnectionRefused, "代理拒绝了用户名或密码")) }
         }
-        (0xff, None) | (2, None) => Err("代理要求用户名密码，请在「分流代理」里填写".into()),
-        (0xff, Some(_)) => Err("代理不接受用户名密码这种认证方式".into()),
+        (0xff, None) | (2, None) => Err(ProxyError::new(QueryError::ConnectionRefused, "代理要求用户名密码，请在「分流代理」里填写")),
+        (0xff, Some(_)) => Err(ProxyError::new(QueryError::ConnectionRefused, "代理不接受用户名密码这种认证方式")),
         _ => Err("代理要求不支持的认证方式".into()),
     }
 }
 
 /// One SOCKS5 request; the proxy's bound address on success.
 pub(super) fn socks5_request(stream: &mut (impl Read + Write), command: u8, target: &Target, port: u16) -> Result<Option<SocketAddr>, String> {
+    socks5_command(stream, command, target, port).map_err(|error| error.message)
+}
+
+fn socks5_command(stream: &mut (impl Read + Write), command: u8, target: &Target, port: u16) -> Result<Option<SocketAddr>, ProxyError> {
     let mut request = vec![5, command, 0];
-    request.extend(socks_address(target, port)?);
+    request.extend(socks_address(target, port).map_err(|message| ProxyError::new(QueryError::InvalidReply, message))?);
     write_all(stream, &request)?;
     let mut head = [0u8; 4];
     read_exact(stream, &mut head)?;
     if head[0] != 5 { return Err("对方不是 SOCKS5 代理".into()); }
     if head[1] != 0 {
-        return Err(match head[1] {
-            2 => "代理的规则不允许这个连接",
-            3 => "代理那边网络不可达",
-            4 => "代理那边找不到这个网站",
-            5 => "网站拒绝了代理的连接",
-            6 => "代理那边连接超时",
-            7 if command == 3 => "代理不支持 UDP 转发",
-            7 | 8 => "代理不支持这种请求",
-            _ => "代理报告连接失败",
-        }.into());
+        let (category, message) = match head[1] {
+            2 => (QueryError::ConnectionRefused, "代理的规则不允许这个连接"),
+            3 => (QueryError::ServerFailure, "代理那边网络不可达"),
+            4 => (QueryError::ServerFailure, "代理那边找不到这个网站"),
+            5 => (QueryError::ConnectionRefused, "网站拒绝了代理的连接"),
+            6 => (QueryError::Timeout, "代理那边连接超时"),
+            7 if command == 3 => (QueryError::ConnectionRefused, "代理不支持 UDP 转发"),
+            7 | 8 => (QueryError::ConnectionRefused, "代理不支持这种请求"),
+            _ => (QueryError::ServerFailure, "代理报告连接失败"),
+        };
+        return Err(ProxyError::new(category, message));
     }
     Ok(match head[3] {
         1 => {
@@ -136,6 +169,10 @@ fn base64(bytes: &[u8]) -> String {
 /// HTTP CONNECT. Returns bytes the proxy sent after its header (already
 /// the site's data).
 pub fn http_connect(stream: &mut (impl Read + Write), auth: Option<&(String, String)>, target: &Target, port: u16) -> Result<Vec<u8>, String> {
+    http_tunnel(stream, auth, target, port).map_err(|error| error.message)
+}
+
+fn http_tunnel(stream: &mut (impl Read + Write), auth: Option<&(String, String)>, target: &Target, port: u16) -> Result<Vec<u8>, ProxyError> {
     let authority = format!("{}:{port}", target.label());
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n");
     if let Some((user, password)) = auth {
@@ -148,10 +185,7 @@ pub fn http_connect(stream: &mut (impl Read + Write), auth: Option<&(String, Str
     let end = loop {
         if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") { break at + 4; }
         if buffer.len() > 16 * 1024 { return Err("代理的答复头太长".into()); }
-        let n = stream.read(&mut chunk).map_err(|e| match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "代理没有回应（超时）".to_owned(),
-            _ => format!("与代理通信出错（{e}）"),
-        })?;
+        let n = stream.read(&mut chunk).map_err(read_error)?;
         if n == 0 { return Err(PROXY_CLOSED.into()); }
         buffer.extend_from_slice(&chunk[..n]);
     };
@@ -163,28 +197,35 @@ pub fn http_connect(stream: &mut (impl Read + Write), auth: Option<&(String, Str
     };
     match code {
         200..=299 => Ok(buffer[end..].to_vec()),
-        407 if auth.is_some() => Err("代理拒绝了用户名或密码（407）".into()),
-        407 => Err("代理要求用户名密码，请在「分流代理」里填写".into()),
-        403 => Err("代理拒绝了这个连接（403）".into()),
-        _ => Err(format!("代理拒绝了这个连接（{code}）")),
+        407 if auth.is_some() => Err(ProxyError::new(QueryError::ConnectionRefused, "代理拒绝了用户名或密码（407）")),
+        407 => Err(ProxyError::new(QueryError::ConnectionRefused, "代理要求用户名密码，请在「分流代理」里填写")),
+        403 => Err(ProxyError::new(QueryError::ConnectionRefused, "代理拒绝了这个连接（403）")),
+        _ => {
+            let category = match code {
+                408 | 504 => QueryError::Timeout,
+                500..=599 => QueryError::ServerFailure,
+                _ => QueryError::ConnectionRefused,
+            };
+            Err(ProxyError::new(category, format!("代理拒绝了这个连接（{code}）")))
+        }
     }
 }
 
 /// Connect to the proxy itself, through the ordinary system path.
 pub(super) fn connect_proxy(server: &Server) -> Result<TcpStream, String> {
-    connect_proxy_until(server, None)
+    connect_proxy_until(server, None).map_err(|error| error.message)
 }
 
-fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) -> Result<TcpStream, String> {
+fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) -> Result<TcpStream, ProxyError> {
     let addresses: Vec<SocketAddr> = (server.host.as_str(), server.port).to_socket_addrs()
-        .map_err(|_| format!("解析不了代理地址 {}", server.host))?.collect();
+        .map_err(|_| ProxyError::new(QueryError::ServerFailure, format!("解析不了代理地址 {}", server.host)))?.collect();
     if addresses.iter().any(|a| matches!(a, SocketAddr::V4(v4) if is_fake(*v4.ip()))) {
         return Err("代理地址本身命中了代理规则，请把它从规则里去掉".into());
     }
-    let mut last = format!("连不上代理 {}", server.label());
+    let mut last = ProxyError::new(QueryError::ServerFailure, format!("连不上代理 {}", server.label()));
     for address in addresses {
         let timeout = deadline.map_or(CONNECT_TIMEOUT, |end| CONNECT_TIMEOUT.min(end.saturating_duration_since(std::time::Instant::now())));
-        if timeout.is_zero() { return Err(last); }
+        if timeout.is_zero() { return Err(ProxyError::new(QueryError::Timeout, last.message)); }
         match TcpStream::connect_timeout(&address, timeout) {
             Ok(stream) => {
                 no_sigpipe(&stream);
@@ -192,8 +233,12 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
                 let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
                 return Ok(stream);
             }
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => last = format!("连接代理 {} 超时", server.label()),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => last = format!("代理 {} 拒绝连接（没有在运行？）", server.label()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                last = ProxyError::new(QueryError::Timeout, format!("连接代理 {} 超时", server.label()));
+            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                last = ProxyError::new(QueryError::ConnectionRefused, format!("代理 {} 拒绝连接（没有在运行？）", server.label()));
+            }
             Err(_) => {}
         }
     }
@@ -204,25 +249,30 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
 /// proxy's answer come back with the stream.
 pub fn open_through(server: &Server, target: &Target, port: u16) -> Result<(TcpStream, Vec<u8>), String> {
     let mut stream = connect_proxy(server)?;
-    let early = handshake(&mut stream, server, target, port)?;
+    let early = handshake(&mut stream, server, target, port).map_err(|error| error.message)?;
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
     let _ = stream.set_nodelay(true);
     Ok((stream, early))
 }
 
-fn handshake(stream: &mut (impl Read + Write), server: &Server, target: &Target, port: u16) -> Result<Vec<u8>, String> {
+fn handshake(stream: &mut (impl Read + Write), server: &Server, target: &Target, port: u16) -> Result<Vec<u8>, ProxyError> {
     match server.kind {
-        Kind::Socks5 => socks5_connect(stream, server.auth.as_ref(), target, port).map(|_| Vec::new()),
-        Kind::Http => http_connect(stream, server.auth.as_ref(), target, port),
+        Kind::Socks5 => {
+            socks5_negotiate(stream, server.auth.as_ref())?;
+            socks5_command(stream, 1, target, port)?;
+            Ok(Vec::new())
+        }
+        Kind::Http => http_tunnel(stream, server.auth.as_ref(), target, port),
     }
 }
 
 pub(super) fn open_dns_stream(server: &Server, target: &Target, port: u16,
-                              deadline: std::time::Instant) -> Option<crate::rule_dns::DeadlineStream> {
-    let mut stream = crate::rule_dns::DeadlineStream(connect_proxy_until(server, Some(deadline)).ok()?, deadline);
+                              deadline: std::time::Instant) -> Result<DeadlineStream, QueryError> {
+    let mut stream = DeadlineStream(connect_proxy_until(server, Some(deadline)).map_err(|error| error.category)?, deadline);
     // DNS and TLS both require a client request before the first response.
-    handshake(&mut stream, server, target, port).ok()?.is_empty().then_some(stream)
+    let early = handshake(&mut stream, server, target, port).map_err(|error| error.category)?;
+    early.is_empty().then_some(stream).ok_or(QueryError::InvalidReply)
 }
 
 /// SOCKS5 UDP ASSOCIATE: the control connection (the association lives

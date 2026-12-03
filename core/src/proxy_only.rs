@@ -245,6 +245,7 @@ impl ProxyOnly {
             "proxyOnly": true,
             "splitRunning": false, "splitHits": Vec::<String>::new(), "splitAddresses": 0,
             "dnsNotice": notice,
+            "dnsHealth": self.forwarder.inner().dns_health(proxy.as_deref(), false),
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),
@@ -346,7 +347,9 @@ mod tests {
         assert!(asked.try_recv().is_err(), "the proxied name was asked of no server");
         assert_eq!(ask(listen, "plain.example").expect("answered"), vec![Ipv4Addr::new(203, 0, 113, 9)]);
         assert_eq!(asked.recv_timeout(Duration::from_secs(2)).unwrap(), "plain.example");
-        assert!(session.status_json().contains("\"proxyOnly\":true"));
+        let status: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
+        assert_eq!(status["proxyOnly"], true);
+        assert_eq!(status["dnsHealth"], serde_json::json!([]));
         // Rules change in place: the site is no longer proxied.
         session.update_rules(vec![]);
         assert_eq!(ask(listen, "www.proxied.example").expect("answered"), vec![Ipv4Addr::new(203, 0, 113, 9)]);

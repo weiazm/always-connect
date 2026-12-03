@@ -779,13 +779,15 @@ impl Engine {
     pub fn split_status_json(&self) -> String {
         let info = self.info();
         let proxy = info.proxy_source.upgrade();
+        let dns = info.dns_source.upgrade();
         // A proxy failure is the more actionable line (§69); same panel slot.
         let notice = proxy.as_ref().and_then(|p| p.recent_notice())
-            .or_else(|| info.dns_source.upgrade().and_then(|source| source.recent_dns_notice()));
+            .or_else(|| dns.as_ref().and_then(|source| source.recent_dns_notice()));
+        let dns_health = dns.map(|source| source.dns_health(proxy.as_deref(), true)).unwrap_or_default();
         serde_json::json!({
             "splitRunning": info.split_running, "splitHits": info.split_hits,
             "splitAddresses": info.split_addresses, "splitWarning": info.split_warning,
-            "pfError": info.pf_error, "dnsNotice": notice,
+            "pfError": info.pf_error, "dnsNotice": notice, "dnsHealth": dns_health,
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),

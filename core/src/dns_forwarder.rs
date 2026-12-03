@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget};
+use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget, QueryError, RouteHealth};
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
@@ -794,15 +794,15 @@ fn server_address(server: &str, port: u16) -> Option<SocketAddrV4> {
     Some(SocketAddrV4::new(Ipv4Addr::from_str(host).ok()?, p))
 }
 
-fn upstream_socket(ty: Type, interface: Option<&InterfaceBinding>) -> Option<Socket> {
+fn upstream_socket(ty: Type, interface: Option<&InterfaceBinding>) -> io::Result<Socket> {
     let proto = if ty == Type::DGRAM { Protocol::UDP } else { Protocol::TCP };
-    let s = crate::child_io::socket(Domain::IPV4, ty, Some(proto)).ok()?;
+    let s = crate::child_io::socket(Domain::IPV4, ty, Some(proto))?;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let _ = s.set_nosigpipe(true);
     if let Some(name) = interface {
         name.bind(&s)?;
     }
-    Some(s)
+    Ok(s)
 }
 
 /// Resolve the interface once per configuration generation. Repeating
@@ -830,11 +830,11 @@ impl InterfaceBinding {
         #[cfg(not(any(target_os="macos",target_os="ios")))]
         { let c=std::ffi::CString::new(name).ok()?; if unsafe{libc::if_nametoindex(c.as_ptr())}!=index{return None;} Self::new(name) }
     }
-    fn bind(&self, socket: &Socket) -> Option<()> {
+    fn bind(&self, socket: &Socket) -> io::Result<()> {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        { socket.bind_device_by_index_v4(Some(self.index)).ok() }
+        { socket.bind_device_by_index_v4(Some(self.index)) }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        { socket.bind_device(Some(self.name.as_bytes())).ok() }
+        { socket.bind_device(Some(self.name.as_bytes())) }
     }
 }
 
@@ -918,16 +918,18 @@ fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
 }
 
 fn tunnel_dns_query(endpoint: &crate::rule_dns::Endpoint, query: &[u8], binding: &InterfaceBinding,
-                    servers: &[String], port: u16, deadline: Instant) -> Option<Vec<u8>> {
-    use crate::rule_dns::{https_query, DeadlineStream, Endpoint};
+                    servers: &[String], port: u16, deadline: Instant) -> Result<Vec<u8>, QueryError> {
+    use crate::rule_dns::{https_query, tcp_query, DeadlineStream, Endpoint};
     match endpoint {
         Endpoint::Plain(ip) => {
-            let server = ip.to_string();
+            let address = SocketAddrV4::new(*ip, 53);
             let quick = deadline.min(Instant::now() + Duration::from_millis(350));
-            if let Some(answer) = udp_exchange_until(query, &server, 53, Some(binding), quick) {
-                if !is_truncated(&answer) { return Some(answer); }
+            if let Ok(answer) = udp_exchange_to(query, address, Some(binding), quick) {
+                if !is_truncated(&answer) { return Ok(answer); }
             }
-            tcp_exchange_until(query, &server, 53, Some(binding), deadline)
+            let socket = upstream_socket(Type::STREAM, Some(binding))?;
+            socket.connect_timeout(&SockAddr::from(address), remaining(deadline).ok_or(QueryError::Timeout)?)?;
+            tcp_query(DeadlineStream(socket.into(), deadline), query)
         }
         Endpoint::Https { host, port: https_port, path } => {
             let address = host.parse::<Ipv4Addr>().ok().or_else(|| {
@@ -941,9 +943,9 @@ fn tunnel_dns_query(endpoint: &crate::rule_dns::Endpoint, query: &[u8], binding:
                     answer_addresses(&raw, &bootstrap)?.into_iter()
                         .find(|ip| crate::direct_routes::ordinary_unicast(*ip) && !crate::split_proxy::is_fake(*ip))
                 })
-            })?;
+            }).ok_or(QueryError::ServerFailure)?;
             let socket = upstream_socket(Type::STREAM, Some(binding))?;
-            socket.connect_timeout(&SockAddr::from(SocketAddrV4::new(address, *https_port)), remaining(deadline)?).ok()?;
+            socket.connect_timeout(&SockAddr::from(SocketAddrV4::new(address, *https_port)), remaining(deadline).ok_or(QueryError::Timeout)?)?;
             https_query(DeadlineStream(socket.into(), deadline), host, *https_port, path, query)
         }
     }
@@ -991,32 +993,34 @@ fn write_framed_until(stream: &mut TcpStream, message: &[u8], deadline: Instant)
     Some(())
 }
 fn udp_exchange_until(query: &[u8], server: &str, port: u16, interface: Option<&InterfaceBinding>, deadline: Instant) -> Option<Vec<u8>> {
-    let addr=server_address(server,port)?;
-    let s=upstream_socket(Type::DGRAM,interface)?;
-    s.connect(&SockAddr::from(addr)).ok()?;
-    s.set_write_timeout(Some(remaining(deadline)?)).ok()?;
-    if s.send(query).ok()? != query.len() { return None; }
+    udp_exchange_to(query, server_address(server, port)?, interface, deadline).ok()
+}
+
+fn udp_exchange_to(query: &[u8], address: SocketAddrV4, interface: Option<&InterfaceBinding>, deadline: Instant) -> Result<Vec<u8>, QueryError> {
+    let s = upstream_socket(Type::DGRAM, interface)?;
+    s.connect(&SockAddr::from(address))?;
+    s.set_write_timeout(Some(remaining(deadline).ok_or(QueryError::Timeout)?))?;
+    if s.send(query)? != query.len() { return Err(QueryError::ServerFailure); }
     // Keep the full datagram capacity without allocating 64 KiB for every
     // small answer. Only recv's initialised prefix is copied into the result.
-    let mut buffer=[std::mem::MaybeUninit::<u8>::uninit();65535];
+    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 65535];
     loop {
-        s.set_read_timeout(Some(remaining(deadline)?)).ok()?;
-        let n=s.recv(&mut buffer).ok()?; if n==0 { return None; }
+        s.set_read_timeout(Some(remaining(deadline).ok_or(QueryError::Timeout)?))?;
+        let n = s.recv(&mut buffer)?;
+        if n == 0 { return Err(QueryError::InvalidReply); }
         // socket2 guarantees the returned prefix has been initialised by recv.
-        // Bytes outside that prefix are never inspected or sent to a client.
-        let received=unsafe {std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(),n)};
-        if same_id(received,query) {
-            return Some(received.to_vec());
-        }
+        let received = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), n) };
+        if same_id(received, query) { return Ok(received.to_vec()); }
     }
 }
+
 #[cfg(test)]
 fn udp_exchange(query: &[u8], server: &str, port: u16, interface: Option<&InterfaceBinding>, timeout: Duration) -> Option<Vec<u8>> {
     udp_exchange_until(query,server,port,interface,Instant::now()+timeout)
 }
 fn tcp_exchange_until(query: &[u8], server: &str, port: u16, interface: Option<&InterfaceBinding>, deadline: Instant) -> Option<Vec<u8>> {
     let addr=server_address(server,port)?;
-    let s=upstream_socket(Type::STREAM,interface)?;
+    let s=upstream_socket(Type::STREAM,interface).ok()?;
     s.connect_timeout(&SockAddr::from(addr),remaining(deadline)?).ok()?;
     let mut stream: TcpStream=s.into();
     write_framed_until(&mut stream,query,deadline)?;
@@ -1073,15 +1077,17 @@ fn exchange_until(query: &[u8], servers: &[String], port: u16, interface: Option
 }
 
 pub fn read_framed<R: Read>(r: &mut R) -> Option<Vec<u8>> {
+    read_framed_result(r).ok()
+}
+
+pub(crate) fn read_framed_result<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut head = [0u8; 2];
-    r.read_exact(&mut head).ok()?;
-    let length = (head[0] as usize) << 8 | head[1] as usize;
-    if length == 0 {
-        return None;
-    }
+    r.read_exact(&mut head)?;
+    let length = usize::from(u16::from_be_bytes(head));
+    if length == 0 { return Err(io::ErrorKind::InvalidData.into()); }
     let mut out = vec![0u8; length];
-    r.read_exact(&mut out).ok()?;
-    Some(out)
+    r.read_exact(&mut out)?;
+    Ok(out)
 }
 
 pub fn write_framed<W: Write>(w: &mut W, message: &[u8]) -> io::Result<()> {
@@ -1315,6 +1321,23 @@ impl Inner {
         });
     }
 
+    pub(crate) fn dns_health(&self, proxy: Option<&crate::split_proxy::Routing>, include_tunnel: bool) -> Vec<RouteHealth> {
+        let settings = self.settings.read().unwrap();
+        if !settings.enabled { return Vec::new(); }
+        let epoch = settings.epoch;
+        let mut rows = Vec::new();
+        if include_tunnel && settings.tunnel_binding.is_some() && settings.upstreams.tunnel_if != settings.upstreams.physical_if {
+            if let Some(policy) = &settings.rules.tunnel_policy {
+                rows.push(policy.route_health(epoch, "tunnel".into(), None));
+            }
+            if let Some(sites) = &settings.rules.protected {
+                rows.extend(sites.dns_health(epoch));
+            }
+        }
+        if let Some(proxy) = proxy { proxy.append_dns_health(epoch, &mut rows); }
+        rows
+    }
+
     pub(crate) fn recent_dns_notice(&self) -> Option<String> {
         let settings = self.settings.read().unwrap();
         let mut recent = self.recent_failure.lock().unwrap();
@@ -1374,12 +1397,15 @@ impl Inner {
                 let _slot = PathSlot::claim(&self.path_inflight[2], 16)?;
                 let duration = Duration::from_secs(2);
                 let send = |endpoint: &Endpoint, deadline: Instant| {
-                    (self.current(epoch, session) && proxy.dns_is_current(&clean_name, index, &policy))
-                        .then(|| proxy.query_dns(index, &policy, endpoint, query, deadline)).flatten()
+                    if !self.current(epoch, session) || !proxy.dns_is_current(&clean_name, index, &policy) {
+                        return Err(QueryError::ServerFailure);
+                    }
+                    proxy.query_dns(index, &policy, endpoint, query, deadline)
                 };
                 let mut reply = policy.exchange(query, epoch, duration, send);
                 if !self.current(epoch, session) || !proxy.dns_is_current(&clean_name, index, &policy) { return None; }
                 if let Some(target) = policy.fallback.as_ref().filter(|_| needs_fallback(query, reply.as_deref())) {
+                    policy.record_fallback(epoch);
                     match target {
                         FallbackTarget::RouteDefault => {
                             let ttl = crate::split_proxy::ANSWER_TTL;
@@ -1387,7 +1413,7 @@ impl Inner {
                             return a_answer(query, &[fake], ttl);
                         }
                         FallbackTarget::Tunnel => reply = company_reply().or(reply),
-                        FallbackTarget::Custom(endpoint) => reply = exchange_endpoint(query, endpoint, duration, send).or(reply),
+                        FallbackTarget::Custom(endpoint) => reply = exchange_endpoint(query, endpoint, duration, send).ok().or(reply),
                     }
                 }
                 if !self.current(epoch, session) { return None; }
@@ -1464,14 +1490,18 @@ impl Inner {
             let binding = company?;
             let duration = if policy.config.doh { Duration::from_secs(2) } else { Duration::from_millis(700) };
             let send = |endpoint: &Endpoint, deadline: Instant| {
-                self.current(epoch, session)
-                    .then(|| tunnel_dns_query(endpoint, query, binding, &up.tunnel, self.upstream_port, deadline)).flatten()
+                if !self.current(epoch, session) { return Err(QueryError::ServerFailure); }
+                tunnel_dns_query(endpoint, query, binding, &up.tunnel, self.upstream_port, deadline)
             };
             let answer = policy.exchange(query, epoch, duration, send);
-            match policy.fallback.as_ref().filter(|_| needs_fallback(query, answer.as_deref()) && self.current(epoch, session)) {
-                Some(FallbackTarget::RouteDefault | FallbackTarget::Tunnel) => original().or(answer),
-                Some(FallbackTarget::Custom(endpoint)) => exchange_endpoint(query, endpoint, duration, send).or(answer),
-                None => answer,
+            if let Some(target) = policy.fallback.as_ref().filter(|_| needs_fallback(query, answer.as_deref()) && self.current(epoch, session)) {
+                policy.record_fallback(epoch);
+                match target {
+                    FallbackTarget::RouteDefault | FallbackTarget::Tunnel => original().or(answer),
+                    FallbackTarget::Custom(endpoint) => exchange_endpoint(query, endpoint, duration, send).ok().or(answer),
+                }
+            } else {
+                answer
             }
         } else {
             original()
@@ -1960,6 +1990,16 @@ mod tests {
             fwd.set_proxy(Some(routing.clone()));
             let reply = fwd.inner().resolve(&query("site.example", TYPE_A, 3)).unwrap();
             worker.join().unwrap();
+            let health = serde_json::to_value(fwd.inner().dns_health(Some(&routing), company)).unwrap();
+            assert_eq!(health[0]["route"], "proxy:0");
+            assert_eq!(health[0]["protocol"], "plain");
+            assert_eq!(health[0]["primaryOk"], 1, "NXDOMAIN is a valid DNS reply");
+            assert_eq!(health[0]["fallbackUsed"], usize::from(!config.is_empty()));
+            assert_eq!(health[0]["allFailing"], false);
+            let wire = health.to_string();
+            for private in ["site.example", "203.0.113.53", "203.0.113.54"] {
+                assert!(!wire.contains(private));
+            }
             if expected != Expected::Negative {
                 let fake = ipv4_answers(&reply)[0];
                 let target = routing.target(fake).unwrap();
