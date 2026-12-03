@@ -114,7 +114,7 @@ enum ControlClient {
         guard let action = request["action"] as? String, var args = request["args"] as? [String: Any] else {
             return fail("usage", "无法生成请求", 2, jsonMode)
         }
-        if ControlWire.exportsSnapshot(action, args: args),
+        if action == "config.import" || ControlWire.exportsSnapshot(action, args: args),
            let path = args["path"] as? String, !path.hasPrefix("/") {
             // The App may have a different working directory. Preserve
             // path components because walking a symlink and ".." is meaningful.

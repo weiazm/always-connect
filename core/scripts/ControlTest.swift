@@ -50,6 +50,10 @@ enum ControlTest {
                 "waiting": NSNull(),
             ]
         }
+        ControlServer.writeHandler = { id, args in
+            if id == "app.quit" { return .failure(code: "failed", message: "quit fixture") }
+            return .success(["action": id, "args": args])
+        }
         let server = ControlServer(snapshot: snapshot, observe: { changed.eraseToAnyPublisher() }) { id, _ in
             switch id {
             case "status": return .success(snapshot())

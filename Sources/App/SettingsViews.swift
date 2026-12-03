@@ -70,11 +70,10 @@ struct WizardView: View {
                     Button("完成并连接") {
                         // Split mode is not offered while inactive
                         // (DESIGN.md §20.10): everything takes the VPN.
-                        var profile = ProfileStore.loadProfile()
-                        profile.defaultMode = .secure
-                        ProfileStore.saveProfile(profile)
-                        _ = HelperClient.shared.connectWithStoredCredentials(manual: true)
-                        onDone()
+                        ActionDispatcher.uiConfig("local.secure_mode", true) { _ in
+                            ActionDispatcher.ui("connect")
+                            onDone()
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
@@ -161,14 +160,12 @@ struct WizardView: View {
                     Spacer(minLength: 0)
                     if !helper.helperAvailable {
                         Button("安装") {
-                            HelperInstaller.install { result in
-                                switch result {
-                                case .success:
+                            ActionDispatcher.ui("helper.install") { reply in
+                                if reply.ok {
                                     installOK = true
                                     installMessage = nil
-                                    HelperClient.shared.refreshStatus()
-                                case .failure(let error):
-                                    installMessage = HelperInstaller.failureText(error)
+                                } else {
+                                    installMessage = reply.message
                                 }
                             }
                         }

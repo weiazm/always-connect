@@ -857,23 +857,24 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// own connection with the site list, off = Cisco. With a session
     /// up (or coming up) it disconnects, switches once the old engine
     /// has let go, and connects again with the new one.
-    func setSplit(on: Bool) {
+    func setSplit(on: Bool, completion: ((Bool) -> Void)? = nil) {
         if AppRole.isSettings { SettingsLink.shared.send("setSplit", on ? "1" : "0"); return }
-        guard on != ownConnection else { return }
-        guard switchIsOn else { setConnectionMode(own: on); return }
+        guard on != ownConnection else { completion?(true); return }
+        guard switchIsOn else { setConnectionMode(own: on); completion?(true); return }
         splitSwitchPending = true
         disconnect()
-        waitForIdleThenSwitch(on: on, tries: 60)
+        waitForIdleThenSwitch(on: on, tries: 60, completion: completion)
     }
 
     /// Set while setSplit is reconnecting, for the panel.
     @Published private(set) var splitSwitchPending = false
 
-    private func waitForIdleThenSwitch(on: Bool, tries: Int) {
+    private func waitForIdleThenSwitch(on: Bool, tries: Int, completion: ((Bool) -> Void)?) {
         whenIdle(tries: tries) {
             self.setConnectionMode(own: on)
             self.splitSwitchPending = false
             if self.state == .disconnected { _ = self.connectWithStoredCredentials() }
+            completion?(self.ownConnection == on)
         }
     }
 

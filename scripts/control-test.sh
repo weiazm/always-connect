@@ -9,7 +9,7 @@ trap 'test_identity_cleanup; rm -rf "$WORK"' EXIT
 
 swiftc -O -parse-as-library \
     "$ROOT/Sources/Shared/ClientRequirement.swift" "$ROOT/Sources/App/ControlClient.swift" \
-    "$ROOT/Sources/App/ControlServer.swift" "$ROOT/core/scripts/ControlTest.swift" \
+    "$ROOT/Sources/App/ControlServer.swift" "$ROOT/Sources/App/AppQuit.swift" "$ROOT/core/scripts/ControlTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" -o "$WORK/fixture" 2>"$WORK/swift.log" \
     || { cat "$WORK/swift.log"; exit 1; }
 test_identity_setup "$WORK"
@@ -106,7 +106,25 @@ try:
     assert contender.returncode == 3 and sock.stat().st_ino == inode
     assert ctl("status")["connection"]["state"] == "disconnected"
     assert ctl("version")["result"]["version"] == "0.0.1"
-    assert any(action["id"] == "watch" for action in ctl("actions")["result"]["actions"])
+    actions = ctl("actions")["result"]["actions"]
+    assert any(action["id"] == "watch" for action in actions)
+    assert ctl("config", "import", "snapshot.json", "--snapshot")["result"]["args"] == {
+        "path": str(root / "snapshot.json"), "snapshot": True,
+    }
+    for action in actions:
+        if action["kind"] != "write":
+            continue
+        command = list(action["cli"])
+        for arg in action["args"]:
+            if not arg["required"]:
+                continue
+            if arg["flag"]:
+                command.append(arg["flag"])
+            command.append(arg.get("values", ["test"])[0] if arg["kind"] != "bool" else "on")
+        if action["id"] == "app.quit":
+            assert ctl(*command, want=1)["error"]["message"] == "quit fixture"
+        else:
+            assert ctl(*command)["result"]["action"] == action["id"], command
     assert "已断开" in invoke("status")
     assert ctl("wait", "--until", "direct", "--timeout", "0")["ok"]
     assert ctl("wait", "--until", "connected", "--timeout", "0", want=5)["error"]["code"] == "timeout"
@@ -177,5 +195,5 @@ finally:
     if watch is not None:
         stop(watch)
 
-print("PASS control socket, signatures, wait/watch, share export and local snapshot dispatch")
+print("PASS control socket, signatures, read/write dispatch, wait/watch, share export and local snapshot")
 PY

@@ -69,6 +69,11 @@ struct OnDemandSettings: View {
             Text("按顺序匹配规则；未命中时连接 Cisco。")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            let latest = ProfileStore.loadAppSettings()
+            enabled = latest.onDemandEnabled == true
+            rules = latest.onDemandRules ?? []
+        }
         .onDisappear {
             testing = false
             testGeneration += 1
@@ -81,11 +86,7 @@ struct OnDemandSettings: View {
         }
     }
     private func save() {
-        var settings = ProfileStore.loadAppSettings()
-        settings.onDemandEnabled = enabled
-        settings.onDemandRules = rules
-        ProfileStore.saveAppSettings(settings)
-        HelperClient.shared.onDemandSettingsChanged()
+        ActionDispatcher.uiConfig("local.on_demand", ActionDispatcher.OnDemandSettingsValue(enabled: enabled, rules: rules))
         testGeneration += 1
         testProbe?.cancel()
         testProbe = nil

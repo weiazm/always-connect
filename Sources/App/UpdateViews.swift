@@ -20,7 +20,7 @@ struct UpdateBanner: View {
                         .foregroundStyle(Color.accentColor)
                     Spacer()
                     if !updates.installing {
-                        Button("跳过") { updates.skip(update) }
+                        Button("跳过") { ActionDispatcher.ui("app.update.skip") }
                             .buttonStyle(.borderless)
                             .font(.caption)
                             .help("这个版本不再提示，更新的版本出来时照常提示")
@@ -31,7 +31,7 @@ struct UpdateBanner: View {
                         .buttonStyle(.borderless)
                         .font(.caption)
                         .help("在浏览器里打开这个版本的发布页")
-                        Button("更新") { updates.install(update) }
+                        Button("更新") { ActionDispatcher.ui("app.update.install") }
                             .font(.caption)
                             .help(UpdateSteps.what)
                     }
@@ -121,8 +121,10 @@ struct UpdateRows: View {
                 HStack(spacing: 8) {
                     Menu("更多") {
                         Button("跳过这个版本") {
-                            updates.skip(update)
-                            message = "已跳过 \(update.version)，更新的版本出来时会再提示"
+                            ActionDispatcher.ui("app.update.skip") { reply in
+                                updates.reload()
+                                message = reply.ok ? "已跳过 \(update.version)，更新的版本出来时会再提示" : reply.message
+                            }
                         }
                         Button("打开发布页") { updates.openReleasePage(update) }
                     }
@@ -157,11 +159,9 @@ struct UpdateRows: View {
     /// shows a failure (§32.15).
     private func start(_ update: UpdateChecker.Available) {
         message = nil
-        if AppRole.isSettings {
-            SettingsLink.shared.send("installUpdate")
-            startedFromSettings = true
-        } else {
-            updates.install(update)
+        ActionDispatcher.ui("app.update.install") { reply in
+            startedFromSettings = AppRole.isSettings && reply.ok
+            message = reply.message
         }
     }
 
@@ -176,14 +176,9 @@ struct UpdateRows: View {
 
     private func checkNow() {
         message = nil
-        updates.check { outcome in
-            switch outcome {
-            case .newer: message = nil  // the row above says it
-            case .skipped(let version): message = "最新的是 \(version)，你之前选了跳过它"
-            case .current: message = "已是最新版本"
-            case .unreadable: message = "暂时无法检查：发布页不可访问（仓库未公开或访问次数受限），过一会儿再试"
-            case .failed: message = "检查失败：连不上 GitHub，请检查网络后再试"
-            }
+        ActionDispatcher.ui("app.update.check") { reply in
+            updates.reload()
+            message = reply.result["message"] as? String ?? reply.message
         }
     }
 }

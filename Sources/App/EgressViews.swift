@@ -335,9 +335,9 @@ struct EgressDecisionList: View {
 
     private func recheck(_ id: UInt32) {
         busy = true
-        manager.recheckEgressRule(id) { ok in
+        ActionDispatcher.uiEgressRecheck(id) { reply in
             busy = false
-            message = ok ? nil : "这次没能重新检查。请稍后再试。"
+            message = reply.ok ? nil : "这次没能重新检查。请稍后再试。"
             refresh()
         }
     }
@@ -347,9 +347,9 @@ struct EgressDecisionList: View {
         switch choice {
         case .country(let approval):
             busy = true
-            manager.allowEgressCountry(approval) { ok in
+            ActionDispatcher.ui("egress.approve", ["approval": ActionDispatcher.encodedSetting(approval) ?? ""]) { reply in
                 busy = false
-                message = ok ? "已允许" + egressCountryName(approval.country) : "出口刚刚又变了，没能确认。请看最新状态。"
+                message = reply.ok ? "已允许" + egressCountryName(approval.country) : "出口刚刚又变了，没能确认。请看最新状态。"
                 refresh()
             }
         case .exception(let domain, let group):
@@ -370,9 +370,9 @@ struct EgressDecisionList: View {
         }
         busy = true
         message = nil
-        manager.saveEgress(change.after, replacing: change.before) { ok in
+        ActionDispatcher.uiEgress(change) { reply in
             busy = false
-            guard ok else {
+            guard reply.ok else {
                 message = "例外未保存。请刷新设置后重试。"
                 return
             }

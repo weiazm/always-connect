@@ -356,9 +356,9 @@ struct ConnectionsPage: View {
 
     private func applyEgress(_ action: EgressAction, showNotice: Bool = true) {
         egressBusy = true
-        manager.saveEgress(action.change.after, replacing: action.change.before) { ok in
+        ActionDispatcher.uiEgress(action.change) { reply in
             egressBusy = false
-            if ok {
+            if reply.ok {
                 egressNotice = showNotice ? action : nil
                 selected.removeAll()
                 refreshEgressState()
@@ -438,7 +438,7 @@ struct ConnectionsPage: View {
         sites = list
         notice = next
         if preview != nil { return }
-        DirectList.save(list) { note in if let note { message = note } }
+        ActionDispatcher.uiConfig("local.direct_sites", list) { if let note = $0.message { message = note } }
         if let next {
             DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
                 if notice?.id == next.id { notice = nil }

@@ -78,7 +78,7 @@ final class SettingsLink {
                 guard self?.process === p else { return }
                 if info["type"] == "request" { self?.sendState() }
                 if info["type"] == "action", let name = info["name"] {
-                    self?.perform(name, argument: info["arg"] ?? "", id: info["id"])
+                    self?.perform(name, argument: info["arg"] ?? "", id: info["id"], action: info["action"])
                 }
             }, ended: { [weak p] in if let p, p.isRunning { p.terminate() } })
         } catch {
@@ -104,6 +104,10 @@ final class SettingsLink {
         transport?.send(["type": "state", "json": HelperClient.shared.remoteSnapshot()])
     }
 
+    func notifyPreferencesChanged() {
+        transport?.send(["type": "preferencesChanged"])
+    }
+
     private func sendProxyHealth() {
         guard let data = try? JSONEncoder().encode(ProxyHealth.shared.snapshot) else { return }
         transport?.send(["type": "proxyHealth", "json": String(decoding: data, as: UTF8.self)])
@@ -116,9 +120,22 @@ final class SettingsLink {
         transport?.send(info)
     }
 
-    private func perform(_ name: String, argument: String, id: String?) {
+    private func perform(_ name: String, argument: String, id: String?, action: String?) {
         let client = HelperClient.shared
         switch name {
+        case "dispatchAction":
+            guard let action,
+                  let args = (try? JSONSerialization.jsonObject(with: Data(argument.utf8))) as? [String: Any] else {
+                reply(id, nil)
+                return
+            }
+            ActionDispatcher.dispatch(action, args: args, source: .ui) { [weak self] response in
+                let data = try? JSONSerialization.data(withJSONObject: response.json)
+                self?.reply(id, data.map { String(decoding: $0, as: UTF8.self) })
+            }
+            return
+        case "preferencesChanged":
+            ActionDispatcher.notifyPreferencesChanged()
         case "watchProxyHealth":
             healthSubscription = nil
             if argument == "1" {
@@ -220,6 +237,8 @@ final class SettingsLink {
                 if let json = info["json"], let snapshot = try? JSONDecoder().decode(ProxyHealth.Snapshot.self, from: Data(json.utf8)) {
                     ProxyHealth.shared.apply(snapshot)
                 }
+            case "preferencesChanged":
+                ActionDispatcher.notifyPreferencesChanged()
             case "reply":
                 guard let id = info["id"], let done = self?.pendingReplies.removeValue(forKey: id) else { return }
                 done(info["result"])
@@ -233,13 +252,17 @@ final class SettingsLink {
     }
 
     /// Forwards one action to the App; `done` gets its answer (nil after 3 s).
-    func send(_ name: String, _ argument: String = "", done: ((String?) -> Void)? = nil) {
-        var info = ["type": "action", "name": name, "arg": argument]
+    func send(_ name: String, _ argument: String = "", extras: [String: String] = [:],
+              timeout: TimeInterval = 3, done: ((String?) -> Void)? = nil) {
+        var info = extras
+        info["type"] = "action"
+        info["name"] = name
+        info["arg"] = argument
         if let done {
             let id = UUID().uuidString
             info["id"] = id
             pendingReplies[id] = done
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 self?.pendingReplies.removeValue(forKey: id)?(nil)
             }
         }

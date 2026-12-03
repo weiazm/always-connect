@@ -54,11 +54,7 @@ struct ProxySections: View {
                                   text: "分流代理已在菜单栏面板上关闭。",
                                   caption: "关闭期间这些网站照常按分流名单走 Cisco 或直连。") {
                         Button("打开") {
-                            var stored = ProfileStore.loadAppSettings()
-                            stored.proxiesPaused = nil
-                            ProfileStore.saveAppSettings(stored)
-                            paused = false
-                            save()
+                            ActionDispatcher.ui("split.proxy.set", ["on": true])
                         }
                     }
                 }
@@ -93,6 +89,12 @@ struct ProxySections: View {
                 Footnote("命中规则的网站经你的 SOCKS5 / HTTP / Hysteria2 代理访问；代理不通时直接打不开，不会改走别的路。"
                          + (routes.count > 1 ? "几个代理都命中同一个网站时，用排在前面的。" : ""))
             }
+        }
+        .onReceive(ActionDispatcher.preferencesChanged) { _ in
+            guard !preview else { return }
+            let latest = ProfileStore.loadAppSettings()
+            routes = latest.proxyRoutes ?? []
+            paused = !latest.proxiesOn
         }
         .task(id: visible) {
             guard visible, !preview else { return }
@@ -208,18 +210,9 @@ struct ProxySections: View {
 
     private func save() {
         guard !preview else { return }
-        var stored = ProfileStore.loadAppSettings()
-        stored.proxyRoutes = routes
-        ProfileStore.saveAppSettings(stored)
-        onSave(stored)
-        if !HelperClient.shared.usesCisco {
-            HelperClient.shared.pushDirectDomains { taken in
-                note = taken == nil ? "已保存；后台服务没有回应，更新后台服务后生效。" : nil
-            }
-            // Proxy servers' addresses join the local-network list (§69.21).
-            HelperClient.shared.updateAllowNetworks(stored.effectiveAllowNetworks) { _ in }
-        } else if HelperClient.shared.state == .disconnected {
-            HelperClient.shared.syncProxyOnly()
+        ActionDispatcher.uiConfig("local.proxy_routes", routes) { reply in
+            onSave(ProfileStore.loadAppSettings())
+            if let message = reply.message { note = message }
         }
     }
 }
