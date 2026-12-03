@@ -10,6 +10,7 @@ final class ControlServer {
 
     // W4 registers the same entry point used by the panel and Settings.
     static var writeHandler: Handler?
+    static var snapshotExporter: ((String) async -> ControlResult)?
     private(set) static var health = "stopped"
     private(set) static var lastChangeSource: String?
 
@@ -103,7 +104,9 @@ final class ControlServer {
         }
         Task { [weak peer] in
             let result: ControlResult
-            if kind == "read" {
+            if ControlWire.exportsSnapshot(action, args: args) {
+                result = await Self.exportSnapshot(args)
+            } else if kind == "read" {
                 result = await read(action, args)
             } else if let handler = Self.writeHandler {
                 NSLog("AlwaysConnect: source=cli action=%@", action)
@@ -114,6 +117,16 @@ final class ControlServer {
             }
             peer?.reply(result)
         }
+    }
+
+    private static func exportSnapshot(_ args: [String: Any]) async -> ControlResult {
+        guard let path = args["path"] as? String, path.hasPrefix("/") else {
+            return .failure(code: "usage", message: "快照导出需要绝对路径")
+        }
+        guard let snapshotExporter else {
+            return .failure(code: "not_implemented", message: "这个版本尚未提供本机回滚快照")
+        }
+        return await snapshotExporter(path)
     }
 
     private func stream(action: String, args: [String: Any], to peer: ControlPeer) {

@@ -58,7 +58,14 @@ impl Arg {
         }
     }
 
+    fn is_switch(&self) -> bool {
+        self.kind == "bool" && !self.required && self.flag.is_some()
+    }
+
     fn usage(&self) -> String {
+        if let Some(flag) = self.flag.filter(|_| self.is_switch()) {
+            return format!("[{flag}]");
+        }
         let value = match self.kind {
             "bool" => "on|off".into(),
             "enum" => self.values.join("|"),
@@ -215,7 +222,13 @@ fn parse_argv(argv: &[String]) -> Result<Request, Error> {
                 .find(|arg| arg.flag == Some(flag))
                 .ok_or_else(|| Error::usage(format!("不认识选项 {flag}")))?;
             let value = inline
-                .or_else(|| rest.next().map(String::as_str))
+                .or_else(|| {
+                    if arg.is_switch() {
+                        Some("true")
+                    } else {
+                        rest.next().map(String::as_str)
+                    }
+                })
                 .ok_or_else(|| Error::usage(format!("缺少参数 {}", arg.usage())))?;
             (arg, value)
         } else {
@@ -535,6 +548,40 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_switch_does_not_consume_the_file_path() {
+        let with_path_last = argv(&["config", "export", "--snapshot", "off"]).unwrap();
+        assert_eq!(with_path_last.args["path"], "off");
+        assert_eq!(with_path_last.args["snapshot"], true);
+        let with_path_first = argv(&["config", "export", "settings.json", "--snapshot"]).unwrap();
+        assert_eq!(
+            validate_wire(&json!(with_path_first).to_string())
+                .unwrap()
+                .1
+                .args["snapshot"],
+            true
+        );
+        assert_eq!(
+            argv(&["config", "export", "settings.toml", "--snapshot=false"])
+                .unwrap()
+                .args["snapshot"],
+            false
+        );
+        assert!(argv(&["config", "export", "--snapshot"]).is_err());
+        assert!(argv(&[
+            "config",
+            "export",
+            "settings.json",
+            "--snapshot",
+            "--snapshot"
+        ])
+        .is_err());
+        assert!(validate_wire(
+            r#"{"v":1,"action":"config.export","args":{"path":"/tmp/file","snapshot":"true"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
     fn status_rendering_and_wait_use_the_same_fields() {
         let status = json!({"connection":{"engine":"own","state":"disconnected"},"drop_protection":{"holding":true}});
         assert!(matches_wait(&status, "holding"));
@@ -554,7 +601,7 @@ mod tests {
             &json!({"result":{"actions":action_catalog()}}),
             false
         )
-        .contains("config export <path>"));
+        .contains("config export <path> [--snapshot]"));
     }
 
     #[test]

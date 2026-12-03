@@ -61,6 +61,14 @@ enum ControlTest {
             default: return .failure(code: "failed", message: "test action")
             }
         }
+        if role == "server" {
+            ControlServer.snapshotExporter = { path in
+                if let error = ControlWire.writeExport(path, text: "{\"snapshot_fixture\":true}") {
+                    return .failure(code: "failed", message: error)
+                }
+                return .success(["path": path])
+            }
+        }
         if role != "baseline", !server.start(path: path) { exit(3) }
 
         signal(SIGTERM, SIG_IGN)

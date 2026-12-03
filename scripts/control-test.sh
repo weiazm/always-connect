@@ -62,7 +62,7 @@ def stop(proc, sig=signal.SIGTERM):
 
 
 def invoke(*args, want=0, binary=fixture, path=sock, role="client"):
-    result = subprocess.run([binary, role, path, *args], capture_output=True, text=True, timeout=12)
+    result = subprocess.run([binary, role, path, *args], cwd=root, capture_output=True, text=True, timeout=12)
     assert result.returncode == want, (args, result.returncode, result.stdout, result.stderr)
     return result.stdout
 
@@ -87,6 +87,14 @@ assert ctl("status", want=3)["error"]["code"] == "unavailable"
 assert ctl("does-not-exist", want=2)["error"]["code"] == "unknown_action"
 long_name = root / ("x" * 104)
 assert "过长" in invoke("--json", "status", want=3, path=long_name)
+
+server = start("no-snapshot")
+try:
+    reply = ctl("config", "export", "snapshot.json", "--snapshot", want=1)
+    assert reply["error"]["code"] == "not_implemented"
+    assert not (root / "snapshot.json").exists()
+finally:
+    stop(server)
 
 server = start("server")
 watch = None
@@ -125,6 +133,15 @@ try:
     assert ctl("diag", "export", str(symlink), want=1)["error"]["code"] == "failed"
     assert exported.stat().st_size == 256 * 1024
 
+    snapshot = root / "snapshot with spaces.json"
+    reply = ctl("config", "export", "--snapshot", snapshot.name)
+    assert Path(reply["result"]["path"]).resolve() == snapshot.resolve()
+    assert json.loads(snapshot.read_text()) == {"snapshot_fixture": True}
+    assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600
+    assert ctl("config", "export", snapshot.name, "--snapshot", want=1)["error"]["code"] == "failed"
+    raw = '{"v":1,"action":"config.export","args":{"path":"relative.json","snapshot":true}}'
+    assert json.loads(invoke(raw, role="raw"))["error"]["code"] == "usage"
+
     watch = subprocess.Popen([fixture, "client", sock, "watch", "--json"], stdout=subprocess.PIPE)
     first = json.loads(read_ready(watch.stdout))
     assert first["status"]["connection"]["state"] == "disconnected"
@@ -160,5 +177,5 @@ finally:
     if watch is not None:
         stop(watch)
 
-print("PASS control socket, signatures, read commands, wait/watch and private export")
+print("PASS control socket, signatures, wait/watch, share export and local snapshot dispatch")
 PY

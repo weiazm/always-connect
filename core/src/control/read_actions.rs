@@ -83,9 +83,18 @@ pub const ACTIONS: &[Action] = &[
     Action::read(
         "config.export",
         &["config", "export"],
-        &[Arg::positional("path", "path", true)],
+        &[
+            Arg::positional("path", "path", true),
+            Arg {
+                name: "snapshot",
+                kind: "bool",
+                required: false,
+                flag: Some("--snapshot"),
+                values: &[],
+            },
+        ],
         "config-share",
-        "将分享配置导出到文件",
+        "导出分享配置或本机回滚快照",
     ),
     Action::read("checkup", &["checkup"], &[], "diagnostics", "运行一键体检"),
     Action::read(

@@ -30,6 +30,14 @@ enum ControlWire {
         (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
     }
 
+    static func exportsSnapshot(_ action: String, args: [String: Any]) -> Bool {
+        action == "config.export" && args["snapshot"] as? Bool == true
+    }
+
+    static func writeExport(_ path: String, text: String) -> String? {
+        owned(ac_control_export_file(path, text))
+    }
+
     static func owned(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
         guard let pointer else { return nil }
         defer { control_string_free(pointer) }
@@ -97,16 +105,23 @@ enum ControlClient {
         }
         guard let encoded = ControlWire.text(argv),
               let parsed = ControlWire.owned(ac_control_parse_argv(encoded)),
-              let request = ControlWire.object(parsed) else {
+              var request = ControlWire.object(parsed) else {
             return fail("usage", "无法读取命令参数", 2, jsonMode)
         }
         if let error = request["error"] as? [String: Any] {
             return fail(error["code"] as? String ?? "usage", error["message"] as? String ?? "用法错误", 2, jsonMode)
         }
-        guard let action = request["action"] as? String, let args = request["args"] as? [String: Any] else {
+        guard let action = request["action"] as? String, var args = request["args"] as? [String: Any] else {
             return fail("usage", "无法生成请求", 2, jsonMode)
         }
-        guard parsed.utf8.count <= ControlWire.maxMessage else {
+        if ControlWire.exportsSnapshot(action, args: args),
+           let path = args["path"] as? String, !path.hasPrefix("/") {
+            // The App may have a different working directory. Preserve
+            // path components because walking a symlink and ".." is meaningful.
+            args["path"] = FileManager.default.currentDirectoryPath + "/" + path
+            request["args"] = args
+        }
+        guard let wire = ControlWire.text(request), wire.utf8.count <= ControlWire.maxMessage else {
             return fail("usage", "请求超过 1 MiB", 2, jsonMode)
         }
         let fd = ac_control_connect(socket)
@@ -124,7 +139,7 @@ enum ControlClient {
             var limit = timeval(tv_sec: timeout, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout.size(ofValue: limit)))
         }
-        let payload = Data((parsed + "\n").utf8)
+        let payload = Data((wire + "\n").utf8)
         guard sendAll(fd, payload) else { return fail("unavailable", "控制通道写入失败", 3, jsonMode) }
 
         var input = ControlLines()
@@ -179,11 +194,16 @@ enum ControlClient {
         }
         var final = response
         if action == "config.export" || action == "diag.export" {
-            guard let path = args["path"] as? String, let text = result["text"] as? String else {
-                return fail("failed", "没有收到导出内容", 1, jsonMode)
+            guard let path = args["path"] as? String else {
+                return fail("failed", "没有指定导出路径", 1, jsonMode)
             }
-            if let error = ControlWire.owned(ac_control_export_file(path, text)) {
-                return fail("failed", "写入导出文件失败：\(error)", 1, jsonMode)
+            if !ControlWire.exportsSnapshot(action, args: args) {
+                guard let text = result["text"] as? String else {
+                    return fail("failed", "没有收到导出内容", 1, jsonMode)
+                }
+                if let error = ControlWire.writeExport(path, text: text) {
+                    return fail("failed", "写入导出文件失败：\(error)", 1, jsonMode)
+                }
             }
             final = ControlResult.success(["path": path]).json
         }

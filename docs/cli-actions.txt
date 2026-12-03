@@ -1,6 +1,6 @@
 actions	read	none	cli-control	actions
 checkup	read	none	diagnostics	checkup
-config.export	read	none	config-share	config export <path>
+config.export	read	none	config-share	config export <path> [--snapshot]
 config.get	read	none	config-share	config get [<key>]
 connections	read	none	cisco	connections
 diag.export	read	none	diagnostics	diag export <path>
