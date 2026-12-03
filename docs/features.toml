@@ -381,7 +381,7 @@ checkup = "none: 体检检查当前 DNS 和路由，单次变更结果由面板�
 diagnostics_bundle = "routing.changes"
 share = "none: 各项规则随既有配置分享，单次变更结果属于本机"
 uninstall = "none: 仅后台服务进程内状态"
-cli = "todo: W4 验证命令行修改开关和规则后即时生效"
+cli = "none: 修改规则及开关的命令走同一即时生效路径"
 tests = ["core/src/reroute/tests.rs", "core/src/split_proxy/tests.rs", "scripts/diagnostics-redaction-test.sh"]
 mac_proof = "L53"
 
