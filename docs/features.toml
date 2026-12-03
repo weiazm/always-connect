@@ -101,27 +101,27 @@ mac_proof = "L31"
 [[feature]]
 id = "route-dns"
 title = "按线路配置 DNS"
-design = ["83", "86"]
+design = ["83", "86", "87"]
 settings = "分流代理与出口保护规则编辑框"
-panel = "todo: 工作包 2 补自定义 DNS 全部失败提示"
+panel = "分流代理及出口保护的线路故障提示（L46）"
 checkup = "todo: 工作包 5 接上 dns.custom 的按线路探测"
 diagnostics_bundle = "todo: 工作包 4 补每条线路的 DNS 配置和健康摘要"
 share = "proxy.dns / egress.rule.dns，导入预览显示各规则的 DNS"
 uninstall = "随所属规则和 DNS 转发状态清理"
-tests = ["core/src/rule_dns.rs", "core/src/config_share.rs", "scripts/config-share-test.sh"]
+tests = ["core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "core/src/config_share.rs", "scripts/config-share-test.sh"]
 mac_proof = "L43"
 
 [[feature]]
 id = "tunnel-dns"
 title = "自建连接 DNS 与内网域名规则"
-design = ["83", "86"]
+design = ["83", "86", "87"]
 settings = "连接页自建连接的 DNS 与走公司 DNS 的网站规则框"
-panel = "todo: 工作包 2 补自建 DNS 全部失败提示"
+panel = "自建连接的自定义 DNS 故障提示（L46）"
 checkup = "todo: 工作包 5 接上 dns.custom、dns.company"
 diagnostics_bundle = "todo: 工作包 4 补协议、备用、回落与内网规则数"
 share = "tunnel_dns.dns / tunnel_dns.rules，导入预览、合并与撤销"
 uninstall = "随 App 偏好及隧道 DNS 状态清理"
-tests = ["core/src/rule_dns.rs", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
+tests = ["core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
 mac_proof = "L45"
 
 [[feature]]

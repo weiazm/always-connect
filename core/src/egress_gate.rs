@@ -93,6 +93,10 @@ impl ProtectedSites {
         self.dns.iter().find_map(|(group, policy)| (*group == id).then_some(policy.as_ref()))
     }
 
+    pub(crate) fn dns_health(&self, epoch: u64) -> impl Iterator<Item = crate::rule_dns::RouteHealth> + '_ {
+        self.dns.iter().map(move |(group, policy)| policy.route_health(epoch, format!("egress:{group}"), None))
+    }
+
     pub(crate) fn plain_dns_servers(&self) -> impl Iterator<Item = std::net::Ipv4Addr> + '_ {
         self.dns.iter().flat_map(|(_, policy)| policy.plain_servers())
     }

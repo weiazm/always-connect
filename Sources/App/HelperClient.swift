@@ -1197,6 +1197,50 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published private(set) var splitWarning: String?
     @Published private(set) var dnsNotice: String?
 
+    private struct DNSHealth: Decodable {
+        let route: String
+        let proxyKey: String?
+        let allFailing: Bool
+
+        static func notice(_ rows: [Self]) -> String? {
+            let failed = rows.filter(\.allFailing)
+            guard let first = failed.first else { return nil }
+            let name: String
+            if first.route == "tunnel" {
+                name = "自建连接"
+            } else if first.route.hasPrefix("proxy:") {
+                let proxy = ProfileStore.loadAppSettings().activeProxyRoutes.first {
+                    $0.healthKey.uuidString.replacingOccurrences(of: "-", with: "").lowercased() == first.proxyKey
+                }
+                name = proxy.flatMap { $0.name.isEmpty ? nil : "分流代理「\($0.name)」" } ?? "分流代理"
+            } else if first.route.hasPrefix("egress:"), let id = UInt32(first.route.dropFirst("egress:".count)) {
+                let rule = ProfileStore.loadAppSettings().egressProtection?.groups.first { $0.id == id }
+                name = rule.flatMap { $0.name.isEmpty ? nil : "出口保护「\($0.name)」" } ?? "出口保护"
+            } else {
+                return nil
+            }
+            let others = failed.count > 1 ? "等 \(failed.count) 条线路" : ""
+            return "自定义 DNS 连不上（\(name)\(others)），这些网站可能打不开"
+        }
+    }
+
+    /// A one-shot read on the menu-bar App's connection for diagnostics export.
+    func fetchSplitStatusForDiagnostics(_ completion: @escaping (String?) -> Void) {
+        if AppRole.isSettings { SettingsLink.shared.send("diagnosticsSplitStatus", done: completion); return }
+        guard HelperInstaller.installedHelperMatchesBundle else { completion(nil); return }
+        var finished = false
+        let finish: (String?) -> Void = { result in
+            guard !finished else { return }
+            finished = true
+            completion(result)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(nil) }
+        ensureConnection { proxy in
+            guard !finished else { return }
+            proxy.getSplitStatus { text in DispatchQueue.main.async { finish(text) } }
+        }
+    }
+
     /// `then` runs on main once the answer is in (or did not come in 3 s):
     /// the panel's speed card reads right after it, with fresh proxied
     /// totals (§69.18).
@@ -1242,6 +1286,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                         struct Status: Decodable {
                             var splitHits: [String]; var splitAddresses: Int
                             var splitRunning: Bool; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
+                            var dnsHealth: [DNSHealth]?
                             var proxyHealth: [ProxyTraffic]?
                             struct Bytes: Codable { var direct: [UInt64]; var vpn: [UInt64]; var local: [UInt64] }
                             var proxyBytes: Bytes?
@@ -1264,7 +1309,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                                                           "direct": bytes.direct, "vpn": bytes.vpn, "local": bytes.local]
                             return (try? JSONSerialization.data(withJSONObject: reading)).map { String(decoding: $0, as: UTF8.self) }
                         }
-                        self.dnsNotice = status?.dnsNotice
+                        let isCurrentMode = status?.proxyOnly == true
+                            ? self.state == .disconnected && self.proxyOnlyWanted && self.proxyOnlyRunning
+                            : self.state == .connected && !self.usesCisco
+                        let dnsNotice = isCurrentMode ? (status?.dnsNotice ?? DNSHealth.notice(status?.dnsHealth ?? [])) : nil
+                        if self.dnsNotice != dnsNotice { self.dnsNotice = dnsNotice }
                         self.splitWarning = status?.splitWarning
                         if let status { self.pfWarning = status.pfError }
                     }
@@ -2236,7 +2285,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { GeoUpdater.shared.checkIfDue(networkReady: true) }
         }
         self.detail = detail
-        if parsed != .connected { splitWarning = nil; dnsNotice = nil }
+        if parsed != .connected { splitWarning = nil }
+        if parsed != old || !canReadSplitActivity, dnsNotice != nil { dnsNotice = nil }
         if parsed != old, !usesCisco {
             // Next to the relay's login trace (§30.9): what the App showed
             // and when, readable without administrator rights.

@@ -729,16 +729,25 @@ impl Routing {
             .is_some_and(|(current, config)| current == index && Arc::ptr_eq(config, policy))
     }
 
+    pub(crate) fn append_dns_health(&self, epoch: u64, rows: &mut Vec<crate::rule_dns::RouteHealth>) {
+        let table = self.table.read().unwrap();
+        rows.extend(table.groups.iter().filter_map(|(index, _)| {
+            let policy = table.dns.get(index)?;
+            let key = table.health_keys.get(index).map(|key| format!("{key:032x}"));
+            Some(policy.route_health(epoch, format!("proxy:{index}"), key))
+        }));
+    }
+
     pub(crate) fn query_dns(&self, index: usize, policy: &Arc<crate::rule_dns::Policy>,
-                            endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant) -> Option<Vec<u8>> {
-        use crate::rule_dns::{https_query, tcp_query, Endpoint};
+                            endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant) -> Result<Vec<u8>, crate::rule_dns::QueryError> {
+        use crate::rule_dns::{https_query, tcp_query, Endpoint, QueryError};
         let table = self.table();
-        if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return None; }
-        let mut server = self.resolve_server(index).ok()?;
+        if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return Err(QueryError::ServerFailure); }
+        let mut server = self.resolve_server(index).map_err(|_| QueryError::ServerFailure)?;
         if server.host.parse::<std::net::IpAddr>().is_err() {
             // The proxy's own address uses the existing unproxied lookup.
             // Resolving it via the OS can re-enter this very DNS rule.
-            server.host = self.passthrough(&Target::Name(server.host.clone()))?.to_string();
+            server.host = self.passthrough(&Target::Name(server.host.clone())).ok_or(QueryError::ServerFailure)?.to_string();
         }
         match endpoint {
             Endpoint::Plain(ip) => tcp_query(protocol::open_dns_stream(&server, &Target::Ip(*ip), 53, deadline)?, query),

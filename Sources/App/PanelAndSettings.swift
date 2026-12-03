@@ -61,7 +61,7 @@ struct PanelView: View {
                 Label(notice, systemImage: "lock.shield").font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if manager.showsConnected, let notice = manager.dnsNotice {
+            if manager.showsConnected || manager.proxyOnlyRunning, let notice = manager.dnsNotice {
                 Label(notice, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)

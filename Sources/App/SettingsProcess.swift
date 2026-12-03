@@ -147,6 +147,9 @@ final class SettingsLink {
         case "ciscoTimeline":
             client.ciscoTimelineForDiagnostics { [weak self] text in self?.reply(id, text) }
             return
+        case "diagnosticsSplitStatus":
+            client.fetchSplitStatusForDiagnostics { [weak self] json in self?.reply(id, json) }
+            return
         case "hotkey": HotkeyManager.shared.apply(ProfileStore.loadAppSettings())
         case "approvalCard": ApprovalPrompt.shared.settingsChanged()
         case "quit": AppQuit.request()  // the uninstaller, from Settings (not from this block, §37)

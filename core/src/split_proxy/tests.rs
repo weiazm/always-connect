@@ -753,7 +753,12 @@ fn each_proxy_reports_its_last_success_and_failure() {
         &format!("proxy:1 socks5 127.0.0.1 {down}"), "via:1:full:down.example",
     ]));
     assert_eq!(r.routing.health_json(), serde_json::json!([]));
-    round_trip(&mut r.open("good.example", 443), "");
+    let mut stream = r.open("good.example", 443);
+    round_trip(&mut stream, "");
+    // The relay records success after writing the reply to the app. Its EOF
+    // confirms the relay completed that accounting before we read the snapshot.
+    stream.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
     refused(r.open("down.example", 443));
     let health = r.routing.health_json();
     let rows = health.as_array().unwrap();
