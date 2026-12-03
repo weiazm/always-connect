@@ -1,5 +1,5 @@
-# 每个 [[feature]] 登记设置、面板、体检、诊断包、配置分享和卸载。
-# checkup / diagnostics_bundle 使用实现中的固定 id（多项可写数组），其余面写实现入口或分享键。
+# 每个 [[feature]] 登记设置、面板、体检、诊断包、配置分享、卸载和命令行。
+# checkup、diagnostics_bundle 和 cli 使用实现中的固定 id（多项可写数组），其余面写实现入口或分享键。
 # none: 写不适用的原因。todo: 标出本轮补齐工作的工作包及缺口。
 # design 使用 DESIGN.md 的节号。mac_proof 使用实测清单编号或 none: 理由。
 # settings_fields 的值写分享目的地、none: 理由或 todo: 工作包与缺口。
@@ -17,6 +17,7 @@ checkup = ["connection.tunnel", "connection.gateway", "dns.cisco", "probe.ipv6"]
 diagnostics_bundle = ["connection", "drops"]
 share = "cisco / general.auto_connect_on_launch"
 uninstall = "停止本项目的 Cisco 会话并清除本项目的账号偏好和钥匙串"
+cli = ["connections", "todo: W4 接入连接、断开、重试和切换服务器"]
 tests = ["scripts/cisco-engine-test.sh", "scripts/cisco-traffic-test.sh"]
 mac_proof = "H1"
 
@@ -30,6 +31,7 @@ checkup = ["connection.tunnel", "connection.bound_route", "certificate.expiry"]
 diagnostics_bundle = ["connection", "certificate"]
 share = "none: 连接方式留在本机，登录证书选项绑定本机钥匙串"
 uninstall = "停止引擎与转接，清除 App 证书选择和会话状态，保留系统登录证书"
+cli = "todo: W4 接入连接方式与相关设置"
 tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs"]
 mac_proof = "I1"
 
@@ -43,6 +45,7 @@ checkup = ["protection.rules", "protection.anchor", "probe.physical"]
 diagnostics_bundle = "connection"
 share = "general.drop_protection"
 uninstall = "恢复网络，清除防火墙锚点及持有记录"
+cli = "todo: W4 接入断线保护开关"
 tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh"]
 mac_proof = "H8"
 
@@ -56,6 +59,7 @@ checkup = ["split.direct_table", "split.direct_routes"]
 diagnostics_bundle = "split"
 share = "split.direct"
 uninstall = "清除直连设置与路由"
+cli = ["split.status", "todo: W4 接入开关和规则"]
 tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
 mac_proof = "L40"
 
@@ -69,6 +73,7 @@ checkup = "connection.lan"
 diagnostics_bundle = "split"
 share = "general.auto_lan"
 uninstall = "恢复网络并清除本项目的局域网直连设置"
+cli = "todo: W4 接入局域网直连设置"
 tests = ["scripts/uninstall-test.sh", "scripts/reset-network-test.sh"]
 mac_proof = "I31"
 
@@ -82,6 +87,7 @@ checkup = ["proxy.anchor", "proxy.health", "connection.local", "dns.forwarder"]
 diagnostics_bundle = "proxy"
 share = "proxy"
 uninstall = "停止受管代理，清除代理和 DNS 接管状态及本项目的钥匙串项"
+cli = "todo: W4 接入分流代理开关和规则"
 tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh"]
 mac_proof = "L18"
 
@@ -95,6 +101,7 @@ checkup = "egress.state"
 diagnostics_bundle = "egress"
 share = "egress.rule"
 uninstall = "停止出口检查，清除设置和拦截记录"
+cli = ["egress.status", "todo: W4 接入开关、规则和重查"]
 tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs"]
 mac_proof = "L31"
 
@@ -108,6 +115,7 @@ checkup = "dns.custom"
 diagnostics_bundle = "dns"
 share = "proxy.dns / egress.rule.dns，导入预览显示各规则的 DNS"
 uninstall = "随所属规则和 DNS 转发状态清理"
+cli = "todo: W4 接入分流代理与出口保护规则的 DNS 设置"
 tests = ["core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "core/src/config_share.rs", "scripts/config-share-test.sh"]
 mac_proof = "L43"
 
@@ -121,6 +129,7 @@ checkup = ["dns.custom", "dns.company"]
 diagnostics_bundle = "dns"
 share = "tunnel_dns.dns / tunnel_dns.rules，导入预览、合并与撤销"
 uninstall = "随 App 偏好及隧道 DNS 状态清理"
+cli = "todo: W4 接入自建连接 DNS 和内网规则设置"
 tests = ["core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
 mac_proof = "L45"
 
@@ -134,6 +143,7 @@ checkup = ["connection.bound_route", "split.direct_routes"]
 diagnostics_bundle = "todo: 工作包 6 复核路由台账和待清理记录的诊断覆盖"
 share = "none: 路由台账和下一跳是当前网络的运行状态"
 uninstall = "清除自建连接路由与运行台账"
+cli = "todo: W4 核对当前路由状态的命令行入口"
 tests = ["core/src/route_owner.rs", "scripts/reset-network-test.sh"]
 mac_proof = "L44"
 
@@ -147,6 +157,7 @@ checkup = "none: 规则可在连接页单独测试，体检检查当前网络通
 diagnostics_bundle = "on_demand"
 share = "none: 规则可能主动断开连接，由使用者在本机开启"
 uninstall = "随本机设置清除，不留探测进程"
+cli = "todo: W4 接入开关和按需连接规则"
 tests = ["scripts/on-demand-test.sh"]
 mac_proof = "I35"
 
@@ -160,6 +171,7 @@ checkup = "none: 暂停发生在可测网络通路消失时"
 diagnostics_bundle = "connection"
 share = "none: 物理网络状态随本机网络变化"
 uninstall = "停止网络监视与重试"
+cli = "todo: W4 核对 status 是否需要单独报告物理网络暂停"
 tests = ["scripts/on-demand-test.sh", "scripts/session-test.sh"]
 mac_proof = "I40"
 
@@ -173,6 +185,7 @@ checkup = "geodata.version"
 diagnostics_bundle = "geodata"
 share = "general.site_lists_auto_update"
 uninstall = "清除本机下载的清单和更新偏好"
+cli = "todo: W4 接入清单更新和自动更新设置"
 tests = ["scripts/geo-update-test.sh", "scripts/list-rules-test.sh", "scripts/uninstall-test.sh"]
 mac_proof = "I12"
 
@@ -186,6 +199,7 @@ checkup = "none: 版本更新在通用页检查，体检面向当前运行状态
 diagnostics_bundle = "app"
 share = "none: 安装版本由正在运行的 App 决定"
 uninstall = "删掉 App 及其缓存，保留卸载选项所选择的数据"
+cli = "todo: W4 核对更新入口，版本由 cli-control 的 version 查询"
 tests = ["scripts/update-check-test.sh", "scripts/install-test.sh", "scripts/uninstall-test.sh"]
 mac_proof = "I19"
 
@@ -199,6 +213,7 @@ checkup = "helper.version"
 diagnostics_bundle = "app"
 share = "none: 安装状态由本机系统决定"
 uninstall = "卸载系统服务和内置组件并清除其文件"
+cli = "todo: W4 接入后台服务安装"
 tests = ["scripts/service-swap-test.sh", "scripts/privileged-bundle-test.sh", "scripts/uninstall-test.sh"]
 mac_proof = "I15"
 
@@ -212,6 +227,7 @@ checkup = "none: 热键触发由 macOS 处理，可在通用页配置"
 diagnostics_bundle = "none: 热键组合属于本机界面偏好"
 share = "none: 热键组合由使用者本机选择"
 uninstall = "随 App 偏好清除，退出时取消注册"
+cli = "todo: W4 接入本机热键设置"
 tests = ["scripts/on-demand-test.sh"]
 mac_proof = "D4"
 
@@ -225,6 +241,7 @@ checkup = "none: 通知送达由 macOS 控制，体检核对网络"
 diagnostics_bundle = "none: 连接和掉线状态在连接、掉线段汇总"
 share = "todo: 工作包 6 复核掉线通知开关的分享取舍"
 uninstall = "清除本项目的通知偏好"
+cli = "todo: W4 接入通知偏好"
 tests = ["scripts/approval-prompt-test.sh", "scripts/drop-history-test.sh"]
 mac_proof = "D4"
 
@@ -238,6 +255,7 @@ checkup = "none: 等待批准时没有可检查的已建立隧道"
 diagnostics_bundle = ["connection", "drops"]
 share = "general.approval_card"
 uninstall = "随 App 偏好清除并结束等待流程"
+cli = "todo: W4 接入提醒偏好，等待阶段由 cli-control 的 status 报告"
 tests = ["scripts/approval-prompt-test.sh", "scripts/approval-wait-test.sh"]
 mac_proof = "D7"
 
@@ -251,6 +269,7 @@ checkup = "none: 合并的是历史事件，体检检查当前通路"
 diagnostics_bundle = "drops"
 share = "none: 历史记录属于本机运行数据"
 uninstall = "清除本机保存的历史记录"
+cli = ["drops", "todo: W4 接入清空记录"]
 tests = ["scripts/drop-history-test.sh"]
 mac_proof = "D8"
 
@@ -264,6 +283,7 @@ checkup = ["split.direct_table", "split.direct_routes"]
 diagnostics_bundle = "split"
 share = "split.direct（添加后的规则）"
 uninstall = "随分流规则及对应路由清理"
+cli = "todo: W4 接入从连接详情添加直连规则"
 tests = ["scripts/connections-test.sh", "scripts/list-rules-test.sh"]
 mac_proof = "I33"
 
@@ -277,6 +297,7 @@ checkup = "none: 导入发生在建立会话之前，体检验证已建立的通
 diagnostics_bundle = "none: 服务器名单是配置数据，诊断只描述连接状态"
 share = "cisco.server"
 uninstall = "清除本项目的导入记录，保留 Cisco 本身的设置"
+cli = "todo: W4 接入 Cisco 服务器同步"
 tests = ["scripts/config-share-test.sh", "scripts/cisco-engine-test.sh"]
 mac_proof = "I22"
 
@@ -290,6 +311,7 @@ checkup = "none: 卸载会退出 App，卸载前的体检不代表清理结果"
 diagnostics_bundle = "none: 卸载不生成诊断包"
 share = "none: 卸载保留选项在当次操作中选择"
 uninstall = "scripts/uninstall.sh"
+cli = "none: 维护者已选定卸载只走界面或独立卸载脚本（§89）"
 tests = ["scripts/uninstall-test.sh", "scripts/quit-test.sh"]
 mac_proof = "I17"
 
@@ -303,6 +325,7 @@ checkup = ["protection.rules", "split.direct_routes", "dns.forwarder"]
 diagnostics_bundle = ["connection", "split"]
 share = "none: 恢复是针对当前网络状态的一次性操作"
 uninstall = "恢复脚本可独立运行，卸载清除 App 管理的桌面快捷方式"
+cli = "todo: W4 接入恢复网络"
 tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh"]
 mac_proof = "L44"
 
@@ -316,6 +339,7 @@ checkup = ["connection.tunnel", "connection.neighbors", "connection.lan", "dns.c
 diagnostics_bundle = ["app", "connection", "split", "proxy", "egress", "dns", "on_demand", "geodata", "certificate", "checkup", "drops", "routing.changes"]
 share = "none: 诊断结果是当前机器的运行数据"
 uninstall = "卸载清除 App 保存的诊断历史，手动导出到其他位置的文件由使用者管理"
+cli = ["checkup", "diag.export"]
 tests = ["scripts/diagnostics-redaction-test.sh", "scripts/dns-forwarder-test.sh"]
 mac_proof = "L48"
 
@@ -329,6 +353,7 @@ checkup = "none: 分享是文件操作，不改变体检的执行路径"
 diagnostics_bundle = "none: 诊断包描述导出当时的运行状态，不记录分享文件内容"
 share = "file / general / cisco / split.direct / proxy / egress.rule / tunnel_dns"
 uninstall = "随设置清理导入的数据，手动导出的文件由使用者管理"
+cli = ["config.export", "config.get", "todo: W4 接入导入与配置写入"]
 tests = ["scripts/config-share-test.sh"]
 mac_proof = "L36"
 
@@ -342,6 +367,7 @@ checkup = "none: 流量展示统计已发生的连接，体检判断实际通路
 diagnostics_bundle = "none: 详细的流量记录留在流量页，诊断包只留功能状态"
 share = "none: 当前连接和流量由本机产生，菜单栏显示属于本机偏好"
 uninstall = "关闭统计，清除偏好与 App 数据"
+cli = "todo: W4 接入菜单栏网速偏好，连接详情由 cisco 的 connections 查询"
 tests = ["scripts/cisco-traffic-test.sh", "scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
 mac_proof = "L15"
 
@@ -355,6 +381,7 @@ checkup = "none: 体检检查当前 DNS 和路由，单次变更结果由面板�
 diagnostics_bundle = "routing.changes"
 share = "none: 各项规则随既有配置分享，单次变更结果属于本机"
 uninstall = "none: 仅后台服务进程内状态"
+cli = "todo: W4 验证命令行修改开关和规则后即时生效"
 tests = ["core/src/reroute/tests.rs", "core/src/split_proxy/tests.rs", "scripts/diagnostics-redaction-test.sh"]
 mac_proof = "L53"
 
@@ -453,12 +480,13 @@ server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server / tunnel_d
 [[feature]]
 id = "cli-control"
 title = "命令行操作入口"
-design = ["89", "89.1"]
+design = ["89", "89.1", "89.3"]
 settings = "none: 默认开启，不设开关（维护者 2026-12-03 选定）"
 panel = "none: 命令行的改动经同一套动作直接反映在面板上，不另加提示"
 checkup = "control"
 diagnostics_bundle = "control.diagnostics"
 share = "none: 命令行入口没有可分享的设置；回滚快照仅用于本机恢复"
 uninstall = "scripts/uninstall.sh 删除用户支持目录（含 control）；兜底任务由 W2 单独登记"
+cli = ["actions", "status", "version", "wait", "watch", "todo: W5 接入 run"]
 tests = ["scripts/control-test.sh", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh"]
 mac_proof = "O1"

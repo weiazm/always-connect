@@ -60,11 +60,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The PR merge commit and its parents include the prior allowlist.
+          fetch-depth: 2
       - name: Release gate and publication failure cases (no secrets or network)
         run: python3 scripts/release-ci-test.py
       - name: Swift -> Rust parameters are 32-bit or wider (DESIGN §79.5)
         run: python3 scripts/ffi-abi-check.py
-      - name: Feature coverage registry and rejection cases
+      - name: Feature coverage and action bypass checks
+        env:
+          ACTION_BYPASS_BASE: ${{ github.event.pull_request.base.sha }}
         run: scripts/feature-coverage-check-test.sh
       - name: Install system deps
         # No recommended extras (dnsmasq, docs, test tools: ~55 -> fewer
