@@ -2702,7 +2702,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 }
             }
             if legacy {
-                proxy.setDirectDomains(text.split(separator: "\n").map(String.init), withReply: reply)
+                // Older services cannot apply the company DNS rules. Keep
+                // their tunnel DNS until the matching service takes over.
+                let lines = text.split(separator: "\n").filter { !$0.hasPrefix("tunneldns:") }
+                proxy.setDirectDomains(lines.map(String.init), withReply: reply)
             } else {
                 proxy.setDirectRuleText(text, withReply: reply)
             }

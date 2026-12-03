@@ -189,7 +189,8 @@ final class GeoUpdater: ObservableObject {
         let direct = DirectSites.sites(settings).flatMap(\.domains) + (settings.directExceptions ?? [])
         let proxies = (settings.proxyRoutes ?? []).flatMap { $0.sites + ($0.exceptions ?? []) }
         let egress = (settings.egressProtection?.groups ?? []).flatMap { $0.sites + ($0.exceptions ?? []) }
-        return (direct + proxies + egress)
+        let companyDNS = settings.tunnelDNS?.rules ?? []
+        return (direct + proxies + egress + companyDNS)
             .compactMap { line in
                 guard line.lowercased().hasPrefix("geosite:") else { return nil }
                 return line.dropFirst(8).split(separator: "@").first.map { $0.lowercased() }

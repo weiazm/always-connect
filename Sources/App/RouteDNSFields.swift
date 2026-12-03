@@ -79,39 +79,44 @@ struct RouteDNSDraft {
 struct TunnelDNSSection: View {
     @State private var stored = ProfileStore.loadAppSettings().tunnelDNS
     @State private var draft = RouteDNSDraft(ProfileStore.loadAppSettings().tunnelDNS?.dns)
-    @State private var domains = ProfileStore.loadAppSettings().tunnelDNS?.companyDomains.joined(separator: ", ") ?? ""
+    @State private var rules = ProfileStore.loadAppSettings().tunnelDNS?.rules.joined(separator: "\n") ?? ""
     @State private var applying = false
     @State private var note: String?
 
-    private var value: TunnelDNSSettings? {
-        guard let dns = draft.value else { return nil }
-        let companyDomains = domains.split { $0.isWhitespace || $0 == "," }.map { $0.lowercased() }
-        return TunnelDNSSettings(dns: dns, companyDomains: companyDomains)
-    }
-
     var body: some View {
+        let parsed = EgressRuleInput(rules, limit: 512, domainNamesOnly: true)
+        let value = draft.value.map { TunnelDNSSettings(dns: $0, rules: parsed.sites) }
         Section {
             RouteDNSFields(draft: $draft, automatic: "隧道 DNS")
             if draft.provider != .automatic {
-                LabeledContent("内网域名后缀") {
-                    AlwaysTextField("可选，如 internal.example.com", text: $domains, monospaced: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("走公司 DNS 的网站")
+                    Text("每行一条。支持域名及子域名、full:、keyword:、regexp:、geosite:。选 DNS 时还没有 IP，因此这里不填 IP 或网段。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    EgressRuleText(input: $rules, label: "走公司 DNS 的网站，每行一条", showSyntax: false)
+                    if let issue = parsed.issues.first {
+                        Text(issue.id == 0 ? issue.message : "第 \(issue.id) 行：\(issue.message)")
+                            .font(.caption).foregroundStyle(.orange)
+                    } else if parsed.sites.contains(where: { $0.hasPrefix("geosite:") }), !GeoData.available {
+                        Text("网站清单就绪前，自建隧道查询先用公司 DNS。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             if value != stored {
-                Button(applying ? "正在应用…" : "应用", action: apply)
-                    .disabled(applying || value.map(RouteDNSDraft.valid) == false)
+                Button(applying ? "正在应用…" : "应用") { apply(value) }
+                    .disabled(applying || (value != nil && (!parsed.issues.isEmpty || value.map(RouteDNSDraft.valid) == false)))
             }
             if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
         } header: {
             Text("自建连接的 DNS")
         } footer: {
-            Text("适用于通过自建连接访问的普通网站。网关已下发的内网后缀自动使用隧道 DNS，其他内网后缀可填在这里。")
+            Text("经自建连接访问时，网关下发的后缀、短域名和这里匹配的网站使用公司 DNS。其余符合条件的网站使用上面的自定义 DNS。")
                 .font(.caption)
         }
     }
 
-    private func apply() {
-        let updated = value
+    private func apply(_ updated: TunnelDNSSettings?) {
         guard updated == nil || HelperInstaller.installedHelperMatchesBundle else {
             note = RouteDNSDraft.updateMessage
             return

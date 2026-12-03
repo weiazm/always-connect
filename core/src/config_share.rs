@@ -141,6 +141,8 @@ pub struct Local {
     pub egress: Vec<EgressGroup>,
     pub cisco: Cisco,
     pub general: General,
+    /// 「连接」 page: the own connection's DNS and company DNS rules.
+    pub tunnel_dns: Option<crate::rule_dns::TunnelConfig>,
 }
 
 // MARK: - Export
@@ -156,6 +158,8 @@ pub struct ExportRequest {
     pub egress: Vec<u32>,
     pub cisco: bool,
     pub general: bool,
+    /// The 「连接」 page's DNS and company DNS rules.
+    pub tunnel_dns: bool,
     /// Proxy links with address, account and password.
     pub full_links: bool,
     pub app_version: String,
@@ -178,7 +182,8 @@ pub fn export(req: &ExportRequest) -> ExportResult {
     let proxies: Vec<&LocalProxy> = local.proxies.iter().filter(|p| req.proxies.contains(&p.id)).collect();
     let egress: Vec<&EgressGroup> = local.egress.iter().filter(|g| req.egress.contains(&g.id)).collect();
     let links: Vec<String> = proxies.iter().map(|p| proxy_link(p, req.full_links)).collect();
-    let includes_dns = proxies.iter().any(|p| p.dns.is_some()) || egress.iter().any(|g| g.dns.is_some());
+    let tunnel = local.tunnel_dns.as_ref().filter(|_| req.tunnel_dns);
+    let includes_dns = tunnel.is_some() || proxies.iter().any(|p| p.dns.is_some()) || egress.iter().any(|g| g.dns.is_some());
     let to_fill = links.iter().filter(|l| l.contains('{')).count();
     let contains_secrets = req.full_links
         && proxies.iter().any(|p| p.password.as_deref().is_some_and(|s| !s.is_empty())
@@ -191,7 +196,7 @@ pub fn export(req: &ExportRequest) -> ExportResult {
     } else if to_fill > 0 {
         t.push_str("# 代理链接里的 {host}、{password} 这类是分享者没导出的部分，导入时粘贴你自己的完整链接即可。\n");
     }
-    if includes_dns { t.push_str("# 文件包含选中规则的自定义 DNS 地址。\n"); }
+    if includes_dns { t.push_str("# 文件包含自定义 DNS 地址。\n"); }
     t.push_str("# 导入只加不删；没填链接的代理先停用，出口保护先暂停。\n\n");
 
     t.push_str("[file]\n");
@@ -229,6 +234,12 @@ pub fn export(req: &ExportRequest) -> ExportResult {
                 t.push_str(&format!("address = {}\n", q(&s.address)));
             }
         }
+    }
+
+    if let Some(tunnel) = tunnel {
+        t.push_str("\n# 自建连接的 DNS（设置 → 连接）：rules 匹配的网站使用隧道 DNS\n[tunnel_dns]\n");
+        write_dns(&mut t, Some(&tunnel.dns));
+        t.push_str(&format!("rules = {}\n", array(&tunnel.rules)));
     }
 
     if req.direct {
@@ -532,6 +543,7 @@ pub struct ShareFile {
     pub direct: Option<FileDirect>,
     pub proxies: Vec<FileProxy>,
     pub egress: Vec<FileEgress>,
+    pub tunnel_dns: Option<crate::rule_dns::TunnelConfig>,
     /// What was left out and why, for the reader.
     pub skipped: Vec<String>,
 }
@@ -570,7 +582,7 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
     f.contains_secrets = file.get("contains_secrets").and_then(|v| v.as_bool()).unwrap_or(false);
 
     for key in table.keys() {
-        if !["file", "general", "cisco", "split", "proxy", "egress"].contains(&key.as_str()) {
+        if !["file", "general", "cisco", "split", "proxy", "egress", "tunnel_dns"].contains(&key.as_str()) {
             f.skip(format!("不认识的部分 [{}]，已跳过", short(key)));
         }
     }
@@ -631,6 +643,25 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
                 }
             }
             f.direct = Some(d);
+        }
+    }
+
+    if let Some(tunnel) = table.get("tunnel_dns") {
+        let tunnel = tunnel.as_table().ok_or("[tunnel_dns] 写法不对。")?;
+        match tunnel.get("dns").and_then(parse_dns) {
+            None => f.skip("自建连接的 DNS 无效，已跳过".into()),
+            Some(dns) => {
+                let (value, normalize): (_, fn(&str) -> Option<String>) = match tunnel.get("rules") {
+                    Some(value) => (Some(value), crate::rule_dns::company_rule),
+                    None => (tunnel.get("company_domains"), crate::rule_dns::legacy_company_rule),
+                };
+                let rules = read_rules(&mut f, value, "走公司 DNS 的网站", crate::rule_dns::MAX_COMPANY_RULES,
+                    |rule| {
+                        let rule = normalize(rule).ok_or("请填写域名规则")?;
+                        if rule.starts_with("geosite:") { rule_ok(&rule) } else { Ok(rule) }
+                    })?;
+                f.tunnel_dns = Some(crate::rule_dns::TunnelConfig { dns, rules });
+            }
         }
     }
 
@@ -786,6 +817,11 @@ fn countries(value: Option<&toml::Value>) -> Vec<String> {
 /// A list of rules: each checked with the rule box's syntax, repeats
 /// dropped, bad ones noted. Too many is the whole file's error.
 fn rule_list(f: &mut ShareFile, value: Option<&toml::Value>, label: &str, limit: usize) -> Result<Vec<String>, String> {
+    read_rules(f, value, label, limit, rule_ok)
+}
+
+fn read_rules(f: &mut ShareFile, value: Option<&toml::Value>, label: &str, limit: usize,
+              parse_rule: impl Fn(&str) -> Result<String, &'static str>) -> Result<Vec<String>, String> {
     let Some(value) = value else { return Ok(Vec::new()) };
     let Some(items) = value.as_array() else {
         f.skip(format!("{label}的规则不是列表，已跳过"));
@@ -800,7 +836,7 @@ fn rule_list(f: &mut ShareFile, value: Option<&toml::Value>, label: &str, limit:
             f.skip(format!("{label}里有一项不是文字，已跳过"));
             continue;
         };
-        match rule_ok(raw) {
+        match parse_rule(raw) {
             Ok(rule) if !out.contains(&rule) => out.push(rule),
             Ok(_) => {}
             Err(why) => f.skip(format!("{label}：{} {why}，已跳过", short(raw))),
@@ -917,6 +953,8 @@ pub struct ProxyPreview {
     pub hint: String,
     pub rules: Vec<String>,
     pub exceptions: Vec<String>,
+    /// The rule's own DNS in words; none = the route's default.
+    pub dns: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -927,6 +965,21 @@ pub struct EgressPreview {
     pub exceptions: Vec<String>,
     pub countries: Vec<String>,
     pub unverified: String,
+    pub dns: Option<String>,
+}
+
+/// The 「连接」 page's DNS from the file, against this Mac's.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct TunnelPreview {
+    /// The file's DNS in words.
+    pub dns: String,
+    /// This Mac's custom DNS in words; none = 隧道 DNS.
+    pub local: Option<String>,
+    /// Importing changes this Mac's DNS (it has a different custom one).
+    pub replaces: bool,
+    /// Nothing to do: same DNS, every rule already here or the list is full.
+    pub same: bool,
+    pub rules: Vec<Item>,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -967,6 +1020,7 @@ pub struct Preview {
     pub egress: Vec<EgressPreview>,
     pub cisco: Option<CiscoPreview>,
     pub general: Vec<GeneralChange>,
+    pub tunnel_dns: Option<TunnelPreview>,
     pub skipped: Vec<String>,
 }
 
@@ -1034,6 +1088,7 @@ fn preview_of(f: &ShareFile, local: &Local) -> Preview {
             hint: link_hint(&x.link),
             rules: x.rules.clone(),
             exceptions: x.exceptions.clone(),
+            dns: x.dns.as_ref().map(dns_label),
         });
     }
 
@@ -1048,6 +1103,7 @@ fn preview_of(f: &ShareFile, local: &Local) -> Preview {
             exceptions: e.exceptions.clone(),
             countries: e.countries.clone(),
             unverified: e.unverified.clone(),
+            dns: e.dns.as_ref().map(dns_label),
         });
     }
 
@@ -1084,6 +1140,31 @@ fn preview_of(f: &ShareFile, local: &Local) -> Preview {
             cp.selected = c.selected.clone().filter(|name| c.servers.iter().any(|s| &s.name == name));
         }
         p.cisco = Some(cp);
+    }
+
+    if let Some(t) = &f.tunnel_dns {
+        let mine = local.tunnel_dns.as_ref();
+        let have: HashSet<String> = mine.into_iter().flat_map(|m| &m.rules)
+            .filter_map(|rule| crate::rule_dns::company_rule(rule)).collect();
+        let mut room = crate::rule_dns::MAX_COMPANY_RULES.saturating_sub(mine.map_or(0, |m| m.rules.len()));
+        let mut rules = Vec::new();
+        for rule in &t.rules {
+            let new = !have.contains(rule);
+            if new && room == 0 {
+                p.skipped.push(format!("走公司 DNS 的网站已满，跳过「{}」", short(rule)));
+            } else {
+                room -= usize::from(new);
+                rules.push(Item { text: rule.clone(), new });
+            }
+        }
+        let replaces = mine.is_some_and(|m| m.dns != t.dns);
+        p.tunnel_dns = Some(TunnelPreview {
+            dns: dns_label(&t.dns),
+            local: mine.map(|m| dns_label(&m.dns)),
+            replaces,
+            same: mine.is_some_and(|m| m.dns == t.dns) && rules.iter().all(|rule| !rule.new),
+            rules,
+        });
     }
 
     if let Some(g) = &f.general {
@@ -1131,6 +1212,7 @@ pub struct ApplyRequest {
     pub egress: bool,
     pub cisco: bool,
     pub general: bool,
+    pub tunnel_dns: bool,
     /// File indexes of the proxies to add.
     pub proxies: Vec<usize>,
 }
@@ -1160,6 +1242,8 @@ pub struct Applied {
     pub selected: Option<String>,
     pub group: Option<String>,
     pub general: Vec<GeneralChange>,
+    /// The 「连接」 page's new DNS: the file's, with this Mac's rules kept.
+    pub tunnel_dns: Option<crate::rule_dns::TunnelConfig>,
     pub added_rules: usize,
     pub added_exceptions: usize,
     pub added_servers: usize,
@@ -1272,10 +1356,37 @@ pub fn apply(req: &ApplyRequest) -> Applied {
         }
     }
 
+    if req.tunnel_dns {
+        if let (Some(t), Some(tp)) = (&file.tunnel_dns, &p.tunnel_dns) {
+            if !tp.same {
+                let mut rules = req.local.tunnel_dns.as_ref().map(|m| m.rules.clone()).unwrap_or_default();
+                rules.extend(tp.rules.iter().filter(|rule| rule.new).map(|rule| rule.text.clone()));
+                out.tunnel_dns = Some(crate::rule_dns::TunnelConfig { dns: t.dns.clone(), rules });
+            }
+        }
+    }
+
     if req.general {
         out.general = p.general;
     }
     out
+}
+
+/// A DNS setting in words for the import sheet: the addresses are the
+/// file's own (the user is about to adopt them, so they are shown).
+pub fn dns_label(dns: &crate::rule_dns::Config) -> String {
+    use crate::rule_dns::Fallback;
+    let mut text = format!("{}{}", if dns.doh { "DoH " } else { "" }, dns.primary);
+    if let Some(backup) = &dns.backup {
+        text.push_str(&format!("，备用 {backup}"));
+    }
+    match &dns.fallback {
+        None => {}
+        Some(Fallback::RouteDefault) => text.push_str("；查不到时回落线路默认"),
+        Some(Fallback::Tunnel) => text.push_str("；查不到时回落隧道 DNS"),
+        Some(Fallback::Custom { server }) => text.push_str(&format!("；查不到时回落 {server}")),
+    }
+    text
 }
 
 // MARK: - C ABI (JSON in, JSON out; free with ac_string_free)
@@ -1395,6 +1506,7 @@ mod tests {
                 approval_card: true,
                 site_lists_auto_update: true,
             },
+            tunnel_dns: None,
         }
     }
 
@@ -1406,6 +1518,7 @@ mod tests {
             egress: vec![7],
             cisco: true,
             general: true,
+            tunnel_dns: false,
             full_links: full,
             app_version: "0.6.0".into(),
             date: "2026-11-28".into(),
@@ -1443,6 +1556,94 @@ mod tests {
         assert_eq!(parsed.proxies[0].dns.as_ref(), Some(&dns));
         assert_eq!(parsed.egress[0].dns.as_ref(), Some(&dns));
         assert!(parsed.proxies[1].dns.is_none());
+    }
+
+    fn tunnel(primary: &str, rules: &[&str]) -> crate::rule_dns::TunnelConfig {
+        crate::rule_dns::TunnelConfig {
+            dns: crate::rule_dns::Config { primary: primary.into(), backup: Some("192.0.2.54".into()), doh: false,
+                fallback: Some(crate::rule_dns::Fallback::Tunnel) },
+            rules: rules.iter().map(|rule| rule.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn tunnel_dns_and_rules_travel_only_when_ticked() {
+        let mut request = everything(false);
+        request.local.tunnel_dns = Some(tunnel("192.0.2.53", &["internal.example.com",
+            "full:one.example", "keyword:intranet", r"regexp:^svc[0-9]{2}\.example$"]));
+        assert!(!export(&request).text.contains("[tunnel_dns]"), "not ticked, not written");
+        request.tunnel_dns = true;
+        let text = export(&request).text;
+        assert!(text.contains("[tunnel_dns]") && text.contains("format = 2"));
+        assert!(text.contains("rules = [") && !text.contains("company_domains"));
+        let parsed = parse(&text).unwrap();
+        assert_eq!(parsed.tunnel_dns, request.local.tunnel_dns);
+        assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+    }
+
+    #[test]
+    fn tunnel_dns_import_fills_or_replaces_and_keeps_local_rules() {
+        let mut from = everything(false);
+        from.tunnel_dns = true;
+        from.local.tunnel_dns = Some(tunnel("192.0.2.53", &["internal.example.com", "corp.example"]));
+        let text = export(&from).text;
+
+        // This Mac uses 隧道 DNS: the file's is taken as is.
+        let mut here = local();
+        here.tunnel_dns = None;
+        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone() });
+        let t = p.tunnel_dns.unwrap();
+        assert!(!t.replaces && !t.same && t.local.is_none());
+        assert!(t.dns.contains("192.0.2.53") && t.dns.contains("备用 192.0.2.54") && t.dns.contains("隧道 DNS"));
+        let a = apply(&ApplyRequest { text: text.clone(), local: here.clone(), tunnel_dns: true, ..Default::default() });
+        assert_eq!(a.tunnel_dns, from.local.tunnel_dns);
+        let off = apply(&ApplyRequest { text: text.clone(), local: here.clone(), ..Default::default() });
+        assert!(off.tunnel_dns.is_none(), "not ticked, nothing changes");
+
+        // A different custom DNS here: replaced on request, rules merged.
+        here.tunnel_dns = Some(tunnel("198.51.100.53", &["domain:CORP.example.", "lab.example"]));
+        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone() });
+        let t = p.tunnel_dns.unwrap();
+        assert!(t.replaces && t.local.as_deref().unwrap().contains("198.51.100.53"));
+        assert_eq!(t.rules.iter().map(|d| d.new).collect::<Vec<_>>(), vec![true, false]);
+        let a = apply(&ApplyRequest { text: text.clone(), local: here.clone(), tunnel_dns: true, ..Default::default() });
+        let got = a.tunnel_dns.unwrap();
+        assert_eq!(got.dns.primary, "192.0.2.53");
+        assert_eq!(got.rules, vec!["domain:CORP.example.", "lab.example", "internal.example.com"]);
+
+        // Already the same: nothing to write.
+        here.tunnel_dns = from.local.tunnel_dns.clone();
+        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone() });
+        assert!(p.tunnel_dns.unwrap().same);
+        assert!(apply(&ApplyRequest { text, local: here, tunnel_dns: true, ..Default::default() }).tunnel_dns.is_none());
+    }
+
+    #[test]
+    fn tunnel_dns_bad_parts_are_skipped_and_limits_hold() {
+        let base = "[file]\nkind = \"alwaysconnect-share\"\nformat = 2\n[tunnel_dns]\n";
+        let f = parse(&format!("{base}dns = {{ primary = \"not a server\", doh = false }}\n")).unwrap();
+        assert!(f.tunnel_dns.is_none() && f.skipped.iter().any(|s| s.contains("自建连接的 DNS")));
+        let f = parse(&format!("{base}dns = {{ primary = \"192.0.2.53\", doh = false }}\ncompany_domains = [\"ok.example\", \".Internal.\", \"bad domain\", \"192.0.2.1\", 3]\n")).unwrap();
+        assert_eq!(f.tunnel_dns.unwrap().rules, vec!["ok.example", "domain:internal"]);
+        assert_eq!(f.skipped.len(), 3);
+        let f = parse(&format!("{base}dns = {{ primary = \"192.0.2.53\" }}\nrules = [\"full:ok.example\", \"192.0.2.0/24\", \"geoip:cn\"]\ncompany_domains = [\"legacy.example\"]\n")).unwrap();
+        assert_eq!(f.tunnel_dns.unwrap().rules, vec!["full:ok.example"]);
+        assert_eq!(f.skipped.len(), 2);
+        let many: Vec<String> = (0..=crate::rule_dns::MAX_COMPANY_RULES).map(|i| format!("\"s{i}.example\"")).collect();
+        assert!(parse(&format!("{base}dns = {{ primary = \"192.0.2.53\", doh = false }}\nrules = [{}]\n", many.join(", "))).is_err());
+    }
+
+    #[test]
+    fn preview_shows_each_rule_dns_in_words() {
+        let mut request = everything(false);
+        let dns = crate::rule_dns::Config { primary: "https://dns.example.com/dns-query".into(), backup: None, doh: true,
+            fallback: Some(crate::rule_dns::Fallback::RouteDefault) };
+        request.local.proxies[0].dns = Some(dns.clone());
+        request.local.egress[0].dns = Some(dns);
+        let p = preview(&PreviewRequest { text: export(&request).text, local: Local::default() });
+        assert_eq!(p.proxies[0].dns.as_deref(), Some("DoH https://dns.example.com/dns-query；查不到时回落线路默认"));
+        assert!(p.proxies[1].dns.is_none());
+        assert!(p.egress[0].dns.as_deref().unwrap().starts_with("DoH "));
     }
 
     #[test]
@@ -1618,6 +1819,7 @@ countries = []
             egress: true,
             cisco: true,
             general: true,
+            tunnel_dns: true,
             proxies: vec![1],
         });
         assert!(a.ok);
@@ -1637,10 +1839,13 @@ countries = []
         assert_eq!(a.selected.as_deref(), Some("VPN-A"));
         assert_eq!(a.group.as_deref(), Some("Staff"));
         assert_eq!(a.general, vec![GeneralChange { key: "auto_lan".into(), local: false, file: true }]);
+        let tunnel = a.tunnel_dns.unwrap();
+        assert!(tunnel.dns.doh && tunnel.dns.fallback == Some(crate::rule_dns::Fallback::Tunnel));
+        assert_eq!(tunnel.rules, vec!["internal.example.com", "full:docs.example.com"]);
 
         let none = apply(&ApplyRequest { text: text.into(), local: here, ..Default::default() });
         assert!(none.direct_sites.is_none() && none.egress_groups.is_empty() && none.cisco_servers.is_none());
-        assert!(none.general.is_empty() && none.proxies.is_empty());
+        assert!(none.general.is_empty() && none.proxies.is_empty() && none.tunnel_dns.is_none());
     }
 
     #[test]

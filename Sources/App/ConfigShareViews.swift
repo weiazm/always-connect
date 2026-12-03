@@ -26,7 +26,7 @@ struct ShareSection: View {
                     Button("导出…") { message = nil; exporting = true }
                 }
             } label: {
-                IconLabel(title: "分享配置", subtitle: "把分流名单、代理、出口保护、Cisco 服务器导成一个文件给别人用",
+                IconLabel(title: "分享配置", subtitle: "分享分流名单、代理、出口保护、Cisco 服务器和 DNS 设置",
                           symbol: "square.and.arrow.up.on.square.fill", color: SettingsTone.account)
             }
             .sheet(isPresented: $exporting) { ShareExportSheet() }
@@ -155,6 +155,7 @@ struct ShareExportSheet: View {
     @State private var egress: Set<UInt32>
     @State private var cisco: Bool
     @State private var general = true
+    @State private var tunnelDNS: Bool
     @State private var fullLinks = false
     /// The settings with the proxies' passwords, read when full links are first asked for.
     @State private var secretLocal: ConfigShare.Local?
@@ -168,12 +169,13 @@ struct ShareExportSheet: View {
         _proxies = State(initialValue: Set(l.proxies.map(\.id)))
         _egress = State(initialValue: Set(l.egress.map(\.id)))
         _cisco = State(initialValue: !l.cisco.servers.isEmpty)
+        _tunnelDNS = State(initialValue: l.tunnel_dns != nil)
     }
 
     private var result: ConfigShare.Exported? {
         ConfigShare.export(ConfigShare.ExportRequest(
             local: fullLinks ? (secretLocal ?? local) : local, direct: direct, proxies: Array(proxies),
-            egress: Array(egress), cisco: cisco, general: general, full_links: fullLinks,
+            egress: Array(egress), cisco: cisco, general: general, tunnel_dns: tunnelDNS, full_links: fullLinks,
             app_version: UpdateChecker.currentVersion, date: ConfigShare.today))
     }
 
@@ -250,6 +252,8 @@ struct ShareExportSheet: View {
                     .toggleStyle(.checkbox)
                     .disabled(local.cisco.servers.isEmpty)
                 Toggle("通用开关 · 5 项", isOn: $general).toggleStyle(.checkbox)
+                Toggle("自建连接的 DNS", isOn: $tunnelDNS).toggleStyle(.checkbox)
+                    .disabled(local.tunnel_dns == nil)
             }
             Section {
                 Toggle(isOn: Binding(get: { fullLinks }, set: { on in
@@ -311,6 +315,7 @@ struct ShareImportSheet: View {
     @State private var egress: Bool
     @State private var cisco: Bool
     @State private var general = false
+    @State private var tunnelDNS: Bool
     @State private var open: Set<String> = []
     @State private var links: [Int: String]
     @State private var working = false
@@ -323,6 +328,7 @@ struct ShareImportSheet: View {
         _direct = State(initialValue: (d?.added_rules ?? 0) + (d?.added_exceptions ?? 0) > 0)
         _egress = State(initialValue: !preview.egress.isEmpty)
         _cisco = State(initialValue: (preview.cisco?.added ?? 0) > 0 || preview.cisco?.group != nil || preview.cisco?.selected != nil)
+        _tunnelDNS = State(initialValue: preview.tunnel_dns.map { !$0.same && !$0.replaces } ?? false)
         _links = State(initialValue: Dictionary(uniqueKeysWithValues: preview.proxies.map { ($0.index, $0.complete ? $0.link : "") }))
     }
 
@@ -331,7 +337,7 @@ struct ShareImportSheet: View {
     }
 
     private var nothing: Bool {
-        !direct && !egress && !cisco && !general && preview.proxies.isEmpty
+        !direct && !egress && !cisco && !general && !tunnelDNS && preview.proxies.isEmpty
     }
 
     var body: some View {
@@ -342,8 +348,10 @@ struct ShareImportSheet: View {
                     if !preview.egress.isEmpty { egressRow }
                     if let c = preview.cisco { ciscoRow(c) }
                     if !preview.general.isEmpty { generalRow }
-                    if preview.direct == nil && preview.egress.isEmpty && preview.cisco == nil && preview.general.isEmpty {
-                        Text("文件里没有规则、出口保护或服务器。").foregroundStyle(.secondary)
+                    if let dns = preview.tunnel_dns { tunnelRow(dns) }
+                    if preview.direct == nil && preview.egress.isEmpty && preview.cisco == nil && preview.general.isEmpty
+                        && preview.tunnel_dns == nil && preview.proxies.isEmpty {
+                        Text("文件里没有可导入的设置。").foregroundStyle(.secondary)
                     }
                 } header: {
                     VStack(alignment: .leading, spacing: 14) {
@@ -352,7 +360,7 @@ struct ShareImportSheet: View {
                         Text("会加到你的设置里")
                     }
                 } footer: {
-                    Footnote("只加不删：你已有的规则、代理和设置都保留，同名的导入后加「（导入）」。点一行展开看具体内容。")
+                    Footnote("已有规则和代理会保留，同名项导入后加「（导入）」。勾选要更改的通用开关或 DNS，点一行查看详情。")
                 }
                 if !preview.proxies.isEmpty { proxySection }
                 if !preview.skipped.isEmpty {
@@ -411,10 +419,23 @@ struct ShareImportSheet: View {
             ForEach(preview.egress, id: \.self) { e in
                 RuleBox(title: "「\(e.import_name)」只允许从 \(e.countries.joined(separator: "、")) 出去",
                         items: e.rules.map { ConfigShare.Item(text: $0, new: true) })
+                if let dns = e.dns { Footnote("DNS：\(dns)") }
                 if !e.exceptions.isEmpty {
                     RuleBox(title: "例外 · 不受这条保护", items: e.exceptions.map { ConfigShare.Item(text: $0, new: true) })
                 }
             }
+        }
+    }
+
+    private func tunnelRow(_ dns: ConfigShare.Preview.Tunnel) -> some View {
+        part("tunnelDNS", title: "自建连接的 DNS", subtitle: dns.dns, symbol: "network",
+             color: SettingsTone.vpn, badge: dns.same ? "无需更改" : (dns.replaces ? "替换" : "设置"),
+             on: $tunnelDNS, enabled: !dns.same) {
+            Footnote("文件里的 DNS：\(dns.dns)")
+            if let local = dns.local {
+                Footnote(dns.replaces ? "导入后替换本机的：\(local)" : "本机 DNS：\(local)")
+            }
+            if !dns.rules.isEmpty { RuleBox(title: "走公司 DNS 的网站", items: dns.rules) }
         }
     }
 
@@ -520,6 +541,7 @@ struct ShareImportSheet: View {
         var counts = "\(p.kind) · \(p.rules.count) 条规则"
         if !p.exceptions.isEmpty { counts += " · \(p.exceptions.count) 条例外" }
         if p.import_name != p.name { counts += " · 导入后叫「\(p.import_name)」" }
+        if let dns = p.dns { counts += " · DNS：\(dns)" }
         return VStack(alignment: .leading, spacing: 8) {
             Button { toggle(key) } label: {
                 HStack(spacing: 8) {
@@ -555,6 +577,7 @@ struct ShareImportSheet: View {
             }
             if open.contains(key) {
                 VStack(alignment: .leading, spacing: 6) {
+                    if let dns = p.dns { Footnote("DNS：\(dns)") }
                     RuleBox(title: "经这个代理的网站", items: p.rules.map { ConfigShare.Item(text: $0, new: true) })
                     if !p.exceptions.isEmpty {
                         RuleBox(title: "例外 · 跳过这个代理", items: p.exceptions.map { ConfigShare.Item(text: $0, new: true) })
@@ -569,7 +592,7 @@ struct ShareImportSheet: View {
     private func run() {
         working = true
         let choices = ConfigShare.Choices(direct: direct, proxies: true, egress: egress, cisco: cisco, general: general,
-                                          links: links)
+                                          tunnelDNS: tunnelDNS, links: links)
         ConfigShare.importNow(text, choices: choices) { outcome in
             working = false
             done(outcome)

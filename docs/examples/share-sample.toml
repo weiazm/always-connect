@@ -1,11 +1,12 @@
 # AlwaysConnect 分享配置。导入：设置 → 通用 → 导入…（先列出会加什么，确认后才写入）。
 # 代理链接里的 {host}、{password} 这类是分享者没导出的部分，导入时粘贴你自己的完整链接即可。
+# 文件包含自定义 DNS 地址。
 # 导入只加不删；没填链接的代理先停用，出口保护先暂停。
 # （本文件为示例，内容全部虚构。）
 
 [file]
 kind = "alwaysconnect-share"
-format = 1
+format = 2
 app_version = "0.6.0"
 exported = "2026-11-28"
 contains_secrets = false
@@ -32,6 +33,11 @@ address = "vpn-a.example.com"
 name = "VPN-B"
 address = "vpn-b.example.com"
 
+# 自建连接的 DNS（设置 → 连接）：rules 匹配的网站使用隧道 DNS
+[tunnel_dns]
+dns = { primary = "https://dns.example.net/dns-query", backup = "https://dns2.example.net/dns-query", doh = true, fallback = { target = "tunnel" } }
+rules = ["internal.example.com", "full:docs.example.com"]
+
 # 分流直连（按网站分流时）：rules 命中的网站不走 Cisco；exceptions 是例外，命中的照常走 Cisco。
 # 三类名单的规则写法都和 App 里的规则框相同。
 [split.direct]
@@ -54,6 +60,7 @@ name = "示例 SOCKS5"
 link = "socks5://{username}:{password}@{host}:1080"
 rules = ["geosite:example-media", "full:api.example.net"]
 exceptions = []
+dns = { primary = "192.0.2.53", doh = false }
 
 [[proxy]]
 name = "示例 Hysteria2"

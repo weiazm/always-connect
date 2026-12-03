@@ -147,7 +147,7 @@ extension AppSettings {
     /// lines ride along after it (§69): an older service ignores them.
     var directRuleText: String {
         let direct = GeoData.expand(listRules.map(\.text), networks: false)
-        let tunnel = (tunnelDNS?.wire).map { "tunneldns:" + $0 } ?? ""
+        let tunnel = tunnelDNS?.backgroundServiceRule ?? ""
         guard directOn, let directExceptions, !directExceptions.isEmpty else {
             return [direct, tunnel, proxyRuleText].filter { !$0.isEmpty }.joined(separator: "\n")
         }
@@ -155,5 +155,25 @@ extension AppSettings {
         let servers = proxyServerDirectRules.map { "directserver:" + $0.dropFirst("full:".count) }
         return ([direct, tunnel] + excluded.map { "except:\($0)" } + servers + proxyLines)
             .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+}
+
+private extension TunnelDNSSettings {
+    /// The App expands website lists with its verified site data. The
+    /// background service never reads the user's data directory.
+    var backgroundServiceRule: String? {
+        struct Wire: Encodable {
+            var dns: DNSOverride
+            var rules: [String]
+            var expandedSites: String?
+            var siteListsPending: Bool?
+        }
+
+        let namedLists = rules.filter { $0.hasPrefix("geosite:") }
+        let expanded = namedLists.isEmpty ? [] : namedLists.map { GeoData.expand([$0], networks: false) }
+        let wire = Wire(dns: dns, rules: rules,
+                        expandedSites: namedLists.isEmpty ? nil : expanded.joined(separator: "\n"),
+                        siteListsPending: namedLists.isEmpty ? nil : expanded.contains(where: \.isEmpty))
+        return (try? JSONEncoder().encode(wire)).map { "tunneldns:" + String(decoding: $0, as: UTF8.self) }
     }
 }

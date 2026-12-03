@@ -2,7 +2,7 @@
 //! path. Neither this module nor the TLS layer resolves via the OS.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -53,20 +53,57 @@ impl From<StoredConfig> for Config {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "StoredTunnelConfig")]
 pub struct TunnelConfig {
     pub dns: Config,
-    #[serde(default)]
-    pub company_domains: Vec<String>,
+    pub rules: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredTunnelConfig {
+    dns: Config,
+    rules: Option<Vec<String>>,
+    company_domains: Option<Vec<String>>,
+}
+
+impl From<StoredTunnelConfig> for TunnelConfig {
+    fn from(stored: StoredTunnelConfig) -> Self {
+        let rules = stored.rules.unwrap_or_else(|| stored.company_domains.unwrap_or_default()
+            .into_iter().map(|value| legacy_company_rule(&value).unwrap_or(value)).collect());
+        Self { dns: stored.dns, rules }
+    }
 }
 
 impl TunnelConfig {
     pub fn valid(&self) -> bool {
-        self.dns.valid() && self.company_domains.len() <= 64
-            && self.company_domains.iter().all(|domain| {
-                let name = domain.trim_matches('.');
-                host_valid(name) && name.parse::<Ipv4Addr>().is_err()
-            })
+        self.dns.valid() && self.rules.len() <= MAX_COMPANY_RULES
+            && self.rules.iter().all(|rule| company_rule(rule).is_some())
+    }
+}
+
+pub const MAX_COMPANY_RULES: usize = 512;
+
+/// An old suffix can be a single label. Keep its suffix meaning explicitly.
+pub(crate) fn legacy_company_rule(value: &str) -> Option<String> {
+    let name = value.trim().trim_matches('.');
+    if !crate::egress_control::valid_host(name) || name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    Some(if name.contains('.') { name.to_ascii_lowercase() } else { format!("domain:{}", name.to_ascii_lowercase()) })
+}
+
+pub(crate) fn company_rule(raw: &str) -> Option<String> {
+    let rule = raw.trim();
+    if !crate::egress_control::valid_rule(rule, false) { return None; }
+    match rule.split_once(':') {
+        Some(("regexp", _)) => Some(rule.to_owned()),
+        Some(("keyword" | "geosite", _)) => Some(rule.to_ascii_lowercase()),
+        Some(("domain", name)) => legacy_company_rule(name),
+        Some(("full", name)) if name.trim_end_matches('.').parse::<IpAddr>().is_err() =>
+            Some(format!("full:{}", name.trim_end_matches('.').to_ascii_lowercase())),
+        None if !rule.contains('/') => legacy_company_rule(rule),
+        _ => None,
     }
 }
 
@@ -336,6 +373,25 @@ fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::dns_forwarder::empty_answer;
+
+    #[test]
+    fn company_rules_validate_names_only_and_migrate_old_suffixes() {
+        for rule in ["internal.example", "domain:Internal.Example.", "full:api.example", "keyword:TEAM",
+                     r"regexp:^svc[0-9]{2}\.example$", "geosite:sample@!label", "domain:internal"] {
+            assert!(company_rule(rule).is_some(), "{rule}");
+        }
+        for rule in ["192.0.2.4", "192.0.2.0/24", "2001:db8::1", "full:192.0.2.4.", "domain:192.0.2.4",
+                     "ipcidr:192.0.2.0/24", "geoip:cn", "regexp:(", "unknown:value"] {
+            assert!(company_rule(rule).is_none(), "{rule}");
+        }
+        let legacy: TunnelConfig = serde_json::from_str(r#"{"dns":{"primary":"192.0.2.53"},
+            "companyDomains":[".Team.Example.","Internal"]}"#).unwrap();
+        assert!(legacy.valid());
+        assert_eq!(legacy.rules, ["team.example", "domain:internal"]);
+        let saved = serde_json::to_value(legacy).unwrap();
+        assert!(saved.get("companyDomains").is_none());
+        assert_eq!(saved["rules"], serde_json::json!(["team.example", "domain:internal"]));
+    }
 
     #[test]
     fn transport_and_endpoints_are_validated() {

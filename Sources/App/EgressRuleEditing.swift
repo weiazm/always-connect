@@ -40,15 +40,21 @@ struct EgressRuleInput {
     var sites: [String] = []
     var issues: [Issue] = []
 
-    init(_ input: String, limit: Int? = nil) {
+    init(_ input: String, limit: Int? = nil, domainNamesOnly: Bool = false) {
         var seen = Set<String>()
         for (index, raw) in input.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
             let text = raw.trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty, !text.hasPrefix("#"), !text.hasPrefix("//") else { continue }
-            if let rule = ListRule.parse(text) {
+            if let rule = ListRule.parse(text, allowSingleLabelSuffix: domainNamesOnly) {
+                if domainNamesOnly && (rule.isNetwork || rule.text.hasPrefix("geoip:")) {
+                    issues.append(Issue(id: index + 1, message: "选 DNS 时还没有 IP，请填写域名规则。"))
+                    continue
+                }
                 if seen.insert(rule.text).inserted { sites.append(rule.text) }
             } else {
-                issues.append(Issue(id: index + 1, message: ListRule.problem(text) ?? "写法无效"))
+                let hint = "可填写域名、full:、keyword:、regexp: 或 geosite:。"
+                let problem = ListRule.problem(text) ?? "写法无效"
+                issues.append(Issue(id: index + 1, message: domainNamesOnly ? hint : problem))
             }
         }
         if let limit, sites.count > limit {
