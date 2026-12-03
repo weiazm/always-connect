@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Security
 import ServiceManagement
 
@@ -217,21 +218,44 @@ enum HelperInstaller {
     /// rebuild re-signs with a new signing time, which made identical
     /// code look outdated and asked for the admin password for nothing.
     static var installedHelperOutdated: Bool {
-        guard !isTeamSigned, let bundled = bundledHelperPath,
-              let installed = codeHash(
-                atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"),
-              let current = codeHash(atPath: bundled)
-        else { return false }
-        return installed != current
+        !isTeamSigned && installedHelperMatch == false
     }
 
     /// Only a matching installed binary is known to serialize protection RPCs.
     /// Unknown/older services retain the client's acknowledged queue barrier.
     static var installedHelperMatchesBundle: Bool {
-        guard let bundled = bundledHelperPath,
-              let installed = codeHash(atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"),
-              let current = codeHash(atPath: bundled) else { return false }
-        return installed == current
+        installedHelperMatch == true
+    }
+
+    private static let installedHelperPath = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
+
+    private static var installedHelperMatch: Bool? {
+        guard let bundled = bundledHelperPath, let current = codeHash(atPath: bundled) else { return nil }
+        if let installed = codeHash(atPath: installedHelperPath) { return installed == current }
+        guard let recorded = installedHelperReceipt() else { return nil }
+        return recorded == current.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// A fresh install may create PrivilegedHelperTools under a private umask.
+    /// Read the installer's receipt without loosening that directory's permissions.
+    private static func installedHelperReceipt() -> String? {
+        let fd = open(servicePlistPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        let limit = 64 * 1024
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == 0, info.st_mode & 0o022 == 0,
+              info.st_size > 0, info.st_size <= limit,
+              let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              plist["ProgramArguments"] as? [String] == [installedHelperPath, "daemon"],
+              let hash = plist["AlwaysConnectHelperCDHash"] as? String,
+              hash.utf8.count == 40,
+              hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { return nil }
+        return hash
     }
 
     private static func codeHash(atPath path: String) -> Data? {

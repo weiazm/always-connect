@@ -262,6 +262,10 @@ install)
         printf '%s\n' "$version" > "$SUPPORT/installed-version"
         chmod 600 "$SUPPORT/installed-version"
     fi
+    # The same root-owned plist is readable even when PrivilegedHelperTools
+    # was created by a private install and cannot be traversed by the App.
+    helper_cdhash=$(/usr/bin/codesign -d --verbose=4 "$BIN" 2>&1 | sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p')
+    [ "${#helper_cdhash}" -eq 40 ] || { echo 'cannot read installed helper CDHash' >&2; return 1; }
     cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -269,6 +273,8 @@ install)
 <dict>
   <key>Label</key>
   <string>$LABEL</string>
+  <key>AlwaysConnectHelperCDHash</key>
+  <string>$helper_cdhash</string>
   <key>ProgramArguments</key>
   <array>
     <string>$BIN</string>
