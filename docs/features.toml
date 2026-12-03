@@ -75,14 +75,14 @@ mac_proof = "I31"
 [[feature]]
 id = "split-proxy"
 title = "分流代理（SOCKS5 / HTTP / Hysteria2）"
-design = ["69", "70", "72", "74"]
+design = ["69", "70", "72", "74", "88"]
 settings = "分流 / 分流代理"
-panel = "代理开关、健康汇总和只开代理状态"
+panel = "代理开关、健康汇总和只开代理的当前状态及告警（L47）"
 checkup = "todo: 工作包 5 接上 proxy.anchor、proxy.health、connection.local 与只开代理体检"
 diagnostics_bundle = "proxy"
 share = "proxy"
 uninstall = "停止受管代理，清除代理和 DNS 接管状态及本项目的钥匙串项"
-tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh"]
+tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh"]
 mac_proof = "L18"
 
 [[feature]]
