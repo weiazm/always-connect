@@ -21,6 +21,8 @@ pub mod ffi;
 pub mod kill_switch;
 pub mod leak_probe;
 pub mod login_cache;
+#[cfg(any(target_os = "macos", test))]
+mod network_fallback;
 pub mod network_guard;
 pub mod network_check;
 mod network_neighbors;

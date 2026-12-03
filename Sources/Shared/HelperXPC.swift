@@ -88,6 +88,10 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// blocking set — to offer the manual disconnect that restores
     /// the network instead of showing "本地网络" while still blocked.
     func getNetworkHeld(withReply reply: @escaping (Bool) -> Void)
+    /// §89.2: one pending recovery per Mac. Deadline is Unix seconds.
+    /// Both methods are authenticated by the regular Helper XPC listener.
+    func armNetworkFallback(_ deadline: Int64, withReply reply: @escaping (Bool, String) -> Void)
+    func disarmNetworkFallback(withReply reply: @escaping (Bool, String) -> Void)
     /// Kill switch for a tunnel the Helper does not run (Cisco engine,
     /// DESIGN.md §二十一). mode: 0 = off (manual disconnect: unload
     /// pf), 1 = connected (tunnel up: connected set; the Helper also

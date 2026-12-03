@@ -463,6 +463,8 @@ jobs:
         # (Cisco, foreign bundles), the from-App detach and wait. The real
         # removal and network restore on a Mac are Mac proof.
         run: scripts/uninstall-test.sh
+      - name: Network recovery fallback installation (stub launchctl)
+        run: scripts/network-fallback-test.sh
       - name: Quit from any caller (terminateLater from main-queue blocks)
         # Sources/App/AppQuit.swift (DESIGN.md §37): the uninstall from
         # Settings and the one-click update quit from inside main-queue

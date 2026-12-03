@@ -36,6 +36,9 @@ HYRUN="/Library/Application Support/AlwaysConnect-hysteria"
 LOGDIR=/Library/Logs/AlwaysConnect
 SUPPORT="/Library/Application Support/AlwaysConnect"
 ANCHOR=com.apple/300.AlwaysConnect
+FALLBACK_LABEL=com.alwaysconnect.app.network-fallback
+FALLBACK_PLIST="/Library/LaunchDaemons/$FALLBACK_LABEL.plist"
+FALLBACK_DIR="$SUPPORT/network-fallback"
 
 need_root() {
     [ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
@@ -136,6 +139,62 @@ swap_service() {
 }
 # <<< service-swap
 
+# >>> network-fallback (scripts/network-fallback-test.sh)
+prepare_network_fallback() {
+    local directory
+    for directory in "$SUPPORT" "$FALLBACK_DIR" "$FALLBACK_DIR/pending"; do
+        [ ! -L "$directory" ] || return 1
+        install -d -o root -g wheel -m 700 "$directory"
+    done
+    fallback_stage=$(mktemp -d "$FALLBACK_DIR/.install.XXXXXXXX")
+    trap 'rm -rf "$fallback_stage"' EXIT
+
+    # App and service installs have already verified a root-private snapshot
+    # in RootBootstrap. Manual sudo installs take and verify their own copy.
+    if [ "${1:-}" != --verified-snapshot ]; then
+        local app
+        app=$(cd "$(dirname "$src")/../../.." && pwd -P)
+        ditto "$app" "$fallback_stage/AlwaysConnect.app"
+        codesign --verify --strict --deep -R='certificate leaf exists' "$fallback_stage/AlwaysConnect.app"
+        src="$fallback_stage/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+    fi
+    local resources
+    resources="$(cd "$(dirname "$src")/../.." && pwd -P)/Resources"
+    install -o root -g wheel -m 700 "$resources/reset-network.sh" "$fallback_stage/reset-network.sh"
+}
+
+install_network_fallback() {
+    cat > "$fallback_stage/job.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$FALLBACK_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$BIN</string>
+    <string>network-fallback</string>
+  </array>
+  <key>WatchPaths</key>
+  <array><string>$FALLBACK_DIR/pending</string></array>
+  <!-- A nonempty queue also starts the job if launchd missed a change. -->
+  <key>QueueDirectories</key>
+  <array><string>$FALLBACK_DIR/pending</string></array>
+</dict>
+</plist>
+EOF
+    chown root:wheel "$fallback_stage/job.plist"
+    chmod 644 "$fallback_stage/job.plist"
+    plutil -lint -s "$fallback_stage/job.plist"
+    mv -f "$fallback_stage/reset-network.sh" "$FALLBACK_DIR/reset-network.sh"
+    mv -f "$fallback_stage/job.plist" "$FALLBACK_PLIST"
+    # Preserve a worker and its pending deadline across a service update.
+    launchctl print "system/$FALLBACK_LABEL" >/dev/null 2>&1 ||
+        launchctl bootstrap system "$FALLBACK_PLIST"
+}
+# <<< network-fallback
+
 recover() {
     # Both recovery entry points stop the writer before replaying cleanup.
     local reset
@@ -148,6 +207,8 @@ install)
     need_root
     src=${2:-"$ROOT/.local-build/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"}
     [ -x "$src" ] || { echo "build first: scripts/build-local.sh" >&2; exit 1; }
+    prepare_network_fallback "${3:-}"
+    install_network_fallback
     # Started by the service itself: install the files now and leave the
     # swap to a job of its own, which outlives the old service.
     from_service=0
@@ -258,6 +319,9 @@ swap)
     ;;
 uninstall)
     need_root
+    launchctl bootout "system/$FALLBACK_LABEL" 2>/dev/null || true
+    rm -f "$FALLBACK_PLIST"
+    rm -rf "$FALLBACK_DIR"
     recover
     stop_service
     launchctl bootout "system/$SWAP_LABEL" 2>/dev/null || true

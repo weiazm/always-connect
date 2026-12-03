@@ -996,6 +996,14 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.async { reply(CLIOrchestrator.localNetworkHeld()) }
     }
 
+    func armNetworkFallback(_ deadline: Int64, withReply reply: @escaping (Bool, String) -> Void) {
+        NetworkFallback.request(reply) { boot, uid in ac_network_fallback_arm(boot, uid, deadline) }
+    }
+
+    func disarmNetworkFallback(withReply reply: @escaping (Bool, String) -> Void) {
+        NetworkFallback.request(reply) { boot, uid in ac_network_fallback_disarm(boot, uid) }
+    }
+
     func getLastRelease(withReply reply: @escaping (String, Double) -> Void) {
         let last = NetworkGuard.shared.lastRelease
         reply(last?.reason ?? "", last?.at.timeIntervalSince1970 ?? 0)

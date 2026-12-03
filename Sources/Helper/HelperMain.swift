@@ -46,6 +46,9 @@ struct HelperMain {
             runOnce(args: args)
         case "daemon":
             daemon()
+        case "network-fallback":
+            guard args.isEmpty, let boot = BootSession.id else { exit(2) }
+            exit(ac_network_fallback_run(boot))
         case "dump-script":
             dumpScript()
         case "routes":

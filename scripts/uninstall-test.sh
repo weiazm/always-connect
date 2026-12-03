@@ -31,13 +31,15 @@ setup() {
     mkdir -p "$R/Library/LaunchDaemons" "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc" \
-        "$S/relay" "$R/Library/Logs/AlwaysConnect" \
+        "$S/relay" "$S/network-fallback/pending" "$R/Library/Logs/AlwaysConnect" \
         "$H/Library/Logs/AlwaysConnect" "$H/Library/Application Support/AlwaysConnect/GeoData" \
         "$H/Library/Application Support/AlwaysConnect/control" \
         "$H/Library/Caches/com.alwaysconnect.app" "$H/Library/Preferences" "$H/Desktop" \
         "$H/Library/Saved Application State/com.alwaysconnect.app.savedState" \
         "$R/opt/cisco/secureclient/bin" "$R/Applications/Cisco"
     touch "$R/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist" \
+        "$R/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist" \
+        "$S/network-fallback/reset-network.sh" "$S/network-fallback/pending/deadline.json" \
         "$R/Library/LaunchDaemons/com.cisco.secureclient.vpnagentd.plist" \
         "$R/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect" \
@@ -70,12 +72,15 @@ setup() {
 
 system_and_user_files_gone() {
     gone "$R/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist"
+    gone "$R/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist"
     gone "$R/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
     gone "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
     gone "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria"
     gone "$R/Library/Application Support/AlwaysConnect-hysteria"
     gone "$S/login-gateway-cache.json"
     gone "$S/.login-gateway-cache.interrupted"
+    gone "$S/network-fallback/reset-network.sh"
+    gone "$S/network-fallback/pending/deadline.json"
     gone "$R/Library/Application Support/AlwaysConnect"
     gone "$R/Library/Logs/AlwaysConnect"
     gone "$H/Library/Logs/AlwaysConnect"
@@ -93,6 +98,7 @@ system_and_user_files_gone() {
     logged "reset-network --keep-unloaded"
     logged "launchctl bootout system/com.alwaysconnect.app.helper"
     logged "launchctl bootout system/com.alwaysconnect.app.service-swap"
+    logged "launchctl bootout system/com.alwaysconnect.app.network-fallback"
 }
 
 cisco_untouched() {

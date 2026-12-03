@@ -21,7 +21,7 @@ PARALLEL="ffi-abi feature-coverage egress-notification on-demand reset-network-p
 login-gateway egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors cisco-engine
 cisco-traffic helper-client admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
-privileged-bundle service-swap connection-check quit settings-transport update-check install-script
+privileged-bundle service-swap network-fallback connection-check quit settings-transport update-check install-script
 install-policy dns-forwarder rust-notices app-notices"
 # In this order, alone: port 4444 and /tmp/ac-engine-test (gateway),
 # /tmp/ac-pf.conf, the dumped vpnc-script, ports 4463/4464 (relay), and
@@ -139,6 +139,7 @@ check_connections-ui() { "$REPO/scripts/connections-ui-test.sh" && pass connecti
 check_uninstall() { "$REPO/scripts/uninstall-test.sh" > /tmp/ac-uninstall.log 2>&1 && pass uninstall || { fail uninstall; grep FAIL /tmp/ac-uninstall.log || true; }; }
 check_privileged-bundle() { "$REPO/scripts/privileged-bundle-test.sh" && pass privileged-bundle || fail privileged-bundle; }
 check_service-swap() { "$REPO/scripts/service-swap-test.sh" > /tmp/ac-service-swap.log 2>&1 && pass service-swap || { fail service-swap; grep FAIL /tmp/ac-service-swap.log || true; }; }
+check_network-fallback() { "$REPO/scripts/network-fallback-test.sh" && pass network-fallback || fail network-fallback; }
 check_connection-check() { "$REPO/scripts/connection-check-test.sh" > /tmp/ac-connection-check.log 2>&1 && pass connection-check || { fail connection-check; grep FAIL /tmp/ac-connection-check.log || true; }; }
 check_quit() { "$REPO/scripts/quit-test.sh" > /tmp/ac-quit.log 2>&1 && pass quit || { fail quit; grep FAIL /tmp/ac-quit.log || true; }; }
 check_settings-transport() { "$REPO/scripts/settings-transport-test.sh" && pass settings-transport || fail settings-transport; }
