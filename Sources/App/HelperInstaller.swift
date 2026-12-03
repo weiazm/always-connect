@@ -229,6 +229,14 @@ enum HelperInstaller {
 
     private static let installedHelperPath = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
 
+    static var isInstalled: Bool {
+        if FileManager.default.isExecutableFile(atPath: installedHelperPath) || installedHelperReceipt() != nil {
+            return true
+        }
+        let registration = status
+        return registration == .enabled || registration == .requiresApproval
+    }
+
     private static var installedHelperMatch: Bool? {
         guard let bundled = bundledHelperPath, let current = codeHash(atPath: bundled) else { return nil }
         if let installed = codeHash(atPath: installedHelperPath) { return installed == current }

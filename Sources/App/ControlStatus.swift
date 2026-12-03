@@ -26,9 +26,7 @@ enum ControlStatus {
         }
 
         let waiting = ControlPrompt.waiting ?? (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil)
-        let installed = manager.helperAvailable || FileManager.default.isExecutableFile(
-            atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper")
-            || HelperInstaller.status == .enabled || HelperInstaller.status == .requiresApproval
+        let installed = manager.helperAvailable || HelperInstaller.isInstalled
         return [
             "version": version,
             "connection": [
