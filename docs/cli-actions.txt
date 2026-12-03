@@ -6,7 +6,7 @@ app.update.skip	write	none	app-update	app update skip
 checkup	read	none	diagnostics	checkup
 config.export	read	none	config-share	config export <path> [--snapshot]
 config.get	read	none	config-share	config get [<key>]
-config.import	write	none	config-share	config import <path> [--snapshot]
+config.import	write	none	config-share	config import <path> [--snapshot] [--replace-dns]
 config.set	write	none	config-share	config set <key> <value>
 connect	write	phone	cisco	connect [--server <server>]
 connections	read	none	cisco	connections

@@ -311,7 +311,8 @@ enum ActionDispatcher {
                 finish(.failure("usage", "请填写配置文件路径。"))
                 return
             }
-            importConfig(path, snapshot: bool(args["snapshot"]) == true, finish: finish)
+            importConfig(path, snapshot: bool(args["snapshot"]) == true,
+                         replaceDNS: bool(args["replace_dns"]) == true, finish: finish)
         default:
             finish(.failure("unknown_action", "没有这个操作。"))
         }

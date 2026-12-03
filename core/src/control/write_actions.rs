@@ -157,10 +157,14 @@ pub const ACTIONS: &[Action] = &[
                 flag: Some("--snapshot"),
                 ..Arg::positional("snapshot", "bool", false)
             },
+            Arg {
+                flag: Some("--replace-dns"),
+                ..Arg::positional("replace_dns", "bool", false)
+            },
         ],
         "none",
         "config-share",
-        "合并分享配置，或用 --snapshot 恢复本机设置",
+        "合并分享配置，可显式替换 DNS，或用 --snapshot 恢复本机设置",
     ),
     write(
         "recover",
@@ -264,6 +268,19 @@ mod tests {
         assert_eq!(
             parse(&["config", "import", "/tmp/config.toml", "--snapshot"])["args"]["snapshot"],
             true
+        );
+        assert_eq!(
+            parse(&["config", "import", "--replace-dns", "/tmp/config.toml"])["args"],
+            json!({"path":"/tmp/config.toml","replace_dns":true})
+        );
+        assert_eq!(
+            parse(&[
+                "config",
+                "import",
+                "/tmp/config.toml",
+                "--replace-dns=false"
+            ])["args"]["replace_dns"],
+            false
         );
     }
 

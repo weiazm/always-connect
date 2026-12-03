@@ -139,7 +139,7 @@ root 侧兜底（W2）：
 | 检查 | `checkup [--json]`（一键体检，含主动防漏）、`diag.export <路径>` | W1 |
 | 连接 | `connect [--server]`、`disconnect`、`retry-login`、`server.switch <名>`、`mode.set <cisco/own>` | W4 |
 | 开关 | `split.direct.set`、`split.proxy.set`、`drop-protection.set`、`egress.set`、`egress.recheck <规则>`，以及面板上其余每个开关 | W4 |
-| 设置 | `config.set <键> <值>`、`config.import <文件>`，与设置窗口走同一条保存和生效路径 | W4 |
+| 设置 | `config.set <键> <值>`、`config.import <文件> [--replace-dns]`，与设置窗口走同一条保存和生效路径。已有不同 DNS 时默认保留 | W4 |
 | 其他 | `recover`（同面板「恢复网络」）、`drops.clear`、`geo.update`、`helper.install`（弹系统管理员密码框）、`app.quit` | W4 |
 | 测试 | `run` | W5 |
 

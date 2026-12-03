@@ -328,7 +328,7 @@ struct ShareImportSheet: View {
         _direct = State(initialValue: (d?.added_rules ?? 0) + (d?.added_exceptions ?? 0) > 0)
         _egress = State(initialValue: !preview.egress.isEmpty)
         _cisco = State(initialValue: (preview.cisco?.added ?? 0) > 0 || preview.cisco?.group != nil || preview.cisco?.selected != nil)
-        _tunnelDNS = State(initialValue: preview.tunnel_dns.map { !$0.same && !$0.replaces } ?? false)
+        _tunnelDNS = State(initialValue: preview.tunnel_dns?.shouldImport() ?? false)
         _links = State(initialValue: Dictionary(uniqueKeysWithValues: preview.proxies.map { ($0.index, $0.complete ? $0.link : "") }))
     }
 

@@ -182,6 +182,10 @@ enum ConfigShare {
             var replaces: Bool
             var same: Bool
             var rules: [Item]
+
+            func shouldImport(allowReplacement: Bool = false) -> Bool {
+                !same && (!replaces || allowReplacement)
+            }
         }
         struct Server: Decodable, Hashable {
             var name: String

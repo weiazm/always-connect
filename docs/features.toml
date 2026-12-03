@@ -129,7 +129,7 @@ checkup = ["dns.custom", "dns.company"]
 diagnostics_bundle = "dns"
 share = "tunnel_dns.dns / tunnel_dns.rules，导入预览、合并与撤销"
 uninstall = "随 App 偏好及隧道 DNS 状态清理"
-cli = "none: 使用 config.get/set 的 tunnel_dns 段"
+cli = "none: 使用 config.get/set 的 tunnel_dns 段，config import --replace-dns 可显式覆盖已有 DNS"
 tests = ["core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
 mac_proof = "L45"
 

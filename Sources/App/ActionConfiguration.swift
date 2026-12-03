@@ -457,8 +457,12 @@ extension ActionDispatcher {
         return .success()
     }
 
-    static func importConfig(_ path: String, snapshot: Bool, finish: @escaping (Reply) -> Void) {
+    static func importConfig(_ path: String, snapshot: Bool, replaceDNS: Bool, finish: @escaping (Reply) -> Void) {
         if snapshot {
+            guard !replaceDNS else {
+                finish(.failure("usage", "--replace-dns 适用于分享配置导入。"))
+                return
+            }
             restoreSnapshot(path, finish: finish)
             return
         }
@@ -471,12 +475,19 @@ extension ActionDispatcher {
             finish(.failure("usage", "含完整代理链接的配置请在设置窗口里导入。"))
             return
         }
+        let tunnel = preview.tunnel_dns
+        let importDNS = tunnel?.shouldImport(allowReplacement: replaceDNS) ?? false
+        let preserveDNS = tunnel?.replaces == true && !replaceDNS
         let choices = ConfigShare.Choices(direct: true, proxies: true, egress: true, cisco: true,
-                                          general: true, tunnelDNS: true, links: [:])
+                                          general: true, tunnelDNS: importDNS, links: [:])
         ConfigShare.importNow(text, choices: choices) { outcome in
             notifyPreferencesChanged()
-            finish(outcome.undo == nil || outcome.partial
-                ? .failure("failed", outcome.line) : .success(["message": outcome.line]))
+            if outcome.undo == nil || outcome.partial {
+                finish(.failure("failed", outcome.line))
+            } else {
+                let message = preserveDNS ? outcome.line + " 已保留本机自建连接的 DNS。" : outcome.line
+                finish(.success(["message": message, "tunnel_dns_preserved": preserveDNS]))
+            }
         }
     }
 

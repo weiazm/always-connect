@@ -5467,7 +5467,7 @@ Rust 动作表登记连接、切换服务器、保护和分流开关、规则重
 
 `config set <键> <值>` 沿用分享设置键，布尔接受 `on/off` 或 `true/false`，数组和值对象用 JSON。常用键包括 `general.drop_protection`、`general.auto_lan`、`general.auto_connect_on_launch`、`general.approval_card`、`general.site_lists_auto_update`、`cisco.selected`、`cisco.group`、`cisco.server`、`split.direct.rules/group/exceptions`、`tunnel_dns`、`tunnel_dns.dns/rules` 和 `egress.rule`。代理的 `proxy.rules/exceptions/dns` 接收包含 `name` 和 `value` 的对象，用于编辑已有代理，例如 `{"name":"A","value":["example.com"]}`。本机开关用 `local.` 前缀，`local.direct_paused` 和 `local.proxies_paused` 设为 true 时暂停对应分流。账号密码和完整代理链接由界面与钥匙串处理。
 
-`config import <文件>` 沿用分享文件的合并去重路径，遇到未生效的部分会报出结果。测试回滚使用 `config export <文件> --snapshot` 与 `config import <文件> --snapshot`。App 独占创建权限为 0600 的快照文件，恢复时核对文件类型、属主、权限与格式版本。回滚替换本机可修改的设置，保留规则顺序和暂停状态。快照不读取钥匙串，也不保存账号或登录证书选择。已有代理仍按其本机标识查找凭据。快照可能包含本机服务器和规则地址，仅在本机用于回滚。
+`config import <文件>` 沿用分享文件的合并去重路径，遇到未生效的部分会报出结果。已有不同的自建连接 DNS 时默认保留 DNS 及其内网名单，显式传 `--replace-dns` 才替换 DNS，并合并内网规则。测试回滚使用 `config export <文件> --snapshot` 与 `config import <文件> --snapshot`。App 独占创建权限为 0600 的快照文件，恢复时核对文件类型、属主、权限与格式版本。回滚替换本机可修改的设置，保留规则顺序和暂停状态。快照不读取钥匙串，也不保存账号或登录证书选择。已有代理仍按其本机标识查找凭据。快照可能包含本机服务器和规则地址，仅在本机用于回滚。
 
 验证级别为 Rust 动作参数与白名单断言、签名套接字 harness、隔离偏好下的规则和快照回滚测试、Swift 构建及配置分享与连接页脚本检查。真实网关、打开的两个界面和管理员授权走 O3。动作分发只处理显式操作和界面订阅，没有空闲轮询，也没有新的逐包路径。
 

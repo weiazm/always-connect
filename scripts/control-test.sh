@@ -111,6 +111,9 @@ try:
     assert ctl("config", "import", "snapshot.json", "--snapshot")["result"]["args"] == {
         "path": str(root.resolve() / "snapshot.json"), "snapshot": True,
     }
+    assert ctl("config", "import", "--replace-dns", "share.toml")["result"]["args"] == {
+        "path": str(root.resolve() / "share.toml"), "replace_dns": True,
+    }
     for action in actions:
         if action["kind"] != "write":
             continue

@@ -82,6 +82,8 @@ struct ConnectionsUITest {
             try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: path)
             check(run("config.import", ["path": link, "snapshot": true]).code == "failed",
                   "snapshot import rejects a symlink")
+            check(run("config.import", ["path": path, "snapshot": true, "replace_dns": true]).code == "usage",
+                  "snapshot import rejects the sharing-only DNS option")
             check(run("split.direct.set", ["on": true]).ok, "direct can be enabled again")
             check(run("config.set", ["key": "split.direct.rules", "value": "[\"example.net\"]"]).ok,
                   "replace the saved rules before rollback")
@@ -92,6 +94,27 @@ struct ConnectionsUITest {
             try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
             check(run("config.import", ["path": path, "snapshot": true]).code == "failed",
                   "snapshot import rejects shared permissions")
+
+            let share = directory.appendingPathComponent("share.toml")
+            let file = """
+            [file]
+            kind = "alwaysconnect-share"
+            format = 2
+            [tunnel_dns]
+            dns = { primary = "198.51.100.53", doh = false }
+            rules = ["example.net"]
+            """
+            try Data(file.utf8).write(to: share)
+            let localDNS = TunnelDNSSettings(
+                dns: DNSOverride(primary: "192.0.2.53", backup: nil, doh: false, fallback: nil),
+                rules: ["example.org"])
+            var settings = ProfileStore.loadAppSettings()
+            settings.tunnelDNS = localDNS
+            ProfileStore.saveAppSettings(settings)
+            let imported = run("config.import", ["path": share.path])
+            check(imported.ok && imported.result["tunnel_dns_preserved"] as? Bool == true
+                  && ProfileStore.loadAppSettings().tunnelDNS == localDNS,
+                  "ordinary CLI import preserves different local DNS and identifies the skipped section")
         } catch {
             check(false, "scratch snapshot fixture")
         }

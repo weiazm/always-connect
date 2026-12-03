@@ -202,7 +202,8 @@ struct ConfigShareTest {
               ConfigShare.parseLink("socks5://{host}:1080")?.problem != nil && ConfigShare.parseLink("  ") == nil)
 
         HelperClient.shared.calls = []
-        var choices = ConfigShare.Choices(direct: true, proxies: true, egress: true, cisco: true, general: true, tunnelDNS: true)
+        var choices = ConfigShare.Choices(direct: true, proxies: true, egress: true, cisco: true, general: true,
+                                          tunnelDNS: preview.tunnel_dns?.shouldImport() ?? false)
         choices.links = [0: "socks5://bob:pw@198.51.100.30:1080", 1: ""]
         let outcome = wait { done in ConfigShare.importNow(hidden.text, choices: choices, completion: done) }
         let after = ProfileStore.loadAppSettings()
@@ -261,11 +262,12 @@ struct ConfigShareTest {
               differs?.replaces == true && differs?.local?.contains("203.0.113.53") == true
               && differs?.rules.first { $0.text == "full:help.example.net" }?.new == false)
         var tunnelOnly = ConfigShare.Choices(direct: false, proxies: false, egress: false, cisco: false)
+        tunnelOnly.tunnelDNS = differs?.shouldImport() ?? false
         _ = wait { done in ConfigShare.importNow(hidden.text, choices: tunnelOnly, completion: done) }
         check("leaving the replacement unchecked keeps the original DNS and rules",
               ProfileStore.loadAppSettings().tunnelDNS == alternate.tunnelDNS)
 
-        tunnelOnly.tunnelDNS = true
+        tunnelOnly.tunnelDNS = differs?.shouldImport(allowReplacement: true) ?? false
         HelperInstaller.installedHelperMatchesBundle = false
         let outdated = wait { done in ConfigShare.importNow(hidden.text, choices: tunnelOnly, completion: done) }
         check("a mismatched service is explained without touching DNS settings",
