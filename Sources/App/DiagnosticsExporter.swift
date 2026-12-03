@@ -13,47 +13,68 @@ enum DiagnosticsExporter {
         panel.allowedContentTypes = [.plainText]
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            let settings = ProfileStore.loadAppSettings()
-            let profile = ProfileStore.loadProfile()
-            let at = Date()
-            let group = DispatchGroup()
-            var timeline = ""
-            var egressJSON: String?
-            var splitJSON: String?
-            var certificate: [String: Any] = [:]
-
-            group.enter()
-            manager.ciscoTimelineForDiagnostics { timeline = $0; group.leave() }
-            if manager.helperAvailable {
-                group.enter()
-                manager.fetchEgressJSON { egressJSON = $0; group.leave() }
-                group.enter()
-                manager.fetchSplitStatusForDiagnostics { splitJSON = $0; group.leave() }
-            }
-            if !manager.usesCisco {
-                group.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let facts = certificateFacts(choice: settings.clientCertificate, at: at)
-                    DispatchQueue.main.async { certificate = facts; group.leave() }
-                }
-            }
-            group.notify(queue: .main) {
-                GeoUpdater.shared.reload()
-                let snapshot = snapshot(manager: manager, settings: settings, profile: profile, at: Date(),
-                                        timeline: timeline, egressJSON: egressJSON, splitJSON: splitJSON,
-                                        certificate: certificate, checkup: checkup)
-                do {
-                    guard let report = DiagnosticsRedaction.report(snapshot) else { throw CocoaError(.fileWriteUnknown) }
-                    try report.write(to: url, atomically: true, encoding: .utf8)
-                } catch {
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = "未能保存诊断包"
-                    alert.informativeText = "请选择可写入的位置，再试一次。"
-                    alert.runModal()
+            Task { @MainActor in
+                contents(manager: manager, checkup: checkup) { report in
+                    do {
+                        guard let report else { throw CocoaError(.fileWriteUnknown) }
+                        try report.write(to: url, atomically: true, encoding: .utf8)
+                    } catch {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "未能保存诊断包"
+                        alert.informativeText = "请选择可写入的位置，再试一次。"
+                        alert.runModal()
+                    }
                 }
             }
         }
+    }
+
+    @MainActor
+    static func contents(manager: HelperClient, checkup: [LeakCheckItem]? = nil, completion: @escaping (String?) -> Void) {
+        let settings = ProfileStore.loadAppSettings()
+        let profile = ProfileStore.loadProfile()
+        let at = Date()
+        let group = DispatchGroup()
+        var timeline = ""
+        var egressJSON: String?
+        var splitJSON: String?
+        var certificate: [String: Any] = [:]
+        var control: [String: Any] = [:]
+
+        group.enter()
+        manager.ciscoTimelineForDiagnostics { timeline = $0; group.leave() }
+        if manager.helperAvailable {
+            group.enter()
+            manager.fetchEgressJSON { egressJSON = $0; group.leave() }
+            group.enter()
+            manager.fetchSplitStatusForDiagnostics { splitJSON = $0; group.leave() }
+        }
+        if !manager.usesCisco {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let facts = certificateFacts(choice: settings.clientCertificate, at: at)
+                DispatchQueue.main.async { certificate = facts; group.leave() }
+            }
+        }
+        if AppRole.isSettings {
+            group.enter()
+            SettingsLink.shared.send("control.diagnostics") { control = statusObject($0); group.leave() }
+        } else {
+            control = controlFacts()
+        }
+        group.notify(queue: .main) {
+            GeoUpdater.shared.reload()
+            let collected = snapshot(manager: manager, settings: settings, profile: profile, at: Date(),
+                                     timeline: timeline, egressJSON: egressJSON, splitJSON: splitJSON,
+                                     certificate: certificate, checkup: checkup, control: control)
+            completion(DiagnosticsRedaction.report(collected))
+        }
+    }
+
+    @MainActor
+    static func controlFacts() -> [String: String] {
+        ["state": ControlServer.health, "source": ControlServer.lastChangeSource ?? "none"]
     }
 
     private static func diagnosticsFileName() -> String {
@@ -64,7 +85,8 @@ enum DiagnosticsExporter {
 
     private static func snapshot(
         manager: HelperClient, settings: AppSettings, profile: Profile, at: Date,
-        timeline: String, egressJSON: String?, splitJSON: String?, certificate: [String: Any], checkup: [LeakCheckItem]?
+        timeline: String, egressJSON: String?, splitJSON: String?, certificate: [String: Any],
+        checkup: [LeakCheckItem]?, control: [String: Any]
     ) -> [String: Any] {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         #if arch(arm64)
@@ -129,6 +151,7 @@ enum DiagnosticsExporter {
                 "autoUpdate": settings.isSiteListsAutoUpdateOn,
             ],
             "certificate": certificate,
+            "control": control,
             "checkup": checkup?.map { row -> [String: Any] in
                 ["id": row.id ?? "", "passed": row.passed,
                  "informational": row.informational, "warning": row.warning == true]

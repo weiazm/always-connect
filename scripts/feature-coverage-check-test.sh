@@ -62,6 +62,7 @@ files = {
     "Sources/App/ProfileStore.swift": settings,
     "Sources/Shared/Models.swift": "struct Profile: Codable {}\n",
     "Sources/App/ProxyRoutes.swift": "struct ProxyRoute: Codable {}\n",
+    "Sources/App/ControlStatus.swift": "",
     "Sources/App/SettingsPages.swift": 'let row = LeakCheckItem(id: "connection.neighbors")\n',
     "Sources/Shared/EgressProtection.swift": '''\
 struct EgressProtection: Codable { struct Group: Codable { var enabled = false } }

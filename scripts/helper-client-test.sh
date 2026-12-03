@@ -16,7 +16,7 @@ FAILS=0
 ok() { echo "PASS $1"; }
 no() { echo "FAIL $1"; FAILS=$((FAILS+1)); }
 
-swiftc -O -parse-as-library "$ROOT/Sources/Helper/ClientRequirement.swift" \
+swiftc -O -parse-as-library "$ROOT/Sources/Shared/ClientRequirement.swift" \
     "$ROOT/core/scripts/ClientRequirementTest.swift" -o "$WORK/test"
 "$WORK/test" unit || FAILS=$((FAILS+1))
 

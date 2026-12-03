@@ -1,0 +1,250 @@
+import Combine
+import Foundation
+
+/// Only fixed labels, booleans and numeric model fields enter status/watch.
+@MainActor
+enum ControlStatus {
+    private static var checking = false
+    private static let null = NSNull()
+
+    static func snapshot() -> [String: Any] {
+        let manager = HelperClient.shared
+        let settings = ProfileStore.loadAppSettings()
+        let profile = ProfileStore.loadProfile()
+        let state: String
+        if manager.gatewayTrustFailed { state = "certificate_rejected" }
+        else {
+            switch manager.panelConnectionState {
+            case .disconnected: state = "disconnected"
+            case .connecting: state = "connecting"
+            case .authenticating: state = "authenticating"
+            case .awaitingApproval: state = "awaiting_approval"
+            case .connected: state = "connected"
+            case .reconnecting: state = "reconnecting"
+            }
+        }
+
+        let waiting = ControlPrompt.waiting ?? (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil)
+        let installed = manager.helperAvailable || FileManager.default.isExecutableFile(
+            atPath: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper")
+            || HelperInstaller.status == .enabled || HelperInstaller.status == .requiresApproval
+        return [
+            "version": version,
+            "connection": [
+                "engine": manager.usesCisco ? "cisco" : "own",
+                "state": state,
+                "server": profile.server.isEmpty ? null as Any : DiagnosticsRedaction.placeholder,
+                "since": manager.showsConnected ? date(manager.connectedSince) : null,
+            ],
+            "waiting": waiting as Any? ?? null,
+            "drop_protection": ["on": manager.protectsDrops, "holding": manager.networkHeld || manager.rejectedLoginHeld],
+            "split": split(settings, manager),
+            "egress": egress(settings, manager),
+            "helper": ["installed": installed, "matches_bundle": HelperInstaller.installedHelperMatchesBundle],
+            "dns_health": manager.dnsNotice == nil ? "no_alert" : "failing",
+            "last_error": redactedDetail(manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice),
+            "last_drop": manager.lastDrop.map(drop) as Any? ?? null,
+        ]
+    }
+
+    static func observe() -> AnyPublisher<Void, Never> {
+        let notifications = NotificationCenter.default
+        return HelperClient.shared.objectWillChange.merge(
+            with: notifications.publisher(for: UserDefaults.didChangeNotification).map { _ in () },
+            notifications.publisher(for: ControlPrompt.changed).map { _ in () }
+        ).eraseToAnyPublisher()
+    }
+
+    static func perform(_ action: String, _ args: [String: Any]) async -> ControlResult {
+        let manager = HelperClient.shared
+        let settings = ProfileStore.loadAppSettings()
+        let profile = ProfileStore.loadProfile()
+        switch action {
+        case "status": return .success(snapshot())
+        case "version": return .success(["version": version])
+        case "actions":
+            guard let text = ControlWire.owned(ac_control_actions_json()),
+                  let list = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else {
+                return .failure(code: "failed", message: "无法读取动作表")
+            }
+            return .success(["actions": list])
+        case "connections":
+            return .success(["connections": profile.servers.enumerated().map { index, server in
+                [
+                    "id": server.id.uuidString,
+                    "name": "VPN-\(index + 1)",
+                    "selected": server.target == profile.server,
+                    "cisco_entry": server.ciscoName != nil,
+                ] as [String: Any]
+            }])
+        case "drops":
+            return .success(["drops": manager.dropHistory.map(drop)])
+        case "split.status": return .success(split(settings, manager))
+        case "egress.status": return .success(egress(settings, manager))
+        case "config.get", "config.export": return config(action, key: args["key"] as? String)
+        case "checkup": return await checkup(manager)
+        case "diag.export":
+            let text: String? = await withCheckedContinuation { continuation in
+                DiagnosticsExporter.contents(manager: manager) { continuation.resume(returning: $0) }
+            }
+            guard let text else { return .failure(code: "failed", message: "无法生成脱敏诊断包") }
+            return .success(["text": text])
+        default: return .failure(code: "not_implemented", message: "这个动作尚未接入 App")
+        }
+    }
+
+    private static var version: String {
+        DiagnosticsRedaction.classify(.version, Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+    }
+
+    private static func date(_ value: Date?) -> Any {
+        guard let seconds = value?.timeIntervalSince1970,
+              seconds.isFinite, seconds >= 0, seconds < Double(Int64.max) / 1000 else { return null }
+        return Int64(seconds * 1000)
+    }
+
+    private static func redactedDetail(_ text: String?) -> Any {
+        guard let text, !text.isEmpty else { return null }
+        return DiagnosticsRedaction.classify(.detail, text)
+    }
+
+    private static func drop(_ item: DropRecord) -> [String: Any] {
+        [
+            "dropped_at": date(item.droppedAt),
+            "latest_drop_at": date(item.latestDropAt),
+            "ended_at": date(item.recoveredAt),
+            "duration_seconds": item.durationSeconds.isFinite ? item.durationSeconds : 0,
+            "outcome": item.resolvedOutcome.rawValue,
+            "engine": item.engine == "cisco" || item.engine == "own" ? (item.engine as Any? ?? null) : null,
+            "retries": item.retries as Any? ?? null,
+            "approvals": item.approvals as Any? ?? null,
+            "sleep": item.isSleepRecord,
+            "sleep_drops": item.sleepDropCount,
+            "reason": redactedDetail(item.failureReason),
+        ]
+    }
+
+    private static func split(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {
+        let native = manager.usesCisco
+        return [
+            "direct": !native && settings.directOn,
+            "proxy": settings.proxiesOn && !settings.activeProxyRoutes.isEmpty,
+            "proxy_running": manager.proxyOnlyRunning || (!native && manager.showsConnected && !settings.activeProxyRoutes.isEmpty),
+        ]
+    }
+
+    private static func egress(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {
+        [
+            "on": manager.protectsDrops && settings.egressProtection?.isActive == true,
+            "active": manager.egressActiveNow,
+            "level": manager.egressLevel.rawValue,
+            "alerts": manager.egressNotices.map { ["rule": $0.id] },
+        ]
+    }
+
+    private static func config(_ action: String, key: String?) -> ControlResult {
+        let settings = ProfileStore.loadAppSettings()
+        if let key, key.hasPrefix("local.") {
+            let value: Any
+            switch key {
+            case "local.connection_mode": value = settings.usesOwnConnection ? "own" : "cisco"
+            case "local.direct_paused": value = settings.directPaused ?? false
+            case "local.proxies_paused": value = settings.proxiesPaused ?? false
+            case "local.egress_enabled": value = settings.egressProtection?.enabled ?? false
+            case "local.on_demand_enabled": value = settings.onDemandEnabled ?? false
+            case "local.global_hotkey_enabled": value = settings.globalHotkeyEnabled
+            default: return .failure(code: "usage", message: "不认识这个设置键")
+            }
+            return .success(["key": key, "value": value])
+        }
+        let local = ConfigShare.local()
+        let request = ConfigShare.ExportRequest(
+            local: local, direct: true, proxies: local.proxies.map(\.id), egress: local.egress.map(\.id),
+            cisco: true, general: true, tunnel_dns: true, full_links: false,
+            app_version: version, date: ConfigShare.today)
+        guard let file = ConfigShare.export(request), !file.contains_secrets else {
+            return .failure(code: "failed", message: "无法生成无密码的分享配置")
+        }
+        if action == "config.export" { return .success(["text": file.text]) }
+        if let key {
+            guard let json = ControlWire.owned(ac_control_config_value(file.text, key)).flatMap(ControlWire.object),
+                  let value = json["value"] else { return .failure(code: "usage", message: "不认识这个设置键") }
+            return .success(["key": key, "value": value])
+        }
+        return .success(["toml": file.text])
+    }
+
+    private static func checkup(_ manager: HelperClient) async -> ControlResult {
+        guard !checking else { return .failure(code: "busy", message: "正在体检，请稍后再试") }
+        checking = true
+        defer { checking = false }
+
+        let connected = manager.showsConnected
+        let active = manager.state != .disconnected
+        let cisco = manager.usesCisco
+        let split = manager.ownConnection
+        let proxy = manager.proxyOnlyRunning || manager.proxyOnlyWanted
+        async let local = withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let neighbors = NetworkNeighbors.notices(NetworkNeighbors.observe(
+                    oursActive: active && !cisco, ciscoTunnel: active && cisco, splitOn: split,
+                    proxyOnlyManagesDNS: proxy))
+                continuation.resume(returning: (neighbors, HomeLanCheck.run()))
+            }
+        } as ([NeighborNotice], [HomeLanCheck.Result])
+        let leak: [LeakCheckItem]? = if connected {
+            await withCheckedContinuation { continuation in
+                manager.runLeakCheck { continuation.resume(returning: $0) }
+            }
+        } else { nil }
+        let (neighbors, lan) = await local
+        let leakRows = (leak ?? []).map { item in
+            // The item id is a fixed diagnostic label. Detail is produced
+            // by network checks and can contain addresses and route names.
+            ["item": item.item, "passed": item.passed, "informational": item.informational] as [String: Any]
+        }
+        return .success([
+            "control": ControlServer.health,
+            "neighbors": ["warnings": neighbors.filter { $0.level == .warning }.count, "notices": neighbors.count],
+            "lan": lan.map { ["reachable": $0.reachable, "via_tunnel": $0.routeInterface.hasPrefix("utun")] },
+            "leak": ["status": leak != nil ? "checked" : (connected ? "unavailable" : "disconnected"), "items": leakRows],
+        ])
+    }
+}
+
+/// Tracks calls that can block on a system prompt. The CLI never starts
+/// these on a read request. The notification carries no secret data.
+enum ControlPrompt {
+    static let changed = Notification.Name("AlwaysConnectControlPromptChanged")
+    private static let lock = NSLock()
+    private static var counts: [String: Int] = [:]
+
+    static var waiting: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if counts["admin", default: 0] > 0 { return "admin" }
+        if counts["keychain", default: 0] > 0 { return "keychain" }
+        return nil
+    }
+
+    static func during<T>(_ kind: String, _ body: () -> T) -> T {
+        let done = begin(kind)
+        defer { done() }
+        return body()
+    }
+
+    static func begin(_ kind: String) -> () -> Void {
+        change(kind, by: 1)
+        return { change(kind, by: -1) }
+    }
+
+    private static func change(_ kind: String, by delta: Int) {
+        lock.lock()
+        counts[kind, default: 0] += delta
+        lock.unlock()
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+}
+
+@_silgen_name("ac_control_config_value")
+private func ac_control_config_value(_ text: UnsafePointer<CChar>, _ key: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

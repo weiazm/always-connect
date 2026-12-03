@@ -77,8 +77,10 @@ enum HelperInstaller {
         prompt: String,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
+        let doneWaiting = ControlPrompt.begin("admin")
         PrivilegedBundle.run(resource: "dev-helper.sh", arguments: ["install"], helper: true,
                              prompt: prompt) { result in
+            doneWaiting()
             if let code = result.errorNumber {
                 completion(.failure(code == -128 ? InstallError.cancelled
                                                  : InstallError.scriptFailed(result.errorMessage ?? "未知错误")))
@@ -111,18 +113,20 @@ enum HelperInstaller {
         var authorization: AuthorizationRef?
         guard AuthorizationCreate(nil, nil, [], &authorization) == errAuthorizationSuccess,
               let authorization else { return nil }
-        let granted: OSStatus = ServiceUpdateRight.name.withCString { name in
-            kAuthorizationEnvironmentPrompt.withCString { promptKey in
-                prompt.withCString { text in
-                    var item = AuthorizationItem(name: name, valueLength: 0, value: nil, flags: 0)
-                    var promptItem = AuthorizationItem(name: promptKey, valueLength: Int(strlen(text)),
-                                                       value: UnsafeMutableRawPointer(mutating: text), flags: 0)
-                    return withUnsafeMutablePointer(to: &item) { items in
-                        withUnsafeMutablePointer(to: &promptItem) { environmentItems in
-                            var rights = AuthorizationRights(count: 1, items: items)
-                            var environment = AuthorizationEnvironment(count: 1, items: environmentItems)
-                            return AuthorizationCopyRights(authorization, &rights, &environment,
-                                                           [.interactionAllowed, .extendRights, .preAuthorize], nil)
+        let granted: OSStatus = ControlPrompt.during("admin") {
+            ServiceUpdateRight.name.withCString { name in
+                kAuthorizationEnvironmentPrompt.withCString { promptKey in
+                    prompt.withCString { text in
+                        var item = AuthorizationItem(name: name, valueLength: 0, value: nil, flags: 0)
+                        var promptItem = AuthorizationItem(name: promptKey, valueLength: Int(strlen(text)),
+                                                           value: UnsafeMutableRawPointer(mutating: text), flags: 0)
+                        return withUnsafeMutablePointer(to: &item) { items in
+                            withUnsafeMutablePointer(to: &promptItem) { environmentItems in
+                                var rights = AuthorizationRights(count: 1, items: items)
+                                var environment = AuthorizationEnvironment(count: 1, items: environmentItems)
+                                return AuthorizationCopyRights(authorization, &rights, &environment,
+                                                               [.interactionAllowed, .extendRights, .preAuthorize], nil)
+                            }
                         }
                     }
                 }

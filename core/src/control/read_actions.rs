@@ -1,0 +1,98 @@
+use super::{Action, Arg};
+
+pub const ACTIONS: &[Action] = &[
+    Action::read(
+        "status",
+        &["status"],
+        &[],
+        "cli-control",
+        "查看连接与网络状态",
+    ),
+    Action::read("watch", &["watch"], &[], "cli-control", "持续查看状态变化"),
+    Action::read(
+        "wait",
+        &["wait"],
+        &[
+            Arg {
+                name: "until",
+                kind: "enum",
+                required: true,
+                flag: Some("--until"),
+                values: &["connected", "disconnected", "holding", "direct"],
+            },
+            Arg {
+                name: "timeout",
+                kind: "int",
+                required: true,
+                flag: Some("--timeout"),
+                values: &[],
+            },
+        ],
+        "cli-control",
+        "等到指定状态，超时单位为秒",
+    ),
+    Action::read(
+        "version",
+        &["version"],
+        &[],
+        "cli-control",
+        "查看运行中的 App 版本",
+    ),
+    Action::read(
+        "actions",
+        &["actions"],
+        &[],
+        "cli-control",
+        "列出动作与用法",
+    ),
+    Action::read(
+        "connections",
+        &["connections"],
+        &[],
+        "cisco",
+        "列出配置的连接线路",
+    ),
+    Action::read(
+        "drops",
+        &["drops"],
+        &[],
+        "sleep-drop-history",
+        "查看掉线记录",
+    ),
+    Action::read(
+        "egress.status",
+        &["egress", "status"],
+        &[],
+        "egress",
+        "查看出口保护状态",
+    ),
+    Action::read(
+        "split.status",
+        &["split", "status"],
+        &[],
+        "split-direct",
+        "查看分流状态",
+    ),
+    Action::read(
+        "config.get",
+        &["config", "get"],
+        &[Arg::positional("key", "string", false)],
+        "config-share",
+        "查看分享配置或指定设置键",
+    ),
+    Action::read(
+        "config.export",
+        &["config", "export"],
+        &[Arg::positional("path", "path", true)],
+        "config-share",
+        "将分享配置导出到文件",
+    ),
+    Action::read("checkup", &["checkup"], &[], "diagnostics", "运行一键体检"),
+    Action::read(
+        "diag.export",
+        &["diag", "export"],
+        &[Arg::positional("path", "path", true)],
+        "diagnostics",
+        "导出脱敏诊断包",
+    ),
+];

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -24,6 +25,35 @@ enum ClientRequirement {
     static let egressGatePath = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate"
     static let hysteriaPath = "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"
 
+    /// The control channel pins the leaf even for a team certificate.
+    static let controlRequirement: SecRequirement? = {
+        var selfCode: SecCode?
+        var staticCode: SecStaticCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode,
+              SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode,
+              let leaf = signingIdentity(staticCode)?.leaf,
+              let requirement = make(team: nil, leafDER: leaf) else { return nil }
+        return compile(requirement)
+    }()
+
+    /// From the kernel's socket audit token, never a caller-supplied PID.
+    static func verifiesControlPeer(_ fd: Int32) -> Bool {
+        guard let controlRequirement else { return false }
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid() else { return false }
+        var token = audit_token_t()
+        var length = socklen_t(MemoryLayout.size(ofValue: token))
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
+              length == MemoryLayout.size(ofValue: token) else { return false }
+        let audit = withUnsafeBytes(of: token) { Data($0) }
+        let attributes = [kSecGuestAttributeAudit: audit] as CFDictionary
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess,
+              let code else { return false }
+        return SecCodeCheckValidity(code, [], controlRequirement) == errSecSuccess
+    }
+
     /// The requirement for clients of this running process.
     static let forThisProcess: String? = {
         var selfCode: SecCode?
@@ -38,6 +68,11 @@ enum ClientRequirement {
     /// The requirement for clients of the background service signed as
     /// `code`; nil when that signature carries no certificate.
     static func derived(from code: SecStaticCode) -> String? {
+        guard let identity = signingIdentity(code) else { return nil }
+        return make(team: identity.team, leafDER: identity.leaf)
+    }
+
+    private static func signingIdentity(_ code: SecStaticCode) -> (team: String?, leaf: Data?)? {
         var info: CFDictionary?
         guard SecCodeCopySigningInformation(
                 code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
@@ -45,7 +80,7 @@ enum ClientRequirement {
         else { return nil }
         let team = dict[kSecCodeInfoTeamIdentifier as String] as? String
         let leaf = (dict[kSecCodeInfoCertificates as String] as? [SecCertificate])?.first
-        return make(team: team, leafDER: leaf.map { SecCertificateCopyData($0) as Data })
+        return (team, leaf.map { SecCertificateCopyData($0) as Data })
     }
 
     /// The gate is a separate executable and must carry our exact leaf certificate.

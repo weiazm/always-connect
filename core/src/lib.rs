@@ -9,6 +9,7 @@ pub(crate) mod child_io;
 pub mod cisco;
 pub mod cisco_import;
 pub mod config_share;
+pub mod control;
 pub mod connections;
 pub mod diagnostics;
 pub mod direct_routes;

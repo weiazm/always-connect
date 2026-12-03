@@ -1,0 +1,13 @@
+#!/bin/bash
+# Run the signed App's command-line personality.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+for app in /Applications/AlwaysConnect.app "$root/.local-build/AlwaysConnect.app"; do
+    executable="$app/Contents/MacOS/AlwaysConnect"
+    if [ -x "$executable" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print AlwaysConnectControlProtocol' "$app/Contents/Info.plist" 2>/dev/null)" = 1 ]; then
+        exec "$executable" ctl "$@"
+    fi
+done
+echo '未找到支持命令行的 AlwaysConnect。请更新 App 或运行 scripts/build-local.sh。' >&2
+exit 3

@@ -27,8 +27,9 @@ install-policy dns-forwarder rust-notices app-notices"
 # /tmp/ac-pf.conf, the dumped vpnc-script, ports 4463/4464 (relay), and
 # the harnesses that measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session helper-uid relay approval-wait"
+session helper-uid relay approval-wait control"
 
+check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
 check_feature-coverage() { "$REPO/scripts/feature-coverage-check-test.sh" && pass feature-coverage || fail feature-coverage; }
 check_egress-notification() { "$REPO/scripts/egress-notification-test.sh" && pass egress-notification || fail egress-notification; }

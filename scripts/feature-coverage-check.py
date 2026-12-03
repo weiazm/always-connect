@@ -155,6 +155,7 @@ class RegistryCheck:
                 | code_ids(self.read("core/src/leak_probe.rs"), field, item, ["row", "("],
                            ["verdict", "(", "&", "mut", "out", ",", "reference", ",", "protection", ","])
                 | code_ids(self.read("Sources/App/SettingsPages.swift"), ["LeakCheckItem", "(", "id", ":"])
+                | code_ids(self.read("Sources/App/ControlStatus.swift"), ["return", ".", "success", "(", "["])
             ),
             "diagnostics_bundle": code_ids(self.read("core/src/diagnostics.rs"), field),
         }

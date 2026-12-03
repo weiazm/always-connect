@@ -147,6 +147,11 @@ final class SettingsLink {
         case "ciscoTimeline":
             client.ciscoTimelineForDiagnostics { [weak self] text in self?.reply(id, text) }
             return
+        case "control.diagnostics":
+            Task { @MainActor [weak self] in
+                self?.reply(id, ControlWire.text(DiagnosticsExporter.controlFacts()))
+            }
+            return
         case "diagnosticsSplitStatus":
             client.fetchSplitStatusForDiagnostics { [weak self] json in self?.reply(id, json) }
             return

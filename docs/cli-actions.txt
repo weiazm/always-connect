@@ -1,0 +1,13 @@
+actions	read	none	cli-control	actions
+checkup	read	none	diagnostics	checkup
+config.export	read	none	config-share	config export <path>
+config.get	read	none	config-share	config get [<key>]
+connections	read	none	cisco	connections
+diag.export	read	none	diagnostics	diag export <path>
+drops	read	none	sleep-drop-history	drops
+egress.status	read	none	egress	egress status
+split.status	read	none	split-direct	split status
+status	read	none	cli-control	status
+version	read	none	cli-control	version
+wait	read	none	cli-control	wait --until <connected|disconnected|holding|direct> --timeout <timeout>
+watch	read	none	cli-control	watch

@@ -73,6 +73,11 @@ const SECTIONS: &[Section] = &[
         render: checkup,
     },
     Section {
+        id: "control.diagnostics",
+        title: "命令行控制通道",
+        render: control,
+    },
+    Section {
         id: "drops",
         title: "掉线历史",
         render: drops,
@@ -124,6 +129,23 @@ fn app(data: &Value, out: &mut String) {
         version(&data["splitStatus"]["helperVersion"])
     )
     .unwrap();
+}
+
+fn control(data: &Value, out: &mut String) {
+    let control = &data["control"];
+    let state = match control["state"].as_str() {
+        Some("listening") => "可用",
+        Some("stopped" | "unavailable") => "未监听",
+        Some("unsigned") => "缺少签名证书",
+        _ => UNKNOWN,
+    };
+    let source = match control["source"].as_str() {
+        Some("cli") => "cli",
+        Some("ui") => "ui",
+        Some("none") => "无",
+        _ => UNKNOWN,
+    };
+    writeln!(out, "控制通道：{state}\n最近记录的命令行修改来源：{source}").unwrap();
 }
 
 fn connection(data: &Value, out: &mut String) {
