@@ -59,6 +59,7 @@ scripts/drop-test.sh                # 真实断线测：需已连 VPN、App 在�
 - 按批改、按批提交：一个提交只做一件事，提交信息写清改了什么与为什么。
 - 代码与文档同批改：改行为必改 DESIGN.md（新问题开新小节，写明验证级别），
   改界面必改 UI-DESIGN.md，状态变化同步 README / HANDOVER。
+- 方案与规范文档（spec）统一写进仓库根目录的 `spec/`（例如 `spec/local-automation-test.md`）；已落地的设计契约与实测结论仍同步到 DESIGN.md。
 - 结论以 git HEAD 为准，不以工作树为准；读到"已经修好"先查 `git status`。
 - 用户纠正时：先承认、再改代码与文档，跟进所有受影响处，不辩解旧版本。
 - 对用户说话用大白话：说"后台服务"不说"Helper"，说"断线保护"不说"kill switch"。
@@ -157,4 +158,5 @@ scripts/drop-test.sh                # 真实断线测：需已连 VPN、App 在�
 - `Sources/Shared/` App 与后台服务共用的模型与 XPC 协议
 - `core/` Rust 核心：规则引擎、pf 文本生成、会话驱动、FFI；`core/scripts/` 测试用的假网关与桩
 - `scripts/` 本机构建、检查、安装、实测脚本；`docs/` 研究输入、实测清单、README 截图与架构图（`scripts/make-overview-diagram.py` 生成）
+- `spec/` 方案与规范文档（后续新建的 spec 统一写在这里）
 - `project.yml` 是 Xcode 工程定义的唯一来源（生成物不进仓库）
