@@ -621,15 +621,13 @@ mod sys {
     pub fn cut(_s: &Socket) -> bool { false }
 }
 
-/// The sockets in the kernel's table now (the harness and tests).
-pub fn sockets_now() -> Vec<Socket> {
+/// The harness's loopback connections, inspected via the kernel table.
+#[cfg(all(test, target_os = "macos"))]
+fn sockets_now() -> Vec<Socket> {
     let mut out = sys::pcb_list(Proto::Tcp).unwrap_or_default();
     out.extend(sys::pcb_list(Proto::Udp).unwrap_or_default());
     out
 }
-
-/// Resets one connection now (the harness).
-pub fn cut_now(s: &Socket) -> bool { sys::cut(s) }
 
 #[cfg(test)]
 mod tests;

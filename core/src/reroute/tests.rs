@@ -300,11 +300,11 @@ fn runner_local_tcp_and_udp_cut() {
     let current = socket(Proto::Tcp, local, remote);
     assert_ne!(stale.rcv_nxt, current.rcv_nxt);
     stale.rcv_nxt = current.rcv_nxt.wrapping_sub(32);
-    assert!(cut_now(&stale));
+    assert!(sys::cut(&stale));
     server.write_all(b"live").unwrap();
     client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     client.read_exact(&mut [0; 4]).unwrap();
-    assert!(cut_now(&socket(Proto::Tcp, local, remote)));
+    assert!(sys::cut(&socket(Proto::Tcp, local, remote)));
     assert_eq!(client.read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 
     let udp_client = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -312,7 +312,7 @@ fn runner_local_tcp_and_udp_cut() {
     let remote = udp_peer.local_addr().unwrap();
     udp_client.connect(remote).unwrap();
     udp_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    assert!(cut_now(&socket(Proto::Udp, udp_client.local_addr().unwrap(), remote)));
+    assert!(sys::cut(&socket(Proto::Udp, udp_client.local_addr().unwrap(), remote)));
     assert_eq!(udp_client.recv(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
     assert!(sys::flush_dns(), "mDNSResponder received the refresh signal");
 }

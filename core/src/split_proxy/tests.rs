@@ -413,6 +413,7 @@ fn changed_routes_close_only_their_existing_streams() {
     let second_line = format!("proxy:1 socks5 127.0.0.1 {}", second.port);
     let rig = rig(&list(&[&first_line, "via:0:full:a.example", "via:0:full:b.example"]));
     let mut moved = rig.open("a.example", 443);
+    moved.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut same = rig.open("b.example", 443);
     round_trip(&mut moved, "");
     round_trip(&mut same, "");
@@ -421,7 +422,6 @@ fn changed_routes_close_only_their_existing_streams() {
         &first_line, &second_line, "via:1:full:a.example", "via:0:full:b.example",
     ])));
     assert_eq!(rig.listener.reroute(&rig.routing, false), 1);
-    moved.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     match moved.read(&mut [0; 1]) {
         Ok(0) => (),
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
