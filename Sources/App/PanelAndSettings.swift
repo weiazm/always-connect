@@ -223,7 +223,7 @@ struct PanelView: View {
                 }
                 .help("服务器地址、账号、断线保护等")
                 PanelToolButton(title: "诊断包", symbol: "square.and.arrow.down") {
-                    DiagnosticsExporter.export(manager: manager, profile: profile)
+                    DiagnosticsExporter.export(manager: manager)
                 }
                 .help("导出诊断信息（不含密码与账号）")
                 PanelToolButton(title: resettingNetwork ? "恢复中…" : "恢复网络",
