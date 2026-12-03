@@ -911,8 +911,24 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
+    // The installer replaces this root-private version together with the
+    // daemon. Cache the field so visible panel refreshes do no extra file IO.
+    private lazy var diagnosticsVersionField: String? = {
+        guard let value = ServiceUpdate.installedVersion, value.utf8.count <= 20,
+              value.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }) else { return nil }
+        return "\"helperVersion\":\"\(value)\""
+    }()
+
     func getSplitStatus(withReply reply: @escaping (String) -> Void) {
-        queue.async { reply(self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON ?? "{}") }
+        queue.async {
+            let status = self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON ?? "{}"
+            guard let version = self.diagnosticsVersionField, status.last == "}" else {
+                reply(status)
+                return
+            }
+            // Rust supplies a JSON object, including {} when no engine is running.
+            reply(status == "{}" ? "{\(version)}" : "\(status.dropLast()),\(version)}")
+        }
     }
 
     func getConnections(withReply reply: @escaping (String) -> Void) {

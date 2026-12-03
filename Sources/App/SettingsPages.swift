@@ -1205,6 +1205,7 @@ struct DiagnosticsPage: View {
     @State private var leakItems: [LeakCheckItem]?
     @State private var leakMessage: String?
     @State private var lanResult: String?
+    @State private var lanDiagnostic: DiagnosticsExporter.Checkup.LAN?
     @State private var lanRunning = false
     @State private var confirmClearDrops = false
     @State private var neighbors: [NeighborNotice]?
@@ -1369,10 +1370,16 @@ struct DiagnosticsPage: View {
             Section {
                 LabeledContent {
                     Button("导出…") {
-                        DiagnosticsExporter.export(manager: manager, profile: ProfileStore.loadProfile())
+                        let result = checkupRan ? DiagnosticsExporter.Checkup(
+                            leakItems: leakItems ?? [],
+                            failedToRead: (manager.showsConnected || manager.proxyOnlyRunning) && !leakRunning && leakMessage != nil,
+                            neighborWarning: neighbors?.contains { $0.level == .warning },
+                            lan: lanDiagnostic
+                        ) : nil
+                        DiagnosticsExporter.export(manager: manager, checkup: result)
                     }
                 } label: {
-                    IconLabel(title: "诊断包", subtitle: "日志与状态，不含密码与账号", symbol: "archivebox.fill", color: SettingsTone.neutral)
+                    IconLabel(title: "诊断包", subtitle: "状态与体检结果，不含密码、账号和地址", symbol: "archivebox.fill", color: SettingsTone.neutral)
                 }
             }
         }
@@ -1489,10 +1496,15 @@ struct DiagnosticsPage: View {
     private func runLanCheck() {
         lanRunning = true
         lanResult = nil
+        lanDiagnostic = nil
         DispatchQueue.global().async {
-            let text = HomeLanCheck.describe(HomeLanCheck.run())
+            let results = HomeLanCheck.run()
+            let text = HomeLanCheck.describe(results)
+            let diagnostic = DiagnosticsExporter.Checkup.LAN(
+                routerFound: !results.isEmpty, allReachable: results.allSatisfy(\.reachable))
             DispatchQueue.main.async {
                 lanResult = text
+                lanDiagnostic = diagnostic
                 lanRunning = false
             }
         }

@@ -1,192 +1,794 @@
-//! Export-only projections. No unknown or free-form text is ever returned.
+//! Build the public diagnostic report from fixed labels and bounded metadata.
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fmt::Write;
 
-/// Convert a diagnostic field to fixed labels or bounded numeric metadata.
-/// This intentionally does not redact and then return the original string.
-pub fn classify(kind: &str, value: &str) -> String {
-    match kind {
-        "state" => match value.parse::<i32>() {
-            Ok(0) => "已断开",
-            Ok(1) => "连接中",
-            Ok(2) => "认证中",
-            Ok(3) => "等待批准",
-            Ok(4) => "已连接",
-            Ok(5) => "重连中",
-            _ => "状态未知",
+const UNKNOWN: &str = "未知";
+const NOT_REPORTED: &str = "未提供";
+const MAX_ROWS: usize = 512;
+const MAX_COUNT: u64 = 1_000_000;
+const MAX_SECONDS: f64 = 315_576_000.0;
+const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+struct Section {
+    id: &'static str,
+    title: &'static str,
+    render: fn(&Value, &mut String),
+}
+
+const SECTIONS: &[Section] = &[
+    Section {
+        id: "app",
+        title: "应用与后台服务",
+        render: app,
+    },
+    Section {
+        id: "connection",
+        title: "连接",
+        render: connection,
+    },
+    Section {
+        id: "split",
+        title: "分流直连与局域网",
+        render: split,
+    },
+    Section {
+        id: "proxy",
+        title: "分流代理",
+        render: proxy,
+    },
+    Section {
+        id: "egress",
+        title: "出口保护",
+        render: egress,
+    },
+    Section {
+        id: "dns",
+        title: "DNS",
+        render: dns,
+    },
+    Section {
+        id: "on_demand",
+        title: "按需连接",
+        render: on_demand,
+    },
+    Section {
+        id: "geodata",
+        title: "网站清单",
+        render: geodata,
+    },
+    Section {
+        id: "certificate",
+        title: "登录证书",
+        render: certificate,
+    },
+    Section {
+        id: "checkup",
+        title: "体检",
+        render: checkup,
+    },
+    Section {
+        id: "drops",
+        title: "掉线历史",
+        render: drops,
+    },
+];
+
+/// Malformed or oversized JSON has no report. A missing or unknown field in
+/// a valid snapshot affects only that field, without exposing the input.
+pub fn report(json: &str) -> Option<String> {
+    if json.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    let data: Value = serde_json::from_str(json).ok()?;
+    data.as_object()?;
+    let mut out = "AlwaysConnect 诊断包（脱敏状态与体检结果）\n".to_owned();
+    writeln!(
+        out,
+        "导出时间（UTC）：{}",
+        timestamp(&data["at"]).as_deref().unwrap_or(UNKNOWN)
+    )
+    .unwrap();
+    for section in SECTIONS {
+        writeln!(out, "\n[{}] {}", section.id, section.title).unwrap();
+        (section.render)(&data, &mut out);
+    }
+    Some(out)
+}
+
+fn app(data: &Value, out: &mut String) {
+    let app = &data["app"];
+    let arch = match app["arch"].as_str() {
+        Some("arm64") => "Apple Silicon（arm64）",
+        Some("x86_64") => "Intel（x86_64）",
+        _ => UNKNOWN,
+    };
+    writeln!(
+        out,
+        "App 版本：{}\n系统：macOS {} · {arch}",
+        version(&app["version"]),
+        version(&app["os"])
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "后台服务已安装：{}\n后台服务与 App 匹配：{}\n后台服务可用：{}\n后台服务版本：{}",
+        yes_no(&app["helperInstalled"]),
+        yes_no(&app["helperMatches"]),
+        yes_no(&app["helperAvailable"]),
+        version(&data["splitStatus"]["helperVersion"])
+    )
+    .unwrap();
+}
+
+fn connection(data: &Value, out: &mut String) {
+    let row = &data["connection"];
+    let state = match row["state"].as_i64() {
+        _ if row["gatewayTrustFailed"].as_bool() == Some(true) => "网关证书校验失败",
+        Some(0) => "已断开",
+        Some(1) => "连接中",
+        Some(2) => "认证中",
+        Some(3) => "等待批准",
+        Some(4) => "已连接",
+        Some(5) => "重连中",
+        _ => "状态未知",
+    };
+    let minutes = seconds(&row["seconds"]).map(|n| format!("{} 分钟", (n / 60.0) as u64));
+    writeln!(
+        out,
+        "连接方式：{}\n状态：{}（{}）\n本次连接时长：{}",
+        engine(&row["engine"]),
+        state,
+        detail(&row["detail"]),
+        minutes.as_deref().unwrap_or(NOT_REPORTED)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "断线保护：{}\n网络已暂停：{}\n启动自动连接：{}",
+        on_off(&row["dropProtection"]),
+        yes_no(&row["networkHeld"]),
+        on_off(&row["autoConnect"])
+    )
+    .unwrap();
+}
+
+fn split(data: &Value, out: &mut String) {
+    let row = &data["split"];
+    writeln!(
+        out,
+        "直连条目：{}\n例外：{}\n分流直连已暂停：{}\n局域网直连：{}",
+        count(&row["entries"]),
+        count(&row["exceptions"]),
+        yes_no(&row["paused"]),
+        on_off(&row["lan"])
+    )
+    .unwrap();
+}
+
+fn proxy(data: &Value, out: &mut String) {
+    let rows = list(&data["proxies"]);
+    let count_kind = |kind| {
+        rows.iter()
+            .filter(|r| r["kind"].as_str() == Some(kind))
+            .count()
+    };
+    let enabled = rows
+        .iter()
+        .filter(|r| r["enabled"].as_bool() == Some(true))
+        .count();
+    let status = &data["splitStatus"];
+    let traffic: HashMap<_, _> = list(&status["proxyHealth"])
+        .iter()
+        .filter_map(|r| Some((r["key"].as_str()?, r)))
+        .collect();
+    let standalone = status["proxyOnly"]
+        .as_bool()
+        .or_else(|| data["proxyOnly"].as_bool())
+        .map_or(UNKNOWN, |active| if active { "是" } else { "否" });
+    writeln!(
+        out,
+        "代理：{} 个（SOCKS5 {}，HTTP {}，Hysteria2 {}），启用 {enabled} 个",
+        rows.len(),
+        count_kind("socks5"),
+        count_kind("http"),
+        count_kind("hysteria2")
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "分流代理已暂停：{}\n只开代理：{standalone}",
+        yes_no(&data["proxiesPaused"])
+    )
+    .unwrap();
+    for (i, row) in rows.iter().enumerate() {
+        let kind = match row["kind"].as_str() {
+            Some("socks5") => "SOCKS5",
+            Some("http") => "HTTP",
+            Some("hysteria2") => "Hysteria2",
+            _ => UNKNOWN,
+        };
+        let observed = row["key"]
+            .as_str()
+            .and_then(|key| traffic.get(key))
+            .copied()
+            .unwrap_or(&Value::Null);
+        let passed = observed["okAt"].as_f64();
+        let failed = observed["failedAt"].as_f64();
+        let health = match (passed, failed, row["health"].as_str()) {
+            (Some(ok), fail, _) if fail.is_none_or(|fail| ok > fail) => "可用",
+            (_, Some(_), Some("fail")) => "不可用",
+            (_, Some(_), _) => "部分可用",
+            (_, _, Some("ok")) => "可用",
+            (_, _, Some("warn")) => "部分可用",
+            (_, _, Some("fail")) => "不可用",
+            _ => UNKNOWN,
+        };
+        writeln!(
+            out,
+            "- 代理 {} · {kind} · {} · {health}",
+            i + 1,
+            on_off(&row["enabled"])
+        )
+        .unwrap();
+    }
+}
+
+fn egress(data: &Value, out: &mut String) {
+    let config = &data["egress"];
+    let status = &data["egressStatus"];
+    let groups = list(&config["groups"]);
+    let states: HashMap<_, _> = list(&status["groups"])
+        .iter()
+        .filter_map(|g| Some((g["id"].as_u64()?, g["state"].as_str()?)))
+        .collect();
+    let enabled = groups
+        .iter()
+        .filter(|g| g["enabled"].as_bool() == Some(true))
+        .count();
+    writeln!(
+        out,
+        "总开关：{}\n正在运行：{}\n规则：{} 条，启用 {enabled} 条",
+        on_off(&config["enabled"]),
+        yes_no(&status["running"]),
+        groups.len()
+    )
+    .unwrap();
+    for (i, group) in groups.iter().enumerate() {
+        let state = match group["id"].as_u64().and_then(|id| states.get(&id)).copied() {
+            Some("ok") => "正常",
+            Some("blocked") => "有拦截",
+            Some("unavailable") => "不可用",
+            _ => UNKNOWN,
+        };
+        writeln!(
+            out,
+            "- 规则 {} · {} · {state}",
+            i + 1,
+            on_off(&group["enabled"])
+        )
+        .unwrap();
+    }
+    let mut records = list(&status["records"])
+        .iter()
+        .filter_map(|block| {
+            if block["started"].as_f64()? <= 0.0 {
+                return None;
+            }
+            Some((timestamp(&block["started"])?, block))
+        })
+        .take(10)
+        .peekable();
+    if records.peek().is_none() {
+        out.push_str("出口保护拦截记录：暂无可用记录\n");
+    } else {
+        out.push_str("出口保护拦截记录（UTC）：\n");
+        for (start, block) in records {
+            let end = block["ended"]
+                .as_f64()
+                .filter(|end| Some(*end) >= block["started"].as_f64())
+                .and_then(|_| timestamp(&block["ended"]));
+            writeln!(
+                out,
+                "- {start} → {}，{} 台服务器出口不对",
+                end.as_deref().unwrap_or("尚未恢复"),
+                list(&block["observed"]).len()
+            )
+            .unwrap();
         }
-        .into(),
-        "detail" => crate::cisco::diagnostic_detail(value).into(),
-        "outcome" => match value {
-            "recovered" => "已恢复",
-            "failed" => "未恢复",
-            "stoppedByUser" => "手动断开",
-            "quit" => "退出 App",
-            "legacy" => "已恢复（旧记录）",
+    }
+}
+
+fn dns(data: &Value, out: &mut String) {
+    let health: HashMap<_, _> = list(&data["splitStatus"]["dnsHealth"])
+        .iter()
+        .filter_map(|h| Some((h["route"].as_str()?, h)))
+        .collect();
+    writeln!(
+        out,
+        "走公司 DNS 的本地规则：{} 条",
+        count(&data["companyDNSRules"])
+    )
+    .unwrap();
+    dns_line(
+        out,
+        "自建连接",
+        &data["tunnelDNS"],
+        health.get("tunnel").copied(),
+    );
+
+    for (i, proxy) in list(&data["proxies"]).iter().enumerate() {
+        let row = proxy["activeIndex"]
+            .as_u64()
+            .and_then(|n| health.get(format!("proxy:{n}").as_str()).copied())
+            .filter(|h| h["proxyKey"].is_null() || h["proxyKey"] == proxy["key"]);
+        dns_line(out, &format!("代理 {}", i + 1), &proxy["dns"], row);
+    }
+    for (i, rule) in list(&data["egress"]["groups"]).iter().enumerate() {
+        let row = rule["id"]
+            .as_u64()
+            .and_then(|id| health.get(format!("egress:{id}").as_str()).copied());
+        dns_line(out, &format!("出口保护规则 {}", i + 1), &rule["dns"], row);
+    }
+}
+
+fn dns_line(out: &mut String, route: &str, config: &Value, health: Option<&Value>) {
+    let (protocol_id, protocol) = match config["doh"].as_bool() {
+        Some(false) => ("plain", "普通 DNS"),
+        Some(true) => ("doh", "DoH"),
+        None => {
+            writeln!(out, "- {route}：使用线路默认 DNS").unwrap();
+            return;
+        }
+    };
+    let fallback = match config["fallback"].as_str() {
+        Some("routeDefault") => "线路默认",
+        Some("tunnel") => "隧道 DNS",
+        Some("custom") => "指定 DNS",
+        Some("off") => "关",
+        _ => UNKNOWN,
+    };
+    write!(
+        out,
+        "- {route}：自定义{protocol}，备用：{}，回落：{fallback}",
+        yes_no(&config["backup"])
+    )
+    .unwrap();
+    if let Some(h) = health.filter(|h| h["protocol"].as_str() == Some(protocol_id)) {
+        let using = match h["using"].as_str() {
+            Some("primary") => "首选",
+            Some("backup") => "备用",
+            _ => UNKNOWN,
+        };
+        let error = match h["lastError"].as_str() {
+            None if h["lastError"].is_null() => "无",
+            Some("timeout") => "超时",
+            Some("certificate") => "证书错误",
+            Some("connectionRefused") => "连接被拒",
+            Some("invalidReply") => "无效应答",
+            Some("serverFailure") => "服务器故障",
+            _ => UNKNOWN,
+        };
+        writeln!(out, "；当前：{using}，近期全失败：{}，最近错误：{error}，首选成功/失败：{}/{}，备用成功/失败：{}/{}，回落：{} 次",
+            yes_no(&h["allFailing"]), count(&h["primaryOk"]), count(&h["primaryFail"]),
+            count(&h["backupOk"]), count(&h["backupFail"]), count(&h["fallbackUsed"])).unwrap();
+    } else {
+        out.push_str("；运行状态未提供\n");
+    }
+}
+
+fn on_demand(data: &Value, out: &mut String) {
+    let row = &data["onDemand"];
+    writeln!(
+        out,
+        "按需连接：{}\n规则：{} 条\n按需连接已暂停：{}",
+        on_off(&row["enabled"]),
+        count(&row["rules"]),
+        yes_no(&row["paused"])
+    )
+    .unwrap();
+}
+
+fn geodata(data: &Value, out: &mut String) {
+    let row = &data["geodata"];
+    // The public release tag is a fourteen-digit UTC timestamp.
+    let tag = row["version"]
+        .as_str()
+        .filter(|tag| {
+            if tag.len() != 14 || !tag.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            ("2000"..="2199").contains(&&tag[..4])
+                && ("01"..="12").contains(&&tag[4..6])
+                && ("01"..="31").contains(&&tag[6..8])
+                && ("00"..="23").contains(&&tag[8..10])
+                && ("00"..="59").contains(&&tag[10..12])
+                && ("00"..="59").contains(&&tag[12..14])
+        })
+        .unwrap_or(NOT_REPORTED);
+    writeln!(
+        out,
+        "网站清单版本：{tag}\n自动更新：{}",
+        on_off(&row["autoUpdate"])
+    )
+    .unwrap();
+}
+
+fn certificate(data: &Value, out: &mut String) {
+    let row = &data["certificate"];
+    let expiry = match (row["selected"].as_bool(), row["daysRemaining"].as_f64()) {
+        (None, _) => "不适用",
+        (Some(false), _) => "未选",
+        (Some(true), Some(days)) if days.abs() > 365_250.0 => UNKNOWN,
+        (Some(true), Some(days)) if days <= 0.0 => "已过期",
+        (Some(true), Some(days)) if days < 7.0 => "少于 7 天",
+        (Some(true), Some(days)) if days <= 30.0 => "7–30 天",
+        (Some(true), Some(_)) => "超过 30 天",
+        _ => UNKNOWN,
+    };
+    writeln!(
+        out,
+        "已选登录证书：{}\n证书有效期：{expiry}",
+        yes_no(&row["selected"])
+    )
+    .unwrap();
+}
+
+fn checkup(data: &Value, out: &mut String) {
+    let Some(rows) = data["checkup"].as_array() else {
+        out.push_str("导出时未体检\n");
+        return;
+    };
+    for row in rows.iter().take(MAX_ROWS) {
+        let id = checkup_id(&row["id"], &row["item"]);
+        let state = match (
+            row["warning"].as_bool(),
+            row["informational"].as_bool(),
+            row["passed"].as_bool(),
+        ) {
+            (Some(true), _, _) => "留意",
+            (_, Some(true), _) => "信息",
+            (_, _, Some(true)) => "通过",
+            (_, _, Some(false)) => "失败",
+            _ => "无结果",
+        };
+        writeln!(out, "- {id}：{state}").unwrap();
+    }
+    if rows.is_empty() {
+        out.push_str("本次体检没有可用结果\n");
+    }
+}
+
+fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
+    const IDS: &[&str] = &[
+        "connection.tunnel",
+        "connection.default_route",
+        "connection.bound_route",
+        "connection.gateway",
+        "connection.local",
+        "protection.rules",
+        "protection.pf",
+        "protection.anchor",
+        "protection.states",
+        "protection.ipv6",
+        "protection.peer_tunnels",
+        "split.direct_table",
+        "split.direct_routes",
+        "proxy.anchor",
+        "proxy.health",
+        "egress.state",
+        "dns.custom",
+        "dns.company",
+        "dns.cisco",
+        "dns.forwarder",
+        "probe.control",
+        "probe.dns",
+        "probe.physical",
+        "probe.ipv6",
+        "probe.local_dns",
+        "probe.unavailable",
+        "helper.version",
+        "certificate.expiry",
+        "geodata.version",
+        "connection.neighbors",
+        "connection.lan",
+        "checkup.service",
+    ];
+    if let Some(id) = id.as_str() {
+        return IDS
+            .iter()
+            .copied()
+            .find(|known| *known == id)
+            .unwrap_or("unknown");
+    }
+    // Older services supply only an item label. Match complete fixed labels
+    // from both connection modes without returning the label itself.
+    match legacy_item.as_str() {
+        Some("当前 VPN 路径") => "connection.tunnel",
+        Some("默认路由指向隧道" | "默认路由指向当前隧道") => {
+            "connection.default_route"
+        }
+        Some("绑定 VPN 网卡的 UDP/TCP 路径") => "connection.bound_route",
+        Some("pf 锚点已装载" | "当前拦截规则与调用链" | "断线保护规则调用链已确认") => {
+            "protection.anchor"
+        }
+        Some("pf 已开启") => "protection.pf",
+        Some("网关经物理口直连" | "网关经当前物理口直连") => "connection.gateway",
+        Some("隧道 DNS 已生效") => "dns.cisco",
+        Some("公司 DNS 配置与绑定路径") => "dns.company",
+        Some("已有防火墙状态不影响外部拦截") => "protection.states",
+        Some("实际防火墙配置与当前策略一致" | "断线保护") => "protection.rules",
+        Some("物理公网 IPv6 受保护") => "protection.ipv6",
+        Some("其他 VPN 隧道兼容") => "protection.peer_tunnels",
+        Some("实际直连放行名单一致") => "split.direct_table",
+        Some("实际直连路由与当前网关一致") => "split.direct_routes",
+        Some("主动探测") => "probe.unavailable",
+        Some("主动探测：普通程序经 VPN 上网") => "probe.control",
+        Some("主动探测：DNS 不能绕过本机转发器") => "probe.dns",
+        Some("主动探测：物理网卡不能直连外网") => "probe.physical",
+        Some("主动探测：IPv6 外网" | "主动探测：IPv6 外网被拦") => "probe.ipv6",
+        Some("主动探测：本地 DNS") => "probe.local_dns",
+        _ => "unknown",
+    }
+}
+
+fn drops(data: &Value, out: &mut String) {
+    let history = list(&data["drops"]);
+    let history = &history[history.len().saturating_sub(10)..];
+    writeln!(out, "掉线记录（UTC）：{} 次", history.len()).unwrap();
+    for drop in history {
+        let outcome = match drop["outcome"].as_str() {
+            Some("recovered") => "已恢复",
+            Some("failed") => "未恢复",
+            Some("stoppedByUser") => "手动断开",
+            Some("quit") => "退出 App",
+            None if drop["outcome"].is_null() => "已恢复（旧记录）",
             _ => "结果未知",
+        };
+        writeln!(
+            out,
+            "- {} → {}：{outcome}，{}，连接重试 {} 轮，等待登录确认 {} 次；原因：{}{}{}{}",
+            timestamp(&drop["start"]).as_deref().unwrap_or(UNKNOWN),
+            timestamp(&drop["end"]).as_deref().unwrap_or(UNKNOWN),
+            engine(&drop["engine"]),
+            count(&drop["retries"]),
+            count(&drop["approvals"]),
+            detail(&drop["reason"]),
+            seconds(&drop["downSeconds"])
+                .map(|n| format!("；实际掉线 {n} 秒"))
+                .unwrap_or_default(),
+            drop["sleep"]
+                .as_bool()
+                .map(|sleep| if sleep {
+                    "；睡眠记录 true"
+                } else {
+                    "；睡眠记录 false"
+                })
+                .unwrap_or_default(),
+            drop["sleepDrops"]
+                .as_u64()
+                .filter(|n| drop["sleep"].as_bool() == Some(true) && (1..=MAX_COUNT).contains(n))
+                .map(|n| format!("；睡眠期间断开 {n} 次"))
+                .unwrap_or_default(),
+        )
+        .unwrap();
+    }
+    out.push_str("Cisco 引擎时间线：\n");
+    out.push_str(&crate::cisco::diagnostic_timeline(
+        data["timeline"].as_str().unwrap_or(""),
+    ));
+}
+
+fn list(value: &Value) -> &[Value] {
+    value
+        .as_array()
+        .map_or(&[], |rows| &rows[..rows.len().min(MAX_ROWS)])
+}
+
+fn yes_no(value: &Value) -> &'static str {
+    value
+        .as_bool()
+        .map_or(UNKNOWN, |on| if on { "是" } else { "否" })
+}
+
+fn on_off(value: &Value) -> &'static str {
+    value
+        .as_bool()
+        .map_or(UNKNOWN, |on| if on { "开" } else { "关" })
+}
+
+fn count(value: &Value) -> String {
+    value
+        .as_u64()
+        .filter(|&n| n <= MAX_COUNT)
+        .map_or_else(|| UNKNOWN.into(), |n| n.to_string())
+}
+
+fn version(value: &Value) -> String {
+    let parsed = value.as_str().filter(|s| s.len() <= 20).and_then(|s| {
+        let mut parts = s.split('.');
+        let mut numbers = [0u16; 3];
+        for number in &mut numbers {
+            let field = parts.next()?;
+            if !field.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            *number = field.parse().ok()?;
         }
-        .into(),
-        "engine" => match value {
-            "cisco" => "经 Cisco",
-            "own" => "自建连接",
-            "" => "未记录连接方式",
-            _ => "连接方式未知",
-        }
-        .into(),
-        "rule" => match value {
-            "app" => "应用",
-            "domain" => "域名",
-            "network" => "网络",
-            _ => "规则类型未知",
-        }
-        .into(),
-        "version" => version(value).unwrap_or_else(|| "未提供".into()),
-        "timeline" => crate::cisco::diagnostic_timeline(value),
-        "durationSeconds" => duration(value).unwrap_or_default(),
-        "isSleepRecord" => match value {
-            "true" => "睡眠记录 true",
-            "false" => "睡眠记录 false",
-            _ => "",
-        }
-        .into(),
-        "sleepDropCount" => sleep_drop_count(value).unwrap_or_default(),
-        _ => "已省略".into(),
+        parts.next().is_none().then_some(numbers)
+    });
+    parsed.map_or_else(
+        || NOT_REPORTED.into(),
+        |[major, minor, patch]| format!("{major}.{minor}.{patch}"),
+    )
+}
+
+fn engine(value: &Value) -> &'static str {
+    match value.as_str() {
+        Some("cisco") => "经 Cisco",
+        Some("own") => "自建连接",
+        None if value.is_null() => "未记录连接方式",
+        _ => "连接方式未知",
     }
 }
 
-// Export limits, not control policy: retain subsecond downtime and up to ten
-// Julian years / one million folded drops. Invalid metadata is omitted.
-fn duration(value: &str) -> Option<String> {
-    if value.len() > 64 {
-        return None;
+fn detail(value: &Value) -> &'static str {
+    match value.as_str() {
+        Some("等待网络恢复") => "等待网络恢复",
+        other => crate::cisco::diagnostic_detail(other.unwrap_or("")),
     }
-    let seconds = value.parse::<f64>().ok()?;
-    if !seconds.is_finite() || !(0.0..=315_576_000.0).contains(&seconds) {
-        return None;
-    }
-    let seconds = if seconds == 0.0 { 0.0 } else { seconds };
-    Some(format!("实际掉线 {seconds} 秒"))
 }
 
-fn sleep_drop_count(value: &str) -> Option<String> {
-    if value.len() > 16 {
-        return None;
-    }
-    let count = value.parse::<u32>().ok()?;
-    (1..=1_000_000)
-        .contains(&count)
-        .then(|| format!("睡眠期间断开 {count} 次"))
+fn seconds(value: &Value) -> Option<f64> {
+    let seconds = value.as_f64()?;
+    (0.0..=MAX_SECONDS)
+        .contains(&seconds)
+        .then_some(if seconds == 0.0 { 0.0 } else { seconds })
 }
 
-fn version(value: &str) -> Option<String> {
-    if value.len() > 20 {
+fn timestamp(value: &Value) -> Option<String> {
+    let seconds = value.as_f64()?;
+    // Bound real record times to dates representable with a four-digit year.
+    if !(-2_208_988_800.0..253_402_300_800.0).contains(&seconds) {
         return None;
     }
-    let fields: Vec<_> = value.split('.').collect();
-    if fields.len() != 3 {
+    let timestamp = seconds.floor() as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // gmtime_r writes to our own struct and performs no timezone lookup.
+    if unsafe { libc::gmtime_r(&timestamp, tm.as_mut_ptr()) }.is_null() {
         return None;
     }
-    let mut numbers = Vec::new();
-    for field in fields {
-        if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        numbers.push(field.parse::<u16>().ok()?);
-    }
-    Some(format!("{}.{}.{}", numbers[0], numbers[1], numbers[2]))
+    let tm = unsafe { tm.assume_init() };
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
     #[test]
-    fn unknown_fields_cannot_echo_arbitrary_payloads() {
-        let raw = "RAW_CANARY_7 USER_CANARY_7 203.0.113.73 backup-canary.example GROUP_CANARY_7 hysteria2://SECRET_AUTH@203.0.113.10:443/?obfs-password=SECRET_OBFS hy2://SECRET2@proxy.example.com";
-        for kind in [
-            "state",
-            "detail",
-            "outcome",
-            "engine",
-            "rule",
-            "version",
-            "timeline",
-            "unknown",
-            "durationSeconds",
-            "isSleepRecord",
-            "sleepDropCount",
-        ] {
-            let text = classify(kind, raw);
-            for token in raw.split_whitespace() {
-                assert!(!text.contains(token), "{kind}");
-            }
+    fn malformed_inputs_never_produce_a_report() {
+        for invalid in ["", "null", "[]", "{bad", &" ".repeat(MAX_INPUT_BYTES + 1)] {
+            assert!(report(invalid).is_none());
         }
+        let empty = report("{}").unwrap();
+        for section in SECTIONS {
+            assert!(empty.contains(&format!("[{}]", section.id)));
+        }
+        assert!(empty.contains("导出时未体检"));
     }
+
     #[test]
-    fn history_metadata_is_bounded_and_rebuilt_without_rounding_to_minutes() {
-        for (raw, expected) in [
-            ("7.0", "7"),
-            ("9e2", "900"),
-            ("0.375", "0.375"),
-            ("-0", "0"),
-            ("315576000", "315576000"),
+    fn numeric_metadata_is_bounded_and_canonical() {
+        assert_eq!(version(&json!("000.02.007")), "0.2.7");
+        for raw in [
+            "203.0.113.73",
+            "7.0.1-RAW_CANARY",
+            "+1.2.3",
+            "65536.1.2",
+            "1.2.",
         ] {
-            assert_eq!(
-                classify("durationSeconds", raw),
-                format!("实际掉线 {expected} 秒")
+            assert_eq!(version(&json!(raw)), NOT_REPORTED);
+        }
+        for raw in [json!("900"), json!(-1), json!(315_576_001), Value::Null] {
+            assert_eq!(seconds(&raw), None);
+        }
+        assert_eq!(seconds(&json!(0.375)), Some(0.375));
+        assert_eq!(seconds(&json!(MAX_SECONDS)), Some(MAX_SECONDS));
+        assert_eq!(count(&json!(MAX_COUNT + 1)), UNKNOWN);
+        assert_eq!(count(&json!("7 RAW_CANARY")), UNKNOWN);
+        assert_eq!(timestamp(&json!(0)).unwrap(), "1970-01-01 00:00");
+        assert_eq!(timestamp(&json!(253_402_300_800_i64)), None);
+        let text = report(&json!({"connection": {"seconds": 119.99}}).to_string()).unwrap();
+        assert!(text.contains("本次连接时长：1 分钟"));
+    }
+
+    #[test]
+    fn certificate_validity_buckets_include_boundary_days() {
+        for (selected, days, expected) in [
+            (false, 0.0, "未选"),
+            (true, -0.5, "已过期"),
+            (true, 0.0, "已过期"),
+            (true, 0.01, "少于 7 天"),
+            (true, 6.99, "少于 7 天"),
+            (true, 7.0, "7–30 天"),
+            (true, 30.0, "7–30 天"),
+            (true, 30.01, "超过 30 天"),
+        ] {
+            let mut text = String::new();
+            certificate(
+                &json!({"certificate": {"selected": selected, "daysRemaining": days}}),
+                &mut text,
             );
-        }
-        assert_eq!(classify("sleepDropCount", "0003"), "睡眠期间断开 3 次");
-        assert_eq!(
-            classify("sleepDropCount", "1000000"),
-            "睡眠期间断开 1000000 次"
-        );
-        assert_eq!(classify("isSleepRecord", "true"), "睡眠记录 true");
-        assert_eq!(classify("isSleepRecord", "false"), "睡眠记录 false");
-    }
-    #[test]
-    fn invalid_history_metadata_is_omitted() {
-        for raw in [
-            "NaN",
-            "inf",
-            "-inf",
-            "-1",
-            "315576001",
-            "1e999",
-            "7 RAW_CANARY_7",
-            "",
-            &"0".repeat(65),
-        ] {
-            assert_eq!(classify("durationSeconds", raw), "", "{raw}");
-        }
-        for raw in [
-            "0",
-            "-1",
-            "1000001",
-            "4294967296",
-            "1.5",
-            "3 RAW_CANARY_7",
-            "",
-            &"0".repeat(17),
-        ] {
-            assert_eq!(classify("sleepDropCount", raw), "", "{raw}");
-        }
-        for raw in ["True", "1", "true RAW_CANARY_7", ""] {
-            assert_eq!(classify("isSleepRecord", raw), "");
+            assert!(text.contains(expected), "{text}");
         }
     }
+
     #[test]
-    fn error_categories_reuse_the_cisco_whitelist_without_raw_text() {
-        assert_eq!(
-            classify("detail", "Login error: USER_CANARY_7"),
-            "登录被拒绝"
-        );
-        assert_eq!(
-            classify(
-                "detail",
-                "no response from backup-canary.example 203.0.113.73"
-            ),
-            "未收到应答或连接超时"
-        );
-        assert_eq!(classify("detail", ">> error: session suspended longer than the allotted time limit requires re-authentication USER_CANARY_7"), "会话挂起超时，需重新认证");
-        assert_eq!(classify("version", "000.02.007"), "0.2.7");
-        assert_eq!(classify("version", "203.0.113.73"), "未提供");
+    fn dns_uses_fixed_labels_and_does_not_mix_proxy_revisions() {
+        let mut data = json!({
+            "proxies": [{"key": "saved", "activeIndex": 0, "dns": {"doh": true, "backup": true, "fallback": "custom"}}],
+            "splitStatus": {"dnsHealth": [{
+                "route": "proxy:0", "proxyKey": "old", "protocol": "doh", "using": "backup",
+                "allFailing": true, "lastError": "certificate", "primaryOk": 0, "primaryFail": 2,
+                "backupOk": 0, "backupFail": 1, "fallbackUsed": 7
+            }]}
+        });
+        let mut text = String::new();
+        dns(&data, &mut text);
+        assert!(text.contains("自定义DoH，备用：是，回落：指定 DNS；运行状态未提供"));
+        data["splitStatus"]["dnsHealth"][0]["proxyKey"] = json!("saved");
+        for (error, label) in [
+            (Value::Null, "无"),
+            (json!("timeout"), "超时"),
+            (json!("certificate"), "证书错误"),
+            (json!("connectionRefused"), "连接被拒"),
+            (json!("invalidReply"), "无效应答"),
+            (json!("serverFailure"), "服务器故障"),
+            (json!("RAW_CANARY"), "未知"),
+        ] {
+            data["splitStatus"]["dnsHealth"][0]["lastError"] = error;
+            text.clear();
+            dns(&data, &mut text);
+            assert!(text.contains(&format!("当前：备用，近期全失败：是，最近错误：{label}")));
+            assert!(text.contains("首选成功/失败：0/2，备用成功/失败：0/1，回落：7 次"));
+            assert!(!text.contains("RAW_CANARY"));
+        }
+    }
+
+    #[test]
+    fn checkup_exports_supported_ids_and_verdicts_only() {
+        let data = json!({"checkup": [
+            {"id":"dns.custom","passed":true,"detail":"CHECK_CANARY"},
+            {"id":"dns.custom","passed":true,"warning":true},
+            {"id":"egress.state","passed":false,"informational":true},
+            {"id":"proxy.health","passed":false},
+            {"id":"dns.UNKNOWN_CANARY","item":"pf 已开启","passed":true},
+            {"item":"默认路由指向隧道","passed":true},
+        ]});
+        let mut text = String::new();
+        checkup(&data, &mut text);
+        assert_eq!(text, "- dns.custom：通过\n- dns.custom：留意\n- egress.state：信息\n- proxy.health：失败\n- unknown：通过\n- connection.default_route：通过\n");
+    }
+
+    #[test]
+    fn egress_shows_only_the_recent_ten_timestamped_records() {
+        let records: Vec<_> = (1..=12).rev().map(|minute| json!({
+            "started": 60 * minute, "ended": 30, "observed": [{"host": "BLOCK_CANARY.example"}]
+        })).collect();
+        let mut text = String::new();
+        egress(&json!({"egressStatus": {"records": records}}), &mut text);
+        assert_eq!(text.matches("尚未恢复，1 台服务器出口不对").count(), 10);
+        assert!(text.contains("00:12"));
+        assert!(!text.contains("00:02"));
+        assert!(!text.contains("BLOCK_CANARY"));
     }
 }

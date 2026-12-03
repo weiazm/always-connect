@@ -1357,15 +1357,19 @@ pub extern "C" fn ac_cisco_timeline(e: *const cisco::Engine) -> *mut c_char {
     CString::new(text).unwrap().into_raw()
 }
 
-/// Export-only classification; unknown fields are omitted, never echoed.
+/// Report from an export snapshot. Returns null for invalid input.
 /// The caller frees the returned UTF-8 string with ac_string_free.
 #[no_mangle]
-pub extern "C" fn ac_diagnostics_classify(kind: *const c_char, value: *const c_char) -> *mut c_char {
-    let text = crate::diagnostics::classify(
-        &c_str(kind).unwrap_or_default(),
-        &c_str(value).unwrap_or_default(),
-    );
-    CString::new(text).unwrap().into_raw()
+pub extern "C" fn ac_diagnostics_report(json: *const c_char) -> *mut c_char {
+    if json.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { CStr::from_ptr(json) }
+        .to_str()
+        .ok()
+        .and_then(crate::diagnostics::report)
+        .and_then(|text| CString::new(text).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 /// Runs the Cisco CLI once (`args` newline-separated); the output (free
