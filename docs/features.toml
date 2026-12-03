@@ -1,5 +1,5 @@
 # 每个 [[feature]] 登记设置、面板、体检、诊断包、配置分享和卸载。
-# checkup / diagnostics_bundle 使用 Rust 的固定 id（多项可写数组），其余面写实现入口或分享键。
+# checkup / diagnostics_bundle 使用实现中的固定 id（多项可写数组），其余面写实现入口或分享键。
 # none: 写不适用的原因。todo: 标出本轮补齐工作的工作包及缺口。
 # design 使用 DESIGN.md 的节号。mac_proof 使用实测清单编号或 none: 理由。
 # settings_fields 的值写分享目的地、none: 理由或 todo: 工作包与缺口。
@@ -65,7 +65,7 @@ title = "局域网直连"
 design = ["40"]
 settings = "分流 / 局域网"
 panel = "直连流量与连接详情"
-checkup = "todo: 工作包 5 接上 connection.local"
+checkup = "todo: 工作包 5 接上 connection.lan"
 diagnostics_bundle = "todo: 工作包 4 补局域网直连开关"
 share = "general.auto_lan"
 uninstall = "恢复网络并清除本项目的局域网直连设置"
@@ -78,7 +78,7 @@ title = "分流代理（SOCKS5 / HTTP / Hysteria2）"
 design = ["69", "70", "72", "74"]
 settings = "分流 / 分流代理"
 panel = "代理开关、健康汇总和只开代理状态"
-checkup = "todo: 工作包 5 接上 proxy.anchor、proxy.health 与只开代理体检"
+checkup = "todo: 工作包 5 接上 proxy.anchor、proxy.health、connection.local 与只开代理体检"
 diagnostics_bundle = "todo: 工作包 4 补代理数量、类型和健康摘要"
 share = "proxy"
 uninstall = "停止受管代理，清除代理和 DNS 接管状态及本项目的钥匙串项"
@@ -312,7 +312,7 @@ title = "体检与诊断包"
 design = ["63", "64.4", "64.5", "74"]
 settings = "诊断页体检、诊断包与历史"
 panel = "none: 面板显示当前状态，体检和导出入口在诊断页"
-checkup = "todo: 工作包 5 统一 Cisco、自建和只开代理三种模式"
+checkup = "todo: 工作包 5 统一 Cisco、自建和只开代理三种模式，登记 connection.neighbors"
 diagnostics_bundle = "todo: 工作包 4 按段输出脱敏状态与已有体检结果"
 share = "none: 诊断结果是当前机器的运行数据"
 uninstall = "卸载清除 App 保存的诊断历史，手动导出到其他位置的文件由使用者管理"

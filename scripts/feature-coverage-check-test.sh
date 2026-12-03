@@ -62,6 +62,7 @@ files = {
     "Sources/App/ProfileStore.swift": settings,
     "Sources/Shared/Models.swift": "struct Profile: Codable {}\n",
     "Sources/App/ProxyRoutes.swift": "struct ProxyRoute: Codable {}\n",
+    "Sources/App/SettingsPages.swift": 'let row = LeakCheckItem(id: "connection.neighbors")\n',
     "Sources/Shared/EgressProtection.swift": '''\
 struct EgressProtection: Codable { struct Group: Codable { var enabled = false } }
 struct TunnelDNSSettings: Codable {}
@@ -69,11 +70,16 @@ struct DNSOverride: Codable { struct Fallback: Codable {} }
 ''',
     "core/src/network_check.rs": '''\
 Item { id: "fixture.check" }
+let trimmed = value.trim_matches('"');
+Item::new("connection.lan", "Fixture")
 // Item { id: "commented.check" }
 let sample = "Item { id: \\"example.check\\" }";
 let raw = r#"Item { id: "raw.check" }"#;
 ''',
-    "core/src/leak_probe.rs": 'Item { id: "fixture.probe" }\n',
+    "core/src/leak_probe.rs": '''\
+row("fixture.probe", "Fixture");
+verdict(&mut out, reference, protection, "probe.dns", "Fixture");
+''',
     "core/src/diagnostics.rs": 'Section { id: "fixture.bundle" }\n',
     "scripts/example-test.sh": "",
 }
@@ -107,14 +113,17 @@ verify("valid registry, including nested model and stored property observer")
 edit("missing surface", "fixture.panel: expected", 'panel = "none: Uses the settings page"\n', "")
 edit("none without a reason", "fixture.panel: none: requires a reason", "none: Uses the settings page", "none:  ")
 edit("todo without a reason", "fixture.share: todo: requires a reason", "todo: Work package 1 adds sharing", "todo:")
-edit("commented checkup id", "fixture.checkup: unknown Rust id commented.check", "fixture.check", "commented.check")
-edit("checkup id inside a string", "fixture.checkup: unknown Rust id example.check", "fixture.check", "example.check")
-edit("checkup id inside a raw string", "fixture.checkup: unknown Rust id raw.check", "fixture.check", "raw.check")
+edit("commented checkup id", "fixture.checkup: unknown id commented.check", "fixture.check", "commented.check")
+edit("checkup id inside a string", "fixture.checkup: unknown id example.check", "fixture.check", "example.check")
+edit("checkup id inside a raw string", "fixture.checkup: unknown id raw.check", "fixture.check", "raw.check")
 edit("real active probe id", None, "fixture.check", "fixture.probe")
+edit("probe verdict id", None, "fixture.check", "probe.dns")
+edit("Rust constructor checkup id", None, "fixture.check", "connection.lan")
+edit("Swift checkup id", None, "fixture.check", "connection.neighbors")
 edit("several checkup ids", None, 'checkup = "fixture.check"', 'checkup = ["fixture.check", "fixture.probe"]')
-edit("unknown id in a list", "fixture.checkup: unknown Rust id fixture.bundle",
+edit("unknown id in a list", "fixture.checkup: unknown id fixture.bundle",
      'checkup = "fixture.check"', 'checkup = ["fixture.check", "fixture.bundle"]')
-edit("unknown diagnostic section", "fixture.diagnostics_bundle: unknown Rust id fixture.check", "fixture.bundle", "fixture.check")
+edit("unknown diagnostic section", "fixture.diagnostics_bundle: unknown id fixture.check", "fixture.bundle", "fixture.check")
 edit("unknown test file", "test file not found", "example-test.sh", "missing-test.sh")
 edit("unlisted Mac proof", "fixture.mac_proof: expected a checklist id", '"L1"', '"L999"')
 edit("empty Mac proof exemption", "fixture.mac_proof: none: requires a reason", '"L1"', '"none:"')

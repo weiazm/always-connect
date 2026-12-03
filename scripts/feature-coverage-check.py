@@ -21,10 +21,6 @@ SETTINGS_MODELS = {
     "DNSOverride": "Sources/Shared/EgressProtection.swift",
     "DNSOverride.Fallback": "Sources/Shared/EgressProtection.swift",
 }
-RUST_SOURCES = {
-    "checkup": ("core/src/network_check.rs", "core/src/leak_probe.rs"),
-    "diagnostics_bundle": ("core/src/diagnostics.rs",),
-}
 IDENTIFIER = r"[a-z][a-z0-9_.-]*"
 SWIFT_TEXT = re.compile(r'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\\n])*"', re.S)
 SWIFT_PROPERTY = re.compile(
@@ -95,14 +91,18 @@ def chapter_number(number):
     return total + digit
 
 
-def rust_ids(source):
+def code_ids(source, *prefixes):
     # Inspect tokens in code, not examples in comments or inside strings.
-    lexemes = re.finditer(r'//[^\n]*|/\*.*?\*/|r(?P<hash>#+)".*?"(?P=hash)|"(?:\\.|[^"\\])*"|\w+|\S',
-                          source, re.S)
+    lexemes = re.finditer(
+        r'//[^\n]*|/\*.*?\*/|r(?P<hash>#+)".*?"(?P=hash)'
+        r"|'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'"
+        r'|"(?:\\.|[^"\\])*"|\w+|\S', source, re.S,
+    )
     tokens = [token.group() for token in lexemes if not token.group().startswith(("//", "/*"))]
     return {
-        value[1:-1] for key, colon, value in zip(tokens, tokens[1:], tokens[2:])
-        if key == "id" and colon == ":" and re.fullmatch(rf'"{IDENTIFIER}"', value)
+        value[1:-1] for index, value in enumerate(tokens)
+        if re.fullmatch(rf'"{IDENTIFIER}"', value)
+        and any(tokens[max(0, index - len(prefix)):index] == prefix for prefix in prefixes)
     }
 
 
@@ -147,9 +147,16 @@ class RegistryCheck:
             r"^(?:[ \t]*[-*] \[[xX ]\] |#{2,6}[ \t]+)([A-Z]+\d+)\b",
             self.read("docs/mac-proof-checklist.md"), re.M,
         ))
+        field = ["id", ":"]
+        item = ["Item", ":", ":", "new", "("]
         ids_by_surface = {
-            surface: set().union(*(rust_ids(self.read(path)) for path in sources))
-            for surface, sources in RUST_SOURCES.items()
+            "checkup": (
+                code_ids(self.read("core/src/network_check.rs"), field, item)
+                | code_ids(self.read("core/src/leak_probe.rs"), field, item, ["row", "("],
+                           ["verdict", "(", "&", "mut", "out", ",", "reference", ",", "protection", ","])
+                | code_ids(self.read("Sources/App/SettingsPages.swift"), ["LeakCheckItem", "(", "id", ":"])
+            ),
+            "diagnostics_bundle": code_ids(self.read("core/src/diagnostics.rs"), field),
         }
         feature_ids = set()
         references = set()
@@ -174,7 +181,7 @@ class RegistryCheck:
                 for entry in entries:
                     reference = self.reason_or_reference(label, entry)
                     if reference and surface in ids_by_surface and reference not in ids_by_surface[surface]:
-                        self.errors.append(f"{label}: unknown Rust id {reference}")
+                        self.errors.append(f"{label}: unknown id {reference}")
             for path in self.check_list(feature, "tests"):
                 test = Path(path)
                 if test.is_absolute() or ".." in test.parts or not (self.root / test).is_file():
