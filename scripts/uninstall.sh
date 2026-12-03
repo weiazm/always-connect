@@ -213,7 +213,7 @@ remove "$R/Library/Logs/AlwaysConnect"
 if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then
     L="$USER_HOME/Library"
     remove "$L/Logs/AlwaysConnect"
-    remove "$L/Application Support/AlwaysConnect"  # incl. site lists (§66.30) and control socket (§89.1)
+    remove "$L/Application Support/AlwaysConnect"  # incl. site lists, control socket and private test snapshots (§89.5)
     remove "$L/Caches/$BUNDLE_ID"
     remove "$L/HTTPStorages/$BUNDLE_ID"
     remove "$L/HTTPStorages/$BUNDLE_ID.binarycookies"

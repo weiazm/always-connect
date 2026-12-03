@@ -21,6 +21,7 @@ pub mod ffi;
 pub mod kill_switch;
 pub mod leak_probe;
 pub mod login_cache;
+pub(crate) const MAX_NETWORK_FALLBACK_LEASE_SECONDS: i64 = 24 * 60 * 60;
 #[cfg(any(target_os = "macos", test))]
 mod network_fallback;
 pub mod network_guard;

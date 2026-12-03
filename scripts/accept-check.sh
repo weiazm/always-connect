@@ -9,6 +9,7 @@
 #
 # Default direct names suit a list with geoip:cn and geosite:google.
 set -uo pipefail
+AC=$(cd "$(dirname "$0")" && pwd)/alwaysconnect
 if [ $# -gt 0 ]; then DIRECT=("$@"); else DIRECT=(www.baidu.com www.google.com); fi
 TUNNEL=(www.wikipedia.org)
 mask() { sed -E 's/([0-9]+\.[0-9]+)\.[0-9]+\.[0-9]+/\1.x.x/g'; }
@@ -17,7 +18,10 @@ PASS=0; FAIL=0
 check() { if [ "$2" = yes ]; then echo "PASS $1"; PASS=$((PASS + 1)); else echo "FAIL $1"; FAIL=$((FAIL + 1)); fi; }
 
 echo "== session"
-check "own connection running" "$(pgrep -f alwaysconnect-vpnc.sh >/dev/null && echo yes || echo no)"
+status=$("$AC" status --json) || exit $?
+engine=$(/usr/bin/plutil -extract connection.engine raw - <<<"$status") || exit 1
+state=$(/usr/bin/plutil -extract connection.state raw - <<<"$status") || exit 1
+check "own connection running ($state)" "$([ "$engine" = own ] && [ "$state" = connected ] && echo yes || echo no)"
 DEF=$(ifc default)
 check "default route into the tunnel ($DEF)" "$([[ $DEF == utun* ]] && echo yes || echo no)"
 FIRST=$(scutil --dns | awk '/^resolver #1/{p=1} p && /nameserver\[0\]/{print $3; exit}')

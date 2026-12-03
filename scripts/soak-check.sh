@@ -7,6 +7,7 @@
 #
 #   scripts/soak-check.sh [minutes-between-samples, default 1]
 set -uo pipefail
+AC=$(cd "$(dirname "$0")" && pwd)/alwaysconnect
 EVERY=$(( ${1:-1} * 60 ))
 OUT=${SOAK_LOG:-/tmp/ac-soak.log}
 proc() { # pattern -> "rssMB/cpu%" or "-"
@@ -15,11 +16,17 @@ proc() { # pattern -> "rssMB/cpu%" or "-"
     [ -n "$pid" ] || { echo "-"; return; }
     ps -o rss=,%cpu= -p "$pid" | awk '{ printf "%.0fMB/%s%%", $1 / 1024, $2 }'
 }
-echo "time                 web(code,s)        default  app         service     openconnect" | tee -a "$OUT"
+echo "time                 connection         web(code,s)        default  app         service     openconnect" | tee -a "$OUT"
 while true; do
+    connection=unavailable
+    if status=$("$AC" status --json) &&
+       engine=$(/usr/bin/plutil -extract connection.engine raw - <<<"$status") &&
+       state=$(/usr/bin/plutil -extract connection.state raw - <<<"$status"); then
+        connection=$engine/$state
+    fi
     web=$(curl -s -m 10 -o /dev/null -w '%{http_code},%{time_total}' https://www.wikipedia.org/ || echo "000,-")
     def=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
-    printf '%s  %-18s %-8s %-11s %-11s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$web" "${def:--}" \
+    printf '%s  %-18s %-18s %-8s %-11s %-11s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$connection" "$web" "${def:--}" \
         "$(proc 'MacOS/AlwaysConnect')" "$(proc 'alwaysconnect.app.helper')" "$(proc 'bin/openconnect')" | tee -a "$OUT"
     sleep "$EVERY"
 done

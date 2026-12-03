@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ActionDispatcher.exportSnapshot(path: path)
         }
         let control = ControlServer(snapshot: ControlStatus.snapshot, observe: ControlStatus.observe,
+                                    runFallback: ControlStatus.runFallback,
                                     read: ControlStatus.perform)
         if control.start() { controlServer = control }
         panelController = PanelController(manager: HelperClient.shared)

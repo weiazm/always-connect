@@ -20,6 +20,8 @@ scripts/feature-coverage-check-test.sh  # 功能注册表与反例（Python 3.11
 scripts/relay-test.sh               # 自建连接的证书转接（测试证书 + 要求客户端证书的模拟网关）
 cd core && cargo test               # Rust 核心
 scripts/drop-test.sh                # 真实断线测：需已连 VPN、App 在跑、用户手机批准一次
+scripts/alwaysconnect status --json # 读正在运行的已签名 App 的连接状态
+scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜底，测试后回滚设置和核对外网
 ```
 
 - CI 两路（.github/workflows/ci.yml）：Linux（Rust + 本地 ocserv 认证）与 macOS

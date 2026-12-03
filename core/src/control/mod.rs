@@ -1,5 +1,6 @@
 //! The action table is the source for argv, wire validation, and help.
 mod read_actions;
+mod run;
 #[cfg(target_os = "macos")]
 mod socket;
 mod write_actions;
@@ -114,6 +115,9 @@ impl Action {
     }
 
     fn usage(&self) -> String {
+        if self.id == RUN.id {
+            return run::USAGE.into();
+        }
         self.cli
             .iter()
             .map(|s| (*s).to_owned())
@@ -146,12 +150,45 @@ impl Action {
         {
             return Err(Error::usage("等待时间须为 0 到 86400 秒"));
         }
+        if self.id == RUN.id {
+            match args.get("operation").and_then(Value::as_str) {
+                Some("arm")
+                    if args
+                        .get("deadline")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n > 0) => {}
+                Some("disarm") if !args.contains_key("deadline") => {}
+                _ => return Err(Error::usage("无效的断网兜底请求")),
+            }
+        }
         Ok(())
     }
 }
 
+const RUN: Action = Action {
+    id: "run",
+    cli: &["run"],
+    args: &[
+        Arg {
+            name: "operation",
+            kind: "enum",
+            required: true,
+            flag: None,
+            values: &["arm", "disarm"],
+        },
+        Arg::positional("deadline", "int", false),
+    ],
+    kind: "write",
+    human: "none",
+    feature: "cli-control",
+    summary: "运行测试并恢复设置与网络",
+};
+
 fn actions() -> impl Iterator<Item = &'static Action> {
-    read_actions::ACTIONS.iter().chain(write_actions::ACTIONS)
+    read_actions::ACTIONS
+        .iter()
+        .chain(write_actions::ACTIONS)
+        .chain(std::iter::once(&RUN))
 }
 
 #[derive(Debug, Serialize)]
@@ -187,14 +224,15 @@ struct Request {
 fn parse_argv(argv: &[String]) -> Result<Request, Error> {
     let action = actions()
         .filter(|action| {
-            argv.first().is_some_and(|word| word == action.id)
-                || argv.starts_with(
-                    &action
-                        .cli
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect::<Vec<_>>(),
-                )
+            action.id != RUN.id
+                && (argv.first().is_some_and(|word| word == action.id)
+                    || argv.starts_with(
+                        &action
+                            .cli
+                            .iter()
+                            .map(|s| (*s).to_owned())
+                            .collect::<Vec<_>>(),
+                    ))
         })
         .max_by_key(|action| action.cli.len())
         .ok_or_else(Error::unknown)?;
@@ -285,6 +323,9 @@ fn action_catalog() -> Vec<Value> {
         .map(|action| {
             let mut value = json!(action);
             value["usage"] = json!(action.usage());
+            if action.id == RUN.id {
+                value["args"] = json!(run::CLI_ARGS);
+            }
             value
         })
         .collect()

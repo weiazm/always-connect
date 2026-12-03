@@ -42,34 +42,67 @@ enum ControlTest {
         }
 
         var connected = false
+        var fixtureSetting = "original"
+        var runEvents: [String] = []
+        let testRun = role == "server-run" || role == "server-run-old"
         let changed = PassthroughSubject<Void, Never>()
         let snapshot: () -> [String: Any] = {
             [
                 "connection": ["engine": "own", "state": connected ? "connected" : "disconnected"],
                 "drop_protection": ["on": true, "holding": false],
                 "waiting": NSNull(),
+                "fixture_setting": fixtureSetting,
+                "fixture_run_events": runEvents,
             ]
         }
-        ControlServer.writeHandler = { id, args in
-            if id == "app.quit" { return .failure(code: "failed", message: "quit fixture") }
-            return .success(["action": id, "args": args])
+        if testRun {
+            ControlServer.writeHandler = { id, args in
+                switch id {
+                case "config.set": fixtureSetting = args["value"] as? String ?? "unset"
+                case "config.import":
+                    guard args["snapshot"] as? Bool == true, let path = args["path"] as? String,
+                          let contents = try? String(contentsOfFile: path, encoding: .utf8) else {
+                        return .failure(code: "failed", message: "missing snapshot fixture")
+                    }
+                    fixtureSetting = contents
+                case "recover": break
+                default: return .failure(code: "failed", message: "unexpected fixture action")
+                }
+                runEvents.append(id)
+                return .success([:])
+            }
+        } else {
+            ControlServer.writeHandler = { id, args in
+                if id == "app.quit" { return .failure(code: "failed", message: "quit fixture") }
+                return .success(["action": id, "args": args])
+            }
         }
-        let server = ControlServer(snapshot: snapshot, observe: { changed.eraseToAnyPublisher() }) { id, _ in
+        let server = ControlServer(snapshot: snapshot, observe: { changed.eraseToAnyPublisher() },
+                                   runFallback: { _, args in
+            if testRun, let operation = args["operation"] as? String { runEvents.append(operation) }
+            if role == "server-run-old" { return .failure(code: "failed", message: "要先安装或更新后台服务") }
+            return .success(args)
+        }) { id, _ in
             switch id {
             case "status": return .success(snapshot())
             case "version": return .success(["version": "0.0.1"])
             case "config.export", "diag.export": return .success(["text": String(repeating: "x", count: 256 * 1024)])
             case "actions":
                 let data = Data((ControlWire.owned(ac_control_actions_json()) ?? "[]").utf8)
-                return .success(["actions": (try? JSONSerialization.jsonObject(with: data)) ?? []])
+                let actions = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
+                return .success(["actions": role == "no-snapshot"
+                    ? actions.filter { $0["id"] as? String != "config.import" }
+                    : actions])
             default: return .failure(code: "failed", message: "test action")
             }
         }
-        if role == "server" {
+        if role == "server" || testRun {
             ControlServer.snapshotExporter = { path in
-                if let error = ControlWire.writeExport(path, text: "{\"snapshot_fixture\":true}") {
+                let text = testRun ? fixtureSetting : "{\"snapshot_fixture\":true}"
+                if let error = ControlWire.writeExport(path, text: text) {
                     return .failure(code: "failed", message: error)
                 }
+                if testRun { runEvents.append("config.export") }
                 return .success(["path": path])
             }
         }

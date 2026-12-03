@@ -1,6 +1,7 @@
 //! A one-shot recovery lease held by an independent launchd job (§89.2).
 //! Only the signed App can request a lease through the privileged service.
 
+use crate::MAX_NETWORK_FALLBACK_LEASE_SECONDS;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -8,7 +9,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const MAX_LEASE_SECONDS: i64 = 24 * 60 * 60;
 const MAX_RECORD_BYTES: u64 = 512;
 
 #[derive(Deserialize, Serialize)]
@@ -21,6 +21,16 @@ struct Lease {
 struct Store<'a> {
     directory: &'a Path,
     boot: &'a str,
+}
+
+struct LockedDirectory(File);
+
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        // A concurrent child can hold a copy until exec. Release the lock
+        // when this operation ends, even while that copy is still open.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 fn private_directory(path: &Path) -> io::Result<File> {
@@ -46,13 +56,13 @@ impl Store<'_> {
 
     // Serialize changes across the worker and all Helper lifetimes. XPC never
     // waits for the reset script, which can itself stop the Helper.
-    fn lock(&self, nonblocking: bool) -> io::Result<File> {
+    fn lock(&self, nonblocking: bool) -> io::Result<LockedDirectory> {
         let dir = private_directory(self.directory)?;
         private_directory(&self.pending())?;
         let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
         loop {
             if unsafe { libc::flock(dir.as_raw_fd(), flags) } == 0 {
-                return Ok(dir);
+                return Ok(LockedDirectory(dir));
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
@@ -97,7 +107,7 @@ impl Store<'_> {
     fn arm(&self, uid: u32, deadline: i64, now: i64) -> io::Result<()> {
         if self.boot.is_empty()
             || deadline <= now
-            || deadline > now.saturating_add(MAX_LEASE_SECONDS)
+            || deadline > now.saturating_add(MAX_NETWORK_FALLBACK_LEASE_SECONDS)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -431,6 +441,21 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
 
     #[test]
+    fn lock_is_released_even_while_a_child_still_has_a_copy() {
+        let temp = fixture();
+        let store = Store {
+            directory: temp.path(),
+            boot: "test-boot",
+        };
+        let locked = store.lock(true).unwrap();
+        let child_copy = locked.0.try_clone().unwrap();
+        assert!(store.lock(true).is_err());
+        drop(locked);
+        assert!(store.lock(true).is_ok());
+        drop(child_copy);
+    }
+
+    #[test]
     fn rejects_invalid_deadlines_and_a_second_owner() {
         let temp = fixture();
         let store = Store {
@@ -443,12 +468,14 @@ mod tests {
         );
         assert_eq!(
             store
-                .arm(UID, 11 + MAX_LEASE_SECONDS, 10)
+                .arm(UID, 11 + MAX_NETWORK_FALLBACK_LEASE_SECONDS, 10)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
         );
-        store.arm(UID, 10 + MAX_LEASE_SECONDS, 10).unwrap();
+        store
+            .arm(UID, 10 + MAX_NETWORK_FALLBACK_LEASE_SECONDS, 10)
+            .unwrap();
         assert_eq!(
             store.arm(UID, 15, 10).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
