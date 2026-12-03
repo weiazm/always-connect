@@ -8,7 +8,8 @@ import sys
 import tomllib
 
 
-SURFACES = ("settings", "panel", "checkup", "diagnostics_bundle", "share", "uninstall")
+SURFACES = ("settings", "panel", "checkup", "diagnostics_bundle", "share", "uninstall", "cli")
+CLI_ACTIONS = "docs/cli-actions.txt"
 # Main as of the initial inventory. Historical chapters need no new entry.
 LEGACY_DESIGN_MAX = 84
 SETTINGS_MODELS = {
@@ -133,6 +134,38 @@ class RegistryCheck:
             return None
         return value
 
+    def check_cli_actions(self, cli_references):
+        actions = {}
+        for line, row in enumerate(self.read(CLI_ACTIONS).splitlines(), 1):
+            if not row.strip() or row.lstrip().startswith("#"):
+                continue
+            columns = row.split("\t")
+            if (len(columns) != 5 or not re.fullmatch(IDENTIFIER, columns[0])
+                    or columns[1] not in {"read", "write"}
+                    or columns[2] not in {"none", "phone", "admin", "keychain"}
+                    or not re.fullmatch(IDENTIFIER, columns[3]) or not nonempty(columns[4])):
+                self.errors.append(f"{CLI_ACTIONS}:{line}: expected TSV columns id kind human feature command")
+                continue
+            action, _, _, owner, _ = columns
+            if action in actions:
+                self.errors.append(f"{CLI_ACTIONS}:{line}: duplicate action {action}")
+                continue
+            actions[action] = owner
+
+        if not actions:
+            self.errors.append(f"{CLI_ACTIONS}: expected at least one action")
+        for owner, references in cli_references.items():
+            for action in sorted(references):
+                if action not in actions:
+                    self.errors.append(f"{owner}.cli: unknown action {action}")
+                elif actions[action] != owner:
+                    self.errors.append(f"{owner}.cli: action {action} belongs to {actions[action]}")
+        for action, owner in actions.items():
+            if owner not in cli_references:
+                self.errors.append(f"{CLI_ACTIONS}: action {action} has unknown feature {owner}")
+            elif action not in cli_references[owner]:
+                self.errors.append(f"{owner}.cli: missing action {action}")
+
     def check_features(self, features, non_features):
         design = self.read("DESIGN.md")
         chapters = [
@@ -159,16 +192,16 @@ class RegistryCheck:
             ),
             "diagnostics_bundle": code_ids(self.read("core/src/diagnostics.rs"), field),
         }
-        feature_ids = set()
+        cli_references = {}
         references = set()
         for feature in features:
             feature_id = feature.get("id")
             if not isinstance(feature_id, str) or not re.fullmatch(IDENTIFIER, feature_id):
                 self.errors.append("feature: missing or invalid id")
                 continue
-            if feature_id in feature_ids:
+            if feature_id in cli_references:
                 self.errors.append(f"{feature_id}: duplicate feature id")
-            feature_ids.add(feature_id)
+            cli_references[feature_id] = set()
             if not nonempty(feature.get("title")):
                 self.errors.append(f"{feature_id}: missing title")
             for section in self.check_list(feature, "design"):
@@ -178,10 +211,15 @@ class RegistryCheck:
             for surface in SURFACES:
                 label = f"{feature_id}.{surface}"
                 value = feature.get(surface)
-                entries = value if surface in ids_by_surface and isinstance(value, list) and value else [value]
+                accepts_list = surface in ids_by_surface or surface == "cli"
+                entries = value if accepts_list and isinstance(value, list) and value else [value]
                 for entry in entries:
                     reference = self.reason_or_reference(label, entry)
-                    if reference and surface in ids_by_surface and reference not in ids_by_surface[surface]:
+                    if reference and surface == "cli":
+                        if reference in cli_references[feature_id]:
+                            self.errors.append(f"{label}: duplicate action {reference}")
+                        cli_references[feature_id].add(reference)
+                    elif reference and surface in ids_by_surface and reference not in ids_by_surface[surface]:
                         self.errors.append(f"{label}: unknown id {reference}")
             for path in self.check_list(feature, "tests"):
                 test = Path(path)
@@ -193,6 +231,7 @@ class RegistryCheck:
             elif not isinstance(proof, str) or proof not in mac_proof:
                 self.errors.append(f"{feature_id}.mac_proof: expected a checklist id or none: reason")
 
+        self.check_cli_actions(cli_references)
         for section, reason in non_features.items():
             if section not in major_sections or not nonempty(reason):
                 self.errors.append(f"non_features.{section}: expected a DESIGN chapter and a reason")
