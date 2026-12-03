@@ -236,6 +236,44 @@ impl ProxyOnly {
         network_guard::log("proxy only: stopped");
     }
 
+    pub(crate) fn network_check_job(&self) -> impl FnOnce() -> Vec<crate::network_check::Item> + Send + 'static {
+        use crate::network_check::{self, Item, ProxyExpected};
+        let config = self.egress_cfg.as_ref().filter(|c| c.active());
+        let local_egress = config.is_some_and(|c| c.local_policy() != LocalPolicy::Bypass);
+        let routing = self.routing();
+        let active = routing.as_ref().map(|routing| routing.table().check_proxies())
+            .unwrap_or_else(|| Table::parse(&self.lines).check_proxies());
+        let expected = ProxyExpected {
+            physical: self.network.interface.clone(),
+            rules: self.session.as_ref().and_then(|session| session.loaded.clone()),
+            redirect_needed: local_egress || !active.is_empty(),
+            dns_bound: self.forwarder.bound_tunnel_interface().is_some(),
+        };
+        let mut statuses = network_check::proxy_health(routing.as_deref(), &active);
+        statuses.extend(network_check::egress_state(config, &self.egress_status()));
+        if let Some(config) = config {
+            statuses.extend(config.groups.iter().filter(|group| group.enabled && !group.sites.is_empty()).enumerate()
+                .filter_map(|(index, group)| group.dns.as_ref().map(|_| {
+                    let name = format!("自定义 DNS · 出口保护规则 {}", index + 1);
+                    Item::new("dns.custom", &name, false, "规则的自定义 DNS 用于自建隧道，当前没有自建隧道").info()
+                })));
+        }
+        let jobs = self.forwarder.dns_check_jobs(false);
+        let no_live_dns_job = jobs.is_empty() && statuses.iter().any(|row| row.id == "dns.custom");
+        let epoch = self.forwarder.epoch();
+        let inner = self.forwarder.inner().clone();
+        move || {
+            let mut rows = std::thread::scope(|scope| {
+                let dns = (!no_live_dns_job).then(|| scope.spawn(move || network_check::run_dns(jobs)));
+                let mut rows = network_check::run_proxy_only(&expected);
+                if let Some(dns) = dns { rows.extend(dns.join().unwrap_or_default()); }
+                rows
+            });
+            rows.extend(statuses);
+            if inner.current(epoch, None) { rows } else { network_check::changed() }
+        }
+    }
+
     /// The panel's part of the split status (§69.8, §69.17), same keys.
     pub fn status_json(&self) -> String {
         let proxy = self.session.as_ref().map(|s| s.routing.clone());

@@ -165,6 +165,8 @@ struct ConnectionRow: Codable, Hashable {
 }
 
 struct LeakCheckItem: Codable {
+    var id: String? = nil
+    var warning: Bool? = nil
     var item: String
     var passed: Bool
     var informational: Bool = false

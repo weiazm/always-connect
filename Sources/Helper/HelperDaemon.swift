@@ -1302,19 +1302,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 DispatchQueue.global(qos: .utility).async { reply(engine.runNetworkCheck()) }
                 return
             }
-            // Cisco engine (DESIGN.md §二十一): no engine of ours, the
-            // kill switch knows the tunnel and the gateways.
-            let cisco = engine?.tunnelInterface == nil ? KillSwitch.shared.snapshot : nil
-            let items = SystemChecks.runLeakCheck(
-                tunnelIf: engine?.tunnelInterface ?? cisco?.tunnelIf,
-                // Only the live session's server (listed first) must
-                // route via the physical interface; the other gateways
-                // in the allowlist are spares that may route anywhere.
-                gatewayIps: engine?.gatewayAddresses ?? Array((cisco?.gatewayIps ?? []).prefix(1)),
-                physicalIf: engine?.physicalInterface ?? cisco?.physicalIf ?? "en0",
-                tunnelDns: engine?.tunnelDnsServers ?? [])
-            let data = (try? JSONEncoder().encode(items)) ?? Data("[]".utf8)
-            reply(String(data: data, encoding: .utf8) ?? "[]")
+            if let job = self.proxyOnly?.networkCheckJob() {
+                DispatchQueue.global(qos: .utility).async {
+                    reply(NetworkGuard.take(ac_proxy_only_network_check_run(job)) ?? "[]")
+                }
+                return
+            }
+            DispatchQueue.global(qos: .utility).async {
+                reply(NetworkGuard.take(ac_cisco_network_check()) ?? "[]")
+            }
         }
     }
 
@@ -1353,3 +1349,8 @@ private func ac_hysteria_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@
 @_silgen_name("ac_hysteria_stop_all") private func ac_hysteria_stop_all()
 @_silgen_name("ac_hysteria_clean_runtime") private func ac_hysteria_clean_runtime()
 @_silgen_name("ac_hysteria_probe") private func ac_hysteria_probe(_ server: UnsafePointer<CChar>, _ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("ac_cisco_network_check")
+private func ac_cisco_network_check() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_proxy_only_network_check_run")
+private func ac_proxy_only_network_check_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?

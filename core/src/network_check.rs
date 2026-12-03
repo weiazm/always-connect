@@ -7,7 +7,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Expected {
     pub tunnel: Option<String>, pub dns_interface: Option<String>,
     pub physical: String, pub gateway: Option<String>, pub vpn_gateways: Vec<String>,
@@ -24,10 +24,35 @@ pub struct Expected {
     pub local_dns: Vec<String>,
 }
 #[derive(Serialize)]
-pub struct Item { pub item: String, pub passed: bool, pub informational: bool, pub detail: String }
-fn item(name: &str, passed: bool, detail: &str) -> Item {
-    Item { item: name.into(), passed, informational: false, detail: detail.into() }
+pub struct Item {
+    pub id: &'static str,
+    pub item: String,
+    pub passed: bool,
+    pub informational: bool,
+    pub warning: bool,
+    pub detail: String,
 }
+
+impl Item {
+    pub(crate) fn new(id: &'static str, name: &str, passed: bool, detail: impl Into<String>) -> Self {
+        Self { id, item: name.into(), passed, informational: false, warning: false, detail: detail.into() }
+    }
+
+    pub(crate) fn info(mut self) -> Self {
+        self.informational = true;
+        self
+    }
+
+    pub(crate) fn warn(mut self) -> Self {
+        self.warning = true;
+        self
+    }
+}
+
+pub(crate) fn changed() -> Vec<Item> {
+    vec![Item::new("connection.tunnel", "连接状态", false, "检查期间连接状态已变化，请重新检查").info()]
+}
+
 #[derive(Default, Clone)]
 pub struct Output { pub ok: bool, pub text: String }
 
@@ -174,10 +199,10 @@ fn route_check(output: &Output, expected: &Expected) -> Item {
     use crate::direct_routes::table::{Path, Table};
     let name = "实际直连路由与当前网关一致";
     let Some(table) = output.ok.then(|| Table::parse(&output.text)).flatten() else {
-        return item(name, false, "未能完整读取 IPv4 路由表，本次无法核对");
+        return Item::new("split.direct_routes", name, false, "未能完整读取 IPv4 路由表，本次无法核对");
     };
-    if expected.routes.is_empty() { return item(name, true, "当前没有需要核对的直连路由"); }
-    let Some(gateway) = expected.gateway.as_deref() else { return item(name, false, "当前物理网关尚未确认"); };
+    if expected.routes.is_empty() { return Item::new("split.direct_routes", name, true, "当前没有需要核对的直连路由"); }
+    let Some(gateway) = expected.gateway.as_deref() else { return Item::new("split.direct_routes", name, false, "当前物理网关尚未确认"); };
     let mut counts = [0; 6];
     for entry in &expected.routes {
         let index = match table.path(entry, gateway, Some(&expected.physical)) {
@@ -195,8 +220,8 @@ fn route_check(output: &Output, expected: &Expected) -> Item {
         if count != 0 { detail.push_str(&format!("，{count} 条{label}")); }
     }
     let healthy = counts.iter().all(|&n| n == 0);
-    if let Some(error) = expected.route_error.as_deref().filter(|_| !healthy) { detail.push_str(&format!("；后台服务：{error}")); }
-    item(name, healthy, &detail)
+    if !healthy && expected.route_error.is_some() { detail.push_str("；后台服务报告直连路由操作未完成"); }
+    Item::new("split.direct_routes", name, healthy, detail)
 }
 
 // Only attest to unambiguous local states. Floating, NAT and unfamiliar
@@ -358,7 +383,7 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
     let mut result = Vec::new();
     let mut get = |path: &str, args: &[&str]| exec(path, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let Some(tunnel) = &expected.tunnel else {
-        result.push(item("当前 VPN 路径", false, "没有已确认的 VPN 隧道"));
+        result.push(Item::new("connection.tunnel", "当前 VPN 路径", false, "没有已确认的 VPN 隧道"));
         if expected.protection {
             let loaded = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"]);
             let enabled = get("/sbin/pfctl", &["-s", "info"]);
@@ -367,20 +392,20 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
                     rules_match(&actual, rules))
             });
             let reached = enabled.ok && enabled.text.contains("Status: Enabled") && matches && anchor_chain(expected.proxy_rules.as_deref(), &mut get).is_ok();
-            result.push(item("当前拦截规则与调用链", reached,
+            result.push(Item::new("protection.rules", "当前拦截规则与调用链", reached,
                 "核对防火墙启用状态、拦截规则和上级锚点，规则内的例外仍然适用"));
             let states = get("/sbin/pfctl", &["-s", "states"]);
             let only_loopback = states.ok && states.text.lines().filter(|s| !s.trim().is_empty()).all(loopback_state);
-            result.push(item("已有防火墙状态不影响外部拦截", only_loopback,
+            result.push(Item::new("protection.states", "已有防火墙状态不影响外部拦截", only_loopback,
                 if only_loopback { "状态表为空或仅含绑定回环接口的状态" }
                 else { "无法排除其他连接沿用旧状态，现有流量的拦截尚未确认" }));
         }
         return result;
     };
     let default = get("/sbin/route", &["-n", "get", "default"]);
-    result.push(item("默认路由指向当前隧道", default.ok && interface(&default.text) == Some(tunnel), "读取系统实际默认路由，不比较公网出口 IP"));
+    result.push(Item::new("connection.default_route", "默认路由指向当前隧道", default.ok && interface(&default.text) == Some(tunnel), "读取系统实际默认路由，不比较公网出口 IP"));
     let scoped = get("/sbin/route", &["-n", "get", "-ifscope", tunnel, "default"]);
-    result.push(item("绑定 VPN 网卡的 UDP/TCP 路径", scoped.ok && interface(&scoped.text) == Some(tunnel), "核对当前接口限定默认路由；浏览器选用候选仍需实测"));
+    result.push(Item::new("connection.bound_route", "绑定 VPN 网卡的 UDP/TCP 路径", scoped.ok && interface(&scoped.text) == Some(tunnel), "核对当前接口限定默认路由；浏览器选用候选仍需实测"));
     let dns = get("/usr/sbin/scutil", &["--dns"]);
     let mut dns_ok = dns.ok && !expected.dns.is_empty() && expected.dns_interface.as_ref() == Some(tunnel);
     if expected.split { dns_ok &= first_dns(&dns.text) == ["127.0.0.1"]; }
@@ -389,13 +414,13 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         let route = get("/sbin/route", &["-n", "get", "-ifscope", tunnel, server]);
         dns_ok &= route.ok && interface(&route.text) == Some(tunnel);
     }
-    result.push(item("公司 DNS 配置与绑定路径", dns_ok, if expected.split { "系统只问本机转发器；核对本次 DNS 绑定与各上游限定路由" } else { "核对网关下发的 DNS 及当前隧道路由" }));
+    result.push(Item::new("dns.company", "公司 DNS 配置与绑定路径", dns_ok, if expected.split { "系统只问本机转发器；核对本次 DNS 绑定与各上游限定路由" } else { "核对网关下发的 DNS 及当前隧道路由" }));
     let mut gateway_ok = !expected.vpn_gateways.is_empty();
     for gateway in &expected.vpn_gateways {
         let route = get("/sbin/route", &["-n", "get", gateway]);
         gateway_ok &= route.ok && interface(&route.text) == Some(expected.physical.as_str());
     }
-    result.push(item("网关经当前物理口直连", gateway_ok, "核对实际网关路由"));
+    result.push(Item::new("connection.gateway", "网关经当前物理口直连", gateway_ok, "核对实际网关路由"));
     let pf = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"]);
     let info = get("/sbin/pfctl", &["-s", "info"]);
     let enabled=info.ok&&info.text.contains("Status: Enabled");
@@ -412,12 +437,12 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
             else if !enabled { "规则内容匹配，防火墙启用状态未确认" }
             else if !reachable { "规则内容匹配，但系统调用链未确认" }
             else { "已核对实际加载的规则及系统调用链" };
-        result.push(item("实际防火墙配置与当前策略一致", effective && expected.error.is_none(), config_detail));
-        result.push(item("pf 已开启", enabled, "读取系统实际过滤状态"));
-        result.push(item("断线保护规则调用链已确认", reachable, chain.and_then(Result::err).unwrap_or("已核对系统主规则及其过滤分支")));
+        result.push(Item::new("protection.rules", "实际防火墙配置与当前策略一致", effective && expected.error.is_none(), config_detail));
+        result.push(Item::new("protection.pf", "pf 已开启", enabled, "读取系统实际过滤状态"));
+        result.push(Item::new("protection.anchor", "断线保护规则调用链已确认", reachable, chain.and_then(Result::err).unwrap_or("已核对系统主规则及其过滤分支")));
         let ipv6_ok=effective && pf.text.lines().last().is_some_and(|l|l.trim().starts_with("block drop out quick"))
             && pf.text.contains("inet proto udp")&&!pf.text.contains(&format!("on {} all",expected.physical));
-        result.push(item("物理公网 IPv6 受保护", ipv6_ok, if !effective { "防火墙规则或调用链未确认，暂无法判断物理公网 IPv6 保护" } else { "默认封堵包含 IPv6；DHCP 限 IPv4，链路本地发现保留；显式地址例外另计" }));
+        result.push(Item::new("protection.ipv6", "物理公网 IPv6 受保护", ipv6_ok, if !effective { "防火墙规则或调用链未确认，暂无法判断物理公网 IPv6 保护" } else { "默认封堵包含 IPv6；DHCP 限 IPv4，链路本地发现保留；显式地址例外另计" }));
         // The pre-existing broad tunnel allowance is visible, never a green
         // assertion that only this VPN can carry protected traffic.
         let other_tunnel = pf.text.lines().flat_map(expand_sets).any(|line| {
@@ -429,41 +454,330 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         let dns_barrier=expected.rules.as_deref().is_some_and(|r|r.contains("block drop out quick proto { udp tcp } to any port 53"));
         let detail=if dns_barrier {"其他隧道的普通流量保留兼容放行，但它们的 DNS（53 端口）被按网站分流的 DNS 保护拦截；本项目不接管其他 VPN，不承诺整机唯一出口"}
             else {"保留其他隧道的兼容放行；本项目不接管其他 VPN，不承诺整机唯一出口"};
-        let mut compatibility=item("其他 VPN 隧道兼容", pf.ok && !other_tunnel, detail);
+        let mut compatibility=Item::new("protection.peer_tunnels", "其他 VPN 隧道兼容", pf.ok && !other_tunnel, detail);
         compatibility.informational=true;result.push(compatibility);
         if expected.split {
             let table = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-t", crate::pf::DIRECT_TABLE, "-T", "show"]);
             let actual: BTreeSet<_> = table.text.split_whitespace().map(str::to_owned).collect();
-            result.push(item("实际直连放行名单一致", table.ok && actual == expected.direct.iter().cloned().collect(), "核对内核中的完整 ac_direct 表，不读取缓存作为实际结果"));
+            result.push(Item::new("split.direct_table", "实际直连放行名单一致", table.ok && actual == expected.direct.iter().cloned().collect(), "核对内核中的完整 ac_direct 表，不读取缓存作为实际结果"));
         }
     } else {
-        let mut off = item("断线保护", false, "使用者已关闭，不能据此确认断线或 IPv6 防漏"); off.informational = true; result.push(off);
+        let mut off = Item::new("protection.rules", "断线保护", false, "使用者已关闭，不能据此确认断线或 IPv6 防漏"); off.informational = true; result.push(off);
     }
     let routes = get("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
     result.push(route_check(&routes, expected));
     result
 }
 
+fn read_system(path: &str, args: &[String], deadline: Instant) -> Output {
+    read_command(path, args, deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(400)))
+}
+
+fn active_probe(mode: crate::leak_probe::Mode, physical: String, local_dns: Vec<String>) -> Option<crate::leak_probe::Report> {
+    let plan = crate::leak_probe::Plan { mode, physical, local_dns, external_v4: Vec::new(),
+        external_v6: None, dns_port: None, tcp_port: None, timeout_ms: 800 };
+    crate::leak_probe::run_child(&plan, Duration::from_millis(1800))
+}
+
 /// Bound every subprocess and the entire check, and bound captured output.
 /// Only fixed system binaries and read-only arguments are used.
 pub fn run(expected: &Expected) -> Vec<Item> {
+    use crate::leak_probe::Mode;
     let deadline = Instant::now() + Duration::from_secs(2);
-    // Active probes run in parallel with the read-only commands (§63).
-    let plan = crate::leak_probe::Plan { physical: expected.physical.clone(), local_dns: expected.local_dns.clone(),
-        external_v4: Vec::new(), external_v6: None, dns_port: None, tcp_port: None, timeout_ms: 800 };
-    let probes = expected.tunnel.is_some().then(|| std::thread::spawn(move || crate::leak_probe::run_child(&plan, Duration::from_millis(1800))));
-    // The route table has its own bounded read; a prior PF/table verification
-    // must not consume the final check's entire command budget.
-    let mut routes = expected.tunnel.as_ref().map(|_| std::thread::spawn(|| read_routes(Duration::from_millis(400))));
-    let mut items = run_with(expected, |path,args| {
-        if path == "/usr/sbin/netstat" { return routes.take().and_then(|job| job.join().ok()).unwrap_or_default(); }
-        read_command(path,args,deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(400)))
-    });
-    if let Some(probes) = probes {
-        let report = probes.join().ok().flatten();
-        items.extend(crate::leak_probe::items(report.as_ref(), expected.protection));
+    std::thread::scope(|scope| {
+        let probes = expected.tunnel.is_some().then(|| scope.spawn(||
+            active_probe(Mode::Tunnel, expected.physical.clone(), expected.local_dns.clone())));
+        let mut routes = expected.tunnel.as_ref().map(|_| scope.spawn(|| read_routes(Duration::from_millis(400))));
+        let mut items = run_with(expected, |path,args| {
+            if path == "/usr/sbin/netstat" { return routes.take().and_then(|job| job.join().ok()).unwrap_or_default(); }
+            read_system(path, args, deadline)
+        });
+        if let Some(probes) = probes {
+            let report = probes.join().ok().flatten();
+            items.extend(crate::leak_probe::items(report.as_ref(), expected.protection));
+        }
+        items
+    })
+}
+
+pub(crate) fn cisco_expected(inputs: &crate::network_guard::Inputs) -> Expected {
+    Expected {
+        tunnel: (!inputs.tunnel_if.is_empty()).then(|| inputs.tunnel_if.clone()),
+        physical: inputs.physical_if.clone(),
+        vpn_gateways: inputs.gateway_ips.iter().take(1).cloned().collect(),
+        rules: crate::network_guard::text(!inputs.tunnel_if.is_empty(), inputs),
+        protection: true,
+        epoch: inputs.login_generation,
+        ..Expected::default()
     }
-    items
+}
+
+fn run_cisco_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Output) -> Vec<Item> {
+    if expected.tunnel.is_none() && expected.protection {
+        return run_with(expected, exec);
+    }
+    let mut get = |path: &str, args: &[&str]| exec(path, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let mut rows = Vec::new();
+    if let Some(tunnel) = expected.tunnel.as_deref() {
+        let default = get("/sbin/route", &["-n", "get", "default"]);
+        let detail = if !default.ok { "未能读取 IPv4 默认路由" }
+            else if interface(&default.text) == Some(tunnel) { "IPv4 默认路由使用 Cisco 隧道" }
+            else { "IPv4 默认路由使用其他网卡，特定网站仍按 Cisco 分流策略处理" };
+        rows.push(Item::new("connection.default_route", "IPv4 默认路由", false, detail).info());
+        let scoped = get("/sbin/route", &["-n", "get", "-ifscope", tunnel, "default"]);
+        rows.push(Item::new("connection.bound_route", "Cisco 隧道路由", false,
+            if scoped.ok && interface(&scoped.text) == Some(tunnel) { "存在限定在当前隧道的默认路由" }
+            else { "未查到限定在当前隧道的默认路由，Cisco 可能只路由部分目的地" }).info());
+        let gateway_ok = !expected.physical.is_empty() && !expected.vpn_gateways.is_empty()
+            && expected.vpn_gateways.iter().all(|gateway| {
+                let route = get("/sbin/route", &["-n", "get", gateway]);
+                route.ok && interface(&route.text) == Some(expected.physical.as_str())
+            });
+        rows.push(Item::new("connection.gateway", "网关经当前物理口直连", gateway_ok, "核对 Cisco 当前网关的路由"));
+    } else {
+        rows.push(Item::new("connection.tunnel", "Cisco 隧道", false, "后台服务没有已确认的隧道快照").info());
+    }
+    if expected.protection {
+        let enabled = get("/sbin/pfctl", &["-s", "info"]);
+        let loaded = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"]);
+        let actual = loaded.ok.then(|| expand_loaded_tables(&loaded.text, crate::pf::ANCHOR, &mut get)).flatten();
+        let matched = actual.as_deref().zip(expected.rules.as_deref())
+            .is_some_and(|(actual, expected)| !actual.trim().is_empty() && canonical_rules(actual) == canonical_rules(expected));
+        let reached = anchor_chain(None, &mut get).is_ok();
+        let enabled = enabled.ok && enabled.text.contains("Status: Enabled");
+        rows.push(Item::new("protection.rules", "Cisco 断线保护规则", enabled && matched && reached,
+            if enabled && matched && reached { "已核对当前规则和调用链" }
+            else { "防火墙启用状态、已加载规则或调用链未通过核对" }));
+    }
+    rows.push(Item::new("split.direct_table", "Cisco 分流", false, "路由和直连名单由 Cisco 管理").info());
+    let dns = get("/usr/sbin/scutil", &["--dns"]);
+    let count = dns.text.lines().map(str::trim).filter(|line| line.starts_with("nameserver["))
+        .filter_map(|line| line.split_once(':').map(|(_, address)| address.trim()))
+        .collect::<BTreeSet<_>>().len();
+    let detail = match (dns.ok, count) {
+        (true, 1..) => format!("DNS 由 Cisco 管理，系统当前报告 {count} 个解析地址"),
+        _ => "DNS 由 Cisco 管理，未读到系统解析地址".into(),
+    };
+    rows.push(Item::new("dns.cisco", "Cisco DNS", false, detail).info());
+    rows
+}
+
+pub(crate) fn run_cisco(expected: &Expected) -> Vec<Item> {
+    use crate::leak_probe::Mode;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    std::thread::scope(|scope| {
+        let active = (expected.tunnel.is_some() || !expected.protection).then(|| scope.spawn(||
+            active_probe(Mode::Cisco, expected.physical.clone(), Vec::new())));
+        let mut rows = run_cisco_with(expected, |p, a| read_system(p, a, deadline));
+        if let Some(active) = active {
+            let mut probes = crate::leak_probe::mode_items(Mode::Cisco, active.join().ok().flatten().as_ref(), false);
+            if expected.physical.is_empty() {
+                if let Some(row) = probes.iter_mut().find(|row| row.id == "probe.ipv6") {
+                    row.detail = "当前 Cisco 快照缺少物理网卡，未核对 IPv6".into();
+                }
+            }
+            rows.extend(probes);
+        }
+        rows
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProxyExpected {
+    pub physical: Option<String>,
+    pub rules: Option<String>,
+    pub redirect_needed: bool,
+    pub dns_bound: bool,
+}
+
+fn proxy_entry_called(text: &str, keyword: &str) -> bool {
+    text.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some(keyword) && words.next().is_some_and(|name|
+            matches!(name.trim_matches('"'), "com.apple/*" | crate::pf::PROXY_ANCHOR))
+            && words.next() == Some("all") && words.next().is_none()
+    })
+}
+
+fn run_proxy_only_with(expected: &ProxyExpected, mut exec: impl FnMut(&str, &[String]) -> Output) -> Vec<Item> {
+    let mut get = |path: &str, args: &[&str]| exec(path, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let mut rows = Vec::new();
+    let default = get("/sbin/route", &["-n", "get", "default"]);
+    let local = default.ok && expected.physical.as_deref().is_some_and(|name| interface(&default.text) == Some(name));
+    rows.push(Item::new("connection.local", "本地网络路由", local,
+        if local { "默认路由指向当前物理网卡" } else { "未确认默认路由指向当前物理网卡" }));
+    let dns = get("/usr/sbin/scutil", &["--dns"]);
+    let touches_forwarder = dns.ok && first_dns(&dns.text) == ["127.0.0.1"];
+    rows.push(Item::new("dns.forwarder", "本机 DNS 转发器", touches_forwarder && expected.dns_bound,
+        if touches_forwarder && expected.dns_bound { "系统首先使用本机转发器，当前上游网卡绑定有效" }
+        else { "本机转发器的系统配置或上游网卡绑定未确认" }));
+
+    let row = if expected.redirect_needed {
+        let info = get("/sbin/pfctl", &["-s", "info"]);
+        let main_filter = get("/sbin/pfctl", &["-s", "rules"]);
+        let main_nat = get("/sbin/pfctl", &["-s", "nat"]);
+        let enabled = info.ok && info.text.contains("Status: Enabled");
+        let children = get("/sbin/pfctl", &["-a", "com.apple", "-s", "Anchors"]);
+        let present = children.ok && children.text.lines().any(|line| {
+            let name = line.trim().trim_matches('"');
+            name == crate::pf::PROXY_ANCHOR || Some(name) == crate::pf::PROXY_ANCHOR.strip_prefix("com.apple/")
+        });
+        let called = present && main_filter.ok && proxy_entry_called(&main_filter.text, "anchor")
+            && main_nat.ok && proxy_entry_called(&main_nat.text, "rdr-anchor");
+        let detail = if !enabled { Err("系统防火墙未确认开启") }
+            else if !called { Err("未确认系统主规则调用代理转发和过滤锚点") }
+            else if expected.rules.is_none() { Err("当前代理转发规则尚未加载") }
+            else { verify_proxy_anchor(expected.rules.as_deref(), &mut get) };
+        Item::new("proxy.anchor", "分流代理转发规则", detail.is_ok(),
+            detail.err().unwrap_or("已核对实际加载的转发、过滤规则和上级入口"))
+    } else {
+        Item::new("proxy.anchor", "分流代理转发规则", false, "当前没有需要转发的规则").info()
+    };
+    rows.push(row);
+    rows
+}
+
+pub(crate) fn run_proxy_only(expected: &ProxyExpected) -> Vec<Item> {
+    use crate::leak_probe::Mode;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    std::thread::scope(|scope| {
+        let active = scope.spawn(|| active_probe(Mode::ProxyOnly, expected.physical.clone().unwrap_or_default(), Vec::new()));
+        let mut rows = run_proxy_only_with(expected, |p, a| read_system(p, a, deadline));
+        rows.extend(crate::leak_probe::mode_items(Mode::ProxyOnly, active.join().ok().flatten().as_ref(), false));
+        rows
+    })
+}
+
+pub(crate) fn proxy_health(routing: Option<&crate::split_proxy::Routing>, active: &[usize]) -> Vec<Item> {
+    if active.is_empty() {
+        return vec![Item::new("proxy.health", "分流代理", false, "当前没有启用的分流代理").info()];
+    }
+    let health = routing.map(|routing| routing.health_json()).unwrap_or_default();
+    active.iter().map(|index| {
+        let sample = health.as_array().into_iter().flatten().find(|row| row["proxy"].as_u64() == Some(*index as u64));
+        let name = format!("分流代理 {}", index + 1);
+        let result = sample.map(|row| (row["okAt"].as_f64(), row["failedAt"].as_f64()));
+        match result {
+            Some((Some(ok), Some(fail))) if fail >= ok => Item::new("proxy.health", &name, false, "近期部分连接失败").warn(),
+            Some((Some(_), _)) => Item::new("proxy.health", &name, true, "最近一次连接成功"),
+            Some((None, Some(_))) => Item::new("proxy.health", &name, false, "近期记录到失败"),
+            _ if routing.is_none() => Item::new("proxy.health", &name, false, "分流代理未就绪"),
+            _ => Item::new("proxy.health", &name, false, "近期尚无连接记录").info(),
+        }
+    }).collect()
+}
+
+pub(crate) fn egress_state(config: Option<&crate::egress_control::EgressConfig>, status: &str) -> Vec<Item> {
+    let Some(config) = config.filter(|config| config.active()) else {
+        return vec![Item::new("egress.state", "出口保护", false, "当前未启用出口保护").info()];
+    };
+    let status: serde_json::Value = serde_json::from_str(status).unwrap_or_default();
+    let running = status["running"].as_bool() == Some(true);
+    let mut rows = vec![Item::new("egress.state", "出口保护", running,
+        if running { "出口闸门已启动" } else { "规则已启用，出口闸门尚未确认运行" })];
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    for (index, group) in config.groups.iter().filter(|group| group.enabled && !group.sites.is_empty()).enumerate() {
+        let sample = status["groups"].as_array().into_iter().flatten().find(|row| row["id"].as_u64() == Some(group.id.into()));
+        let name = format!("出口保护规则 {}", index + 1);
+        let blocking = sample.is_some_and(|row| row["state"] == "blocked");
+        let recently_blocked = status["records"].as_array().into_iter().flatten().any(|row|
+            row["group"].as_u64() == Some(group.id.into()) && row["ended"].as_f64().or_else(|| row["started"].as_f64())
+                .is_some_and(|at| at > 0.0 && (0.0..=600.0).contains(&(now - at))));
+        let row = match (running, blocking, sample.and_then(|row| row["state"].as_str())) {
+            (false, _, _) => Item::new("egress.state", &name, false, "规则尚未开始检查").info(),
+            (true, true, _) => Item::new("egress.state", &name, false, "当前有出口不符合规则，保护已拦截").warn(),
+            (true, _, Some("ok")) => Item::new("egress.state", &name, true,
+                if recently_blocked { "最近检查通过，近 10 分钟有拦截" } else { "最近检查通过，近 10 分钟未记录拦截" }),
+            _ => Item::new("egress.state", &name, false, "等待本规则取得有效出口结果").info(),
+        };
+        rows.push(row);
+    }
+    rows
+}
+
+pub(crate) fn dns_test_query() -> Option<Vec<u8>> {
+    let mut query = crate::on_demand::dns_query("example.com")?;
+    std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut query[..2]).ok()?;
+    Some(query)
+}
+
+pub(crate) type DnsJob = Box<dyn FnOnce() -> Item + Send>;
+
+pub(crate) fn dns_job(route: String, policy: std::sync::Arc<crate::rule_dns::Policy>, epoch: u64,
+    send: impl Fn(&crate::rule_dns::Endpoint, &[u8], Instant) -> Option<Vec<u8>> + Send + 'static) -> DnsJob {
+    Box::new(move || {
+        let name = format!("自定义 DNS · {route}");
+        let protocol = if policy.config.doh { "DoH" } else { "普通 DNS" };
+        let (primary, backup, using_backup) = policy.check_endpoints(epoch);
+        let Some(query) = dns_test_query() else {
+            return Item::new("dns.custom", &name, false, "未能准备 DNS 探测").info();
+        };
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let try_peer = |endpoint, limit| {
+            send(endpoint, &query, limit).and_then(|reply| crate::on_demand::dns_addresses(&reply, &query))
+                .is_some_and(|addresses| !addresses.is_empty())
+        };
+        let primary_deadline = backup.map_or(deadline, |_| deadline - Duration::from_millis(350));
+        if try_peer(primary, primary_deadline) {
+            let detail = if using_backup { "首选已应答，转发器仍优先使用备用" } else { "首选已应答" };
+            Item::new("dns.custom", &name, true, format!("{protocol}，{detail}"))
+        } else if backup.is_some_and(|backup| try_peer(backup, deadline)) {
+            let detail = if using_backup { "首选未通过，正在用备用" } else { "首选未通过，备用已应答" };
+            Item::new("dns.custom", &name, false, format!("{protocol}，{detail}")).warn()
+        } else {
+            let detail = if backup.is_some() { "首选与备用均未取得有效应答" } else { "首选未取得有效应答" };
+            Item::new("dns.custom", &name, false, format!("{protocol}，{detail}"))
+        }
+    })
+}
+
+pub(crate) fn run_dns(jobs: Vec<DnsJob>) -> Vec<Item> {
+    if jobs.is_empty() {
+        return vec![Item::new("dns.custom", "自定义 DNS", false, "当前线路未配置，使用隧道 DNS 或代理端解析").info()];
+    }
+    std::thread::scope(|scope| jobs.into_iter().map(|job| scope.spawn(job)).collect::<Vec<_>>()
+        .into_iter().map(|job| job.join().unwrap_or_else(|_| Item::new("dns.custom", "自定义 DNS", false, "未能完成探测")))
+        .collect())
+}
+
+/// Ordinary-app local router check. Route reads, ping and service
+/// handshakes run within one deadline and expose only counts.
+pub(crate) fn run_lan() -> Item {
+    use std::net::Ipv4Addr;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let read = |path, args: &[&str], limit| read_bounded(path, &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+        deadline.saturating_duration_since(Instant::now()).min(limit), 16 * 1024);
+    let routers = std::thread::scope(|scope| {
+        (0..10).map(|index| scope.spawn(move || {
+            let name = format!("en{index}");
+            let out = read("/usr/sbin/ipconfig", &["getoption", &name, "router"], Duration::from_millis(400));
+            out.ok.then(|| out.text.trim().parse::<Ipv4Addr>().ok()).flatten()
+        })).collect::<Vec<_>>().into_iter().filter_map(|job| job.join().ok().flatten()).collect::<BTreeSet<_>>()
+    });
+    if routers.is_empty() {
+        return Item::new("connection.lan", "访问本地路由器", false, "未发现可供检查的本地路由器").info();
+    }
+    let checked = std::thread::scope(|scope| routers.into_iter().map(|ip| scope.spawn(move || {
+        let address = ip.to_string();
+        let route = read("/sbin/route", &["-n", "get", &address], Duration::from_millis(400));
+        let tunnel = route.ok && interface(&route.text).is_some_and(|name| name.starts_with("utun"));
+        let answered = std::thread::scope(|scope| {
+            let ping = scope.spawn(|| read("/sbin/ping", &["-c", "1", "-t", "2", &address], Duration::from_secs(2)).ok);
+            let address = &address;
+            let ports = ["80", "443", "53"].map(|port| scope.spawn(move ||
+                read("/usr/bin/nc", &["-z", "-G", "2", address, port], Duration::from_secs(2)).ok));
+            let port_ok = ports.into_iter().map(|job| job.join().unwrap_or(false)).fold(false, |seen, ok| seen | ok);
+            ping.join().unwrap_or(false) || port_ok
+        });
+        (tunnel, answered)
+    })).collect::<Vec<_>>().into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>());
+    let reachable = checked.iter().filter(|(_, ok)| *ok).count();
+    let via_tunnel = checked.iter().filter(|(tunnel, _)| *tunnel).count();
+    let detail = format!("{} 个路由器，{} 个应答，{} 个目标由系统路由至隧道", checked.len(), reachable, via_tunnel);
+    let all_reachable = !checked.is_empty() && reachable == checked.len();
+    let item = Item::new("connection.lan", "访问本地路由器", all_reachable, detail);
+    if all_reachable { item } else { item.warn() }
 }
 
 pub(crate) fn read_command(path: &str, args: &[String], limit: Duration) -> Output {
@@ -509,6 +823,93 @@ mod tests {
         else { "Destination Gateway Flags Netif Expire\n198.51.100.9 192.168.1.1 UGHS en0".into() };
         Output{ok:true,text}
     }
+    #[test]
+    fn cisco_snapshot_checks_rules_even_when_split_and_does_not_expose_resolvers() {
+        let inputs = crate::network_guard::Inputs {
+            tunnel_if: "utun5".into(), gateway_ips: vec!["203.0.113.1".into()],
+            physical_if: "en0".into(), allow_dns: true, ..Default::default()
+        };
+        let expected = cisco_expected(&inputs);
+        let run = |enabled: bool, default_is_tunnel: bool| run_cisco_with(&expected, |path, args| {
+            if args == ["-n", "get", "default"] && !default_is_tunnel {
+                return Output { ok: true, text: "interface: en0".into() };
+            }
+            if path.ends_with("scutil") {
+                return Output { ok: true, text: "resolver #1\n nameserver[0] : 192.0.2.53".into() };
+            }
+            if args == ["-s", "info"] && !enabled {
+                return Output { ok: true, text: "Status: Disabled".into() };
+            }
+            fixture(&expected, path, args)
+        });
+        let good = run(true, false);
+        assert!(good.iter().find(|row| row.id == "connection.default_route").unwrap().informational);
+        assert!(good.iter().find(|row| row.id == "protection.rules").unwrap().passed);
+        assert!(good.iter().find(|row| row.id == "dns.cisco").unwrap().informational);
+        assert!(!serde_json::to_string(&good).unwrap().contains("192.0.2.53"));
+        assert!(!run(false, true).iter().find(|row| row.id == "protection.rules").unwrap().passed);
+    }
+
+    #[test]
+    fn proxy_only_checks_nat_entry_and_first_resolver_without_flagging_physical_default() {
+        let intent = crate::pf::proxy_redirect(Some(50123), None, &[]);
+        let nat = intent.lines().filter(|line| line.starts_with("rdr ")).collect::<Vec<_>>().join("\n");
+        let filter = intent.lines().filter(|line| line.starts_with("pass ") || line.starts_with("block ")).collect::<Vec<_>>().join("\n");
+        let expected = ProxyExpected {
+            physical: Some("en0".into()), rules: Some(intent), redirect_needed: true, dns_bound: true,
+        };
+        let run = |hook: bool, default_dns: &str| run_proxy_only_with(&expected, |path, args| {
+            let out = match args {
+                [_, kind] if kind == "rules" => "anchor \"com.apple/*\" all".into(),
+                [_, kind] if kind == "nat" && hook => "rdr-anchor \"com.apple/*\" all".into(),
+                [_, kind] if kind == "info" => "Status: Enabled".into(),
+                [_, _, _, kind] if kind == "Anchors" => crate::pf::PROXY_ANCHOR.into(),
+                [_, _, _, kind] if kind == "rules" => filter.clone(),
+                [_, _, _, kind] if kind == "nat" => nat.clone(),
+                _ if path.ends_with("route") => "interface: en0".into(),
+                _ if path.ends_with("scutil") => format!("resolver #1\n nameserver[0] : {default_dns}\nresolver #2\n nameserver[0] : 127.0.0.1"),
+                _ => String::new(),
+            };
+            Output { ok: true, text: out }
+        });
+        let good = run(true, "127.0.0.1");
+        assert!(good.iter().all(|row| row.passed));
+        let broken = run(false, "192.0.2.53");
+        assert!(broken.iter().find(|row| row.id == "connection.local").unwrap().passed);
+        assert!(broken.iter().filter(|row| row.id != "connection.local").all(|row| !row.passed));
+    }
+
+    #[test]
+    fn custom_dns_uses_one_budget_and_ignores_an_unrelated_answer_without_mutating_policy() {
+        use std::sync::Arc;
+        let policy = Arc::new(serde_json::from_str::<crate::rule_dns::Config>(
+            r#"{"primary":"192.0.2.53","backup":"192.0.2.54"}"#).unwrap().compile().unwrap());
+        let (_, _, using_backup) = policy.check_endpoints(5);
+        assert!(!using_backup);
+        let send = |endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant| {
+            let crate::rule_dns::Endpoint::Plain(ip) = endpoint else { panic!("expected plain DNS") };
+            let mut reply = query.to_vec();
+            assert!(deadline <= Instant::now() + Duration::from_millis(800));
+            reply[2] |= 0x80;
+            reply[7] = 1;
+            reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42]);
+            if ip.octets()[3] == 53 { reply[1] ^= 1; }
+            Some(reply)
+        };
+        let row = dns_job("分流代理 1".into(), policy.clone(), 5, send)();
+        assert!(row.warning && !row.passed && row.detail.contains("备用已应答"));
+        assert!(!policy.check_endpoints(5).2);
+        assert!(!serde_json::to_string(&row).unwrap().contains("192.0.2."));
+
+        let query = dns_test_query().unwrap();
+        assert!(policy.exchange(&query, 5, Duration::from_millis(800), |endpoint, deadline|
+            send(endpoint, &query, deadline).ok_or(crate::rule_dns::QueryError::InvalidReply)).is_some());
+        let before = policy.health(5);
+        let row = dns_job("分流代理 1".into(), policy.clone(), 5, send)();
+        assert!(row.warning && row.detail.contains("正在用备用"));
+        assert_eq!(policy.health(5), before);
+    }
+
     #[test]
     fn pre_tunnel_checks_do_not_certify_unreadable_or_existing_external_states() {
         let mut e = expected();
@@ -650,7 +1051,7 @@ mod tests {
         e.route_error = Some("部分直连路由安装失败".into());
         let stranded = Output { ok: true, text: "Destination Gateway Flags Netif Expire\n203.0.113.4 192.0.2.1 UGHS en0\n".into() };
         let proof = route_check(&stranded, &e);
-        assert!(!proof.passed && proof.detail.contains("1 条仍指向之前网络的网关") && proof.detail.contains("后台服务：部分直连路由安装失败"));
+        assert!(!proof.passed && proof.detail.contains("1 条仍指向之前网络的网关") && proof.detail.contains("后台服务报告直连路由操作未完成"));
     }
 
     #[test]

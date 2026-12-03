@@ -825,13 +825,35 @@ impl Engine {
         }
     }
     pub fn run_network_check(&self) -> String {
-        self.run_network_check_with(crate::network_check::run)
+        self.run_network_check_with(|expected| {
+            use crate::network_check::{self, Item};
+            let (jobs, mut statuses, egress) = {
+                let c = self.shared.core.lock().unwrap();
+                let routing = c.proxy.as_ref().map(|session| session.routing.clone());
+                let active = routing.as_ref().map(|routing| routing.table().check_proxies())
+                    .unwrap_or_else(|| crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).check_proxies());
+                let mut statuses = network_check::proxy_health(routing.as_deref(), &active);
+                if c.forwarder.is_none() {
+                    statuses.push(Item::new("dns.custom", "自定义 DNS", false, "本机 DNS 转发器尚未运行").info());
+                }
+                (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone())
+            };
+            statuses.extend(network_check::egress_state(egress.as_ref(), &self.egress_status()));
+            std::thread::scope(|scope| {
+                let dns = jobs.map(|jobs| scope.spawn(move || network_check::run_dns(jobs)));
+                let mut rows = network_check::run(expected);
+                rows.extend(statuses);
+                if let Some(dns) = dns { rows.extend(dns.join().unwrap_or_default()); }
+                rows
+            })
+        })
     }
+
     fn run_network_check_with(&self, collect: impl FnOnce(&crate::network_check::Expected) -> Vec<crate::network_check::Item>) -> String {
         let expected = self.check_expected();
         let mut items = collect(&expected);
         if expected != self.check_expected() {
-            for item in &mut items { item.passed = false; item.informational = false; item.detail = "检查期间连接状态已变化，请重新检查".into(); }
+            items = crate::network_check::changed();
         }
         serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
     }
@@ -3754,7 +3776,7 @@ mod tests {
             engine.update_direct_domains(vec!["new.example".into()]);
             // A queue barrier: update above is applied before this stale reply.
             assert!(!dns_event(&engine, 0, "old.example", true));
-            vec![crate::network_check::Item { item:"fixture".into(), passed:true, informational:false, detail:"old pass".into() }]
+            vec![crate::network_check::Item::new("connection.tunnel", "fixture", true, "old pass")]
         });
         let rows: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(rows[0]["passed"], false);

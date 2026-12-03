@@ -46,6 +46,10 @@ final class ProxyOnlySession {
     func networkChanged() { if let handle { ac_proxy_only_update_network(handle, Self.network()) } }
     var statusJSON: String { handle.flatMap { NetworkGuard.take(ac_proxy_only_status($0)) } ?? "{}" }
     func egressStatus() -> String { handle.flatMap { NetworkGuard.take(ac_proxy_only_egress_status($0)) } ?? "{}" }
+    func networkCheckJob() -> OpaquePointer? {
+        handle.flatMap { ac_proxy_only_network_check_job($0) }
+    }
+
     func recheckEgressFailures(_ group: UInt32) -> Bool {
         handle.map { ac_proxy_only_recheck_egress($0, group) } ?? false
     }
@@ -109,3 +113,6 @@ private func ac_proxy_only_should_run_c32(_ wanted: UInt32, _ engineActive: UInt
 private func ac_proxy_only_should_run(_ wanted: Bool, _ engineActive: Bool, _ ciscoActive: Bool) -> Bool { ac_proxy_only_should_run_c32(wanted ? 1 : 0, engineActive ? 1 : 0, ciscoActive ? 1 : 0) }
 @_silgen_name("ac_proxy_only_remove_leftover")
 private func ac_proxy_only_remove_leftover()
+
+@_silgen_name("ac_proxy_only_network_check_job")
+private func ac_proxy_only_network_check_job(_ handle: OpaquePointer) -> OpaquePointer?
