@@ -807,6 +807,20 @@ fn read_bounded(path: &str, args: &[String], limit: Duration, cap: usize) -> Out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_reader_captures_output_before_reaping_and_checks_exit_status() {
+        let limit = Duration::from_secs(2);
+        let run = |script: &str| read_command("/bin/sh", &["-c".into(), script.into()], limit);
+        let failed = run("printf 'capture'; exit 7");
+        assert!(!failed.ok);
+        assert_eq!(failed.text, "capture");
+
+        let large = run("head -c 131072 /dev/zero");
+        assert!(large.ok);
+        assert_eq!(large.text.len(), 131072);
+    }
+
     fn expected() -> Expected {
         let rules = crate::pf::generate(&crate::pf::PfInput { tunnel_if:"utun5".into(), physical_if:"en0".into(), gateway_ips:vec!["203.0.113.1".into()], allow_networks:vec!["192.168.0.0/16".into()], allow_direct_egress:false, allow_dns:false, dns_servers:vec!["192.168.1.1".into()],tunnel_dns_servers:vec!["10.1.1.1".into()],direct_table:true,strict_dns:false,block_direct:false }).unwrap();
         Expected { route_error:None,attached:vec![(0xC0A8_0100,0xC0A8_01FF)],tunnel:Some("utun5".into()),dns_interface:Some("utun5".into()),physical:"en0".into(),gateway:Some("192.168.1.1".into()),vpn_gateways:vec!["203.0.113.1".into()],dns:vec!["10.1.1.1".into()],split:true,protection:true,rules:Some(rules),proxy_rules:None,direct:vec!["198.51.100.9".into()],routes:vec!["198.51.100.9".into()],error:None,epoch:1,local_dns:vec![] }
