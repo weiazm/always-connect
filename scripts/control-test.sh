@@ -99,6 +99,9 @@ try:
     reply = ctl("config", "export", "snapshot.json", "--snapshot", want=1)
     assert reply["error"]["code"] == "not_implemented"
     assert not (root / "snapshot.json").exists()
+    error = ctl("run", "--", "/usr/bin/touch", str(marker), want=1)["error"]
+    assert "缺少测试回滚或恢复命令" in error["message"] and not marker.exists()
+    assert not list(sock.parent.glob("alwaysconnect-run-*"))
 finally:
     stop(server)
 

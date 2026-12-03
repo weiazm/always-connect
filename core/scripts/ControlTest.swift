@@ -89,7 +89,10 @@ enum ControlTest {
             case "config.export", "diag.export": return .success(["text": String(repeating: "x", count: 256 * 1024)])
             case "actions":
                 let data = Data((ControlWire.owned(ac_control_actions_json()) ?? "[]").utf8)
-                return .success(["actions": (try? JSONSerialization.jsonObject(with: data)) ?? []])
+                let actions = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
+                return .success(["actions": role == "no-snapshot"
+                    ? actions.filter { $0["id"] as? String != "config.import" }
+                    : actions])
             default: return .failure(code: "failed", message: "test action")
             }
         }
