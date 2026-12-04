@@ -73,12 +73,25 @@ def _await_file(output, name, seconds):
     return _host().await_condition(seconds, f"{output.name} did not publish {name}", ready)
 
 
+class GuestCaseFailure(RuntimeError):
+    def __init__(self, case_id, reply):
+        super().__init__(reply.get("notes") or f"{case_id}: guest assertion failed")
+        self.status = reply["status"]
+        self.observed = reply.get("observed")
+        self.stop_clone = reply.get("stop_clone") is True
+
+
 def _guest_result(output, seconds=60):
     code = int(_await_file(output, "exit-code", seconds).read_text())
     path = output / "result.json"
     _require(path.is_file(), f"{output.name} exited {code} without evidence")
     reply = json.loads(path.read_text())
-    _require(code == 0 and reply["status"] == "pass", reply.get("notes", f"{output.name}: guest assertion failed"))
+    status = reply["status"]
+    if code == 1 and status in ("fail", "blocked", "inject-failed"):
+        raise GuestCaseFailure(output.name, reply)
+    if code == 0 and status == "not-run":
+        raise GuestCaseFailure(output.name, reply)
+    _require(code == 0 and status == "pass", f"{output.name} returned inconsistent guest evidence")
     observed = reply["observed"]
     _require(isinstance(observed, dict) and bool(observed), f"{output.name} returned empty guest evidence")
     return observed

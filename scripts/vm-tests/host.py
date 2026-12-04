@@ -1503,12 +1503,13 @@ def run_case(guest, output, case_id, dns_control=None):
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
             stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03")
-            if case_id == "SEC-04" and (case_dir / "result.json").is_file():
-                stop_clone |= json.loads((case_dir / "result.json").read_text()).get("stop_clone") is True
             evidence = [str((case_dir / name).relative_to(WORK))
                         for name in ("result.json", "panel-observation.json", "fallback-observation.json",
                                      "uninstall-observation.json", "snapshot-permissions.json", "fallback-permissions.json")
                         if (case_dir / name).is_file()]
+            if isinstance(error, lifecycle_cases.GuestCaseFailure):
+                return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
+                        "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
         if not isinstance(observed, dict) or not observed:
             raise RuntimeError(f"{case_id} did not return observed evidence")
