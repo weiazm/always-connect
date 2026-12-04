@@ -4069,7 +4069,7 @@ type = "complex"
 priority = "P0"
 method = "vm"
 group = "network-faults"
-harness = "todo"
+harness = "batch"
 title = "核实途中断网不会误放行"
 steps = [
   "夹具的 trace 延迟 5 秒应答；新建到受保护网站的连接，1 秒后注入 link-down 10 秒",

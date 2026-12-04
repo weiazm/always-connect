@@ -5463,7 +5463,7 @@ Rust 记录实际发出的自定义 DNS 查询。自建连接汇总隧道、分�
 
 `config get` 默认输出分享 TOML，可指定段或键，数组以从零开始的下标取值（如 `proxy.0.rules`）。本机键为 `local.connection_mode`、`local.direct_paused`、`local.proxies_paused`、`local.egress_enabled`、`local.on_demand_enabled` 和 `local.global_hotkey_enabled`。配置导出沿用分享格式，代理链接为占位模板，配置文件可包含用于分享的地址及名单。两种导出都由客户端从当前目录解析相对路径，以 0600 创建指定的文件，已存在的文件保留。退出码 0 为成功，1 为动作失败，2 为参数错误，3 为 App 或通道不可用，4 为对端校验拒绝，5 为等待超时。命令行用 `--help` 查看写法。
 
-`config export <文件> --snapshot` 请求本机回滚快照。命令行先按调用目录补全路径，App 收到 `snapshot: true` 和绝对路径后交给回滚快照导出入口写入。客户端只报告路径。快照覆盖命令行能修改的本机配置，文件权限为 0600。尚未接入快照导出入口的构建返回 `not_implemented`。签名套接字模拟覆盖参数、相对路径、私有文件及入口缺失的回执。
+`config export <文件> --snapshot` 请求本机回滚快照。命令行先按调用目录补全路径，App 收到 `snapshot: true` 和绝对路径后交给回滚快照导出入口写入。客户端只报告路径。快照覆盖命令行能修改的本机配置，文件权限为 0600。App 按键排序写入 JSON，数组保持原始顺序，未变化配置的重复导出可按字节比较。尚未接入快照导出入口的构建返回 `not_implemented`。签名套接字模拟覆盖参数、相对路径、私有文件及入口缺失的回执。
 
 验证级别为 Rust 单测、本机构建和签名套接字模拟。签名要求在首次校验对端时推导。Apple Silicon 上用相同签名模拟进程对照三轮，未监听与空闲监听的 footprint 中位数均为 1536 KiB，CPU 均为 0.0%，每秒空闲唤醒均为 0。真实 VPN、面板状态时间和运行中的完整 App 开销待 [O1](docs/mac-proof-checklist.md#o-命令行控制design-八十九) 验收。
 

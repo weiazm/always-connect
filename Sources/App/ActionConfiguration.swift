@@ -493,7 +493,9 @@ extension ActionDispatcher {
 
     static func exportSnapshot(path: String) -> Reply {
         let snapshot = ActionSnapshot()
-        guard let data = try? JSONEncoder().encode(snapshot), ActionConfigFile.create(path, data: data) else {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let data = try? encoder.encode(snapshot), ActionConfigFile.create(path, data: data) else {
             return .failure("failed", "无法创建本机快照，请用不存在的文件路径。")
         }
         return .success(["path": path])

@@ -85,6 +85,7 @@ class Guest:
         self.name = name
         self.console_log = console_log
         self.address = None
+        self.dns_fixture = None
         candidate = (WORK / "current-candidate").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
             raise RuntimeError("Stage a valid guest candidate first")
@@ -94,8 +95,11 @@ class Guest:
 
     def connect(self):
         def ready():
-            result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
-                                    env=os.environ | {"TART_HOME": str(WORK / "store")})
+            try:
+                result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
+                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
+            except subprocess.TimeoutExpired:
+                return False
             if result.returncode != 0:
                 return False
             address = ipaddress.IPv4Address(result.stdout.strip())
@@ -147,8 +151,11 @@ class Guest:
 
         def ready():
             nonlocal submitted
-            console_user = self.call("/usr/bin/stat", "-f", "%Su", "/dev/console",
-                                     timeout=9, capture_output=True).stdout.strip()
+            try:
+                console_user = self.call("/usr/bin/stat", "-f", "%Su", "/dev/console",
+                                         timeout=9, capture_output=True).stdout.strip()
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                return False
             if console_user == "vmtest":
                 return True
             if submitted:
@@ -439,6 +446,8 @@ def install(guest):
             if error.stderr:
                 last_stage = error.stderr.strip().splitlines()[0][:180]
             return False
+        except subprocess.TimeoutExpired:
+            return False
 
     try:
         version = await_condition(75, "The installed service did not become ready", verified)
@@ -563,11 +572,17 @@ def probe_guest_https(guest, name, *, use_system_dns=False):
 @contextmanager
 def test_dns(guest, *, product_probe=False, control_dir=None):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
-    address = str(ipaddress.IPv4Address(guest.call(
-        "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
     hosts = [GUEST_PROBE_HOST]
     if product_probe:
         hosts.append(FALLBACK_PROBE_HOST)
+    if guest.dns_fixture:
+        baseline, active_control_dir = guest.dns_fixture
+        if not all(name in baseline for name in hosts) or (control_dir and control_dir != active_control_dir):
+            raise RuntimeError("The active guest DNS fixture does not cover the nested case")
+        yield baseline
+        return
+    address = str(ipaddress.IPv4Address(guest.call(
+        "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
     baseline = {name: probe_guest_https(guest, name) for name in hosts}
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
     service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
@@ -592,8 +607,10 @@ def test_dns(guest, *, product_probe=False, control_dir=None):
                     return False
 
             await_condition(20, "The guest system resolver did not adopt the test DNS peer", resolver_ready)
+            guest.dns_fixture = (baseline, control_dir)
             yield baseline
         finally:
+            guest.dns_fixture = None
             guest.root("/usr/sbin/networksetup", "-setdnsservers", service, *(original or ["Empty"]))
 
 
@@ -1465,6 +1482,9 @@ def run_case(guest, output, case_id, dns_control=None):
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
     network_permission = prepare_idle_checkup(guest) if case_id == "DIAG-01" else None
     with ExitStack() as cleanup:
+        if case_id == "EGR-21":
+            cleanup.enter_context(test_dns(guest, product_probe=True))
+            trust_fixture_certificate(guest)
         if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
@@ -1528,7 +1548,7 @@ def run_group(group, rows):
             report["cases"][case["id"]]["notes"] = "No individual batch entry"
     if not pending:
         return report
-    fault_case_ids = {"CFG-09", "FB-07", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
+    fault_case_ids = {"CFG-09", "EGR-21", "FB-07", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
 
     def on_clone(guest, output):
@@ -1543,10 +1563,10 @@ def run_group(group, rows):
                                          capture_output=True, timeout=8).stdout.strip()
                 if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_control):
                     raise RuntimeError("Expected a dedicated guest DNS fixture directory")
-            if group in ("smoke", "proxy", "egress", "reroute", "dns", "hysteria", "residue"):
-                cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "residue"),
+            if group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue"):
+                cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
                                                control_dir=dns_control))
-                if group != "residue":
+                if group not in ("cli-run", "residue"):
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
                     cleanup.enter_context(hysteria_vault(guest))

@@ -17,6 +17,7 @@ MARKER = 'alwaysconnect-guest-origin'.freeze
 DIRECT_MARKER = 'alwaysconnect-guest-direct-origin'.freeze
 DIRECT_EGRESS_DIR = '/Volumes/My Shared Files/output/EGR-04'.freeze
 TRACE_CONTROL = 'smoke-trace-country'.freeze
+TRACE_DELAY = 'smoke-trace-delay'.freeze
 TRACE_SILENT = 'silent'.freeze
 PRIMARY_DNS = '192.0.2.53'.freeze
 BACKUP_DNS = '198.51.100.53'.freeze
@@ -496,9 +497,12 @@ def counted_origin_reply(tls, directory, marker:, default_country: nil)
   event = { kind: trace ? 'trace' : 'business' }
   if trace
     event[:loc] = counted_trace_country(directory, default_country)
+    delay_file = File.join(directory, TRACE_DELAY)
+    event[:delay_seconds] = 5 if File.file?(delay_file) && File.read(delay_file).strip == "5"
     event[:received_at] = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   end
   record_origin_event(directory, **event)
+  sleep event[:delay_seconds] if event[:delay_seconds]
   if trace && event[:loc].nil?
     # Hold the trace open past the four-second case deadline without sending any response.
     sleep 6

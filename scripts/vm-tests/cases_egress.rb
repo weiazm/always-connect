@@ -233,3 +233,55 @@ public def case_egr_07(scratch)
       https_exit: https_exit, recovered_business_requests: business }
   end
 end
+
+
+public def case_egr_21(scratch)
+  delay_file = File.join(scratch, TRACE_DELAY)
+  File.write(delay_file, '5')
+  smoke_with_only_proxy(scratch, protect: true) do |address|
+    initial_traces = smoke_origin_events(scratch, 'trace').size
+    initial_requests = smoke_origin_events(scratch, 'business').size
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    first = Thread.new do
+      proxy_curl(scratch, '--max-time', '8', '--resolve', "#{PROXY_HOST}:443:#{address}")
+    end
+    begin
+      begin
+        wait_until(1, 'No trace was in flight before link-down') do
+          smoke_origin_events(scratch, 'trace').drop(initial_traces).any? { |event| event['delay_seconds'] == 5 }
+        end
+      rescue RuntimeError => error
+        raise VMFaults::Error.new('inject-failed', safe_error(error.message))
+      end
+      sleep [started + 1 - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max
+      fault = VMFaults.with_fault('link-down', seconds: 10) do |lease|
+        applied = lease.applied
+        check(applied.fetch('interface_up') == false && applied.fetch('default_route_present') == false,
+              'The ten-second link-down was not observed')
+        check(first.join(7), 'The protected request was still open while the interface was down')
+        body, _, status = first.value
+        check(!status.success? && body.empty?, 'The protected request was released during link-down')
+        check(smoke_origin_events(scratch, 'business').size == initial_requests,
+              'The fixture received business traffic during link-down')
+        restored = lease.wait
+        check(restored.fetch('trigger') == 'deadline' && restored.fetch('interface_up') &&
+              restored.fetch('same_default_route'), 'The guest route did not recover after link-down')
+        { applied: applied, restored: restored, failed_request_exit: status.exitstatus }
+      end
+
+      # The interruption targets the first delayed probe. After link recovery,
+      # keep the same origin and country and provide a timely verification reply.
+      File.unlink(delay_file)
+      wait_until(20, 'Only-proxy mode did not recover') { proxy_running? && online? }
+      reopened = address_after_rule_change(PROXY_HOST, synthetic: true)
+      before_recheck = smoke_origin_events(scratch, 'trace').size
+      https_exit = smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{reopened}")
+      trace_requests = vm_egress_expect_trace(scratch, before_recheck, SMOKE_TRACE_COUNTRY)
+      { link_fault: fault, blocked_business_requests: 0, recovered_https_exit: https_exit,
+        recovered_trace_requests: trace_requests,
+        recovered_path: vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY) }
+    ensure
+      first.join(9)
+    end
+  end
+end
