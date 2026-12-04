@@ -16,8 +16,10 @@ def case_prx_09(scratch)
     released = vm_proxy_now
     wait_until(40, 'Only-proxy mode did not start automatically after the conflicting DNS socket closed') { proxy_running? }
     recovery_ms = ((vm_proxy_now - released) * 1000).round
-    visit = vm_proxy_routing_visit(scratch, 'socks5')
-    { while_occupied: occupied, wait_after_release_receipt_ms: recovery_ms, recovered_visit: visit }
+    address = address_after_rule_change(PROXY_HOST, synthetic: true)
+    exit_status = vm_proxy_https(scratch, PROXY_HOST, address)
+    { while_occupied: occupied, wait_after_release_receipt_ms: recovery_ms,
+      recovered_visit: { synthetic_address: address.to_s, origin: PROXY_ORIGIN, curl_exit: exit_status } }
   end
 end
 

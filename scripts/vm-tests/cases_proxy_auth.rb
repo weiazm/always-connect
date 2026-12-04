@@ -33,8 +33,10 @@ end
 def vm_proxy_auth_route(scratch, id)
   vm_proxy_settings(scratch) do |settings|
     settings.fetch('proxyRoutes').each { |route| route['enabled'] = route.fetch('id').casecmp(id).zero? }
+    # Apply the saved route without kicking off the switch's explicit health probe.
+    settings['proxiesPaused'] = false
   end
-  vm_proxy_on
+  wait_until(12, 'Only-proxy mode did not start with the saved credential fixture') { proxy_running? }
   yield
 ensure
   vm_proxy_off
@@ -42,14 +44,15 @@ end
 
 def vm_proxy_auth_trial(scratch, transport, valid_id, wrong_id)
   good = vm_proxy_auth_route(scratch, valid_id) do
+    address = address_after_rule_change(PROXY_HOST, synthetic: true)
     before = vm_proxy_auth_events(scratch).size
-    visit = vm_proxy_routing_visit(scratch, transport)
+    https_exit = vm_proxy_https(scratch, PROXY_HOST, address)
     accepted = vm_proxy_auth_events(scratch).drop(before).count do |row|
       row.values_at('transport', 'outcome') == [transport, 'accepted']
     end
     check(accepted.positive?, "The #{transport} peer did not authenticate the valid control")
     check(!vm_proxy_auth_rejection?(cli_case_result('split', 'status')), 'Split status already reported a stale credential rejection')
-    visit.fetch(:https_exit)
+    https_exit
   end
 
   vm_proxy_auth_route(scratch, wrong_id) do
@@ -106,8 +109,10 @@ def case_prx_07(scratch)
       end
     end
     missing = observed.select { |_, row| row.fetch(:status_reason).nil? }.keys
-    if !missing.empty?
-      trials_summary = observed.map { |transport, row| "#{transport} curl=#{row.fetch(:curl_exit)} peer_rejections=#{row.fetch(:fixture_rejections)}" }
+    unless missing.empty?
+      trials_summary = observed.map do |transport, row|
+        "#{transport} curl=#{row.fetch(:curl_exit)} peer_rejections=#{row.fetch(:fixture_rejections)}"
+      end
       raise "split status --json omitted the credential rejection for #{missing.join(' and ')} (#{trials_summary.join(', ')})"
     end
     observed
