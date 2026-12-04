@@ -1627,6 +1627,7 @@ title = "代理互通与转发规则（模拟）"
 run = ["scripts/socks5-interop-test.sh", "scripts/proxy-redirect-test.sh", "scripts/egress-proxy-bridge-test.sh"]
 expect = ["全绿"]
 refs = ["DESIGN §69.20"]
+notes = "Dante 由 Linux CI 执行。真实 pf 转发由 macOS CI 执行。宿主机只跑无提权的代理桥检查。"
 
 [[case]]
 id = "PRX-18"
@@ -2147,6 +2148,7 @@ title = "隧道 DNS、内网后缀与规则（模拟）"
 run = ["cd core && cargo test dns_forwarder", "scripts/split-test.sh"]
 expect = ["全绿"]
 refs = ["DESIGN §八十四"]
+notes = "宿主机跑 Rust 模拟。split-test.sh 需要真实自建隧道，按真机清单单独核验。"
 
 [[case]]
 id = "TDNS-03"
@@ -2642,6 +2644,7 @@ title = "reroute 与回环规则（模拟）"
 run = ["cd core && cargo test reroute", "scripts/proxy-redirect-test.sh"]
 expect = ["全绿；CI 的 pf-loopback-test 全绿"]
 refs = ["DESIGN §九十三", "DESIGN §94.8"]
+notes = "宿主机跑 Rust 模拟。真实 pf 转发由 macOS CI 核验。"
 
 [[case]]
 id = "IMM-08"
@@ -2684,6 +2687,7 @@ title = "分流直连路由与名单（模拟）"
 run = ["scripts/split-test.sh", "cd core && cargo test direct_routes"]
 expect = ["全绿"]
 refs = ["DESIGN §26.12"]
+notes = "宿主机跑 Rust 模拟。split-test.sh 需要真实自建隧道，按真机清单单独核验。"
 
 [[case]]
 id = "SPD-03"

@@ -159,7 +159,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 - **同时最多 2 台来宾。** Apple 的虚拟化框架限制同一台 Mac 最多同时运行 2 台 macOS 虚拟机。`host-mock` 组在宿主机上跑，不起虚拟机，可以与来宾同时进行。`real-mac` 组不由 Codex 执行。
 - **整批只用一个宿主机 run（HOST-02）。** 同一用户的 run 互斥，所以不能每个组各包一层。
 - **波次：**
-  1. 先做 HOST-01，同时开跑 `host-mock`。
+  1. 先做 HOST-01，同时按 `--group host-mock` 跑无提权的命令。Dante 和真实 pf 的检查回读 CI；`split-test.sh` 随真实自建隧道的实测执行。
   2. `smoke` 组单独跑，全部通过才继续。
   3. 其余 order 为 2 的组走 2 个槽位，耗时长的先排：ui、lifecycle、fallback、reboot、network-faults、protection。
   4. `service-security` 组含卸载，放到最后。
