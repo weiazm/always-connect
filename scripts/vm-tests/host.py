@@ -761,14 +761,58 @@ def uninstall_test(guest, output):
 
 def recover_test(guest, output):
     with test_dns(guest):
+        job = "system/com.alwaysconnect.app.helper"
+
+        def service_pid():
+            result = guest.root("/bin/launchctl", "print", job).stdout
+            match = re.search(r"^\s+pid = (\d+)$", result, re.M)
+            return match[1] if match else None
+
+        def app_state():
+            reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
+            return json.loads(reply.stdout)
+
+        def protection_is_running():
+            try:
+                status = app_state()
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                return False
+            return status["split"]["proxy_running"] and status["egress"]["active"]
+
+        def setting(name):
+            reply = guest.call(guest.cli, "--json", "config", "get", name, capture_output=True, timeout=10)
+            return json.loads(reply.stdout)["result"]["value"]
+
+        launch_detached(guest, "recover", "recover-fixture.json")
+        await_condition(30, "The guest did not start the recovery fixture", (output / "recover-ready").is_file)
+        before = service_pid()
+        if before is None:
+            raise RuntimeError("The background service was idle before the restart test")
+        guest.root("/bin/launchctl", "kickstart", "-k", job, timeout=15)
+        await_condition(12, "No replacement background-service process appeared",
+                        lambda: (pid := service_pid()) is not None and pid != before)
+        await_condition(25, "The replacement service did not resume proxy and exit protection",
+                        protection_is_running)
+        (output / "recover-restarted").touch()
+        await_condition(10, "The restarted service did not relay the unaffected route",
+                        (output / "recover-restart-verified").is_file)
+
         guest.approve_app_authorization("recover")
-        reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
-        status = json.loads(reply.stdout)
+        status = app_state()
         if status["connection"]["state"] != "disconnected" or status["drop_protection"]["holding"]:
             raise RuntimeError("Recover did not bring the guest back to its direct network")
+        if status["split"]["proxy_running"] or status["egress"]["active"] or setting("local.egress_enabled"):
+            raise RuntimeError("Recover did not pause the persisted exit-protection setting and active proxy")
+        (output / "recover-observed").touch()
+        done = output / "exit-code"
+        await_condition(50, "The protected fixture did not recover after being re-enabled", done.is_file)
+        if done.read_text().strip() != "0":
+            raise RuntimeError(f"Exit protection did not recover. See {output / 'guest.log'}")
         guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
                    "--output", "/dev/null", "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
-    result = {"sha": source_sha(), "system_authorization": True, "direct_https": True}
+    result = {"sha": source_sha(), "system_authorization": True, "direct_https": True,
+              "restored_after_service_restart": True, "paused_after_recovery": True,
+              "enforced_after_enabling": True}
     (output / "recover.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
 

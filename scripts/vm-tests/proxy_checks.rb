@@ -385,6 +385,43 @@ def check_egress_switch(scratch)
   end
 end
 
+def check_authorized_recovery(scratch, control)
+  with_proxy_fixture(scratch, sites: [PROXY_RULE, 'full:example.com']) do
+    cli('split', 'proxy', 'on')
+    wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
+    cli('drop-protection', 'on')
+    rule = { name: 'VM recovery rule', rules: ['full:example.com'], countries: ['US'],
+             enabled: true, when_unverified: 'block' }
+    cli('config', 'set', 'egress.rule', JSON.generate([rule]))
+    wait_until(12, 'The service did not start enforcing exit protection') do
+      cli_json('status').dig('egress', 'active')
+    end
+    File.write(File.join(control, 'recover-ready'), "ready\n")
+    wait_until(65, 'The host did not restart the background service') do
+      File.file?(File.join(control, 'recover-restarted'))
+    end
+    body, _, status = proxy_curl(scratch)
+    check(status.success? && body.strip == PROXY_ORIGIN, 'The unaffected proxy route stayed down after restart')
+    File.write(File.join(control, 'recover-restart-verified'), "ready\n")
+    wait_until(100, 'The host did not confirm authorized recovery') do
+      File.file?(File.join(control, 'recover-observed'))
+    end
+
+    cli('split', 'proxy', 'on')
+    cli('config', 'set', 'local.egress_enabled', 'on')
+    wait_until(15, 'Exit protection did not resume after enabling it') do
+      cli_json('status').dig('egress', 'active')
+    end
+    destination = address_after_rule_change('example.com', synthetic: true)
+    denied = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--silent',
+                            '--fail', '--max-time', '6', '--cacert', File.join(scratch, 'fixture-cert.pem'),
+                            '--resolve', "example.com:443:#{destination}", 'https://example.com/').last
+    check(!denied.success?, 'The resumed rule allowed a request without verified egress')
+  ensure
+    cli('config', 'set', 'egress.rule', '[]')
+  end
+end
+
 def check_hysteria_recovery(scratch)
   port = UDPSocket.open do |endpoint|
     endpoint.bind('127.0.0.1', 0)

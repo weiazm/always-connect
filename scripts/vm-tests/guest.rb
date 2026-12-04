@@ -281,6 +281,15 @@ def hysteria_recovery_test(output)
   File.write(output, JSON.generate(no_peer_blocked: true, connected_via_fixture: true, https_recovered: true))
 end
 
+def recovery_test(output)
+  Dir.mktmpdir('alwaysconnect-recover-test-') do |scratch|
+    cli('run', '--timeout', '210', '--max-offline', '25', '--',
+        RUBY, __FILE__, 'recover-child', scratch, File.dirname(output))
+  end
+  check(online?, 'Guest HTTPS is unavailable after the authorized recovery test')
+  File.write(output, JSON.generate(https_recovered: true))
+end
+
 def fallback_fault(output)
   check(online?, 'Guest HTTPS baseline is unavailable')
   dir = File.dirname(output)
@@ -467,6 +476,10 @@ when 'hysteria-recovery'
   hysteria_recovery_test(ARGV.fetch(0))
 when 'hysteria-path'
   check_hysteria_path(*ARGV)
+when 'recover'
+  recovery_test(ARGV.fetch(0))
+when 'recover-child'
+  check_authorized_recovery(*ARGV)
 when 'fallback'
   fallback_fault(ARGV.fetch(0))
 when 'fallback-abandon'
