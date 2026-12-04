@@ -259,6 +259,7 @@ enum ControlStatus {
         }
         let enabled = Set((current.egressProtection?.groups ?? []).filter { $0.enabled && !$0.sites.isEmpty }.map(\.id))
         result["level"] = status.displayLevel(expectedRules: enabled).rawValue
+        result["alerts"] = status.blockingNotices.filter { enabled.contains($0.id) }.map { ["rule": $0.id] }
         result["paths"] = status.groups.filter { enabled.contains($0.id) }.flatMap { group in
             (group.paths ?? []).compactMap { path -> [String: Any]? in
                 guard let name = ControlWire.owned(ac_control_status_label("egress_path", path.path)) else { return nil }
