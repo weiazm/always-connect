@@ -360,8 +360,25 @@ pub fn generate(input: &PfInput) -> Result<String, PfError> {
     Ok(out)
 }
 
+/// Whether `pfctl -s Interfaces -v` lists lo0 as skipped (§94.8).
+pub fn loopback_skipped(interfaces: &str) -> bool {
+    interfaces.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("lo0") && words.any(|word| word == "(skip)")
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loopback_skip_is_read_from_the_interface_list() {
+        let skipped = "all\nen0\nlo0 (skip)\nutun4\n";
+        assert!(super::loopback_skipped(skipped));
+        assert!(!super::loopback_skipped("all\nen0\nlo0\nbridge100 (skip)\n"));
+        assert!(!super::loopback_skipped("lo01 (skip)\n"));
+        assert!(!super::loopback_skipped(""));
+    }
+
     use super::*;
 
     #[test]

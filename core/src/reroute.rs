@@ -241,6 +241,8 @@ fn worker() {
             (p, policy, s.uid.expect("enabled"), std::mem::take(&mut s.relay_cut))
         };
         let (pending, policy, uid, relay_cut) = job;
+        // A shared network that started since may have made pf skip loopback (§94.8).
+        if let Some(guard) = crate::network_guard::shared() { guard.recheck_loopback_filtering(); }
         let mut outcome = settle(&pending.reasons, pending.protection, policy.as_deref(), &System { uid });
         outcome.cut += relay_cut;
         crate::network_guard::log(&format!("reroute: {} dns={} cut={} failed={} {:?}",

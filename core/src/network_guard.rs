@@ -406,7 +406,9 @@ impl Guard {
             Some(rules) => {
                 pf.acquire_enable()?;
                 if let Some(token) = &pf.token { let _ = std::fs::write(&path, token); }
-                pf.run_input(&["-a", pf::PROXY_ANCHOR, "-f", "-"], Some(rules)).map(|_| ())
+                pf.run_input(&["-a", pf::PROXY_ANCHOR, "-f", "-"], Some(rules))?;
+                Self::keep_loopback_filtered(&pf);
+                Ok(())
             }
             None => {
                 let nat = pf.run(&["-a", pf::PROXY_ANCHOR, "-F", "nat"]);
@@ -416,6 +418,32 @@ impl Guard {
                 nat.and(rules).map(|_| ())
             }
         }
+    }
+
+    /// While the proxied sites' redirect is loaded, pf must still filter
+    /// loopback: its rdr rules live on lo0. Internet Sharing (a VM's shared
+    /// network) can leave `set skip on lo0` behind, which silently turns
+    /// every proxied site into "No route to host" (2026-12-04, §94.8).
+    /// Called on every redirect load and on each reroute.
+    pub fn recheck_loopback_filtering(&self) {
+        let pf = self.proxy.lock().unwrap();
+        if pf.token.is_some() { Self::keep_loopback_filtered(&pf); }
+    }
+
+    fn keep_loopback_filtered(pf: &Pfctl) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let Ok(out) = pf.audit(&["-s", "Interfaces", "-v"], deadline) else { return };
+        if !crate::pf::loopback_skipped(&out.stdout) { return; }
+        // Options only: the system file's own settings, rules and anchors
+        // untouched. pfctl clears interface skip flags when it loads options.
+        let restored = pf.audit(&["-O", "-f", "/etc/pf.conf"], Instant::now() + Duration::from_secs(2)).is_ok()
+            && pf.audit(&["-s", "Interfaces", "-v"], Instant::now() + Duration::from_secs(2))
+                .is_ok_and(|out| !crate::pf::loopback_skipped(&out.stdout));
+        log(if restored {
+            "pf skipped loopback (shared network); loopback filtering restored for proxied sites"
+        } else {
+            "pf skips loopback and it could not be restored; proxied sites are unreachable"
+        });
     }
 
     /// Service start: whatever an earlier run left in the proxied sites'
