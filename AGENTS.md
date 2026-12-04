@@ -30,8 +30,10 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
   （macos、macos-harness、macos-openconnect，DESIGN §六十五），另有 Intel runner 上的 macos-intel（DESIGN §七十九）；加减 job 要同步 scripts/release-ci.py
   的必需名单。推送后 CI 全绿再汇报。合并到 main 后，若 PR 已对同一份代码全绿，main 的 CI 由 reuse job 跳过重跑；
   需要时可手动触发整套 CI（DESIGN §八十二）。local-checks.sh 里新增检查要放进并行或串行名单：用固定端口、固定 /tmp 路径或测时间的放串行。
-- 后台服务（Helper）的本机安装：App 里点"安装/更新后台服务"（管理员密码框，内部即
-  `scripts/dev-helper.sh install`）；救急恢复本地网络 `sudo scripts/reset-network.sh`（不依赖 App 与网络，
+- 后台服务（Helper）的安装与更新：首次安装在面板点"安装后台服务"；换上新版 App 后，App 自己弹系统授权更新后台服务
+  （DESIGN §69.11，内部即 `scripts/dev-helper.sh install`），只有没能自动更新时面板才出现"后台服务有新版本 · 更新"。
+  不要让用户去面板找"更新后台服务"，用 `scripts/alwaysconnect --json status` 的 `helper.matches_bundle` 确认是否已更新
+  （维护者 2026-12-04 纠正）；救急恢复本地网络 `sudo scripts/reset-network.sh`（不依赖 App 与网络，
   结束本项目进程、清路由/DNS 残留/pf；用户桌面有双击版"AlwaysConnect 恢复网络.command"），
   只清 pf 与路由状态用 `sudo scripts/dev-helper.sh recover`；面板也有"恢复网络"按钮。
 - 给用户装到"应用程序"：`scripts/install-app.sh`（先正常退出正在运行的那份，替换前要告诉用户）。
