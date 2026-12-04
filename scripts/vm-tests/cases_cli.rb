@@ -132,6 +132,8 @@ def cli_case_exercise_run(scratch, name, timeout:, expected:, action:, signal: n
   saved = setting(key)
   baseline = cli_case_snapshot(scratch, "#{name}-before")
   snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*')).sort
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  interrupt = nil
   pid = Process.spawn(CLI, 'run', '--probe', PROBE, '--timeout', timeout.to_s, '--max-offline', '25',
                       '--', RUBY, '-e', CLI_CASE_RUN_CHILD, CLI, (!saved).to_s, ready, token, action,
                       in: File::NULL, out: File::NULL, err: stderr)
@@ -145,11 +147,25 @@ def cli_case_exercise_run(scratch, name, timeout:, expected:, action:, signal: n
         check(expected_pids.length == 2 && observed_pids == expected_pids,
               'Did not observe both the marked child and grandchild')
       end
-      Process.kill(signal, pid) if signal
+      if signal
+        executable = command('/bin/ps', '-p', pid.to_s, '-o', 'comm=').strip
+        interrupt = { signal: signal, cli_process: File.basename(executable) == 'AlwaysConnect',
+                      sent_after_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round }
+        check(interrupt[:cli_process], 'The signal target did not exec the signed CLI')
+        Process.kill(signal, pid)
+      end
     end
     status = cli_case_wait_pid(pid, timeout + 35)
     pid = nil
     check(File.file?(ready), 'Guarded command did not complete its preference write')
+    if interrupt && status.exitstatus != expected
+      warnings = File.read(stderr)
+      interrupt[:exit] = status.exitstatus
+      interrupt[:interruption_warning] = warnings.include?('测试已中断')
+      interrupt[:timeout_warning] = warnings.include?('测试命令超过运行时限')
+      raise VMFaults::Error.new('fail', "run returned exit #{status.exitstatus || status.termsig}, expected #{expected}",
+                              interrupt)
+    end
     check(status.exitstatus == expected, "run returned exit #{status.exitstatus || status.termsig}, expected #{expected}")
     check(!File.read(stderr).match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/), 'run reported a cleanup failure')
     wait_until(5, 'Guarded process group still has live members') { cli_case_marked_processes(token).empty? }

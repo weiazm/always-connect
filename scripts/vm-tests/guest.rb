@@ -436,9 +436,10 @@ def run_registered_case(output, id, system_dns_dir = nil)
       end
     rescue GuestCleanupIncomplete => error
       result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => safe_error(error.message) }
+    rescue VMFaults::Error => error
+      result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
     rescue StandardError => error
-      status = defined?(VMFaults::Error) && error.is_a?(VMFaults::Error) ? error.status : 'fail'
-      result = { 'status' => status, 'notes' => safe_error(error.message) }
+      result = { 'status' => 'fail', 'notes' => safe_error(error.message) }
     end
   end
   File.write(output + '.partial', JSON.pretty_generate(result) + "\n")
