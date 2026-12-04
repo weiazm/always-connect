@@ -40,7 +40,10 @@ pub(super) const CLI_ARGS: &[Arg] = &[
     Arg::positional("command", "string", true),
 ];
 const DEFAULT_PROBE: &str = "https://www.apple.com";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Failed probes in a row before `recover`, which disconnects the VPN: one
+/// slow answer is not an outage (DESIGN §89.7).
+const OFFLINE_PROBES: u32 = 2;
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -210,6 +213,7 @@ pub(crate) fn run(
     }
 
     let mut needs_recovery = true;
+    let mut failed_probes = 0;
     let mut recovery_error = None;
     let mut host_residue = false;
     let mut host_verified = false;
@@ -248,8 +252,9 @@ pub(crate) fn run(
             }
             break;
         }
+        failed_probes += 1;
         let remaining = deadline.saturating_duration_since(backend.now());
-        if needs_recovery && !remaining.is_zero() {
+        if needs_recovery && failed_probes >= OFFLINE_PROBES && !remaining.is_zero() {
             recovery_error = backend.recover(remaining / 2).err();
             if recovery_error.is_none() {
                 needs_recovery = false;
@@ -699,21 +704,20 @@ pub(crate) fn run_command(
     }))
 }
 
-pub(crate) fn probe_https(url: &str, budget: Duration) -> bool {
+/// Reachable means a verified TLS connection to `url` that answered with a
+/// status line, whatever the status. Only the headers are requested, so a
+/// slow network is not mistaken for none (DESIGN §89.7).
+pub(crate) fn probe_args(url: &str, budget: Duration) -> Vec<String> {
     let limit = format!("{:.3}", budget.as_secs_f64());
+    ["-q", "--globoff", "--proto", "=https", "--noproxy", "*", "--silent", "--head",
+     "--connect-timeout", &limit, "--max-time", &limit, "--", url]
+        .into_iter().map(str::to_owned).collect()
+}
+
+pub(crate) fn probe_https(url: &str, budget: Duration) -> bool {
     let mut probe = Command::new("/usr/bin/curl");
     probe
-        .args([
-            "-q",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--noproxy",
-            "*",
-            "--silent",
-            "--fail",
-        ])
-        .args(["--connect-timeout", &limit, "--max-time", &limit, "--", url])
+        .args(probe_args(url, budget))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -977,14 +981,32 @@ mod tests {
         assert!(outcome.warnings.is_empty());
         assert_eq!(
             stub.events,
-            ["export", "arm", "child", "import", "probe", "recover", "probe", "probe", "disarm"]
+            ["export", "arm", "child", "import", "probe", "probe", "recover", "probe", "disarm"]
         );
+    }
+
+    #[test]
+    fn one_slow_probe_never_disconnects_the_user() {
+        let mut stub = Stub {
+            probes: VecDeque::from([false, true]),
+            ..Stub::default()
+        };
+        assert!(exercise(&mut stub).unwrap().warnings.is_empty());
+        assert_eq!(stub.events, ["export", "arm", "child", "import", "probe", "probe", "disarm"]);
+    }
+
+    #[test]
+    fn the_probe_asks_only_for_headers_and_accepts_any_status() {
+        let args = probe_args("https://example.org", Duration::from_secs(8));
+        assert!(args.iter().any(|arg| arg == "--head"));
+        assert!(!args.iter().any(|arg| arg == "--fail" || arg == "-f"));
+        assert_eq!(args.last().map(String::as_str), Some("https://example.org"));
     }
 
     #[test]
     fn temporary_recover_failure_is_retried_if_still_offline() {
         let mut stub = Stub {
-            probes: VecDeque::from([false, false, true]),
+            probes: VecDeque::from([false, false, false, true]),
             recover_failures: 1,
             ..Stub::default()
         };
@@ -992,7 +1014,7 @@ mod tests {
         assert_eq!(
             stub.events,
             [
-                "export", "arm", "child", "import", "probe", "recover", "probe", "recover",
+                "export", "arm", "child", "import", "probe", "probe", "recover", "probe", "recover",
                 "probe", "disarm"
             ]
         );

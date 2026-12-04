@@ -307,11 +307,28 @@ pub(crate) mod macos {
             .args(["-t", "AlwaysConnect-network-fallback", message]));
     }
 
+    /// Online means a verified TLS connection that answered with a status
+    /// line. Only the headers are asked for: a slow network must not count as
+    /// offline because a whole page took too long (DESIGN §89.7). Two tries a
+    /// few seconds apart, so one slow answer never resets the network.
     fn probe() -> io::Result<bool> {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            if probe_once()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn probe_once() -> io::Result<bool> {
         let status = crate::child_io::status(system_command("/usr/bin/curl")
             .args([
                 "--disable",
                 "--silent",
+                "--head",
                 "--noproxy",
                 "*",
                 "--proto",
