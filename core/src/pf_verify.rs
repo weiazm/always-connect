@@ -2,7 +2,7 @@
 //! runner and all writes. No raw state-table or foreign-rule text escapes.
 
 mod states;
-pub use states::{check_states, clear_states, BlockingPolicy, StateError};
+pub use states::{check_states, clear_states, flush_states, BlockingPolicy, FlushError, StateError};
 
 #[derive(Default)]
 pub struct PfOutput {

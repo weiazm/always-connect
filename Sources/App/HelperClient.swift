@@ -104,6 +104,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Kill switch not in force (Cisco engine): shown in red on the
     /// panel. Nil when pf is applied or nothing needs it.
     @Published private(set) var pfWarning: String?
+    /// Old connections the pre-login cleanup could not clear; login went
+    /// ahead under the strict block (§92.2). Reported by the service.
+    @Published private(set) var oldStateNotice: String?
     @Published private(set) var egressLine: String?
     @Published private(set) var egressLevel: EgressProtection.Level = .unknown
     @Published private(set) var egressNotices: [EgressProtection.BlockedGroupNotice] = []
@@ -726,6 +729,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             // direct network at once, not after Cisco has wound down a
             // login that may still be trying (DESIGN.md §21.10).
             pfWarning = nil
+            oldStateNotice = nil
             watchRestore(managed: onLocalStopped != nil, isCurrent: isCurrent) { answered in
                 ensureConnection { proxy in
                     proxy.disconnect {
@@ -848,6 +852,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         gatewayTrustFailed = false
         rejectedLoginHeld = false
         pfWarning = nil
+        oldStateNotice = nil
         splitActivity = nil
         prepareGatewayWhileDirect()
         syncProxyOnly()
@@ -1332,6 +1337,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                         struct Status: Decodable {
                             var splitHits: [String]?; var splitAddresses: Int?
                             var splitRunning: Bool?; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
+                            var oldStateNotice: String?
                             var dnsHealth: [DNSHealth]?
                             struct Reroute: Decodable { let last: RoutingChange? }
                             var reroute: Reroute?
@@ -1341,6 +1347,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                             var proxyOnly: Bool?
                         }
                         let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
+                        if self.oldStateNotice != status?.oldStateNotice { self.oldStateNotice = status?.oldStateNotice }
                         let change = status?.reroute?.last
                         let visibleChange = change?.notice == nil ? nil : change
                         if self.routingChange != visibleChange { self.routingChange = visibleChange }
@@ -1485,6 +1492,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             completion()
         }
         pfWarning = nil
+        oldStateNotice = nil
         if let cisco, cisco.isManaging {
             // A Cisco login still waiting for the phone can take its
             // time to wind down; the network is already direct.

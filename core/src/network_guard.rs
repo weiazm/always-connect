@@ -35,6 +35,8 @@ pub use login_deadline::LoginDeadlineStatus;
 use login_deadline::LoginDeadline;
 
 pub const ANCHOR: &str = "com.apple/300.AlwaysConnect";
+/// Budget for the whole-table fallback of the pre-login cleanup (§92.2).
+const OLD_STATE_FLUSH_LIMIT: Duration = Duration::from_secs(3);
 pub const DIRECT_TABLE: &str = "ac_direct";
 pub const CISCO_HOLDER: &str = "cisco";
 
@@ -331,7 +333,14 @@ pub struct Guard {
     on_grace_expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The proxied sites' anchor (§69), with its own enable reference.
     proxy: Mutex<Pfctl>,
+    /// Set when old connections could not all be cleared before a login
+    /// that went ahead anyway (§92.2); shown on the panel until the next
+    /// clean check, a connected tunnel or a release.
+    old_state_notice: Mutex<Option<String>>,
 }
+
+/// Panel line when the pre-login cleanup could not confirm a clean table.
+pub const OLD_STATE_NOTICE: &str = "掉线前的部分旧连接没能清除，已继续登录；断线保护仍在拦截";
 
 static GUARD: OnceLock<Arc<Guard>> = OnceLock::new();
 
@@ -378,6 +387,7 @@ impl Guard {
             }),
             grace_wake: Condvar::new(),
             login_wake: Condvar::new(),
+            old_state_notice: Mutex::new(None),
             on_grace_expired: Mutex::new(None),
             proxy: Mutex::new(proxy_pf),
         }
@@ -518,9 +528,40 @@ impl Guard {
             .map_err(|_| "防火墙调用顺序未确认，已停止登录")?;
         let policy = crate::pf_verify::BlockingPolicy::new(&inputs.physical_if, &inputs.gateway_ips,
             inputs.login_port.unwrap(), inputs.login_udp, &inputs.allow_networks).map_err(|_| "登录保护规则无效")?;
-        crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline))
-            .map_err(|_| "已有连接的拦截未确认，已停止登录")?;
+        // Exact cleanup first: it keeps allowed LAN and gateway states. When
+        // it cannot finish (unfamiliar rows such as a VM's NAT, ambiguous
+        // address pairs, a short deadline), clear the whole table outside
+        // loopback. If even that is unconfirmed, the strict rules stay
+        // loaded and login goes ahead with a notice: stopping here left the
+        // network blocked with no login at all (§92.1).
+        let notice = match crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)) {
+            Ok(()) => None,
+            Err(exact) => {
+                let flush_deadline = Instant::now() + OLD_STATE_FLUSH_LIMIT;
+                match crate::pf_verify::flush_states(|args| state.pf.audit(args, flush_deadline)) {
+                    Ok(()) => {
+                        log(&format!("guard: old connections cleared as a whole ({exact:?})"));
+                        None
+                    }
+                    Err(flush) => {
+                        log(&format!("guard: old connections not all cleared ({exact:?}, {flush:?}); login continues"));
+                        Some(OLD_STATE_NOTICE.to_owned())
+                    }
+                }
+            }
+        };
+        *self.old_state_notice.lock().unwrap() = notice;
         Ok(())
+    }
+
+    /// The panel's notice about old connections left by the last pre-login
+    /// cleanup, if any (§92.2).
+    pub fn old_state_notice(&self) -> Option<String> {
+        self.old_state_notice.lock().unwrap().clone()
+    }
+
+    fn clear_old_state_notice(&self) {
+        *self.old_state_notice.lock().unwrap() = None;
     }
 
     pub fn apply_cisco_if_held(self: &Arc<Self>, expected: &Inputs, connected: bool, inputs: &Inputs) -> Result<(), String> {
@@ -546,6 +587,7 @@ impl Guard {
     }
 
     fn apply_locked(self:&Arc<Self>,s:&mut State,holder:&str,connected:bool,inputs:&Inputs)->Option<String> {
+        if connected { self.clear_old_state_notice(); }
         let Some(anchor)=text(connected,inputs) else {return Some("pf 兜底未生效：规则生成被拒".into())};
         if inputs.direct_table && !inputs.block_direct {
             let mut base=inputs.clone();base.block_direct=true;
@@ -598,6 +640,7 @@ impl Guard {
                 return;
             }
         }
+        self.clear_old_state_notice();
         self.release_locked(&mut s, why);
     }
 

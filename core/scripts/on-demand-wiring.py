@@ -263,6 +263,7 @@ final class Client {
     var hasCredentials = true
     var starts = 0
     var pfWarning: String?
+    var oldStateNotice: String?
     var cisco: Cisco?
     var ownConnection = false
     var splitActivity: String?

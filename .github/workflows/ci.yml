@@ -412,7 +412,7 @@ jobs:
       - name: Rust tests (macOS, default features)
         working-directory: core
         run: cargo test
-      - name: Kernel route ownership and loopback reconnection
+      - name: Kernel route ownership, loopback reconnection and floating pf states
         timeout-minutes: 2
         working-directory: core
         run: |
@@ -426,6 +426,7 @@ jobs:
           test -x "$test_bin"
           sudo env GITHUB_ACTIONS=true "$test_bin" route_owner::tests::runner_real_route_owner --exact --ignored
           sudo env GITHUB_ACTIONS=true "$test_bin" reroute::tests::runner_local_tcp_and_udp_cut --exact --ignored
+          sudo env GITHUB_ACTIONS=true "$test_bin" pf_verify::tests::runner_real_floating_state_flush --exact --ignored
       - name: Proxied sites through real pf (route, rdr, original address; DESIGN §69)
         timeout-minutes: 5
         # Root on the runner: the loopback route, the pf redirect and the

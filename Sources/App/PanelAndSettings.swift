@@ -144,6 +144,12 @@ struct PanelView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
+            if let notice = manager.oldStateNotice, manager.state != .disconnected {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let warning = manager.splitWarning, manager.showsConnected {
                 Text(warning)
                     .font(.caption)

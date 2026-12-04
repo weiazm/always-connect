@@ -1998,6 +1998,11 @@ impl Shared {
             return false;
         }
         c.pf_error = None;
+        // Login goes ahead even when old connections were not all cleared;
+        // say so on the panel instead of stopping (§92.2).
+        if let Some(notice) = self.guard.old_state_notice() {
+            self.report(c, &notice);
+        }
         !inputs.gateway_ips.is_empty()
     }
 
@@ -4126,7 +4131,7 @@ mod tests {
 d=$(dirname "$0")
 case "$*" in
     -E) echo 'Token : 99' >&2 ;;
-    "-s info") echo 'Status: Enabled' ;;
+    "-s info") if [ -f "$d/disabled" ]; then echo 'Status: Disabled'; else echo 'Status: Enabled'; fi ;;
     "-s rules") echo 'anchor "com.apple/300.AlwaysConnect" all' ;;
     "-vv -s states") cat "$d/states" ;;
     "-a com.apple/300.AlwaysConnect -f -") cat > "$d/anchor" ;;
@@ -4134,6 +4139,9 @@ case "$*" in
 esac
 "#;
         std::fs::write(&pfctl, script).unwrap();
+        // Unconfirmed rules stop the login; an unfamiliar old state that
+        // cannot be cleared no longer does (§94.2).
+        std::fs::write(support.join("disabled"), "").unwrap();
         std::fs::write(support.join("states"), "all tcp existing").unwrap();
         let fake = support.join("openconnect");
         std::fs::write(&fake, r#"#!/bin/sh
@@ -4154,10 +4162,11 @@ exit 1
             engine.shared.spawn_next(&mut c);
             assert!(c.child.is_none() && c.pf_error.is_some());
             assert!(guard.is_holding() && !support.join("at-login").exists());
-            std::fs::write(support.join("states"), "").unwrap();
+            std::fs::remove_file(support.join("disabled")).unwrap();
             c.config.max_attempts = Some(1);
             engine.shared.spawn_next(&mut c);
-            assert!(c.child.is_some(), "successful guard verification permits login");
+            assert!(c.child.is_some(), "confirmed rules permit login even with an old state left");
+            assert_eq!(guard.old_state_notice().as_deref(), Some(crate::network_guard::OLD_STATE_NOTICE));
         }
         for _ in 0..100 {
             if support.join("login-args").is_file() { break; }
