@@ -64,9 +64,15 @@ def protection_no_dns(server)
 end
 
 def protection_dns_baseline
-  answer, _, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{PROTECTION_DNS}", 'example.org')
-  protection_blocked('The public DNS control did not respond before the hold') unless
-    result.success? && answer.include?('status: NOERROR') && answer.match?(/ANSWER:\s*[1-9]\d*/)
+  answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{PROTECTION_DNS}", 'example.org')
+  control = { exit: result.exitstatus, rcode: answer[/status:\s*([A-Z0-9]{1,16})\b/, 1],
+              answer_count: answer[/ANSWER:\s*(\d+)/, 1]&.to_i,
+              no_reply_reported: (answer + error).match?(/no servers could be reached|timed out/i) }
+  unless result.success? && answer.include?('status: NOERROR') && answer.match?(/ANSWER:\s*[1-9]\d*/)
+    raise VMFaults::Error.new('blocked', 'The public DNS control did not confirm a positive answer before the hold',
+                              dns_control: control)
+  end
+  control
 end
 
 def protection_app_pid
@@ -138,7 +144,7 @@ end
 def case_drop_01(scratch)
   id = 'DROP-01'
   protection_guard(scratch, id) do |address|
-    protection_dns_baseline
+    dns_control = protection_dns_baseline
     protection_hold
     anchor = protection_block_rules(id, 'held-0')
     https = protection_https(address)
@@ -147,7 +153,7 @@ def case_drop_01(scratch)
     check(lifecycle_status.fetch(:holding) == true, 'The hold ended during the denial probes')
     recovered = protection_release(id, 0, address, 'disconnect')
     { holding: true, anchor_rules: anchor.fetch('rules'), block_rules: anchor.fetch('block_rules'),
-      held_https_exit: https, held_dns_exit: dns, disconnect: recovered }
+      dns_control: dns_control, held_https_exit: https, held_dns_exit: dns, disconnect: recovered }
   end
 end
 
@@ -420,7 +426,10 @@ def case_drop_16(scratch)
             protection_ping(gateway)
             lifecycle_mark(id, 'capture-stop.request')
             capture = protection_capture_result(id, seconds: 8)
-            check(capture.fetch('gateway_ping_packets') >= 2, 'The capture did not include both gateway control pings')
+            if capture.fetch('gateway_ping_packets') < 2
+              raise VMFaults::Error.new('fail', 'The capture did not include both gateway control pings',
+                                        capture: capture, successful_ping_commands: 2)
+            end
             state = lifecycle_status
             check(state.fetch(:holding) == true && watcher.alive?, 'Holding or its subscription ended during capture')
             # Consume status events buffered between the last switch and the

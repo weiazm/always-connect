@@ -1,12 +1,13 @@
 """Host orchestration for guarded protection checks in a disposable guest."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import subprocess
 import sys
 
 from lifecycle_cases import (
-    SUPPORT, _await_file, _fallback_clean, _file_absent, _guest_result, _host,
+    GuestCaseFailure, SUPPORT, _await_file, _fallback_clean, _file_absent, _guest_result, _host,
     _launch, _open_panel, _require, _seed_hold_account,
 )
 
@@ -151,7 +152,10 @@ end
 def capture_packets(directory, account, route, fixed_window)
   guard!(account, 48)
   outgoing = "ether src #{route.fetch(:mac)} and (ip or ip6 or arp)"
-  Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, '-n', '-U', '-s', '128', '-i', route.fetch(:interface),
+  # -U only flushes the output file. Deliver packets as they arrive for
+  # the short capture that stops immediately after the final control ping.
+  mode = fixed_window ? [] : ['--immediate-mode']
+  Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, *mode, '-n', '-U', '-s', '128', '-i', route.fetch(:interface),
                '-w', '-', outgoing) do |input, output, errors, reader|
     input.close
     output.binmode
@@ -276,10 +280,25 @@ def _run(guest, output, case_id):
     host = _host()
     _require(output.name == case_id, f"Expected the shared output directory for {case_id}")
     output.mkdir(parents=True, exist_ok=True)
-    with host.test_dns(guest, product_probe=True):
-        _require(_fallback_clean(guest), "The guest already has an active fallback")
-        _require(_file_absent(guest, f"{SUPPORT}/login-gateway-cache.json"), "The synthetic guest has a trusted gateway cache")
-        _seed_hold_account(guest)
+    with ExitStack() as fixtures:
+        phase = "DNS fixture setup"
+        try:
+            fixtures.enter_context(host.test_dns(guest, product_probe=True))
+            phase = "fallback readiness"
+            _require(_fallback_clean(guest), "The guest already has an active fallback")
+            phase = "gateway cache check"
+            _require(_file_absent(guest, f"{SUPPORT}/login-gateway-cache.json"),
+                     "The synthetic guest has a trusted gateway cache")
+            phase = "fixture account setup"
+            _seed_hold_account(guest)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            observed = {"setup_stage": phase, "error_type": type(error).__name__}
+            if isinstance(error, subprocess.CalledProcessError):
+                observed["exit"] = error.returncode
+            elif isinstance(error, subprocess.TimeoutExpired):
+                observed["timeout_seconds"] = error.timeout
+            raise GuestCaseFailure(case_id, {"status": "blocked", "observed": observed,
+                                             "notes": f"Protection preflight failed at {phase}"}) from error
         with ThreadPoolExecutor(max_workers=1) as worker:
             observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=292)
             try:
