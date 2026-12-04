@@ -615,7 +615,7 @@ impl SplitRules {
                 exceptions.push(exception);
                 None
             } else if let Some(server) = line.strip_prefix("directserver:") {
-                servers.push(server.to_ascii_lowercase());
+                servers.push(trim_dots(server));
                 None
             } else if let Some(policy) = line.strip_prefix("tunneldns:") {
                 tunnel_policy = serde_json::from_str::<TunnelDnsWire>(policy).ok().and_then(|wire| {
@@ -1478,15 +1478,15 @@ impl Inner {
             (settings.epoch, settings.rules.clone(), settings.upstreams.clone(), settings.physical_binding.clone(),
              settings.tunnel_binding.clone(), settings.tunnel_domains.clone())
         };
-        // Proxied names (§69, §71 D1-A) come before the direct list and before
-        // Cisco even when exit-protected: the proxy relay checks the exit
-        // country before forwarding. In proxy-only mode (§71 D2-A), protected
-        // names that match no proxy also receive our address so the relay
-        // checks the local exit before forwarding.
         let clean_name = trim_dots(&q.name);
+        let direct_server = rules.is_direct_server(&clean_name);
         let protected_name = rules.protects_name(&clean_name);
         let protection_needs_addresses = protected_name && rules.protection_needs_addresses(&clean_name);
         let proxy = self.proxy.read().unwrap().clone().filter(|_| !skip_proxy);
+        // Ordinary proxy rules must not return a synthetic address for the
+        // proxy's own upstream (§69.21). Explicit exit protection still
+        // applies, including rules that can only be checked after resolution.
+        let proxied = proxy.as_ref().filter(|_| !direct_server || protected_name);
         // Proxy-only mode models its ordinary local DNS as the tunnel
         // upstream. Only a distinct, bound tunnel can answer tunnel fallback.
         let company = tunnel_binding.as_ref().filter(|_| up.tunnel_if != up.physical_if);
@@ -1495,7 +1495,7 @@ impl Inner {
             let binding = company?;
             exchange_bound(query, &up.tunnel, self.upstream_port, Some(binding), self.timeout, 0).map(|(_, reply)| reply)
         };
-        if let Some(proxy) = &proxy {
+        if let Some(proxy) = proxied {
             if let Some((index, policy)) = proxy.dns_for_name(&clean_name) {
                 if q.qtype != TYPE_A { return empty_answer(query); }
                 let _slot = PathSlot::claim(&self.path_inflight[2], 16)?;
@@ -1554,7 +1554,7 @@ impl Inner {
         }
         let direct_name = rules.direct_name(&clean_name);
         let direct_by_name = direct_name.is_some() && !protected_name;
-        let uses_local_dns = direct_by_name && (!rules.has_ip_exceptions() || rules.is_direct_server(&clean_name));
+        let uses_local_dns = direct_by_name && (!rules.has_ip_exceptions() || direct_server);
         if q.qtype == TYPE_AAAA { return empty_answer(query); }
         let custom = if !skip_proxy && !direct_by_name && !protection_needs_addresses && up.tunnel_if != up.physical_if {
             let dns = if protected_name {
@@ -1652,7 +1652,7 @@ impl Inner {
         // if protected). In proxy-only mode (§71 D2-A), an answer hitting a
         // protected IP rule with no proxy also routes through our local relay.
         if q.qtype == TYPE_A {
-            if let Some(ip) = proxy.as_ref().and_then(|p| p.answer_resolved(&clean_name, &addresses, !direct_by_name)) {
+            if let Some(ip) = proxied.and_then(|p| p.answer_resolved(&clean_name, &addresses, !direct_by_name)) {
                 if self.settings.read().unwrap().epoch != epoch { return None; }
                 return a_answer(query, &[ip], crate::split_proxy::ANSWER_TTL).or_else(|| empty_answer(query));
             }
@@ -3042,6 +3042,31 @@ mod tests {
         // Without proxy rules (an older App, or none set) nothing changes.
         forwarder.set_proxy(None);
         assert_eq!(ipv4_answers(&inner.resolve(&query("www.shared.example", TYPE_A, 5)).unwrap()), vec![Ipv4Addr::new(192, 0, 2, 7)]);
+    }
+
+    #[test]
+    fn proxy_server_name_stays_on_local_dns_when_its_own_rules_match() {
+        let upstream = Ipv4Addr::new(192, 0, 2, 7);
+        let (local, local_seen) = fake_udp(upstream.octets(), false);
+        let (tunnel, tunnel_seen) = fake_udp([198, 51, 100, 9], false);
+        let forwarder = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_secs(1),
+            vec!["directserver:Proxy.Shared.Example.".into(), "shared.example".into(), "except:ipcidr:192.0.2.0/24".into()],
+            Upstreams { tunnel: vec![format!("127.0.0.1:{tunnel}")], local: vec![format!("127.0.0.1:{local}")],
+                physical_if: None, tunnel_if: Some(loopback_interface().into()) }, None);
+        let routing = crate::split_proxy::Routing::new(crate::split_proxy::Table::parse(&[
+            "proxy:0 socks5 proxy.shared.example 1080",
+            "via:0:shared.example", "via:0:ipcidr:192.0.2.0/24",
+        ]));
+        forwarder.set_proxy(Some(routing.clone()));
+        let inner = forwarder.inner();
+        let resolve = |name| ipv4_answers(&inner.resolve(&query(name, TYPE_A, 1)).unwrap());
+
+        assert_eq!(resolve("proxy.shared.example"), [upstream]);
+        assert_eq!(inner.resolve_plain("proxy.shared.example"), [upstream]);
+        let sibling = resolve("www.shared.example");
+        assert_eq!(routing.proxy_for(sibling[0]), Some(0));
+        assert_eq!(local_seen.load(Ordering::SeqCst), 2);
+        assert_eq!(tunnel_seen.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -226,9 +226,9 @@ extension AppSettings {
     /// The proxies' own servers never go through Cisco (DESIGN §69.21,
     /// user: 「那我建议所有代理地址都默认直连，不要走公司」「不要走cisco」;
     /// for Hysteria2 there is no other way, §70.6: QUIC's first packet does
-    /// not fit the tunnel). Treated like a 分流直连 entry the user wrote: a
-    /// name as "full:" for the own connection's DNS split, an IPv4 address
-    /// as a /32 network. A proxy on this Mac (loopback) needs neither.
+    /// not fit the tunnel). Exact DNS names identify proxy servers to the
+    /// forwarder, and IPv4 addresses become /32 networks. A proxy on this
+    /// Mac (loopback) needs neither.
     private var proxyServers: [String] {
         var seen = Set<String>()
         return activeProxyRoutes.map { $0.host.lowercased() }
@@ -240,6 +240,9 @@ extension AppSettings {
     var proxyServerDirectRules: [String] {
         proxyServers.filter { !isValidIPv4Address($0) }.map { "full:\($0)" }
     }
+    var proxyServerDNSLines: [String] {
+        proxyServerDirectRules.map { "directserver:" + $0.dropFirst("full:".count) }
+    }
     var proxyServerDirectNetworks: [String] {
         proxyServers.filter(isValidIPv4Address).map { "\($0)/32" }
     }
@@ -247,7 +250,8 @@ extension AppSettings {
     /// What the service gets when the split list is off: the proxy
     /// servers' own way around Cisco, then the proxies.
     var proxyRuleText: String {
-        (proxyServerDirectRules + proxyLines).joined(separator: "\n")
+        // The full: entries keep the local DNS split on older services.
+        (proxyServerDirectRules + proxyServerDNSLines + proxyLines).joined(separator: "\n")
     }
 
     /// The proxies as the background service reads them, inside the split
