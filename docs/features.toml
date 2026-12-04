@@ -110,7 +110,7 @@ diagnostics_bundle = "egress"
 share = "egress.rule"
 uninstall = "停止出口检查，清除设置和拦截记录"
 cli = ["egress.recheck", "egress.rule.set", "egress.set", "egress.status"]
-tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs", "scripts/vm-tests/cases_smoke.rb"]
+tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs", "scripts/vm-tests/cases_smoke.rb", "scripts/vm-tests/cases_proxy.rb"]
 mac_proof = "L31"
 
 [[feature]]
