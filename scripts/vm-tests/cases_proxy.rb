@@ -34,6 +34,7 @@ ensure
 end
 
 def vm_case_proxy_fixture(scratch, **options, &block)
+  check(cli_json('status').dig('connection', 'state') == 'disconnected', 'Proxy cases require a disconnected guest')
   vm_proxy_restore_settings(scratch) { with_proxy_fixture(scratch, **options, &block) }
 end
 
@@ -232,6 +233,31 @@ def case_prx_05(scratch)
     end
     check(count.zero?, 'The proxy received the nonmatching control request')
     { dns_outside_synthetic_pool: true, route_interface: actual, https_exit: status.exitstatus, proxy_requests: count }
+  end
+end
+
+def case_prx_12(scratch)
+  vm_case_proxy_fixture(scratch) do
+    upstream = vm_proxy_fixture_ip(HYSTERIA_TARGET, '127.0.0.1')
+    route = command('/sbin/route', '-n', 'get', upstream)[/^\s*interface: (\S+)/, 1]
+    check(route == 'lo0', 'The synthetic proxy server is not on the direct loopback route')
+    vm_proxy_settings(scratch) do |settings|
+      proxy = settings.fetch('proxyRoutes').fetch(0)
+      proxy['host'] = HYSTERIA_TARGET
+      proxy['sites'] = [PROXY_RULE, "full:#{HYSTERIA_TARGET}"]
+    end
+    vm_proxy_on
+    address = address_after_rule_change(PROXY_HOST, synthetic: true)
+    https_exit = vm_proxy_https(scratch, PROXY_HOST, address)
+    fault = File.join(scratch, 'proxy-down')
+    File.write(fault, '')
+    denied = vm_proxy_denied(scratch, PROXY_HOST, address)
+    File.unlink(fault)
+    recovered = vm_proxy_https(scratch, PROXY_HOST, address)
+    { upstream_host: HYSTERIA_TARGET, upstream_interface: route, upstream_address: upstream,
+      synthetic_address: address.to_s, https_exit: https_exit, stopped_proxy: denied, recovered_https_exit: recovered }
+  ensure
+    File.unlink(fault) if fault && File.exist?(fault)
   end
 end
 
@@ -495,12 +521,16 @@ end
 
 def case_hy_06(scratch)
   vm_with_hysteria_fixture(scratch) do |fixture, address|
-    vm_proxy_second_route(scratch, fixture, ['full:vm-unused.example'])
+    vm_proxy_settings(scratch) do |settings|
+      settings.fetch('proxyRoutes') << { id: SecureRandom.uuid, name: 'VM Unrelated SOCKS5', kind: 'socks5',
+                                        host: '127.0.0.1', port: fixture.fetch('proxy'),
+                                        sites: ['full:vm-unmatched.example'], enabled: true }
+    end
     vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: fixture.fetch('tls'))
     before = vm_hysteria_client_pids
     check(before.size == 1, 'Expected exactly one managed Hysteria2 client')
     new_rules = [VM_PROXY_CONTROL_RULE]
-    cli('config', 'set', 'proxy.rules', JSON.generate(name: 'VM HTTP', value: new_rules))
+    cli('config', 'set', 'proxy.rules', JSON.generate(name: 'VM Unrelated SOCKS5', value: new_rules))
     check(setting('proxy.1.rules') == new_rules, 'The unrelated proxy rule was not saved')
     # Sample the managed process across the reroute coalescing window.
     finish = vm_proxy_now + 2

@@ -658,8 +658,9 @@ module VMFaults
               *parameters, PROBE)
     end
 
-    def ping(count)
-      out, _, status = capture('/sbin/ping', '-n', '-c', count.to_s, '-W', '1000', @gateway, limit: 10)
+    def ping(count, wait_ms: 1000)
+      out, _, status = capture('/sbin/ping', '-n', '-c', count.to_s, '-W', wait_ms.to_s,
+                               @gateway, limit: 9 + wait_ms.fdiv(1000))
       verify([0, 2].include?(status), 'Cannot run the gateway ping')
       received = out[/\b(\d+) packets? received/, 1].to_i
       average = out[/round-trip [^=]+=\s*[\d.]+\/([\d.]+)\//, 1]
@@ -703,7 +704,7 @@ module VMFaults
     def slow
       delay = Integer(@parameters.fetch(0), 10)
       loss = Float(@parameters.fetch(1))
-      verify(delay.between?(1, 500) && loss.between?(0.0, 0.5), 'Use a 1–500 ms delay and a 0–0.5 loss probability')
+      verify(delay.between?(1, 10_000) && loss.between?(0.0, 1.0), 'Use a 1–10000 ms delay and a 0–1 loss probability')
       verify(read(DNCTL, 'list').strip.empty? && dummynet_rules.empty?,
              'Dummynet must have an empty baseline')
       packets, average = ping(5)
@@ -735,7 +736,7 @@ module VMFaults
       event('apply:pf-reference', status == 0 && token ? 'ok' : 'error', exit: status, token_observed: !token.nil?)
       verify(status == 0 && token, 'Could not acquire a PF enable reference')
       @observe = lambda do
-        count, delayed = ping(5)
+        count, delayed = ping(5, wait_ms: delay + 1000)
         verify(count.positive? && delayed && delayed >= delay, 'Average gateway RTT did not reach the configured delay')
         { gateway_replies: count, baseline_rtt_ms: average, average_rtt_ms: delayed, delay_ms: delay, loss: loss }
       end
@@ -814,7 +815,12 @@ module VMFaults
       set_date = ->(stage, value) { execute(stage, '/bin/date', '-u', Time.at(value).utc.strftime('%m%d%H%M%Y.%S')) }
       arm
       @checks << lambda do
-        sync = capture_step('undo:time-sync', '/usr/bin/sntp', '-sS', 'time.apple.com', limit: 8).last
+        sync = begin
+          capture_step('undo:time-sync', '/usr/bin/sntp', '-sS', 'time.apple.com', limit: 8).last
+        rescue Error => error
+          log_failure('undo:time-sync', error)
+          nil
+        end
         verify(using_ntp.call && clock_error.call.abs <= 5, 'The guest clock did not return to its baseline')
         { clock_error_seconds: clock_error.call.round, network_time_enabled: true, sync_exit: sync }
       end
@@ -1131,11 +1137,16 @@ def case_upd_02(scratch)
   observed = nil
   run = vm_fault_run(scratch) do |finish|
     pid = vm_fault_app_pid
+    _, _, baseline = VMFaults.capture(CLI, '--json', 'app', 'update', 'check', limit: 35)
+    unless baseline == 0
+      raise VMFaults::Error.new('blocked', 'The guest App update feed was unavailable before blackhole injection')
+    end
     observed = VMFaults.with_fault('blackhole', seconds: 60) do |fault|
       rejection = vm_fault_failed_action('app', 'update', 'check', limit: 35)
       check(rejection.fetch(:reason).include?('请检查网络') && vm_fault_app_pid == pid,
             'App update check did not report its network failure or the App exited')
-      { fault: fault.applied, update: rejection, app_pid_unchanged: true, rollback: fault.restore }
+      { fault: fault.applied, baseline_update_exit: baseline, update: rejection,
+        app_pid_unchanged: true, rollback: fault.restore }
     end
     finish.call
   end
@@ -1225,9 +1236,9 @@ def case_imm_05(scratch)
       wait_until(12, 'Only-proxy mode did not stop') { !proxy_running? }
       control = VMFaults.with_fault('lo0-skip', seconds: 30) do |fault|
         initial_count = repairs.call
-        proxy_config('proxy.rules', [PROXY_RULE, 'full:vm-unused-control.example'])
-        check(setting('proxy').find { |route| route['name'] == PROXY_NAME }.fetch('rules')
-                             .include?('full:vm-unused-control.example'), 'The control rule change was not saved')
+        rules = [PROXY_RULE, 'full:vm-unused-control.example']
+        proxy_config('proxy.rules', rules)
+        check(setting('proxy.0.rules') == rules, 'The control rule change was not saved')
         cutoff = VMFaults.now + 4
         loop do
           check(!proxy_running? && vm_fault_residue.fetch('skipped').include?('lo0') && repairs.call == initial_count,

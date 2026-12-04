@@ -431,7 +431,14 @@ def run_registered_case(output, id, system_dns_dir = nil)
   if respond_to?(entry, true)
     begin
       Dir.mktmpdir("alwaysconnect-#{id}-") do |scratch|
-        observed = send(entry, scratch)
+        if %w[PRX-01 PRX-06 EGR-01 DIAG-02].include?(id)
+          evidence = File.join(scratch, 'observed.json')
+          cli('run', '--timeout', '110', '--max-offline', '35', '--', RUBY, __FILE__,
+              'registered-child', id, scratch, evidence)
+          observed = JSON.parse(File.read(evidence))
+        else
+          observed = send(entry, scratch)
+        end
         check(observed.is_a?(Hash) && !observed.empty?, 'Case did not return observed evidence')
         result = { 'status' => 'pass', 'observed' => observed }
       end
@@ -465,9 +472,17 @@ when 'smoke'
   run_suite(ARGV.fetch(0))
 when 'case'
   run_registered_case(*ARGV)
-when 'smoke-proxy-child'
+when 'registered-child'
+  id, scratch, evidence = ARGV
+  check(%w[PRX-01 PRX-06 EGR-01 DIAG-02].include?(id), 'Expected a guarded guest case')
   load_registered_cases
-  smoke_proxy_child(*ARGV)
+  begin
+    observed = send("case_#{id.downcase.tr('-', '_')}", scratch)
+    File.write(evidence, JSON.generate(observed))
+  rescue StandardError => error
+    warn safe_error(error.message)
+    exit 1
+  end
 when 'mutate'
   value, seconds, exit_code, marker = ARGV
   snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))

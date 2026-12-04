@@ -255,7 +255,8 @@ def smoke_with_fixture(scratch)
   snapshot.fetch('settings').merge!(
     'proxyRoutes' => [{ id: SecureRandom.uuid, name: PROXY_NAME, kind: 'socks5', host: '127.0.0.1',
                         port: fixture.fetch('proxy'), sites: [PROXY_RULE], enabled: true }],
-    'proxiesPaused' => true
+    'proxiesPaused' => true,
+    'egressPausedRules' => nil
   )
   File.write(settings, JSON.generate(snapshot))
   cli('config', 'import', settings, '--snapshot')
@@ -297,7 +298,10 @@ def smoke_with_only_proxy(scratch, protect: false)
     end
     cli('config', 'set', 'egress.rule', JSON.generate(rules))
     cli('split', 'proxy', 'on')
-    wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
+    wait_until(12, 'Only-proxy mode did not start') do
+      status = cli_json('status')
+      status.dig('connection', 'state') == 'disconnected' && status.dig('split', 'proxy_running') == true
+    end
     if protect
       cli('egress', 'set', 'on')
       wait_until(12, 'Exit protection did not activate') { cli_json('status').dig('egress', 'active') == true }

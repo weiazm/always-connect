@@ -314,6 +314,10 @@ def stage_inputs():
     metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     (inputs / "app-version").write_text(metadata["CFBundleShortVersionString"] + "\n")
     (inputs / "source-sha").write_text(sha + "\n")
+    final_status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
+                           cwd=REPO, capture_output=True).stdout
+    if final_status or source_sha() != sha:
+        raise RuntimeError("The checked-in App or test files changed during staging")
     (WORK / "current-candidate").write_text(candidate + "\n")
 
 
@@ -1229,7 +1233,7 @@ def run_group(group, rows):
                                           capture_output=True, timeout=8).stdout.strip()
         with ExitStack() as cleanup:
             if group in ("smoke", "proxy", "egress", "reroute"):
-                cleanup.enter_context(test_dns(guest))
+                cleanup.enter_context(test_dns(guest, product_probe=group == "smoke"))
                 trust_fixture_certificate(guest)
             else:
                 try:
