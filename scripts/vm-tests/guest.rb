@@ -1,0 +1,475 @@
+#!/usr/bin/ruby
+# Guest-only end-to-end checks. Root recovery is implemented by the signed App.
+
+require 'fileutils'
+require 'digest'
+require 'json'
+require 'open3'
+require 'tmpdir'
+require_relative 'guard'
+
+require_guest
+require_relative 'proxy_checks'
+
+APP = '/Applications/AlwaysConnect.app'.freeze
+CLI = File.expand_path('../alwaysconnect', __dir__).freeze
+APP_EXECUTABLE = File.join(APP, 'Contents/MacOS/AlwaysConnect').freeze
+RUBY = '/usr/bin/ruby'.freeze
+PROBE_HOST = 'example.org'.freeze
+PROBE = "https://#{PROBE_HOST}/".freeze
+CONTROL_DIR = File.expand_path('~/Library/Application Support/AlwaysConnect/control').freeze
+
+def command(*args, expect: 0)
+  output, stderr, status = Open3.capture3(*args)
+  if status.exitstatus == expect
+    if args.first == CLI && args[1] == 'run' && stderr.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/)
+      raise "Guarded cleanup failed. #{safe_error(stderr)}"
+    end
+    return output
+  end
+
+  operation = args.first == CLI ? args[1..2].join(' ') : File.basename(args.first)
+  raise "#{operation}: expected exit #{expect}, received #{status.exitstatus || status.termsig}. #{safe_error(stderr)}"
+end
+
+def safe_error(text)
+  text.scrub.lines.map(&:strip).reject(&:empty?).first.to_s.sub(File.expand_path('~'), '~')[0, 250]
+end
+
+def cli(*args, expect: 0)
+  args = ['run', '--probe', PROBE, *args.drop(1)] if args.first == 'run'
+  command(CLI, *args, expect: expect)
+end
+
+def cli_json(*args, expect: 0)
+  JSON.parse(cli('--json', *args, expect: expect))
+end
+
+def setting(name)
+  cli_json('config', 'get', name).fetch('result').fetch('value')
+end
+
+def check(condition, message)
+  raise message unless condition
+end
+
+def https_probe(*args)
+  Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--silent', '--show-error',
+                 '--fail', '--max-time', '6', *args, PROBE)
+end
+
+def online?
+  https_probe.last.success?
+end
+
+def verify_install
+  command('/usr/bin/codesign', '--verify', '--deep', '--strict', APP)
+  status = cli_json('status')
+  helper = status.fetch('helper')
+  check(helper['installed'] && helper['matches_bundle'], 'Background service does not match the App')
+  check(status.dig('connection', 'state') == 'disconnected', 'Start from a disconnected guest')
+  Dir.mktmpdir('alwaysconnect-service-') do |directory|
+    report = File.join(directory, 'status.txt')
+    cli('diag', 'export', report)
+    check(File.read(report).include?('后台服务可用：是'), 'The App has not connected to the background service')
+  end
+  status.fetch('version')
+end
+
+def install_candidate(input)
+  archive = File.join(input, 'AlwaysConnect.zip')
+  expected = File.read(File.join(input, 'AlwaysConnect.sha256')).split.first
+  check(expected && Digest::SHA256.file(archive).hexdigest == expected, 'Transferred App hash differs')
+  Dir.mktmpdir('alwaysconnect-candidate-', '/Applications') do |stage|
+    command('/usr/bin/ditto', '-x', '-k', archive, stage)
+    candidate = File.join(stage, 'AlwaysConnect.app')
+    command('/usr/bin/codesign', '--verify', '--deep', '--strict', candidate)
+    previous = File.join(stage, 'previous.app')
+    if File.exist?(APP)
+      _, _, active = Open3.capture3(CLI, '--json', 'status')
+      if active.success?
+        cli('wait', '--until', 'disconnected', '--timeout', '3')
+        cli('app', 'quit')
+        wait_until(10, 'The guest App did not quit') do
+          Open3.capture3(CLI, '--json', 'status').last.exitstatus == 3
+        end
+      end
+      File.rename(APP, previous)
+    end
+    begin
+      File.rename(candidate, APP)
+    rescue SystemCallError
+      File.rename(previous, APP) if File.exist?(previous)
+      raise
+    end
+  end
+  command('/usr/bin/open', '-g', APP)
+  wait_until(25, 'The guest App did not start') { Open3.capture3(CLI, 'version').last.success? }
+end
+
+def wait_until(seconds, reason)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+  loop do
+    value = yield
+    return value if value
+    raise reason if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+    sleep 0.1
+  end
+end
+
+def control_test(scratch)
+  actions = cli_json('actions').fetch('result').fetch('actions').map { |action| action.fetch('id') }
+  check(%w[run config.export config.import recover checkup wait watch status].all? { |name| actions.include?(name) },
+        'Control catalogue is incomplete')
+  status = cli_json('wait', '--until', 'disconnected', '--timeout', '3')
+  check(status.dig('result', 'connection', 'state') == 'disconnected', 'wait returned the wrong state')
+  timeout = cli_json('wait', '--until', 'connected', '--timeout', '0', expect: 5)
+  check(timeout.dig('error', 'code') == 'timeout', "wait returned #{timeout.dig('error', 'code')}")
+  helper = cli_json('checkup').dig('result', 'items').find { |item| item['id'] == 'helper.version' }
+  check(helper && helper['passed'], 'Checkup did not recognize the installed, matching service')
+
+  Open3.popen3(CLI, '--json', 'watch') do |input, output, _, process|
+    input.close
+    begin
+      check(IO.select([output], nil, nil, 6), 'No initial watch message')
+      event = JSON.parse(output.gets)
+      check(event['event'] == 'status' && event.dig('status', 'connection', 'state') == 'disconnected',
+            'watch returned the wrong state')
+    ensure
+      Process.kill('TERM', process.pid) if process.alive?
+    end
+  end
+
+  stranger = File.join(scratch, 'ad-hoc-client')
+  FileUtils.cp(APP_EXECUTABLE, stranger)
+  command('/usr/bin/codesign', '--force', '--sign', '-', '--identifier', 'com.alwaysconnect.app', stranger)
+  denied = JSON.parse(command(stranger, 'ctl', '--json', 'status', expect: 4))
+  check(denied.dig('error', 'code') == 'rejected', 'The App accepted an ad-hoc CLI peer')
+end
+
+def start_run(scratch, seconds:, timeout: 10, exit_code: 0)
+  marker = File.join(scratch, 'changed')
+  File.unlink(marker) if File.exist?(marker)
+  value = setting('general.approval_card') == true ? 'off' : 'on'
+  pid = Process.spawn(CLI, 'run', '--probe', PROBE, '--timeout', timeout.to_s, '--max-offline', '25', '--',
+                      RUBY, __FILE__, 'mutate', value, seconds.to_s, exit_code.to_s, marker,
+                      out: File::NULL, err: File.join(scratch, 'run-stderr'))
+  [pid, marker]
+end
+
+def run_test(scratch)
+  saved = setting('general.approval_card')
+  cases = [
+    [0, 10, 0, 0],
+    [0, 10, 23, 23],
+    [20, 3, 0, 5],
+  ]
+  cases.each do |seconds, timeout, child_exit, expected|
+    pid, marker = start_run(scratch, seconds: seconds, timeout: timeout, exit_code: child_exit)
+    _, status = Process.wait2(pid)
+    stderr = File.read(File.join(scratch, 'run-stderr'))
+    check(File.file?(marker), "Guarded child did not reach the preference change. #{safe_error(stderr)}")
+    check(status.exitstatus == expected, "run returned #{status.exitstatus}, expected #{expected}")
+    warning = stderr.lines.find { |line| line.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/) }
+    check(!warning, "Guarded cleanup failed. #{safe_error(warning.to_s)}")
+    check(setting('general.approval_card') == saved, 'Preference did not roll back')
+    check(Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*')).empty?, 'A successful rollback left a private snapshot behind')
+  end
+
+  pid, marker = start_run(scratch, seconds: 20)
+  begin
+    wait_until(7, 'Guarded child did not start') { File.file?(marker) }
+    blocked = File.join(scratch, 'concurrent-child')
+    cli('run', '--', '/usr/bin/touch', blocked, expect: 1)
+    check(!File.exist?(blocked), 'A second guarded child ran')
+  ensure
+    begin
+      Process.kill('INT', pid)
+    rescue Errno::ESRCH
+      # The process already finished. Its status below still determines the result.
+    end
+    _, interrupted = Process.wait2(pid)
+  end
+  check(interrupted.exitstatus == 130, 'Interrupt did not return 130')
+  check(setting('general.approval_card') == saved, 'Interrupt did not roll back the preference')
+  check(online?, 'HTTPS is unavailable after guarded tests')
+end
+
+def unavailable_app_test(scratch)
+  cli('app', 'quit')
+  wait_until(12, 'The App did not remove its socket on exit') do
+    !File.exist?(File.join(CONTROL_DIR, 'control.sock'))
+  end
+  marker = File.join(scratch, 'should-not-run')
+  reply = cli_json('run', '--', '/usr/bin/touch', marker, expect: 3)
+  check(reply.dig('error', 'code') == 'unavailable' && !File.exist?(marker),
+        'A guarded command ran with the App closed')
+ensure
+  command('/usr/bin/open', '-g', APP)
+  wait_until(25, 'The App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
+end
+
+def reopen_app
+  cli('wait', '--until', 'disconnected', '--timeout', '3')
+  cli('app', 'quit')
+  wait_until(12, 'The guest App did not quit') { !File.exist?(File.join(CONTROL_DIR, 'control.sock')) }
+  command('/usr/bin/open', '-g', APP)
+  wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
+end
+
+def diagnostic_test(scratch)
+  report = File.join(scratch, 'diagnostics.txt')
+  cli('run', '--timeout', '45', '--max-offline', '25', '--', RUBY, __FILE__, 'diagnostic', report)
+  check((File.stat(report).mode & 0o777) == 0o600, 'Diagnostics export is not private')
+  check(online?, 'HTTPS is unavailable after diagnostics')
+end
+
+def sharing_test(scratch)
+  cli('run', '--timeout', '60', '--max-offline', '25', '--', RUBY, __FILE__, 'sharing', scratch)
+  check(online?, 'HTTPS is unavailable after sharing checks')
+end
+
+def proxy_path_test(scratch)
+  cli('run', '--timeout', '65', '--max-offline', '25', '--', RUBY, __FILE__, 'proxy-path', scratch)
+  check(online?, 'HTTPS is unavailable after the proxy test')
+end
+
+def proxy_dns_health_test(scratch)
+  cli('run', '--timeout', '60', '--max-offline', '25', '--', RUBY, __FILE__, 'proxy-dns-health', scratch)
+  check(online?, 'HTTPS is unavailable after the DNS health checks')
+end
+
+def proxy_dns_test(scratch)
+  cli('run', '--timeout', '80', '--max-offline', '25', '--', RUBY, __FILE__, 'proxy-dns', scratch)
+  check(online?, 'HTTPS is unavailable after the DNS checkup')
+end
+
+def proxy_doh_test(scratch)
+  cli('run', '--timeout', '80', '--max-offline', '25', '--', RUBY, __FILE__, 'proxy-doh', scratch)
+  check(online?, 'HTTPS is unavailable after the DoH checkup')
+end
+
+def proxy_switch_test(scratch)
+  cli('run', '--timeout', '70', '--max-offline', '25', '--', RUBY, __FILE__, 'proxy-switch', scratch)
+  check(online?, 'HTTPS is unavailable after the proxy switch test')
+end
+
+def proxy_toggle_test(scratch)
+  cli('run', '--timeout', '70', '--max-offline', '25', '--', RUBY, __FILE__, 'proxy-toggle', scratch)
+  check(online?, 'HTTPS is unavailable after toggling the proxy')
+end
+
+def egress_switch_test(scratch)
+  cli('run', '--timeout', '75', '--max-offline', '25', '--', RUBY, __FILE__, 'egress-switch', scratch)
+  check(online?, 'HTTPS is unavailable after changing the egress rule')
+end
+
+def proxy_startup_test(output)
+  Dir.mktmpdir('alwaysconnect-startup-test-') do |scratch|
+    cli('run', '--timeout', '65', '--max-offline', '25', '--',
+        RUBY, __FILE__, 'proxy-startup-child', scratch, File.dirname(output))
+  end
+  check(online?, 'Guest HTTPS is unavailable after removing the startup fixture')
+  File.write(output, JSON.generate(proxy_startup_recovered: true, https_recovered: true))
+end
+
+def hysteria_recovery_test(output)
+  scratch = File.join(File.dirname(output), 'hysteria-fixture')
+  Dir.mkdir(scratch, 0o700)
+  check_hysteria_recovery(scratch)
+  check(online?, 'HTTPS is unavailable after the Hysteria2 test')
+  File.write(output, JSON.generate(no_peer_blocked: true, connected_via_fixture: true, https_recovered: true))
+end
+
+def fallback_fault(output)
+  check(online?, 'Guest HTTPS baseline is unavailable')
+  dir = File.dirname(output)
+  File.write(File.join(dir, 'fallback-started'), "#{Time.now.to_i}\n")
+  _, stderr, status = Open3.capture3(CLI, 'run', '--timeout', '30', '--max-offline', '15', '--',
+                                    RUBY, __FILE__, 'fallback-hold', dir)
+  check(status.success?, "Fault test failed. #{safe_error(stderr)}")
+  began = Integer(File.read(File.join(dir, 'fallback-started')))
+  wait_until(70, 'The independent job did not restore HTTPS') { online? }
+  restored_at = Time.now.to_i
+  elapsed = restored_at - began
+  File.write(output, JSON.generate(offline: true, https_recovered: true,
+                                   recovered_at: restored_at, elapsed_seconds: elapsed))
+end
+
+def fallback_abandon(output, seconds = '12')
+  pid = Process.spawn(CLI, 'run', '--timeout', seconds, '--max-offline', '5', '--',
+                      RUBY, '-e', 'File.write(ARGV.fetch(0), "ready"); sleep 6', output,
+                      out: File::NULL, err: File::NULL)
+  begin
+    wait_until(8, 'Could not start the online fallback test') { File.file?(output) }
+    Process.kill('KILL', pid)
+    _, result = Process.wait2(pid)
+    pid = nil
+    check(result.termsig == Signal.list.fetch('KILL'), 'The guarded command already exited')
+  ensure
+    begin
+      if pid
+        Process.kill('KILL', pid)
+        Process.wait(pid)
+      end
+    rescue Errno::ESRCH, Errno::ECHILD
+      # Reaped above or already exited during setup.
+    end
+  end
+end
+
+def fallback_hold(dir)
+  # The account and host are synthetic. The IP is reserved for documentation.
+  cli('config', 'set', 'general.auto_connect_on_launch', 'off')
+  cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: '192.0.2.29' }]))
+  cli('mode', 'set', 'own')
+  cli('drop-protection', 'on')
+  command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
+  cli('connect')
+  wait_until(14, 'App did not report network protection') { cli_json('status').dig('drop_protection', 'holding') }
+  _, _, probe = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--silent',
+                                '--fail', '--max-time', '3', PROBE)
+  check(!probe.success?, 'HTTPS was available under the protection hold')
+  File.write(File.join(dir, 'fallback-offline'), "1\n")
+  wait_until(13, 'The App was not stopped during the protection hold') do
+    Open3.capture3(CLI, 'status').last.exitstatus == 3
+  end
+end
+
+def check_sharing(scratch)
+  share = File.join(scratch, 'dns-share.toml')
+  saved = File.join(scratch, 'dns-snapshot.json')
+  first_rule = 'full:vm-share-a.example'
+  second_rule = 'full:vm-share-b.example'
+  first = { dns: { primary: '192.0.2.53' }, rules: [first_rule] }
+  second = { dns: { primary: '198.51.100.53' }, rules: [second_rule] }
+  cli('config', 'set', 'tunnel_dns', JSON.generate(first))
+  cli('config', 'export', share)
+  cli('config', 'set', 'tunnel_dns', JSON.generate(second))
+  original = setting('tunnel_dns')
+  cli('config', 'export', saved, '--snapshot')
+
+  unchanged = cli_json('config', 'import', share)
+  check(unchanged.dig('result', 'tunnel_dns_preserved') == true, 'Import did not preserve the local DNS')
+  check(setting('tunnel_dns') == original, 'Import replaced the local DNS or rules')
+
+  cli('config', 'import', share, '--replace-dns')
+  replaced = setting('tunnel_dns')
+  check(replaced.dig('dns', 'primary') == first[:dns][:primary], 'Explicit import did not replace the DNS')
+  check(replaced.fetch('rules').sort == [first_rule, second_rule].sort, 'Explicit import did not merge the rules')
+
+  wrong = cli_json('config', 'import', saved, '--snapshot', '--replace-dns', expect: 2)
+  check(wrong.dig('error', 'code') == 'usage' && setting('tunnel_dns') == replaced,
+        'Incompatible import flags affected the DNS')
+  cli('config', 'import', saved, '--snapshot')
+  check(setting('tunnel_dns') == original, 'Snapshot did not restore rules and DNS exactly')
+end
+
+def run_suite(output)
+  cases = { 'O1-cli' => :control_test, 'O2' => :run_test, 'L45-cli' => :sharing_test,
+            'L46-proxy-dns-health' => :proxy_dns_health_test,
+            'L48-cli' => :diagnostic_test, 'L51-proxy-path' => :proxy_path_test,
+            'L52-proxy-plain-dns' => :proxy_dns_test,
+            'L53-proxy-toggle' => :proxy_toggle_test,
+            'L54-proxy-exception-tcp' => :proxy_switch_test, 'L55-egress-switch' => :egress_switch_test,
+            'O1-O2-app-unavailable' => :unavailable_app_test }
+  source_sha = File.read(File.expand_path('../../source-sha', __dir__)).strip
+  check(source_sha.match?(/\A[0-9a-f]{40}\z/), 'The candidate source SHA is missing')
+  report = { 'sha' => source_sha, 'version' => verify_install,
+             'os' => command('/usr/bin/sw_vers', '-productVersion').strip,
+             'coverage' => 'smoke', 'cases' => {} }
+  check(online?, 'Guest HTTPS baseline is unavailable')
+  cases.each do |id, test|
+    Dir.mktmpdir("alwaysconnect-#{id}-") do |scratch|
+      begin
+        send(test, scratch)
+        report['cases'][id] = { 'status' => 'pass' }
+      rescue StandardError => error
+        report['cases'][id] = { 'status' => 'fail', 'detail' => error.message }
+      ensure
+        File.write(output + '.partial', JSON.pretty_generate(report))
+        File.rename(output + '.partial', output)
+      end
+    end
+    begin
+      wait_until(12, 'Network or App authorization did not settle between cases') do
+        online? && cli_json('status')['waiting'].nil?
+      end
+    rescue RuntimeError => error
+      report['interrupted_after'] = { 'case' => id, 'detail' => error.message }
+      File.write(output, JSON.pretty_generate(report))
+      exit 1
+    end
+  end
+  exit(report['cases'].size == cases.size && report['cases'].values.all? { |item| item['status'] == 'pass' } ? 0 : 1)
+end
+
+case ARGV.shift
+when 'identity'
+  puts 'alwaysconnect-test-guest'
+when 'install'
+  install_candidate(ARGV.fetch(0))
+when 'verify'
+  puts verify_install
+when 'reopen'
+  reopen_app
+when 'smoke'
+  run_suite(ARGV.fetch(0))
+when 'mutate'
+  value, seconds, exit_code, marker = ARGV
+  snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))
+  check(snapshots.length == 1, 'Expected one rollback snapshot before changing the preference')
+  snapshot = File.stat(snapshots.first)
+  check(snapshot.uid == Process.uid && (snapshot.mode & 0o777) == 0o600, 'The rollback snapshot is not private')
+  cli('config', 'set', 'general.approval_card', value)
+  File.write(marker, "changed\n")
+  sleep Integer(seconds)
+  exit Integer(exit_code)
+when 'diagnostic'
+  report = ARGV.fetch(0)
+  private_rule = 'vm-diagnostic-marker.example'
+  cli('config', 'set', 'split.direct.rules', JSON.generate([private_rule]))
+  cli('diag', 'export', report)
+  text = File.read(report)
+  check(!text.empty? && !text.include?(private_rule), 'Diagnostics exposes a synthetic private rule')
+  check(text.include?('后台服务已安装：是') && text.include?('后台服务与 App 匹配：是'),
+        'Diagnostics did not recognize the installed, matching service')
+  check(text.include?('导出时未体检'), 'Diagnostics reported checkup results without a UI checkup')
+when 'sharing'
+  check_sharing(ARGV.fetch(0))
+when 'proxy-path'
+  check_proxy_path(ARGV.fetch(0))
+when 'proxy-dns'
+  check_proxy_dns(ARGV.fetch(0))
+when 'proxy-doh'
+  check_proxy_dns(ARGV.fetch(0), doh: true)
+when 'proxy-doh-report'
+  Dir.mktmpdir('alwaysconnect-doh-') { |dir| proxy_doh_test(dir) }
+  File.write(ARGV.fetch(0), JSON.generate(primary: true, backup: true, both_down: true, recovered: true))
+when 'proxy-dns-health'
+  check_proxy_dns_health(ARGV.fetch(0))
+when 'proxy-switch'
+  check_proxy_switch(ARGV.fetch(0))
+when 'proxy-toggle'
+  check_proxy_toggle(ARGV.fetch(0))
+when 'egress-switch'
+  check_egress_switch(ARGV.fetch(0))
+when 'proxy-startup'
+  proxy_startup_test(ARGV.fetch(0))
+when 'proxy-startup-child'
+  check_proxy_startup(*ARGV)
+when 'hysteria-recovery'
+  hysteria_recovery_test(ARGV.fetch(0))
+when 'hysteria-path'
+  check_hysteria_path(*ARGV)
+when 'fallback'
+  fallback_fault(ARGV.fetch(0))
+when 'fallback-abandon'
+  fallback_abandon(*ARGV)
+when 'fallback-hold'
+  fallback_hold(*ARGV)
+else
+  warn 'Expected verify or smoke <report path>'
+  exit 2
+end

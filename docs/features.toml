@@ -95,7 +95,7 @@ diagnostics_bundle = "proxy"
 share = "proxy"
 uninstall = "停止受管代理，清除代理和 DNS 接管状态及本项目的钥匙串项"
 cli = ["split.proxy.set"]
-tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh"]
+tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "L18"
 
 [[feature]]
@@ -350,7 +350,7 @@ diagnostics_bundle = ["connection", "split"]
 share = "none: 恢复是针对当前网络状态的一次性操作"
 uninstall = "卸载清除桌面快捷方式，停止测试兜底任务并删除其私有脚本和截止记录"
 cli = ["recover"]
-tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "scripts/uninstall-test.sh"]
+tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "L58"
 
 [[feature]]
@@ -410,7 +410,7 @@ diagnostics_bundle = "routing.changes"
 share = "none: 各项规则随既有配置分享，单次变更结果属于本机"
 uninstall = "none: 仅后台服务进程内状态"
 cli = "none: 修改规则及开关的命令走同一即时生效路径"
-tests = ["core/src/reroute/tests.rs", "core/src/split_proxy/tests.rs", "scripts/diagnostics-redaction-test.sh"]
+tests = ["core/src/reroute/tests.rs", "core/src/split_proxy/tests.rs", "scripts/diagnostics-redaction-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "L53"
 
 [settings_fields."AppSettings"]
@@ -517,5 +517,5 @@ diagnostics_bundle = "control.diagnostics"
 share = "none: 命令行入口没有可分享的设置；回滚快照仅用于本机恢复"
 uninstall = "scripts/uninstall.sh 删除用户支持目录（含 control、测试锁和快照）；兜底任务见 network-recovery"
 cli = ["actions", "app.quit", "run", "status", "version", "wait", "watch"]
-tests = ["scripts/control-test.sh", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh"]
+tests = ["scripts/control-test.sh", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "O2"
