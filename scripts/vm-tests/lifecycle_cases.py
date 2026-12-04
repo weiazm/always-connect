@@ -1,0 +1,462 @@
+"""Registered lifecycle cases that need the disposable guest's console or root."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from uuid import UUID
+
+
+APP = "/Applications/AlwaysConnect.app"
+APP_EXEC = f"{APP}/Contents/MacOS/AlwaysConnect"
+HELPER = "system/com.alwaysconnect.app.helper"
+SUPPORT = "/Library/Application Support/AlwaysConnect"
+FALLBACK_ONLINE = "deadline reached, HTTPS reachable"
+FALLBACK_RESETTING = "deadline reached, HTTPS unavailable; restoring network"
+FALLBACK_VERIFIED = "network reset verified"
+FALLBACK_EVENTS = (FALLBACK_ONLINE, FALLBACK_RESETTING, FALLBACK_VERIFIED,
+                   "network reset did not verify connectivity", "HTTPS probe could not run; recovery skipped",
+                   "could not read or wait for the recovery deadline")
+SSH_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired)
+
+
+def _host():
+    # host.py also runs as a script. Reuse that module's Guest helpers.
+    main = sys.modules.get("__main__")
+    if getattr(main, "__file__", None) and Path(main.__file__).resolve() == Path(__file__).with_name("host.py").resolve():
+        return main
+    import host
+    return host
+
+
+def _require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def _launch(guest, output, case_id):
+    _require(output.name == case_id, f"Expected the shared output directory for {case_id}")
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "orchestrated").touch(exist_ok=False)
+    _host().launch_detached(guest, "case", f"{case_id}/result.json", case_id)
+
+
+def _await_file(output, name, seconds):
+    path = output / name
+
+    def ready():
+        if path.is_file():
+            return path
+        if name != "exit-code" and (output / "exit-code").is_file():
+            _guest_result(output, 1)
+            raise RuntimeError(f"{output.name} finished before publishing {name}")
+        return None
+
+    return _host().await_condition(seconds, f"{output.name} did not publish {name}", ready)
+
+
+def _guest_result(output, seconds=60):
+    code = int(_await_file(output, "exit-code", seconds).read_text())
+    path = output / "result.json"
+    _require(path.is_file(), f"{output.name} exited {code} without evidence")
+    reply = json.loads(path.read_text())
+    _require(code == 0 and reply["status"] == "pass", reply.get("notes", f"{output.name}: guest assertion failed"))
+    observed = reply["observed"]
+    _require(isinstance(observed, dict) and bool(observed), f"{output.name} returned empty guest evidence")
+    return observed
+
+
+def _boot(guest):
+    reply = guest.call("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid", capture_output=True, timeout=8)
+    return UUID(reply.stdout.strip())
+
+
+def _guest_time(guest, format_string="+%s"):
+    return guest.call("/bin/date", format_string, capture_output=True, timeout=8).stdout.strip()
+
+
+def _job_pid(guest, job):
+    details = guest.root("/bin/launchctl", "print", job).stdout
+    pid = re.search(r"^\s+pid = ([1-9][0-9]*)$", details, re.M)
+    return int(pid[1]) if pid else None
+
+
+def _app_pid(guest):
+    try:
+        reply = guest.call("/usr/bin/pgrep", "-fx", re.escape(APP_EXEC), capture_output=True, timeout=8)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return None
+        raise
+    pid = reply.stdout.strip()
+    _require(pid.isdecimal() and int(pid) > 1, "Expected exactly one graphical guest App process")
+    return int(pid)
+
+
+def _open_app(guest):
+    guest.login()
+    if _app_pid(guest) is None:
+        guest.graphical_call("/usr/bin/open", "-g", APP)
+
+    def app_ready():
+        try:
+            guest.call(*guest.runner, "verify", timeout=8, capture_output=True)
+        except SSH_ERRORS:
+            return False
+        return True
+
+    _host().await_condition(24, "The guest App and its matching service did not become ready", app_ready)
+
+
+def _file_absent(guest, path):
+    result = guest.root("/bin/sh", "-c", 'if test -e "$1" || test -L "$1"; then printf present; else printf absent; fi',
+                        "sh", path).stdout
+    _require(result in ("present", "absent"), "Could not check the guest's recovery file")
+    return result == "absent"
+
+
+def _fallback_idle(guest):
+    host = _host()
+    details = guest.root("/bin/launchctl", "print", host.FALLBACK_JOB).stdout
+    return (re.search(r"^\s+state = not running$", details, re.M) is not None and
+            re.search(r"^\s+pid = [1-9][0-9]*$", details, re.M) is None)
+
+
+def _fallback_clean(guest):
+    return _file_absent(guest, _host().FALLBACK_FILE) and _fallback_idle(guest)
+
+
+def _lease(guest, boot):
+    receipt = json.loads(guest.root("/bin/cat", _host().FALLBACK_FILE).stdout)
+    deadline = receipt["deadline"]
+    _require(UUID(receipt["boot"]) == boot and type(deadline) is int and deadline > int(_guest_time(guest)),
+             "The fallback registration did not have a future deadline for this boot")
+    return deadline
+
+
+def _fallback_events(guest, since):
+    predicate = " OR ".join(f'(eventMessage == "{event}" OR '
+                            f'eventMessage == "AlwaysConnect-network-fallback: {event}")' for event in FALLBACK_EVENTS)
+    logs = guest.root("/usr/bin/log", "show", "--style", "json", "--info", "--start", since,
+                      "--predicate", predicate, timeout=16).stdout
+    return [row["eventMessage"].removeprefix("AlwaysConnect-network-fallback: ") for row in json.loads(logs)]
+
+
+def _expect_fallback_events(guest, since, expected):
+    def read():
+        events = _fallback_events(guest, since)
+        _require(events == list(expected)[:len(events)], "The independent fallback logged an unexpected action")
+        return {"fallback_events": events} if events == list(expected) else None
+
+    return _host().await_condition(12, "The independent fallback did not log the expected outcome", read)
+
+
+def _https(guest):
+    reply = guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
+                       "--output", "/dev/null", "--write-out", "%{http_code}", "--max-time", "6",
+                       f"https://{_host().GUEST_PROBE_HOST}/", capture_output=True, timeout=9)
+    code = int(reply.stdout)
+    _require(200 <= code < 400, "The guest did not reach public HTTPS")
+    return code
+
+
+def _anchor_count(guest):
+    rules = guest.root("/sbin/pfctl", "-a", _host().PROTECTION_ANCHOR, "-sr").stdout
+    return sum(bool(line.strip()) for line in rules.splitlines())
+
+
+def _seed_hold_account(guest):
+    guest.graphical_call("/usr/bin/security", "add-generic-password", "-U", "-s", "com.alwaysconnect.app",
+                         "-a", "vm-fixture@account", "-w", "synthetic-vm-password", "-T", APP_EXEC)
+
+
+# Start this observer over SSH before arming the hold. It checks the firewall
+# and performs the authorized disruption even if the guest's SSH link drops.
+_HOLD_OBSERVER = r"""
+trap '' HUP
+marker=$1
+anchor=$2
+lease=$3
+action=$4
+app_pid=$5
+for tick in $(/usr/bin/jot 37); do
+    if [ -s "$marker" ]; then
+        rules=$(/sbin/pfctl -a "$anchor" -sr) || exit 2
+        blocks=$(printf '%s\n' "$rules" | /usr/bin/grep -c '^block') || exit 3
+        printf '%s\n' "$blocks"
+        /bin/cat "$lease" || exit 4
+        printf '\n'
+        /bin/date +%s
+        if [ "$action" = reboot ]; then
+            exec /sbin/shutdown -r now
+        fi
+        /bin/launchctl kill SIGKILL system/com.alwaysconnect.app.helper && /bin/kill -KILL "$app_pid"
+        exit $?
+    fi
+    /bin/sleep 1
+done
+exit 5
+"""
+
+
+def _disrupt_hold(guest, output, case_id, *, reboot):
+    host = _host()
+    app_pid = _app_pid(guest)
+    _require(app_pid is not None and _job_pid(guest, HELPER) is not None, "App and service must be running before the hold")
+    _require(_file_absent(guest, f"{SUPPORT}/login-gateway-cache.json"), "Expected a guest without a trusted gateway cache")
+    boot = _boot(guest)
+    marker = f"{host.OUTPUT}/{case_id}/fallback-offline"
+    action = "reboot" if reboot else "crash"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        observer = executor.submit(guest.root, "/bin/sh", "-c", _HOLD_OBSERVER, "sh", marker,
+                                   host.PROTECTION_ANCHOR, host.FALLBACK_FILE, action, str(app_pid), timeout=52)
+        _launch(guest, output, case_id)
+        try:
+            observed = observer.result().stdout
+        except subprocess.CalledProcessError as error:
+            if not reboot or error.returncode != 255:
+                raise
+            observed = error.stdout
+    _require((output / "fallback-offline").is_file(), "The guest did not report holding with HTTPS unavailable")
+    lines = observed.splitlines()
+    _require(len(lines) >= 3 and lines[0].isdecimal() and int(lines[0]) > 0,
+             "The guest root observer did not confirm active block rules")
+    receipt = json.loads(lines[1])
+    disrupted_at = int(lines[2])
+    deadline = receipt["deadline"]
+    _require(UUID(receipt["boot"]) == boot and type(deadline) is int and disrupted_at < deadline,
+             "The guest did not initiate the disruption before its armed deadline")
+    return boot, {"holding_block_rules": int(lines[0]), "holding_https_failed": True,
+                  "disrupted_at": disrupted_at, "fallback_deadline": deadline, "trusted_gateway_cache_present": False}
+
+
+def case_fb_01(guest, output):
+    host = _host()
+    with host.test_dns(guest, product_probe=True):
+        _require(_fallback_clean(guest), "The guest already has an active fallback")
+        _seed_hold_account(guest)
+        since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
+        _, observed = _disrupt_hold(guest, output, "FB-01", reboot=False)
+
+        def recovered():
+            try:
+                return _https(guest)
+            except SSH_ERRORS:
+                return None
+
+        http = host.await_condition(74, "Public HTTPS did not recover after the held process crash", recovered)
+        _require(int(_guest_time(guest)) >= observed["fallback_deadline"], "Public HTTPS recovered before fallback was due")
+        observed.update(_expect_fallback_events(guest, since, (FALLBACK_RESETTING, FALLBACK_VERIFIED)))
+        _require(_app_pid(guest) is None, "The App reopened before the independent reset was observed")
+        anchor = _anchor_count(guest)
+        _require(anchor == 0, "The protection anchor retained rules")
+        journals = ("route-state", "direct-routes", "proxy-routes")
+        _require(all(_file_absent(guest, f"{SUPPORT}/{name}") for name in journals), "A route ledger remained")
+        host.await_condition(8, "The fallback record or process remained after recovery", lambda: _fallback_clean(guest))
+        _open_app(guest)
+        (output / "app-reopened").touch()
+        guest_evidence = _guest_result(output)
+        _require(guest_evidence["https_restored_at"] >= observed["fallback_deadline"],
+                 "The guest observed HTTPS recovery before the deadline")
+        return {**guest_evidence, **observed, "https_status": http, "protection_rules_after": anchor,
+                "route_ledgers_remaining": 0, "deadline_removed": True, "fallback_job_idle": True,
+                "app_and_service_sigkill": True}
+
+
+def case_fb_02(guest, output):
+    host = _host()
+    with host.test_dns(guest, product_probe=True):
+        _require(_fallback_clean(guest), "The guest already has an active fallback")
+        since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
+        boot = _boot(guest)
+        _launch(guest, output, "FB-02")
+        _await_file(output, "abandoned", 25)
+        deadline = _lease(guest, boot)
+        observed = _guest_result(output, 5)
+        host.await_condition(32, "The expired online fallback did not clear", lambda: _fallback_clean(guest))
+        cleared_at = int(_guest_time(guest))
+        _require(cleared_at >= deadline, "The abandoned registration cleared before expiry")
+        observed.update(_expect_fallback_events(guest, since, (FALLBACK_ONLINE,)))
+        return {**observed, "fallback_deadline": deadline, "record_absent_at": cleared_at,
+                "deadline_removed": True, "fallback_job_idle": True}
+
+
+def case_fb_03(guest, output):
+    host = _host()
+    with host.test_dns(guest):
+        _require(_fallback_clean(guest), "The guest already has an active fallback")
+        _launch(guest, output, "FB-03")
+        _await_file(output, "registered-child", 16)
+        deadline = _lease(guest, _boot(guest))
+        (output / "finish-child").touch()
+        observed = _guest_result(output, 25)
+        _require(_file_absent(guest, host.FALLBACK_FILE), "The deadline record still existed when run returned")
+        absent_at = int(_guest_time(guest))
+        _require(absent_at < deadline, "Cancellation was not observed before expiration")
+        host.await_condition(3, "The fallback job did not exit after cancellation", lambda: _fallback_idle(guest))
+        return {**observed, "fallback_deadline": deadline, "record_absent_at": absent_at,
+                "deadline_removed_on_return": True, "fallback_job_idle": True}
+
+
+def _await_reboot(guest, old_boot):
+    def departing():
+        try:
+            return _boot(guest) != old_boot
+        except SSH_ERRORS:
+            return True
+
+    _host().await_condition(22, "The guest did not start rebooting", departing)
+    guest.connect()
+    _require(_boot(guest) != old_boot, "The guest boot UUID did not change")
+    _require(_app_pid(guest) is None, "The App started after reboot before the network check")
+
+
+def case_fb_04(guest, output):
+    host = _host()
+    _require(_fallback_clean(guest), "The guest already has an active fallback")
+    boot = _boot(guest)
+    since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
+    began = int(_guest_time(guest))
+    _launch(guest, output, "FB-04")
+    observed = _guest_result(output, 16)
+    deadline = _lease(guest, boot)
+    _require(150 <= deadline - began <= 166, "The guest did not register the specified 150-second fallback")
+    try:
+        guest.root("/sbin/shutdown", "-r", "now", timeout=15)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            raise
+    _await_reboot(guest, boot)
+    http = _https(guest)
+    host.await_condition(24, "The previous boot's fallback record was not discarded", lambda: _fallback_clean(guest))
+    cleared = int(_guest_time(guest))
+    _require(cleared < deadline, "The old record was not observed clearing before its deadline")
+    _require(_app_pid(guest) is None, "The App started during the after-boot checks")
+    return {**observed, **_expect_fallback_events(guest, since, ()), "boot_changed": True, "app_running": False,
+            "https_status": http, "fallback_deadline": deadline, "record_absent_at": cleared}
+
+
+def case_drop_12(guest, output):
+    # FB-04 precedes this case in the same clone and verifies boot without login.
+    _open_app(guest)
+    _require(_fallback_clean(guest), "The previous guest boot left an active fallback")
+    _seed_hold_account(guest)
+    since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
+    boot, observed = _disrupt_hold(guest, output, "DROP-12", reboot=True)
+    _await_reboot(guest, boot)
+    http = _https(guest)
+    anchor = _anchor_count(guest)
+    _require(anchor == 0, "The rebooted guest's protection anchor was not empty")
+    _require(_app_pid(guest) is None, "The App started during the after-boot checks")
+    return {**observed, **_expect_fallback_events(guest, since, ()), "boot_changed": True, "app_running": False,
+            "https_status": http, "protection_rules_after": anchor}
+
+
+def _open_panel(guest):
+    host = _host()
+    try:
+        menu = guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split()
+        x, y = map(float, menu)
+    except (subprocess.CalledProcessError, ValueError):
+        x, y = 0.767, 0.018  # Same baseline menu bar position as host.ui_test.
+
+    def read(*, click=False):
+        connection, secret = guest.console()
+        with connection:
+            connection.settimeout(4)
+            screen = host.Console(connection, secret)
+            if click:
+                screen.click(round(x * screen.width), round(y * screen.height))
+                time.sleep(0.3)
+            return screen.text(str(host.OCR))
+
+    def visible(rows):
+        return any("分流直连和断线保护" in row["text"].replace(" ", "") for row in rows)
+
+    if not visible(read()):
+        read(click=True)
+    host.await_condition(8, "The guest menu panel did not open", lambda: visible(read()))
+    return read
+
+
+def _panel_state(rows, title, caption):
+    # A caption can be recognized on its own line or joined to its row title.
+    lines = [(re.sub(r"\s+", "", row["text"]), row["x"], row["y"]) for row in rows]
+
+    def matches(text):
+        if caption == "未生效":
+            return text == caption or text.startswith((caption + ":", caption + "："))
+        return text == caption
+
+    for text, x, y in lines:
+        if title not in text:
+            continue
+        if matches(text.replace(title, "", 1).lstrip("⌄﹀⌵▼")):
+            return caption
+        if any(matches(other) and abs(other_x - x) < 0.095 and 0 < other_y - y < 0.025
+               for other, other_x, other_y in lines):
+            return caption
+    return None
+
+
+def case_egr_12(guest, output):
+    host = _host()
+    with host.test_dns(guest):
+        host.trust_fixture_certificate(guest)
+        _launch(guest, output, "EGR-12")
+        _await_file(output, "ready", 45)
+        panel = _open_panel(guest)
+        before = _job_pid(guest, HELPER)
+        _require(before is not None, "The background service was idle before kickstart")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            def restart():
+                (output / "restart").touch()
+                return guest.root("/bin/launchctl", "kickstart", "-k", HELPER, timeout=15)
+
+            task = executor.submit(restart)
+            inactive = host.await_condition(30, "Panel never displayed inactive exit protection during restart",
+                                            lambda: _panel_state(panel(), "出口保护", "未生效"))
+            task.result()
+        after = _job_pid(guest, HELPER)
+        _require(after is not None and after != before, "Kickstart did not replace the background service")
+        return {**_guest_result(output), "helper_pid_changed": True, "panel_during_restart": inactive}
+
+
+def _recover_case(guest, output, case_id, *, verify_proxy):
+    host = _host()
+    with host.test_dns(guest, product_probe=True):
+        _launch(guest, output, case_id)
+        _await_file(output, "ready", 45)
+        (output / "recover").touch()
+
+        def approved():
+            if (output / "recovered").is_file() or (output / "exit-code").is_file():
+                raise RuntimeError("Recover completed without a verified console authorization")
+            return guest.approve_helper_prompt()
+
+        host.await_condition(45, "The Recover authorization dialog was not approved in the guest console", approved)
+        _await_file(output, "recovered", 25)
+        panel = _open_panel(guest)
+
+        def paused():
+            rows = panel()
+            egress = _panel_state(rows, "出口保护", "已暂停")
+            proxy = _panel_state(rows, "分流代理", "关") if verify_proxy else None
+            if not egress or (verify_proxy and not proxy):
+                return None
+            return {"panel_egress": egress, **({"panel_proxy": proxy} if verify_proxy else {})}
+
+        captions = host.await_condition(12, "The recovered panel did not agree with the paused CLI status", paused)
+        (output / "panel-verified").touch()
+        return {**_guest_result(output), **captions, "console_authorization_observed": True}
+
+
+def case_egr_13(guest, output):
+    return _recover_case(guest, output, "EGR-13", verify_proxy=False)
+
+
+def case_rcv_01(guest, output):
+    return _recover_case(guest, output, "RCV-01", verify_proxy=True)

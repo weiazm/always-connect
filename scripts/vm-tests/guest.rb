@@ -6,6 +6,7 @@ require 'digest'
 require 'json'
 require 'open3'
 require 'tmpdir'
+require 'timeout'
 require_relative 'guard'
 
 require_guest
@@ -413,6 +414,34 @@ def run_suite(output)
   exit(report['cases'].size == cases.size && report['cases'].values.all? { |item| item['status'] == 'pass' } ? 0 : 1)
 end
 
+def load_registered_cases
+  require_relative 'faults' if File.file?(File.join(__dir__, 'faults.rb'))
+  Dir.glob(File.join(__dir__, 'cases_*.rb')).sort.each { |file| require file }
+end
+
+def run_registered_case(output, id, system_dns_dir = nil)
+  check(id.match?(/\A[A-Z]+-[0-9]{2}\z/), 'Expected a case ID from the test catalogue')
+  load_registered_cases
+  ENV['ALWAYSCONNECT_VM_SYSTEM_DNS_DIR'] = system_dns_dir if system_dns_dir
+  entry = "case_#{id.downcase.tr('-', '_')}"
+  result = { 'status' => 'not-run', 'notes' => 'No exact automation entry' }
+  if respond_to?(entry, true)
+    begin
+      Dir.mktmpdir("alwaysconnect-#{id}-") do |scratch|
+        observed = send(entry, scratch)
+        check(observed.is_a?(Hash) && !observed.empty?, 'Case did not return observed evidence')
+        result = { 'status' => 'pass', 'observed' => observed }
+      end
+    rescue StandardError => error
+      status = defined?(VMFaults::Error) && error.is_a?(VMFaults::Error) ? error.status : 'fail'
+      result = { 'status' => status, 'notes' => safe_error(error.message) }
+    end
+  end
+  File.write(output + '.partial', JSON.pretty_generate(result) + "\n")
+  File.rename(output + '.partial', output)
+  exit(%w[pass not-run].include?(result['status']) ? 0 : 1)
+end
+
 case ARGV.shift
 when 'identity'
   puts 'alwaysconnect-test-guest'
@@ -429,6 +458,11 @@ when 'reopen-ui'
   end
 when 'smoke'
   run_suite(ARGV.fetch(0))
+when 'case'
+  run_registered_case(*ARGV)
+when 'smoke-proxy-child'
+  load_registered_cases
+  smoke_proxy_child(*ARGV)
 when 'mutate'
   value, seconds, exit_code, marker = ARGV
   snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))

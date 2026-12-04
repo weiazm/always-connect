@@ -23,6 +23,8 @@ python3 scripts/test-cases-check.py              # 检查登记表
 python3 scripts/test-cases-check.py --matrix     # 功能 × 覆盖类型的用例数
 python3 scripts/test-cases-check.py --group dns  # 某个组按顺序的步骤与判定（交给执行方）
 python3 scripts/test-cases-check.py --todo       # 还没有自动化入口的用例，按组列出
+python3 scripts/vm-tests/host.py stage           # 生成本次提交的签名归档
+python3 scripts/vm-tests/host.py batch --slots 2   # 冒烟先跑，最多两台来宾
 ```
 
 ## 二、用例怎么分
@@ -162,11 +164,11 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
   3. 其余 order 为 2 的组走 2 个槽位，耗时长的先排：ui、lifecycle、fallback、reboot、network-faults、protection。
   4. `service-security` 组含卸载，放到最后。
   5. 最后做 HOST-03 到 HOST-08。
-- **开跑前要先改好 `scripts/vm-tests`：**
+- **执行入口：**
   1. 把 `host.py` 的单个 `automation.lock` 改成 2 个槽位锁。stage 仍然独占，每组用自己的克隆和输出目录（现有的 `runs/<克隆名>/output` 已满足）。
   2. 增加批次入口，例如 `host.py batch --groups <组…> --slots 2`。由批次入口自己在外层调用 `scripts/alwaysconnect run --require-host-network-restore`，不靠环境变量判断是否已在 run 里。
   3. 按 `--todo` 补齐各组入口和夹具。注入命令统一放进一个来宾脚本（建议 `scripts/vm-tests/faults.rb`），照第五节实现。
-  改好之前也能执行：用 1 个槽位串行跑，判定不变。
+  可以用 `--slots 1` 串行。指定 `--groups` 时仍先跑冒烟组，随后只执行选中的组。
 - **Codex 分工建议：**
   - 调度 agent：唯一能启动虚拟机的 agent，负责 HOST 组、批次入口和槽位。
   - mock agent：跑 `host-mock` 组。
