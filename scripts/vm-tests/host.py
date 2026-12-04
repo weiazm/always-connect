@@ -46,7 +46,7 @@ DNS_JOB = "com.alwaysconnect.vm-tests.dns"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-04", "HY-05", "HY-06")
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
 
 
@@ -698,11 +698,15 @@ def smoke_with_dns(guest, output):
 
 
 @contextmanager
-def hysteria_vault(guest):
+def hysteria_vault(guest, *, include_rejections=False):
     guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
                "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
     # Match HYSTERIA_TEST_ROUTE and the fixture server's synthetic password.
     vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
+    if include_rejections:
+        # Match the separate wrong-password and wrong-pin routes in HY-03.
+        vault["proxy@proxy-358FC6D3-EA44-4465-97AA-B67FD65D7DFB"] = uuid.uuid4().hex
+        vault["proxy@proxy-4EE62777-A9F6-4E29-A893-D19EE7EB3333"] = "vm-fixture-auth"
     item = ("-s", "com.alwaysconnect.app", "-a", "vault")
     # Omit -U so a clone with an existing vault fails setup without replacing it.
     guest.graphical_call("/usr/bin/security", "add-generic-password", *item, "-w", json.dumps(vault),
@@ -1610,7 +1614,7 @@ def run_group(group, rows):
                 if group not in ("cli-run", "residue"):
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
-                    cleanup.enter_context(hysteria_vault(guest))
+                    cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in pending))
             else:
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
             for index, case_id in enumerate(pending):

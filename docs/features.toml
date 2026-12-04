@@ -95,7 +95,7 @@ diagnostics_bundle = "proxy"
 share = "proxy"
 uninstall = "停止受管代理，清除代理和 DNS 接管状态及本项目的钥匙串项"
 cli = ["split.proxy.set"]
-tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb"]
+tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb"]
 mac_proof = "L18"
 
 [[feature]]

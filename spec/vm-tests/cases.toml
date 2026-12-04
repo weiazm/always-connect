@@ -1700,7 +1700,7 @@ type = "fault"
 priority = "P1"
 method = "vm"
 group = "hysteria"
-harness = "todo"
+harness = "batch"
 title = "Hysteria2 错密码与错指纹"
 steps = [
   "分别配错密码、错 pinSHA256，访问并读 split status",

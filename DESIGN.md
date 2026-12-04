@@ -5463,7 +5463,7 @@ Rust 记录实际发出的自定义 DNS 查询。自建连接汇总隧道、分�
 
 分流状态命令按需读取后台服务已记录的代理健康数据。当前代理最近一次观测为 SOCKS5 或 HTTP 凭据拒绝时，`split status --json` 提供固定文案字段 `proxy_auth_failure`，其余情况省略该字段。本机 Swift 类型检查和状态夹具覆盖字段脱敏。签名来宾 PRX-07 确认 SOCKS5 与 HTTP 错密码均被拒绝，且 CLI 显示固定类别。
 
-`split status --json` 的 `proxy_count` 和 `proxy_health` 按当前启用且有规则的代理顺序返回数量与状态。每行带从 1 开始的 `proxy_index` 和固定的 `state`（`ok`、`failing`、`unknown`）。最近一次代理握手超时时，该行还带固定的 `failure_reason`「代理没有回应（超时）」。没有有效观测或读取期间连接、配置变化时显示未知。读取沿用现有一次性后台服务请求。体检的 `proxy.health` 行带同一个编号，便于与状态核对。Rust 单测覆盖编号和体检结果。签名来宾分别按 PRX-08 和 PRX-13 验证超时和两条线路的健康状态。
+`split status --json` 的 `proxy_count` 和 `proxy_health` 按当前启用且有规则的代理顺序返回数量与状态。每行带从 1 开始的 `proxy_index` 和固定的 `state`（`ok`、`failing`、`unknown`）。最近一次代理握手超时时，该行还带固定的 `failure_reason`「代理没有回应（超时）」。Hysteria2 的密码和证书指纹错误分别只输出固定文案「密码不对」和「证书对不上」。没有有效观测或读取期间连接、配置变化时显示未知。读取沿用现有一次性后台服务请求。体检的 `proxy.health` 行带同一个编号，便于与状态核对。Rust 单测覆盖编号和体检结果。签名来宾分别按 PRX-08 和 PRX-13 验证超时和两条线路的健康状态。
 
 `egress status` 按需读取后台服务已核实的线路。每条 `paths` 记录包含规则编号、脱敏线路名 `name`、判定 `state` 和可用时的两位国家代码 `country`。代理按当前启用顺序编号，例如「代理 #1」，本地线路标为「本地网络」。没有实际观测或查询期间配置变化时返回空列表。验证级别为 Rust 标签校验和来宾 EGR-01 的代理请求与脱敏断言。
 

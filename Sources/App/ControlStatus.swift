@@ -199,8 +199,17 @@ enum ControlStatus {
             else if observation?.okAt != nil { state = "ok" }
             else { state = "unknown" }
             var row: [String: Any] = ["proxy_index": index + 1, "state": state]
-            if state == "failing", observation?.reason == "代理没有回应（超时）" {
-                row["failure_reason"] = "代理没有回应（超时）"
+            if state == "failing" {
+                switch observation?.reason {
+                case "代理没有回应（超时）":
+                    row["failure_reason"] = "代理没有回应（超时）"
+                case "密码不对" where routes[index].kind == .hysteria2:
+                    row["failure_reason"] = "密码不对"
+                case "证书对不上" where routes[index].kind == .hysteria2:
+                    row["failure_reason"] = "证书对不上"
+                default:
+                    break
+                }
             }
             return row
         }
