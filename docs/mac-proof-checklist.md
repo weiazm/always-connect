@@ -564,6 +564,8 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
 - [ ] L64（DESIGN §94.8）分流代理开着时，在宿主机启动并关闭一台共享网络（NAT）的虚拟机，或打开互联网共享；之后 `sudo pfctl -s Interfaces -v` 不再显示 `lo0 (skip)`（下一次 reroute 或代理规则装载后），后台服务日志出现 "loopback filtering restored"，被代理的网站可以打开。
 ||||||| parent of d2e196a (Let DNS caches adopt newer generations and refresh after recovery)
 - [ ] L63（DESIGN §94.7）公司网络下连上自建连接并打开出口保护，持续使用受保护网站 10 分钟：DoH 偶发超时后，下一次能答上来时，后台服务日志出现原因为「DNS 恢复」的刷新，应用不再长时间报域名不存在；刷新间隔不少于 30 秒。
+||||||| parent of efb334d (Check and restore the host network after every guarded run)
+- [ ] L65（DESIGN §94.9）用 `scripts/alwaysconnect run --timeout 900 -- <起一台 Tart NAT 虚拟机、联网、关机的脚本>` 跑一次：结束时输出"已还原"（防火墙跳过回环、IP 转发）和"仍有残留"（互联网共享锚点）的提示，退出码按 §94.9；之后 `sudo pfctl -s Interfaces -v` 无 `lo0 (skip)`，`sysctl net.inet.ip.forwarding` 回到测试前的值。
 
 ## N. Intel Mac（DESIGN §七十九，全部需 Intel 真机实测）
 

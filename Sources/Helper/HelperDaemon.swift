@@ -1006,7 +1006,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     func disarmNetworkFallback(withReply reply: @escaping (Bool, String) -> Void) {
-        NetworkFallback.request(reply) { boot, uid in ac_network_fallback_disarm(boot, uid) }
+        NetworkFallback.disarm(reply)
     }
 
     func getLastRelease(withReply reply: @escaping (String, Double) -> Void) {

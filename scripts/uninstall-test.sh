@@ -41,6 +41,7 @@ setup() {
     touch "$R/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist" \
         "$R/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist" \
         "$S/network-fallback/reset-network.sh" "$S/network-fallback/pending/deadline.json" \
+        "$S/network-fallback/host-network.json" \
         "$R/Library/LaunchDaemons/com.cisco.secureclient.vpnagentd.plist" \
         "$R/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect" \
@@ -86,6 +87,7 @@ system_and_user_files_gone() {
     gone "$S/.login-gateway-cache.interrupted"
     gone "$S/network-fallback/reset-network.sh"
     gone "$S/network-fallback/pending/deadline.json"
+    gone "$S/network-fallback/host-network.json"
     gone "$R/Library/Application Support/AlwaysConnect"
     gone "$R/Library/Logs/AlwaysConnect"
     gone "$H/Library/Logs/AlwaysConnect"

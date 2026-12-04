@@ -29,6 +29,7 @@ pub mod network_check;
 mod network_neighbors;
 pub mod oc_engine;
 pub mod offline;
+pub mod host_network;
 pub mod pf;
 pub mod pf_verify;
 pub mod proxy_only;

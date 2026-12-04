@@ -121,7 +121,9 @@ pub(crate) trait RunBackend {
     fn import_snapshot(&mut self, path: &Path, budget: Duration) -> Result<(), RunError>;
     fn probe(&mut self, url: &str, budget: Duration) -> bool;
     fn recover(&mut self, budget: Duration) -> Result<(), RunError>;
-    fn disarm(&mut self, lease: Self::Lease) -> Result<(), RunError>;
+    /// Releases the lease. A report means the host network differed from
+    /// the fingerprint taken at arm time (§94.9).
+    fn disarm(&mut self, lease: Self::Lease) -> Result<Option<crate::host_network::Report>, RunError>;
 
     fn now(&self) -> Instant {
         Instant::now()
@@ -176,6 +178,7 @@ pub(crate) fn run(
 
     let mut needs_recovery = true;
     let mut recovery_error = None;
+    let mut host_residue = false;
     loop {
         let remaining = deadline.saturating_duration_since(backend.now());
         if remaining.is_zero() {
@@ -191,8 +194,18 @@ pub(crate) fn run(
             remaining
         };
         if backend.probe(options.probe, probe_budget.min(PROBE_TIMEOUT)) {
-            if let Err(error) = backend.disarm(lease) {
-                warnings.push(format!("无法撤销系统断网兜底：{}", error.message));
+            match backend.disarm(lease) {
+                Err(error) => warnings.push(format!("无法撤销系统断网兜底：{}", error.message)),
+                Ok(Some(report)) => {
+                    if !report.restored.is_empty() {
+                        warnings.push(format!("测试改动了宿主机网络，已还原：{}", report.restored.join("；")));
+                    }
+                    if !report.remaining.is_empty() {
+                        warnings.push(format!("测试后宿主机网络仍有残留：{}", report.remaining.join("；")));
+                        host_residue = true;
+                    }
+                }
+                Ok(None) => {}
             }
             break;
         }
@@ -207,11 +220,17 @@ pub(crate) fn run(
         let remaining = deadline.saturating_duration_since(backend.now());
         backend.pause(remaining.min(RETRY_INTERVAL));
     }
+    // A residue the service could not restore fails an otherwise passing
+    // test, so the next step never starts on a changed host (§94.9).
+    let exit_code = if host_residue && exit_code == 0 { HOST_RESIDUE_EXIT } else { exit_code };
     Ok(RunOutcome {
         exit_code,
         warnings,
     })
 }
+
+/// Exit code of a passing test that left host network state behind.
+pub(crate) const HOST_RESIDUE_EXIT: i32 = 6;
 
 // The Swift client performs the same signed exchange as every other ctl
 // action. A test command never gets a control descriptor or a privileged API.
@@ -348,9 +367,11 @@ impl RunBackend for ControlBackend {
         Ok(())
     }
 
-    fn disarm(&mut self, (): ()) -> Result<(), RunError> {
-        self.request("run", json!({"operation":"disarm"}), CONTROL_TIMEOUT)?;
-        Ok(())
+    fn disarm(&mut self, (): ()) -> Result<Option<crate::host_network::Report>, RunError> {
+        let result = self.request("run", json!({"operation":"disarm"}), CONTROL_TIMEOUT)?;
+        Ok(result["host_network"].as_str()
+            .and_then(|text| serde_json::from_str::<crate::host_network::Report>(text).ok())
+            .filter(|report| !report.is_clean()))
     }
 }
 
@@ -675,6 +696,7 @@ mod tests {
         child: Result<i32, RunError>,
         import_error: Option<RunError>,
         recover_failures: usize,
+        host_report: Option<crate::host_network::Report>,
     }
 
     impl Default for Stub {
@@ -689,6 +711,7 @@ mod tests {
                 child: Ok(0),
                 import_error: None,
                 recover_failures: 0,
+                host_report: None,
             }
         }
     }
@@ -758,10 +781,10 @@ mod tests {
             Ok(())
         }
 
-        fn disarm(&mut self, lease: u64) -> Result<(), RunError> {
+        fn disarm(&mut self, lease: u64) -> Result<Option<crate::host_network::Report>, RunError> {
             self.events.push("disarm");
             assert_eq!(lease, 42);
-            Ok(())
+            Ok(self.host_report.clone())
         }
 
         fn now(&self) -> Instant {
@@ -780,6 +803,30 @@ mod tests {
             backend,
             &std::env::temp_dir(),
         )
+    }
+
+    #[test]
+    fn host_network_residue_is_reported_and_fails_a_passing_test() {
+        let restored_only = crate::host_network::Report {
+            restored: vec!["防火墙跳过的接口（lo0）已恢复过滤".into()],
+            remaining: Vec::new(),
+        };
+        let mut stub = Stub { host_report: Some(restored_only), ..Stub::default() };
+        let outcome = exercise(&mut stub).unwrap();
+        assert_eq!(outcome.exit_code, 0, "a restored residue does not fail the test");
+        assert!(outcome.warnings[0].contains("已还原"));
+
+        let remaining = crate::host_network::Report {
+            restored: Vec::new(),
+            remaining: vec!["新增的防火墙锚点 com.apple.internet-sharing 仍在".into()],
+        };
+        let mut stub = Stub { host_report: Some(remaining.clone()), ..Stub::default() };
+        let outcome = exercise(&mut stub).unwrap();
+        assert_eq!(outcome.exit_code, HOST_RESIDUE_EXIT);
+        assert!(outcome.warnings[0].contains("仍有残留"));
+
+        let mut stub = Stub { child: Ok(23), host_report: Some(remaining), ..Stub::default() };
+        assert_eq!(exercise(&mut stub).unwrap().exit_code, 23, "a failing test keeps its own code");
     }
 
     #[test]
