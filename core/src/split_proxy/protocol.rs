@@ -226,7 +226,7 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
     for address in addresses {
         let timeout = deadline.map_or(CONNECT_TIMEOUT, |end| CONNECT_TIMEOUT.min(end.saturating_duration_since(std::time::Instant::now())));
         if timeout.is_zero() { return Err(ProxyError::new(QueryError::Timeout, last.message)); }
-        match TcpStream::connect_timeout(&address, timeout) {
+        match crate::child_io::tcp_connect(&address, timeout) {
             Ok(stream) => {
                 no_sigpipe(&stream);
                 let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -291,7 +291,7 @@ pub fn udp_associate(server: &Server) -> Result<(TcpStream, UdpSocket), String> 
     };
     if matches!(relay.ip(), IpAddr::V4(v4) if is_fake(v4)) { return Err("代理的 UDP 中继地址命中了代理规则".into()); }
     let local: SocketAddr = if relay.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let socket = UdpSocket::bind(local).and_then(|s| s.connect(relay).map(|_| s))
+    let socket = crate::child_io::creation(|| UdpSocket::bind(local)).and_then(|s| s.connect(relay).map(|_| s))
         .map_err(|e| format!("连不上代理的 UDP 中继（{e}）"))?;
     let _ = control.set_read_timeout(None);
     let _ = control.set_write_timeout(None);

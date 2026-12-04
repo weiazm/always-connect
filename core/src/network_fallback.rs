@@ -250,9 +250,7 @@ pub(crate) mod macos {
         if !reset.is_file() || reset.uid() != 0 || reset.mode() & 0o077 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if !system_command("/bin/launchctl")
-            .args(["print", JOB])
-            .status()?
+        if !crate::child_io::status(system_command("/bin/launchctl").args(["print", JOB]))?
             .success()
         {
             return Err(io::ErrorKind::NotFound.into());
@@ -305,13 +303,12 @@ pub(crate) mod macos {
     }
 
     fn log(message: &str) {
-        let _ = system_command("/usr/bin/logger")
-            .args(["-t", "AlwaysConnect-network-fallback", message])
-            .status();
+        let _ = crate::child_io::status(system_command("/usr/bin/logger")
+            .args(["-t", "AlwaysConnect-network-fallback", message]));
     }
 
     fn probe() -> io::Result<bool> {
-        let status = system_command("/usr/bin/curl")
+        let status = crate::child_io::status(system_command("/usr/bin/curl")
             .args([
                 "--disable",
                 "--silent",
@@ -324,8 +321,7 @@ pub(crate) mod macos {
                 "--output",
                 "/dev/null",
                 "https://www.apple.com/",
-            ])
-            .status()?;
+            ]))?;
         status
             .code()
             .map(|code| code == 0)
@@ -333,9 +329,7 @@ pub(crate) mod macos {
     }
 
     fn reset(store: &Store<'_>) -> bool {
-        system_command("/bin/bash")
-            .arg(store.directory.join("reset-network.sh"))
-            .status()
+        crate::child_io::status(system_command("/bin/bash").arg(store.directory.join("reset-network.sh")))
             .is_ok_and(|status| status.success())
     }
 

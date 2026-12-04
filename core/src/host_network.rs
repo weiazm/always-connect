@@ -175,18 +175,15 @@ pub fn restore(before: &Fingerprint, host: &mut impl HostNetwork) -> Report {
 
 #[cfg(target_os = "macos")]
 pub mod system {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     pub struct System;
 
     fn output(program: &str, args: &[&str]) -> Option<String> {
-        let out = Command::new(program)
+        let out = crate::child_io::output(Command::new(program)
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"))
             .ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }

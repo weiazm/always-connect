@@ -401,7 +401,7 @@ fn runner_real_route_owner() {
     let name = std::str::from_utf8(&name[..size.saturating_sub(1) as usize]).unwrap();
     let address = "198.51.100.238";
     let gateway: Ipv4Addr = "203.0.113.252".parse().unwrap();
-    assert!(Command::new("/sbin/ifconfig")
+    assert!(crate::child_io::status(Command::new("/sbin/ifconfig")
         .args([
             name,
             "inet",
@@ -412,8 +412,7 @@ fn runner_real_route_owner() {
             "mtu",
             "1300",
             "up"
-        ])
-        .status()
+        ]))
         .unwrap()
         .success());
     let tunnel = Tunnel {
