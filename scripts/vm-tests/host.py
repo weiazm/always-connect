@@ -249,6 +249,23 @@ class Guest:
             screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
             return True
 
+    def approve_local_network_prompt(self):
+        connection, secret = self.console()
+        with connection:
+            screen = Console(connection, secret)
+            rows = screen.text(str(OCR))
+            text = " ".join(row["text"] for row in rows).casefold()
+            if "alwaysconnect" not in text or not ("devices on local networks" in text or "本地网络" in text):
+                return False
+            deny = next((row for row in rows
+                         if row["text"].strip().replace("’", "'") in {"Don't Allow", "不允许"}), None)
+            allow = next((row for row in rows if deny and row["text"].strip() in {"Allow", "允许"}
+                          and abs(row["y"] - deny["y"]) < 0.04 and abs(row["x"] - deny["x"]) < 0.35), None)
+            if allow is None:
+                return False
+            screen.click(round(allow["x"] * screen.width), round(allow["y"] * screen.height))
+            return True
+
 
 def stage_inputs():
     sha = source_sha()
@@ -1229,6 +1246,27 @@ def case_sec_04(guest, directory):
     return {**result, "fallback_owner": "root", "fallback_mode": "0700", "deadline_mode": "0600"}
 
 
+def prepare_idle_checkup(guest):
+    # The macOS Local Network prompt belongs to the guest App. An SSH
+    # probe can reach the router even before the App is allowed to probe it.
+    with subprocess.Popen(guest.ssh_args(guest.cli, "--json", "checkup"),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as probe:
+        approved = False
+
+        def completed():
+            nonlocal approved
+            if not approved:
+                approved = guest.approve_local_network_prompt()
+            return probe.poll() is not None
+
+        try:
+            await_condition(20, "The idle checkup preflight did not return", completed)
+        finally:
+            if probe.poll() is None:
+                probe.terminate()
+    return approved
+
+
 def provision_fault_worker(guest):
     """Install the reviewed worker only in this disposable guest."""
     directory = "/private/var/root/alwaysconnect-vm-tests"
@@ -1266,6 +1304,7 @@ def run_case(guest, output, case_id, dns_control=None):
         path = case_dir / "host-observed.json"
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
+    network_permission = prepare_idle_checkup(guest) if case_id == "DIAG-01" else None
     with ExitStack() as cleanup:
         if case_id in ("PRX-01", "PRX-02", "PRX-06", "IMM-01", "IMM-03", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
@@ -1278,6 +1317,8 @@ def run_case(guest, output, case_id, dns_control=None):
     if not path.is_file():
         raise RuntimeError(f"{case_id} runner exited {status} without evidence")
     evidence = json.loads(path.read_text())
+    if network_permission is not None:
+        evidence.setdefault("observed", {})["local_network_prompt_approved"] = network_permission
     if ((status == 0) != (evidence["status"] in ("pass", "not-run"))
             or evidence["status"] not in ("pass", "fail", "blocked", "not-run", "inject-failed")):
         raise RuntimeError(f"{case_id} runner exit and evidence disagree")
