@@ -30,6 +30,7 @@ setup() {
     S="$R/Library/Application Support/AlwaysConnect"
     mkdir -p "$R/Library/LaunchDaemons" "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin" \
+        "$R/Library/Application Support/AlwaysConnect-hysteria-client/bin" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc" \
         "$S/relay" "$S/network-fallback/pending" "$R/Library/Logs/AlwaysConnect" \
         "$H/Library/Logs/AlwaysConnect" "$H/Library/Application Support/AlwaysConnect/GeoData" \
@@ -45,6 +46,7 @@ setup() {
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate" "$S/egress.sock" \
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria" \
+        "$R/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc/config.json" \
         "$S/login-gateway-cache.json" "$S/.login-gateway-cache.interrupted" \
         "$S/route-ledger" "$S/route-ledger.retire-crash" "$S/direct-routes.pending.crash" "$S/direct-routes.retire-crash" "$S/guard.json" "$S/route-state" "$S/session.json" "$S/relay/client.key" \
@@ -78,6 +80,7 @@ system_and_user_files_gone() {
     gone "$R/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
     gone "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
     gone "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria"
+    gone "$R/Library/Application Support/AlwaysConnect-hysteria-client"
     gone "$R/Library/Application Support/AlwaysConnect-hysteria"
     gone "$S/login-gateway-cache.json"
     gone "$S/.login-gateway-cache.interrupted"

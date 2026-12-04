@@ -23,7 +23,8 @@ import Security
 enum ClientRequirement {
     static let appIdentifier = "com.alwaysconnect.app"
     static let egressGatePath = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate"
-    static let hysteriaPath = "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"
+    static let hysteriaPath = "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria"
+    static let legacyHysteriaPath = "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"
 
     /// The control channel pins the leaf even for a team certificate.
     static let controlRequirement: SecRequirement? = {

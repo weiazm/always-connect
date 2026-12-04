@@ -4891,7 +4891,7 @@ DNS 得到 198.19.128.x，HTTPS 200，代理日志记录的是域名；未列入
 用户（2026-11-26）：「感觉就是我们在分流代理里面新增一种除了socks5、http之外的一种新的类型就行吧，其余的逻辑都能复用」「Hysteria2服务器本身，要不要走单位vpn，这个取决于服务器有没有在直连白名单啊」「可以的，你准备下设计跟注意事项，然后交接给agy去开发落地」。计划与决策见 `docs/hysteria2-plan.md`。
 
 ### 70.1 选型与可行性
-- 随 App 打包官方 Hysteria2 客户端（`HyNetworks/hysteria`，Go 实现，MIT 许可，固定发布版本 `app/v2.14.0` + 精确 SHA-256 校验），安装后台服务时复制到 `/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria`，用与 App 同一张证书签名。
+- 随 App 打包官方 Hysteria2 客户端（`HyNetworks/hysteria`，Go 实现，MIT 许可，固定发布版本 `app/v2.14.0` + 精确 SHA-256 校验），安装后台服务时复制到 `/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria`，用与 App 同一张证书签名。干净来宾中后台服务目录可能是 0700。客户端用单独的 root 所有目录，低权限的 `nobody` 能运行它。
 - 不另起协议栈：官方客户端仅在 `127.0.0.1:<随机端口>` 开放带随机用户名和密码的 SOCKS5 入口（启用 UDP），后台服务在内部把对应代理改写为该本地 SOCKS5，复用现有的规则匹配、合成地址池、回环路由、pf 锚点 301 重定向、TCP/UDP ASSOCIATE 转发和故障关闭。
 - 项目内关掉 QUIC 的两处（出口保护、HTTP 代理）只作用于浏览器的网页流量，不拦截 Hysteria2 自己连服务器的 UDP/QUIC；命中 Hysteria2 代理的网站支持 TCP 与 UDP（含 HTTP/3）。
 - 服务器路由原先严格沿用分流直连名单与局域网规则（不做自动直连）；实测经 Cisco 隧道 QUIC 根本过不去，2026-11-27 改为 Hysteria2 服务器一律走本地网络，见 70.6。
@@ -4904,10 +4904,10 @@ DNS 得到 198.19.128.x，HTTPS 200，代理日志记录的是域名；未列入
 
 ### 70.3 后台进程监管、特权边界与统计去重
 - 监管逻辑全部在 Rust（`core/src/split_proxy/hysteria.rs`）：单代理一进程；规则与解析 IP 未变时在「只开代理 ↔ 自建 Cisco」交接期间保留进程（15 秒宽限期）；异常退出按 `1/2/5/10/20/30` 秒退避重启，期间故障关闭并汇报大白话原因；无 Hysteria2 条目、代理关闭、服务退出或空闲退出时立即停止。
-- 特权与配置隔离：每次要运行客户端前，Rust 侧核对 `/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria` 是 `root` 属主、无组/他写、不是符号链接，且从它到 `/` 的每一级目录都是 root 私有；文件的这一版（设备、inode、大小、修改与变更时间）没验过签时，回调后台服务的 `ClientRequirement.verifiesHysteria(atPath:)` 按本服务叶证书验签，验签前后文件不变才记下并运行。后台服务启动时不验签（不读这 20 多 MB 的文件），没配 Hysteria2 代理就一次都不验；文件被替换后下一次运行前重新验。官方客户端 v2.14.0 使用 viper 读文件（不支持 stdin），因此运行时作为 `nobody` 启动，临时配置写在 `0711 root:wheel` 目录 `/Library/Application Support/AlwaysConnect-hysteria` 下 128 位随机名 `0700 nobody` 子目录中的 `0400 nobody` `config.json`，看到 `"SOCKS5 server listening"` 后即删除配置文件，进程结束删除整个子目录；启动时加 `--disable-update-check --log-format json`。
+- 特权与配置隔离：每次要运行客户端前，Rust 侧核对客户端文件由 root 所有、无组或其他用户写权限、是普通文件，并核对从它到 `/` 的每一级目录由 root 所有且普通用户不可写。文件的这一版（设备、inode、大小、修改与变更时间）没验过签时，回调后台服务的 `ClientRequirement.verifiesHysteria(atPath:)` 按本服务叶证书验签，验签前后文件不变才记下并运行。后台服务在使用客户端时验签，文件被替换后下一次运行前重新验。官方客户端 v2.14.0 使用 viper 读文件，作为 `nobody` 启动。临时配置写在 `0711 root:wheel` 目录 `/Library/Application Support/AlwaysConnect-hysteria` 下 128 位随机名 `0700 nobody` 子目录中的 `0400 nobody` `config.json`。看到 `"SOCKS5 server listening"` 后即删除配置文件，进程结束删除整个子目录。启动时加 `--disable-update-check --log-format json`。
 - DNS 解析与统计去重：后台服务经转发器的 `resolve_plain` 解析服务器 IPv4 并写入 `server`，`tls.sni` 保留原主机名或显式 `sni`，客户端自身不查 DNS。规则或网络变化时的同步从不等 DNS：服务器写的是域名的，在后台线程重新解析，地址变了（换网络、动态域名）才重启那个客户端。转发层用 `Routing::leg_for` 按服务器实际 IPv4 的路由归属记入 `Leg::Direct` 或 `Leg::Vpn`（不再计为 `Leg::Local`），避免面板网速重复计数；流量页通过 `Routing::upstream_proxy` 按服务器 IP 与端口范围把客户端的 UDP 连接标为「代理本身」。
 - 失败原因与保存前检测：Rust 纯函数把官方客户端 JSON 日志映射为「密码不对」「证书对不上」「UDP 出不去」「服务器没回应」（忽略 `quic-go` 接收缓冲告警）。新增 XPC 方法 `startProxyProbe` / `getProxyProbeResult`（仅发给同版本后台服务，每次 XPC 调用 3 秒超时、异步轮询结果）：若已有同配置受管进程直接复用其本地 SOCKS5，否则起临时非特权客户端测试握手与规则内网站。
-- 打包、卸载与恢复网络：`scripts/bundle-hysteria.sh` 负责固定版本下载、SHA-256 校验与签名，不向 `install.sh` 新增下载源；`package-release.sh` 校验其签名与无构建机路径；`dev-helper.sh`、`uninstall.sh`、`reset-network.sh` 同步清理 `/Library/PrivilegedHelperTools/AlwaysConnect-hysteria`、`/Library/Application Support/AlwaysConnect-hysteria` 及遗留进程。
+- 打包、卸载与恢复网络：`scripts/bundle-hysteria.sh` 校验固定版本的 SHA-256 和签名。`package-release.sh` 复查签名及构建机路径。更新清理旧的 `/Library/PrivilegedHelperTools/AlwaysConnect-hysteria`，恢复网络结束新旧位置留下的客户端进程并清理临时配置。卸载清理两处旧目录和新客户端目录。
 
 ### 70.4 验证级别
 - Rust 单测（`cargo test`）：URI 全参数与拒绝用例、`Server::parse` 对旧服务的故障关闭、规则行往返、JSON 配置生成（IP 与 SNI 分离、不打密码）、日志错误映射与打码、监管状态机（启停、交接保留、退避重启）、托管未就绪故障关闭与 `Leg` 去重。

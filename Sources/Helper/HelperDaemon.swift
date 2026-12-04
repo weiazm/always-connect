@@ -178,6 +178,7 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
             ("openconnect", "--script=" + CLIOrchestrator.shellQuoted(gate) + " " + quotedScript),
             (gate, gate + " " + script),
             (hysteria, hysteria + " client"),
+            (ClientRequirement.legacyHysteriaPath, ClientRequirement.legacyHysteriaPath + " client"),
         ]
     }
 

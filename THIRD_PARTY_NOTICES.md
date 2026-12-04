@@ -39,7 +39,7 @@ AlwaysConnect 本身按 [LICENSE](LICENSE)（MIT）发布。App 安装包里还�
 ## 2. Hysteria2 客户端（MIT）
 
 位置：`AlwaysConnect.app/Contents/Resources/hysteria/`（安装后台服务时复制到
-`/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/`）。由 `scripts/bundle-hysteria.sh`
+`/Library/Application Support/AlwaysConnect-hysteria-client/`）。由 `scripts/bundle-hysteria.sh`
 下载官方 [HyNetworks/hysteria](https://github.com/HyNetworks/hysteria) 固定发布版本（`app/v2.14.0`）并校验
 SHA-256，使用与 App 同一证书签名，仅在启用 Hysteria2 分流代理时由后台服务以普通权限（`nobody`）运行。
 许可证：MIT License（`third_party/licenses/hysteria-MIT.txt`、`hysteria/licenses/hysteria/LICENSE.md`）。

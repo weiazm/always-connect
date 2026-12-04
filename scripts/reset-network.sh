@@ -301,8 +301,11 @@ done
 for p in $(pgrep -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)"); do
     say "stop our tunnel gate (pid $p)"; run kill -9 "$p"
 done
-for p in $(pgrep -f "^/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria( |$)"); do
-    say "stop our hysteria client (pid $p)"; run kill -9 "$p"
+for program in "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
+               "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"; do
+    for p in $(pgrep -f "^$program( |$)"); do
+        say "stop our hysteria client (pid $p)"; run kill -9 "$p"
+    done
 done
 for p in $(pgrep -f "^[^ ]*mihomo .*AlwaysConnect/core"); do
     say "stop our routing core (pid $p)"; run kill -9 "$p"
