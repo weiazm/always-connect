@@ -135,14 +135,16 @@ pub fn stop_with_handover(session: &mut Option<RedirectSession>, forwarder: Opti
     let Some(mut s) = session.take() else { return };
     s.routing.set_egress(None, false);
     if let Some(f) = forwarder { f.set_proxy(None); }
+    // Finish existing flows while their local redirection is still present.
+    // A reset sent after removing the anchor can miss the original client.
+    if let Some(listener) = s.listener.as_mut() {
+        crate::reroute::note_relay_cut(listener.stop());
+    }
     if !no_routes {
         if let Some(Err(e)) = guard.map(|g| g.proxy_redirect(None)) {
             network_guard::log(&format!("split proxy: pf redirect not removed: {e}"));
         }
         if !routes.remove_all() { network_guard::log("split proxy: loopback route removal not confirmed"); }
-    }
-    if let Some(listener) = s.listener.as_mut() {
-        crate::reroute::note_relay_cut(listener.stop());
     }
     if !no_routes {
         *RETIRED_POOL.lock().unwrap() = Some(s.routing.retire_pool());

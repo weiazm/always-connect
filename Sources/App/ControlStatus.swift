@@ -39,7 +39,11 @@ enum ControlStatus {
             "drop_protection": ["on": manager.protectsDrops, "holding": manager.networkHeld || manager.rejectedLoginHeld],
             "split": split(settings, manager),
             "egress": egress(settings, manager),
-            "helper": ["installed": installed, "matches_bundle": HelperInstaller.installedHelperMatchesBundle],
+            "helper": [
+                "installed": installed,
+                "matches_bundle": HelperInstaller.installedHelperMatchesBundle,
+                "updating": manager.helperUpdatePending,
+            ],
             "dns_health": manager.dnsNotice == nil ? "no_alert" : "failing",
             "last_error": redactedDetail(manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice),
             "last_drop": manager.lastDrop.map(drop) as Any? ?? null,

@@ -2568,6 +2568,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Bool, String) -> Void) -> Void,
         completion: @escaping (Bool, String) -> Void
     ) {
+        guard !helperUpdatePending else {
+            completion(false, "后台服务正在更新，请稍后再运行测试")
+            return
+        }
         guard HelperInstaller.installedHelperMatchesBundle else {
             completion(false, "要先安装或更新后台服务")
             return
