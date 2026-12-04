@@ -301,14 +301,18 @@ impl Rig {
     }
 
     fn open_address(&self, meant: SocketAddrV4) -> TcpStream {
+        self.connect_address(meant).unwrap()
+    }
+
+    fn connect_address(&self, meant: SocketAddrV4) -> io::Result<TcpStream> {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).unwrap();
         let local = socket.local_addr().unwrap().as_socket().unwrap().port();
         self.meant.lock().unwrap().insert(local, meant);
-        socket.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.listener.port())).into()).unwrap();
+        socket.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.listener.port())).into())?;
         let stream: TcpStream = socket.into();
         stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-        stream
+        Ok(stream)
     }
 
     fn udp(&self, meant: SocketAddrV4) -> UdpSocket {
@@ -547,20 +551,29 @@ fn changed_rules_missing_proxies_and_unknown_addresses_are_refused() {
     let proxy = socks_proxy(site.address, Behaviour::default());
     let server = format!("proxy:0 socks5 127.0.0.1 {}", proxy.port);
     let r = rig(&list(&[&server, "via:0:a.example", "via:1:b.example"]));
+    // A fast reset can reach the client before connect() returns.
+    let expect_refused = |result: io::Result<TcpStream>| match result {
+        Ok(stream) => refused(stream),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        Err(error) => panic!("failed to reach the proxy listener: {error}"),
+    };
+    let probe = |ip| expect_refused(r.connect_address(SocketAddrV4::new(ip, 443)));
     // The rule pointed at a proxy that is not declared.
-    refused(r.open("b.example", 443));
+    probe(r.routing.answer("b.example").unwrap());
     assert!(r.routing.recent_notice().unwrap().contains("代理不存在"));
     // The answer was given, then the rule went away.
     let ip = r.routing.answer("a.example").unwrap();
     r.routing.set_table(Table::parse(&list(&[&server, "via:0:other.example"])));
-    refused(r.open_address(SocketAddrV4::new(ip, 443)));
+    probe(ip);
     assert!(r.routing.recent_notice().unwrap().contains("规则已改"));
     // An address we never handed out.
-    refused(r.open_address(SocketAddrV4::new(Ipv4Addr::new(198, 19, 200, 1), 443)));
+    probe(Ipv4Addr::new(198, 19, 200, 1));
     // Not a redirected connection at all.
-    let stray = TcpStream::connect(("127.0.0.1", r.listener.port())).unwrap();
-    stray.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    refused(stray);
+    let stray = TcpStream::connect(("127.0.0.1", r.listener.port())).map(|stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+    });
+    expect_refused(stray);
     assert_eq!(site.accepted.load(Ordering::SeqCst), 0);
     assert!(proxy.asked.try_recv().is_err());
 }

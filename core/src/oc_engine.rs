@@ -86,6 +86,9 @@ pub struct Config {
     pub drop_protection: bool,
     /// The session harness's scratch root is in use (TestSeam).
     pub test_active: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_dns_port: u16,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,
@@ -1407,7 +1410,13 @@ impl Shared {
 
     fn start_forwarder(self: &Arc<Self>, c: &mut Core) {
         let Some(domains) = c.config.direct_domains.clone() else { return };
-        let port = if c.config.test_active { 15353 } else { 53 };
+        // Unit tests that just exercise engine state do not share a listener
+        // port with the test that sends real loopback DNS queries.
+        #[cfg(test)]
+        let test_port = c.config.test_dns_port;
+        #[cfg(not(test))]
+        let test_port = 15353;
+        let port = if c.config.test_active { test_port } else { 53 };
         let weak = Arc::downgrade(self);
         let hook: dns_forwarder::AnswerHook = Box::new(move |answer| {
             let Some(me) = weak.upgrade() else { return false };
@@ -3253,6 +3262,7 @@ mod tests {
                     {
                         let mut c = engine.shared.core.lock().unwrap();
                         c.config.direct_domains = Some(vec!["full:direct.example".into()]);
+                        c.config.test_dns_port = 15353;
                         engine.shared.start_forwarder(&mut c);
                         c.forwarder.as_ref().unwrap().set_upstreams(upstreams());
                     }

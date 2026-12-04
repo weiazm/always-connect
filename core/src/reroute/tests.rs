@@ -99,10 +99,24 @@ fn reads_the_kernel_table() {
 #[cfg(target_os = "macos")]
 #[test]
 fn finds_this_process_connections_in_the_real_table() {
-    use std::net::{TcpListener, TcpStream, UdpSocket};
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (_server, _) = listener.accept().unwrap();
+    use socket2::{Domain, Protocol, Type};
+    use std::net::{SocketAddrV4, TcpListener, TcpStream};
+    let listener = crate::child_io::creation(|| TcpListener::bind("127.0.0.1:0")).unwrap();
+    let client = crate::child_io::socket(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    // The owner lookup is deliberately port-only. Stay below the macOS
+    // ephemeral range so unrelated outbound connections do not share our port.
+    let start = std::process::id() as u16 % 1_000;
+    (0..1_000).find_map(|offset| {
+        let port = 33_000 + (start + offset) % 1_000;
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        match client.bind(&address.into()) {
+            Ok(()) => Some(port),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+            Err(error) => panic!("bind the socket table test client: {error}"),
+        }
+    }).expect("a client port below the macOS ephemeral range");
+    client.connect(&listener.local_addr().unwrap().into()).unwrap();
+    let client: TcpStream = client.into();
     let local = match client.local_addr().unwrap() { std::net::SocketAddr::V4(a) => a, _ => unreachable!() };
     let uid = unsafe { libc::getuid() };
     let tcp = sys::pcb_list(Proto::Tcp).expect("the layout matches this macOS");
@@ -110,8 +124,8 @@ fn finds_this_process_connections_in_the_real_table() {
     assert_eq!(mine.remote, match listener.local_addr().unwrap() { std::net::SocketAddr::V4(a) => a, _ => unreachable!() });
     assert_eq!(mine.uid, uid);
 
-    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let a = crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let b = crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
     a.connect(b.local_addr().unwrap()).unwrap();
     let a_local = match a.local_addr().unwrap() { std::net::SocketAddr::V4(x) => x, _ => unreachable!() };
     let udp = sys::pcb_list(Proto::Udp).expect("the layout matches this macOS");
