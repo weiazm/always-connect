@@ -216,7 +216,7 @@ end
 public def case_run_04(scratch)
   %w[INT TERM HUP].to_h do |signal|
     expected = 128 + Signal.list.fetch(signal)
-    [signal, cli_case_exercise_run(scratch, signal, timeout: 20, expected: expected, action: 'sleep')]
+    [signal, cli_case_exercise_run(scratch, signal, timeout: 20, expected: expected, action: 'sleep', signal: signal)]
   end
 end
 
