@@ -24,6 +24,7 @@ python3 scripts/test-cases-check.py --matrix     # 功能 × 覆盖类型的用�
 python3 scripts/test-cases-check.py --group dns  # 某个组按顺序的步骤与判定（交给执行方）
 python3 scripts/test-cases-check.py --todo       # 还没有自动化入口的用例，按组列出
 python3 scripts/vm-tests/host.py stage           # 生成本次提交的签名归档
+python3 scripts/vm-tests/host.py stage --reuse-app # 只改来宾测试时复用已经验签的 App
 python3 scripts/vm-tests/host.py batch --slots 2   # 冒烟先跑，最多两台来宾
 ```
 

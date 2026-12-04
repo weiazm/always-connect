@@ -254,6 +254,20 @@ SMOKE_DIRECT_ADDRESS = '203.0.113.31'.freeze
 SMOKE_DIRECT_ORIGIN = 'alwaysconnect-guest-direct-origin'.freeze
 SMOKE_PROXY_BODY = 'alwaysconnect-guest-origin'.freeze
 
+SMOKE_TRACE_CONTROL = 'smoke-trace-country'.freeze
+SMOKE_TRACE_SILENT = 'silent'.freeze
+
+def smoke_trace_country(scratch)
+  country = File.read(File.join(scratch, SMOKE_TRACE_CONTROL)).strip
+  return nil if country == SMOKE_TRACE_SILENT
+
+  raise ArgumentError, 'Expected a two-letter synthetic country' unless country.match?(/\A[A-Z]{2}\z/)
+
+  country
+rescue Errno::ENOENT
+  SMOKE_TRACE_COUNTRY
+end
+
 def smoke_serve_origin(tls, scratch, host)
   method, path, = tls.gets("\n", 4096).to_s.split(' ', 3)
   return unless method == 'GET' && ['/', '/cdn-cgi/trace'].include?(path)
@@ -267,10 +281,19 @@ def smoke_serve_origin(tls, scratch, host)
   return unless complete && hostname == host
 
   trace = path == '/cdn-cgi/trace'
-  body = trace ? "loc=#{SMOKE_TRACE_COUNTRY}\nip=#{SMOKE_DIRECT_ADDRESS}\n" : "#{SMOKE_PROXY_BODY}\n"
   event = { host: host, kind: trace ? 'trace' : 'business' }
-  event[:loc] = SMOKE_TRACE_COUNTRY if trace
+  if trace
+    event[:loc] = smoke_trace_country(scratch)
+    event[:received_at] = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
   File.open(File.join(scratch, 'origin-events.jsonl'), 'a') { |file| file.write(JSON.generate(event) + "\n") }
+  if trace && event[:loc].nil?
+    # Hold the trace open past the four-second case deadline without sending any response.
+    sleep 6
+    return
+  end
+
+  body = trace ? "loc=#{event.fetch(:loc)}\nip=#{SMOKE_DIRECT_ADDRESS}\n" : "#{SMOKE_PROXY_BODY}\n"
   tls.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
 end
 

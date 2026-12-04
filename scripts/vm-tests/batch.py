@@ -100,7 +100,8 @@ def preflight(host, report):
     if not any(vm["name"] == host.BASE for vm in baseline["store"]):
         raise RuntimeError("The dedicated VM baseline is missing")
     if baseline["available_gib"] < MIN_DISK_GIB or not 200 <= baseline["https_status"] < 400:
-        raise RuntimeError("HOST-01 requires 60 GiB free and an HTTP 2xx or 3xx baseline")
+        raise RuntimeError(f"HOST-01 needs {MIN_DISK_GIB} GiB free and HTTP 2xx/3xx; "
+                           f"found {baseline['available_gib']} GiB free and HTTP {baseline['https_status']}")
     obsolete = [vm["name"] for vm in baseline["store"] if vm["name"].startswith("alwaysconnect-test-")]
     for name in obsolete:
         host.tart("delete", name, timeout=60)

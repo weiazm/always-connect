@@ -267,28 +267,31 @@ class Guest:
             return True
 
 
-def stage_inputs():
-    sha = source_sha()
-    paths = ("Sources", "core", "scripts", "spec/vm-tests", "docs/cli-actions.txt", "project.yml", "install.sh", "third_party",
-             "LICENSE", "THIRD_PARTY_NOTICES.md", "RESPONSIBLE-USE.md")
-    status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
-                     cwd=REPO, capture_output=True).stdout
-    if status:
-        raise RuntimeError("Commit the App sources and test scripts before staging a signed candidate")
-    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
-    command(REPO / "scripts/build-local.sh", cwd=REPO)
-    if source_sha() != sha:
-        raise RuntimeError("HEAD changed while building the candidate")
-    candidate = f"{sha}-{uuid.uuid4().hex[:10]}"
-    inputs = WORK / "input" / candidate
-    scripts = inputs / "scripts"
-    (scripts / "vm-tests").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
-    for script in sorted((REPO / "scripts/vm-tests").glob("*.rb")):
-        shutil.copy2(script, scripts / "vm-tests" / script.name)
-    (inputs / "docs").mkdir()
-    shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
-    app = REPO / ".local-build/AlwaysConnect.app"
+APP_BUILD_PATHS = ("Sources", "core", "scripts", "project.yml", "install.sh", "third_party", "LICENSE",
+                   "THIRD_PARTY_NOTICES.md", "RESPONSIBLE-USE.md")
+
+
+def reusable_app_archive(sha):
+    pointer = WORK / "current-candidate"
+    if not pointer.is_file():
+        return None
+    candidate = pointer.read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
+        return None
+    previous = WORK / "input" / candidate
+    old_sha = candidate.split("-", 1)[0]
+    clean = subprocess.run(("git", "diff", "--quiet", old_sha, sha, "--", *APP_BUILD_PATHS,
+                            ":(exclude)scripts/vm-tests"), cwd=REPO, capture_output=True)
+    archive = previous / "AlwaysConnect.zip"
+    digest = previous / "AlwaysConnect.sha256"
+    if clean.returncode or not archive.is_file() or not digest.is_file():
+        return None
+    with archive.open("rb") as stream:
+        expected = f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  AlwaysConnect.zip"
+    return archive if digest.read_text().strip() == expected else None
+
+
+def verify_staged_app(app):
     command("/usr/bin/codesign", "--verify", "--strict", "--deep", app)
     for component in (
         "Contents/MacOS/AlwaysConnect",
@@ -300,15 +303,50 @@ def stage_inputs():
         path = app / component
         if not path.is_file() or not os.access(path, os.X_OK):
             raise RuntimeError(f"The candidate is missing {component}")
-    archive = inputs / "AlwaysConnect.zip"
-    command("/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive)
-    with archive.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
     with tempfile.TemporaryDirectory(prefix="alwaysconnect-cert-") as directory:
         prefix = Path(directory) / "signer"
         command("/usr/bin/codesign", "-d", f"--extract-certificates={prefix}", app, capture_output=True)
         pin = hashlib.sha1(Path(f"{prefix}0").read_bytes()).hexdigest()
+    metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    return pin, metadata["CFBundleShortVersionString"]
+
+
+def stage_inputs(reuse_app=False):
+    sha = source_sha()
+    paths = (*APP_BUILD_PATHS, "spec/vm-tests", "docs/cli-actions.txt")
+    status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
+                     cwd=REPO, capture_output=True).stdout
+    if status:
+        raise RuntimeError("Commit the App sources and test scripts before staging a signed candidate")
+    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
+    cached = reusable_app_archive(sha) if reuse_app else None
+    if cached is None:
+        command(REPO / "scripts/build-local.sh", cwd=REPO)
+    if source_sha() != sha:
+        raise RuntimeError("HEAD changed while building the candidate")
+    candidate = f"{sha}-{uuid.uuid4().hex[:10]}"
+    inputs = WORK / "input" / candidate
+    scripts = inputs / "scripts"
+    (scripts / "vm-tests").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
+    for script in sorted((REPO / "scripts/vm-tests").glob("*.rb")):
+        shutil.copy2(script, scripts / "vm-tests" / script.name)
+    (inputs / "docs").mkdir()
+    shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
+    archive = inputs / "AlwaysConnect.zip"
+    if cached is None:
+        app = REPO / ".local-build/AlwaysConnect.app"
+        pin, version = verify_staged_app(app)
+        command("/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive)
+    else:
+        shutil.copy2(cached, archive)
+        with tempfile.TemporaryDirectory(prefix="alwaysconnect-archive-") as directory:
+            command("/usr/bin/ditto", "-x", "-k", archive, directory)
+            pin, version = verify_staged_app(Path(directory) / "AlwaysConnect.app")
+        print("Reused the verified signed App from unchanged build inputs", flush=True)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
     system_check = inputs / "system-check"
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "Sources/Shared/RootBootstrap.swift",
             REPO / "scripts/vm-tests/system-check.swift", "-o", system_check)
@@ -331,8 +369,7 @@ def stage_inputs():
     command("/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
             "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",
             "-out", inputs / "fixture-cert.pem", capture_output=True)
-    metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-    (inputs / "app-version").write_text(metadata["CFBundleShortVersionString"] + "\n")
+    (inputs / "app-version").write_text(version + "\n")
     (inputs / "source-sha").write_text(sha + "\n")
     final_status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
                            cwd=REPO, capture_output=True).stdout
@@ -1347,7 +1384,12 @@ def run_group(group, rows):
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
     }}
-    pending = list(report["cases"])
+    pending = [case["id"] for case in rows if case.get("harness") == "batch"]
+    for case in rows:
+        if case.get("harness") != "batch":
+            report["cases"][case["id"]]["notes"] = "No individual batch entry"
+    if not pending:
+        return report
     fault_case_ids = {"CFG-09", "FB-07", "IMM-05", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
 
@@ -1416,9 +1458,13 @@ def main():
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
     parser.add_argument("--groups", nargs="+")
     parser.add_argument("--slots", choices=(1, 2), type=int, default=2)
+    parser.add_argument("--reuse-app", action="store_true",
+                        help="stage only: reuse a signed archive if the App build inputs are unchanged")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--legacy", choices=("clone-acceptance", *CLONE_CASES))
     args = parser.parse_args()
+    if args.reuse_app and args.action != "stage":
+        parser.error("--reuse-app only applies to stage")
     os.umask(0o077)
     WORK.mkdir(parents=True, exist_ok=True)
     host = sys.modules[__name__]
@@ -1438,7 +1484,7 @@ def main():
     with batch.lock(WORK / "automation.lock"):
         if args.action == "stage":
             with batch.lock(WORK / "automation.slot-1.lock"), batch.lock(WORK / "automation.slot-2.lock"):
-                stage_inputs()
+                stage_inputs(args.reuse_app)
             return 0
         if args.action == "batch":
             return batch.launch(host, args.groups, args.slots)
