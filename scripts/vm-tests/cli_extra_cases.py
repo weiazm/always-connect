@@ -3,6 +3,66 @@
 import json
 
 
+IMM_04_LOG = "/Library/Logs/AlwaysConnect/helper.log"
+IMM_04_LOG_COUNTS = r'''
+NR > after && $2 == "reroute:" && / dns=(true|false) cut=[0-9]+ failed=[0-9]+ / {
+    attempts++
+    if ($0 ~ / dns=true /) {
+        flushes++
+        if (index(substr($0, 1, index($0, " dns=") - 1), "分流规则改变")) rule_flushes++
+    }
+}
+END { print NR+0, attempts+0, flushes+0, rule_flushes+0 }
+'''
+
+
+def _imm_04_log_numbers(guest, executable, *args, count):
+    from lifecycle_cases import _require
+
+    fields = guest.root(executable, *args, IMM_04_LOG).stdout.split()
+    _require(len(fields) == count and all(field.isdecimal() for field in fields),
+             "Could not read authenticated numeric evidence from the guest helper log")
+    return tuple(map(int, fields))
+
+
+def case_imm_04(guest, output):
+    from lifecycle_cases import (
+        HELPER, GuestCaseFailure, _await_file, _guest_result, _job_pid, _observe_detached_case, _require,
+    )
+
+    case_id = "IMM-04"
+    with _observe_detached_case(guest, output, case_id):
+        _await_file(output, "ready", 45)
+        before_pid = _job_pid(guest, HELPER)
+        _require(before_pid is not None, "The guest background service was idle before the burst")
+        device, inode, size = _imm_04_log_numbers(guest, "/usr/bin/stat", "-f", "%d %i %z", count=3)
+        line, _, setup_flushes, _ = _imm_04_log_numbers(
+            guest, "/usr/bin/awk", "-v", "after=0", IMM_04_LOG_COUNTS, count=4)
+        _require(setup_flushes > 0, "No successful reroute record in the guest helper log before the burst")
+        (output / "start-burst").touch(exist_ok=False)
+
+        _await_file(output, "burst-finished", 35)
+        end_line, attempts, flushes, rule_flushes = _imm_04_log_numbers(
+            guest, "/usr/bin/awk", "-v", f"after={line}", IMM_04_LOG_COUNTS, count=4)
+        after_device, after_inode, after_size = _imm_04_log_numbers(
+            guest, "/usr/bin/stat", "-f", "%d %i %z", count=3)
+        after_pid = _job_pid(guest, HELPER)
+        (output / "log-observed").touch(exist_ok=False)
+        observed = _guest_result(output)
+        observed.update(helper_pid_before=before_pid, helper_pid_after=after_pid,
+                        reroute_attempts=attempts, dns_flushes=flushes, rule_dns_flushes=rule_flushes)
+        if after_pid != before_pid:
+            raise GuestCaseFailure(case_id, {"status": "fail", "observed": observed,
+                                            "notes": "The guest background service PID changed during the burst"})
+        if (after_device, after_inode) != (device, inode) or after_size < size or end_line < line:
+            raise GuestCaseFailure(case_id, {"status": "blocked", "observed": observed,
+                                            "notes": "The guest helper log changed identity or was truncated"})
+        if flushes > 20:
+            raise GuestCaseFailure(case_id, {"status": "fail", "observed": observed,
+                                            "notes": "The helper log recorded more DNS flushes than rule changes"})
+        return observed
+
+
 def case_run_08(guest, output):
     from lifecycle_cases import (
         FALLBACK_ONLINE, _await_file, _boot, _expect_fallback_events, _fallback_clean,
