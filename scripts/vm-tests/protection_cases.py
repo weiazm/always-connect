@@ -195,7 +195,7 @@ def capture_packets(directory, account, route, fixed_window)
 end
 
 case_id = ARGV.fetch(0)
-raise 'Expected a registered protection case' unless %w[DROP-01 DROP-02 DROP-03 DROP-05 DROP-08 DROP-09 DROP-16].include?(case_id)
+raise 'Expected a registered protection case' unless %w[DROP-01 DROP-02 DROP-03 DROP-05 DROP-08 DROP-09 DROP-16 LAN-01].include?(case_id)
 account = Etc.getpwnam('vmtest')
 raise 'Expected the dedicated guest sudo identity' unless Process.euid.zero? && account.uid.positive? &&
   ENV['SUDO_USER'] == account.name && ENV['SUDO_UID'] == account.uid.to_s &&
@@ -343,3 +343,7 @@ def case_drop_09(guest, output):
 
 def case_drop_16(guest, output):
     return _run(guest, output, "DROP-16")
+
+
+def case_lan_01(guest, output):
+    return _run(guest, output, "LAN-01")

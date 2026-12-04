@@ -271,6 +271,26 @@ def protection_ping(gateway)
   check(status.success?, 'The NAT gateway did not answer the positive traffic control')
 end
 
+def case_lan_01(scratch)
+  id = 'LAN-01'
+  protection_guard(scratch, id) do
+    key = 'general.auto_lan'
+    cli('config', 'set', key, 'off')
+    check(setting(key) == false, 'Turning off automatic LAN access was not saved')
+    cli('config', 'set', key, 'on')
+    check(setting(key) == true, 'Turning on automatic LAN access was not saved')
+
+    route = command('/sbin/route', '-n', 'get', 'default')
+    gateway = route[/^\s*gateway:\s*(\d+(?:\.\d+){3})\s*$/, 1]
+    check(gateway && IPAddr.new(gateway).private?, 'Expected the dedicated guest NAT gateway')
+    protection_hold
+    anchor = protection_block_rules(id, 'held-0')
+    protection_ping(gateway)
+    check(lifecycle_status.fetch(:holding), 'Protection released before verifying LAN access')
+    { saved_auto_lan_values: [false, true], block_rules: anchor.fetch('block_rules'), gateway_ping: true }
+  end
+end
+
 def case_drop_02(scratch)
   id = 'DROP-02'
   protection_guard(scratch, id) do |address|
