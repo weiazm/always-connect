@@ -16,7 +16,11 @@ def lifecycle_mark(id, name, observed = {})
 end
 
 def lifecycle_wait(id, name, seconds)
-  wait_until(seconds, "#{id}: missing #{name}") { File.file?(File.join(lifecycle_case_dir(id), name)) }
+  directory = lifecycle_case_dir(id)
+  wait_until(seconds, "#{id}: missing #{name}") do
+    check(!File.file?(File.join(directory, 'orchestration-failed')), "#{id}: host observation stopped")
+    File.file?(File.join(directory, name))
+  end
 end
 
 def lifecycle_require_host(id)

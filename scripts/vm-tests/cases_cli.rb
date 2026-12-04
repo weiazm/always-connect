@@ -141,7 +141,8 @@ def cli_case_exercise_run(scratch, name, timeout:, expected:, action:, signal: n
       check(setting(key) == !saved, 'Child did not change the guarded preference')
       if action == 'tree'
         expected_pids = File.read(ready).split.map { |value| Integer(value) }.sort
-        check(expected_pids.length == 2 && cli_case_marked_processes(token) == expected_pids,
+        observed_pids = cli_case_marked_processes(token) - [pid]
+        check(expected_pids.length == 2 && observed_pids == expected_pids,
               'Did not observe both the marked child and grandchild')
       end
       Process.kill(signal, pid) if signal

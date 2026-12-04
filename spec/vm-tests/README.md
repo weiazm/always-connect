@@ -172,7 +172,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
   2. 增加批次入口，例如 `host.py batch --groups <组…> --slots 2`。由批次入口自己在外层调用 `scripts/alwaysconnect run --require-host-network-restore`，不靠环境变量判断是否已在 run 里。
   3. 按 `--todo` 补齐各组入口和夹具。注入命令统一放进一个来宾脚本（建议 `scripts/vm-tests/faults.rb`），照第五节实现。
   可以用 `--slots 1` 串行。指定 `--groups` 时仍先跑冒烟组，随后只执行选中的组。
-  `--case DIAG-01` 只复测空闲体检，仍核对宿主机基线和网络恢复回执。单台来宾按已分配的基线镜像大小预留空间。不到 60 GiB 时，`HOST-01` 仍记为阻塞，复测报告单独保存。
+  `--case <编号>` 复测一条已有入口的来宾用例，仍核对宿主机基线和网络恢复回执，复测报告单独保存。仅空闲体检 `DIAG-01` 按单台来宾已分配的基线镜像大小预留空间。不到 60 GiB 时，`HOST-01` 仍记为阻塞。
 - **Codex 分工建议：**
   - 调度 agent：唯一能启动虚拟机的 agent，负责 HOST 组、批次入口和槽位。
   - mock agent：跑 `host-mock` 组。

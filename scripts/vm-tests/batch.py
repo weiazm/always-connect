@@ -232,9 +232,18 @@ def proxy_reachable(probe):
     return probe["curl_exit"] == 0 and 100 <= probe["http_status"] < 600
 
 
+def diagnostic_group(data, case_id):
+    for case in data["case"]:
+        if case["id"] == case_id and case.get("harness") == "batch":
+            group = case["group"]
+            if data["groups"][group]["method"] == "vm":
+                return group
+    raise RuntimeError("Choose a registered guest case with a batch entry")
+
+
 def launch(host, requested, slots, legacy=None, case_id=None):
     data = catalogue(host.REPO)
-    groups = ["smoke"] if case_id else ordered_groups(data, requested)
+    groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
     selected = {"host-batch", *groups}
     report = {
         "sha": host.source_sha(), "guest_macos": None, "started_at": now(),
@@ -368,7 +377,7 @@ def launch(host, requested, slots, legacy=None, case_id=None):
 def worker(host, requested, slots, path, run_group, case_id=None):
     require_guard_parent()
     data = catalogue(host.REPO)
-    groups = ordered_groups(data, requested)
+    groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
     rows = {name: [case for case in data["case"] if case["group"] == name
                    and (case_id is None or case["id"] == case_id)] for name in groups}
     report = {"guest_macos": None, "vm_counts": [], "cases": {}, "queued": []}
@@ -394,11 +403,12 @@ def worker(host, requested, slots, path, run_group, case_id=None):
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
     try:
+        if case_id:
+            collect(with_slot(1, groups[0]))
+            return int(report["cases"].get(case_id, {}).get("status") != "pass")
         collect(with_slot(1, "smoke"))
         if any(case["status"] != "pass" for case in report["cases"].values()):
             return 1
-        if case_id:
-            return 0
         queued = [group for group in groups if group not in ("smoke", "service-security")]
         report["queued"] = queued[slots:]
         with ThreadPoolExecutor(max_workers=slots) as pool:

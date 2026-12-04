@@ -1474,7 +1474,8 @@ def run_case(guest, output, case_id, dns_control=None):
         try:
             observed = host_case(guest, case_dir)
         except RuntimeError as error:
-            return {"status": "fail", "notes": str(error)[:250]}
+            unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
+            return {"status": "fail", "notes": str(error)[:250], "stop_clone": unsettled}
         if not isinstance(observed, dict) or not observed:
             raise RuntimeError(f"{case_id} did not return observed evidence")
         path = case_dir / "host-observed.json"
@@ -1615,8 +1616,7 @@ def main():
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
     parser.add_argument("--groups", nargs="+")
     parser.add_argument("--slots", choices=(1, 2), type=int, default=2)
-    parser.add_argument("--case", choices=(batch.DIAGNOSTIC_CASE,),
-                        help="batch only: retest the idle checkup on a single guest")
+    parser.add_argument("--case", help="batch only: retest one registered case on a single guest")
     parser.add_argument("--reuse-app", action="store_true",
                         help="stage only: reuse a signed archive if the App build inputs are unchanged")
     parser.add_argument("--report", type=Path)
@@ -1625,8 +1625,12 @@ def main():
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
     if args.case:
-        if args.action not in ("batch", "_guarded-batch") or args.groups not in (None, ["smoke"]):
-            parser.error("--case only applies to the idle checkup batch")
+        if args.action not in ("batch", "_guarded-batch") or (args.action == "batch" and args.groups):
+            parser.error("--case selects a single guest case without --groups")
+        try:
+            batch.diagnostic_group(batch.catalogue(REPO), args.case)
+        except RuntimeError as error:
+            parser.error(str(error))
         args.slots = 1
     os.umask(0o077)
     WORK.mkdir(parents=True, exist_ok=True)

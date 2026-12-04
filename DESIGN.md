@@ -5505,7 +5505,7 @@ Rust 动作表登记连接、切换服务器、保护和分流开关、规则重
 
 ### 89.5 run 与测试脚本
 
-`scripts/alwaysconnect run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>` 由短命令行进程编排。`--timeout` 限制测试时间，`--max-offline` 是测试结束后回滚与恢复网络的共同预算。两段时限之和小于 24 小时。子命令原样接收参数及重定向的标准输入，超时或收到中断时结束这一测试的进程组，再执行收尾。
+`scripts/alwaysconnect run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>` 由短命令行进程编排。`--timeout` 限制测试时间，`--max-offline` 是测试结束后回滚与恢复网络的共同预算。两段时限之和小于 24 小时。子命令原样接收参数及重定向的标准输入，超时或收到中断时结束这一测试的进程组，再执行收尾。 CLI 等待时解除启动器继承的 SIGINT、SIGTERM 和 SIGHUP 屏蔽，使中断能进入同一收尾流程。
 
 同一用户的测试经 `control/run.lock` 串行化。开始前检查菜单栏 App 有回滚和恢复命令，在 `control` 里的私有临时目录用 `config export <文件> --snapshot` 保存本机设置。文件由 App 独占创建，权限必须为 0600。快照只覆盖命令行可改的设置。卸载时清除 `control` 及留存的快照。经 App 登记 §89.2 的截止时间后才启动测试。后台服务版本不匹配时提示更新。
 

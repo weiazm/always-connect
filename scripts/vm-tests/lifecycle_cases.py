@@ -1,6 +1,7 @@
 """Registered lifecycle cases that need the disposable guest's console or root."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 import json
 from pathlib import Path
 import re
@@ -42,6 +43,20 @@ def _launch(guest, output, case_id):
     output.mkdir(parents=True, exist_ok=True)
     (output / "orchestrated").touch(exist_ok=False)
     _host().launch_detached(guest, "case", f"{case_id}/result.json", case_id)
+
+
+@contextmanager
+def _observe_detached_case(guest, output, case_id):
+    try:
+        _launch(guest, output, case_id)
+        yield
+    finally:
+        if (output / "heartbeat").is_file() and not (output / "exit-code").is_file():
+            (output / "orchestration-failed").touch()
+            # Leave the inner run enough time to disarm its recovery lease.
+            # The caller closes the clone if the runner is still unsettled.
+            with suppress(RuntimeError):
+                _await_file(output, "exit-code", 45)
 
 
 def _await_file(output, name, seconds):
@@ -406,29 +421,28 @@ def case_egr_12(guest, output):
     host = _host()
     with host.test_dns(guest):
         host.trust_fixture_certificate(guest)
-        _launch(guest, output, "EGR-12")
-        _await_file(output, "ready", 45)
-        panel = _open_panel(guest)
-        before = _job_pid(guest, HELPER)
-        _require(before is not None, "The background service was idle before kickstart")
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            def restart():
-                (output / "restart").touch()
-                return guest.root("/bin/launchctl", "kickstart", "-k", HELPER, timeout=15)
+        with _observe_detached_case(guest, output, "EGR-12"):
+            _await_file(output, "ready", 45)
+            panel = _open_panel(guest)
+            before = _job_pid(guest, HELPER)
+            _require(before is not None, "The background service was idle before kickstart")
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                def restart():
+                    (output / "restart").touch()
+                    return guest.root("/bin/launchctl", "kickstart", "-k", HELPER, timeout=15)
 
-            task = executor.submit(restart)
-            inactive = host.await_condition(30, "Panel never displayed inactive exit protection during restart",
-                                            lambda: _panel_state(panel(), "出口保护", "未生效"))
-            task.result()
-        after = _job_pid(guest, HELPER)
-        _require(after is not None and after != before, "Kickstart did not replace the background service")
-        return {**_guest_result(output), "helper_pid_changed": True, "panel_during_restart": inactive}
+                task = executor.submit(restart)
+                inactive = host.await_condition(30, "Panel never displayed inactive exit protection during restart",
+                                                lambda: _panel_state(panel(), "出口保护", "未生效"))
+                task.result()
+            after = _job_pid(guest, HELPER)
+            _require(after is not None and after != before, "Kickstart did not replace the background service")
+            return {**_guest_result(output), "helper_pid_changed": True, "panel_during_restart": inactive}
 
 
 def _recover_case(guest, output, case_id, *, verify_proxy):
     host = _host()
-    with host.test_dns(guest, product_probe=True):
-        _launch(guest, output, case_id)
+    with host.test_dns(guest, product_probe=True), _observe_detached_case(guest, output, case_id):
         _await_file(output, "ready", 45)
         (output / "recover").touch()
 
