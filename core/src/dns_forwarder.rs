@@ -111,6 +111,32 @@ pub fn is_truncated(m: &[u8]) -> bool {
     m.len() >= 3 && m[2] & 0x02 != 0
 }
 
+/// Minimum spacing of system DNS refreshes after lookups recover (§94.7).
+const RECOVERY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Whether an answer follows an unanswered query, so the system's cached
+/// failure should be refreshed (§94.7).
+#[derive(Default)]
+struct RecoveryFlush {
+    unanswered: bool,
+    last: Option<Instant>,
+}
+
+impl RecoveryFlush {
+    fn on_outcome(&mut self, answered: bool, now: Instant) -> bool {
+        if !answered {
+            self.unanswered = true;
+            return false;
+        }
+        if !self.unanswered || self.last.is_some_and(|at| now.duration_since(at) < RECOVERY_FLUSH_INTERVAL) {
+            return false;
+        }
+        self.unanswered = false;
+        self.last = Some(now);
+        true
+    }
+}
+
 /// The query turned into a NOERROR answer with no records.
 pub fn empty_answer(query: &[u8]) -> Option<Vec<u8>> {
     let (_, end) = read_name(query, 12)?;
@@ -1257,6 +1283,9 @@ pub struct Inner {
     settings: RwLock<Settings>,
     on_answer: Option<AnswerHook>,
     recent_failure: Mutex<Option<DnsFailure>>,
+    /// A query went unanswered since the system cache was last refreshed
+    /// for a recovery, and when that refresh was asked for (§94.7).
+    recovery: Mutex<RecoveryFlush>,
     preferred_server: [Mutex<Option<(u64, usize, Instant)>>; 2],
     acknowledged: Mutex<HashMap<String, Acknowledged>>,
     // The last four names share one allocation, separated by NUL. Most
@@ -1403,7 +1432,20 @@ impl Inner {
     }
 
     fn resolve_in_session(&self, query: &[u8], session: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<u8>> {
-        self.resolve_with(query, session, false)
+        let answer = self.resolve_with(query, session, false);
+        self.note_outcome(answer.is_some());
+        answer
+    }
+
+    /// An unanswered query may leave a negative entry in the system cache
+    /// for minutes, after this forwarder answers again (2026-12-04: a
+    /// protected name kept failing after its DNS had recovered). The first
+    /// answer after a failure asks for one system DNS refresh, at most
+    /// every 30 seconds, whatever made the earlier query fail (§94.7).
+    fn note_outcome(&self, answered: bool) {
+        if self.recovery.lock().unwrap().on_outcome(answered, Instant::now()) {
+            crate::reroute::request(crate::reroute::DNS_RECOVERED);
+        }
     }
 
     /// A name's IPv4 addresses by the ordinary split, proxy rules skipped:
@@ -1792,6 +1834,7 @@ impl Forwarder {
                     tunnel_domains: Arc::default() }),
                 on_answer,
                 recent_failure: Mutex::default(),
+                recovery: Mutex::default(),
                 preferred_server: Default::default(),
                 acknowledged: Mutex::new(HashMap::new()),
                 names: Mutex::new(HashMap::new()),
@@ -2146,6 +2189,20 @@ mod tests {
 
     fn loopback_interface() -> &'static str {
         if cfg!(target_os = "macos") { "lo0" } else { "lo" }
+    }
+
+    #[test]
+    fn the_first_answer_after_a_failure_refreshes_the_system_cache_once() {
+        let start = Instant::now();
+        let mut flush = RecoveryFlush::default();
+        assert!(!flush.on_outcome(true, start), "no failure, nothing to refresh");
+        assert!(!flush.on_outcome(false, start));
+        assert!(flush.on_outcome(true, start), "first answer after a failure");
+        assert!(!flush.on_outcome(true, start), "only once");
+        assert!(!flush.on_outcome(false, start + Duration::from_secs(5)));
+        assert!(!flush.on_outcome(true, start + Duration::from_secs(10)), "spaced by 30 seconds");
+        assert!(flush.on_outcome(true, start + Duration::from_secs(31)), "the earlier failure still counts");
+        assert!(!flush.on_outcome(true, start + Duration::from_secs(70)));
     }
 
     #[test]

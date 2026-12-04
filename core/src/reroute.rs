@@ -139,6 +139,9 @@ pub(crate) const PROTECTION: &str = "出口保护改变";
 pub(crate) const CONNECTION: &str = "连接状态改变";
 pub(crate) const NETWORK: &str = "网络改变";
 pub(crate) const DROP_PROTECTION: &str = "断线保护改变";
+/// A lookup failed and a later one succeeded: the system may still cache
+/// the failure, so its DNS cache is refreshed (§94.7).
+pub(crate) const DNS_RECOVERED: &str = "DNS 恢复";
 /// Requests arriving this close together are one change.
 const SETTLE: Duration = Duration::from_millis(300);
 /// …but a stream of changes does not hold the work back longer than this.

@@ -408,6 +408,17 @@ struct HttpsState {
     idle: Vec<IdleHttps>,
 }
 
+impl HttpsState {
+    /// Generation rule shared with `Stats::advance_to`: a newer epoch drops
+    /// what belonged to the old one and is adopted; only an older epoch is
+    /// stale. A forgotten `reset` can then never fail every query (§94.7).
+    fn adopt(&mut self, epoch: u64) -> bool {
+        if epoch < self.epoch { return false; }
+        if epoch != self.epoch { *self = Self { epoch, idle: Vec::new() }; }
+        true
+    }
+}
+
 /// Idle connections belong to one forwarder and one bound tunnel epoch.
 /// A query owns its socket until the complete response has been read.
 #[derive(Default)]
@@ -445,7 +456,7 @@ impl HttpsPool {
         let now = Instant::now();
         let cached = {
             let mut state = self.state.lock().unwrap();
-            if state.epoch != epoch { return Err(QueryError::ServerFailure); }
+            if !state.adopt(epoch) { return Err(QueryError::ServerFailure); }
             state.idle.retain(|entry| now < entry.expires);
             let cached = state.idle.iter().position(|entry| &entry.endpoint == endpoint)
                 .map(|index| state.idle.swap_remove(index));
@@ -462,9 +473,9 @@ impl HttpsPool {
                 }
             }
         }
-        if self.state.lock().unwrap().epoch != epoch { return Err(QueryError::ServerFailure); }
+        if self.state.lock().unwrap().epoch > epoch { return Err(QueryError::ServerFailure); }
         let mut stream = connect()?;
-        if self.state.lock().unwrap().epoch != epoch { return Err(QueryError::ServerFailure); }
+        if self.state.lock().unwrap().epoch > epoch { return Err(QueryError::ServerFailure); }
         let reply = send_http_query(&mut stream, host, *port, path, query, true)?;
         if !crate::dns_forwarder::same_id(&reply.packet, query) { return Err(QueryError::InvalidReply); }
         if !reply.keep_alive || !stream.buffer().is_empty() {
@@ -724,6 +735,25 @@ mod tests {
             config.primary = url.into();
             assert!(!config.valid(), "{url}");
         }
+    }
+
+    #[test]
+    fn doh_pool_adopts_a_newer_epoch_and_refuses_an_older_one() {
+        // A newer epoch must reach the network even if nobody reset the
+        // pool (§94.7); only work from an older epoch is refused.
+        let pool = HttpsPool::default();
+        pool.reset(5);
+        let endpoint = Endpoint::parse("https://192.0.2.53/dns-query", true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut connected = false;
+        let newer = pool.query(6, &endpoint, &[0; 12], deadline, || { connected = true; Err(QueryError::Timeout) });
+        assert!(connected, "a newer epoch connects");
+        assert_eq!(newer.unwrap_err(), QueryError::Timeout);
+        assert_eq!(pool.epoch(), 6);
+        let mut stale = false;
+        let older = pool.query(5, &endpoint, &[0; 12], deadline, || { stale = true; Err(QueryError::Timeout) });
+        assert!(!stale, "an older epoch never connects");
+        assert_eq!(older.unwrap_err(), QueryError::ServerFailure);
     }
 
     #[test]
