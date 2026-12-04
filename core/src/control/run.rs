@@ -1094,14 +1094,15 @@ mod tests {
         // cannot be changed by this fixture.
         const FIXTURE: &str = "ALWAYSCONNECT_RUN_INTERRUPT_FIXTURE";
         if std::env::var_os(FIXTURE).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "cli_interrupt_stops_the_child_without_killing_the_runner",
-                    "--quiet",
-                ])
-                .env(FIXTURE, "1")
-                .status()
-                .unwrap();
+            let status = crate::child_io::status(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "cli_interrupt_stops_the_child_without_killing_the_runner",
+                        "--quiet",
+                    ])
+                    .env(FIXTURE, "1"),
+            )
+            .unwrap();
             assert!(status.success());
             return;
         }

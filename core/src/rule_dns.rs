@@ -846,7 +846,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("test.cnf"), b"[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=extensions\n[dn]\nCN=dns.example.com\n[extensions]\nsubjectAltName=DNS:dns.example.com\nbasicConstraints=critical,CA:TRUE\nextendedKeyUsage=serverAuth\n").unwrap();
         let run = |args: &[&str]| {
-            let result = Command::new("openssl").args(args).current_dir(work.path()).output().unwrap();
+            let result = crate::child_io::output(Command::new("openssl").args(args).current_dir(work.path())).unwrap();
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         };
         run(&["req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",

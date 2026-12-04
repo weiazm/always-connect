@@ -145,10 +145,10 @@ fn reset(stream: &TcpStream) {
 
 impl Listener {
     pub fn start(routing: Arc<Routing>, original: OriginalDestination) -> io::Result<Listener> {
-        let tcp = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+        let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
         tcp.set_nonblocking(true)?;
         let tcp_port = tcp.local_addr()?.port();
-        let udp = Arc::new(UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?);
+        let udp = Arc::new(crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?);
         udp.set_nonblocking(true)?;
         let udp_port = udp.local_addr()?.port();
         let (read_end, write_end) = crate::child_io::pipe()?;
@@ -333,7 +333,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
 
     let (opened, proxy_index) = if local_proxy {
         let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
-            Some(ip) => TcpStream::connect_timeout(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
+            Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
                 .map(|stream| { no_sigpipe(&stream); (stream, Vec::new()) })
                 .map_err(|e| format!("本机代理自己的连接没能接通（{e}）")),
             None => Err("本机代理自己的连接没有可用的真实地址".to_owned()),
@@ -344,7 +344,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
             RouteVia::Proxy { server, index, health_key } => (open_through(server, &resolved.dial_target(), destination.port()), Some((*index, *health_key))),
             RouteVia::Local => {
                 let res = match local_ip {
-                    Some(ip) => TcpStream::connect_timeout(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
+                    Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
                         .map(|stream| { no_sigpipe(&stream); let _ = stream.set_nodelay(true); (stream, Vec::new()) })
                         .map_err(|e| format!("经本地网络直连失败（{e}）")),
                     None => Err("本地网络没有可用的真实地址".to_owned()),
@@ -496,7 +496,7 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
         let flows = thread_flows;
         let opened = if raw {
             pin.or_else(|| routing.passthrough(&target)).ok_or_else(|| "本机代理自己的 UDP 没有可用的真实地址".to_owned())
-                .and_then(|ip| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .and_then(|ip| crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
                     .and_then(|s| s.connect((ip, destination.port())).map(|_| s))
                     .map_err(|e| format!("本机代理自己的 UDP 没能接通（{e}）")))
                 .map(|socket| (None, socket))

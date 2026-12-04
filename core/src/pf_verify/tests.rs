@@ -508,7 +508,7 @@ fn runner_real_floating_state_flush() {
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     const ANCHOR: &str = "com.apple/299.AlwaysConnectFlushTest";
     let pfctl = |args: &[&str]| -> Result<PfOutput, std::io::Error> {
-        let out = Command::new("/sbin/pfctl").args(args).output()?;
+        let out = crate::child_io::output(Command::new("/sbin/pfctl").args(args))?;
         Ok(PfOutput {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -524,8 +524,8 @@ fn runner_real_floating_state_flush() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let rule = format!("pass out quick on lo0 proto tcp from any to 127.0.0.1 port {port} keep state (floating)\n");
-    let mut load = Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-f", "-"])
-        .stdin(Stdio::piped()).spawn().unwrap();
+    let mut load = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-f", "-"])
+        .stdin(Stdio::piped())).unwrap();
     load.stdin.take().unwrap().write_all(rule.as_bytes()).unwrap();
     assert!(load.wait().unwrap().success());
     let finish = || {

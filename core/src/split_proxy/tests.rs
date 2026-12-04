@@ -665,8 +665,8 @@ print(l.getsockname()[1], c.getsockname()[1], flush=True)\n\
 sys.stdin.readline()\n\
 c.connect(('127.0.0.1', int(sys.argv[1]))); c.sendall(b'ping')\n\
 print(c.recv(16).decode() or 'closed', flush=True)\n";
-    let mut child = std::process::Command::new("/usr/bin/python3").args(["-c", script, &r.listener.port().to_string()])
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut child = crate::child_io::spawn(std::process::Command::new("/usr/bin/python3").args(["-c", script, &r.listener.port().to_string()])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())).unwrap();
     let mut out = io::BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     out.read_line(&mut line).unwrap();

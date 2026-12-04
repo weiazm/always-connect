@@ -110,9 +110,8 @@ pub(crate) fn probe(gateway: Ipv4Addr, port: u16, interface: &str, limit: Durati
         let Ok(name) = std::ffi::CString::new(interface) else { return false };
         let index = libc::if_nametoindex(name.as_ptr());
         if index == 0 { return false; }
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-        if fd < 0 { return false; }
-        let _guard = scopeguard(fd);
+        let Ok(socket) = crate::child_io::raw_socket(libc::AF_INET, libc::SOCK_STREAM, 0) else { return false };
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&socket);
         let index = index as libc::c_int;
         if libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_BOUND_IF, (&index as *const libc::c_int).cast(),
                             std::mem::size_of::<libc::c_int>() as libc::socklen_t) != 0 { return false; }
@@ -137,13 +136,6 @@ pub(crate) fn probe(gateway: Ipv4Addr, port: u16, interface: &str, limit: Durati
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     { let _ = (gateway, port, interface, limit); false }
 }
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-struct Close(libc::c_int);
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-impl Drop for Close { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn scopeguard(fd: libc::c_int) -> Close { Close(fd) }
 
 #[cfg(test)]
 mod tests {

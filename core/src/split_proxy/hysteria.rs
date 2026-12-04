@@ -1015,7 +1015,7 @@ fn random_hex(bytes: usize) -> std::io::Result<String> {
 }
 
 fn free_loopback_port() -> std::io::Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let listener = crate::child_io::creation(|| TcpListener::bind(("127.0.0.1", 0)))?;
     Ok(listener.local_addr()?.port())
 }
 

@@ -30,6 +30,25 @@ pub(crate) fn creation<T>(body: impl FnOnce() -> T) -> T {
 pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
     PROCESS_WINDOW.within(|| command.spawn())
 }
+/// `Command::status`: the spawn shares the window, the wait does not.
+pub(crate) fn status(command: &mut Command) -> io::Result<std::process::ExitStatus> {
+    spawn(command)?.wait()
+}
+/// `Command::output` with stdin closed and both outputs captured. The spawn
+/// shares the window; reading the pipes and waiting happen after it.
+pub(crate) fn output(command: &mut Command) -> io::Result<std::process::Output> {
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    spawn(command)?.wait_with_output()
+}
+/// A TCP connection whose descriptor is created inside the window. The
+/// connect is network IO and runs outside it.
+pub(crate) fn tcp_connect(address: &SocketAddr, timeout: std::time::Duration) -> io::Result<TcpStream> {
+    let socket = socket(Domain::for_address(*address), Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    socket.set_nosigpipe(true)?;
+    socket.connect_timeout(&(*address).into(), timeout)?;
+    Ok(socket.into())
+}
 /// Wait only for in-progress exec handoffs after closing a private descriptor.
 /// CLOEXEC removes transient fork copies at exec, not at the parent's close.
 /// New spawns cannot copy a descriptor the parent has already closed.
@@ -93,6 +112,56 @@ pub(crate) fn duplicate(fd: i32) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DESIGN §54.6: a child started outside the window can inherit a socket
+    /// that another thread is still marking close-on-exec, and then hold its
+    /// port for as long as the child lives. Every child process in this crate
+    /// (tests included) and every descriptor made by running code goes through
+    /// this module. Test modules may still open their own scratch sockets.
+    #[test]
+    fn every_child_and_descriptor_goes_through_the_window() {
+        const SPAWNS: [&str; 3] = [".spawn()", ".output()", ".status()"];
+        const CREATES: [&str; 13] = [
+            "UdpSocket::bind(", "TcpListener::bind(", "TcpStream::connect(", "TcpStream::connect_timeout(",
+            "UnixStream::connect(", "UnixListener::bind(", "UnixStream::pair(", "Socket::new(", "Socket::pair(",
+            "libc::socket(", "libc::pipe(", "libc::socketpair(", ".accept()",
+        ];
+        fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { walk(&path, files) } else if path.extension().is_some_and(|e| e == "rs") { files.push(path) }
+            }
+        }
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&source, &mut files);
+        let mut offenders = Vec::new();
+        for path in files {
+            let relative = path.strip_prefix(&source).unwrap();
+            // The gate binary is its own process; this module is the one place allowed.
+            if relative.starts_with("bin") || relative == std::path::Path::new("child_io.rs") { continue; }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            let mut in_test = relative.file_name().unwrap().to_string_lossy().ends_with("tests.rs");
+            for (index, raw) in lines.iter().enumerate() {
+                let trimmed = raw.trim_start();
+                if trimmed.starts_with("#[cfg(") && trimmed.contains("test")
+                    && lines.get(index + 1).is_some_and(|next| next.trim_start().split_whitespace().any(|word| word == "mod")) {
+                    in_test = true;
+                }
+                let code = raw.split("//").next().unwrap();
+                if code.contains("child_io::") || code.contains("creation(") { continue; }
+                let spawn = SPAWNS.iter().any(|token| code.contains(token));
+                let create = !in_test && CREATES.iter().any(|token| code.contains(token));
+                if spawn || create {
+                    offenders.push(format!("{}:{}: {}", relative.display(), index + 1, raw.trim()));
+                }
+            }
+        }
+        assert!(offenders.is_empty(),
+            "start children and create descriptors through child_io (spawn, status, output, creation, tcp_connect):\n{}",
+            offenders.join("\n"));
+    }
     use std::io::Read;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;

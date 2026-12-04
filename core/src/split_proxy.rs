@@ -615,7 +615,7 @@ impl Routing {
                     _ => self.passthrough(&Target::Name(host.to_owned()))
                         .ok_or_else(|| "本地网络解析不到这个网站的地址".to_owned())?,
                 };
-                let stream = std::net::TcpStream::connect_timeout(
+                let stream = crate::child_io::tcp_connect(
                     &std::net::SocketAddr::from((ip, 443)),
                     Duration::from_secs(4),
                 ).map_err(|e| format!("经本地网络连接失败（{e}）"))?;
