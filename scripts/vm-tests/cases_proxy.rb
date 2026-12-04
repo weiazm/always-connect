@@ -4,7 +4,6 @@
 VM_PROXY_CONTROL_HOST = 'vm-local.example'.freeze
 VM_PROXY_CONTROL_RULE = "full:#{VM_PROXY_CONTROL_HOST}".freeze
 VM_PROXY_DIRECT_IP = '203.0.113.31'.freeze
-VM_PROXY_CONTROL_IP = '203.0.113.32'.freeze
 VM_PROXY_DIRECT_ORIGIN = 'alwaysconnect-guest-direct-origin'.freeze
 VM_EGRESS_RULE = 'VM exit rule'.freeze
 
@@ -54,13 +53,12 @@ def vm_proxy_https(scratch, host, address, port: 443, expected: PROXY_ORIGIN)
   status.exitstatus
 end
 
-def vm_proxy_denied(scratch, host, address, within: nil)
+def vm_proxy_denied(scratch, host, address)
   started = vm_proxy_now
   _, _, status = proxy_curl(scratch, '--ipv4', '--resolve', "#{host}:443:#{address}", host: host)
   elapsed = vm_proxy_now - started
   check([7, 35, 52, 55, 56].include?(status.exitstatus),
         "Expected a transport failure (curl #{status.exitstatus})")
-  check(!within || elapsed <= within, "Connection was not denied within #{within} seconds")
   { curl_exit: status.exitstatus, elapsed_ms: (1000 * elapsed).round }
 end
 
@@ -112,22 +110,22 @@ end
 
 def vm_proxy_direct_stream(scratch, host, address)
   stream = fixture_stream(scratch, host, address)
-  vm_proxy_direct_request(stream, host)
+  vm_proxy_request(stream, host, expected: VM_PROXY_DIRECT_ORIGIN)
   stream
 rescue StandardError
   stream&.close
   raise
 end
 
-def vm_proxy_direct_request(stream, host)
+def vm_proxy_request(stream, host, expected: PROXY_ORIGIN)
   Timeout.timeout(5) do
     stream.write("GET / HTTP/1.1\r\nHost: #{host}\r\nConnection: keep-alive\r\n\r\n")
-    check(stream.gets.to_s.start_with?('HTTP/1.1 200 '), 'Direct fixture did not return HTTP 200')
+    check(stream.gets.to_s.start_with?('HTTP/1.1 200 '), 'Fixture did not return HTTP 200')
     length = nil
     while (header = stream.gets) && header != "\r\n"
       length = Integer(header.split(':', 2).last) if header.downcase.start_with?('content-length:')
     end
-    check(length && stream.read(length).to_s.strip == VM_PROXY_DIRECT_ORIGIN, 'Direct fixture returned the wrong body')
+    check(length && stream.read(length).to_s.strip == expected, 'Fixture returned the wrong body')
   end
 end
 
@@ -142,7 +140,10 @@ def vm_egress_enable(*rules)
   cli('drop-protection', 'on')
   vm_egress_set_rules(*rules)
   cli('egress', 'set', 'on')
-  wait_until(12, 'Exit protection did not become active') { vm_egress_status['active'] == true }
+  wait_until(12, 'Exit protection did not become active') do
+    status = vm_egress_status
+    status['on'] == true && status['active'] == true
+  end
 end
 
 def vm_egress_blocked(scratch, address)
@@ -363,6 +364,67 @@ def case_egr_11(scratch)
   end
 end
 
+def case_egr_09(scratch)
+  vm_case_proxy_fixture(scratch, sites: [PROXY_RULE, VM_PROXY_CONTROL_RULE]) do
+    vm_trace(scratch, loc: 'CA')
+    vm_proxy_on
+    target = address_after_rule_change(PROXY_HOST, synthetic: true)
+    control = address_after_rule_change(VM_PROXY_CONTROL_HOST, synthetic: true)
+    rule = vm_egress_rule(rules: [PROXY_RULE, VM_PROXY_CONTROL_RULE])
+    vm_egress_enable(rule)
+    initial = [vm_proxy_denied(scratch, PROXY_HOST, target), vm_proxy_denied(scratch, VM_PROXY_CONTROL_HOST, control)]
+    [PROXY_HOST, VM_PROXY_CONTROL_HOST].each do |host|
+      events = vm_origin_events(scratch, host).map { |row| row.fetch('kind') }
+      check(events.include?('trace') && !events.include?('business'), 'The initial rule did not gate both hosts')
+    end
+
+    excepted = rule.merge(exceptions: [PROXY_RULE])
+    vm_egress_set_rules(excepted)
+    https_exit = vm_proxy_https(scratch, PROXY_HOST, target)
+    other_result = vm_proxy_denied(scratch, VM_PROXY_CONTROL_HOST, control)
+    check(vm_origin_events(scratch, VM_PROXY_CONTROL_HOST).none? { |row| row['kind'] == 'business' },
+          'The exception unintentionally allowed the other host')
+
+    before = vm_origin_events(scratch).size
+    vm_egress_set_rules(excepted, vm_egress_rule('VM second exit rule'))
+    final = vm_proxy_denied(scratch, PROXY_HOST, target)
+    events = vm_origin_events(scratch).drop(before).map { |row| row.fetch('kind') }
+    check(events.include?('trace') && !events.include?('business'), 'The second rule did not restore the gate')
+    { initial_denials: initial, excepted_https_exit: https_exit, other_host_denial: other_result,
+      second_rule_denial: final, second_rule_requests: events }
+  ensure
+    vm_egress_set_rules
+  end
+end
+
+def case_egr_10(scratch)
+  vm_case_proxy_fixture(scratch) do |fixture|
+    vm_proxy_second_route(scratch, fixture, [PROXY_RULE])
+    vm_trace(scratch)
+    vm_proxy_on
+    target = address_after_rule_change(PROXY_HOST, synthetic: true)
+    vm_egress_enable(vm_egress_rule)
+    vm_proxy_https(scratch, PROXY_HOST, target)
+    before = vm_origin_events(scratch).size
+    initial = vm_proxy_connects(scratch)
+    check(initial.size >= 2 && initial.all? { |row| row['protocol'] == 'socks5' },
+          'Initial exit probe and business request did not go through the first proxy')
+
+    cli('config', 'set', 'local.proxy_order', JSON.generate(['VM HTTP', PROXY_NAME]))
+    answer = address_after_rule_change(PROXY_HOST, synthetic: true)
+    vm_proxy_https(scratch, PROXY_HOST, answer)
+    remaining = vm_proxy_connects(scratch).drop(initial.size)
+    kinds = vm_origin_events(scratch).drop(before).map { |row| row.fetch('kind') }
+    check(remaining.size >= 2 && remaining.all? { |row| row['protocol'] == 'http' },
+          'The new exit verification and request did not use the new proxy')
+    check(kinds.first == 'trace' && kinds.last == 'business', 'The new proxy reused the old exit verdict')
+    { before_protocol: initial.first.fetch('protocol'), after_protocol: remaining.first.fetch('protocol'),
+      after_requests: kinds }
+  ensure
+    vm_egress_set_rules
+  end
+end
+
 def vm_egress_rule(name = VM_EGRESS_RULE, rules: [PROXY_RULE], exceptions: [])
   { name: name, rules: rules, exceptions: exceptions, countries: ['US'], enabled: true, when_unverified: 'block' }
 end
@@ -501,22 +563,87 @@ def case_imm_02(scratch)
 end
 
 def case_imm_01(scratch)
-  vm_case_proxy_fixture(scratch) do
+  vm_case_proxy_fixture(scratch) do |fixture|
     explicit = vm_proxy_fixture_ip(PROXY_HOST, VM_PROXY_DIRECT_IP)
-    control = vm_proxy_fixture_ip(VM_PROXY_CONTROL_HOST, VM_PROXY_CONTROL_IP)
     affected = vm_proxy_direct_stream(scratch, PROXY_HOST, explicit)
-    unchanged = vm_proxy_direct_stream(scratch, VM_PROXY_CONTROL_HOST, control)
+    # A separate loopback origin serves the unmatched site's control stream.
+    unchanged = Socket.tcp('127.0.0.1', fixture.fetch('http'), connect_timeout: 3)
+    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
 
     vm_proxy_on
     after = address_after_rule_change(PROXY_HOST, synthetic: true)
     check(stream_ended?(affected), 'The direct TCP connection survived enabling its proxy route')
-    vm_proxy_direct_request(unchanged, VM_PROXY_CONTROL_HOST)
+    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
     https_exit = vm_proxy_https(scratch, PROXY_HOST, after)
     { cached_address: explicit, resolved_address: after.to_s, old_tcp: 'closed',
       same_direct_control_responses: 2, proxied_https_exit: https_exit }
   ensure
     affected&.close
     unchanged&.close
+  end
+end
+
+def vm_reroute_stream(scratch, address)
+  return vm_proxy_direct_stream(scratch, PROXY_HOST, address) unless SYNTHETIC.include?(IPAddr.new(address))
+
+  stream = fixture_stream(scratch, PROXY_HOST, address)
+  vm_proxy_request(stream, PROXY_HOST)
+  stream
+rescue StandardError
+  stream&.close
+  raise
+end
+
+def vm_reroute_step(scratch, key, value, from, unchanged, synthetic:)
+  affected = vm_reroute_stream(scratch, from)
+  vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+  proxy_config(key, value)
+  to = address_after_rule_change(PROXY_HOST, synthetic: synthetic).to_s
+  check(synthetic || to == VM_PROXY_DIRECT_IP, 'Rule change did not restore the staged direct address')
+  check(stream_ended?(affected), "Established connection survived #{key} change")
+  vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+  vm_reroute_stream(scratch, to).close
+  [to, { before: from, after: to, old_tcp: 'closed', same_control_stream_responses: 2 }]
+ensure
+  affected&.close
+end
+
+def case_imm_03(scratch)
+  other = ['full:vm-unmatched.example']
+  vm_case_proxy_fixture(scratch, sites: other) do |fixture|
+    vm_proxy_on
+    direct = vm_proxy_fixture_ip(PROXY_HOST, VM_PROXY_DIRECT_IP)
+    unchanged = Socket.tcp('127.0.0.1', fixture.fetch('http'), connect_timeout: 3)
+    rules = other + [PROXY_RULE]
+    proxied, added = vm_reroute_step(scratch, 'proxy.rules', rules, direct, unchanged, synthetic: true)
+    direct, removed = vm_reroute_step(scratch, 'proxy.rules', other, proxied, unchanged, synthetic: false)
+    proxy_config('proxy.rules', rules)
+    proxied = address_after_rule_change(PROXY_HOST, synthetic: true).to_s
+    _, excepted = vm_reroute_step(scratch, 'proxy.exceptions', [PROXY_RULE], proxied, unchanged, synthetic: false)
+
+    proxy_config('proxy.exceptions', [])
+    proxied = address_after_rule_change(PROXY_HOST, synthetic: true).to_s
+    old = vm_reroute_stream(scratch, proxied)
+    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+    before = vm_proxy_events(scratch, 'dns-queries.jsonl').size
+    proxy_config('proxy.dns', { primary: '192.0.2.53' })
+    after, dns = Timeout.timeout(2) do
+      wait_until(2, 'The system lookup did not adopt the new proxy DNS peer') do
+        answer = system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        query = vm_proxy_events(scratch, 'dns-queries.jsonl').drop(before).find do |row|
+          row['peer'] == 'primary' && row['name'] == PROXY_HOST && row['type'] == 1 && row['reply_bytes'].positive?
+        end
+        [answer.to_s, query] if answer && query
+      end
+    end
+    check(stream_ended?(old), 'Established connection retained its old DNS route')
+    vm_proxy_request(unchanged, VM_PROXY_CONTROL_HOST)
+    vm_reroute_stream(scratch, after).close
+    { added: added, removed: removed, excepted: excepted,
+      dns: { before: proxied, after: after, peer: dns.fetch('peer'), old_tcp: 'closed', same_control_stream_responses: 2 } }
+  ensure
+    unchanged&.close
+    old&.close
   end
 end
 
@@ -546,22 +673,30 @@ def case_imm_06(scratch)
   end
 end
 
-def case_egr_15(_scratch)
+def vm_egress_reject(rule)
   before = cli_json('config', 'get').fetch('result').fetch('toml')
-  invalid = [[:empty_rules, { rules: [] }], [:bad_country, { countries: ['NOT-A-COUNTRY'] }],
-             [:bad_rule, { rules: ['full:'] }]]
-  rejections = invalid.to_h do |label, edit|
-    reply = cli_json('config', 'set', 'egress.rule', JSON.generate([vm_egress_rule.merge(edit)]), expect: 2)
-    check(reply.dig('error', 'code') == 'usage' && cli_json('config', 'get').dig('result', 'toml') == before,
-          'Invalid exit rule did not leave the settings intact')
-    [label, 2]
-  end
+  reply = cli_json('config', 'set', 'egress.rule', JSON.generate([rule]), expect: 2)
+  check(reply.dig('error', 'code') == 'usage' && cli_json('config', 'get').dig('result', 'toml') == before,
+        'Invalid exit rule did not leave the settings intact')
+  2
+end
 
+def case_egr_15(scratch)
   # Keep this validation-only rule disabled so it never changes guest traffic.
-  vm_egress_set_rules(vm_egress_rule.merge(enabled: false, countries: ['us'],
-                                         rules: ["DOMAIN,#{PROXY_HOST},DIRECT", PROXY_RULE, PROXY_RULE]))
-  saved = setting('egress.rule').find { |rule| rule['name'] == VM_EGRESS_RULE }
-  check(saved && saved['rules'] == [PROXY_RULE] && saved['countries'] == ['US'],
-        'Valid exit rules were not normalized and deduplicated')
-  { rejected: rejections, saved_rules: saved.fetch('rules'), saved_countries: saved.fetch('countries') }
+  vm_proxy_restore_settings(scratch) do
+    rule = vm_egress_rule.merge(enabled: false)
+    empty = vm_egress_reject(rule.merge(rules: []))
+    country = vm_egress_reject(rule.merge(countries: ['NOT-A-COUNTRY']))
+    valid = { lowercase_country: { countries: ['us'] }, duplicate_rules: { rules: [PROXY_RULE, PROXY_RULE] },
+              clash_rule: { rules: ["DOMAIN,#{PROXY_HOST},DIRECT"] }, full_rule: { rules: [PROXY_RULE] } }
+    normalized = valid.to_h do |label, edit|
+      vm_egress_set_rules(rule.merge(edit))
+      saved = setting('egress.rule').find { |row| row['name'] == VM_EGRESS_RULE }
+      check(saved && saved['rules'] == [PROXY_RULE] && saved['countries'] == ['US'],
+            'Valid exit rule was not normalized and deduplicated')
+      [label, { rules: saved.fetch('rules'), countries: saved.fetch('countries') }]
+    end
+    bad_rule = vm_egress_reject(rule.merge(rules: ['full:']))
+    { rejected: { empty_rules: empty, invalid_country: country, invalid_rule: bad_rule }, saved: normalized }
+  end
 end

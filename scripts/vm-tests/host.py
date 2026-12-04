@@ -1252,7 +1252,7 @@ def run_group(group, rows):
                     })
                     item["status"] = ("flaky" if evidence["status"] == "pass" and len(item["attempts"]) > 1
                                       else evidence["status"])
-                if evidence["status"] in ("blocked", "inject-failed"):
+                if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
                     break
 
     for _ in range(2):

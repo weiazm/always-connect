@@ -36,6 +36,7 @@ module VMFaults
   TOP_ANCHOR = 'vmtest.sharing'.freeze
   BLACKHOLE_NETS = %w[0.0.0.0/1 128.0.0.0/1].freeze
   FALLBACK_DEADLINE = '/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json'.freeze
+  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
     'blackhole' => :blackhole, 'slow' => :slow,
@@ -192,15 +193,29 @@ module VMFaults
       predicate = 'process == "logger" AND eventMessage CONTAINS "deadline reached, HTTPS"'
       messages = read('/usr/bin/log', 'show', '--style', 'compact', '--last', '5m',
                       '--predicate', predicate, limit: 12)
-      deadline = begin
-        JSON.parse(File.read(FALLBACK_DEADLINE)).fetch('deadline')
-      rescue Errno::ENOENT
-        # The fallback may clear the record while this observer is reading it.
-        nil
-      end
-      { deadline: deadline,
+      { deadline: fallback_record&.fetch('deadline'),
         online: messages.scan(/deadline reached, HTTPS reachable/).size,
         offline: messages.scan(/deadline reached, HTTPS unavailable; restoring network/).size }
+    end
+
+    def fallback_record
+      File.open(FALLBACK_DEADLINE, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |record|
+        stat = record.stat
+        assert(stat.file? && stat.uid.zero? && (stat.mode & 0o7777) == 0o600 && stat.size.between?(1, 512),
+               'The guest recovery registration is not a private system record')
+        JSON.parse(record.read(513))
+      end
+    rescue Errno::ENOENT
+      # The fallback may clear the record while an observer is reading it.
+      nil
+    end
+
+    def require_recovery!(uid, hold)
+      record = fallback_record
+      boot = read(SYSCTL, '-n', 'kern.bootsessionuuid').strip
+      assert(record && !boot.empty? && record.fetch('boot') == boot && record.fetch('uid') == uid &&
+             record.fetch('deadline') > Time.now.to_i + hold + 30,
+             'Network fault requires the current guest alwaysconnect run recovery registration')
     end
 
     def inspect_guest(kind)
@@ -213,9 +228,7 @@ module VMFaults
     def parse_response(line)
       reply = JSON.parse(line.to_s)
       unless reply.fetch('status') == 'ok'
-        status = reply.fetch('status')
-        type = status == 'inject-failed' ? FaultInjectionError : Error
-        raise type.new(status, reply.fetch('detail'), reply.fetch('observed', {}))
+        raise Error.new(reply.fetch('status'), reply.fetch('detail'), reply.fetch('observed', {}))
       end
       reply
     rescue JSON::ParserError, KeyError
@@ -283,8 +296,8 @@ module VMFaults
       assert(hold.between?(1, 330), 'Fault window must be 1–330 seconds')
       log = open_log(account)
       resource = case name
-                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow' then 'routing'
-                 when 'lo0-skip', 'top-anchor' then 'pf'
+                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor' then 'network-path'
+                 when 'dns-servers', 'search-domain' then 'resolver'
                  else name
                  end
       flags = File::RDWR | File::CREAT | File::NOFOLLOW | File::NONBLOCK
@@ -298,7 +311,7 @@ module VMFaults
         begin
           Process.setsid
           Signal.trap('HUP', 'IGNORE')
-          Session.new(name, hold, parameters, log).run($stdin, $stdout)
+          Session.new(name, hold, parameters, log, account.uid).run($stdin, $stdout)
         rescue StandardError => error
           reply($stdout, status: 'inject-failed', detail: "Detached fault session failed (#{error.class})")
         ensure
@@ -326,7 +339,11 @@ module VMFaults
     def with_fault(name, seconds:, parameters: [])
       args = privileged_args('--worker', name, seconds.to_s, *parameters.map(&:to_s))
       Open3.popen3(*args) do |control, output, errors, _worker|
-        drain = Thread.new { errors.read }
+        drain = Thread.new do
+          errors.read
+        rescue IOError
+          nil
+        end
         lease = Lease.new(control, output, seconds)
         begin
           lease.applied = receive(output, 45).fetch('observed')
@@ -362,22 +379,29 @@ module VMFaults
 
     def restore
       return @restored if @restored
+      raise @failure if @failure
 
       cancel
       wait(50)
     end
 
     def wait(timeout = @seconds + 50)
+      raise @failure if @failure
+
       @restored ||= VMFaults.receive(@output, timeout).fetch('observed')
+    rescue Error => failure
+      @failure = failure
+      raise
     end
   end
 
   class Session
-    def initialize(name, hold, parameters, log)
+    def initialize(name, hold, parameters, log, uid)
       @name = name
       @hold = hold
       @parameters = parameters
       @log = log
+      @uid = uid
       @id = SecureRandom.hex(6)
       @undo = []
       @checks = []
@@ -436,7 +460,7 @@ module VMFaults
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
       end
-      return unless %w[link-down no-address no-route blackhole slow dns-servers search-domain].include?(@name)
+      return unless PHYSICAL_FAULTS.include?(@name)
 
       @interface, @gateway = default_route
       verify(@interface&.match?(/\Aen\d+\z/) && @gateway && IPAddr.new(@gateway).ipv4?,
@@ -479,8 +503,13 @@ module VMFaults
     end
 
     def rollback(trigger)
+      @rolling_back = true
       result = {}
       good = true
+      if @undo.empty?
+        event('rollback', 'unneeded', trigger: trigger)
+        return result
+      end
       @undo.reverse_each do |step, action|
         begin
           action.call
@@ -497,12 +526,10 @@ module VMFaults
           log_failure('rollback-check', error)
         end
       end
-      begin
-        event('rollback', good ? (@undo.empty? ? 'unneeded' : 'ok') : 'error', result.merge(trigger: trigger))
-      rescue IOError, SystemCallError
-        good = false
-      end
+      event('rollback', good ? 'ok' : 'error', result.merge(trigger: trigger))
       good ? result : nil
+    rescue IOError, SystemCallError
+      nil
     end
 
     def verify(condition, message)
@@ -510,11 +537,18 @@ module VMFaults
     end
 
     def read(*args, **options)
-      VMFaults.read(*args, **options)
+      out, _, status = capture(*args, **options)
+      verify(status == 0, "#{File.basename(args.first)} read failed (exit #{status.inspect})")
+      out
     end
 
-    def capture(*args, **options)
-      VMFaults.capture(*args, **options)
+    def capture(*args, limit: 8, **options)
+      if @deadline && !@rolling_back
+        remaining = @deadline - VMFaults.now
+        verify(remaining.positive?, 'The fault window expired')
+        limit = [limit, remaining].min
+      end
+      VMFaults.capture(*args, limit: limit, **options)
     end
 
     def capture_step(step, *args, **options)
@@ -539,6 +573,7 @@ module VMFaults
       return if @deadline
 
       verify(!IO.select([@control], nil, nil, 0), 'The fault controller closed or cancelled before mutation')
+      VMFaults.require_recovery!(@uid, @hold) if PHYSICAL_FAULTS.include?(@name)
       event('preflight', 'ok')
       @deadline = VMFaults.now + @hold
       event('rollback-armed', 'ok', timeout_seconds: @hold)
@@ -644,9 +679,10 @@ module VMFaults
       BLACKHOLE_NETS.each do |subnet|
         prefix = subnet.split('.').first
         remove = lambda do
-          if blackhole_routes.any? { |row| row.first.match?(/\A#{prefix}(?:\.0){0,3}\/1\z/) }
-            execute('undo:blackhole-route', ROUTE, '-n', 'delete', '-net', subnet)
+          present = blackhole_routes.any? do |row|
+            row.first.match?(/\A#{prefix}(?:\.0){0,3}\/1\z/) && row.fetch(2, '').include?('B')
           end
+          execute('undo:blackhole-route', ROUTE, '-n', 'delete', '-net', subnet) if present
         end
         change('blackhole-route', remove, ROUTE, '-n', 'add', '-net', subnet, '127.0.0.1', '-blackhole')
       end
@@ -680,6 +716,7 @@ module VMFaults
       end
       # Push the token release first so the rules and pipe are removed
       # before releasing PF. Never flush global PF rules or states.
+      arm
       token = nil
       @undo << ['pf-reference', lambda do
         execute('undo:pf-reference', PF, '-X', token) if token
@@ -776,6 +813,11 @@ module VMFaults
       clock_error = -> { Time.now.to_f - expected_wall.call }
       set_date = ->(stage, value) { execute(stage, '/bin/date', '-u', Time.at(value).utc.strftime('%m%d%H%M%Y.%S')) }
       arm
+      @checks << lambda do
+        sync = capture_step('undo:time-sync', '/usr/bin/sntp', '-sS', 'time.apple.com', limit: 8).last
+        verify(using_ntp.call && clock_error.call.abs <= 5, 'The guest clock did not return to its baseline')
+        { clock_error_seconds: clock_error.call.round, network_time_enabled: true, sync_exit: sync }
+      end
       @undo << ['network-time', -> { execute('undo:network-time', '/usr/sbin/systemsetup', '-setusingnetworktime', 'on') }]
       execute('apply:disable-network-time', '/usr/sbin/systemsetup', '-setusingnetworktime', 'off')
       @undo << ['wall-clock', lambda do
@@ -783,11 +825,6 @@ module VMFaults
         set_date.call('undo:wall-clock', expected_wall.call)
       end]
       set_date.call('apply:wall-clock', expected_wall.call + offset)
-      @checks << lambda do
-        sync = capture_step('undo:time-sync', '/usr/bin/sntp', '-sS', 'time.apple.com', limit: 8).last
-        verify(using_ntp.call && clock_error.call.abs <= 5, 'The guest clock did not return to its baseline')
-        { clock_error_seconds: clock_error.call.round, network_time_enabled: true, sync_exit: sync }
-      end
       @observe = lambda do
         delta = clock_error.call
         verify((delta - offset).abs <= 3 && !using_ntp.call, 'Wall clock did not move by the configured offset')
@@ -914,11 +951,9 @@ module VMFaults
   end
 end
 
-class FaultInjectionError < VMFaults::Error; end
-
 # The cut-capable cases are launched detached by the guest runner. These
 # methods own their run envelope, so the runner must call them directly.
-def vm_fault_run(scratch, expected: 0, require_receipt: false, seconds: 90, offline: 30)
+def vm_fault_run(scratch, expected: 0, require_receipt: false, seconds: 125, offline: 30)
   VMFaults.guest_account
   unless online?
     raise VMFaults::Error.new('blocked', 'Guest HTTPS preflight is unavailable')
@@ -1143,6 +1178,20 @@ def case_cfg_09(scratch)
   observed.merge(run: run, preference_rolled_back: true)
 end
 
+def vm_fault_proxy_denial(address, error, status)
+  return 'timeout' if status.exitstatus == 28
+  return unless status.exitstatus == 7
+  return 'no-route' if error.include?('No route to host')
+
+  # Curl can drop the underlying socket errno from its error message.
+  # Confirm a generic connect failure directly against the same address.
+  Socket.tcp(address.to_s, 443, connect_timeout: 5) { nil }
+rescue Errno::EHOSTUNREACH
+  'no-route'
+rescue Errno::ETIMEDOUT
+  'timeout'
+end
+
 def case_imm_05(scratch)
   observed = nil
   run = vm_fault_run(scratch) do |finish|
@@ -1159,8 +1208,8 @@ def case_imm_05(scratch)
       positive = VMFaults.with_fault('lo0-skip', seconds: 50) do |fault|
         initial_count = repairs.call
         _, error, denied = request.call
-        check(denied.exitstatus == 28 || (denied.exitstatus == 7 && error.include?('No route to host')),
-              'Proxy traffic did not fail with the expected timeout or routing error')
+        failure = vm_fault_proxy_denial(address, error, denied)
+        check(failure, 'Proxy traffic did not fail with the expected timeout or routing error')
         proxy_config('proxy.rules', [PROXY_RULE, 'full:vm-unused.example'])
         count = wait_until(12, 'The rule refresh did not restore loopback filtering and log the repair') do
           actual = repairs.call
@@ -1169,7 +1218,7 @@ def case_imm_05(scratch)
         body, _, available = request.call
         check(correct.call(body, available), 'The same proxy target stayed unavailable after the rule refresh')
         { fault_id: fault.applied.fetch('fault_id'), denied_exit: denied.exitstatus,
-          log_repairs: count - initial_count, proxied_https_recovered: true }
+          denied_reason: failure, log_repairs: count - initial_count, proxied_https_recovered: true }
       end
 
       cli('split', 'proxy', 'off')
@@ -1198,7 +1247,7 @@ end
 
 def case_fb_07(scratch)
   observed = nil
-  run = vm_fault_run(scratch, seconds: 105, offline: 45) do |finish|
+  run = vm_fault_run(scratch, seconds: 108, offline: 42) do |finish|
     baseline = VMFaults.inspect_guest('fallback')
     remaining = baseline.fetch('deadline') - Time.now.to_i if baseline.fetch('deadline').is_a?(Integer)
     check(remaining && remaining.between?(120, 150), 'Expected the new 150-second fallback registration')

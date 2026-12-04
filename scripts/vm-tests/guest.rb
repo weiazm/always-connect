@@ -20,11 +20,14 @@ PROBE_HOST = 'example.org'.freeze
 PROBE = "https://#{PROBE_HOST}/".freeze
 CONTROL_DIR = File.expand_path('~/Library/Application Support/AlwaysConnect/control').freeze
 
+class GuestCleanupIncomplete < StandardError; end
+
 def command(*args, expect: 0)
   output, stderr, status = Open3.capture3(*args)
   if status.exitstatus == expect
-    if args.first == CLI && args[1] == 'run' && stderr.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/)
-      raise "Guarded cleanup failed. #{safe_error(stderr)}"
+    if args.first == CLI && args[1] == 'run'
+      cleanup = stderr.lines.find { |line| line.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/) }
+      raise GuestCleanupIncomplete, safe_error(cleanup) if cleanup
     end
     return output
   end
@@ -432,6 +435,8 @@ def run_registered_case(output, id, system_dns_dir = nil)
         check(observed.is_a?(Hash) && !observed.empty?, 'Case did not return observed evidence')
         result = { 'status' => 'pass', 'observed' => observed }
       end
+    rescue GuestCleanupIncomplete => error
+      result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => safe_error(error.message) }
     rescue StandardError => error
       status = defined?(VMFaults::Error) && error.is_a?(VMFaults::Error) ? error.status : 'fail'
       result = { 'status' => status, 'notes' => safe_error(error.message) }

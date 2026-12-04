@@ -1,6 +1,7 @@
 # Guest smoke cases. The runner supplies a fresh scratch directory for each case.
+# Run the proxy and exit-protection cases under the guest network rollback guard.
 
-def case_cli_01(_scratch)
+public def case_cli_01(_scratch)
   catalog = File.expand_path('../../docs/cli-actions.txt', __dir__)
   expected = File.readlines(catalog).reject { |line| line.strip.empty? }.map { |line| line.split("\t", 2).first }
   actions = cli_json('actions').fetch('result').fetch('actions').map { |action| action.fetch('id') }
@@ -35,7 +36,7 @@ def case_cli_01(_scratch)
     watch_event: event, watch_ms: (elapsed * 1000).round }
 end
 
-def case_cli_02(scratch)
+public def case_cli_02(scratch)
   version = cli('version').strip
   check(version.match?(/\A\d+\.\d+\.\d+\z/), 'The CLI did not report a version number')
   command('/usr/bin/codesign', '--verify', '--strict', '--deep', APP)
@@ -52,7 +53,7 @@ def case_cli_02(scratch)
     codesign_exit: 0, helper_matches_bundle: helper_matches }
 end
 
-def case_cli_04(scratch)
+public def case_cli_04(scratch)
   marker = File.join(scratch, 'should-not-run')
   check(!File.exist?(marker), 'The run marker already exists')
   begin
@@ -75,7 +76,7 @@ def smoke_run_snapshots
   Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*'))
 end
 
-def case_run_01(_scratch)
+public def case_run_01(_scratch)
   command(CLI, 'run', '--timeout', '8', '--max-offline', '12', '--', '/usr/bin/true')
   remaining = smoke_run_snapshots.length
   check(remaining.zero?, 'The minimal run left a rollback snapshot')
@@ -84,7 +85,7 @@ def case_run_01(_scratch)
   { run_exit: 0, snapshots_remaining: remaining, public_https: true }
 end
 
-def case_run_02(scratch)
+public def case_run_02(scratch)
   saved = setting('general.approval_card')
   check([true, false].include?(saved), 'approval_card did not return a boolean')
   replacement = !saved
@@ -119,7 +120,7 @@ def case_run_02(scratch)
   { original_value: saved, runs: runs }
 end
 
-def case_run_05(scratch)
+public def case_run_05(scratch)
   started = File.join(scratch, 'first-started')
   blocked = File.join(scratch, 'second-started')
   first = Thread.new do
@@ -146,7 +147,7 @@ def case_run_05(scratch)
     second_marker_exists: false }
 end
 
-def case_svc_01(scratch)
+public def case_svc_01(scratch)
   status = cli_json('status')
   helper = status.fetch('helper')
   state = status.dig('connection', 'state')
@@ -172,7 +173,7 @@ def smoke_checkup_rows
   rows
 end
 
-def case_diag_01(_scratch)
+public def case_diag_01(_scratch)
   status = cli_json('status')
   state = status.dig('connection', 'state')
   proxy = status.dig('split', 'proxy')
@@ -187,7 +188,7 @@ def case_diag_01(_scratch)
     informational_count: rows.size - required.size }
 end
 
-def case_sec_01(scratch)
+public def case_sec_01(scratch)
   client = File.join(scratch, 'ad-hoc-client')
   FileUtils.cp(APP_EXECUTABLE, client)
   command('/usr/bin/codesign', '--force', '--sign', '-', '--identifier', 'com.alwaysconnect.app', client)
@@ -200,6 +201,76 @@ end
 SMOKE_TRACE_COUNTRY = 'US'.freeze
 SMOKE_DIRECT_ADDRESS = '203.0.113.31'.freeze
 SMOKE_DIRECT_ORIGIN = 'alwaysconnect-guest-direct-origin'.freeze
+SMOKE_PROXY_BODY = 'alwaysconnect-guest-origin'.freeze
+
+def smoke_serve_origin(tls, scratch, host)
+  method, path, = tls.gets("\n", 4096).to_s.split(' ', 3)
+  return unless method == 'GET' && ['/', '/cdn-cgi/trace'].include?(path)
+
+  hostname = nil
+  complete = 40.times.any? do
+    line = tls.gets("\n", 4096)
+    hostname = line[/\AHost: ([^:\r\n]+)(?::443)?\r\n\z/i, 1] || hostname if line
+    line == "\r\n"
+  end
+  return unless complete && hostname == host
+
+  trace = path == '/cdn-cgi/trace'
+  body = trace ? "loc=#{SMOKE_TRACE_COUNTRY}\nip=#{SMOKE_DIRECT_ADDRESS}\n" : "#{SMOKE_PROXY_BODY}\n"
+  event = { host: host, kind: trace ? 'trace' : 'business' }
+  event[:loc] = SMOKE_TRACE_COUNTRY if trace
+  File.open(File.join(scratch, 'origin-events.jsonl'), 'a') { |file| file.write(JSON.generate(event) + "\n") }
+  tls.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+end
+
+def smoke_serve_fixture(scratch)
+  # Share the stock SOCKS transport and certificate, with a counting HTTPS origin.
+  origin = TCPServer.new('127.0.0.1', 0)
+  proxy = TCPServer.new('127.0.0.1', 0)
+  context = certificate_context(scratch)
+  origin_port = origin.local_address.ip_port
+  workers = [serve(origin) do |peer|
+               tls = OpenSSL::SSL::SSLSocket.new(peer, context)
+               tls.accept
+               smoke_serve_origin(tls, scratch, HOST)
+             ensure
+               tls&.close
+             end,
+             serve(proxy) { |peer| socks_request(peer, origin_port, scratch) }]
+  ready = File.join(scratch, 'smoke-fixture.json')
+  File.write(ready + '.partial', JSON.generate(proxy: proxy.local_address.ip_port))
+  File.rename(ready + '.partial', ready)
+  workers.each(&:join)
+end
+
+def smoke_with_fixture(scratch)
+  ready = File.join(scratch, 'smoke-fixture.json')
+  log = File.join(scratch, 'smoke-fixture.log')
+  pid = Process.spawn(RUBY, __FILE__, 'serve-fixture', scratch, out: log, err: log)
+  wait_until(8, 'The smoke fixture did not start') { File.file?(ready) }
+  fixture = JSON.parse(File.read(ready))
+  settings = File.join(scratch, 'smoke-fixture-settings.json')
+  cli('config', 'export', settings, '--snapshot')
+  snapshot = JSON.parse(File.read(settings))
+  snapshot.fetch('settings').merge!(
+    'proxyRoutes' => [{ id: SecureRandom.uuid, name: PROXY_NAME, kind: 'socks5', host: '127.0.0.1',
+                        port: fixture.fetch('proxy'), sites: [PROXY_RULE], enabled: true }],
+    'proxiesPaused' => true
+  )
+  File.write(settings, JSON.generate(snapshot))
+  cli('config', 'import', settings, '--snapshot')
+  yield fixture
+ensure
+  if pid
+    begin
+      Process.kill('TERM', pid)
+    rescue Errno::ESRCH
+      # The fixture already exited.
+    ensure
+      Process.wait(pid)
+    end
+  end
+end
 
 def smoke_proxy_request(scratch, *args, expected: PROXY_ORIGIN)
   body, _, status = proxy_curl(scratch, '--ipv4', *args)
@@ -217,10 +288,9 @@ end
 
 def smoke_with_only_proxy(scratch, protect: false)
   check(cli_json('status').dig('connection', 'state') == 'disconnected', 'Only-proxy mode requires the VPN to be disconnected')
-  with_proxy_fixture(scratch) do |fixture|
+  smoke_with_fixture(scratch) do |fixture|
     rules = []
     if protect
-      File.write(File.join(scratch, 'origin.json'), JSON.generate(loc: SMOKE_TRACE_COUNTRY, mode: 'normal'))
       rules = [{ name: 'VM smoke exit rule', rules: [PROXY_RULE], countries: [SMOKE_TRACE_COUNTRY],
                  enabled: false, when_unverified: 'block' }]
       cli('drop-protection', 'on')
@@ -238,7 +308,7 @@ def smoke_with_only_proxy(scratch, protect: false)
   end
 end
 
-def case_egr_01(scratch)
+public def case_egr_01(scratch)
   smoke_with_only_proxy(scratch, protect: true) do |address|
     https_exit = smoke_proxy_request(scratch)
     status = wait_until(10, 'Exit protection did not report a normal level after HTTPS succeeded') do
@@ -247,7 +317,8 @@ def case_egr_01(scratch)
     end
     traces = smoke_origin_events(scratch, 'trace')
     business = smoke_origin_events(scratch, 'business')
-    check(!traces.empty? && !business.empty?, 'The fixture did not observe both trace and business requests')
+    check(traces.any? { |event| event['loc'] == SMOKE_TRACE_COUNTRY } && !business.empty?,
+          'The fixture did not observe both an allowed-country trace and a business request')
     check(status['proxy_name'] == PROXY_NAME,
           "HTTPS succeeded and #{traces.size} trace requests arrived, but egress status did not report the fixture proxy name")
     { https_exit: https_exit, synthetic_address: address, level: status['level'], proxy_name: status['proxy_name'],
@@ -273,7 +344,7 @@ rescue Errno::ECONNREFUSED, Errno::ECONNRESET, Errno::EPIPE
   # A stopped listener or a reset greeting both confirm proxy unavailability.
 end
 
-def case_prx_06(scratch)
+public def case_prx_06(scratch)
   smoke_with_only_proxy(scratch) do |address, fixture|
     proxied = ['--resolve', "#{PROXY_HOST}:443:#{address}"]
     direct = ['--resolve', "#{PROXY_HOST}:443:#{SMOKE_DIRECT_ADDRESS}"]
@@ -311,7 +382,7 @@ def case_prx_06(scratch)
   end
 end
 
-def case_diag_02(scratch)
+public def case_diag_02(scratch)
   smoke_with_only_proxy(scratch, protect: true) do
     smoke_proxy_request(scratch)
     status = cli_json('status')
@@ -334,4 +405,13 @@ def case_diag_02(scratch)
           'Ordinary HTTPS did not succeed on the direct path')
     { connection_state: state, proxy_running: true, passed_rows: checked, public_https_exit: https.exitstatus }
   end
+end
+
+if $PROGRAM_NAME == __FILE__
+  require_relative 'guard'
+  require_guest
+  abort 'Expected serve-fixture <scratch>' unless ARGV.size == 2 && ARGV.first == 'serve-fixture'
+
+  require_relative 'fixtures'
+  smoke_serve_fixture(ARGV.last)
 end
