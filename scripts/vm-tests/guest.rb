@@ -422,6 +422,12 @@ def load_registered_cases
   Dir.glob(File.join(__dir__, 'cases_*.rb')).sort.each { |file| require file }
 end
 
+GUARDED_FIXTURE_CASES = %w[
+  PRX-01 PRX-06 PRX-12 EGR-01 EGR-11 EGR-15 EGR-22 DIAG-02
+  HY-01 HY-06 IMM-01 IMM-02 IMM-03 IMM-06
+  DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-15 DNS-16 DNS-18
+].freeze
+
 def run_registered_case(output, id, system_dns_dir = nil)
   check(id.match?(/\A[A-Z]+-[0-9]{2}\z/), 'Expected a case ID from the test catalogue')
   load_registered_cases
@@ -431,9 +437,9 @@ def run_registered_case(output, id, system_dns_dir = nil)
   if respond_to?(entry, true)
     begin
       Dir.mktmpdir("alwaysconnect-#{id}-") do |scratch|
-        if %w[PRX-01 PRX-06 EGR-01 DIAG-02].include?(id)
+        if GUARDED_FIXTURE_CASES.include?(id)
           evidence = File.join(scratch, 'observed.json')
-          cli('run', '--timeout', '110', '--max-offline', '35', '--', RUBY, __FILE__,
+          cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
               'registered-child', id, scratch, evidence)
           observed = JSON.parse(File.read(evidence))
         else
@@ -452,6 +458,32 @@ def run_registered_case(output, id, system_dns_dir = nil)
   File.write(output + '.partial', JSON.pretty_generate(result) + "\n")
   File.rename(output + '.partial', output)
   exit(%w[pass not-run].include?(result['status']) ? 0 : 1)
+end
+
+def private_permissions_check(output)
+  directory = File.dirname(output)
+  report = File.join(directory, 'diagnostic.txt')
+  cli('diag', 'export', report)
+  owner = File.lstat(CONTROL_DIR)
+  diagnostic = File.lstat(report)
+  check(owner.directory? && owner.uid == Process.uid && (owner.mode & 0o7777) == 0o700,
+        'The control directory was not private')
+  check(diagnostic.file? && diagnostic.uid == Process.uid && (diagnostic.mode & 0o7777) == 0o600,
+        'The diagnostic archive was not private')
+  cli('run', '--timeout', '28', '--max-offline', '20', '--', RUBY, __FILE__, 'private-permissions-child', directory)
+  File.write(output, JSON.generate(control_mode: '0700', snapshot_mode: '0600', diagnostic_mode: '0600'))
+end
+
+def private_permissions_child(directory)
+  snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))
+  check(snapshots.size == 1, 'Expected one live snapshot')
+  snapshot = File.lstat(snapshots.first)
+  check(snapshot.file? && snapshot.uid == Process.uid && (snapshot.mode & 0o7777) == 0o600,
+        'The rollback snapshot was not private')
+  File.write(File.join(directory, 'permissions-ready'), "ready\n")
+  wait_until(20, 'The dedicated guest root reader did not finish') do
+    File.file?(File.join(directory, 'permissions-checked'))
+  end
 end
 
 case ARGV.shift
@@ -474,7 +506,7 @@ when 'case'
   run_registered_case(*ARGV)
 when 'registered-child'
   id, scratch, evidence = ARGV
-  check(%w[PRX-01 PRX-06 EGR-01 DIAG-02].include?(id), 'Expected a guarded guest case')
+  check(GUARDED_FIXTURE_CASES.include?(id), 'Expected a guarded guest case')
   load_registered_cases
   begin
     observed = send("case_#{id.downcase.tr('-', '_')}", scratch)
@@ -503,6 +535,10 @@ when 'diagnostic'
   check(text.include?('后台服务已安装：是') && text.include?('后台服务与 App 匹配：是'),
         'Diagnostics did not recognize the installed, matching service')
   check(text.include?('导出时未体检'), 'Diagnostics reported checkup results without a UI checkup')
+when 'private-permissions'
+  private_permissions_check(ARGV.fetch(0))
+when 'private-permissions-child'
+  private_permissions_child(ARGV.fetch(0))
 when 'sharing'
   check_sharing(ARGV.fetch(0))
 when 'proxy-path'

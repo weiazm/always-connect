@@ -364,8 +364,9 @@ def serve(listener, &handler)
   end
 end
 
-def serve_https(listener, context, directory: nil, marker: MARKER)
+def serve_https(listener, context, directory: nil, marker: MARKER, connections: nil)
   serve(listener) do |peer|
+    File.open(connections, 'a') { |file| file.puts('accept') } if connections
     secure = OpenSSL::SSL::SSLSocket.new(peer, context)
     secure.accept
     http_response(secure, directory, marker: marker)
@@ -410,7 +411,13 @@ def run_direct_origin
   endpoint = listener.local_address
   abort "Expected VMDirectOrigin on #{ADDRESS}:443" unless endpoint.ip_address == ADDRESS && endpoint.ip_port == 443
 
-  serve_https(listener, staged_certificate_context, marker: DIRECT_MARKER).join
+  connections = ARGV[1]
+  if connections
+    abort 'Expected the dedicated direct-origin counter' unless
+      connections == '/Volumes/My Shared Files/output/EGR-22/direct-connections'
+    File.write(connections, '')
+  end
+  serve_https(listener, staged_certificate_context, marker: DIRECT_MARKER, connections: connections).join
 end
 
 def run_proxy_fixtures(directory)

@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 from threading import Event, Thread
+import time
 import tomllib
 import uuid
 
@@ -110,7 +111,7 @@ def record(report, case_id, status, **evidence):
     report["cases"][case_id].update(status=status, **evidence)
 
 
-def run_guarded(host, worker_args, log):
+def run_guarded(host, worker_args, log, *, interrupt_test=False):
     script = host.REPO / "scripts/alwaysconnect"
     args = (script, "run", RUN_OPTION, "--timeout", BATCH_TIMEOUT, "--",
             sys.executable, "-B", host.__file__, *worker_args)
@@ -123,7 +124,24 @@ def run_guarded(host, worker_args, log):
                     signum, lambda received, _frame: child.send_signal(received)
                     if child.poll() is None else None
                 )
-            return child.wait()
+            if not interrupt_test:
+                return child.wait()
+            deadline = time.monotonic() + 150
+            while child.poll() is None:
+                try:
+                    store = json.loads(host.tart("list", "--format", "json", capture_output=True, timeout=10).stdout)
+                except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                    child.send_signal(signal.SIGINT)
+                    return child.wait(), False
+                running = any(item["Name"].startswith("alwaysconnect-test-") and item["Running"] for item in store)
+                if running or time.monotonic() >= deadline:
+                    child.send_signal(signal.SIGINT)
+                    return child.wait(), running
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    continue
+            return child.returncode, False
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
@@ -266,6 +284,28 @@ def launch(host, requested, slots, legacy=None):
                 record(report, "HOST-06", "pass" if peak == 2 else "fail",
                        observed={"peak_vms": peak, "queued_groups": report.get("queued", [])},
                        evidence=["vm_counts"])
+        if not legacy and result == 0 and len(groups) > 1 and network_ok:
+            # HOST-07 has its own guarded batch because its expected result is
+            # an interrupted outer run, while HOST-02 requires a normal exit.
+            interrupt_log = report_path.with_suffix(".interrupt.log")
+            code, live = run_guarded(host, ("_guarded-interrupt",), interrupt_log, interrupt_test=True)
+            interrupt_receipts = receipts(interrupt_log)
+            report["interrupt_receipts"] = interrupt_receipts
+            if code == 6 or interrupt_receipts.get("residue_warning") or interrupt_receipts.get(
+                "verified", {}
+            ).get("remaining"):
+                record(report, "HOST-07", "fail", evidence=[interrupt_log.name], notes="Host network residue remains")
+                return 6
+            if code == 7 or not valid_receipts(interrupt_receipts):
+                record(report, "HOST-07", "fail", evidence=[interrupt_log.name], notes="No matching host network receipts")
+                return 7
+            interrupt_after = host_snapshot(host)
+            report["host_after_interrupt"] = interrupt_after
+            interrupted = live and code == 130 and interrupt_after["forwarding"] == before["forwarding"]
+            interrupted = interrupted and not interrupt_after["running_vms"] and not interrupt_after["shared_bridges"]
+            left = [vm["name"] for vm in interrupt_after["store"] if vm["name"].startswith("alwaysconnect-test-")]
+            record(report, "HOST-07", "pass" if interrupted else "fail", evidence=[interrupt_log.name, "host_after_interrupt"],
+                   observed={"exit": code, "interrupted_live_vm": live, "leftover_clones": left})
         clean = not host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True,
                                  timeout=8).stdout.strip()
         local_only = getpass.getuser() not in json.dumps(report, ensure_ascii=False)

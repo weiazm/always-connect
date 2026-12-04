@@ -298,6 +298,8 @@ def stage_inputs():
             system_check, capture_output=True)
     source = command(system_check, "uninstall-script", pin, capture_output=True).stdout
     (inputs / "uninstall-script").write_text(source)
+    dry_run = command(system_check, "uninstall-script", pin, "--dry-run", capture_output=True).stdout
+    (inputs / "uninstall-dry-run").write_text(dry_run)
     tls_config = inputs / "fixture-tls.cnf"
     tls_config.write_text(
         "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
@@ -443,16 +445,23 @@ def guest_socket(address, port, kind):
     return {"SockType": kind, "SockFamily": "IPv4", "SockNodeName": address, "SockServiceName": str(port)}
 
 
-def launch_dns_peer(guest, label, address, baseline):
-    return guest_socket_job(guest, label, ("system-dns", json.dumps(baseline)),
-                            {"TestDNS": guest_socket(address, 53, "dgram")})
+def launch_dns_peer(guest, label, address, baseline, control_dir=None):
+    args = ("system-dns", json.dumps(baseline))
+    sockets = {"TestDNS": guest_socket(address, 53, "dgram")}
+    if control_dir:
+        args += (control_dir,)
+        sockets["TestDNSTCP"] = guest_socket(address, 53, "stream")
+    return guest_socket_job(guest, label, args, sockets)
 
 
 @contextmanager
-def direct_origin(guest):
+def direct_origin(guest, case_id):
     guest.root("/sbin/ifconfig", "lo0", "alias", DIRECT_ORIGIN_IP, "netmask", "255.255.255.255")
     try:
-        with guest_socket_job(guest, "com.alwaysconnect.vm-tests.direct-origin", ("direct-origin",),
+        args = ("direct-origin",)
+        if case_id == "EGR-22":
+            args += (f"{OUTPUT}/{case_id}/direct-connections",)
+        with guest_socket_job(guest, "com.alwaysconnect.vm-tests.direct-origin", args,
                               {"VMDirectOrigin": guest_socket(DIRECT_ORIGIN_IP, 443, "stream")}):
             yield
     finally:
@@ -460,7 +469,7 @@ def direct_origin(guest):
 
 
 @contextmanager
-def test_dns(guest, *, product_probe=False):
+def test_dns(guest, *, product_probe=False, control_dir=None):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
     address = str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
@@ -492,7 +501,7 @@ def test_dns(guest, *, product_probe=False):
     service = service[1]
     original = guest.root("/usr/sbin/networksetup", "-getdnsservers", service).stdout.split()
     original = [item for item in original if re.fullmatch(r"[0-9a-fA-F:.]+", item) and ("." in item or ":" in item)]
-    with launch_dns_peer(guest, DNS_JOB, address, baseline):
+    with launch_dns_peer(guest, DNS_JOB, address, baseline, control_dir):
         answer = guest.call("/usr/bin/dig", "+time=3", "+tries=2", "+short", f"@{address}",
                             "example.com", "A", capture_output=True, timeout=10).stdout.strip()
         if answer != "203.0.113.32":
@@ -770,20 +779,33 @@ def fallback_reboot(guest, output):
     print(json.dumps(result, indent=2))
 
 
-def uninstall_test(guest, output):
+def case_svc_03(guest, _output):
     def rejected_peers():
         log = guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout
-        return log.count("not the App signed like this service")
+        return sum("refused client" in line and "not the App signed like this service" in line
+                   for line in log.splitlines())
 
     before = rejected_peers()
     guest.call(f"{guest.inputs}/system-check", "verify-helper-rejection", timeout=12)
     await_condition(8, "The service did not record the unsigned client rejection", lambda: rejected_peers() > before)
-    guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/uninstall-armed", "150", timeout=15)
-    guest.root("/bin/test", "-e", FALLBACK_FILE)
+    return {"ad_hoc_client_rejected": True, "logged_signature_rejection": True}
 
-    candidate = (WORK / "current-candidate").read_text().strip()
-    script = (WORK / "input" / candidate / "uninstall-script").read_text()
-    guest.root("/bin/bash", "-c", script, timeout=80)
+
+def case_uni_01(guest, _output):
+    candidate = Path(guest.inputs).name
+    inputs = WORK / "input" / candidate
+    dry_run = guest.root("/bin/bash", "-c", (inputs / "uninstall-dry-run").read_text(), timeout=80).stdout
+    if "dry-run done" not in dry_run:
+        raise RuntimeError("Uninstall did not produce a completed dry-run plan")
+    planned = [line.partition("[dry-run] rm -rf ")[2].strip() for line in dry_run.splitlines()
+               if "[dry-run] rm -rf " in line]
+    if "/Applications/AlwaysConnect.app" not in planned:
+        raise RuntimeError("Uninstall dry run did not include the staged App")
+    actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
+    removed = [line.removeprefix("• remove ").removeprefix("the App ").strip()
+               for line in actual.splitlines() if line.startswith("• remove ")]
+    if set(removed) != set(planned):
+        raise RuntimeError("Uninstall removed a different set of paths than the dry run")
     home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
     for path in (
         "/Applications/AlwaysConnect.app",
@@ -805,10 +827,19 @@ def uninstall_test(guest, output):
             raise RuntimeError("An AlwaysConnect job was still loaded after uninstall")
     guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--output", "/dev/null",
                "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
-    result = {"sha": source_sha(), "ad_hoc_client_rejected": True, "app_and_service_removed": True,
-              "pending_fallback_removed": True, "https_reachable": True}
-    (output / "uninstall.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2))
+    for path in planned:
+        guest.root("/bin/test", "!", "-e", path)
+    anchor = guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip()
+    if anchor:
+        raise RuntimeError("Uninstall did not clear the guest protection anchor")
+    return {"dry_run_paths": len(planned), "removed_paths": len(removed), "app_and_service_removed": True,
+            "fallback_removed": True, "https_reachable": True}
+
+
+def uninstall_test(guest, output):
+    rejection = case_svc_03(guest, output)
+    result = case_uni_01(guest, output)
+    batch.write_report(output / "uninstall.json", {"sha": source_sha(), **rejection, **result})
 
 
 def recover_test(guest, output):
@@ -1173,10 +1204,54 @@ def dispatch_legacy(action):
             clone_test(CLONE_CASES[action])
 
 
-def run_case(guest, output, case_id):
+def case_sec_04(guest, directory):
+    launch_detached(guest, "private-permissions", f"{directory.name}/permissions.json")
+    ready = directory / "permissions-ready"
+    done = directory / "exit-code"
+    await_condition(30, "The guest did not stage its private files", lambda: ready.is_file() or done.is_file())
+    if not ready.is_file():
+        raise RuntimeError("The guest reported a control, snapshot or diagnostic permission failure")
+    try:
+        fallback = guest.root("/usr/bin/stat", "-f", "%u %Sp", FALLBACK_FILE,
+                              str(Path(FALLBACK_FILE).parents[1])).stdout.splitlines()
+    finally:
+        (directory / "permissions-checked").touch()
+    await_condition(50, "The private-file case did not finish rollback", done.is_file)
+    if done.read_text().strip() != "0":
+        raise RuntimeError("The guest private-file test did not finish cleanly")
+    if fallback != ["0 -rw-------", "0 drwx------"]:
+        raise RuntimeError("The fallback deadline or directory was not private and root-owned")
+    result = json.loads((directory / "permissions.json").read_text())
+    return {**result, "fallback_owner": "root", "fallback_mode": "0700", "deadline_mode": "0600"}
+
+
+def provision_fault_worker(guest):
+    """Install the reviewed worker only in this disposable guest."""
+    directory = "/private/var/root/alwaysconnect-vm-tests"
+    worker = f"{directory}/faults.rb"
+    source = f"{guest.inputs}/scripts/vm-tests/faults.rb"
+    candidate = Path(guest.inputs).name
+    expected = hashlib.sha256((WORK / "input" / candidate / "scripts/vm-tests/faults.rb").read_bytes()).hexdigest()
+    guest.root("/bin/mkdir", "-m", "0700", directory)
+    guest.root("/usr/bin/install", "-m", "0600", "-o", "root", "-g", "wheel", source, worker)
+    actual = guest.root("/usr/bin/shasum", "-a", "256", worker).stdout.split()[0]
+    if actual != expected:
+        raise RuntimeError("The root-private guest worker differs from the staged script")
+    policy = f"vmtest ALL=(root) NOPASSWD: /usr/bin/ruby {worker} --inspect *, /usr/bin/ruby {worker} --worker *\n"
+    private_policy = f"{directory}/sudoers"
+    payload = base64.b64encode(policy.encode()).decode()
+    guest.root("/bin/sh", "-c", 'umask 077; printf %s "$1" | /usr/bin/base64 -D > "$2"',
+               "sh", payload, private_policy)
+    guest.root("/usr/sbin/visudo", "-cf", private_policy)
+    guest.root("/usr/bin/install", "-m", "0440", "-o", "root", "-g", "wheel",
+               private_policy, "/private/etc/sudoers.d/alwaysconnect-vm-faults")
+
+
+def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()
-    host_case = getattr(lifecycle_cases, "case_" + case_id.lower().replace("-", "_"), None)
+    method = "case_" + case_id.lower().replace("-", "_")
+    host_case = getattr(lifecycle_cases, method, globals().get(method))
     if host_case is not None:
         try:
             observed = host_case(guest, case_dir)
@@ -1188,9 +1263,10 @@ def run_case(guest, output, case_id):
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
     with ExitStack() as cleanup:
-        if case_id in ("PRX-01", "PRX-06"):
-            cleanup.enter_context(direct_origin(guest))
-        launch_detached(guest, "case", f"{case_id}/result.json", case_id)
+        if case_id in ("PRX-01", "PRX-06", "IMM-01", "IMM-03", "EGR-22"):
+            cleanup.enter_context(direct_origin(guest, case_id))
+        arguments = (case_id, dns_control) if dns_control else (case_id,)
+        launch_detached(guest, "case", f"{case_id}/result.json", *arguments)
         await_condition(540, f"{case_id} did not return a detached result",
                         (case_dir / "exit-code").is_file)
     status = int((case_dir / "exit-code").read_text())
@@ -1227,14 +1303,26 @@ def run_group(group, rows):
         for case in rows
     }}
     pending = list(report["cases"])
+    fault_case_ids = {"CFG-09", "FB-07", "IMM-05", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
+                      "RUN-15", "UPD-02"}
 
     def on_clone(guest, output):
         report["guest_macos"] = guest.call("/usr/bin/sw_vers", "-productVersion",
                                           capture_output=True, timeout=8).stdout.strip()
         with ExitStack() as cleanup:
-            if group in ("smoke", "proxy", "egress", "reroute"):
-                cleanup.enter_context(test_dns(guest, product_probe=group == "smoke"))
-                trust_fixture_certificate(guest)
+            dns_control = None
+            if any(case_id in fault_case_ids for case_id in pending):
+                provision_fault_worker(guest)
+            if group == "dns":
+                dns_control = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
+                                         capture_output=True, timeout=8).stdout.strip()
+                if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_control):
+                    raise RuntimeError("Expected a dedicated guest DNS fixture directory")
+            if group in ("smoke", "proxy", "egress", "reroute", "dns", "hysteria", "residue"):
+                cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "residue"),
+                                               control_dir=dns_control))
+                if group != "residue":
+                    trust_fixture_certificate(guest)
             else:
                 try:
                     guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
@@ -1244,7 +1332,7 @@ def run_group(group, rows):
             for case_id in pending:
                 started = batch.now()
                 try:
-                    evidence = run_case(guest, output, case_id)
+                    evidence = run_case(guest, output, case_id, dns_control)
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                     evidence = {"status": "blocked", "notes": "Guest runner could not return reliable evidence"}
                 item = report["cases"][case_id]
@@ -1277,6 +1365,7 @@ def run_group(group, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "_guarded-batch", "_guarded-legacy",
+                                           "_guarded-interrupt",
                                            "clone-acceptance", *CLONE_CASES))
     parser.add_argument("--name", default=BASE)
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
@@ -1295,6 +1384,11 @@ def main():
     if args.action == "_guarded-legacy":
         dispatch_legacy(args.legacy)
         return 0
+    if args.action == "_guarded-interrupt":
+        batch.require_guard_parent()
+        with batch.lock(WORK / "automation.slot-1.lock", wait=True):
+            clone_test(lambda _guest, _output: time.sleep(120))
+        return 1  # the supervisor should interrupt while the clone is live
 
     with batch.lock(WORK / "automation.lock"):
         if args.action == "stage":

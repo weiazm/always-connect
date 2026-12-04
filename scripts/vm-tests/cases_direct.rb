@@ -17,3 +17,24 @@ def case_prx_01(scratch)
       proxied_origin: proxied.strip, direct_origin: body.strip }
   end
 end
+
+
+def case_egr_22(scratch)
+  connections = '/Volumes/My Shared Files/output/EGR-22/direct-connections'
+  direct = ['--resolve', "#{PROXY_HOST}:443:203.0.113.31"]
+  FileUtils.cp(File.expand_path('../../fixture-cert.pem', __dir__), scratch)
+  smoke_proxy_request(scratch, *direct, expected: SMOKE_DIRECT_ORIGIN)
+  count = File.readlines(connections).length
+  check(count.positive?, 'The direct fixture did not count the control connection')
+  smoke_with_only_proxy(scratch, protect: true) do |_address, fixture|
+    smoke_proxy_request(scratch)
+    check(!smoke_origin_events(scratch, 'trace').empty?, 'The proxy origin did not verify the allowed exit')
+    File.write(File.join(scratch, 'proxy-down'), '')
+    smoke_verify_socks_outage(fixture.fetch('proxy'))
+    _, _, probe = proxy_curl(scratch, '--ipv4')
+    check(!probe.success?, 'The protected request succeeded without its proxy')
+    after = File.readlines(connections).length
+    check(after == count, 'The protected request initiated a direct connection')
+    { protected_request_exit: probe.exitstatus, direct_control_reached: true, direct_connections_in_fault: after - count }
+  end
+end
