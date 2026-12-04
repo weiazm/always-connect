@@ -27,6 +27,8 @@ VPN 开启时仍能访问本地局域网（自动识别当前网段）；可按�
 
 - 本地回归用一台 Tart macOS 基线，从签名构建克隆来宾并回收各组验收结果。执行入口和真机边界见 `spec/local-automation-test.md`。
 
+- 虚拟机自动化测试集在 `spec/vm-tests/`：`cases.toml` 按功能和覆盖类型登记用例，README 写明执行规则、断网与合盖等场景在来宾里怎么注入、哪些只能 mock 或真机、并发方式与报告格式。新增功能或命令行动作要同批补用例，`scripts/test-cases-check.py` 在 CI 里检查。
+
 - 自建连接的 DNS 及「走公司 DNS 的网站」可从「通用」分享。规则框与分流共用域名写法，旧后缀自动迁移。导入时可预览各线路的 DNS，覆盖本机自定义 DNS 要勾选。实现与验证见 DESIGN §八十六，真实连接及两台 Mac 间分享见 L45。
 
 - 自定义 DNS 的运行状态与面板告警见 DESIGN §八十七。只开代理也会显示提示，真实线路验收见 L46。
@@ -330,6 +332,7 @@ VPN 开启时仍能访问本地局域网（自动识别当前网段）；可按�
 - UI-DESIGN.md：菜单栏面板、主窗口五页、首次向导四步、状态映射、关键流程、文案规范。
 - ui-mockup.html：可视化原型 v2（仅原型，待用户评价，不要催）。
 - README.md：定位语 "Replacement of AnyConnect VPN"。
+- spec/local-automation-test.md：本地虚拟机测试方案；spec/vm-tests/：用例登记表与执行指南。
 
 ## 本地 agent 要干的（必须有 Mac，runner 验不了）
 
