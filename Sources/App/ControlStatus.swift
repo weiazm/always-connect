@@ -84,7 +84,7 @@ enum ControlStatus {
         case "drops":
             return .success(["drops": manager.dropHistory.map(drop)])
         case "split.status": return .success(split(settings, manager))
-        case "egress.status": return .success(egress(settings, manager))
+        case "egress.status": return .success(await egressStatus(settings, manager))
         case "config.get", "config.export": return config(action, key: args["key"] as? String)
         case "checkup": return await checkup(manager)
         case "diag.export":
@@ -165,6 +165,41 @@ enum ControlStatus {
             "level": manager.egressLevel.rawValue,
             "alerts": manager.egressNotices.map { ["rule": $0.id] },
         ]
+    }
+
+    private static func egressStatus(_ settings: AppSettings, _ manager: HelperClient) async -> [String: Any] {
+        var result = egress(settings, manager)
+        result["paths"] = []
+        guard manager.protectsDrops, settings.egressProtection?.isActive == true, manager.egressActiveNow else {
+            return result
+        }
+        let json: String? = await withCheckedContinuation { continuation in
+            manager.fetchEgressJSON { continuation.resume(returning: $0) }
+        }
+        let current = ProfileStore.loadAppSettings()
+        result = egress(current, manager)
+        result["paths"] = []
+        guard manager.protectsDrops, manager.egressActiveNow,
+              current.egressProtection == settings.egressProtection,
+              current.activeProxyRoutes == settings.activeProxyRoutes,
+              let json, let status = EgressProtection.Status.monitoring(Data(json.utf8)), status.running else {
+            return result
+        }
+        let enabled = Set((current.egressProtection?.groups ?? []).filter { $0.enabled && !$0.sites.isEmpty }.map(\.id))
+        result["level"] = status.displayLevel(expectedRules: enabled).rawValue
+        result["paths"] = status.groups.filter { enabled.contains($0.id) }.flatMap { group in
+            (group.paths ?? []).compactMap { path -> [String: Any]? in
+                guard let name = ControlWire.owned(ac_control_status_label("egress_path", path.path)) else { return nil }
+                var row: [String: Any] = ["rule": group.id, "name": name]
+                row["state"] = path.state == "ok" || path.state == "blocked" ? path.state : "unknown"
+                if let country = path.country, country.utf8.count == 2,
+                   country.utf8.allSatisfy({ (65...90).contains($0) }) {
+                    row["country"] = country
+                }
+                return row
+            }
+        }
+        return result
     }
 
     private static func config(_ action: String, key: String?) -> ControlResult {

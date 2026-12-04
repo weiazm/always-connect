@@ -2177,9 +2177,9 @@ steps = [
   "egress set on；访问；egress status --json",
 ]
 expect = [
-  "访问成功；状态为正常并写代理名；夹具收到至少一次 trace 请求",
+  "访问成功；状态为正常并写脱敏代理名「代理 #1」；夹具收到至少一次 trace 请求",
 ]
-refs = ["DESIGN §七十一", "L27"]
+refs = ["DESIGN §七十一", "DESIGN §89.1", "L27"]
 
 [[case]]
 id = "EGR-02"
@@ -2197,7 +2197,7 @@ steps = [
 ]
 expect = [
   "新连接立即失败（1 秒内）；夹具没有收到任何业务请求",
-  "状态写明实际国家与代理名",
+  "状态写明实际国家与脱敏代理名",
 ]
 refs = ["L27", "K3"]
 
@@ -3261,6 +3261,7 @@ harness = "batch"
 title = "空闲体检全过"
 actions = ["checkup"]
 steps = [
+  "来宾选不使用登录证书，加载合成网站清单",
   "未连接、无代理时 checkup --json"
 ]
 expect = [

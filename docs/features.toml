@@ -101,7 +101,7 @@ mac_proof = "L18"
 [[feature]]
 id = "egress"
 title = "出口保护"
-design = ["66", "71", "76", "77", "91", "94.4", "94.6"]
+design = ["66", "71", "76", "77", "89.1", "91", "94.4", "94.6"]
 settings = "出口保护页及检查方式"
 panel = "保护开关、状态和拦截通知"
 panel_status = ["egressActiveNow", "egressLine", "egressLevel", "egressNotices"]
@@ -110,7 +110,7 @@ diagnostics_bundle = "egress"
 share = "egress.rule"
 uninstall = "停止出口检查，清除设置和拦截记录"
 cli = ["egress.recheck", "egress.rule.set", "egress.set", "egress.status"]
-tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs"]
+tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs", "scripts/vm-tests/cases_smoke.rb"]
 mac_proof = "L31"
 
 [[feature]]

@@ -5458,6 +5458,8 @@ Rust 记录实际发出的自定义 DNS 查询。自建连接汇总隧道、分�
 
 `status`、`watch`、`drops`、`connections`、`egress status`、`split status` 用固定字段呈现面板及设置的数据。状态、掉线和诊断包里隐去地址、账号、证书和本机线路名。需要选定线路时，`config get cisco.server` 从本机分享配置读取服务器列表。命令行与诊断页共用 §九十二 的体检。命令行返回诊断包允许的项目标识、判定和控制通道状态。诊断包沿用脱敏文本，附控制通道和最近命令行修改来源。
 
+`egress status` 按需读取后台服务已核实的线路。每条 `paths` 记录包含规则编号、脱敏线路名 `name`、判定 `state` 和可用时的两位国家代码 `country`。代理按当前启用顺序编号，例如「代理 #1」，本地线路标为「本地网络」。没有实际观测或查询期间配置变化时返回空列表。验证级别为 Rust 标签校验和来宾 EGR-01 的代理请求与脱敏断言。
+
 `config get` 默认输出分享 TOML，可指定段或键，数组以从零开始的下标取值（如 `proxy.0.rules`）。本机键为 `local.connection_mode`、`local.direct_paused`、`local.proxies_paused`、`local.egress_enabled`、`local.on_demand_enabled` 和 `local.global_hotkey_enabled`。配置导出沿用分享格式，代理链接为占位模板，配置文件可包含用于分享的地址及名单。两种导出都由客户端从当前目录解析相对路径，以 0600 创建指定的文件，已存在的文件保留。退出码 0 为成功，1 为动作失败，2 为参数错误，3 为 App 或通道不可用，4 为对端校验拒绝，5 为等待超时。命令行用 `--help` 查看写法。
 
 `config export <文件> --snapshot` 请求本机回滚快照。命令行先按调用目录补全路径，App 收到 `snapshot: true` 和绝对路径后交给回滚快照导出入口写入。客户端只报告路径。快照覆盖命令行能修改的本机配置，文件权限为 0600。尚未接入快照导出入口的构建返回 `not_implemented`。签名套接字模拟覆盖参数、相对路径、私有文件及入口缺失的回执。

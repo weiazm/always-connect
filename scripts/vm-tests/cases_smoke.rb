@@ -173,7 +173,44 @@ def smoke_checkup_rows
   rows
 end
 
-public def case_diag_01(_scratch)
+def smoke_router_probes
+  router, _, status = Open3.capture3('/usr/sbin/ipconfig', 'getoption', 'en0', 'router')
+  return 'no DHCP router' unless status.success? && router.strip.match?(/\A(?:[0-9]{1,3}\.){3}[0-9]{1,3}\z/)
+
+  gateway = router.strip
+  probes = [
+    ['ping', '/sbin/ping', '-c', '1', '-t', '2', gateway],
+    *%w[80 443 53].map { |port| ["tcp_#{port}", '/usr/bin/nc', '-z', '-G', '2', gateway, port] },
+    ['dns_udp', '/usr/bin/dig', '+time=2', '+tries=1', '+norecurse', "@#{gateway}", '.', 'NS']
+  ]
+  probes.map do |name, *args|
+    reply, _, probe = Open3.capture3(*args)
+    answered = probe.success? && (name != 'dns_udp' || reply.include?('status:'))
+    "#{name}=#{answered ? 'answered' : 'no reply'}"
+  end.join(', ')
+end
+
+def smoke_with_site_catalog
+  directory = File.expand_path('~/Library/Application Support/AlwaysConnect/GeoData')
+  parent = File.dirname(directory)
+  FileUtils.mkdir_p(parent)
+  Dir.mktmpdir('vm-idle-checkup-', parent) do |scratch|
+    saved = File.join(scratch, 'original')
+    File.rename(directory, saved) if File.exist?(directory)
+    begin
+      Dir.mkdir(directory, 0o700)
+      catalogue = "[vm-smoke]\nf:vm-proxy.example\n"
+      File.write(File.join(directory, 'geosite.txt'), catalogue)
+      File.write(File.join(directory, 'version'), "vm-smoke\n#{Digest::SHA256.hexdigest(catalogue)}\n")
+      yield
+    ensure
+      FileUtils.remove_entry(directory) if File.exist?(directory)
+      File.rename(saved, directory) if File.exist?(saved)
+    end
+  end
+end
+
+def smoke_idle_checkup
   status = cli_json('status')
   state = status.dig('connection', 'state')
   proxy = status.dig('split', 'proxy')
@@ -183,9 +220,23 @@ public def case_diag_01(_scratch)
   required = rows.reject { |row| row['informational'] }
   check(!required.empty?, 'Idle checkup returned only informational rows')
   failed = required.reject { |row| row['passed'] }
-  check(failed.empty?, "Idle checkup failed #{failed.map { |row| row['id'] }.join(', ')}")
+  unless failed.empty?
+    ids = failed.map { |row| row['id'] }
+    router = ids.include?('connection.lan') ? ". Guest router: #{smoke_router_probes}" : ''
+    raise "Idle checkup failed #{ids.join(', ')}#{router}"
+  end
   { connection_state: state, proxy_running: running, passed_ids: required.map { |row| row['id'] },
     informational_count: rows.size - required.size }
+end
+
+public def case_diag_01(scratch)
+  original = cli_case_snapshot(scratch, 'idle-settings')
+  settings = JSON.parse(File.read(original)).fetch('settings')
+  # The idle guest has no client identity and uses an offline test catalogue.
+  settings.merge!('clientCertificate' => 'none', 'siteListsAutoUpdate' => false)
+  smoke_with_site_catalog do
+    cli_case_with_preferences(settings) { smoke_idle_checkup }
+  end
 end
 
 public def case_sec_01(scratch)
@@ -323,9 +374,14 @@ public def case_egr_01(scratch)
     business = smoke_origin_events(scratch, 'business')
     check(traces.any? { |event| event['loc'] == SMOKE_TRACE_COUNTRY } && !business.empty?,
           'The fixture did not observe both an allowed-country trace and a business request')
-    check(status['proxy_name'] == PROXY_NAME,
-          "HTTPS succeeded and #{traces.size} trace requests arrived, but egress status did not report the fixture proxy name")
-    { https_exit: https_exit, synthetic_address: address, level: status['level'], proxy_name: status['proxy_name'],
+    paths = status.fetch('paths')
+    path = paths.first
+    check(paths.size == 1 && path['name'] == '代理 #1' && path['state'] == 'ok' &&
+          path['country'] == SMOKE_TRACE_COUNTRY, 'Egress status did not report the expected redacted proxy route')
+    rendered = JSON.generate(status)
+    check(!rendered.include?(PROXY_NAME) && !rendered.include?(PROXY_HOST),
+          'Egress status exposed the configured proxy name or target host')
+    { https_exit: https_exit, synthetic_address: address, level: status['level'], proxy_name: path['name'],
       trace_country: SMOKE_TRACE_COUNTRY, trace_requests: traces.size, business_requests: business.size }
   end
 end
