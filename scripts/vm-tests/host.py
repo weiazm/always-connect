@@ -326,12 +326,15 @@ def install(guest):
 
     last_stage = "waiting for the installer"
     next_approval = time.monotonic() + 5
+    idle_since = None
 
     def verified():
-        nonlocal last_stage, next_approval
+        nonlocal last_stage, next_approval, idle_since
         try:
             status = state()
-            if status["waiting"] is not None or status["helper"].get("updating", False):
+            if (status["waiting"] is not None or status["helper"].get("updating", False)
+                    or not status["helper"]["matches_bundle"]):
+                idle_since = None
                 last_stage = f"waiting={status['waiting']!r}, updating={status['helper'].get('updating', False)}"
                 if status["waiting"] == "admin" and time.monotonic() > next_approval:
                     guest.approve_helper_prompt()
@@ -340,7 +343,13 @@ def install(guest):
             job = guest.root("/bin/launchctl", "print", "system/com.alwaysconnect.app.helper").stdout
             if not re.search(r"^\s+state = running$", job, re.M):
                 last_stage = "launchd has not started the replacement service"
+                now = time.monotonic()
+                if idle_since is None:
+                    idle_since = now
+                elif now - idle_since >= 7:
+                    raise RuntimeError("The matching service is installed and stayed idle")
                 return False
+            idle_since = None
             last_stage = "checking the App's signed connection"
             return guest.call(*guest.runner, "verify", timeout=12, capture_output=True).stdout.strip()
         except subprocess.CalledProcessError as error:
@@ -355,7 +364,8 @@ def install(guest):
         if status["waiting"] is not None or status["helper"].get("updating", False) or not status["helper"]["matches_bundle"]:
             raise RuntimeError(f"{error}. Last observation: {last_stage}") from error
         print(f"Reopening the guest App after the installed service stayed idle ({last_stage})", flush=True)
-        guest.call(*guest.runner, "reopen", timeout=38)
+        guest.call(*guest.runner, "reopen", timeout=55)
+        idle_since = None
         version = await_condition(25, "The service stayed unavailable after reopening the guest App", verified)
     print(f"Verified guest App and service {version}")
 
