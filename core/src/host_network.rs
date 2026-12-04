@@ -24,16 +24,52 @@ pub struct Fingerprint {
     pub check_interface: Option<u32>,
 }
 
-/// What the comparison did, in the maintainer's words.
+impl Fingerprint {
+    /// A stable short digest (FNV-1a over the JSON form): the receipt that
+    /// ties the check at the end of a run to the capture at its start.
+    pub fn digest(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        format!("{hash:016x}")
+    }
+}
+
+/// Receipt for the capture when a run arms the fallback (§94.9).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ArmReceipt {
+    pub captured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What the comparison did, in the maintainer's words. `verified` is false
+/// when there was nothing trustworthy to compare: no fingerprint from the
+/// start of the run, an unreadable one, or a host that could not be read.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Report {
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
     pub restored: Vec<String>,
+    #[serde(default)]
     pub remaining: Vec<String>,
 }
 
 impl Report {
     pub fn is_clean(&self) -> bool {
         self.restored.is_empty() && self.remaining.is_empty()
+    }
+
+    pub fn unverified(error: &str) -> Self {
+        Self { error: Some(error.into()), ..Self::default() }
     }
 }
 
@@ -68,13 +104,19 @@ pub fn top_level_anchors(list: &str) -> BTreeSet<String> {
 const FORWARDING: &str = "net.inet.ip.forwarding";
 const CHECK_INTERFACE: &str = "net.inet.ip.check_interface";
 
-pub fn capture(host: &mut impl HostNetwork) -> Fingerprint {
-    Fingerprint {
-        skipped: host.pfctl(&["-s", "Interfaces", "-v"]).map(|out| skipped_interfaces(&out)).unwrap_or_default(),
-        anchors: host.pfctl(&["-s", "Anchors"]).map(|out| top_level_anchors(&out)).unwrap_or_default(),
-        forwarding: host.sysctl(FORWARDING),
-        check_interface: host.sysctl(CHECK_INTERFACE),
-    }
+/// Every part must be read: a part that could not be read is never taken
+/// as "unchanged" (§94.9).
+pub fn capture(host: &mut impl HostNetwork) -> Result<Fingerprint, String> {
+    let interfaces = host.pfctl(&["-s", "Interfaces", "-v"]).ok_or("读不到防火墙接口列表")?;
+    let anchors = host.pfctl(&["-s", "Anchors"]).ok_or("读不到防火墙锚点")?;
+    let forwarding = host.sysctl(FORWARDING).ok_or("读不到 IP 转发设置")?;
+    let check_interface = host.sysctl(CHECK_INTERFACE).ok_or("读不到严格接口检查设置")?;
+    Ok(Fingerprint {
+        skipped: skipped_interfaces(&interfaces),
+        anchors: top_level_anchors(&anchors),
+        forwarding: Some(forwarding),
+        check_interface: Some(check_interface),
+    })
 }
 
 /// A VM's shared network still running: its bridge exists. Its state is
@@ -85,8 +127,11 @@ fn sharing_active(interfaces: &[String]) -> bool {
 
 /// Compare with `before` and restore what is safe to restore.
 pub fn restore(before: &Fingerprint, host: &mut impl HostNetwork) -> Report {
-    let mut report = Report::default();
-    let now = capture(host);
+    let now = match capture(host) {
+        Ok(now) => now,
+        Err(error) => return Report { fingerprint: Some(before.digest()), ..Report::unverified(&error) },
+    };
+    let mut report = Report { verified: true, fingerprint: Some(before.digest()), ..Report::default() };
     let sharing = sharing_active(&host.interfaces());
 
     let new_skips: Vec<_> = now.skipped.difference(&before.skipped).cloned().collect();
@@ -223,16 +268,18 @@ mod tests {
     #[test]
     fn an_unchanged_host_needs_nothing() {
         let mut fake = host();
-        let before = capture(&mut fake);
+        let before = capture(&mut fake).unwrap();
         let report = restore(&before, &mut fake);
         assert!(report.is_clean(), "{report:?}");
+        assert!(report.verified);
+        assert_eq!(report.fingerprint, Some(before.digest()));
         assert!(!fake.calls.iter().any(|call| call.contains("-O") || call.starts_with("sysctl")));
     }
 
     #[test]
     fn a_shared_network_residue_is_restored_and_anchors_are_reported() {
         let mut fake = host();
-        let before = capture(&mut fake);
+        let before = capture(&mut fake).unwrap();
         // What a VM with a shared network left on 2026-12-04.
         fake.skipped.insert("lo0".into());
         fake.sysctls.insert(FORWARDING.into(), 1);
@@ -249,7 +296,7 @@ mod tests {
     #[test]
     fn a_running_shared_network_is_reported_not_changed() {
         let mut fake = host();
-        let before = capture(&mut fake);
+        let before = capture(&mut fake).unwrap();
         fake.skipped.insert("lo0".into());
         fake.sysctls.insert(FORWARDING.into(), 1);
         fake.interfaces.push("bridge100".into());
@@ -264,7 +311,7 @@ mod tests {
     fn a_skip_that_cannot_be_cleared_stays_a_failure() {
         let mut fake = host();
         fake.options_reload_works = false;
-        let before = capture(&mut fake);
+        let before = capture(&mut fake).unwrap();
         fake.skipped.insert("lo0".into());
         let report = restore(&before, &mut fake);
         assert!(report.restored.is_empty());
@@ -272,10 +319,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_host_is_never_taken_as_unchanged() {
+        let mut fake = host();
+        let before = capture(&mut fake).unwrap();
+        fake.sysctls.remove(FORWARDING);
+        assert_eq!(capture(&mut fake), Err("读不到 IP 转发设置".to_owned()));
+        let report = restore(&before, &mut fake);
+        assert!(!report.verified);
+        assert_eq!(report.error.as_deref(), Some("读不到 IP 转发设置"));
+    }
+
+    #[test]
+    fn the_digest_changes_with_the_fingerprint() {
+        let mut fake = host();
+        let before = capture(&mut fake).unwrap();
+        assert_eq!(before.digest(), capture(&mut fake).unwrap().digest());
+        fake.skipped.insert("lo0".into());
+        assert_ne!(before.digest(), capture(&mut fake).unwrap().digest());
+        assert_eq!(before.digest().len(), 16);
+    }
+
+    #[test]
     fn a_skip_that_existed_before_the_test_is_left_alone() {
         let mut fake = host();
         fake.skipped.insert("lo0".into());
-        let before = capture(&mut fake);
+        let before = capture(&mut fake).unwrap();
         let report = restore(&before, &mut fake);
         assert!(report.is_clean());
         assert!(fake.skipped.contains("lo0"));

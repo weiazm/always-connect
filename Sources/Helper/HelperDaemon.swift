@@ -1002,7 +1002,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     func armNetworkFallback(_ deadline: Int64, withReply reply: @escaping (Bool, String) -> Void) {
-        NetworkFallback.request(reply) { boot, uid in ac_network_fallback_arm(boot, uid, deadline) }
+        NetworkFallback.arm(deadline, reply)
     }
 
     func disarmNetworkFallback(withReply reply: @escaping (Bool, String) -> Void) {

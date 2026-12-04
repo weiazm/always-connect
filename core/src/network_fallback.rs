@@ -238,17 +238,14 @@ pub(crate) mod macos {
     const HOST_NETWORK: &str = "host-network.json";
 
     pub fn arm(boot: &str, uid: u32, deadline: i64) -> io::Result<()> {
+        arm_with_receipt(boot, uid, deadline).map(|_| ())
+    }
+
+    /// Arm, then take the host network fingerprint (§94.9). Only a lease
+    /// that was really granted gets a fingerprint: a refused second arm
+    /// never replaces the first run's.
+    pub fn arm_with_receipt(boot: &str, uid: u32, deadline: i64) -> io::Result<crate::host_network::ArmReceipt> {
         let store = store(boot)?;
-        // The host network as it was before the test (§94.9). Outside the
-        // watched queue, so it never starts the recovery job.
-        let fingerprint = crate::host_network::capture(&mut crate::host_network::system::System);
-        let path = store.directory.join(HOST_NETWORK);
-        let _ = fs::remove_file(&path);
-        if let Ok(bytes) = serde_json::to_vec(&fingerprint) {
-            let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
-                .and_then(|mut file| file.write_all(&bytes));
-            if written.is_err() { let _ = fs::remove_file(&path); }
-        }
         let reset = fs::symlink_metadata(store.directory.join("reset-network.sh"))?;
         if !reset.is_file() || reset.uid() != 0 || reset.mode() & 0o077 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -260,7 +257,29 @@ pub(crate) mod macos {
         {
             return Err(io::ErrorKind::NotFound.into());
         }
-        store.arm(uid, deadline, now())
+        store.arm(uid, deadline, now())?;
+        // Outside the watched queue, so it never starts the recovery job.
+        let path = store.directory.join(HOST_NETWORK);
+        let _ = fs::remove_file(&path);
+        let fingerprint = match crate::host_network::capture(&mut crate::host_network::system::System) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => return Ok(crate::host_network::ArmReceipt { error: Some(error), ..Default::default() }),
+        };
+        let written = serde_json::to_vec(&fingerprint).map_err(io::Error::from).and_then(|bytes| {
+            let mut random = [0u8; 8];
+            File::open("/dev/urandom")?.read_exact(&mut random)?;
+            let temporary = store.directory.join(format!(".host-network.{:016x}", u64::from_ne_bytes(random)));
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+            let result = file.write_all(&bytes).and_then(|()| file.sync_all()).and_then(|()| fs::rename(&temporary, &path));
+            if result.is_err() { let _ = fs::remove_file(&temporary); }
+            result
+        });
+        Ok(match written {
+            Ok(()) => crate::host_network::ArmReceipt {
+                captured: true, fingerprint: Some(fingerprint.digest()), error: None,
+            },
+            Err(_) => crate::host_network::ArmReceipt { error: Some("宿主机网络指纹未能保存".into()), ..Default::default() },
+        })
     }
 
     pub fn disarm(boot: &str, uid: u32) -> io::Result<()> {
@@ -269,16 +288,20 @@ pub(crate) mod macos {
 
     /// Disarm, then compare the host network with the fingerprint taken
     /// when the lease was armed and restore what is safe (§94.9).
-    pub fn disarm_with_report(boot: &str, uid: u32) -> io::Result<Option<crate::host_network::Report>> {
+    pub fn disarm_with_report(boot: &str, uid: u32) -> io::Result<crate::host_network::Report> {
         let store = store(boot)?;
         store.disarm(uid)?;
         let path = store.directory.join(HOST_NETWORK);
-        let Ok(bytes) = fs::read(&path) else { return Ok(None) };
+        let Ok(bytes) = fs::read(&path) else {
+            return Ok(crate::host_network::Report::unverified("没有本次测试开始时的宿主机网络指纹"));
+        };
         let _ = fs::remove_file(&path);
-        let Ok(before) = serde_json::from_slice::<crate::host_network::Fingerprint>(&bytes) else { return Ok(None) };
+        let Ok(before) = serde_json::from_slice::<crate::host_network::Fingerprint>(&bytes) else {
+            return Ok(crate::host_network::Report::unverified("宿主机网络指纹无法解析"));
+        };
         let report = crate::host_network::restore(&before, &mut crate::host_network::system::System);
-        for line in report.restored.iter().chain(&report.remaining) { log(line); }
-        Ok(Some(report))
+        for line in report.restored.iter().chain(&report.remaining).chain(&report.error) { log(line); }
+        Ok(report)
     }
 
     fn log(message: &str) {
