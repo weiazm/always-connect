@@ -35,7 +35,7 @@ pub use login_deadline::LoginDeadlineStatus;
 use login_deadline::LoginDeadline;
 
 pub const ANCHOR: &str = "com.apple/300.AlwaysConnect";
-/// Budget for the whole-table fallback of the pre-login cleanup (§92.2).
+/// Budget for the whole-table fallback of the pre-login cleanup (§94.2).
 const OLD_STATE_FLUSH_LIMIT: Duration = Duration::from_secs(3);
 pub const DIRECT_TABLE: &str = "ac_direct";
 pub const CISCO_HOLDER: &str = "cisco";
@@ -334,7 +334,7 @@ pub struct Guard {
     /// The proxied sites' anchor (§69), with its own enable reference.
     proxy: Mutex<Pfctl>,
     /// Set when old connections could not all be cleared before a login
-    /// that went ahead anyway (§92.2); shown on the panel until the next
+    /// that went ahead anyway (§94.2); shown on the panel until the next
     /// clean check, a connected tunnel or a release.
     old_state_notice: Mutex<Option<String>>,
 }
@@ -533,7 +533,7 @@ impl Guard {
         // address pairs, a short deadline), clear the whole table outside
         // loopback. If even that is unconfirmed, the strict rules stay
         // loaded and login goes ahead with a notice: stopping here left the
-        // network blocked with no login at all (§92.1).
+        // network blocked with no login at all (§94.1).
         let notice = match crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)) {
             Ok(()) => None,
             Err(exact) => {
@@ -555,7 +555,7 @@ impl Guard {
     }
 
     /// The panel's notice about old connections left by the last pre-login
-    /// cleanup, if any (§92.2).
+    /// cleanup, if any (§94.2).
     pub fn old_state_notice(&self) -> Option<String> {
         self.old_state_notice.lock().unwrap().clone()
     }

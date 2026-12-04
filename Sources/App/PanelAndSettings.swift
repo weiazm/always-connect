@@ -620,7 +620,15 @@ struct PanelView: View {
             if config.groups.isEmpty { return ("未设置", .secondary) }
             if manager.usesCisco && manager.state != .disconnected { return ("经 Cisco 客户端时暂不可用", .secondary) }
             if !protectionOn { return ("要先开断线保护", .secondary) }
-            guard config.isActive else { return ("关", .secondary) }
+            guard config.isActive else { return (config.enabled ? "关" : "已暂停", .secondary) }
+            // Say 保护中 only while the service is enforcing it (§94.4): a
+            // switch that is on is not proof.
+            if !manager.egressActiveNow {
+                if !manager.usesCisco, manager.state != .disconnected {
+                    return ("掉线中，断线保护在拦截", .secondary)
+                }
+                return ("未生效：" + (manager.proxyOnlyStartupWarning ?? "后台服务没有在执行"), .orange)
+            }
             guard let line = manager.egressLine, !manager.gatewayTrustFailed else {
                 return (activeCount > 0 ? "\(activeCount) 组保护中" : "开", .secondary)
             }

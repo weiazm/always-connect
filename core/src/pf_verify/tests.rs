@@ -494,7 +494,7 @@ fn whole_table_fallback_without_a_readable_table_clears_everything() {
     );
 }
 
-/// Real pf on the CI runner (DESIGN §92.2): a floating state is listed
+/// Real pf on the CI runner (DESIGN §94.2): a floating state is listed
 /// under `ALL`, and the whole-table fallback removes it. The rule is loaded
 /// in a test anchor and limited to one loopback port.
 #[cfg(target_os = "macos")]

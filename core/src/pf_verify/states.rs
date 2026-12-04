@@ -473,7 +473,7 @@ fn kill_succeeded(output: &PfOutput) -> bool {
     }) && lines.next().is_none()
 }
 
-/// Fallback when the exact cleanup cannot finish (DESIGN §92.2): kill
+/// Fallback when the exact cleanup cannot finish (DESIGN §94.2): kill
 /// every state outside loopback, interface by interface (floating states
 /// are listed under `ALL`), then read the table back. A state older than
 /// the kill that is still present is a survivor; younger states were

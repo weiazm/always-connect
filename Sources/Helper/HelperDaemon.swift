@@ -943,7 +943,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.async {
             var status = self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON
                 ?? NetworkGuard.take(ac_reroute_status()) ?? "{}"
-            // Old connections the pre-login cleanup left (§92.2), in every mode.
+            // Old connections the pre-login cleanup left (§94.2), in every mode.
             if let notice = NetworkGuard.shared.oldStateNoticeJSON, status.last == "}" {
                 status = status == "{}" ? "{\"oldStateNotice\":\(notice)}" : "\(status.dropLast()),\"oldStateNotice\":\(notice)}"
             }

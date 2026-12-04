@@ -105,7 +105,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// panel. Nil when pf is applied or nothing needs it.
     @Published private(set) var pfWarning: String?
     /// Old connections the pre-login cleanup could not clear; login went
-    /// ahead under the strict block (§92.2). Reported by the service.
+    /// ahead under the strict block (§94.2). Reported by the service.
     @Published private(set) var oldStateNotice: String?
     @Published private(set) var egressLine: String?
     @Published private(set) var egressLevel: EgressProtection.Level = .unknown
@@ -1448,11 +1448,21 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         resettingNetwork = true
         // 恢复网络 turns off everything of ours, the proxies too (§69.20):
         // the switch shows it, the user turns them on again.
+        // Exit protection pauses the same way (§94.3): it runs inside the
+        // proxy-only session the reset ends, so leaving its switch on made
+        // the panel say 保护中 while nothing enforced it.
         var stored = ProfileStore.loadAppSettings()
+        var paused = false
         if !stored.activeProxyRoutes.isEmpty {
             stored.proxiesPaused = true
-            ProfileStore.saveAppSettings(stored)
+            paused = true
         }
+        if var egress = stored.egressProtection, egress.enabled {
+            egress.enabled = false
+            stored.egressProtection = egress
+            paused = true
+        }
+        if paused { ProfileStore.saveAppSettings(stored) }
         sendProxyOnly()
         resetGatewayPreparation()
         if loginIntentActive || switchIsOn || networkHeld { disconnect() }
@@ -1467,6 +1477,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         loginProtectionNotice = nil
         refreshStatus()
         refreshHeld()
+        // The reset restarted the service: tell it again what should run
+        // (§94.3). Recovery after an interruption skips a reset in progress.
+        pushDirectDomains()
     }
 
     /// Quit = VPN off and the plain direct network (DESIGN.md §21.5):
@@ -3039,6 +3052,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                         let awaited = self.awaitingRestartRecovery
                         self.awaitingRestartRecovery = false
                         self.markHelperReachable()
+                        // A restarted service starts empty: what should run
+                        // (rules, proxies, exit protection) comes from here
+                        // again, whatever happens next (§94.3).
+                        self.pushDirectDomains()
                         if let cisco = self.cisco {
                             // The tunnel is Cisco's and survived; only the
                             // restarted Helper's kill switch needs re-arming.

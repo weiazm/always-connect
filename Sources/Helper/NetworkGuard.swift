@@ -164,7 +164,7 @@ final class NetworkGuard {
 
     var holder: String? { Self.take(ac_guard_holder()) }
 
-    /// JSON string value of the old-connection notice (§92.2), if any.
+    /// JSON string value of the old-connection notice (§94.2), if any.
     var oldStateNoticeJSON: String? { Self.take(ac_guard_old_state_notice_json()) }
 
     var lastRelease: Release? {

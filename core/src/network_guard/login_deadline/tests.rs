@@ -230,7 +230,7 @@ fn old_state_that_cannot_be_cleared_never_stops_login() {
     let holder = fixture.guard.new_own_holder();
     let token = fixture.arm(&holder, Duration::from_secs(3));
     assert_ne!(token, 0);
-    // The strict rules stay loaded; login goes ahead with a notice (§92.2).
+    // The strict rules stay loaded; login goes ahead with a notice (§94.2).
     assert_eq!(fixture.finish(token), Ok(()));
     assert_eq!(
         fixture.guard.login_deadline_status(token),

@@ -1999,7 +1999,7 @@ impl Shared {
         }
         c.pf_error = None;
         // Login goes ahead even when old connections were not all cleared;
-        // say so on the panel instead of stopping (§92.2).
+        // say so on the panel instead of stopping (§94.2).
         if let Some(notice) = self.guard.old_state_notice() {
             self.report(c, &notice);
         }
