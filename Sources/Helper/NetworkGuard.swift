@@ -164,6 +164,9 @@ final class NetworkGuard {
 
     var holder: String? { Self.take(ac_guard_holder()) }
 
+    /// JSON string value of the old-connection notice (§94.2), if any.
+    var oldStateNoticeJSON: String? { Self.take(ac_guard_old_state_notice_json()) }
+
     var lastRelease: Release? {
         guard let json = Self.take(ac_guard_last_release()) else { return nil }
         return try? JSONDecoder.iso.decode(Release.self, from: Data(json.utf8))
@@ -234,6 +237,7 @@ extension NetworkGuard.Inputs {
 func ac_guard_init(_ supportDir: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ graceMs: UInt64,
                    _ pfctl: UnsafePointer<CChar>?, _ graceExpired: (@convention(c) () -> Void)?)
 @_silgen_name("ac_guard_new_own_holder") func ac_guard_new_own_holder() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_guard_old_state_notice_json") func ac_guard_old_state_notice_json() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_arm_login_deadline")
 private func ac_guard_arm_login_deadline_c32(_ holder: UnsafePointer<CChar>, _ physical: UnsafePointer<CChar>, _ port: UInt32, _ cisco: UInt32, _ deadline: UInt64) -> UInt64
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).

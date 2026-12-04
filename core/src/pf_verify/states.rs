@@ -424,3 +424,127 @@ pub fn clear_states<E>(
         Ok(())
     }
 }
+
+/// Why the whole-table fallback could not confirm a clean table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlushError {
+    /// A kill command failed or answered in an unknown form.
+    KillFailed,
+    /// The table could not be read back afterwards.
+    ReadFailed,
+    /// This many states older than the kill are still present.
+    Survivors(usize),
+}
+
+/// One state header of `pfctl -vv -s states`, read leniently: only the
+/// interface and the age. The exact parser above rejects whole tables for
+/// one unfamiliar line; the fallback must work on exactly those tables.
+fn interfaces_and_ages(raw: &str) -> Vec<(&str, Option<u64>)> {
+    let mut rows: Vec<(&str, Option<u64>)> = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let detail = line.starts_with(char::is_whitespace) || {
+            let first = line.split_whitespace().next().unwrap_or_default();
+            first == "age" || first == "id:" || first.starts_with('[')
+        };
+        if !detail {
+            let interface = line.split_whitespace().next().unwrap_or_default();
+            rows.push((interface, None));
+            continue;
+        }
+        let Some(last) = rows.last_mut() else { continue };
+        if let Some(age) = line.trim_start().strip_prefix("age ") {
+            let clock = age.split([',', ' ']).next().unwrap_or_default();
+            let parts: Vec<_> = clock.split(':').map(str::parse::<u64>).collect();
+            if let [Ok(hours), Ok(minutes), Ok(seconds)] = parts.as_slice() {
+                last.1 = Some(hours * 3600 + minutes * 60 + seconds);
+            }
+        }
+    }
+    rows
+}
+
+fn kill_succeeded(output: &PfOutput) -> bool {
+    let mut lines = diagnostic_lines(&output.stderr);
+    lines.next().is_some_and(|line| {
+        line.starts_with("killed ") && line.contains(" states from ")
+    }) && lines.next().is_none()
+}
+
+/// Fallback when the exact cleanup cannot finish (DESIGN §94.2): kill
+/// every state outside loopback, interface by interface (floating states
+/// are listed under `ALL`), then read the table back. A state older than
+/// the kill that is still present is a survivor; younger states were
+/// created under the strict rules already loaded. Loopback is kept: it
+/// only holds this project's redirects. When the table cannot be read
+/// first, every interface is cleared, loopback included.
+pub fn flush_states<E>(
+    mut run: impl FnMut(&[&str]) -> Result<PfOutput, E>,
+) -> Result<(), FlushError> {
+    let before = snapshot(&mut run).ok();
+    let interfaces: Option<BTreeSet<String>> = before.as_deref().map(|raw| {
+        interfaces_and_ages(raw)
+            .into_iter()
+            .map(|(interface, _)| interface)
+            .filter(|interface| *interface != "lo0")
+            .map(str::to_owned)
+            .collect()
+    });
+    if interfaces
+        .as_ref()
+        .is_some_and(|set| set.iter().any(|name| !valid_name(name)))
+    {
+        // A name that cannot be passed as a fixed token: clear everything.
+        return flush_every_interface(&mut run);
+    }
+    let started = std::time::Instant::now();
+    match &interfaces {
+        Some(set) => {
+            for interface in set {
+                for family in ["0.0.0.0/0", "::/0"] {
+                    let output = run(&["-i", interface, "-k", family])
+                        .map_err(|_| FlushError::KillFailed)?;
+                    if !kill_succeeded(&output) {
+                        return Err(FlushError::KillFailed);
+                    }
+                }
+            }
+        }
+        None => return flush_every_interface(&mut run),
+    }
+    survivors(&mut run, started)
+}
+
+fn flush_every_interface<E>(
+    run: &mut impl FnMut(&[&str]) -> Result<PfOutput, E>,
+) -> Result<(), FlushError> {
+    let started = std::time::Instant::now();
+    for family in ["0.0.0.0/0", "::/0"] {
+        let output = run(&["-k", family]).map_err(|_| FlushError::KillFailed)?;
+        if !kill_succeeded(&output) {
+            return Err(FlushError::KillFailed);
+        }
+    }
+    survivors(run, started)
+}
+
+fn survivors<E>(
+    run: &mut impl FnMut(&[&str]) -> Result<PfOutput, E>,
+    started: std::time::Instant,
+) -> Result<(), FlushError> {
+    let after = snapshot(run).map_err(|_| FlushError::ReadFailed)?;
+    // pf reports whole seconds; a state from the second before the first
+    // kill already met the loaded strict rules, so allow one second.
+    let window = started.elapsed().as_secs() + 1;
+    let count = interfaces_and_ages(&after)
+        .into_iter()
+        .filter(|(interface, age)| *interface != "lo0" && age.is_none_or(|age| age > window))
+        .count();
+    if count == 0 {
+        Ok(())
+    } else {
+        Err(FlushError::Survivors(count))
+    }
+}

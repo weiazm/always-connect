@@ -72,6 +72,9 @@ case "$*" in
     '-vv -s states') cat "$D/states" ;;
     '-i en0 -k 192.0.2.2 -k 203.0.113.7')
         : > "$D/states"; echo 'killed 1 states from 1 sources and 1 destinations' >&2 ;;
+    '-i all -k 0.0.0.0/0'|'-i all -k ::/0')
+        [ ! -f "$D/reject-flush" ] || exit 1
+        : > "$D/states"; echo 'killed 1 states from 1 sources and 0 destinations' >&2 ;;
     *) exit 1 ;;
 esac
 "#).unwrap();
@@ -203,24 +206,43 @@ fn failed_preparation_completes_with_verified_empty_rules() {
 }
 
 #[test]
-fn loaded_rules_with_ambiguous_old_state_never_report_confirmed() {
+fn unfamiliar_old_state_is_cleared_as_a_whole_and_login_continues() {
     let fixture = Fixture::new();
     fixture.write("states", &state_row("all"));
-    let token = fixture.arm(CISCO_HOLDER, CUTOFF);
+    let holder = fixture.guard.new_own_holder();
+    let token = fixture.arm(&holder, Duration::from_secs(3));
     assert_ne!(token, 0);
-    fixture.until(|| !fixture.guard.has_pending_login_deadline());
-    fixture.assert_empty_block();
+    assert_eq!(fixture.finish(token), Ok(()));
     assert_eq!(
         fixture.guard.login_deadline_status(token),
-        LoginDeadlineStatus::ProtectionUnconfirmed
+        LoginDeadlineStatus::Finished
     );
-    assert!(fixture
-        .guard
-        .login_deadline_error(token)
-        .unwrap()
-        .contains("已有连接的拦截未确认"));
-    assert!(fixture.finish(token).is_err());
-    assert_eq!(fixture.read("calls").matches("empty\n").count(), 3);
+    let calls = fixture.read("calls");
+    assert!(calls.find("-i all -k 0.0.0.0/0").unwrap() < calls.find("carrier\n").unwrap());
+    assert_eq!(fixture.guard.old_state_notice(), None);
+}
+
+#[test]
+fn old_state_that_cannot_be_cleared_never_stops_login() {
+    let fixture = Fixture::new();
+    fixture.write("states", &state_row("all"));
+    fixture.write("reject-flush", "");
+    let holder = fixture.guard.new_own_holder();
+    let token = fixture.arm(&holder, Duration::from_secs(3));
+    assert_ne!(token, 0);
+    // The strict rules stay loaded; login goes ahead with a notice (§94.2).
+    assert_eq!(fixture.finish(token), Ok(()));
+    assert_eq!(
+        fixture.guard.login_deadline_status(token),
+        LoginDeadlineStatus::Finished
+    );
+    assert!(fixture.read("rules").contains(&format!("proto tcp to {GATEWAY} port 443 no state")));
+    assert_eq!(
+        fixture.guard.old_state_notice().as_deref(),
+        Some(crate::network_guard::OLD_STATE_NOTICE)
+    );
+    fixture.guard.release(None, reason::USER);
+    assert_eq!(fixture.guard.old_state_notice(), None);
 }
 
 #[test]

@@ -941,8 +941,12 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     func getSplitStatus(withReply reply: @escaping (String) -> Void) {
         queue.async {
-            let status = self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON
+            var status = self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON
                 ?? NetworkGuard.take(ac_reroute_status()) ?? "{}"
+            // Old connections the pre-login cleanup left (§94.2), in every mode.
+            if let notice = NetworkGuard.shared.oldStateNoticeJSON, status.last == "}" {
+                status = status == "{}" ? "{\"oldStateNotice\":\(notice)}" : "\(status.dropLast()),\"oldStateNotice\":\(notice)}"
+            }
             guard let version = self.diagnosticsVersionField, status.last == "}" else {
                 reply(status)
                 return

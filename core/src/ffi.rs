@@ -1470,6 +1470,15 @@ pub extern "C" fn ac_guard_init(support_dir: *const c_char, boot: *const c_char,
     }
 }
 
+/// The panel's notice about old connections the pre-login cleanup could
+/// not clear (§94.2), as a JSON string value, or null when there is none.
+#[no_mangle]
+pub extern "C" fn ac_guard_old_state_notice_json() -> *mut c_char {
+    guard().and_then(|g| g.old_state_notice())
+        .map(|notice| owned(serde_json::Value::String(notice).to_string()))
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "C" fn ac_guard_new_own_holder() -> *mut c_char {
     guard().map(|g| owned(g.new_own_holder())).unwrap_or(std::ptr::null_mut())

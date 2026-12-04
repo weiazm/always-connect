@@ -376,3 +376,177 @@ fn replacement_multiple_kills_and_residual_states_are_failures() {
         Err(StateError::BlockedStateRemains)
     );
 }
+
+fn flush_kill(interface: Option<&str>, family: &str, killed: usize) -> (Vec<String>, Result<PfOutput, ()>) {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(interface) = interface {
+        args.extend(["-i".to_owned(), interface.to_owned()]);
+    }
+    args.extend(["-k".to_owned(), family.to_owned()]);
+    (args, Ok(PfOutput {
+        stdout: String::new(),
+        stderr: format!("No ALTQ support in kernel\nkilled {killed} states from 1 sources and 0 destinations\n"),
+    }))
+}
+
+/// Rows as macOS prints them with a VM's NAT running (2026-12-04): floating
+/// states under `ALL`, translated triples and `~` address marks. The exact
+/// parser rejects this table; the fallback only needs interfaces and ages.
+fn vm_nat_table(age: &str) -> String {
+    format!(
+        "lo0 tcp 127.0.0.1:50001 <- 198.19.128.4:443 <- 127.0.0.1:50002       ESTABLISHED:ESTABLISHED\n\
+         \x20  [1000 + 2000] wscale 6  [3000 + 4000] wscale 6\n\
+         \x20  age 05:00:00, expires in 19:00:00, 16:16 pkts, 100:100 bytes, anchor 1\n\
+         \x20  id: 0000000000000011 creatorid: 00000001\n\
+         ALL udp 192.168.64.2:123 -> 192.0.2.2:50004 -> ~198.51.100.5:123       MULTIPLE:MULTIPLE\n\
+         \x20  age {age}, expires in 00:00:30, 1:1 pkts, 76:76 bytes\n\
+         \x20  id: 0000000000000012 creatorid: 00000001\n\
+         en0 tcp 192.0.2.2:50003 -> 203.0.113.9:8443       ESTABLISHED:ESTABLISHED\n\
+         \x20  [1 + 2]  [3 + 4]\n\
+         \x20  age {age}, expires in 23:00:00, 1:1 pkts, 1:1 bytes\n\
+         \x20  id: 0000000000000013 creatorid: 00000001\n"
+    )
+}
+
+#[test]
+fn whole_table_fallback_clears_every_interface_but_loopback() {
+    let table = vm_nat_table("06:56:54");
+    assert_eq!(
+        run_steps([states(&table)], |run| clear_states(&policy(false), run)),
+        Err(StateError::UnrecognizedState),
+        "the exact cleanup must still refuse this table"
+    );
+    let only_loopback = row(1, "lo0 tcp 127.0.0.1:50001 <- 198.19.128.4:443 <- 127.0.0.1:50002 ESTABLISHED:ESTABLISHED");
+    assert_eq!(
+        run_steps(
+            [
+                states(&table),
+                flush_kill(Some("ALL"), "0.0.0.0/0", 1),
+                flush_kill(Some("ALL"), "::/0", 0),
+                flush_kill(Some("en0"), "0.0.0.0/0", 1),
+                flush_kill(Some("en0"), "::/0", 0),
+                states(&only_loopback),
+            ],
+            |run| flush_states(run)
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn whole_table_fallback_accepts_states_created_after_the_kill() {
+    let table = vm_nat_table("06:56:54");
+    // A DHCP renewal or LAN reply allowed by the strict rules right after.
+    let fresh = vm_nat_table("00:00:00");
+    assert_eq!(
+        run_steps(
+            [
+                states(&table),
+                flush_kill(Some("ALL"), "0.0.0.0/0", 1),
+                flush_kill(Some("ALL"), "::/0", 0),
+                flush_kill(Some("en0"), "0.0.0.0/0", 1),
+                flush_kill(Some("en0"), "::/0", 0),
+                states(&fresh),
+            ],
+            |run| flush_states(run)
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn whole_table_fallback_reports_survivors_and_failed_kills() {
+    let table = vm_nat_table("06:56:54");
+    let steps = vec![
+        states(&table),
+        flush_kill(Some("ALL"), "0.0.0.0/0", 0),
+        flush_kill(Some("ALL"), "::/0", 0),
+        flush_kill(Some("en0"), "0.0.0.0/0", 0),
+        flush_kill(Some("en0"), "::/0", 0),
+        states(&table),
+    ];
+    assert_eq!(run_steps(steps, |run| flush_states(run)), Err(FlushError::Survivors(2)));
+
+    let refused = (["-i", "ALL", "-k", "0.0.0.0/0"].map(str::to_owned).to_vec(), Ok(PfOutput {
+        stdout: String::new(),
+        stderr: "pfctl: Operation not permitted\n".to_owned(),
+    }));
+    assert_eq!(
+        run_steps([states(&table), refused], |run| flush_states(run)),
+        Err(FlushError::KillFailed)
+    );
+}
+
+#[test]
+fn whole_table_fallback_without_a_readable_table_clears_everything() {
+    let unreadable = (["-vv", "-s", "states"].map(str::to_owned).to_vec(), Err(()));
+    assert_eq!(
+        run_steps(
+            [
+                unreadable,
+                flush_kill(None, "0.0.0.0/0", 3),
+                flush_kill(None, "::/0", 0),
+                states(""),
+            ],
+            |run| flush_states(run)
+        ),
+        Ok(())
+    );
+}
+
+/// Real pf on the CI runner (DESIGN §94.2): a floating state is listed
+/// under `ALL`, and the whole-table fallback removes it. The rule is loaded
+/// in a test anchor and limited to one loopback port.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires an isolated macOS CI runner with root"]
+fn runner_real_floating_state_flush() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    const ANCHOR: &str = "com.apple/299.AlwaysConnectFlushTest";
+    let pfctl = |args: &[&str]| -> Result<PfOutput, std::io::Error> {
+        let out = Command::new("/sbin/pfctl").args(args).output()?;
+        Ok(PfOutput {
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    };
+    if !pfctl(&["-s", "Anchors"]).unwrap().stdout.contains("com.apple") {
+        pfctl(&["-f", "/etc/pf.conf"]).unwrap();
+    }
+    let enabled = pfctl(&["-E"]).unwrap();
+    let token = enabled.stderr.lines()
+        .find_map(|line| line.strip_prefix("Token : ").map(str::to_owned))
+        .expect("pf enable token");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let rule = format!("pass out quick on lo0 proto tcp from any to 127.0.0.1 port {port} keep state (floating)\n");
+    let mut load = Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-f", "-"])
+        .stdin(Stdio::piped()).spawn().unwrap();
+    load.stdin.take().unwrap().write_all(rule.as_bytes()).unwrap();
+    assert!(load.wait().unwrap().success());
+    let finish = || {
+        let _ = pfctl(&["-a", ANCHOR, "-F", "all"]);
+        let _ = pfctl(&["-X", &token]);
+    };
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    client.write_all(b"ping").unwrap();
+    server.read_exact(&mut [0; 4]).unwrap();
+    let floating = |table: &str| table.lines()
+        .any(|line| line.starts_with("ALL tcp") && line.contains(&format!(":{port} ")));
+    let before = pfctl(&["-vv", "-s", "states"]).unwrap().stdout;
+    if !floating(&before) {
+        finish();
+        panic!("no floating state listed under ALL for the test port");
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let result = flush_states(pfctl);
+    let after = pfctl(&["-vv", "-s", "states"]).unwrap().stdout;
+    finish();
+    assert_eq!(result, Ok(()));
+    assert!(!floating(&after), "the floating state survived the flush");
+}

@@ -28,6 +28,7 @@ title = "Fixture"
 design = ["86.1"]
 settings = "Fixture settings"
 panel = "none: Uses the settings page"
+panel_status = ["fixtureRunning"]
 checkup = "fixture.check"
 diagnostics_bundle = "fixture.bundle"
 share = "todo: Work package 1 adds sharing"
@@ -94,6 +95,14 @@ verdict(&mut out, reference, protection, "probe.dns", "Fixture");
 ''',
     "core/src/diagnostics.rs": 'Section { id: "fixture.bundle" }\n',
     "scripts/example-test.sh": "",
+    "Sources/App/HelperClient.swift": (
+        "final class HelperClient {\n"
+        "    @Published private(set) var fixtureRunning = false\n"
+        "    var hiddenState: Bool { false }\n"
+        "    // var commentedState = 1\n"
+        "}\n"
+    ),
+    "Sources/App/FixturePanel.swift": "Text(manager.fixtureRunning ? \"on\" : \"off\")\n// manager.hiddenState\n",
 }
 
 
@@ -132,6 +141,16 @@ def edit(label, expected, old, new):
 verify("valid registry, including nested model and stored property observer")
 edit("missing surface", "fixture.panel: expected", 'panel = "none: Uses the settings page"\n', "")
 edit("none without a reason", "fixture.panel: none: requires a reason", "none: Uses the settings page", "none:  ")
+edit("missing panel status", "fixture.panel_status: expected", 'panel_status = ["fixtureRunning"]\n', "")
+edit("panel status from a setting", "fixture.panel_status: settings.enabled is not a state",
+     '["fixtureRunning"]', '["settings.enabled"]')
+edit("commented service state", "fixture.panel_status: commentedState is not a state",
+     '["fixtureRunning"]', '["commentedState"]')
+edit("service state the panel never reads", "fixture.panel_status: the panel never reads manager.hiddenState",
+     '["fixtureRunning"]', '["fixtureRunning", "hiddenState"]')
+edit("panel status exemption", None, '["fixtureRunning"]', '"none: No panel row"')
+edit("panel status reference as text", "fixture.panel_status: expected a list",
+     '["fixtureRunning"]', '"fixtureRunning"')
 edit("todo without a reason", "fixture.share: todo: requires a reason", "todo: Work package 1 adds sharing", "todo:")
 edit("commented checkup id", "fixture.checkup: unknown id commented.check", "fixture.check", "commented.check")
 edit("checkup id inside a string", "fixture.checkup: unknown id example.check", "fixture.check", "example.check")

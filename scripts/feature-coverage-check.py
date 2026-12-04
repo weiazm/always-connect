@@ -10,6 +10,7 @@ import tomllib
 
 SURFACES = ("settings", "panel", "checkup", "diagnostics_bundle", "share", "uninstall", "cli")
 CLI_ACTIONS = "docs/cli-actions.txt"
+SERVICE_CLIENT = "Sources/App/HelperClient.swift"
 # Main as of the initial inventory. Historical chapters need no new entry.
 LEGACY_DESIGN_MAX = 84
 SETTINGS_MODELS = {
@@ -192,6 +193,16 @@ class RegistryCheck:
             ),
             "diagnostics_bundle": code_ids(self.read("core/src/diagnostics.rs"), field),
         }
+        # The panel shows what the service reports, never a setting standing
+        # in for it (DESIGN §94.4): each feature names the HelperClient state
+        # behind its panel row, and the panel must read that state.
+        client = SWIFT_TEXT.sub(mask, self.read(SERVICE_CLIENT))
+        service_states = set(re.findall(r"\bvar\s+([A-Za-z_][A-Za-z0-9_]*)", client))
+        panel_reads = set()
+        for path in sorted((self.root / "Sources/App").glob("*.swift")):
+            if path.relative_to(self.root).as_posix() != SERVICE_CLIENT:
+                source = SWIFT_TEXT.sub(mask, path.read_text(encoding="utf-8"))
+                panel_reads.update(re.findall(r"\bmanager\.([A-Za-z_][A-Za-z0-9_]*)", source))
         cli_references = {}
         references = set()
         for feature in features:
@@ -221,6 +232,7 @@ class RegistryCheck:
                         cli_references[feature_id].add(reference)
                     elif reference and surface in ids_by_surface and reference not in ids_by_surface[surface]:
                         self.errors.append(f"{label}: unknown id {reference}")
+            self.check_panel_status(feature_id, feature.get("panel_status"), service_states, panel_reads)
             for path in self.check_list(feature, "tests"):
                 test = Path(path)
                 if test.is_absolute() or ".." in test.parts or not (self.root / test).is_file():
@@ -245,6 +257,21 @@ class RegistryCheck:
                 self.errors.append(f"DESIGN section {section}: duplicate chapter")
             if section not in references and section not in non_features:
                 self.errors.append(f"DESIGN section {section}: register in a feature or non_features")
+
+    def check_panel_status(self, feature_id, value, service_states, panel_reads):
+        label = f"{feature_id}.panel_status"
+        if isinstance(value, str):
+            if self.reason_or_reference(label, value) is not None:
+                self.errors.append(f"{label}: expected a list of service states or none: reason")
+            return
+        if not isinstance(value, list) or not value or not all(map(nonempty, value)):
+            self.errors.append(f"{label}: expected a list of service states or none: reason")
+            return
+        for name in (entry.strip() for entry in value):
+            if name not in service_states:
+                self.errors.append(f"{label}: {name} is not a state of {SERVICE_CLIENT}")
+            elif name not in panel_reads:
+                self.errors.append(f"{label}: the panel never reads manager.{name}")
 
     def check_list(self, feature, key):
         values = feature.get(key)
