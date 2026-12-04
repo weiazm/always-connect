@@ -4965,7 +4965,7 @@ DNS 得到 198.19.128.x，HTTPS 200，代理日志记录的是域名；未列入
 - `EgressPath`（`core/src/egress_control.rs`）：区分 `Cisco`（`"cisco"`）、`Proxy(usize)`（`"proxy:<n>"`）与 `Local`（`"local"`）。所有缓存键、观测记录（`Observation.path`）、规则状态（`GroupStatus.path` / `paths`）与拦截记录（`BlockRecord.path`）均按路线隔离，互不污染。
 - 缓存与后台刷新（`core/src/egress_control/refresh.rs`）：
   - `Cisco` 路径保持 §66.31 原样（1 秒复用窗口、后台 600 ms 刷新、支持 DNS 换入口 `steer`）；
-  - `Proxy` / `Local` 路径的放行结果按 `half_life` 复用（默认 2 分钟），拦截结果短缓存 10 秒（`PROXY_BLOCK_REUSE`），后台热点刷新周期 `(half_life / 2).max(30s)`，且不做 DNS 换入口（`steer` 仅限 `path.is_cisco()`）。
+  - `Proxy` / `Local` 路径的放行结果按 `half_life` 复用（默认 2 分钟）。已核实国家不符的拦截结果短缓存 10 秒（`PROXY_BLOCK_REUSE`）。因无应答拦截的连接不复用结论，下一条连接重新核实。后台热点刷新周期 `(half_life / 2).max(30s)`，且不做 DNS 换入口（`steer` 仅限 `path.is_cisco()`）。
   - 代理配置变更、Hysteria2 节点就绪/失效、只开代理换网时，自动调用 `invalidate_path` / `invalidate_all` 作废旧判定。
 - `RelayGate`（`core/src/egress_control.rs`）与 `split_proxy/relay.rs`：
   - 转发层 `serve()` 在向代理发起连接（`open_through`）或向本地目标直连之前同步调用 `routing.check_connection()`，使用 `Condvar` singleflight 去重并发探测；未通过时立刻断开，**零字节业务流量外发**（含 Hysteria2 `fastOpen: true` 路径）。
@@ -4975,6 +4975,7 @@ DNS 得到 198.19.128.x，HTTPS 200，代理日志记录的是域名；未列入
 ### 71.3 经代理与本地核实出口的一次性回环桥（`OneShotBridge`）
 - `core/src/egress_control/bridge.rs`：后台服务做 TLS 核实（`Sources/Helper/EgressProbe.swift`）时，`OneShotBridge` 在 `127.0.0.1:0`（CLOEXEC）开一个一次性监听，只接受一条连接并随即关闭监听，通过 macOS `libproc`（`PROC_PIDFDSOCKETINFO`，`split_proxy::owner::owns`）校验来连端口属于本后台服务 PID 后，再把字节转发到经 `Routing::open_for_probe` 打开的目标代理通道（SOCKS5 / HTTP CONNECT / 受管 Hysteria2）或本地真实 IPv4（443 端口），全程透传真实域名 SNI、系统根证书校验与 HTTP `Host`。未使用时经停止管道立刻退出，无常驻监听或句柄泄漏。
 - `Sources/Helper/EgressProbe.swift`：生产构建仅在 `interface == "lo0"` 且 `connectIp == "127.0.0.1"` 时放行回环（`NWPathMonitor(requiredInterfaceType: .loopback)`），其余对 `lo0` 的请求仍拒绝。
+- EGR-07 在来宾复现 trace 无应答时，4 秒的核实预算用完仍未及时断开客户端。已建立的核实通道使用 3.5 秒预算，为返回拦截结果留出时间。核实拒绝后以零 linger 关闭客户端的最后一个描述符。macOS 回环实验确认，先调用 `shutdown` 会使客户端读到 EOF，直接关闭则收到 RST。短缓存由 Rust 单测覆盖，整条路径的重置与下一条连接的放行需来宾复测。
 
 ### 71.4 后台服务与 App 接线、版本兼容
 - `core/src/proxy_only.rs` / `core/src/ffi.rs` / `Sources/Helper/ProxyOnlySession.swift` / `Sources/Helper/HelperDaemon.swift`：只开代理支持接收与热更新出口保护配置，并把 `getEgressStatus`、`recheckEgressFailures`、`allowEgressCountry` 路由到活动会话（自建引擎优先，否则只开代理）。复用现有 XPC 协议，不新增 XPC 方法。`allow_country` 对 `proxy:*` 路径接受无 `peerAddress` 的观测（代理远端解析目标地址），历史无地址且非代理路径的观测仍拒收。

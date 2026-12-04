@@ -322,7 +322,9 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
                 if let Some(reason) = reason {
                     routing.failed(&resolved.target.label(), &reason);
                 }
-                reset(&client);
+                // Closing the last descriptor with linger zero sends a reset.
+                // shutdown() can send FIN before close on macOS.
+                let _ = socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO));
                 forget();
                 return;
             }

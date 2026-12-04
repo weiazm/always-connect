@@ -268,14 +268,6 @@ def egress_switch_test(scratch)
   check(online?, 'HTTPS is unavailable after changing the egress rule')
 end
 
-def hysteria_recovery_test(output)
-  scratch = File.join(File.dirname(output), 'hysteria-fixture')
-  Dir.mkdir(scratch, 0o700)
-  check_hysteria_recovery(scratch)
-  check(online?, 'HTTPS is unavailable after the Hysteria2 test')
-  File.write(output, JSON.generate(no_peer_blocked: true, connected_via_fixture: true, https_recovered: true))
-end
-
 def recovery_test(output)
   Dir.mktmpdir('alwaysconnect-recover-test-') do |scratch|
     cli('run', '--timeout', '210', '--max-offline', '25', '--',
@@ -415,8 +407,8 @@ end
 
 GUARDED_FIXTURE_CASES = %w[
   CFG-01 CFG-10
-  PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-07 PRX-09 PRX-12 PRX-14 EGR-01 EGR-02 EGR-03 EGR-07 EGR-11 EGR-15 EGR-22 DIAG-02
-  HY-01 HY-06 IMM-01 IMM-02 IMM-03 IMM-06
+  PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-07 PRX-09 PRX-12 PRX-14 EGR-01 EGR-02 EGR-03 EGR-04 EGR-07 EGR-11 EGR-15 EGR-22 DIAG-02
+  HY-01 HY-02 HY-06 IMM-01 IMM-02 IMM-03 IMM-06
   DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-15 DNS-16 DNS-18
 ].freeze
 
@@ -433,12 +425,14 @@ def run_registered_case(output, id, system_dns_dir = nil)
           evidence = File.join(scratch, 'observed.json')
           cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
               'registered-child', id, scratch, evidence)
-          observed = JSON.parse(File.read(evidence))
+          result = JSON.parse(File.read(evidence))
         else
-          observed = send(entry, scratch)
+          result = { 'status' => 'pass', 'observed' => send(entry, scratch) }
         end
-        check(observed.is_a?(Hash) && !observed.empty?, 'Case did not return observed evidence')
-        result = { 'status' => 'pass', 'observed' => observed }
+        if result.fetch('status') == 'pass'
+          observed = result.fetch('observed')
+          check(observed.is_a?(Hash) && !observed.empty?, 'Case did not return observed evidence')
+        end
       end
     rescue GuestCleanupIncomplete => error
       result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => safe_error(error.message) }
@@ -502,11 +496,15 @@ when 'registered-child'
   load_registered_cases
   begin
     observed = send("case_#{id.downcase.tr('-', '_')}", scratch)
-    File.write(evidence, JSON.generate(observed))
+    result = { 'status' => 'pass', 'observed' => observed }
+  rescue VMFaults::Error => error
+    # Let run finish rollback before the parent reports a classified failure.
+    result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
   rescue StandardError => error
     warn safe_error(error.message)
     exit 1
   end
+  File.write(evidence, JSON.generate(result))
 when 'mutate'
   value, seconds, exit_code, marker = ARGV
   snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))
@@ -550,10 +548,6 @@ when 'proxy-toggle'
   check_proxy_toggle(ARGV.fetch(0))
 when 'egress-switch'
   check_egress_switch(ARGV.fetch(0))
-when 'hysteria-recovery'
-  hysteria_recovery_test(ARGV.fetch(0))
-when 'hysteria-path'
-  check_hysteria_path(*ARGV)
 when 'recover'
   recovery_test(ARGV.fetch(0))
 when 'recover-child'

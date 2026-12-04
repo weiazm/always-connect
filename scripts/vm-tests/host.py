@@ -4,6 +4,7 @@
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, suppress
+from functools import lru_cache
 from datetime import datetime, timezone
 import hashlib
 import ipaddress
@@ -45,6 +46,7 @@ DNS_JOB = "com.alwaysconnect.vm-tests.dns"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-06")
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -516,6 +518,8 @@ def direct_origin(guest, case_id):
     guest.root("/sbin/ifconfig", "lo0", "alias", DIRECT_ORIGIN_IP, "netmask", "255.255.255.255")
     try:
         args = ("direct-origin",)
+        if case_id == "EGR-04":
+            args += (f"{OUTPUT}/{case_id}",)
         if case_id == "EGR-22":
             args += (f"{OUTPUT}/{case_id}/direct-connections",)
         with guest_socket_job(guest, "com.alwaysconnect.vm-tests.direct-origin", args,
@@ -523,6 +527,37 @@ def direct_origin(guest, case_id):
             yield
     finally:
         guest.root("/sbin/ifconfig", "lo0", "-alias", DIRECT_ORIGIN_IP)
+
+
+@lru_cache(maxsize=2)
+def public_probe_addresses(name):
+    try:
+        return tuple(dict.fromkeys(entry[4][0] for entry in socket.getaddrinfo(
+            name, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)))
+    except socket.gaierror as error:
+        raise GuestNetworkUnavailable(f"The public preflight hostname {name} did not resolve") from error
+
+
+def probe_guest_https(guest, name, *, use_system_dns=False):
+    arguments = ("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
+                 "--head", "--max-time", "9", "--output", "/dev/null")
+    url = f"https://{name}/"
+    if use_system_dns:
+        try:
+            guest.call(*arguments, url, timeout=12)
+            return None
+        except subprocess.SubprocessError:
+            pass
+    errors = []
+    for address in public_probe_addresses(name):
+        try:
+            guest.call(*arguments, "--resolve", f"{name}:443:{address}", url, timeout=12)
+            return address
+        except subprocess.CalledProcessError as error:
+            errors.append(f"exit {error.returncode}")
+        except subprocess.TimeoutExpired:
+            errors.append("timeout")
+    raise GuestNetworkUnavailable(f"Guest HTTPS preflight for {name} failed ({', '.join(errors) or 'no IPv4 addresses'})")
 
 
 @contextmanager
@@ -533,24 +568,7 @@ def test_dns(guest, *, product_probe=False, control_dir=None):
     hosts = [GUEST_PROBE_HOST]
     if product_probe:
         hosts.append(FALLBACK_PROBE_HOST)
-    baseline = {}
-    for host in hosts:
-        try:
-            candidates = dict.fromkeys(entry[4][0] for entry in socket.getaddrinfo(
-                host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM))
-        except socket.gaierror as error:
-            raise GuestNetworkUnavailable(f"The guest preflight hostname {host} did not resolve") from error
-        for candidate in candidates:
-            try:
-                guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
-                           "--max-time", "9", "--output", "/dev/null", "--resolve", f"{host}:443:{candidate}",
-                           f"https://{host}/", timeout=12)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                continue
-            baseline[host] = candidate
-            break
-        if host not in baseline:
-            raise GuestNetworkUnavailable(f"The guest cannot reach {host} via its NAT network")
+    baseline = {name: probe_guest_https(guest, name) for name in hosts}
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
     service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
     if service is None:
@@ -658,35 +676,79 @@ def smoke_with_dns(guest, output):
         raise RuntimeError("The guest smoke suite failed")
 
 
+@contextmanager
+def hysteria_vault(guest):
+    guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
+               "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
+    # Match HYSTERIA_TEST_ROUTE and the fixture server's synthetic password.
+    vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
+    item = ("-s", "com.alwaysconnect.app", "-a", "vault")
+    # Omit -U so a clone with an existing vault fails setup without replacing it.
+    guest.graphical_call("/usr/bin/security", "add-generic-password", *item, "-w", json.dumps(vault),
+                         "-T", batch.APP_EXECUTABLE)
+    try:
+        yield
+    finally:
+        guest.graphical_call("/usr/bin/security", "delete-generic-password", *item)
+
+
+def wait_for_guest_case(guest, case_id, done):
+    approved = False
+    next_approval = 0.0
+
+    def completed():
+        nonlocal approved, next_approval
+        if done.is_file():
+            return True
+        if case_id in HYSTERIA_VAULT_CASES and not approved and time.monotonic() >= next_approval:
+            approved = guest.approve_fixture_vault()
+            next_approval = time.monotonic() + 2
+        return False
+
+    await_condition(540, f"{case_id} did not return a detached result", completed)
+
+
 def hysteria_recovery(guest, output):
-    with test_dns(guest):
-        guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
-                   "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
-        vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
-        guest.graphical_call("/usr/bin/security", "add-generic-password", "-U", "-s", "com.alwaysconnect.app",
-                             "-a", "vault", "-w", json.dumps(vault),
-                             "-T", "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect")
-        launch_detached(guest, "hysteria-recovery", "hysteria.json")
-        done = output / "exit-code"
-        approved = False
-
-        def completed():
-            nonlocal approved
-            if done.is_file():
-                return True
-            if not approved:
-                approved = guest.approve_fixture_vault()
-            return False
-
-        await_condition(165, "The Hysteria2 recovery test did not complete", completed)
-        if done.read_text().strip() != "0":
-            log = guest.root("/usr/bin/tail", "-n", "100", "/Library/Logs/AlwaysConnect/helper.log").stdout
-            (output / "hysteria-service.log").write_text(log)
-            raise RuntimeError(f"Hysteria2 did not recover. See {output / 'guest.log'}")
-    result = json.loads((output / "hysteria.json").read_text())
+    with test_dns(guest), hysteria_vault(guest):
+        result = run_case(guest, output, "HY-02")
     result.update(sha=source_sha(), unprivileged_client_executable=True)
-    (output / "hysteria.json").write_text(json.dumps(result, indent=2) + "\n")
+    if result["status"] == "pass":
+        result.update(no_peer_blocked=True, connected_via_fixture=True, https_recovered=True)
+    batch.write_report(output / "hysteria.json", result)
     print(json.dumps(result, indent=2))
+    if result["status"] != "pass":
+        raise RuntimeError(f"HY-02 {result['status']}. See {output / 'hysteria.json'}")
+
+
+def hysteria_outage_reason(log, start, end):
+    pattern = re.compile(
+        r"(?:hysteria2\[0\]: |split proxy: 经代理打开 vm-hysteria\.example 失败：)"
+        r"(UDP 出不去|服务器没回应)(?: \([^\r\n]*\))?"
+    )
+    for line in reversed(log.splitlines()):
+        at, _, message = line.partition(" ")
+        if start <= at <= end and (match := pattern.fullmatch(message)):
+            return {"at": at, "reason": match[1]}
+    return None
+
+
+def record_hysteria_outage_reason(guest, evidence):
+    outage = evidence.get("observed", {}).get("outage", {})
+    if "ended_at" not in outage:
+        return
+    # The split status CLI only exposes mode flags. Keep a bounded, matched
+    # reason from the guest service log and discard the rest of the log.
+    try:
+        log = guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout
+    except subprocess.SubprocessError:
+        outage["reason_log_available"] = False
+        if evidence["status"] == "pass":
+            evidence.update(status="blocked", notes="Could not read the guest Hysteria2 outage reason log")
+        return
+    outage["reason_log_available"] = True
+    outage["reason"] = hysteria_outage_reason(log, outage["started_at"], outage["ended_at"])
+    if evidence["status"] == "pass" and outage["reason"] is None:
+        evidence.update(status="fail", notes="No Hysteria2 upstream failure reason was found in the captured outage log")
 
 
 PROXY_STARTUP_WARNING = "本机 DNS 端口 53 暂不可用"
@@ -1213,10 +1275,12 @@ def clone_test(test):
     info = {"sha": source_sha(), "started_at": datetime.now(timezone.utc).isoformat()}
     tart("clone", BASE, name, timeout=120)
     process = None
+    phase = "read clone resources"
     try:
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
+        phase = "launch the clone"
         with log.open("w") as stream:
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
                                         "--no-audio", "--no-clipboard", "--no-usb-accessories",
@@ -1224,10 +1288,13 @@ def clone_test(test):
                                        stdout=stream, stderr=subprocess.STDOUT,
                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
         guest = Guest(name, log)
+        phase = "guest SSH and identity"
         guest.connect()
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
+        phase = "guest graphical login"
         guest.login()
+        phase = "signed app and background service"
         try:
             info["verified_app_version"] = install(guest)
             guest.installed_version = info["verified_app_version"]
@@ -1237,10 +1304,16 @@ def clone_test(test):
                 with connection:
                     (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
             raise
+        phase = "group setup or cases"
         test(guest, output)
         with suppress(subprocess.SubprocessError):
             info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
                                       capture_output=True, timeout=8).stdout.strip()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
+        info["failure"] = {"phase": phase, "detail": detail}
+        error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
+        raise
     finally:
         if process is not None and process.poll() is None:
             try:
@@ -1392,7 +1465,7 @@ def run_case(guest, output, case_id, dns_control=None):
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
     network_permission = prepare_idle_checkup(guest) if case_id == "DIAG-01" else None
     with ExitStack() as cleanup:
-        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-22"):
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
         if case_id == "PRX-09":
@@ -1404,8 +1477,7 @@ def run_case(guest, output, case_id, dns_control=None):
                 return {**evidence, "evidence": [str(path.relative_to(WORK))]}
         else:
             launch_detached(guest, "case", f"{case_id}/result.json", *arguments)
-        await_condition(540, f"{case_id} did not return a detached result",
-                        (case_dir / "exit-code").is_file)
+        wait_for_guest_case(guest, case_id, case_dir / "exit-code")
     status = int((case_dir / "exit-code").read_text())
     path = case_dir / "result.json"
     if not path.is_file():
@@ -1431,10 +1503,17 @@ def run_case(guest, output, case_id, dns_control=None):
         else:
             evidence["observed"]["fallback_deadline_removed"] = True
     evidence["evidence"] = [str(path.relative_to(WORK))]
+    if case_id == "EGR-04" and (case_dir / "origin-events.jsonl").is_file():
+        evidence["evidence"].append(str((case_dir / "origin-events.jsonl").relative_to(WORK)))
     if case_id == "PRX-09" and (case_dir / "startup-dns-released").is_file():
         evidence["evidence"].append(str((case_dir / "startup-dns-released").relative_to(WORK)))
     if evidence["status"] == "inject-failed" and (output / "faults.jsonl").is_file():
         evidence["evidence"].append(str((output / "faults.jsonl").relative_to(WORK)))
+    if case_id == "HY-02":
+        record_hysteria_outage_reason(guest, evidence)
+        reason_path = case_dir / "outage-evidence.json"
+        evidence["evidence"].append(str(reason_path.relative_to(WORK)))
+        batch.write_report(reason_path, evidence)
     return evidence
 
 
@@ -1469,12 +1548,10 @@ def run_group(group, rows):
                                                control_dir=dns_control))
                 if group != "residue":
                     trust_fixture_certificate(guest)
+                if group == "hysteria":
+                    cleanup.enter_context(hysteria_vault(guest))
             else:
-                try:
-                    guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
-                               "--head", "--max-time", "9", f"https://{GUEST_PROBE_HOST}/", timeout=12)
-                except subprocess.SubprocessError as error:
-                    raise GuestNetworkUnavailable("Guest HTTPS preflight failed") from error
+                probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
             for case_id in pending:
                 started = batch.now()
                 try:
@@ -1499,10 +1576,11 @@ def run_group(group, rows):
         try:
             clone_test(on_clone)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            notes = getattr(error, "__notes__", [])
             for case_id in pending:
                 item = report["cases"][case_id]
                 if item["status"] in ("not-run", "pass"):
-                    item.update(status="blocked", notes=f"Clone setup or cleanup failed ({type(error).__name__})")
+                    item.update(status="blocked", notes=notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})")
             break
         pending = [case_id for case_id in pending if report["cases"][case_id]["status"] == "fail"]
     return report

@@ -1681,7 +1681,7 @@ type = "fault"
 priority = "P0"
 method = "vm"
 group = "hysteria"
-harness = "clone-hysteria"
+harness = "batch"
 title = "Hysteria2 上游中断与恢复"
 steps = [
   "停 Hysteria2 服务端夹具，访问；再恢复，访问",
@@ -2227,7 +2227,7 @@ type = "functional"
 priority = "P0"
 method = "vm"
 group = "egress"
-harness = "todo"
+harness = "batch"
 title = "本地网络出口的放行与拦截"
 actions = ["egress.recheck", "egress.status"]
 steps = [

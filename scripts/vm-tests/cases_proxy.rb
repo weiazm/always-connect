@@ -190,7 +190,7 @@ def vm_hysteria_client_pids
   output.split.map { |pid| Integer(pid, 10) }
 end
 
-def vm_hysteria_server(scratch, port, fixture, udp_port: nil)
+def vm_hysteria_server(scratch, port, fixture, udp_port: nil, setup_status: 'blocked')
   certificate = File.expand_path('../../fixture-cert.pem', __dir__)
   key = File.expand_path('../../fixture-key.pem', __dir__)
   check(File.file?(certificate) && File.file?(key), 'The staged guest fixture TLS files are missing')
@@ -205,10 +205,20 @@ def vm_hysteria_server(scratch, port, fixture, udp_port: nil)
   end
   log = File.join(scratch, 'hysteria-case.log')
   binary = File.join(APP, 'Contents/Resources/hysteria/bin/hysteria')
-  pid = Process.spawn(binary, 'server', '-c', config, '--disable-update-check', '--log-format', 'json',
-                      out: log, err: log)
-  wait_until(8, 'The local Hysteria2 server did not start') { File.read(log).include?('server up and running') }
-  yield log
+  begin
+    pid = Process.spawn(binary, 'server', '-c', config, '--disable-update-check', '--log-format', 'json',
+                        out: log, err: [:child, :out])
+    wait_until(8, 'The local Hysteria2 server did not start') do
+      if Process.waitpid(pid, Process::WNOHANG)
+        pid = nil
+        raise 'The local Hysteria2 server exited during startup'
+      end
+      File.read(log).include?('server up and running')
+    end
+  rescue RuntimeError, SystemCallError => error
+    raise VMFaults::Error.new(setup_status, safe_error(error.message))
+  end
+  yield log, pid
 ensure
   if pid
     begin
@@ -229,12 +239,18 @@ ensure
   File.unlink(config) if config && File.exist?(config)
 end
 
-def vm_with_hysteria_fixture(scratch, udp_port: nil)
+def vm_hysteria_fixture(scratch)
   port = UDPSocket.open do |socket|
     socket.bind('127.0.0.1', 0)
     socket.addr[1]
   end
   vm_case_proxy_fixture(scratch, sites: ["full:#{HYSTERIA_TARGET}"], hysteria_port: port) do |fixture|
+    yield fixture, port
+  end
+end
+
+def vm_with_hysteria_fixture(scratch, udp_port: nil)
+  vm_hysteria_fixture(scratch) do |fixture, port|
     vm_hysteria_server(scratch, port, fixture, udp_port: udp_port) do |log|
       vm_proxy_on
       address = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
@@ -296,6 +312,120 @@ def case_hy_01(scratch)
         origin_udp_datagrams: 1, udp_reply: reply }
     end
   end
+end
+
+def vm_hysteria_synthetic_address
+  addresses = Timeout.timeout(6) { system_ipv4(HYSTERIA_TARGET) }
+  check(addresses.size == 1 && SYNTHETIC.include?(addresses.first),
+        'The system resolver did not return only a Hysteria2 synthetic address')
+  addresses.first
+end
+
+def vm_hysteria_proxy_status
+  status = cli_json('status')
+  split = status.fetch('split').slice('proxy', 'proxy_running')
+  check(status.dig('connection', 'state') == 'disconnected' && split.values_at('proxy', 'proxy_running') == [true, true],
+        'Only-proxy mode did not stay enabled and running with VPN disconnected')
+  split
+end
+
+def vm_hysteria_https_sample(scratch, port, limit)
+  address = vm_hysteria_synthetic_address
+  started = vm_proxy_now
+  body, _, status = proxy_curl(scratch, '--ipv4', '--resolve', "#{HYSTERIA_TARGET}:#{port}:#{address}",
+                              '--max-time', format('%.3f', limit), host: HYSTERIA_TARGET, port: port)
+  { address: address.to_s, curl_exit: status.exitstatus, elapsed_ms: (1000 * (vm_proxy_now - started)).round,
+    response_bytes: body.bytesize, fixture_body: body.strip == PROXY_ORIGIN }
+end
+
+def case_hy_02(scratch)
+  observed = {}
+  connections = File.join(scratch, 'origin-connections')
+  File.write(connections, '')
+  vm_hysteria_fixture(scratch) do |fixture, port|
+    origin_port = fixture.fetch('tls')
+    direct = address_after_rule_change(HYSTERIA_TARGET, synthetic: false)
+    check(direct.to_s == '127.0.0.1', 'The guest DNS fixture did not return the direct origin')
+    vm_proxy_https(scratch, HYSTERIA_TARGET, direct, port: origin_port)
+    check(File.readlines(connections).size == 1, 'The HTTPS origin did not count the direct control')
+
+    vm_hysteria_server(scratch, port, fixture) do |log, pid|
+      vm_proxy_on
+      wait_until(15, 'The managed Hysteria2 client did not authenticate to the first server') do
+        File.read(log).include?('client connected')
+      end
+      address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
+      address = vm_hysteria_synthetic_address
+      observed[:baseline] = { server_pid: pid, address: address.to_s,
+                              curl_exit: vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: origin_port),
+                              proxy: vm_hysteria_proxy_status, client_pids: vm_hysteria_client_pids }
+      check(observed[:baseline][:client_pids].size == 1, 'Expected one authenticated managed Hysteria2 client')
+    end
+
+    # The first server has been reaped. Verify the exact UDP listener is gone.
+    begin
+      UDPSocket.open { |socket| socket.bind('127.0.0.1', port) }
+    rescue Errno::EADDRINUSE
+      raise VMFaults::Error.new('inject-failed', 'The stopped Hysteria2 server port was still occupied')
+    end
+    observed[:server_udp_port] = port
+    outage = { started_at: Time.now.utc.iso8601, probes: [], proxy_before: vm_hysteria_proxy_status }
+    observed[:outage] = outage
+    origin_before = File.readlines(connections).size
+    stopped_at = vm_proxy_now
+    until vm_proxy_now >= stopped_at + 30
+      outage[:probes] << vm_hysteria_https_sample(scratch, origin_port, 5)
+      remaining = stopped_at + 30 - vm_proxy_now
+      sleep [2, remaining].min if remaining.positive?
+    end
+    # The direct control proves the origin stayed up. Subtract its single accept.
+    outage[:direct_control_exit] = vm_proxy_https(scratch, HYSTERIA_TARGET, direct, port: origin_port)
+    outage[:origin_accepts] = File.readlines(connections).size - origin_before - 1
+    outage[:proxy_after] = vm_hysteria_proxy_status
+    outage[:ended_at] = Time.now.utc.iso8601
+    outage[:elapsed_ms] = (1000 * (vm_proxy_now - stopped_at)).round
+
+    # Restore only the server. The App, its settings, and the managed client
+    # are left alone throughout the outage and recovery observation.
+    restarted_at = vm_proxy_now
+    recovery = { attempts: 0 }
+    observed[:recovery] = recovery
+    vm_hysteria_server(scratch, port, fixture, setup_status: 'inject-failed') do |log, pid|
+      recovery[:server_pid] = pid
+      deadline = restarted_at + 60
+      loop do
+        remaining = deadline - vm_proxy_now
+        break if remaining < 0.25
+
+        recovery[:attempts] += 1
+        sample = vm_hysteria_https_sample(scratch, origin_port, [5, remaining].min)
+        recovery[:last_probe] = sample
+        if sample[:curl_exit] == 0 && sample[:fixture_body] &&
+           File.read(log).include?('client connected') && vm_proxy_now <= deadline
+          recovery[:authenticated_and_served] = true
+          break
+        end
+        remaining = deadline - vm_proxy_now
+        sleep [1, remaining].min if remaining.positive?
+      end
+      recovery[:elapsed_ms] = (1000 * (vm_proxy_now - restarted_at)).round
+      recovery[:proxy] = vm_hysteria_proxy_status
+      recovery[:client_pids] = vm_hysteria_client_pids
+    end
+
+    check(outage[:origin_accepts].zero?, 'The HTTPS origin received traffic while the Hysteria2 server was down')
+    promptly_denied = outage[:probes].all? do |sample|
+      [7, 35, 52, 55, 56].include?(sample[:curl_exit]) && sample[:response_bytes].zero? && sample[:elapsed_ms] <= 5_000
+    end
+    check(!outage[:probes].empty? && promptly_denied,
+          'A matching HTTPS request did not fail promptly with the Hysteria2 server down')
+    check(recovery[:authenticated_and_served], 'HTTPS did not recover automatically through the restarted server within 60 seconds')
+    observed
+  end
+rescue VMFaults::Error => error
+  raise VMFaults::Error.new(error.status, safe_error(error.message), observed)
+rescue StandardError => error
+  raise VMFaults::Error.new('fail', safe_error(error.message), observed)
 end
 
 def case_imm_02(scratch)
@@ -468,5 +598,5 @@ def case_egr_15(scratch)
   end
 end
 
-public :case_prx_12, :case_hy_01, :case_hy_06, :case_egr_11, :case_egr_15,
+public :case_prx_12, :case_hy_01, :case_hy_02, :case_hy_06, :case_egr_11, :case_egr_15,
        :case_imm_01, :case_imm_02, :case_imm_03, :case_imm_06

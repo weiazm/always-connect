@@ -8,12 +8,16 @@ require 'fileutils'
 require 'ipaddr'
 require 'socket'
 require 'stringio'
+require 'timeout'
 require 'uri'
 
 HOST = 'vm-proxy.example'.freeze
 ADDRESS = '203.0.113.31'.freeze
 MARKER = 'alwaysconnect-guest-origin'.freeze
 DIRECT_MARKER = 'alwaysconnect-guest-direct-origin'.freeze
+DIRECT_EGRESS_DIR = '/Volumes/My Shared Files/output/EGR-04'.freeze
+TRACE_CONTROL = 'smoke-trace-country'.freeze
+TRACE_SILENT = 'silent'.freeze
 PRIMARY_DNS = '192.0.2.53'.freeze
 BACKUP_DNS = '198.51.100.53'.freeze
 DOH_PRIMARY = 'vm-dns-primary.example'.freeze
@@ -431,10 +435,11 @@ def relay_origin(peer, tls_port)
   end
 end
 
-def serve(listener, &handler)
+def serve(listener, on_accept: nil, &handler)
   Thread.new do
     loop do
       client = listener.accept
+      on_accept&.call
       Thread.new(client) do |peer|
         begin
           handler.call(peer)
@@ -454,6 +459,70 @@ def serve_https(listener, context, directory: nil, marker: MARKER, connections: 
     secure = OpenSSL::SSL::SSLSocket.new(peer, context)
     secure.accept
     http_response(secure, directory, marker: marker)
+  end
+end
+
+def record_origin_event(directory, kind:, **details)
+  event = { host: HOST, kind: kind }.merge(details)
+  File.open(File.join(directory, 'origin-events.jsonl'), 'a') { |file| file.write(JSON.generate(event) + "\n") }
+end
+
+def counted_trace_country(directory, default_country)
+  country = File.read(File.join(directory, TRACE_CONTROL)).strip
+  return nil if country == TRACE_SILENT
+
+  raise ArgumentError, 'Expected a two-letter synthetic country' unless country.match?(/\A[A-Z]{2}\z/)
+
+  country
+rescue Errno::ENOENT
+  raise unless default_country
+
+  default_country
+end
+
+def counted_origin_reply(tls, directory, marker:, default_country: nil)
+  method, path, = tls.gets("\n", 4096).to_s.split(' ', 3)
+  return unless method == 'GET' && ['/', '/cdn-cgi/trace'].include?(path)
+
+  hostname = nil
+  complete = 40.times.any? do
+    line = tls.gets("\n", 4096)
+    hostname = line[/\AHost: ([^:\r\n]+)(?::443)?\r\n\z/i, 1] || hostname if line
+    line == "\r\n"
+  end
+  return unless complete && hostname == HOST
+
+  trace = path == '/cdn-cgi/trace'
+  event = { kind: trace ? 'trace' : 'business' }
+  if trace
+    event[:loc] = counted_trace_country(directory, default_country)
+    event[:received_at] = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+  record_origin_event(directory, **event)
+  if trace && event[:loc].nil?
+    # Hold the trace open past the four-second case deadline without sending any response.
+    sleep 6
+    return
+  end
+
+  body = trace ? "loc=#{event.fetch(:loc)}\nip=#{ADDRESS}\n" : "#{marker}\n"
+  tls.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+end
+
+def serve_direct_egress_origin(listener, context, directory)
+  # Count in accept order before the TLS workers start so even an incomplete
+  # business connection cannot go unnoticed between phases.
+  accepted = -> { record_origin_event(directory, kind: 'accept') }
+  serve(listener, on_accept: accepted) do |peer|
+    secure = OpenSSL::SSL::SSLSocket.new(peer, context)
+    Timeout.timeout(8) do
+      secure.accept
+      counted_origin_reply(secure, directory, marker: DIRECT_MARKER)
+    end
+  rescue Timeout::Error
+    # A stalled connection has already been counted.
+  ensure
+    secure&.close
   end
 end
 
@@ -495,6 +564,11 @@ def run_direct_origin
   endpoint = listener.local_address
   abort "Expected VMDirectOrigin on #{ADDRESS}:443" unless endpoint.ip_address == ADDRESS && endpoint.ip_port == 443
 
+  if ARGV[1] == DIRECT_EGRESS_DIR
+    serve_direct_egress_origin(listener, staged_certificate_context, DIRECT_EGRESS_DIR).join
+    return
+  end
+
   connections = ARGV[1]
   if connections
     abort 'Expected the dedicated direct-origin counter' unless
@@ -516,9 +590,11 @@ def run_proxy_fixtures(directory)
   http_proxy = TCPServer.new('127.0.0.1', 0)
   context = certificate_context(directory)
   resolver = FixtureDNS.new(PROXY_RECORDS, directory: directory)
+  connections = File.join(directory, 'origin-connections')
+  connections = nil unless File.file?(connections)
   workers = [start_dns(dns, resolver), serve(dns_tcp) { |peer| framed_dns(peer, resolver, 'tcp', persistent: true) },
              serve(http) { |peer| http_response(peer, directory) },
-             serve_https(tls, context, directory: directory),
+             serve_https(tls, context, directory: directory, connections: connections),
              serve(proxy) { |peer| socks_request(peer, tls.addr[1], directory, auth: auth) },
              serve(http_proxy) { |peer| http_connect(peer, tls.addr[1], directory, auth: auth) }]
   ready = File.join(directory, 'fixture.json')
