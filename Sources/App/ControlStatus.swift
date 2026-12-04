@@ -85,7 +85,7 @@ enum ControlStatus {
             }])
         case "drops":
             return .success(["drops": manager.dropHistory.map(drop)])
-        case "split.status": return .success(await splitStatus(settings, manager))
+        case "split.status": return .success(await splitStatus(manager))
         case "egress.status": return .success(await egressStatus(settings, manager))
         case "config.get", "config.export": return config(action, key: args["key"] as? String)
         case "checkup": return await checkup(manager)
@@ -160,31 +160,49 @@ enum ControlStatus {
         ]
     }
 
-    private static func splitStatus(_ settings: AppSettings, _ manager: HelperClient) async -> [String: Any] {
+    private static func splitStatus(_ manager: HelperClient) async -> [String: Any] {
         await refreshFailedProxyStartup(manager)
+        let settings = ProfileStore.loadAppSettings()
         var result = split(settings, manager)
         let routes = settings.activeProxyRoutes
-        guard !routes.isEmpty, result["proxy_running"] as? Bool == true else { return result }
-        let session = manager.connectedSince
-        let standalone = manager.proxyOnlyRunning
-        let json: String? = await withCheckedContinuation { continuation in
-            manager.fetchSplitStatusForDiagnostics { continuation.resume(returning: $0) }
-        }
-        let current = ProfileStore.loadAppSettings()
-        result = split(current, manager)
-        guard result["proxy_running"] as? Bool == true, current.activeProxyRoutes == routes,
-              manager.connectedSince == session, manager.proxyOnlyRunning == standalone,
-              let json else { return result }
-
-        struct Status: Decodable { var proxyHealth: [ProxyTraffic]? }
-        let rows = (try? JSONDecoder().decode(Status.self, from: Data(json.utf8)))?.proxyHealth ?? []
-        let keys = Set(routes.map { $0.healthKey.uuidString.replacingOccurrences(of: "-", with: "").lowercased() })
-        let rejection = "代理拒绝了用户名或密码"
-        if rows.contains(where: { row in
-            guard let key = row.key, keys.contains(key), let failed = row.failedAt, failed >= (row.okAt ?? 0) else {
-                return false
+        var currentRoutes = routes
+        var observations: [ProxyTraffic] = []
+        if !routes.isEmpty, result["proxy_running"] as? Bool == true {
+            let session = manager.connectedSince
+            let standalone = manager.proxyOnlyRunning
+            let json: String? = await withCheckedContinuation { continuation in
+                manager.fetchSplitStatusForDiagnostics { continuation.resume(returning: $0) }
             }
-            return row.reason == rejection || row.reason == rejection + "（407）"
+            let current = ProfileStore.loadAppSettings()
+            currentRoutes = current.activeProxyRoutes
+            result = split(current, manager)
+            if currentRoutes == routes, result["proxy_running"] as? Bool == true,
+               manager.connectedSince == session, manager.proxyOnlyRunning == standalone, let json {
+                struct Status: Decodable { var proxyHealth: [ProxyTraffic]? }
+                observations = (try? JSONDecoder().decode(Status.self, from: Data(json.utf8)))?.proxyHealth ?? []
+            }
+        }
+        result.merge(splitProxyHealth(currentRoutes, observations)) { _, fresh in fresh }
+        return result
+    }
+
+    private static func splitProxyHealth(_ routes: [ProxyRoute], _ observations: [ProxyTraffic]) -> [String: Any] {
+        let keys = routes.map { $0.healthKey.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+        let matching = observations.reduce(into: [Int: ProxyTraffic]()) { rows, row in
+            guard let index = row.proxy, keys.indices.contains(index), keys[index] == row.key else { return }
+            rows[index] = row
+        }
+        let health = keys.indices.map { index -> [String: Any] in
+            let state: String
+            if matching[index]?.latestFailed == true { state = "failing" }
+            else if matching[index]?.okAt != nil { state = "ok" }
+            else { state = "unknown" }
+            return ["proxy_index": index + 1, "state": state]
+        }
+        var result: [String: Any] = ["proxy_count": keys.count, "proxy_health": health]
+        let rejection = "代理拒绝了用户名或密码"
+        if matching.values.contains(where: { row in
+            row.latestFailed && (row.reason == rejection || row.reason == rejection + "（407）")
         }) {
             result["proxy_auth_failure"] = rejection
         }
@@ -316,7 +334,10 @@ enum ControlStatus {
         }
         let results = rows.map { row -> [String: Any] in
             let id = ControlWire.owned(ac_control_checkup_id(row.id ?? "")) ?? "unknown"
-            return ["id": id, "passed": row.passed, "informational": row.informational, "warning": row.warning == true]
+            var result: [String: Any] = ["id": id, "passed": row.passed,
+                                         "informational": row.informational, "warning": row.warning == true]
+            if id == "proxy.health", let index = row.proxyIndex { result["proxy_index"] = index }
+            return result
         }
         return .success(["control": ControlServer.health, "items": results])
     }

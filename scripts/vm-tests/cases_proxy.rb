@@ -133,6 +133,87 @@ def case_prx_12(scratch)
   end
 end
 
+def prx_13_health(expected, evidence, observed)
+  split = cli_case_result('split', 'status')
+  rows = split['proxy_health']
+  evidence[:proxy_count] = split['proxy_count'] if split['proxy_count'].is_a?(Integer)
+  evidence[:proxy_running] = split['proxy_running'] == true
+  evidence[:split] = Array(rows).grep(Hash).map do |row|
+    index = row['proxy_index']
+    state = row['state']
+    { proxy_index: index.is_a?(Integer) ? index : nil,
+      state: %w[ok failing unknown].include?(state) ? state : nil }
+  end
+  checkup = cli_case_result('checkup').fetch('items').select { |item| item['id'] == 'proxy.health' }
+  evidence[:checkup] = checkup.map do |row|
+    index = row['proxy_index']
+    { proxy_index: index.is_a?(Integer) ? index : nil, passed: row['passed'] == true,
+      informational: row['informational'] == true, warning: row['warning'] == true }
+  end
+  expected_rows = expected.each_with_index.map { |state, index| { 'proxy_index' => index + 1, 'state' => state } }
+  unless evidence[:proxy_count] == expected.size && evidence[:proxy_running] && rows == expected_rows
+    raise VMFaults::Error.new('fail', 'Split status did not report the observed SOCKS5 health by index', observed)
+  end
+  actual = checkup.map { |row| row.values_at('proxy_index', 'passed', 'informational') }
+  expected_checks = expected.each_with_index.map { |state, index| [index + 1, state == 'ok', false] }
+  unless actual.size == expected_checks.size && expected_checks.all? { |row| actual.include?(row) }
+    raise VMFaults::Error.new('fail', 'Checkup proxy health did not agree with the observed SOCKS5 traffic', observed)
+  end
+end
+
+def case_prx_13(scratch)
+  observed = {}
+  stage = 'fixture setup'
+  second = File.join(scratch, 'second-socks')
+  FileUtils.mkdir(second)
+  hits = lambda do |directory, host|
+    vm_proxy_routing_requests(directory).count { |row| row.values_at('transport', 'host', 'port') == ['socks5', host, 443] }
+  end
+  vm_case_proxy_fixture(scratch) do |fixture|
+    second_port = fixture.fetch('second_proxy')
+    check(second_port != fixture.fetch('proxy'), 'Expected distinct SOCKS5 listeners')
+    alternate_host = 'example.com'
+    vm_proxy_settings(scratch) do |settings|
+      settings.fetch('proxyRoutes') << { id: SecureRandom.uuid, name: 'VM second SOCKS5', kind: 'socks5',
+                                        host: '127.0.0.1', port: second_port, sites: ["full:#{alternate_host}"],
+                                        enabled: true }
+      settings['proxiesPaused'] = false
+    end
+    wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
+    addresses = [PROXY_HOST, alternate_host].map { |host| address_after_rule_change(host, synthetic: true) }
+    check(addresses.uniq.size == 2, 'The two targets did not get distinct synthetic addresses')
+    stage = 'two live fixture requests'
+    baseline = observed[:baseline] = {}
+    baseline[:https_exits] = [vm_proxy_https(scratch, PROXY_HOST, addresses[0]),
+                             vm_proxy_https(scratch, alternate_host, addresses[1])]
+    baseline[:matching_connects] = [hits.call(scratch, PROXY_HOST), hits.call(second, alternate_host)]
+    check(baseline[:matching_connects] == [1, 1], 'Both SOCKS5 listeners did not carry their own target')
+    stage = 'baseline health'
+    prx_13_health(%w[ok ok], baseline, observed)
+
+    stage = 'one SOCKS5 listener stopped answering'
+    File.write(File.join(second, 'proxy-down'), '')
+    smoke_verify_socks_outage(second_port)
+    outage = observed[:outage] = { stopped_proxy_index: 2, socks_greeting_failed: true }
+    prior = [scratch, second].map { |dir| vm_proxy_routing_requests(dir) }
+    outage[:failed_https] = vm_proxy_denied(scratch, alternate_host, addresses[1])
+    outage[:healthy_https_exit] = vm_proxy_https(scratch, PROXY_HOST, addresses[0])
+    new_requests = [scratch, second].zip(prior).map { |dir, before| vm_proxy_routing_new_requests(dir, before) }
+    outage[:connects_by_peer] = new_requests.map(&:size)
+    check(outage[:connects_by_peer] == [1, 0] &&
+          new_requests[0][0].values_at('transport', 'host', 'port') == ['socks5', PROXY_HOST, 443],
+          'The healthy listener did not carry only its own target during the outage')
+    stage = 'mixed health'
+    prx_13_health(%w[ok failing], outage, observed)
+    stage = 'fixture cleanup'
+  end
+  observed
+rescue VMFaults::Error
+  raise
+rescue StandardError
+  raise VMFaults::Error.new('fail', "PRX-13 failed during #{stage}", observed)
+end
+
 def case_egr_11(scratch)
   vm_case_proxy_fixture(scratch) do |fixture|
     vm_proxy_on

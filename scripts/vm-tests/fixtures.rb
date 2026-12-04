@@ -615,10 +615,16 @@ def run_proxy_fixtures(directory)
              serve_https(tls, context, directory: directory, connections: connections),
              serve(proxy) { |peer| socks_request(peer, tls.addr[1], directory, auth: auth) },
              serve(http_proxy) { |peer| http_connect(peer, tls.addr[1], directory, auth: auth) }]
+  ports = { dns: dns.addr[1], proxy: proxy.addr[1], http: http.addr[1], tls: tls.addr[1],
+            http_proxy: http_proxy.addr[1] }
+  second_directory = File.join(directory, 'second-socks')
+  if File.directory?(second_directory)
+    second = TCPServer.new('127.0.0.1', 0)
+    workers << serve(second) { |peer| socks_request(peer, tls.addr[1], second_directory) }
+    ports[:second_proxy] = second.addr[1]
+  end
   ready = File.join(directory, 'fixture.json')
-  File.write(ready + '.partial', JSON.generate(dns: dns.addr[1], proxy: proxy.addr[1],
-                                                http: http.addr[1], tls: tls.addr[1],
-                                                http_proxy: http_proxy.addr[1]))
+  File.write(ready + '.partial', JSON.generate(ports))
   File.rename(ready + '.partial', ready)
   workers.each(&:join)
 end
