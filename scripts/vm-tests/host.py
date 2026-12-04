@@ -977,7 +977,7 @@ def case_svc_03(guest, _output):
     return {"ad_hoc_client_rejected": True, "logged_signature_rejection": True}
 
 
-def case_uni_01(guest, _output):
+def case_uni_01(guest, output):
     candidate = Path(guest.inputs).name
     inputs = WORK / "input" / candidate
     dry_run = guest.root("/bin/bash", "-c", (inputs / "uninstall-dry-run").read_text(), timeout=80).stdout
@@ -990,7 +990,10 @@ def case_uni_01(guest, _output):
     actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
     removed = [line.removeprefix("• remove ").removeprefix("the App ").strip()
                for line in actual.splitlines() if line.startswith("• remove ")]
-    if set(removed) - set(planned):
+    unexpected = sorted(set(removed) - set(planned))
+    batch.write_report(output / "uninstall-observation.json",
+                       {"planned": planned, "reported_removed": removed, "unexpected": unexpected})
+    if unexpected:
         raise RuntimeError("Uninstall removed paths outside the dry-run plan")
     home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
     for path in (
@@ -1484,7 +1487,8 @@ def run_case(guest, output, case_id, dns_control=None):
             # or an armed deadline. Preserve the evidence and retire the clone.
             stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03")
             evidence = [str((case_dir / name).relative_to(WORK))
-                        for name in ("result.json", "panel-observation.json", "fallback-observation.json")
+                        for name in ("result.json", "panel-observation.json", "fallback-observation.json",
+                                     "uninstall-observation.json")
                         if (case_dir / name).is_file()]
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
         if not isinstance(observed, dict) or not observed:
