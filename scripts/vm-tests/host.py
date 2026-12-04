@@ -978,6 +978,10 @@ def case_svc_03(guest, _output):
 
 
 def case_uni_01(guest, output):
+    def reported_actions(text):
+        return [line.removeprefix("• remove ").removeprefix("the App ").strip()
+                for line in text.splitlines() if line.startswith("• remove ")]
+
     candidate = Path(guest.inputs).name
     inputs = WORK / "input" / candidate
     dry_run = guest.root("/bin/bash", "-c", (inputs / "uninstall-dry-run").read_text(), timeout=80).stdout
@@ -988,13 +992,18 @@ def case_uni_01(guest, output):
     if "/Applications/AlwaysConnect.app" not in planned:
         raise RuntimeError("Uninstall dry run did not include the staged App")
     actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
-    removed = [line.removeprefix("• remove ").removeprefix("the App ").strip()
-               for line in actual.splitlines() if line.startswith("• remove ")]
+    actions = reported_actions(actual)
+    removed = [action for action in actions if action.startswith("/")]
+    non_file = sorted(action for action in actions if not action.startswith("/"))
+    planned_non_file = sorted(action for action in reported_actions(dry_run) if not action.startswith("/"))
     unexpected = sorted(set(removed) - set(planned))
     batch.write_report(output / "uninstall-observation.json",
-                       {"planned": planned, "reported_removed": removed, "unexpected": unexpected})
+                       {"planned": planned, "reported_removed": removed, "unexpected": unexpected,
+                        "planned_non_file": planned_non_file, "reported_non_file": non_file})
     if unexpected:
         raise RuntimeError("Uninstall removed paths outside the dry-run plan")
+    if non_file != planned_non_file:
+        raise RuntimeError("Uninstall reported non-file actions outside the dry-run plan")
     home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
     for path in (
         "/Applications/AlwaysConnect.app",
