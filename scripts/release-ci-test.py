@@ -62,7 +62,7 @@ class GateTests(unittest.TestCase):
 
     def test_every_required_job_must_pass(self):
         good = [{"name": n, "conclusion": "success"}
-                for n in ("macos", "macos-harness", "macos-openconnect", "macos-intel", "rust-linux")]
+                for n in release.REQUIRED_JOBS]
         release.validate_jobs(good)
         for jobs in (good[:1], good[:4], good[:4] + [{"name": "rust-linux", "conclusion": "skipped"}],
                      good[:3] + good[4:], good[:3] + [{"name": "macos-intel", "conclusion": "skipped"}] + good[4:]):
@@ -140,7 +140,7 @@ class SameCodeTests(unittest.TestCase):
                 os.chdir(scratch)
                 Path("Sources/App").mkdir(parents=True)
                 Path("Sources/App/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.2.7"}))
-                jobs = [{"name": n, "conclusion": "success"} for n in ("rust-linux", "macos", "macos-harness", "macos-openconnect", "macos-intel")]
+                jobs = [{"name": n, "conclusion": "success"} for n in release.REQUIRED_JOBS]
                 def remote(path, *args):
                     if path.endswith("/commits/v0.2.7"):
                         return {"sha": SHA}
@@ -213,7 +213,7 @@ class ReuseTests(unittest.TestCase):
             found = re.search(r"\n  " + re.escape(name) + r":\n((?:    .*\n){1,4})", text)
             self.assertIsNotNone(found, name)
             head = found.group(1)
-            self.assertIn("needs: reuse", head, name)
+            self.assertRegex(head, r"needs: (reuse|\[reuse, changes\])\n", name)
             self.assertIn("needs.reuse.outputs.skip != 'true'", head, name)
 
 
