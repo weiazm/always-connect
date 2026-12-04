@@ -268,15 +268,6 @@ def egress_switch_test(scratch)
   check(online?, 'HTTPS is unavailable after changing the egress rule')
 end
 
-def proxy_startup_test(output)
-  Dir.mktmpdir('alwaysconnect-startup-test-') do |scratch|
-    cli('run', '--timeout', '65', '--max-offline', '25', '--',
-        RUBY, __FILE__, 'proxy-startup-child', scratch, File.dirname(output))
-  end
-  check(online?, 'Guest HTTPS is unavailable after removing the startup fixture')
-  File.write(output, JSON.generate(proxy_startup_recovered: true, https_recovered: true))
-end
-
 def hysteria_recovery_test(output)
   scratch = File.join(File.dirname(output), 'hysteria-fixture')
   Dir.mkdir(scratch, 0o700)
@@ -423,7 +414,7 @@ def load_registered_cases
 end
 
 GUARDED_FIXTURE_CASES = %w[
-  PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-12 EGR-01 EGR-02 EGR-03 EGR-07 EGR-11 EGR-15 EGR-22 DIAG-02
+  PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-07 PRX-09 PRX-12 PRX-14 EGR-01 EGR-02 EGR-03 EGR-07 EGR-11 EGR-15 EGR-22 DIAG-02
   HY-01 HY-06 IMM-01 IMM-02 IMM-03 IMM-06
   DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-15 DNS-16 DNS-18
 ].freeze
@@ -558,10 +549,6 @@ when 'proxy-toggle'
   check_proxy_toggle(ARGV.fetch(0))
 when 'egress-switch'
   check_egress_switch(ARGV.fetch(0))
-when 'proxy-startup'
-  proxy_startup_test(ARGV.fetch(0))
-when 'proxy-startup-child'
-  check_proxy_startup(*ARGV)
 when 'hysteria-recovery'
   hysteria_recovery_test(ARGV.fetch(0))
 when 'hysteria-path'

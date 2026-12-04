@@ -312,13 +312,49 @@ def relay_dns(peer, directory, hostname)
   framed_dns(peer, resolver, 'socks-tcp', down: File.exist?(File.join(directory, "dns-#{label}-down")))
 end
 
-def socks_request(peer, tls_port, directory)
+def proxy_auth_outcome(directory, transport, credentials, auth)
+  outcome = case credentials
+            when [auth.fetch('username'), auth.fetch('valid_password')] then 'accepted'
+            when [auth.fetch('username'), auth.fetch('wrong_password')] then 'wrong-password'
+            else 'other'
+            end
+  File.open(File.join(directory, 'proxy-auth-events.jsonl'), 'a') do |events|
+    events.write(JSON.generate(transport: transport, outcome: outcome) + "\n")
+  end
+  outcome == 'accepted'
+end
+
+def socks_proxy_auth(peer, methods, directory, auth)
+  unless methods.include?(2)
+    peer.write([5, 255].pack('CC'))
+    return false
+  end
+
+  peer.write([5, 2].pack('CC'))
+  version, length = read_exact(peer, 2).unpack('CC')
+  return false unless version == 1
+
+  username = read_exact(peer, length)
+  password = read_exact(peer, read_exact(peer, 1).unpack1('C'))
+  accepted = proxy_auth_outcome(directory, 'socks5', [username, password], auth)
+  peer.write([1, accepted ? 0 : 1].pack('CC'))
+  accepted
+end
+
+def socks_request(peer, tls_port, directory, auth: nil)
   return if File.exist?(File.join(directory, 'proxy-down'))
 
   version, count = read_exact(peer, 2).unpack('CC')
-  return unless version == 5 && read_exact(peer, count).bytes.include?(0)
+  return unless version == 5
 
-  peer.write([5, 0].pack('CC'))
+  methods = read_exact(peer, count).bytes
+  if auth
+    return unless socks_proxy_auth(peer, methods, directory, auth)
+  else
+    return unless methods.include?(0)
+
+    peer.write([5, 0].pack('CC'))
+  end
   version, operation, _, address_type = read_exact(peer, 4).unpack('C4')
   return unless version == 5
 
@@ -345,7 +381,14 @@ def record_proxy_request(directory, transport, host, port)
   end
 end
 
-def http_connect(peer, tls_port, directory)
+def basic_proxy_credentials(header)
+  match = /\ABasic ([A-Za-z0-9+\/=]+)\z/i.match(header.to_s)
+  match ? Base64.strict_decode64(match[1]).split(':', 2) : []
+rescue ArgumentError
+  []
+end
+
+def http_connect(peer, tls_port, directory, auth: nil)
   request = peer.gets("\n", 4096)
   target = request && /\ACONNECT ([0-9A-Za-z.-]+):([0-9]+) HTTP\/1\.[01]\r\n\z/.match(request)
   return unless target
@@ -354,13 +397,23 @@ def http_connect(peer, tls_port, directory)
   port = target[2].to_i
   return unless port == 443 && [HOST, ADDRESS, 'example.com'].include?(host)
 
+  authorization = nil
   40.times do
     header = peer.gets("\n", 4096)
     return unless header && header.end_with?("\r\n")
     if header == "\r\n"
+      if auth && !proxy_auth_outcome(directory, 'http', basic_proxy_credentials(authorization), auth)
+        peer.write("HTTP/1.1 407 Proxy Authentication Required\r\n" \
+                   "Proxy-Authenticate: Basic realm=\"VM fixture\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+      end
       record_proxy_request(directory, 'http', host, port)
       relay_origin(peer, tls_port) { peer.write("HTTP/1.1 200 Connection established\r\n\r\n") }
       return
+    end
+    if auth
+      name, value = header.split(':', 2)
+      authorization = value.strip if value && name.casecmp('Proxy-Authorization').zero?
     end
   end
 end
@@ -452,6 +505,8 @@ def run_direct_origin
 end
 
 def run_proxy_fixtures(directory)
+  auth_path = File.join(directory, 'proxy-auth.json')
+  auth = JSON.parse(File.read(auth_path)) if File.file?(auth_path)
   dns_tcp = TCPServer.new('127.0.0.1', 0)
   dns = UDPSocket.new
   dns.bind('127.0.0.1', dns_tcp.addr[1])
@@ -464,8 +519,8 @@ def run_proxy_fixtures(directory)
   workers = [start_dns(dns, resolver), serve(dns_tcp) { |peer| framed_dns(peer, resolver, 'tcp', persistent: true) },
              serve(http) { |peer| http_response(peer, directory) },
              serve_https(tls, context, directory: directory),
-             serve(proxy) { |peer| socks_request(peer, tls.addr[1], directory) },
-             serve(http_proxy) { |peer| http_connect(peer, tls.addr[1], directory) }]
+             serve(proxy) { |peer| socks_request(peer, tls.addr[1], directory, auth: auth) },
+             serve(http_proxy) { |peer| http_connect(peer, tls.addr[1], directory, auth: auth) }]
   ready = File.join(directory, 'fixture.json')
   File.write(ready + '.partial', JSON.generate(dns: dns.addr[1], proxy: proxy.addr[1],
                                                 http: http.addr[1], tls: tls.addr[1],

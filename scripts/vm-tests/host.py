@@ -687,28 +687,73 @@ def hysteria_recovery(guest, output):
     print(json.dumps(result, indent=2))
 
 
+PROXY_STARTUP_WARNING = "本机 DNS 端口 53 暂不可用"
+
+
+def proxy_startup_panel_reason(rows):
+    # Vision may put the port and reason on one line or two.
+    text = re.sub(r"\s+", "", "".join(row["text"] for row in rows))
+    return PROXY_STARTUP_WARNING if re.sub(r"\s+", "", PROXY_STARTUP_WARNING) in text else None
+
+
+def observe_proxy_startup_conflict(guest):
+    panel = lifecycle_cases._open_panel(guest)
+    try:
+        reason = await_condition(12, "The proxy panel did not report the occupied DNS port",
+                                 lambda: proxy_startup_panel_reason(panel()))
+        reply = guest.call(guest.cli, "--json", "split", "status", capture_output=True, timeout=8)
+        state = json.loads(reply.stdout).get("result", {})
+        if state.get("proxy") is not True or state.get("proxy_running") is not False:
+            raise RuntimeError("The requested only-proxy session was not stopped while the DNS port was occupied")
+        return {"proxy_requested": True, "proxy_running": False, "panel_reason": reason, "dns_fixture_answers": 1}
+    finally:
+        panel(click=True)
+
+
+def launch_proxy_startup(guest, case_dir, arguments):
+    ready = case_dir / "startup-dns-requested"
+    done = case_dir / "exit-code"
+
+    def confirms_conflict():
+        try:
+            reply = guest.call("/usr/bin/dig", "+time=1", "+tries=1", "+short", "@127.0.0.1", "vm-proxy.example", "A",
+                               capture_output=True, timeout=4)
+        except subprocess.SubprocessError:
+            return False
+        return reply.stdout.strip() == DIRECT_ORIGIN_IP
+
+    receipt = {}
+    with ExitStack() as conflict:
+        try:
+            conflict.enter_context(launch_dns_peer(guest, "com.alwaysconnect.vm-tests.conflict", "127.0.0.1", {}))
+            await_condition(10, "The conflicting guest DNS socket did not answer", confirms_conflict)
+        except (RuntimeError, subprocess.SubprocessError):
+            return "The synthetic peer did not establish the guest's loopback UDP/53 conflict"
+
+        launch_detached(guest, "case", "PRX-09/result.json", *arguments)
+        try:
+            await_condition(40, "The guest did not request only-proxy mode", lambda: ready.is_file() or done.is_file())
+            if not done.is_file():
+                receipt["occupied"] = observe_proxy_startup_conflict(guest)
+        except RuntimeError as error:
+            receipt["error"] = str(error)
+        except (ValueError, subprocess.SubprocessError):
+            receipt["error"] = "Could not observe the guest proxy startup status"
+
+    # Bootout has completed. The child only observes status and traffic from here.
+    if not done.is_file():
+        batch.write_report(case_dir / "startup-dns-released", receipt)
+    return None
+
+
 def proxy_startup(guest, output):
-    label = "com.alwaysconnect.vm-tests.conflict"
-    fault = "本机 DNS 端口 53 暂不可用"
-
-    def fault_count():
-        return guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout.count(fault)
-
-    before = fault_count()
-    with test_dns(guest) as baseline:
-        with launch_dns_peer(guest, label, "127.0.0.1", baseline):
-            launch_detached(guest, "proxy-startup", "proxy-startup.json")
-            await_condition(24, "The production service did not report the DNS port conflict",
-                            lambda: fault_count() > before)
-        (output / "startup-dns-released").touch()
-        done = output / "exit-code"
-        await_condition(100, "The only-proxy startup recovery test did not finish", done.is_file)
-        if done.read_text().strip() != "0":
-            raise RuntimeError(f"Only-proxy startup recovery failed. See {output / 'guest.log'}")
-        result = json.loads((output / "proxy-startup.json").read_text())
-        result.update(sha=source_sha(), startup_failure_observed=True)
-        (output / "proxy-startup.json").write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps(result, indent=2))
+    with test_dns(guest):
+        result = run_case(guest, output, "PRX-09")
+    result["sha"] = source_sha()
+    batch.write_report(output / "proxy-startup.json", result)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["status"] != "pass":
+        raise RuntimeError(f"PRX-09 did not pass. See {output / 'proxy-startup.json'}")
 
 
 def fallback(guest, output):
@@ -1343,10 +1388,18 @@ def run_case(guest, output, case_id, dns_control=None):
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
     network_permission = prepare_idle_checkup(guest) if case_id == "DIAG-01" else None
     with ExitStack() as cleanup:
-        if case_id in ("PRX-01", "PRX-02", "PRX-06", "IMM-01", "IMM-03", "EGR-22"):
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
-        launch_detached(guest, "case", f"{case_id}/result.json", *arguments)
+        if case_id == "PRX-09":
+            injection_error = launch_proxy_startup(guest, case_dir, arguments)
+            if injection_error:
+                path = case_dir / "result.json"
+                evidence = {"status": "inject-failed", "notes": injection_error}
+                batch.write_report(path, evidence)
+                return {**evidence, "evidence": [str(path.relative_to(WORK))]}
+        else:
+            launch_detached(guest, "case", f"{case_id}/result.json", *arguments)
         await_condition(540, f"{case_id} did not return a detached result",
                         (case_dir / "exit-code").is_file)
     status = int((case_dir / "exit-code").read_text())
@@ -1374,6 +1427,8 @@ def run_case(guest, output, case_id, dns_control=None):
         else:
             evidence["observed"]["fallback_deadline_removed"] = True
     evidence["evidence"] = [str(path.relative_to(WORK))]
+    if case_id == "PRX-09" and (case_dir / "startup-dns-released").is_file():
+        evidence["evidence"].append(str((case_dir / "startup-dns-released").relative_to(WORK)))
     if evidence["status"] == "inject-failed" and (output / "faults.jsonl").is_file():
         evidence["evidence"].append(str((output / "faults.jsonl").relative_to(WORK)))
     return evidence
@@ -1390,7 +1445,7 @@ def run_group(group, rows):
             report["cases"][case["id"]]["notes"] = "No individual batch entry"
     if not pending:
         return report
-    fault_case_ids = {"CFG-09", "FB-07", "IMM-05", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
+    fault_case_ids = {"CFG-09", "FB-07", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
 
     def on_clone(guest, output):

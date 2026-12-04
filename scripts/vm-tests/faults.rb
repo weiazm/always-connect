@@ -184,9 +184,38 @@ module VMFaults
         { count: lines.lines.count { |line| line.include?('loopback filtering restored for proxied sites') } }
       when 'fallback'
         fallback_state
+      when 'proxy-runtime'
+        proxy_runtime_state
       else
         raise Error.new('blocked', 'Unknown fault observation')
       end
+    end
+
+    def proxy_runtime_state
+      anchor = 'com.apple/301.AlwaysConnectProxy'
+      sockets = read('/usr/sbin/netstat', '-an', '-f', 'inet')
+      routes = read('/usr/sbin/netstat', '-rn', '-f', 'inet')
+      filter = read(PF, '-a', anchor, '-s', 'rules')
+      nat = read(PF, '-a', anchor, '-s', 'nat')
+      proxy_runtime_evidence(sockets, routes, filter, nat)
+    end
+
+    def proxy_runtime_evidence(sockets, routes, filter, nat)
+      loopback_dns = sockets.lines.map(&:split).select do |row|
+        row[3].to_s.match?(/\A(?:127(?:\.\d{1,3}){3}|0\.0\.0\.0|\*)\.53\z/)
+      end
+      pool = IPAddr.new('198.19.128.0/17')
+      synthetic_routes = routes.lines.map { |line| line.split.first.to_s }.select do |destination|
+        next false unless destination.match?(/\A198\.19\.\d{1,3}(?:\.\d{1,3})?(?:\/\d{1,2})?\z/)
+
+        address, prefix = destination.split('/', 2)
+        address += '.0' if address.count('.') == 2
+        (prefix.nil? || prefix.to_i >= 17) && pool.include?(IPAddr.new(address))
+      end
+      { dns_tcp: loopback_dns.count { |row| row[0] == 'tcp4' && row[5] == 'LISTEN' },
+        dns_udp: loopback_dns.count { |row| row[0] == 'udp4' },
+        filter_rules: filter.lines.count { |line| !line.strip.empty? },
+        nat_rules: nat.lines.count { |line| !line.strip.empty? }, synthetic_routes: synthetic_routes }
     end
 
     def fallback_state

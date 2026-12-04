@@ -338,21 +338,6 @@ def check_proxy_toggle(scratch)
   end
 end
 
-def check_proxy_startup(scratch, control)
-  with_proxy_fixture(scratch) do
-    cli('split', 'proxy', 'on')
-    wait_until(25, 'The conflicting DNS socket was not released') do
-      File.file?(File.join(control, 'startup-dns-released'))
-    end
-    check(!proxy_running?, 'Only-proxy mode started with an occupied DNS port')
-    cli('split', 'proxy', 'off')
-    cli('split', 'proxy', 'on')
-    wait_until(12, 'Only-proxy mode did not recover when the DNS port was released') { proxy_running? }
-    body, _, status = proxy_curl(scratch)
-    check(status.success? && body.strip == PROXY_ORIGIN, 'HTTPS did not recover after proxy startup')
-  end
-end
-
 def check_egress_switch(scratch)
   with_proxy_fixture(scratch, sites: [PROXY_RULE, 'full:example.com']) do
     cli('split', 'proxy', 'on')
