@@ -1517,6 +1517,8 @@ def main():
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
     parser.add_argument("--groups", nargs="+")
     parser.add_argument("--slots", choices=(1, 2), type=int, default=2)
+    parser.add_argument("--case", choices=(batch.DIAGNOSTIC_CASE,),
+                        help="batch only: retest the idle checkup on a single guest")
     parser.add_argument("--reuse-app", action="store_true",
                         help="stage only: reuse a signed archive if the App build inputs are unchanged")
     parser.add_argument("--report", type=Path)
@@ -1524,13 +1526,17 @@ def main():
     args = parser.parse_args()
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
+    if args.case:
+        if args.action not in ("batch", "_guarded-batch") or args.groups not in (None, ["smoke"]):
+            parser.error("--case only applies to the idle checkup batch")
+        args.slots = 1
     os.umask(0o077)
     WORK.mkdir(parents=True, exist_ok=True)
     host = sys.modules[__name__]
     if args.action == "_guarded-batch":
         if args.report is None or args.report.parent != WORK:
             parser.error("A private worker report inside the VM test directory is required")
-        return batch.worker(host, args.groups, args.slots, args.report, run_group)
+        return batch.worker(host, args.groups, args.slots, args.report, run_group, case_id=args.case)
     if args.action == "_guarded-legacy":
         dispatch_legacy(args.legacy)
         return 0
@@ -1546,7 +1552,7 @@ def main():
                 stage_inputs(args.reuse_app)
             return 0
         if args.action == "batch":
-            return batch.launch(host, args.groups, args.slots)
+            return batch.launch(host, args.groups, args.slots, case_id=args.case)
         if args.action.startswith("clone-"):
             return batch.launch(host, ["smoke"], 1, legacy=args.action)
         # These legacy commands connect to a dedicated guest without starting it.

@@ -22,6 +22,7 @@ APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
 RUN_OPTION = "--require-host-network-restore"
 BATCH_TIMEOUT = "21600"
 MIN_DISK_GIB = 60
+DIAGNOSTIC_CASE = "DIAG-01"
 LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "protection")
 
 
@@ -88,7 +89,7 @@ def host_snapshot(host):
     }
 
 
-def preflight(host, report):
+def preflight(host, report, case_id=None):
     baseline = host_snapshot(host)
     report["host_baseline"] = baseline
     if baseline["matches_bundle"] is not True:
@@ -99,8 +100,18 @@ def preflight(host, report):
         raise RuntimeError("A shared bridge or a running VM is already present")
     if not any(vm["name"] == host.BASE for vm in baseline["store"]):
         raise RuntimeError("The dedicated VM baseline is missing")
-    if baseline["available_gib"] < MIN_DISK_GIB or not 200 <= baseline["https_status"] < 400:
-        raise RuntimeError(f"HOST-01 needs {MIN_DISK_GIB} GiB free and HTTP 2xx/3xx; "
+    minimum = MIN_DISK_GIB
+    if case_id == DIAGNOSTIC_CASE:
+        image = host.WORK / "store" / "vms" / host.BASE / "disk.img"
+        allocated = image.stat().st_blocks * 512
+        if not allocated:
+            raise RuntimeError("The baseline guest disk has no allocated blocks")
+        # A single idle check can reserve a private rewrite of the base's
+        # allocated blocks. This run never enters the disk-fill group.
+        minimum = (allocated + (1 << 30) - 1) // (1 << 30)
+        baseline["diagnostic_clone_budget_gib"] = minimum
+    if baseline["available_gib"] < minimum or not 200 <= baseline["https_status"] < 400:
+        raise RuntimeError(f"Preflight needs {minimum} GiB free and HTTP 2xx/3xx; "
                            f"found {baseline['available_gib']} GiB free and HTTP {baseline['https_status']}")
     obsolete = [vm["name"] for vm in baseline["store"] if vm["name"].startswith("alwaysconnect-test-")]
     for name in obsolete:
@@ -213,24 +224,30 @@ def probe_host_proxy(host):
     return None
 
 
-def launch(host, requested, slots, legacy=None):
+def launch(host, requested, slots, legacy=None, case_id=None):
     data = catalogue(host.REPO)
-    groups = ordered_groups(data, requested)
+    groups = ["smoke"] if case_id else ordered_groups(data, requested)
     selected = {"host-batch", *groups}
     report = {
         "sha": host.source_sha(), "guest_macos": None, "started_at": now(),
-        "groups": groups, "slots": slots,
+        "groups": groups, "slots": slots, "diagnostic_case": case_id,
         "cases": {case["id"]: {"group": case["group"], "status": "not-run",
                                 "priority": case["priority"], "attempts": []}
-                  for case in data["case"] if case["group"] in selected},
+                  for case in data["case"] if case["group"] in selected
+                  and (case_id is None or case["group"] == "host-batch" or case["id"] == case_id)},
     }
-    report_path = host.WORK / f"acceptance-{uuid.uuid4().hex[:10]}.json"
+    kind = "diagnostic" if case_id else "acceptance"
+    report_path = host.WORK / f"{kind}-{uuid.uuid4().hex[:10]}.json"
     log = report_path.with_suffix(".log")
     worker_report = report_path.with_suffix(".worker.json")
     result = 1
     try:
-        preflight(host, report)
-        record(report, "HOST-01", "pass", evidence=["host_baseline"])
+        preflight(host, report, case_id)
+        if report["host_baseline"]["available_gib"] < MIN_DISK_GIB:
+            record(report, "HOST-01", "blocked", evidence=["host_baseline"],
+                   notes="Space is sufficient for one idle check; full acceptance needs 60 GiB")
+        else:
+            record(report, "HOST-01", "pass", evidence=["host_baseline"])
         guest_guard = subprocess.run(("/usr/bin/ruby", host.REPO / "scripts/vm-tests/guest.rb", "identity"),
                                      text=True, capture_output=True, timeout=8)
         refused = guest_guard.returncode == 2 and "dedicated virtual machine" in guest_guard.stderr
@@ -242,6 +259,8 @@ def launch(host, requested, slots, legacy=None):
             args = ("_guarded-legacy", "--legacy", legacy)
         else:
             args = ("_guarded-batch", "--slots", str(slots), "--report", str(worker_report), "--groups", *groups)
+            if case_id:
+                args += ("--case", case_id)
         result = run_guarded(host, args, log)
         if worker_report.exists():
             worker = json.loads(worker_report.read_text())
@@ -312,6 +331,9 @@ def launch(host, requested, slots, legacy=None):
         local_only = getpass.getuser() not in json.dumps(report, ensure_ascii=False)
         record(report, "HOST-08", "pass" if clean and local_only else "fail",
                observed={"git_clean": clean, "report_has_no_host_username": local_only})
+        if case_id:
+            checks = (case_id, "HOST-02", "HOST-03", "HOST-04", "HOST-05", "HOST-08")
+            return result or int(any(report["cases"][key]["status"] != "pass" for key in checks))
         if not legacy and any(case["status"] != "pass" for case in report["cases"].values()
                               if case["priority"] == "P0" or case["group"] == "host-batch"):
             result = result or 1
@@ -327,11 +349,12 @@ def launch(host, requested, slots, legacy=None):
         print(f"VM batch report: {report_path.name}", flush=True)
 
 
-def worker(host, requested, slots, path, run_group):
+def worker(host, requested, slots, path, run_group, case_id=None):
     require_guard_parent()
     data = catalogue(host.REPO)
     groups = ordered_groups(data, requested)
-    rows = {name: [case for case in data["case"] if case["group"] == name] for name in groups}
+    rows = {name: [case for case in data["case"] if case["group"] == name
+                   and (case_id is None or case["id"] == case_id)] for name in groups}
     report = {"guest_macos": None, "vm_counts": [], "cases": {}, "queued": []}
     stop = Event()
 
@@ -358,6 +381,8 @@ def worker(host, requested, slots, path, run_group):
         collect(with_slot(1, "smoke"))
         if any(case["status"] != "pass" for case in report["cases"].values()):
             return 1
+        if case_id:
+            return 0
         queued = [group for group in groups if group not in ("smoke", "service-security")]
         report["queued"] = queued[slots:]
         with ThreadPoolExecutor(max_workers=slots) as pool:
