@@ -1628,13 +1628,13 @@ def run_group(group, rows):
                     item["status"] = ("flaky" if evidence["status"] == "pass" and len(item["attempts"]) > 1
                                       else evidence["status"])
                 if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
-                    if group == "fallback":
+                    if group != "smoke":
                         deferred.extend(pending[index + 1:])
                     break
 
-    # A retired fallback clone can consume one attempt for only its failed
-    # case. Keep the two-attempt cap per case and carry forward unstarted cases.
-    for _ in range(2 * len(pending) if group == "fallback" else 2):
+    # A retired clone may have run a single case. Start the unattempted
+    # cases on a fresh clone, with at most two attempts per individual case.
+    for _ in range(2 if group == "smoke" else 2 * len(pending)):
         if not pending:
             break
         try:
