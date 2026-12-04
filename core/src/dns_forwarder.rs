@@ -114,27 +114,44 @@ pub fn is_truncated(m: &[u8]) -> bool {
 /// Minimum spacing of system DNS refreshes after lookups recover (§94.7).
 const RECOVERY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Whether an answer follows an unanswered query, so the system's cached
-/// failure should be refreshed (§94.7).
+/// Upstream DNS path for recovery tracking (§94.11). Tracking per path avoids
+/// a healthy direct lookup clearing a tunnel or proxy DNS failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RecoveryPath {
+    Local = 1 << 0,
+    Tunnel = 1 << 1,
+    Proxy = 1 << 2,
+}
+
+/// Tracks upstream A-record failures per route so the first valid answer on
+/// that route refreshes the system DNS cache once (§94.7, §94.11).
 #[derive(Default)]
 struct RecoveryFlush {
-    unanswered: bool,
+    failed: u8,
     last: Option<Instant>,
 }
 
 impl RecoveryFlush {
-    fn on_outcome(&mut self, answered: bool, now: Instant) -> bool {
-        if !answered {
-            self.unanswered = true;
+    fn on_outcome(&mut self, path: RecoveryPath, succeeded: bool, now: Instant) -> bool {
+        let bit = path as u8;
+        if !succeeded {
+            self.failed |= bit;
             return false;
         }
-        if !self.unanswered || self.last.is_some_and(|at| now.duration_since(at) < RECOVERY_FLUSH_INTERVAL) {
+        if self.failed & bit == 0
+            || self.last.is_some_and(|at| now.duration_since(at) < RECOVERY_FLUSH_INTERVAL)
+        {
             return false;
         }
-        self.unanswered = false;
+        self.failed &= !bit;
         self.last = Some(now);
         true
     }
+}
+
+fn answer_succeeded(answer: Option<&[u8]>) -> bool {
+    answer.is_some_and(|reply| reply.len() >= 4 && matches!(reply[3] & 0x0f, 0 | 3))
 }
 
 /// The query turned into a NOERROR answer with no records.
@@ -931,12 +948,6 @@ fn answer_ttl(answer: &[u8]) -> Option<u32> {
     Some(ttl)
 }
 
-fn lookup_failed(query: &[u8]) -> Option<Vec<u8>> {
-    let mut answer = empty_answer(query)?;
-    answer[3] |= 2; // SERVFAIL, with the matching DNS question.
-    Some(answer)
-}
-
 fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
     let Some(reply) = reply else { return true };
     reply[3] & 0x0f == 3 || (question(query).is_some_and(|q| q.qtype == TYPE_A)
@@ -1432,18 +1443,16 @@ impl Inner {
     }
 
     fn resolve_in_session(&self, query: &[u8], session: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<u8>> {
-        let answer = self.resolve_with(query, session, false);
-        self.note_outcome(answer.is_some());
-        answer
+        self.resolve_with(query, session, false)
     }
 
-    /// An unanswered query may leave a negative entry in the system cache
-    /// for minutes, after this forwarder answers again (2026-12-04: a
-    /// protected name kept failing after its DNS had recovered). The first
-    /// answer after a failure asks for one system DNS refresh, at most
-    /// every 30 seconds, whatever made the earlier query fail (§94.7).
-    fn note_outcome(&self, answered: bool) {
-        if self.recovery.lock().unwrap().on_outcome(answered, Instant::now()) {
+    /// A failed upstream A lookup may leave a negative entry in the system
+    /// cache after this forwarder answers again (§94.7, §94.11). Only real
+    /// upstream A outcomes are tracked, per path, so synthetic AAAA/proxy
+    /// replies, background PTR timeouts, and stale-epoch drops neither mask
+    /// failures nor trigger idle 30-second cache flushes.
+    fn note_outcome(&self, path: RecoveryPath, succeeded: bool) {
+        if self.recovery.lock().unwrap().on_outcome(path, succeeded, Instant::now()) {
             crate::reroute::request(crate::reroute::DNS_RECOVERED);
         }
     }
@@ -1505,6 +1514,7 @@ impl Inner {
                         FallbackTarget::RouteDefault => {
                             let ttl = crate::split_proxy::ANSWER_TTL;
                             let fake = proxy.answer_with_dns(&clean_name, &policy, None, ttl)?;
+                            self.note_outcome(RecoveryPath::Proxy, true);
                             return a_answer(query, &[fake], ttl);
                         }
                         FallbackTarget::Tunnel => reply = company_reply().or(reply),
@@ -1514,8 +1524,10 @@ impl Inner {
                 if !self.current(epoch, session) { return None; }
                 let Some(reply) = reply else {
                     self.record_dns_failure(epoch, &q.name, "代理 DNS 未返回有效应答");
-                    return lookup_failed(query);
+                    self.note_outcome(RecoveryPath::Proxy, false);
+                    return None;
                 };
+                self.note_outcome(RecoveryPath::Proxy, answer_succeeded(Some(&reply)));
                 if reply[3] & 0x0f != 0 { return Some(reply); }
                 let Some(ip) = answer_addresses(&reply, query)?.into_iter().find(|ip| {
                     crate::direct_routes::ordinary_unicast(*ip) && !crate::split_proxy::is_fake(*ip)
@@ -1563,6 +1575,7 @@ impl Inner {
             // after a drop, or while an interface change is being confirmed.
             if q.qtype == TYPE_A && ((custom.is_none() && up.tunnel.is_empty()) || tunnel_binding.is_none()) {
                 self.record_dns_failure(epoch, &q.name, "VPN DNS 尚未就绪");
+                if !skip_proxy { self.note_outcome(RecoveryPath::Tunnel, false); }
                 return None;
             }
             (&up.tunnel, Some(tunnel_binding.as_ref()?))
@@ -1603,9 +1616,16 @@ impl Inner {
             original()
         };
         drop(slot);
+        if !self.current(epoch, session) {
+            return None;
+        }
+        let path = if uses_local_dns { RecoveryPath::Local } else { RecoveryPath::Tunnel };
         if custom.is_some() && answer.is_none() {
-            self.record_dns_failure(epoch, &q.name, "自定义 DNS 未返回有效应答");
-            return lookup_failed(query);
+            if q.qtype == TYPE_A {
+                self.record_dns_failure(epoch, &q.name, "自定义 DNS 未返回有效应答");
+                if !skip_proxy { self.note_outcome(path, false); }
+            }
+            return None;
         }
         if !uses_local_dns && q.qtype == TYPE_A {
             let reason = match answer.as_ref().map(|a| a[3] & 0x0f) {
@@ -1616,6 +1636,9 @@ impl Inner {
                 _ => None,
             };
             if let Some(reason) = reason { self.record_dns_failure(epoch, &q.name, reason); }
+        }
+        if q.qtype == TYPE_A && !skip_proxy {
+            self.note_outcome(path, answer_succeeded(answer.as_deref()));
         }
         let answer = answer?;
         let mut addresses = if q.qtype == TYPE_A && answer[3] & 0x0f == 0 {
@@ -2195,14 +2218,184 @@ mod tests {
     fn the_first_answer_after_a_failure_refreshes_the_system_cache_once() {
         let start = Instant::now();
         let mut flush = RecoveryFlush::default();
-        assert!(!flush.on_outcome(true, start), "no failure, nothing to refresh");
-        assert!(!flush.on_outcome(false, start));
-        assert!(flush.on_outcome(true, start), "first answer after a failure");
-        assert!(!flush.on_outcome(true, start), "only once");
-        assert!(!flush.on_outcome(false, start + Duration::from_secs(5)));
-        assert!(!flush.on_outcome(true, start + Duration::from_secs(10)), "spaced by 30 seconds");
-        assert!(flush.on_outcome(true, start + Duration::from_secs(31)), "the earlier failure still counts");
-        assert!(!flush.on_outcome(true, start + Duration::from_secs(70)));
+        assert!(!flush.on_outcome(RecoveryPath::Tunnel, true, start), "no failure, nothing to refresh");
+        assert!(!flush.on_outcome(RecoveryPath::Tunnel, false, start));
+        assert!(!flush.on_outcome(RecoveryPath::Local, true, start), "another path succeeding must not clear tunnel failure");
+        assert!(flush.on_outcome(RecoveryPath::Tunnel, true, start), "first answer after a failure");
+        assert!(!flush.on_outcome(RecoveryPath::Tunnel, true, start), "only once");
+        assert!(!flush.on_outcome(RecoveryPath::Tunnel, false, start + Duration::from_secs(5)));
+        assert!(!flush.on_outcome(RecoveryPath::Tunnel, true, start + Duration::from_secs(10)), "spaced by 30 seconds");
+        assert!(flush.on_outcome(RecoveryPath::Tunnel, true, start + Duration::from_secs(31)), "the earlier failure still counts");
+        assert!(!flush.on_outcome(RecoveryPath::Tunnel, true, start + Duration::from_secs(70)));
+    }
+
+    #[test]
+    fn custom_dns_failure_and_epoch_change_return_no_answer_instead_of_servfail() {
+        // 1. Tunnel custom DoH failing in the current epoch returns None (never
+        //    a synthesized SERVFAIL that mDNSResponder negatively caches),
+        //    records the failure notice, and marks RecoveryPath::Tunnel failed.
+        let bootstrap = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bootstrap_port = bootstrap.local_addr().unwrap().port();
+        let bootstrap_worker = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = bootstrap.recv_from(&mut buf) {
+                let mut nx = empty_answer(&buf[..n]).unwrap();
+                nx[3] |= 3; // NXDOMAIN on DoH host bootstrap -> fast custom DNS failure
+                let _ = bootstrap.send_to(&nx, peer);
+            }
+        });
+        let fwd = Forwarder::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            bootstrap_port,
+            Duration::from_millis(200),
+            vec![r#"tunneldns:{"dns":{"primary":"https://doh.example/dns-query","doh":true}}"#.into()],
+            Upstreams {
+                tunnel: vec!["127.0.0.1".into()],
+                local: vec![],
+                physical_if: None,
+                tunnel_if: Some(loopback_interface().into()),
+            },
+            None,
+        );
+        assert!(fwd.inner().resolve(&query("api.example", TYPE_A, 10)).is_none(),
+            "custom DNS failure must not synthesize SERVFAIL");
+        bootstrap_worker.join().unwrap();
+        assert!(fwd.inner().recent_dns_notice().unwrap().contains("自定义 DNS 未返回有效应答"));
+        assert_ne!(fwd.inner().recovery.lock().unwrap().failed & (RecoveryPath::Tunnel as u8), 0);
+
+        // 2. An in-flight custom DNS query crossing an epoch change returns None
+        //    and does not record a failure or touch RecoveryFlush.
+        let hold = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let hold_port = hold.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hold_worker = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, peer) = hold.recv_from(&mut buf).unwrap();
+            seen_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            let mut nx = empty_answer(&buf[..n]).unwrap();
+            nx[3] |= 3;
+            let _ = hold.send_to(&nx, peer);
+        });
+        let stale_fwd = Forwarder::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            hold_port,
+            Duration::from_millis(500),
+            vec![r#"tunneldns:{"dns":{"primary":"https://doh.example/dns-query","doh":true}}"#.into()],
+            Upstreams {
+                tunnel: vec!["127.0.0.1".into()],
+                local: vec![],
+                physical_if: None,
+                tunnel_if: Some(loopback_interface().into()),
+            },
+            None,
+        );
+        let inner = stale_fwd.inner().clone();
+        let pending = std::thread::spawn(move || inner.resolve(&query("api.example", TYPE_A, 11)));
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stale_fwd.set_upstreams(Upstreams {
+            tunnel: vec!["127.0.0.1".into()],
+            local: vec![],
+            physical_if: None,
+            tunnel_if: Some(loopback_interface().into()),
+        });
+        release_tx.send(()).unwrap();
+        assert!(pending.join().unwrap().is_none(), "stale custom DNS query must return None");
+        hold_worker.join().unwrap();
+        assert!(stale_fwd.inner().recent_dns_notice().is_none(), "stale query must not record a notice");
+        assert_eq!(stale_fwd.inner().recovery.lock().unwrap().failed, 0, "stale query must not arm recovery");
+
+        // 3. Proxy custom DNS failure also returns None and marks RecoveryPath::Proxy.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let proxy_worker = std::thread::spawn(move || {
+            let _ = proxy.accept(); // drop immediately -> fast connection failure
+        });
+        let routing = crate::split_proxy::Routing::new(crate::split_proxy::Table::parse(&[
+            format!("proxy:0 socks5 127.0.0.1 {proxy_port}"),
+            r#"proxydns:0 {"primary":"203.0.113.53"}"#.into(),
+            "via:0:full:proxied.example".into(),
+        ]));
+        let proxy_fwd = Forwarder::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            53,
+            Duration::from_millis(200),
+            vec![],
+            Upstreams {
+                tunnel: vec![],
+                local: vec![],
+                physical_if: None,
+                tunnel_if: Some(loopback_interface().into()),
+            },
+            None,
+        );
+        proxy_fwd.set_proxy(Some(routing));
+        assert!(proxy_fwd.inner().resolve(&query("proxied.example", TYPE_A, 12)).is_none(),
+            "proxy custom DNS failure must not synthesize SERVFAIL");
+        proxy_worker.join().unwrap();
+        assert!(proxy_fwd.inner().recent_dns_notice().unwrap().contains("代理 DNS 未返回有效应答"));
+        assert_ne!(proxy_fwd.inner().recovery.lock().unwrap().failed & (RecoveryPath::Proxy as u8), 0);
+    }
+
+    #[test]
+    fn recovery_flush_ignores_ptr_aaaa_and_counts_upstream_servfail_as_failure() {
+        let (local_port, _) = fake_udp([192, 0, 2, 10], false);
+        let tunnel = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tunnel_port = tunnel.local_addr().unwrap().port();
+        let tunnel_worker = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            // 1. PTR query: intentionally ignored (timeout -> unanswered)
+            let _ = tunnel.recv_from(&mut buf);
+            // 2. First A query: upstream returns SERVFAIL (rcode = 2)
+            let (n, peer) = tunnel.recv_from(&mut buf).unwrap();
+            let mut servfail = empty_answer(&buf[..n]).unwrap();
+            servfail[3] |= 2;
+            let _ = tunnel.send_to(&servfail, peer);
+            // 3. Second A query: upstream recovers with NOERROR + A record
+            let (n, peer) = tunnel.recv_from(&mut buf).unwrap();
+            let _ = tunnel.send_to(&answer(&buf[..n], [198, 51, 100, 20], false), peer);
+        });
+        let fwd = Forwarder::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            53,
+            Duration::from_millis(120),
+            vec!["direct.example".into()],
+            Upstreams {
+                tunnel: vec![format!("127.0.0.1:{tunnel_port}")],
+                local: vec![format!("127.0.0.1:{local_port}")],
+                physical_if: None,
+                tunnel_if: Some(loopback_interface().into()),
+            },
+            None,
+        );
+        // Unanswered PTR must not arm RecoveryFlush.
+        const TYPE_PTR: u16 = 12;
+        assert!(fwd.inner().resolve(&query("1.0.0.127.in-addr.arpa", TYPE_PTR, 20)).is_none());
+        assert_eq!(fwd.inner().recovery.lock().unwrap().failed, 0, "PTR timeout must not arm recovery");
+
+        // Upstream SERVFAIL on TYPE_A must arm RecoveryPath::Tunnel (not count as answered).
+        let sf = fwd.inner().resolve(&query("vpn.example", TYPE_A, 21)).unwrap();
+        assert_eq!(sf[3] & 0x0f, 2);
+        assert_eq!(fwd.inner().recovery.lock().unwrap().failed, RecoveryPath::Tunnel as u8);
+        assert!(fwd.inner().recovery.lock().unwrap().last.is_none());
+
+        // Synthetic AAAA reply must not clear the tunnel failure or spend the cooldown.
+        assert!(fwd.inner().resolve(&query("vpn.example", TYPE_AAAA, 22)).is_some());
+        assert_eq!(fwd.inner().recovery.lock().unwrap().failed, RecoveryPath::Tunnel as u8);
+        assert!(fwd.inner().recovery.lock().unwrap().last.is_none());
+
+        // A healthy direct lookup on the local path must not clear the tunnel failure.
+        assert!(fwd.inner().resolve(&query("direct.example", TYPE_A, 23)).is_some());
+        assert_eq!(fwd.inner().recovery.lock().unwrap().failed, RecoveryPath::Tunnel as u8);
+        assert!(fwd.inner().recovery.lock().unwrap().last.is_none());
+
+        // The first valid tunnel A reply clears the failure and triggers the recovery flush.
+        let ok = fwd.inner().resolve(&query("vpn.example", TYPE_A, 24)).unwrap();
+        assert_eq!(ipv4_answers(&ok), vec![Ipv4Addr::new(198, 51, 100, 20)]);
+        assert_eq!(fwd.inner().recovery.lock().unwrap().failed, 0);
+        assert!(fwd.inner().recovery.lock().unwrap().last.is_some());
+        tunnel_worker.join().unwrap();
     }
 
     #[test]
