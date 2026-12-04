@@ -19,7 +19,11 @@ let lines = (request.results ?? []).compactMap { observation -> Line? in
     guard let candidate = observation.topCandidates(1).first else { return nil }
     let text = candidate.string
     if let label {
-        guard let range = text.range(of: label) ?? text.range(of: label.replacingOccurrences(of: "…", with: "...")),
+        let range = text.range(of: label)
+            ?? text.range(of: label.replacingOccurrences(of: "…", with: "..."))
+            ?? text.range(of: label.replacingOccurrences(of: "…", with: "⋯"))
+            ?? text.range(of: label.replacingOccurrences(of: "…", with: "."))
+        guard let range,
               let bounds = try? candidate.boundingBox(for: range) else { return nil }
         return Line(text: label, x: bounds.boundingBox.midX, y: 1 - bounds.boundingBox.midY)
     }

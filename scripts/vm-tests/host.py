@@ -215,7 +215,16 @@ class Guest:
             if not matches(text) or not field:
                 return False
             screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
-            screen.macro(password() + "<enter>")
+            time.sleep(0.15)
+            screen.macro(password())
+            confirm = next((row for row in rows
+                            if row["text"].strip().casefold() in {"ok", "好", "update settings"}
+                            and 0.40 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
+            if confirm is not None:
+                screen.click(round(confirm["x"] * screen.width), round(confirm["y"] * screen.height))
+            else:
+                screen.macro("<enter>")
+            time.sleep(0.4)
             return True
 
     def approve_fixture_vault(self):
@@ -418,12 +427,12 @@ def launch_dns_peer(guest, label, address, baseline):
 
 
 @contextmanager
-def test_dns(guest, *, independent_fallback=False):
+def test_dns(guest, *, product_probe=False):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
     address = str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
     hosts = [GUEST_PROBE_HOST]
-    if independent_fallback:
+    if product_probe:
         hosts.append(FALLBACK_PROBE_HOST)
     baseline = {}
     for host in hosts:
@@ -606,7 +615,7 @@ def proxy_startup(guest, output):
 
 
 def fallback(guest, output):
-    with test_dns(guest, independent_fallback=True):
+    with test_dns(guest, product_probe=True):
         fallback_with_dns(guest, output)
 
 
@@ -770,7 +779,7 @@ def uninstall_test(guest, output):
 
 
 def recover_test(guest, output):
-    with test_dns(guest):
+    with test_dns(guest, product_probe=True):
         job = "system/com.alwaysconnect.app.helper"
 
         def service_pid():
@@ -808,11 +817,16 @@ def recover_test(guest, output):
                         (output / "recover-restart-verified").is_file)
 
         guest.approve_app_authorization("recover")
-        status = app_state()
-        if status["connection"]["state"] != "disconnected" or status["drop_protection"]["holding"]:
-            raise RuntimeError("Recover did not bring the guest back to its direct network")
-        if status["split"]["proxy_running"] or status["egress"]["active"] or setting("local.egress_enabled"):
-            raise RuntimeError("Recover did not pause the persisted exit-protection setting and active proxy")
+        if setting("local.egress_enabled"):
+            raise RuntimeError("Recover did not save exit protection as paused")
+
+        def recovered():
+            status = app_state()
+            return (status["connection"]["state"] == "disconnected" and not status["drop_protection"]["holding"]
+                    and not status["split"]["proxy_running"] and not status["egress"]["active"])
+
+        await_condition(12, "Recover did not bring the guest back to direct networking with protection paused",
+                        recovered)
         (output / "recover-observed").touch()
         done = output / "exit-code"
         await_condition(50, "The protected fixture did not recover after being re-enabled", done.is_file)
@@ -924,13 +938,16 @@ def ui_test(guest, output):
         screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
         await_condition(15, "The shared configuration preview did not open",
                         lambda: find_label(screen, "导入配置"))
-        click_label(screen, "导入")
-        await_condition(10, "The import did not present its undo action", lambda: find_label(screen, "撤销"))
+        cancel = await_condition(9, "The configuration preview did not show its Cancel button",
+                                 lambda: find_label(screen, "取消", joined=True))
+        click_label(screen, "导入", joined=True, row_y=cancel["y"])
+        await_condition(10, "The import did not present its undo action",
+                        lambda: find_label(screen, "撤销", joined=True))
         if config("get", "tunnel_dns")["value"] != before:
             raise RuntimeError("The settings preview replaced the existing DNS by default")
         if file_rule not in direct_rules():
             raise RuntimeError("The settings preview did not apply the selected direct rule")
-        click_label(screen, "撤销")
+        click_label(screen, "撤销", joined=True)
         await_condition(12, "Undo did not restore the original direct rules",
                         lambda: direct_rules() == original_rules)
 
@@ -940,13 +957,16 @@ def ui_test(guest, output):
         private_rule = "full:vm-diagnostic-marker.example"
         config("set", "split.direct.rules", json.dumps([private_rule]))
         with ExitStack() as console_sessions:
-            def screen_text(screen, label=None):
+            def refresh_screen(screen):
                 # AppKit modal transitions can stall a VNC framebuffer stream.
                 # Reattach before inspecting each new UI state.
                 screen.connection.close()
                 connection, console_password = guest.console()
                 connection.settimeout(4)
                 screen.connect(console_sessions.enter_context(connection), console_password)
+
+            def screen_text(screen, label=None):
+                refresh_screen(screen)
                 return screen.text(str(OCR), label)
 
             screen_connection, secret = guest.console()
@@ -1004,6 +1024,7 @@ def ui_test(guest, output):
                 share_preview(screen)
             except Exception:
                 with suppress(OSError):
+                    refresh_screen(screen)
                     (output / "ui-failure.png").write_bytes(screen.screenshot())
                 raise
     result = {"sha": source_sha(), "panel_export": True, "settings_checkup_export": True,
