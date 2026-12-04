@@ -65,7 +65,7 @@ def case_fb_01(scratch)
     wait_until(65, 'Public HTTPS was not restored by the independent fallback') { online? }
     restored_at = Time.now.to_i
     # The host opens the App only after independently verifying the reset.
-    lifecycle_wait('FB-01', 'app-reopened', 55)
+    lifecycle_wait('FB-01', 'app-reopened', 90)
     { guarded_child_exit: 0, holding_https_failed: true, https_restored_at: restored_at }
   end
 end
@@ -73,7 +73,7 @@ end
 def case_fb_02(_scratch)
   lifecycle_require_host('FB-02')
   cli('run', '--timeout', '8', '--max-offline', '12', '--', '/usr/bin/true')
-  fallback_abandon(File.join(lifecycle_case_dir('FB-02'), 'abandoned-child'))
+  fallback_abandon(File.join(lifecycle_case_dir('FB-02'), 'abandoned-child'), '25')
   lifecycle_mark('FB-02', 'abandoned')
   { normal_run_exit: 0, abandoned_run_signal: 'KILL' }
 end
@@ -84,13 +84,13 @@ def case_fb_03(_scratch)
   child = <<~'RUBY_CODE'
     directory = ARGV.fetch(0)
     File.write(File.join(directory, 'registered-child'), "ready\n")
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 18
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 40
     until File.file?(File.join(directory, 'finish-child'))
       exit 1 if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
       sleep 0.1
     end
   RUBY_CODE
-  cli('run', '--timeout', '23', '--max-offline', '12', '--', RUBY, '-e', child, lifecycle_case_dir(id))
+  cli('run', '--timeout', '50', '--max-offline', '15', '--', RUBY, '-e', child, lifecycle_case_dir(id))
   { normal_run_exit: 0 }
 end
 

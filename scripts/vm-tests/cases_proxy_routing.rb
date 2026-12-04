@@ -28,9 +28,15 @@ end
 
 def case_prx_03(scratch)
   vm_case_proxy_fixture(scratch) do |fixture|
-    %w[socks5 http].to_h do |transport|
-      vm_proxy_routing_configure(scratch, fixture, transport)
-      vm_proxy_on
+    { 'socks5' => 'proxy', 'http' => 'http_proxy' }.to_h do |transport, listener|
+      vm_proxy_settings(scratch) do |settings|
+        route = settings.fetch('proxyRoutes').fetch(0)
+        route['kind'] = transport
+        route['port'] = fixture.fetch(listener)
+        # Applying the snapshot avoids the switch's separate health CONNECT.
+        settings['proxiesPaused'] = false
+      end
+      wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
       observed = vm_proxy_routing_visit(scratch, transport)
       vm_proxy_off
       [transport, observed]

@@ -196,13 +196,18 @@ def vm_hysteria_server(scratch, port, fixture, udp_port: nil, setup_status: 'blo
   check(File.file?(certificate) && File.file?(key), 'The staged guest fixture TLS files are missing')
   config = File.join(scratch, 'hysteria-case.json')
   permitted = ["direct(suffix:#{HYSTERIA_TARGET}, tcp/#{fixture.fetch('tls')}, 127.0.0.1)"]
-  permitted << "direct(suffix:#{HYSTERIA_TARGET}, udp/#{udp_port}, 127.0.0.1)" if udp_port
-  File.open(config, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
-    file.write(JSON.generate(listen: "127.0.0.1:#{port}", tls: { cert: certificate, key: key },
-                             auth: { type: 'password', password: 'vm-fixture-auth' },
-                             resolver: { type: 'udp', udp: { addr: "127.0.0.1:#{fixture.fetch('dns')}", timeout: '2s' } },
-                             acl: { inline: permitted + ['reject(all)'] }))
+  settings = { listen: "127.0.0.1:#{port}", tls: { cert: certificate, key: key },
+               auth: { type: 'password', password: 'vm-fixture-auth' },
+               resolver: { type: 'udp', udp: { addr: "127.0.0.1:#{fixture.fetch('dns')}", timeout: '2s' } } }
+  if udp_port
+    # Hysteria 2.14's direct UDP write resolves the original name again
+    # through system DNS. Map this one target in the loopback SOCKS5 fixture.
+    permitted << "fixture_udp(suffix:#{HYSTERIA_TARGET}, udp/#{udp_port})"
+    settings[:outbounds] = [{ name: 'fixture_udp', type: 'socks5',
+                              socks5: { addr: "127.0.0.1:#{fixture.fetch('proxy')}" } }]
   end
+  settings[:acl] = { inline: permitted + ['reject(all)'] }
+  File.open(config, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.write(JSON.generate(settings)) }
   log = File.join(scratch, 'hysteria-case.log')
   binary = File.join(APP, 'Contents/Resources/hysteria/bin/hysteria')
   begin
@@ -294,13 +299,18 @@ def case_hy_01(scratch)
   UDPSocket.open do |origin|
     origin.bind('127.0.0.1', 0)
     udp_port = origin.addr[1]
+    File.write(File.join(scratch, 'hysteria-udp-origin-port'), udp_port.to_s)
     vm_with_hysteria_fixture(scratch, udp_port: udp_port) do |fixture, address|
       https_exit = vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: fixture.fetch('tls'))
       reply = UDPSocket.open do |udp|
         probe = "fixture-datagram-#{SecureRandom.hex(8)}"
         udp.connect(address.to_s, udp_port)
         udp.send(probe, 0)
-        check(IO.select([origin], nil, nil, 5), 'The Hysteria2 UDP origin received no datagram')
+        unless IO.select([origin], nil, nil, 5)
+          evidence = { synthetic_address: address.to_s, https_exit: https_exit, udp_origin_port: udp_port,
+                       fixture_forward_attempted: File.exist?(File.join(scratch, 'hysteria-udp-forward-attempt')) }
+          raise VMFaults::Error.new('fail', 'The Hysteria2 UDP origin received no datagram', evidence)
+        end
         request, sender = origin.recvfrom(128)
         check(request == probe && sender[3] == '127.0.0.1', 'Unexpected datagram at the Hysteria2 UDP origin')
         origin.send(PROXY_ORIGIN, 0, sender[3], sender[1])

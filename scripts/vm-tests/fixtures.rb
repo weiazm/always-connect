@@ -278,7 +278,19 @@ def socks_reply(peer, port)
   peer.write([5, 0, 0, 1, 127, 0, 0, 1, port].pack('C8n'))
 end
 
-def relay_udp(peer)
+def hysteria_udp_origin(payload, port)
+  UDPSocket.open do |origin|
+    origin.connect('127.0.0.1', port)
+    origin.send(payload, 0)
+    origin.recv(4096) if IO.select([origin], nil, nil, 3)
+  end
+rescue SystemCallError
+  nil
+end
+
+def relay_udp(peer, directory)
+  port_file = File.join(directory, 'hysteria-udp-origin-port')
+  origin_port = Integer(File.read(port_file), 10) if File.file?(port_file)
   udp = UDPSocket.new
   udp.bind('127.0.0.1', 0)
   socks_reply(peer, udp.addr[1])
@@ -295,11 +307,13 @@ def relay_udp(peer)
         next
       end
       offset = request.pos
-      if [HOST, ADDRESS, 'example.com'].include?(address) && port == 8443
-        payload = MARKER
-      end
+      payload = if address == 'vm-hysteria.example' && port == origin_port
+                  File.write(File.join(directory, 'hysteria-udp-forward-attempt'), '')
+                  hysteria_udp_origin(packet.byteslice(offset..-1), port)
+                elsif [HOST, ADDRESS, 'example.com'].include?(address) && port == 8443
+                  MARKER
+                end
       udp.send(packet.byteslice(0, offset) + payload, 0, sender[3], sender[1]) if payload
-      payload = nil
     end
   end
   peer.read
@@ -364,7 +378,7 @@ def socks_request(peer, tls_port, directory, auth: nil)
   return unless version == 5
 
   host, port = destination(peer, address_type)
-  return relay_udp(peer) if operation == 3
+  return relay_udp(peer, directory) if operation == 3
   return relay_dns(peer, directory, host) if operation == 1 && port == 53 && [PRIMARY_DNS, BACKUP_DNS].include?(host)
   return unless operation == 1 && port == 443
 

@@ -47,6 +47,7 @@ DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-06")
+GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -463,7 +464,7 @@ def install(guest):
     return version
 
 
-def launch_detached(guest, action, report, *args):
+def launch_detached(guest, action, report, *args, graphical=False):
     # SSH may break in a network-changing case. Keep the runner in the guest
     # and collect its report from a separate, shared directory.
     directory = f"{OUTPUT}/{report.rsplit('/', 1)[0]}" if "/" in report else OUTPUT
@@ -482,7 +483,10 @@ wait "$heartbeat_pid" 2>/dev/null || true
 printf '%s\\n' "$exit_code" > {temporary_marker} && /bin/mv {temporary_marker} {marker}
 """
     launch = f"/usr/bin/nohup /bin/sh -c {shlex.quote(runner)} > {shlex.quote(remote_log)} 2>&1 </dev/null &"
-    command(*guest.ssh_args("/bin/sh", "-c", launch), timeout=10)
+    if graphical:
+        guest.graphical_call("/bin/sh", "-c", launch)
+    else:
+        guest.call("/bin/sh", "-c", launch, timeout=10)
 
 
 @contextmanager
@@ -712,12 +716,13 @@ def hysteria_vault(guest):
 def wait_for_guest_case(guest, case_id, done):
     approved = False
     next_approval = 0.0
+    needs_vault = case_id in HYSTERIA_VAULT_CASES or case_id == "PRX-07"
 
     def completed():
         nonlocal approved, next_approval
         if done.is_file():
             return True
-        if case_id in HYSTERIA_VAULT_CASES and not approved and time.monotonic() >= next_approval:
+        if needs_vault and not approved and time.monotonic() >= next_approval:
             approved = guest.approve_fixture_vault()
             next_approval = time.monotonic() + 2
         return False
@@ -1475,9 +1480,13 @@ def run_case(guest, output, case_id, dns_control=None):
             observed = host_case(guest, case_dir)
         except RuntimeError as error:
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
+            # A failed fallback test may leave a stopped App, altered settings,
+            # or an armed deadline. Preserve the evidence and retire the clone.
+            stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03")
             evidence = [str((case_dir / name).relative_to(WORK))
-                        for name in ("result.json", "panel-observation.json") if (case_dir / name).is_file()]
-            return {"status": "fail", "notes": str(error)[:250], "stop_clone": unsettled, "evidence": evidence}
+                        for name in ("result.json", "panel-observation.json", "fallback-observation.json")
+                        if (case_dir / name).is_file()]
+            return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
         if not isinstance(observed, dict) or not observed:
             raise RuntimeError(f"{case_id} did not return observed evidence")
         path = case_dir / "host-observed.json"
@@ -1499,7 +1508,8 @@ def run_case(guest, output, case_id, dns_control=None):
                 batch.write_report(path, evidence)
                 return {**evidence, "evidence": [str(path.relative_to(WORK))]}
         else:
-            launch_detached(guest, "case", f"{case_id}/result.json", *arguments)
+            launch_detached(guest, "case", f"{case_id}/result.json", *arguments,
+                            graphical=case_id in GUI_KEYCHAIN_CASES)
         wait_for_guest_case(guest, case_id, case_dir / "exit-code")
     status = int((case_dir / "exit-code").read_text())
     path = case_dir / "result.json"
@@ -1553,6 +1563,7 @@ def run_group(group, rows):
         return report
     fault_case_ids = {"CFG-09", "EGR-21", "FB-07", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
+    deferred = []
 
     def on_clone(guest, output):
         report["guest_macos"] = guest.call("/usr/bin/sw_vers", "-productVersion",
@@ -1575,7 +1586,7 @@ def run_group(group, rows):
                     cleanup.enter_context(hysteria_vault(guest))
             else:
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
-            for case_id in pending:
+            for index, case_id in enumerate(pending):
                 started = batch.now()
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
@@ -1591,9 +1602,13 @@ def run_group(group, rows):
                     item["status"] = ("flaky" if evidence["status"] == "pass" and len(item["attempts"]) > 1
                                       else evidence["status"])
                 if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
+                    if group == "fallback":
+                        deferred.extend(pending[index + 1:])
                     break
 
-    for _ in range(2):
+    # A retired fallback clone can consume one attempt for only its failed
+    # case. Keep the two-attempt cap per case and carry forward unstarted cases.
+    for _ in range(2 * len(pending) if group == "fallback" else 2):
         if not pending:
             break
         try:
@@ -1605,7 +1620,10 @@ def run_group(group, rows):
                 if item["status"] in ("not-run", "pass"):
                     item.update(status="blocked", notes=notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})")
             break
-        pending = [case_id for case_id in pending if report["cases"][case_id]["status"] == "fail"]
+        pending = [case_id for case_id in pending if case_id not in deferred
+                   and report["cases"][case_id]["status"] == "fail"
+                   and len(report["cases"][case_id]["attempts"]) < 2] + deferred
+        deferred.clear()
     return report
 
 

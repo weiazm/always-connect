@@ -64,7 +64,9 @@ enum ControlStatus {
         let settings = ProfileStore.loadAppSettings()
         let profile = ProfileStore.loadProfile()
         switch action {
-        case "status": return .success(snapshot())
+        case "status":
+            await refreshFailedProxyStartup(manager)
+            return .success(snapshot())
         case "version": return .success(["version": version])
         case "actions":
             guard let text = ControlWire.owned(ac_control_actions_json()),
@@ -83,7 +85,7 @@ enum ControlStatus {
             }])
         case "drops":
             return .success(["drops": manager.dropHistory.map(drop)])
-        case "split.status": return .success(split(settings, manager))
+        case "split.status": return .success(await splitStatus(settings, manager))
         case "egress.status": return .success(await egressStatus(settings, manager))
         case "config.get", "config.export": return config(action, key: args["key"] as? String)
         case "checkup": return await checkup(manager)
@@ -156,6 +158,44 @@ enum ControlStatus {
             "proxy": settings.proxiesOn && !settings.activeProxyRoutes.isEmpty,
             "proxy_running": manager.proxyOnlyRunning || (!native && manager.showsConnected && !settings.activeProxyRoutes.isEmpty),
         ]
+    }
+
+    private static func splitStatus(_ settings: AppSettings, _ manager: HelperClient) async -> [String: Any] {
+        await refreshFailedProxyStartup(manager)
+        var result = split(settings, manager)
+        let routes = settings.activeProxyRoutes
+        guard !routes.isEmpty, result["proxy_running"] as? Bool == true else { return result }
+        let session = manager.connectedSince
+        let standalone = manager.proxyOnlyRunning
+        let json: String? = await withCheckedContinuation { continuation in
+            manager.fetchSplitStatusForDiagnostics { continuation.resume(returning: $0) }
+        }
+        let current = ProfileStore.loadAppSettings()
+        result = split(current, manager)
+        guard result["proxy_running"] as? Bool == true, current.activeProxyRoutes == routes,
+              manager.connectedSince == session, manager.proxyOnlyRunning == standalone,
+              let json else { return result }
+
+        struct Status: Decodable { var proxyHealth: [ProxyTraffic]? }
+        let rows = (try? JSONDecoder().decode(Status.self, from: Data(json.utf8)))?.proxyHealth ?? []
+        let keys = Set(routes.map { $0.healthKey.uuidString.replacingOccurrences(of: "-", with: "").lowercased() })
+        let rejection = "代理拒绝了用户名或密码"
+        if rows.contains(where: { row in
+            guard let key = row.key, keys.contains(key), let failed = row.failedAt, failed >= (row.okAt ?? 0) else {
+                return false
+            }
+            return row.reason == rejection || row.reason == rejection + "（407）"
+        }) {
+            result["proxy_auth_failure"] = rejection
+        }
+        return result
+    }
+
+    private static func refreshFailedProxyStartup(_ manager: HelperClient) async {
+        guard manager.proxyOnlyStartupWarning != nil, HelperInstaller.installedHelperMatchesBundle else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.refreshSplitActivity { continuation.resume() }
+        }
     }
 
     private static func egress(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {

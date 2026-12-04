@@ -2447,6 +2447,11 @@ pub extern "C" fn ac_proxy_only_start_with_egress(
 }
 
 #[no_mangle]
+pub extern "C" fn ac_proxy_only_startup_retry_ms(reason: *const c_char) -> u32 {
+    c_str(reason).map_or(0, |message| crate::proxy_only::startup_retry_ms(&message))
+}
+
+#[no_mangle]
 pub extern "C" fn ac_proxy_only_update_rules(handle: *mut ProxyOnlyHandle, rules: *const c_char) {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return };
     handle.0.lock().unwrap().update_rules(rule_lines(c_str(rules)));

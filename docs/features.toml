@@ -86,7 +86,7 @@ mac_proof = "I31"
 [[feature]]
 id = "split-proxy"
 title = "分流代理（SOCKS5 / HTTP / Hysteria2）"
-design = ["69", "70", "72", "74", "88", "94.8"]
+design = ["69", "70", "72", "74", "88", "89.1", "94.8"]
 settings = "分流 / 分流代理"
 panel = "代理开关、健康汇总和只开代理的当前状态及告警（L47）"
 panel_status = ["proxyOnlyRunning", "proxyOnlyStartupWarning"]

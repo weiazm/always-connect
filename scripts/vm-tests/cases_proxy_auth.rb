@@ -1,15 +1,10 @@
 # Guest-only. Load through guest.rb in the registered child's network guard.
 
-VM_PROXY_AUTH_REJECTION = '拒绝了用户名或密码'.freeze
+VM_PROXY_AUTH_REJECTION = '代理拒绝了用户名或密码'.freeze
 VM_PROXY_AUTH_SERVICE = 'com.alwaysconnect.app'.freeze
 
-def vm_proxy_auth_rejection?(value)
-  case value
-  when Hash then value.values.any? { |entry| vm_proxy_auth_rejection?(entry) }
-  when Array then value.any? { |entry| vm_proxy_auth_rejection?(entry) }
-  when String then value.include?(VM_PROXY_AUTH_REJECTION)
-  else false
-  end
+def vm_proxy_auth_rejection?(status)
+  status['proxy_auth_failure'] == VM_PROXY_AUTH_REJECTION
 end
 
 def vm_proxy_auth_status_reason
@@ -70,8 +65,8 @@ def vm_proxy_auth_trial(scratch, transport, valid_id, wrong_id)
 end
 
 def vm_proxy_auth_vault(vault)
-  # This creates an item in the disposable guest's login keychain. Without
-  # -U, a pre-existing vault is refused and stays outside the case's cleanup.
+  # The host launches this case in the disposable guest's graphical login.
+  # Without -U, a pre-existing vault stays outside the case's cleanup.
   command('/usr/bin/security', 'add-generic-password', '-s', VM_PROXY_AUTH_SERVICE, '-a', 'vault',
           '-w', JSON.generate(vault), '-T', APP_EXECUTABLE)
   begin

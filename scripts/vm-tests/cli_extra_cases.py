@@ -42,11 +42,11 @@ def case_run_08(guest, output):
 
 
 def case_fb_05(guest, _output):
-    from lifecycle_cases import _fallback_idle, _file_absent, _host, _require
+    from lifecycle_cases import _fallback_is_clean, _fallback_status, _require
 
-    _require(_file_absent(guest, _host().FALLBACK_FILE), "The guest has an active fallback registration")
-    _require(_fallback_idle(guest), "The loaded fallback job has a process while idle")
-    return {"registration_absent": True, "job_loaded": True, "launchctl_state": "not running", "pid_present": False}
+    status = _fallback_status(guest)
+    _require(_fallback_is_clean(status), f"The loaded fallback job was not idle: {status}")
+    return {**status, "registration_absent": True, "job_loaded": True, "pid_present": False}
 
 
 def case_run_17(guest, _output):

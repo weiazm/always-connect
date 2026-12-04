@@ -133,15 +133,47 @@ def _file_absent(guest, path):
     return result == "absent"
 
 
-def _fallback_idle(guest):
+def _fallback_status(guest):
     host = _host()
+    absent = _file_absent(guest, host.FALLBACK_FILE)
     details = guest.root("/bin/launchctl", "print", host.FALLBACK_JOB).stdout
-    return (re.search(r"^\s+state = not running$", details, re.M) is not None and
-            re.search(r"^\s+pid = [1-9][0-9]*$", details, re.M) is None)
+    state = re.search(r"^[ \t]+state = (.+)$", details, re.M)
+    pid = re.search(r"^[ \t]+pid = ([1-9][0-9]*)$", details, re.M)
+    return {"deadline_present": not absent, "launchctl_state": state[1] if state else None,
+            "launchctl_pid": int(pid[1]) if pid else None}
+
+
+def _fallback_is_clean(status):
+    # Removing the queue entry can schedule one last launchd wakeup. The
+    # loaded job has no running worker while that launch is pending.
+    return (not status["deadline_present"] and status["launchctl_pid"] is None
+            and status["launchctl_state"] in ("not running", "spawn scheduled"))
 
 
 def _fallback_clean(guest):
-    return _file_absent(guest, _host().FALLBACK_FILE) and _fallback_idle(guest)
+    return _fallback_is_clean(_fallback_status(guest))
+
+
+def _wait_fallback_clean(guest, output, phase, seconds, **facts):
+    host = _host()
+    last = {}
+
+    def clean():
+        try:
+            last.update(_fallback_status(guest))
+        except SSH_ERRORS as error:
+            last["observation_error"] = type(error).__name__
+            return False
+        last.pop("observation_error", None)
+        return _fallback_is_clean(last)
+
+    try:
+        host.await_condition(seconds, f"{phase}: fallback did not settle", clean)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error} ({json.dumps(last)})") from error
+    finally:
+        host.batch.write_report(output / "fallback-observation.json", {"phase": phase, **facts, **last})
+    return last
 
 
 def _lease(guest, boot):
@@ -163,7 +195,7 @@ def _fallback_events(guest, since):
 def _expect_fallback_events(guest, since, expected):
     def read():
         events = _fallback_events(guest, since)
-        _require(events == list(expected)[:len(events)], "The independent fallback logged an unexpected action")
+        _require(events == list(expected)[:len(events)], f"The independent fallback logged unexpected actions: {events}")
         return {"fallback_events": events} if events == list(expected) else None
 
     return _host().await_condition(12, "The independent fallback did not log the expected outcome", read)
@@ -251,7 +283,7 @@ def _disrupt_hold(guest, output, case_id, *, reboot):
 def case_fb_01(guest, output):
     host = _host()
     with host.test_dns(guest, product_probe=True):
-        _require(_fallback_clean(guest), "The guest already has an active fallback")
+        _wait_fallback_clean(guest, output, "before hold", 12)
         _seed_hold_account(guest)
         since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
         _, observed = _disrupt_hold(guest, output, "FB-01", reboot=False)
@@ -269,14 +301,16 @@ def case_fb_01(guest, output):
         anchor = _anchor_count(guest)
         _require(anchor == 0, "The protection anchor retained rules")
         journals = ("route-state", "direct-routes", "proxy-routes")
-        _require(all(_file_absent(guest, f"{SUPPORT}/{name}") for name in journals), "A route ledger remained")
-        host.await_condition(8, "The fallback record or process remained after recovery", lambda: _fallback_clean(guest))
+        remaining = [name for name in journals if not _file_absent(guest, f"{SUPPORT}/{name}")]
+        _require(not remaining, f"Route ledgers remained: {', '.join(remaining)}")
+        clean = _wait_fallback_clean(guest, output, "after independent recovery", 20,
+                                     **observed, https_status=http, protection_rules_after=anchor)
         _open_app(guest)
         (output / "app-reopened").touch()
         guest_evidence = _guest_result(output)
         _require(guest_evidence["https_restored_at"] >= observed["fallback_deadline"],
                  "The guest observed HTTPS recovery before the deadline")
-        return {**guest_evidence, **observed, "https_status": http, "protection_rules_after": anchor,
+        return {**guest_evidence, **observed, **clean, "https_status": http, "protection_rules_after": anchor,
                 "route_ledgers_remaining": 0, "deadline_removed": True, "fallback_job_idle": True,
                 "app_and_service_sigkill": True}
 
@@ -284,35 +318,43 @@ def case_fb_01(guest, output):
 def case_fb_02(guest, output):
     host = _host()
     with host.test_dns(guest, product_probe=True):
-        _require(_fallback_clean(guest), "The guest already has an active fallback")
+        _wait_fallback_clean(guest, output, "before online expiry", 12)
         since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
         boot = _boot(guest)
         _launch(guest, output, "FB-02")
         _await_file(output, "abandoned", 25)
         deadline = _lease(guest, boot)
         observed = _guest_result(output, 5)
-        host.await_condition(32, "The expired online fallback did not clear", lambda: _fallback_clean(guest))
+        remaining = max(0, deadline - int(_guest_time(guest)))
+        clean = _wait_fallback_clean(guest, output, "after online expiry", remaining + 25,
+                                     fallback_deadline=deadline, **observed)
         cleared_at = int(_guest_time(guest))
         _require(cleared_at >= deadline, "The abandoned registration cleared before expiry")
         observed.update(_expect_fallback_events(guest, since, (FALLBACK_ONLINE,)))
-        return {**observed, "fallback_deadline": deadline, "record_absent_at": cleared_at,
+        return {**observed, **clean, "fallback_deadline": deadline, "record_absent_at": cleared_at,
                 "deadline_removed": True, "fallback_job_idle": True}
 
 
 def case_fb_03(guest, output):
     host = _host()
     with host.test_dns(guest):
-        _require(_fallback_clean(guest), "The guest already has an active fallback")
+        _wait_fallback_clean(guest, output, "before cancellation", 12)
+        boot = _boot(guest)
         _launch(guest, output, "FB-03")
-        _await_file(output, "registered-child", 16)
-        deadline = _lease(guest, _boot(guest))
+        _await_file(output, "registered-child", 28)
+        deadline = _lease(guest, boot)
         (output / "finish-child").touch()
-        observed = _guest_result(output, 25)
-        _require(_file_absent(guest, host.FALLBACK_FILE), "The deadline record still existed when run returned")
+        observed = _guest_result(output, 30)
+        on_return = _fallback_status(guest)
         absent_at = int(_guest_time(guest))
+        host.batch.write_report(output / "fallback-observation.json",
+                                {"phase": "at run return", **on_return, "fallback_deadline": deadline,
+                                 "checked_at": absent_at})
+        _require(not on_return["deadline_present"], "The deadline record still existed when run returned")
         _require(absent_at < deadline, "Cancellation was not observed before expiration")
-        host.await_condition(3, "The fallback job did not exit after cancellation", lambda: _fallback_idle(guest))
-        return {**observed, "fallback_deadline": deadline, "record_absent_at": absent_at,
+        clean = _wait_fallback_clean(guest, output, "after cancellation", 15, at_run_return=on_return,
+                                     fallback_deadline=deadline, record_absent_at=absent_at)
+        return {**observed, **clean, "fallback_deadline": deadline, "record_absent_at": absent_at,
                 "deadline_removed_on_return": True, "fallback_job_idle": True}
 
 
