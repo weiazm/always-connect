@@ -109,7 +109,7 @@ class Guest:
 
     def ssh_args(self, *args):
         return ("/usr/bin/ssh", "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=accept-new", "-o",
+                "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", "-o",
                 f"UserKnownHostsFile={WORK / 'known-hosts'}", f"vmtest@{self.address}",
                 shlex.join(args))
 
@@ -189,9 +189,12 @@ class Guest:
 
             try:
                 await_condition(75, "The guest did not finish the authorized App action", advance)
-                installer.communicate()
+                stdout, stderr = installer.communicate()
                 if installer.returncode != 0:
-                    raise RuntimeError(f"Guest App action {' '.join(action)} exited {installer.returncode}")
+                    detail = stderr.strip()
+                    with suppress(json.JSONDecodeError, AttributeError):
+                        detail = json.loads(stdout).get("error", {}).get("message") or detail
+                    raise RuntimeError(f"Guest App action {' '.join(action)} exited {installer.returncode}. {detail}")
             finally:
                 if installer.poll() is None:
                     installer.terminate()
@@ -206,7 +209,9 @@ class Guest:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
             text = " ".join(row["text"] for row in rows).casefold()
-            field = next((row for row in rows if row["text"].strip().casefold() in {"password", "密码"}), None)
+            field = next((row for row in rows
+                          if row["text"].strip().rstrip(":：").casefold() in {"password", "密码"}
+                          and 0.30 < row["x"] < 0.75 and 0.22 < row["y"] < 0.78), None)
             if not matches(text) or not field:
                 return False
             screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
@@ -320,13 +325,17 @@ def install(guest):
         guest.approve_app_authorization("helper", "install")
 
     last_stage = "waiting for the installer"
+    next_approval = time.monotonic() + 5
 
     def verified():
-        nonlocal last_stage
+        nonlocal last_stage, next_approval
         try:
             status = state()
             if status["waiting"] is not None or status["helper"].get("updating", False):
-                last_stage = "the App still reports authorization or update in progress"
+                last_stage = f"waiting={status['waiting']!r}, updating={status['helper'].get('updating', False)}"
+                if status["waiting"] == "admin" and time.monotonic() > next_approval:
+                    guest.approve_helper_prompt()
+                    next_approval = time.monotonic() + 5
                 return False
             job = guest.root("/bin/launchctl", "print", "system/com.alwaysconnect.app.helper").stdout
             if not re.search(r"^\s+state = running$", job, re.M):
@@ -340,7 +349,7 @@ def install(guest):
             return False
 
     try:
-        version = await_condition(55, "The installed service did not become ready", verified)
+        version = await_condition(75, "The installed service did not become ready", verified)
     except RuntimeError as error:
         status = state()
         if status["waiting"] is not None or status["helper"].get("updating", False) or not status["helper"]["matches_bundle"]:
@@ -475,17 +484,18 @@ def trust_fixture_certificate(guest):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as task:
             task.stdin.write(password() + "\n")
             task.stdin.close()
-            approved = False
+            next_approval = time.monotonic()
 
             def step():
-                nonlocal approved
+                nonlocal next_approval
                 if task.poll() is not None:
                     if task.returncode != 0:
                         raise RuntimeError(f"Guest certificate trust command failed: {task.stderr.read().strip()}")
                     return True
-                if not approved:
-                    approved = guest.approve_password_prompt(lambda text: (
-                        "certificate trust settings" in text or "keychain" in text or "证书信任" in text))
+                if time.monotonic() >= next_approval and guest.approve_password_prompt(lambda text: (
+                    "certificate trust settings" in text or "keychain" in text or "证书信任" in text
+                )):
+                    next_approval = time.monotonic() + 5
                 return False
 
             try:
@@ -499,7 +509,14 @@ def trust_fixture_certificate(guest):
 
 def proxy_doh(guest, output):
     with test_dns(guest):
-        trust_fixture_certificate(guest)
+        try:
+            trust_fixture_certificate(guest)
+        except (RuntimeError, OSError):
+            with suppress(OSError, ValueError):
+                connection, secret = guest.console()
+                with connection:
+                    (output / "certificate-prompt.png").write_bytes(Console(connection, secret).screenshot())
+            raise
         launch_detached(guest, "proxy-doh-report", "proxy-doh.json")
         done = output / "exit-code"
         await_condition(120, "The DoH test did not finish", done.is_file)
@@ -819,15 +836,12 @@ def ui_test(guest, output):
         return json.loads(reply.stdout)["result"]
 
     def scroll_to(screen, label):
-        for attempt in range(8):
+        for _ in range(4):
             if find_label(screen, label, joined=True):
                 return
-            if attempt < 3:
-                screen.scroll_down(screen.width * 3 // 5, screen.height * 3 // 5, 8)
-            else:
-                # Scroll bars are always visible in the guest's settings test.
-                screen.click(screen.width - 13, screen.height * 86 // 100)
-            time.sleep(0.4)
+            # Scroll bars are always visible in the guest's settings test.
+            screen.drag_down(screen.width - 17, screen.height * 22 // 100, screen.height * 83 // 100)
+            time.sleep(0.6)
         raise RuntimeError(f"Could not scroll to {label}")
 
     def share_preview(screen):
@@ -846,11 +860,11 @@ def ui_test(guest, output):
 
         click_label(screen, "通用")
         scroll_to(screen, "导入…")
-        click_label(screen, "导入…")
-        if not find_label(screen, "fixture-preview.toml", joined=True):
+        click_label(screen, "导入…", joined=True)
+        if not find_label(screen, "fixture-preview", joined=True):
             click_label(screen, "Documents")
             click_label(screen, "vmtest")
-        click_label(screen, "fixture-preview.toml", joined=True)
+        click_label(screen, "fixture-preview", joined=True)
         button = await_condition(8, "The native Open button was unavailable",
                                  lambda: dialog_button(screen, "Open", "打开"))
         screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
@@ -868,17 +882,7 @@ def ui_test(guest, output):
 
     with test_dns(guest):
         # Keep the first-run wizard out of this settings test.
-        def control_exit():
-            return subprocess.run(guest.ssh_args(guest.cli, "version"), capture_output=True,
-                                  timeout=8).returncode
-
-        guest.call(guest.cli, "app", "quit", timeout=10)
-        await_condition(12, "The guest App did not quit before UI setup", lambda: control_exit() == 3)
-        guest.call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app", "username", "-string", "vm-ui",
-                   timeout=10)
-        guest.call("/usr/bin/defaults", "write", "-g", "AppleShowScrollBars", "-string", "Always", timeout=10)
-        guest.call("/usr/bin/open", "-g", "/Applications/AlwaysConnect.app", timeout=10)
-        await_condition(20, "The guest App did not reopen for its UI tests", lambda: control_exit() == 0)
+        guest.call(*guest.runner, "reopen-ui", timeout=55)
         private_rule = "full:vm-diagnostic-marker.example"
         config("set", "split.direct.rules", json.dumps([private_rule]))
         with ExitStack() as console_sessions:
@@ -937,7 +941,7 @@ def ui_test(guest, output):
                 await_condition(25, "The guest Diagnostics page did not complete its checkup",
                                 lambda: checkup_complete(screen))
                 scroll_to(screen, "导出…")
-                click_label(screen, "导出…")
+                click_label(screen, "导出…", joined=True)
                 checked = save_report(screen, "checkup-diagnostics.txt")
                 if "导出时未体检" in checked or "helper.version：通过" not in checked:
                     raise RuntimeError("The exported Diagnostics page report omitted the completed checkup")
@@ -966,6 +970,9 @@ def clone_test(test):
     tart("clone", BASE, name, timeout=120)
     process = None
     try:
+        configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
+                                     timeout=8).stdout)
+        info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
         with log.open("w") as stream:
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
                                         "--no-audio", "--no-clipboard", "--no-usb-accessories",
@@ -977,8 +984,18 @@ def clone_test(test):
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
         guest.login()
-        install(guest)
+        try:
+            install(guest)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            with suppress(OSError, ValueError):
+                connection, secret = guest.console()
+                with connection:
+                    (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
+            raise
         test(guest, output)
+        with suppress(subprocess.SubprocessError):
+            info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
+                                      capture_output=True, timeout=8).stdout.strip()
     finally:
         if process is not None and process.poll() is None:
             try:

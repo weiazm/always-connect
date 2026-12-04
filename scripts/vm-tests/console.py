@@ -19,7 +19,6 @@ import zlib
 KEYS = {
     "tab": 0xFF09, "enter": 0xFF0D, "esc": 0xFF1B, "backspace": 0xFF08,
     "spacebar": 0x20, "left": 0xFF51, "up": 0xFF52, "right": 0xFF53, "down": 0xFF54,
-    "pagedown": 0xFF56,
     "shift": 0xFFE1, "ctrl": 0xFFE3, "alt": 0xFFE9, "cmd": 0xFFE7,
     **{f"f{number}": 0xFFBD + number for number in range(1, 13)},
 }
@@ -123,6 +122,14 @@ class Console:
             for buttons in (16, 0):
                 self.connection.sendall(struct.pack("!BBHH", 5, buttons, x, y))
             time.sleep(0.08)
+
+    def drag_down(self, x, top, bottom):
+        self.connection.sendall(struct.pack("!BBHH", 5, 0, x, top))
+        for step in range(11):
+            y = top + (bottom - top) * step // 10
+            self.connection.sendall(struct.pack("!BBHH", 5, 1, x, y))
+            time.sleep(0.05)
+        self.connection.sendall(struct.pack("!BBHH", 5, 0, x, bottom))
 
     def screenshot(self):
         bits, _, big_endian, true_color, red, green, blue, *shifts = struct.unpack(

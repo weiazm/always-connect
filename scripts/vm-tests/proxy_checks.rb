@@ -77,15 +77,9 @@ def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil)
     if hysteria_port
       # Seed the synthetic credential-backed entry before launching the App.
       # Sharing and snapshots intentionally cannot attach a new password.
-      cli('app', 'quit')
-      wait_until(12, 'The guest App did not quit before loading the fixture') do
-        !File.exist?(File.join(CONTROL_DIR, 'control.sock'))
-      end
-      command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'appSettings', '-data',
-              JSON.generate(snapshot.fetch('settings')).unpack1('H*'))
-      command('/usr/bin/open', '-g', APP)
-      wait_until(25, 'The guest App did not reopen with the proxy fixture') do
-        Open3.capture3(CLI, 'version').last.success?
+      reopen_app do
+        command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'appSettings', '-data',
+                JSON.generate(snapshot.fetch('settings')).unpack1('H*'))
       end
     else
       File.write(settings, JSON.generate(snapshot))
@@ -94,8 +88,10 @@ def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil)
     yield ports
   ensure
     begin
-      cli('split', 'proxy', 'off')
-      wait_until(10, 'Only-proxy mode did not stop') { !proxy_running? }
+      if Open3.capture3(CLI, 'version').last.success?
+        cli('split', 'proxy', 'off')
+        wait_until(10, 'Only-proxy mode did not stop') { !proxy_running? }
+      end
     ensure
       if child
         begin

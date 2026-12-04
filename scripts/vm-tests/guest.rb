@@ -87,13 +87,7 @@ def install_candidate(input)
     previous = File.join(stage, 'previous.app')
     if File.exist?(APP)
       _, _, active = Open3.capture3(CLI, '--json', 'status')
-      if active.success?
-        cli('wait', '--until', 'disconnected', '--timeout', '3')
-        cli('app', 'quit')
-        wait_until(10, 'The guest App did not quit') do
-          Open3.capture3(CLI, '--json', 'status').last.exitstatus == 3
-        end
-      end
+      quit_app if active.success?
       File.rename(APP, previous)
     end
     begin
@@ -197,10 +191,7 @@ def run_test(scratch)
 end
 
 def unavailable_app_test(scratch)
-  cli('app', 'quit')
-  wait_until(12, 'The App did not remove its socket on exit') do
-    !File.exist?(File.join(CONTROL_DIR, 'control.sock'))
-  end
+  quit_app
   marker = File.join(scratch, 'should-not-run')
   reply = cli_json('run', '--', '/usr/bin/touch', marker, expect: 3)
   check(reply.dig('error', 'code') == 'unavailable' && !File.exist?(marker),
@@ -210,10 +201,18 @@ ensure
   wait_until(25, 'The App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
 end
 
-def reopen_app
+def quit_app
   cli('wait', '--until', 'disconnected', '--timeout', '3')
   cli('app', 'quit')
-  wait_until(12, 'The guest App did not quit') { !File.exist?(File.join(CONTROL_DIR, 'control.sock')) }
+  wait_until(15, 'The guest App did not quit') do
+    _, _, running = Open3.capture3('/usr/bin/pgrep', '-fx', Regexp.escape(APP_EXECUTABLE))
+    running.exitstatus == 1 && !File.exist?(File.join(CONTROL_DIR, 'control.sock'))
+  end
+end
+
+def reopen_app
+  quit_app
+  yield if block_given?
   command('/usr/bin/open', '-g', APP)
   wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
 end
@@ -414,6 +413,11 @@ when 'verify'
   puts verify_install
 when 'reopen'
   reopen_app
+when 'reopen-ui'
+  reopen_app do
+    command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-ui')
+    command('/usr/bin/defaults', 'write', '-g', 'AppleShowScrollBars', '-string', 'Always')
+  end
 when 'smoke'
   run_suite(ARGV.fetch(0))
 when 'mutate'

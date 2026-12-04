@@ -42,7 +42,7 @@ flowchart LR
 
 - **资源与磁盘预算**：
   - 架构与网络：Apple Silicon 上运行 ARM macOS，使用 Tart 默认 NAT（`VZNATNetworkDeviceAttachment`），禁止桥接网卡。
-  - 单来宾配额：4 核 CPU、6–8 GiB 内存；宿主机建议预留 ≥ 60 GiB 可用空间。
+  - 采用通过来宾验收的最低配额。当前 macOS 26.6.2 基线记录的启动要求是 2 个虚拟 CPU、4 GiB 内存。虚拟磁盘上限为 60 GB。
   - 用 Apple 官方 IPSW 建完基线镜像后立即删除 IPSW 安装包；日常只保留一份干净基线（如 `alwaysconnect-base`），测试前通过 `tart clone` 秒级克隆（APFS CoW），结束后用 `tart delete` 清理克隆体。
 - **干净基线一次性初始化**：
   1. 在来宾建立专用管理员测试账号（不含任何个人或公司凭据），启用测试所需登录会话。
