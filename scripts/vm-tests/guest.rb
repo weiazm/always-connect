@@ -447,26 +447,50 @@ def run_registered_case(output, id, system_dns_dir = nil)
   exit(%w[pass not-run].include?(result['status']) ? 0 : 1)
 end
 
-def private_permissions_check(output)
-  directory = File.dirname(output)
-  report = File.join(directory, 'diagnostic.txt')
+def private_permissions_metadata(path)
+  stat = File.lstat(path)
+  { type: stat.ftype, guest_owned: stat.uid == Process.uid, mode: format('%04o', stat.mode & 0o7777) }
+rescue Errno::ENOENT
+  { type: 'missing' }
+end
+
+def case_sec_04(scratch)
+  directory = lifecycle_case_dir('SEC-04')
+  observed = {}
+  stage = 'control directory'
+  observed[:control] = private_permissions_metadata(CONTROL_DIR)
+  check(observed[:control] == { type: 'directory', guest_owned: true, mode: '0700' }, 'Control directory is not private')
+  # Test permissions on the guest filesystem. The shared volume carries only
+  # evidence and the rendezvous files.
+  report = File.join(scratch, 'diagnostic.txt')
+  stage = 'diagnostic export'
   cli('diag', 'export', report)
-  owner = File.lstat(CONTROL_DIR)
-  diagnostic = File.lstat(report)
-  check(owner.directory? && owner.uid == Process.uid && (owner.mode & 0o7777) == 0o700,
-        'The control directory was not private')
-  check(diagnostic.file? && diagnostic.uid == Process.uid && (diagnostic.mode & 0o7777) == 0o600,
-        'The diagnostic archive was not private')
+  stage = 'diagnostic permissions'
+  observed[:diagnostic] = private_permissions_metadata(report)
+  check(observed[:diagnostic] == { type: 'file', guest_owned: true, mode: '0600' }, 'Diagnostic is not private')
+  stage = 'guarded run'
   cli('run', '--timeout', '28', '--max-offline', '20', '--', RUBY, __FILE__, 'private-permissions-child', directory)
-  File.write(output, JSON.generate(control_mode: '0700', snapshot_mode: '0600', diagnostic_mode: '0600'))
+  observed.merge(JSON.parse(File.read(File.join(directory, 'snapshot-permissions.json'))))
+rescue GuestCleanupIncomplete
+  raise GuestCleanupIncomplete, 'SEC-04 guarded run cleanup was incomplete'
+rescue StandardError => error
+  observed[:stage] = stage
+  if (code = error.message[/expected exit 0, received (\d+)/, 1])
+    observed[:cli_exit] = code.to_i
+  end
+  if (errno = error.message[/\(os error (\d+)\)/, 1])
+    observed[:os_error] = errno.to_i
+  end
+  raise VMFaults::Error.new('fail', "SEC-04 failed at #{stage}", observed)
 end
 
 def private_permissions_child(directory)
   snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))
+  snapshot = private_permissions_metadata(snapshots.first) if snapshots.size == 1
+  File.write(File.join(directory, 'snapshot-permissions.json'), JSON.generate(snapshot_count: snapshots.size,
+                                                                            snapshot: snapshot))
   check(snapshots.size == 1, 'Expected one live snapshot')
-  snapshot = File.lstat(snapshots.first)
-  check(snapshot.file? && snapshot.uid == Process.uid && (snapshot.mode & 0o7777) == 0o600,
-        'The rollback snapshot was not private')
+  check(snapshot == { type: 'file', guest_owned: true, mode: '0600' }, 'The rollback snapshot was not private')
   File.write(File.join(directory, 'permissions-ready'), "ready\n")
   wait_until(20, 'The dedicated guest root reader did not finish') do
     File.file?(File.join(directory, 'permissions-checked'))
@@ -526,8 +550,6 @@ when 'diagnostic'
   check(text.include?('后台服务已安装：是') && text.include?('后台服务与 App 匹配：是'),
         'Diagnostics did not recognize the installed, matching service')
   check(text.include?('导出时未体检'), 'Diagnostics reported checkup results without a UI checkup')
-when 'private-permissions'
-  private_permissions_check(ARGV.fetch(0))
 when 'private-permissions-child'
   private_permissions_child(ARGV.fetch(0))
 when 'sharing'

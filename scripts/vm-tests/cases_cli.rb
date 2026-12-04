@@ -390,9 +390,40 @@ public def case_diag_04(scratch)
       end
     end
   end
+rescue VMFaults::Error
+  raise
+rescue StandardError
+  raise VMFaults::Error.new('fail', 'DIAG-04 fixture setup, export, or restoration failed')
+end
+
+def cli_case_diag_log_evidence(started, message)
+  predicate = 'process == "AlwaysConnect" AND subsystem == "com.alwaysconnect.app" AND category == "actions"'
+  evidence = { action_log_queries: 0, action_log_entries: 0, action_log_matches: 0, action_log_json_valid: false }
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12
+  loop do
+    output, _, status = Open3.capture3('/usr/bin/log', 'show', '--start', started, '--style', 'json',
+                                       '--predicate', predicate)
+    evidence[:action_log_queries] += 1
+    evidence[:action_log_exit] = status.exitstatus
+    break unless status.success?
+
+    rows = JSON.parse(output)
+    evidence[:action_log_json_valid] = rows.is_a?(Array)
+    break unless evidence[:action_log_json_valid]
+
+    evidence[:action_log_entries] = rows.length
+    evidence[:action_log_matches] = rows.count { |row| row.is_a?(Hash) && row['eventMessage'] == message }
+    break if evidence[:action_log_matches].positive? || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+    sleep 0.5
+  end
+  evidence
+rescue JSON::ParserError
+  evidence.merge(action_log_json_valid: false)
 end
 
 def cli_case_diag_redaction(scratch, username, address, domain, rule, certificate, fingerprint)
+  started = Time.now.strftime('%Y-%m-%d %H:%M:%S')
   cli_case_set('cisco.server', [{ name: 'VPN-A', address: address }, { name: 'VPN-B', address: domain }])
   cli_case_set('split.direct.rules', [rule])
   check(setting('cisco.server').map { |server| server.fetch('address') } == [address, domain] &&
@@ -400,9 +431,7 @@ def cli_case_diag_redaction(scratch, username, address, domain, rule, certificat
 
   # Observe an actual product log entry and seed a unique file-based log line.
   log_message = 'AlwaysConnect: action=config.set source=cli result=ok'
-  log_output = command('/usr/bin/log', 'show', '--last', '1m', '--style', 'compact',
-                       '--predicate', "process == \"AlwaysConnect\" AND eventMessage CONTAINS \"#{log_message}\"")
-  check(log_output.include?(log_message), 'Could not observe the product log entry')
+  evidence = cli_case_diag_log_evidence(started, log_message)
   log_dir = File.expand_path('~/Library/Logs/AlwaysConnect')
   FileUtils.mkdir_p(log_dir)
   log_line = "#{username}: private raw log fixture"
@@ -410,11 +439,26 @@ def cli_case_diag_redaction(scratch, username, address, domain, rule, certificat
   File.open(log_path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.puts(log_line) }
   begin
     report = cli_case_export_diagnostics(File.join(scratch, 'redacted.txt'))
-    expected = ['已选登录证书：是', '证书有效期：7–30 天']
-    check((expected - report.lines.map(&:strip)).empty?, 'Diagnostics did not observe the synthetic certificate and its expiry')
-    markers = [username, address, domain, rule.delete_prefix('full:'), certificate, fingerprint, log_line, log_message]
-    check(markers.none? { |value| report.include?(value) }, 'Diagnostics contains a synthetic private marker or raw log line')
-    { sensitive_markers_checked: markers.length - 2, raw_log_lines_checked: 2, leaked_matches: 0 }
+    lines = report.lines.map(&:strip)
+    evidence[:certificate_selected] = lines.include?('已选登录证书：是')
+    evidence[:certificate_expiry_bucket_matched] = lines.include?('证书有效期：7–30 天')
+    markers = { account: username, address: address, domain: domain, rule: rule.delete_prefix('full:'),
+                certificate: certificate, fingerprint: fingerprint, file_log: log_line, product_log: log_message }
+    leaks = markers.select { |_, value| report.include?(value) }.keys
+    evidence.merge!(sensitive_markers_checked: markers.length - 2, raw_log_lines_checked: 2,
+                    leaked_matches: leaks.size, leaked_marker_types: leaks)
+    failures = []
+    failures << 'Sensitive markers or raw logs were exported' unless leaks.empty?
+    failures << 'Certificate selection or expiry bucket was incorrect' unless
+      evidence.values_at(:certificate_selected, :certificate_expiry_bucket_matched).all?
+    failures << 'Product audit event was not observed' if evidence[:action_log_matches].zero?
+    raise VMFaults::Error.new('fail', failures.join('. '), evidence) unless failures.empty?
+
+    evidence
+  rescue VMFaults::Error
+    raise
+  rescue StandardError
+    raise VMFaults::Error.new('fail', 'Could not read a valid, private diagnostic export', evidence)
   ensure
     File.unlink(log_path)
   end

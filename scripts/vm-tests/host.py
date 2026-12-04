@@ -1417,23 +1417,31 @@ def dispatch_legacy(action):
 
 
 def case_sec_04(guest, directory):
-    launch_detached(guest, "private-permissions", f"{directory.name}/permissions.json")
+    launch_detached(guest, "case", f"{directory.name}/result.json", directory.name)
     ready = directory / "permissions-ready"
     done = directory / "exit-code"
     await_condition(30, "The guest did not stage its private files", lambda: ready.is_file() or done.is_file())
+    fallback = {}
+    if ready.is_file():
+        files = {"deadline": FALLBACK_FILE, "fallback": str(Path(FALLBACK_FILE).parents[1])}
+        try:
+            for name, path in files.items():
+                try:
+                    raw = guest.root("/usr/bin/stat", "-f", "%u %Sp", path, timeout=6).stdout.strip()
+                    fields = re.fullmatch(r"(\d+) ([-dbclps?][rwxstST-]{9})", raw)
+                    fallback[name] = ({"uid": int(fields[1]), "mode": fields[2]} if fields
+                                      else {"stat_error": "unexpected output"})
+                except subprocess.SubprocessError as error:
+                    fallback[name] = {"stat_error": type(error).__name__}
+        finally:
+            (directory / "permissions-checked").touch()
+            batch.write_report(directory / "fallback-permissions.json", fallback)
+    result = lifecycle_cases._guest_result(directory, 50)
     if not ready.is_file():
-        raise RuntimeError("The guest reported a control, snapshot or diagnostic permission failure")
-    try:
-        fallback = guest.root("/usr/bin/stat", "-f", "%u %Sp", FALLBACK_FILE,
-                              str(Path(FALLBACK_FILE).parents[1])).stdout.splitlines()
-    finally:
-        (directory / "permissions-checked").touch()
-    await_condition(50, "The private-file case did not finish rollback", done.is_file)
-    if done.read_text().strip() != "0":
-        raise RuntimeError("The guest private-file test did not finish cleanly")
-    if fallback != ["0 -rw-------", "0 drwx------"]:
-        raise RuntimeError("The fallback deadline or directory was not private and root-owned")
-    result = json.loads((directory / "permissions.json").read_text())
+        raise RuntimeError("The guest did not publish its live-snapshot rendezvous")
+    for name, expected in (("deadline", "-rw-------"), ("fallback", "drwx------")):
+        if fallback[name] != {"uid": 0, "mode": expected}:
+            raise RuntimeError(f"The {name} was not private and root-owned: {fallback[name]}")
     return {**result, "fallback_owner": "root", "fallback_mode": "0700", "deadline_mode": "0600"}
 
 
@@ -1495,9 +1503,11 @@ def run_case(guest, output, case_id, dns_control=None):
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
             stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03")
+            if case_id == "SEC-04" and (case_dir / "result.json").is_file():
+                stop_clone |= json.loads((case_dir / "result.json").read_text()).get("stop_clone") is True
             evidence = [str((case_dir / name).relative_to(WORK))
                         for name in ("result.json", "panel-observation.json", "fallback-observation.json",
-                                     "uninstall-observation.json")
+                                     "uninstall-observation.json", "snapshot-permissions.json", "fallback-permissions.json")
                         if (case_dir / name).is_file()]
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
         if not isinstance(observed, dict) or not observed:
