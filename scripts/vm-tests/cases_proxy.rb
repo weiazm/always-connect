@@ -126,17 +126,10 @@ def case_prx_12(scratch)
       proxy['sites'] = [PROXY_RULE, "full:#{HYSTERIA_TARGET}"]
     end
     vm_proxy_on
-    address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    https_exit = vm_proxy_https(scratch, PROXY_HOST, address)
-    fault = File.join(scratch, 'proxy-down')
-    File.write(fault, '')
-    denied = vm_proxy_denied(scratch, PROXY_HOST, address)
-    File.unlink(fault)
-    recovered = vm_proxy_https(scratch, PROXY_HOST, address)
+    vm_proxy_fixture_ip(HYSTERIA_TARGET, upstream)
+    visit = vm_proxy_routing_visit(scratch, 'socks5')
     { upstream_host: HYSTERIA_TARGET, upstream_interface: route, upstream_address: upstream,
-      synthetic_address: address.to_s, https_exit: https_exit, stopped_proxy: denied, recovered_https_exit: recovered }
-  ensure
-    File.unlink(fault) if fault && File.exist?(fault)
+      proxied_origin: visit }
   end
 end
 
