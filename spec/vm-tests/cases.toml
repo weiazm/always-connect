@@ -1056,6 +1056,7 @@ expect = [
   "旧 TCP 不再收到数据；status 里没有旧连接提示",
 ]
 refs = ["DESIGN §94.2", "L60"]
+notes = "待接非回环、非来宾局域网的受控 TCP/UDP 对端与通过正常 TLS 校验的测试网关。现有长连接夹具走回环或本地代理，防护组的占位网关只用于验证拦截。目前只有整表清理成功时记录 old connections cleared，status --json 未暴露旧连接告警。"
 
 [[case]]
 id = "DROP-05"

@@ -105,6 +105,28 @@ python3 scripts/vm-tests/host.py batch --case DIAG-01 # 单台来宾复测空闲
 | 严格开销基线 | 来宾只看趋势 | 同一来宾改前改后各采样 4 次取中位数 | 有没有明显变差 | 真机按 DESIGN §三十二 的基线 |
 | Intel | 不在来宾做 | Apple Silicon 上只能跑 ARM macOS | 无 | CI 的 macos-intel 与 Intel 真机 N 节 |
 
+### DNS-07 / DNS-08 / DNS-09 的自建隧道前置条件
+
+三条保留 `harness = "todo"`。DESIGN §94.6–94.7 的受保护域名用的是自建隧道上的出口规则 DoH。只开代理的 `Upstreams` 让 `tunnel_if` 和 `physical_if` 相同。另一个会改变选路的条件是目标命中分流代理，转发器可以在读取出口规则 DNS 之前返回合成地址。现有来宾具备物理 DNS 与代理 DNS 夹具，尚缺已验证的自建隧道。代理 DNS 的成功、失败和恢复都不能作为这三条的证据。
+
+接入时先在签名候选上建立隔离测试网关的自建连接。核对 `connection.engine = own`、`connection.state = connected`，并确认两个证书校验通过的 DoH 端点都从与物理网卡不同的隧道接口可达。用新的保留测试域名配一条精确的出口保护规则，检查域名不命中直连、代理或内网 DNS，且规则不依赖解析结果再匹配地址。让 DoH 夹具提供确定的 A 应答，给后续 HTTPS 验证准备可达的测试源站和匹配证书。复用 `cases_dns.rb` 的查询和事件读取，以及 `fixtures.rb` 的主备开关和 `dns-queries.jsonl`。健康对照须记录该受保护名字在出口规则 DoH 的 A 查询和应答，同时用另一个名字证明物理 DNS 夹具正在记录；按名字分开记录 DoH 服务器自身的引导解析。
+
+- **DNS-07**：在出口规则保留默认回落设置。停主备两端，查受保护域名。确认两端实际收到该 A 查询、系统拿不到地址、物理 DNS 没收到该名字。
+- **DNS-08**：依次改代理、改规则、改 DoH 上游、关再开保护、用来宾已有的管理员授权重启后台服务。每步后每秒查受保护域名，最多 30 秒，并记录当前 DoH 应答。用测试源站 HTTPS 触发出口核实后读 `egress status`，检查状态离开「核实中」。重启的观察还需记录 PID 更换及自建连接恢复。
+- **DNS-09**：停 DoH 后用 `dscacheutil` 查，复查同一名字并比对上游事件来确认系统是否缓存了失败。恢复主备，先发一次可证明确实抵达 DoH 的查询，从首次有效应答开始计时，2 秒内再次用 `dscacheutil` 查到地址。经来宾已有的管理员授权只读 `helper.log`，记录一次原因含「DNS 恢复」且 `dns=true` 的刷新。30 秒内再停、再恢复，确认再次出现上游失败和有效应答，以及窗口内没有第二次刷新。
+
+离线可先分别运行以下既有 Rust 单测。它们核对代次、失败和恢复节流。macOS 系统缓存、后台服务重启后的出口状态和日志仍需用上面的隧道环境验收。
+
+```sh
+cd core
+cargo test --offline --locked --lib custom_dns_failure_and_epoch_change_return_no_answer_instead_of_servfail
+cargo test --offline --locked --lib every_settings_change_keeps_the_doh_pool_on_the_current_epoch
+cargo test --offline --locked --lib proxy_updates_leave_both_egress_doh_groups_able_to_connect
+cargo test --offline --locked --lib the_first_answer_after_a_failure_refreshes_the_system_cache_once
+```
+
+DESIGN §94.11 已停止在自定义 DNS 无应答时合成 `SERVFAIL`。DNS-09 若无法观察到缓存失败，应保留这个结果和原判定，不能把普通超时或上游 `NXDOMAIN` 当作同一个复现条件。
+
 ## 五、注入做法（来宾里固定的命令）
 
 在来宾里以 root 执行。开始前先取默认网卡与对应的网络服务名：
