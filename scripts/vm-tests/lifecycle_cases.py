@@ -398,10 +398,11 @@ def _open_panel(guest):
 
 
 def _panel_state(rows, title, caption):
-    # A caption can be recognized on its own line or joined to its row title.
+    # The native panel renders captions below the title or at its right edge.
     lines = [(re.sub(r"\s+", "", row["text"]), row["x"], row["y"]) for row in rows]
 
     def matches(text):
+        text = text.lstrip("•·●")
         if caption == "未生效":
             return text == caption or text.startswith((caption + ":", caption + "："))
         return text == caption
@@ -411,9 +412,11 @@ def _panel_state(rows, title, caption):
             continue
         if matches(text.replace(title, "", 1).lstrip("⌄﹀⌵▼")):
             return caption
-        if any(matches(other) and abs(other_x - x) < 0.095 and 0 < other_y - y < 0.025
-               for other, other_x, other_y in lines):
-            return caption
+        for other, other_x, other_y in lines:
+            below = abs(other_x - x) < 0.095 and 0 < other_y - y <= 0.032
+            trailing = 0 < other_x - x < 0.25 and abs(other_y - y) <= 0.008
+            if (below or trailing) and matches(other):
+                return caption
     return None
 
 
