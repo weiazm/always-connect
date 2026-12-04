@@ -566,9 +566,7 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
   - Apple Silicon macOS 26.6.2 虚拟机已核对后台服务换进程后恢复代理和出口保护。以系统授权执行「恢复网络」后确认测试机恢复 HTTPS 直连，出口保护设置和实际代理都已暂停。重新启用后受保护请求再次受到出口规则约束。
 - [ ] L62（DESIGN §94.6）自建连接已连上时打开出口保护（受保护组使用 DoH），30 秒内受保护域名能解析，出口状态从「核实中」变为结果；再关掉、再打开一次，结果相同。
 - [ ] L64（DESIGN §94.8）分流代理开着时，在宿主机启动并关闭一台共享网络（NAT）的虚拟机，或打开互联网共享；之后 `sudo pfctl -s Interfaces -v` 不再显示 `lo0 (skip)`（下一次 reroute 或代理规则装载后），后台服务日志出现 "loopback filtering restored"，被代理的网站可以打开。
-||||||| parent of d2e196a (Let DNS caches adopt newer generations and refresh after recovery)
 - [ ] L63（DESIGN §94.7）公司网络下连上自建连接并打开出口保护，持续使用受保护网站 10 分钟：DoH 偶发超时后，下一次能答上来时，后台服务日志出现原因为「DNS 恢复」的刷新，应用不再长时间报域名不存在；刷新间隔不少于 30 秒。
-||||||| parent of efb334d (Check and restore the host network after every guarded run)
 - [ ] L65（DESIGN §94.9）用 `scripts/alwaysconnect run --timeout 900 -- <起一台 Tart NAT 虚拟机、联网、关机的脚本>` 跑一次：结束时输出"已还原"（防火墙跳过回环、IP 转发）和"仍有残留"（互联网共享锚点）的提示，退出码按 §94.9；之后 `sudo pfctl -s Interfaces -v` 无 `lo0 (skip)`，`sysctl net.inet.ip.forwarding` 回到测试前的值。
 - [ ] L66（DESIGN §94.11）自建连接开启出口保护（DoH 无回落）连续请求受保护域名，期间触发一次短暂掉线重连：重连完成后 5 秒内受保护域名恢复解析，不再因系统负缓存持续报解析失败；空闲 5 分钟导出诊断包，`routing.changes` 不再每 30 秒出现「DNS 恢复」。
 

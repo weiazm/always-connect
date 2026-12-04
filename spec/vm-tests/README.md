@@ -1,0 +1,218 @@
+# 虚拟机自动化测试集：执行指南
+
+状态：2026-12-04 建立，会持续补充。维护者的要求：
+
+- "你重点区分一下case分类，哪些是基础冒烟，哪些是复杂情况处理，哪些是边界场景等等的，注意要完整、有效、能覆盖各种情况的，我到时候让codex并发验证"
+- "有一些场景，比如断网、合盖、切wifi等等场景的，我不确定通过虚拟机是否能直接模拟，还是要走mock方式，这里你要弄清楚，给出指导，尽量让codex只做执行工作"
+- "测试用例建议按测试覆盖类型 与 功能方式整理，尽量做到完整覆盖，比如包括出口保护触发、vpn断网保护、各功能dns逻辑等，你自己判断梳理，后续我们可能要持续补充建设这套测试集"
+
+本目录回答"测什么、怎么测、怎么判定"。为什么只用一台 macOS 来宾、宿主机为什么不能动网络，见 [spec/local-automation-test.md](../local-automation-test.md)。
+
+## 一、文件
+
+| 文件 | 作用 |
+| --- | --- |
+| [cases.toml](cases.toml) | 用例登记表，唯一来源。每条用例都有编号、功能、覆盖类型、执行方式、执行组、步骤和判定 |
+| [scripts/test-cases-check.py](../../scripts/test-cases-check.py) | 检查登记表，并输出覆盖矩阵、分组执行清单和待补清单。CI 的 checks job 每次都跑 |
+| `scripts/vm-tests/`（PR #61） | 现有的虚拟机自动化入口：`python3 scripts/vm-tests/host.py <入口>` |
+
+常用命令：
+
+```sh
+python3 scripts/test-cases-check.py              # 检查登记表
+python3 scripts/test-cases-check.py --matrix     # 功能 × 覆盖类型的用例数
+python3 scripts/test-cases-check.py --group dns  # 某个组按顺序的步骤与判定（交给执行方）
+python3 scripts/test-cases-check.py --todo       # 还没有自动化入口的用例，按组列出
+```
+
+## 二、用例怎么分
+
+每条用例按两个维度登记，另外标明在哪里、用什么手段验证。
+
+- **功能（feature）**：`docs/features.toml` 的 28 项功能，加上"宿主机与测试环境安全"和"提权与进程边界"两项。检查器要求每项功能至少有一条冒烟或主流程用例。
+- **覆盖类型（type）**：
+  - 冒烟 smoke：最短路径，证明能装、能用、能恢复。冒烟没全过，其余组不跑。
+  - 主流程 functional：功能的正常用法。
+  - 复杂情况 complex：多个功能组合、先后顺序、状态迁移、并发操作。
+  - 边界 edge：非法输入、极限值、超时、竞态。
+  - 故障注入与恢复 fault：进程被杀、断网、弱网、上游失败、重启。
+  - 回归 regression：真实发生过的故障，refs 写出处。
+  - 隐私与安全 security：脱敏、权限、签名校验、进程边界。
+  - 界面一致性 ui：面板和设置显示的必须是实际状态（DESIGN §94.4）。
+  - 开销趋势 perf：同一来宾里改前改后对照，只看趋势，不能替代真机基线。
+- **执行方式（method）**：
+  - `vm`：在一次性 macOS 来宾里制造真实的系统状态。
+  - `vm-approx`：来宾里只能近似。`notes` 写明证明不了什么，以及去哪补。
+  - `mock`：在宿主机或 CI 上跑模拟，不提权、不改网络。命令写在 `run` 里。
+  - `real`：只能真机，由维护者按实测清单执行，Codex 不执行。
+  - `host`：宿主机侧只读核对，包在整批虚拟机测试外层。
+- **优先级**：P0 是发版门槛，P1 应测，P2 补充或看趋势。
+
+## 三、执行方只做执行
+
+1. 按 `--group` 输出的顺序执行，不改判定、不换注入方法、不跳步骤。遇到登记表没写到的情况，把这条记为"未定义"并停下，写进报告，不要自己发挥。
+2. 每条判定都要给出证据：命令输出、文件、日志行或抓包计数。
+3. 结果只有六种：
+   - `pass`：通过。
+   - `fail`：失败。
+   - `blocked`：环境阻塞，例如来宾公网预检不通、缺少需要的归档。
+   - `inject-failed`：注入的自检没过（见第五节），这不算产品失败。
+   - `not-run`：没有执行，例如缺入口。
+   - `flaky`：失败后在新克隆里重跑才通过。
+4. 失败的用例可以在新克隆里重跑一次，两次结果都要写进报告。P0 用例结果为 `flaky` 时不算通过，要写明原因。
+5. 销毁或回退虚拟机只能用于收尾，不能把用例记为通过。
+6. `harness = "todo"` 的用例要先按登记表实现入口，代码放在 `scripts/vm-tests/`。实现时不改判定。实现和执行可以交给不同的 agent 并行做。
+7. 红线：
+   - 宿主机上不用 sudo，不装或替换 `/Applications` 里的 App，不改宿主机网络。
+   - 只能经批次入口启动虚拟机（HOST-02）。
+   - 来宾里会断网的注入一律在后台执行，并且自带自动撤销。
+   - 所有数据都用合成值。报告只留在 `.local-build/`，不提交。
+8. 验证级别：来宾里的结果写"来宾实测"，不写成真机通过。回写 `docs/mac-proof-checklist.md` 时，只记实际测过的那部分。
+
+## 四、场景能不能在虚拟机里做
+
+| 场景 | 结论 | 来宾里怎么做（第五节的注入名） | 能证明 | 证明不了，去哪补 |
+| --- | --- | --- | --- | --- |
+| 断网：拔网线或关 Wi-Fi | 来宾真实触发 | `link-down` | 网卡消失与回来的整条路径：系统路由消息、configd 服务键、代理恢复、断线保护不漏 | 无 |
+| 断网：拿不到地址 | 来宾真实触发 | `no-address` | DHCP 失败与重新获取 | 无 |
+| 断网：有地址没有默认路由 | 来宾真实触发 | `no-route` | 只丢默认路由时的处理 | 无 |
+| 连着网但上不了外网 | 来宾真实触发 | `blackhole` | 局域网和网关 DNS 通、公网不通时的判断、提示与兜底 | 无 |
+| 只有 DNS 不通 | 来宾真实触发 | 停 DNS 或 DoH 夹具 | 首选、备用、回落和恢复后的刷新 | 无 |
+| 弱网：延迟、丢包、限速 | 来宾真实触发 | `slow` | 超时、退避、检测不误判 | 无 |
+| 同一网络短暂抖动 | 来宾真实触发 | `link-down` 3 到 5 秒 | 同一网络断开再回来时重新连接（§72.1） | 无 |
+| 合盖睡眠：网络这一侧 | 来宾近似 | `link-down` 60 秒或 300 秒 | 睡眠在网络上的表现：网关连接失效、物理网络消失后回来。产品没有单独的唤醒通道，触发点就是网络本身（§28.2） | 系统睡眠通知、睡眠期间计时器停摆、暗唤醒、Wi-Fi 重新关联。去 mock：`scripts/drop-history-test.sh`、Rust 的 §73.3 回归；真机：D8、I13、L38、L42 |
+| 合盖睡眠：系统睡眠本身 | 不在来宾做 | 不在来宾里执行 `pmset sleepnow`，也不用暂停整台虚拟机冒充合盖：来宾的睡眠和真机不同，结果不能当证据 | 无 | 同上 |
+| 切 Wi-Fi：同一网关重连 | 来宾近似 | `link-down` 5 秒 | 物理网络消失后，即使回来时网关相同也重新连接 | 换到另一个网关的网络 |
+| 切 Wi-Fi：换到另一个网络（网关、网段变化） | 不在来宾做 | Tart 的 NAT 只给一块有线虚拟网卡和一个网关，来宾里造不出第二个网络 | 无 | mock：`cd core && cargo test route_watch`、`direct_routes`、`route_health`，`scripts/session-test.sh`、`scripts/hysteria-interop-test.sh`；真机：I13、L22、L33、L40–L42、L56 |
+| 本机 DNS 服务器或搜索域变化 | 来宾真实触发 | `dns-servers`、`search-domain` | 换网后本地 DNS 跟着走（§28.1），按需连接的 DNS 条件 | 无 |
+| Wi-Fi 名称条件、手机热点、USB 网卡、有线换无线 | 不在来宾做 | 无 | 无 | mock：`scripts/on-demand-test.sh`；真机清单 |
+| 重启、开机 | 来宾真实触发 | 在来宾里 `sudo shutdown -r now` | 开机不封网、旧兜底作废、开机后恢复设置 | 连着真实 VPN 重启见 I7 |
+| App 或后台服务崩溃 | 来宾真实触发 | `kill -9`、`launchctl kickstart -k` | 宽限期、自动拉起、面板等于实际 | 无 |
+| 时钟跳变 | 来宾真实触发 | `clock-jump` | 兜底与计时不受改时钟影响 | 无 |
+| 磁盘写满 | 来宾真实触发 | `disk-fill` | 保存失败时旧设置完整 | 无 |
+| 第二个用户 | 来宾真实触发 | `sysadminctl -addUser` | 控制通道与后台服务的用户隔离 | 快速用户切换的界面见 I30 |
+| 宿主机虚拟机残留（跳过回环、IP 转发、共享锚点、共享网桥） | 来宾真实触发 | `lo0-skip`、`forwarding`、`top-anchor`、`bridge` | 这些系统状态对产品的影响，以及 run 的核对与还原（§94.8–94.10） | 宿主机上真实的 Tart 残留：HOST-03 与真机 L60、L64、L65 |
+| 代理、上游、证书指纹故障 | 来宾真实触发 | 夹具开关 | 失败原因、不改走直连、恢复 | 无 |
+| 公网 IPv6 | 不在来宾做 | Tart 的 NAT 没有公网 IPv6 | 无 | 真机 I37、I39、L35 |
+| 公司网关登录、手机批准、Cisco | 不在来宾做 | 无 | 无 | mock：`cisco-engine-test`、`approval-wait-test`、`login-gateway-test`、CI 的 ocserv；真机 H、A 节 |
+| 真实隧道（utun、DTLS、隧道里掉线重连） | 不在来宾做 | 无 | 无 | mock：`session-test`、`relay-test`、CI rust-linux 的 ocserv 与 gate-harness；真机 I 节 |
+| 两层路由的家庭网络、公司安全软件共存 | 不在来宾做 | 无 | 无 | 真机 I31 等 |
+| 通知送达、全局热键 | 不在来宾做 | 需要辅助功能权限和真实通知中心 | 无 | 真机 D4 |
+| 严格开销基线 | 来宾只看趋势 | 同一来宾改前改后各采样 4 次取中位数 | 有没有明显变差 | 真机按 DESIGN §三十二 的基线 |
+| Intel | 不在来宾做 | Apple Silicon 上只能跑 ARM macOS | 无 | CI 的 macos-intel 与 Intel 真机 N 节 |
+
+## 五、注入做法（来宾里固定的命令）
+
+在来宾里以 root 执行。开始前先取默认网卡与对应的网络服务名：
+
+```sh
+IF=$(route -n get default | awk '/interface:/{print $2}')
+SVC=$(networksetup -listallhardwareports | awk -v i="$IF" '/^Hardware Port:/{p=substr($0,16)} /^Device:/{if ($2==i) print p}')
+GW=$(route -n get default | awk '/gateway:/{print $2}')
+```
+
+每个注入都按同样的四步走：
+
+1. 先在后台起一个自动撤销：`nohup sh -c "sleep <秒数>; <撤销命令>" >/dev/null 2>&1 &`。会断网的注入必须先做这一步。
+2. 执行注入。
+3. 立刻做自检。自检没过，就撤销并把这条用例记为 `inject-failed`。
+4. 每一步的时间戳和结果追加到共享输出目录的 `faults.jsonl`，一行一个 JSON。
+
+会断网的用例要在来宾后台执行（`host.py` 的 `launch_detached`），整段包在来宾自己的 `alwaysconnect run --timeout <T> --max-offline <M>` 里，T 要大于注入秒数加 30。宿主机只从共享目录读结果。
+
+| 注入名 | 注入 | 自检 | 撤销 |
+| --- | --- | --- | --- |
+| `link-down` | `ifconfig $IF down` | `ifconfig $IF` 的首行没有 `UP`；`route -n get default` 失败 | `ifconfig $IF up; ipconfig waitall`；30 秒内 `route -n get default` 成功 |
+| `no-address` | `ipconfig set $IF NONE` | `ipconfig getifaddr $IF` 为空 | `ipconfig set $IF DHCP` |
+| `no-route` | `route -n delete default` | `route -n get default` 失败、`ipconfig getifaddr $IF` 有地址 | `ipconfig set $IF DHCP` |
+| `blackhole` | `route -n add -net 0.0.0.0/1 127.0.0.1 -blackhole; route -n add -net 128.0.0.0/1 127.0.0.1 -blackhole` | `curl --max-time 5 https://example.org/` 失败，`ping -c1 $GW` 成功 | `route -n delete -net 0.0.0.0/1; route -n delete -net 128.0.0.0/1` |
+| `slow <毫秒> <丢包率>` | `dnctl pipe 1 config delay <毫秒> plr <丢包率>`；`echo "dummynet out quick on $IF all pipe 1" \| pfctl -a com.apple/990.VMTestFault -f -`；`pfctl -E` 并记下令牌 | `ping -c5 $GW` 的平均往返不小于设定延迟 | `printf '' \| pfctl -a com.apple/990.VMTestFault -f -; dnctl -q flush; pfctl -X <令牌>`。不要用 `pfctl -F all`，它会清掉全局连接状态 |
+| `dns-servers <地址>` | `networksetup -setdnsservers "$SVC" <地址>` | `scutil --dns` 里出现该地址 | `networksetup -setdnsservers "$SVC" Empty` |
+| `search-domain <域>` | `networksetup -setsearchdomains "$SVC" <域>` | `scutil --dns` 里出现该域 | `networksetup -setsearchdomains "$SVC" Empty` |
+| `clock-jump <+秒>` | `systemsetup -setusingnetworktime off; date $(date -v+<秒>S +%m%d%H%M%Y.%S)` | `date +%s` 比注入前大约多出设定秒数 | `systemsetup -setusingnetworktime on; sntp -sS time.apple.com` |
+| `disk-fill <保留 MB>` | `mkfile $(( $(df -m / \| awk 'NR==2{print $4}') - <保留 MB> ))m /Users/Shared/vmtest-fill` | `df -m /` 可用空间不超过保留值加 50 | `rm -f /Users/Shared/vmtest-fill` |
+| `lo0-skip` | `printf 'set skip on lo0\n' \| pfctl -O -f -` | `pfctl -s Interfaces -v` 显示 `lo0 (skip)` | `pfctl -O -f /etc/pf.conf` |
+| `forwarding` | `sysctl -w net.inet.ip.forwarding=1` | `sysctl -n net.inet.ip.forwarding` 为 1 | `sysctl -w net.inet.ip.forwarding=0` |
+| `top-anchor` | `(cat /etc/pf.conf; printf 'anchor "vmtest.sharing"\n') \| pfctl -f -` | `pfctl -s Anchors` 有 `vmtest.sharing`，项目自己的锚点规则与注入前相同 | `pfctl -f /etc/pf.conf` |
+| `bridge` | `ifconfig bridge100 create` | `ifconfig -l` 有 `bridge100` | `ifconfig bridge100 destroy` |
+
+宿主机侧的注入只有一种：中断整批（HOST-07）。宿主机的网卡、路由、防火墙和 DNS 一律不碰。
+
+## 六、夹具约定
+
+沿用 `scripts/vm-tests/fixtures.rb` 的名字，新夹具也按这些约定：
+
+- 域名只用 `.example` 或 `.test`，例如代理目标 `vm-proxy.example`，DoH 为 `vm-dns-primary.example` 与 `vm-dns-backup.example`。
+- 地址只用文档网段：`192.0.2.0/24`（首选 DNS `192.0.2.53`）、`198.51.100.0/24`（备用 DNS `198.51.100.53`）、`203.0.113.0/24`（目标 `203.0.113.31`）。被代理或受保护的目标不能用回环地址或来宾所在网段（spec/local-automation-test.md 三.4）。
+- 服务器名用 VPN-A、VPN-B，Group 用 Staff。账号和密码每个克隆随机生成。
+- 出口保护的用例需要 origin 夹具同时提供这几样：
+  - `/cdn-cgi/trace`，返回的 `loc=` 可以改，也可以切到延迟应答或不应答；
+  - 业务请求计数（trace 之外的请求）；
+  - UDP 443 监听计数。
+- 代理夹具需要这几种模式：正常、停止、错密码、只 accept 不回应。DNS 夹具需要：正常、停止、延迟、坏包、超过 512 字节并设 TC 位。
+
+## 七、并发怎么跑
+
+- **并发单位是组。** 一个组用一台新克隆，组内按登记顺序串行。不同组之间互不影响，可以并行。
+- **同时最多 2 台来宾。** Apple 的虚拟化框架限制同一台 Mac 最多同时运行 2 台 macOS 虚拟机。`host-mock` 组在宿主机上跑，不起虚拟机，可以与来宾同时进行。`real-mac` 组不由 Codex 执行。
+- **整批只用一个宿主机 run（HOST-02）。** 同一用户的 run 互斥，所以不能每个组各包一层。
+- **波次：**
+  1. 先做 HOST-01，同时开跑 `host-mock`。
+  2. `smoke` 组单独跑，全部通过才继续。
+  3. 其余 order 为 2 的组走 2 个槽位，耗时长的先排：ui、lifecycle、fallback、reboot、network-faults、protection。
+  4. `service-security` 组含卸载，放到最后。
+  5. 最后做 HOST-03 到 HOST-08。
+- **开跑前要先改好 `scripts/vm-tests`：**
+  1. 把 `host.py` 的单个 `automation.lock` 改成 2 个槽位锁。stage 仍然独占，每组用自己的克隆和输出目录（现有的 `runs/<克隆名>/output` 已满足）。
+  2. 增加批次入口，例如 `host.py batch --groups <组…> --slots 2`。由批次入口自己在外层调用 `scripts/alwaysconnect run --require-host-network-restore`，不靠环境变量判断是否已在 run 里。
+  3. 按 `--todo` 补齐各组入口和夹具。注入命令统一放进一个来宾脚本（建议 `scripts/vm-tests/faults.rb`），照第五节实现。
+  改好之前也能执行：用 1 个槽位串行跑，判定不变。
+- **Codex 分工建议：**
+  - 调度 agent：唯一能启动虚拟机的 agent，负责 HOST 组、批次入口和槽位。
+  - mock agent：跑 `host-mock` 组。
+  - 实现 agent：可以有多个，按组并行补 `todo` 入口，只写代码、不起虚拟机，写完交给调度 agent。
+  - 汇总 agent：合并报告，对照第三节判定，起草实测清单的回写。
+
+## 八、报告格式
+
+整批写一份 `.local-build/virtualization/acceptance-<编号>.json`：
+
+```json
+{
+  "sha": "<完整提交号>",
+  "guest_macos": "<来宾版本>",
+  "started_at": "<UTC 时间>",
+  "host_baseline": {"forwarding": "0", "matches_bundle": true},
+  "cases": {
+    "DNS-09": {
+      "group": "dns",
+      "status": "pass",
+      "attempts": [
+        {"clone": "alwaysconnect-test-…", "started_at": "…", "ended_at": "…", "status": "pass",
+         "evidence": ["runs/<克隆名>/output/dns-recovery.json"],
+         "observed": {"flush_reason": "DNS 恢复", "second_flush_within_30s": false}}
+      ],
+      "notes": ""
+    }
+  }
+}
+```
+
+放行口径：
+
+- P0 必须全部 `pass`，`flaky` 不算；
+- `host-batch` 组必须全部 `pass`；
+- P1 失败要登记问题；
+- P2 只记录。
+
+## 九、怎么补用例
+
+- **新功能**：先在 `docs/features.toml` 登记，同一个 PR 里在 `cases.toml` 至少补一条冒烟或主流程用例。检查器会拦住没有用例的功能。
+- **新命令行动作**：至少在一条用例的 `actions` 里出现。
+- **修完一次真实故障**：补一条 regression，`refs` 写 DESIGN 小节和实测清单编号。
+- **选执行方式**：
+  - 能在来宾真实触发的用 `vm`；
+  - 只能近似的用 `vm-approx`，并在 `notes` 写明证明不了什么；
+  - 做不到的写 `mock`（`run` 给出宿主机命令）或 `real`（`refs` 给出实测清单编号）。
+- **编号**：功能前缀加两位序号，接着现有的最大号往下编。
+- **改完之后**：运行 `python3 scripts/test-cases-check.py`，再看 `--matrix` 里哪些功能的哪类覆盖还是空的。

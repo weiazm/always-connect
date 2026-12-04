@@ -1,0 +1,4255 @@
+# 虚拟机自动化测试用例登记表。用法、注入做法、并发与报告格式见同目录 README.md。
+# 每条用例按两个维度登记：feature（功能，docs/features.toml 的 id 或下面的 extra_features）
+# 和 type（覆盖类型）。method 说明在哪里、用什么手段验证；group 是执行单位（一台新克隆或一条宿主机通道）。
+# 新增用例后运行 `python3 scripts/test-cases-check.py`，它会检查登记完整并输出覆盖矩阵。
+schema = 1
+
+[types]
+smoke = "冒烟：最短路径证明能装、能用、能恢复。全部通过后才跑其余组"
+functional = "主流程：功能的正常用法与预期结果"
+complex = "复杂情况：多个功能组合、先后顺序、状态迁移、并发操作"
+edge = "边界：非法输入、极限值、超时、已满足或不可能满足的条件、竞态"
+fault = "故障注入与恢复：进程被杀、网络断开或变差、上游失败、重启"
+regression = "回归：真实发生过的故障，每条写明出处"
+security = "隐私与安全：脱敏、权限、签名校验、进程边界"
+ui = "界面一致性：面板和设置显示的必须是实际状态（§94.4）"
+perf = "开销趋势：同一来宾、同一负载下改前改后对照，只看趋势，不当基线"
+
+[methods]
+vm = "来宾真实触发：在一次性 macOS 来宾里制造真实的系统状态"
+vm-approx = "来宾近似：只覆盖写明的那一部分，notes 写清证明不了什么、去哪补"
+mock = "宿主机或 CI 的模拟：只读、不提权、不改网络，命令写在 run"
+real = "只能真机：由维护者按实测清单执行，Codex 不执行"
+host = "宿主机侧只读核对：包在整批虚拟机测试外层，不提权、不改宿主机网络"
+
+[extra_features]
+host-safety = "宿主机与测试环境安全（AGENTS.md 虚拟机规则，DESIGN §94.9–94.10）"
+process-boundary = "提权与进程边界（DESIGN §36.3、§三十九）"
+
+# 现有自动化入口：PR #61 的 `python3 scripts/vm-tests/host.py <入口>`。没有入口的用例写 todo。
+[harness]
+clone-smoke = "签名命令行、run 回滚、配置分享、诊断、只开代理与 DNS、立即生效、出口保护规则切换"
+clone-proxy-startup = "只开代理启动故障"
+clone-hysteria = "Hysteria2 夹具与上游故障恢复"
+clone-doh = "代理线路 DoH，以及代理配置同步后共用 DoH 仍可达"
+clone-fallback = "断网兜底到期恢复、到期前连通、主动撤销"
+clone-reboot = "兜底登记后重启"
+clone-uninstall = "后台服务签名校验与完整卸载"
+clone-recover = "后台服务重启与经系统授权的恢复网络"
+clone-ui = "面板、设置与诊断导出的控制台检查"
+
+[groups.host-batch]
+order = 0
+method = "host"
+title = "宿主机前置与收尾（批次外层）"
+[groups.smoke]
+order = 1
+method = "vm"
+title = "冒烟（单独先跑，全过才放行其余组）"
+[groups.cli-run]
+order = 2
+method = "vm"
+title = "命令行与 run 的边界"
+[groups.fallback]
+order = 2
+method = "vm"
+cuts_network = true
+title = "断网兜底"
+[groups.reboot]
+order = 2
+method = "vm"
+cuts_network = true
+title = "重启与开机"
+[groups.protection]
+order = 2
+method = "vm"
+cuts_network = true
+title = "断线保护拦截"
+[groups.proxy]
+order = 2
+method = "vm"
+title = "分流代理（SOCKS5 / HTTP）"
+[groups.hysteria]
+order = 2
+method = "vm"
+title = "Hysteria2"
+[groups.dns]
+order = 2
+method = "vm"
+title = "各线路 DNS 与转发器"
+[groups.egress]
+order = 2
+method = "vm"
+title = "出口保护（只开代理与本地网络）"
+[groups.reroute]
+order = 2
+method = "vm"
+title = "规则和开关立即生效"
+[groups.network-faults]
+order = 2
+method = "vm"
+cuts_network = true
+title = "断网、弱网、换 DNS 等网络注入"
+[groups.residue]
+order = 2
+method = "vm"
+title = "宿主机残留在来宾里复现（跳过回环、IP 转发、锚点、网桥）"
+[groups.lifecycle]
+order = 2
+method = "vm"
+console = true
+title = "进程生命周期与恢复网络"
+[groups.sharing-diag]
+order = 2
+method = "vm"
+title = "配置分享与诊断"
+[groups.ui]
+order = 2
+method = "vm"
+console = true
+title = "面板与设置（控制台识别）"
+[groups.update-geo]
+order = 2
+method = "vm"
+title = "App 更新检查与网站清单"
+[groups.system-edge]
+order = 2
+method = "vm"
+title = "时钟、磁盘、日志上限与开销趋势"
+[groups.service-security]
+order = 3
+method = "vm"
+console = true
+title = "后台服务、进程边界与卸载（卸载放最后）"
+[groups.host-mock]
+order = 0
+method = "mock"
+title = "宿主机模拟检查（与虚拟机并行）"
+[groups.real-mac]
+order = 9
+method = "real"
+title = "真机清单（维护者执行）"
+
+# ───────────────────────── 宿主机安全 host-safety ─────────────────────────
+
+[[case]]
+id = "HOST-01"
+feature = "host-safety"
+type = "smoke"
+priority = "P0"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "批次前置：记录宿主机基线"
+actions = ["status"]
+steps = [
+  "scripts/alwaysconnect --json status，记录 helper.matches_bundle 与 connection.state",
+  "sysctl -n net.inet.ip.forwarding；ifconfig -l；df -g .",
+  "TART_HOME=.local-build/virtualization/store tart list；pgrep -fl 'tart run'",
+  "curl -sS -o /dev/null -w '%{http_code}' https://www.apple.com/",
+  "codesign -dvvv /Applications/AlwaysConnect.app 2>&1 | grep CDHash",
+]
+expect = [
+  "helper.matches_bundle 为 true；否则停止整批（run 会以 7 失败）",
+  "没有 bridge100 及以上的网桥，没有运行中的 tart run",
+  "除基线外没有 alwaysconnect-test-* 克隆；有就先删，并在报告里记下",
+  "可用磁盘不少于 60 GiB，HTTPS 返回 2xx 或 3xx",
+  "以上数值全部写进批次报告的 host_baseline",
+]
+refs = ["AGENTS.md 虚拟机规则", "DESIGN §94.9"]
+
+[[case]]
+id = "HOST-02"
+feature = "host-safety"
+type = "functional"
+priority = "P0"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "整批只包在一个 run 里"
+actions = ["run"]
+steps = [
+  "scripts/alwaysconnect run --require-host-network-restore --timeout <批次秒数> -- python3 scripts/vm-tests/host.py <批次入口>",
+]
+expect = [
+  "开头输出 host-network: armed {…}，结尾输出 host-network: verified {…}",
+  "退出码 0；为 6 时停止，按报告里的残留项处理，不许继续下一批；为 7 时停止",
+  "批次里不再单独在宿主机起 run（同一用户的 run 互斥，第二个会被拒）",
+]
+refs = ["DESIGN §89.5", "DESIGN §94.9", "DESIGN §94.10"]
+
+[[case]]
+id = "HOST-03"
+feature = "host-safety"
+type = "regression"
+priority = "P0"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "批次后宿主机没有虚拟机残留"
+steps = [
+  "批次结束后重复 HOST-01 的只读命令",
+  "对照 HOST-02 输出的 verified 指纹",
+]
+expect = [
+  "net.inet.ip.forwarding 等于批次前的值",
+  "ifconfig -l 没有 bridge100 及以上的网桥",
+  "verified 指纹里没有新增的回环跳过；维护者在场时可再用 sudo pfctl -s Interfaces -v 只读核对，不显示 lo0 (skip)",
+]
+refs = ["DESIGN §94.8", "DESIGN §94.9", "L60", "L64", "L65"]
+
+[[case]]
+id = "HOST-04"
+feature = "host-safety"
+type = "functional"
+priority = "P0"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "宿主机的 App 与网络照常"
+actions = ["status"]
+steps = [
+  "批次结束后 scripts/alwaysconnect --json status",
+  "宿主机分流代理开着时，用 curl 打开一个被代理的网站（只看 HTTP 状态码）",
+  "重新取 /Applications/AlwaysConnect.app 的 CDHash",
+]
+expect = [
+  "连接状态与批次前一致，helper.matches_bundle 仍为 true",
+  "被代理的网站有 HTTP 状态码，不是 No route to host",
+  "CDHash 与批次前相同：批次没有替换宿主机的 App 或后台服务",
+]
+refs = ["AGENTS.md 构建与验证"]
+
+[[case]]
+id = "HOST-05"
+feature = "host-safety"
+type = "edge"
+priority = "P0"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "来宾脚本在宿主机上拒绝执行"
+steps = [
+  "在宿主机上运行 ruby scripts/vm-tests/guest.rb 的任一动作",
+]
+expect = [
+  "退出码 2，提示需要专用虚拟机和测试账号",
+  "宿主机的设置、App 与网络都没有变化（对照 HOST-01）",
+]
+refs = ["spec/local-automation-test.md 三.1"]
+
+[[case]]
+id = "HOST-06"
+feature = "host-safety"
+type = "edge"
+priority = "P1"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "同时运行的来宾不超过 2 台"
+steps = [
+  "批次运行期间每 10 秒记录一次 pgrep -fl 'tart run' 的数量",
+]
+expect = [
+  "任何时刻不超过 2；第 3 个组排队等槽位，不报错退出",
+]
+refs = ["README 并发"]
+
+[[case]]
+id = "HOST-07"
+feature = "host-safety"
+type = "fault"
+priority = "P1"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "中途中断整批"
+actions = ["run"]
+steps = [
+  "批次运行中向外层 run 发送 SIGINT",
+  "之后执行 HOST-01 的只读命令",
+]
+expect = [
+  "run 退出码 130，并仍输出宿主机网络的核对结果",
+  "没有运行中的 tart run；留下的克隆在报告里列出，由下一批的 HOST-01 删除",
+  "net.inet.ip.forwarding 等于批次前的值",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "HOST-08"
+feature = "host-safety"
+type = "security"
+priority = "P0"
+method = "host"
+group = "host-batch"
+harness = "todo"
+title = "证据只留在本地，不进仓库"
+steps = [
+  "批次结束后 git status --porcelain",
+  "在 .local-build/virtualization/ 的报告里搜索宿主机用户名（id -un 的输出）",
+]
+expect = [
+  "git status 没有 .local-build 以外的新文件",
+  "报告里没有宿主机用户名",
+]
+refs = ["AGENTS.md 公开仓库零敏感信息"]
+
+# ───────────────────────── 命令行入口 cli-control ─────────────────────────
+
+[[case]]
+id = "CLI-01"
+feature = "cli-control"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "控制通道基础"
+actions = ["actions", "status", "wait", "watch"]
+steps = [
+  "alwaysconnect actions --json",
+  "alwaysconnect status --json",
+  "alwaysconnect wait --until disconnected --timeout 2",
+  "alwaysconnect watch --json，读第一条消息",
+]
+expect = [
+  "actions 的动作集合与 docs/cli-actions.txt 第一列完全相同",
+  "connection.state 为 disconnected",
+  "wait 退出码 0",
+  "6 秒内收到 event=status 的消息",
+]
+refs = ["DESIGN §89.1", "O1"]
+
+[[case]]
+id = "CLI-02"
+feature = "cli-control"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "版本与签名一致"
+actions = ["version"]
+steps = [
+  "alwaysconnect version",
+  "codesign --verify --strict --deep /Applications/AlwaysConnect.app",
+]
+expect = [
+  "版本等于归档的版本，后台服务版本与 App 相同",
+  "签名校验通过",
+]
+refs = ["DESIGN §89.6"]
+
+[[case]]
+id = "CLI-03"
+feature = "cli-control"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "只读命令不改设置和网络"
+actions = ["status", "split.status", "egress.status", "connections", "drops", "config.get", "checkup", "version", "actions", "config.export"]
+steps = [
+  "config export a.json --snapshot",
+  "依次运行 status、split status、egress status、connections、drops、config get、checkup、version、actions",
+  "config export b.json --snapshot",
+]
+expect = [
+  "a.json 与 b.json 字节相同",
+  "公网 HTTPS 仍可达",
+]
+refs = ["DESIGN §89.1"]
+
+[[case]]
+id = "CLI-04"
+feature = "cli-control"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "App 没运行时拒绝执行"
+actions = ["app.quit", "status", "run"]
+steps = [
+  "alwaysconnect app quit，等 App 进程退出",
+  "alwaysconnect status --json",
+  "alwaysconnect run -- /usr/bin/touch <marker>",
+  "重新打开 App",
+]
+expect = [
+  "status 退出码 3（unavailable）",
+  "run 退出码 3，<marker> 不存在：子命令没有执行",
+  "App 重新打开后 status 正常",
+]
+refs = ["DESIGN §89.5", "O2"]
+
+[[case]]
+id = "CLI-05"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "参数错误一律返回 usage，设置不变"
+actions = ["wait", "config.set", "config.export"]
+steps = [
+  "config export a.json --snapshot",
+  "依次运行：不存在的动作；wait --until bogus --timeout 2；wait --until direct --timeout -1；config set no.such.key 1；config set 一个布尔键为 maybe",
+  "config export b.json --snapshot",
+]
+expect = [
+  "每条退出码 2，错误码 usage 或 unknown_action",
+  "a.json 与 b.json 字节相同",
+]
+refs = ["DESIGN §89.1"]
+
+[[case]]
+id = "CLI-06"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "wait 的已满足与不可满足"
+actions = ["wait"]
+steps = [
+  "未连接时 wait --until disconnected --timeout 30，计时",
+  "wait --until connected --timeout 1",
+]
+expect = [
+  "第一条 1 秒内返回，退出码 0",
+  "第二条退出码 5，错误码 timeout",
+]
+refs = ["DESIGN §89.1"]
+
+[[case]]
+id = "CLI-07"
+feature = "cli-control"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "多个客户端同时读写"
+actions = ["watch", "status", "config.get", "config.set"]
+steps = [
+  "记录 App 的打开文件数：lsof -p <App pid> | wc -l",
+  "开 2 个 watch；同时开 5 个进程各循环 50 次 status 与 config get；再交替 config set 同一个布尔键 10 次",
+  "全部结束后再记一次打开文件数",
+]
+expect = [
+  "每次回复都是合法 JSON，退出码都是 0",
+  "两个 watch 都收到最后一次写入后的状态",
+  "config get 读到最后一次写入的值",
+  "打开文件数回到开始值的正负 5 以内",
+]
+refs = ["DESIGN §89.1", "DESIGN §89.4"]
+
+[[case]]
+id = "CLI-08"
+feature = "cli-control"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "watch 反复中途断开"
+actions = ["watch"]
+steps = [
+  "循环 100 次：起 watch，读一条消息，kill -9 这个 watch",
+]
+expect = [
+  "App 进程号不变，打开文件数回到开始值的正负 5 以内",
+]
+refs = ["DESIGN §89.1"]
+
+[[case]]
+id = "CLI-09"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "需要人的动作在无人值守时不卡住"
+actions = ["retry-login", "mode.set", "connect", "server.switch"]
+steps = [
+  "未连接、没有保存凭据时依次运行 retry-login、mode set own、connect、server switch VPN-B，每条计时",
+]
+expect = [
+  "每条在 15 秒内返回非 0，错误码属于 usage、unavailable、needs_human、timeout 之一",
+  "公网 HTTPS 仍可达，config export --snapshot 前后相同",
+]
+refs = ["DESIGN §89.4"]
+
+[[case]]
+id = "CLI-10"
+feature = "cli-control"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "退出后套接字清除、后台服务空闲自退"
+actions = ["app.quit"]
+steps = [
+  "确认没有拦截、没有代理在跑，alwaysconnect app quit",
+  "每 5 秒查一次 AlwaysConnectHelper 进程，最多 90 秒",
+  "重新打开 App",
+]
+expect = [
+  "App 退出后控制目录里的套接字被删除",
+  "后台服务在 60 秒内退出（设计为空闲 30–45 秒）",
+  "重新打开后 status 正常，helper.matches_bundle 为 true",
+]
+refs = ["DESIGN §25.2", "O1"]
+
+[[case]]
+id = "CLI-11"
+feature = "cli-control"
+type = "ui"
+priority = "P1"
+method = "vm"
+group = "ui"
+harness = "todo"
+title = "命令行改动后面板和设置同步"
+actions = ["split.proxy.set", "egress.set", "drop-protection.set", "config.import"]
+steps = [
+  "打开面板和设置窗口",
+  "经命令行依次切换分流代理、出口保护、断线保护，再 config import 一份分享文件，最后 config import 快照回滚",
+  "每一步后用控制台识别面板与设置上的对应开关和状态",
+]
+expect = [
+  "每一步 5 秒内面板、设置和 status --json 三处一致",
+]
+refs = ["DESIGN §89.4", "O3"]
+
+[[case]]
+id = "RUN-01"
+feature = "cli-control"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "run 最小闭环"
+actions = ["run"]
+steps = [
+  "alwaysconnect run --timeout 8 --max-offline 12 -- /usr/bin/true",
+]
+expect = [
+  "退出码 0",
+  "控制目录里没有 alwaysconnect-run-* 快照",
+  "兜底的 deadline.json 不存在，公网 HTTPS 可达",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "RUN-02"
+feature = "cli-control"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "run 回滚设置并保留退出码"
+actions = ["run", "config.set"]
+steps = [
+  "run 里的子命令改 general.approval_card 后分别以 0 和 23 退出",
+  "运行期间查看控制目录里的快照文件",
+]
+expect = [
+  "run 的退出码分别为 0 和 23",
+  "运行期间恰有一个快照，属主为当前用户、权限 0600；结束后被删除",
+  "general.approval_card 回到原值",
+]
+refs = ["DESIGN §89.5", "O2"]
+
+[[case]]
+id = "RUN-03"
+feature = "cli-control"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "cli-run"
+harness = "clone-smoke"
+title = "run 超时结束整个进程组"
+actions = ["run"]
+steps = [
+  "run --timeout 3 -- sh -c 'sleep 60 & sleep 60'，两个 sleep 带唯一标记参数",
+]
+expect = [
+  "退出码 5",
+  "pgrep 找不到带标记的进程：子进程和孙进程都已结束",
+  "设置已回滚",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "RUN-04"
+feature = "cli-control"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "cli-run"
+harness = "clone-smoke"
+title = "run 收到中断信号"
+actions = ["run"]
+steps = [
+  "子命令 sleep 60，分别向 run 发 SIGINT、SIGTERM、SIGHUP",
+]
+expect = [
+  "退出码分别为 130、143、129",
+  "每次设置都回滚，公网 HTTPS 可达",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "RUN-05"
+feature = "cli-control"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "两个 run 不能同时跑"
+actions = ["run"]
+steps = [
+  "第一个 run 的子命令 sleep 10；期间再起一个 run，子命令写一个标记文件",
+]
+expect = [
+  "第二个 run 立即以非 0 退出，标记文件不存在",
+  "第一个 run 正常结束",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "RUN-06"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "run 时限与参数校验"
+actions = ["run"]
+steps = [
+  "依次运行：--timeout 86000 --max-offline 400；--timeout 5 --timeout 5；--timeout -1；缺少 --；-- 后没有命令。子命令都写标记文件",
+]
+expect = [
+  "每条退出码 2，标记文件都不存在",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "RUN-07"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "子命令被信号结束"
+actions = ["run"]
+steps = [
+  "run -- sh -c 'kill -9 $$'",
+]
+expect = [
+  "退出码 137，设置已回滚",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "RUN-08"
+feature = "cli-control"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "run 自己被 SIGKILL"
+actions = ["run"]
+steps = [
+  "run --timeout 30 --max-offline 30 -- sleep 60，起来后 kill -9 run 进程",
+  "等到登记的截止时间之后再等 30 秒",
+  "再执行 RUN-01",
+]
+expect = [
+  "截止时外网可达：兜底只清除记录，不执行恢复脚本（兜底日志可见）",
+  "留下的快照权限仍为 0600，路径写进报告",
+  "RUN-01 照常通过：锁已释放",
+]
+refs = ["DESIGN §89.2", "DESIGN §89.5"]
+
+[[case]]
+id = "RUN-09"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "子命令在断网没恢复时就退出"
+actions = ["run", "recover"]
+steps = [
+  "在来宾后台执行：run --timeout 60 --max-offline 120 -- <注入 link-down 40 秒后立刻退出>",
+  "控制台出现管理员授权框时由控制台自动批准",
+]
+expect = [
+  "run 探测失败后调用 recover，15 秒内出现授权框",
+  "批准后公网 HTTPS 恢复，run 保留子命令的退出码",
+  "不批准的对照：截止时间到后由兜底恢复直连",
+]
+refs = ["DESIGN §89.5", "spec/local-automation-test.md 三.2"]
+
+[[case]]
+id = "RUN-10"
+feature = "cli-control"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "宿主机网络回执：没有变化"
+actions = ["run"]
+steps = [
+  "alwaysconnect run --require-host-network-restore -- /usr/bin/true",
+]
+expect = [
+  "输出 host-network: armed {…} 和 host-network: verified {…}，两次指纹的 digest 相同",
+  "退出码 0",
+]
+refs = ["DESIGN §94.10"]
+
+[[case]]
+id = "RUN-11"
+feature = "cli-control"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "残留的跳过回环和 IP 转发被还原"
+actions = ["run"]
+steps = [
+  "run --require-host-network-restore -- <注入 lo0-skip 与 forwarding>",
+  "结束后 pfctl -s Interfaces -v；sysctl -n net.inet.ip.forwarding",
+]
+expect = [
+  "标准错误里两项都写为已还原；退出码 0（已还原的项只是警告）",
+  "不再显示 lo0 (skip)，net.inet.ip.forwarding 回到 0",
+]
+refs = ["DESIGN §94.9", "L65"]
+
+[[case]]
+id = "RUN-12"
+feature = "cli-control"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "残留的顶层锚点只报告并让测试失败"
+actions = ["run"]
+steps = [
+  "run --require-host-network-restore -- <注入 top-anchor>",
+  "收尾：pfctl -f /etc/pf.conf",
+]
+expect = [
+  "标准错误写明仍有残留（顶层锚点），退出码 6",
+  "后台服务没有重载主规则集（注入的锚点在收尾前仍在）",
+]
+refs = ["DESIGN §94.9"]
+
+[[case]]
+id = "RUN-13"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "测试本身失败时保留原退出码"
+actions = ["run"]
+steps = [
+  "run --require-host-network-restore -- sh -c '<注入 top-anchor>; exit 3'",
+  "收尾：pfctl -f /etc/pf.conf",
+]
+expect = [
+  "退出码 3，不被改成 6；残留仍写进标准错误",
+]
+refs = ["DESIGN §94.9"]
+
+[[case]]
+id = "RUN-14"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "共享网桥还在时只报告不改"
+actions = ["run"]
+steps = [
+  "run --require-host-network-restore -- <注入 bridge，再注入 lo0-skip>",
+  "收尾：ifconfig bridge100 destroy；pfctl -O -f /etc/pf.conf",
+]
+expect = [
+  "跳过回环没有被还原（收尾前 pfctl -s Interfaces -v 仍显示 lo0 (skip)）",
+  "标准错误写明网桥在用、只报告；退出码 6",
+]
+refs = ["DESIGN §94.9"]
+
+[[case]]
+id = "RUN-15"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "测试前就存在的跳过不处理"
+actions = ["run"]
+steps = [
+  "先注入 lo0-skip，再 run --require-host-network-restore -- /usr/bin/true",
+  "收尾：pfctl -O -f /etc/pf.conf",
+]
+expect = [
+  "没有还原或残留的警告，退出码 0；跳过仍在",
+]
+refs = ["DESIGN §94.9"]
+
+[[case]]
+id = "RUN-16"
+feature = "cli-control"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "旧后台服务拿不出回执"
+actions = ["run"]
+steps = [
+  "在来宾装上 0.6.x 正式版的后台服务（需要该版归档），再 run --require-host-network-restore -- <写标记文件>",
+]
+expect = [
+  "退出码 7，标记文件不存在：子命令没有执行",
+]
+refs = ["DESIGN §94.10"]
+
+[[case]]
+id = "FB-01"
+feature = "cli-control"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "fallback"
+harness = "clone-fallback"
+title = "兜底到期恢复直连"
+actions = ["run", "drop-protection.set"]
+steps = [
+  "开断线保护，用 run 登记短截止时间",
+  "向没有可信地址缓存的测试端点发起自建连接，确认进入拦截",
+  "kill -9 App 和后台服务，等到截止时间后",
+]
+expect = [
+  "拦截期间 com.apple/300.AlwaysConnect 有规则、公网 HTTPS 失败",
+  "截止后独立任务探测并运行恢复脚本：公网 HTTPS 恢复",
+  "项目锚点为空、路由台账为空、deadline.json 已删除",
+]
+refs = ["DESIGN §89.2", "L58"]
+
+[[case]]
+id = "FB-02"
+feature = "cli-control"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "fallback"
+harness = "clone-fallback"
+title = "到期前已连通只清记录"
+actions = ["run"]
+steps = [
+  "run --timeout 8 --max-offline 12 -- /usr/bin/true 后立即放弃一次登记，等到截止时间",
+]
+expect = [
+  "记录被清除，没有运行恢复脚本",
+]
+refs = ["DESIGN §89.2", "L58"]
+
+[[case]]
+id = "FB-03"
+feature = "cli-control"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "fallback"
+harness = "clone-fallback"
+title = "主动撤销登记"
+actions = ["run"]
+steps = [
+  "登记后由 run 正常收尾撤销",
+]
+expect = [
+  "deadline.json 立即删除，兜底任务没有运行中的进程",
+]
+refs = ["DESIGN §89.2", "L58"]
+
+[[case]]
+id = "FB-04"
+feature = "cli-control"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "reboot"
+harness = "clone-reboot"
+title = "重启后旧登记作废"
+actions = ["run"]
+steps = [
+  "登记一个 150 秒的兜底，放弃 run，立刻重启来宾",
+]
+expect = [
+  "开机后不打开 App，公网 HTTPS 可达",
+  "旧记录被清除，没有运行恢复脚本",
+]
+refs = ["DESIGN §89.2", "L58"]
+
+[[case]]
+id = "FB-05"
+feature = "cli-control"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "fallback"
+harness = "clone-fallback"
+title = "空闲时兜底任务无进程"
+steps = [
+  "没有登记时 launchctl print system/com.alwaysconnect.app.network-fallback",
+]
+expect = [
+  "任务已加载但没有运行中的进程",
+]
+refs = ["DESIGN §89.2", "L58"]
+
+[[case]]
+id = "FB-06"
+feature = "cli-control"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "fallback"
+harness = "todo"
+title = "到期时恰好断网"
+actions = ["run"]
+steps = [
+  "登记 60 秒的兜底；在截止前 10 秒注入 link-down 40 秒",
+]
+expect = [
+  "到期时探测失败，恢复脚本只运行一次（兜底日志可见）",
+  "网卡恢复后公网 HTTPS 可达，没有反复运行恢复",
+]
+refs = ["DESIGN §89.2"]
+
+[[case]]
+id = "FB-07"
+feature = "cli-control"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "system-edge"
+harness = "todo"
+title = "登记期间时钟往前跳"
+actions = ["run"]
+steps = [
+  "注入 clock-jump +2 小时，同时有一个 150 秒的兜底登记",
+]
+expect = [
+  "即使因此提前到期，也只做外网探测；外网可达时只清记录，不运行恢复脚本",
+]
+refs = ["DESIGN §89.2"]
+
+# ───────────────────────── 断线保护 drop-protection ─────────────────────────
+
+[[case]]
+id = "DROP-01"
+feature = "drop-protection"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "拦截生效"
+actions = ["drop-protection.set", "wait", "disconnect"]
+steps = [
+  "drop-protection on；向没有可信地址缓存的测试端点发起自建连接",
+  "wait --until holding --timeout 30",
+  "sudo pfctl -a com.apple/300.AlwaysConnect -sr；curl 公网 HTTPS；dig @1.1.1.1 example.org",
+  "disconnect",
+]
+expect = [
+  "进入 holding，锚点有规则，HTTPS 与公网 DNS 都失败",
+  "disconnect 后 5 秒内 HTTPS 恢复、锚点为空",
+]
+refs = ["DESIGN §21.23", "H8"]
+
+[[case]]
+id = "DROP-02"
+feature = "drop-protection"
+type = "security"
+priority = "P0"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "拦截期间只放行允许的流量（不漏）"
+steps = [
+  "进入 holding 后在默认网卡上 tcpdump -n 抓 30 秒",
+  "期间 ping NAT 网关、ipconfig set <网卡> DHCP 续租、向网关 53 端口发 DNS 查询、访问公网 HTTPS 与 UDP",
+]
+expect = [
+  "网关 ping 与 DHCP 续租成功；向网关的 DNS 查询没有应答",
+  "抓包里除网关载体端口、直连局域网、DHCP、mDNS、链路本地外，发往其他地址的包为 0",
+]
+refs = ["DESIGN §21.23", "H8"]
+
+[[case]]
+id = "DROP-03"
+feature = "drop-protection"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "三个出口都能恢复直连"
+actions = ["disconnect", "drop-protection.set", "app.quit"]
+steps = [
+  "分别在 holding 时执行 disconnect、drop-protection off、app quit（每次重新进入 holding）",
+]
+expect = [
+  "每次 5 秒内公网 HTTPS 恢复、锚点为空",
+]
+refs = ["AGENTS.md 故障关闭优先", "H3"]
+
+[[case]]
+id = "DROP-04"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "登录前旧连接清不掉不再卡住登录"
+actions = ["drop-protection.set"]
+steps = [
+  "开断线保护；先建立 3 条到公网的长 TCP 连接和 1 条已连接的 UDP",
+  "发起自建连接到测试端点",
+  "读 /Library/Logs/AlwaysConnect/helper.log 与 status --json",
+]
+expect = [
+  "日志出现 old connections cleared（逐条或 as a whole）",
+  "登录继续到连接测试端点这一步，不停在旧连接检查",
+  "旧 TCP 不再收到数据；status 里没有旧连接提示",
+]
+refs = ["DESIGN §94.2", "L60"]
+
+[[case]]
+id = "DROP-05"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "network-faults"
+harness = "todo"
+title = "拦截中断网再恢复仍不漏"
+steps = [
+  "进入 holding 后注入 link-down 30 秒",
+  "网卡恢复后抓包 30 秒",
+]
+expect = [
+  "仍为 holding，锚点规则仍在，公网 HTTPS 失败",
+  "抓包里不允许的目的地址包为 0",
+]
+refs = ["DESIGN §21.23", "I13"]
+
+[[case]]
+id = "DROP-06"
+feature = "drop-protection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "todo"
+title = "拦截中地址失效再重新获取"
+steps = [
+  "进入 holding 后注入 no-address 20 秒",
+]
+expect = [
+  "取回地址后仍为 holding，抓包不漏",
+]
+refs = ["DESIGN §21.23"]
+
+[[case]]
+id = "DROP-07"
+feature = "drop-protection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "todo"
+title = "拦截中本机 DNS 服务器变化"
+steps = [
+  "进入 holding 后注入 dns-servers 192.0.2.53",
+]
+expect = [
+  "向新 DNS 服务器的查询没有出网（抓包为 0）",
+]
+refs = ["DESIGN §21.23", "H8"]
+
+[[case]]
+id = "DROP-08"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "App 崩溃时最多拦 2 分钟"
+steps = [
+  "进入 holding 后 kill -9 App（不动后台服务），每 10 秒探测一次公网 HTTPS，最多 3 分钟",
+]
+expect = [
+  "2 分 30 秒内要么 App 被拉起且 status 与 pf 一致，要么拦截解除、HTTPS 可达",
+  "不会无限期拦着",
+]
+refs = ["DESIGN §25.2", "H4"]
+
+[[case]]
+id = "DROP-09"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "后台服务被杀后状态与实际一致"
+steps = [
+  "进入 holding 后 sudo kill -9 后台服务",
+  "等 launchd 拉起，读 status --json 与 pfctl -a com.apple/300.AlwaysConnect -sr",
+]
+expect = [
+  "status 为 holding 时锚点有规则、HTTPS 失败；status 不是 holding 时锚点为空、HTTPS 可达",
+  "不出现显示在保护而实际没有规则（面板等于实际）",
+]
+refs = ["DESIGN §94.4", "I8"]
+
+[[case]]
+id = "DROP-10"
+feature = "drop-protection"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "拦截中修改放行网段立即生效"
+actions = ["config.set"]
+steps = [
+  "holding 时 config set 增加放行网段 203.0.113.0/24，5 秒后读锚点规则；再删掉",
+]
+expect = [
+  "增加后锚点规则包含该网段，删除后不再包含",
+  "期间没有重新连接（status 的连接尝试计数不变）",
+]
+refs = ["B3", "DESIGN §十七"]
+
+[[case]]
+id = "DROP-11"
+feature = "drop-protection"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "断线保护关着时连接失败不封网"
+actions = ["drop-protection.set"]
+steps = [
+  "drop-protection off；向测试端点发起自建连接，等它失败",
+]
+expect = [
+  "全程公网 HTTPS 可达，项目锚点为空",
+]
+refs = ["I13 断线保护关"]
+
+[[case]]
+id = "DROP-12"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "reboot"
+harness = "todo"
+title = "开机绝不封网"
+steps = [
+  "holding 时直接 sudo shutdown -r now",
+  "开机后不打开 App：curl 公网 HTTPS；pfctl -a com.apple/300.AlwaysConnect -sr",
+]
+expect = [
+  "HTTPS 可达，锚点为空",
+]
+refs = ["DESIGN §23.12", "I7"]
+
+[[case]]
+id = "DROP-13"
+feature = "drop-protection"
+type = "ui"
+priority = "P1"
+method = "vm"
+group = "ui"
+harness = "todo"
+title = "拦截期间面板等于实际"
+steps = [
+  "holding 时识别面板文字；再 kill -9 App 等它恢复后识别一次",
+]
+expect = [
+  "面板显示的拦截状态与 status --json 和锚点规则一致",
+]
+refs = ["DESIGN §94.4"]
+
+[[case]]
+id = "DROP-14"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "隧道掉线封网与重连（模拟引擎）"
+run = ["scripts/session-test.sh", "scripts/cisco-engine-test.sh"]
+expect = ["两者全绿；CI 的 rust-linux（ocserv）全绿"]
+refs = ["DESIGN §二十五", "DESIGN §21.5"]
+notes = "真实隧道掉线需真机：H2、I2、B1"
+
+[[case]]
+id = "DROP-15"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "real"
+group = "real-mac"
+title = "真实 VPN 掉线不漏"
+refs = ["H2", "H8", "I2", "B1", "B2"]
+
+# ───────────────────────── 自建连接 own-connection ─────────────────────────
+
+[[case]]
+id = "OWN-01"
+feature = "own-connection"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "连不上的端点干净失败"
+actions = ["disconnect"]
+steps = [
+  "断线保护关，向不可达的测试端点发起自建连接，等 status 给出失败原因后 disconnect",
+]
+expect = [
+  "status 有失败原因，状态回到 disconnected",
+  "没有 openconnect 进程残留，/Library/Application Support/AlwaysConnect/direct-routes 不存在",
+]
+refs = ["DESIGN §23.11", "I6"]
+
+[[case]]
+id = "OWN-02"
+feature = "own-connection"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "内置组件被替换时停止"
+steps = [
+  "sudo 用 ad-hoc 签名的同名副本替换 /Library/PrivilegedHelperTools/AlwaysConnect-openconnect",
+  "发起自建连接；期间 ps -axo user,comm",
+  "用控制台重新安装后台服务",
+]
+expect = [
+  "连接停止，状态提示重新安装后台服务",
+  "没有从 PATH、Homebrew 或用户目录启动的 openconnect",
+  "重装后组件恢复，连接流程回到正常的失败原因",
+]
+refs = ["I24", "DESIGN §27"]
+
+[[case]]
+id = "OWN-03"
+feature = "own-connection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "连接尝试中 openconnect 被杀"
+steps = [
+  "断线保护关，连接测试端点期间 sudo kill -9 openconnect，循环 3 次",
+]
+expect = [
+  "没有孤儿进程；重试日志有退避、每分钟不超过设计次数",
+  "最后 disconnect 后状态与进程都干净",
+]
+refs = ["DESIGN §23.7"]
+
+[[case]]
+id = "OWN-04"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "证书转接、DTLS、等手机批准、网关登录（模拟）"
+run = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "scripts/login-gateway-test.sh", "scripts/gateway-resolution-test.sh"]
+expect = ["全绿；CI rust-linux 的 ocserv 认证全绿"]
+refs = ["DESIGN §二十三", "DESIGN §26.10"]
+
+[[case]]
+id = "OWN-05"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "real"
+group = "real-mac"
+title = "真实自建连接全流程"
+refs = ["I1", "I2", "I3", "I4", "I5", "I6", "I9", "I16", "I18"]
+
+# ───────────────────────── 分流代理 split-proxy ─────────────────────────
+
+[[case]]
+id = "PRX-01"
+feature = "split-proxy"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "SOCKS5 最小闭环"
+actions = ["split.proxy.set", "split.status"]
+steps = [
+  "加 SOCKS5 夹具与规则 vm-proxy.example，split proxy on",
+  "dscacheutil -q host -a name vm-proxy.example；curl https://vm-proxy.example/",
+  "split proxy off，再解析与访问一次",
+]
+expect = [
+  "开着时解析到 198.19.128.0/17，返回夹具的 origin 正文",
+  "关掉后解析回真实地址，直连访问正常",
+]
+refs = ["DESIGN §69.20", "L18"]
+
+[[case]]
+id = "PRX-02"
+feature = "split-proxy"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "HTTP 代理同样可用"
+actions = ["split.proxy.set"]
+steps = [
+  "把 PRX-01 的代理换成 HTTP 夹具重复一遍",
+]
+expect = [
+  "结果与 PRX-01 相同",
+]
+refs = ["L1"]
+
+[[case]]
+id = "PRX-03"
+feature = "split-proxy"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "代理收到的是域名"
+steps = [
+  "经 SOCKS5 与 HTTP 夹具各访问一次命中网站，读夹具日志",
+]
+expect = [
+  "夹具记录的目标是 vm-proxy.example，不是 IP",
+]
+refs = ["L1"]
+
+[[case]]
+id = "PRX-04"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "多个代理命中时的顺序与例外"
+actions = ["config.set"]
+steps = [
+  "两个代理都写同一规则，访问；再给第一个代理加该域名的例外，访问",
+]
+expect = [
+  "先只有第一个夹具收到请求；加例外后只有第二个收到",
+]
+refs = ["L2", "L32"]
+
+[[case]]
+id = "PRX-05"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "没命中规则的网站直连"
+steps = [
+  "代理开着时访问 example.org，route -n get 它的地址",
+]
+expect = [
+  "解析到真实地址，经默认网卡出去，代理夹具没有记录",
+]
+refs = ["DESIGN §69.20"]
+
+[[case]]
+id = "PRX-06"
+feature = "split-proxy"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "代理停掉立即失败，恢复后自动好"
+actions = ["checkup"]
+steps = [
+  "停 SOCKS5 夹具，访问命中网站并计时；checkup --json",
+  "恢复夹具，再访问；checkup --json",
+]
+expect = [
+  "2 秒内失败，不走直连也不卡住；proxy.health 未通过且不是信息项",
+  "恢复后访问成功，proxy.health 通过，旧告警清除",
+]
+refs = ["L3", "L47"]
+
+[[case]]
+id = "PRX-07"
+feature = "split-proxy"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "代理密码错"
+actions = ["split.status"]
+steps = [
+  "给 SOCKS5 与 HTTP 夹具各配一个错密码，访问命中网站，读 split status --json",
+]
+expect = [
+  "访问失败；状态写明用户名或密码被拒",
+]
+refs = ["L3", "L7"]
+
+[[case]]
+id = "PRX-08"
+feature = "split-proxy"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "代理只接受不回应"
+steps = [
+  "夹具切到只 accept 不回应的模式，访问命中网站；同时经第二个正常代理访问另一网站",
+]
+expect = [
+  "前者在超时内失败并给出原因；后者不受影响",
+]
+refs = ["L26"]
+
+[[case]]
+id = "PRX-09"
+feature = "split-proxy"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "proxy"
+harness = "clone-proxy-startup"
+title = "53 端口被占时不启动，释放后恢复"
+actions = ["split.proxy.set"]
+steps = [
+  "先占住本机 DNS 端口，再开只开代理；之后释放端口",
+]
+expect = [
+  "占用期间代理不启动，状态写明原因",
+  "释放后自动启动，命中网站经代理成功",
+]
+refs = ["DESIGN §八十八", "L47"]
+
+[[case]]
+id = "PRX-10"
+feature = "split-proxy"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "代理地址与规则的首尾空白自动清理"
+actions = ["config.set", "config.get"]
+steps = [
+  "config set 代理地址与规则时带首尾空格和换行，再 config get",
+]
+expect = [
+  "保存的值没有首尾空白，代理可用",
+]
+refs = ["L30"]
+
+[[case]]
+id = "PRX-11"
+feature = "split-proxy"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "非法代理配置被拒"
+actions = ["config.set"]
+steps = [
+  "依次 config set：端口 0、端口 65536、未知协议、空主机名、hy2:// 缺密码",
+]
+expect = [
+  "每条退出码 2，设置不变",
+]
+refs = ["DESIGN §69.8"]
+
+[[case]]
+id = "PRX-12"
+feature = "split-proxy"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "规则命中代理服务器自己的域名不形成回环"
+steps = [
+  "代理服务器用域名配置，再把这个域名写进该代理的规则，访问命中网站",
+]
+expect = [
+  "到代理服务器的连接走直连，命中网站访问成功，没有自连接循环",
+]
+refs = ["DESIGN §69.21"]
+
+[[case]]
+id = "PRX-13"
+feature = "split-proxy"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "一好一坏两个代理"
+actions = ["split.status", "checkup"]
+steps = [
+  "两个代理一个正常、一个停掉，各自访问命中网站，读 split status 与 checkup",
+]
+expect = [
+  "正常的照常可用；状态里的代理数量和每个代理的健康与实际一致",
+]
+refs = ["L34"]
+
+[[case]]
+id = "PRX-14"
+feature = "split-proxy"
+type = "complex"
+priority = "P0"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "App 退出时代理全部清理，重开后恢复"
+actions = ["app.quit"]
+steps = [
+  "代理开着时 app quit；查 53 端口监听、com.apple/301.AlwaysConnectProxy、netstat -rn 里的 198.19.128.0/17",
+  "重新打开 App",
+]
+expect = [
+  "退出后没有监听、锚点为空、没有合成网段路由，直连 HTTPS 正常",
+  "重开后按设置恢复代理，命中网站可用",
+]
+refs = ["DESIGN §25.2"]
+
+[[case]]
+id = "PRX-15"
+feature = "split-proxy"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "大量被代理域名的合成地址"
+steps = [
+  "用 keyword 规则让 5000 个不同域名命中，逐个解析",
+]
+expect = [
+  "全部在 198.19.128.0/17 内且互不相同；同一域名再次解析得到同一地址",
+  "记录前后后台服务的 footprint（趋势）",
+]
+refs = ["DESIGN §69.20"]
+
+[[case]]
+id = "PRX-16"
+feature = "split-proxy"
+type = "ui"
+priority = "P1"
+method = "vm"
+group = "ui"
+harness = "todo"
+title = "面板的代理数量与告警等于实际"
+steps = [
+  "PRX-13 的状态下识别面板与设置的代理行",
+]
+expect = [
+  "数量、每行状态与 split status --json 一致",
+]
+refs = ["DESIGN §94.4", "L34"]
+
+[[case]]
+id = "PRX-17"
+feature = "split-proxy"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "代理互通与转发规则（模拟）"
+run = ["scripts/socks5-interop-test.sh", "scripts/proxy-redirect-test.sh", "scripts/egress-proxy-bridge-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §69.20"]
+
+[[case]]
+id = "PRX-18"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实代理与 Cisco 共存"
+refs = ["L1", "L2", "L3", "L7", "L20", "L21", "L25"]
+
+[[case]]
+id = "PRX-19"
+feature = "split-proxy"
+type = "perf"
+priority = "P2"
+method = "vm"
+group = "system-edge"
+harness = "todo"
+title = "有无代理规则时的开销趋势"
+steps = [
+  "同一来宾分别在无代理、代理空闲、经代理持续访问时，采样 App 与后台服务的 footprint 和 top -stats cpu,idlew 各 4 次",
+]
+expect = [
+  "记录中位数；无代理时与上一版同一来宾数据对照不变差",
+]
+refs = ["DESIGN §三十二", "L6"]
+
+[[case]]
+id = "HY-01"
+feature = "split-proxy"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "hysteria"
+harness = "clone-hysteria"
+title = "Hysteria2 的 TCP 与 UDP"
+steps = [
+  "加 Hysteria2 夹具与规则，访问命中网站（TCP），再发一个 UDP 数据报到命中地址",
+]
+expect = [
+  "TCP 返回 origin 正文；UDP 收到夹具回包",
+]
+refs = ["DESIGN §七十", "L19"]
+
+[[case]]
+id = "HY-02"
+feature = "split-proxy"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "hysteria"
+harness = "clone-hysteria"
+title = "Hysteria2 上游中断与恢复"
+steps = [
+  "停 Hysteria2 服务端夹具，访问；再恢复，访问",
+]
+expect = [
+  "中断时立即失败并有原因，不走直连；恢复后自动可用",
+]
+refs = ["L19"]
+
+[[case]]
+id = "HY-03"
+feature = "split-proxy"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "hysteria"
+harness = "todo"
+title = "Hysteria2 错密码与错指纹"
+steps = [
+  "分别配错密码、错 pinSHA256，访问并读 split status",
+]
+expect = [
+  "访问失败，状态分别写明密码被拒、证书指纹不符",
+]
+refs = ["L19"]
+
+[[case]]
+id = "HY-04"
+feature = "split-proxy"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "hysteria"
+harness = "todo"
+title = "Hysteria2 进程只在用时存在"
+actions = ["split.proxy.set", "app.quit"]
+steps = [
+  "没有 Hysteria2 代理时 pgrep hysteria；启用后再查",
+  "分别经 split proxy off、app quit 结束后再查",
+]
+expect = [
+  "未启用时无进程，启用后有一个",
+  "每次结束后无进程，/Library/Application Support/AlwaysConnect-hysteria 没有残留",
+]
+refs = ["L24"]
+
+[[case]]
+id = "HY-05"
+feature = "split-proxy"
+type = "fault"
+priority = "P1"
+method = "vm-approx"
+group = "network-faults"
+harness = "todo"
+title = "网卡断开再恢复后 Hysteria2 自己恢复"
+steps = [
+  "Hysteria2 开着时注入 link-down 10 秒；恢复后每秒访问一次命中网站，最多 30 秒",
+]
+expect = [
+  "15 秒内访问成功；日志显示物理网络消失后起了新的客户端（网关相同也重连）",
+]
+refs = ["DESIGN §72.1", "L33"]
+notes = "只覆盖同一网络断开再回来；换到另一个网关的 Wi-Fi 切换见 HY-07 的模拟与真机 L22、L33"
+
+[[case]]
+id = "HY-06"
+feature = "split-proxy"
+type = "complex"
+priority = "P2"
+method = "vm"
+group = "hysteria"
+harness = "todo"
+title = "改无关规则时 Hysteria2 不重启"
+actions = ["config.set"]
+steps = [
+  "记下 hysteria 进程号，修改另一个代理的规则",
+]
+expect = [
+  "hysteria 进程号不变",
+]
+refs = ["L22"]
+
+[[case]]
+id = "HY-07"
+feature = "split-proxy"
+type = "fault"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+title = "Hysteria2 等路由、同网交接、换网重连（模拟）"
+run = ["scripts/hysteria-interop-test.sh", "cd core && cargo test split_proxy"]
+expect = ["全绿"]
+refs = ["DESIGN §72.1"]
+
+# ───────────────────────── 按线路配置 DNS route-dns ─────────────────────────
+
+[[case]]
+id = "DNS-01"
+feature = "route-dns"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "clone-smoke"
+title = "代理线路普通 DNS 用首选"
+steps = [
+  "代理线路 DNS 设首选 192.0.2.53、备用 198.51.100.53（夹具），查询命中域名，导出诊断",
+]
+expect = [
+  "首选夹具收到查询；诊断写当前：首选",
+]
+refs = ["DESIGN §八十三", "L43"]
+
+[[case]]
+id = "DNS-02"
+feature = "route-dns"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "clone-smoke"
+title = "首选不通切备用"
+actions = ["checkup"]
+steps = [
+  "停首选夹具，查询，checkup --json，导出诊断",
+]
+expect = [
+  "备用应答；体检该行未通过但标为留意；诊断写当前：备用",
+]
+refs = ["DESIGN §八十七", "L46", "L52"]
+
+[[case]]
+id = "DNS-03"
+feature = "route-dns"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "clone-smoke"
+title = "首选备用都不通"
+actions = ["checkup"]
+steps = [
+  "两个夹具都停，查询，checkup --json，导出诊断",
+]
+expect = [
+  "查询拿不到地址；体检该行未通过、不是留意也不是信息项",
+  "诊断有首选和备用的失败计数，近期全失败：是",
+]
+refs = ["L46", "L52"]
+
+[[case]]
+id = "DNS-04"
+feature = "route-dns"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "clone-smoke"
+title = "首选恢复后告警清除"
+actions = ["checkup"]
+steps = [
+  "恢复首选夹具，查询，checkup --json",
+]
+expect = [
+  "首选应答，体检通过，没有沿用旧告警",
+]
+refs = ["L46"]
+
+[[case]]
+id = "DNS-05"
+feature = "route-dns"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "clone-doh"
+title = "DoH 走一遍首选、备用、全失败、恢复"
+steps = [
+  "代理线路改用 DoH 夹具（vm-dns-primary.example、vm-dns-backup.example），重复 DNS-01 到 DNS-04",
+]
+expect = [
+  "各步结果与普通 DNS 相同",
+]
+refs = ["L46", "L52"]
+
+[[case]]
+id = "DNS-06"
+feature = "route-dns"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "代理线路的回落开关"
+actions = ["config.set"]
+steps = [
+  "首选与备用都停；回落开时查询；回落关时再查询。本机 DNS 夹具计数",
+]
+expect = [
+  "回落开：拿到地址，诊断回落次数增加",
+  "回落关：拿不到地址，本机 DNS 夹具没有收到这个域名",
+]
+refs = ["DESIGN §八十三"]
+
+[[case]]
+id = "DNS-07"
+feature = "route-dns"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "出口保护规则的 DNS 默认不回落"
+actions = ["egress.set"]
+steps = [
+  "出口保护规则用 DoH 夹具，回落保持默认；停掉两个 DoH 夹具，查询受保护域名",
+]
+expect = [
+  "查询失败；本机 DNS 夹具没有收到受保护域名（维护者 2026-12-04 决定不回落）",
+]
+refs = ["DESIGN §94.7"]
+
+[[case]]
+id = "DNS-08"
+feature = "route-dns"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "每种设置变化后 DoH 都接上新的一代"
+actions = ["config.set", "egress.set"]
+steps = [
+  "出口保护规则用 DoH 夹具；依次做：改代理、改规则、改上游 DNS、出口保护关再开、kickstart -k 后台服务",
+  "每次之后每秒查询受保护域名，最多 30 秒；读 egress status",
+]
+expect = [
+  "每次 30 秒内能解析，出口状态离开核实中",
+]
+refs = ["DESIGN §94.6", "L62"]
+
+[[case]]
+id = "DNS-09"
+feature = "route-dns"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "DNS 失败后第一次答上就刷新系统缓存"
+steps = [
+  "停 DoH 夹具，用 dscacheutil -q host 查询受保护域名（系统缓存住失败）",
+  "恢复夹具，查询一次后 2 秒内再用 dscacheutil 查",
+  "30 秒内再停、再恢复一次",
+]
+expect = [
+  "恢复后 2 秒内 dscacheutil 有地址，没有手动清缓存",
+  "helper.log 出现原因为 DNS 恢复的刷新",
+  "30 秒内的第二次恢复没有再刷新",
+]
+refs = ["DESIGN §94.7", "L63"]
+
+[[case]]
+id = "DNS-10"
+feature = "route-dns"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "被代理域名的 A、AAAA 与 HTTPS 记录"
+steps = [
+  "dig @127.0.0.1 命中域名 A、AAAA、TYPE65",
+]
+expect = [
+  "A 在 198.19.128.0/17；AAAA 为空；TYPE65 没有 ipv4hint 和 ipv6hint",
+]
+refs = ["DESIGN §28.3", "DESIGN §42", "I32"]
+
+[[case]]
+id = "DNS-11"
+feature = "route-dns"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "没命中规则的域名走本机 DNS"
+steps = [
+  "查询未命中域名；本机 DNS 夹具计数",
+]
+expect = [
+  "拿到真实地址，本机 DNS 夹具收到这次查询，代理线路 DNS 没有收到",
+]
+refs = ["DESIGN §八十三"]
+
+[[case]]
+id = "DNS-12"
+feature = "route-dns"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "各种查询类型与名字写法"
+steps = [
+  "对未命中域名依次查 A、AAAA、HTTPS、MX、TXT、PTR、SRV；再查不存在的名字、大写名字、末尾带点的名字、punycode 名字",
+]
+expect = [
+  "与直接问夹具的结果相同；NXDOMAIN 原样返回；大小写与末尾点不影响规则命中",
+]
+refs = ["DESIGN §九十一"]
+
+[[case]]
+id = "DNS-13"
+feature = "route-dns"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "超过 512 字节的应答"
+steps = [
+  "夹具对某个名字返回超过 512 字节、UDP 设 TC 位的应答，用 dig 查询（不加 +tcp）",
+]
+expect = [
+  "dig 改用 TCP 后拿到完整应答",
+]
+refs = ["DESIGN §九十一"]
+
+[[case]]
+id = "DNS-14"
+feature = "route-dns"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "上游返回坏包"
+steps = [
+  "夹具依次返回：随机字节、只有半个头、ID 不对、压缩指针成环",
+]
+expect = [
+  "每次查询失败或超时；后台服务进程号不变，之后的正常查询照常",
+]
+refs = ["DESIGN §九十一"]
+
+[[case]]
+id = "DNS-15"
+feature = "route-dns"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "一个慢名字不拖慢其他查询"
+steps = [
+  "夹具对一个名字延迟 10 秒；同时查询 20 个其他名字",
+]
+expect = [
+  "其他名字都在 1 秒内应答",
+]
+refs = ["DESIGN §九十一"]
+
+[[case]]
+id = "DNS-16"
+feature = "route-dns"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "500 个并发查询"
+steps = [
+  "同时发 500 个不同名字的查询",
+]
+expect = [
+  "都在超时内应答或失败，后台服务不退出；记录前后 footprint（趋势）",
+]
+refs = ["DESIGN §九十一"]
+
+[[case]]
+id = "DNS-17"
+feature = "route-dns"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "todo"
+title = "本机 DNS 服务器变化后跟着走"
+steps = [
+  "代理开着时注入 dns-servers 指向本机 DNS 夹具，查询未命中与命中域名各一次",
+]
+expect = [
+  "未命中域名由新的本机 DNS 应答；命中域名仍是合成地址",
+]
+refs = ["DESIGN §28.1"]
+
+[[case]]
+id = "DNS-18"
+feature = "route-dns"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "clone-smoke"
+title = "诊断里的 DNS 只写线路名"
+actions = ["diag.export"]
+steps = [
+  "diag export，搜索代理名、代理地址、192.0.2.53、198.51.100.53",
+]
+expect = [
+  "都不出现",
+]
+refs = ["DESIGN §九十", "L48"]
+
+[[case]]
+id = "DNS-19"
+feature = "route-dns"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "转发器与规则 DNS（模拟）"
+run = ["scripts/dns-forwarder-test.sh", "cd core && cargo test dns_forwarder", "cd core && cargo test rule_dns"]
+expect = ["全绿"]
+refs = ["DESIGN §九十一", "DESIGN §94.7"]
+
+[[case]]
+id = "DNS-20"
+feature = "route-dns"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实线路 DNS"
+refs = ["L43", "L46", "L49", "L52", "L62", "L63"]
+
+[[case]]
+id = "TDNS-01"
+feature = "tunnel-dns"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "自建连接 DNS 设置读写"
+actions = ["config.set", "config.get"]
+steps = [
+  "config set tunnel_dns 写首选、备用与 full:、keyword:、regexp:、geosite: 规则，再 config get；再写一条非法规则",
+]
+expect = [
+  "合法内容原样读回；非法规则退出码 2，原设置不变",
+]
+refs = ["DESIGN §八十四", "DESIGN §八十六"]
+
+[[case]]
+id = "TDNS-02"
+feature = "tunnel-dns"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "隧道 DNS、内网后缀与规则（模拟）"
+run = ["cd core && cargo test dns_forwarder", "scripts/split-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §八十四"]
+
+[[case]]
+id = "TDNS-03"
+feature = "tunnel-dns"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实隧道里的内网 DNS"
+refs = ["L44", "L45", "L52"]
+
+# ───────────────────────── 出口保护 egress ─────────────────────────
+
+[[case]]
+id = "EGR-01"
+feature = "egress"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "todo"
+title = "只开代理时出口正确就放行"
+actions = ["egress.set", "egress.status"]
+steps = [
+  "origin 夹具的 /cdn-cgi/trace 返回允许的国家；规则保护 vm-proxy.example，经 SOCKS5 夹具",
+  "egress set on；访问；egress status --json",
+]
+expect = [
+  "访问成功；状态为正常并写代理名；夹具收到至少一次 trace 请求",
+]
+refs = ["DESIGN §七十一", "L27"]
+
+[[case]]
+id = "EGR-02"
+feature = "egress"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "出口不对时触发拦截"
+actions = ["egress.recheck", "egress.status"]
+steps = [
+  "夹具的 trace 改成不允许的国家，egress recheck <规则>，再访问并计时",
+  "读夹具的业务请求计数与 egress status --json",
+]
+expect = [
+  "新连接立即失败（1 秒内）；夹具没有收到任何业务请求",
+  "状态写明实际国家与代理名",
+]
+refs = ["L27", "K3"]
+
+[[case]]
+id = "EGR-03"
+feature = "egress"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "出口改回正确后恢复放行"
+actions = ["egress.recheck"]
+steps = [
+  "trace 改回允许的国家，egress recheck，访问",
+]
+expect = [
+  "访问成功，状态回到正常",
+]
+refs = ["L27"]
+
+[[case]]
+id = "EGR-04"
+feature = "egress"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "本地网络出口的放行与拦截"
+actions = ["egress.recheck", "egress.status"]
+steps = [
+  "受保护网站不命中任何代理，重复 EGR-01 到 EGR-03",
+]
+expect = [
+  "结果相同，状态标为本地网络；拦截时本地出口没有业务字节（夹具计数）",
+]
+refs = ["L28"]
+
+[[case]]
+id = "EGR-05"
+feature = "egress"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "单条规则开关"
+actions = ["egress.rule.set"]
+steps = [
+  "出口不对的状态下 egress rule set <规则> off，访问；再 on，访问",
+]
+expect = [
+  "off 后可以访问、不再核实；on 后重新拦截",
+]
+refs = ["DESIGN §66.22"]
+
+[[case]]
+id = "EGR-06"
+feature = "egress"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "整体关掉出口保护"
+actions = ["egress.set", "egress.status"]
+steps = [
+  "egress set off，访问受保护网站，egress status",
+]
+expect = [
+  "访问不受限制；状态为已暂停，enabled 为 false",
+]
+refs = ["DESIGN §94.4"]
+
+[[case]]
+id = "EGR-07"
+feature = "egress"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "检测地址 3 秒无应答按拦截处理"
+steps = [
+  "夹具的 trace 改为不应答，新建连接并计时；再恢复应答，新建连接",
+]
+expect = [
+  "无应答时新连接在 4 秒内收到 RST",
+  "恢复后的下一条连接自动放行",
+]
+refs = ["K6"]
+
+[[case]]
+id = "EGR-08"
+feature = "egress"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "受保护网站不走 QUIC"
+steps = [
+  "向受保护网站的地址 UDP 443 发数据报，夹具监听 UDP 443",
+]
+expect = [
+  "夹具收到 0 个 UDP 包；TCP 访问照常",
+]
+refs = ["K5", "L27"]
+
+[[case]]
+id = "EGR-09"
+feature = "egress"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "规则例外与第二条规则"
+actions = ["config.set"]
+steps = [
+  "两个域名命中同一规则、都处于拦截；给其中一个加例外",
+  "再加第二条规则覆盖这个例外域名",
+]
+expect = [
+  "加例外后只有这个域名放行，另一个仍拦截，无需重连",
+  "第二条规则加上后这个域名重新受保护",
+]
+refs = ["DESIGN §七十六", "L37"]
+
+[[case]]
+id = "EGR-10"
+feature = "egress"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "换代理后旧判定作废"
+actions = ["config.set"]
+steps = [
+  "放行状态下修改代理地址或代理顺序，再访问；看夹具的 trace 计数",
+]
+expect = [
+  "放行前夹具收到一次新的 trace 请求（按新代理重新核实）",
+]
+refs = ["L29"]
+
+[[case]]
+id = "EGR-11"
+feature = "egress"
+type = "complex"
+priority = "P0"
+method = "vm"
+group = "reroute"
+harness = "clone-smoke"
+title = "网站已打开时新增出口保护"
+actions = ["config.set"]
+steps = [
+  "对甲、乙两个网站各保持一条连接；新增只保护甲的规则",
+]
+expect = [
+  "到甲的旧连接被结束；甲的新连接先经核实",
+  "到乙的连接持续可用",
+]
+refs = ["DESIGN §九十三", "L55"]
+
+[[case]]
+id = "EGR-12"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "lifecycle"
+harness = "clone-recover"
+title = "后台服务重启时如实显示，并自动恢复保护"
+actions = ["egress.status"]
+steps = [
+  "只开代理加出口保护时 sudo launchctl kickstart -k system/com.alwaysconnect.app.helper",
+  "每秒读 status --json 的 egress，最多 30 秒；之后访问受保护网站",
+]
+expect = [
+  "中途 egress.active 为 false（面板显示未生效），随后恢复为 true",
+  "恢复后仍按出口核实放行或拦截",
+]
+refs = ["DESIGN §94.3", "DESIGN §94.4", "L61"]
+
+[[case]]
+id = "EGR-13"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "lifecycle"
+harness = "clone-recover"
+title = "恢复网络后出口保护为已暂停"
+actions = ["recover", "egress.set"]
+steps = [
+  "只开代理加出口保护时 recover（控制台批准）；读设置与 status",
+  "egress set on，访问受保护网站",
+]
+expect = [
+  "恢复后出口保护的设置与实际都是关，面板显示已暂停",
+  "重新打开后按出口核实放行或拦截",
+]
+refs = ["DESIGN §94.3", "L61"]
+
+[[case]]
+id = "EGR-14"
+feature = "egress"
+type = "fault"
+priority = "P1"
+method = "vm-approx"
+group = "network-faults"
+harness = "todo"
+title = "网卡断开再恢复后出口状态不卡在核实中"
+steps = [
+  "出口保护放行状态下注入 link-down 15 秒；恢复后 30 秒内读 egress status 并访问",
+]
+expect = [
+  "状态不停在核实中；访问成功或按出口规则拦截，与 status 一致",
+]
+refs = ["L28"]
+notes = "同一网关断开再回来；换 Wi-Fi 后旧结果作废需真机 L28、L33"
+
+[[case]]
+id = "EGR-15"
+feature = "egress"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "规则输入校验与统一写法"
+actions = ["config.set", "config.get"]
+steps = [
+  "依次保存：空域名列表、非法国家代码、小写国家代码、重复域名、Clash 行、full: 规则、错行",
+]
+expect = [
+  "非法与错行退出码 2 且不保存；Clash 行与 full: 保存为统一写法；重复域名去重",
+]
+refs = ["DESIGN §66.30", "K17"]
+
+[[case]]
+id = "EGR-16"
+feature = "egress"
+type = "ui"
+priority = "P1"
+method = "vm"
+group = "ui"
+harness = "todo"
+title = "出口保护行等于实际"
+steps = [
+  "分别在正常、拦截、后台服务重启中、已暂停四种状态识别面板与设置的出口保护行",
+]
+expect = [
+  "依次显示正常 · 代理名、实际国家与拦截、未生效：…、已暂停，与 egress status 一致",
+]
+refs = ["DESIGN §94.4"]
+
+[[case]]
+id = "EGR-17"
+feature = "egress"
+type = "ui"
+priority = "P1"
+method = "vm"
+group = "ui"
+harness = "todo"
+title = "拦截提示里允许某国与加入例外"
+steps = [
+  "拦截状态下在面板提示里点允许某国；另一域名点加入例外",
+]
+expect = [
+  "允许后该规则放行该国；例外只对该域名生效；重开设置条目仍在",
+]
+refs = ["L27", "L37"]
+
+[[case]]
+id = "EGR-18"
+feature = "egress"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "出口闸门、通知、检测与代理桥（模拟）"
+run = ["scripts/egress-notification-test.sh", "scripts/egress-peer-probe-test.sh", "scripts/egress-proxy-bridge-test.sh", "cd core && cargo test egress"]
+expect = ["全绿；CI 的 gate-harness 全绿"]
+refs = ["DESIGN §六十六", "DESIGN §七十一"]
+
+[[case]]
+id = "EGR-19"
+feature = "egress"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实隧道的出口保护"
+refs = ["K3", "K6", "K7", "K9", "K15", "K16", "K18", "L29", "L30", "L31", "L39", "L62", "L63"]
+
+[[case]]
+id = "EGR-20"
+feature = "egress"
+type = "perf"
+priority = "P2"
+method = "vm"
+group = "system-edge"
+harness = "todo"
+title = "出口保护的开销趋势"
+steps = [
+  "未开、只开代理加出口保护空闲、经代理持续访问受保护网站三组，各采样 4 次",
+]
+expect = [
+  "记录中位数，与上一版同一来宾数据对照"
+]
+refs = ["L31"]
+
+# ───────────────────────── 规则和开关立即生效 immediate-routing ─────────────────────────
+
+[[case]]
+id = "IMM-01"
+feature = "immediate-routing"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "reroute"
+harness = "clone-smoke"
+title = "开代理前缓存的真实地址立即换掉"
+actions = ["split.proxy.set"]
+steps = [
+  "代理关着时解析命中域名并建立一条 TCP；另建一条到未命中网站的对照连接",
+  "split proxy on；立即 dscacheutil -q host",
+]
+expect = [
+  "不手动清缓存就拿到合成地址",
+  "旧 TCP 被结束，对照连接持续可用",
+]
+refs = ["DESIGN §九十三", "L53"]
+
+[[case]]
+id = "IMM-02"
+feature = "immediate-routing"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "reroute"
+harness = "clone-smoke"
+title = "代理快速关开"
+actions = ["split.proxy.set"]
+steps = [
+  "经代理保持一条 TCP 和一条已连接的 UDP，split proxy off，再 on",
+]
+expect = [
+  "off 时 TCP 与 UDP 都结束",
+  "再 on 后同一域名拿到与之前相同的合成地址",
+]
+refs = ["L53"]
+
+[[case]]
+id = "IMM-03"
+feature = "immediate-routing"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "reroute"
+harness = "todo"
+title = "改规则、例外、自定义 DNS 都立即生效"
+actions = ["config.set"]
+steps = [
+  "依次：新增代理规则、删除规则、加例外、改代理线路 DNS；每次前后各保持一条受影响和一条不受影响的连接",
+]
+expect = [
+  "每次改动后系统解析立即是新结果，受影响的连接被结束",
+  "不受影响的连接持续可用",
+]
+refs = ["L54"]
+
+[[case]]
+id = "IMM-04"
+feature = "immediate-routing"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "reroute"
+harness = "todo"
+title = "5 秒内连续改 20 次"
+actions = ["config.set"]
+steps = [
+  "5 秒内交替新增、删除同一条代理规则 20 次，最后停在新增",
+]
+expect = [
+  "最终设置与系统解析都是新增后的结果",
+  "日志里的刷新次数不超过改动次数；后台服务进程号不变",
+]
+refs = ["DESIGN §九十三"]
+
+[[case]]
+id = "IMM-05"
+feature = "immediate-routing"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "residue"
+harness = "todo"
+title = "防火墙跳过回环时自动恢复"
+actions = ["config.set"]
+steps = [
+  "代理开着时注入 lo0-skip，访问命中网站",
+  "改一条代理规则触发刷新；再访问；读 helper.log",
+  "对照：代理关着时注入 lo0-skip 并改规则",
+]
+expect = [
+  "注入后命中网站失败（No route to host 或超时）",
+  "刷新后 pfctl -s Interfaces -v 不再有 lo0 (skip)，日志有 loopback filtering restored，访问成功",
+  "代理关着时后台服务不动这项设置",
+]
+refs = ["DESIGN §94.8", "L64"]
+
+[[case]]
+id = "IMM-06"
+feature = "immediate-routing"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "reroute"
+harness = "todo"
+title = "线路没变的改动不结束连接"
+actions = ["config.set"]
+steps = [
+  "经代理保持一条连接；只改代理的显示名称",
+]
+expect = [
+  "连接持续可用"
+]
+refs = ["AGENTS.md 规则和开关改了就立即生效"]
+
+[[case]]
+id = "IMM-07"
+feature = "immediate-routing"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "reroute 与回环规则（模拟）"
+run = ["cd core && cargo test reroute", "scripts/proxy-redirect-test.sh"]
+expect = ["全绿；CI 的 pf-loopback-test 全绿"]
+refs = ["DESIGN §九十三", "DESIGN §94.8"]
+
+[[case]]
+id = "IMM-08"
+feature = "immediate-routing"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实隧道里的立即生效与交接"
+refs = ["L53", "L54", "L55", "L56", "L57"]
+
+# ───────────────────────── 分流直连 split-direct / 局域网 lan / 路由 route-ownership ─────────────────────────
+
+[[case]]
+id = "SPD-01"
+feature = "split-direct"
+type = "functional"
+priority = "P2"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "分流直连开关与名单读写"
+actions = ["split.direct.set", "split.status", "config.set", "config.get"]
+steps = [
+  "split direct off、on；config set split.direct.rules 增加一条；split status --json",
+]
+expect = [
+  "开关与名单按写入保存，未连接时网络不变"
+]
+refs = ["DESIGN §26.12"]
+
+[[case]]
+id = "SPD-02"
+feature = "split-direct"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "分流直连路由与名单（模拟）"
+run = ["scripts/split-test.sh", "cd core && cargo test direct_routes"]
+expect = ["全绿"]
+refs = ["DESIGN §26.12"]
+
+[[case]]
+id = "SPD-03"
+feature = "split-direct"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实隧道里的分流直连"
+refs = ["I11", "I12", "L32", "L54"]
+
+[[case]]
+id = "LAN-01"
+feature = "lan"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "局域网开关与拦截期间的局域网"
+actions = ["config.set", "config.get"]
+steps = [
+  "config set general.auto_lan 关再开；holding 时 ping NAT 网关",
+]
+expect = [
+  "设置按写入保存；holding 时网关可达"
+]
+refs = ["DESIGN §28.5"]
+
+[[case]]
+id = "LAN-02"
+feature = "lan"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+title = "局域网识别（模拟）"
+run = ["scripts/neighbors-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §40.1"]
+
+[[case]]
+id = "LAN-03"
+feature = "lan"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "两层路由的家庭网络"
+refs = ["I31"]
+
+[[case]]
+id = "ROUTE-01"
+feature = "route-ownership"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "收尾后没有路由残留"
+steps = [
+  "分别在 app quit、recover、断线保护拦截后 disconnect 之后：查 direct-routes 文件与 netstat -rn",
+]
+expect = [
+  "direct-routes 不存在；路由表里没有 198.19.128.0/17 和项目添加的路由"
+]
+refs = ["DESIGN §八十四", "I31"]
+
+[[case]]
+id = "ROUTE-02"
+feature = "route-ownership"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "路由归属、自检与换网跟随（模拟）"
+run = ["cd core && cargo test direct_routes", "cd core && cargo test route_watch", "cd core && cargo test route_health"]
+expect = ["全绿"]
+refs = ["DESIGN §八十一", "DESIGN §八十四"]
+
+[[case]]
+id = "ROUTE-03"
+feature = "route-ownership"
+type = "fault"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实换网与合盖后的路由"
+refs = ["L40", "L41", "L42", "L44"]
+
+# ───────────────────────── 按需连接 on-demand / 无网暂停 offline-pause ─────────────────────────
+
+[[case]]
+id = "OD-01"
+feature = "on-demand"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "按需连接默认关闭"
+actions = ["config.get"]
+steps = [
+  "新克隆里 config get local.on_demand_enabled",
+]
+expect = [
+  "为 false"
+]
+refs = ["AGENTS.md 故障关闭优先"]
+
+[[case]]
+id = "OD-02"
+feature = "on-demand"
+type = "functional"
+priority = "P2"
+method = "vm"
+group = "network-faults"
+harness = "todo"
+title = "DNS 搜索域条件触发"
+actions = ["config.set"]
+steps = [
+  "断线保护关；按需规则为搜索域 corp.test 时连接；注入 search-domain corp.test，30 秒后撤销",
+]
+expect = [
+  "注入后 App 开始连接（状态离开 disconnected）；撤销后按规则断开"
+]
+refs = ["DESIGN §二十九"]
+
+[[case]]
+id = "OD-03"
+feature = "on-demand"
+type = "ui"
+priority = "P2"
+method = "vm"
+group = "ui"
+harness = "todo"
+title = "可伪造条件的提示"
+steps = [
+  "按需设置里添加 Wi-Fi 名称、搜索域、明文 http 条件"
+]
+expect = [
+  "每种条件都显示可伪造提示，并提供经 TLS 证书校验的条件"
+]
+refs = ["AGENTS.md 故障关闭优先"]
+
+[[case]]
+id = "OD-04"
+feature = "on-demand"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "按需条件与 Wi-Fi 名称（模拟）"
+run = ["scripts/on-demand-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §二十九"]
+
+[[case]]
+id = "OFF-01"
+feature = "offline-pause"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "todo"
+title = "没有物理网络时暂停重试"
+steps = [
+  "断线保护关，让自建连接对不可达端点反复重试；注入 link-down 60 秒",
+  "统计断开期间的连接尝试与 App CPU；恢复后计时",
+]
+expect = [
+  "断开期间没有新的连接尝试，App CPU 接近 0",
+  "网卡恢复后 10 秒内重新尝试"
+]
+refs = ["DESIGN §二十八"]
+
+[[case]]
+id = "OFF-02"
+feature = "offline-pause"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+title = "暂停与恢复的状态机（模拟）"
+run = ["scripts/session-test.sh", "cd core && cargo test oc_engine"]
+expect = ["全绿"]
+refs = ["DESIGN §二十八"]
+
+# ───────────────────────── 网站清单 site-lists / App 更新 app-update ─────────────────────────
+
+[[case]]
+id = "GEO-01"
+feature = "site-lists"
+type = "functional"
+priority = "P2"
+method = "vm"
+group = "update-geo"
+harness = "todo"
+title = "在线更新网站清单"
+actions = ["geo.update"]
+steps = [
+  "geo update，读返回的版本与日期；用一条 geosite 规则访问命中网站",
+]
+expect = [
+  "版本或日期更新；规则照常命中"
+]
+refs = ["K17"]
+
+[[case]]
+id = "GEO-02"
+feature = "site-lists"
+type = "fault"
+priority = "P2"
+method = "vm"
+group = "update-geo"
+harness = "todo"
+title = "更新失败时旧清单照用"
+actions = ["geo.update"]
+steps = [
+  "注入 blackhole 后 geo update；撤销注入后用 geosite 规则访问"
+]
+expect = [
+  "返回非 0 并写明原因；旧清单照常命中"
+]
+refs = ["K17"]
+
+[[case]]
+id = "GEO-03"
+feature = "site-lists"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+title = "清单更新（模拟）"
+run = ["scripts/geo-update-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §66.30"]
+
+[[case]]
+id = "UPD-01"
+feature = "app-update"
+type = "functional"
+priority = "P2"
+method = "vm"
+group = "update-geo"
+harness = "todo"
+title = "检查更新与跳过"
+actions = ["app.update.check", "app.update.skip"]
+steps = [
+  "app update check；app update skip；再 app update check"
+]
+expect = [
+  "第一次给出最新正式版；跳过后再查显示已跳过；不下载、不安装"
+]
+refs = ["DESIGN §三十三"]
+
+[[case]]
+id = "UPD-02"
+feature = "app-update"
+type = "fault"
+priority = "P2"
+method = "vm"
+group = "update-geo"
+harness = "todo"
+title = "断网时检查更新"
+actions = ["app.update.check"]
+steps = [
+  "注入 blackhole 后 app update check"
+]
+expect = [
+  "返回非 0 并写明原因，App 不退出"
+]
+refs = ["DESIGN §三十三"]
+
+[[case]]
+id = "UPD-03"
+feature = "app-update"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "update-geo"
+harness = "todo"
+title = "从上一正式版升级到候选版"
+actions = ["app.update.install"]
+steps = [
+  "新克隆先装上一正式版，再用 install.sh 的本地归档参数装候选版；之后试装更低版本"
+]
+expect = [
+  "升级成功、后台服务自动更新；降级默认被拒、旧版保持"
+]
+refs = ["I20", "I28"]
+notes = "需要上一正式版的归档；app update install 走 GitHub 的正式版，这里只验本地归档路径"
+
+[[case]]
+id = "UPD-04"
+feature = "app-update"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "安装与更新脚本（模拟）"
+run = ["scripts/install-test.sh", "scripts/install-policy-test.sh", "scripts/update-check-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §三十五"]
+
+[[case]]
+id = "UPD-05"
+feature = "app-update"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实更新"
+refs = ["I19", "I20", "I28", "I29"]
+
+# ───────────────────────── 后台服务 background-service / 卸载 uninstall / 恢复网络 network-recovery ─────────────────────────
+
+[[case]]
+id = "SVC-01"
+feature = "background-service"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "装好并与 App 匹配"
+actions = ["status", "helper.install"]
+steps = [
+  "来宾核对归档 SHA-256 与签名后安装，控制台批准后台服务授权",
+  "status --json；checkup --json",
+]
+expect = [
+  "helper.installed 与 helper.matches_bundle 为 true；状态 disconnected",
+  "体检 helper.version 通过；诊断写后台服务可用：是"
+]
+refs = ["DESIGN §89.6", "L59"]
+
+[[case]]
+id = "SVC-02"
+feature = "background-service"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "换新版 App 后自动更新后台服务"
+actions = ["status"]
+steps = [
+  "装好候选版后，换上版本号加一的同证书构建，打开 App；控制台批准系统授权",
+]
+expect = [
+  "App 自己弹授权；批准后 matches_bundle 为 true，service-update.log 有 swapping the service",
+  "面板不出现后台服务有新版本 · 更新"
+]
+refs = ["DESIGN §69.11", "L9"]
+notes = "需要第二份同证书构建"
+
+[[case]]
+id = "SVC-03"
+feature = "background-service"
+type = "security"
+priority = "P0"
+method = "vm"
+group = "service-security"
+harness = "clone-uninstall"
+title = "不同签名的客户端被后台服务拒绝"
+steps = [
+  "用 ad-hoc 签名的小程序连接后台服务的 XPC"
+]
+expect = [
+  "被拒绝，helper.log 有 refused client"
+]
+refs = ["DESIGN §36.3", "I21"]
+
+[[case]]
+id = "SVC-04"
+feature = "background-service"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "安装记录与目录权限"
+steps = [
+  "stat 安装记录目录；对比记录的代码目录哈希与已安装二进制"
+]
+expect = [
+  "目录 0700，哈希一致"
+]
+refs = ["L59"]
+
+[[case]]
+id = "SVC-05"
+feature = "background-service"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "后台服务替换与用户校验（模拟）"
+run = ["scripts/service-swap-test.sh", "scripts/helper-uid-test.sh", "scripts/helper-client-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §69.11"]
+
+[[case]]
+id = "SVC-06"
+feature = "background-service"
+type = "perf"
+priority = "P2"
+method = "vm"
+group = "system-edge"
+harness = "todo"
+title = "空闲开销趋势"
+steps = [
+  "面板关着、无连接时采样 App 与后台服务的 footprint、CPU、每秒空闲唤醒各 4 次"
+]
+expect = [
+  "记录中位数，与上一版同一来宾数据对照"
+]
+refs = ["DESIGN §三十二", "O1"]
+
+[[case]]
+id = "UNI-01"
+feature = "uninstall"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "service-security"
+harness = "clone-uninstall"
+title = "完整卸载"
+steps = [
+  "先 uninstall.sh --dry-run 记下清单，再正式卸载",
+]
+expect = [
+  "App、后台服务、兜底任务、control 目录与清单里的其他项都被删除",
+  "实际删除的与 --dry-run 清单一致，公网 HTTPS 可达"
+]
+refs = ["DESIGN §三十一", "I17"]
+
+[[case]]
+id = "UNI-02"
+feature = "uninstall"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "代理、出口保护和兜底都在时卸载"
+steps = [
+  "只开代理、出口保护开、Hysteria2 在跑、有一个兜底登记时执行卸载"
+]
+expect = [
+  "没有 hysteria 进程和目录残留，network-fallback 目录（含 host-network.json）已删除，项目锚点为空"
+]
+refs = ["DESIGN §三十一", "L24"]
+
+[[case]]
+id = "UNI-03"
+feature = "uninstall"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "卸载后重装"
+steps = [
+  "UNI-02 之后重新安装候选版"
+]
+expect = [
+  "SVC-01 的判定全部通过"
+]
+refs = ["I17"]
+
+[[case]]
+id = "UNI-04"
+feature = "uninstall"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "卸载清单（模拟）"
+run = ["scripts/uninstall-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §三十一"]
+
+[[case]]
+id = "RCV-01"
+feature = "network-recovery"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "lifecycle"
+harness = "clone-recover"
+title = "恢复网络清掉代理与出口保护"
+actions = ["recover"]
+steps = [
+  "只开代理加出口保护时 recover，控制台批准"
+]
+expect = [
+  "代理停、出口保护关，公网 HTTPS 可达，status 与面板一致"
+]
+refs = ["DESIGN §94.3", "O3"]
+
+[[case]]
+id = "RCV-02"
+feature = "network-recovery"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "救急脚本恢复网络"
+steps = [
+  "holding 且代理开着时 sudo bash <App>/Contents/Resources/reset-network.sh"
+]
+expect = [
+  "项目的 pf、路由、DNS 都被清掉，公网 HTTPS 可达",
+  "App 之后显示的状态与实际一致"
+]
+refs = ["DESIGN §24.6"]
+
+[[case]]
+id = "RCV-03"
+feature = "network-recovery"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "没有可恢复的东西时恢复网络"
+actions = ["recover"]
+steps = [
+  "空闲时 recover，控制台批准"
+]
+expect = [
+  "成功返回，设置与网络不变"
+]
+refs = ["DESIGN §94.3"]
+
+[[case]]
+id = "RCV-04"
+feature = "network-recovery"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "恢复脚本与桌面快捷方式（模拟）"
+run = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §24.6"]
+
+[[case]]
+id = "RCV-05"
+feature = "network-recovery"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "桌面恢复工具双击"
+refs = ["O3", "L61"]
+
+# ───────────────────────── 体检与诊断 diagnostics / 配置分享 config-share ─────────────────────────
+
+[[case]]
+id = "DIAG-01"
+feature = "diagnostics"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "空闲体检全过"
+actions = ["checkup"]
+steps = [
+  "未连接、无代理时 checkup --json"
+]
+expect = [
+  "除信息项外每行通过"
+]
+refs = ["DESIGN §九十二"]
+
+[[case]]
+id = "DIAG-02"
+feature = "diagnostics"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "只开代理时体检"
+actions = ["checkup"]
+steps = [
+  "只开代理时 checkup --json；访问 example.org"
+]
+expect = [
+  "默认路由、DNS 转发器、代理防火墙锚点与出口闸门各行通过；普通网站直连正常"
+]
+refs = ["L51"]
+
+[[case]]
+id = "DIAG-03"
+feature = "diagnostics"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "clone-smoke"
+title = "导出诊断包不主动体检"
+actions = ["diag.export"]
+steps = [
+  "未在界面体检时 diag export"
+]
+expect = [
+  "文件权限 0600；写后台服务已安装：是、匹配：是；写导出时未体检"
+]
+refs = ["DESIGN §九十", "L48"]
+
+[[case]]
+id = "DIAG-04"
+feature = "diagnostics"
+type = "security"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "clone-smoke"
+title = "诊断包没有敏感内容"
+actions = ["diag.export"]
+steps = [
+  "写入带检查标记的账号、地址、域名、规则与证书名，产生日志后 diag export，逐个搜索标记"
+]
+expect = [
+  "没有任何标记，也没有日志原文"
+]
+refs = ["L48"]
+
+[[case]]
+id = "DIAG-05"
+feature = "diagnostics"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "体检期间状态变化"
+actions = ["checkup", "split.proxy.set"]
+steps = [
+  "checkup 进行中切换分流代理，结束后再 checkup"
+]
+expect = [
+  "旧结果被清除或标为过时，不当作当前结果；第二次体检反映新状态"
+]
+refs = ["L52"]
+
+[[case]]
+id = "DIAG-06"
+feature = "diagnostics"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "拦截期间体检不改网络"
+actions = ["checkup"]
+steps = [
+  "holding 时记下锚点规则与 config export --snapshot，checkup --json，再记一次"
+]
+expect = [
+  "体检报告拦截规则已加载；前后规则与设置相同"
+]
+refs = ["L50"]
+
+[[case]]
+id = "DIAG-07"
+feature = "diagnostics"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "导出路径的特殊情况"
+actions = ["diag.export"]
+steps = [
+  "导出到含空格、引号、中文的路径；导出到已存在的文件；导出到不可写目录"
+]
+expect = [
+  "前两种成功且 0600；不可写目录返回非 0，不留半个文件"
+]
+refs = ["DESIGN §九十"]
+
+[[case]]
+id = "DIAG-08"
+feature = "diagnostics"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "system-edge"
+harness = "todo"
+title = "日志有上限"
+actions = ["config.set"]
+steps = [
+  "交替切换代理规则 1000 次，查 helper.log 与 relay.log 大小"
+]
+expect = [
+  "都不超过设计上限（relay.log 1 MB，helper.log 见 §32.3）"
+]
+refs = ["DESIGN §32.3"]
+
+[[case]]
+id = "DIAG-09"
+feature = "diagnostics"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "诊断脱敏与导出（模拟）"
+run = ["scripts/diagnostics-redaction-test.sh", "python3 core/scripts/diagnostics-export-test.py"]
+expect = ["全绿"]
+refs = ["DESIGN §九十"]
+
+[[case]]
+id = "DIAG-10"
+feature = "diagnostics"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实 Cisco 与隧道下的体检"
+refs = ["L35", "L50", "O1"]
+
+[[case]]
+id = "DIAG-11"
+feature = "diagnostics"
+type = "ui"
+priority = "P1"
+method = "vm"
+group = "ui"
+harness = "clone-ui"
+title = "从面板和设置导出"
+steps = [
+  "分别从面板与设置 → 诊断导出；在诊断页手动体检后再导出"
+]
+expect = [
+  "前两份写导出时未体检；体检后的导出带已有结果"
+]
+refs = ["L48"]
+
+[[case]]
+id = "CFG-01"
+feature = "config-share"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "每个命令行可改的设置都能读写"
+actions = ["config.get", "config.set"]
+steps = [
+  "config get 列出全部键；对每个键写一个合法的新值、读回、再写回原值"
+]
+expect = [
+  "每个键读回的值等于写入值；最后 config export --snapshot 与开始时相同"
+]
+refs = ["DESIGN §89.4"]
+
+[[case]]
+id = "CFG-02"
+feature = "config-share"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "clone-smoke"
+title = "普通导入保留本机 DNS"
+actions = ["config.export", "config.import"]
+steps = [
+  "两份不同 DNS 的配置，config import <分享> --json"
+]
+expect = [
+  "result.tunnel_dns_preserved 为 true，本机 DNS 与内网名单不变"
+]
+refs = ["DESIGN §八十六", "L45"]
+
+[[case]]
+id = "CFG-03"
+feature = "config-share"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "clone-smoke"
+title = "--replace-dns 替换并合并规则"
+actions = ["config.import"]
+steps = [
+  "config import <分享> --replace-dns"
+]
+expect = [
+  "DNS 换成分享里的，规则合并去重"
+]
+refs = ["L45"]
+
+[[case]]
+id = "CFG-04"
+feature = "config-share"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "clone-smoke"
+title = "--snapshot 精确还原"
+actions = ["config.export", "config.import"]
+steps = [
+  "改动后 config import <快照> --snapshot"
+]
+expect = [
+  "所有值与顺序回到快照时"
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "CFG-05"
+feature = "config-share"
+type = "edge"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "clone-smoke"
+title = "互斥参数"
+actions = ["config.import"]
+steps = [
+  "config import <文件> --snapshot --replace-dns"
+]
+expect = [
+  "退出码 2（usage），设置不变"
+]
+refs = ["L45"]
+
+[[case]]
+id = "CFG-06"
+feature = "config-share"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "坏文件导入"
+actions = ["config.import"]
+steps = [
+  "依次导入：空文件、截断的文件、未知版本、带未知字段、10 MB 文件、目录、不存在的路径、指向 /etc/hosts 的符号链接"
+]
+expect = [
+  "每次非 0 退出，config export --snapshot 前后相同，App 不退出"
+]
+refs = ["DESIGN §七十五"]
+
+[[case]]
+id = "CFG-07"
+feature = "config-share"
+type = "security"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "分享文件默认不含代理地址和密码"
+actions = ["config.export"]
+steps = [
+  "代理带检查标记的地址、账号、密码，config export，搜索标记"
+]
+expect = [
+  "都不出现"
+]
+refs = ["DESIGN §七十五", "L36"]
+
+[[case]]
+id = "CFG-08"
+feature = "config-share"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "出口保护开着时导入"
+actions = ["config.import"]
+steps = [
+  "出口保护开着时导入带出口保护规则的分享，读结果；再用快照回滚"
+]
+expect = [
+  "结果写明出口保护的处理（先暂停，打开时走出口确认），其余照常导入",
+  "快照回滚后与导入前相同"
+]
+refs = ["L36"]
+
+[[case]]
+id = "CFG-09"
+feature = "config-share"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "system-edge"
+harness = "todo"
+title = "磁盘快满时保存设置"
+actions = ["config.set"]
+steps = [
+  "注入 disk-fill 到剩余不足 50 MB，config set 一个键；撤销注入"
+]
+expect = [
+  "失败时原设置完整，App 不退出；撤销后可正常写入"
+]
+refs = ["DESIGN §七十五"]
+
+[[case]]
+id = "CFG-10"
+feature = "config-share"
+type = "ui"
+priority = "P1"
+method = "vm"
+group = "ui"
+harness = "clone-ui"
+title = "导入界面默认不替换 DNS"
+steps = [
+  "在设置里导入 DNS 不同的分享"
+]
+expect = [
+  "替换 DNS 的勾选默认未勾"
+]
+refs = ["L45"]
+
+[[case]]
+id = "CFG-11"
+feature = "config-share"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "配置分享与设置传输（模拟）"
+run = ["scripts/config-share-test.sh", "scripts/settings-transport-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §七十五"]
+
+# ───────────────────────── 流量 traffic / Cisco 系列 / 其他界面功能 ─────────────────────────
+
+[[case]]
+id = "TRF-01"
+feature = "traffic"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "proxy"
+harness = "todo"
+title = "连接列表标出代理"
+actions = ["connections"]
+steps = [
+  "经代理保持一条连接、直连一条，connections --json"
+]
+expect = [
+  "经代理的一行走向为代理并带代理名；另一行为直连"
+]
+refs = ["L11"]
+
+[[case]]
+id = "TRF-02"
+feature = "traffic"
+type = "ui"
+priority = "P2"
+method = "vm"
+group = "ui"
+harness = "todo"
+title = "面板网速"
+steps = [
+  "经代理下载 50 MB 夹具文件，期间识别面板网速卡"
+]
+expect = [
+  "代理一栏的速度与实际下载速度同一量级；直连一栏不计入这份流量"
+]
+refs = ["L15"]
+
+[[case]]
+id = "TRF-03"
+feature = "traffic"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+title = "连接与流量统计（模拟）"
+run = ["scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §28.7"]
+
+[[case]]
+id = "TRF-04"
+feature = "traffic"
+type = "functional"
+priority = "P2"
+method = "real"
+group = "real-mac"
+title = "真实网速与流量"
+refs = ["D3", "I34", "L15"]
+
+[[case]]
+id = "CSC-01"
+feature = "cisco"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "没有 Cisco 时的连接与选服务器"
+actions = ["connect", "server.select", "disconnect", "connections"]
+steps = [
+  "来宾没有装 Cisco：connect --server VPN-A；server select VPN-A（已在列表）；server select 不存在的名字；disconnect；connections"
+]
+expect = [
+  "connect 15 秒内返回非 0 并写明原因，网络不变",
+  "选已有服务器成功并保存，选不存在的返回非 0",
+  "未连接时 disconnect 成功返回，connections 为空列表"
+]
+refs = ["DESIGN §89.4"]
+
+[[case]]
+id = "CSC-02"
+feature = "cisco"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "Cisco 引擎（假 Cisco CLI）"
+run = ["scripts/cisco-engine-test.sh", "scripts/cisco-traffic-test.sh", "scripts/gateway-status-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §二十一"]
+
+[[case]]
+id = "CSC-03"
+feature = "cisco"
+type = "functional"
+priority = "P0"
+method = "real"
+group = "real-mac"
+title = "真实 Cisco"
+refs = ["H1", "H2", "H3", "H4", "H8", "A1", "A2", "A4"]
+
+[[case]]
+id = "CIMP-01"
+feature = "cisco-import"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "没有 Cisco 时自动导入"
+actions = ["server.sync"]
+steps = [
+  "server sync"
+]
+expect = [
+  "返回非 0 或空结果并写明没有 Cisco，服务器列表不变"
+]
+refs = ["DESIGN §三十八"]
+
+[[case]]
+id = "CIMP-02"
+feature = "cisco-import"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "从本机 Cisco 导入"
+refs = ["I22"]
+
+[[case]]
+id = "APR-01"
+feature = "phone-approval"
+type = "edge"
+priority = "P2"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "没在等批准时重发登录"
+actions = ["retry-login"]
+steps = [
+  "未连接时 retry-login"
+]
+expect = [
+  "返回非 0 并写明原因，网络不变"
+]
+refs = ["DESIGN §29.1"]
+
+[[case]]
+id = "APR-02"
+feature = "phone-approval"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "等批准与提醒气泡（模拟）"
+run = ["scripts/approval-wait-test.sh", "scripts/approval-prompt-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §29.1", "DESIGN §四十三"]
+
+[[case]]
+id = "APR-03"
+feature = "phone-approval"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实手机批准"
+refs = ["A2", "D7", "D9", "L60"]
+
+[[case]]
+id = "SLP-01"
+feature = "sleep-drop-history"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "cli-run"
+harness = "todo"
+title = "掉线记录为空时的命令"
+actions = ["drops", "drops.clear", "drops.delete"]
+steps = [
+  "drops --json；drops delete 不存在的 id；drops clear"
+]
+expect = [
+  "列表为空；删除不存在的返回非 0；清空成功"
+]
+refs = ["DESIGN §21.22"]
+
+[[case]]
+id = "SLP-02"
+feature = "sleep-drop-history"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "睡眠中的掉线合成一条（模拟）"
+run = ["scripts/drop-history-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §四十一"]
+notes = "系统睡眠通知只能真机触发，见 SLP-03"
+
+[[case]]
+id = "SLP-03"
+feature = "sleep-drop-history"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "真实合盖与暗唤醒"
+refs = ["D6", "D8", "I13", "L38", "L42"]
+
+[[case]]
+id = "ADD-01"
+feature = "add-direct"
+type = "functional"
+priority = "P2"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "命令行加直连规则"
+actions = ["config.set", "split.status"]
+steps = [
+  "config set split.direct.rules 加一个域名与一个 /32 地址，split status --json"
+]
+expect = [
+  "两条都已保存并出现在状态里"
+]
+refs = ["DESIGN §四十四"]
+
+[[case]]
+id = "ADD-02"
+feature = "add-direct"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "连接页一键加直连"
+refs = ["I33"]
+
+[[case]]
+id = "KEY-01"
+feature = "hotkey"
+type = "functional"
+priority = "P2"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "热键设置读写"
+actions = ["config.set", "config.get"]
+steps = [
+  "config set local.global_hotkey_enabled 与 local.hotkey，再读回"
+]
+expect = [
+  "按写入保存"
+]
+refs = ["DESIGN §29"]
+
+[[case]]
+id = "KEY-02"
+feature = "hotkey"
+type = "functional"
+priority = "P2"
+method = "real"
+group = "real-mac"
+title = "热键实际触发（需辅助功能权限）"
+refs = ["D4"]
+
+[[case]]
+id = "NTF-01"
+feature = "notifications"
+type = "functional"
+priority = "P2"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "通知合并设置读写"
+actions = ["config.set", "config.get"]
+steps = [
+  "config set local.notification_aggregation，再读回"
+]
+expect = [
+  "按写入保存"
+]
+refs = ["DESIGN §29"]
+
+[[case]]
+id = "NTF-02"
+feature = "notifications"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+title = "出口保护通知（模拟）"
+run = ["scripts/egress-notification-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §六十六"]
+
+[[case]]
+id = "NTF-03"
+feature = "notifications"
+type = "functional"
+priority = "P2"
+method = "real"
+group = "real-mac"
+title = "通知实际送达"
+refs = ["D4"]
+
+# ───────────────────────── 进程边界 process-boundary ─────────────────────────
+
+[[case]]
+id = "SEC-01"
+feature = "process-boundary"
+type = "smoke"
+priority = "P0"
+method = "vm"
+group = "smoke"
+harness = "clone-smoke"
+title = "ad-hoc 签名的命令行客户端被拒"
+steps = [
+  "用 ad-hoc 签名的客户端连控制套接字发 status"
+]
+expect = [
+  "错误码 rejected，退出码 4"
+]
+refs = ["DESIGN §八十九", "O1"]
+
+[[case]]
+id = "SEC-02"
+feature = "process-boundary"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "外部进程直接启动管理员脚本"
+steps = [
+  "终端直接运行 App 的 --admin-script 入口"
+]
+expect = [
+  "读取脚本前退出，不弹管理员框"
+]
+refs = ["I25"]
+
+[[case]]
+id = "SEC-03"
+feature = "process-boundary"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "第二个用户不能控制或读取"
+actions = ["status"]
+steps = [
+  "sysadminctl 新建标准用户 actest2；用该用户运行 alwaysconnect status，并尝试读取第一个用户的 control 目录"
+]
+expect = [
+  "status 返回 unavailable 或 rejected；读取目录被拒绝"
+]
+refs = ["I30", "DESIGN §36.3"]
+
+[[case]]
+id = "SEC-04"
+feature = "process-boundary"
+type = "security"
+priority = "P0"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "私有文件权限"
+steps = [
+  "运行一次 run、diag export 与兜底登记后 stat 各文件"
+]
+expect = [
+  "control 目录 0700；快照与诊断包 0600；network-fallback 目录属 root 且 0700"
+]
+refs = ["DESIGN §89.5", "DESIGN §89.2"]
+
+[[case]]
+id = "SEC-05"
+feature = "process-boundary"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "root 只执行私有且验过签名的程序"
+steps = [
+  "在恢复网络、安装后台服务和卸载期间每秒采样 ps -axo user,comm"
+]
+expect = [
+  "root 进程的路径只在 /Library/PrivilegedHelperTools、系统目录和 root 私有副本目录；没有来自 /Applications、/tmp、/Users 的"
+]
+refs = ["DESIGN §36.3", "I26"]
+
+[[case]]
+id = "SEC-06"
+feature = "process-boundary"
+type = "security"
+priority = "P1"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "日志里没有夹具密码"
+steps = [
+  "所有组跑完后在来宾的 ~/Library/Logs/AlwaysConnect 和 /Library/Logs/AlwaysConnect 搜索夹具密码与代理账号"
+]
+expect = [
+  "0 处"
+]
+refs = ["DESIGN §九十"]
+
+[[case]]
+id = "SEC-07"
+feature = "process-boundary"
+type = "security"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+title = "提权副本、管理员父进程、私有通道、密码库（模拟）"
+run = ["scripts/privileged-bundle-test.sh", "scripts/admin-parent-test.sh", "scripts/private-descriptors-test.sh", "scripts/secret-vault-test.sh"]
+expect = ["全绿"]
+refs = ["DESIGN §三十九"]
+
+[[case]]
+id = "SEC-08"
+feature = "process-boundary"
+type = "security"
+priority = "P1"
+method = "real"
+group = "real-mac"
+title = "多用户与提权的真机复核"
+refs = ["I26", "I27", "I30"]
+
+# ───────────────────────── 跨功能的复杂情况 ─────────────────────────
+
+[[case]]
+id = "EGR-21"
+feature = "egress"
+type = "complex"
+priority = "P0"
+method = "vm"
+group = "network-faults"
+harness = "todo"
+title = "核实途中断网不会误放行"
+steps = [
+  "夹具的 trace 延迟 5 秒应答；新建到受保护网站的连接，1 秒后注入 link-down 10 秒",
+  "网卡恢复后再新建连接",
+]
+expect = [
+  "断网期间那条连接没有被放行，夹具没有收到业务请求",
+  "恢复后重新核实，结果与 trace 的国家一致",
+]
+refs = ["DESIGN §七十一", "K6"]
+
+[[case]]
+id = "EGR-22"
+feature = "egress"
+type = "complex"
+priority = "P0"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "代理坏了不改走直连"
+steps = [
+  "出口正确、经代理放行后停掉代理夹具；在 origin 的真实地址上监听并计数，访问受保护网站",
+]
+expect = [
+  "访问失败；真实地址上收到 0 个连接（没有改走本地网络）",
+]
+refs = ["L27", "L3"]
+
+[[case]]
+id = "EGR-23"
+feature = "egress"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "egress"
+harness = "todo"
+title = "换到出口正确的代理后恢复"
+actions = ["config.set"]
+steps = [
+  "经代理甲出口不对、处于拦截；把规则改为经代理乙（乙的 trace 返回允许的国家），不手动 recheck，访问",
+]
+expect = [
+  "按乙重新核实并放行；状态写代理乙",
+]
+refs = ["L29"]
+
+[[case]]
+id = "DNS-21"
+feature = "route-dns"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "dns"
+harness = "todo"
+title = "出口保护的 DNS 首选挂了照常核实"
+steps = [
+  "出口保护规则 DNS 的首选 DoH 停、备用正常，访问受保护网站，导出诊断",
+]
+expect = [
+  "用备用解析后正常核实并放行，状态不停在核实中；诊断写当前：备用",
+]
+refs = ["DESIGN §94.6", "L52"]
+
+[[case]]
+id = "CFG-12"
+feature = "config-share"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "一次导入同时改代理、出口保护和 DNS"
+actions = ["config.import"]
+steps = [
+  "保持一条受影响、一条不受影响的连接；导入同时改了代理规则、出口保护规则和线路 DNS 的分享（--replace-dns）",
+  "再用快照回滚",
+]
+expect = [
+  "导入与回滚后系统解析都立即是新结果，受影响的连接被结束，不受影响的持续可用",
+]
+refs = ["DESIGN §九十三", "L54"]
+
+[[case]]
+id = "RUN-17"
+feature = "cli-control"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "run 期间后台服务重启"
+actions = ["run", "config.set"]
+steps = [
+  "run 的子命令先 sudo launchctl kickstart -k system/com.alwaysconnect.app.helper，再改一个设置，以 0 退出",
+]
+expect = [
+  "run 退出码 0，设置已回滚，公网 HTTPS 可达，deadline.json 不存在",
+]
+refs = ["DESIGN §89.5"]
+
+[[case]]
+id = "PRX-20"
+feature = "split-proxy"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "reboot"
+harness = "todo"
+title = "重启后恢复只开代理和出口保护"
+steps = [
+  "只开代理加出口保护时正常重启来宾并自动登录",
+  "登录后每 5 秒读 status，最多 60 秒；之后访问命中网站与受保护网站",
+]
+expect = [
+  "60 秒内两者都恢复为在跑，status 与实际一致",
+  "命中网站经代理可用，受保护网站按出口核实",
+]
+refs = ["DESIGN §94.4", "I8"]
+
+[[case]]
+id = "SVC-07"
+feature = "background-service"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "todo"
+title = "代理和出口保护在跑时更新后台服务"
+steps = [
+  "只开代理加出口保护、Hysteria2 在跑时按 SVC-02 换新版并更新后台服务",
+]
+expect = [
+  "更新后两者恢复为在跑；旧 hysteria 进程已结束，只剩新的一份",
+]
+refs = ["DESIGN §69.11", "L24"]
+notes = "需要第二份同证书构建"
+
+[[case]]
+id = "DIAG-12"
+feature = "diagnostics"
+type = "complex"
+priority = "P2"
+method = "vm"
+group = "sharing-diag"
+harness = "todo"
+title = "体检进行中 App 退出"
+actions = ["checkup", "app.quit"]
+steps = [
+  "checkup --json 开始后立即 app quit",
+]
+expect = [
+  "checkup 在 15 秒内返回非 0，网络与设置不变；重新打开 App 后体检正常",
+]
+refs = ["DESIGN §九十二"]
+
+[[case]]
+id = "IMM-09"
+feature = "immediate-routing"
+type = "complex"
+priority = "P2"
+method = "vm"
+group = "lifecycle"
+harness = "todo"
+title = "恢复网络进行中改规则"
+actions = ["recover", "config.set"]
+steps = [
+  "只开代理时 recover，授权框出现后、批准前 config set 新增一条代理规则，然后批准",
+]
+expect = [
+  "最终代理为关、新规则已保存；再开代理时新规则立即生效",
+]
+refs = ["DESIGN §94.3"]
+
+[[case]]
+id = "DROP-16"
+feature = "drop-protection"
+type = "complex"
+priority = "P0"
+method = "vm"
+group = "protection"
+harness = "todo"
+title = "拦截期间切换代理与出口设置不开口子"
+actions = ["split.proxy.set", "egress.set"]
+steps = [
+  "holding 时依次 split proxy on、egress set on、split proxy off，同时在默认网卡抓包",
+]
+expect = [
+  "全程仍为 holding，抓包里不允许的目的地址包为 0",
+]
+refs = ["DESIGN §21.23", "L21"]
