@@ -235,8 +235,20 @@ pub(crate) mod macos {
         command
     }
 
+    const HOST_NETWORK: &str = "host-network.json";
+
     pub fn arm(boot: &str, uid: u32, deadline: i64) -> io::Result<()> {
         let store = store(boot)?;
+        // The host network as it was before the test (§94.9). Outside the
+        // watched queue, so it never starts the recovery job.
+        let fingerprint = crate::host_network::capture(&mut crate::host_network::system::System);
+        let path = store.directory.join(HOST_NETWORK);
+        let _ = fs::remove_file(&path);
+        if let Ok(bytes) = serde_json::to_vec(&fingerprint) {
+            let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+                .and_then(|mut file| file.write_all(&bytes));
+            if written.is_err() { let _ = fs::remove_file(&path); }
+        }
         let reset = fs::symlink_metadata(store.directory.join("reset-network.sh"))?;
         if !reset.is_file() || reset.uid() != 0 || reset.mode() & 0o077 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -253,6 +265,20 @@ pub(crate) mod macos {
 
     pub fn disarm(boot: &str, uid: u32) -> io::Result<()> {
         store(boot)?.disarm(uid)
+    }
+
+    /// Disarm, then compare the host network with the fingerprint taken
+    /// when the lease was armed and restore what is safe (§94.9).
+    pub fn disarm_with_report(boot: &str, uid: u32) -> io::Result<Option<crate::host_network::Report>> {
+        let store = store(boot)?;
+        store.disarm(uid)?;
+        let path = store.directory.join(HOST_NETWORK);
+        let Ok(bytes) = fs::read(&path) else { return Ok(None) };
+        let _ = fs::remove_file(&path);
+        let Ok(before) = serde_json::from_slice::<crate::host_network::Fingerprint>(&bytes) else { return Ok(None) };
+        let report = crate::host_network::restore(&before, &mut crate::host_network::system::System);
+        for line in report.restored.iter().chain(&report.remaining) { log(line); }
+        Ok(Some(report))
     }
 
     fn log(message: &str) {

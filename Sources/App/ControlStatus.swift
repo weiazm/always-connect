@@ -100,7 +100,9 @@ enum ControlStatus {
     static func runFallback(_ action: String, _ args: [String: Any]) async -> ControlResult {
         await withCheckedContinuation { continuation in
             let reply: (Bool, String) -> Void = { ok, message in
-                continuation.resume(returning: ok ? .success([:]) : .failure(code: "failed", message: message))
+                // A successful disarm carries the host network report (§94.9).
+                continuation.resume(returning: ok ? .success(message.isEmpty ? [:] : ["host_network": message])
+                                                  : .failure(code: "failed", message: message))
             }
             switch args["operation"] as? String {
             case "arm":
