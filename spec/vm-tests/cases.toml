@@ -1589,7 +1589,7 @@ type = "edge"
 priority = "P2"
 method = "vm"
 group = "proxy"
-harness = "todo"
+harness = "batch"
 title = "大量被代理域名的合成地址"
 steps = [
   "用 keyword 规则让 5000 个不同域名命中，逐个解析",
