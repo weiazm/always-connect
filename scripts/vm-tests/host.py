@@ -27,6 +27,8 @@ import batch
 from console import Console, endpoint
 import lifecycle_cases
 import protection_cases
+import cli_extra_cases
+import sharing_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1375,7 +1377,9 @@ def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
-    host_case = getattr(protection_cases, method, None) or getattr(lifecycle_cases, method, globals().get(method))
+    host_case = next((getattr(module, method) for module in
+                      (protection_cases, lifecycle_cases, cli_extra_cases, sharing_cases)
+                      if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         try:
             observed = host_case(guest, case_dir)
