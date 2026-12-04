@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const USAGE: &str =
-    "run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>";
+    "run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] [--require-host-network-restore] -- <命令…>";
 pub(super) const CLI_ARGS: &[Arg] = &[
     Arg {
         flag: Some("--max-offline"),
@@ -29,6 +29,13 @@ pub(super) const CLI_ARGS: &[Arg] = &[
     Arg {
         flag: Some("--timeout"),
         ..Arg::positional("timeout", "int", false)
+    },
+    Arg {
+        name: "require_host_network_restore",
+        kind: "bool",
+        required: false,
+        flag: Some("--require-host-network-restore"),
+        values: &[],
     },
     Arg::positional("command", "string", true),
 ];
@@ -50,6 +57,9 @@ pub(crate) struct RunOptions<'a> {
     timeout: Duration,
     probe: &'a str,
     command: &'a [String],
+    /// Fail unless the service proves it captured and then compared the
+    /// host network (§94.9). An older CLI rejects the flag outright.
+    require_host_network: bool,
 }
 
 impl<'a> RunOptions<'a> {
@@ -61,6 +71,7 @@ impl<'a> RunOptions<'a> {
         let mut max_offline = None;
         let mut timeout = None;
         let mut probe = None;
+        let mut require_host_network = false;
         let mut args = args.iter();
         let seconds = |value: &str| {
             value
@@ -81,6 +92,7 @@ impl<'a> RunOptions<'a> {
                     timeout: timeout.unwrap_or(Duration::from_secs(300)),
                     probe: probe.unwrap_or(DEFAULT_PROBE),
                     command,
+                    require_host_network,
                 };
                 if (options.timeout + options.max_offline).as_secs()
                     >= crate::MAX_NETWORK_FALLBACK_LEASE_SECONDS as u64
@@ -88,6 +100,13 @@ impl<'a> RunOptions<'a> {
                     return Err(usage("测试时限加恢复时限须小于 24 小时。"));
                 }
                 return Ok(options);
+            }
+            if flag == "--require-host-network-restore" {
+                if require_host_network {
+                    return Err(usage("不支持或重复的 run 选项。"));
+                }
+                require_host_network = true;
+                continue;
             }
             let value = args.next().ok_or_else(|| usage("命令选项缺少值。"))?;
             match flag.as_str() {
@@ -116,13 +135,13 @@ pub(crate) trait RunBackend {
     type Lease;
 
     fn export_snapshot(&mut self, path: &Path) -> Result<(), RunError>;
-    fn arm(&mut self, duration: Duration) -> Result<Self::Lease, RunError>;
+    /// The lease and, from a current service, its host network receipt.
+    fn arm(&mut self, duration: Duration) -> Result<(Self::Lease, Option<crate::host_network::ArmReceipt>), RunError>;
     fn run_child(&mut self, command: &[String], deadline: Instant) -> Result<i32, RunError>;
     fn import_snapshot(&mut self, path: &Path, budget: Duration) -> Result<(), RunError>;
     fn probe(&mut self, url: &str, budget: Duration) -> bool;
     fn recover(&mut self, budget: Duration) -> Result<(), RunError>;
-    /// Releases the lease. A report means the host network differed from
-    /// the fingerprint taken at arm time (§94.9).
+    /// Releases the lease, with the service's host network report (§94.9).
     fn disarm(&mut self, lease: Self::Lease) -> Result<Option<crate::host_network::Report>, RunError>;
 
     fn now(&self) -> Instant {
@@ -157,10 +176,24 @@ pub(crate) fn run(
 
     let armed_at = backend.now();
     let lease_duration = options.timeout + options.max_offline;
-    let lease = backend.arm(lease_duration)?;
+    let (lease, armed) = backend.arm(lease_duration)?;
+    let mut warnings = Vec::new();
+    if let Some(receipt) = &armed {
+        warnings.push(format!("host-network: armed {}", serde_json::to_string(receipt).unwrap_or_default()));
+    }
+    let fingerprint = armed.as_ref().filter(|receipt| receipt.captured).and_then(|receipt| receipt.fingerprint.clone());
+    if options.require_host_network && fingerprint.is_none() {
+        // Nothing ran yet: release the lease and refuse (§94.9).
+        let _ = backend.disarm(lease);
+        let reason = armed.and_then(|receipt| receipt.error)
+            .unwrap_or_else(|| "菜单栏 App 或后台服务版本过旧，没有给出回执".into());
+        return Err(RunError {
+            exit_code: HOST_RECEIPT_EXIT,
+            message: format!("没有取得宿主机网络指纹（{reason}），未运行测试命令。"),
+        });
+    }
     let child = backend.run_child(options.command, armed_at + options.timeout);
     let deadline = (backend.now() + options.max_offline).min(armed_at + lease_duration);
-    let mut warnings = Vec::new();
     let exit_code = child.unwrap_or_else(|error| {
         warnings.push(error.message);
         error.exit_code
@@ -179,6 +212,7 @@ pub(crate) fn run(
     let mut needs_recovery = true;
     let mut recovery_error = None;
     let mut host_residue = false;
+    let mut host_verified = false;
     loop {
         let remaining = deadline.saturating_duration_since(backend.now());
         if remaining.is_zero() {
@@ -197,6 +231,11 @@ pub(crate) fn run(
             match backend.disarm(lease) {
                 Err(error) => warnings.push(format!("无法撤销系统断网兜底：{}", error.message)),
                 Ok(Some(report)) => {
+                    warnings.push(format!("host-network: verified {}", serde_json::to_string(&report).unwrap_or_default()));
+                    host_verified = report.verified && report.fingerprint.is_some() && report.fingerprint == fingerprint;
+                    if let Some(error) = report.error.as_ref().filter(|_| !report.verified) {
+                        warnings.push(format!("宿主机网络未能核对：{error}"));
+                    }
                     if !report.restored.is_empty() {
                         warnings.push(format!("测试改动了宿主机网络，已还原：{}", report.restored.join("；")));
                     }
@@ -223,6 +262,10 @@ pub(crate) fn run(
     // A residue the service could not restore fails an otherwise passing
     // test, so the next step never starts on a changed host (§94.9).
     let exit_code = if host_residue && exit_code == 0 { HOST_RESIDUE_EXIT } else { exit_code };
+    let exit_code = if options.require_host_network && !host_verified && exit_code == 0 {
+        warnings.push("没有取得与本次开始时一致的宿主机网络核对回执。".into());
+        HOST_RECEIPT_EXIT
+    } else { exit_code };
     Ok(RunOutcome {
         exit_code,
         warnings,
@@ -231,6 +274,9 @@ pub(crate) fn run(
 
 /// Exit code of a passing test that left host network state behind.
 pub(crate) const HOST_RESIDUE_EXIT: i32 = 6;
+/// Exit code under `--require-host-network-restore` when the capture or the
+/// final comparison was not confirmed by a matching receipt (§94.9).
+pub(crate) const HOST_RECEIPT_EXIT: i32 = 7;
 
 // The Swift client performs the same signed exchange as every other ctl
 // action. A test command never gets a control descriptor or a privileged API.
@@ -312,7 +358,7 @@ impl RunBackend for ControlBackend {
         self.snapshot("config.export", path, SNAPSHOT_TIMEOUT)
     }
 
-    fn arm(&mut self, duration: Duration) -> Result<(), RunError> {
+    fn arm(&mut self, duration: Duration) -> Result<((), Option<crate::host_network::ArmReceipt>), RunError> {
         let deadline = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| RunError {
@@ -321,12 +367,13 @@ impl RunBackend for ControlBackend {
             })?
             + duration;
         let deadline = deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0);
-        self.request(
+        let result = self.request(
             "run",
             json!({"operation":"arm","deadline":deadline}),
             CONTROL_TIMEOUT,
         )?;
-        Ok(())
+        Ok(((), result["host_network"].as_str()
+            .and_then(|text| serde_json::from_str::<crate::host_network::ArmReceipt>(text).ok())))
     }
 
     fn run_child(&mut self, command: &[String], deadline: Instant) -> Result<i32, RunError> {
@@ -370,8 +417,7 @@ impl RunBackend for ControlBackend {
     fn disarm(&mut self, (): ()) -> Result<Option<crate::host_network::Report>, RunError> {
         let result = self.request("run", json!({"operation":"disarm"}), CONTROL_TIMEOUT)?;
         Ok(result["host_network"].as_str()
-            .and_then(|text| serde_json::from_str::<crate::host_network::Report>(text).ok())
-            .filter(|report| !report.is_clean()))
+            .and_then(|text| serde_json::from_str::<crate::host_network::Report>(text).ok()))
     }
 }
 
@@ -697,6 +743,7 @@ mod tests {
         import_error: Option<RunError>,
         recover_failures: usize,
         host_report: Option<crate::host_network::Report>,
+        arm_receipt: Option<crate::host_network::ArmReceipt>,
     }
 
     impl Default for Stub {
@@ -712,6 +759,7 @@ mod tests {
                 import_error: None,
                 recover_failures: 0,
                 host_report: None,
+                arm_receipt: None,
             }
         }
     }
@@ -739,10 +787,10 @@ mod tests {
             Ok(())
         }
 
-        fn arm(&mut self, duration: Duration) -> Result<u64, RunError> {
+        fn arm(&mut self, duration: Duration) -> Result<(u64, Option<crate::host_network::ArmReceipt>), RunError> {
             self.events.push("arm");
             assert_eq!(duration, Duration::from_secs(450));
-            self.arm_error.take().map_or(Ok(42), Err)
+            self.arm_error.take().map_or(Ok((42, self.arm_receipt.clone())), Err)
         }
 
         fn run_child(&mut self, command: &[String], deadline: Instant) -> Result<i32, RunError> {
@@ -805,28 +853,72 @@ mod tests {
         )
     }
 
+    fn report(restored: &[&str], remaining: &[&str]) -> crate::host_network::Report {
+        crate::host_network::Report {
+            verified: true,
+            fingerprint: Some("0123456789abcdef".into()),
+            restored: restored.iter().map(|line| (*line).to_owned()).collect(),
+            remaining: remaining.iter().map(|line| (*line).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn captured() -> Option<crate::host_network::ArmReceipt> {
+        Some(crate::host_network::ArmReceipt { captured: true, fingerprint: Some("0123456789abcdef".into()), error: None })
+    }
+
     #[test]
     fn host_network_residue_is_reported_and_fails_a_passing_test() {
-        let restored_only = crate::host_network::Report {
-            restored: vec!["防火墙跳过的接口（lo0）已恢复过滤".into()],
-            remaining: Vec::new(),
-        };
-        let mut stub = Stub { host_report: Some(restored_only), ..Stub::default() };
+        let mut stub = Stub { arm_receipt: captured(), host_report: Some(report(&["防火墙跳过的接口（lo0）已恢复过滤"], &[])), ..Stub::default() };
         let outcome = exercise(&mut stub).unwrap();
         assert_eq!(outcome.exit_code, 0, "a restored residue does not fail the test");
-        assert!(outcome.warnings[0].contains("已还原"));
+        assert!(outcome.warnings[0].starts_with("host-network: armed {"));
+        assert!(outcome.warnings[1].starts_with("host-network: verified {"));
+        assert!(outcome.warnings[2].contains("已还原"));
 
-        let remaining = crate::host_network::Report {
-            restored: Vec::new(),
-            remaining: vec!["新增的防火墙锚点 com.apple.internet-sharing 仍在".into()],
-        };
-        let mut stub = Stub { host_report: Some(remaining.clone()), ..Stub::default() };
+        let remaining = report(&[], &["新增的防火墙锚点 com.apple.internet-sharing 仍在"]);
+        let mut stub = Stub { arm_receipt: captured(), host_report: Some(remaining.clone()), ..Stub::default() };
         let outcome = exercise(&mut stub).unwrap();
         assert_eq!(outcome.exit_code, HOST_RESIDUE_EXIT);
-        assert!(outcome.warnings[0].contains("仍有残留"));
+        assert!(outcome.warnings.iter().any(|line| line.contains("仍有残留")));
 
         let mut stub = Stub { child: Ok(23), host_report: Some(remaining), ..Stub::default() };
         assert_eq!(exercise(&mut stub).unwrap().exit_code, 23, "a failing test keeps its own code");
+    }
+
+    fn exercise_required(stub: &mut Stub) -> Result<RunOutcome, RunError> {
+        let args = ["--require-host-network-restore", "--", "/bin/false", "--child-option"].map(String::from);
+        let options = RunOptions::parse(&args).unwrap();
+        assert!(options.require_host_network);
+        run(&options, stub, &std::env::temp_dir())
+    }
+
+    #[test]
+    fn required_restore_refuses_to_start_without_a_capture_receipt() {
+        // An older App or service gives no receipt; a current one may fail to read.
+        for receipt in [None, Some(crate::host_network::ArmReceipt { error: Some("读不到防火墙锚点".into()), ..Default::default() })] {
+            let mut stub = Stub { arm_receipt: receipt, ..Stub::default() };
+            let error = exercise_required(&mut stub).unwrap_err();
+            assert_eq!(error.exit_code, HOST_RECEIPT_EXIT);
+            assert!(error.message.contains("未运行测试命令"));
+            assert_eq!(stub.events, ["export", "arm", "disarm"], "the lease is released and nothing runs");
+        }
+    }
+
+    #[test]
+    fn required_restore_needs_a_matching_verified_report() {
+        let mut stub = Stub { arm_receipt: captured(), host_report: Some(report(&[], &[])), ..Stub::default() };
+        assert_eq!(exercise_required(&mut stub).unwrap().exit_code, 0);
+
+        let unverified = crate::host_network::Report::unverified("没有本次测试开始时的宿主机网络指纹");
+        let other = crate::host_network::Report { fingerprint: Some("ffffffffffffffff".into()), ..report(&[], &[]) };
+        for host_report in [None, Some(unverified), Some(other)] {
+            let mut stub = Stub { arm_receipt: captured(), host_report, ..Stub::default() };
+            assert_eq!(exercise_required(&mut stub).unwrap().exit_code, HOST_RECEIPT_EXIT);
+        }
+        // Without the flag a missing report is only a warning.
+        let mut stub = Stub { arm_receipt: captured(), ..Stub::default() };
+        assert_eq!(exercise(&mut stub).unwrap().exit_code, 0);
     }
 
     #[test]
