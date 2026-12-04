@@ -2938,6 +2938,63 @@ mod tests {
     }
 
     #[test]
+    fn proxy_updates_leave_both_egress_doh_groups_able_to_connect() {
+        use crate::egress_control::{EgressConfig, Group};
+        use crate::rule_dns::{Config, Endpoint};
+
+        let names = ["first.example", "second.example"];
+        let dns = Config {
+            primary: "https://192.0.2.53/dns-query".into(),
+            backup: None,
+            doh: true,
+            fallback: None,
+        };
+        let protection = EgressConfig {
+            enabled: true,
+            groups: names.iter().enumerate().map(|(index, name)| Group {
+                id: index as u32 + 1,
+                enabled: true,
+                sites: vec![format!("full:{name}")],
+                expect: vec!["ZZ".into()],
+                dns: Some(dns.clone()),
+                ..Group::default()
+            }).collect(),
+            ..EgressConfig::default()
+        };
+        let forwarder = Forwarder::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            53,
+            Duration::from_secs(1),
+            vec![],
+            Upstreams {
+                tunnel: vec![], local: vec![], physical_if: None, tunnel_if: Some(loopback_interface().into()),
+            },
+            None,
+        );
+        forwarder.set_parsed_rules(SplitRules::default().with_protection(Some(Arc::new(protection.protected_sites()))));
+        let routing = crate::split_proxy::Routing::new(crate::split_proxy::Table::default());
+        for routing in [Some(routing), None] {
+            forwarder.set_proxy(routing);
+            let settings = forwarder.inner.settings.read().unwrap();
+            let sites = settings.rules.protected.as_ref().unwrap();
+            let epoch = settings.epoch;
+            for (index, name) in names.iter().enumerate() {
+                let policy = sites.dns_for_name(name).expect("the protected group has its own DoH policy");
+                let request = query(name, TYPE_A, index as u16);
+                let mut connects = 0;
+                policy.exchange(&request, epoch, Duration::from_secs(1), |endpoint, deadline| {
+                    assert!(matches!(endpoint, Endpoint::Https { host, .. } if host == "192.0.2.53"));
+                    forwarder.inner.tunnel_https.query(epoch, endpoint, &request, deadline, || {
+                        connects += 1;
+                        Err(QueryError::ConnectionRefused)
+                    })
+                });
+                assert_eq!(connects, 1, "{name} must try its DoH endpoint before reporting a connection failure");
+            }
+        }
+    }
+
+    #[test]
     fn single_address_fast_path_matches_the_strict_decoder_for_mutations() {
         for name in ["vpn.example", "V_Pn.Example", "xn--example.example"] {
             let q=query(name,TYPE_A,42); let good=answer(&q,[198,51,100,9],false);
