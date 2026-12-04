@@ -5315,6 +5315,21 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
   - **合并后的 main**：PR #38 合并后，main 的 CI 只跑了 reuse，五个必需 job 全部跳过，判定的是同一份代码已在 PR 上全绿，整次运行约半分钟；改动前约 23 分钟，还要占用 macOS runner。
   - **发版**：v0.6.10 首次按新流程发版。package-intel（5 分 42 秒）与 package-arm64（3 分 43 秒）同时进行，publish 用了 1 分钟，从标签到公开共 7 分 8 秒。上一次 v0.6.9 用旧流程，共约 18 分钟。两份包发出后，在本机用 verify-release.sh 核对通过，解包后 132 个文件的关键词扫描为 0 命中。
 
+### 82.4 PR 按改动挑 job，合并后跑全套（2026-12-04）
+
+维护者 2026-12-04："现在这个CI严重阻塞我们进度"，"所有pr都有必要完整跑ci吗？ 这个ci能不能优化到5分钟以内搞完"，"甚至2分钟内"。
+
+当时一次 PR 的情况：macos-intel 约 19 分钟，其中"构建 x86_64 App 并跑全部本机检查"一步就占 830 秒；macos-harness 约 8.5 分钟，rust-linux 的系统依赖安装占 243 秒，各 job 都要从头编 Rust。改法：
+
+- 新增 `changes` job（ubuntu，十几秒），由 `scripts/ci-scope.py` 按 PR 的改动文件分类，用例见 `scripts/ci-scope-test.py`。只改文档（`*.md`、`docs/`、`spec/`、图片）时，重型 job 一律跳过。macos-intel 只在改到这些内容时跑：FFI（`core/src/ffi*`、Swift 的 `@_silgen_name` 声明行）、按偏移读的内核表（`core/src/reroute*`）、Cargo 清单、打包与本机检查脚本、CI 和发版脚本本身。推送到 main 和手动触发时始终跑全套。
+- 原来 rust-linux 里的秒级检查（发版门槛用例、FFI 位宽、功能登记）挪到新的 `checks` job，任何改动都跑。macos-harness 后半段的脚本 harness 拆到 `macos-harness-2`，与前半段并行。
+- rust-linux、macos、macos-harness、macos-harness-2、macos-openconnect 都会恢复 Cargo 缓存（registry 与 `core/target`），按 job 类型和 Cargo.lock 分键。缓存只在 main 跑全套成功后写入，PR 只读，避免每个 PR 都往 10 GB 的仓库缓存里塞内容。
+- 发版门槛（`scripts/release-ci.py`）的必需名单加入 `checks`、`macos-harness-2`。PR 上被跳过的 job 结论是 skipped，不算通过，所以 main 合并后的那次 run 会跑全套，发版仍要求这一套全绿。
+
+取舍：PR 阶段可能漏掉只有 Intel 或全量本机检查才能发现的问题，由合并后 main 的全套 run 兜底，出问题再在 main 上修。作者仍须按 AGENTS.md 在本机跑 `build-local.sh --tests`。
+
+验证级别：分类规则和发版门槛用例在本机通过（脚本级）；各 job 的实际耗时以本 PR 及之后 main 的 run 为准，记录在 PR 描述里。
+
 ## 八十三、DNS 随线路设置（0.6.11，2026-12-02）
 
 维护者选择把 DNS 配置放在三处现有设置中。普通自建连接在「连接」设置，出口保护与分流代理各随规则生效。默认使用公司下发的 DNS 或代理端解析，分流直连使用当前网络 DNS。网站同时命中保护和代理时，由实际选中的代理决定 DNS。自定义项适用于解析前能从域名确定线路的查询。地址规则或必须核对 IP 的例外先沿现有路径取得地址。

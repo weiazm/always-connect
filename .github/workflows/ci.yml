@@ -54,15 +54,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release-ci.py reusable "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
-  rust-linux:
+  # Which jobs this pull request needs (DESIGN §82.4): documentation alone
+  # runs only `checks`; the x86_64 job only when something it alone covers
+  # changed. Pushes to main and manual runs always get the whole set.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+      intel: ${{ steps.scope.outputs.intel }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify the change
+        id: scope
+        run: python3 -I scripts/ci-scope.py "${{ github.event_name }}" "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+  # Seconds-long checks every change gets, documentation included.
+  checks:
     needs: reuse
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           # The PR merge commit and its parents include the prior allowlist.
           fetch-depth: 2
+      - name: CI scope cases
+        run: python3 -I scripts/ci-scope-test.py
       - name: Release gate and publication failure cases (no secrets or network)
         run: python3 scripts/release-ci-test.py
       - name: Swift -> Rust parameters are 32-bit or wider (DESIGN §79.5)
@@ -71,6 +93,24 @@ jobs:
         env:
           ACTION_BYPASS_BASE: ${{ github.event.pull_request.base.sha }}
         run: scripts/feature-coverage-check-test.sh
+
+  rust-linux:
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Restore the Cargo cache (linux)
+        # Main's last run warms it; pull requests only read it (§82.4).
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-linux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-linux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-
       - name: Install system deps
         # No recommended extras (dnsmasq, docs, test tools: ~55 -> fewer
         # packages), and a stalled mirror fetch times out and retries
@@ -120,13 +160,34 @@ jobs:
       - name: Stop test gateway
         if: always()
         run: sudo core/scripts/ocserv-test.sh stop
+      - name: Save the Cargo cache (linux)
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-linux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
 
   macos:
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.code == 'true' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Restore the Cargo cache (macos-release)
+        # Main's last run warms it; pull requests only read it (§82.4).
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-
       - name: Build Rust staticlib for the Swift shell
         working-directory: core
         run: cargo build --release
@@ -139,6 +200,16 @@ jobs:
           xcodebuild -project AlwaysConnect.xcodeproj
           -scheme AlwaysConnect -destination 'platform=macOS'
           build CODE_SIGNING_ALLOWED=NO
+      - name: Save the Cargo cache (macos-release)
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
       - name: Gateway resolution XPC wiring (substitutes only)
         run: scripts/gateway-resolution-test.sh
       - name: Protected login gateway preparation (loopback TLS)
@@ -404,11 +475,22 @@ jobs:
   # Script harnesses that build what they need themselves (cargo +
   # swiftc); split from `macos` so the slow ones run in parallel.
   macos-harness:
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.code == 'true' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Restore the Cargo cache (macos-debug)
+        # Main's last run warms it; pull requests only read it (§82.4).
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-macos-debug-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-macos-debug-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-
       - name: Rust tests (macOS, default features)
         working-directory: core
         run: cargo test
@@ -451,6 +533,36 @@ jobs:
         # stub and fake-openconnect (DESIGN.md §二十五): every
         # disconnect/release path gives pf back. Real pf is Mac proof.
         run: scripts/session-test.sh
+      - name: Save the Cargo cache (macos-debug)
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-macos-debug-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
+
+  # The second half of the script harnesses, side by side with the first
+  # (DESIGN §82.4); each builds what it needs itself.
+  macos-harness-2:
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.code == 'true' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Restore the Cargo cache (macos-release)
+        # Main's last run warms it; pull requests only read it (§82.4).
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-
       - name: Update check (GitHub releases list, local fake server)
         # Sources/App/UpdateChecker.swift + core update_check (DESIGN.md
         # §三十三). The real GitHub answer and the panel notice are Mac proof.
@@ -500,11 +612,22 @@ jobs:
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.
   macos-openconnect:
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.code == 'true' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Restore the Cargo cache (macos-release)
+        # Main's last run warms it; pull requests only read it (§82.4).
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-
       - name: Build Rust staticlib for the Swift shell
         working-directory: core
         run: cargo build --release
@@ -562,8 +685,8 @@ jobs:
   # still has (DESIGN.md §79.2); the bundle is cached by formula versions
   # and the scripts that make it (a release always bundles afresh).
   macos-intel:
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
