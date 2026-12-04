@@ -116,7 +116,7 @@ mac_proof = "L31"
 [[feature]]
 id = "route-dns"
 title = "按线路配置 DNS"
-design = ["83", "86", "87"]
+design = ["83", "86", "87", "94.7"]
 settings = "分流代理与出口保护规则编辑框"
 panel = "分流代理及出口保护的线路故障提示（L46）"
 panel_status = ["dnsNotice"]
@@ -401,7 +401,7 @@ mac_proof = "L15"
 [[feature]]
 id = "immediate-routing"
 title = "规则和开关立即生效"
-design = ["93"]
+design = ["93", "94.7"]
 settings = "随分流、DNS、出口保护和断线保护的保存或开关自动执行"
 panel = "最近一次线路切换结果"
 panel_status = ["routingChange"]

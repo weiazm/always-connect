@@ -413,6 +413,7 @@ fn routing_changes(data: &Value, out: &mut String) {
         crate::reroute::CONNECTION,
         crate::reroute::NETWORK,
         crate::reroute::DROP_PROTECTION,
+        crate::reroute::DNS_RECOVERED,
     ];
     if entries.is_empty() {
         out.push_str("无记录\n");

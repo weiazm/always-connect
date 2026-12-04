@@ -562,6 +562,8 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
 - [ ] L61（DESIGN §94.3–94.4）出口保护打开、只开代理时点「恢复网络」，面板的出口保护显示"已暂停"，开关为关；重新打开后，受保护网站按出口核实放行或拦截。另外结束后台服务进程（`sudo launchctl kickstart -k system/com.alwaysconnect.app.helper`），面板先显示"未生效：…"，几秒后恢复为保护中。
 - [ ] L62（DESIGN §94.6）自建连接已连上时打开出口保护（受保护组使用 DoH），30 秒内受保护域名能解析，出口状态从「核实中」变为结果；再关掉、再打开一次，结果相同。
 - [ ] L64（DESIGN §94.8）分流代理开着时，在宿主机启动并关闭一台共享网络（NAT）的虚拟机，或打开互联网共享；之后 `sudo pfctl -s Interfaces -v` 不再显示 `lo0 (skip)`（下一次 reroute 或代理规则装载后），后台服务日志出现 "loopback filtering restored"，被代理的网站可以打开。
+||||||| parent of d2e196a (Let DNS caches adopt newer generations and refresh after recovery)
+- [ ] L63（DESIGN §94.7）公司网络下连上自建连接并打开出口保护，持续使用受保护网站 10 分钟：DoH 偶发超时后，下一次能答上来时，后台服务日志出现原因为「DNS 恢复」的刷新，应用不再长时间报域名不存在；刷新间隔不少于 30 秒。
 
 ## N. Intel Mac（DESIGN §七十九，全部需 Intel 真机实测）
 
