@@ -1,0 +1,1167 @@
+#!/usr/bin/env python3
+"""Run a signed AlwaysConnect candidate in a disposable Tart guest."""
+
+import argparse
+import base64
+from contextlib import ExitStack, contextmanager, suppress
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+from console import Console, endpoint
+
+
+REPO = Path(__file__).resolve().parents[2]
+WORK = REPO / ".local-build/virtualization"
+TART = WORK / "tool-2.42.0/tart.app/Contents/MacOS/tart"
+BASE = "alwaysconnect-base"
+KEY = WORK / "guest-key"
+OCR = WORK / "console-ocr"
+OUTPUT = "/Volumes/My Shared Files/output"
+FALLBACK_JOB = "system/com.alwaysconnect.app.network-fallback"
+FALLBACK_FILE = "/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json"
+PROTECTION_ANCHOR = "com.apple/300.AlwaysConnect"
+DNS_JOB = "com.alwaysconnect.vm-tests.dns"
+GUEST_PROBE_HOST = "example.org"
+FALLBACK_PROBE_HOST = "www.apple.com"
+
+
+class GuestNetworkUnavailable(RuntimeError):
+    """The NAT guest could not reach the HTTPS preflight."""
+
+
+def command(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def tart(*args, **kwargs):
+    scoped = os.environ | {"TART_HOME": str(WORK / "store")}
+    return command(TART, *args, env=scoped, **kwargs)
+
+
+def source_sha():
+    return command("git", "rev-parse", "HEAD", cwd=REPO, capture_output=True).stdout.strip()
+
+
+def await_condition(seconds, message, predicate):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        answer = predicate()
+        if answer:
+            return answer
+        time.sleep(0.5)
+    raise RuntimeError(message)
+
+
+def password():
+    return hashlib.sha256(b"alwaysconnect-guest-account:" + KEY.read_bytes()).hexdigest()[:24]
+
+
+class Guest:
+    def __init__(self, name, console_log):
+        self.name = name
+        self.console_log = console_log
+        self.address = None
+        candidate = (WORK / "current-candidate").read_text().strip()
+        if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
+            raise RuntimeError("Stage a valid guest candidate first")
+        self.inputs = f"/Volumes/My Shared Files/input/{candidate}"
+        self.runner = ("/usr/bin/ruby", f"{self.inputs}/scripts/vm-tests/guest.rb")
+        self.cli = f"{self.inputs}/scripts/alwaysconnect"
+
+    def connect(self):
+        def ready():
+            result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
+                                    env=os.environ | {"TART_HOME": str(WORK / "store")})
+            if result.returncode != 0:
+                return False
+            address = ipaddress.IPv4Address(result.stdout.strip())
+            if address.is_loopback or not address.is_private:
+                raise RuntimeError("Expected a private VM NAT address")
+            self.address = str(address)
+            try:
+                probe = command(*self.ssh_args("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"),
+                                capture_output=True, timeout=8)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                return False
+            if probe.stdout.strip() != "1":
+                raise RuntimeError("The guest identity check rejected this destination")
+            return True
+
+        await_condition(150, "The VM did not accept the dedicated SSH key", ready)
+        reply = self.call("/bin/sh", "-c", '/bin/cat "$HOME/.alwaysconnect-test-guest"',
+                          capture_output=True, timeout=10)
+        if reply.stdout.strip() != "alwaysconnect-test-guest":
+            raise RuntimeError("The guest preflight did not return its test marker")
+
+    def ssh_args(self, *args):
+        return ("/usr/bin/ssh", "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", "-o",
+                f"UserKnownHostsFile={WORK / 'known-hosts'}", f"vmtest@{self.address}",
+                shlex.join(args))
+
+    def call(self, *args, **kwargs):
+        return command(*self.ssh_args(*args), **kwargs)
+
+    def root_args(self, *args):
+        return self.ssh_args("/usr/bin/sudo", "-S", "-p", "", *args)
+
+    def root(self, *args, timeout=12):
+        return command(*self.root_args(*args), input=password() + "\n", capture_output=True, timeout=timeout)
+
+    def graphical_uid(self):
+        uid = self.call("/usr/bin/id", "-u", capture_output=True, timeout=8).stdout.strip()
+        if not uid.isdecimal() or int(uid) < 501:
+            raise RuntimeError("Expected the dedicated graphical test account")
+        return uid
+
+    def graphical_call(self, *args):
+        return self.root("/bin/launchctl", "asuser", self.graphical_uid(),
+                         "/usr/bin/sudo", "-u", "vmtest", "-H", *args)
+
+    def login(self):
+        submitted = False
+
+        def ready():
+            nonlocal submitted
+            console_user = self.call("/usr/bin/stat", "-f", "%Su", "/dev/console",
+                                     timeout=9, capture_output=True).stdout.strip()
+            if console_user == "vmtest":
+                return True
+            if submitted:
+                return False
+            connection, secret = self.console()
+            with connection:
+                screen = Console(connection, secret)
+                rows = screen.text(str(OCR))
+                account = next((row for row in rows if row["text"] == "vmtest"), None)
+                if account and console_user == "root":
+                    screen.click(round(account["x"] * screen.width), round(account["y"] * screen.height))
+                    screen.macro("<wait1s>" + password() + "<enter>")
+                    submitted = True
+            return False
+
+        await_condition(35, "Could not start the guest graphical login session", ready)
+
+    def console(self):
+        host, port, secret = endpoint(self.console_log)
+        connection = socket.create_connection((host, port), timeout=10)
+        return connection, secret
+
+    def keep_awake(self):
+        self.call("/bin/sh", "-c", "/usr/bin/nohup /usr/bin/caffeinate -diu -t 1800 >/dev/null 2>&1 &", timeout=10)
+        connection, secret = self.console()
+        with connection:
+            screen = Console(connection, secret)
+            screen.macro("<shift-down><shift-up><wait1s>")
+            rows = screen.text(str(OCR))
+            field = next((row for row in rows if row["text"] == "Enter Password"), None)
+            if field and any(row["text"] == "vmtest" for row in rows):
+                screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
+                screen.macro(password() + "<enter><wait3s>")
+
+    def approve_app_authorization(self, *action):
+        with subprocess.Popen(self.ssh_args(self.cli, "--json", *action), text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as installer:
+            submitted = False
+
+            def advance():
+                nonlocal submitted
+                if installer.poll() is not None:
+                    return True
+                if submitted:
+                    return False
+                submitted = self.approve_helper_prompt()
+                return False
+
+            try:
+                await_condition(75, "The guest did not finish the authorized App action", advance)
+                stdout, stderr = installer.communicate()
+                if installer.returncode != 0:
+                    detail = stderr.strip()
+                    with suppress(json.JSONDecodeError, AttributeError):
+                        detail = json.loads(stdout).get("error", {}).get("message") or detail
+                    raise RuntimeError(f"Guest App action {' '.join(action)} exited {installer.returncode}. {detail}")
+            finally:
+                if installer.poll() is None:
+                    installer.terminate()
+
+    def approve_helper_prompt(self):
+        return self.approve_password_prompt(lambda text: "alwaysconnect" in text and (
+            "enter your password to allow this" in text or "后台服务" in text or "恢复到直连" in text))
+
+    def approve_password_prompt(self, matches):
+        connection, secret = self.console()
+        with connection:
+            screen = Console(connection, secret)
+            rows = screen.text(str(OCR))
+            text = " ".join(row["text"] for row in rows).casefold()
+            field = next((row for row in rows
+                          if row["text"].strip().rstrip(":：").casefold() in {"password", "密码"}
+                          and 0.30 < row["x"] < 0.75 and 0.22 < row["y"] < 0.78), None)
+            if not matches(text) or not field:
+                return False
+            screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
+            time.sleep(0.15)
+            screen.macro(password())
+            confirm = next((row for row in rows
+                            if row["text"].strip().casefold() in {"ok", "好", "update settings"}
+                            and 0.40 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
+            if confirm is not None:
+                screen.click(round(confirm["x"] * screen.width), round(confirm["y"] * screen.height))
+            else:
+                screen.macro("<enter>")
+            time.sleep(0.4)
+            return True
+
+    def approve_fixture_vault(self):
+        connection, secret = self.console()
+        with connection:
+            screen = Console(connection, secret)
+            rows = screen.text(str(OCR))
+            text = " ".join(row["text"] for row in rows).casefold()
+            if not all(label in text for label in ("alwaysconnect wants to access", "com.alwaysconnect.app",
+                                                    "in your keychain", "login")):
+                return False
+            button = next((row for row in rows if row["text"].strip() == "Always Allow"), None)
+            if button is None:
+                return False
+            screen.macro(password())
+            screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
+            return True
+
+
+def stage_inputs():
+    sha = source_sha()
+    paths = ("Sources", "core", "scripts", "project.yml", "install.sh", "third_party",
+             "LICENSE", "THIRD_PARTY_NOTICES.md", "RESPONSIBLE-USE.md")
+    status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
+                     cwd=REPO, capture_output=True).stdout
+    if status:
+        raise RuntimeError("Commit the App sources and test scripts before staging a signed candidate")
+    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
+    command(REPO / "scripts/build-local.sh", cwd=REPO)
+    if source_sha() != sha:
+        raise RuntimeError("HEAD changed while building the candidate")
+    candidate = f"{sha}-{uuid.uuid4().hex[:10]}"
+    inputs = WORK / "input" / candidate
+    scripts = inputs / "scripts"
+    (scripts / "vm-tests").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
+    for name in ("guest.rb", "guard.rb", "fixtures.rb", "proxy_checks.rb"):
+        shutil.copy2(REPO / "scripts/vm-tests" / name, scripts / "vm-tests" / name)
+    app = REPO / ".local-build/AlwaysConnect.app"
+    command("/usr/bin/codesign", "--verify", "--strict", "--deep", app)
+    for component in (
+        "Contents/MacOS/AlwaysConnect",
+        "Contents/Library/LaunchDaemons/AlwaysConnectHelper",
+        "Contents/Resources/openconnect/bin/openconnect",
+        "Contents/Resources/openconnect/bin/alwaysconnect-gate",
+        "Contents/Resources/hysteria/bin/hysteria",
+    ):
+        path = app / component
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise RuntimeError(f"The candidate is missing {component}")
+    archive = inputs / "AlwaysConnect.zip"
+    command("/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
+    with tempfile.TemporaryDirectory(prefix="alwaysconnect-cert-") as directory:
+        prefix = Path(directory) / "signer"
+        command("/usr/bin/codesign", "-d", f"--extract-certificates={prefix}", app, capture_output=True)
+        pin = hashlib.sha1(Path(f"{prefix}0").read_bytes()).hexdigest()
+    system_check = inputs / "system-check"
+    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "Sources/Shared/RootBootstrap.swift",
+            REPO / "scripts/vm-tests/system-check.swift", "-o", system_check)
+    command("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", "com.alwaysconnect.app",
+            system_check, capture_output=True)
+    source = command(system_check, "uninstall-script", pin, capture_output=True).stdout
+    (inputs / "uninstall-script").write_text(source)
+    tls_config = inputs / "fixture-tls.cnf"
+    tls_config.write_text(
+        "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
+        "[dn]\nCN = AlwaysConnect VM fixture\n"
+        "[tls]\nbasicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
+        "extendedKeyUsage = serverAuth\n"
+        "subjectAltName = DNS:vm-proxy.example,DNS:vm-hysteria.example,DNS:example.com,"
+        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example\n"
+    )
+    command("/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
+            "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",
+            "-out", inputs / "fixture-cert.pem", capture_output=True)
+    (inputs / "source-sha").write_text(sha + "\n")
+    (WORK / "current-candidate").write_text(candidate + "\n")
+
+
+def install(guest):
+    guest.keep_awake()
+    guest.call(*guest.runner, "install", guest.inputs, timeout=50)
+
+    def state():
+        reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
+        return json.loads(reply.stdout)
+
+    initial = state()
+    if initial["helper"]["installed"] and not initial["helper"]["matches_bundle"]:
+        # Launch may already be asking to update an installed service.
+        # Let that finish before attempting an explicit install.
+        def automatic_update():
+            observed = state()
+            return observed if observed["waiting"] == "admin" or observed["helper"]["matches_bundle"] else None
+
+        try:
+            initial = await_condition(6, "No automatic update prompt", automatic_update)
+        except RuntimeError:
+            initial = state()
+    if initial["waiting"] == "admin":
+        await_condition(35, "Could not approve the guest's automatic update", guest.approve_helper_prompt)
+    elif not initial["helper"]["matches_bundle"]:
+        guest.approve_app_authorization("helper", "install")
+
+    last_stage = "waiting for the installer"
+    next_approval = time.monotonic() + 5
+    idle_since = None
+
+    def verified():
+        nonlocal last_stage, next_approval, idle_since
+        try:
+            status = state()
+            if (status["waiting"] is not None or status["helper"].get("updating", False)
+                    or not status["helper"]["matches_bundle"]):
+                idle_since = None
+                last_stage = f"waiting={status['waiting']!r}, updating={status['helper'].get('updating', False)}"
+                if status["waiting"] == "admin" and time.monotonic() > next_approval:
+                    guest.approve_helper_prompt()
+                    next_approval = time.monotonic() + 5
+                return False
+            job = guest.root("/bin/launchctl", "print", "system/com.alwaysconnect.app.helper").stdout
+            if not re.search(r"^\s+state = running$", job, re.M):
+                last_stage = "launchd has not started the replacement service"
+                now = time.monotonic()
+                if idle_since is None:
+                    idle_since = now
+                elif now - idle_since >= 7:
+                    raise RuntimeError("The matching service is installed and stayed idle")
+                return False
+            idle_since = None
+            last_stage = "checking the App's signed connection"
+            return guest.call(*guest.runner, "verify", timeout=12, capture_output=True).stdout.strip()
+        except subprocess.CalledProcessError as error:
+            if error.stderr:
+                last_stage = error.stderr.strip().splitlines()[0][:180]
+            return False
+
+    try:
+        version = await_condition(75, "The installed service did not become ready", verified)
+    except RuntimeError as error:
+        status = state()
+        if status["waiting"] is not None or status["helper"].get("updating", False) or not status["helper"]["matches_bundle"]:
+            raise RuntimeError(f"{error}. Last observation: {last_stage}") from error
+        print(f"Reopening the guest App after the installed service stayed idle ({last_stage})", flush=True)
+        guest.call(*guest.runner, "reopen", timeout=55)
+        idle_since = None
+        version = await_condition(25, "The service stayed unavailable after reopening the guest App", verified)
+    print(f"Verified guest App and service {version}")
+
+
+def launch_detached(guest, action, report):
+    # SSH may break in a network-changing case. Keep the runner in the guest
+    # and collect its report from a separate, shared directory.
+    remote_log = f"{OUTPUT}/guest.log"
+    argv = shlex.join((*guest.runner, action, f"{OUTPUT}/{report}"))
+    marker = shlex.quote(f"{OUTPUT}/exit-code")
+    temporary_marker = shlex.quote(f"{OUTPUT}/exit-code.partial")
+    heartbeat = shlex.quote(f"{OUTPUT}/heartbeat")
+    runner = f"""
+while :; do /bin/date -u +%s > {heartbeat}; /bin/sleep 2; done &
+heartbeat_pid=$!
+{argv}
+exit_code=$?
+kill "$heartbeat_pid" 2>/dev/null || true
+wait "$heartbeat_pid" 2>/dev/null || true
+printf '%s\\n' "$exit_code" > {temporary_marker} && /bin/mv {temporary_marker} {marker}
+"""
+    launch = f"/usr/bin/nohup /bin/sh -c {shlex.quote(runner)} > {shlex.quote(remote_log)} 2>&1 </dev/null &"
+    command(*guest.ssh_args("/bin/sh", "-c", launch), timeout=10)
+
+
+@contextmanager
+def launch_dns_peer(guest, label, address, baseline):
+    private_dir = guest.root("/usr/bin/mktemp", "-d", "/var/root/alwaysconnect-vm.XXXXXXXX").stdout.strip()
+    if not re.fullmatch(r"/var/root/alwaysconnect-vm\.[A-Za-z0-9]{8}", private_dir):
+        raise RuntimeError("Expected a private directory for the guest launchd job")
+    plist = f"{private_dir}/dns.plist"
+    job = {
+        "Label": label, "UserName": "vmtest", "GroupName": "staff",
+        "ProgramArguments": ["/usr/bin/ruby", f"{guest.inputs}/scripts/vm-tests/fixtures.rb", "system-dns",
+                             json.dumps(baseline)],
+        "Sockets": {"TestDNS": {"SockType": "dgram", "SockFamily": "IPv4", "SockNodeName": address,
+                                 "SockServiceName": "53"}},
+    }
+    content = base64.b64encode(plistlib.dumps(job)).decode("ascii")
+    guest.root("/bin/sh", "-c", 'umask 077; printf %s "$1" | /usr/bin/base64 -D > "$2"', "sh", content, plist)
+    try:
+        guest.root("/bin/launchctl", "bootstrap", "system", plist)
+        try:
+            yield
+        finally:
+            guest.root("/bin/launchctl", "bootout", f"system/{label}")
+    finally:
+        guest.root("/bin/rm", "-f", plist)
+        guest.root("/bin/rmdir", private_dir)
+
+
+@contextmanager
+def test_dns(guest, *, product_probe=False):
+    """Supply a deterministic physical DNS peer inside the disposable guest."""
+    address = str(ipaddress.IPv4Address(guest.call(
+        "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
+    hosts = [GUEST_PROBE_HOST]
+    if product_probe:
+        hosts.append(FALLBACK_PROBE_HOST)
+    baseline = {}
+    for host in hosts:
+        try:
+            candidates = dict.fromkeys(entry[4][0] for entry in socket.getaddrinfo(
+                host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM))
+        except socket.gaierror as error:
+            raise GuestNetworkUnavailable(f"The guest preflight hostname {host} did not resolve") from error
+        for candidate in candidates:
+            try:
+                guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
+                           "--max-time", "9", "--output", "/dev/null", "--resolve", f"{host}:443:{candidate}",
+                           f"https://{host}/", timeout=12)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                continue
+            baseline[host] = candidate
+            break
+        if host not in baseline:
+            raise GuestNetworkUnavailable(f"The guest cannot reach {host} via its NAT network")
+    order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
+    service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
+    if service is None:
+        raise RuntimeError("Could not identify the guest's NAT network service")
+    service = service[1]
+    original = guest.root("/usr/sbin/networksetup", "-getdnsservers", service).stdout.split()
+    original = [item for item in original if re.fullmatch(r"[0-9a-fA-F:.]+", item) and ("." in item or ":" in item)]
+    with launch_dns_peer(guest, DNS_JOB, address, baseline):
+        answer = guest.call("/usr/bin/dig", "+time=3", "+tries=2", "+short", f"@{address}",
+                            "example.com", "A", capture_output=True, timeout=10).stdout.strip()
+        if answer != "203.0.113.32":
+            raise RuntimeError("The guest DNS fixture did not return its test address")
+        guest.root("/usr/sbin/networksetup", "-setdnsservers", service, address)
+        try:
+            def resolver_ready():
+                try:
+                    received = guest.call("/usr/bin/dscacheutil", "-q", "host", "-a", "name", "example.com",
+                                          capture_output=True, timeout=6).stdout
+                    return "ip_address: 203.0.113.32" in received
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    return False
+
+            await_condition(20, "The guest system resolver did not adopt the test DNS peer", resolver_ready)
+            yield baseline
+        finally:
+            guest.root("/usr/sbin/networksetup", "-setdnsservers", service, *(original or ["Empty"]))
+
+
+def smoke(guest, output):
+    with test_dns(guest):
+        smoke_with_dns(guest, output)
+
+
+def trust_fixture_certificate(guest):
+    # This is called only after cloning. Deleting the clone discards the
+    # test keychain and any authorization state together with the guest.
+    certificate = f"{guest.inputs}/fixture-cert.pem"
+    keychain = "/Library/Keychains/System.keychain"
+    fingerprint = guest.call("/usr/bin/openssl", "x509", "-noout", "-fingerprint", "-sha256",
+                             "-in", certificate, capture_output=True, timeout=8).stdout.strip()
+    prefix, _, value = fingerprint.partition("=")
+    value = value.replace(":", "")
+    if "SHA256" not in prefix.upper() or not re.fullmatch(r"[A-Fa-f0-9]{64}", value):
+        raise RuntimeError("Could not identify the guest-only test certificate")
+    security = ("/bin/launchctl", "asuser", guest.graphical_uid(), "/usr/bin/security")
+
+    def set_trust(*args):
+        with subprocess.Popen(guest.root_args(*security, *args), text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as task:
+            task.stdin.write(password() + "\n")
+            task.stdin.close()
+            next_approval = time.monotonic()
+
+            def step():
+                nonlocal next_approval
+                if task.poll() is not None:
+                    if task.returncode != 0:
+                        raise RuntimeError(f"Guest certificate trust command failed: {task.stderr.read().strip()}")
+                    return True
+                if time.monotonic() >= next_approval and guest.approve_password_prompt(lambda text: (
+                    "certificate trust settings" in text or "keychain" in text or "证书信任" in text
+                )):
+                    next_approval = time.monotonic() + 5
+                return False
+
+            try:
+                await_condition(50, "The guest certificate trust prompt did not finish", step)
+            finally:
+                if task.poll() is None:
+                    task.terminate()
+
+    set_trust("add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", keychain, certificate)
+
+
+def proxy_doh(guest, output):
+    with test_dns(guest):
+        try:
+            trust_fixture_certificate(guest)
+        except (RuntimeError, OSError):
+            with suppress(OSError, ValueError):
+                connection, secret = guest.console()
+                with connection:
+                    (output / "certificate-prompt.png").write_bytes(Console(connection, secret).screenshot())
+            raise
+        launch_detached(guest, "proxy-doh-report", "proxy-doh.json")
+        done = output / "exit-code"
+        await_condition(120, "The DoH test did not finish", done.is_file)
+        if done.read_text().strip() != "0":
+            raise RuntimeError(f"The DoH test failed. See {output / 'guest.log'}")
+        result = json.loads((output / "proxy-doh.json").read_text())
+        result["sha"] = source_sha()
+        (output / "proxy-doh.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2))
+
+
+def smoke_with_dns(guest, output):
+    launch_detached(guest, "smoke", "report.json")
+    done = output / "exit-code"
+    await_condition(240, "The guest smoke suite did not produce a completion marker", done.is_file)
+    report = json.loads((output / "report.json").read_text())
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if done.read_text().strip() != "0" or report.get("sha") != source_sha():
+        log = guest.root("/usr/bin/tail", "-n", "120", "/Library/Logs/AlwaysConnect/helper.log").stdout
+        (output / "service-tail.log").write_text(log)
+        raise RuntimeError("The guest smoke suite failed")
+
+
+def hysteria_recovery(guest, output):
+    with test_dns(guest):
+        guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
+                   "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
+        vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
+        guest.graphical_call("/usr/bin/security", "add-generic-password", "-U", "-s", "com.alwaysconnect.app",
+                             "-a", "vault", "-w", json.dumps(vault),
+                             "-T", "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect")
+        launch_detached(guest, "hysteria-recovery", "hysteria.json")
+        done = output / "exit-code"
+        approved = False
+
+        def completed():
+            nonlocal approved
+            if done.is_file():
+                return True
+            if not approved:
+                approved = guest.approve_fixture_vault()
+            return False
+
+        await_condition(165, "The Hysteria2 recovery test did not complete", completed)
+        if done.read_text().strip() != "0":
+            log = guest.root("/usr/bin/tail", "-n", "100", "/Library/Logs/AlwaysConnect/helper.log").stdout
+            (output / "hysteria-service.log").write_text(log)
+            raise RuntimeError(f"Hysteria2 did not recover. See {output / 'guest.log'}")
+    result = json.loads((output / "hysteria.json").read_text())
+    result.update(sha=source_sha(), unprivileged_client_executable=True)
+    (output / "hysteria.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+
+
+def proxy_startup(guest, output):
+    label = "com.alwaysconnect.vm-tests.conflict"
+    fault = "本机 DNS 端口 53 暂不可用"
+
+    def fault_count():
+        return guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout.count(fault)
+
+    before = fault_count()
+    with test_dns(guest) as baseline:
+        with launch_dns_peer(guest, label, "127.0.0.1", baseline):
+            launch_detached(guest, "proxy-startup", "proxy-startup.json")
+            await_condition(24, "The production service did not report the DNS port conflict",
+                            lambda: fault_count() > before)
+        (output / "startup-dns-released").touch()
+        done = output / "exit-code"
+        await_condition(100, "The only-proxy startup recovery test did not finish", done.is_file)
+        if done.read_text().strip() != "0":
+            raise RuntimeError(f"Only-proxy startup recovery failed. See {output / 'guest.log'}")
+        result = json.loads((output / "proxy-startup.json").read_text())
+        result.update(sha=source_sha(), startup_failure_observed=True)
+        (output / "proxy-startup.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2))
+
+
+def fallback(guest, output):
+    with test_dns(guest, product_probe=True):
+        fallback_with_dns(guest, output)
+
+
+def fallback_with_dns(guest, output):
+    guest.root("/bin/test", "-x", "/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh")
+    job = guest.root("/bin/launchctl", "print", FALLBACK_JOB).stdout
+    if "state = not running" not in job:
+        raise RuntimeError("The independent recovery job should be idle before registration")
+    guest.call(guest.cli, "run", "--timeout", "8", "--max-offline", "12", "--", "/usr/bin/true", timeout=25)
+    guest.root("/bin/test", "!", "-e", FALLBACK_FILE)
+
+    guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/fallback-online-started", timeout=12)
+    guest.root("/bin/test", "-e", FALLBACK_FILE)
+
+    def fallback_idle():
+        if "state = not running" not in guest.root("/bin/launchctl", "print", FALLBACK_JOB).stdout:
+            return False
+        try:
+            guest.root("/bin/test", "!", "-e", FALLBACK_FILE)
+        except subprocess.CalledProcessError:
+            return False
+        return True
+
+    await_condition(40, "An expired online registration did not clear", fallback_idle)
+    guest.graphical_call("/usr/bin/security", "add-generic-password", "-U", "-s", "com.alwaysconnect.app",
+                         "-a", "vm-fixture@account", "-w", "synthetic-vm-password", "-T",
+                         "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect")
+    app_pid = guest.call("/usr/bin/pgrep", "-fx",
+                         r"/Applications/AlwaysConnect\.app/Contents/MacOS/AlwaysConnect",
+                         capture_output=True, timeout=8).stdout.strip()
+    if not app_pid.isdecimal():
+        raise RuntimeError("Expected one graphical App process in the guest")
+
+    # This observer uses system binaries in the guest. Keep it alive if the
+    # test hold drops its SSH connection. Killing the service cannot clear pf.
+    watcher = f"""
+trap '' HUP
+for tick in $(/usr/bin/jot 55); do
+    if /sbin/pfctl -a {PROTECTION_ANCHOR} -s rules 2>/dev/null | /usr/bin/grep -q '^block'; then
+        /usr/bin/plutil -extract deadline raw -o - {shlex.quote(FALLBACK_FILE)} || exit 2
+        /bin/sleep 6
+        /bin/launchctl kill SIGKILL system/com.alwaysconnect.app.helper &&
+            /bin/kill -KILL {app_pid}
+        exit $?
+    fi
+    /bin/sleep 1
+done
+exit 1
+"""
+    with subprocess.Popen(guest.root_args("/bin/sh", "-c", watcher), text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as observer:
+        observer.stdin.write(password() + "\n")
+        observer.stdin.close()
+        try:
+            launch_detached(guest, "fallback", "fallback.json")
+            done = output / "exit-code"
+            await_condition(125, "The independent recovery test did not finish", done.is_file)
+            if done.read_text().strip() != "0" or observer.wait(timeout=12) != 0:
+                raise RuntimeError(f"The independent recovery test failed. See {output / 'guest.log'}")
+            deadline = int(observer.stdout.read().strip())
+        finally:
+            if observer.poll() is None:
+                observer.terminate()
+
+    rules = guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-s", "rules").stdout
+    if rules.strip():
+        raise RuntimeError("The independent job left protection rules active")
+    await_condition(35, "The recovery job has not returned to idle", fallback_idle)
+    report = json.loads((output / "fallback.json").read_text())
+    if report["recovered_at"] < deadline:
+        raise RuntimeError(f"HTTPS recovered {deadline - report['recovered_at']}s before the recorded deadline")
+    report.update(sha=source_sha(), app_and_helper_terminated=True, protection_anchor_cleared=True,
+                  fallback_job_idle=True, deadline_removed=True, cancellation=True, expiry_while_online=True)
+    (output / "fallback.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+def fallback_reboot(guest, output):
+    def boot_id():
+        return guest.call("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid", capture_output=True, timeout=8).stdout.strip()
+
+    before = boot_id()
+    guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/fallback-reboot-started", "150", timeout=15)
+    leased = json.loads(guest.root("/bin/cat", FALLBACK_FILE).stdout)
+    if leased.get("boot") != before:
+        raise RuntimeError("The recovery record does not belong to the current guest boot")
+
+    try:
+        guest.root("/sbin/shutdown", "-r", "now", timeout=15)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            raise
+
+    def rebooted():
+        try:
+            return boot_id() != before
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+
+    await_condition(105, "The isolated guest did not reboot", rebooted)
+    guest.connect()
+
+    def record_cleared():
+        try:
+            guest.root("/bin/test", "!", "-e", FALLBACK_FILE)
+        except subprocess.CalledProcessError:
+            return False
+        return True
+
+    await_condition(28, "The old-boot recovery record was not discarded", record_cleared)
+    now = int(guest.call("/bin/date", "+%s", capture_output=True, timeout=8).stdout.strip())
+    if now >= leased["deadline"]:
+        raise RuntimeError("The old record was not observed clearing before its deadline")
+    guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--output", "/dev/null",
+               "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
+    result = {"sha": source_sha(), "boot_changed": True, "record_cleared_before_deadline": True,
+              "https_reachable": True}
+    (output / "fallback-reboot.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+
+
+def uninstall_test(guest, output):
+    def rejected_peers():
+        log = guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout
+        return log.count("not the App signed like this service")
+
+    before = rejected_peers()
+    guest.call(f"{guest.inputs}/system-check", "verify-helper-rejection", timeout=12)
+    await_condition(8, "The service did not record the unsigned client rejection", lambda: rejected_peers() > before)
+    guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/uninstall-armed", "150", timeout=15)
+    guest.root("/bin/test", "-e", FALLBACK_FILE)
+
+    candidate = (WORK / "current-candidate").read_text().strip()
+    script = (WORK / "input" / candidate / "uninstall-script").read_text()
+    guest.root("/bin/bash", "-c", script, timeout=80)
+    home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
+    for path in (
+        "/Applications/AlwaysConnect.app",
+        "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper",
+        "/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist",
+        "/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist",
+        "/Library/Application Support/AlwaysConnect/network-fallback",
+        "/Library/Application Support/AlwaysConnect-hysteria-client",
+        f"{home}/Library/Application Support/AlwaysConnect/control",
+    ):
+        guest.root("/bin/test", "!", "-e", path)
+    for label in ("system/com.alwaysconnect.app.helper", FALLBACK_JOB):
+        try:
+            guest.root("/bin/launchctl", "print", label)
+        except subprocess.CalledProcessError as error:
+            if "could not find service" not in error.stderr.casefold():
+                raise
+        else:
+            raise RuntimeError("An AlwaysConnect job was still loaded after uninstall")
+    guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--output", "/dev/null",
+               "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
+    result = {"sha": source_sha(), "ad_hoc_client_rejected": True, "app_and_service_removed": True,
+              "pending_fallback_removed": True, "https_reachable": True}
+    (output / "uninstall.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+
+
+def recover_test(guest, output):
+    with test_dns(guest, product_probe=True):
+        job = "system/com.alwaysconnect.app.helper"
+
+        def service_pid():
+            result = guest.root("/bin/launchctl", "print", job).stdout
+            match = re.search(r"^\s+pid = (\d+)$", result, re.M)
+            return match[1] if match else None
+
+        def app_state():
+            reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
+            return json.loads(reply.stdout)
+
+        def protection_is_running():
+            try:
+                status = app_state()
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                return False
+            return status["split"]["proxy_running"] and status["egress"]["active"]
+
+        def setting(name):
+            reply = guest.call(guest.cli, "--json", "config", "get", name, capture_output=True, timeout=10)
+            return json.loads(reply.stdout)["result"]["value"]
+
+        launch_detached(guest, "recover", "recover-fixture.json")
+        await_condition(30, "The guest did not start the recovery fixture", (output / "recover-ready").is_file)
+        before = service_pid()
+        if before is None:
+            raise RuntimeError("The background service was idle before the restart test")
+        guest.root("/bin/launchctl", "kickstart", "-k", job, timeout=15)
+        await_condition(12, "No replacement background-service process appeared",
+                        lambda: (pid := service_pid()) is not None and pid != before)
+        await_condition(25, "The replacement service did not resume proxy and exit protection",
+                        protection_is_running)
+        (output / "recover-restarted").touch()
+        await_condition(10, "The restarted service did not relay the unaffected route",
+                        (output / "recover-restart-verified").is_file)
+
+        guest.approve_app_authorization("recover")
+        if setting("local.egress_enabled"):
+            raise RuntimeError("Recover did not save exit protection as paused")
+
+        def recovered():
+            status = app_state()
+            return (status["connection"]["state"] == "disconnected" and not status["drop_protection"]["holding"]
+                    and not status["split"]["proxy_running"] and not status["egress"]["active"])
+
+        await_condition(12, "Recover did not bring the guest back to direct networking with protection paused",
+                        recovered)
+        (output / "recover-observed").touch()
+        done = output / "exit-code"
+        await_condition(50, "The protected fixture did not recover after being re-enabled", done.is_file)
+        if done.read_text().strip() != "0":
+            raise RuntimeError(f"Exit protection did not recover. See {output / 'guest.log'}")
+        guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
+                   "--output", "/dev/null", "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
+    result = {"sha": source_sha(), "system_authorization": True, "direct_https": True,
+              "restored_after_service_restart": True, "paused_after_recovery": True,
+              "enforced_after_enabling": True}
+    (output / "recover.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+
+
+def ui_test(guest, output):
+    home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
+    if not home.endswith("/vmtest"):
+        raise RuntimeError("Expected the dedicated guest account's home directory")
+
+    def find_label(screen, label, joined=False, row_y=None):
+        rows = screen_text(screen, label if joined else None)
+        return next((row for row in rows
+                     if row["text"].strip().replace("...", "…") == label
+                     and (row_y is None or abs(row["y"] - row_y) < 0.012)), None)
+
+    def click_label(screen, label, joined=False, row_y=None):
+        row = await_condition(9, f"Missing guest UI label {label}",
+                              lambda: find_label(screen, label, joined, row_y))
+        screen.click(round(row["x"] * screen.width), round(row["y"] * screen.height))
+
+    def dialog_button(screen, *labels):
+        rows = screen_text(screen)
+        buttons = [row for row in rows if row["text"].strip() in labels]
+        return max(buttons, key=lambda row: row["y"], default=None)
+
+    def save_report(screen, filename):
+        guest.call("/bin/test", "!", "-e", f"{home}/{filename}", timeout=8)
+        await_condition(12, "The native diagnostics save dialog did not open",
+                        lambda: dialog_button(screen, "Save", "存储", "保存"))
+        screen.macro(filename.removesuffix(".txt"))
+        location = find_label(screen, "Where:", joined=True)
+        if location and find_label(screen, "Documents", joined=True, row_y=location["y"]):
+            click_label(screen, "Documents", joined=True, row_y=location["y"])
+            click_label(screen, "vmtest")
+        if location:
+            await_condition(8, "The save dialog did not select the guest home directory",
+                            lambda: find_label(screen, "vmtest", joined=True, row_y=location["y"]))
+        button = await_condition(8, "The native Save button was unavailable",
+                                 lambda: dialog_button(screen, "Save", "存储", "保存"))
+        (output / "save-name.png").write_bytes(screen.screenshot())
+        screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
+        def saved_report():
+            result = subprocess.run(guest.ssh_args("/bin/cat", f"{home}/{filename}"),
+                                    text=True, capture_output=True, timeout=8)
+            return result.stdout if result.returncode == 0 else None
+
+        report = await_condition(14, "The guest save dialog did not produce its diagnostics file", saved_report)
+        (output / "save-name.png").unlink()
+        (output / filename).write_text(report)
+        return report
+
+    def checkup_complete(screen):
+        rows = screen_text(screen)
+        text = " ".join(row["text"] for row in rows).casefold()
+        if not all(term in text for term in ("alwaysconnect", "devices on local networks")):
+            return "后台服务版本" in text
+        deny = next((row for row in rows if row["text"].strip().replace("’", "'") == "Don't Allow"), None)
+        if deny is None:
+            raise RuntimeError("The guest's local network permission dialog could not be dismissed")
+        screen.click(round(deny["x"] * screen.width), round(deny["y"] * screen.height))
+        return False
+
+    def config(*args):
+        reply = guest.call(guest.cli, "--json", "config", *args, capture_output=True, timeout=12)
+        return json.loads(reply.stdout)["result"]
+
+    def scroll_to(screen, label):
+        for _ in range(4):
+            if find_label(screen, label, joined=True):
+                return
+            # Scroll bars are always visible in the guest's settings test.
+            screen.drag_down(screen.width - 17, screen.height * 22 // 100, screen.height * 83 // 100)
+            time.sleep(0.6)
+        raise RuntimeError(f"Could not scroll to {label}")
+
+    def share_preview(screen):
+        def direct_rules():
+            return config("get", "split.direct.rules")["value"]
+
+        share = f"{home}/fixture-preview.toml"
+        original_rules = direct_rules()
+        file_rule = "full:vm-preview.example"
+        config("set", "split.direct.rules", json.dumps([file_rule]))
+        config("set", "tunnel_dns", json.dumps({"dns": {"primary": "192.0.2.53"}, "rules": []}))
+        config("export", share)
+        config("set", "split.direct.rules", json.dumps(original_rules))
+        config("set", "tunnel_dns", json.dumps({"dns": {"primary": "198.51.100.53"}, "rules": []}))
+        before = config("get", "tunnel_dns")["value"]
+
+        click_label(screen, "通用")
+        scroll_to(screen, "导入…")
+        click_label(screen, "导入…", joined=True)
+        if not find_label(screen, "fixture-preview", joined=True):
+            click_label(screen, "Documents")
+            click_label(screen, "vmtest")
+        click_label(screen, "fixture-preview", joined=True)
+        button = await_condition(8, "The native Open button was unavailable",
+                                 lambda: dialog_button(screen, "Open", "打开"))
+        screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
+        await_condition(15, "The shared configuration preview did not open",
+                        lambda: find_label(screen, "导入配置"))
+        cancel = await_condition(9, "The configuration preview did not show its Cancel button",
+                                 lambda: find_label(screen, "取消", joined=True))
+        click_label(screen, "导入", joined=True, row_y=cancel["y"])
+        await_condition(10, "The import did not present its undo action",
+                        lambda: find_label(screen, "撤销", joined=True))
+        if config("get", "tunnel_dns")["value"] != before:
+            raise RuntimeError("The settings preview replaced the existing DNS by default")
+        if file_rule not in direct_rules():
+            raise RuntimeError("The settings preview did not apply the selected direct rule")
+        click_label(screen, "撤销", joined=True)
+        await_condition(12, "Undo did not restore the original direct rules",
+                        lambda: direct_rules() == original_rules)
+
+    with test_dns(guest):
+        # Keep the first-run wizard out of this settings test.
+        guest.call(*guest.runner, "reopen-ui", timeout=55)
+        private_rule = "full:vm-diagnostic-marker.example"
+        config("set", "split.direct.rules", json.dumps([private_rule]))
+        with ExitStack() as console_sessions:
+            def refresh_screen(screen):
+                # AppKit modal transitions can stall a VNC framebuffer stream.
+                # Reattach before inspecting each new UI state.
+                screen.connection.close()
+                connection, console_password = guest.console()
+                connection.settimeout(4)
+                screen.connect(console_sessions.enter_context(connection), console_password)
+
+            def screen_text(screen, label=None):
+                refresh_screen(screen)
+                return screen.text(str(OCR), label)
+
+            screen_connection, secret = guest.console()
+            console_sessions.enter_context(screen_connection)
+            screen = Console(screen_connection, secret)
+            try:
+                button = guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split()
+                x, y = map(float, button)
+            except (subprocess.CalledProcessError, ValueError):
+                # The base VM's menu bar position, used if WindowServer
+                # hides the menu item's bounds from a separate process.
+                x, y = 0.767, 0.018
+
+            def panel():
+                def footer():
+                    return find_label(screen, "分流直连和断线保护", joined=True)
+
+                if not footer():
+                    screen.click(round(x * screen.width), round(y * screen.height))
+                try:
+                    return await_condition(8, "The disconnected guest panel did not open", footer)
+                except RuntimeError:
+                    (output / "panel-discovery.png").write_bytes(screen.screenshot())
+                    raise
+
+            def toolbar_button(label, offset):
+                footer = panel()
+                if (screen.width, screen.height) != (2048, 1536):
+                    raise RuntimeError("The guest UI suite expects the baseline's 2048×1536 console")
+                row_y = footer["y"] + 86 / screen.height
+                row = find_label(screen, label, joined=True, row_y=row_y)
+                if row is None:
+                    # Vision can merge the compact labels with their icons.
+                    # Distances here are pixels in the baseline's 2x display.
+                    row = {"x": x - offset / screen.width, "y": row_y}
+                screen.click(round(row["x"] * screen.width), round(row["y"] * screen.height))
+
+            try:
+                toolbar_button("诊断包", 98)
+                overview = save_report(screen, "panel-diagnostics.txt")
+                if "导出时未体检" not in overview or "后台服务与 App 匹配：是" not in overview:
+                    raise RuntimeError("The panel's diagnostics report did not capture the matching service")
+                toolbar_button("设置", 224)
+                click_label(screen, "诊断")
+                click_label(screen, "一键体检")
+                await_condition(25, "The guest Diagnostics page did not complete its checkup",
+                                lambda: checkup_complete(screen))
+                scroll_to(screen, "导出…")
+                click_label(screen, "导出…", joined=True)
+                checked = save_report(screen, "checkup-diagnostics.txt")
+                if "导出时未体检" in checked or "helper.version：通过" not in checked:
+                    raise RuntimeError("The exported Diagnostics page report omitted the completed checkup")
+                if any(private_rule.split(":", 1)[1] in report for report in (overview, checked)):
+                    raise RuntimeError("A UI diagnostics report included a private fixture rule")
+                share_preview(screen)
+            except Exception:
+                with suppress(OSError):
+                    refresh_screen(screen)
+                    (output / "ui-failure.png").write_bytes(screen.screenshot())
+                raise
+    result = {"sha": source_sha(), "panel_export": True, "settings_checkup_export": True,
+              "sharing_kept_dns_by_default": True, "sharing_undo": True}
+    (output / "ui.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+
+
+def clone_test(test):
+    if not (WORK / "current-candidate").read_text().strip().startswith(source_sha() + "-"):
+        raise RuntimeError("Stage a signed candidate from the current HEAD first")
+    name = f"alwaysconnect-test-{uuid.uuid4().hex[:10]}"
+    run = WORK / "runs" / name
+    output = run / "output"
+    output.mkdir(parents=True)
+    log = run / "console.log"
+    info = {"sha": source_sha(), "started_at": datetime.now(timezone.utc).isoformat()}
+    tart("clone", BASE, name, timeout=120)
+    process = None
+    try:
+        configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
+                                     timeout=8).stdout)
+        info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
+        with log.open("w") as stream:
+            process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
+                                        "--no-audio", "--no-clipboard", "--no-usb-accessories",
+                                        f"--dir=input:{WORK / 'input'}:ro", f"--dir=output:{output}"],
+                                       stdout=stream, stderr=subprocess.STDOUT,
+                                       env=os.environ | {"TART_HOME": str(WORK / "store")})
+        guest = Guest(name, log)
+        guest.connect()
+        info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
+                                  timeout=8).stdout.strip()
+        guest.login()
+        try:
+            install(guest)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            with suppress(OSError, ValueError):
+                connection, secret = guest.console()
+                with connection:
+                    (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
+            raise
+        test(guest, output)
+        with suppress(subprocess.SubprocessError):
+            info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
+                                      capture_output=True, timeout=8).stdout.strip()
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                tart("stop", name, timeout=45)
+                process.wait(timeout=10)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                process.terminate()
+                process.wait(timeout=15)
+        tart("delete", name, timeout=60)
+        if log.is_file():
+            log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
+        (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
+    return output
+
+
+def acceptance():
+    cases = {
+        "cli-proxy-dns": smoke,
+        "proxy-startup": proxy_startup,
+        "hysteria": hysteria_recovery,
+        "proxy-doh": proxy_doh,
+        "fallback": fallback,
+        "fallback-reboot": fallback_reboot,
+        "helper-signature-uninstall": uninstall_test,
+        "recover": recover_test,
+        "panel-settings-diagnostics": ui_test,
+    }
+    results = {"sha": source_sha(), "started_at": datetime.now(timezone.utc).isoformat(),
+               "cases": {name: {"status": "pending"} for name in cases}}
+    report = WORK / f"acceptance-{uuid.uuid4().hex[:10]}.json"
+    for name, test in cases.items():
+        try:
+            output = clone_test(test)
+            results["cases"][name] = {"status": "pass", "evidence": str(output.relative_to(WORK))}
+        except GuestNetworkUnavailable as error:
+            print(f"{name}: {error}", flush=True)
+            results["cases"][name] = {"status": "blocked", "detail": str(error)}
+            report.write_text(json.dumps(results, indent=2) + "\n")
+            break
+        except Exception as error:
+            print(f"{name}: {error}", flush=True)
+            results["cases"][name] = {"status": "fail", "detail": str(error)}
+        report.write_text(json.dumps(results, indent=2) + "\n")
+    print(f"Guest acceptance report: {report}")
+    if any(value["status"] != "pass" for value in results["cases"].values()):
+        raise RuntimeError("Guest acceptance did not pass")
+
+
+def dispatch(args):
+    if args.action == "stage":
+        stage_inputs()
+        return
+    if args.action == "clone-acceptance":
+        acceptance()
+        return
+    clone_cases = {"clone-smoke": smoke, "clone-fallback": fallback, "clone-proxy-startup": proxy_startup,
+                   "clone-reboot": fallback_reboot, "clone-doh": proxy_doh, "clone-uninstall": uninstall_test,
+                   "clone-recover": recover_test, "clone-ui": ui_test, "clone-hysteria": hysteria_recovery}
+    if args.action in clone_cases:
+        clone_test(clone_cases[args.action])
+        return
+    if not args.name.startswith("alwaysconnect-"):
+        raise RuntimeError("Choose a VM in the AlwaysConnect test store")
+    guest = Guest(args.name, args.console_log)
+    guest.connect()
+    if args.action == "enroll":
+        install(guest)
+    else:
+        output = WORK / "output"
+        if (output / "exit-code").exists():
+            raise RuntimeError("The guest output directory already contains a completed run")
+        smoke(guest, output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("stage", "enroll", "smoke", "clone-smoke", "clone-fallback",
+                                           "clone-proxy-startup", "clone-reboot", "clone-doh", "clone-uninstall",
+                                           "clone-recover", "clone-ui", "clone-hysteria", "clone-acceptance"))
+    parser.add_argument("--name", default=BASE)
+    parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
+    args = parser.parse_args()
+    os.umask(0o077)
+    WORK.mkdir(parents=True, exist_ok=True)
+    with (WORK / "automation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("The AlwaysConnect test store is already in use") from error
+        dispatch(args)
+
+
+if __name__ == "__main__":
+    main()

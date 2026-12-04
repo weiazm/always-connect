@@ -1452,17 +1452,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         // proxy-only session the reset ends, so leaving its switch on made
         // the panel say 保护中 while nothing enforced it.
         var stored = ProfileStore.loadAppSettings()
-        var paused = false
-        if !stored.activeProxyRoutes.isEmpty {
-            stored.proxiesPaused = true
-            paused = true
+        let pauseProxies = !stored.activeProxyRoutes.isEmpty
+        let pauseEgress = stored.egressProtection?.enabled == true
+        if pauseProxies { stored.proxiesPaused = true }
+        if pauseEgress { stored.egressProtection?.enabled = false }
+        if pauseProxies || pauseEgress {
+            ProfileStore.saveAppSettings(stored, updatingEgress: pauseEgress)
         }
-        if var egress = stored.egressProtection, egress.enabled {
-            egress.enabled = false
-            stored.egressProtection = egress
-            paused = true
-        }
-        if paused { ProfileStore.saveAppSettings(stored) }
         sendProxyOnly()
         resetGatewayPreparation()
         if loginIntentActive || switchIsOn || networkHeld { disconnect() }
