@@ -31,7 +31,8 @@ LABEL=com.alwaysconnect.app.helper
 BIN=/Library/PrivilegedHelperTools/$LABEL
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 OCDIR=/Library/PrivilegedHelperTools/AlwaysConnect-openconnect
-HYDIR=/Library/PrivilegedHelperTools/AlwaysConnect-hysteria
+HYDIR="/Library/Application Support/AlwaysConnect-hysteria-client"
+HYOLD=/Library/PrivilegedHelperTools/AlwaysConnect-hysteria
 HYRUN="/Library/Application Support/AlwaysConnect-hysteria"
 LOGDIR=/Library/Logs/AlwaysConnect
 SUPPORT="/Library/Application Support/AlwaysConnect"
@@ -232,7 +233,8 @@ install)
         echo "openconnect: $(head -2 "$OCDIR/VERSIONS" | tail -1)"
     fi
     # The App's own pinned Hysteria2 client (DESIGN.md §七十), root-owned
-    # and readable/executable by nobody (never world-writable).
+    # and readable/executable by nobody. The helper-tools directory can
+    # be private to root on a new install.
     hy="$(cd "$(dirname "$src")/../.." && pwd)/Resources/hysteria"
     if [ -x "$hy/bin/hysteria" ]; then
         rm -rf "$HYDIR"
@@ -240,6 +242,7 @@ install)
         chown -R root:wheel "$HYDIR"
         chmod -R go-w "$HYDIR"
         chmod 755 "$HYDIR" "$HYDIR/bin" "$HYDIR/bin/hysteria"
+        rm -rf "$HYOLD"
         echo "hysteria: $(head -1 "$HYDIR/VERSIONS" 2>/dev/null || echo installed)"
     fi
     # The engine's redacted openconnect output in helper.log is opt-in
@@ -332,7 +335,7 @@ uninstall)
     stop_service
     launchctl bootout "system/$SWAP_LABEL" 2>/dev/null || true
     rm -f "$PLIST" "$BIN" "$SWAP_PLIST" "$SWAP_SCRIPT"
-    rm -rf "$OCDIR" "$HYDIR" "$HYRUN"
+    rm -rf "$OCDIR" "$HYDIR" "$HYOLD" "$HYRUN"
     echo "uninstalled (log kept in $LOGDIR)"
     ;;
 recover)

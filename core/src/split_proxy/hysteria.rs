@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Root-owned install path of the bundled official Hysteria2 client.
-pub const BUNDLED_BIN: &str = "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria";
+pub const BUNDLED_BIN: &str = "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria";
 /// Root-owned (0711) parent directory for per-process `nobody`-owned config dirs.
 pub const RUNTIME_DIR: &str = "/Library/Application Support/AlwaysConnect-hysteria";
 
