@@ -26,6 +26,18 @@ def vm_proxy_routing_visit(scratch, transport)
     https_exit: https_exit, fixture_requests: requests.size }
 end
 
+def case_prx_03(scratch)
+  vm_case_proxy_fixture(scratch) do |fixture|
+    %w[socks5 http].to_h do |transport|
+      vm_proxy_routing_configure(scratch, fixture, transport)
+      vm_proxy_on
+      observed = vm_proxy_routing_visit(scratch, transport)
+      vm_proxy_off
+      [transport, observed]
+    end
+  end
+end
+
 def case_prx_04(scratch)
   vm_case_proxy_fixture(scratch) do |fixture|
     port = fixture.fetch('http_proxy')
@@ -81,4 +93,4 @@ def case_prx_05(scratch)
   end
 end
 
-public :case_prx_04, :case_prx_05
+public :case_prx_03, :case_prx_04, :case_prx_05

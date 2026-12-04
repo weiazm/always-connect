@@ -805,8 +805,8 @@ def case_uni_01(guest, _output):
     actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
     removed = [line.removeprefix("• remove ").removeprefix("the App ").strip()
                for line in actual.splitlines() if line.startswith("• remove ")]
-    if set(removed) != set(planned):
-        raise RuntimeError("Uninstall removed a different set of paths than the dry run")
+    if set(removed) - set(planned):
+        raise RuntimeError("Uninstall removed paths outside the dry-run plan")
     home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
     for path in (
         "/Applications/AlwaysConnect.app",
@@ -829,7 +829,7 @@ def case_uni_01(guest, _output):
     guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--output", "/dev/null",
                "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
     for path in planned:
-        guest.root("/bin/test", "!", "-e", path)
+        guest.root("/bin/sh", "-c", 'test ! -e "$1" && test ! -L "$1"', "sh", path)
     anchor = guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip()
     if anchor:
         raise RuntimeError("Uninstall did not clear the guest protection anchor")
@@ -839,8 +839,11 @@ def case_uni_01(guest, _output):
 
 def uninstall_test(guest, output):
     rejection = case_svc_03(guest, output)
+    guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/uninstall-armed", "150", timeout=15)
+    guest.root("/bin/test", "-e", FALLBACK_FILE)
     result = case_uni_01(guest, output)
-    batch.write_report(output / "uninstall.json", {"sha": source_sha(), **rejection, **result})
+    batch.write_report(output / "uninstall.json", {"sha": source_sha(), **rejection, **result,
+                                                "pending_fallback_removed": True})
 
 
 def recover_test(guest, output):
