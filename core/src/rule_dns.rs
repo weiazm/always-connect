@@ -417,6 +417,9 @@ pub(crate) struct HttpsPool {
 }
 
 impl HttpsPool {
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> u64 { self.state.lock().unwrap().epoch }
+
     pub fn reset(&self, epoch: u64) {
         let mut state = self.state.lock().unwrap();
         *state = HttpsState { epoch, idle: Vec::new() };

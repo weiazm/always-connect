@@ -1817,11 +1817,20 @@ impl Forwarder {
     }
 
     /// Proxied names (§69); None = no proxy rules.
+    /// The only way to start a new settings epoch. Queries carry the epoch
+    /// they started under; the DoH pool must move with it, or every custom
+    /// DNS query fails before connecting (2026-12-04: turning exit
+    /// protection on while connected left protected names unresolvable).
+    fn advance_epoch(&self, settings: &mut Settings) {
+        settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.inner.tunnel_https.reset(settings.epoch);
+    }
+
     pub fn set_proxy(&self, routing: Option<Arc<crate::split_proxy::Routing>>) {
         let mut settings = self.inner.settings.write().unwrap();
         *self.inner.proxy.write().unwrap() = routing;
         self.inner.acknowledged.lock().unwrap().clear();
-        settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.advance_epoch(&mut settings);
     }
 
     pub fn set_rules(&self, direct: &[String]) {
@@ -1832,8 +1841,7 @@ impl Forwarder {
         let mut settings = self.inner.settings.write().unwrap();
         settings.rules = Arc::new(parsed);
         self.inner.acknowledged.lock().unwrap().clear();
-        settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-        self.inner.tunnel_https.reset(settings.epoch);
+        self.advance_epoch(&mut settings);
     }
 
     pub fn set_upstreams(&self, upstreams: Upstreams) {
@@ -1853,8 +1861,8 @@ impl Forwarder {
         if settings.tunnel_domains.as_slice() != domains {
             settings.tunnel_domains = Arc::new(domains.to_vec());
         }
-        settings.upstreams=upstreams; settings.epoch=NEXT_EPOCH.fetch_add(1,Ordering::Relaxed);
-        self.inner.tunnel_https.reset(settings.epoch);
+        settings.upstreams=upstreams;
+        self.advance_epoch(&mut settings);
     }
 
     pub(crate) fn plain_tunnel_dns(&self) -> Vec<String> {
@@ -2086,9 +2094,8 @@ impl Forwarder {
         if let Some(listening) = listening.as_ref() { listening.replies.close(); }
         {
             let mut settings = self.inner.settings.write().unwrap();
-            settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+            self.advance_epoch(&mut settings);
             settings.enabled = false;
-            self.inner.tunnel_https.reset(settings.epoch);
         }
         *self.inner.acknowledged.lock().unwrap() = HashMap::new();
         *self.inner.names.lock().unwrap() = HashMap::new();
@@ -2139,6 +2146,31 @@ mod tests {
 
     fn loopback_interface() -> &'static str {
         if cfg!(target_os = "macos") { "lo0" } else { "lo" }
+    }
+
+    #[test]
+    fn every_settings_change_keeps_the_doh_pool_on_the_current_epoch() {
+        // 2026-12-04: set_proxy moved the epoch without the pool, so every
+        // custom DNS (DoH) query failed before connecting and protected
+        // names stayed unresolvable after exit protection was turned on.
+        let forwarder = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_millis(700), vec![],
+            Upstreams { tunnel: vec!["127.0.0.1:53".into()], local: vec![], physical_if: None, tunnel_if: None }, None);
+        let aligned = |forwarder: &Forwarder| {
+            let inner = forwarder.inner();
+            assert_eq!(inner.tunnel_https.epoch(), inner.settings.read().unwrap().epoch);
+        };
+        aligned(&forwarder);
+        forwarder.set_rules(&["direct.example".into()]);
+        aligned(&forwarder);
+        let table = crate::split_proxy::Table::parse(&[
+            "proxy:0 socks5 127.0.0.1 1080", "via:0:full:proxied.example",
+        ]);
+        forwarder.set_proxy(Some(crate::split_proxy::Routing::new(table)));
+        aligned(&forwarder);
+        forwarder.set_proxy(None);
+        aligned(&forwarder);
+        forwarder.set_upstreams(Upstreams { tunnel: vec!["127.0.0.1:53".into()], local: vec![], physical_if: None, tunnel_if: None });
+        aligned(&forwarder);
     }
 
     #[test]
