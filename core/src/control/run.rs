@@ -45,6 +45,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// slow answer is not an outage (DESIGN §89.7).
 const OFFLINE_PROBES: u32 = 2;
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
+const CONFIRM_INTERVAL: Duration = Duration::from_secs(1);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -262,7 +263,14 @@ pub(crate) fn run(
             }
         }
         let remaining = deadline.saturating_duration_since(backend.now());
-        backend.pause(remaining.min(RETRY_INTERVAL));
+        // A first miss is confirmed soon, so even a short --max-offline
+        // reaches recover; later retries keep the normal interval.
+        let interval = if needs_recovery && failed_probes < OFFLINE_PROBES {
+            CONFIRM_INTERVAL.min(remaining / 4)
+        } else {
+            RETRY_INTERVAL
+        };
+        backend.pause(remaining.min(interval));
     }
     // A residue the service could not restore fails an otherwise passing
     // test, so the next step never starts on a changed host (§94.9).
