@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 import batch
 from console import Console, endpoint
 import lifecycle_cases
+import protection_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1251,7 +1252,7 @@ def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
-    host_case = getattr(lifecycle_cases, method, globals().get(method))
+    host_case = getattr(protection_cases, method, None) or getattr(lifecycle_cases, method, globals().get(method))
     if host_case is not None:
         try:
             observed = host_case(guest, case_dir)
@@ -1263,7 +1264,7 @@ def run_case(guest, output, case_id, dns_control=None):
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
     with ExitStack() as cleanup:
-        if case_id in ("PRX-01", "PRX-06", "IMM-01", "IMM-03", "EGR-22"):
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "IMM-01", "IMM-03", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
         launch_detached(guest, "case", f"{case_id}/result.json", *arguments)

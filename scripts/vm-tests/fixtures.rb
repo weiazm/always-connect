@@ -327,6 +327,7 @@ def socks_request(peer, tls_port, directory)
   return relay_dns(peer, directory, host) if operation == 1 && port == 53 && [PRIMARY_DNS, BACKUP_DNS].include?(host)
   return unless operation == 1 && port == 443
 
+  record_proxy_request(directory, 'socks5', host, port)
   if [DOH_PRIMARY, DOH_BACKUP].include?(host)
     label = host == DOH_PRIMARY ? 'primary' : 'backup'
     File.open(File.join(directory, 'dns-events'), 'a') { |log| log.puts(label) }
@@ -335,8 +336,38 @@ def socks_request(peer, tls_port, directory)
     return
   end
 
+  relay_origin(peer, tls_port) { socks_reply(peer, 0) }
+end
+
+def record_proxy_request(directory, transport, host, port)
+  File.open(File.join(directory, 'proxy-requests.jsonl'), 'a') do |events|
+    events.puts(JSON.generate(transport: transport, host: host, port: port))
+  end
+end
+
+def http_connect(peer, tls_port, directory)
+  request = peer.gets("\n", 4096)
+  target = request && /\ACONNECT ([0-9A-Za-z.-]+):([0-9]+) HTTP\/1\.[01]\r\n\z/.match(request)
+  return unless target
+
+  host = target[1]
+  port = target[2].to_i
+  return unless port == 443 && [HOST, ADDRESS, 'example.com'].include?(host)
+
+  40.times do
+    header = peer.gets("\n", 4096)
+    return unless header && header.end_with?("\r\n")
+    if header == "\r\n"
+      record_proxy_request(directory, 'http', host, port)
+      relay_origin(peer, tls_port) { peer.write("HTTP/1.1 200 Connection established\r\n\r\n") }
+      return
+    end
+  end
+end
+
+def relay_origin(peer, tls_port)
   TCPSocket.open('127.0.0.1', tls_port) do |origin|
-    socks_reply(peer, 0)
+    yield
     outgoing = Thread.new { IO.copy_stream(peer, origin) }
     begin
       IO.copy_stream(origin, peer)
@@ -427,15 +458,18 @@ def run_proxy_fixtures(directory)
   http = TCPServer.new('127.0.0.1', 0)
   tls = TCPServer.new('127.0.0.1', 0)
   proxy = TCPServer.new('127.0.0.1', 0)
+  http_proxy = TCPServer.new('127.0.0.1', 0)
   context = certificate_context(directory)
   resolver = FixtureDNS.new(PROXY_RECORDS, directory: directory)
   workers = [start_dns(dns, resolver), serve(dns_tcp) { |peer| framed_dns(peer, resolver, 'tcp', persistent: true) },
              serve(http) { |peer| http_response(peer, directory) },
              serve_https(tls, context, directory: directory),
-             serve(proxy) { |peer| socks_request(peer, tls.addr[1], directory) }]
+             serve(proxy) { |peer| socks_request(peer, tls.addr[1], directory) },
+             serve(http_proxy) { |peer| http_connect(peer, tls.addr[1], directory) }]
   ready = File.join(directory, 'fixture.json')
   File.write(ready + '.partial', JSON.generate(dns: dns.addr[1], proxy: proxy.addr[1],
-                                                http: http.addr[1], tls: tls.addr[1]))
+                                                http: http.addr[1], tls: tls.addr[1],
+                                                http_proxy: http_proxy.addr[1]))
   File.rename(ready + '.partial', ready)
   workers.each(&:join)
 end

@@ -47,7 +47,7 @@ def proxy_checkup
   cli_json('checkup').dig('result', 'items').to_h { |item| [item.fetch('id'), item] }
 end
 
-def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil)
+def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil, kind: 'socks5')
   log = File.join(scratch, 'fixture.log')
   child = Process.spawn(RUBY, File.join(__dir__, 'fixtures.rb'), scratch, out: log, err: log)
   settings = File.join(scratch, 'proxy-fixture-snapshot.json')
@@ -64,8 +64,9 @@ def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil)
     ports = JSON.parse(File.read(ready))
     cli('config', 'export', settings, '--snapshot')
     snapshot = JSON.parse(File.read(settings))
-    route = { id: SecureRandom.uuid, name: PROXY_NAME, kind: 'socks5', host: '127.0.0.1',
-              port: ports.fetch('proxy'), sites: sites, enabled: true }
+    port = ports.fetch(kind == 'http' ? 'http_proxy' : 'proxy')
+    route = { id: SecureRandom.uuid, name: PROXY_NAME, kind: kind, host: '127.0.0.1',
+              port: port, sites: sites, enabled: true }
     if hysteria_port
       cert = OpenSSL::X509::Certificate.new(File.read(File.join(scratch, 'fixture-cert.pem')))
       route.merge!(kind: 'hysteria2', port: hysteria_port, sni: PROXY_HOST,

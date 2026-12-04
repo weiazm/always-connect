@@ -1,11 +1,11 @@
 # Both origins are synthetic fixtures served in the disposable guest.
-def case_prx_01(scratch)
-  with_proxy_fixture(scratch) do
+def proxy_fixture_round_trip(scratch, kind)
+  with_proxy_fixture(scratch, kind: kind) do
     cli('split', 'proxy', 'on')
     wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
     synthetic = address_after_rule_change(PROXY_HOST, synthetic: true)
     proxied, _, status = proxy_curl(scratch)
-    check(status.success? && proxied.strip == PROXY_ORIGIN, 'HTTPS did not reach the SOCKS5 origin')
+    check(status.success? && proxied.strip == PROXY_ORIGIN, 'HTTPS did not reach the proxy origin')
 
     cli('split', 'proxy', 'off')
     wait_until(12, 'Only-proxy mode did not stop') { !proxy_running? }
@@ -18,6 +18,14 @@ def case_prx_01(scratch)
   end
 end
 
+
+def case_prx_01(scratch)
+  proxy_fixture_round_trip(scratch, 'socks5')
+end
+
+def case_prx_02(scratch)
+  proxy_fixture_round_trip(scratch, 'http')
+end
 
 def case_egr_22(scratch)
   connections = '/Volumes/My Shared Files/output/EGR-22/direct-connections'
