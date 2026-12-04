@@ -454,16 +454,23 @@ def _recover_case(guest, output, case_id, *, verify_proxy):
         host.await_condition(45, "The Recover authorization dialog was not approved in the guest console", approved)
         _await_file(output, "recovered", 25)
         panel = _open_panel(guest)
+        last_rows = []
 
         def paused():
             rows = panel()
+            last_rows[:] = rows
             egress = _panel_state(rows, "出口保护", "已暂停")
             proxy = _panel_state(rows, "分流代理", "关") if verify_proxy else None
             if not egress or (verify_proxy and not proxy):
                 return None
             return {"panel_egress": egress, **({"panel_proxy": proxy} if verify_proxy else {})}
 
-        captions = host.await_condition(12, "The recovered panel did not agree with the paused CLI status", paused)
+        try:
+            captions = host.await_condition(12, "The recovered panel did not agree with the paused CLI status", paused)
+        except RuntimeError:
+            # This is OCR from the disposable guest, which uses only fixture data.
+            (output / "panel-observation.json").write_text(json.dumps(last_rows, ensure_ascii=False) + "\n")
+            raise
         (output / "panel-verified").touch()
         return {**_guest_result(output), **captions, "console_authorization_observed": True}
 

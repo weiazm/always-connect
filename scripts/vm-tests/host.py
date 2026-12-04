@@ -1475,7 +1475,9 @@ def run_case(guest, output, case_id, dns_control=None):
             observed = host_case(guest, case_dir)
         except RuntimeError as error:
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
-            return {"status": "fail", "notes": str(error)[:250], "stop_clone": unsettled}
+            evidence = [str((case_dir / name).relative_to(WORK))
+                        for name in ("result.json", "panel-observation.json") if (case_dir / name).is_file()]
+            return {"status": "fail", "notes": str(error)[:250], "stop_clone": unsettled, "evidence": evidence}
         if not isinstance(observed, dict) or not observed:
             raise RuntimeError(f"{case_id} did not return observed evidence")
         path = case_dir / "host-observed.json"
