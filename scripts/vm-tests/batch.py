@@ -200,7 +200,7 @@ def ordered_groups(data, requested):
     ))]))
 
 
-def probe_host_proxy(host):
+def host_proxy_target(host):
     # Use one explicit host rule. The private name stays in memory and never
     # enters a command line, log, report, or failure message.
     config = host.command(host.REPO / "scripts/alwaysconnect", "--json", "config", "get",
@@ -213,15 +213,23 @@ def probe_host_proxy(host):
             name = rule.removeprefix("full:")
             if not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z][A-Za-z0-9-]*", name):
                 continue
-            request = subprocess.run(
-                ("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--head",
-                 "--max-time", "12", "--output", "/dev/null", "--write-out", "%{http_code}",
-                 "--config", "-"),
-                input=f'url = "https://{name}/"\n', text=True, capture_output=True, timeout=15,
-            )
-            http = int(request.stdout) if request.stdout.isdecimal() else 0
-            return {"curl_exit": request.returncode, "http_status": http}
+            return name
     return None
+
+
+def probe_host_proxy(name):
+    request = subprocess.run(
+        ("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--head",
+         "--max-time", "12", "--output", "/dev/null", "--write-out", "%{http_code}",
+         "--config", "-"),
+        input=f'url = "https://{name}/"\n', text=True, capture_output=True, timeout=15,
+    )
+    http = int(request.stdout) if request.stdout.isdecimal() else 0
+    return {"curl_exit": request.returncode, "http_status": http}
+
+
+def proxy_reachable(probe):
+    return probe["curl_exit"] == 0 and 100 <= probe["http_status"] < 600
 
 
 def launch(host, requested, slots, legacy=None, case_id=None):
@@ -248,6 +256,11 @@ def launch(host, requested, slots, legacy=None, case_id=None):
                    notes="Space is sufficient for one idle check; full acceptance needs 60 GiB")
         else:
             record(report, "HOST-01", "pass", evidence=["host_baseline"])
+        before = report["host_baseline"]
+        proxy_target = None
+        if before["proxy_running"]:
+            proxy_target = host_proxy_target(host)
+            before["proxy_probe"] = probe_host_proxy(proxy_target) if proxy_target else None
         guest_guard = subprocess.run(("/usr/bin/ruby", host.REPO / "scripts/vm-tests/guest.rb", "identity"),
                                      text=True, capture_output=True, timeout=8)
         refused = guest_guard.returncode == 2 and "dedicated virtual machine" in guest_guard.stderr
@@ -280,7 +293,6 @@ def launch(host, requested, slots, legacy=None, case_id=None):
                observed={"exit": result})
         after = host_snapshot(host)
         report["host_after"] = after
-        before = report["host_baseline"]
         network_ok = (after["forwarding"] == before["forwarding"]
                       and not after["shared_bridges"] and not after["running_vms"]
                       and not any(vm["name"].startswith("alwaysconnect-test-") for vm in after["store"]))
@@ -291,12 +303,16 @@ def launch(host, requested, slots, legacy=None, case_id=None):
             record(report, "HOST-04", "fail", evidence=["host_after"], notes="Host App state changed")
         elif not after["proxy_running"]:
             record(report, "HOST-04", "pass", evidence=["host_after"])
+        elif proxy_target is None:
+            record(report, "HOST-04", "blocked", evidence=["host_baseline", "host_after"],
+                   notes="No concrete hostname could be read from the proxy rules")
         else:
-            proxy = probe_host_proxy(host)
-            proxy_ok = proxy and proxy["curl_exit"] == 0 and 100 <= proxy["http_status"] < 600
-            record(report, "HOST-04", "pass" if proxy_ok else "fail" if proxy else "blocked",
-                   evidence=["host_after"], observed=proxy,
-                   notes=None if proxy else "No concrete hostname could be read from the proxy rules")
+            after["proxy_probe"] = probe_host_proxy(proxy_target)
+            reachable = proxy_reachable(after["proxy_probe"])
+            record(report, "HOST-04", "pass" if reachable else "fail",
+                   evidence=["host_baseline", "host_after"], observed=after["proxy_probe"],
+                   notes=None if reachable or proxy_reachable(before["proxy_probe"])
+                   else "The same host split-proxy probe also failed before guest startup")
         counts = [sample["count"] for sample in report.get("vm_counts", [])]
         if counts:
             peak = max(counts)

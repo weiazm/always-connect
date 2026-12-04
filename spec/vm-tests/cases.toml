@@ -210,8 +210,9 @@ harness = "batch"
 title = "宿主机的 App 与网络照常"
 actions = ["status"]
 steps = [
+  "宿主机分流代理开着时，在批次开始前对一个被代理的网站测 HTTP 状态码",
   "批次结束后 scripts/alwaysconnect --json status",
-  "宿主机分流代理开着时，用 curl 打开一个被代理的网站（只看 HTTP 状态码）",
+  "宿主机分流代理开着时，复测同一网站的 HTTP 状态码",
   "重新取 /Applications/AlwaysConnect.app 的 CDHash",
 ]
 expect = [
