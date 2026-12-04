@@ -6,9 +6,6 @@ CFG_CASE_SERVERS = [
   { 'name' => 'VPN-A', 'address' => '192.0.2.81' }.freeze,
   { 'name' => 'VPN-B', 'address' => '192.0.2.82' }.freeze
 ].freeze
-CFG_CASE_WRITE_ONLY = %w[
-  local.hotkey local.on_demand local.on_demand_rules local.proxy_enabled local.proxy_order
-].freeze
 CFG_PREVIEW_FILE = 'vm-dns-preview.toml'.freeze
 
 def cfg_case_egress(rule, country, fallback)
@@ -27,6 +24,7 @@ def cfg_case_seed(scratch)
   path = cli_case_snapshot(scratch, 'cfg-fixture')
   snapshot = JSON.parse(File.binread(path))
   settings = snapshot.fetch('settings')
+  proxy_ids = Array.new(2) { SecureRandom.uuid.upcase }
   settings.merge!(
     'connectionMode' => 'cisco', 'dropProtection' => true, 'autoLAN' => true,
     'approvalCard' => true, 'siteListsAutoUpdate' => false,
@@ -39,8 +37,8 @@ def cfg_case_seed(scratch)
       { 'name' => 'VM CFG group', 'domains' => ['full:vm-cfg-group.example'] }
     ],
     'directExceptions' => ['full:vm-cfg-direct-except.example'],
-    'proxyRoutes' => [CFG_CASE_PROXY, 'VM CFG B'].map do |name|
-      { 'id' => SecureRandom.uuid, 'name' => name, 'kind' => 'socks5',
+    'proxyRoutes' => [CFG_CASE_PROXY, 'VM CFG B'].zip(proxy_ids).map do |name, id|
+      { 'id' => id, 'name' => name, 'kind' => 'socks5',
         'host' => '127.0.0.1', 'port' => 19080, 'enabled' => false,
         'sites' => ['full:vm-cfg-proxy.example'], 'exceptions' => ['full:vm-cfg-proxy-except.example'],
         'dns' => { 'primary' => '192.0.2.53', 'doh' => false } }
@@ -55,8 +53,7 @@ def cfg_case_seed(scratch)
     },
     'egressPausedRules' => [101]
   )
-  settings.delete('directGroups')
-  settings.delete('directCustom')
+  %w[directGroups directCustom hotkeyKeyCode hotkeyModifiers hotkeyCharacters].each { |key| settings.delete(key) }
   snapshot.fetch('profile').merge!(
     'servers' => CFG_CASE_SERVERS.map { |entry| entry.merge('id' => SecureRandom.uuid) },
     'server' => CFG_CASE_SERVERS.first.fetch('address'), 'group' => 'Staff', 'autoConnectOnLaunch' => false
@@ -64,9 +61,12 @@ def cfg_case_seed(scratch)
   snapshot['loginItem'] = false
   File.write(path, JSON.generate(snapshot))
   cli_case_result('config', 'import', path, '--snapshot')
+  proxy_ids
 end
 
-def cfg_case_edits
+def cfg_case_edits(proxy_ids)
+  rule = { 'id' => SecureRandom.uuid.upcase, 'name' => 'VM CFG on-demand', 'network' => 'wifi',
+           'ssids' => [], 'domains' => [], 'servers' => [], 'action' => 'ignore' }
   {
     'general.drop_protection' => false,
     'general.auto_lan' => false,
@@ -83,7 +83,12 @@ def cfg_case_edits
     'local.egress_half_life' => 3,
     'local.egress_steer' => false,
     'local.on_demand_enabled' => true,
+    'local.on_demand_rules' => [rule],
+    'local.on_demand' => { 'enabled' => true, 'rules' => [rule] },
     'local.global_hotkey_enabled' => true,
+    'local.hotkey' => { 'code' => 17, 'modifiers' => (1 << 18) | (1 << 19), 'characters' => 't' },
+    'local.proxy_enabled' => { 'id' => proxy_ids.fetch(0), 'value' => true },
+    'local.proxy_order' => { 'ids' => proxy_ids.reverse },
     'local.notification_aggregation' => false,
     'local.login_item' => true,
     'cisco.selected' => 'VPN-B',
@@ -102,33 +107,10 @@ def cfg_case_edits
   }
 end
 
-def cfg_case_listing_keys(toml)
-  # The App generates bare section and field names. Only inventory the names,
-  # since values are read through the CLI's TOML parser.
-  section = nil
-  toml.each_line.each_with_object([]) do |line, keys|
-    if (heading = line[/\A\[\[?([a-z_.]+)\]\]?\s*\z/, 1])
-      section = heading
-      keys << heading
-    elsif section && (field = line[/\A([a-z_]+)\s*=/, 1])
-      keys << "#{section}.#{field}"
-    end
-  end
-end
-
-def cfg_case_read(key, allow_missing: false)
-  reply, status, elapsed = cli_case_observe('config', 'get', key)
-  if status.success?
-    result = reply.fetch('result')
-    check(reply['ok'] == true && result.fetch('key') == key, "Invalid config get reply for #{key}")
-    return [true, result.fetch('value')]
-  end
-
-  # On this ABI an absent getter is usage. Known fixture-backed reads must
-  # succeed, including the documented indexed reads for proxy fields.
-  check(allow_missing, "config get #{key} failed (#{reply.dig('error', 'code')})")
-  cli_case_assert_failure(reply, status, elapsed, key, exit_code: 2, codes: ['usage'])
-  [false, nil]
+def cfg_case_read(key)
+  result = cli_case_result('config', 'get', key)
+  check(result.fetch('key') == key, "Invalid config get reply for #{key}")
+  result.fetch('value')
 end
 
 def cfg_case_write(key, value)
@@ -137,16 +119,16 @@ def cfg_case_write(key, value)
 end
 
 def cfg_case_round_trip(key, replacement)
-  read_key = key.sub(/\Aproxy\./, 'proxy.0.')
-  _, original = cfg_case_read(read_key)
+  read_key = key == 'local.proxy_enabled' ? 'local.proxy_enabled.0' : key.sub(/\Aproxy\./, 'proxy.0.')
+  original = cfg_case_read(read_key)
   check(!replacement.eql?(original), "CFG-01 fixture has no alternate value for #{key}")
   begin
     cfg_case_write(key, replacement)
-    _, actual = cfg_case_read(read_key)
+    actual = cfg_case_read(read_key)
     check(actual.eql?(replacement), "CFG-01 write read back a different value for #{key}")
   ensure
     cfg_case_write(key, original)
-    _, restored = cfg_case_read(read_key)
+    restored = cfg_case_read(read_key)
     check(restored.eql?(original), "CFG-01 did not restore #{key} through config set")
   end
 end
@@ -160,26 +142,23 @@ public def case_cfg_01(scratch)
   missing = required - actions
   check(missing.empty?, "Unsupported CLI actions: #{missing.join(', ')}")
 
-  cfg_case_seed(scratch)
+  proxy_ids = cfg_case_seed(scratch)
   baseline = cli_case_snapshot(scratch, 'cfg-before')
-  edits = cfg_case_edits
-  listing = cli_case_result('config', 'get').fetch('toml')
-  listed = cfg_case_listing_keys(listing)
-  check(listed.include?('file.kind'), 'config get did not return a share inventory')
-  check(cfg_case_read('proxy.0.name').last == CFG_CASE_PROXY, 'Expected the configured synthetic proxy at index 0')
-  unlisted = (edits.keys + CFG_CASE_WRITE_ONLY) - listed
-  unsupported = CFG_CASE_WRITE_ONLY.reject { |key| cfg_case_read(key, allow_missing: true).first }
+  edits = cfg_case_edits(proxy_ids)
+  listing = cli_case_result('config', 'get')
+  share = listing.fetch('toml')
+  check(share.match?(/^\[file\]\nkind = "alwaysconnect-share"$/) && share.match?(/^contains_secrets = false$/) &&
+        !share.include?('[local'), 'config get did not return the credential-free share format')
+  check(cfg_case_read('proxy.0.name') == CFG_CASE_PROXY, 'Expected the configured synthetic proxy at index 0')
+  expected_proxies = proxy_ids.map { |id| { 'id' => id, 'value' => false } }
+  check(cfg_case_read('local.proxy_enabled') == expected_proxies, 'Expected the disabled proxies in saved order')
 
   edits.each { |key, replacement| cfg_case_round_trip(key, replacement) }
   cli_case_snapshot_matches(baseline, cli_case_snapshot(scratch, 'cfg-after'))
 
-  issues = []
-  issues << "config get omits #{unlisted.size} setters" unless unlisted.empty?
-  issues << "missing getters #{unsupported.join(', ')}" unless unsupported.empty?
-  new_getters = CFG_CASE_WRITE_ONLY - unsupported
-  issues << "new getters need round-trip fixtures #{new_getters.join(', ')}" unless new_getters.empty?
-  check(issues.empty?, "CFG-01 #{edits.size} keys restored; #{issues.join('; ')}")
-
+  listed = listing.fetch('keys')
+  check(listed.is_a?(Array) && listed.all? { |key| key.is_a?(String) } && listed.sort == edits.keys.sort,
+        "CFG-01 #{edits.size} keys restored, but the inventory differs from the tested setters")
   { round_trip_keys: edits.keys, snapshot_identical: true }
 end
 

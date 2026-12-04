@@ -5465,7 +5465,7 @@ Rust 记录实际发出的自定义 DNS 查询。自建连接汇总隧道、分�
 
 `egress status` 按需读取后台服务已核实的线路。每条 `paths` 记录包含规则编号、脱敏线路名 `name`、判定 `state` 和可用时的两位国家代码 `country`。代理按当前启用顺序编号，例如「代理 #1」，本地线路标为「本地网络」。没有实际观测或查询期间配置变化时返回空列表。验证级别为 Rust 标签校验和来宾 EGR-01 的代理请求与脱敏断言。
 
-`config get` 默认输出分享 TOML，可指定段或键，数组以从零开始的下标取值（如 `proxy.0.rules`）。本机键为 `local.connection_mode`、`local.direct_paused`、`local.proxies_paused`、`local.egress_enabled`、`local.on_demand_enabled` 和 `local.global_hotkey_enabled`。配置导出沿用分享格式，代理链接为占位模板，配置文件可包含用于分享的地址及名单。两种导出都由客户端从当前目录解析相对路径，以 0600 创建指定的文件，已存在的文件保留。退出码 0 为成功，1 为动作失败，2 为参数错误，3 为 App 或通道不可用，4 为对端校验拒绝，5 为等待超时。命令行用 `--help` 查看写法。
+`config get` 默认输出分享 TOML，可指定段或键，数组以从零开始的下标取值（如 `proxy.0.rules`）。无键的 `config get --json` 在 `result.toml` 保留分享文本，并在 `result.keys` 列出 `config set` 支持的全部键。显式查询 `local.*` 读取本机设置。热键返回组合或 `null`，按需连接返回开关和有序规则。代理开关返回按配置顺序排列的 `{id,value}`，用 `local.proxy_enabled.0` 读取第一项。代理顺序返回 `{ids:[...]}`。代理的本机回执只含标识、顺序和开关。配置导出沿用分享格式，代理链接为占位模板，配置文件可包含用于分享的地址及名单。两种导出都由客户端从当前目录解析相对路径，以 0600 创建指定的文件，已存在的文件保留。退出码 0 为成功，1 为动作失败，2 为参数错误，3 为 App 或通道不可用，4 为对端校验拒绝，5 为等待超时。命令行用 `--help` 查看写法。
 
 `config export <文件> --snapshot` 请求本机回滚快照。命令行先按调用目录补全路径，App 收到 `snapshot: true` 和绝对路径后交给回滚快照导出入口写入。客户端只报告路径。快照覆盖命令行能修改的本机配置，文件权限为 0600。App 按键排序写入 JSON，数组保持原始顺序，未变化配置的重复导出可按字节比较。尚未接入快照导出入口的构建返回 `not_implemented`。签名套接字模拟覆盖参数、相对路径、私有文件及入口缺失的回执。
 
@@ -5501,7 +5501,7 @@ Rust 动作表登记连接、切换服务器、保护和分流开关、规则重
 
 `connect`、`server switch` 和 `server select` 可用 `connections` 返回的编号或标识选择服务器，也识别唯一的本机名称。连接和断开回执表示 App 已接收请求，可接着用 `wait` 确认状态。切换模式待 App 更新模式后回执。恢复网络和安装后台服务经现有系统授权对话框。
 
-`config set <键> <值>` 沿用分享设置键，布尔接受 `on/off` 或 `true/false`，数组和值对象用 JSON。常用键包括 `general.drop_protection`、`general.auto_lan`、`general.auto_connect_on_launch`、`general.approval_card`、`general.site_lists_auto_update`、`cisco.selected`、`cisco.group`、`cisco.server`、`split.direct.rules/group/exceptions`、`tunnel_dns`、`tunnel_dns.dns/rules` 和 `egress.rule`。代理的 `proxy.rules/exceptions/dns` 接收包含 `name` 和 `value` 的对象，用于编辑已有代理，例如 `{"name":"A","value":["example.com"]}`。本机开关用 `local.` 前缀，`local.direct_paused` 和 `local.proxies_paused` 设为 true 时暂停对应分流。账号密码和完整代理链接由界面与钥匙串处理。
+`config set <键> <值>` 沿用分享设置键，布尔接受 `on/off` 或 `true/false`，数组和值对象用 JSON。常用键包括 `general.drop_protection`、`general.auto_lan`、`general.auto_connect_on_launch`、`general.approval_card`、`general.site_lists_auto_update`、`cisco.selected`、`cisco.group`、`cisco.server`、`split.direct.rules/group/exceptions`、`tunnel_dns`、`tunnel_dns.dns/rules` 和 `egress.rule`。代理的 `proxy.rules/exceptions/dns` 接收包含 `name` 和 `value` 的对象，用于编辑已有代理，例如 `{"name":"A","value":["example.com"]}`。本机开关用 `local.` 前缀，`local.direct_paused` 和 `local.proxies_paused` 设为 true 时暂停对应分流。热键可写 `null` 清除组合。已有的代理名写法继续可用，`local.proxy_enabled` 也接受读取所得的 `{id,value}`，`local.proxy_order` 也接受 `{ids:[...]}`。账号密码和完整代理链接由界面与钥匙串处理。本机 Swift 和 Rust 夹具验证读取与写回格式，脚本桩核对全部可写键复原；签名来宾的完整回归待 CFG-01。
 
 `config import <文件>` 沿用分享文件的合并去重路径，遇到未生效的部分会报出结果。已有不同的自建连接 DNS 时默认保留 DNS 及其内网名单，显式传 `--replace-dns` 才替换 DNS，并合并内网规则。测试回滚使用 `config export <文件> --snapshot` 与 `config import <文件> --snapshot`。App 独占创建权限为 0600 的快照文件，恢复时核对文件类型、属主、权限与格式版本。回滚替换本机可修改的设置，保留规则顺序和暂停状态。快照不读取钥匙串，也不保存账号或登录证书选择。已有代理仍按其本机标识查找凭据。快照可能包含本机服务器和规则地址，仅在本机用于回滚。
 

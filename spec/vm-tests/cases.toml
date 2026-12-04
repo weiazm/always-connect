@@ -3446,7 +3446,7 @@ harness = "batch"
 title = "每个命令行可改的设置都能读写"
 actions = ["config.get", "config.set"]
 steps = [
-  "config get 列出全部键；对每个键写一个合法的新值、读回、再写回原值"
+  "config get --json 从 result.keys 读取全部可写键；对每个键写一个合法的新值、读回、再写回原值"
 ]
 expect = [
   "每个键读回的值等于写入值；最后 config export --snapshot 与开始时相同"

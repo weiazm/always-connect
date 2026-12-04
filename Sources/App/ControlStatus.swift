@@ -256,7 +256,32 @@ enum ControlStatus {
             case "local.egress_prefetch": value = settings.egressProtection?.prefetch ?? EgressProtection.defaultPrefetch
             case "local.egress_half_life": value = settings.egressProtection?.halfLife ?? EgressProtection.defaultHalfLife
             case "local.egress_steer": value = settings.egressProtection?.steer ?? true
+            case "local.hotkey":
+                if let code = settings.hotkeyKeyCode, let modifiers = settings.hotkeyModifiers {
+                    value = ["code": code, "modifiers": modifiers, "characters": settings.hotkeyCharacters ?? ""]
+                } else {
+                    value = null
+                }
             case "local.on_demand_enabled": value = settings.onDemandEnabled ?? false
+            case "local.on_demand", "local.on_demand_rules":
+                let rules = settings.onDemandRules ?? []
+                let config = ActionDispatcher.OnDemandSettingsValue(enabled: settings.onDemandEnabled ?? false, rules: rules)
+                let encoded = key == "local.on_demand" ? ActionDispatcher.encodedSetting(config)
+                                                      : ActionDispatcher.encodedSetting(rules)
+                guard let encoded, let json = try? JSONSerialization.jsonObject(with: Data(encoded.utf8)) else {
+                    return .failure(code: "failed", message: "无法读取按需连接设置")
+                }
+                value = json
+            case "local.proxy_order":
+                value = ["ids": (settings.proxyRoutes ?? []).map { $0.id.uuidString }]
+            case "local.proxy_enabled":
+                value = (settings.proxyRoutes ?? []).map { ["id": $0.id.uuidString, "value": $0.enabled] as [String: Any] }
+            case _ where key.hasPrefix("local.proxy_enabled."):
+                let routes = settings.proxyRoutes ?? []
+                guard let index = Int(key.dropFirst("local.proxy_enabled.".count)), routes.indices.contains(index) else {
+                    return .failure(code: "usage", message: "不认识这个代理下标")
+                }
+                value = ["id": routes[index].id.uuidString, "value": routes[index].enabled]
             case "local.global_hotkey_enabled": value = settings.globalHotkeyEnabled
             case "local.notification_aggregation": value = settings.notificationAggregation
             case "local.login_item": value = SMAppService.mainApp.status == .enabled
@@ -278,7 +303,7 @@ enum ControlStatus {
                   let value = json["value"] else { return .failure(code: "usage", message: "不认识这个设置键") }
             return .success(["key": key, "value": value])
         }
-        return .success(["toml": file.text])
+        return .success(["toml": file.text, "keys": ActionDispatcher.configKeys])
     }
 
     private static func checkup(_ manager: HelperClient) async -> ControlResult {
