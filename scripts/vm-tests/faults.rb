@@ -529,13 +529,15 @@ module VMFaults
     end
 
     def log_failure(step, error)
-      event(step, 'error', detail: detail(error))
+      observed = error.is_a?(Error) ? error.observed : {}
+      event(step, 'error', observed.merge(detail: detail(error)))
     rescue IOError, SystemCallError
       # Losing the output share must not prevent any undo action.
     end
 
     def report_error(output, error, observed, status, message = nil)
-      evidence = (observed || {}).merge(fault_id: @id)
+      error_observed = error.is_a?(Error) ? error.observed : {}
+      evidence = (observed || {}).merge(error_observed, fault_id: @id)
       VMFaults.reply(output, status: status, detail: message || detail(error), observed: evidence)
     end
 
@@ -654,10 +656,17 @@ module VMFaults
       end
       change('interface-down', up, IFCONFIG, @interface, 'down')
       @observe = lambda do
+        observed = {}
         VMFaults.poll(3, 'Interface remained up or the default route remained present') do
-          !interface_up? && default_route.empty?
+          up = interface_up?
+          route = default_route
+          observed = { interface_up: up, default_route_present: !route.empty?,
+                       default_route_on_test_interface: route.first == @interface }
+          !up && route.empty?
         end
-        { interface_up: false, default_route_present: false }
+        observed
+      rescue Error => error
+        raise Error.new(error.status, error.message, observed.merge(error.observed))
       end
     end
 
