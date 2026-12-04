@@ -394,9 +394,11 @@ def socks_request(peer, tls_port, directory, auth: nil)
   relay_origin(peer, tls_port) { socks_reply(peer, 0) }
 end
 
-def record_proxy_request(directory, transport, host, port)
+def record_proxy_request(directory, transport, host, port, silent_since: nil)
+  record = { transport: transport, host: host, port: port }
+  record[:silent_since] = silent_since if silent_since
   File.open(File.join(directory, 'proxy-requests.jsonl'), 'a') do |events|
-    events.puts(JSON.generate(transport: transport, host: host, port: port))
+    events.write(JSON.generate(record) + "\n")
   end
 end
 
@@ -424,6 +426,12 @@ def http_connect(peer, tls_port, directory, auth: nil)
       if auth && !proxy_auth_outcome(directory, 'http', basic_proxy_credentials(authorization), auth)
         peer.write("HTTP/1.1 407 Proxy Authentication Required\r\n" \
                    "Proxy-Authenticate: Basic realm=\"VM fixture\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+      end
+      if File.file?(File.join(directory, 'http-proxy-silent'))
+        record_proxy_request(directory, 'http', host, port, silent_since: Process.clock_gettime(Process::CLOCK_MONOTONIC))
+        # Remain connected past the case's client timeout without sending a byte.
+        sleep 18
         return
       end
       record_proxy_request(directory, 'http', host, port)

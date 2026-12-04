@@ -1463,8 +1463,9 @@ type = "fault"
 priority = "P1"
 method = "vm"
 group = "proxy"
-harness = "todo"
+harness = "batch"
 title = "代理只接受不回应"
+actions = ["split.status"]
 steps = [
   "夹具切到只 accept 不回应的模式，访问命中网站；同时经第二个正常代理访问另一网站",
 ]

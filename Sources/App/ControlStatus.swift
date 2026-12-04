@@ -193,11 +193,16 @@ enum ControlStatus {
             rows[index] = row
         }
         let health = keys.indices.map { index -> [String: Any] in
+            let observation = matching[index]
             let state: String
-            if matching[index]?.latestFailed == true { state = "failing" }
-            else if matching[index]?.okAt != nil { state = "ok" }
+            if observation?.latestFailed == true { state = "failing" }
+            else if observation?.okAt != nil { state = "ok" }
             else { state = "unknown" }
-            return ["proxy_index": index + 1, "state": state]
+            var row: [String: Any] = ["proxy_index": index + 1, "state": state]
+            if state == "failing", observation?.reason == "代理没有回应（超时）" {
+                row["failure_reason"] = "代理没有回应（超时）"
+            }
+            return row
         }
         var result: [String: Any] = ["proxy_count": keys.count, "proxy_health": health]
         let rejection = "代理拒绝了用户名或密码"
