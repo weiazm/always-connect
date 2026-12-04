@@ -46,7 +46,7 @@ DNS_JOB = "com.alwaysconnect.vm-tests.dns"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-06")
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-04", "HY-05", "HY-06")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
 
 
@@ -1517,6 +1517,9 @@ def run_case(guest, output, case_id, dns_control=None):
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
     network_permission = prepare_idle_checkup(guest) if case_id == "DIAG-01" else None
     with ExitStack() as cleanup:
+        if case_id == "HY-05":
+            cleanup.enter_context(test_dns(guest))
+            cleanup.enter_context(hysteria_vault(guest))
         if case_id == "EGR-21":
             cleanup.enter_context(test_dns(guest, product_probe=True))
             trust_fixture_certificate(guest)
@@ -1584,7 +1587,7 @@ def run_group(group, rows):
             report["cases"][case["id"]]["notes"] = "No individual batch entry"
     if not pending:
         return report
-    fault_case_ids = {"CFG-09", "EGR-21", "FB-07", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
+    fault_case_ids = {"CFG-09", "EGR-21", "FB-07", "HY-04", "HY-05", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
     deferred = []
 

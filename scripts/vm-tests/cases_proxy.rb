@@ -255,7 +255,7 @@ def vm_with_hysteria_fixture(scratch, udp_port: nil)
       wait_until(15, 'The managed Hysteria2 client did not connect to the fixture') do
         File.read(log).include?('client connected')
       end
-      yield fixture, address
+      yield fixture, address, log
     end
   end
 end

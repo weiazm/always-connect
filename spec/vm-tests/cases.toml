@@ -1715,7 +1715,7 @@ type = "complex"
 priority = "P1"
 method = "vm"
 group = "hysteria"
-harness = "todo"
+harness = "batch"
 title = "Hysteria2 进程只在用时存在"
 actions = ["split.proxy.set", "app.quit"]
 steps = [
@@ -1735,7 +1735,7 @@ type = "fault"
 priority = "P1"
 method = "vm-approx"
 group = "network-faults"
-harness = "todo"
+harness = "batch"
 title = "网卡断开再恢复后 Hysteria2 自己恢复"
 steps = [
   "Hysteria2 开着时注入 link-down 10 秒；恢复后每秒访问一次命中网站，最多 30 秒",

@@ -186,9 +186,17 @@ module VMFaults
         fallback_state
       when 'proxy-runtime'
         proxy_runtime_state
+      when 'hysteria-runtime'
+        { entries: hysteria_runtime_entries }
       else
         raise Error.new('blocked', 'Unknown fault observation')
       end
+    end
+
+    def hysteria_runtime_entries
+      Dir.children('/Library/Application Support/AlwaysConnect-hysteria').size
+    rescue Errno::ENOENT
+      0
     end
 
     def proxy_runtime_state
