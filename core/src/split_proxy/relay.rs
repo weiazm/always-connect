@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Simultaneous proxied connections; more are reset.
-const MAX_CONNECTIONS: usize = 256;
+pub(super) const MAX_CONNECTIONS: usize = 256;
 /// Simultaneous UDP flows (app address + destination); more are dropped.
 const MAX_FLOWS: usize = 256;
 /// A UDP flow with no traffic either way this long is closed.

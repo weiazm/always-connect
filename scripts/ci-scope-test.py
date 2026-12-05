@@ -25,6 +25,7 @@ CASES = [
      {"code": True, "intel": False}),
     ("C ABI change", "pull_request", ["core/src/ffi.rs"], {}, {"code": True, "intel": True}),
     ("kernel table offsets", "pull_request", ["core/src/reroute.rs"], {}, {"code": True, "intel": True}),
+    ("proxy packet translation", "pull_request", ["core/src/split_proxy/tun_packet.rs"], {}, {"code": True, "intel": True}),
     ("CI itself", "pull_request", [".github/workflows/ci.yml"], {}, {"code": True, "intel": True}),
     ("Swift without a Rust declaration", "pull_request", ["Sources/App/PanelAndSettings.swift"],
      {"Sources/App/PanelAndSettings.swift": ["+        Text(notice)"]}, {"code": True, "intel": False}),
