@@ -942,7 +942,19 @@ public def case_cfg_08(scratch)
     cli_case_snapshot_matches(before, cli_case_snapshot(scratch, 'after-import-rollback'))
     message = reply.fetch('message')
     check(message.include?('出口保护（已暂停）') && message.include?('确认'), 'Import result did not explain the pause and exit confirmation')
-    { existing_rule_enabled: true, imported_rule_enabled: false, direct_rule_added: true, snapshot_restored: true }
+
+    # A snapshot from before the first protection rule has no egress key.
+    absent = JSON.parse(File.binread(before))
+    absent.fetch('settings').delete('egressProtection')
+    absent_path = File.join(scratch, 'before-first-egress-rule.json')
+    File.open(absent_path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.write(JSON.generate(absent)) }
+    cli_case_result('config', 'import', absent_path, '--snapshot')
+    restored = cli_case_snapshot(scratch, 'after-restoring-absent-egress')
+    check(!JSON.parse(File.binread(restored)).fetch('settings').key?('egressProtection'),
+          'Restoring a snapshot without exit protection stored an empty configuration')
+    cli_case_snapshot_matches(absent_path, restored)
+    { existing_rule_enabled: true, imported_rule_enabled: false, direct_rule_added: true, snapshot_restored: true,
+      unset_egress_restored: true }
   end
 end
 
