@@ -11,6 +11,7 @@ use std::time::Duration;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const PROXY_CLOSED: &str = "代理关闭了连接";
+pub(super) const PROXY_TIMEOUT: &str = "代理没有回应（超时）";
 pub(super) const HTTP_NOT_A_PROXY: &str = "对方不是 HTTP 代理";
 
 struct ProxyError {
@@ -30,7 +31,7 @@ impl From<&str> for ProxyError {
 
 fn read_error(error: io::Error) -> ProxyError {
     let message = match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "代理没有回应（超时）".to_owned(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => PROXY_TIMEOUT.to_owned(),
         io::ErrorKind::UnexpectedEof => PROXY_CLOSED.to_owned(),
         _ => format!("与代理通信出错（{error}）"),
     };
@@ -250,10 +251,14 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
 pub fn open_through(server: &Server, target: &Target, port: u16) -> Result<(TcpStream, Vec<u8>), String> {
     let mut stream = connect_proxy(server)?;
     let early = handshake(&mut stream, server, target, port).map_err(|error| error.message)?;
+    finish_handshake(&stream);
+    Ok((stream, early))
+}
+
+pub(super) fn finish_handshake(stream: &TcpStream) {
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
     let _ = stream.set_nodelay(true);
-    Ok((stream, early))
 }
 
 fn handshake(stream: &mut (impl Read + Write), server: &Server, target: &Target, port: u16) -> Result<Vec<u8>, ProxyError> {

@@ -95,6 +95,7 @@ EOF
 {
   "listen": "127.0.0.1:${port}",
   "tls": { "cert": "$WORK/server.crt", "key": "$WORK/server.key" },
+  "quic": { "maxIdleTimeout": "4s" },
   "auth": { "type": "password", "password": "${auth}" }
 }
 EOF
@@ -111,10 +112,14 @@ EOF
         cat "$log" >&2
         exit 1
     fi
+    local fault_pid=""
+    if [ "$label" = "plain" ]; then fault_pid=$pid; fi
     if ! (cd "$ROOT/core" && AC_HY2_BIN="$BIN" AC_HY2_SERVER="127.0.0.1:${client_ports}" \
             AC_HY2_PIN="$PIN" AC_HY2_AUTH="$auth" AC_HY2_OBFS="$obfs" AC_HY2_OBFS_PASS="$obfs_pw" \
+            AC_HY2_FAULT_PID="$fault_pid" \
             cargo test --lib interop_with_a_reference_hysteria2_server -- --ignored --nocapture); then
         echo "--- hysteria server log ($label) ---" >&2
+        kill -CONT "$pid" 2>/dev/null || true
         tail -40 "$log" >&2
         exit 1
     fi
