@@ -41,8 +41,6 @@ mod probe;
 mod protocol;
 pub mod redirect;
 mod relay;
-// Compiled with its tests until the proxy tunnel owns the live packet path.
-#[cfg(test)]
 mod tun_packet;
 pub use hysteria::HysteriaSpec;
 pub use probe::{probe, site_from_rules, Level, Probe};
@@ -57,6 +55,8 @@ pub use relay::{pf_original_destination, Listener, OriginalDestination, Proto};
 pub const FAKE_NETWORK: &str = "198.19.128.0/17";
 const FAKE_BASE: u32 = 0xC613_8000;
 const FAKE_SIZE: u32 = 1 << 15;
+// The last /29 belongs to the proxy tunnel, including its self-test target.
+const FAKE_LAST_OFFSET: u32 = FAKE_SIZE - 8 - 1;
 /// Applications re-ask within a minute; the mapping itself lives longer.
 pub const ANSWER_TTL: u32 = 60;
 /// Names kept at most; the least recently used go first.
@@ -383,7 +383,7 @@ impl Pool {
         // Walk the whole range before reusing an address, so a forgotten
         // name's address is not handed to another name soon after.
         let offset = loop {
-            self.next = self.next % (FAKE_SIZE - 2) + 1;
+            self.next = self.next % FAKE_LAST_OFFSET + 1;
             if !self.by_offset.contains_key(&self.next) { break self.next; }
         };
         self.by_name.insert(name.to_owned(), offset);
