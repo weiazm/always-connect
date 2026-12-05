@@ -351,7 +351,11 @@ def stage_inputs(reuse_app=False):
         pin, version = verify_staged_app(app)
         command("/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive)
     else:
-        shutil.copy2(cached, archive)
+        # Staged ZIPs are immutable. Reuse the bytes as well as the build.
+        try:
+            os.link(cached, archive)
+        except OSError:
+            shutil.copy2(cached, archive)
         with tempfile.TemporaryDirectory(prefix="alwaysconnect-archive-") as directory:
             command("/usr/bin/ditto", "-x", "-k", archive, directory)
             pin, version = verify_staged_app(Path(directory) / "AlwaysConnect.app")
@@ -1313,10 +1317,13 @@ def clone_test(test):
     output.mkdir(parents=True)
     log = run / "console.log"
     info = {"sha": source_sha(), "started_at": datetime.now(timezone.utc).isoformat()}
-    tart("clone", BASE, name, timeout=120)
+    created = False
     process = None
-    phase = "read clone resources"
+    phase = "clone the baseline"
     try:
+        tart("clone", BASE, name, timeout=120)
+        created = True
+        phase = "read clone resources"
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
@@ -1355,21 +1362,26 @@ def clone_test(test):
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
     finally:
-        if process is not None and process.poll() is None:
-            try:
-                tart("stop", name, timeout=45)
-                process.wait(timeout=10)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                process.terminate()
+        try:
+            if process is not None and process.poll() is None:
                 try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                    tart("stop", name, timeout=45)
                     process.wait(timeout=10)
-        tart("delete", name, timeout=60)
-        if log.is_file():
-            log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
-        (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
+                except (OSError, subprocess.SubprocessError):
+                    with suppress(ProcessLookupError):
+                        process.terminate()
+                    try:
+                        process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                        process.wait(timeout=10)
+            if created:
+                tart("delete", name, timeout=60)
+        finally:
+            if log.is_file():
+                log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
+            (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
     return output
 
 
@@ -1677,7 +1689,7 @@ def run_group(group, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "_guarded-batch", "_guarded-legacy",
+    parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "cleanup", "_guarded-batch", "_guarded-legacy",
                                            "_guarded-interrupt",
                                            "clone-acceptance", *CLONE_CASES))
     parser.add_argument("--name", default=BASE)
@@ -1717,6 +1729,10 @@ def main():
         return 1  # the supervisor should interrupt while the clone is live
 
     with batch.lock(WORK / "automation.lock"):
+        if args.action == "cleanup":
+            reclaimed = batch.reclaim_stopped_clones(host)
+            print(json.dumps(reclaimed, ensure_ascii=False, indent=2))
+            return int(bool(reclaimed["test_clones"]))
         if args.action == "stage":
             with batch.lock(WORK / "automation.slot-1.lock"), batch.lock(WORK / "automation.slot-2.lock"):
                 stage_inputs(args.reuse_app)

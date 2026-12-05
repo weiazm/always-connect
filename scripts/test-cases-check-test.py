@@ -3,6 +3,7 @@
 
 import importlib.util
 import pathlib
+import subprocess
 import sys
 import tempfile
 
@@ -138,4 +139,6 @@ for label, text, extra, expected, *host in CASES:
 repository = module.Registry(pathlib.Path(__file__).resolve().parents[1]).check()
 print("PASS repository registry" if not repository else "FAIL repository registry: " + "; ".join(repository))
 failed += bool(repository)
+cleanup = pathlib.Path(__file__).with_name("vm-tests") / "test_cleanup.py"
+failed += subprocess.run([sys.executable, "-B", str(cleanup)], check=False).returncode != 0
 sys.exit(1 if failed else 0)
