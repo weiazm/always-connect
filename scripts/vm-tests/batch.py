@@ -18,6 +18,7 @@ import tomllib
 import uuid
 
 import regression
+import regression_plan
 
 
 APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
@@ -377,7 +378,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             record(report, "HOST-02", "fail", evidence=[log.name], notes="No matching host network receipts")
             result = 7
             return result
-        ran_normally = result == 0 or (unattended and worker_completed and result == 1)
+        ran_normally = result == 0 or (unattended and worker_completed and result in (1, 3))
         record(report, "HOST-02", "pass" if ran_normally else "fail", evidence=[log.name],
                observed={"exit": result})
         reclaimed = reclaim_stopped_clones(host)
@@ -502,6 +503,7 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     stop = Event()
     boot_report = path.with_suffix(".boots.json")
     boot_lock = Lock()
+    report_lock = Lock()
     boots = {}
 
     def record_boot(name, ssh_ready_seconds):
@@ -519,30 +521,43 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 report["sample_error"] = "Could not sample running VMs"
             stop.wait(10)
 
-    def with_slot(slot, group):
+    use_pool = unattended and data.get("schema") == 2
+    if use_pool:
+        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids])
+    else:
+        smoke = [group for group in groups if group == "smoke"]
+        parallel = [group for group in groups if group not in ("smoke", "service-security")]
+        tail = [group for group in groups if group == "service-security"]
+    candidate = None
+
+    def with_slot(slot, task):
         try:
             with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
+                if use_pool:
+                    return host.run_regression_unit(task, candidate=candidate, record_boot=record_boot, checkpoint=collect)
                 if unattended:
-                    return run_group(group, rows[group], record_boot=record_boot)
-                return run_group(group, rows[group])
+                    return run_group(task, rows[task], record_boot=record_boot)
+                return run_group(task, rows[task])
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             if not unattended:
                 raise
+            task_rows = task.rows if use_pool else rows[task]
             return {"guest_macos": None, "cases": {
-                row["id"]: {"group": group, "priority": row["priority"], "status": "blocked",
+                row["id"]: {"group": row["group"], "priority": row["priority"], "status": "blocked",
                             "notes": f"Guest group could not finish ({type(error).__name__})", "attempts": []}
-                for row in rows[group]
+                for row in task_rows
             }}
 
     def collect(group_report):
-        report["guest_macos"] = group_report["guest_macos"] or report["guest_macos"]
-        report["cases"].update(group_report["cases"])
-        if unattended:
-            with boot_lock:
-                report["guest_boots"] = dict(boots)
-        write_report(path, report)
-        if unattended:
-            regression.checkpoint(host.WORK, regression_state, report)
+        with report_lock:
+            report["guest_macos"] = group_report.get("guest_macos") or report["guest_macos"]
+            report["cases"].update(group_report["cases"])
+            if unattended:
+                with boot_lock:
+                    report["guest_boots"] = dict(boots)
+            write_report(path, report)
+            if unattended:
+                regression.checkpoint(host.WORK, regression_state, report)
 
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
@@ -550,16 +565,30 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
         if case_id:
             collect(with_slot(1, groups[0]))
             return int(report["cases"].get(case_id, {}).get("status") != "pass")
-        if "smoke" in groups:
-            collect(with_slot(1, "smoke"))
+        if use_pool and any(task.isolation != "fresh-base" for task in (*smoke, *parallel, *tail)):
+            try:
+                from candidate_pool import prepare_candidate
+
+                candidate = prepare_candidate(host, record_boot=record_boot)
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                collect({"cases": {
+                    row["id"]: {"group": row["group"], "priority": row["priority"], "status": "blocked",
+                                "notes": f"Could not prepare the signed guest image ({type(error).__name__})",
+                                "attempts": []}
+                    for row in data["case"] if row["id"] in case_ids
+                }})
+                report["run_completed"] = True
+                return 3
+        for task in smoke:
+            collect(with_slot(1, task))
         if not unattended and any(case["status"] != "pass" for case in report["cases"].values()):
             return 1
         if unattended and not regression_state.get("options", {}).get("continue_on_smoke_fail"):
             if any(case["priority"] == "P0" and case["status"] != "pass" for case in report["cases"].values()):
                 report["run_completed"] = True
                 return 1
-        queued = [group for group in groups if group not in ("smoke", "service-security")]
-        report["queued"] = queued[slots:]
+        queued = parallel
+        report["queued"] = [task.name for task in queued[slots:]] if use_pool else queued[slots:]
         with ThreadPoolExecutor(max_workers=slots) as pool:
             pending = {}
             for slot in range(1, slots + 1):
@@ -572,8 +601,8 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                     collect(task.result())
                     if queued:
                         pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
-        if "service-security" in groups:
-            collect(with_slot(1, "service-security"))
+        for task in tail:
+            collect(with_slot(1, task))
         if unattended:
             report["run_completed"] = True
             return int(any(case["status"] != "pass" for case in report["cases"].values()))
