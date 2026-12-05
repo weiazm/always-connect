@@ -23,10 +23,11 @@ DOC_FILES = ("LICENSE", "NOTICE", ".gitignore")
 NOT_DOCS = ("docs/cli-actions.txt",)
 
 # What only the x86_64 job exercises: the C ABI (§79.5), kernel table
-# layouts read by offset (reroute), the bundled binaries, the whole
+# layouts read by offset (reroute), proxy packet translation, the bundled binaries, the whole
 # local-checks run, and CI or release plumbing itself.
 INTEL_PREFIXES = (
     "core/src/ffi", "core/src/reroute", "core/build.rs", "core/Cargo.",
+    "core/src/split_proxy/tun_packet",
     ".github/", "project.yml",
     "scripts/build-local.sh", "scripts/local-checks.sh", "scripts/bundle-",
     "scripts/install-openconnect.sh", "scripts/check-app-bundle.sh",
