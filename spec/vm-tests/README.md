@@ -127,6 +127,10 @@ cargo test --offline --locked --lib the_first_answer_after_a_failure_refreshes_t
 
 DESIGN §94.11 已停止在自定义 DNS 无应答时合成 `SERVFAIL`。DNS-09 若无法观察到缓存失败，应保留这个结果和原判定，不能把普通超时或上游 `NXDOMAIN` 当作同一个复现条件。
 
+### GEO-01 网站清单
+
+在独立克隆里通过回环夹具提供标签、SHA-256 和新清单。CLI 回执提供 `changed`，版本和日期由落盘的版本戳读回。更新前核对目标未命中，更新后用系统 DNS、HTTPS 和 SOCKS5 请求记录确认同一条规则生效。仅此更新组用例启用 `test_dns(guest)`，为来宾断网兜底的外网 HTTPS 探测固定一个已通过证书校验的地址。真实 HTTPS 不通时仍报告阻塞。
+
 ## 五、注入做法（来宾里固定的命令）
 
 在来宾里以 root 执行。开始前先取默认网卡与对应的网络服务名：
