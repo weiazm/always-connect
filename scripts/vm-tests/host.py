@@ -49,9 +49,9 @@ DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02")
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
-ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
@@ -388,7 +388,7 @@ def stage_inputs(reuse_app=False):
         "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
         "extendedKeyUsage = serverAuth\n"
         "subjectAltName = DNS:vm-proxy.example,DNS:vm-hysteria.example,DNS:example.com,"
-        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:vm-egress-other.example\n"
+        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:vm-egress-other.example,IP:127.0.0.1\n"
     )
     command("/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
             "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",
@@ -1809,6 +1809,9 @@ def run_group(group, rows):
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
+    isolated = ISOLATED_CASES | {
+        row["id"] for row in rows if group == "utun" and row["isolation"] == "fresh-clone"
+    }
     deferred = []
 
     def on_clone(guest, output, selected):
@@ -1823,13 +1826,25 @@ def run_group(group, rows):
                                          capture_output=True, timeout=8).stdout.strip()
                 if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_control):
                     raise RuntimeError("Expected a dedicated guest DNS fixture directory")
-            if group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
+            if selected == ["PRX-19"]:
+                cleanup.enter_context(test_dns(guest))
+                trust_fixture_certificate(guest)
+            elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
                 cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
                                                control_dir=dns_control))
                 if group not in ("cli-run", "residue", "sharing-diag"):
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
                     cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in selected))
+            elif group == "utun":
+                needed = {name for row in rows if row["id"] in selected for name in row["requires"]}
+                if "fault_worker" in needed:
+                    provision_fault_worker(guest)
+                cleanup.enter_context(test_dns(guest, product_probe="product_probe" in needed))
+                if "tls_cert" in needed:
+                    trust_fixture_certificate(guest)
+                if "hysteria_vault" in needed:
+                    cleanup.enter_context(hysteria_vault(guest))
             elif selected == ["GEO-01"]:
                 # Keep its guarded preflight and final HTTPS check on the
                 # same certificate-verified address through the guest DNS peer.
@@ -1861,7 +1876,7 @@ def run_group(group, rows):
     for _ in range(2 if group == "smoke" else 2 * len(pending)):
         if not pending:
             break
-        boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in ISOLATED_CASES), len(pending)))
+        boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in isolated), len(pending)))
         selected, queued = pending[:boundary], pending[boundary:]
         try:
             clone_test(lambda guest, output: on_clone(guest, output, selected))
