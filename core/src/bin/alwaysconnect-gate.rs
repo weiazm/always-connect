@@ -24,6 +24,7 @@
 //! in its own network namespace).
 
 use alwaysconnect_core::egress_gate::{DeniedGroup, Gate, GateConfig, GroupId, Out, ProtectedSites, RequestId, SiteGroup, Step, Verdict};
+use alwaysconnect_core::tun::Tun;
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -79,12 +80,6 @@ fn log(msg: &str) {
 
 // ------------------------------------------------------------------ tunnel
 
-trait Tun {
-    fn fd(&self) -> RawFd;
-    fn read<'a>(&self, buf: &'a mut [u8]) -> std::io::Result<&'a [u8]>;
-    fn write(&self, pkt: &[u8]) -> std::io::Result<()>;
-}
-
 fn sys(r: isize) -> std::io::Result<usize> {
     if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(r as usize) }
 }
@@ -95,108 +90,6 @@ fn cloexec(fd: RawFd) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-mod linux_tun {
-    use super::*;
-    pub struct LinuxTun(pub OwnedFd);
-    impl Tun for LinuxTun {
-        fn fd(&self) -> RawFd { self.0.as_raw_fd() }
-        fn read<'a>(&self, buf: &'a mut [u8]) -> std::io::Result<&'a [u8]> {
-            let len = sys(unsafe { libc::read(self.fd(), buf.as_mut_ptr().cast(), buf.len()) })?;
-            Ok(&buf[..len])
-        }
-        fn write(&self, pkt: &[u8]) -> std::io::Result<()> {
-            sys(unsafe { libc::write(self.fd(), pkt.as_ptr().cast(), pkt.len()) }).map(|_| ())
-        }
-    }
-    /// Create `name` (IFF_TUN|IFF_NO_PI), optionally move it into a network
-    /// namespace, and give it the tunnel address and a default route there.
-    pub fn open(name: &str, netns: Option<&str>, addr: &str, mtu: &str) -> std::io::Result<LinuxTun> {
-        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut ifr = [0u8; 40];
-        ifr[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
-        let flags = (libc::IFF_TUN | libc::IFF_NO_PI) as i16;
-        ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
-        if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF as _, ifr.as_mut_ptr()) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let ip = |args: &[&str]| -> std::io::Result<()> {
-            let st = std::process::Command::new("ip").args(args).status()?;
-            if st.success() { Ok(()) } else { Err(std::io::Error::other(format!("ip {args:?} failed"))) }
-        };
-        let mut pre: Vec<&str> = Vec::new();
-        if let Some(ns) = netns {
-            ip(&["link", "set", name, "netns", ns])?;
-            pre = vec!["-n", ns];
-        }
-        let cidr = format!("{addr}/32");
-        let run = |rest: &[&str]| -> std::io::Result<()> { ip(&[pre.as_slice(), rest].concat()) };
-        run(&["addr", "add", &cidr, "dev", name])?;
-        run(&["link", "set", name, "mtu", mtu, "up"])?;
-        run(&["route", "replace", "default", "dev", name])?;
-        Ok(LinuxTun(fd))
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod utun {
-    use super::*;
-    /// A utun with the 4-byte protocol family prefix macOS uses.
-    pub struct Utun { pub fd: OwnedFd, pub name: String }
-    impl Tun for Utun {
-        fn fd(&self) -> RawFd { self.fd.as_raw_fd() }
-        fn read<'a>(&self, buf: &'a mut [u8]) -> std::io::Result<&'a [u8]> {
-            // The utun control socket supports nonblocking reads per call.
-            // Keep its writes blocking and drain queued packets without a
-            // separate readiness syscall for each packet.
-            let len = sys(unsafe {
-                libc::recv(self.fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
-            })?;
-            Ok(buf.get(4..len).unwrap_or_default())
-        }
-        fn write(&self, pkt: &[u8]) -> std::io::Result<()> {
-            let af: u32 = if pkt.first().map(|b| b >> 4) == Some(6) { libc::AF_INET6 as u32 } else { libc::AF_INET as u32 };
-            let family = af.to_be_bytes();
-            let slices = [
-                libc::iovec { iov_base: family.as_ptr().cast_mut().cast(), iov_len: family.len() },
-                libc::iovec { iov_base: pkt.as_ptr().cast_mut().cast(), iov_len: pkt.len() },
-            ];
-            sys(unsafe { libc::writev(self.fd(), slices.as_ptr(), 2) }).map(|_| ())
-        }
-    }
-    pub fn open() -> std::io::Result<Utun> {
-        unsafe {
-            let fd = libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL);
-            if fd < 0 { return Err(std::io::Error::last_os_error()); }
-            let fd = OwnedFd::from_raw_fd(fd);
-            cloexec(fd.as_raw_fd())?;
-            let mut info: libc::ctl_info = std::mem::zeroed();
-            for (i, b) in b"com.apple.net.utun_control".iter().enumerate() { info.ctl_name[i] = *b as libc::c_char; }
-            if libc::ioctl(fd.as_raw_fd(), libc::CTLIOCGINFO, &mut info) < 0 { return Err(std::io::Error::last_os_error()); }
-            let mut addr: libc::sockaddr_ctl = std::mem::zeroed();
-            addr.sc_len = std::mem::size_of::<libc::sockaddr_ctl>() as u8;
-            addr.sc_family = libc::AF_SYSTEM as u8;
-            addr.ss_sysaddr = libc::AF_SYS_CONTROL as u16;
-            addr.sc_id = info.ctl_id;
-            addr.sc_unit = 0;
-            if libc::connect(fd.as_raw_fd(), (&addr as *const libc::sockaddr_ctl).cast(), addr.sc_len as libc::socklen_t) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let mut name = [0u8; 32];
-            let mut len = name.len() as libc::socklen_t;
-            if libc::getsockopt(fd.as_raw_fd(), libc::SYSPROTO_CONTROL, libc::UTUN_OPT_IFNAME, name.as_mut_ptr().cast(), &mut len) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let name = String::from_utf8_lossy(&name[..len.saturating_sub(1) as usize]).into_owned();
-            Ok(Utun { fd, name })
-        }
-    }
 }
 
 /// Run the existing vpnc-script for the interface the gate created, so
@@ -224,7 +117,7 @@ fn open_tun() -> std::io::Result<(Box<dyn Tun>, String)> {
             let mut parts = rest.split(':');
             let name = parts.next().unwrap_or("acgate0").to_string();
             let netns = parts.find_map(|p| p.strip_prefix("netns=")).map(str::to_string);
-            let t = linux_tun::open(&name, netns.as_deref(), &addr, &mtu)?;
+            let t = alwaysconnect_core::tun::linux::open_default(&name, netns.as_deref(), &addr, &mtu)?;
             return Ok((Box::new(t), name));
         }
         #[cfg(not(target_os = "linux"))]
@@ -236,8 +129,8 @@ fn open_tun() -> std::io::Result<(Box<dyn Tun>, String)> {
     #[cfg(target_os = "macos")]
     {
         let _ = (addr, mtu);
-        let t = utun::open()?;
-        let name = t.name.clone();
+        let t = alwaysconnect_core::tun::darwin::open()?;
+        let name = t.name().to_owned();
         if !vpnc_script("connect", &name) {
             let _ = vpnc_script("disconnect", &name);
             return Err(std::io::Error::other("vpnc-script connect failed"));
@@ -533,26 +426,12 @@ mod tests {
     use std::cell::RefCell;
     use std::os::unix::net::UnixDatagram;
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn utun_read_drains_one_packet_and_returns_when_empty() {
-        let (sender, receiver) = UnixDatagram::pair().unwrap();
-        receiver.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let tun = utun::Utun { fd: receiver.into(), name: "test".into() };
-        let mut buf = [0; 32];
-        let packet = [0, 0, 0, 2, 0x45, 0, 0, 20];
-        sender.send(&packet).unwrap();
-        assert_eq!(tun.read(&mut buf).unwrap(), &packet[4..]);
-        assert_eq!(tun.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(unsafe { libc::fcntl(tun.fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0);
-    }
-
     #[derive(Default)]
     struct TestTun(RefCell<Vec<Vec<u8>>>);
 
     impl Tun for TestTun {
         fn fd(&self) -> RawFd { unreachable!() }
-        fn read<'a>(&self, _: &'a mut [u8]) -> std::io::Result<&'a [u8]> { unreachable!() }
+        fn read<'a>(&self, _: &'a mut [u8]) -> std::io::Result<&'a mut [u8]> { unreachable!() }
         fn write(&self, packet: &[u8]) -> std::io::Result<()> {
             self.0.borrow_mut().push(packet.to_vec());
             Ok(())

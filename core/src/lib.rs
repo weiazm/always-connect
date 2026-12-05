@@ -47,6 +47,7 @@ pub mod split_policy;
 pub mod split_proxy;
 pub mod state_machine;
 pub mod traffic;
+pub mod tun;
 pub mod geodata;
 pub mod geosite;
 pub mod update_check;
