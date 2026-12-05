@@ -288,7 +288,7 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     }
     // A running proxy-only session owns this route and redirect now.
     if proxy_only_active { return; }
-    let proxied = direct_routes::undo_at_start(&support.join(PROXY_ROUTES), boot, test_active);
+    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
     if proxied != "none" {
         network_guard::log(&format!("proxy route on release: {proxied}"));
     }

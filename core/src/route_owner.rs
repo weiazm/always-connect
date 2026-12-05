@@ -13,6 +13,8 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) mod proxy;
+
 pub(crate) const LEDGER: &str = "route-ledger";
 const TUNNEL_ROW: &str = "tunnel ";
 

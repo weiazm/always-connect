@@ -129,7 +129,15 @@ impl<'a> Table<'a> {
     }
 
     pub(crate) fn host_signature(&self, host: Ipv4Addr) -> Option<Option<DefaultRoute<'a>>> {
-        let entry = self.entries.get(&(host, 32));
+        self.exact((host, 32))
+    }
+
+    pub(crate) fn exact_route(&self, destination: &str) -> Option<Option<DefaultRoute<'a>>> {
+        self.exact(prefix(destination)?)
+    }
+
+    fn exact(&self, destination: Prefix) -> Option<Option<DefaultRoute<'a>>> {
+        let entry = self.entries.get(&destination);
         if entry.is_some_and(|entry| entry.ambiguous) { return None; }
         Some(entry.and_then(|entry| entry.unscoped).map(Into::into))
     }

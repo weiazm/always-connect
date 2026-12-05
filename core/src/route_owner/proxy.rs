@@ -1,0 +1,590 @@
+//! IPv4 routes for the split proxy. Forwarding routes belong to the
+//! interface, while the covering reject routes survive a helper crash.
+
+use super::{interface_index, invalid, lock, read, recorded_boot, Kernel, System, Tunnel};
+use crate::direct_routes::{
+    self,
+    table::{DefaultRoute, Table},
+};
+use crate::dns_forwarder::{cidr_range, ipv4, subtract_networks, SplitRules};
+use crate::split_proxy::FAKE_NETWORK;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+pub(crate) const LOCAL: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 249);
+pub(crate) const PEER: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 250);
+pub(crate) const PROBE: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 254);
+const VERSION: &str = "proxy-routes-v2";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Prefix {
+    start: u32,
+    end: u32,
+}
+
+impl Prefix {
+    fn read(text: &str) -> Option<Self> {
+        let (start, end) = if text.contains('/') {
+            let (start, end) = cidr_range(text)?;
+            if start == 0 && end == u32::MAX {
+                return None;
+            }
+            (start, end)
+        } else {
+            let address = ipv4(text)?;
+            (address, address)
+        };
+        Some(Self { start, end })
+    }
+
+    fn contains(self, other: Self) -> bool {
+        self.start <= other.start && self.end >= other.end
+    }
+
+    fn width(self) -> u32 {
+        self.end - self.start
+    }
+
+    fn cidr(self) -> String {
+        format!(
+            "{}/{}",
+            Ipv4Addr::from(self.start),
+            self.width().leading_zeros()
+        )
+    }
+
+    fn route_args(self) -> (&'static str, String) {
+        if self.start == self.end {
+            ("-host", Ipv4Addr::from(self.start).to_string())
+        } else {
+            ("-net", self.cidr())
+        }
+    }
+
+    fn halves(self) -> Option<[Self; 2]> {
+        if self.start == self.end {
+            return None;
+        }
+        let middle = self.start + self.width() / 2;
+        Some([
+            Self {
+                start: self.start,
+                end: middle,
+            },
+            Self {
+                start: middle + 1,
+                end: self.end,
+            },
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Via {
+    Reject,
+    Tunnel,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan(BTreeMap<Prefix, Via>);
+
+impl Plan {
+    pub(crate) fn new(
+        proxied: &[String],
+        direct: &[String],
+        attached: &[(u32, u32)],
+        endpoints: &[Ipv4Addr],
+    ) -> Self {
+        let fake = Prefix::read(FAKE_NETWORK).expect("valid fake-address pool");
+        let direct: Vec<_> = direct
+            .iter()
+            .filter_map(|entry| Prefix::read(entry))
+            .collect();
+        let mut resolved = Vec::new();
+
+        for proxy in proxied.iter().filter_map(|entry| Prefix::read(entry)) {
+            let mut cut: Vec<_> = direct
+                .iter()
+                .filter(|route| proxy.contains(**route) && **route != proxy)
+                .map(|route| format!("ipcidr:{}", route.cidr()))
+                .collect();
+            for &(start, end) in attached {
+                let lan = Prefix { start, end };
+                if lan.contains(proxy) || proxy.contains(lan) {
+                    cut.push(format!("ipcidr:{}", lan.cidr()));
+                }
+            }
+            cut.extend(endpoints.iter().map(|ip| format!("ipcidr:{ip}/32")));
+            cut.push(format!("ipcidr:{FAKE_NETWORK}"));
+            let pieces = subtract_networks(
+                std::iter::once(proxy.cidr().as_str()),
+                &SplitRules::new(&cut),
+            );
+            resolved.extend(pieces.iter().filter_map(|entry| Prefix::read(entry)));
+        }
+
+        // Prefixes are disjoint or nested. Keep the largest at each start.
+        // Do not merge siblings: that could steal a less-specific direct route.
+        resolved.sort_unstable_by_key(|prefix| (prefix.start, std::cmp::Reverse(prefix.end)));
+        let mut routes = BTreeMap::from([(fake, Via::Tunnel)]);
+        let mut covered: Option<Prefix> = None;
+        for prefix in resolved {
+            if covered.is_some_and(|prior| prior.contains(prefix)) {
+                continue;
+            }
+            covered = Some(prefix);
+            if let Some(halves) = prefix.halves() {
+                routes.insert(prefix, Via::Reject);
+                routes.extend(halves.into_iter().map(|half| (half, Via::Tunnel)));
+            } else {
+                routes.insert(prefix, Via::Tunnel);
+            }
+        }
+        Self(routes)
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Target {
+    Reject,
+    Tunnel { name: String, index: u32 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Owned {
+    prefix: Prefix,
+    target: Target,
+}
+
+impl Owned {
+    fn render(&self) -> String {
+        let prefix = self.prefix.cidr();
+        match &self.target {
+            Target::Reject => format!("reject {prefix}\n"),
+            Target::Tunnel { name, index } => format!("tun {prefix} {name} {index}\n"),
+        }
+    }
+
+    fn parse(line: &str) -> io::Result<Self> {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let (prefix, target) = match fields.as_slice() {
+            ["reject", prefix] => (*prefix, Target::Reject),
+            ["tun", prefix, name, index] if super::is_tunnel(name) => (
+                *prefix,
+                Target::Tunnel {
+                    name: (*name).into(),
+                    index: index
+                        .parse()
+                        .ok()
+                        .filter(|index| *index > 0)
+                        .ok_or_else(invalid)?,
+                },
+            ),
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            prefix: Prefix::read(prefix).ok_or_else(invalid)?,
+            target,
+        })
+    }
+
+    fn matches(&self, row: DefaultRoute<'_>) -> bool {
+        // The two protocol flags identify entries installed by this ledger,
+        // including an add interrupted before the final readback.
+        if !['U', 'S', '1', '2']
+            .iter()
+            .all(|flag| row.flags.contains(*flag))
+            || row.flags.contains(['G', 'B', 'D'])
+        {
+            return false;
+        }
+        match &self.target {
+            Target::Reject => row.interface == "lo0" && row.flags.contains('R'),
+            Target::Tunnel { name, index } => {
+                row.interface == name
+                    && !row.flags.contains('R')
+                    && (row.gateway == format!("link#{index}") || row.gateway.parse() == Ok(LOCAL))
+            }
+        }
+    }
+
+    fn write_route(&self, kernel: &impl Kernel, action: &str) {
+        let (kind, destination) = self.prefix.route_args();
+        let mut args = vec!["-n", action, kind, &destination];
+        if action != "delete" {
+            match &self.target {
+                Target::Reject => args.extend(["-interface", "127.0.0.1", "-reject"]),
+                Target::Tunnel { name, .. } => args.extend(["-interface", name]),
+            }
+            args.extend(["-proto1", "-proto2"]);
+        }
+        // route(8) can report errors with status zero. Read back the table.
+        kernel.route(&args);
+    }
+}
+
+fn load(text: &str, boot: &str) -> io::Result<BTreeSet<Owned>> {
+    if text.is_empty() || recorded_boot(text) != Some(boot) {
+        return Ok(BTreeSet::new());
+    }
+    let mut lines = text.lines().skip(1);
+    if lines.next() != Some(VERSION) {
+        return Err(invalid());
+    }
+    lines.map(Owned::parse).collect()
+}
+
+fn save(journal: &Path, boot: &str, rows: &BTreeSet<Owned>) -> io::Result<()> {
+    if rows.is_empty() {
+        return match std::fs::remove_file(journal) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    let mut text = format!("boot {boot}\n{VERSION}\n");
+    for row in rows {
+        text.push_str(&row.render());
+    }
+    direct_routes::atomic_journal(journal, &text)
+}
+
+fn reconcile(
+    journal: &Path,
+    boot: &str,
+    wanted: BTreeSet<Owned>,
+    kernel: &impl Kernel,
+) -> io::Result<()> {
+    let _lock = lock(journal.parent().ok_or_else(invalid)?)?;
+    let mut known = load(&read(journal)?, boot)?;
+    for park in [true, false] {
+        let text = kernel.table().ok_or_else(invalid)?;
+        let current = Table::parse(&text).ok_or_else(invalid)?;
+        let mut writes = Vec::new();
+        for record in wanted
+            .iter()
+            .filter(|row| (row.target == Target::Reject) == park)
+        {
+            let route = current
+                .exact_route(&record.prefix.cidr())
+                .ok_or_else(invalid)?;
+            match route {
+                Some(row) if record.matches(row) && known.contains(record) => (),
+                Some(row)
+                    if known
+                        .iter()
+                        .any(|prior| prior.prefix == record.prefix && prior.matches(row)) =>
+                {
+                    writes.push((record, "change"))
+                }
+                Some(_) => return Err(invalid()),
+                None => writes.push((record, "add")),
+            }
+        }
+        if writes.is_empty() {
+            continue;
+        }
+        known.extend(writes.iter().map(|(record, _)| (*record).clone()));
+        save(journal, boot, &known)?;
+        for (record, verb) in &writes {
+            record.write_route(kernel, verb);
+        }
+        let text = kernel.table().ok_or_else(invalid)?;
+        let confirmed = Table::parse(&text).ok_or_else(invalid)?;
+        for (record, _) in writes {
+            if !confirmed
+                .exact_route(&record.prefix.cidr())
+                .flatten()
+                .is_some_and(|route| record.matches(route))
+            {
+                return Err(invalid());
+            }
+        }
+    }
+
+    // Remove forwarding routes before removing their covering rejection.
+    let mut stale: Vec<_> = known.difference(&wanted).collect();
+    stale.sort_unstable_by_key(|row| row.target == Target::Reject);
+    if !stale.is_empty() {
+        let text = kernel.table().ok_or_else(invalid)?;
+        let current = Table::parse(&text).ok_or_else(invalid)?;
+        for record in &stale {
+            let row = current
+                .exact_route(&record.prefix.cidr())
+                .ok_or_else(invalid)?;
+            if !row.is_some_and(|row| record.matches(row)) {
+                continue;
+            }
+            if let Target::Tunnel { name, index } = &record.target {
+                match kernel.identities(&Tunnel {
+                    name: name.clone(),
+                    index: *index,
+                    address: LOCAL,
+                }) {
+                    super::Identity::Matches => (),
+                    super::Identity::Gone => continue,
+                    super::Identity::Unknown => return Err(invalid()),
+                }
+            }
+            record.write_route(kernel, "delete");
+        }
+        let text = kernel.table().ok_or_else(invalid)?;
+        let after = Table::parse(&text).ok_or_else(invalid)?;
+        for record in stale {
+            if after
+                .exact_route(&record.prefix.cidr())
+                .ok_or_else(invalid)?
+                .is_some_and(|route| record.matches(route))
+            {
+                return Err(invalid());
+            }
+        }
+        known = wanted;
+        save(journal, boot, &known)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::Result<()> {
+    let index = interface_index(name)
+        .filter(|_| super::is_tunnel(name))
+        .ok_or_else(invalid)?;
+    let kernel = System;
+    let tunnel = Tunnel {
+        name: name.to_owned(),
+        index,
+        address: LOCAL,
+    };
+    if kernel.identities(&tunnel) != super::Identity::Matches {
+        return Err(invalid());
+    }
+    let wanted = plan
+        .0
+        .iter()
+        .map(|(prefix, via)| Owned {
+            prefix: *prefix,
+            target: match via {
+                Via::Reject => Target::Reject,
+                Via::Tunnel => Target::Tunnel {
+                    name: name.into(),
+                    index,
+                },
+            },
+        })
+        .collect();
+    reconcile(journal, boot, wanted, &kernel)
+}
+
+pub(crate) fn restore(journal: &Path, boot: Option<&str>, no_routes: bool) -> String {
+    let Ok(text) = read(journal) else {
+        return "unconfirmed".into();
+    };
+    if text.is_empty() {
+        return "none".into();
+    }
+    if text.lines().nth(1) != Some(VERSION) {
+        return direct_routes::undo_at_start(journal, boot, no_routes);
+    }
+    let Some(boot) = boot.filter(|value| recorded_boot(&text) == Some(*value) && !no_routes) else {
+        return if std::fs::remove_file(journal).is_ok() {
+            "dropped"
+        } else {
+            "unconfirmed"
+        }
+        .into();
+    };
+    if reconcile(journal, boot, BTreeSet::new(), &System).is_ok() {
+        "removed proxy routes"
+    } else {
+        "unconfirmed"
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(proxied: &[&str], direct: &[&str], lan: &[&str], endpoints: &[&str]) -> Plan {
+        Plan::new(
+            &proxied
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect::<Vec<_>>(),
+            &direct
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect::<Vec<_>>(),
+            &lan.iter()
+                .map(|entry| cidr_range(entry).unwrap())
+                .collect::<Vec<_>>(),
+            &endpoints
+                .iter()
+                .map(|ip| ip.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn path(plan: &Plan, address: &str, tunnel_alive: bool) -> Option<Via> {
+        let address = Prefix::read(address).unwrap();
+        plan.0
+            .iter()
+            .filter(|(prefix, via)| {
+                prefix.contains(address) && (tunnel_alive || **via == Via::Reject)
+            })
+            .min_by_key(|(prefix, _)| prefix.width())
+            .map(|(_, via)| *via)
+    }
+
+    #[test]
+    fn proxy_tie_wins_and_longer_direct_prefix_is_preserved() {
+        let plan = plan(
+            &["203.0.113.254/24"],
+            &["203.0.113.0/24", "203.0.113.128/25"],
+            &[],
+            &[],
+        );
+        for alive in [false, true] {
+            assert_eq!(path(&plan, "203.0.113.129", alive), None);
+            assert_eq!(
+                path(&plan, "203.0.113.64", alive),
+                Some(if alive { Via::Tunnel } else { Via::Reject })
+            );
+        }
+        assert!(!plan
+            .0
+            .contains_key(&Prefix::read("203.0.113.128/25").unwrap()));
+    }
+
+    #[test]
+    fn nested_proxy_reclaims_a_direct_prefix_but_not_the_attached_network() {
+        let plan = plan(
+            &["203.0.113.0/24", "203.0.113.192/26"],
+            &["203.0.113.128/25"],
+            &["203.0.113.192/27"],
+            &["203.0.113.254"],
+        );
+        for alive in [false, true] {
+            for address in ["203.0.113.129", "203.0.113.200", "203.0.113.254"] {
+                assert_eq!(path(&plan, address, alive), None, "{address}");
+            }
+        }
+        assert_eq!(path(&plan, "203.0.113.230", true), Some(Via::Tunnel));
+        assert_eq!(path(&plan, "203.0.113.230", false), Some(Via::Reject));
+    }
+
+    #[test]
+    fn one_bit_networks_keep_real_default_untouched_and_hosts_have_no_parking() {
+        let plan = plan(&["0.0.0.0/1", "198.51.100.42/32"], &[], &[], &[]);
+        assert_eq!(path(&plan, "100.64.0.1", true), Some(Via::Tunnel));
+        assert_eq!(path(&plan, "100.64.0.1", false), Some(Via::Reject));
+        assert_eq!(path(&plan, "192.0.2.1", true), None);
+        assert_eq!(path(&plan, "198.51.100.42", true), Some(Via::Tunnel));
+        assert_eq!(path(&plan, "198.51.100.42", false), None);
+        assert_eq!(path(&plan, "198.19.128.1", false), None);
+    }
+
+    #[test]
+    fn typed_journal_checks_boot_and_route_ownership() {
+        let text =
+            "boot current\nproxy-routes-v2\nreject 203.0.113.0/25\ntun 203.0.113.0/26 utun7 42\n";
+        assert!(load(text, "previous").unwrap().is_empty());
+        let records = load(text, "current").unwrap();
+        let parked = records
+            .iter()
+            .find(|row| row.target == Target::Reject)
+            .unwrap();
+        let forwarded = records
+            .iter()
+            .find(|row| row.target != Target::Reject)
+            .unwrap();
+        assert!(parked.matches(DefaultRoute {
+            gateway: "127.0.0.1",
+            interface: "lo0",
+            flags: "URS12"
+        }));
+        assert!(!parked.matches(DefaultRoute {
+            gateway: "127.0.0.1",
+            interface: "lo0",
+            flags: "URS"
+        }));
+        assert!(forwarded.matches(DefaultRoute {
+            gateway: "link#42",
+            interface: "utun7",
+            flags: "US12"
+        }));
+        assert!(!forwarded.matches(DefaultRoute {
+            gateway: "link#43",
+            interface: "utun7",
+            flags: "US12"
+        }));
+        assert!(load(&text.replace("utun7", "en0"), "current").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs root on an isolated macOS CI runner"]
+    fn runner_proxy_routes_survive_interface_loss_as_rejects() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("proxy-routes");
+        // Hard failure still removes only the routes tagged by this test.
+        struct Retire<'a>(&'a Path);
+        impl Drop for Retire<'_> {
+            fn drop(&mut self) {
+                restore(self.0, Some("ci"), false);
+            }
+        }
+        let _retire = Retire(&journal);
+        let tun = crate::tun::darwin::open().unwrap();
+        tun.configure_ipv4(LOCAL, PEER, 1500).unwrap();
+        let plan = plan(&["203.0.113.0/24", "192.0.2.2/32"], &[], &[], &[]);
+        sync(&journal, "ci", tun.name(), &plan).unwrap();
+        let initial = System.table().unwrap();
+        let table = Table::parse(&initial).unwrap();
+        let destination = "203.0.113.8".parse().unwrap();
+        assert_eq!(
+            table.effective(destination).flatten().unwrap().interface,
+            tun.name()
+        );
+        let host = "192.0.2.2".parse().unwrap();
+        assert_eq!(
+            table.effective(host).flatten().unwrap().interface,
+            tun.name()
+        );
+        drop(tun);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let after = System.table().unwrap();
+            let table = Table::parse(&after).unwrap();
+            if table.exact_route("203.0.113.0/25") == Some(None)
+                && table.exact_route("192.0.2.2/32") == Some(None)
+            {
+                assert!(table
+                    .exact_route("203.0.113.0/24")
+                    .flatten()
+                    .unwrap()
+                    .flags
+                    .contains('R'));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "utun routes did not retire after close"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(restore(&journal, Some("ci"), false), "removed proxy routes");
+        let clean = System.table().unwrap();
+        assert_eq!(
+            Table::parse(&clean).unwrap().exact_route("203.0.113.0/24"),
+            Some(None)
+        );
+    }
+}

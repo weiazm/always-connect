@@ -125,7 +125,13 @@ fn acknowledged(args: &[&str], success: bool, stdout: &[u8], stderr: &[u8]) -> b
         ["-n", verb @ "change", "default", rest @ ..] => (*verb, "net", "default", rest),
         _ => return false,
     };
-    let gateway = match tail { [] => String::new(), [via] | ["-interface", via] => format!(": gateway {via}"), _ => return false };
+    let gateway = match tail {
+        [] => String::new(),
+        [via] => format!(": gateway {via}"),
+        ["-interface", via, flags @ ..] if flags.iter().all(|flag| matches!(*flag, "-reject" | "-proto1" | "-proto2")) =>
+            format!(": gateway {via}"),
+        _ => return false,
+    };
     let expected = format!("{verb} {kind} {dest}{gateway}\n");
     if stdout == expected.as_bytes() { return true; }
     // Darwin may terminate its IPv4 argv at the slash while building the

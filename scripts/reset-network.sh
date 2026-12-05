@@ -76,7 +76,7 @@ direct_route_table() { /usr/sbin/netstat -rn -f inet; }
 # 0 = matching owned signature; 1 = absent/foreign; 2 = unknown.
 direct_route_owner() {
     table=$(direct_route_table 2>/dev/null) || return 2
-    printf '%s\n' "$table" | /usr/bin/awk -v entry="$1" -v gateway="$2" -v interface="${3:-}" '
+    printf '%s\n' "$table" | /usr/bin/awk -v entry="$1" -v gateway="$2" -v interface="${3:-}" -v mode="${4:-}" '
       function network(v, a,o,n,b,i,ip,size,lo) {
         if(v=="default") return ""
         n=split(v,a,"/");i=split(a[1],o,".");if(n>2 || i>4)return "";b=n==2?a[2]:i*8
@@ -91,7 +91,15 @@ direct_route_owner() {
       header && NF {
         if(NF<4){bad=1;next} if($1=="default")next
         range=network($1);if(range==""){bad=1;next}
-        if(index($3,"I")==0 && range==wanted){count++;same=($2==gateway && (interface=="" ? index($3,"U") : $4==interface) && index($3,"G") && index($3,"S") && $3 !~ /[DBR]/)}
+        if(index($3,"I")==0 && range==wanted){
+          count++
+          if(mode=="") same=($2==gateway && (interface=="" ? index($3,"U") : $4==interface) && index($3,"G") && index($3,"S") && $3 !~ /[DBR]/)
+          else {
+            marked=(index($3,"U") && index($3,"S") && index($3,"1") && index($3,"2") && $3 !~ /[GBD]/ && $4==interface)
+            if(mode=="reject") same=marked && index($3,"R")
+            else if(mode=="tun") same=marked && !index($3,"R") && ($2=="link#"gateway || $2=="198.19.255.249")
+          }
+        }
       }
       END {if(!header || bad || wanted=="" || count>1)exit 2; if(count==1 && same)exit 0;exit 1}'
 }
@@ -162,6 +170,52 @@ scope_interface_identity() {
         END { if(index_value && address) print index_value " " address }')
     [ -n "$identity" ] || return 2
     printf '%s\n' "$identity"
+}
+
+retire_proxy_routes() {
+    local journal=$1 current_boot=$2 header version row mode net interface index_value extra identity owner route_kind
+    [ -f "$journal" ] || return 0
+    [ -n "$current_boot" ] || return 1
+    {
+        IFS= read -r header || return 1
+        IFS= read -r version || version=""
+    } < "$journal"
+    if [ "$version" != proxy-routes-v2 ]; then
+        collect_direct_addresses
+        retire_direct_routes "$journal" "$current_boot" "$own_known" "$own_addresses"
+        return $?
+    fi
+    [ "$header" = "boot $current_boot" ] || { run /bin/rm -f "$journal"; return $?; }
+    /usr/bin/awk 'NR > 2 && !($1=="tun" && NF==4) && !($1=="reject" && NF==2) { exit 1 }' "$journal" || return 1
+    # Retain the journal on any failure. Only a tagged, matching route may
+    # be retried, including a crash between its addition and confirmation.
+    for mode in tun reject; do
+        while read -r row net interface index_value extra; do
+            [ "$row" = "$mode" ] || continue
+            [ -z "$extra" ] || return 1
+            if native_route_entry "$net" 1 ''; then return 1; elif [ "$?" != 1 ]; then return 1; fi
+            if [ "$mode" = tun ]; then
+                [[ "$interface" =~ ^utun[0-9]+$ && "$index_value" =~ ^[1-9][0-9]*$ ]] || return 1
+                if identity=$(scope_interface_identity "$interface"); then owner=0; else owner=$?; fi
+                [ "$owner" != 2 ] || return 1
+                [ "$identity" = "$index_value 198.19.255.249" ] || continue
+            else
+                [ -z "$interface$index_value" ] || return 1
+                interface=lo0
+            fi
+            if direct_route_owner "$net" "$index_value" "$interface" "$mode"; then owner=0; else owner=$?; fi
+            [ "$owner" != 2 ] || return 1
+            [ "$owner" = 0 ] || continue
+            route_kind=-net
+            case "$net" in */32) route_kind=-host; net=${net%/32};; esac
+            run /sbin/route -n delete "$route_kind" "$net" || return 1
+            if [ "$DRY" = 0 ]; then
+                if direct_route_owner "$net" "$index_value" "$interface" "$mode"; then return 1
+                elif [ "$?" != 1 ]; then return 1; fi
+            fi
+        done < "$journal"
+    done
+    run /bin/rm -f "$journal"
 }
 restore_scoped_routes_from_journal() {
     [ -f "$1" ] || return 0
@@ -354,14 +408,10 @@ if [ "$USE_FALLBACK" = 1 ]; then
 fi
 TOKEN=$(plutil -extract token raw -o - "$SUPPORT/guard.json" 2>/dev/null || true)
 PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
-# The proxied range's loopback route, from its own journal (§69).
+# The split proxy has its own journal (§95). Legacy loopback rows are
+# still retired during the migration.
 if [ -f "$SUPPORT/proxy-routes" ]; then
-    own_known=0; own_addresses=""
-    if interface_output=$(/sbin/ifconfig -a 2>/dev/null); then
-        own_known=1
-        own_addresses=$(printf '%s\n' "$interface_output" | /usr/bin/awk '/inet / { print $2 }')
-    fi
-    retire_direct_routes "$SUPPORT/proxy-routes" "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)" "$own_known" "$own_addresses" || PROXY_PENDING=1
+    retire_proxy_routes "$SUPPORT/proxy-routes" "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)" || PROXY_PENDING=1
 fi
 for f in guard.json pf-state.json route-state manual-disconnect direct-routes proxy-routes proxy-pf-token egress.sock; do
     if [ "$f" = route-state ] && [ "$SCOPED_PENDING" = 1 ]; then
