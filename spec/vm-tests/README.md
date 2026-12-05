@@ -143,6 +143,8 @@ python3 scripts/vm-tests/host.py regress --rerun-failed --slots 2 --background
 
 `.local-build/virtualization/regression.json` 是当前进度与续跑状态，`regression.md` 是同一份结果的摘要。每组完成后刷新两份文件。后台启动会输出监管进程 PID，启动、签名与运行错误写入 `regression-supervisor.log`。省略 `--background` 可以等待运行和退出码。需要中止时，向监管进程发 SIGTERM，等报告记录清理结果后再续跑。
 
+同组可共享状态的用例连续运行，只有需要隔离、失败后复跑或来宾失去可靠控制时才换克隆。摘要累计本次回归及续跑的 Tart 启动次数，包含未能启动到 SSH 就绪的尝试。平均值为启动 Tart 到 SSH 就绪的时长，只使用测完这一段的尝试。
+
 `--resume` 在同一签名候选上接着跑未完成的组，保留已经落盘的用例结论。`--rerun-failed` 从上一次记录选择失败、波动、环境阻塞和注入失败的入口。修复后可以在新提交上重跑，报告按用例注明实际验证的提交。缺入口和真机项仍需另做验收，发版前仍核对完整用例与宿主机中断演练。
 
 ## 五、注入做法（来宾里固定的命令）

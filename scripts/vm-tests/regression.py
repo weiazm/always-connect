@@ -88,6 +88,8 @@ def begin(work, sha, candidate, data, slots, mode):
     if case_ids:
         state.update(sha=sha, candidate=candidate, slots=slots, phase="running", exit_code=None,
                      selected_case_ids=selected, completed_case_ids=completed, vm_counts=[], queued=[])
+        if mode != "resume":
+            state["guest_boots"] = {}
         state.pop("guest_macos", None)
         state.pop("sample_error", None)
     else:
@@ -169,6 +171,8 @@ def _apply_report(state, report):
     for key in WORKER_PROGRESS:
         if key in report:
             state[key] = deepcopy(report[key])
+    if "guest_boots" in report:
+        state.setdefault("guest_boots", {}).update(report["guest_boots"])
 
 
 def _pending(state):
@@ -182,6 +186,8 @@ def _summarize(state):
     counts = Counter(row["status"] for row in rows.values()
                      if (row["sha"], row["candidate"]) == (request["sha"], request["candidate"]))
     samples = state["vm_counts"]
+    boots = state.get("guest_boots", {})
+    durations = [seconds for seconds in boots.values() if seconds is not None]
     return {
         "selected": len(state["selected_case_ids"]), "completed": len(state["completed_case_ids"]),
         "pending_case_ids": _pending(state),
@@ -191,6 +197,8 @@ def _summarize(state):
         "slots": {"capacity": state["slots"], "last_vm_count": samples[-1]["count"] if samples else None,
                   "peak_vm_count": max((sample["count"] for sample in samples), default=None),
                   "queued_groups": state["queued"]},
+        "boots": {"started": len(boots), "ssh_ready": len(durations),
+                  "average_ssh_ready_seconds": round(sum(durations) / len(durations), 2) if durations else None},
     }
 
 
@@ -198,6 +206,7 @@ def _markdown(state):
     summary = state["summary"]
     request = state["last_request"]
     slots = summary["slots"]
+    boots = summary["boots"]
     rows = state["cases"]
     counts = summary["same_candidate_counts"]
     phases = {"running": "运行中", "finished": "已收尾", "incomplete": "未完成", "no-op": "无待跑用例"}
@@ -217,6 +226,10 @@ def _markdown(state):
     ]
     if request["no_op_reason"]:
         lines.append("本次未启动来宾。")
+    if boots["started"]:
+        lines.append(f"Tart 共启动 {boots['started']} 次，{boots['ssh_ready']} 次到达 SSH 就绪。")
+        if boots["average_ssh_ready_seconds"] is not None:
+            lines.append(f"从启动到 SSH 就绪平均 {boots['average_ssh_ready_seconds']:.2f} 秒。")
     if slots["queued_groups"]:
         lines.append(f"超过槽位数的组包括 {ids(slots['queued_groups'])}。")
     lines.extend(["", "## 待复核结果", ""])

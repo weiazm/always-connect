@@ -51,7 +51,8 @@ class RegressionTests(unittest.TestCase):
     def test_checkpoint_resumes_only_unfinished_and_ignores_final_placeholders(self):
         state = self.begin()
         result = {"status": "pass", "attempts": [{"status": "pass", "evidence": ["SMK-01/result.json"]}]}
-        worker = {"cases": {"SMK-01": result}, "vm_counts": [{"at": "now", "count": 2}], "queued": ["later"]}
+        worker = {"cases": {"SMK-01": result}, "vm_counts": [{"at": "now", "count": 2}],
+                  "guest_boots": {"ready": 12.0, "interrupted": None}, "queued": ["later"]}
         self.assertIs(regression.checkpoint(self.work, state, worker), state)
         self.assertEqual(state["summary"]["slots"], {"capacity": 2, "last_vm_count": 2,
                                                      "peak_vm_count": 2, "queued_groups": ["later"]})
@@ -64,19 +65,25 @@ class RegressionTests(unittest.TestCase):
                            "SMK-03": {"status": "not-run"},
                            "HOST-03": {"group": "host-batch", "status": "pass"}},
                  "host_receipts": {"armed": {"fingerprint": "fixture"}, "verified": {"remaining": []}},
-                 "disk_cleanup": {"final": {"test_clones": [], "available_bytes": 100}}}
+                 "disk_cleanup": {"final": {"test_clones": [], "available_bytes": 100}},
+                 "guest_boots": {"after-resume": 20.0}}
         self.assertIs(regression.finish(self.work, restarted, batch, 1), restarted)
         self.assertEqual(restarted["phase"], "finished")
         self.assertEqual(restarted["exit_code"], 1)
         self.assertEqual(restarted["cases"]["SMK-01"]["attempts"], result["attempts"])
         self.assertEqual(restarted["summary"]["same_candidate_counts"]["pass"], 1)
         self.assertEqual(restarted["summary"]["same_candidate_counts"]["flaky"], 1)
+        self.assertEqual(restarted["summary"]["boots"], {
+            "started": 3, "ssh_ready": 2, "average_ssh_ready_seconds": 16.0,
+        })
         self.assertEqual(restarted["last_batch"]["host_receipts"], batch["host_receipts"])
         self.assertEqual(restarted["last_batch"]["disk_cleanup"], batch["disk_cleanup"])
         self.assertEqual(restarted["last_batch"]["host_cases"], {"HOST-03": batch["cases"]["HOST-03"]})
         markdown = (self.work / "regression.md").read_text()
         self.assertIn("最近收尾", markdown)
         self.assertIn("已出结果 **2/2**", markdown)
+        self.assertIn("Tart 共启动 3 次", markdown)
+        self.assertIn("SSH 就绪平均 16.00 秒", markdown)
 
     def test_rerun_failed_uses_previous_results_without_crediting_old_passes(self):
         failures = {"F-01": "fail", "F-02": "flaky", "F-03": "inject-failed", "F-04": "blocked"}

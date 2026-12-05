@@ -1477,7 +1477,7 @@ def case_diag_11(guest, output):
     return ui_test(guest, output, diagnostics_only=True)
 
 
-def clone_test(test):
+def clone_test(test, *, record_boot=None):
     if not (WORK / "current-candidate").read_text().strip().startswith(source_sha() + "-"):
         raise RuntimeError("Stage a signed candidate from the current HEAD first")
     name = f"alwaysconnect-test-{uuid.uuid4().hex[:10]}"
@@ -1498,14 +1498,19 @@ def clone_test(test):
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
         phase = "launch the clone"
         with log.open("w") as stream:
+            boot_started = time.monotonic()
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
                                         "--no-audio", "--no-clipboard", "--no-usb-accessories",
                                         f"--dir=input:{WORK / 'input'}:ro", f"--dir=output:{output}"],
                                        stdout=stream, stderr=subprocess.STDOUT,
                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
+        if record_boot is not None:
+            record_boot(name, None)
         guest = Guest(name, log)
         phase = "guest SSH and identity"
         guest.connect()
+        if record_boot is not None:
+            record_boot(name, time.monotonic() - boot_started)
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
         phase = "guest graphical login"
@@ -1795,7 +1800,7 @@ def run_case(guest, output, case_id, dns_control=None):
     return evidence
 
 
-def run_group(group, rows):
+def run_group(group, rows, *, record_boot=None):
     report = {"guest_macos": None, "cases": {
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
@@ -1864,7 +1869,7 @@ def run_group(group, rows):
         boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in ISOLATED_CASES), len(pending)))
         selected, queued = pending[:boundary], pending[boundary:]
         try:
-            clone_test(lambda guest, output: on_clone(guest, output, selected))
+            clone_test(lambda guest, output: on_clone(guest, output, selected), record_boot=record_boot)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             for case_id in selected:

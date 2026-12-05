@@ -12,7 +12,7 @@ import re
 import signal
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 import tomllib
 import uuid
@@ -459,6 +459,10 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             report.setdefault("disk_cleanup", {})["final"] = {"error": type(error).__name__}
         report["ended_at"] = now()
+        if unattended:
+            boot_report = worker_report.with_suffix(".boots.json")
+            if boot_report.is_file():
+                report["guest_boots"] = json.loads(boot_report.read_text())
         write_report(report_path, report)
         if unattended:
             report["batch_report"] = report_path.name
@@ -484,6 +488,16 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     if unattended:
         report.update(sha=regression_state["sha"], candidate=regression_state["candidate"])
     stop = Event()
+    boot_report = path.with_suffix(".boots.json")
+    boot_lock = Lock()
+    boots = {}
+
+    def record_boot(name, ssh_ready_seconds):
+        # Persist at launch and again after SSH is ready, so cancellation
+        # during boot leaves an attempt with no measured duration.
+        with boot_lock:
+            boots[name] = ssh_ready_seconds
+            write_report(boot_report, boots)
 
     def sample():
         while not stop.is_set():
@@ -496,6 +510,8 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     def with_slot(slot, group):
         try:
             with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
+                if unattended:
+                    return run_group(group, rows[group], record_boot=record_boot)
                 return run_group(group, rows[group])
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             if not unattended:
@@ -509,6 +525,9 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     def collect(group_report):
         report["guest_macos"] = group_report["guest_macos"] or report["guest_macos"]
         report["cases"].update(group_report["cases"])
+        if unattended:
+            with boot_lock:
+                report["guest_boots"] = dict(boots)
         write_report(path, report)
         if unattended:
             regression.checkpoint(host.WORK, regression_state, report)

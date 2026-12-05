@@ -49,7 +49,10 @@ class RegressionSchedulerTests(unittest.TestCase):
         group_ends = set()
         two_slots = Barrier(2, timeout=8)
 
-        def runner(group, rows):
+        def runner(group, rows, *, record_boot):
+            record_boot(group, None)
+            if group != "smoke":
+                record_boot(group, 11.0)
             if group in ("proxy", "dns"):
                 self.assertIn("smoke", group_ends)
                 two_slots.wait()
@@ -66,9 +69,11 @@ class RegressionSchedulerTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(checkpoints[0], {"SMOKE"})
         self.assertEqual(checkpoints[-1], set(selected))
+        self.assertIn('"smoke": null', (self.work / "worker.boots.json").read_text())
+        self.assertIn('"proxy": 11.0', (self.work / "worker.boots.json").read_text())
 
     def test_resume_queues_only_unfinished_case_ids(self):
-        def runner(group, rows):
+        def runner(group, rows, *, record_boot):
             self.assertEqual(group, "dns")
             self.assertEqual([row["id"] for row in rows], ["DNS"])
             return {"guest_macos": None, "cases": {"DNS": {"priority": "P1", "status": "pass"}}}
