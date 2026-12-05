@@ -96,7 +96,7 @@ public def case_egr_03(scratch)
   end
 end
 
-def vm_egress_rule(name, sites, exceptions: [])
+def vm_egress_fixture_rule(name, sites, exceptions: [])
   { name: name, rules: sites, countries: [SMOKE_TRACE_COUNTRY], exceptions: exceptions,
     enabled: true, when_unverified: 'block' }
 end
@@ -130,7 +130,7 @@ end
 
 public def case_egr_05(scratch)
   other = "full:#{EGRESS_OTHER_HOST}"
-  rules = [vm_egress_rule('VM primary exit', [PROXY_RULE]), vm_egress_rule('VM second exit', [other])]
+  rules = [vm_egress_fixture_rule('VM primary exit', [PROXY_RULE]), vm_egress_fixture_rule('VM second exit', [other])]
   vm_egress_set_trace(scratch, VM_EGRESS_WRONG_COUNTRY)
   smoke_with_only_proxy(scratch, protect: true, sites: [PROXY_RULE, other],
                         rules: rules.map { |rule| rule.merge(enabled: false) }, prefetch: 0) do
@@ -167,7 +167,7 @@ public def case_egr_06(scratch)
   vm_egress_set_trace(EGRESS_PAUSE_DIR, VM_EGRESS_WRONG_COUNTRY)
 
   cli('drop-protection', 'on')
-  rule = vm_egress_rule('VM paused exit', [PROXY_RULE])
+  rule = vm_egress_fixture_rule('VM paused exit', [PROXY_RULE])
   cli('config', 'set', 'egress.rule', JSON.generate([rule]))
   wait_until(12, 'Exit protection did not activate without a proxy') do
     cli_json('status').dig('egress', 'active') == true
@@ -219,7 +219,7 @@ public def case_egr_08(scratch)
     check(unprotected == baseline + 1, 'The UDP/443 origin did not count the unprotected probe')
 
     cli('drop-protection', 'on')
-    rule = vm_egress_rule('VM UDP exit', [PROXY_RULE])
+    rule = vm_egress_fixture_rule('VM UDP exit', [PROXY_RULE])
     cli('config', 'set', 'egress.rule', JSON.generate([rule]))
     tls = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY, trace_count: 1)
     path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY)
@@ -243,7 +243,7 @@ end
 public def case_egr_09(scratch)
   other = "full:#{EGRESS_OTHER_HOST}"
   sites = [PROXY_RULE, other]
-  first_rule = vm_egress_rule('VM shared exit', sites)
+  first_rule = vm_egress_fixture_rule('VM shared exit', sites)
   vm_egress_set_trace(scratch, VM_EGRESS_WRONG_COUNTRY)
   smoke_with_only_proxy(scratch, protect: true, sites: sites,
                         rules: [first_rule.merge(enabled: false)], prefetch: 0) do
@@ -259,7 +259,7 @@ public def case_egr_09(scratch)
     other_blocked = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, denied: true,
                                    trace_country: VM_EGRESS_WRONG_COUNTRY)
 
-    second_rule = vm_egress_rule('VM covering exit', [PROXY_RULE])
+    second_rule = vm_egress_fixture_rule('VM covering exit', [PROXY_RULE])
     cli('config', 'set', 'egress.rule', JSON.generate([exception, second_rule]))
     blocked_again = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
     paths = cli_json('egress', 'status').fetch('result').fetch('paths')
