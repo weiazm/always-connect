@@ -56,3 +56,41 @@ def case_geo_01(scratch)
     observed.merge(run: run)
   end
 end
+
+def case_geo_02(scratch)
+  directory = File.join(scratch, 'geo')
+  Dir.mkdir(directory, 0o700)
+  old_catalogue = "[#{VM_GEO_LIST}]\nf:#{PROXY_HOST}\n"
+  File.write(File.join(directory, 'geosite.txt'), old_catalogue)
+  File.write(File.join(directory, 'version'), "#{VM_GEO_OLD_TAG}\n#{Digest::SHA256.hexdigest(old_catalogue)}\n")
+  before = geo_case_stamp(directory)
+  cli('config', 'set', 'general.site_lists_auto_update', 'off')
+  reopen_update_guest('ALWAYSCONNECT_GEO_DIR' => directory)
+
+  # Check the same official HTTPS feed the App will use during the fault.
+  url = 'https://api.github.com/repos/v2fly/domain-list-community/releases/latest'
+  _, _, baseline = VMFaults.capture('/usr/bin/curl', '--disable', '--noproxy', '*', '-4',
+                                   '--silent', '--fail', '--max-time', '8', '--output', File::NULL,
+                                   url, limit: 10)
+  if baseline != 0
+    raise VMFaults::Error.new('blocked', 'The guest cannot reach the public catalogue feed before injection')
+  end
+
+  observed = nil
+  run = vm_fault_run(scratch, seconds: 165) do |finish|
+    outage = VMFaults.with_fault('blackhole', seconds: 60) do |fault|
+      rejection = vm_fault_failed_action('geo', 'update', limit: 35)
+      check(rejection.fetch(:reason).include?('连不上 GitHub'), 'Expected the catalogue update to report its network failure')
+      check(geo_case_stamp(directory) == before, 'The unsuccessful update replaced the installed catalogue')
+      { fault: fault.applied, update: rejection, restored: fault.restore }
+    end
+    visit = vm_case_proxy_fixture(scratch, sites: ["geosite:#{VM_GEO_LIST}"]) do
+      vm_proxy_on
+      vm_proxy_routing_visit(scratch, 'socks5')
+    end
+    check(geo_case_stamp(directory) == before, 'The installed catalogue changed after connectivity returned')
+    observed = { baseline_feed_exit: baseline, original_catalogue: before, outage: outage, old_rule_visit: visit }
+    finish.call
+  end
+  observed.merge(run: run)
+end
