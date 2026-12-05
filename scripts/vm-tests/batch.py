@@ -20,6 +20,7 @@ import uuid
 
 import regression
 import regression_plan
+import regression_retention
 
 
 APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
@@ -491,6 +492,15 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         if unattended:
             report["batch_report"] = report_path.name
             regression.finish(host.WORK, regression_state, report, result)
+            final = report["disk_cleanup"]["final"]
+            if (result in (0, 1) and valid_receipts(report.get("host_receipts", {}))
+                    and final.get("test_clones") == [] and final.get("candidate_images") == []):
+                cleanup = regression_retention.prune(host.WORK)
+                volume = os.statvfs(host.WORK)
+                final["available_bytes"] = volume.f_bavail * volume.f_frsize
+                report["artifact_cleanup"] = cleanup._asdict()
+                write_report(report_path, report)
+                regression.record_artifact_cleanup(host.WORK, regression_state, report["artifact_cleanup"], final)
         print(f"VM batch report: {report_path.name}", flush=True)
 
 

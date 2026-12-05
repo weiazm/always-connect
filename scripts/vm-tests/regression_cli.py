@@ -11,6 +11,7 @@ from time import monotonic
 
 import batch
 import regression
+import regression_retention
 
 
 COMMANDS = ("run", "resume", "rerun-failed", "status", "stop", "cleanup")
@@ -197,6 +198,8 @@ def dispatch(host, args):
     with batch.lock(lock_path):
         if action == "cleanup":
             details = batch.reclaim_stopped_clones(host)
+            if not details["test_clones"] and not details["candidate_images"]:
+                details["artifact_cleanup"] = regression_retention.prune(host.WORK)._asdict()
             print(json.dumps(details, ensure_ascii=False, indent=2))
             return int(bool(details["test_clones"] or details["candidate_images"]))
         # Claim the supervisor before preparation so status/stop still work

@@ -150,6 +150,12 @@ def record_host_mock(work, state, results, *, stop=False):
     return _save(work, state)
 
 
+def record_artifact_cleanup(work, state, cleanup, final_disk):
+    state["last_batch"]["artifact_cleanup"] = cleanup
+    state["last_batch"]["disk_cleanup"]["final"] = final_disk
+    return _save(work, state)
+
+
 def _refresh(work, state):
     # The parent may still hold begin()'s snapshot after the worker checkpointed.
     # Batch callers serialize writes and retain the same request for both processes.
@@ -253,6 +259,7 @@ def machine_summary(state):
         "disk_after": {key: disk[key] for key in ("available_bytes", "base_disk_allocated_bytes",
                                                  "test_disks_allocated_bytes", "candidate_disks_allocated_bytes") if key in disk} |
                       ({"leftover_clones": len(disk["test_clones"])} if "test_clones" in disk else {}),
+        "artifact_cleanup": current_host.get("artifact_cleanup"),
         "report": "regression.json",
     }
 
@@ -326,6 +333,9 @@ def _markdown(state):
                          f"可用 {disk['available_bytes'] / 2**30:.1f} GiB。")
         if host["error"]:
             lines.append(f"执行问题 · {plain(host['error'])}")
+        if host.get("artifact_cleanup"):
+            artifacts = host["artifact_cleanup"]
+            lines.append(f"历史产物回收 {artifacts['removed_count']} 项，已移除分配块 {artifacts['allocated_bytes']} 字节。")
         if host["batch_report"]:
             lines.extend(["", f"[完整批次报告]({host['batch_report']})"])
     lines.extend(["", "[机器摘要](summary.json) · [逐条结果与待跑编号](regression.json)"])
