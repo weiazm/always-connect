@@ -24,6 +24,7 @@ BATCH_TIMEOUT = "21600"
 MIN_DISK_GIB = 60
 DIAGNOSTIC_CASE = "DIAG-01"
 LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "protection")
+TEST_CLONE = re.compile(r"alwaysconnect-test-[0-9a-f]{10}")
 
 
 def now():
@@ -59,6 +60,48 @@ def tart_processes():
     return [int(pid) for pid in result.stdout.split()]
 
 
+def store_inventory(host):
+    return json.loads(host.tart("list", "--format", "json", capture_output=True, timeout=10).stdout)
+
+
+def test_clone(vm):
+    return vm.get("Source") == "local" and TEST_CLONE.fullmatch(vm["Name"]) is not None
+
+
+def disk_snapshot(host, store=None):
+    store = store_inventory(host) if store is None else store
+    vms = host.WORK / "store" / "vms"
+    clones = [vm for vm in store if test_clone(vm)]
+
+    def allocated(name):
+        disk = vms / name / "disk.img"
+        return disk.stat().st_blocks * 512 if disk.is_file() and not disk.is_symlink() else 0
+
+    volume = os.statvfs(host.WORK)
+    return {
+        "available_bytes": volume.f_bavail * volume.f_frsize,
+        "base_disk_allocated_bytes": allocated(host.BASE),
+        "test_disks_allocated_bytes": sum(allocated(vm["Name"]) for vm in clones),
+        "test_clones": [vm["Name"] for vm in clones],
+        "running_test_clones": [vm["Name"] for vm in clones if vm["Running"]],
+    }
+
+
+def reclaim_stopped_clones(host):
+    """Delete stopped test clones in this store. Running guests need the guard."""
+    removed = []
+    failed = []
+    for vm in store_inventory(host):
+        if test_clone(vm) and not vm["Running"]:
+            try:
+                host.tart("delete", vm["Name"], capture_output=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                failed.append(vm["Name"])
+            else:
+                removed.append(vm["Name"])
+    return {"removed": removed, "delete_failed": failed, **disk_snapshot(host)}
+
+
 def host_snapshot(host):
     def read(*args):
         return host.command(*args, capture_output=True, timeout=15).stdout.strip()
@@ -69,7 +112,7 @@ def host_snapshot(host):
     cdhash = re.search(r"^CDHash=([0-9a-f]+)$", signature, re.M)
     if cdhash is None:
         raise RuntimeError("The installed App has no readable code signature")
-    store = json.loads(host.tart("list", "--format", "json", capture_output=True, timeout=10).stdout)
+    store = store_inventory(host)
     interfaces = read("/sbin/ifconfig", "-l").split()
     return {
         "matches_bundle": status["helper"]["matches_bundle"],
@@ -82,6 +125,7 @@ def host_snapshot(host):
         "available_gib": int(read("/bin/df", "-g", host.REPO).splitlines()[-1].split()[3]),
         "running_vms": tart_processes(),
         "store": [{"name": item["Name"], "running": item["Running"]} for item in store],
+        "disk": disk_snapshot(host, store),
         "https_status": int(read("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent",
                                  "--show-error", "--max-time", "12", "--output", "/dev/null",
                                  "--write-out", "%{http_code}", "https://www.apple.com/")),
@@ -100,6 +144,12 @@ def preflight(host, report, case_id=None):
         raise RuntimeError("A shared bridge or a running VM is already present")
     if not any(vm["name"] == host.BASE for vm in baseline["store"]):
         raise RuntimeError("The dedicated VM baseline is missing")
+    cleaned = reclaim_stopped_clones(host)
+    report["disk_cleanup"] = {"preflight": cleaned}
+    if cleaned["test_clones"]:
+        raise RuntimeError("A disposable VM clone could not be reclaimed before the batch")
+    baseline["removed_clones"] = cleaned["removed"]
+    baseline["available_gib"] = cleaned["available_bytes"] // (1 << 30)
     minimum = MIN_DISK_GIB
     if case_id == DIAGNOSTIC_CASE:
         image = host.WORK / "store" / "vms" / host.BASE / "disk.img"
@@ -113,10 +163,6 @@ def preflight(host, report, case_id=None):
     if baseline["available_gib"] < minimum or not 200 <= baseline["https_status"] < 400:
         raise RuntimeError(f"Preflight needs {minimum} GiB free and HTTP 2xx/3xx; "
                            f"found {baseline['available_gib']} GiB free and HTTP {baseline['https_status']}")
-    obsolete = [vm["name"] for vm in baseline["store"] if vm["name"].startswith("alwaysconnect-test-")]
-    for name in obsolete:
-        host.tart("delete", name, timeout=60)
-    baseline["removed_clones"] = obsolete
 
 
 def record(report, case_id, status, **evidence):
@@ -300,12 +346,15 @@ def launch(host, requested, slots, legacy=None, case_id=None):
             return 7
         record(report, "HOST-02", "pass" if result == 0 else "fail", evidence=[log.name],
                observed={"exit": result})
+        reclaimed = reclaim_stopped_clones(host)
+        report["disk_cleanup"]["after_batch"] = reclaimed
         after = host_snapshot(host)
         report["host_after"] = after
         network_ok = (after["forwarding"] == before["forwarding"]
                       and not after["shared_bridges"] and not after["running_vms"]
-                      and not any(vm["name"].startswith("alwaysconnect-test-") for vm in after["store"]))
-        record(report, "HOST-03", "pass" if network_ok else "fail", evidence=["host_after", "host_receipts"])
+                      and not reclaimed["test_clones"])
+        record(report, "HOST-03", "pass" if network_ok else "fail",
+               evidence=["host_after", "host_receipts", "disk_cleanup"])
         app_ok = (after["matches_bundle"] and after["connection"] == before["connection"]
                   and after["cdhash"] == before["cdhash"])
         if not app_ok or after["proxy_running"] != before["proxy_running"]:
@@ -344,11 +393,14 @@ def launch(host, requested, slots, legacy=None, case_id=None):
             if code == 7 or not valid_receipts(interrupt_receipts):
                 record(report, "HOST-07", "fail", evidence=[interrupt_log.name], notes="No matching host network receipts")
                 return 7
+            interrupt_cleanup = reclaim_stopped_clones(host)
+            report["disk_cleanup"]["after_interrupt"] = interrupt_cleanup
             interrupt_after = host_snapshot(host)
             report["host_after_interrupt"] = interrupt_after
             interrupted = live and code == 130 and interrupt_after["forwarding"] == before["forwarding"]
             interrupted = interrupted and not interrupt_after["running_vms"] and not interrupt_after["shared_bridges"]
-            left = [vm["name"] for vm in interrupt_after["store"] if vm["name"].startswith("alwaysconnect-test-")]
+            left = interrupt_cleanup["test_clones"]
+            interrupted = interrupted and not left
             record(report, "HOST-07", "pass" if interrupted else "fail", evidence=[interrupt_log.name, "host_after_interrupt"],
                    observed={"exit": code, "interrupted_live_vm": live, "leftover_clones": left})
         clean = not host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True,
@@ -369,6 +421,13 @@ def launch(host, requested, slots, legacy=None, case_id=None):
             record(report, "HOST-01", "blocked", notes=report["error"])
         return result or 1
     finally:
+        # Even a failed preflight or missing receipt may leave stopped
+        # metadata. Reclaim it without stopping a live VM outside the guard.
+        try:
+            cleanup = reclaim_stopped_clones(host)
+            report.setdefault("disk_cleanup", {})["final"] = cleanup
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            report.setdefault("disk_cleanup", {})["final"] = {"error": type(error).__name__}
         report["ended_at"] = now()
         write_report(report_path, report)
         print(f"VM batch report: {report_path.name}", flush=True)

@@ -273,7 +273,7 @@ steps = [
 ]
 expect = [
   "run 退出码 130，并仍输出宿主机网络的核对结果",
-  "没有运行中的 tart run；留下的克隆在报告里列出，由下一批的 HOST-01 删除",
+  "没有运行中的 tart run，已停机的测试克隆及其磁盘在当轮删除并有报告",
   "net.inet.ip.forwarding 等于批次前的值",
 ]
 refs = ["DESIGN §89.5"]
