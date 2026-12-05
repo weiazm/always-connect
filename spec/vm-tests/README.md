@@ -131,6 +131,20 @@ DESIGN §94.11 已停止在自定义 DNS 无应答时合成 `SERVFAIL`。DNS-09 
 
 在独立克隆里通过回环夹具提供标签、SHA-256 和新清单。CLI 回执提供 `changed`，版本和日期由落盘的版本戳读回。更新前核对目标未命中，更新后用系统 DNS、HTTPS 和 SOCKS5 请求记录确认同一条规则生效。仅此更新组用例启用 `test_dns(guest)`，为来宾断网兜底的外网 HTTPS 探测固定一个已通过证书校验的地址。真实 HTTPS 不通时仍报告阻塞。
 
+### 无人值守回归
+
+```bash
+python3 scripts/vm-tests/host.py regress --all --slots 2 --background
+python3 scripts/vm-tests/host.py regress --resume --slots 2 --background
+python3 scripts/vm-tests/host.py regress --rerun-failed --slots 2 --background
+```
+
+从干净的提交启动。脚本检查或自动准备签名候选，一次登记宿主机断网兜底，然后按本页用例表排队。冒烟先跑，普通组占用可用的槽位，卸载组最后跑。各组失败会写入报告，独立组继续运行。每台来宾关闭后立即回收克隆和测试盘，宿主机回执不完整或网络有残留时保留失败状态。
+
+`.local-build/virtualization/regression.json` 是当前进度与续跑状态，`regression.md` 是同一份结果的摘要。每组完成后刷新两份文件。后台启动会输出监管进程 PID，启动、签名与运行错误写入 `regression-supervisor.log`。省略 `--background` 可以等待运行和退出码。需要中止时，向监管进程发 SIGTERM，等报告记录清理结果后再续跑。
+
+`--resume` 在同一签名候选上接着跑未完成的组，保留已经落盘的用例结论。`--rerun-failed` 从上一次记录选择失败、波动、环境阻塞和注入失败的入口。修复后可以在新提交上重跑，报告按用例注明实际验证的提交。缺入口和真机项仍需另做验收，发版前仍核对完整用例与宿主机中断演练。
+
 ## 五、注入做法（来宾里固定的命令）
 
 在来宾里以 root 执行。开始前先取默认网卡与对应的网络服务名：

@@ -17,6 +17,8 @@ import time
 import tomllib
 import uuid
 
+import regression
+
 
 APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
 RUN_OPTION = "--require-host-network-restore"
@@ -287,9 +289,20 @@ def diagnostic_group(data, case_id):
     raise RuntimeError("Choose a registered guest case with a batch entry")
 
 
-def launch(host, requested, slots, legacy=None, case_id=None):
+def regression_groups(data, case_ids):
+    selected = set(case_ids)
+    members = {case["group"] for case in data["case"] if case["id"] in selected}
+    return [group for group in ordered_groups(data, None) if group in members]
+
+
+def launch(host, requested, slots, legacy=None, case_id=None, regression_state=None):
     data = catalogue(host.REPO)
-    groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
+    unattended = regression_state is not None
+    case_ids = set(regression_state["case_ids"]) if unattended else None
+    if unattended:
+        groups = regression_groups(data, case_ids)
+    else:
+        groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
     selected = {"host-batch", *groups}
     report = {
         "sha": host.source_sha(), "guest_macos": None, "started_at": now(),
@@ -297,8 +310,12 @@ def launch(host, requested, slots, legacy=None, case_id=None):
         "cases": {case["id"]: {"group": case["group"], "status": "not-run",
                                 "priority": case["priority"], "attempts": []}
                   for case in data["case"] if case["group"] in selected
-                  and (case_id is None or case["group"] == "host-batch" or case["id"] == case_id)},
+                  and (case["group"] == "host-batch" or
+                       ((case_id is None or case["id"] == case_id) and
+                        (case_ids is None or case["id"] in case_ids)))},
     }
+    if unattended:
+        report["candidate"] = regression_state["candidate"]
     kind = "diagnostic" if case_id else "acceptance"
     report_path = host.WORK / f"{kind}-{uuid.uuid4().hex[:10]}.json"
     log = report_path.with_suffix(".log")
@@ -329,22 +346,29 @@ def launch(host, requested, slots, legacy=None, case_id=None):
             args = ("_guarded-batch", "--slots", str(slots), "--report", str(worker_report), "--groups", *groups)
             if case_id:
                 args += ("--case", case_id)
+            if unattended:
+                args += ("--regression-worker",)
         result = run_guarded(host, args, log)
+        worker_completed = False
         if worker_report.exists():
             worker = json.loads(worker_report.read_text())
+            worker_completed = worker.get("run_completed") is True
             report["cases"].update(worker["cases"])
-            for field in ("guest_macos", "vm_counts", "sample_error", "queued"):
+            for field in ("guest_macos", "vm_counts", "sample_error", "queued", "run_completed"):
                 if field in worker:
                     report[field] = worker[field]
         evidence = receipts(log)
         report["host_receipts"] = evidence
         if result == 6 or evidence.get("residue_warning") or evidence.get("verified", {}).get("remaining"):
             record(report, "HOST-02", "fail", evidence=[log.name], notes="Host network residue remains")
-            return 6
+            result = 6
+            return result
         if result == 7 or not valid_receipts(evidence):
             record(report, "HOST-02", "fail", evidence=[log.name], notes="No matching host network receipts")
-            return 7
-        record(report, "HOST-02", "pass" if result == 0 else "fail", evidence=[log.name],
+            result = 7
+            return result
+        ran_normally = result == 0 or (unattended and worker_completed and result == 1)
+        record(report, "HOST-02", "pass" if ran_normally else "fail", evidence=[log.name],
                observed={"exit": result})
         reclaimed = reclaim_stopped_clones(host)
         report["disk_cleanup"]["after_batch"] = reclaimed
@@ -378,7 +402,7 @@ def launch(host, requested, slots, legacy=None, case_id=None):
                 record(report, "HOST-06", "pass" if peak == 2 else "fail",
                        observed={"peak_vms": peak, "queued_groups": report.get("queued", [])},
                        evidence=["vm_counts"])
-        if not legacy and result == 0 and len(groups) > 1 and network_ok:
+        if not legacy and not unattended and result == 0 and len(groups) > 1 and network_ok:
             # HOST-07 has its own guarded batch because its expected result is
             # an interrupted outer run, while HOST-02 requires a normal exit.
             interrupt_log = report_path.with_suffix(".interrupt.log")
@@ -408,6 +432,11 @@ def launch(host, requested, slots, legacy=None, case_id=None):
         local_only = getpass.getuser() not in json.dumps(report, ensure_ascii=False)
         record(report, "HOST-08", "pass" if clean and local_only else "fail",
                observed={"git_clean": clean, "report_has_no_host_username": local_only})
+        if unattended:
+            required = ("HOST-01", "HOST-02", "HOST-03", "HOST-04", "HOST-05", "HOST-08")
+            result = result or int(not worker_completed or
+                                   any(report["cases"][key]["status"] != "pass" for key in required))
+            return result
         if case_id:
             checks = (case_id, "HOST-02", "HOST-03", "HOST-04", "HOST-05", "HOST-08")
             return result or int(any(report["cases"][key]["status"] != "pass" for key in checks))
@@ -419,7 +448,8 @@ def launch(host, requested, slots, legacy=None, case_id=None):
         report["error"] = str(error).replace(str(Path.home()), "~").replace(getpass.getuser(), "[host user]")
         if "host_receipts" not in report and report["cases"]["HOST-01"]["status"] == "not-run":
             record(report, "HOST-01", "blocked", notes=report["error"])
-        return result or 1
+        result = result or 1
+        return result
     finally:
         # Even a failed preflight or missing receipt may leave stopped
         # metadata. Reclaim it without stopping a live VM outside the guard.
@@ -430,16 +460,29 @@ def launch(host, requested, slots, legacy=None, case_id=None):
             report.setdefault("disk_cleanup", {})["final"] = {"error": type(error).__name__}
         report["ended_at"] = now()
         write_report(report_path, report)
+        if unattended:
+            report["batch_report"] = report_path.name
+            regression.finish(host.WORK, regression_state, report, result)
         print(f"VM batch report: {report_path.name}", flush=True)
 
 
-def worker(host, requested, slots, path, run_group, case_id=None):
+def worker(host, requested, slots, path, run_group, case_id=None, unattended=False):
     require_guard_parent()
     data = catalogue(host.REPO)
     groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
+    regression_state = regression.load(host.WORK) if unattended else None
+    case_ids = set(regression_state["case_ids"]) if unattended else None
+    if unattended:
+        staged = (host.WORK / "current-candidate").read_text().strip()
+        if (regression_state["sha"], regression_state["candidate"]) != (host.source_sha(), staged):
+            raise RuntimeError("The guarded worker does not match the selected regression candidate")
+        groups = regression_groups(data, case_ids)
     rows = {name: [case for case in data["case"] if case["group"] == name
-                   and (case_id is None or case["id"] == case_id)] for name in groups}
+                   and (case_id is None or case["id"] == case_id)
+                   and (case_ids is None or case["id"] in case_ids)] for name in groups}
     report = {"guest_macos": None, "vm_counts": [], "cases": {}, "queued": []}
+    if unattended:
+        report.update(sha=regression_state["sha"], candidate=regression_state["candidate"])
     stop = Event()
 
     def sample():
@@ -451,13 +494,24 @@ def worker(host, requested, slots, path, run_group, case_id=None):
             stop.wait(10)
 
     def with_slot(slot, group):
-        with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
-            return run_group(group, rows[group])
+        try:
+            with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
+                return run_group(group, rows[group])
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            if not unattended:
+                raise
+            return {"guest_macos": None, "cases": {
+                row["id"]: {"group": group, "priority": row["priority"], "status": "blocked",
+                            "notes": f"Guest group could not finish ({type(error).__name__})", "attempts": []}
+                for row in rows[group]
+            }}
 
     def collect(group_report):
         report["guest_macos"] = group_report["guest_macos"] or report["guest_macos"]
         report["cases"].update(group_report["cases"])
         write_report(path, report)
+        if unattended:
+            regression.checkpoint(host.WORK, regression_state, report)
 
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
@@ -465,8 +519,9 @@ def worker(host, requested, slots, path, run_group, case_id=None):
         if case_id:
             collect(with_slot(1, groups[0]))
             return int(report["cases"].get(case_id, {}).get("status") != "pass")
-        collect(with_slot(1, "smoke"))
-        if any(case["status"] != "pass" for case in report["cases"].values()):
+        if "smoke" in groups:
+            collect(with_slot(1, "smoke"))
+        if not unattended and any(case["status"] != "pass" for case in report["cases"].values()):
             return 1
         queued = [group for group in groups if group not in ("smoke", "service-security")]
         report["queued"] = queued[slots:]
@@ -484,6 +539,9 @@ def worker(host, requested, slots, path, run_group, case_id=None):
                         pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
         if "service-security" in groups:
             collect(with_slot(1, "service-security"))
+        if unattended:
+            report["run_completed"] = True
+            return int(any(case["status"] != "pass" for case in report["cases"].values()))
         return int(any(case["status"] != "pass" for case in report["cases"].values() if case["priority"] == "P0"))
     finally:
         stop.set()
