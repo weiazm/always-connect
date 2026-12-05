@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, ToSocketAddrs};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +42,7 @@ const HANDOVER_GRACE: Duration = Duration::from_secs(15);
 const PROBE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STALLED_AUTH_TIMEOUT: Duration = Duration::from_millis(1800);
 const STALLED_AUTH_REUSE: Duration = Duration::from_secs(2);
+pub(super) const STALLED_AUTH_WAIT: Duration = Duration::from_secs(2);
 
 /// Parsed Hysteria2 server specification (rules & runtime).
 #[derive(Clone, PartialEq, Eq)]
@@ -1272,7 +1274,7 @@ struct LiveProcess {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     ready: Arc<AtomicBool>,
-    stalled_auth: Arc<Mutex<Option<(Instant, Option<bool>)>>>,
+    stalled_auth: Option<Arc<StalledPeerCheck>>,
 }
 
 impl LiveProcess {
@@ -1333,45 +1335,74 @@ pub fn shared() -> &'static HysteriaManager {
     })
 }
 
-/// Confirm the same configured peer without requesting a destination.
-/// Local setup failures are unknown and leave the original request alone.
-pub(crate) fn check_stalled_peer(routing: &Arc<Routing>, index: usize, backend: &Server) -> Option<bool> {
-    let manager = shared();
-    let (spec, address, generation, check) = {
-        let state = manager.inner.lock().unwrap();
-        let process = state.live.get(&index)?;
-        if !state.path_ready || !state.routing.as_ref().is_some_and(|r| Arc::ptr_eq(r, routing))
-            || &process.local_server != backend || !process.ready.load(Ordering::Acquire)
-        {
-            return None;
+/// One demand-driven authentication per live client. Closing the pipe's
+/// writer wakes all waiting streams, each of which can also read its own
+/// upstream while this check is running.
+pub(super) struct StalledPeerCheck(Mutex<StalledPeerState>);
+
+enum StalledPeerState {
+    Pending(Arc<OwnedFd>),
+    Complete(Instant, Option<&'static str>),
+}
+
+impl StalledPeerCheck {
+    pub(super) fn completion(&self) -> Option<Arc<OwnedFd>> {
+        match &*self.0.lock().unwrap() {
+            StalledPeerState::Pending(reader) => Some(reader.clone()),
+            StalledPeerState::Complete(..) => None,
         }
-        (process.spec.clone(), process.resolved_ip, process.generation, process.stalled_auth.clone())
-    };
-    // This lock belongs to the current process, never to the manager or the
-    // routing table. Concurrent stalled streams share one short check.
-    let mut recent = check.lock().unwrap();
-    let (result, checked) = match *recent {
-        Some((at, result)) if at.elapsed() < STALLED_AUTH_REUSE => (result, false),
-        _ => {
-            let result = authenticate_stalled_peer(&spec, address);
-            *recent = Some((Instant::now(), result));
-            (result, true)
+    }
+
+    fn reusable(&self) -> bool {
+        match &*self.0.lock().unwrap() {
+            StalledPeerState::Pending(_) => true,
+            StalledPeerState::Complete(at, _) => at.elapsed() < STALLED_AUTH_REUSE,
         }
-    };
-    let state = manager.inner.lock().unwrap();
-    if state.path_ready && state.routing.as_ref().is_some_and(|r| Arc::ptr_eq(r, routing))
-        && state.live.get(&index).is_some_and(|p| p.generation == generation)
-    {
-        if checked && result == Some(false) {
-            network_guard::log(&format!("hysteria2[{index}]: UDP 出不去 (上游认证探测超时)"));
-        }
-        result
-    } else {
-        None
+    }
+
+    pub(super) fn failure(&self, routing: &Arc<Routing>, index: usize, backend: &Server) -> Option<&'static str> {
+        let StalledPeerState::Complete(_, Some(reason)) = *self.0.lock().unwrap() else { return None };
+        let mut state = shared().inner.lock().unwrap();
+        let process = state.current_backend(routing, index, backend)?;
+        process.stalled_auth.as_deref().filter(|check| std::ptr::eq(*check, self))?;
+        Some(reason)
     }
 }
 
-fn authenticate_stalled_peer(spec: &HysteriaSpec, address: Ipv4Addr) -> Option<bool> {
+impl ManagerInner {
+    fn current_backend(&mut self, routing: &Arc<Routing>, index: usize, backend: &Server) -> Option<&mut LiveProcess> {
+        if !self.path_ready || !self.routing.as_ref().is_some_and(|r| Arc::ptr_eq(r, routing)) {
+            return None;
+        }
+        self.live.get_mut(&index).filter(|process| {
+            &process.local_server == backend && process.ready.load(Ordering::Acquire)
+        })
+    }
+}
+
+pub(super) fn start_stalled_peer_check(routing: &Arc<Routing>, index: usize, backend: &Server) -> Option<Arc<StalledPeerCheck>> {
+    let mut state = shared().inner.lock().unwrap();
+    let process = state.current_backend(routing, index, backend)?;
+    if let Some(check) = process.stalled_auth.as_ref().filter(|check| check.reusable()) {
+        return Some(check.clone());
+    }
+    let (completion, writer) = crate::child_io::pipe().ok()?;
+    let check = Arc::new(StalledPeerCheck(Mutex::new(StalledPeerState::Pending(Arc::new(completion)))));
+    let task = check.clone();
+    let spec = process.spec.clone();
+    let address = process.resolved_ip;
+    std::thread::Builder::new().name("ac-hy2-auth".into()).spawn(move || {
+        let reason = authenticate_stalled_peer(&spec, address);
+        *task.0.lock().unwrap() = StalledPeerState::Complete(Instant::now(), reason);
+        drop(writer);
+    }).ok()?;
+    process.stalled_auth = Some(check.clone());
+    Some(check)
+}
+
+/// A healthy peer or an inconclusive local setup failure leaves the original
+/// request alone. Only a failed attempt to authenticate ends the request.
+fn authenticate_stalled_peer(spec: &HysteriaSpec, address: Ipv4Addr) -> Option<&'static str> {
     use std::os::unix::process::CommandExt;
     let bin = resolve_verified_binary().ok()?;
     let ids = nobody_ids();
@@ -1381,9 +1412,9 @@ fn authenticate_stalled_peer(spec: &HysteriaSpec, address: Ipv4Addr) -> Option<b
     let dir = PrivateConfigDir::create(&config, ids).ok()?;
     let mut command = Command::new(bin);
     command.args(["speedtest", "-c"]).arg(&dir.config_file)
-        .args(["--skip-download", "--skip-upload", "--disable-update-check"])
+        .args(["--skip-download", "--skip-upload", "--disable-update-check", "--log-format", "json"])
         .env_clear().current_dir("/")
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     if let Some((uid, gid)) = ids {
         command.uid(uid).gid(gid);
     }
@@ -1392,15 +1423,28 @@ fn authenticate_stalled_peer(spec: &HysteriaSpec, address: Ipv4Addr) -> Option<b
     let deadline = Instant::now() + STALLED_AUTH_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success().then_some(true),
+            Ok(Some(status)) if status.success() => return None,
+            Ok(Some(_)) => {
+                let mut log = String::new();
+                child.stderr.take()?.take(4096).read_to_string(&mut log).ok()?;
+                return authentication_failure(&log);
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             outcome => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return outcome.is_ok().then_some(false);
+                return outcome.is_ok().then_some(super::protocol::PROXY_TIMEOUT);
             }
         }
     }
+}
+
+fn authentication_failure(log: &str) -> Option<&'static str> {
+    log.lines().find_map(|line| {
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
+        if event.get("msg")?.as_str()? != "failed to initialize client" { return None; }
+        classify_error(event.get("error")?.as_str()?)
+    })
 }
 
 impl HysteriaManager {
@@ -1744,7 +1788,7 @@ impl HysteriaManager {
                             stop: stop.clone(),
                             child: child_slot.clone(),
                             ready: ready.clone(),
-                            stalled_auth: Arc::new(Mutex::new(None)),
+                            stalled_auth: None,
                         },
                     );
                 }
@@ -1945,6 +1989,16 @@ pub fn probe_hysteria(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_peer_reports_only_the_authentication_attempt_failure() {
+        let failed = r#"{"msg":"failed to initialize client","error":"connect error: connection refused"}"#;
+        assert_eq!(authentication_failure(failed), Some("服务器没回应"));
+        let refused = r#"{"msg":"failed to initialize client","error":"authentication error"}"#;
+        assert_eq!(authentication_failure(refused), Some("密码不对"));
+        let local_error = r#"{"msg":"failed to load client config","error":"permission denied"}"#;
+        assert_eq!(authentication_failure(local_error), None);
+    }
 
     #[test]
     fn uri_parses_all_supported_parameters_and_defaults() {

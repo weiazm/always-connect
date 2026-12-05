@@ -950,8 +950,8 @@ fn interop_with_a_reference_hysteria2_server() {
     let line = format!("proxy:0 {}", spec.to_rule_line());
     let saved = "00000000-0000-0000-0000-000000000001";
     let identity = format!("proxyhealth:0 {saved}");
-    let table = Table::parse(&[&line, &identity, "via:0:full:hy2-tcp.example", "vianet:0:127.0.0.0/8"]);
-    let routing = Routing::new(table);
+    let relay = rig(&list(&[&line, &identity, "via:0:full:hy2-tcp.example", "vianet:0:127.0.0.0/8"]));
+    let routing = relay.routing.clone();
     let mut specs = std::collections::BTreeMap::new();
     specs.insert(0, spec.clone());
     let manager = hysteria::shared();
@@ -1009,9 +1009,86 @@ fn interop_with_a_reference_hysteria2_server() {
         std::thread::sleep(Duration::from_millis(30));
     }
 
+    if let Some(pid) = std::env::var("AC_HY2_FAULT_PID").ok().and_then(|v| v.parse::<i32>().ok()).filter(|pid| *pid > 1) {
+        let SocketAddr::V4(destination) = tcp_origin.address else { unreachable!() };
+        assert_hysteria_streams_fail_promptly(&relay, destination, &tcp_origin, pid, ports.parse().unwrap());
+    }
+
     // Stop cleanly
     hysteria::shared().stop_all();
     assert!(hysteria::shared().running_socks_for(&spec).is_none());
+}
+
+fn assert_hysteria_streams_fail_promptly(relay: &Rig, destination: SocketAddrV4, origin: &Origin,
+                                        server_pid: i32, server_port: u16) {
+    struct ResumeServer(i32);
+    impl Drop for ResumeServer {
+        fn drop(&mut self) { unsafe { libc::kill(self.0, libc::SIGCONT); } }
+    }
+    fn verify_closed(mut stream: TcpStream, phase: &str) {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let started = Instant::now();
+        let result = stream.write_all(b"request").and_then(|_| stream.read(&mut [0u8; 1]));
+        let elapsed = started.elapsed();
+        eprintln!("Hysteria2 {phase}: {result:?} after {elapsed:.2?}");
+        assert!(matches!(result, Ok(0)) || result.is_err_and(|error| {
+            matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
+        }));
+        assert!(elapsed < Duration::from_secs(4), "{phase}: {elapsed:?}");
+    }
+
+    round_trip(&mut relay.open_address(destination), "");
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(slow_destination) = slow.local_addr().unwrap() else { unreachable!() };
+    let slow_origin = std::thread::spawn(move || {
+        let (mut stream, _) = slow.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        stream.write_all(&request).unwrap();
+    });
+    let mut slow_stream = relay.open_address(slow_destination);
+    slow_stream.write_all(b"slow").unwrap();
+    let mut response = [0u8; 4];
+    slow_stream.read_exact(&mut response).unwrap();
+    assert_eq!(&response, b"slow");
+    slow_origin.join().unwrap();
+
+    let opens = relay.routing.connections();
+    let idle = relay.open_address(destination);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while relay.routing.connections() == opens {
+        assert!(Instant::now() < deadline, "SOCKS5 did not open the idle stream");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // After the previous implementation's one-shot check has already expired.
+    std::thread::sleep(Duration::from_millis(1200));
+    let accepted = origin.accepted.load(Ordering::SeqCst);
+    assert_eq!(unsafe { libc::kill(server_pid, libc::SIGSTOP) }, 0);
+    let resume = ResumeServer(server_pid);
+    verify_closed(idle, "idle stream sent after outage");
+    assert_eq!(relay.routing.health_json()[0]["reason"], protocol::PROXY_TIMEOUT);
+    assert_eq!(origin.accepted.load(Ordering::SeqCst), accepted, "outage must not fall back");
+    drop(resume);
+    round_trip(&mut relay.open_address(destination), "");
+
+    assert_eq!(unsafe { libc::kill(server_pid, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let closed_port = loop {
+        if let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, server_port)) { break socket; }
+        assert!(Instant::now() < deadline, "reference server did not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let accepted = origin.accepted.load(Ordering::SeqCst);
+    // Let the old QUIC session expire (the reference server advertises 4s).
+    // The next streams exercise the official client's reconnect from SOCKS5.
+    std::thread::sleep(Duration::from_millis(4500));
+    for _ in 0..3 {
+        verify_closed(relay.open_address(destination), "new request after server stop");
+    }
+    assert_eq!(origin.accepted.load(Ordering::SeqCst), accepted, "outage must not fall back");
+    drop(closed_port);
 }
 
 // MARK: - Egress protection on proxy and local paths (§71)

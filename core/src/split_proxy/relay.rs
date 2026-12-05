@@ -1,12 +1,13 @@
 //! The service's end of the redirect: TCP connections and UDP flows that
 //! pf sent here, carried through the proxy their rules name.
 
-use super::protocol::{no_sigpipe, open_through, udp_associate, udp_unwrap, udp_wrap};
+use super::hysteria::{start_stalled_peer_check, STALLED_AUTH_WAIT};
+use super::protocol::{connect_proxy, finish_handshake, no_sigpipe, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -23,6 +24,7 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 const UDP_CHECK: Duration = Duration::from_secs(10);
 /// A proxy that refused a flow is not asked again for this long.
 const UDP_RETRY: Duration = Duration::from_secs(15);
+const HYSTERIA_REPLY_GRACE: Duration = Duration::from_secs(1);
 const STACK: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +335,12 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
         None
     };
 
+    let managed = match &resolved.via {
+        RouteVia::Proxy { server, index, .. } if !local_proxy && routing.table().hysteria.contains_key(index) => {
+            Some(ManagedPeer { routing, index: *index, backend: server })
+        }
+        _ => None,
+    };
     let (opened, proxy_index) = if local_proxy {
         let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
             Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
@@ -343,7 +351,15 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
         (res, None)
     } else {
         match &resolved.via {
-            RouteVia::Proxy { server, index, health_key } => (open_through(server, &resolved.dial_target(), destination.port()), Some((*index, *health_key))),
+            RouteVia::Proxy { server, index, health_key } => {
+                let target = resolved.dial_target();
+                let port = destination.port();
+                let opened = match &managed {
+                    Some(peer) => peer.open(&target, port).map(|stream| (stream, Vec::new())),
+                    None => open_through(server, &target, port),
+                };
+                (opened, Some((*index, *health_key)))
+            }
             RouteVia::Local => {
                 let res = match local_ip {
                     Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
@@ -394,50 +410,145 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
     if !early.is_empty() {
         if let Some((n, key)) = awaiting_reply.take() { routing.record_for(n, key, None); }
     }
-    let managed = match &resolved.via {
-        RouteVia::Proxy { server, index, .. } if awaiting_reply.is_some() && routing.table().hysteria.contains_key(index) => Some(server),
-        _ => None,
-    };
     splice(&client, &upstream, routing, leg, awaiting_reply, managed);
     forget();
+}
+
+struct ManagedPeer<'a> {
+    routing: &'a Arc<Routing>,
+    index: usize,
+    backend: &'a Server,
+}
+
+impl ManagedPeer<'_> {
+    fn open(&self, target: &Target, port: u16) -> Result<TcpStream, String> {
+        let mut stream = connect_proxy(self.backend)?;
+        socks5_hello(&mut stream, self.backend.auth.as_ref())?;
+        // A reconnect in the official client can hold the CONNECT response
+        // even with fastOpen enabled. Use the same check as for a stalled
+        // first response once the tunnel is open.
+        let mut request = ManagedConnect {
+            stream: &stream, peer: self, grace: Some(Instant::now() + HYSTERIA_REPLY_GRACE), failure: None,
+        };
+        if let Err(error) = socks5_request(&mut request, 1, target, port) {
+            return Err(request.failure.map(str::to_owned).unwrap_or(error));
+        }
+        finish_handshake(&stream);
+        Ok(stream)
+    }
+
+    fn check_reply(&self, upstream: &TcpStream, grace: &mut Option<Instant>) -> Option<&'static str> {
+        let deadline = (*grace)?;
+        if socket_events(upstream, None, Some(deadline)).ok()?.0 {
+            return None;
+        }
+        *grace = None;
+        let check = start_stalled_peer_check(self.routing, self.index, self.backend)?;
+        if let Some(completion) = check.completion() {
+            let deadline = Instant::now() + STALLED_AUTH_WAIT;
+            let (upstream_ready, completed) = socket_events(upstream, Some(completion.as_raw_fd()), Some(deadline)).ok()?;
+            if upstream_ready || !completed { return None; }
+        }
+        let reason = check.failure(self.routing, self.index, self.backend)?;
+        let (upstream_ready, _) = socket_events(upstream, None, Some(Instant::now())).ok()?;
+        (!upstream_ready).then_some(reason)
+    }
+}
+
+struct ManagedConnect<'a> {
+    stream: &'a TcpStream,
+    peer: &'a ManagedPeer<'a>,
+    grace: Option<Instant>,
+    failure: Option<&'static str>,
+}
+
+impl Read for ManagedConnect<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.failure = self.peer.check_reply(self.stream, &mut self.grace);
+        if self.failure.is_some() { return Err(io::ErrorKind::TimedOut.into()); }
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for ManagedConnect<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { self.stream.write(bytes) }
+    fn flush(&mut self) -> io::Result<()> { self.stream.flush() }
+}
+
+fn socket_events(upstream: &TcpStream, other: Option<RawFd>, deadline: Option<Instant>) -> io::Result<(bool, bool)> {
+    let mut fds = [
+        libc::pollfd { fd: upstream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: other.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        let timeout = deadline.map_or(-1, |end| {
+            let left = end.saturating_duration_since(Instant::now());
+            left.as_nanos().div_ceil(1_000_000) as libc::c_int
+        });
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } >= 0 {
+            return Ok((fds[0].revents != 0, fds[1].revents != 0));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+    }
 }
 
 /// One direction, counting as it goes (the panel's 代理 speed, §69.17).
 fn pump(from: &TcpStream, to: &TcpStream, mut counted: impl FnMut(usize)) {
     let mut buffer = vec![0u8; 64 * 1024];
+    while let Some(n) = pump_chunk(from, to, &mut buffer) { counted(n); }
+}
+
+fn pump_chunk(from: &TcpStream, to: &TcpStream, buffer: &mut [u8]) -> Option<usize> {
     loop {
-        let n = match (&*from).read(&mut buffer) {
-            Ok(0) => return,
-            Ok(n) => n,
+        match (&*from).read(buffer) {
+            Ok(0) => return None,
+            Ok(n) => return (&*to).write_all(&buffer[..n]).ok().map(|_| n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        };
-        if (&*to).write_all(&buffer[..n]).is_err() { return; }
-        counted(n);
+            Err(_) => return None,
+        }
     }
+}
+
+#[inline(never)]
+fn first_upload(client: &TcpStream, upstream: &TcpStream) -> Option<usize> {
+    // This buffer is needed only once there is data to send.
+    pump_chunk(client, upstream, &mut [0; 2048])
 }
 
 /// Both directions until both ends are done; one end finishing closes
 /// the other's sending side.
 fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg: Option<Leg>,
-          mut awaiting_reply: Option<(usize, Option<(u128, u64)>)>, managed: Option<&Server>) {
+          mut awaiting_reply: Option<(usize, Option<(u128, u64)>)>, managed: Option<ManagedPeer<'_>>) {
+    // Some applications pool idle TCP connections. Start the first-byte
+    // grace period at the first write, and allow server-first protocols.
+    let mut grace = None;
+    let mut upload_finished = false;
+    if managed.is_some() && socket_events(upstream, Some(client.as_raw_fd()), None).is_ok_and(|(u, c)| !u && c) {
+        match first_upload(client, upstream) {
+            Some(n) => {
+                if let Some(leg) = leg { routing.count(leg, false, n); }
+                grace = Some(Instant::now() + HYSTERIA_REPLY_GRACE);
+            }
+            None => {
+                let _ = upstream.shutdown(Shutdown::Write);
+                upload_finished = true;
+            }
+        }
+    }
     let (Ok(client_read), Ok(upstream_write)) = (client.try_clone(), upstream.try_clone()) else { return };
     let up_routing = routing.clone();
-    let sent = managed.map(|_| Arc::new(AtomicBool::new(false)));
-    let sent_up = sent.clone();
     let up = std::thread::Builder::new().name("ac-proxy-up".into()).stack_size(STACK).spawn(move || {
-        pump(&client_read, &upstream_write, |n| {
-            if let Some(sent) = &sent_up { sent.store(true, Ordering::Release); }
-            if let Some(leg) = leg { up_routing.count(leg, false, n); }
-        });
+        if !upload_finished {
+            pump(&client_read, &upstream_write, |n| {
+                if let Some(leg) = leg { up_routing.count(leg, false, n); }
+            });
+        }
         let _ = upstream_write.shutdown(Shutdown::Write);
     });
-    if let (Some(backend), Some((index, key)), Some(sent)) = (managed, awaiting_reply, sent) {
-        if stalled_without_reply(upstream, 1000) && sent.load(Ordering::Acquire)
-            && super::hysteria::check_stalled_peer(routing, index, backend) == Some(false)
-            && stalled_without_reply(upstream, 0)
-        {
-            routing.record_for(index, key, Some("代理没有回应（超时）"));
+    if let (Some(peer), Some((index, key))) = (managed, awaiting_reply) {
+        if let Some(reason) = peer.check_reply(upstream, &mut grace) {
+            routing.record_for(index, key, Some(reason));
             reset(client);
             let _ = upstream.shutdown(Shutdown::Both);
             if let Ok(thread) = up { let _ = thread.join(); }
@@ -453,11 +564,6 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
         Ok(thread) => { let _ = thread.join(); }
         Err(_) => { let _ = upstream.shutdown(Shutdown::Both); }
     }
-}
-
-fn stalled_without_reply(upstream: &TcpStream, milliseconds: libc::c_int) -> bool {
-    let mut poll = libc::pollfd { fd: upstream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut poll, 1, milliseconds) == 0 }
 }
 
 // MARK: UDP
