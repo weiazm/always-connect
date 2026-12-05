@@ -180,7 +180,7 @@ module VMFaults
         { skipped: skipped_interfaces, anchors: top_anchors, forwarding: forwarding,
           bridges: interfaces.grep(/\Abridge(?:[1-9]\d{2,})\z/).sort }
       when 'loopback-repairs'
-        lines = read('/usr/bin/tail', '-n', '400', '/Library/Logs/AlwaysConnect/helper.log').lines
+        lines = read('/usr/bin/tail', '-n', '400', '/Library/Logs/AlwaysConnect/helper.log').b.lines
         { count: lines.count { |line| line.include?('loopback filtering restored for proxied sites') },
           connection_reroutes: lines.count { |line| line.include?('reroute:') && line.include?('连接状态改变'.b) } }
       when 'fallback'
@@ -363,7 +363,7 @@ module VMFaults
     rescue Error => error
       reply($stdout, status: error.status, detail: error.message, observed: error.observed)
       2
-    rescue ArgumentError, SystemCallError => error
+    rescue ArgumentError, EncodingError, SystemCallError => error
       reply($stdout, status: 'blocked', detail: "Guest worker setup failed (#{error.class})")
       2
     ensure
@@ -1043,6 +1043,7 @@ def vm_fault_run(scratch, expected: 0, require_receipt: false, seconds: 125, off
       end
     ensure
       input.close unless input.closed?
+      stderr.join
     end
   end
 end
