@@ -1520,7 +1520,7 @@ def run_case(guest, output, case_id, dns_control=None):
         path = case_dir / "host-observed.json"
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
-    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05") else None
+    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12") else None
     with ExitStack() as cleanup:
         if case_id == "HY-05":
             cleanup.enter_context(test_dns(guest))
