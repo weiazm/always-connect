@@ -1079,7 +1079,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Exit protection is active now (either on the own connection or in
     /// proxy-only mode while Cisco is off, §71).
     var egressActiveNow: Bool {
-        (!usesCisco && showsConnected && protectsDrops) || proxyOnlyRunning
+        proxyOnlyRunning || (helperAvailable && !usesCisco && showsConnected && protectsDrops)
     }
 
     /// The rules, then whether the proxies run by themselves.
@@ -3167,6 +3167,23 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         connection = nil
     }
 
+    private func helperTransportLost(invalidated: Bool) {
+        serviceLosses += 1
+        guard !AppRole.isSettings else { return }
+        helperAvailable = false
+        rejectedLoginHeld = false
+        // Pending replies from the stopped service cannot confirm that its
+        // replacement is already running the standalone proxy.
+        proxyOnlyStatusVersion &+= 1
+        if proxyOnlyRunning {
+            proxyOnlyRunning = false
+            proxyOnlyError = nil
+            updateEgressMonitoring()
+        }
+        onDemandDisconnect.transportLost(active: state != .disconnected, resetting: resettingNetwork,
+                                         invalidated: invalidated)
+    }
+
     private func ensureConnection(_ body: @escaping (AlwaysConnectHelperProtocol) -> Void) {
         if let connection,
             let proxy = connection.remoteObjectProxy as? AlwaysConnectHelperProtocol
@@ -3184,27 +3201,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         connection.interruptionHandler = { [weak self, weak connection] in
             DispatchQueue.main.async {
                 guard let self, self.connection === connection else { return }
-                self.serviceLosses += 1
-                guard !AppRole.isSettings else { return }
-                // The panel's "后台服务未运行" row already says it;
-                // no second red line.
-                self.helperAvailable = false
-                self.rejectedLoginHeld = false
-                self.onDemandDisconnect.transportLost(
-                    active: self.state != .disconnected, resetting: self.resettingNetwork, invalidated: false)
+                self.helperTransportLost(invalidated: false)
             }
         }
         connection.invalidationHandler = { [weak self, weak connection] in
             DispatchQueue.main.async {
                 guard let self, self.connection === connection else { return }
-                self.serviceLosses += 1
                 self.connection = nil
-                if !AppRole.isSettings {
-                    self.helperAvailable = false
-                    self.rejectedLoginHeld = false
-                    self.onDemandDisconnect.transportLost(
-                        active: self.state != .disconnected, resetting: self.resettingNetwork, invalidated: true)
-                }
+                self.helperTransportLost(invalidated: true)
             }
         }
         connection.resume()
