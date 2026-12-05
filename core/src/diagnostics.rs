@@ -205,6 +205,7 @@ fn proxy(data: &Value, out: &mut String) {
         .filter(|r| r["enabled"].as_bool() == Some(true))
         .count();
     let status = &data["splitStatus"];
+    let tunnel = &status["proxyTun"];
     let traffic: HashMap<_, _> = list(&status["proxyHealth"])
         .iter()
         .filter_map(|r| Some((r["key"].as_str()?, r)))
@@ -228,6 +229,12 @@ fn proxy(data: &Value, out: &mut String) {
         yes_no(&data["proxiesPaused"])
     )
     .unwrap();
+    if tunnel.is_object() {
+        let interface = tunnel["interface"].as_str().filter(|name| crate::route_owner::is_tunnel(name)).unwrap_or(UNKNOWN);
+        let probe = tunnel["probeOk"].as_bool().map_or("尚未核对", |ok| if ok { "通过" } else { "失败" });
+        writeln!(out, "代理网卡：{interface}，确认路由 {} 条，单地址路由 {} 条，自检{probe}",
+            count(&tunnel["routeCount"]), count(&tunnel["unparkedHosts"])).unwrap();
+    }
     for (i, row) in rows.iter().enumerate() {
         let kind = match row["kind"].as_str() {
             Some("socks5") => "SOCKS5",
@@ -533,6 +540,7 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "split.direct_table",
         "split.direct_routes",
         "proxy.anchor",
+        "proxy.tun",
         "proxy.health",
         "egress.state",
         "dns.custom",

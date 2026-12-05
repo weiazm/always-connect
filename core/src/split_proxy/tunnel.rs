@@ -1,0 +1,405 @@
+//! Own the proxy TUN and keep its route plan and health in sync.
+
+use super::{Listener, Routing};
+use crate::route_owner::{
+    self,
+    proxy::{self, Plan, LOCAL, PEER, PROBE, PROBE_PORT, PROBE_REPLY},
+};
+use crate::{
+    network_guard, reroute,
+    route_watch::{RouteWatch, Wake},
+};
+use std::io::{self, Read};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+const MTU: u16 = 1500;
+static ACTIVE_NAME: Mutex<Option<String>> = Mutex::new(None);
+static ACTIVE_PLAN: RwLock<Option<Arc<Plan>>> = RwLock::new(None);
+static STARTUP_PARKING: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+pub(crate) fn restore_at_start(journal: &Path, boot: Option<&str>, no_routes: bool) -> String {
+    let (status, retained) = proxy::restore_at_start(journal, boot, no_routes);
+    if retained {
+        *STARTUP_PARKING.lock().unwrap() = boot.map(|boot| (journal.into(), boot.into()));
+    }
+    status
+}
+
+pub(crate) fn retire_startup_parking() {
+    let parked = STARTUP_PARKING.lock().unwrap().take();
+    if let Some((journal, boot)) = parked {
+        if proxy::restore(&journal, Some(&boot), false) == "unconfirmed" {
+            network_guard::log("proxy TUN: parked-route removal unconfirmed");
+        }
+    }
+}
+
+pub(crate) fn routes_address(address: std::net::Ipv4Addr) -> Option<bool> {
+    ACTIVE_PLAN
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|plan| plan.forwards(address))
+}
+
+pub(crate) fn active_name() -> Option<String> {
+    ACTIVE_NAME.lock().unwrap().clone()
+}
+
+fn register(name: Option<String>) -> bool {
+    *ACTIVE_NAME.lock().unwrap() = name;
+    network_guard::shared().is_none_or(|guard| guard.refresh_proxy_interface())
+}
+
+/// The App runs in a separate process from the route owner. Read the
+/// reserved point-to-point address pair for its local traffic counters.
+pub(crate) fn reported_name() -> Option<String> {
+    active_name().or_else(address_pair_name)
+}
+
+#[cfg(target_os = "macos")]
+fn address_pair_name() -> Option<String> {
+    let mut list = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let ipv4 = |address: *const libc::sockaddr| {
+        if address.is_null() || unsafe { (*address).sa_family } as i32 != libc::AF_INET {
+            return None;
+        }
+        let inet = unsafe { &*address.cast::<libc::sockaddr_in>() };
+        Some(std::net::Ipv4Addr::from(inet.sin_addr.s_addr.to_ne_bytes()))
+    };
+    let mut found = None;
+    let mut cursor = list;
+    while !cursor.is_null() {
+        let iface = unsafe { &*cursor };
+        cursor = iface.ifa_next;
+        if iface.ifa_flags & libc::IFF_POINTOPOINT as u32 == 0 {
+            continue;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(iface.ifa_name) }.to_string_lossy();
+        if route_owner::is_tunnel(&name)
+            && ipv4(iface.ifa_addr) == Some(LOCAL)
+            && ipv4(iface.ifa_dstaddr) == Some(PEER)
+        {
+            found = Some(name.into_owned());
+            break;
+        }
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+#[cfg(not(target_os = "macos"))]
+fn address_pair_name() -> Option<String> {
+    None
+}
+
+pub(crate) fn is_proxy_interface(name: &str) -> bool {
+    ACTIVE_NAME.lock().unwrap().as_deref() == Some(name)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Status {
+    pub interface: Option<String>,
+    pub route_count: usize,
+    pub unparked_hosts: usize,
+    pub ready: bool,
+    pub probe_ok: Option<bool>,
+    #[serde(skip)]
+    pub routes_confirmed: bool,
+}
+
+struct Live {
+    name: String,
+    listener: Listener,
+}
+
+struct State {
+    journal: PathBuf,
+    boot: String,
+    routing: Arc<Routing>,
+    live: Option<Live>,
+    plan: Arc<Plan>,
+    ready: bool,
+    probe_ok: Option<bool>,
+}
+
+impl State {
+    fn probe(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| probe(&live.name))
+    }
+
+    fn apply(&mut self) -> bool {
+        let started = self.live.is_none();
+        if started {
+            self.live = match open(self.routing.clone()) {
+                Ok(live) => Some(live),
+                Err(error) => {
+                    if self.probe_ok != Some(false) {
+                        network_guard::log(&format!("proxy TUN: {error}"));
+                    }
+                    self.probe_ok = Some(false);
+                    self.ready = false;
+                    return false;
+                }
+            };
+        }
+        let live = self.live.as_ref().expect("interface started");
+        *ACTIVE_PLAN.write().unwrap() = Some(self.plan.clone());
+        self.ready = proxy::sync(&self.journal, &self.boot, &live.name, &self.plan).is_ok();
+        if started || !self.ready {
+            self.probe_ok = None;
+        }
+        self.ready
+    }
+
+    fn close(&mut self) {
+        if let Some(mut live) = self.live.take() {
+            reroute::note_relay_cut(live.listener.stop());
+            *ACTIVE_PLAN.write().unwrap() = None;
+            if !register(None) {
+                network_guard::log("proxy TUN: protection refresh unconfirmed");
+            }
+        }
+        self.ready = false;
+    }
+
+    fn check(&mut self) {
+        let was_ready = self.ready && self.probe_ok != Some(false);
+        if self.ready && self.probe() {
+            self.probe_ok = Some(true);
+            return;
+        }
+        self.close();
+        let recovered = self.apply() && self.probe();
+        if recovered || was_ready {
+            reroute::request(reroute::NETWORK);
+        }
+        if !recovered && self.probe_ok != Some(false) {
+            network_guard::log("proxy TUN: self-check failed");
+        }
+        self.probe_ok = Some(recovered);
+    }
+}
+
+pub(crate) struct Supervisor {
+    state: Arc<Mutex<State>>,
+    stop: UnixStream,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Supervisor {
+    pub(crate) fn start(
+        routing: Arc<Routing>,
+        journal: &Path,
+        boot: &str,
+        plan: Plan,
+    ) -> io::Result<Self> {
+        if boot.is_empty() || boot.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(io::Error::other("current boot identity is unavailable"));
+        }
+        let (stop, wait) = crate::child_io::unix_pair()?;
+        {
+            let mut parked = STARTUP_PARKING.lock().unwrap();
+            if parked
+                .as_ref()
+                .is_some_and(|(path, id)| path == journal && id == boot)
+            {
+                *parked = None;
+            }
+        }
+        let state = Arc::new(Mutex::new(State {
+            journal: journal.into(),
+            boot: boot.into(),
+            routing,
+            live: None,
+            plan: Arc::new(plan),
+            ready: false,
+            probe_ok: None,
+        }));
+        {
+            let mut inner = state.lock().unwrap();
+            inner.apply();
+        }
+        let watched = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("ac-proxy-check".into())
+            .stack_size(128 * 1024)
+            .spawn(move || supervise(watched, wait));
+        let mut supervisor = Self {
+            state,
+            stop,
+            worker: None,
+        };
+        supervisor.worker = Some(worker?);
+        reroute::request(reroute::CONNECTION);
+        Ok(supervisor)
+    }
+
+    pub(crate) fn update(&self, plan: Plan, change: Option<&'static str>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let routes_changed = *state.plan != plan;
+        if routes_changed || !state.ready {
+            state.plan = Arc::new(plan);
+            state.apply();
+        }
+        if let Some(live) = state
+            .live
+            .as_ref()
+            .filter(|_| routes_changed || change.is_some())
+        {
+            reroute::note_relay_cut(
+                live.listener
+                    .reroute(&state.routing, change == Some(reroute::PROTECTION)),
+            );
+        }
+        if routes_changed {
+            reroute::request(reroute::RULES);
+        }
+        state.ready && state.probe_ok != Some(false)
+    }
+
+    pub(crate) fn snapshot(&self) -> Status {
+        let state = self.state.lock().unwrap();
+        Status {
+            interface: state.live.as_ref().map(|live| live.name.clone()),
+            route_count: if state.ready { state.plan.count() } else { 0 },
+            unparked_hosts: state.plan.unparked_hosts().count(),
+            ready: state.ready && state.probe_ok != Some(false),
+            probe_ok: state.probe_ok,
+            routes_confirmed: false,
+        }
+    }
+
+    pub(crate) fn check_status(&self) -> Status {
+        let mut status = self.snapshot();
+        let state = self.state.lock().unwrap();
+        status.routes_confirmed = state.live.as_ref().is_some_and(|live| {
+            status.interface.as_deref() == Some(live.name.as_str())
+                && proxy::verified(&live.name, &state.plan)
+        });
+        status
+    }
+
+    pub(crate) fn reroute(&self, protection: bool) {
+        let state = self.state.lock().unwrap();
+        if let Some(live) = &state.live {
+            reroute::note_relay_cut(live.listener.reroute(&state.routing, protection));
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        let _ = self.stop.shutdown(Shutdown::Both);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let mut state = self.state.lock().unwrap();
+        state.close();
+        if proxy::restore(&state.journal, Some(&state.boot), false) == "unconfirmed" {
+            network_guard::log("proxy TUN: route removal unconfirmed");
+        }
+        reroute::request(reroute::CONNECTION);
+    }
+}
+
+fn supervise(state: Arc<Mutex<State>>, stop: UnixStream) {
+    let route_watch = RouteWatch::new();
+    let mut periodic = Instant::now();
+    loop {
+        let remaining = periodic.saturating_duration_since(Instant::now());
+        let event = route_watch.as_ref().map_or_else(
+            || {
+                let mut fd = libc::pollfd {
+                    fd: stop.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) } > 0 {
+                    Wake::Stopped
+                } else {
+                    Wake::Timeout
+                }
+            },
+            |watch| {
+                watch.wait_interfaces(
+                    remaining,
+                    Duration::from_millis(100),
+                    Some(stop.as_raw_fd()),
+                )
+            },
+        );
+        if matches!(event, Wake::Stopped) {
+            return;
+        }
+        let mut state = state.lock().unwrap();
+        // A failed rebuild produces its own interface events. Retry it on
+        // the next interval instead of rebuilding in response to itself.
+        if state.probe_ok == Some(false) && Instant::now() < periodic {
+            continue;
+        }
+        state.check();
+        periodic = Instant::now() + CHECK_INTERVAL;
+    }
+}
+
+fn probe(name: &str) -> bool {
+    let Some(index) = route_owner::interface_index(name).and_then(std::num::NonZeroU32::new) else {
+        return false;
+    };
+    let Ok(socket) = crate::child_io::socket(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    ) else {
+        return false;
+    };
+    if socket.bind_device_by_index_v4(Some(index)).is_err()
+        || socket
+            .connect_timeout(&SocketAddr::from((PROBE, PROBE_PORT)).into(), CHECK_TIMEOUT)
+            .is_err()
+    {
+        return false;
+    }
+    let mut stream: TcpStream = socket.into();
+    let mut reply = [0];
+    stream.set_read_timeout(Some(CHECK_TIMEOUT)).is_ok()
+        && stream.read_exact(&mut reply).is_ok()
+        && reply == [PROBE_REPLY]
+}
+
+#[cfg(target_os = "macos")]
+fn open(routing: Arc<Routing>) -> io::Result<Live> {
+    let device = Arc::new(crate::tun::darwin::open()?);
+    device.configure_ipv4(LOCAL, PEER, MTU)?;
+    let name = device.name().to_owned();
+    if register(Some(name.clone())) {
+        match Listener::start_tun(routing, device, LOCAL, PEER) {
+            Ok(listener) => return Ok(Live { name, listener }),
+            Err(error) => {
+                register(None);
+                return Err(error);
+            }
+        }
+    }
+    register(None);
+    Err(io::Error::other("protection refresh unconfirmed"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open(_: Arc<Routing>) -> io::Result<Live> {
+    let _ = (LOCAL, PEER, MTU);
+    Err(io::Error::other("proxy utun requires macOS"))
+}

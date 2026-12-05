@@ -317,6 +317,7 @@ pub struct DirectRoutes {
     test_attached:Mutex<Option<Vec<(u32,u32)>>>,
 }
 impl DirectRoutes {
+    pub(crate) fn location(&self) -> (&Path, &str) { (&self.journal, &self.boot) }
     pub fn new(journal:PathBuf,boot:String,no_routes:bool)->Self {
         Self {journal,boot,no_routes,state:Mutex::new(RouteState::default()),
             #[cfg(test)] test_system:Mutex::new(None), #[cfg(test)] writes_left:Mutex::new(None),

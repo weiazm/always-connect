@@ -220,7 +220,7 @@ pub(super) fn connect_proxy(server: &Server) -> Result<TcpStream, String> {
 fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) -> Result<TcpStream, ProxyError> {
     let addresses: Vec<SocketAddr> = (server.host.as_str(), server.port).to_socket_addrs()
         .map_err(|_| ProxyError::new(QueryError::ServerFailure, format!("解析不了代理地址 {}", server.host)))?.collect();
-    if addresses.iter().any(|a| matches!(a, SocketAddr::V4(v4) if is_fake(*v4.ip()))) {
+    if addresses.iter().any(|a| matches!(a, SocketAddr::V4(v4) if is_fake(*v4.ip()) || super::tunnel::routes_address(*v4.ip()) == Some(true))) {
         return Err("代理地址本身命中了代理规则，请把它从规则里去掉".into());
     }
     let mut last = ProxyError::new(QueryError::ServerFailure, format!("连不上代理 {}", server.label()));
@@ -294,7 +294,9 @@ pub fn udp_associate(server: &Server) -> Result<(TcpStream, UdpSocket), String> 
         Some(addr) => SocketAddr::new(proxy_ip, addr.port()),
         None => return Err("代理给的 UDP 中继地址是域名（暂不支持）".into()),
     };
-    if matches!(relay.ip(), IpAddr::V4(v4) if is_fake(v4)) { return Err("代理的 UDP 中继地址命中了代理规则".into()); }
+    if matches!(relay.ip(), IpAddr::V4(v4) if is_fake(v4) || super::tunnel::routes_address(v4) == Some(true)) {
+        return Err("代理的 UDP 中继地址命中了代理规则".into());
+    }
     let local: SocketAddr = if relay.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
     let socket = crate::child_io::creation(|| UdpSocket::bind(local)).and_then(|s| s.connect(relay).map(|_| s))
         .map_err(|e| format!("连不上代理的 UDP 中继（{e}）"))?;

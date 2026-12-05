@@ -1740,6 +1740,10 @@ impl HysteriaManager {
                     fail_and_retry("服务器地址无法解析".to_string());
                     return;
                 };
+                if super::is_fake(resolved_ip) || super::tunnel::routes_address(resolved_ip) == Some(true) {
+                    fail_and_retry("代理地址本身命中了代理规则，请把它从规则里去掉".to_string());
+                    return;
+                }
                 let Ok(port) = free_loopback_port() else {
                     fail_and_retry("无法分配本机端口".to_string());
                     return;

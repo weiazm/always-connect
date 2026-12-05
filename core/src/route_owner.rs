@@ -151,7 +151,7 @@ struct Tunnel {
     address: Ipv4Addr,
 }
 
-fn is_tunnel(name: &str) -> bool {
+pub(crate) fn is_tunnel(name: &str) -> bool {
     name.strip_prefix("utun")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -748,7 +748,7 @@ enum Desired {
     Restore,
 }
 
-fn interface_index(name: &str) -> Option<u32> {
+pub(crate) fn interface_index(name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(name).ok()?;
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     (index != 0).then_some(index)
