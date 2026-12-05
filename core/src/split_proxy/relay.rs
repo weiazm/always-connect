@@ -1,5 +1,4 @@
-//! The service's end of the redirect: TCP connections and UDP flows that
-//! pf sent here, carried through the proxy their rules name.
+//! Proxy receiver for the TUN packet path.
 
 use super::hysteria::{start_stalled_peer_check, STALLED_AUTH_WAIT};
 use super::protocol::{connect_proxy, finish_handshake, no_sigpipe, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
@@ -31,55 +30,11 @@ const STACK: usize = 128 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proto { Tcp, Udp }
 
-/// The address a redirected packet was originally sent to, from the
-/// app's (peer) and our (local) addresses.
-pub type OriginalDestination = Arc<dyn Fn(Proto, SocketAddrV4, SocketAddrV4) -> Option<SocketAddrV4> + Send + Sync>;
-
-/// pf's record of a redirected connection or flow (DIOCNATLOOK; root).
-#[cfg(target_os = "macos")]
-pub fn pf_original_destination() -> io::Result<OriginalDestination> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    #[repr(C, align(4))]
-    struct NatLook {
-        saddr: [u8; 16], daddr: [u8; 16], rsaddr: [u8; 16], rdaddr: [u8; 16],
-        sxport: [u8; 4], dxport: [u8; 4], rsxport: [u8; 4], rdxport: [u8; 4],
-        af: u8, proto: u8, proto_variant: u8, direction: u8,
-    }
-    const _: () = assert!(std::mem::size_of::<NatLook>() == 84);
-    // _IOWR('D', 23, struct pfioc_natlook)
-    const DIOCNATLOOK: libc::c_ulong = 0xC000_0000 | (84 << 16) | ((b'D' as libc::c_ulong) << 8) | 23;
-    const PF_OUT: u8 = 2;
-    let raw = unsafe { libc::open(c"/dev/pf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if raw < 0 { return Err(io::Error::last_os_error()); }
-    let pf = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
-    Ok(Arc::new(move |proto, peer: SocketAddrV4, local: SocketAddrV4| {
-        // xnu keys UDP states by their external filter mode as well (kept in
-        // proto_variant: 0, then APD 1, AD 2, EI 3); TCP ignores it. Measured
-        // on the CI Mac: with 0 alone every UDP lookup missed.
-        let variants: &[u8] = if proto == Proto::Tcp { &[0] } else { &[1, 0, 2, 3] };
-        variants.iter().find_map(|&variant| {
-            let mut look = NatLook {
-                saddr: [0; 16], daddr: [0; 16], rsaddr: [0; 16], rdaddr: [0; 16],
-                sxport: [0; 4], dxport: [0; 4], rsxport: [0; 4], rdxport: [0; 4],
-                af: libc::AF_INET as u8,
-                proto: if proto == Proto::Tcp { libc::IPPROTO_TCP } else { libc::IPPROTO_UDP } as u8,
-                proto_variant: variant, direction: PF_OUT,
-            };
-            look.saddr[..4].copy_from_slice(&peer.ip().octets());
-            look.daddr[..4].copy_from_slice(&local.ip().octets());
-            look.sxport[..2].copy_from_slice(&peer.port().to_be_bytes());
-            look.dxport[..2].copy_from_slice(&local.port().to_be_bytes());
-            if unsafe { libc::ioctl(pf.as_raw_fd(), DIOCNATLOOK, &mut look as *mut NatLook) } != 0 { return None; }
-            let ip = Ipv4Addr::new(look.rdaddr[0], look.rdaddr[1], look.rdaddr[2], look.rdaddr[3]);
-            Some(SocketAddrV4::new(ip, u16::from_be_bytes([look.rdxport[0], look.rdxport[1]])))
-        })
-    }))
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn pf_original_destination() -> io::Result<OriginalDestination> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "pf is macOS only"))
-}
+/// Maps a unit-test socket to a supplied application destination.
+#[cfg(test)]
+pub(super) type FixtureDestination = Arc<
+    dyn Fn(Proto, SocketAddrV4, SocketAddrV4) -> Option<SocketAddrV4> + Send + Sync
+>;
 
 fn v4(addr: SocketAddr) -> Option<SocketAddrV4> {
     match addr { SocketAddr::V4(a) => Some(a), SocketAddr::V6(_) => None }
@@ -129,7 +84,9 @@ struct Flow {
 type Flows = Arc<Mutex<HashMap<(SocketAddrV4, SocketAddrV4), Flow>>>;
 
 pub struct Listener {
+    #[cfg(test)]
     tcp_port: u16,
+    #[cfg(test)]
     udp_port: u16,
     stopped: Arc<AtomicBool>,
     /// Writing a byte here ends the waiting thread (no loopback
@@ -141,7 +98,8 @@ pub struct Listener {
 }
 
 enum Ingress {
-    Redirect { udp: Arc<UdpSocket>, original: OriginalDestination },
+    #[cfg(test)]
+    Fixture { udp: Arc<UdpSocket>, original: FixtureDestination },
     Tunnel {
         device: Arc<dyn crate::tun::Tun + Send + Sync>,
         rewrite: TcpRewrite,
@@ -152,7 +110,8 @@ enum Ingress {
 impl Ingress {
     fn fd(&self) -> RawFd {
         match self {
-            Self::Redirect { udp, .. } => udp.as_raw_fd(),
+            #[cfg(test)]
+            Self::Fixture { udp, .. } => udp.as_raw_fd(),
             Self::Tunnel { device, .. } => device.fd(),
         }
     }
@@ -160,7 +119,8 @@ impl Ingress {
     fn tcp_flow(&self, stream: &TcpStream) -> Option<PacketFlow> {
         let peer = v4(stream.peer_addr().ok()?)?;
         match self {
-            Self::Redirect { original, .. } => {
+            #[cfg(test)]
+            Self::Fixture { original, .. } => {
                 let local = v4(stream.local_addr().ok()?)?;
                 Some(PacketFlow { source: peer, destination: original(Proto::Tcp, peer, local)? })
             }
@@ -169,7 +129,11 @@ impl Ingress {
     }
 
     fn finish_tcp(&mut self, buffer: &mut [u8]) {
-        let Self::Tunnel { device, rewrite, .. } = self else { return; };
+        let (device, rewrite) = match self {
+            Self::Tunnel { device, rewrite, .. } => (device, rewrite),
+            #[cfg(test)]
+            Self::Fixture { .. } => return,
+        };
         // Forward any final TCP packets queued by closing the relay sockets.
         // No new applications are accepted after the stop pipe is signalled.
         let mut fd = libc::pollfd { fd: device.fd(), events: libc::POLLIN, revents: 0 };
@@ -185,7 +149,8 @@ impl Ingress {
 
 #[derive(Clone)]
 enum DatagramReply {
-    Redirect(Arc<UdpSocket>),
+    #[cfg(test)]
+    Fixture(Arc<UdpSocket>),
     // UDP workers can finish after the listener stops. They do not keep the
     // interface or its routes alive while waiting for a proxy reply.
     Tunnel(Weak<dyn crate::tun::Tun + Send + Sync>),
@@ -194,7 +159,8 @@ enum DatagramReply {
 impl DatagramReply {
     fn send(&self, data: &[u8], flow: PacketFlow, buffer: &mut Vec<u8>) {
         match self {
-            Self::Redirect(udp) => { let _ = udp.send_to(data, flow.source); }
+            #[cfg(test)]
+            Self::Fixture(udp) => { let _ = udp.send_to(data, flow.source); }
             Self::Tunnel(device) => {
                 if let Some(device) = device.upgrade() {
                     if tun_packet::udp_reply(flow, data, buffer) { let _ = device.write(buffer); }
@@ -211,12 +177,12 @@ fn reset(stream: &TcpStream) {
 }
 
 impl Listener {
-    pub fn start(routing: Arc<Routing>, original: OriginalDestination) -> io::Result<Listener> {
+    #[cfg(test)]
+    pub(super) fn start_fixture(routing: Arc<Routing>, original: FixtureDestination) -> io::Result<Listener> {
         let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
         let udp = Arc::new(crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?);
         udp.set_nonblocking(true)?;
-        let udp_port = udp.local_addr()?.port();
-        Self::listen(routing, tcp, udp_port, Ingress::Redirect { udp, original })
+        Self::listen(routing, tcp, Ingress::Fixture { udp, original })
     }
 
     /// Ingress on an already configured point-to-point tunnel.
@@ -229,12 +195,15 @@ impl Listener {
         let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(local, 0)))?;
         let rewrite = TcpRewrite::new(SocketAddrV4::new(local, tcp.local_addr()?.port()), peer);
         let reply = DatagramReply::Tunnel(Arc::downgrade(&device));
-        Self::listen(routing, tcp, 0, Ingress::Tunnel { device, rewrite, reply })
+        Self::listen(routing, tcp, Ingress::Tunnel { device, rewrite, reply })
     }
 
-    fn listen(routing: Arc<Routing>, tcp: TcpListener, udp_port: u16, mut ingress: Ingress) -> io::Result<Self> {
+    fn listen(routing: Arc<Routing>, tcp: TcpListener, mut ingress: Ingress) -> io::Result<Self> {
         tcp.set_nonblocking(true)?;
+        #[cfg(test)]
         let tcp_port = tcp.local_addr()?.port();
+        #[cfg(test)]
+        let udp_port = match &ingress { Ingress::Fixture { udp, .. } => udp.local_addr()?.port(), _ => 0 };
         let (read_end, write_end) = crate::child_io::pipe()?;
         let open = Arc::new(Mutex::new(Open::default()));
         let flows: Flows = Arc::default();
@@ -277,8 +246,9 @@ impl Listener {
                     }
                     if polled[1].revents & libc::POLLIN == 0 { continue; }
                     match &mut ingress {
-                        Ingress::Redirect { udp, original } => {
-                            let reply = DatagramReply::Redirect(udp.clone());
+                        #[cfg(test)]
+                        Ingress::Fixture { udp, original } => {
+                            let reply = DatagramReply::Fixture(udp.clone());
                             let Some(local) = udp.local_addr().ok().and_then(v4) else { continue; };
                             while let Ok((n, from)) = udp.recv_from(&mut buffer) {
                                 let Some(app) = v4(from) else { continue; };
@@ -305,11 +275,18 @@ impl Listener {
                 }
             }
         })?;
-        Ok(Listener { tcp_port, udp_port, stopped, wake: Some(write_end), open, flows, thread: Some(thread) })
+        Ok(Listener {
+            #[cfg(test)]
+            tcp_port,
+            #[cfg(test)]
+            udp_port,
+            stopped, wake: Some(write_end), open, flows, thread: Some(thread) })
     }
 
-    pub fn port(&self) -> u16 { self.tcp_port }
-    pub fn udp_port(&self) -> u16 { self.udp_port }
+    #[cfg(test)]
+    pub(super) fn port(&self) -> u16 { self.tcp_port }
+    #[cfg(test)]
+    pub(super) fn udp_port(&self) -> u16 { self.udp_port }
 
     /// Re-evaluate existing streams and UDP associations when rules change.
     pub(crate) fn reroute(&self, routing: &Routing, protection_changed: bool) -> usize {

@@ -3,9 +3,8 @@
 use super::{tunnel, Pool, Routing, Table};
 use crate::direct_routes::{self, DirectRoutes};
 use crate::dns_forwarder::Forwarder;
-use crate::network_guard::{self, Guard};
+use crate::network_guard;
 use crate::route_owner::proxy::Plan;
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 // Keep previously advertised addresses tied to their names until this
@@ -34,36 +33,12 @@ impl RedirectSession {
     }
 }
 
-pub fn sync(
-    session: &mut Option<RedirectSession>,
-    table: Table,
-    forwarder: &Forwarder,
-    routes: &DirectRoutes,
-    guard: Option<&Guard>,
-    no_routes: bool,
-) -> bool {
-    sync_with_egress(
-        session,
-        table,
-        forwarder,
-        routes,
-        guard,
-        no_routes,
-        None,
-        false,
-        Some(("", "")),
-        None,
-        &[],
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn sync_with_egress(
     session: &mut Option<RedirectSession>,
     table: Table,
     forwarder: &Forwarder,
     routes: &DirectRoutes,
-    guard: Option<&Guard>,
     no_routes: bool,
     egress: Option<crate::egress_control::RelayGate>,
     local_egress: bool,
@@ -72,7 +47,7 @@ pub fn sync_with_egress(
     direct: &[String],
 ) -> bool {
     if table.is_empty() && !local_egress {
-        stop(session, Some(forwarder), routes, guard, no_routes);
+        stop(session, Some(forwarder), no_routes);
         return true;
     }
     let handover = session.is_none() && !no_routes && {
@@ -154,18 +129,14 @@ pub fn sync_with_egress(
 pub fn stop(
     session: &mut Option<RedirectSession>,
     forwarder: Option<&Forwarder>,
-    routes: &DirectRoutes,
-    guard: Option<&Guard>,
     no_routes: bool,
 ) {
-    stop_with_handover(session, forwarder, routes, guard, no_routes, false);
+    stop_with_handover(session, forwarder, no_routes, false);
 }
 
 pub fn stop_with_handover(
     session: &mut Option<RedirectSession>,
     forwarder: Option<&Forwarder>,
-    _routes: &DirectRoutes,
-    _guard: Option<&Guard>,
     no_routes: bool,
     handover: bool,
 ) {
@@ -202,119 +173,5 @@ fn retire(mut state: RedirectSession, no_routes: bool) {
     state.routing.set_egress(None, false);
     if !no_routes {
         *RETIRED_POOL.lock().unwrap() = Some(state.routing.retire_pool());
-    }
-}
-
-/// `networks` with each of `addresses` cut out: a network holding one is
-/// replaced by the at most 32 networks that cover the rest of it.
-pub fn without_addresses(networks: Vec<String>, addresses: &[std::net::Ipv4Addr]) -> Vec<String> {
-    let mut out = networks;
-    for address in addresses {
-        let ip = u32::from(*address);
-        out = out
-            .into_iter()
-            .flat_map(|cidr| {
-                let written = if cidr.contains('/') {
-                    cidr.clone()
-                } else {
-                    format!("{cidr}/32")
-                };
-                let Some((lo, hi)) = crate::dns_forwarder::cidr_range(&written) else {
-                    return vec![cidr];
-                };
-                if ip < lo || ip > hi {
-                    return vec![cidr];
-                }
-                let Some(mut len) = written
-                    .split_once('/')
-                    .and_then(|(_, bits)| bits.parse::<u32>().ok())
-                else {
-                    return vec![cidr];
-                };
-                let mut base = lo;
-                let mut pieces = Vec::new();
-                while len < 32 {
-                    len += 1;
-                    let half = 1u32 << (32 - len);
-                    if ip - base >= half {
-                        pieces.push(format!("{}/{len}", std::net::Ipv4Addr::from(base)));
-                        base += half;
-                    } else {
-                        pieces.push(format!("{}/{len}", std::net::Ipv4Addr::from(base + half)));
-                    }
-                }
-                pieces
-            })
-            .collect();
-    }
-    let mut seen = HashSet::new();
-    out.retain(|cidr| seen.insert(cidr.clone()));
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::without_addresses;
-    use std::net::Ipv4Addr;
-
-    fn covers(pieces: &[String], ip: Ipv4Addr) -> bool {
-        pieces.iter().any(|c| {
-            crate::dns_forwarder::cidr_range(c)
-                .is_some_and(|(lo, hi)| (lo..=hi).contains(&u32::from(ip)))
-        })
-    }
-
-    #[test]
-    fn a_proxy_server_inside_a_written_network_is_cut_out() {
-        let server = Ipv4Addr::new(203, 0, 113, 77);
-        let pieces = without_addresses(
-            vec!["203.0.113.0/24".into(), "198.51.100.0/24".into()],
-            &[server],
-        );
-        assert!(!covers(&pieces, server));
-        assert!(
-            pieces.contains(&"198.51.100.0/24".to_string()),
-            "{pieces:?}"
-        );
-        // Every other address of the /24 is still routed, by 8 pieces.
-        for last in (0..=255u8).filter(|n| *n != 77) {
-            assert!(
-                covers(&pieces, Ipv4Addr::new(203, 0, 113, last)),
-                "{last} {pieces:?}"
-            );
-        }
-        assert_eq!(pieces.len(), 1 + 8);
-    }
-
-    #[test]
-    fn wide_networks_single_addresses_and_untouched_lists() {
-        let server = Ipv4Addr::new(198, 51, 100, 7);
-        let wide = without_addresses(vec!["198.0.0.0/8".into()], &[server]);
-        assert_eq!(wide.len(), 24);
-        assert!(!covers(&wide, server));
-        assert!(
-            covers(&wide, Ipv4Addr::new(198, 51, 100, 6))
-                && covers(&wide, Ipv4Addr::new(198, 255, 0, 1))
-        );
-        assert!(without_addresses(vec!["198.51.100.7/32".into()], &[server]).is_empty());
-        assert!(without_addresses(vec!["198.51.100.7".into()], &[server]).is_empty());
-        let other = vec!["10.9.0.0/16".to_string()];
-        assert_eq!(without_addresses(other.clone(), &[server]), other);
-        // Two servers in one network.
-        let two = without_addresses(
-            vec!["203.0.113.0/24".into()],
-            &[
-                Ipv4Addr::new(203, 0, 113, 1),
-                Ipv4Addr::new(203, 0, 113, 200),
-            ],
-        );
-        assert!(
-            !covers(&two, Ipv4Addr::new(203, 0, 113, 1))
-                && !covers(&two, Ipv4Addr::new(203, 0, 113, 200))
-        );
-        assert!(
-            covers(&two, Ipv4Addr::new(203, 0, 113, 2))
-                && covers(&two, Ipv4Addr::new(203, 0, 113, 199))
-        );
     }
 }

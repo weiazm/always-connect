@@ -534,18 +534,12 @@ jobs:
         run: |
           (cd core && cargo build --example proxy-tun-check)
           sudo env GITHUB_ACTIONS=true core/target/debug/examples/proxy-tun-check
-      - name: Proxied sites through real pf (route, rdr, original address; DESIGN §69)
+      - name: Proxy-only lifecycle, Hysteria2 and exit protection through real utun (DESIGN §95)
         timeout-minutes: 5
-        # Root on the runner: the loopback route, the pf redirect and the
-        # listener carry connections to proxied names through local SOCKS5
-        # and HTTP CONNECT proxies; UDP and a stopped listener are refused;
-        # everything is taken out. Touches only 198.19.128.0/17 and lo0.
-        # Then proxies with Cisco off (§69.20): our DNS entry in configd,
-        # the system resolver, a connection by name through SOCKS5, the stop.
         run: |
           scripts/bundle-hysteria.sh /tmp/hy2-bundle
-          (cd core && cargo build --example proxy-redirect-check --example proxy-only-check)
-          sudo AC_HY2_BIN=/tmp/hy2-bundle/bin/hysteria scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-redirect-check core/target/debug/examples/proxy-only-check
+          (cd core && cargo build --example proxy-only-check)
+          sudo GITHUB_ACTIONS=true AC_HY2_BIN=/tmp/hy2-bundle/bin/hysteria scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check
       - name: Cisco engine harness (fake Cisco CLI)
         # Sources/App/CiscoEngine.swift against core/scripts/
         # fake-cisco-vpn.sh (DESIGN.md §21.4): connect, drop + re-login,
@@ -778,9 +772,9 @@ jobs:
         run: |
           scripts/pf-dns-uid-test.sh --ci "$PWD/.local-build/AlwaysConnectHelper"
           sudo scripts/pf-loopback-test.sh "$PWD/.local-build/AlwaysConnectHelper"
-      - name: Proxied sites through real pf with the bundled x86_64 Hysteria2 (DESIGN §69)
+      - name: Proxy-only through real utun with bundled x86_64 Hysteria2 (DESIGN §95)
         timeout-minutes: 6
         run: |
-          (cd core && cargo build --example proxy-redirect-check --example proxy-only-check)
-          sudo AC_HY2_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/hysteria/bin/hysteria" \
-            scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-redirect-check core/target/debug/examples/proxy-only-check
+          (cd core && cargo build --example proxy-only-check)
+          sudo GITHUB_ACTIONS=true AC_HY2_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/hysteria/bin/hysteria" \
+            scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check

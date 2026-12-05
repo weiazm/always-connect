@@ -293,7 +293,6 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     if proxied != "none" {
         network_guard::log(&format!("proxy route on release: {proxied}"));
     }
-    if let Some(g) = network_guard::shared() { let _ = g.proxy_redirect(None); }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -830,7 +829,6 @@ impl Engine {
             physical: c.config.physical_if.clone(), gateway: c.physical_gateway.clone(),
             vpn_gateways: c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
             dns: c.tunnel_dns.clone(), split: c.forwarder.is_some(), protection: c.config.drop_protection,
-            proxy_rules: None,
             rules: self.shared.guard.expected_rules(), direct: self.shared.guard.direct_addresses(),
             routes, error: c.pf_error.clone(),
             route_error: c.route_error.clone().or_else(||c.network_routes_error.clone()),
@@ -1479,7 +1477,7 @@ impl Shared {
         let mut direct = c.direct_networks();
         direct.extend(self.routes.addresses());
         let redirected = crate::split_proxy::redirect::sync_with_egress(
-            &mut c.proxy, table, forwarder, &self.proxy_routes, Some(&self.guard), c.config.no_routes, gate, false, path,
+            &mut c.proxy, table, forwarder, &self.proxy_routes, c.config.no_routes, gate, false, path,
             change, &direct);
         if !redirected {
             c.last_error = Some(PROXY_START_ERROR.into());
@@ -1492,8 +1490,7 @@ impl Shared {
     fn stop_proxy(&self, c: &mut Core) {
         // Handover grace: if proxy-only starts right after Cisco disconnects,
         // unchanged Hysteria2 processes stay alive; otherwise HelperDaemon stops them.
-        crate::split_proxy::redirect::stop_with_handover(&mut c.proxy, c.forwarder.as_ref(), &self.proxy_routes,
-                                                         Some(&self.guard), c.config.no_routes, true);
+        crate::split_proxy::redirect::stop_with_handover(&mut c.proxy, c.forwarder.as_ref(), c.config.no_routes, true);
         if c.last_error.as_deref() == Some(PROXY_START_ERROR) { c.last_error = None; }
     }
 
