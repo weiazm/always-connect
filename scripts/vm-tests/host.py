@@ -48,6 +48,7 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
+ISOLATED_CASES = {"RCV-03", "IMM-09"}
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -221,7 +222,7 @@ class Guest:
         return self.approve_password_prompt(lambda text: "alwaysconnect" in text and (
             "enter your password to allow this" in text or "后台服务" in text or "恢复到直连" in text))
 
-    def approve_password_prompt(self, matches):
+    def approve_password_prompt(self, matches, *, submit=True):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
@@ -232,6 +233,8 @@ class Guest:
                           and 0.30 < row["x"] < 0.75 and 0.22 < row["y"] < 0.78), None)
             if not matches(text) or not field:
                 return False
+            if not submit:
+                return True
             screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
             time.sleep(0.15)
             screen.macro(password())
@@ -1625,12 +1628,12 @@ def run_group(group, rows):
                       "RUN-15", "UPD-02"}
     deferred = []
 
-    def on_clone(guest, output):
+    def on_clone(guest, output, selected):
         report["guest_macos"] = guest.call("/usr/bin/sw_vers", "-productVersion",
                                           capture_output=True, timeout=8).stdout.strip()
         with ExitStack() as cleanup:
             dns_control = None
-            if any(case_id in fault_case_ids for case_id in pending):
+            if any(case_id in fault_case_ids for case_id in selected):
                 provision_fault_worker(guest)
             if group == "dns":
                 dns_control = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
@@ -1643,10 +1646,10 @@ def run_group(group, rows):
                 if group not in ("cli-run", "residue", "sharing-diag"):
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
-                    cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in pending))
+                    cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in selected))
             else:
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
-            for index, case_id in enumerate(pending):
+            for index, case_id in enumerate(selected):
                 started = batch.now()
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
@@ -1663,7 +1666,7 @@ def run_group(group, rows):
                                       else evidence["status"])
                 if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
                     if group != "smoke":
-                        deferred.extend(pending[index + 1:])
+                        deferred.extend(selected[index + 1:])
                     break
 
     # A retired clone may have run a single case. Start the unattempted
@@ -1671,16 +1674,20 @@ def run_group(group, rows):
     for _ in range(2 if group == "smoke" else 2 * len(pending)):
         if not pending:
             break
+        boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in ISOLATED_CASES), len(pending)))
+        selected, queued = pending[:boundary], pending[boundary:]
         try:
-            clone_test(on_clone)
+            clone_test(lambda guest, output: on_clone(guest, output, selected))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
-            for case_id in pending:
+            for case_id in selected:
                 item = report["cases"][case_id]
                 if item["status"] in ("not-run", "pass"):
                     item.update(status="blocked", notes=notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})")
-            break
-        pending = [case_id for case_id in pending if case_id not in deferred
+            pending = queued
+            deferred.clear()
+            continue
+        pending = queued + [case_id for case_id in selected if case_id not in deferred
                    and report["cases"][case_id]["status"] == "fail"
                    and len(report["cases"][case_id]["attempts"]) < 2] + deferred
         deferred.clear()
