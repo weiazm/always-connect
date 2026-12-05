@@ -1610,10 +1610,10 @@ def run_group(group, rows):
                                          capture_output=True, timeout=8).stdout.strip()
                 if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_control):
                     raise RuntimeError("Expected a dedicated guest DNS fixture directory")
-            if group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue"):
+            if group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
                 cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
                                                control_dir=dns_control))
-                if group not in ("cli-run", "residue"):
+                if group not in ("cli-run", "residue", "sharing-diag"):
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
                     cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in pending))
