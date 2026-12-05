@@ -4147,7 +4147,8 @@ esac
         std::fs::write(&fake, r#"#!/bin/sh
 d=$(dirname "$0")
 cp "$d/anchor" "$d/at-login"
-printf '%s\n' "$@" > "$d/login-args"
+printf '%s\n' "$@" > "$d/login-args.next"
+mv "$d/login-args.next" "$d/login-args"
 exit 1
 "#).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
