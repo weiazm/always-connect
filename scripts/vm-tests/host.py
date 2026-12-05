@@ -3,7 +3,7 @@
 
 import argparse
 import base64
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import lru_cache
 from datetime import datetime, timezone
 import hashlib
@@ -51,7 +51,8 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
-ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11"}
+UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
 
@@ -1254,7 +1255,7 @@ def recover_test(guest, output):
     print(json.dumps(result, indent=2))
 
 
-def ui_test(guest, output):
+def ui_test(guest, output, *, diagnostics_only=False):
     home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
     if not home.endswith("/vmtest"):
         raise RuntimeError("Expected the dedicated guest account's home directory")
@@ -1316,14 +1317,25 @@ def ui_test(guest, output):
         reply = guest.call(guest.cli, "--json", "config", *args, capture_output=True, timeout=12)
         return json.loads(reply.stdout)["result"]
 
-    def scroll_to(screen, label):
+    def scroll_to(screen, label, *, up=False):
+        top, bottom = screen.height * 22 // 100, screen.height * 83 // 100
+        start, end = (bottom, top) if up else (top, bottom)
         for _ in range(4):
             if find_label(screen, label, joined=True):
                 return
             # Scroll bars are always visible in the guest's settings test.
-            screen.drag_down(screen.width - 17, screen.height * 22 // 100, screen.height * 83 // 100)
+            screen.drag_down(screen.width - 17, start, end)
             time.sleep(0.6)
         raise RuntimeError(f"Could not scroll to {label}")
+
+    def export_from_settings(screen, filename):
+        scroll_to(screen, "导出…")
+        click_label(screen, "导出…", joined=True)
+        return save_report(screen, filename)
+
+    def checkup_lines(report):
+        _, _, section = report.partition("\n[checkup] ")
+        return [line for line in section.partition("\n[")[0].splitlines()[1:] if line]
 
     def share_preview(screen):
         def direct_rules():
@@ -1364,7 +1376,8 @@ def ui_test(guest, output):
         await_condition(12, "Undo did not restore the original direct rules",
                         lambda: direct_rules() == original_rules)
 
-    with test_dns(guest):
+    panel_filename, before_filename, checked_filename = UI_DIAGNOSTIC_REPORTS
+    with (nullcontext() if diagnostics_only else test_dns(guest)):
         # Keep the first-run wizard out of this settings test.
         guest.call(*guest.runner, "reopen-ui", timeout=55)
         private_rule = "full:vm-diagnostic-marker.example"
@@ -1419,21 +1432,34 @@ def ui_test(guest, output):
 
             try:
                 toolbar_button("诊断包", 98)
-                overview = save_report(screen, "panel-diagnostics.txt")
+                overview = save_report(screen, panel_filename)
                 if "导出时未体检" not in overview or "后台服务与 App 匹配：是" not in overview:
                     raise RuntimeError("The panel's diagnostics report did not capture the matching service")
+                if diagnostics_only and checkup_lines(overview) != ["导出时未体检"]:
+                    raise RuntimeError("The panel export has an incorrect pre-checkup section")
                 toolbar_button("设置", 224)
                 click_label(screen, "诊断")
+                reports = {panel_filename: overview}
+                if diagnostics_only:
+                    before = export_from_settings(screen, before_filename)
+                    if checkup_lines(before) != ["导出时未体检"]:
+                        raise RuntimeError("The Settings export has an incorrect pre-checkup section")
+                    reports[before_filename] = before
+                    scroll_to(screen, "一键体检", up=True)
                 click_label(screen, "一键体检")
                 await_condition(25, "The guest Diagnostics page did not complete its checkup",
                                 lambda: checkup_complete(screen))
-                scroll_to(screen, "导出…")
-                click_label(screen, "导出…", joined=True)
-                checked = save_report(screen, "checkup-diagnostics.txt")
+                checked = export_from_settings(screen, checked_filename)
                 if "导出时未体检" in checked or "helper.version：通过" not in checked:
                     raise RuntimeError("The exported Diagnostics page report omitted the completed checkup")
-                if any(private_rule.split(":", 1)[1] in report for report in (overview, checked)):
+                reports[checked_filename] = checked
+                if any(private_rule.split(":", 1)[1] in report for report in reports.values()):
                     raise RuntimeError("A UI diagnostics report included a private fixture rule")
+                if diagnostics_only:
+                    exports = {name: checkup_lines(report) for name, report in reports.items()}
+                    if "- helper.version：通过" not in exports[checked_filename]:
+                        raise RuntimeError("The Settings export lost the completed service version check result")
+                    return {"export_checkup_lines": exports}
                 share_preview(screen)
             except Exception:
                 with suppress(OSError):
@@ -1444,6 +1470,11 @@ def ui_test(guest, output):
               "sharing_kept_dns_by_default": True, "sharing_undo": True}
     (output / "ui.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
+
+
+def case_diag_11(guest, output):
+    # The UI preferences, privacy marker and permission prompt stay in this case's clone.
+    return ui_test(guest, output, diagnostics_only=True)
 
 
 def clone_test(test):
@@ -1652,6 +1683,14 @@ def run_case(guest, output, case_id, dns_control=None):
                       (protection_cases, lifecycle_cases, cli_extra_cases, sharing_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
+        attachments = ()
+        if case_id == "DIAG-11":
+            attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
+
+        def evidence_paths(*names):
+            return [str((case_dir / name).relative_to(WORK)) for name in (*names, *attachments)
+                    if (case_dir / name).is_file()]
+
         try:
             observed = host_case(guest, case_dir)
         except RuntimeError as error:
@@ -1659,10 +1698,8 @@ def run_case(guest, output, case_id, dns_control=None):
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
             stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03")
-            evidence = [str((case_dir / name).relative_to(WORK))
-                        for name in ("result.json", "panel-observation.json", "fallback-observation.json",
-                                     "uninstall-observation.json", "snapshot-permissions.json", "fallback-permissions.json")
-                        if (case_dir / name).is_file()]
+            evidence = evidence_paths("result.json", "panel-observation.json", "fallback-observation.json",
+                                      "uninstall-observation.json", "snapshot-permissions.json", "fallback-permissions.json")
             if isinstance(error, lifecycle_cases.GuestCaseFailure):
                 return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
@@ -1671,7 +1708,7 @@ def run_case(guest, output, case_id, dns_control=None):
             raise RuntimeError(f"{case_id} did not return observed evidence")
         path = case_dir / "host-observed.json"
         batch.write_report(path, observed)
-        return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
+        return {"status": "pass", "observed": observed, "evidence": evidence_paths(path.name)}
     network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12") else None
     with ExitStack() as cleanup:
         if case_id == "DIAG-12":
