@@ -324,12 +324,17 @@ impl Rig {
     }
 }
 
-fn round_trip(stream: &mut TcpStream, expect_prefix: &str) {
-    stream.write_all(b"ping through the proxy").unwrap();
+fn exchange(stream: &mut TcpStream, expect_prefix: &str) -> io::Result<()> {
+    stream.write_all(b"ping through the proxy")?;
     let want = format!("{expect_prefix}ping through the proxy");
     let mut got = vec![0u8; want.len()];
-    stream.read_exact(&mut got).unwrap();
-    assert_eq!(String::from_utf8(got).unwrap(), want);
+    stream.read_exact(&mut got)?;
+    assert_eq!(got, want.as_bytes());
+    Ok(())
+}
+
+fn round_trip(stream: &mut TcpStream, expect_prefix: &str) {
+    exchange(stream, expect_prefix).unwrap();
 }
 
 /// The app sees the connection end (reset or closed) without data.
@@ -1079,7 +1084,24 @@ fn assert_hysteria_streams_fail_promptly(relay: &Rig, destination: SocketAddrV4,
     assert_eq!(relay.routing.health_json()[0]["reason"], protocol::PROXY_TIMEOUT);
     assert_eq!(origin.accepted.load(Ordering::SeqCst), accepted, "outage must not fall back");
     drop(resume);
-    round_trip(&mut relay.open_address(destination), "");
+    // The short server idle timeout can expire the old QUIC session during
+    // SIGSTOP. A local SOCKS CONNECT may then succeed before the official
+    // client's new upstream session is ready. Require a complete exchange
+    // through the same proxy before using it for the next outage case.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "Hysteria2 did not recover after SIGCONT");
+        let mut stream = relay.open_address(destination);
+        stream.set_read_timeout(Some(remaining)).unwrap();
+        match exchange(&mut stream, "") {
+            Ok(()) => break,
+            Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("Hysteria2 recovery exchange failed: {error}"),
+        }
+    }
 
     assert_eq!(unsafe { libc::kill(server_pid, libc::SIGTERM) }, 0);
     let deadline = Instant::now() + Duration::from_secs(3);
