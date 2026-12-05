@@ -288,7 +288,7 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     }
     // A running proxy-only session owns this route and redirect now.
     if proxy_only_active { return; }
-    let proxied = direct_routes::undo_at_start(&support.join(PROXY_ROUTES), boot, test_active);
+    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
     if proxied != "none" {
         network_guard::log(&format!("proxy route on release: {proxied}"));
     }
@@ -4147,7 +4147,8 @@ esac
         std::fs::write(&fake, r#"#!/bin/sh
 d=$(dirname "$0")
 cp "$d/anchor" "$d/at-login"
-printf '%s\n' "$@" > "$d/login-args"
+printf '%s\n' "$@" > "$d/login-args.next"
+mv "$d/login-args.next" "$d/login-args"
 exit 1
 "#).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();

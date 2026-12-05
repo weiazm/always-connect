@@ -89,6 +89,7 @@ impl<'a> Packet<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn udp_payload(&self) -> Option<&[u8]> {
         matches!(self.transport, Transport::Udp).then(|| &self.bytes[IP_HEADER + UDP_HEADER..])
     }

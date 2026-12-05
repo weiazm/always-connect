@@ -12,6 +12,30 @@ impl Utun {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub fn configure_ipv4(
+        &self,
+        local: std::net::Ipv4Addr,
+        peer: std::net::Ipv4Addr,
+        mtu: u16,
+    ) -> io::Result<()> {
+        let status = crate::child_io::status(std::process::Command::new("/sbin/ifconfig").args([
+            self.name(),
+            "inet",
+            &local.to_string(),
+            &peer.to_string(),
+            "netmask",
+            "255.255.255.255",
+            "mtu",
+            &mtu.to_string(),
+            "up",
+        ]))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("configure utun: {status}")))
+        }
+    }
 }
 
 impl Tun for Utun {

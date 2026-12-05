@@ -158,6 +158,15 @@ jobs:
         run: |
           (cd core && cargo build --release --bin alwaysconnect-gate)
           sudo --preserve-env=AC_TEST_URL,AC_TEST_CA core/scripts/gate-harness.sh core/target/release/alwaysconnect-gate
+      - name: Proxied TCP through real Linux TUN in a network namespace (DESIGN §95)
+        timeout-minutes: 3
+        run: |
+          (cd core && cargo build --example proxy-tun-tcp-check)
+          ns="ac-proxy-tun-$$"
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns del "$ns"' EXIT
+          sudo ip -n "$ns" link set lo up
+          sudo ip netns exec "$ns" env GITHUB_ACTIONS=true core/target/debug/examples/proxy-tun-tcp-check
       - name: SOCKS5 interop with a reference server (Dante; password, UDP; DESIGN §69)
         timeout-minutes: 5
         run: |
@@ -517,8 +526,14 @@ jobs:
           ')
           test -x "$test_bin"
           sudo env GITHUB_ACTIONS=true "$test_bin" route_owner::tests::runner_real_route_owner --exact --ignored
+          sudo env GITHUB_ACTIONS=true "$test_bin" route_owner::proxy::tests::runner_proxy_routes_survive_interface_loss_as_rejects --exact --ignored
           sudo env GITHUB_ACTIONS=true "$test_bin" reroute::tests::runner_local_tcp_and_udp_cut --exact --ignored
           sudo env GITHUB_ACTIONS=true "$test_bin" pf_verify::tests::runner_real_floating_state_flush --exact --ignored
+      - name: Proxied TCP through real macOS utun (DESIGN §95)
+        timeout-minutes: 3
+        run: |
+          (cd core && cargo build --example proxy-tun-tcp-check)
+          sudo env GITHUB_ACTIONS=true core/target/debug/examples/proxy-tun-tcp-check
       - name: Proxied sites through real pf (route, rdr, original address; DESIGN §69)
         timeout-minutes: 5
         # Root on the runner: the loopback route, the pf redirect and the

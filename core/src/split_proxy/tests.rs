@@ -110,6 +110,14 @@ fn the_pool_forgets_the_least_recently_used_names_first() {
     assert!(u32::from(fresh) - FAKE_BASE > MAX_NAMES as u32);
 }
 
+#[test]
+fn the_pool_wraps_before_the_tunnel_reservation() {
+    let mut pool = Pool { next: FAKE_SIZE - 10, ..Pool::default() };
+    let now = Instant::now();
+    assert_eq!(pool.assign("last.example", &[], now), Ipv4Addr::new(198, 19, 255, 247));
+    assert_eq!(pool.assign("first.example", &[], now), Ipv4Addr::new(198, 19, 128, 1));
+}
+
 // MARK: - Forwarding through test proxies
 
 struct Origin { address: SocketAddr, accepted: Arc<AtomicUsize> }

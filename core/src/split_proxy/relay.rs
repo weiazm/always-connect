@@ -3,6 +3,7 @@
 
 use super::hysteria::{start_stalled_peer_check, STALLED_AUTH_WAIT};
 use super::protocol::{connect_proxy, finish_handshake, no_sigpipe, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
+use super::tun_packet::{Flow as TcpFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -139,6 +140,31 @@ pub struct Listener {
     thread: Option<JoinHandle<()>>,
 }
 
+enum Ingress {
+    Redirect { udp: Arc<UdpSocket>, original: OriginalDestination },
+    Tunnel { device: Box<dyn crate::tun::Tun + Send>, rewrite: TcpRewrite },
+}
+
+impl Ingress {
+    fn fd(&self) -> RawFd {
+        match self {
+            Self::Redirect { udp, .. } => udp.as_raw_fd(),
+            Self::Tunnel { device, .. } => device.fd(),
+        }
+    }
+
+    fn tcp_flow(&self, stream: &TcpStream) -> Option<TcpFlow> {
+        let peer = v4(stream.peer_addr().ok()?)?;
+        match self {
+            Self::Redirect { original, .. } => {
+                let local = v4(stream.local_addr().ok()?)?;
+                Some(TcpFlow { source: peer, destination: original(Proto::Tcp, peer, local)? })
+            }
+            Self::Tunnel { rewrite, .. } => rewrite.original(peer, Instant::now()),
+        }
+    }
+}
+
 fn reset(stream: &TcpStream) {
     // Linger 0: close sends RST, so the app fails at once.
     let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
@@ -148,11 +174,27 @@ fn reset(stream: &TcpStream) {
 impl Listener {
     pub fn start(routing: Arc<Routing>, original: OriginalDestination) -> io::Result<Listener> {
         let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
-        tcp.set_nonblocking(true)?;
-        let tcp_port = tcp.local_addr()?.port();
         let udp = Arc::new(crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?);
         udp.set_nonblocking(true)?;
         let udp_port = udp.local_addr()?.port();
+        Self::listen(routing, tcp, udp_port, Ingress::Redirect { udp, original })
+    }
+
+    /// TCP ingress on an already configured point-to-point tunnel.
+    pub fn start_tcp_tun(
+        routing: Arc<Routing>,
+        device: Box<dyn crate::tun::Tun + Send>,
+        local: Ipv4Addr,
+        peer: Ipv4Addr,
+    ) -> io::Result<Self> {
+        let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(local, 0)))?;
+        let rewrite = TcpRewrite::new(SocketAddrV4::new(local, tcp.local_addr()?.port()), peer);
+        Self::listen(routing, tcp, 0, Ingress::Tunnel { device, rewrite })
+    }
+
+    fn listen(routing: Arc<Routing>, tcp: TcpListener, udp_port: u16, mut ingress: Ingress) -> io::Result<Self> {
+        tcp.set_nonblocking(true)?;
+        let tcp_port = tcp.local_addr()?.port();
         let (read_end, write_end) = crate::child_io::pipe()?;
         let open = Arc::new(Mutex::new(Open::default()));
         let flows: Flows = Arc::default();
@@ -180,7 +222,7 @@ impl Listener {
                     // Parked until a connection, a datagram or the stop pipe.
                     let mut polled = [
                         libc::pollfd { fd: tcp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                        libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                        libc::pollfd { fd: ingress.fd(), events: libc::POLLIN, revents: 0 },
                         libc::pollfd { fd: read_end.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     ];
                     if unsafe { libc::poll(polled.as_mut_ptr(), 3, -1) } < 0 {
@@ -188,11 +230,29 @@ impl Listener {
                         return;
                     }
                     if polled[2].revents != 0 { return; }
+                    if polled[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { return; }
                     while let Ok((stream, _)) = crate::child_io::accept(&tcp) {
-                        accept(stream, &routing, &original, &open, &active, &stopped);
+                        let flow = ingress.tcp_flow(&stream);
+                        accept(stream, &routing, flow, &open, &active, &stopped);
                     }
-                    while let Ok((n, from)) = udp.recv_from(&mut buffer) {
-                        datagram(&buffer[..n], from, &udp, &routing, &original, &flows, &stopped);
+                    if polled[1].revents & libc::POLLIN == 0 { continue; }
+                    match &mut ingress {
+                        Ingress::Redirect { udp, original } => {
+                            while let Ok((n, from)) = udp.recv_from(&mut buffer) {
+                                datagram(&buffer[..n], from, udp, &routing, original, &flows, &stopped);
+                            }
+                        }
+                        Ingress::Tunnel { device, rewrite } => {
+                            // Process one frame per readiness check. Both the
+                            // TCP accept queue and stop pipe can stay responsive.
+                            if let Ok(bytes) = device.read(&mut buffer) {
+                                if let Some(mut packet) = Packet::parse(bytes) {
+                                    if rewrite.rewrite(&mut packet, Instant::now()) {
+                                        let _ = device.write(packet.bytes());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -265,37 +325,35 @@ impl Drop for Listener {
 
 // MARK: TCP
 
-fn accept(stream: TcpStream, routing: &Arc<Routing>, original: &OriginalDestination, open: &Arc<Mutex<Open>>,
+fn accept(stream: TcpStream, routing: &Arc<Routing>, flow: Option<TcpFlow>, open: &Arc<Mutex<Open>>,
           active: &Arc<AtomicUsize>, stopped: &Arc<AtomicBool>) {
     no_sigpipe(&stream);
     let _ = stream.set_nonblocking(false);
+    let Some(flow) = flow else {
+        reset(&stream);
+        return;
+    };
     if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
         active.fetch_sub(1, Ordering::AcqRel);
         routing.failed("网站", "同时经代理的连接太多");
         reset(&stream);
         return;
     }
-    let (routing, original, open, active, stopped) =
-        (routing.clone(), original.clone(), open.clone(), active.clone(), stopped.clone());
+    let (routing, open, active, stopped) =
+        (routing.clone(), open.clone(), active.clone(), stopped.clone());
     let active_on_failure = active.clone();
     let started = std::thread::Builder::new().name("ac-proxy-conn".into()).stack_size(STACK).spawn(move || {
-        serve(stream, &routing, &original, &open, &stopped);
+        serve(stream, &routing, flow, &open, &stopped);
         active.fetch_sub(1, Ordering::AcqRel);
     });
     if started.is_err() { active_on_failure.fetch_sub(1, Ordering::AcqRel); }
 }
 
-fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestination, open: &Mutex<Open>, stopped: &AtomicBool) {
-    let addresses = client.peer_addr().ok().and_then(v4).zip(client.local_addr().ok().and_then(v4));
-    let Some((app, destination)) = addresses.and_then(|(peer, local)| original(Proto::Tcp, peer, local)
-        .map(|destination| (peer, destination))) else {
-        // Not a redirected connection (someone connected to the port).
-        reset(&client);
-        return;
-    };
+fn serve(client: TcpStream, routing: &Arc<Routing>, flow: TcpFlow, open: &Mutex<Open>, stopped: &AtomicBool) {
+    let TcpFlow { source: app, destination } = flow;
     // A proxy on this Mac connecting for its own upstream: the ordinary
     // split, never back into the proxy (a loop).
-    let local_proxy = addresses.is_some_and(|(peer, _)| routing.from_local_proxy(Proto::Tcp, peer.port()));
+    let local_proxy = routing.from_local_proxy(Proto::Tcp, app.port());
     let (id, resolved) = {
         let mut open = open.lock().unwrap();
         if stopped.load(Ordering::Acquire) { reset(&client); return; }
