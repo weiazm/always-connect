@@ -103,12 +103,12 @@ fn finds_this_process_connections_in_the_real_table() {
     use std::net::{SocketAddrV4, TcpListener, TcpStream};
     let listener = crate::child_io::creation(|| TcpListener::bind("127.0.0.1:0")).unwrap();
     let client = crate::child_io::socket(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-    // The owner lookup is deliberately port-only. Stay below the macOS
-    // ephemeral range so unrelated outbound connections do not share our port.
+    // The owner lookup is port-only. Reserve the port across interfaces;
+    // connecting to the listener still selects the loopback address.
     let start = std::process::id() as u16 % 1_000;
     (0..1_000).find_map(|offset| {
         let port = 33_000 + (start + offset) % 1_000;
-        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
         match client.bind(&address.into()) {
             Ok(()) => Some(port),
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,

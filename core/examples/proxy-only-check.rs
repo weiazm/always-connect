@@ -3,7 +3,7 @@
 //! (core/src/proxy_only.rs): our DNS entry in configd makes the system
 //! resolver ask our forwarder; a proxied name comes back as our address and
 //! an app's connection to it reaches a local SOCKS5 proxy through the
-//! loopback route and pf; other names still resolve through the runner's own
+//! proxy tunnel; other names still resolve through the runner's own
 //! DNS; stopping removes the entry, the route and the redirect. Touches only
 //! 198.19.128.0/17, loopback and our own configd key.
 
@@ -139,20 +139,18 @@ mod macos {
         session.stop();
         flush();
         let after = resolve(&format!("www.{SITE}"));
-        let anchor = command("/sbin/pfctl", &["-a", alwaysconnect_core::pf::PROXY_ANCHOR, "-s", "nat"]);
         let routes = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
         let _ = std::fs::remove_dir_all(&work);
         result?;
         if entry_present() { return Err("the DNS entry is still there after stop".into()); }
         if after.iter().any(|ip| split_proxy::is_fake(*ip)) { return Err(format!("still our address after stop: {after:?}")); }
-        if anchor.contains("rdr") { return Err(format!("anchor still has rules: {anchor}")); }
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("route still present".into()); }
-        println!("stopped: no DNS entry, no route, empty anchor, the name is the network's again");
+        println!("stopped: DNS entry and proxy routes removed");
 
         // Optional Hysteria2 end-to-end root check (§七十): when AC_HY2_BIN is set,
         // start a local Hysteria2 server, run ProxyOnly with a managed Hysteria2 proxy,
-        // and connect as an app does: the system resolver gives our address, pf
-        // sends the connection to our relay, the relay hands the name to the
+        // and connect as an app does: the system resolver gives our address,
+        // the proxy tunnel delivers the connection to the relay, the relay hands the name to the
         // managed client (as nobody), the client to the server, and the server's
         // ACL points the test name at the local echo site. Then stop, no leftovers.
         if let Ok(hy_bin) = std::env::var("AC_HY2_BIN") {
@@ -167,7 +165,7 @@ mod macos {
 
     /// Zero-proxy exit protection root check (§71 D2): with NO proxy servers
     /// configured, a protected site in proxy-only mode still keeps the DNS
-    /// forwarder, 198.19.128.0/17 loopback route and pf anchor 301 active,
+    /// forwarder, 198.19.128.0/17 proxy tunnel anchor 301 active,
     /// captures the name into RouteVia::Local, and blocks when the local exit
     /// country does not match (or cannot be verified).
     fn run_egress_local_check() -> Result<(), String> {
@@ -219,26 +217,24 @@ mod macos {
             if !status.contains("\"state\":\"blocked\"") || !status.contains("\"path\":\"local\"") {
                 return Err(format!("unexpected local egress status: {status}"));
             }
-            println!("proxy-only zero-proxy local egress: captured into 198.19.128/17 via pf and blocked on path=local");
+            println!("proxy-only zero-proxy local egress: captured by the proxy tunnel and blocked on path=local");
             Ok(())
         })();
         session.stop();
         flush();
         let after = resolve("www.apple.com");
-        let anchor = command("/sbin/pfctl", &["-a", alwaysconnect_core::pf::PROXY_ANCHOR, "-s", "nat"]);
         let routes = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
         let _ = std::fs::remove_dir_all(&work);
         res?;
         if entry_present() { return Err("local egress: DNS entry still there after stop".into()); }
         if after.iter().any(|ip| split_proxy::is_fake(*ip)) { return Err(format!("local egress: still fake ip after stop: {after:?}")); }
-        if anchor.contains("rdr") { return Err(format!("local egress: anchor still has rules: {anchor}")); }
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("local egress: route still present".into()); }
         Ok(())
     }
 
     /// Proxy-only + exit protection root check (§71): a protected site routed
     /// through a local SOCKS5 proxy is checked before forwarding — allowed
-    /// country passes traffic through pf -> relay -> SOCKS5 -> echo site;
+    /// country passes traffic through the tunnel and SOCKS5 relay to the echo site;
     /// wrong country resets the app connection before any business bytes leave.
     fn run_egress_proxy_check(site: SocketAddr) -> Result<(), String> {
         use alwaysconnect_core::egress_control::{EgressConfig, Group, ProbeHook, Unverified};
@@ -457,7 +453,7 @@ mod macos {
             s.read_exact(&mut got).map_err(|e| format!("read back: {e}"))?;
             if &got != b"hy2-root-ok" { return Err("wrong bytes back through hysteria2".into()); }
             println!("hysteria2: the managed client's local SOCKS5 reaches the echo site");
-            // As an app: our address from the system resolver, pf, our relay,
+            // As an app: our address from the system resolver, proxy tunnel, relay,
             // the managed client, the server, the echo site.
             let mut app = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                 .map_err(|e| format!("hysteria2: app connect: {e}"))?;
@@ -466,7 +462,7 @@ mod macos {
             let mut back = [0u8; 11];
             app.read_exact(&mut back).map_err(|e| format!("hysteria2: app read back: {e}"))?;
             if &back != b"hy2-app-ok!" { return Err("hysteria2: wrong bytes back on the app path".into()); }
-            println!("hysteria2: an app's connection by name went system resolver -> pf -> relay -> managed client -> server");
+            println!("hysteria2: an app's connection by name went system resolver -> proxy tunnel -> relay -> managed client -> server");
 
             // Now enable exit protection on the live Hysteria2 fastOpen path (§71).
             use alwaysconnect_core::egress_control::{EgressConfig, Group, Unverified};
@@ -512,7 +508,6 @@ mod macos {
         stage("hysteria2 proxy-only stop");
         session.stop();
         flush();
-        let anchor = command("/sbin/pfctl", &["-a", alwaysconnect_core::pf::PROXY_ANCHOR, "-s", "nat"]);
         let routes = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
         let _ = std::fs::remove_dir_all(&work);
         traffic_res?;
@@ -520,7 +515,6 @@ mod macos {
             return Err("managed hysteria client still registered after stop".into());
         }
         if entry_present() { return Err("hysteria2: DNS entry still there after stop".into()); }
-        if anchor.contains("rdr") { return Err(format!("hysteria2: anchor still has rules: {anchor}")); }
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("hysteria2: route still present".into()); }
         println!("hysteria2 proxy-only: verified end-to-end and cleanly stopped");
         Ok(())

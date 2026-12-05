@@ -332,15 +332,10 @@ pub struct Guard {
     grace_wake: Condvar,
     login_wake: Condvar,
     on_grace_expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// The proxied sites' anchor (§69), with its own enable reference.
-    proxy: Mutex<Pfctl>,
     /// Set when old connections could not all be cleared before a login
     /// that went ahead anyway (§94.2); shown on the panel until the next
     /// clean check, a connected tunnel or a release.
     old_state_notice: Mutex<Option<String>>,
-    /// Write end that stops the loopback watch (§94.14); Some while the
-    /// proxied sites' redirect is loaded.
-    loopback_watch: Mutex<Option<std::os::fd::OwnedFd>>,
 }
 
 /// Panel line when the pre-login cleanup could not confirm a clean table.
@@ -357,80 +352,8 @@ pub fn shared() -> Option<Arc<Guard>> {
     GUARD.get().cloned()
 }
 
-/// After interface news, look again this long after it: Internet Sharing
-/// loads its pf options a moment after the bridge comes up (§94.14).
-const LOOPBACK_FOLLOW_UPS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(8), Duration::from_secs(30)];
-/// While a shared network runs, look this often without news.
-const LOOPBACK_SHARING_LOOK: Duration = Duration::from_secs(30);
-/// Otherwise only a slow safety net.
-const LOOPBACK_IDLE_LOOK: Duration = Duration::from_secs(600);
-
-/// How long the loopback watch waits for news before looking anyway.
-/// Drops follow-ups already due.
-fn next_loopback_look(now: Instant, follow_ups: &mut Vec<Instant>, sharing: bool) -> Duration {
-    follow_ups.retain(|at| *at > now);
-    let idle = if sharing { LOOPBACK_SHARING_LOOK } else { LOOPBACK_IDLE_LOOK };
-    follow_ups.iter().map(|at| *at - now).min().map_or(idle, |soonest| soonest.min(idle))
-}
-
-fn interface_names() -> Vec<String> {
-    let mut names = Vec::new();
-    let list = unsafe { libc::if_nameindex() };
-    if list.is_null() { return names; }
-    let mut entry = list;
-    loop {
-        let item = unsafe { &*entry };
-        if item.if_index == 0 || item.if_name.is_null() { break; }
-        names.push(unsafe { std::ffi::CStr::from_ptr(item.if_name) }.to_string_lossy().into_owned());
-        entry = unsafe { entry.add(1) };
-    }
-    unsafe { libc::if_freenameindex(list) };
-    names
-}
-
-/// The loopback watch (§94.14): blocks on interface and address news from
-/// the routing socket (no wakeups while nothing changes), then checks pf
-/// right away and a few times after; every 30 s while a shared network
-/// runs. Ends when `stop` becomes readable.
-fn watch_loopback(stop: std::os::fd::OwnedFd) {
-    use crate::route_watch::{RouteWatch, Wake};
-    use std::os::fd::AsRawFd;
-    let watch = RouteWatch::new();
-    let mut follow_ups = Vec::new();
-    loop {
-        let sharing = crate::host_network::sharing_active(&interface_names());
-        let wait = next_loopback_look(Instant::now(), &mut follow_ups, sharing);
-        let wake = match &watch {
-            Some(watch) => watch.wait_interfaces(wait, Duration::from_millis(300), Some(stop.as_raw_fd())),
-            None => {
-                let mut fd = libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                let n = unsafe { libc::poll(&mut fd, 1, wait.as_millis().min(i32::MAX as u128) as i32) };
-                if n > 0 { Wake::Stopped } else { Wake::Timeout }
-            }
-        };
-        match wake {
-            Wake::Stopped => return,
-            Wake::Changed { .. } => {
-                let now = Instant::now();
-                follow_ups = LOOPBACK_FOLLOW_UPS.iter().map(|after| now + *after).collect();
-            }
-            Wake::Timeout => {}
-        }
-        let Some(gate) = shared() else { return };
-        gate.recheck_loopback_filtering();
-    }
-}
-
 impl Guard {
     pub fn new(settings: Settings) -> Guard {
-        let proxy_pf = Pfctl {
-            path: settings.pfctl.clone(),
-            token: None,
-            #[cfg(test)]
-            bounded_load_attempts: 0,
-            #[cfg(test)]
-            audit_child_timed_out: std::cell::Cell::new(false),
-        };
         let pf = Pfctl {
             path: settings.pfctl.clone(),
             token: None,
@@ -456,104 +379,25 @@ impl Guard {
             grace_wake: Condvar::new(),
             login_wake: Condvar::new(),
             old_state_notice: Mutex::new(None),
-            loopback_watch: Mutex::new(None),
             on_grace_expired: Mutex::new(None),
-            proxy: Mutex::new(proxy_pf),
         }
     }
 
-    fn proxy_token_path(&self) -> PathBuf { self.settings.support_dir.join("proxy-pf-token") }
-
-    /// The proxied sites' redirect (§69): Some(rules text from
-    /// pf::proxy_redirect) loads it, None takes it out. Its pf enable
-    /// reference is kept in proxy-pf-token so a crashed service's is
-    /// released at the next start.
-    pub fn proxy_redirect(&self, rules: Option<&str>) -> Result<(), String> {
-        let mut pf = self.proxy.lock().unwrap();
-        let path = self.proxy_token_path();
-        match rules {
-            Some(rules) => {
-                pf.acquire_enable()?;
-                if let Some(token) = &pf.token { let _ = std::fs::write(&path, token); }
-                pf.run_input(&["-a", pf::PROXY_ANCHOR, "-f", "-"], Some(rules))?;
-                Self::keep_loopback_filtered(&pf);
-                drop(pf);
-                self.start_loopback_watch();
-                Ok(())
-            }
-            None => {
-                self.stop_loopback_watch();
-                let nat = pf.run(&["-a", pf::PROXY_ANCHOR, "-F", "nat"]);
-                let rules = pf.run(&["-a", pf::PROXY_ANCHOR, "-F", "rules"]);
-                pf.release_enable();
-                let _ = std::fs::remove_file(&path);
-                nat.and(rules).map(|_| ())
+    /// Remove the previous transport's anchor and PF enable reference once
+    /// at startup. Normal proxy forwarding no longer calls PF.
+    fn clear_legacy_proxy_at_start(&self) {
+        const LEGACY_ANCHOR: &str = "com.apple/301.AlwaysConnectProxy";
+        let path = self.settings.support_dir.join("proxy-pf-token");
+        let state = self.state.lock().unwrap();
+        let nat = state.pf.run(&["-a", LEGACY_ANCHOR, "-F", "nat"]);
+        let rules = state.pf.run(&["-a", LEGACY_ANCHOR, "-F", "rules"]);
+        if let Ok(token) = std::fs::read_to_string(&path) {
+            let token = token.trim();
+            if nat.is_ok() && rules.is_ok() && !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
+                && state.pf.run(&["-X", token]).is_ok() {
+                let _ = std::fs::remove_file(path);
             }
         }
-    }
-
-    /// While the proxied sites' redirect is loaded, pf must still filter
-    /// loopback: its rdr rules live on lo0. Internet Sharing (a VM's shared
-    /// network) sets `set skip on lo0` each time a shared network starts,
-    /// which silently turns every proxied site into "No route to host"
-    /// (2026-12-04, §94.8; again 2026-12-05 with a VM started after the last
-    /// reroute, §94.14). Called on every redirect load, on each reroute and
-    /// by the loopback watch.
-    pub fn recheck_loopback_filtering(&self) {
-        let pf = self.proxy.lock().unwrap();
-        if pf.token.is_some() { Self::keep_loopback_filtered(&pf); }
-    }
-
-    fn keep_loopback_filtered(pf: &Pfctl) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        // A failure is logged once until loopback is filtered again: the
-        // watch looks every 30 s while a shared network runs.
-        static FAILING: AtomicBool = AtomicBool::new(false);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let Ok(out) = pf.audit(&["-s", "Interfaces", "-v"], deadline) else { return };
-        if !crate::pf::loopback_skipped(&out.stdout) { FAILING.store(false, Ordering::Relaxed); return; }
-        let skipped: Vec<_> = crate::host_network::skipped_interfaces(&out.stdout).into_iter().collect();
-        // Options only: the system file's own settings, rules and anchors
-        // untouched. pfctl clears interface skip flags when it loads options.
-        let restored = pf.audit(&["-O", "-f", "/etc/pf.conf"], Instant::now() + Duration::from_secs(2)).is_ok()
-            && pf.audit(&["-s", "Interfaces", "-v"], Instant::now() + Duration::from_secs(2))
-                .is_ok_and(|out| !crate::pf::loopback_skipped(&out.stdout));
-        if restored {
-            FAILING.store(false, Ordering::Relaxed);
-            log(&format!("pf skipped {} (shared network); loopback filtering restored for proxied sites", skipped.join(",")));
-        } else if !FAILING.swap(true, Ordering::Relaxed) {
-            log("pf skips loopback and it could not be restored; proxied sites are unreachable");
-        }
-    }
-
-    /// Watches for a shared network starting while the redirect is loaded
-    /// (§94.14): reloads and reroutes alone miss a VM started afterwards.
-    /// Only the service's own gate watches; tests build private ones.
-    fn start_loopback_watch(&self) {
-        let mut slot = self.loopback_watch.lock().unwrap();
-        if slot.is_some() || !shared().is_some_and(|gate| std::ptr::eq(Arc::as_ptr(&gate), self)) { return; }
-        let Ok((read, write)) = crate::child_io::pipe() else { return };
-        let started = std::thread::Builder::new().name("ac-loopback".into()).stack_size(256 * 1024)
-            .spawn(move || watch_loopback(read));
-        if started.is_ok() { *slot = Some(write); }
-    }
-
-    fn stop_loopback_watch(&self) {
-        use std::os::fd::AsRawFd;
-        if let Some(stop) = self.loopback_watch.lock().unwrap().take() {
-            unsafe { libc::write(stop.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
-        }
-    }
-
-    /// Service start: whatever an earlier run left in the proxied sites'
-    /// anchor goes, with its enable reference.
-    fn clear_proxy_at_start(&self) {
-        let path = self.proxy_token_path();
-        let saved = std::fs::read_to_string(&path).ok().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
-        let mut pf = self.proxy.lock().unwrap();
-        if pf.token.is_none() { pf.token = saved; }
-        drop(pf);
-        if self.proxy_redirect(None).is_ok() && path.exists() { let _ = std::fs::remove_file(&path); }
     }
 
     pub fn set_on_grace_expired(&self, f: Arc<dyn Fn() + Send + Sync>) {
@@ -953,7 +797,7 @@ impl Guard {
     /// grace clock. Another boot: drop it, block nothing. Files of older
     /// builds (pf-state.json) are dropped too.
     pub fn adopt_at_start(self: &Arc<Self>) {
-        self.clear_proxy_at_start();
+        self.clear_legacy_proxy_at_start();
         let mut s = self.state.lock().unwrap();
         let legacy = self.settings.support_dir.join("pf-state.json");
         if legacy.exists() {
@@ -1113,31 +957,39 @@ impl Guard {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn loopback_watch_looks_soon_after_news_and_every_30_s_only_while_sharing() {
-        let now = Instant::now();
-        let mut none = Vec::new();
-        assert_eq!(next_loopback_look(now, &mut none, false), LOOPBACK_IDLE_LOOK);
-        assert_eq!(next_loopback_look(now, &mut none, true), Duration::from_secs(30));
-        let mut follow_ups: Vec<_> = LOOPBACK_FOLLOW_UPS.iter().map(|after| now + *after).collect();
-        assert_eq!(next_loopback_look(now, &mut follow_ups, false), Duration::from_secs(2));
-        let later = now + Duration::from_secs(3);
-        assert_eq!(next_loopback_look(later, &mut follow_ups, false), Duration::from_secs(5));
-        assert_eq!(follow_ups.len(), 2);
-        let last = now + Duration::from_secs(31);
-        assert_eq!(next_loopback_look(last, &mut follow_ups, true), Duration::from_secs(30));
-        assert!(follow_ups.is_empty());
-    }
-
-    #[test]
-    fn a_private_gate_never_starts_the_loopback_watch() {
-        let gate = Guard::new(Settings { support_dir: std::env::temp_dir(), boot: None, grace: Duration::from_secs(1), pfctl: None });
-        gate.start_loopback_watch();
-        assert!(gate.loopback_watch.lock().unwrap().is_none());
-        gate.stop_loopback_watch();
-    }
-
     use super::*;
+
+    #[test]
+    fn startup_removes_the_legacy_proxy_anchor_and_reference_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("pfctl-stub");
+        std::fs::write(&tool, r#"#!/bin/sh
+d=$(dirname "$0")
+printf '%s\n' "$*" >> "$d/calls"
+if [ -f "$d/fail" ] && [ "$*" = '-a com.apple/301.AlwaysConnectProxy -F rules' ]; then exit 1; fi
+"#).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard = Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
+            grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) });
+        let token = dir.path().join("proxy-pf-token");
+        let calls = dir.path().join("calls");
+        let fail = dir.path().join("fail");
+        std::fs::write(&token, "42\n").unwrap();
+        std::fs::write(&fail, "").unwrap();
+        guard.clear_legacy_proxy_at_start();
+        assert!(token.is_file());
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+        std::fs::remove_file(fail).unwrap();
+        std::fs::remove_file(&calls).unwrap();
+        guard.clear_legacy_proxy_at_start();
+        assert!(!token.exists());
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), concat!(
+            "-a com.apple/301.AlwaysConnectProxy -F nat\n",
+            "-a com.apple/301.AlwaysConnectProxy -F rules\n",
+            "-X 42\n",
+        ));
+    }
 
     #[test]
     fn failed_table_removal_is_not_reported_as_clean() {

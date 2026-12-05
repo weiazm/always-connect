@@ -539,7 +539,6 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "protection.peer_tunnels",
         "split.direct_table",
         "split.direct_routes",
-        "proxy.anchor",
         "proxy.tun",
         "proxy.health",
         "egress.state",

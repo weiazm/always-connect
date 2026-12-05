@@ -16,11 +16,9 @@
 //!   resolves it. A name matched by its answer's address (geoip, networks)
 //!   was resolved through the VPN's DNS like any VPN name, then answered
 //!   with our address. The proxy is always given the NAME.
-//! - Our range and the networks are routed to loopback; pf redirects their
-//!   TCP (and, with a SOCKS5 proxy, UDP) to this service, which asks pf for
-//!   the original address. TCP goes through CONNECT; UDP through SOCKS5 UDP
-//!   ASSOCIATE (HTTP proxies cannot carry UDP: those datagrams are dropped
-//!   and the app falls back to TCP).
+//! - The proxy tunnel routes the fake range and selected networks to this
+//!   service. TCP is translated through the kernel stack and UDP is relayed
+//!   through SOCKS5 (HTTP CONNECT only carries TCP).
 //! - Fail closed: no mapping, a rule that changed, a missing proxy, a proxy
 //!   that does not answer or refuses — the app's connection is reset.
 //!   Nothing that matched a proxy rule is ever sent direct or into the VPN.
@@ -47,7 +45,9 @@ pub use hysteria::HysteriaSpec;
 pub use probe::{probe, site_from_rules, Level, Probe};
 pub use redirect::RedirectSession;
 pub use protocol::{http_connect, open_through, socks5_connect, udp_associate, udp_unwrap, udp_wrap};
-pub use relay::{pf_original_destination, Listener, OriginalDestination, Proto};
+pub use relay::{Listener, Proto};
+#[cfg(test)]
+use relay::FixtureDestination;
 
 /// The answers' range: the upper half of 198.19/16 in the benchmarking
 /// block, never routed publicly. Proxy tools' own TUN modes commonly take

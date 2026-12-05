@@ -203,10 +203,9 @@ impl ProxyOnly {
         }
 
         let table = Table::parse(&self.lines);
-        let guard = network_guard::shared();
         let gate = self.egress.as_ref().map(|c| c.relay_gate());
         let ok = redirect::sync_with_egress(
-            &mut self.session, table, &self.forwarder, &self.routes, guard.as_deref(), self.no_routes, gate, local_egress,
+            &mut self.session, table, &self.forwarder, &self.routes, self.no_routes, gate, local_egress,
             self.network.interface.as_deref().map(|interface| (interface, self.network.gateway.as_deref().unwrap_or(""))),
             change, &[]);
         self.error = (!ok).then_some(REDIRECT_FAILED);
@@ -250,8 +249,7 @@ impl ProxyOnly {
     /// clients alive for the incoming own-connection split session.
     pub fn stop_with_handover(&mut self, handover: bool) {
         if !self.no_routes && !set_dns(false) { network_guard::log("proxy only: DNS entry removal not confirmed"); }
-        let guard = network_guard::shared();
-        redirect::stop_with_handover(&mut self.session, Some(&self.forwarder), &self.routes, guard.as_deref(), self.no_routes, handover);
+        redirect::stop_with_handover(&mut self.session, Some(&self.forwarder), self.no_routes, handover);
         let was_active = self.reroute.take().is_some();
         self.egress = None;
         self.forwarder.stop();
@@ -268,7 +266,6 @@ impl ProxyOnly {
             .unwrap_or_else(|| Table::parse(&self.lines).check_proxies());
         let expected = ProxyExpected {
             physical: self.network.interface.clone(),
-            rules: None,
             tun: self.session.as_ref().and_then(|session| session.check_status()),
             redirect_needed: local_egress || !active.is_empty(),
             dns_bound: self.forwarder.bound_tunnel_interface().is_some(),
