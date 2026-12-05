@@ -539,3 +539,131 @@ def case_egr_13(guest, output):
 
 def case_rcv_01(guest, output):
     return _recover_case(guest, output, "RCV-01", verify_proxy=True)
+
+
+def _configured_routes(text):
+    """Use route identity from netstat and omit link-layer neighbor cache rows."""
+    columns = None
+    routes = set()
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[:3] == ["Destination", "Gateway", "Flags"] and "Netif" in fields:
+            columns = (0, 1, 2, fields.index("Netif"))
+            continue
+        if columns is None:
+            continue
+        _require(len(fields) > columns[-1], "Incomplete row in the guest route table")
+        destination, gateway, flags, interface = (fields[index] for index in columns)
+        if "L" in flags and (gateway.startswith("link#") or ":" in gateway):
+            continue
+        routes.add((destination, gateway, flags, interface))
+    _require(columns is not None, "Could not read the guest route table header")
+    return routes
+
+
+def _idle_recovery_network(guest):
+    def read(*args, **kwargs):
+        return guest.call(*args, capture_output=True, timeout=8, **kwargs).stdout
+
+    def pf(*args):
+        return guest.root("/sbin/pfctl", *args, timeout=8).stdout.strip()
+
+    pf_status = re.search(r"^Status: (Enabled|Disabled)\b", pf("-s", "info"), re.M)
+    dns = read("/usr/sbin/scutil", "--dns")
+    _require(pf_status and re.search(r"^\s*nameserver\[\d+\]", dns, re.M),
+             "The idle guest PF or resolver state could not be observed")
+    proxy_anchor = "com.apple/301.AlwaysConnectProxy"
+    return {
+        "routes_v4": _configured_routes(read("/usr/sbin/netstat", "-rn", "-f", "inet")),
+        "routes_v6": _configured_routes(read("/usr/sbin/netstat", "-rn", "-f", "inet6")),
+        "dns": dns,
+        "proxy_dns": read("/usr/sbin/scutil",
+                          input="show State:/Network/Service/AlwaysConnect-Proxy/DNS\nquit\n").strip(),
+        "pf": (pf_status[1], pf("-sr"), pf("-sn")),
+        "protection_anchor": pf("-a", _host().PROTECTION_ANCHOR, "-sr"),
+        "proxy_filter": pf("-a", proxy_anchor, "-sr"),
+        "proxy_redirect": pf("-a", proxy_anchor, "-sn"),
+    }
+
+
+def _require_idle_recovery_network(guest, before):
+    routes = before["routes_v4"]
+    direct = any(dst == "default" and re.fullmatch(r"en[0-9]+", interface)
+                 for dst, _, _, interface in routes)
+    synthetic = any(re.fullmatch(r"198\.19\.128(?:\.0)?/17", dst) for dst, _, _, _ in routes)
+    journals = ("direct-routes", "route-ledger", "route-state", "proxy-routes")
+    if (not direct or synthetic or before["proxy_dns"] != "No such key"
+            or any(before[name] for name in ("protection_anchor", "proxy_filter", "proxy_redirect"))
+            or not all(_file_absent(guest, f"{SUPPORT}/{name}") for name in journals)):
+        raise GuestCaseFailure("RCV-03", {"status": "blocked",
+                                          "notes": "Idle Recover needs a clean guest without active project network state"})
+
+
+def _recover_prompt(guest, output, case_id, *, submit):
+    def seen():
+        if (output / "exit-code").is_file():
+            _guest_result(output, 1)
+            raise RuntimeError("Guest finished before console authorization")
+        _require(not (output / "recover-returned").is_file(),
+                 "Recover returned before the required console authorization")
+        return guest.approve_password_prompt(
+            lambda text: "alwaysconnect" in text and "恢复到直连" in "".join(text.split()),
+            submit=submit,
+        )
+
+    try:
+        return _host().await_condition(22, "The guest Recover authorization dialog was unavailable", seen)
+    except GuestCaseFailure:
+        raise
+    except RuntimeError as error:
+        raise GuestCaseFailure(case_id, {"status": "inject-failed", "notes": str(error),
+                                         "stop_clone": True}) from error
+
+
+def _run_recovery_boundary(guest, output, case_id, *, edit_rule):
+    host = _host()
+    with host.test_dns(guest, product_probe=True), _observe_detached_case(guest, output, case_id):
+        _await_file(output, "ready", 45)
+        if not edit_rule:
+            before = _idle_recovery_network(guest)
+            _require_idle_recovery_network(guest, before)
+        (output / "recover").touch()
+        try:
+            _await_file(output, "recover-started", 20)
+            _recover_prompt(guest, output, case_id, submit=False)
+            if edit_rule:
+                (output / "edit-while-pending").touch()
+                _await_file(output, "rule-saved", 25)
+            _recover_prompt(guest, output, case_id, submit=True)
+
+            if edit_rule:
+                observed = _guest_result(output, 90)
+            else:
+                _await_file(output, "recovered", 70)
+                after = _idle_recovery_network(guest)
+                changed = sorted(field for field in before if before[field] != after[field])
+                # The guest can finish its guarded snapshot rollback after this sample.
+                (output / "network-observed").touch()
+                observed = _guest_result(output, 50)
+                observed["network_changes"] = changed
+                if changed:
+                    raise GuestCaseFailure(case_id, {"status": "fail", "observed": observed,
+                                                     "notes": "Idle Recover changed guest network configuration"})
+            host.await_condition(6, "The guarded guest left a fallback registration", lambda: _fallback_clean(guest))
+        except GuestCaseFailure as error:
+            error.stop_clone = True
+            raise
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            raise GuestCaseFailure(case_id, {"status": "fail", "stop_clone": True,
+                                             "notes": f"Could not finish guarded Recover ({type(error).__name__})"}) from error
+        return {**observed, "console_authorization_observed": True}
+
+
+def case_rcv_03(guest, output):
+    return _run_recovery_boundary(guest, output, "RCV-03", edit_rule=False)
+
+
+def case_imm_09(guest, output):
+    return _run_recovery_boundary(guest, output, "IMM-09", edit_rule=True)
