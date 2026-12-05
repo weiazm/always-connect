@@ -161,6 +161,8 @@ fn main() -> io::Result<()> {
         format!("via:1:full:{TCP_ONLY}"),
     ];
     let routing = Routing::new(Table::parse(&config));
+    // The stand-in SOCKS5 server and the UDP client share this process.
+    routing.treat_same_process_as_apps();
     let fake = routing.answer(SITE).expect("proxy answer");
     let tcp_only = routing.answer(TCP_ONLY).expect("TCP-only proxy answer");
     let device = open_test_tun()?;
