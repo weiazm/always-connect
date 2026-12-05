@@ -41,6 +41,9 @@ mod probe;
 mod protocol;
 pub mod redirect;
 mod relay;
+// Compiled with its tests until the proxy tunnel owns the live packet path.
+#[cfg(test)]
+mod tun_packet;
 pub use hysteria::HysteriaSpec;
 pub use probe::{probe, site_from_rules, Level, Probe};
 pub use redirect::RedirectSession;
