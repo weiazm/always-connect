@@ -2,7 +2,7 @@
 //! pf sent here, carried through the proxy their rules name.
 
 use super::protocol::{no_sigpipe, open_through, udp_associate, udp_unwrap, udp_wrap};
-use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Target};
+use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -394,7 +394,11 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestinati
     if !early.is_empty() {
         if let Some((n, key)) = awaiting_reply.take() { routing.record_for(n, key, None); }
     }
-    splice(&client, &upstream, routing, leg, awaiting_reply);
+    let managed = match &resolved.via {
+        RouteVia::Proxy { server, index, .. } if awaiting_reply.is_some() && routing.table().hysteria.contains_key(index) => Some(server),
+        _ => None,
+    };
+    splice(&client, &upstream, routing, leg, awaiting_reply, managed);
     forget();
 }
 
@@ -416,13 +420,30 @@ fn pump(from: &TcpStream, to: &TcpStream, mut counted: impl FnMut(usize)) {
 /// Both directions until both ends are done; one end finishing closes
 /// the other's sending side.
 fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg: Option<Leg>,
-          mut awaiting_reply: Option<(usize, Option<(u128, u64)>)>) {
+          mut awaiting_reply: Option<(usize, Option<(u128, u64)>)>, managed: Option<&Server>) {
     let (Ok(client_read), Ok(upstream_write)) = (client.try_clone(), upstream.try_clone()) else { return };
     let up_routing = routing.clone();
+    let sent = managed.map(|_| Arc::new(AtomicBool::new(false)));
+    let sent_up = sent.clone();
     let up = std::thread::Builder::new().name("ac-proxy-up".into()).stack_size(STACK).spawn(move || {
-        pump(&client_read, &upstream_write, |n| if let Some(leg) = leg { up_routing.count(leg, false, n) });
+        pump(&client_read, &upstream_write, |n| {
+            if let Some(sent) = &sent_up { sent.store(true, Ordering::Release); }
+            if let Some(leg) = leg { up_routing.count(leg, false, n); }
+        });
         let _ = upstream_write.shutdown(Shutdown::Write);
     });
+    if let (Some(backend), Some((index, key)), Some(sent)) = (managed, awaiting_reply, sent) {
+        if stalled_without_reply(upstream, 1000) && sent.load(Ordering::Acquire)
+            && super::hysteria::check_stalled_peer(routing, index, backend) == Some(false)
+            && stalled_without_reply(upstream, 0)
+        {
+            routing.record_for(index, key, Some("代理没有回应（超时）"));
+            reset(client);
+            let _ = upstream.shutdown(Shutdown::Both);
+            if let Ok(thread) = up { let _ = thread.join(); }
+            return;
+        }
+    }
     pump(upstream, client, |n| {
         if let Some((index, key)) = awaiting_reply.take() { routing.record_for(index, key, None); }
         if let Some(leg) = leg { routing.count(leg, true, n); }
@@ -432,6 +453,11 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
         Ok(thread) => { let _ = thread.join(); }
         Err(_) => { let _ = upstream.shutdown(Shutdown::Both); }
     }
+}
+
+fn stalled_without_reply(upstream: &TcpStream, milliseconds: libc::c_int) -> bool {
+    let mut poll = libc::pollfd { fd: upstream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut poll, 1, milliseconds) == 0 }
 }
 
 // MARK: UDP
