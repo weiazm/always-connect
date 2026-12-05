@@ -15,6 +15,11 @@ import regression_retention
 
 
 COMMANDS = ("run", "resume", "rerun-failed", "status", "stop", "cleanup")
+DELEGATED_MOCKS = {
+    "scripts/proxy-redirect-test.sh": "ci",
+    "scripts/socks5-interop-test.sh": "ci",
+    "scripts/split-test.sh": "real-mac",
+}
 
 
 def options(parser):
@@ -94,6 +99,14 @@ def _run_mock(host, rows):
             observed = []
             for entry in row["run"]:
                 if entry not in commands:
+                    venue = DELEGATED_MOCKS.get(entry)
+                    if entry == "scripts/hysteria-interop-test.sh" and sys.platform != "darwin":
+                        venue = "ci"
+                    if venue:
+                        skipped = {"deferred_to": venue, "entry": entry}
+                        commands[entry] = skipped
+                        observed.append(skipped)
+                        continue
                     cwd, args = _mock_arguments(host.REPO, entry)
                     started = monotonic()
                     stream.write(f"\n[{row['id']}] {entry}\n")
@@ -105,8 +118,14 @@ def _run_mock(host, rows):
                     except (OSError, subprocess.TimeoutExpired) as error:
                         commands[entry] = {"error": type(error).__name__, "seconds": round(monotonic() - started, 2)}
                 observed.append(commands[entry])
-            results[row["id"]] = {"status": "pass" if all(item.get("exit") == 0 for item in observed) else "fail",
-                                  "commands": observed, "evidence": [log.name]}
+            ran = [item for item in observed if "deferred_to" not in item]
+            if any(item.get("exit") != 0 for item in ran):
+                status = "fail"
+            elif len(ran) == len(observed):
+                status = "pass"
+            else:
+                status = "partial" if ran else "deferred"
+            results[row["id"]] = {"status": status, "commands": observed, "evidence": [log.name]}
     return results
 
 

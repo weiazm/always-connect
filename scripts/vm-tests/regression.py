@@ -298,6 +298,9 @@ def _markdown(state):
     if state.get("host_mock"):
         mocked = list(state["host_mock"].values())
         lines.append(f"宿主机模拟通过 {sum(row['status'] == 'pass' for row in mocked)}/{len(mocked)} 条。")
+        delegated = sum(row["status"] in ("partial", "deferred") for row in mocked)
+        if delegated:
+            lines.append(f"另有 {delegated} 条的部分或全部命令需由 CI 或真机执行。")
     if slots["queued_groups"]:
         lines.append(f"超过槽位数的组包括 {ids(slots['queued_groups'])}。")
     lines.extend(["", "## 待复核结果", ""])

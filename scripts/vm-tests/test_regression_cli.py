@@ -65,6 +65,20 @@ class RegressionCliTests(unittest.TestCase):
             self.assertEqual(regression_cli._stop(self.host), 0)
             kill.assert_not_called()
 
+    def test_privileged_and_manual_checks_are_never_launched_by_host_mock(self):
+        rows = [{"id": "PRX-17", "method": "mock", "run": [
+            "scripts/proxy-redirect-test.sh", "scripts/socks5-interop-test.sh", "scripts/split-test.sh",
+            "cd core && cargo test split_proxy",
+        ]}, {"id": "TDNS-02", "method": "mock", "run": ["scripts/split-test.sh"]}]
+        with patch.object(regression_cli.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            result = regression_cli._run_mock(self.host, rows)
+        self.assertEqual(result["PRX-17"]["status"], "partial")
+        self.assertEqual(result["TDNS-02"]["status"], "deferred")
+        self.assertEqual([row["deferred_to"] for row in result["PRX-17"]["commands"][:3]],
+                         ["ci", "ci", "real-mac"])
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["cargo", "test", "--locked", "split_proxy"])
+
 
 if __name__ == "__main__":
     unittest.main()
