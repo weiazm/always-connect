@@ -571,6 +571,7 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
 - [ ] L65（DESIGN §94.9）用 `scripts/alwaysconnect run --timeout 900 -- <起一台 Tart NAT 虚拟机、联网、关机的脚本>` 跑一次：结束时输出"已还原"（防火墙跳过回环、IP 转发）和"仍有残留"（互联网共享锚点）的提示，退出码按 §94.9；之后 `sudo pfctl -s Interfaces -v` 无 `lo0 (skip)`，`sysctl net.inet.ip.forwarding` 回到测试前的值。
 - [ ] L66（DESIGN §94.11）自建连接开启出口保护（DoH 无回落）连续请求受保护域名，期间触发一次短暂掉线重连：重连完成后 5 秒内受保护域名恢复解析，不再因系统负缓存持续报解析失败；空闲 5 分钟导出诊断包，`routing.changes` 不再每 30 秒出现「DNS 恢复」。
 - [ ] L67（DESIGN §94.14）分流代理开着、VPN 已连、不做任何重连或换网，在宿主机起一台共享网络（NAT）虚拟机：40 秒内被代理的网站仍能打开（或短暂失败后自行恢复，不需要关开分流代理），后台服务日志出现 "loopback filtering restored"；虚拟机运行期间再手动制造一次跳过回环，30 秒内恢复；体检的 `proxy.anchor` 在跳过期间报"防火墙跳过了本机回环"。
+- [ ] L68（DESIGN §94.15）分流代理开着时，分别执行 `sudo pfctl -a com.apple/301.AlwaysConnectProxy -F nat`、`sudo pfctl -d`、`echo "set skip on lo0" | sudo pfctl -O -f -`（都包在 `scripts/alwaysconnect run` 里）：2 分钟内被代理的网站自行恢复，后台服务日志出现 "put right"；有共享网络虚拟机时，`pfctl -s Interfaces -v` 里网桥原来的 `(skip)` 保留。
 
 ## N. Intel Mac（DESIGN §七十九，全部需 Intel 真机实测）
 

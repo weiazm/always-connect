@@ -360,6 +360,28 @@ pub fn generate(input: &PfInput) -> Result<String, PfError> {
     Ok(out)
 }
 
+/// Options for `pfctl -O -f -` that make pf filter lo0 again (§94.8,
+/// §94.14). Loading options drops every interface skip flag and resets
+/// limits not named, so the system file's own `set` lines go back in and
+/// every skip but lo0 (a VM bridge's) is kept. None when the file has a
+/// continued line this does not parse.
+pub fn loopback_options(pf_conf: &str, skipped: &std::collections::BTreeSet<String>) -> Option<String> {
+    let mut out = String::new();
+    for line in pf_conf.lines().map(str::trim) {
+        if line.ends_with('\\') { return None; }
+        let mut words = line.split_whitespace();
+        if words.next() != Some("set") || words.next() == Some("skip") { continue; }
+        out.push_str(line);
+        out.push('\n');
+    }
+    let keep: Vec<_> = skipped.iter().map(String::as_str)
+        .filter(|name| *name != "lo0" && !name.is_empty()
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+        .collect();
+    if !keep.is_empty() { out.push_str(&format!("set skip on {{ {} }}\n", keep.join(" "))); }
+    Some(out)
+}
+
 /// Whether `pfctl -s Interfaces -v` lists lo0 as skipped (§94.8).
 pub fn loopback_skipped(interfaces: &str) -> bool {
     interfaces.lines().any(|line| {
@@ -370,6 +392,18 @@ pub fn loopback_skipped(interfaces: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loopback_options_keep_the_system_options_and_every_other_skip() {
+        use std::collections::BTreeSet;
+        let conf = "# comment\nset limit {tables 10000, table-entries 400000}\nset skip on lo0\nscrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n";
+        let skipped: BTreeSet<String> = ["lo0", "bridge100", "bad;name"].map(String::from).into();
+        assert_eq!(super::loopback_options(conf, &skipped).unwrap(),
+            "set limit {tables 10000, table-entries 400000}\nset skip on { bridge100 }\n");
+        assert_eq!(super::loopback_options(conf, &["lo0".to_owned()].into()).unwrap(),
+            "set limit {tables 10000, table-entries 400000}\n");
+        assert_eq!(super::loopback_options("set limit { tables 1, \\\n table-entries 2 }\n", &BTreeSet::new()), None);
+    }
+
     #[test]
     fn loopback_skip_is_read_from_the_interface_list() {
         let skipped = "all\nen0\nlo0 (skip)\nutun4\n";

@@ -606,7 +606,7 @@ pub(crate) struct ProxyExpected {
     pub dns_bound: bool,
 }
 
-fn proxy_entry_called(text: &str, keyword: &str) -> bool {
+pub(crate) fn proxy_entry_called(text: &str, keyword: &str) -> bool {
     text.lines().any(|line| {
         let mut words = line.split_whitespace();
         words.next() == Some(keyword) && words.next().is_some_and(|name|

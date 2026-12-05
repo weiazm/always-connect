@@ -340,6 +340,8 @@ pub struct Guard {
     /// Write end that stops the loopback watch (§94.14); Some while the
     /// proxied sites' redirect is loaded.
     loopback_watch: Mutex<Option<std::os::fd::OwnedFd>>,
+    /// The redirect text now loaded, so the watch can put it back (§94.14).
+    proxy_rules: Mutex<Option<String>>,
 }
 
 /// Panel line when the pre-login cleanup could not confirm a clean table.
@@ -361,8 +363,9 @@ pub fn shared() -> Option<Arc<Guard>> {
 const LOOPBACK_FOLLOW_UPS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(8), Duration::from_secs(30)];
 /// While a shared network runs, look this often without news.
 const LOOPBACK_SHARING_LOOK: Duration = Duration::from_secs(30);
-/// Otherwise only a slow safety net.
-const LOOPBACK_IDLE_LOOK: Duration = Duration::from_secs(600);
+/// Otherwise: another tool disabling pf or flushing the anchor gives no
+/// news at all (§94.14).
+const LOOPBACK_IDLE_LOOK: Duration = Duration::from_secs(120);
 
 /// How long the loopback watch waits for news before looking anyway.
 /// Drops follow-ups already due.
@@ -370,6 +373,47 @@ fn next_loopback_look(now: Instant, follow_ups: &mut Vec<Instant>, sharing: bool
     follow_ups.retain(|at| *at > now);
     let idle = if sharing { LOOPBACK_SHARING_LOOK } else { LOOPBACK_IDLE_LOOK };
     follow_ups.iter().map(|at| *at - now).min().map_or(idle, |soonest| soonest.min(idle))
+}
+
+/// One way the proxied sites' redirect stopped working (§94.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedirectFault { LoopbackSkipped, Disabled, RulesGone, EntryMissing }
+
+impl RedirectFault {
+    fn describe(self, interfaces: Option<&str>) -> String {
+        match self {
+            RedirectFault::LoopbackSkipped => {
+                let skipped: Vec<_> = crate::host_network::skipped_interfaces(interfaces.unwrap_or_default()).into_iter().collect();
+                format!("pf skipped {}", skipped.join(","))
+            }
+            RedirectFault::Disabled => "pf was disabled".into(),
+            RedirectFault::RulesGone => "the redirect rules were flushed".into(),
+            RedirectFault::EntryMissing => "the main ruleset no longer calls the redirect anchor".into(),
+        }
+    }
+}
+
+/// What is wrong with the redirect, from pf's own answers. An answer that
+/// could not be read proves nothing and changes nothing.
+pub(crate) fn redirect_faults(interfaces: Option<&str>, info: Option<&str>, anchor_nat: Option<&str>,
+                              main_nat: Option<&str>, wants_rdr: bool) -> Vec<RedirectFault> {
+    let mut faults = Vec::new();
+    if info.is_some_and(|info| !info.contains("Status: Enabled")) { faults.push(RedirectFault::Disabled); }
+    if wants_rdr && anchor_nat.is_some_and(|nat| !nat.lines().any(|line| line.trim_start().starts_with("rdr "))) {
+        faults.push(RedirectFault::RulesGone);
+    }
+    if interfaces.is_some_and(pf::loopback_skipped) { faults.push(RedirectFault::LoopbackSkipped); }
+    if wants_rdr && main_nat.is_some_and(|nat| !crate::network_check::proxy_entry_called(nat, "rdr-anchor")) {
+        faults.push(RedirectFault::EntryMissing);
+    }
+    faults
+}
+
+#[cfg(not(test))]
+fn system_pf_conf() -> Option<String> { std::fs::read_to_string("/etc/pf.conf").ok() }
+#[cfg(test)]
+fn system_pf_conf() -> Option<String> {
+    Some("set limit {tables 10000, table-entries 400000}\nanchor \"com.apple/*\"\n".into())
 }
 
 fn interface_names() -> Vec<String> {
@@ -416,7 +460,7 @@ fn watch_loopback(stop: std::os::fd::OwnedFd) {
             Wake::Timeout => {}
         }
         let Some(gate) = shared() else { return };
-        gate.recheck_loopback_filtering();
+        gate.recheck_proxy_redirect();
     }
 }
 
@@ -456,6 +500,7 @@ impl Guard {
             login_wake: Condvar::new(),
             old_state_notice: Mutex::new(None),
             loopback_watch: Mutex::new(None),
+            proxy_rules: Mutex::new(None),
             on_grace_expired: Mutex::new(None),
             proxy: Mutex::new(proxy_pf),
         }
@@ -475,13 +520,15 @@ impl Guard {
                 pf.acquire_enable()?;
                 if let Some(token) = &pf.token { let _ = std::fs::write(&path, token); }
                 pf.run_input(&["-a", pf::PROXY_ANCHOR, "-f", "-"], Some(rules))?;
-                Self::keep_loopback_filtered(&pf);
+                *self.proxy_rules.lock().unwrap() = Some(rules.to_owned());
+                self.keep_redirect_working(&mut pf, rules);
                 drop(pf);
                 self.start_loopback_watch();
                 Ok(())
             }
             None => {
                 self.stop_loopback_watch();
+                *self.proxy_rules.lock().unwrap() = None;
                 let nat = pf.run(&["-a", pf::PROXY_ANCHOR, "-F", "nat"]);
                 let rules = pf.run(&["-a", pf::PROXY_ANCHOR, "-F", "rules"]);
                 pf.release_enable();
@@ -491,37 +538,66 @@ impl Guard {
         }
     }
 
-    /// While the proxied sites' redirect is loaded, pf must still filter
-    /// loopback: its rdr rules live on lo0. Internet Sharing (a VM's shared
-    /// network) sets `set skip on lo0` each time a shared network starts,
-    /// which silently turns every proxied site into "No route to host"
-    /// (2026-12-04, §94.8; again 2026-12-05 with a VM started after the last
-    /// reroute, §94.14). Called on every redirect load, on each reroute and
-    /// by the loopback watch.
-    pub fn recheck_loopback_filtering(&self) {
-        let pf = self.proxy.lock().unwrap();
-        if pf.token.is_some() { Self::keep_loopback_filtered(&pf); }
+    /// While the proxied sites' redirect is loaded, the whole chain it needs
+    /// from pf is read back and put right (§94.8, §94.14): pf must filter
+    /// loopback (Internet Sharing sets `set skip on lo0` each time a VM's
+    /// shared network starts), pf must stay enabled, our rdr rules must
+    /// still be in the anchor and the main ruleset must still call it.
+    /// Loading and reroutes alone missed a VM started afterwards (2026-12-05).
+    /// Called on every redirect load, on each reroute and by the watch.
+    pub fn recheck_proxy_redirect(&self) {
+        let mut pf = self.proxy.lock().unwrap();
+        if pf.token.is_none() { return; }
+        let Some(rules) = self.proxy_rules.lock().unwrap().clone() else { return };
+        self.keep_redirect_working(&mut pf, &rules);
     }
 
-    fn keep_loopback_filtered(pf: &Pfctl) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        // A failure is logged once until loopback is filtered again: the
-        // watch looks every 30 s while a shared network runs.
-        static FAILING: AtomicBool = AtomicBool::new(false);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let Ok(out) = pf.audit(&["-s", "Interfaces", "-v"], deadline) else { return };
-        if !crate::pf::loopback_skipped(&out.stdout) { FAILING.store(false, Ordering::Relaxed); return; }
-        let skipped: Vec<_> = crate::host_network::skipped_interfaces(&out.stdout).into_iter().collect();
-        // Options only: the system file's own settings, rules and anchors
-        // untouched. pfctl clears interface skip flags when it loads options.
-        let restored = pf.audit(&["-O", "-f", "/etc/pf.conf"], Instant::now() + Duration::from_secs(2)).is_ok()
-            && pf.audit(&["-s", "Interfaces", "-v"], Instant::now() + Duration::from_secs(2))
-                .is_ok_and(|out| !crate::pf::loopback_skipped(&out.stdout));
-        if restored {
-            FAILING.store(false, Ordering::Relaxed);
-            log(&format!("pf skipped {} (shared network); loopback filtering restored for proxied sites", skipped.join(",")));
-        } else if !FAILING.swap(true, Ordering::Relaxed) {
-            log("pf skips loopback and it could not be restored; proxied sites are unreachable");
+    fn keep_redirect_working(&self, pf: &mut Pfctl, rules: &str) {
+        // Faults that could not be put right are logged once until they change.
+        static UNREPAIRED: Mutex<Vec<RedirectFault>> = Mutex::new(Vec::new());
+        let read = |pf: &Pfctl, args: &[&str]| pf.audit(args, Instant::now() + Duration::from_secs(2)).ok().map(|out| out.stdout);
+        let wants_rdr = rules.lines().any(|line| line.starts_with("rdr "));
+        let interfaces = read(pf, &["-s", "Interfaces", "-v"]);
+        let faults = redirect_faults(interfaces.as_deref(), read(pf, &["-s", "info"]).as_deref(),
+            read(pf, &["-a", pf::PROXY_ANCHOR, "-s", "nat"]).as_deref(), read(pf, &["-s", "nat"]).as_deref(), wants_rdr);
+        let mut unrepaired = Vec::new();
+        for fault in faults {
+            let repaired = match fault {
+                RedirectFault::Disabled => {
+                    // Our reference went with whatever disabled pf: take a new one.
+                    pf.release_enable();
+                    let enabled = pf.acquire_enable().is_ok() && pf.token.is_some()
+                        && read(pf, &["-s", "info"]).is_some_and(|info| info.contains("Status: Enabled"));
+                    if let Some(token) = &pf.token { let _ = std::fs::write(self.proxy_token_path(), token); }
+                    enabled
+                }
+                RedirectFault::RulesGone => pf.run_input(&["-a", pf::PROXY_ANCHOR, "-f", "-"], Some(rules)).is_ok()
+                    && read(pf, &["-a", pf::PROXY_ANCHOR, "-s", "nat"]).is_some_and(|nat| nat.lines().any(|l| l.starts_with("rdr "))),
+                RedirectFault::LoopbackSkipped => {
+                    let skipped = crate::host_network::skipped_interfaces(interfaces.as_deref().unwrap_or_default());
+                    let loaded = match system_pf_conf().and_then(|conf| pf::loopback_options(&conf, &skipped)) {
+                        Some(options) => pf.audit_input(&["-O", "-f", "-"], Some(&options), Instant::now() + Duration::from_secs(2)).is_ok(),
+                        // No readable system file: its own options, as before.
+                        None => pf.audit(&["-O", "-f", "/etc/pf.conf"], Instant::now() + Duration::from_secs(2)).is_ok(),
+                    };
+                    loaded && read(pf, &["-s", "Interfaces", "-v"]).is_some_and(|out| !pf::loopback_skipped(&out))
+                }
+                // Putting the entry back means reloading the main ruleset,
+                // which would drop what the system added there.
+                RedirectFault::EntryMissing => false,
+            };
+            if repaired {
+                log(&format!("proxied sites: {} (shared network or another tool); put right", fault.describe(interfaces.as_deref())));
+            } else {
+                unrepaired.push(fault);
+            }
+        }
+        let mut last = UNREPAIRED.lock().unwrap();
+        if *last != unrepaired {
+            for fault in &unrepaired {
+                log(&format!("proxied sites: {} and it could not be put right; proxied sites are unreachable", fault.describe(interfaces.as_deref())));
+            }
+            *last = unrepaired;
         }
     }
 
@@ -1120,6 +1196,65 @@ mod tests {
         let last = now + Duration::from_secs(31);
         assert_eq!(next_loopback_look(last, &mut follow_ups, true), Duration::from_secs(30));
         assert!(follow_ups.is_empty());
+    }
+
+    #[test]
+    fn redirect_faults_come_only_from_what_pf_answered() {
+        use RedirectFault::*;
+        let ok = ("all\nen0\nlo0\n", "Status: Enabled", "rdr on lo0 inet proto tcp from any to 198.19.128.0/17 -> 127.0.0.1 port 1", "rdr-anchor \"com.apple/*\" all");
+        assert!(redirect_faults(Some(ok.0), Some(ok.1), Some(ok.2), Some(ok.3), true).is_empty());
+        assert_eq!(redirect_faults(Some("lo0 (skip)\n"), Some("Status: Disabled"), Some(""), Some("nat-anchor \"com.apple/*\" all"), true),
+            vec![Disabled, RulesGone, LoopbackSkipped, EntryMissing]);
+        // Unreadable answers prove nothing.
+        assert!(redirect_faults(None, None, None, None, true).is_empty());
+        // Refusing rules only (no listener): no rdr expected anywhere.
+        assert!(redirect_faults(Some(ok.0), Some(ok.1), Some(""), Some(""), false).is_empty());
+    }
+
+    #[test]
+    fn the_watch_puts_back_a_disabled_pf_flushed_rules_and_a_skipped_loopback_keeping_other_skips() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ac-redirect-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("pfctl");
+        std::fs::write(&tool, format!(r#"#!/bin/sh
+d='{}'
+echo "$*" >> "$d/calls"
+case "$*" in
+  '-s Interfaces -v') if [ -f "$d/skip" ]; then printf 'all\nen0\nlo0 (skip)\nbridge100 (skip)\n'; else printf 'all\nen0\nlo0\nbridge100 (skip)\n'; fi ;;
+  '-s info') if [ -f "$d/disabled" ]; then echo 'Status: Disabled'; else echo 'Status: Enabled'; fi ;;
+  '-s nat') echo 'rdr-anchor "com.apple/*" all' ;;
+  '-a {anchor} -s nat') [ -f "$d/gone" ] || cat "$d/loaded" ;;
+  '-a {anchor} -f -') cat > "$d/loaded"; rm -f "$d/gone" ;;
+  '-O -f -') cat > "$d/options"; rm -f "$d/skip" ;;
+  '-E') echo 'Token : 7' >&2; rm -f "$d/disabled" ;;
+  *) cat >/dev/null ;;
+esac
+"#, dir.display(), anchor = crate::pf::PROXY_ANCHOR)).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gate = Guard::new(Settings { support_dir: dir.clone(), boot: None, grace: Duration::from_secs(1), pfctl: Some(tool.display().to_string()) });
+        let rules = crate::pf::proxy_redirect(Some(50123), None, &[]);
+        gate.proxy_redirect(Some(&rules)).unwrap();
+        for fault in ["skip", "disabled", "gone"] { std::fs::write(dir.join(fault), "").unwrap(); }
+        gate.recheck_proxy_redirect();
+        for fault in ["skip", "disabled", "gone"] { assert!(!dir.join(fault).exists(), "{fault} not put right"); }
+        let options = std::fs::read_to_string(dir.join("options")).unwrap();
+        assert!(options.contains("set limit {tables 10000, table-entries 400000}"), "{options}");
+        assert!(options.contains("set skip on { bridge100 }") && !options.contains("lo0"), "{options}");
+        assert!(!options.contains("anchor"), "options only: {options}");
+        assert_eq!(std::fs::read_to_string(dir.join("loaded")).unwrap(), rules);
+        // Nothing wrong: only reads.
+        std::fs::write(dir.join("calls"), "").unwrap();
+        gate.recheck_proxy_redirect();
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(calls.lines().all(|call| call.starts_with("-s ") || call.ends_with(" -s nat")), "{calls}");
+        // Taken out: the watch has nothing to put back.
+        gate.proxy_redirect(None).unwrap();
+        std::fs::write(dir.join("gone"), "").unwrap();
+        gate.recheck_proxy_redirect();
+        assert!(dir.join("gone").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
