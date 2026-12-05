@@ -1263,6 +1263,10 @@ def case_imm_05(scratch)
       cli('split', 'proxy', 'on')
       wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
       address = address_after_rule_change(PROXY_HOST, synthetic: true)
+      if vm_proxy_route_tun(address)
+        observed = { proxy_on: vm_tun_observe_loopback_skip(scratch, address) }
+        next
+      end
       request = -> { proxy_curl(scratch, '--show-error', '--resolve', "#{PROXY_HOST}:443:#{address}") }
       correct = ->(body, status) { status.success? && body.strip == PROXY_ORIGIN }
       body, _, status = request.call

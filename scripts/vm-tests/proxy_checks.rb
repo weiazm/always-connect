@@ -20,6 +20,25 @@ def proxy_running?
   cli_json('status').dig('split', 'proxy_running') == true
 end
 
+def vm_proxy_route_tun(address)
+  route, _, status = Open3.capture3('/sbin/route', '-n', 'get', '-inet', address.to_s)
+  return nil unless status.success?
+
+  interface = route[/^\s*interface:\s*(utun\d+)\s*$/, 1]
+  return nil unless interface
+
+  details, _, status = Open3.capture3('/sbin/ifconfig', interface)
+  interface if status.success? && details.match?(/^\s*inet\s+198\.19\.255\.249\s/)
+end
+
+def vm_proxy_tun_present?
+  command('/sbin/ifconfig', '-a').match?(/^\s*inet\s+198\.19\.255\.249\s/)
+end
+
+def vm_proxy_checkup_row_id(rows)
+  rows.key?('proxy.tun') ? 'proxy.tun' : 'proxy.anchor'
+end
+
 def system_ipv4(host)
   command('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', host)
     .scan(/^ip_address: (\S+)/).flatten.map { |address| IPAddr.new(address) }
@@ -123,7 +142,7 @@ def check_proxy_path(scratch)
           'SOCKS5 did not carry the primary DNS query')
     rows = proxy_checkup
     check(rows.fetch('helper.version')['passed'], 'Checkup did not recognize the matching service')
-    %w[connection.local dns.forwarder proxy.anchor].each do |id|
+    ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id(rows)].each do |id|
       check(rows.dig(id, 'passed'), "Only-proxy checkup did not pass #{id}")
     end
     _, _, ordinary = https_probe

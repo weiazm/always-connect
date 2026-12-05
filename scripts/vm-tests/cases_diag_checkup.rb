@@ -2,7 +2,6 @@
 # proxy path. The CLI omits detail text, so compare the fixed path-row shape.
 
 VM_DIAG_CHECKUP_LOCAL_ROWS = %w[certificate.expiry connection.lan connection.neighbors geodata.version helper.version].freeze
-VM_DIAG_05_OLD_PATH = %w[connection.local dns.forwarder proxy.anchor dns.custom].freeze
 
 def vm_diag_checkup_path_rows(rows)
   rows.reject { |row| VM_DIAG_CHECKUP_LOCAL_ROWS.include?(row.fetch('id')) }
@@ -80,8 +79,9 @@ def case_diag_05(scratch)
     proxy_config('proxy.dns', { primary: '192.0.2.53' })
     vm_proxy_on
     baseline = proxy_checkup
-    observed[:baseline_path_ids] = VM_DIAG_05_OLD_PATH.select { |id| baseline.dig(id, 'passed') == true }
-    unless observed[:baseline_path_ids] == VM_DIAG_05_OLD_PATH
+    expected_path = ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id(baseline), 'dns.custom']
+    observed[:baseline_path_ids] = expected_path.select { |id| baseline.dig(id, 'passed') == true }
+    unless observed[:baseline_path_ids] == expected_path
       raise VMFaults::Error.new('blocked', 'Only-proxy checkup did not confirm the fixture routing and custom DNS path')
     end
 

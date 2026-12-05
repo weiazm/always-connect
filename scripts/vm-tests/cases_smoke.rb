@@ -449,8 +449,9 @@ public def case_diag_02(scratch)
     status = cli_json('status')
     state = status.dig('connection', 'state')
     check(state == 'disconnected' && status.dig('split', 'proxy_running') == true, 'Checkup requires only-proxy mode')
-    ids = %w[connection.local dns.forwarder proxy.anchor egress.state]
     rows = smoke_checkup_rows
+    path = vm_proxy_checkup_row_id(rows.to_h { |row| [row.fetch('id'), row] })
+    ids = ['connection.local', 'dns.forwarder', path, 'egress.state']
     checked = ids.to_h do |id|
       checks = rows.select { |row| row['id'] == id }
       check(!checks.empty? && checks.all? { |row| row['passed'] && !row['informational'] }, "Checkup did not pass #{id}")
