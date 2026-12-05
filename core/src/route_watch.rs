@@ -34,6 +34,21 @@ impl RouteWatch {
         Some(RouteWatch { socket: unsafe { OwnedFd::from_raw_fd(fd) } })
     }
 
+    /// Some(false) when the burst held interface or address news; None when
+    /// it held only route changes, which leave the interface set alone.
+    fn drain_interfaces(&self) -> Option<bool> {
+        let mut buf = [0u8; 2048];
+        let mut changed = false;
+        loop {
+            let n = unsafe { libc::read(self.socket.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                let failed = n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock;
+                return (changed || failed).then_some(false);
+            }
+            changed |= interface_news(&buf[..n as usize]);
+        }
+    }
+
     /// Some(gateway_routes) when anything changed; None when the burst held
     /// only refused requests, which changed nothing (§80).
     fn drain(&self) -> Option<bool> {
@@ -56,6 +71,17 @@ impl RouteWatch {
     /// Blocks until a routing change (then waits `settle` for the burst
     /// that usually follows and drains it), `timeout`, or `stop` readable.
     pub fn wait(&self, timeout: Duration, settle: Duration, stop: Option<RawFd>) -> Wake {
+        self.wait_with(timeout, settle, stop, Self::drain)
+    }
+
+    /// As `wait`, but only an interface appearing, going or changing state,
+    /// or an address coming or going, counts (§94.14): route churn does not.
+    pub fn wait_interfaces(&self, timeout: Duration, settle: Duration, stop: Option<RawFd>) -> Wake {
+        self.wait_with(timeout, settle, stop, Self::drain_interfaces)
+    }
+
+    fn wait_with(&self, timeout: Duration, settle: Duration, stop: Option<RawFd>,
+                 drain: fn(&Self) -> Option<bool>) -> Wake {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -83,7 +109,7 @@ impl RouteWatch {
                 std::thread::sleep(settle);
                 // A burst of refused requests keeps waiting: answering it
                 // with a retry would refuse again and wake us again.
-                if let Some(gateway_routes) = self.drain() { return Wake::Changed { gateway_routes }; }
+                if let Some(gateway_routes) = drain(self) { return Wake::Changed { gateway_routes }; }
             }
         }
     }
@@ -111,6 +137,16 @@ fn message(msg: &[u8]) -> Message {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn message(_: &[u8]) -> Message { Message::Changed { gateway: true } }
 
+/// An interface or address message (not a route): what a VM's shared
+/// network starting or stopping produces.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn interface_news(msg: &[u8]) -> bool {
+    msg.len() >= 4 && matches!(msg[3] as i32,
+        libc::RTM_IFINFO | libc::RTM_IFINFO2 | libc::RTM_NEWADDR | libc::RTM_DELADDR)
+}
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn interface_news(_: &[u8]) -> bool { true }
+
 #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
 mod tests {
     use super::*;
@@ -136,5 +172,16 @@ mod tests {
         assert_eq!(message(&route_message(libc::RTM_DELETE, 0, libc::RTF_HOST)), Message::Changed { gateway: false });
         // Address and interface news always count.
         assert_eq!(message(&route_message(libc::RTM_NEWADDR, 0, 0)), Message::Changed { gateway: false });
+    }
+
+    #[test]
+    fn only_interface_and_address_news_wake_the_interface_watch() {
+        for kind in [libc::RTM_IFINFO, libc::RTM_IFINFO2, libc::RTM_NEWADDR, libc::RTM_DELADDR] {
+            assert!(interface_news(&route_message(kind, 0, 0)), "{kind}");
+        }
+        for kind in [libc::RTM_ADD, libc::RTM_CHANGE, libc::RTM_DELETE, libc::RTM_GET] {
+            assert!(!interface_news(&route_message(kind, 0, libc::RTF_HOST)), "{kind}");
+        }
+        assert!(!interface_news(&[0, 0]));
     }
 }
