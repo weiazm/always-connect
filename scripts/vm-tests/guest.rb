@@ -6,6 +6,7 @@ require 'digest'
 require 'json'
 require 'open3'
 require 'tmpdir'
+require 'timeout'
 require_relative 'guard'
 
 require_guest
@@ -19,11 +20,14 @@ PROBE_HOST = 'example.org'.freeze
 PROBE = "https://#{PROBE_HOST}/".freeze
 CONTROL_DIR = File.expand_path('~/Library/Application Support/AlwaysConnect/control').freeze
 
+class GuestCleanupIncomplete < StandardError; end
+
 def command(*args, expect: 0)
   output, stderr, status = Open3.capture3(*args)
   if status.exitstatus == expect
-    if args.first == CLI && args[1] == 'run' && stderr.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/)
-      raise "Guarded cleanup failed. #{safe_error(stderr)}"
+    if args.first == CLI && args[1] == 'run'
+      cleanup = stderr.lines.find { |line| line.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/) }
+      raise GuestCleanupIncomplete, safe_error(cleanup) if cleanup
     end
     return output
   end
@@ -204,6 +208,10 @@ end
 def quit_app
   cli('wait', '--until', 'disconnected', '--timeout', '3')
   cli('app', 'quit')
+  wait_for_app_quit
+end
+
+def wait_for_app_quit
   wait_until(15, 'The guest App did not quit') do
     _, _, running = Open3.capture3('/usr/bin/pgrep', '-fx', Regexp.escape(APP_EXECUTABLE))
     running.exitstatus == 1 && !File.exist?(File.join(CONTROL_DIR, 'control.sock'))
@@ -262,23 +270,6 @@ end
 def egress_switch_test(scratch)
   cli('run', '--timeout', '75', '--max-offline', '25', '--', RUBY, __FILE__, 'egress-switch', scratch)
   check(online?, 'HTTPS is unavailable after changing the egress rule')
-end
-
-def proxy_startup_test(output)
-  Dir.mktmpdir('alwaysconnect-startup-test-') do |scratch|
-    cli('run', '--timeout', '65', '--max-offline', '25', '--',
-        RUBY, __FILE__, 'proxy-startup-child', scratch, File.dirname(output))
-  end
-  check(online?, 'Guest HTTPS is unavailable after removing the startup fixture')
-  File.write(output, JSON.generate(proxy_startup_recovered: true, https_recovered: true))
-end
-
-def hysteria_recovery_test(output)
-  scratch = File.join(File.dirname(output), 'hysteria-fixture')
-  Dir.mkdir(scratch, 0o700)
-  check_hysteria_recovery(scratch)
-  check(online?, 'HTTPS is unavailable after the Hysteria2 test')
-  File.write(output, JSON.generate(no_peer_blocked: true, connected_via_fixture: true, https_recovered: true))
 end
 
 def recovery_test(output)
@@ -413,6 +404,110 @@ def run_suite(output)
   exit(report['cases'].size == cases.size && report['cases'].values.all? { |item| item['status'] == 'pass' } ? 0 : 1)
 end
 
+def load_registered_cases
+  require_relative 'faults' if File.file?(File.join(__dir__, 'faults.rb'))
+  Dir.glob(File.join(__dir__, 'cases_*.rb')).sort.each { |file| require file }
+end
+
+GUARDED_FIXTURE_CASES = %w[
+  CFG-01 CFG-10
+  PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-07 PRX-08 PRX-09 PRX-12 PRX-13 PRX-14 PRX-15 EGR-01 EGR-02 EGR-03 EGR-04 EGR-07 EGR-11 EGR-15 EGR-21 EGR-22 DIAG-02 DIAG-05 DIAG-12
+  HY-01 HY-02 HY-03 HY-04 HY-05 HY-06 IMM-01 IMM-02 IMM-03 IMM-04 IMM-06
+  DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-15 DNS-16 DNS-18
+].freeze
+
+def run_registered_case(output, id, system_dns_dir = nil)
+  check(id.match?(/\A[A-Z]+-[0-9]{2}\z/), 'Expected a case ID from the test catalogue')
+  load_registered_cases
+  ENV['ALWAYSCONNECT_VM_SYSTEM_DNS_DIR'] = system_dns_dir if system_dns_dir
+  entry = "case_#{id.downcase.tr('-', '_')}"
+  result = { 'status' => 'not-run', 'notes' => 'No exact automation entry' }
+  before_cleanup = nil
+  if respond_to?(entry, true)
+    begin
+      Dir.mktmpdir("alwaysconnect-#{id}-") do |scratch|
+        if GUARDED_FIXTURE_CASES.include?(id)
+          evidence = File.join(scratch, 'observed.json')
+          begin
+            cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
+                'registered-child', id, scratch, evidence)
+          rescue GuestCleanupIncomplete
+            before_cleanup = JSON.parse(File.read(evidence)) if File.file?(evidence)
+            raise
+          end
+          result = JSON.parse(File.read(evidence))
+        else
+          result = { 'status' => 'pass', 'observed' => send(entry, scratch) }
+        end
+        if result.fetch('status') == 'pass'
+          observed = result.fetch('observed')
+          check(observed.is_a?(Hash) && !observed.empty?, 'Case did not return observed evidence')
+        end
+      end
+    rescue GuestCleanupIncomplete => error
+      result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => safe_error(error.message) }
+      result['observed'] = { 'before_cleanup' => before_cleanup } if before_cleanup
+    rescue VMFaults::Error => error
+      result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
+    rescue StandardError => error
+      result = { 'status' => 'fail', 'notes' => safe_error(error.message) }
+    end
+  end
+  File.write(output + '.partial', JSON.pretty_generate(result) + "\n")
+  File.rename(output + '.partial', output)
+  exit(%w[pass not-run].include?(result['status']) ? 0 : 1)
+end
+
+def private_permissions_metadata(path)
+  stat = File.lstat(path)
+  { type: stat.ftype, guest_owned: stat.uid == Process.uid, mode: format('%04o', stat.mode & 0o7777) }
+rescue Errno::ENOENT
+  { type: 'missing' }
+end
+
+def case_sec_04(scratch)
+  directory = lifecycle_case_dir('SEC-04')
+  observed = {}
+  stage = 'control directory'
+  observed[:control] = private_permissions_metadata(CONTROL_DIR)
+  check(observed[:control] == { type: 'directory', guest_owned: true, mode: '0700' }, 'Control directory is not private')
+  # Test permissions on the guest filesystem. The shared volume carries only
+  # evidence and the rendezvous files.
+  report = File.join(scratch, 'diagnostic.txt')
+  stage = 'diagnostic export'
+  cli('diag', 'export', report)
+  stage = 'diagnostic permissions'
+  observed[:diagnostic] = private_permissions_metadata(report)
+  check(observed[:diagnostic] == { type: 'file', guest_owned: true, mode: '0600' }, 'Diagnostic is not private')
+  stage = 'guarded run'
+  cli('run', '--timeout', '28', '--max-offline', '20', '--', RUBY, __FILE__, 'private-permissions-child', directory)
+  observed.merge(JSON.parse(File.read(File.join(directory, 'snapshot-permissions.json'))))
+rescue GuestCleanupIncomplete
+  raise GuestCleanupIncomplete, 'SEC-04 guarded run cleanup was incomplete'
+rescue StandardError => error
+  observed[:stage] = stage
+  if (code = error.message[/expected exit 0, received (\d+)/, 1])
+    observed[:cli_exit] = code.to_i
+  end
+  if (errno = error.message[/\(os error (\d+)\)/, 1])
+    observed[:os_error] = errno.to_i
+  end
+  raise VMFaults::Error.new('fail', "SEC-04 failed at #{stage}", observed)
+end
+
+def private_permissions_child(directory)
+  snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))
+  snapshot = private_permissions_metadata(snapshots.first) if snapshots.size == 1
+  File.write(File.join(directory, 'snapshot-permissions.json'), JSON.generate(snapshot_count: snapshots.size,
+                                                                            snapshot: snapshot))
+  check(snapshots.size == 1, 'Expected one live snapshot')
+  check(snapshot == { type: 'file', guest_owned: true, mode: '0600' }, 'The rollback snapshot was not private')
+  File.write(File.join(directory, 'permissions-ready'), "ready\n")
+  wait_until(20, 'The dedicated guest root reader did not finish') do
+    File.file?(File.join(directory, 'permissions-checked'))
+  end
+end
+
 case ARGV.shift
 when 'identity'
   puts 'alwaysconnect-test-guest'
@@ -429,6 +524,23 @@ when 'reopen-ui'
   end
 when 'smoke'
   run_suite(ARGV.fetch(0))
+when 'case'
+  run_registered_case(*ARGV)
+when 'registered-child'
+  id, scratch, evidence = ARGV
+  check(GUARDED_FIXTURE_CASES.include?(id), 'Expected a guarded guest case')
+  load_registered_cases
+  begin
+    observed = send("case_#{id.downcase.tr('-', '_')}", scratch)
+    result = { 'status' => 'pass', 'observed' => observed }
+  rescue VMFaults::Error => error
+    # Let run finish rollback before the parent reports a classified failure.
+    result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
+  rescue StandardError => error
+    warn safe_error(error.message)
+    exit 1
+  end
+  File.write(evidence, JSON.generate(result))
 when 'mutate'
   value, seconds, exit_code, marker = ARGV
   snapshots = Dir.glob(File.join(CONTROL_DIR, 'alwaysconnect-run-*', 'snapshot.json'))
@@ -449,6 +561,8 @@ when 'diagnostic'
   check(text.include?('后台服务已安装：是') && text.include?('后台服务与 App 匹配：是'),
         'Diagnostics did not recognize the installed, matching service')
   check(text.include?('导出时未体检'), 'Diagnostics reported checkup results without a UI checkup')
+when 'private-permissions-child'
+  private_permissions_child(ARGV.fetch(0))
 when 'sharing'
   check_sharing(ARGV.fetch(0))
 when 'proxy-path'
@@ -468,14 +582,6 @@ when 'proxy-toggle'
   check_proxy_toggle(ARGV.fetch(0))
 when 'egress-switch'
   check_egress_switch(ARGV.fetch(0))
-when 'proxy-startup'
-  proxy_startup_test(ARGV.fetch(0))
-when 'proxy-startup-child'
-  check_proxy_startup(*ARGV)
-when 'hysteria-recovery'
-  hysteria_recovery_test(ARGV.fetch(0))
-when 'hysteria-path'
-  check_hysteria_path(*ARGV)
 when 'recover'
   recovery_test(ARGV.fetch(0))
 when 'recover-child'

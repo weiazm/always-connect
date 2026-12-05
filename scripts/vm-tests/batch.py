@@ -1,0 +1,432 @@
+"""Host-only scheduling and evidence for the checked-in VM case catalogue."""
+
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+from threading import Event, Thread
+import time
+import tomllib
+import uuid
+
+
+APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
+RUN_OPTION = "--require-host-network-restore"
+BATCH_TIMEOUT = "21600"
+MIN_DISK_GIB = 60
+DIAGNOSTIC_CASE = "DIAG-01"
+LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "protection")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def write_report(path, report):
+    temporary = path.with_suffix(".partial")
+    temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def catalogue(repo):
+    with (repo / "spec/vm-tests/cases.toml").open("rb") as stream:
+        return tomllib.load(stream)
+
+
+@contextmanager
+def lock(path, *, wait=False):
+    with path.open("a") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as error:
+            raise RuntimeError("The AlwaysConnect VM test store is already in use") from error
+        yield
+
+
+def tart_processes():
+    result = subprocess.run(("/usr/bin/pgrep", "-f", r"(^|/)tart run( |$)"), text=True,
+                            capture_output=True, timeout=8)
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return [int(pid) for pid in result.stdout.split()]
+
+
+def host_snapshot(host):
+    def read(*args):
+        return host.command(*args, capture_output=True, timeout=15).stdout.strip()
+
+    status = json.loads(read(host.REPO / "scripts/alwaysconnect", "--json", "status"))
+    signature = host.command("/usr/bin/codesign", "-dvvv", "/Applications/AlwaysConnect.app",
+                             capture_output=True, timeout=10).stderr
+    cdhash = re.search(r"^CDHash=([0-9a-f]+)$", signature, re.M)
+    if cdhash is None:
+        raise RuntimeError("The installed App has no readable code signature")
+    store = json.loads(host.tart("list", "--format", "json", capture_output=True, timeout=10).stdout)
+    interfaces = read("/sbin/ifconfig", "-l").split()
+    return {
+        "matches_bundle": status["helper"]["matches_bundle"],
+        "connection": status["connection"]["state"],
+        "proxy_running": status["split"]["proxy_running"],
+        "forwarding": read("/usr/sbin/sysctl", "-n", "net.inet.ip.forwarding"),
+        "interfaces": interfaces,
+        "shared_bridges": [name for name in interfaces
+                           if re.fullmatch(r"bridge[0-9]+", name) and int(name[6:]) >= 100],
+        "available_gib": int(read("/bin/df", "-g", host.REPO).splitlines()[-1].split()[3]),
+        "running_vms": tart_processes(),
+        "store": [{"name": item["Name"], "running": item["Running"]} for item in store],
+        "https_status": int(read("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent",
+                                 "--show-error", "--max-time", "12", "--output", "/dev/null",
+                                 "--write-out", "%{http_code}", "https://www.apple.com/")),
+        "cdhash": cdhash[1],
+    }
+
+
+def preflight(host, report, case_id=None):
+    baseline = host_snapshot(host)
+    report["host_baseline"] = baseline
+    if baseline["matches_bundle"] is not True:
+        raise RuntimeError("The installed background service does not match the App")
+    if baseline["shared_bridges"] or baseline["running_vms"] or any(
+        vm["running"] for vm in baseline["store"]
+    ):
+        raise RuntimeError("A shared bridge or a running VM is already present")
+    if not any(vm["name"] == host.BASE for vm in baseline["store"]):
+        raise RuntimeError("The dedicated VM baseline is missing")
+    minimum = MIN_DISK_GIB
+    if case_id == DIAGNOSTIC_CASE:
+        image = host.WORK / "store" / "vms" / host.BASE / "disk.img"
+        allocated = image.stat().st_blocks * 512
+        if not allocated:
+            raise RuntimeError("The baseline guest disk has no allocated blocks")
+        # A single idle check can reserve a private rewrite of the base's
+        # allocated blocks. This run never enters the disk-fill group.
+        minimum = (allocated + (1 << 30) - 1) // (1 << 30)
+        baseline["diagnostic_clone_budget_gib"] = minimum
+    if baseline["available_gib"] < minimum or not 200 <= baseline["https_status"] < 400:
+        raise RuntimeError(f"Preflight needs {minimum} GiB free and HTTP 2xx/3xx; "
+                           f"found {baseline['available_gib']} GiB free and HTTP {baseline['https_status']}")
+    obsolete = [vm["name"] for vm in baseline["store"] if vm["name"].startswith("alwaysconnect-test-")]
+    for name in obsolete:
+        host.tart("delete", name, timeout=60)
+    baseline["removed_clones"] = obsolete
+
+
+def record(report, case_id, status, **evidence):
+    report["cases"][case_id].update(status=status, **evidence)
+
+
+def run_guarded(host, worker_args, log, *, interrupt_test=False):
+    script = host.REPO / "scripts/alwaysconnect"
+    args = (script, "run", RUN_OPTION, "--timeout", BATCH_TIMEOUT, "--",
+            sys.executable, "-B", host.__file__, *worker_args)
+    with log.open("w") as stream, subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT,
+                                                  start_new_session=True) as child:
+        previous = {}
+        try:
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous[signum] = signal.signal(
+                    signum, lambda received, _frame: child.send_signal(received)
+                    if child.poll() is None else None
+                )
+            if not interrupt_test:
+                return child.wait()
+            deadline = time.monotonic() + 150
+            while child.poll() is None:
+                try:
+                    store = json.loads(host.tart("list", "--format", "json", capture_output=True, timeout=10).stdout)
+                except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                    child.send_signal(signal.SIGINT)
+                    return child.wait(), False
+                running = any(item["Name"].startswith("alwaysconnect-test-") and item["Running"] for item in store)
+                if running or time.monotonic() >= deadline:
+                    child.send_signal(signal.SIGINT)
+                    return child.wait(), running
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    continue
+            return child.returncode, False
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+
+
+def require_guard_parent():
+    invocation = subprocess.run(("/bin/ps", "-ww", "-p", str(os.getppid()), "-o", "command="),
+                                check=True, capture_output=True, text=True, timeout=8).stdout.strip()
+    prefix = f"{APP_EXECUTABLE} ctl run {RUN_OPTION} --timeout {BATCH_TIMEOUT} -- "
+    if not invocation.startswith(prefix) or os.getpgrp() != os.getpid():
+        raise RuntimeError("Start VMs with the guarded host.py batch entry")
+
+
+def receipts(log):
+    result = {}
+    for line in log.read_text(errors="replace").splitlines():
+        if "仍有残留" in line:
+            result["residue_warning"] = True
+        match = re.match(r"^host-network: (armed|verified) (\{.*\})$", line)
+        if match:
+            result[match[1]] = json.loads(match[2])
+    return result
+
+
+def valid_receipts(result):
+    armed = result.get("armed", {})
+    verified = result.get("verified", {})
+    fingerprint = armed.get("fingerprint") or ""
+    return (armed.get("captured") is True and verified.get("verified") is True
+            and re.fullmatch(r"[0-9a-f]{16}", fingerprint) is not None
+            and verified.get("fingerprint") == fingerprint and verified.get("remaining") == [])
+
+
+def ordered_groups(data, requested):
+    groups = data["groups"]
+    vm_groups = [name for name, info in groups.items() if info["method"] == "vm"]
+    if not requested:
+        requested = vm_groups
+    unknown = set(requested) - set(vm_groups)
+    if unknown or len(requested) != len(set(requested)):
+        raise RuntimeError("Choose distinct guest groups from spec/vm-tests/cases.toml")
+    return list(dict.fromkeys(["smoke", *sorted(requested, key=lambda name: (
+        groups[name]["order"], LONG_GROUPS.index(name) if name in LONG_GROUPS else len(LONG_GROUPS)
+    ))]))
+
+
+def host_proxy_target(host):
+    # Use one explicit host rule. The private name stays in memory and never
+    # enters a command line, log, report, or failure message.
+    config = host.command(host.REPO / "scripts/alwaysconnect", "--json", "config", "get",
+                          capture_output=True, timeout=10)
+    share = tomllib.loads(json.loads(config.stdout)["result"]["toml"])
+    for proxy in share.get("proxy", []):
+        if proxy.get("exceptions"):
+            continue
+        for rule in proxy.get("rules", []):
+            name = rule.removeprefix("full:")
+            if not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z][A-Za-z0-9-]*", name):
+                continue
+            return name
+    return None
+
+
+def probe_host_proxy(name):
+    request = subprocess.run(
+        ("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--head",
+         "--max-time", "12", "--output", "/dev/null", "--write-out", "%{http_code}",
+         "--config", "-"),
+        input=f'url = "https://{name}/"\n', text=True, capture_output=True, timeout=15,
+    )
+    http = int(request.stdout) if request.stdout.isdecimal() else 0
+    return {"curl_exit": request.returncode, "http_status": http}
+
+
+def proxy_reachable(probe):
+    return probe["curl_exit"] == 0 and 100 <= probe["http_status"] < 600
+
+
+def diagnostic_group(data, case_id):
+    for case in data["case"]:
+        if case["id"] == case_id and case.get("harness") == "batch":
+            group = case["group"]
+            if data["groups"][group]["method"] == "vm":
+                return group
+    raise RuntimeError("Choose a registered guest case with a batch entry")
+
+
+def launch(host, requested, slots, legacy=None, case_id=None):
+    data = catalogue(host.REPO)
+    groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
+    selected = {"host-batch", *groups}
+    report = {
+        "sha": host.source_sha(), "guest_macos": None, "started_at": now(),
+        "groups": groups, "slots": slots, "diagnostic_case": case_id,
+        "cases": {case["id"]: {"group": case["group"], "status": "not-run",
+                                "priority": case["priority"], "attempts": []}
+                  for case in data["case"] if case["group"] in selected
+                  and (case_id is None or case["group"] == "host-batch" or case["id"] == case_id)},
+    }
+    kind = "diagnostic" if case_id else "acceptance"
+    report_path = host.WORK / f"{kind}-{uuid.uuid4().hex[:10]}.json"
+    log = report_path.with_suffix(".log")
+    worker_report = report_path.with_suffix(".worker.json")
+    result = 1
+    try:
+        preflight(host, report, case_id)
+        if report["host_baseline"]["available_gib"] < MIN_DISK_GIB:
+            record(report, "HOST-01", "blocked", evidence=["host_baseline"],
+                   notes="Space is sufficient for one idle check; full acceptance needs 60 GiB")
+        else:
+            record(report, "HOST-01", "pass", evidence=["host_baseline"])
+        before = report["host_baseline"]
+        proxy_target = None
+        if before["proxy_running"]:
+            proxy_target = host_proxy_target(host)
+            before["proxy_probe"] = probe_host_proxy(proxy_target) if proxy_target else None
+        guest_guard = subprocess.run(("/usr/bin/ruby", host.REPO / "scripts/vm-tests/guest.rb", "identity"),
+                                     text=True, capture_output=True, timeout=8)
+        refused = guest_guard.returncode == 2 and "dedicated virtual machine" in guest_guard.stderr
+        record(report, "HOST-05", "pass" if refused else "fail",
+               observed={"exit": guest_guard.returncode, "guest_only_rejection": refused})
+        if not refused:
+            raise RuntimeError("The guest entry did not reject the host")
+        if legacy:
+            args = ("_guarded-legacy", "--legacy", legacy)
+        else:
+            args = ("_guarded-batch", "--slots", str(slots), "--report", str(worker_report), "--groups", *groups)
+            if case_id:
+                args += ("--case", case_id)
+        result = run_guarded(host, args, log)
+        if worker_report.exists():
+            worker = json.loads(worker_report.read_text())
+            report["cases"].update(worker["cases"])
+            for field in ("guest_macos", "vm_counts", "sample_error", "queued"):
+                if field in worker:
+                    report[field] = worker[field]
+        evidence = receipts(log)
+        report["host_receipts"] = evidence
+        if result == 6 or evidence.get("residue_warning") or evidence.get("verified", {}).get("remaining"):
+            record(report, "HOST-02", "fail", evidence=[log.name], notes="Host network residue remains")
+            return 6
+        if result == 7 or not valid_receipts(evidence):
+            record(report, "HOST-02", "fail", evidence=[log.name], notes="No matching host network receipts")
+            return 7
+        record(report, "HOST-02", "pass" if result == 0 else "fail", evidence=[log.name],
+               observed={"exit": result})
+        after = host_snapshot(host)
+        report["host_after"] = after
+        network_ok = (after["forwarding"] == before["forwarding"]
+                      and not after["shared_bridges"] and not after["running_vms"]
+                      and not any(vm["name"].startswith("alwaysconnect-test-") for vm in after["store"]))
+        record(report, "HOST-03", "pass" if network_ok else "fail", evidence=["host_after", "host_receipts"])
+        app_ok = (after["matches_bundle"] and after["connection"] == before["connection"]
+                  and after["cdhash"] == before["cdhash"])
+        if not app_ok or after["proxy_running"] != before["proxy_running"]:
+            record(report, "HOST-04", "fail", evidence=["host_after"], notes="Host App state changed")
+        elif not after["proxy_running"]:
+            record(report, "HOST-04", "pass", evidence=["host_after"])
+        elif proxy_target is None:
+            record(report, "HOST-04", "blocked", evidence=["host_baseline", "host_after"],
+                   notes="No concrete hostname could be read from the proxy rules")
+        else:
+            after["proxy_probe"] = probe_host_proxy(proxy_target)
+            reachable = proxy_reachable(after["proxy_probe"])
+            record(report, "HOST-04", "pass" if reachable else "fail",
+                   evidence=["host_baseline", "host_after"], observed=after["proxy_probe"],
+                   notes=None if reachable or proxy_reachable(before["proxy_probe"])
+                   else "The same host split-proxy probe also failed before guest startup")
+        counts = [sample["count"] for sample in report.get("vm_counts", [])]
+        if counts:
+            peak = max(counts)
+            if peak > 2 or (peak == 2 and report.get("queued") and not report.get("sample_error")):
+                record(report, "HOST-06", "pass" if peak == 2 else "fail",
+                       observed={"peak_vms": peak, "queued_groups": report.get("queued", [])},
+                       evidence=["vm_counts"])
+        if not legacy and result == 0 and len(groups) > 1 and network_ok:
+            # HOST-07 has its own guarded batch because its expected result is
+            # an interrupted outer run, while HOST-02 requires a normal exit.
+            interrupt_log = report_path.with_suffix(".interrupt.log")
+            code, live = run_guarded(host, ("_guarded-interrupt",), interrupt_log, interrupt_test=True)
+            interrupt_receipts = receipts(interrupt_log)
+            report["interrupt_receipts"] = interrupt_receipts
+            if code == 6 or interrupt_receipts.get("residue_warning") or interrupt_receipts.get(
+                "verified", {}
+            ).get("remaining"):
+                record(report, "HOST-07", "fail", evidence=[interrupt_log.name], notes="Host network residue remains")
+                return 6
+            if code == 7 or not valid_receipts(interrupt_receipts):
+                record(report, "HOST-07", "fail", evidence=[interrupt_log.name], notes="No matching host network receipts")
+                return 7
+            interrupt_after = host_snapshot(host)
+            report["host_after_interrupt"] = interrupt_after
+            interrupted = live and code == 130 and interrupt_after["forwarding"] == before["forwarding"]
+            interrupted = interrupted and not interrupt_after["running_vms"] and not interrupt_after["shared_bridges"]
+            left = [vm["name"] for vm in interrupt_after["store"] if vm["name"].startswith("alwaysconnect-test-")]
+            record(report, "HOST-07", "pass" if interrupted else "fail", evidence=[interrupt_log.name, "host_after_interrupt"],
+                   observed={"exit": code, "interrupted_live_vm": live, "leftover_clones": left})
+        clean = not host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True,
+                                 timeout=8).stdout.strip()
+        local_only = getpass.getuser() not in json.dumps(report, ensure_ascii=False)
+        record(report, "HOST-08", "pass" if clean and local_only else "fail",
+               observed={"git_clean": clean, "report_has_no_host_username": local_only})
+        if case_id:
+            checks = (case_id, "HOST-02", "HOST-03", "HOST-04", "HOST-05", "HOST-08")
+            return result or int(any(report["cases"][key]["status"] != "pass" for key in checks))
+        if not legacy and any(case["status"] != "pass" for case in report["cases"].values()
+                              if case["priority"] == "P0" or case["group"] == "host-batch"):
+            result = result or 1
+        return result
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as error:
+        report["error"] = str(error).replace(str(Path.home()), "~").replace(getpass.getuser(), "[host user]")
+        if "host_receipts" not in report and report["cases"]["HOST-01"]["status"] == "not-run":
+            record(report, "HOST-01", "blocked", notes=report["error"])
+        return result or 1
+    finally:
+        report["ended_at"] = now()
+        write_report(report_path, report)
+        print(f"VM batch report: {report_path.name}", flush=True)
+
+
+def worker(host, requested, slots, path, run_group, case_id=None):
+    require_guard_parent()
+    data = catalogue(host.REPO)
+    groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
+    rows = {name: [case for case in data["case"] if case["group"] == name
+                   and (case_id is None or case["id"] == case_id)] for name in groups}
+    report = {"guest_macos": None, "vm_counts": [], "cases": {}, "queued": []}
+    stop = Event()
+
+    def sample():
+        while not stop.is_set():
+            try:
+                report["vm_counts"].append({"at": now(), "count": len(tart_processes())})
+            except (OSError, subprocess.SubprocessError):
+                report["sample_error"] = "Could not sample running VMs"
+            stop.wait(10)
+
+    def with_slot(slot, group):
+        with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
+            return run_group(group, rows[group])
+
+    def collect(group_report):
+        report["guest_macos"] = group_report["guest_macos"] or report["guest_macos"]
+        report["cases"].update(group_report["cases"])
+        write_report(path, report)
+
+    monitor = Thread(target=sample, daemon=True)
+    monitor.start()
+    try:
+        if case_id:
+            collect(with_slot(1, groups[0]))
+            return int(report["cases"].get(case_id, {}).get("status") != "pass")
+        collect(with_slot(1, "smoke"))
+        if any(case["status"] != "pass" for case in report["cases"].values()):
+            return 1
+        queued = [group for group in groups if group not in ("smoke", "service-security")]
+        report["queued"] = queued[slots:]
+        with ThreadPoolExecutor(max_workers=slots) as pool:
+            pending = {}
+            for slot in range(1, slots + 1):
+                if queued:
+                    pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
+            while pending:
+                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for task in completed:
+                    slot = pending.pop(task)
+                    collect(task.result())
+                    if queued:
+                        pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
+        if "service-security" in groups:
+            collect(with_slot(1, "service-security"))
+        return int(any(case["status"] != "pass" for case in report["cases"].values() if case["priority"] == "P0"))
+    finally:
+        stop.set()
+        monitor.join()
+        write_report(path, report)
