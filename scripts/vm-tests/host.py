@@ -43,6 +43,8 @@ FALLBACK_JOB = "system/com.alwaysconnect.app.network-fallback"
 FALLBACK_FILE = "/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json"
 PROTECTION_ANCHOR = "com.apple/300.AlwaysConnect"
 DNS_JOB = "com.alwaysconnect.vm-tests.dns"
+DNS_SWITCH_JOB = "com.alwaysconnect.vm-tests.dns-switch"
+DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
@@ -1651,6 +1653,14 @@ def run_case(guest, output, case_id, dns_control=None):
     with ExitStack() as cleanup:
         if case_id == "DIAG-12":
             cleanup.enter_context(test_dns(guest))
+        if case_id == "DNS-17":
+            # Keep the verified baseline resolver available during guarded rollback.
+            # The replacement peer listens on a separate guest-only address.
+            baseline = cleanup.enter_context(test_dns(guest, product_probe=True))
+            guest.root("/sbin/ifconfig", "en0", "alias", DNS_SWITCH_ADDRESS, "netmask", "255.255.255.255")
+            cleanup.callback(guest.root, "/sbin/ifconfig", "en0", "-alias", DNS_SWITCH_ADDRESS)
+            cleanup.enter_context(launch_dns_peer(guest, DNS_SWITCH_JOB, DNS_SWITCH_ADDRESS,
+                                                  baseline, f"{OUTPUT}/{case_id}"))
         if case_id == "HY-05":
             cleanup.enter_context(test_dns(guest))
             cleanup.enter_context(hysteria_vault(guest))
@@ -1711,6 +1721,8 @@ def run_case(guest, output, case_id, dns_control=None):
     evidence["evidence"] = [str(path.relative_to(WORK))]
     if case_id in ("EGR-04", "EGR-06", "EGR-08") and (case_dir / "origin-events.jsonl").is_file():
         evidence["evidence"].append(str((case_dir / "origin-events.jsonl").relative_to(WORK)))
+    if case_id == "DNS-17" and (case_dir / "dns-queries.jsonl").is_file():
+        evidence["evidence"].append(str((case_dir / "dns-queries.jsonl").relative_to(WORK)))
     if case_id == "PRX-09" and (case_dir / "startup-dns-released").is_file():
         evidence["evidence"].append(str((case_dir / "startup-dns-released").relative_to(WORK)))
     if evidence["status"] == "inject-failed" and (output / "faults.jsonl").is_file():
@@ -1734,7 +1746,7 @@ def run_group(group, rows):
             report["cases"][case["id"]]["notes"] = "No individual batch entry"
     if not pending:
         return report
-    fault_case_ids = {"CFG-09", "EGR-21", "FB-07", "HY-04", "HY-05", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
+    fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "HY-04", "HY-05", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
     deferred = []
 
