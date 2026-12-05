@@ -95,6 +95,7 @@ class Guest:
         self.console_log = console_log
         self.address = None
         self.dns_fixture = None
+        self.ssh_control = None
         candidate = (WORK / "current-candidate").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
             raise RuntimeError("Stage a valid guest candidate first")
@@ -103,6 +104,8 @@ class Guest:
         self.cli = f"{self.inputs}/scripts/alwaysconnect"
 
     def connect(self):
+        self.close_shared_ssh()
+
         def ready():
             try:
                 result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
@@ -131,10 +134,30 @@ class Guest:
             raise RuntimeError("The guest preflight did not return its test marker")
 
     def ssh_args(self, *args):
-        return ("/usr/bin/ssh", "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        control = ("-o", "ControlMaster=auto", "-o", "ControlPersist=10s", "-S", self.ssh_control) if self.ssh_control else ()
+        return ("/usr/bin/ssh", *control, "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", "-o",
                 f"UserKnownHostsFile={WORK / 'known-hosts'}", f"vmtest@{self.address}",
                 shlex.join(args))
+
+    @contextmanager
+    def reuse_ssh(self):
+        # The workspace can exceed the macOS Unix socket path limit. A
+        # privately owned short directory keeps each clone's master distinct.
+        with tempfile.TemporaryDirectory(prefix="ac-vm-ssh-", dir="/tmp") as directory:
+            self.ssh_control = str(Path(directory) / "control")
+            try:
+                yield
+            finally:
+                self.close_shared_ssh()
+                self.ssh_control = None
+
+    def close_shared_ssh(self):
+        if self.ssh_control and self.address and Path(self.ssh_control).exists():
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(("/usr/bin/ssh", "-S", self.ssh_control, "-O", "exit",
+                                f"vmtest@{self.address}"), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
 
     def call(self, *args, **kwargs):
         return command(*self.ssh_args(*args), **kwargs)

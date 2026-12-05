@@ -1,0 +1,122 @@
+"""Offline assertions for guest sharing and the per-case worker protocol."""
+
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import regression_guest
+from regression_plan import Unit, waves
+
+
+def row(case_id, *, group="proxy", isolation="shared", required=(), seconds=90):
+    return {"id": case_id, "group": group, "isolation": isolation, "entry": "ruby:fixture:case",
+            "requires": list(required), "cuts_network": False, "priority": "P1", "timeout_sec": seconds}
+
+
+class RegressionGuestTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.boots = []
+        self.checkpoints = []
+
+    def _shared_run(self, gates, results):
+        def clone(run, *, candidate, record_boot):
+            self.assertEqual(candidate, "prepared")
+            name = f"guest-{len(self.boots) + 1}"
+            self.boots.append(name)
+            output = self.work / name
+            output.mkdir()
+            guest = SimpleNamespace(name=name, reuse_ssh=nullcontext,
+                                    call=lambda *args, **kwargs: SimpleNamespace(stdout="26.6"))
+            run(guest, output)
+
+        host = SimpleNamespace(clone_test=clone,
+                               run_case=lambda _g, _o, row_id, _dns: {"status": next(results[row_id])})
+        unit = Unit("mixed", (row("PRX-01"), row("DNS-01", group="dns")), "shared")
+        with (
+            patch.object(regression_guest, "_fixtures", return_value=nullcontext()),
+            patch.object(regression_guest, "_batch_capabilities", return_value=set()),
+            patch.object(regression_guest.reuse_gate, "snapshot", return_value=object()),
+            patch.object(regression_guest.reuse_gate, "verify", side_effect=gates),
+        ):
+            return regression_guest.run(host, unit, candidate="prepared", record_boot=lambda *_: None,
+                                        checkpoint=lambda report: self.checkpoints.append(tuple(report["cases"])))
+
+    def test_different_feature_groups_share_one_guest(self):
+        report = self._shared_run([{"ok": True}, {"ok": True}],
+                                  {"PRX-01": iter(["pass"]), "DNS-01": iter(["pass"])})
+        self.assertEqual(self.boots, ["guest-1"])
+        self.assertEqual(self.checkpoints, [("PRX-01",), ("DNS-01",)])
+        self.assertTrue(all(item["status"] == "pass" for item in report["cases"].values()))
+
+    def test_failed_gate_retires_guest_and_product_failure_retries_fresh(self):
+        report = self._shared_run([{"ok": False, "errors": ["changed"]}, {"ok": True}, {"ok": True}],
+                                  {"PRX-01": iter(["fail", "pass"]), "DNS-01": iter(["pass"])})
+        self.assertEqual(self.boots, ["guest-1", "guest-2", "guest-3"])
+        self.assertEqual(self.checkpoints, [("DNS-01",), ("PRX-01",)])
+        self.assertEqual(report["cases"]["PRX-01"]["status"], "flaky")
+
+    def test_batch_events_are_acknowledged_and_preserve_evidence(self):
+        def launch(_guest, action, plan, output):
+            self.assertEqual(action, "batch-worker")
+            self.assertTrue(output.endswith(plan.split("/")[0]))
+            folder = self.work / plan.split("/")[0]
+            case_dir = folder / "DNS-01"
+            case_dir.mkdir()
+            (case_dir / "result.json").write_text(json.dumps({"status": "pass", "observed": {"ran": True}}))
+            events = [
+                {"type": "worker-started"},
+                {"type": "case-started", "case_id": "DNS-01", "at": "start"},
+                {"type": "case-finished", "case_id": "DNS-01", "result": "DNS-01/result.json",
+                 "at": "end", "status": "pass", "reset_required": True, "reset_token": "token"},
+                {"type": "reset-accepted", "case_id": "DNS-01"},
+                {"type": "worker-finished", "status": "complete"},
+            ]
+            (folder / "events.jsonl").write_text("".join(
+                json.dumps({"seq": index, **event}) + "\n" for index, event in enumerate(events, 1)
+            ))
+
+        def await_condition(_seconds, _message, probe):
+            for _ in range(8):
+                value = probe()
+                if value is not None:
+                    return value
+            raise AssertionError("Expected a terminal event")
+
+        host = SimpleNamespace(OUTPUT="/guest/output", WORK=self.work, launch_detached=launch,
+                               await_condition=await_condition)
+        received = []
+
+        def finished(case, evidence, should_reset):
+            received.append((case["id"], evidence["observed"], should_reset))
+            return "continue"
+
+        self.assertTrue(regression_guest._guest_batch(host, object(), self.work, [row("DNS-01")], None, finished))
+        self.assertEqual(received, [("DNS-01", {"ran": True}, True)])
+        reset, = self.work.glob("batch-*/DNS-01/reset.json")
+        self.assertEqual(json.loads(reset.read_text()), {
+            "case_id": "DNS-01", "reset_token": "token", "decision": "continue",
+        })
+
+    def test_plan_splits_fresh_installs_and_sorts_parallel_work(self):
+        smoke, parallel, tail = waves([
+            row("CLI-01", group="smoke"), row("PRX-01", required=["tls_cert"]),
+            row("DNS-01", group="dns", required=["tls_cert"]),
+            row("DROP-05", group="network-faults", isolation="fresh-clone", seconds=240),
+            row("UNI-01", group="service-security", isolation="fresh-base"),
+            row("UNI-02", group="service-security", isolation="fresh-base"),
+        ])
+        self.assertEqual([item["id"] for item in smoke[0].rows], ["CLI-01"])
+        self.assertEqual([item["id"] for item in parallel[0].rows], ["DROP-05"])
+        self.assertEqual([item["id"] for item in parallel[1].rows], ["PRX-01", "DNS-01"])
+        self.assertEqual([item.isolation for item in tail], ["fresh-base", "fresh-base"])
+
+
+if __name__ == "__main__":
+    unittest.main()

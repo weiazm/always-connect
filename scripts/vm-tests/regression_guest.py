@@ -13,7 +13,7 @@ import reuse_gate
 
 CASE_ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 HOST_FIXTURES = {"direct_origin", "direct_origin_udp", "fault_worker", "console", "local_net_perm",
-                 "graphical", "dns_switch", "proxy_startup"}
+                 "graphical", "dns_switch", "proxy_startup", "hysteria_vault"}
 
 
 def _case_row(row):
@@ -180,7 +180,7 @@ def run(host, unit, *, candidate, record_boot, checkpoint):
     def on_clone(guest, output, queue):
         report["guest_macos"] = guest.call("/usr/bin/sw_vers", "-productVersion",
                                           capture_output=True, timeout=8).stdout.strip()
-        with _fixtures(host, guest, queue) as dns_dir:
+        with guest.reuse_ssh(), _fixtures(host, guest, queue) as dns_dir:
             baseline = reuse_gate.snapshot(host, guest)
             capable = _batch_capabilities(guest, queue)
 

@@ -246,7 +246,8 @@ def machine_summary(state):
              "priority": state["cases"][case_id]["priority"]}
             for case_id in failures[:8]
         ],
-        "boot": summary["boots"], "slots": summary["slots"]["capacity"],
+        "boot": summary.get("boots", {"started": 0, "ssh_ready": 0, "average_ssh_ready_seconds": None}),
+        "slots": summary["slots"]["capacity"],
         "peak_vms": summary["slots"]["peak_vm_count"], "host_network_receipt": (
             "verified_clean" if matched else "unverified" if current_host else "pending"),
         "disk_after": {key: disk[key] for key in ("available_bytes", "base_disk_allocated_bytes",
