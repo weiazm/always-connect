@@ -304,12 +304,13 @@ pub fn totals(before: Option<&HashMap<String, IfCount>>, now: &HashMap<String, I
     let seconds = seconds.max(0.5);
     let grow = |new: u64, old: u64| if new >= old { new - old } else { new };
     let (mut physical, mut tunnel, mut packets) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+    let proxy_interface = crate::split_proxy::tunnel::reported_name();
     for (name, c) in now {
         let o = before.get(name).copied().unwrap_or_default();
         let bytes = [grow(c.bytes_in, o.bytes_in), grow(c.bytes_out, o.bytes_out)];
         if is_physical(name) {
             physical = [physical[0] + bytes[0], physical[1] + bytes[1]];
-        } else if is_tunnel(name) {
+        } else if is_tunnel(name) && proxy_interface.as_deref() != Some(name) {
             tunnel = [tunnel[0] + bytes[0], tunnel[1] + bytes[1]];
             packets = [packets[0] + grow(c.packets_in, o.packets_in), packets[1] + grow(c.packets_out, o.packets_out)];
         }

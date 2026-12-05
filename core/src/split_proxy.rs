@@ -16,11 +16,9 @@
 //!   resolves it. A name matched by its answer's address (geoip, networks)
 //!   was resolved through the VPN's DNS like any VPN name, then answered
 //!   with our address. The proxy is always given the NAME.
-//! - Our range and the networks are routed to loopback; pf redirects their
-//!   TCP (and, with a SOCKS5 proxy, UDP) to this service, which asks pf for
-//!   the original address. TCP goes through CONNECT; UDP through SOCKS5 UDP
-//!   ASSOCIATE (HTTP proxies cannot carry UDP: those datagrams are dropped
-//!   and the app falls back to TCP).
+//! - The proxy tunnel routes the fake range and selected networks to this
+//!   service. TCP is translated through the kernel stack and UDP is relayed
+//!   through SOCKS5 (HTTP CONNECT only carries TCP).
 //! - Fail closed: no mapping, a rule that changed, a missing proxy, a proxy
 //!   that does not answer or refuses — the app's connection is reset.
 //!   Nothing that matched a proxy rule is ever sent direct or into the VPN.
@@ -42,11 +40,14 @@ mod protocol;
 pub mod redirect;
 mod relay;
 mod tun_packet;
+pub(crate) mod tunnel;
 pub use hysteria::HysteriaSpec;
 pub use probe::{probe, site_from_rules, Level, Probe};
 pub use redirect::RedirectSession;
 pub use protocol::{http_connect, open_through, socks5_connect, udp_associate, udp_unwrap, udp_wrap};
-pub use relay::{pf_original_destination, Listener, OriginalDestination, Proto};
+pub use relay::{Listener, Proto};
+#[cfg(test)]
+use relay::FixtureDestination;
 
 /// The answers' range: the upper half of 198.19/16 in the benchmarking
 /// block, never routed publicly. Proxy tools' own TUN modes commonly take
@@ -493,7 +494,7 @@ impl Leg {
     pub(crate) fn of(peer: std::net::IpAddr) -> Leg {
         if peer.is_loopback() { return Leg::Local; }
         match crate::connections::route_interface(&peer.to_string()) {
-            Some(name) if name == "lo0" => Leg::Local,
+            Some(name) if name == "lo0" || tunnel::is_proxy_interface(&name) => Leg::Local,
             Some(name) if name.starts_with("utun") || name.starts_with("ipsec") || name.starts_with("ppp") => Leg::Vpn,
             _ => Leg::Direct,
         }
@@ -520,7 +521,7 @@ impl Routing {
     ) -> bool {
         let table = self.table();
         if table.server_addresses().contains(&ip) { return false; }
-        table.route_ip(ip).is_some() || (protected && self.local_egress_active())
+        tunnel::routes_address(ip).unwrap_or_else(|| table.route_ip(ip).is_some()) || (protected && self.local_egress_active())
             || names.any(|name| table.route_target(name, &[ip], rules.direct_name(name).is_none()).is_some())
     }
 

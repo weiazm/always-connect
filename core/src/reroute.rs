@@ -81,7 +81,7 @@ pub fn decide(s: &Socket, local_if: Option<&str>, route_if: Option<&str>, intent
     if local.is_loopback() || remote.is_loopback() || local.is_unspecified() || remote.is_unspecified()
         || remote.is_multicast() || remote.is_broadcast() { return None; }
     let local_if = local_if?;
-    if local_if == "lo0" { return None; }
+    if local_if == "lo0" || crate::split_proxy::tunnel::is_proxy_interface(local_if) { return None; }
     if crate::split_proxy::is_fake(remote) { return None; }
     if intent.relay { return Some(Cut::Proxy); }
     let in_tunnel = tunnel_if == Some(local_if);
@@ -245,7 +245,6 @@ fn worker() {
         };
         let (pending, policy, uid, relay_cut) = job;
         // A shared network that started since may have made pf skip loopback (§94.8).
-        if let Some(guard) = crate::network_guard::shared() { guard.recheck_loopback_filtering(); }
         let mut outcome = settle(&pending.reasons, pending.protection, policy.as_deref(), &System { uid });
         outcome.cut += relay_cut;
         crate::network_guard::log(&format!("reroute: {} dns={} cut={} failed={} {:?}",

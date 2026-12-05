@@ -255,19 +255,24 @@ fn lsof() -> String {
 }
 
 pub fn rows(lsof_output: &str, c: &Context) -> Vec<Row> {
+    let proxy = crate::split_proxy::tunnel::active_name();
+    rows_with_routes(lsof_output, c, proxy.as_deref(), route_interface)
+}
+
+fn rows_with_routes(lsof_output: &str, c: &Context, proxy_interface: Option<&str>, route: impl Fn(&str) -> Option<String>) -> Vec<Row> {
     let mut attached: std::collections::HashMap<String, Option<(u32, u32)>> = Default::default();
     parse_lsof(lsof_output)
         .into_iter()
         .map(|(pid, process, proto, remote, port)| {
-            let iface = route_interface(&remote).unwrap_or_else(|| "?".into());
+            let iface = route(&remote).unwrap_or_else(|| "?".into());
             let net = *attached.entry(iface.clone()).or_insert_with(|| attached_network(&iface));
             let ip = Ipv4Addr::from_str(&remote).ok();
-            // A proxied site reaches the relay over the loopback (§69.12):
-            // name it by the proxy, not "本机".
-            let proxied = c.proxy.zip(ip).and_then(|(p, ip)| p.proxy_for(ip));
+            let via_proxy_tun = proxy_interface == Some(iface.as_str());
+            let proxied = if via_proxy_tun { c.proxy.zip(ip).and_then(|(p, ip)| p.proxy_for(ip)) } else { None };
             let upstream = c.proxy.zip(ip).and_then(|(p, ip)| p.upstream_proxy(ip, port));
             let (via, reason) = match (proxied, upstream) {
                 (Some(_), _) => ("proxy", "分流代理"),
+                _ if via_proxy_tun => ("proxy", "分流代理"),
                 (None, Some(_)) => match classify(&remote, &iface, c, net) {
                     ("local", reason) => ("local", reason),
                     (via, _) => (via, "代理本身"),
@@ -389,14 +394,19 @@ mod tests {
         c.proxy = Some(&routing);
         let out = format!("p1\ncBrowser\nPTCP\nn10.0.0.2:5000->{fake}:443\nn10.0.0.2:5001->203.0.113.4:443\n\
 p2\ncrelay\nPTCP\nn10.0.0.2:6000->192.0.2.10:1080\nn10.0.0.2:6001->192.0.2.10:22\n");
-        let r = rows(&out, &c);
+        let route = |ip: &str| Some(match ip {
+            "192.0.2.10" => "en0",
+            _ => "utun74",
+        }.to_owned());
+        let r = rows_with_routes(&out, &c, Some("utun74"), route);
         assert_eq!((r[0].via, r[0].reason, r[0].proxy), ("proxy", "分流代理", Some(0)));
         assert_eq!((r[1].via, r[1].reason, r[1].proxy), ("proxy", "分流代理", Some(0)));
         assert_eq!((r[2].reason, r[2].proxy), ("代理本身", Some(0)));
         assert_ne!(r[3].reason, "代理本身");
         assert_eq!(r[3].proxy, None);
         assert!(to_json(&r[..1]).ends_with(",\"reason\":\"分流代理\",\"proxy\":0}]"));
-        // Without the split's proxies, nothing changes.
+        let direct = rows_with_routes(&out, &c, Some("utun74"), |_| Some("en0".into()));
+        assert_ne!(direct[1].via, "proxy", "a more specific direct route wins");
         c.proxy = None;
         assert_eq!(rows(&out, &c)[2].proxy, None);
     }

@@ -3,7 +3,7 @@
 //! (core/src/proxy_only.rs): our DNS entry in configd makes the system
 //! resolver ask our forwarder; a proxied name comes back as our address and
 //! an app's connection to it reaches a local SOCKS5 proxy through the
-//! loopback route and pf; other names still resolve through the runner's own
+//! proxy tunnel; other names still resolve through the runner's own
 //! DNS; stopping removes the entry, the route and the redirect. Touches only
 //! 198.19.128.0/17, loopback and our own configd key.
 
@@ -32,6 +32,7 @@ mod macos {
     fn stage(name: &'static str) { *STAGE.lock().unwrap() = name; println!("-- {name}"); }
 
     const SITE: &str = "proxied-only-check.example.com";
+    const KEEP_SITE: &str = "keep-proxy-check.example.com";
 
     fn command(program: &str, args: &[&str]) -> String {
         std::process::Command::new(program).args(args).output()
@@ -129,27 +130,27 @@ mod macos {
         let socks = socks5(site, tx).map_err(|e| e.to_string())?;
         let network = network()?;
         stage("start");
-        let lines = vec![format!("proxy:0 socks5 127.0.0.1 {socks}"), format!("via:0:domain:{SITE}")];
-        let mut session = ProxyOnly::start(lines, network, &work, "check".into(), 53, false).map_err(str::to_owned)?;
-        let result = check(&session, &asked);
+        let lines = vec![format!("proxy:0 socks5 127.0.0.1 {socks}"), format!("via:0:domain:{SITE}"), format!("via:0:full:{KEEP_SITE}")];
+        let mut session = ProxyOnly::start(lines, network.clone(), &work, "check".into(), 53, false).map_err(str::to_owned)?;
+        let result = check(&session, &asked).and_then(|()| {
+            verify_rule_change_and_handover(&mut session, &work, network, site, socks, &asked)
+        });
         stage("stop");
         session.stop();
         flush();
         let after = resolve(&format!("www.{SITE}"));
-        let anchor = command("/sbin/pfctl", &["-a", alwaysconnect_core::pf::PROXY_ANCHOR, "-s", "nat"]);
         let routes = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
         let _ = std::fs::remove_dir_all(&work);
         result?;
         if entry_present() { return Err("the DNS entry is still there after stop".into()); }
         if after.iter().any(|ip| split_proxy::is_fake(*ip)) { return Err(format!("still our address after stop: {after:?}")); }
-        if anchor.contains("rdr") { return Err(format!("anchor still has rules: {anchor}")); }
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("route still present".into()); }
-        println!("stopped: no DNS entry, no route, empty anchor, the name is the network's again");
+        println!("stopped: DNS entry and proxy routes removed");
 
         // Optional Hysteria2 end-to-end root check (§七十): when AC_HY2_BIN is set,
         // start a local Hysteria2 server, run ProxyOnly with a managed Hysteria2 proxy,
-        // and connect as an app does: the system resolver gives our address, pf
-        // sends the connection to our relay, the relay hands the name to the
+        // and connect as an app does: the system resolver gives our address,
+        // the proxy tunnel delivers the connection to the relay, the relay hands the name to the
         // managed client (as nobody), the client to the server, and the server's
         // ACL points the test name at the local echo site. Then stop, no leftovers.
         if let Ok(hy_bin) = std::env::var("AC_HY2_BIN") {
@@ -164,7 +165,7 @@ mod macos {
 
     /// Zero-proxy exit protection root check (§71 D2): with NO proxy servers
     /// configured, a protected site in proxy-only mode still keeps the DNS
-    /// forwarder, 198.19.128.0/17 loopback route and pf anchor 301 active,
+    /// forwarder, 198.19.128.0/17 proxy tunnel anchor 301 active,
     /// captures the name into RouteVia::Local, and blocks when the local exit
     /// country does not match (or cannot be verified).
     fn run_egress_local_check() -> Result<(), String> {
@@ -216,26 +217,24 @@ mod macos {
             if !status.contains("\"state\":\"blocked\"") || !status.contains("\"path\":\"local\"") {
                 return Err(format!("unexpected local egress status: {status}"));
             }
-            println!("proxy-only zero-proxy local egress: captured into 198.19.128/17 via pf and blocked on path=local");
+            println!("proxy-only zero-proxy local egress: captured by the proxy tunnel and blocked on path=local");
             Ok(())
         })();
         session.stop();
         flush();
         let after = resolve("www.apple.com");
-        let anchor = command("/sbin/pfctl", &["-a", alwaysconnect_core::pf::PROXY_ANCHOR, "-s", "nat"]);
         let routes = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
         let _ = std::fs::remove_dir_all(&work);
         res?;
         if entry_present() { return Err("local egress: DNS entry still there after stop".into()); }
         if after.iter().any(|ip| split_proxy::is_fake(*ip)) { return Err(format!("local egress: still fake ip after stop: {after:?}")); }
-        if anchor.contains("rdr") { return Err(format!("local egress: anchor still has rules: {anchor}")); }
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("local egress: route still present".into()); }
         Ok(())
     }
 
     /// Proxy-only + exit protection root check (§71): a protected site routed
     /// through a local SOCKS5 proxy is checked before forwarding — allowed
-    /// country passes traffic through pf -> relay -> SOCKS5 -> echo site;
+    /// country passes traffic through the tunnel and SOCKS5 relay to the echo site;
     /// wrong country resets the app connection before any business bytes leave.
     fn run_egress_proxy_check(site: SocketAddr) -> Result<(), String> {
         use alwaysconnect_core::egress_control::{EgressConfig, Group, ProbeHook, Unverified};
@@ -454,7 +453,7 @@ mod macos {
             s.read_exact(&mut got).map_err(|e| format!("read back: {e}"))?;
             if &got != b"hy2-root-ok" { return Err("wrong bytes back through hysteria2".into()); }
             println!("hysteria2: the managed client's local SOCKS5 reaches the echo site");
-            // As an app: our address from the system resolver, pf, our relay,
+            // As an app: our address from the system resolver, proxy tunnel, relay,
             // the managed client, the server, the echo site.
             let mut app = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                 .map_err(|e| format!("hysteria2: app connect: {e}"))?;
@@ -463,7 +462,7 @@ mod macos {
             let mut back = [0u8; 11];
             app.read_exact(&mut back).map_err(|e| format!("hysteria2: app read back: {e}"))?;
             if &back != b"hy2-app-ok!" { return Err("hysteria2: wrong bytes back on the app path".into()); }
-            println!("hysteria2: an app's connection by name went system resolver -> pf -> relay -> managed client -> server");
+            println!("hysteria2: an app's connection by name went system resolver -> proxy tunnel -> relay -> managed client -> server");
 
             // Now enable exit protection on the live Hysteria2 fastOpen path (§71).
             use alwaysconnect_core::egress_control::{EgressConfig, Group, Unverified};
@@ -509,7 +508,6 @@ mod macos {
         stage("hysteria2 proxy-only stop");
         session.stop();
         flush();
-        let anchor = command("/sbin/pfctl", &["-a", alwaysconnect_core::pf::PROXY_ANCHOR, "-s", "nat"]);
         let routes = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
         let _ = std::fs::remove_dir_all(&work);
         traffic_res?;
@@ -517,7 +515,6 @@ mod macos {
             return Err("managed hysteria client still registered after stop".into());
         }
         if entry_present() { return Err("hysteria2: DNS entry still there after stop".into()); }
-        if anchor.contains("rdr") { return Err(format!("hysteria2: anchor still has rules: {anchor}")); }
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("hysteria2: route still present".into()); }
         println!("hysteria2 proxy-only: verified end-to-end and cleanly stopped");
         Ok(())
@@ -526,6 +523,15 @@ mod macos {
     fn check(session: &ProxyOnly, asked: &mpsc::Receiver<String>) -> Result<(), String> {
         // The stand-in proxy lives in this process, like the app here.
         session.routing().ok_or("no proxied sites")?.treat_same_process_as_apps();
+        stage("tunnel self-check");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status: serde_json::Value = serde_json::from_str(&session.status_json()).map_err(|error| error.to_string())?;
+            let tunnel = &status["proxyTun"];
+            if tunnel["ready"].as_bool() == Some(true) && tunnel["probeOk"].as_bool() == Some(true) { break; }
+            if std::time::Instant::now() >= deadline { return Err(format!("proxy tunnel self-check: {tunnel}")); }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         stage("dns entry");
         if !entry_present() { return Err("our DNS entry is not in configd".into()); }
         println!("{}", command("/usr/sbin/scutil", &["--dns"]).lines().take(8).collect::<Vec<_>>().join("\n"));
@@ -553,5 +559,61 @@ mod macos {
         if seen != format!("www.{SITE}:443") { return Err(format!("the proxy was asked {seen}")); }
         println!("the app's connection went through the SOCKS5 proxy by name");
         Ok(())
+    }
+
+    fn verify_rule_change_and_handover(session: &mut ProxyOnly, work: &std::path::Path, network: Network,
+                                      site: SocketAddr, socks: u16, asked: &mpsc::Receiver<String>) -> Result<(), String> {
+        stage("live route change and handover");
+        let routing = session.routing().ok_or("no proxied sites")?;
+        let changed_name = format!("www.{SITE}");
+        let changing = routing.answer(&changed_name).ok_or("no changing address")?;
+        let stable = routing.answer(KEEP_SITE).ok_or("no stable address")?;
+        let (replacement_tx, replacement_rx) = mpsc::channel();
+        let replacement = socks5(site, replacement_tx).map_err(|error| error.to_string())?;
+        let open_app = |ip: Ipv4Addr| -> Result<TcpStream, String> {
+            let socket = TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+            socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(|error| error.to_string())?;
+            Ok(socket)
+        };
+        let round_trip = |socket: &mut TcpStream| -> Result<(), String> {
+            socket.write_all(b"proxy rule").map_err(|error| error.to_string())?;
+            let mut payload = [0; 10];
+            socket.read_exact(&mut payload).map_err(|error| error.to_string())?;
+            if &payload != b"proxy rule" { return Err("wrong echoed bytes".into()); }
+            Ok(())
+        };
+        let mut old = open_app(changing)?;
+        round_trip(&mut old)?;
+        let mut kept = open_app(stable)?;
+        round_trip(&mut kept)?;
+        for expected in [format!("{changed_name}:443"), format!("{KEEP_SITE}:443")] {
+            if asked.recv_timeout(Duration::from_secs(2)).ok().as_deref() != Some(expected.as_str()) {
+                return Err("original proxy did not receive the expected destination".into());
+            }
+        }
+        let new_lines = vec![format!("proxy:0 socks5 127.0.0.1 {socks}"), format!("via:0:full:{KEEP_SITE}"),
+            format!("proxy:1 socks5 127.0.0.1 {replacement}"), format!("via:1:domain:{SITE}")];
+        session.update_rules(new_lines.clone());
+        let is_closed = match old.read(&mut [0; 1]) {
+            Ok(0) => true,
+            Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+            Ok(_) => false,
+        };
+        if !is_closed { return Err("the old connection survived its rule change".into()); }
+        round_trip(&mut kept)?;
+        round_trip(&mut open_app(changing)?)?;
+        let expected = format!("{changed_name}:443");
+        if replacement_rx.recv_timeout(Duration::from_secs(2)).ok().as_deref() != Some(expected.as_str()) {
+            return Err("a connection to the cached address did not reach the replacement proxy".into());
+        }
+        let read_tunnel = |owner: &ProxyOnly| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&owner.status_json()).unwrap()["proxyTun"]["interface"].clone()
+        };
+        let interface = read_tunnel(session);
+        session.stop_with_handover(true);
+        *session = ProxyOnly::start(new_lines, network, work, "check".into(), 53, false).map_err(str::to_owned)?;
+        if interface.is_null() || read_tunnel(session) != interface { return Err("handover replaced the proxy tunnel".into()); }
+        round_trip(&mut kept)
     }
 }

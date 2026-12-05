@@ -16,6 +16,8 @@ use std::path::Path;
 pub(crate) const LOCAL: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 249);
 pub(crate) const PEER: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 250);
 pub(crate) const PROBE: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 254);
+pub(crate) const PROBE_PORT: u16 = 9;
+pub(crate) const PROBE_REPLY: u8 = 0xac;
 const VERSION: &str = "proxy-routes-v2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -147,6 +149,34 @@ impl Plan {
 
     pub(crate) fn count(&self) -> usize {
         self.0.len()
+    }
+
+    pub(crate) fn forwards(&self, address: Ipv4Addr) -> bool {
+        let address = u32::from(address);
+        self.0
+            .range(
+                ..=Prefix {
+                    start: address,
+                    end: u32::MAX,
+                },
+            )
+            .rev()
+            .find(|(_, via)| **via == Via::Tunnel)
+            .is_some_and(|(prefix, _)| address <= prefix.end)
+    }
+
+    /// Addresses that cannot be covered by a less-specific reject without
+    /// touching another rule. This is the input for a future PF backstop.
+    pub(crate) fn unparked_hosts(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        self.0.iter().filter_map(|(prefix, via)| {
+            let host = prefix.width() == 0 && *via == Via::Tunnel;
+            let parent = Prefix {
+                start: prefix.start & !1,
+                end: prefix.start | 1,
+            };
+            (host && self.0.get(&parent) != Some(&Via::Reject))
+                .then(|| Ipv4Addr::from(prefix.start))
+        })
     }
 }
 
@@ -393,6 +423,43 @@ pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::R
     reconcile(journal, boot, wanted, &kernel)
 }
 
+pub(crate) fn verified(name: &str, plan: &Plan) -> bool {
+    let Some(index) = interface_index(name) else {
+        return false;
+    };
+    let kernel = System;
+    let tunnel = Tunnel {
+        name: name.into(),
+        index,
+        address: LOCAL,
+    };
+    if kernel.identities(&tunnel) != super::Identity::Matches {
+        return false;
+    }
+    let Some(text) = kernel.table() else {
+        return false;
+    };
+    let Some(table) = Table::parse(&text) else {
+        return false;
+    };
+    plan.0.iter().all(|(prefix, via)| {
+        let owned = Owned {
+            prefix: *prefix,
+            target: match via {
+                Via::Reject => Target::Reject,
+                Via::Tunnel => Target::Tunnel {
+                    name: name.into(),
+                    index,
+                },
+            },
+        };
+        table
+            .exact_route(&prefix.cidr())
+            .flatten()
+            .is_some_and(|row| owned.matches(row))
+    })
+}
+
 pub(crate) fn restore(journal: &Path, boot: Option<&str>, no_routes: bool) -> String {
     let Ok(text) = read(journal) else {
         return "unconfirmed".into();
@@ -417,6 +484,40 @@ pub(crate) fn restore(journal: &Path, boot: Option<&str>, no_routes: bool) -> St
         "unconfirmed"
     }
     .into()
+}
+
+/// On a same-boot restart only the forwarding interface is obsolete. Keep
+/// its existing crash protection until the new owner applies its rules or
+/// the daemon's normal idle/stop path explicitly releases it.
+pub(crate) fn restore_at_start(
+    journal: &Path,
+    boot: Option<&str>,
+    no_routes: bool,
+) -> (String, bool) {
+    let Ok(text) = read(journal) else {
+        return ("unconfirmed".into(), false);
+    };
+    let current = boot.filter(|boot| recorded_boot(&text) == Some(*boot) && !no_routes);
+    let Some(boot) = current.filter(|_| text.lines().nth(1) == Some(VERSION)) else {
+        return (restore(journal, boot, no_routes), false);
+    };
+    let Ok(mut parked) = load(&text, boot) else {
+        return ("unconfirmed".into(), false);
+    };
+    parked.retain(|route| route.target == Target::Reject);
+    let held = !parked.is_empty();
+    let result = reconcile(journal, boot, parked, &System);
+    (
+        if result.is_err() {
+            "unconfirmed"
+        } else if held {
+            "retained proxy rejects"
+        } else {
+            "removed proxy routes"
+        }
+        .into(),
+        held,
+    )
 }
 
 #[cfg(test)]
@@ -609,6 +710,18 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert_eq!(
+            restore_at_start(&journal, Some("ci"), false),
+            ("retained proxy rejects".into(), true)
+        );
+        let restart = System.table().unwrap();
+        assert!(Table::parse(&restart)
+            .unwrap()
+            .exact_route("203.0.113.0/24")
+            .flatten()
+            .unwrap()
+            .flags
+            .contains('R'));
         assert_eq!(restore(&journal, Some("ci"), false), "removed proxy routes");
         let clean = System.table().unwrap();
         assert_eq!(

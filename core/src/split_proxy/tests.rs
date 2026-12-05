@@ -288,7 +288,7 @@ fn protocol_base64(text: &str) -> String {
     out
 }
 
-/// The listener with a stand-in for pf: each test client registers the
+/// The listener with a stand-in for TUN: each test client registers the
 /// address it "meant" under its own local port before sending.
 struct Rig { listener: Listener, routing: Arc<Routing>, meant: Arc<Mutex<HashMap<u16, SocketAddrV4>>> }
 
@@ -298,8 +298,8 @@ fn rig(lines: &[String]) -> Rig {
     routing.same_process_proxies.store(true, Ordering::Relaxed);
     let meant: Arc<Mutex<HashMap<u16, SocketAddrV4>>> = Arc::default();
     let lookup = meant.clone();
-    let original: OriginalDestination = Arc::new(move |_proto, peer: SocketAddrV4, _local| lookup.lock().unwrap().get(&peer.port()).copied());
-    Rig { listener: Listener::start(routing.clone(), original).unwrap(), routing, meant }
+    let original: FixtureDestination = Arc::new(move |_proto, peer: SocketAddrV4, _local| lookup.lock().unwrap().get(&peer.port()).copied());
+    Rig { listener: Listener::start_fixture(routing.clone(), original).unwrap(), routing, meant }
 }
 
 impl Rig {
