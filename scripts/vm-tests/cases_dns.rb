@@ -405,6 +405,54 @@ def case_dns_16(scratch)
   end
 end
 
+def case_dns_17(scratch)
+  directory = lifecycle_case_dir('DNS-17')
+  server = '192.0.2.54' # DNS_SWITCH_ADDRESS on the guest NAT interface
+
+  before_control = vm_dns_events(directory, VM_DNS_LOCAL).size
+  control = vm_dns_dig(VM_DNS_LOCAL, server: server)
+  control_events = vm_dns_events(directory, VM_DNS_LOCAL).drop(before_control)
+  check(vm_dns_a(control) == [VM_DNS_LOCAL_IP] && control_events.any? { |row|
+    row.values_at('peer', 'type', 'reply_bytes') == ['system', 1, control.fetch(:bytes)]
+  }, 'The unused replacement resolver did not answer its positive control')
+
+  with_proxy_fixture(scratch) do
+    check(cli_json('status').dig('connection', 'state') == 'disconnected', 'The resolver change requires only-proxy mode')
+    vm_dns_start
+    matched_before = vm_dns_synthetic(vm_dns_dig(PROXY_HOST))
+    VMFaults.with_fault('dns-servers', seconds: 45, parameters: [server]) do |lease|
+      applied = lease.applied
+      check(applied.fetch('injected_value_present') == true && applied.fetch('static_entries') == 1,
+            'The guest did not install the replacement DNS server')
+      # Use a separate name while the system notification reaches the service,
+      # then measure one query for each of the two registered paths.
+      probe_name = 'vm-slow.example'
+      before_probe = vm_dns_events(directory, probe_name).size
+      wait_until(15, 'The running forwarder did not switch to the new physical DNS server') do
+        answer = vm_dns_dig(probe_name, options: ['+time=1'])
+        vm_dns_a(answer) == ['203.0.113.35'] && vm_dns_events(directory, probe_name).size > before_probe
+      end
+      before = vm_dns_events(directory, VM_DNS_LOCAL).size
+      before_matched = vm_dns_events(directory, PROXY_HOST).size
+      direct = vm_dns_dig(VM_DNS_LOCAL, options: ['+noedns'])
+      check(vm_dns_a(direct) == [VM_DNS_LOCAL_IP], 'The unmatched name did not return the replacement fixture address')
+      requests = vm_dns_events(directory, VM_DNS_LOCAL).drop(before)
+      check(requests.any? { |row| row.values_at('peer', 'type', 'reply_bytes') == ['system', 1, direct.fetch(:bytes)] },
+            'No matching successful query was recorded by the replacement resolver')
+      check(vm_dns_events(scratch, VM_DNS_LOCAL).empty?, 'An unmatched name went to the proxy fixture DNS')
+      matched = vm_dns_synthetic(vm_dns_dig(PROXY_HOST))
+      check(vm_dns_events(directory, PROXY_HOST).size == before_matched && proxy_running?,
+            'The matching name reached the replacement resolver or the proxy stopped')
+
+      restored = lease.restore
+      check(restored.fetch('trigger') == 'requested' && restored.fetch('injected_value_present') == false,
+            'The original physical resolver settings did not return')
+      { applied: applied, unmatched_address: vm_dns_a(direct).first,
+        new_dns_queries: requests, matched_before: matched_before, matched_after: matched, restored: restored }
+    end
+  end
+end
+
 def case_dns_18(scratch)
   with_proxy_fixture(scratch) do
     vm_dns_start(VM_DNS_PLAIN)
@@ -420,4 +468,4 @@ def case_dns_18(scratch)
 end
 
 public :case_dns_01, :case_dns_02, :case_dns_03, :case_dns_04, :case_dns_05, :case_dns_06,
-       :case_dns_10, :case_dns_11, :case_dns_12, :case_dns_13, :case_dns_15, :case_dns_16, :case_dns_18
+       :case_dns_10, :case_dns_11, :case_dns_12, :case_dns_13, :case_dns_15, :case_dns_16, :case_dns_17, :case_dns_18

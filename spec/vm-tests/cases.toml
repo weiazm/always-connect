@@ -2068,7 +2068,7 @@ type = "fault"
 priority = "P1"
 method = "vm"
 group = "network-faults"
-harness = "todo"
+harness = "batch"
 title = "本机 DNS 服务器变化后跟着走"
 steps = [
   "代理开着时注入 dns-servers 指向本机 DNS 夹具，查询未命中与命中域名各一次",
