@@ -27,8 +27,8 @@ use std::sync::Condvar;
 
 pub(super) const REUSE_UNDER: Duration = Duration::from_millis(800);
 pub(super) const REFRESH_EVERY: Duration = Duration::from_millis(600);
-/// Blocked results on proxy/local paths are cached briefly to avoid probe
-/// storms on rapid retries while still recovering promptly when upstream changes.
+/// A verified wrong exit is cached briefly to avoid probe storms on rapid
+/// retries. A new connection retries when the probe could not read an exit.
 pub(super) const PROXY_BLOCK_REUSE: Duration = Duration::from_secs(10);
 /// Minimum interval between background refreshes on a proxy/local path.
 const PROXY_REFRESH_MIN: Duration = Duration::from_secs(30);
@@ -111,7 +111,7 @@ impl Cache {
     /// results are aged by the gate's own clock under one second. On proxy and
     /// local paths (§71), allowed results stay fresh for `half_life` (invalidated
     /// immediately on proxy/network/rule changes) and blocked results for
-    /// [`PROXY_BLOCK_REUSE`].
+    /// [`PROXY_BLOCK_REUSE`] if the probe read a country.
     pub fn reusable(&self, key: &Key, epoch: u64, now: Instant) -> Option<&Fresh> {
         self.reusable_at(key, epoch, now, evidence_clock_ms())
     }
@@ -126,6 +126,8 @@ impl Cache {
                     (Some(at), Some(clock)) => clock.saturating_sub(at) < REUSE_UNDER.as_millis() as u64,
                     _ => now.duration_since(f.at) < REUSE_UNDER,
                 }
+            } else if f.answer == "block" && !f.read {
+                false
             } else {
                 let limit = if f.answer == "block" { PROXY_BLOCK_REUSE } else { self.half_life };
                 now.duration_since(f.at) < limit
@@ -364,5 +366,19 @@ mod tests {
         cache.forget_path(EgressPath::Proxy(0));
         assert!(cache.reusable_at(&p0, 0, start, None).is_none());
         assert!(cache.reusable_at(&p1, 0, start, None).is_some());
+    }
+
+    #[test]
+    fn a_block_without_a_country_is_rechecked_on_the_next_proxy_or_local_connection() {
+        let now = Instant::now();
+        let mut cache = Cache::default();
+        let proxy = proxy_key(0, 1);
+        let mut local = proxy.clone();
+        local.1 = EgressPath::Local;
+        let timeout = Observation { error: Some("probe timed out".into()), ..Default::default() };
+        for key in [proxy, local] {
+            cache.note(key.clone(), "block", &timeout, 0, now);
+            assert!(cache.reusable_at(&key, 0, now, None).is_none());
+        }
     }
 }

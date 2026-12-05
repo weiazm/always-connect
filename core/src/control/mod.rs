@@ -493,10 +493,20 @@ pub extern "C" fn ac_control_wait_matches(status: *const c_char, until: *const c
 /// Status uses the same allowlists as the diagnostic report.
 #[no_mangle]
 pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_char) -> *mut c_char {
-    let text = Value::from(input(text).unwrap_or_default());
+    let text = input(text).unwrap_or_default();
     match input(kind) {
-        Some("version") => output(crate::diagnostics::version(&text)),
-        Some("detail") => output(crate::diagnostics::detail(&text)),
+        Some("version") => output(crate::diagnostics::version(&Value::from(text))),
+        Some("detail") => output(crate::diagnostics::detail(&Value::from(text))),
+        Some("egress_path") => {
+            use crate::egress_control::EgressPath;
+            let label = match EgressPath::parse(text) {
+                Some(EgressPath::Cisco) => "Cisco".to_owned(),
+                Some(EgressPath::Local) => "本地网络".to_owned(),
+                Some(EgressPath::Proxy(index)) if index < usize::MAX => format!("代理 #{}", index + 1),
+                _ => return std::ptr::null_mut(),
+            };
+            output(label)
+        }
         _ => std::ptr::null_mut(),
     }
 }
@@ -660,6 +670,26 @@ mod tests {
             false
         )
         .contains("config export <path> [--snapshot]"));
+    }
+
+    #[test]
+    fn egress_path_labels_use_only_route_type_and_index() {
+        let kind = CString::new("egress_path").unwrap();
+        let label = |path: &str| {
+            let path = CString::new(path).unwrap();
+            let result = ac_control_status_label(kind.as_ptr(), path.as_ptr());
+            let text = input(result).map(str::to_owned);
+            if !result.is_null() {
+                crate::ffi::ac_string_free(result);
+            }
+            text
+        };
+        assert_eq!(label("proxy:0").as_deref(), Some("代理 #1"));
+        assert_eq!(label("proxy:2").as_deref(), Some("代理 #3"));
+        assert_eq!(label("cisco").as_deref(), Some("Cisco"));
+        assert_eq!(label("local").as_deref(), Some("本地网络"));
+        assert_eq!(label("proxy:vm-private.example"), None);
+        assert_eq!(label(&format!("proxy:{}", usize::MAX)), None);
     }
 
     #[test]

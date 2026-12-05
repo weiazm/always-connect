@@ -64,7 +64,9 @@ enum ControlStatus {
         let settings = ProfileStore.loadAppSettings()
         let profile = ProfileStore.loadProfile()
         switch action {
-        case "status": return .success(snapshot())
+        case "status":
+            await refreshFailedProxyStartup(manager)
+            return .success(snapshot())
         case "version": return .success(["version": version])
         case "actions":
             guard let text = ControlWire.owned(ac_control_actions_json()),
@@ -83,8 +85,9 @@ enum ControlStatus {
             }])
         case "drops":
             return .success(["drops": manager.dropHistory.map(drop)])
-        case "split.status": return .success(split(settings, manager))
-        case "egress.status": return .success(egress(settings, manager))
+        case "split.status":
+            return .success(await splitStatus(manager, includeDirectRules: args["include_direct_rules"] as? Bool == true))
+        case "egress.status": return .success(await egressStatus(settings, manager))
         case "config.get", "config.export": return config(action, key: args["key"] as? String)
         case "checkup": return await checkup(manager)
         case "diag.export":
@@ -158,6 +161,76 @@ enum ControlStatus {
         ]
     }
 
+    private static func splitStatus(_ manager: HelperClient, includeDirectRules: Bool) async -> [String: Any] {
+        await refreshFailedProxyStartup(manager)
+        let settings = ProfileStore.loadAppSettings()
+        var result = split(settings, manager)
+        let routes = settings.activeProxyRoutes
+        var current = settings
+        var observations: [ProxyTraffic] = []
+        if !routes.isEmpty, result["proxy_running"] as? Bool == true {
+            let session = manager.connectedSince
+            let standalone = manager.proxyOnlyRunning
+            let json: String? = await withCheckedContinuation { continuation in
+                manager.fetchSplitStatusForDiagnostics { continuation.resume(returning: $0) }
+            }
+            current = ProfileStore.loadAppSettings()
+            result = split(current, manager)
+            if current.activeProxyRoutes == routes, result["proxy_running"] as? Bool == true,
+               manager.connectedSince == session, manager.proxyOnlyRunning == standalone, let json {
+                struct Status: Decodable { var proxyHealth: [ProxyTraffic]? }
+                observations = (try? JSONDecoder().decode(Status.self, from: Data(json.utf8)))?.proxyHealth ?? []
+            }
+        }
+        result.merge(splitProxyHealth(current.activeProxyRoutes, observations)) { _, fresh in fresh }
+        if includeDirectRules { result["direct_rules"] = DirectSites.sites(current).flatMap(\.domains) }
+        return result
+    }
+
+    private static func splitProxyHealth(_ routes: [ProxyRoute], _ observations: [ProxyTraffic]) -> [String: Any] {
+        let keys = routes.map { $0.healthKey.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+        let matching = observations.reduce(into: [Int: ProxyTraffic]()) { rows, row in
+            guard let index = row.proxy, keys.indices.contains(index), keys[index] == row.key else { return }
+            rows[index] = row
+        }
+        let health = keys.indices.map { index -> [String: Any] in
+            let observation = matching[index]
+            let state: String
+            if observation?.latestFailed == true { state = "failing" }
+            else if observation?.okAt != nil { state = "ok" }
+            else { state = "unknown" }
+            var row: [String: Any] = ["proxy_index": index + 1, "state": state]
+            if state == "failing" {
+                switch observation?.reason {
+                case "代理没有回应（超时）":
+                    row["failure_reason"] = "代理没有回应（超时）"
+                case "密码不对" where routes[index].kind == .hysteria2:
+                    row["failure_reason"] = "密码不对"
+                case "证书对不上" where routes[index].kind == .hysteria2:
+                    row["failure_reason"] = "证书对不上"
+                default:
+                    break
+                }
+            }
+            return row
+        }
+        var result: [String: Any] = ["proxy_count": keys.count, "proxy_health": health]
+        let rejection = "代理拒绝了用户名或密码"
+        if matching.values.contains(where: { row in
+            row.latestFailed && (row.reason == rejection || row.reason == rejection + "（407）")
+        }) {
+            result["proxy_auth_failure"] = rejection
+        }
+        return result
+    }
+
+    private static func refreshFailedProxyStartup(_ manager: HelperClient) async {
+        guard manager.proxyOnlyStartupWarning != nil, HelperInstaller.installedHelperMatchesBundle else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.refreshSplitActivity { continuation.resume() }
+        }
+    }
+
     private static func egress(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {
         [
             "on": manager.protectsDrops && settings.egressProtection?.isActive == true,
@@ -165,6 +238,42 @@ enum ControlStatus {
             "level": manager.egressLevel.rawValue,
             "alerts": manager.egressNotices.map { ["rule": $0.id] },
         ]
+    }
+
+    private static func egressStatus(_ settings: AppSettings, _ manager: HelperClient) async -> [String: Any] {
+        var result = egress(settings, manager)
+        result["paths"] = []
+        guard manager.protectsDrops, settings.egressProtection?.isActive == true, manager.egressActiveNow else {
+            return result
+        }
+        let json: String? = await withCheckedContinuation { continuation in
+            manager.fetchEgressJSON { continuation.resume(returning: $0) }
+        }
+        let current = ProfileStore.loadAppSettings()
+        result = egress(current, manager)
+        result["paths"] = []
+        guard manager.protectsDrops, manager.egressActiveNow,
+              current.egressProtection == settings.egressProtection,
+              current.activeProxyRoutes == settings.activeProxyRoutes,
+              let json, let status = EgressProtection.Status.monitoring(Data(json.utf8)), status.running else {
+            return result
+        }
+        let enabled = Set((current.egressProtection?.groups ?? []).filter { $0.enabled && !$0.sites.isEmpty }.map(\.id))
+        result["level"] = status.displayLevel(expectedRules: enabled).rawValue
+        result["alerts"] = status.blockingNotices.filter { enabled.contains($0.id) }.map { ["rule": $0.id] }
+        result["paths"] = status.groups.filter { enabled.contains($0.id) }.flatMap { group in
+            (group.paths ?? []).compactMap { path -> [String: Any]? in
+                guard let name = ControlWire.owned(ac_control_status_label("egress_path", path.path)) else { return nil }
+                var row: [String: Any] = ["rule": group.id, "name": name]
+                row["state"] = path.state == "ok" || path.state == "blocked" ? path.state : "unknown"
+                if let country = path.country, country.utf8.count == 2,
+                   country.utf8.allSatisfy({ (65...90).contains($0) }) {
+                    row["country"] = country
+                }
+                return row
+            }
+        }
+        return result
     }
 
     private static func config(_ action: String, key: String?) -> ControlResult {
@@ -181,7 +290,32 @@ enum ControlStatus {
             case "local.egress_prefetch": value = settings.egressProtection?.prefetch ?? EgressProtection.defaultPrefetch
             case "local.egress_half_life": value = settings.egressProtection?.halfLife ?? EgressProtection.defaultHalfLife
             case "local.egress_steer": value = settings.egressProtection?.steer ?? true
+            case "local.hotkey":
+                if let code = settings.hotkeyKeyCode, let modifiers = settings.hotkeyModifiers {
+                    value = ["code": code, "modifiers": modifiers, "characters": settings.hotkeyCharacters ?? ""]
+                } else {
+                    value = null
+                }
             case "local.on_demand_enabled": value = settings.onDemandEnabled ?? false
+            case "local.on_demand", "local.on_demand_rules":
+                let rules = settings.onDemandRules ?? []
+                let config = ActionDispatcher.OnDemandSettingsValue(enabled: settings.onDemandEnabled ?? false, rules: rules)
+                let encoded = key == "local.on_demand" ? ActionDispatcher.encodedSetting(config)
+                                                      : ActionDispatcher.encodedSetting(rules)
+                guard let encoded, let json = try? JSONSerialization.jsonObject(with: Data(encoded.utf8)) else {
+                    return .failure(code: "failed", message: "无法读取按需连接设置")
+                }
+                value = json
+            case "local.proxy_order":
+                value = ["ids": (settings.proxyRoutes ?? []).map { $0.id.uuidString }]
+            case "local.proxy_enabled":
+                value = (settings.proxyRoutes ?? []).map { ["id": $0.id.uuidString, "value": $0.enabled] as [String: Any] }
+            case _ where key.hasPrefix("local.proxy_enabled."):
+                let routes = settings.proxyRoutes ?? []
+                guard let index = Int(key.dropFirst("local.proxy_enabled.".count)), routes.indices.contains(index) else {
+                    return .failure(code: "usage", message: "不认识这个代理下标")
+                }
+                value = ["id": routes[index].id.uuidString, "value": routes[index].enabled]
             case "local.global_hotkey_enabled": value = settings.globalHotkeyEnabled
             case "local.notification_aggregation": value = settings.notificationAggregation
             case "local.login_item": value = SMAppService.mainApp.status == .enabled
@@ -203,7 +337,7 @@ enum ControlStatus {
                   let value = json["value"] else { return .failure(code: "usage", message: "不认识这个设置键") }
             return .success(["key": key, "value": value])
         }
-        return .success(["toml": file.text])
+        return .success(["toml": file.text, "keys": ActionDispatcher.configKeys])
     }
 
     private static func checkup(_ manager: HelperClient) async -> ControlResult {
@@ -216,7 +350,10 @@ enum ControlStatus {
         }
         let results = rows.map { row -> [String: Any] in
             let id = ControlWire.owned(ac_control_checkup_id(row.id ?? "")) ?? "unknown"
-            return ["id": id, "passed": row.passed, "informational": row.informational, "warning": row.warning == true]
+            var result: [String: Any] = ["id": id, "passed": row.passed,
+                                         "informational": row.informational, "warning": row.warning == true]
+            if id == "proxy.health", let index = row.proxyIndex { result["proxy_index"] = index }
+            return result
         }
         return .success(["control": ControlServer.health, "items": results])
     }

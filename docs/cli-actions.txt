@@ -31,7 +31,7 @@ server.switch	write	phone	cisco	server switch <name>
 server.sync	write	none	cisco-import	server sync
 split.direct.set	write	none	split-direct	split direct <on|off>
 split.proxy.set	write	none	split-proxy	split proxy <on|off>
-split.status	read	none	split-direct	split status
+split.status	read	none	split-direct	split status [--json]
 status	read	none	cli-control	status
 version	read	none	cli-control	version
 wait	read	none	cli-control	wait --until <connected|disconnected|holding|direct> --timeout <timeout>

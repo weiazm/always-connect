@@ -82,10 +82,11 @@ enum ControlTest {
             if testRun, let operation = args["operation"] as? String { runEvents.append(operation) }
             if role == "server-run-old" { return .failure(code: "failed", message: "要先安装或更新后台服务") }
             return .success(args)
-        }) { id, _ in
+        }) { id, args in
             switch id {
             case "status": return .success(snapshot())
             case "version": return .success(["version": "0.0.1"])
+            case "split.status": return .success(args)
             case "config.export", "diag.export": return .success(["text": String(repeating: "x", count: 256 * 1024)])
             case "actions":
                 let data = Data((ControlWire.owned(ac_control_actions_json()) ?? "[]").utf8)

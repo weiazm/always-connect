@@ -56,7 +56,7 @@ mac_proof = "H8"
 [[feature]]
 id = "split-direct"
 title = "分流直连"
-design = ["26.12", "26.13", "71.6", "78"]
+design = ["26.12", "26.13", "71.6", "78", "89.8"]
 settings = "分流 / 分流直连"
 panel = "分流直连开关、路由异常提示"
 panel_status = ["splitActivity", "splitWarning"]
@@ -65,7 +65,7 @@ diagnostics_bundle = "split"
 share = "split.direct"
 uninstall = "清除直连设置与路由"
 cli = ["split.direct.set", "split.status"]
-tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
+tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh", "scripts/control-test.sh"]
 mac_proof = "L40"
 
 [[feature]]
@@ -86,7 +86,7 @@ mac_proof = "I31"
 [[feature]]
 id = "split-proxy"
 title = "分流代理（SOCKS5 / HTTP / Hysteria2）"
-design = ["69", "70", "72", "74", "88", "94.8"]
+design = ["69", "70", "72", "74", "88", "89.1", "94.8"]
 settings = "分流 / 分流代理"
 panel = "代理开关、健康汇总和只开代理的当前状态及告警（L47）"
 panel_status = ["proxyOnlyRunning", "proxyOnlyStartupWarning"]
@@ -101,7 +101,7 @@ mac_proof = "L18"
 [[feature]]
 id = "egress"
 title = "出口保护"
-design = ["66", "71", "76", "77", "91", "94.4", "94.6"]
+design = ["66", "71", "76", "77", "89.1", "91", "94.4", "94.6", "94.13"]
 settings = "出口保护页及检查方式"
 panel = "保护开关、状态和拦截通知"
 panel_status = ["egressActiveNow", "egressLine", "egressLevel", "egressNotices"]
@@ -356,7 +356,7 @@ mac_proof = "L58"
 [[feature]]
 id = "diagnostics"
 title = "体检与诊断包"
-design = ["63", "64.4", "64.5", "74", "90", "92"]
+design = ["63", "64.4", "64.5", "74", "89.8", "90", "92"]
 settings = "诊断页体检、诊断包与历史"
 panel = "面板显示当前状态并可导出诊断包"
 panel_status = ["state"]
@@ -365,13 +365,13 @@ diagnostics_bundle = ["app", "connection", "split", "proxy", "egress", "dns", "o
 share = "none: 诊断结果是当前机器的运行数据"
 uninstall = "卸载清除 App 保存的诊断历史，手动导出到其他位置的文件由使用者管理"
 cli = ["checkup", "diag.export"]
-tests = ["scripts/diagnostics-redaction-test.sh", "scripts/dns-forwarder-test.sh"]
+tests = ["scripts/diagnostics-redaction-test.sh", "scripts/dns-forwarder-test.sh", "scripts/control-test.sh"]
 mac_proof = "L48"
 
 [[feature]]
 id = "config-share"
 title = "配置分享"
-design = ["75", "86"]
+design = ["75", "86", "89.1", "89.4", "89.8"]
 settings = "通用页分享配置，提供导出、导入和撤销"
 panel = "none: 分享、预览、确认和撤销在设置窗口完成"
 panel_status = "none: 面板不显示分享状态"

@@ -6,6 +6,11 @@
 #
 #   sudo apt-get install -y dante-server && scripts/socks5-interop-test.sh
 set -euo pipefail
+if [ "$(uname -s)" != Linux ]; then
+    echo "The Dante interop check requires a Linux CI runner." >&2
+    exit 2
+fi
+
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 USER_NAME=acproxytest

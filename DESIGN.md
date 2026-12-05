@@ -4892,6 +4892,7 @@ DNS 得到 198.19.128.x，HTTPS 200，代理日志记录的是域名；未列入
 - 做法：70.6 的处理扩到每个启用中的代理——服务器写成域名的进自建连接的 DNS 分流（`full:<主机>`），写成 IPv4 地址的作为 /32 进本地网络名单（`effectiveAllowNetworks`：路由经物理网卡，断线保护拦网期间与用户写的直连网段一样放行）。本机上的代理（`127.*`、`localhost`）和 IPv6 地址不加；同一服务器只加一次；代理暂停时一并撤掉；名单界面上不出现。
 - 编辑窗：连着自建 Cisco 且服务器还没走本地网络时（新加或改了地址），「完成」先保存、2 秒后列表检测（保存前检测会经隧道，不是代理实际走的路）；灰色说明改为「代理服务器自动走本地网络，不经 Cisco。保存后再检测。」；说明页把「连代理本身按分流名单走」换成「代理服务器本身一律走本地网络，不经 Cisco」。
 - 合规：等同用户把这些服务器写进分流直连，只作用于用户自己配置的代理服务器；Cisco 官方客户端的连接不受影响。
+- 来宾 PRX-12 发现普通分流代理规则命中代理服务器本身时，DNS 会先返回代理使用的合成地址。后台服务现在识别启用代理的精确服务器名，普通分流代理规则对该名字保留本地 DNS 应答。出口保护仍按其规则检查。Rust 夹具覆盖服务器名与代理域名及 IP 规则相交、以及同域的其它网站继续走代理。签名来宾复测中，服务器名返回其本地回环地址，目标网站由 SOCKS5 转发。Apple Silicon 隔离转发器改前改后各三轮，空闲 footprint 的中位数均为 1536 KiB，CPU 均为 0.0%，每秒空闲唤醒均为 0。
 - 验证级别：Swift 脚本级（`list-rules`：各类型都加、名字变 `full:`、地址变 /32、跳过本机与重复、只算启用的、暂停即撤、已保存的服务器编辑时视为已绕开）；路由与断线保护放行沿用分流直连已有实现；真机待测 L25。
 
 ## 七十、分流代理支持 Hysteria2（2026-11-26，用户同意方案后交接落地）
@@ -4965,7 +4966,7 @@ DNS 得到 198.19.128.x，HTTPS 200，代理日志记录的是域名；未列入
 - `EgressPath`（`core/src/egress_control.rs`）：区分 `Cisco`（`"cisco"`）、`Proxy(usize)`（`"proxy:<n>"`）与 `Local`（`"local"`）。所有缓存键、观测记录（`Observation.path`）、规则状态（`GroupStatus.path` / `paths`）与拦截记录（`BlockRecord.path`）均按路线隔离，互不污染。
 - 缓存与后台刷新（`core/src/egress_control/refresh.rs`）：
   - `Cisco` 路径保持 §66.31 原样（1 秒复用窗口、后台 600 ms 刷新、支持 DNS 换入口 `steer`）；
-  - `Proxy` / `Local` 路径的放行结果按 `half_life` 复用（默认 2 分钟），拦截结果短缓存 10 秒（`PROXY_BLOCK_REUSE`），后台热点刷新周期 `(half_life / 2).max(30s)`，且不做 DNS 换入口（`steer` 仅限 `path.is_cisco()`）。
+  - `Proxy` / `Local` 路径的放行结果按 `half_life` 复用（默认 2 分钟）。已核实国家不符的拦截结果短缓存 10 秒（`PROXY_BLOCK_REUSE`）。因无应答拦截的连接不复用结论，下一条连接重新核实。后台热点刷新周期 `(half_life / 2).max(30s)`，且不做 DNS 换入口（`steer` 仅限 `path.is_cisco()`）。
   - 代理配置变更、Hysteria2 节点就绪/失效、只开代理换网时，自动调用 `invalidate_path` / `invalidate_all` 作废旧判定。
 - `RelayGate`（`core/src/egress_control.rs`）与 `split_proxy/relay.rs`：
   - 转发层 `serve()` 在向代理发起连接（`open_through`）或向本地目标直连之前同步调用 `routing.check_connection()`，使用 `Condvar` singleflight 去重并发探测；未通过时立刻断开，**零字节业务流量外发**（含 Hysteria2 `fastOpen: true` 路径）。
@@ -4975,6 +4976,7 @@ DNS 得到 198.19.128.x，HTTPS 200，代理日志记录的是域名；未列入
 ### 71.3 经代理与本地核实出口的一次性回环桥（`OneShotBridge`）
 - `core/src/egress_control/bridge.rs`：后台服务做 TLS 核实（`Sources/Helper/EgressProbe.swift`）时，`OneShotBridge` 在 `127.0.0.1:0`（CLOEXEC）开一个一次性监听，只接受一条连接并随即关闭监听，通过 macOS `libproc`（`PROC_PIDFDSOCKETINFO`，`split_proxy::owner::owns`）校验来连端口属于本后台服务 PID 后，再把字节转发到经 `Routing::open_for_probe` 打开的目标代理通道（SOCKS5 / HTTP CONNECT / 受管 Hysteria2）或本地真实 IPv4（443 端口），全程透传真实域名 SNI、系统根证书校验与 HTTP `Host`。未使用时经停止管道立刻退出，无常驻监听或句柄泄漏。
 - `Sources/Helper/EgressProbe.swift`：生产构建仅在 `interface == "lo0"` 且 `connectIp == "127.0.0.1"` 时放行回环（`NWPathMonitor(requiredInterfaceType: .loopback)`），其余对 `lo0` 的请求仍拒绝。
+- EGR-07 在来宾复现 trace 无应答时，4 秒的核实预算用完仍未及时断开客户端。已建立的核实通道使用 3.5 秒预算，为返回拦截结果留出时间。核实拒绝后以零 linger 关闭客户端的最后一个描述符。macOS 回环实验确认，先调用 `shutdown` 会使客户端读到 EOF，直接关闭则收到 RST。短缓存由 Rust 单测覆盖，整条路径的重置与下一条连接的放行需来宾复测。
 
 ### 71.4 后台服务与 App 接线、版本兼容
 - `core/src/proxy_only.rs` / `core/src/ffi.rs` / `Sources/Helper/ProxyOnlySession.swift` / `Sources/Helper/HelperDaemon.swift`：只开代理支持接收与热更新出口保护配置，并把 `getEgressStatus`、`recheckEgressFailures`、`allowEgressCountry` 路由到活动会话（自建引擎优先，否则只开代理）。复用现有 XPC 协议，不新增 XPC 方法。`allow_country` 对 `proxy:*` 路径接受无 `peerAddress` 的观测（代理远端解析目标地址），历史无地址且非代理路径的观测仍拒收。
@@ -5075,7 +5077,7 @@ Rust 回归覆盖缺少连接路径时保留新握手、确认旧路径时取消
 评审中的决定（同日，均为用户原话）："导出时允许用户勾选导出哪些配置，以及敏感信息要不要导出"；"Cisco节点是公司里公用的，应该还好吧？然后注释不必多，清晰就行"；"重点应该是分流规则、直连规则、出口校验规则 这些，可以原封导出"；代理"不能搞成一行链接吗"；"代理没必要区分地址跟用户密码，合成一个就行"；"给对方的话 没必要啊"；导入"过度设计了啊，清晰让用户好理解，然后简单点的交互"、"能不能直接输入完整代理链接就行"、"得让用户能看懂导入的是啥吧？比如能主动展开后看看规则"、"代理的链接格式得说明下"。界面选定：导出 B（左边选项、右边实时显示文件），导入单栏（数量标签加开关、可展开）。评审过程与比较见 docs/config-share-plan.md，示例文件 docs/examples/share-sample.toml（全部虚构）。
 
 ### 75.1 文件
-- TOML（有规范、字符串必须加引号、没有引用其他文件的语法），扩展名 `.toml`。`[file]` 写 `kind = "alwaysconnect-share"`、`format`、`app_version`、`exported`（只到日期）、`contains_secrets`。含自定义 DNS 时用格式 2，其余用格式 1。同一 `format` 只加可选字段；比 App 新的整份拒绝并提示更新，不认识的键与代理类型跳过并列出。
+- TOML（有规范、字符串必须加引号、没有引用其他文件的语法），扩展名 `.toml`。`[file]` 写 `kind = "alwaysconnect-share"`、`format`、`app_version`、`exported`（只到日期）、`contains_secrets`。含自定义 DNS 时用格式 2，其余用格式 1。同一 `format` 只加可选字段。比 App 新的整份拒绝并提示更新。设置窗口跳过并列出不认识的键和代理类型。命令行严格校验字段，见 §89.8。
 - 注释由 App 固定生成，不含任何配置值：文件头三行，每节一行。
 - `[general]` 五个开关；`[cisco]` 组、选中的服务器名、`[[cisco.server]]`（name、cisco_entry、address）原样；`[split.direct]` 与每个 `[[proxy]]`、`[[egress.rule]]` 都是一对 `rules` + `exceptions`（例外为空也写），写法同规则框；带名字的直连分组写成 `[[split.direct.group]]`。出口保护的全局调优参数不导出也不导入。
 - `[tunnel_dns]` 写自建连接的 `dns` 和 `rules`，详见 §八十六。
@@ -5092,7 +5094,7 @@ Rust 回归覆盖缺少连接路径时保留新握手、确认旧路径时取消
 - 只加不删：已有的规则（规范化后相同）跳过；代理追加在后面，同名加"（导入）"；出口保护追加、本机重新编号、一律先暂停；Cisco 服务器按条目名或地址判断，本机没有的才加，组和选中的服务器只在本机还没设置时填上；通用开关会改现有值，默认不导入，打开后逐项改（关掉断线保护会同时关掉出口保护，与连接页一致）。
 - 每个代理只有一个链接框，用代理编辑框同一个解析器（`ProxyLink.parse`）；还带 `{…}` 的链接不收。粘贴了链接的代理直接启用，与手动添加一样照常检测、照常显示状态；空着的先停用、规则照样导入，在「分流代理」里编辑时粘贴链接即可（编辑框对没有地址的代理从空白开始）。文件带完整链接时链接框预先填好。
 - 写入：Rust（`core/src/config_share.rs`，`ac_share_export` / `ac_share_preview` / `ac_share_apply`）由本机配置、文件和勾选算出新的名单与新增项；Swift 写密码（与编辑框相同的 vault 条目与密码戳）、写设置，再按各页保存时的现有路径通知后台服务（放行网段、分流域名或只开代理同步、断线保护、审批提示），不加 XPC 方法。出口保护经现有的 `saveEgress` 保存；后台服务拒绝时（例如出口保护开着且连着 Cisco）其余照常导入，结果里写明出口保护没导入。
-- 导入后一行结果和"撤销"：撤销把设置与 Cisco 服务器列表放回导入前、删掉这次写进钥匙串的代理密码、出口保护经 `saveEgress` 改回。撤销快照只在设置窗口内存里，不落盘，没有新增的系统文件或偏好键。
+- 导入后一行结果和"撤销"：导入了出口保护时提示新规则先暂停，重新开启时需要确认出口。撤销把设置与 Cisco 服务器列表放回导入前、删掉这次写进钥匙串的代理密码、出口保护经 `saveEgress` 改回。撤销快照只在设置窗口内存里，不落盘，没有新增的系统文件或偏好键。
 
 ### 75.4 依赖、开销与验证级别
 - 新依赖 `toml`（只开 parse 与 serde，链接进来的是 toml、toml_parser、toml_datetime、serde_spanned、winnow），已重跑 `scripts/make-rust-notices.sh`。
@@ -5435,6 +5437,7 @@ Rust 记录实际发出的自定义 DNS 查询。自建连接汇总隧道、分�
 - 0.6.12 实机发现，VPN 已接管分流时，面板仍显示只开代理启动失败的旧告警。隔离用例复现了同一流程：断线保护仍持有时启动只开代理失败，VPN 连通后后台仍回送那条启动告警。受影响时实测命中 Hysteria2 规则的 HTTPS 返回 302。
 - 后台服务用未运行、启动失败、运行中三种状态描述当前只开代理会话。启动成功替换失败状态。关掉只开代理或有 VPN 接管时结束该状态，包括启动失败、尚未创建会话的情况。启停时机继续由 Rust 判断。
 - 面板在只开代理模式下显示当前启动故障。恢复后的运行状态会清除告警，App 以请求版本丢弃过期回复。VPN 接管后，分流代理行显示当前连接的代理健康。
+- 本机 DNS 端口被占时，只开代理按 Rust 返回的 2 秒间隔重试。后台服务只保留一个待执行重试，启动成功、关闭只开代理、VPN 接管或 App 离开时撤销。CLI 有启动告警时读取后台状态，使无人值守的命令也能观察到恢复。 签名来宾 PRX-09 验证端口释放后自动启动，命中网站经代理访问成功。
 - 会话隔离回归覆盖故障仍存在时显示告警、释放保护后只开代理恢复、主动关闭及 VPN 接管。实机复核见 L47。
 - 修复候选带回退装机后，关闭 VPN，默认路由经物理网卡，命中 Hysteria2 规则的 HTTPS 返回 302。告警出现后再恢复清除的面板过程需真机复测。
 
@@ -5456,11 +5459,19 @@ Rust 记录实际发出的自定义 DNS 查询。自建连接汇总隧道、分�
 
 `scripts/alwaysconnect` 先查「应用程序」，再查本机构建，以包内协议标记识别支持命令行的 App。给可执行文件传 `ctl` 时，在构建 AppKit 界面之前进入客户端。Rust 动作表生成帮助、参数校验和机器可读动作清单。`status --json` 直接输出状态对象，其他命令的 `--json` 输出协议回执。`watch --json` 每个事件输出一行 JSON，毫秒时间为 Unix 时间。`watch` 和 `wait` 只在有订阅时监听现有状态模型，先发当前状态再发变化。等待钥匙串期间暂停登录重试计时，读完后恢复，手动停止可撤销这次登录。
 
-`status`、`watch`、`drops`、`connections`、`egress status`、`split status` 用固定字段呈现面板及设置的数据。状态、掉线和诊断包里隐去地址、账号、证书和本机线路名。需要选定线路时，`config get cisco.server` 从本机分享配置读取服务器列表。命令行与诊断页共用 §九十二 的体检。命令行返回诊断包允许的项目标识、判定和控制通道状态。诊断包沿用脱敏文本，附控制通道和最近命令行修改来源。
+`status`、`watch`、`drops`、`connections`、`egress status`、`split status` 用固定字段呈现面板及设置的数据。状态、掉线和诊断包里隐去地址、账号、证书和本机线路名。`split status --json` 另按 §89.8 返回已保存的直连规则。需要选定线路时，`config get cisco.server` 从本机分享配置读取服务器列表。命令行与诊断页共用 §九十二 的体检。命令行返回诊断包允许的项目标识、判定和控制通道状态。诊断包沿用脱敏文本，附控制通道和最近命令行修改来源。
 
-`config get` 默认输出分享 TOML，可指定段或键，数组以从零开始的下标取值（如 `proxy.0.rules`）。本机键为 `local.connection_mode`、`local.direct_paused`、`local.proxies_paused`、`local.egress_enabled`、`local.on_demand_enabled` 和 `local.global_hotkey_enabled`。配置导出沿用分享格式，代理链接为占位模板，配置文件可包含用于分享的地址及名单。两种导出都由客户端从当前目录解析相对路径，以 0600 创建指定的文件，已存在的文件保留。退出码 0 为成功，1 为动作失败，2 为参数错误，3 为 App 或通道不可用，4 为对端校验拒绝，5 为等待超时。命令行用 `--help` 查看写法。
+分流状态命令按需读取后台服务已记录的代理健康数据。当前代理最近一次观测为 SOCKS5 或 HTTP 凭据拒绝时，`split status --json` 提供固定文案字段 `proxy_auth_failure`，其余情况省略该字段。本机 Swift 类型检查和状态夹具覆盖字段脱敏。签名来宾 PRX-07 确认 SOCKS5 与 HTTP 错密码均被拒绝，且 CLI 显示固定类别。
 
-`config export <文件> --snapshot` 请求本机回滚快照。命令行先按调用目录补全路径，App 收到 `snapshot: true` 和绝对路径后交给回滚快照导出入口写入。客户端只报告路径。快照覆盖命令行能修改的本机配置，文件权限为 0600。尚未接入快照导出入口的构建返回 `not_implemented`。签名套接字模拟覆盖参数、相对路径、私有文件及入口缺失的回执。
+`split status --json` 的 `proxy_count` 和 `proxy_health` 按当前启用且有规则的代理顺序返回数量与状态。每行带从 1 开始的 `proxy_index` 和固定的 `state`（`ok`、`failing`、`unknown`）。最近一次代理握手超时时，该行还带固定的 `failure_reason`「代理没有回应（超时）」。Hysteria2 的密码和证书指纹错误分别只输出固定文案「密码不对」和「证书对不上」。没有有效观测或读取期间连接、配置变化时显示未知。读取沿用现有一次性后台服务请求。体检的 `proxy.health` 行带同一个编号，便于与状态核对。Rust 单测覆盖编号和体检结果。签名来宾分别按 PRX-08 和 PRX-13 验证超时和两条线路的健康状态。
+
+`egress status` 按需读取后台服务已核实的线路。总体判定、当前拦截规则编号和线路结果使用同一次读取，拦截规则只列当前启用的规则。每条 `paths` 记录包含规则编号、脱敏线路名 `name`、判定 `state` 和可用时的两位国家代码 `country`。代理按当前启用顺序编号，例如「代理 #1」，本地线路标为「本地网络」。没有实际观测或查询期间配置变化时返回空线路列表。Rust 标签校验和来宾 EGR-01 验证脱敏。EGR-11 复测新增保护时，首条被拦截的连接对应的规则编号应与总体判定同时出现。
+
+`config get` 默认输出分享 TOML，可指定段或键，数组以从零开始的下标取值（如 `proxy.0.rules`）。无键的 `config get --json` 在 `result.toml` 保留分享文本，并在 `result.keys` 列出 `config set` 支持的全部键。显式查询 `local.*` 读取本机设置。热键返回组合或 `null`，按需连接返回开关和有序规则。代理开关返回按配置顺序排列的 `{id,value}`，用 `local.proxy_enabled.0` 读取第一项。代理顺序返回 `{ids:[...]}`。代理的本机回执只含标识、顺序和开关。配置导出沿用分享格式，代理链接为占位模板，配置文件可包含用于分享的地址及名单。两种导出都由客户端从当前目录解析相对路径，以 0600 保存。分享配置要求新路径，诊断包可以按 §89.8 替换已有文件。退出码 0 为成功，1 为动作失败，2 为参数错误，3 为 App 或通道不可用，4 为对端校验拒绝，5 为等待超时。命令行用 `--help` 查看写法。
+
+`config export <文件> --snapshot` 请求本机回滚快照。命令行先按调用目录补全路径，App 收到 `snapshot: true` 和绝对路径后交给回滚快照导出入口写入。客户端只报告路径。快照覆盖命令行能修改的本机配置，文件权限为 0600。App 按键排序写入 JSON，数组保持原始顺序，未变化配置的重复导出可按字节比较。尚未接入快照导出入口的构建返回 `not_implemented`。签名套接字模拟覆盖参数、相对路径、私有文件及入口缺失的回执。
+
+快照中尚未设置出口保护时，恢复操作先向后台服务应用空规则，获确认后清除本机的出口保护配置字段。切换连接方式完成后也精确恢复快照中的原字段，包括以默认连接方式运行时缺省的情况。CFG-08 和 SPD-01 覆盖这两种回滚。
 
 验证级别为 Rust 单测、本机构建和签名套接字模拟。签名要求在首次校验对端时推导。Apple Silicon 上用相同签名模拟进程对照三轮，未监听与空闲监听的 footprint 中位数均为 1536 KiB，CPU 均为 0.0%，每秒空闲唤醒均为 0。真实 VPN、面板状态时间和运行中的完整 App 开销待 [O1](docs/mac-proof-checklist.md#o-命令行控制design-八十九) 验收。
 
@@ -5490,11 +5501,11 @@ Apple Silicon macOS 26.6.2 虚拟机实测了认证前封网、强制结束 App 
 
 ### 89.4 修改命令与按钮走动作表
 
-Rust 动作表登记连接、切换服务器、保护和分流开关、规则重查、配置保存与导入、清理历史、更新和恢复。面板和设置经 `ActionDispatcher` 使用原有的连接、保存和恢复入口。设置窗口由子进程承载，操作和偏好更新通知沿已有的父子私有通道传送，打开的界面收到通知后重新读取设置。界面原有的确认步骤继续保留。日志记动作 id、来源和结果类别，省略参数与文件内容。
+Rust 动作表登记连接、切换服务器、保护和分流开关、规则重查、配置保存与导入、清理历史、更新和恢复。面板和设置经 `ActionDispatcher` 使用原有的连接、保存和恢复入口。设置窗口由子进程承载，操作和偏好更新通知沿已有的父子私有通道传送，打开的界面收到通知后重新读取设置。界面原有的确认步骤继续保留。统一日志的 `com.alwaysconnect.app` 子系统、`actions` 类别以 notice 级别记录动作 id、来源和结果类别，这三个固定字段可见。参数与文件内容省略。来宾中的日志可见性与诊断包排除日志原文需按 DIAG-04 实测。
 
 `connect`、`server switch` 和 `server select` 可用 `connections` 返回的编号或标识选择服务器，也识别唯一的本机名称。连接和断开回执表示 App 已接收请求，可接着用 `wait` 确认状态。切换模式待 App 更新模式后回执。恢复网络和安装后台服务经现有系统授权对话框。
 
-`config set <键> <值>` 沿用分享设置键，布尔接受 `on/off` 或 `true/false`，数组和值对象用 JSON。常用键包括 `general.drop_protection`、`general.auto_lan`、`general.auto_connect_on_launch`、`general.approval_card`、`general.site_lists_auto_update`、`cisco.selected`、`cisco.group`、`cisco.server`、`split.direct.rules/group/exceptions`、`tunnel_dns`、`tunnel_dns.dns/rules` 和 `egress.rule`。代理的 `proxy.rules/exceptions/dns` 接收包含 `name` 和 `value` 的对象，用于编辑已有代理，例如 `{"name":"A","value":["example.com"]}`。本机开关用 `local.` 前缀，`local.direct_paused` 和 `local.proxies_paused` 设为 true 时暂停对应分流。账号密码和完整代理链接由界面与钥匙串处理。
+`config set <键> <值>` 沿用分享设置键，布尔接受 `on/off` 或 `true/false`，数组和值对象用 JSON。常用键包括 `general.drop_protection`、`general.auto_lan`、`general.auto_connect_on_launch`、`general.approval_card`、`general.site_lists_auto_update`、`cisco.selected`、`cisco.group`、`cisco.server`、`split.direct.rules/group/exceptions`、`tunnel_dns`、`tunnel_dns.dns/rules` 和 `egress.rule`。代理的 `proxy.rules/exceptions/dns` 接收包含 `name` 和 `value` 的对象，用于编辑已有代理，例如 `{"name":"A","value":["example.com"]}`。本机开关用 `local.` 前缀，`local.direct_paused` 和 `local.proxies_paused` 设为 true 时暂停对应分流。热键可写 `null` 清除组合。已有的代理名写法继续可用，`local.proxy_enabled` 也接受读取所得的 `{id,value}`，`local.proxy_order` 也接受 `{ids:[...]}`。账号密码和完整代理链接由界面与钥匙串处理。本机 Swift 和 Rust 夹具验证读取与写回格式，脚本桩核对全部可写键复原；签名来宾的完整回归待 CFG-01。
 
 `config import <文件>` 沿用分享文件的合并去重路径，遇到未生效的部分会报出结果。已有不同的自建连接 DNS 时默认保留 DNS 及其内网名单，显式传 `--replace-dns` 才替换 DNS，并合并内网规则。测试回滚使用 `config export <文件> --snapshot` 与 `config import <文件> --snapshot`。App 独占创建权限为 0600 的快照文件，恢复时核对文件类型、属主、权限与格式版本。回滚替换本机可修改的设置，保留规则顺序和暂停状态。快照不读取钥匙串，也不保存账号或登录证书选择。已有代理仍按其本机标识查找凭据。快照可能包含本机服务器和规则地址，仅在本机用于回滚。
 
@@ -5502,7 +5513,7 @@ Rust 动作表登记连接、切换服务器、保护和分流开关、规则重
 
 ### 89.5 run 与测试脚本
 
-`scripts/alwaysconnect run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>` 由短命令行进程编排。`--timeout` 限制测试时间，`--max-offline` 是测试结束后回滚与恢复网络的共同预算。两段时限之和小于 24 小时。子命令原样接收参数及重定向的标准输入，超时或收到中断时结束这一测试的进程组，再执行收尾。
+`scripts/alwaysconnect run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>` 由短命令行进程编排。`--timeout` 限制测试时间，`--max-offline` 是测试结束后回滚与恢复网络的共同预算。两段时限之和小于 24 小时。子命令原样接收参数及重定向的标准输入，超时或收到中断时结束这一测试的进程组，再执行收尾。 CLI 等待时解除启动器继承的 SIGINT、SIGTERM 和 SIGHUP 屏蔽，使中断能进入同一收尾流程。
 
 同一用户的测试经 `control/run.lock` 串行化。开始前检查菜单栏 App 有回滚和恢复命令，在 `control` 里的私有临时目录用 `config export <文件> --snapshot` 保存本机设置。文件由 App 独占创建，权限必须为 0600。快照只覆盖命令行可改的设置。卸载时清除 `control` 及留存的快照。经 App 登记 §89.2 的截止时间后才启动测试。后台服务版本不匹配时提示更新。
 
@@ -5531,6 +5542,14 @@ Apple Silicon 的空闲签名套接字模拟对照各三轮，改前和改后的
 - `run` 单次探测上限 8 秒，连续两次失败才调用 `recover`。第一次失败后最多隔 1 秒就做确认探测（不超过剩余时限的四分之一），所以 `--max-offline` 很短时也来得及恢复；之后的重试仍隔 3 秒。断网兜底到期时先探测，失败后隔 3 秒再试一次，两次都失败才恢复网络。
 
 验证级别：Rust 单元测试覆盖探测参数（只取响应头、不因状态码失败）、单次慢探测不触发恢复、连续失败后恢复与恢复失败重试。真机上，同一网络里取响应头约 0.5 秒，旧探测下载整页超过 8 秒。修复后在维护者的 Mac 上重跑核对，结果写在本节末尾。
+
+### 89.8 诊断文件替换、严格配置导入和直连规则读回（2026-12-05）
+
+- `diag export` 可替换当前用户拥有的普通文件。先写完并同步同目录的 0600 临时文件，再通过重命名替换目标。符号链接、其他类型和不属于当前用户的文件返回失败。写入失败保留旧文件。涉及用户选择的同一路径，重复导出会替换上一份诊断。
+- `config import` 在写入设置前检查分享 TOML 和旧出口保护备份里的字段。发现未知字段时整份拒绝，并报告所在节和字段名。已知字段与未知字段混在一起也拒绝。分享文件的节和表数组写法错误时返回失败。
+- `split status --json` 的 `direct_rules` 返回已保存的直连规则原文，按设置顺序平铺分组。输出可能包含内网域名和网段。文本分流状态、普通状态订阅和诊断包继续用脱敏数据。
+
+验证入口为 Rust 分享配置单测、签名控制通道夹具和来宾 DIAG-07、CFG-06、ADD-01。
 
 ## 九十、诊断包导出脱敏状态
 
@@ -5692,3 +5711,7 @@ DoH 超时的情况，界面里每条线路的 DNS 都有备用和回落设置�
 2. **§94.7 的恢复刷新没有区分查询类型、线路和错误码。** 原实现只用 `answer.is_some()` 判定成败：上游 `SERVFAIL`/`REFUSED` 被误记为成功；本地直接生成的 `AAAA` 空答或代理合成地址从不走外网，却会清掉失败标记并占掉 30 秒冷却窗口；后台反向 `PTR` 查询无应答又反复置位，导致诊断记录每 30 秒触发一次「DNS 恢复」刷新。修正后：`RecoveryFlush` 只统计当前代次内真正发起上游解析的 `A` 记录查询，按物理直连、隧道（含隧道与出口保护自定义 DNS）、代理 DNS 三条线路分别记录失败位，只把 `NOERROR` / `NXDOMAIN` 记为成功、`None` / `SERVFAIL` / `REFUSED` 记为失败，并维持 30 秒最小刷新间隔。结构体仍为固定字节，不增加常驻内存或计时器。
 
 验证级别：Rust 单元测试覆盖自定义 DNS 失败与跨代次均返回 `None`、不产生过期提示、上游 `SERVFAIL` 记为失败、后台 `PTR` 超时和本地 `AAAA` 空答与直连成功均不干扰隧道恢复刷新。真机闪断重连和诊断包刷新频率需实测，见 L66。
+
+### 94.13 后台服务断开时撤销旧的运行状态
+
+EGR-12 的来宾在后台服务被替换时一度持续报告出口保护正在运行。控制连接的中断与失效现在立即撤销只开代理的运行确认，淘汰旧服务的代理状态回执。自建隧道的出口保护状态也要求后台服务可用。已有重启恢复流程向新服务重发设置和规则，新服务确认后，面板和命令行恢复运行状态。该变化由现有连接事件触发，复测入口为签名来宾 EGR-12。

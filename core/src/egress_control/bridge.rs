@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(crate) const PROXY_PROBE_TIMEOUT_MS: u64 = 4_000;
+// Leave time to deliver the reset within the four-second client expectation.
+pub(crate) const PROXY_PROBE_TIMEOUT_MS: u64 = 3_500;
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_millis(PROXY_PROBE_TIMEOUT_MS);
 
 #[cfg(target_os = "macos")]

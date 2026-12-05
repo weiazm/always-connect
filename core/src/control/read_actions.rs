@@ -69,7 +69,13 @@ pub const ACTIONS: &[Action] = &[
     Action::read(
         "split.status",
         &["split", "status"],
-        &[],
+        &[Arg {
+            name: "include_direct_rules",
+            kind: "bool",
+            required: false,
+            flag: Some("--json"),
+            values: &[],
+        }],
         "split-direct",
         "查看分流状态",
     ),

@@ -298,8 +298,11 @@ struct ListRulesTest {
               && !aroundSettings.effectiveAllowNetworks.contains("198.51.100.9/32")
               && !aroundSettings.effectiveAllowNetworks.contains(where: { $0.hasPrefix("127.") }))
         check("the split-off rule text carries the proxy servers before the proxies",
-              aroundSettings.proxyRuleText.hasPrefix("full:hy.example.net\nfull:proxy.example.org\nproxy:0 hysteria2 ")
-              && aroundSettings.directRuleText.contains("full:proxy.example.org"))
+              aroundSettings.proxyRuleText.hasPrefix(
+                  "full:hy.example.net\nfull:proxy.example.org\n"
+                  + "directserver:hy.example.net\ndirectserver:proxy.example.org\nproxy:0 hysteria2 "
+              )
+              && aroundSettings.directRuleText.contains("directserver:proxy.example.org"))
         check("a saved proxy server counts as going around Cisco when edited",
               !ProxyLink.serverStillThroughCisco(host: "203.0.113.10", settings: aroundSettings)
               && !ProxyLink.serverStillThroughCisco(host: "Proxy.Example.org", settings: aroundSettings))

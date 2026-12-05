@@ -152,8 +152,7 @@ extension AppSettings {
             return [direct, tunnel, proxyRuleText].filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let excluded = GeoData.expand(directExceptions, networks: true).split(separator: "\n")
-        let servers = proxyServerDirectRules.map { "directserver:" + $0.dropFirst("full:".count) }
-        return ([direct, tunnel] + excluded.map { "except:\($0)" } + servers + proxyLines)
+        return ([direct, tunnel] + excluded.map { "except:\($0)" } + proxyServerDNSLines + proxyLines)
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }

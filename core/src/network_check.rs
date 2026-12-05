@@ -26,6 +26,8 @@ pub struct Expected {
 #[derive(Serialize)]
 pub struct Item {
     pub id: &'static str,
+    #[serde(rename = "proxyIndex", skip_serializing_if = "Option::is_none")]
+    pub proxy_index: Option<usize>,
     pub item: String,
     pub passed: bool,
     pub informational: bool,
@@ -35,7 +37,7 @@ pub struct Item {
 
 impl Item {
     pub(crate) fn new(id: &'static str, name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Self { id, item: name.into(), passed, informational: false, warning: false, detail: detail.into() }
+        Self { id, proxy_index: None, item: name.into(), passed, informational: false, warning: false, detail: detail.into() }
     }
 
     pub(crate) fn info(mut self) -> Self {
@@ -657,13 +659,15 @@ pub(crate) fn proxy_health(routing: Option<&crate::split_proxy::Routing>, active
         let sample = health.as_array().into_iter().flatten().find(|row| row["proxy"].as_u64() == Some(*index as u64));
         let name = format!("分流代理 {}", index + 1);
         let result = sample.map(|row| (row["okAt"].as_f64(), row["failedAt"].as_f64()));
-        match result {
+        let mut item = match result {
             Some((Some(ok), Some(fail))) if fail >= ok => Item::new("proxy.health", &name, false, "近期部分连接失败").warn(),
             Some((Some(_), _)) => Item::new("proxy.health", &name, true, "最近一次连接成功"),
             Some((None, Some(_))) => Item::new("proxy.health", &name, false, "近期记录到失败"),
             _ if routing.is_none() => Item::new("proxy.health", &name, false, "分流代理未就绪"),
             _ => Item::new("proxy.health", &name, false, "近期尚无连接记录").info(),
-        }
+        };
+        item.proxy_index = Some(index + 1);
+        item
     }).collect()
 }
 
@@ -807,6 +811,24 @@ fn read_bounded(path: &str, args: &[String], limit: Duration, cap: usize) -> Out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_health_identifies_actual_routes_by_index() {
+        let routing = crate::split_proxy::Routing::new(crate::split_proxy::Table::default());
+        routing.record(0, None);
+        routing.record(2, Some("private endpoint detail"));
+        let rows = proxy_health(Some(&routing), &[0, 2, 3]);
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[0]["proxyIndex"], 1);
+        assert_eq!(json[0]["passed"], true);
+        assert_eq!(json[1]["proxyIndex"], 3);
+        assert_eq!(json[1]["passed"], false);
+        assert_eq!(json[1]["informational"], false);
+        assert_eq!(json[2]["proxyIndex"], 4);
+        assert_eq!(json[2]["informational"], true);
+        assert!(!json.to_string().contains("private endpoint detail"));
+        assert!(serde_json::to_value(proxy_health(None, &[])).unwrap()[0].get("proxyIndex").is_none());
+    }
 
     #[test]
     fn command_reader_captures_output_before_reaping_and_checks_exit_status() {
