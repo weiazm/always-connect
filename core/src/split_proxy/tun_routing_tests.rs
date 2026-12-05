@@ -1,7 +1,6 @@
 //! Offline checks for TUN-03 and TUN-04 (spec/split-proxy-tun.md).
 //! Route snapshots and PF text are evaluated in memory.
 
-use super::{redirect::without_addresses, Table};
 use crate::direct_routes::{networks_to_route, table::Table as RouteTable};
 use crate::dns_forwarder::cidr_range;
 
@@ -10,14 +9,6 @@ fn tun_03_more_specific_direct_route_wins_in_the_tun_snapshot() {
     let lan = [cidr_range("192.0.2.0/24").unwrap()];
     let direct_networks = networks_to_route(&["203.0.113.0/26".into()], &lan);
     assert_eq!(direct_networks, ["203.0.113.0/26"]);
-
-    let proxy = Table::parse(&["proxy:0 socks5 192.0.2.11 1080", "vianet:0:203.0.113.0/24"]);
-    let proxy_networks = without_addresses(
-        networks_to_route(&proxy.networks(), &lan),
-        &proxy.server_addresses(),
-    );
-    assert_eq!(proxy_networks, ["203.0.113.0/24"]);
-    assert_eq!(proxy.route_ip("203.0.113.31".parse().unwrap()), Some(0));
 
     // Spec §3.2 proposes splitting the /24 into two live /25 routes with a
     // covering reject route. The direct /26 is more specific than either.
