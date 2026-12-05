@@ -95,7 +95,7 @@ diagnostics_bundle = "proxy"
 share = "proxy"
 uninstall = "停止受管代理，清除代理和 DNS 接管状态及本项目的钥匙串项"
 cli = ["split.proxy.set"]
-tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py"]
+tests = ["scripts/proxy-redirect-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb"]
 mac_proof = "L18"
 
 [[feature]]
@@ -110,7 +110,7 @@ diagnostics_bundle = "egress"
 share = "egress.rule"
 uninstall = "停止出口检查，清除设置和拦截记录"
 cli = ["egress.recheck", "egress.rule.set", "egress.set", "egress.status"]
-tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs"]
+tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs", "scripts/vm-tests/cases_smoke.rb", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_lifecycle.rb"]
 mac_proof = "L31"
 
 [[feature]]
@@ -380,7 +380,7 @@ diagnostics_bundle = "none: 诊断包描述导出当时的运行状态，不记�
 share = "file / general / cisco / split.direct / proxy / egress.rule / tunnel_dns"
 uninstall = "随设置清理导入的数据，手动导出的文件由使用者管理"
 cli = ["config.export", "config.get", "config.import", "config.set"]
-tests = ["scripts/config-share-test.sh"]
+tests = ["scripts/config-share-test.sh", "scripts/vm-tests/cases_cli.rb"]
 mac_proof = "L36"
 
 [[feature]]
@@ -508,7 +508,7 @@ server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server / tunnel_d
 [[feature]]
 id = "cli-control"
 title = "命令行操作入口"
-design = ["89", "89.1", "89.3", "89.4", "89.5", "94.9"]
+design = ["89", "89.1", "89.3", "89.4", "89.5", "94.9", "94.12"]
 settings = "none: 默认开启，不设开关（维护者 2026-12-03 选定）"
 panel = "none: 命令行的改动经同一套动作直接反映在面板上，不另加提示"
 panel_status = "none: 命令行改动经同一套动作反映在各功能自己的状态上"

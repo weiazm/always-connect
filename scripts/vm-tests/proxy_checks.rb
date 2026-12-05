@@ -47,7 +47,7 @@ def proxy_checkup
   cli_json('checkup').dig('result', 'items').to_h { |item| [item.fetch('id'), item] }
 end
 
-def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil)
+def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil, kind: 'socks5')
   log = File.join(scratch, 'fixture.log')
   child = Process.spawn(RUBY, File.join(__dir__, 'fixtures.rb'), scratch, out: log, err: log)
   settings = File.join(scratch, 'proxy-fixture-snapshot.json')
@@ -64,8 +64,9 @@ def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil)
     ports = JSON.parse(File.read(ready))
     cli('config', 'export', settings, '--snapshot')
     snapshot = JSON.parse(File.read(settings))
-    route = { id: SecureRandom.uuid, name: PROXY_NAME, kind: 'socks5', host: '127.0.0.1',
-              port: ports.fetch('proxy'), sites: sites, enabled: true }
+    port = ports.fetch(kind == 'http' ? 'http_proxy' : 'proxy')
+    route = { id: SecureRandom.uuid, name: PROXY_NAME, kind: kind, host: '127.0.0.1',
+              port: port, sites: sites, enabled: true }
     if hysteria_port
       cert = OpenSSL::X509::Certificate.new(File.read(File.join(scratch, 'fixture-cert.pem')))
       route.merge!(kind: 'hysteria2', port: hysteria_port, sni: PROXY_HOST,
@@ -337,21 +338,6 @@ def check_proxy_toggle(scratch)
   end
 end
 
-def check_proxy_startup(scratch, control)
-  with_proxy_fixture(scratch) do
-    cli('split', 'proxy', 'on')
-    wait_until(25, 'The conflicting DNS socket was not released') do
-      File.file?(File.join(control, 'startup-dns-released'))
-    end
-    check(!proxy_running?, 'Only-proxy mode started with an occupied DNS port')
-    cli('split', 'proxy', 'off')
-    cli('split', 'proxy', 'on')
-    wait_until(12, 'Only-proxy mode did not recover when the DNS port was released') { proxy_running? }
-    body, _, status = proxy_curl(scratch)
-    check(status.success? && body.strip == PROXY_ORIGIN, 'HTTPS did not recover after proxy startup')
-  end
-end
-
 def check_egress_switch(scratch)
   with_proxy_fixture(scratch, sites: [PROXY_RULE, 'full:example.com']) do
     cli('split', 'proxy', 'on')
@@ -419,67 +405,5 @@ def check_authorized_recovery(scratch, control)
     check(!denied.success?, 'The resumed rule allowed a request without verified egress')
   ensure
     cli('config', 'set', 'egress.rule', '[]')
-  end
-end
-
-def check_hysteria_recovery(scratch)
-  port = UDPSocket.open do |endpoint|
-    endpoint.bind('127.0.0.1', 0)
-    endpoint.addr[1]
-  end
-  with_proxy_fixture(scratch, sites: ["full:#{HYSTERIA_TARGET}"], hysteria_port: port) do |fixture|
-    cli('run', '--timeout', '100', '--max-offline', '25', '--',
-        RUBY, File.join(__dir__, 'guest.rb'), 'hysteria-path', scratch, port.to_s,
-        fixture.fetch('tls').to_s, fixture.fetch('dns').to_s)
-  end
-end
-
-def check_hysteria_path(scratch, port, origin_port, dns_port)
-  request = lambda do |address|
-    proxy_curl(scratch, '--resolve', "#{HYSTERIA_TARGET}:#{origin_port}:#{address}",
-               host: HYSTERIA_TARGET, port: origin_port)
-  end
-  body, _, status = request.call('127.0.0.1')
-  check(status.success? && body.strip == PROXY_ORIGIN, 'The local Hysteria2 HTTPS origin is unavailable')
-  cli('split', 'proxy', 'on')
-  wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
-  synthetic = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-  check(!request.call(synthetic).last.success?, 'Traffic passed while the Hysteria2 server was absent')
-
-  certificate = File.expand_path('../../fixture-cert.pem', __dir__)
-  key_path = File.expand_path('../../fixture-key.pem', __dir__)
-  config = File.join(scratch, 'hysteria.json')
-  File.write(config, JSON.generate(listen: "127.0.0.1:#{port}",
-                                  tls: { cert: certificate, key: key_path },
-                                  auth: { type: 'password', password: 'vm-fixture-auth' },
-                                  resolver: { type: 'udp', udp: { addr: "127.0.0.1:#{dns_port}", timeout: '2s' } }))
-  log = File.join(scratch, 'hysteria.log')
-  binary = File.join(APP, 'Contents/Resources/hysteria/bin/hysteria')
-  server = Process.spawn(binary, 'server', '-c', config, '--disable-update-check', '--log-format', 'json',
-                         out: log, err: log)
-  wait_until(8, 'The local Hysteria2 server did not start') { File.read(log).include?('server up and running') }
-  cli('split', 'proxy', 'off')
-  wait_until(10, 'Only-proxy mode did not turn off') { !proxy_running? }
-  cli('split', 'proxy', 'on')
-  wait_until(12, 'Only-proxy mode did not turn on') { proxy_running? }
-  after = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-  wait_until(24, 'HTTPS through the local Hysteria2 server did not recover') do
-    body, _, status = request.call(after)
-    status.success? && body.strip == PROXY_ORIGIN
-  end
-  check(File.read(log).include?('client connected'), 'The Hysteria2 server recorded no client')
-ensure
-  begin
-    cli('split', 'proxy', 'off')
-    wait_until(10, 'Only-proxy mode did not stop') { !proxy_running? }
-  ensure
-    if server
-      begin
-        Process.kill('TERM', server)
-      rescue Errno::ESRCH
-        # The process already exited.
-      end
-      Process.wait(server)
-    end
   end
 end

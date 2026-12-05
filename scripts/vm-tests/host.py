@@ -4,8 +4,8 @@
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, suppress
+from functools import lru_cache
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -17,11 +17,19 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 
+sys.dont_write_bytecode = True
+
+import batch
 from console import Console, endpoint
+import lifecycle_cases
+import protection_cases
+import cli_extra_cases
+import sharing_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -35,8 +43,11 @@ FALLBACK_JOB = "system/com.alwaysconnect.app.network-fallback"
 FALLBACK_FILE = "/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json"
 PROTECTION_ANCHOR = "com.apple/300.AlwaysConnect"
 DNS_JOB = "com.alwaysconnect.vm-tests.dns"
+DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06")
+GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -75,6 +86,7 @@ class Guest:
         self.name = name
         self.console_log = console_log
         self.address = None
+        self.dns_fixture = None
         candidate = (WORK / "current-candidate").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
             raise RuntimeError("Stage a valid guest candidate first")
@@ -84,8 +96,11 @@ class Guest:
 
     def connect(self):
         def ready():
-            result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
-                                    env=os.environ | {"TART_HOME": str(WORK / "store")})
+            try:
+                result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
+                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
+            except subprocess.TimeoutExpired:
+                return False
             if result.returncode != 0:
                 return False
             address = ipaddress.IPv4Address(result.stdout.strip())
@@ -137,8 +152,11 @@ class Guest:
 
         def ready():
             nonlocal submitted
-            console_user = self.call("/usr/bin/stat", "-f", "%Su", "/dev/console",
-                                     timeout=9, capture_output=True).stdout.strip()
+            try:
+                console_user = self.call("/usr/bin/stat", "-f", "%Su", "/dev/console",
+                                         timeout=9, capture_output=True).stdout.strip()
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                return False
             if console_user == "vmtest":
                 return True
             if submitted:
@@ -243,27 +261,49 @@ class Guest:
             screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
             return True
 
+    def approve_local_network_prompt(self):
+        connection, secret = self.console()
+        with connection:
+            screen = Console(connection, secret)
+            rows = screen.text(str(OCR))
+            text = " ".join(row["text"] for row in rows).casefold()
+            if "alwaysconnect" not in text or not ("devices on local networks" in text or "本地网络" in text):
+                return False
+            deny = next((row for row in rows
+                         if row["text"].strip().replace("’", "'") in {"Don't Allow", "不允许"}), None)
+            allow = next((row for row in rows if deny and row["text"].strip() in {"Allow", "允许"}
+                          and abs(row["y"] - deny["y"]) < 0.04 and abs(row["x"] - deny["x"]) < 0.35), None)
+            if allow is None:
+                return False
+            screen.click(round(allow["x"] * screen.width), round(allow["y"] * screen.height))
+            return True
 
-def stage_inputs():
-    sha = source_sha()
-    paths = ("Sources", "core", "scripts", "project.yml", "install.sh", "third_party",
-             "LICENSE", "THIRD_PARTY_NOTICES.md", "RESPONSIBLE-USE.md")
-    status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
-                     cwd=REPO, capture_output=True).stdout
-    if status:
-        raise RuntimeError("Commit the App sources and test scripts before staging a signed candidate")
-    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
-    command(REPO / "scripts/build-local.sh", cwd=REPO)
-    if source_sha() != sha:
-        raise RuntimeError("HEAD changed while building the candidate")
-    candidate = f"{sha}-{uuid.uuid4().hex[:10]}"
-    inputs = WORK / "input" / candidate
-    scripts = inputs / "scripts"
-    (scripts / "vm-tests").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
-    for name in ("guest.rb", "guard.rb", "fixtures.rb", "proxy_checks.rb"):
-        shutil.copy2(REPO / "scripts/vm-tests" / name, scripts / "vm-tests" / name)
-    app = REPO / ".local-build/AlwaysConnect.app"
+
+APP_BUILD_PATHS = ("Sources", "core", "scripts", "project.yml", "install.sh", "third_party", "LICENSE",
+                   "THIRD_PARTY_NOTICES.md", "RESPONSIBLE-USE.md")
+
+
+def reusable_app_archive(sha):
+    pointer = WORK / "current-candidate"
+    if not pointer.is_file():
+        return None
+    candidate = pointer.read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
+        return None
+    previous = WORK / "input" / candidate
+    old_sha = candidate.split("-", 1)[0]
+    clean = subprocess.run(("git", "diff", "--quiet", old_sha, sha, "--", *APP_BUILD_PATHS,
+                            ":(exclude)scripts/vm-tests"), cwd=REPO, capture_output=True)
+    archive = previous / "AlwaysConnect.zip"
+    digest = previous / "AlwaysConnect.sha256"
+    if clean.returncode or not archive.is_file() or not digest.is_file():
+        return None
+    with archive.open("rb") as stream:
+        expected = f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  AlwaysConnect.zip"
+    return archive if digest.read_text().strip() == expected else None
+
+
+def verify_staged_app(app):
     command("/usr/bin/codesign", "--verify", "--strict", "--deep", app)
     for component in (
         "Contents/MacOS/AlwaysConnect",
@@ -275,15 +315,50 @@ def stage_inputs():
         path = app / component
         if not path.is_file() or not os.access(path, os.X_OK):
             raise RuntimeError(f"The candidate is missing {component}")
-    archive = inputs / "AlwaysConnect.zip"
-    command("/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive)
-    with archive.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
     with tempfile.TemporaryDirectory(prefix="alwaysconnect-cert-") as directory:
         prefix = Path(directory) / "signer"
         command("/usr/bin/codesign", "-d", f"--extract-certificates={prefix}", app, capture_output=True)
         pin = hashlib.sha1(Path(f"{prefix}0").read_bytes()).hexdigest()
+    metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    return pin, metadata["CFBundleShortVersionString"]
+
+
+def stage_inputs(reuse_app=False):
+    sha = source_sha()
+    paths = (*APP_BUILD_PATHS, "spec/vm-tests", "docs/cli-actions.txt")
+    status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
+                     cwd=REPO, capture_output=True).stdout
+    if status:
+        raise RuntimeError("Commit the App sources and test scripts before staging a signed candidate")
+    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
+    cached = reusable_app_archive(sha) if reuse_app else None
+    if cached is None:
+        command(REPO / "scripts/build-local.sh", cwd=REPO)
+    if source_sha() != sha:
+        raise RuntimeError("HEAD changed while building the candidate")
+    candidate = f"{sha}-{uuid.uuid4().hex[:10]}"
+    inputs = WORK / "input" / candidate
+    scripts = inputs / "scripts"
+    (scripts / "vm-tests").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
+    for script in sorted((REPO / "scripts/vm-tests").glob("*.rb")):
+        shutil.copy2(script, scripts / "vm-tests" / script.name)
+    (inputs / "docs").mkdir()
+    shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
+    archive = inputs / "AlwaysConnect.zip"
+    if cached is None:
+        app = REPO / ".local-build/AlwaysConnect.app"
+        pin, version = verify_staged_app(app)
+        command("/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive)
+    else:
+        shutil.copy2(cached, archive)
+        with tempfile.TemporaryDirectory(prefix="alwaysconnect-archive-") as directory:
+            command("/usr/bin/ditto", "-x", "-k", archive, directory)
+            pin, version = verify_staged_app(Path(directory) / "AlwaysConnect.app")
+        print("Reused the verified signed App from unchanged build inputs", flush=True)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
     system_check = inputs / "system-check"
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "Sources/Shared/RootBootstrap.swift",
             REPO / "scripts/vm-tests/system-check.swift", "-o", system_check)
@@ -291,6 +366,8 @@ def stage_inputs():
             system_check, capture_output=True)
     source = command(system_check, "uninstall-script", pin, capture_output=True).stdout
     (inputs / "uninstall-script").write_text(source)
+    dry_run = command(system_check, "uninstall-script", pin, "--dry-run", capture_output=True).stdout
+    (inputs / "uninstall-dry-run").write_text(dry_run)
     tls_config = inputs / "fixture-tls.cnf"
     tls_config.write_text(
         "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
@@ -304,7 +381,12 @@ def stage_inputs():
     command("/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
             "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",
             "-out", inputs / "fixture-cert.pem", capture_output=True)
+    (inputs / "app-version").write_text(version + "\n")
     (inputs / "source-sha").write_text(sha + "\n")
+    final_status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
+                           cwd=REPO, capture_output=True).stdout
+    if final_status or source_sha() != sha:
+        raise RuntimeError("The checked-in App or test files changed during staging")
     (WORK / "current-candidate").write_text(candidate + "\n")
 
 
@@ -365,6 +447,8 @@ def install(guest):
             if error.stderr:
                 last_stage = error.stderr.strip().splitlines()[0][:180]
             return False
+        except subprocess.TimeoutExpired:
+            return False
 
     try:
         version = await_condition(75, "The installed service did not become ready", verified)
@@ -377,16 +461,18 @@ def install(guest):
         idle_since = None
         version = await_condition(25, "The service stayed unavailable after reopening the guest App", verified)
     print(f"Verified guest App and service {version}")
+    return version
 
 
-def launch_detached(guest, action, report):
+def launch_detached(guest, action, report, *args, graphical=False):
     # SSH may break in a network-changing case. Keep the runner in the guest
     # and collect its report from a separate, shared directory.
-    remote_log = f"{OUTPUT}/guest.log"
-    argv = shlex.join((*guest.runner, action, f"{OUTPUT}/{report}"))
-    marker = shlex.quote(f"{OUTPUT}/exit-code")
-    temporary_marker = shlex.quote(f"{OUTPUT}/exit-code.partial")
-    heartbeat = shlex.quote(f"{OUTPUT}/heartbeat")
+    directory = f"{OUTPUT}/{report.rsplit('/', 1)[0]}" if "/" in report else OUTPUT
+    remote_log = f"{directory}/guest.log"
+    argv = shlex.join((*guest.runner, action, f"{OUTPUT}/{report}", *args))
+    marker = shlex.quote(f"{directory}/exit-code")
+    temporary_marker = shlex.quote(f"{directory}/exit-code.partial")
+    heartbeat = shlex.quote(f"{directory}/heartbeat")
     runner = f"""
 while :; do /bin/date -u +%s > {heartbeat}; /bin/sleep 2; done &
 heartbeat_pid=$!
@@ -397,21 +483,22 @@ wait "$heartbeat_pid" 2>/dev/null || true
 printf '%s\\n' "$exit_code" > {temporary_marker} && /bin/mv {temporary_marker} {marker}
 """
     launch = f"/usr/bin/nohup /bin/sh -c {shlex.quote(runner)} > {shlex.quote(remote_log)} 2>&1 </dev/null &"
-    command(*guest.ssh_args("/bin/sh", "-c", launch), timeout=10)
+    if graphical:
+        guest.graphical_call("/bin/sh", "-c", launch)
+    else:
+        guest.call("/bin/sh", "-c", launch, timeout=10)
 
 
 @contextmanager
-def launch_dns_peer(guest, label, address, baseline):
+def guest_socket_job(guest, label, argv, sockets):
     private_dir = guest.root("/usr/bin/mktemp", "-d", "/var/root/alwaysconnect-vm.XXXXXXXX").stdout.strip()
     if not re.fullmatch(r"/var/root/alwaysconnect-vm\.[A-Za-z0-9]{8}", private_dir):
         raise RuntimeError("Expected a private directory for the guest launchd job")
-    plist = f"{private_dir}/dns.plist"
+    plist = f"{private_dir}/socket.plist"
     job = {
         "Label": label, "UserName": "vmtest", "GroupName": "staff",
-        "ProgramArguments": ["/usr/bin/ruby", f"{guest.inputs}/scripts/vm-tests/fixtures.rb", "system-dns",
-                             json.dumps(baseline)],
-        "Sockets": {"TestDNS": {"SockType": "dgram", "SockFamily": "IPv4", "SockNodeName": address,
-                                 "SockServiceName": "53"}},
+        "ProgramArguments": ["/usr/bin/ruby", f"{guest.inputs}/scripts/vm-tests/fixtures.rb", *argv],
+        "Sockets": sockets,
     }
     content = base64.b64encode(plistlib.dumps(job)).decode("ascii")
     guest.root("/bin/sh", "-c", 'umask 077; printf %s "$1" | /usr/bin/base64 -D > "$2"', "sh", content, plist)
@@ -426,32 +513,81 @@ def launch_dns_peer(guest, label, address, baseline):
         guest.root("/bin/rmdir", private_dir)
 
 
+def guest_socket(address, port, kind):
+    return {"SockType": kind, "SockFamily": "IPv4", "SockNodeName": address, "SockServiceName": str(port)}
+
+
+def launch_dns_peer(guest, label, address, baseline, control_dir=None):
+    args = ("system-dns", json.dumps(baseline))
+    sockets = {"TestDNS": guest_socket(address, 53, "dgram")}
+    if control_dir:
+        args += (control_dir,)
+        sockets["TestDNSTCP"] = guest_socket(address, 53, "stream")
+    return guest_socket_job(guest, label, args, sockets)
+
+
 @contextmanager
-def test_dns(guest, *, product_probe=False):
+def direct_origin(guest, case_id):
+    guest.root("/sbin/ifconfig", "lo0", "alias", DIRECT_ORIGIN_IP, "netmask", "255.255.255.255")
+    try:
+        args = ("direct-origin",)
+        if case_id == "EGR-04":
+            args += (f"{OUTPUT}/{case_id}",)
+        if case_id == "EGR-22":
+            args += (f"{OUTPUT}/{case_id}/direct-connections",)
+        with guest_socket_job(guest, "com.alwaysconnect.vm-tests.direct-origin", args,
+                              {"VMDirectOrigin": guest_socket(DIRECT_ORIGIN_IP, 443, "stream")}):
+            yield
+    finally:
+        guest.root("/sbin/ifconfig", "lo0", "-alias", DIRECT_ORIGIN_IP)
+
+
+@lru_cache(maxsize=2)
+def public_probe_addresses(name):
+    try:
+        return tuple(dict.fromkeys(entry[4][0] for entry in socket.getaddrinfo(
+            name, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)))
+    except socket.gaierror as error:
+        raise GuestNetworkUnavailable(f"The public preflight hostname {name} did not resolve") from error
+
+
+def probe_guest_https(guest, name, *, use_system_dns=False):
+    arguments = ("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
+                 "--head", "--max-time", "9", "--output", "/dev/null")
+    url = f"https://{name}/"
+    if use_system_dns:
+        try:
+            guest.call(*arguments, url, timeout=12)
+            return None
+        except subprocess.SubprocessError:
+            pass
+    errors = []
+    for address in public_probe_addresses(name):
+        try:
+            guest.call(*arguments, "--resolve", f"{name}:443:{address}", url, timeout=12)
+            return address
+        except subprocess.CalledProcessError as error:
+            errors.append(f"exit {error.returncode}")
+        except subprocess.TimeoutExpired:
+            errors.append("timeout")
+    raise GuestNetworkUnavailable(f"Guest HTTPS preflight for {name} failed ({', '.join(errors) or 'no IPv4 addresses'})")
+
+
+@contextmanager
+def test_dns(guest, *, product_probe=False, control_dir=None):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
-    address = str(ipaddress.IPv4Address(guest.call(
-        "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
     hosts = [GUEST_PROBE_HOST]
     if product_probe:
         hosts.append(FALLBACK_PROBE_HOST)
-    baseline = {}
-    for host in hosts:
-        try:
-            candidates = dict.fromkeys(entry[4][0] for entry in socket.getaddrinfo(
-                host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM))
-        except socket.gaierror as error:
-            raise GuestNetworkUnavailable(f"The guest preflight hostname {host} did not resolve") from error
-        for candidate in candidates:
-            try:
-                guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail",
-                           "--max-time", "9", "--output", "/dev/null", "--resolve", f"{host}:443:{candidate}",
-                           f"https://{host}/", timeout=12)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                continue
-            baseline[host] = candidate
-            break
-        if host not in baseline:
-            raise GuestNetworkUnavailable(f"The guest cannot reach {host} via its NAT network")
+    if guest.dns_fixture:
+        baseline, active_control_dir = guest.dns_fixture
+        if not all(name in baseline for name in hosts) or (control_dir and control_dir != active_control_dir):
+            raise RuntimeError("The active guest DNS fixture does not cover the nested case")
+        yield baseline
+        return
+    address = str(ipaddress.IPv4Address(guest.call(
+        "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
+    baseline = {name: probe_guest_https(guest, name) for name in hosts}
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
     service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
     if service is None:
@@ -459,7 +595,7 @@ def test_dns(guest, *, product_probe=False):
     service = service[1]
     original = guest.root("/usr/sbin/networksetup", "-getdnsservers", service).stdout.split()
     original = [item for item in original if re.fullmatch(r"[0-9a-fA-F:.]+", item) and ("." in item or ":" in item)]
-    with launch_dns_peer(guest, DNS_JOB, address, baseline):
+    with launch_dns_peer(guest, DNS_JOB, address, baseline, control_dir):
         answer = guest.call("/usr/bin/dig", "+time=3", "+tries=2", "+short", f"@{address}",
                             "example.com", "A", capture_output=True, timeout=10).stdout.strip()
         if answer != "203.0.113.32":
@@ -475,8 +611,10 @@ def test_dns(guest, *, product_probe=False):
                     return False
 
             await_condition(20, "The guest system resolver did not adopt the test DNS peer", resolver_ready)
+            guest.dns_fixture = (baseline, control_dir)
             yield baseline
         finally:
+            guest.dns_fixture = None
             guest.root("/usr/sbin/networksetup", "-setdnsservers", service, *(original or ["Empty"]))
 
 
@@ -559,59 +697,153 @@ def smoke_with_dns(guest, output):
         raise RuntimeError("The guest smoke suite failed")
 
 
+@contextmanager
+def hysteria_vault(guest, *, include_rejections=False):
+    guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
+               "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
+    # Match HYSTERIA_TEST_ROUTE and the fixture server's synthetic password.
+    vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
+    if include_rejections:
+        # Match the separate wrong-password and wrong-pin routes in HY-03.
+        vault["proxy@proxy-358FC6D3-EA44-4465-97AA-B67FD65D7DFB"] = uuid.uuid4().hex
+        vault["proxy@proxy-4EE62777-A9F6-4E29-A893-D19EE7EB3333"] = "vm-fixture-auth"
+    item = ("-s", "com.alwaysconnect.app", "-a", "vault")
+    # Omit -U so a clone with an existing vault fails setup without replacing it.
+    guest.graphical_call("/usr/bin/security", "add-generic-password", *item, "-w", json.dumps(vault),
+                         "-T", batch.APP_EXECUTABLE)
+    try:
+        yield
+    finally:
+        guest.graphical_call("/usr/bin/security", "delete-generic-password", *item)
+
+
+def wait_for_guest_case(guest, case_id, done):
+    approved = False
+    next_approval = 0.0
+    needs_vault = case_id in HYSTERIA_VAULT_CASES or case_id == "PRX-07"
+
+    def completed():
+        nonlocal approved, next_approval
+        if done.is_file():
+            return True
+        if needs_vault and not approved and time.monotonic() >= next_approval:
+            approved = guest.approve_fixture_vault()
+            next_approval = time.monotonic() + 2
+        return False
+
+    await_condition(540, f"{case_id} did not return a detached result", completed)
+
+
 def hysteria_recovery(guest, output):
-    with test_dns(guest):
-        guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
-                   "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
-        vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
-        guest.graphical_call("/usr/bin/security", "add-generic-password", "-U", "-s", "com.alwaysconnect.app",
-                             "-a", "vault", "-w", json.dumps(vault),
-                             "-T", "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect")
-        launch_detached(guest, "hysteria-recovery", "hysteria.json")
-        done = output / "exit-code"
-        approved = False
-
-        def completed():
-            nonlocal approved
-            if done.is_file():
-                return True
-            if not approved:
-                approved = guest.approve_fixture_vault()
-            return False
-
-        await_condition(165, "The Hysteria2 recovery test did not complete", completed)
-        if done.read_text().strip() != "0":
-            log = guest.root("/usr/bin/tail", "-n", "100", "/Library/Logs/AlwaysConnect/helper.log").stdout
-            (output / "hysteria-service.log").write_text(log)
-            raise RuntimeError(f"Hysteria2 did not recover. See {output / 'guest.log'}")
-    result = json.loads((output / "hysteria.json").read_text())
+    with test_dns(guest), hysteria_vault(guest):
+        result = run_case(guest, output, "HY-02")
     result.update(sha=source_sha(), unprivileged_client_executable=True)
-    (output / "hysteria.json").write_text(json.dumps(result, indent=2) + "\n")
+    if result["status"] == "pass":
+        result.update(no_peer_blocked=True, connected_via_fixture=True, https_recovered=True)
+    batch.write_report(output / "hysteria.json", result)
     print(json.dumps(result, indent=2))
+    if result["status"] != "pass":
+        raise RuntimeError(f"HY-02 {result['status']}. See {output / 'hysteria.json'}")
+
+
+def hysteria_outage_reason(log, start, end):
+    pattern = re.compile(
+        r"(?:hysteria2\[0\]: |split proxy: 经代理打开 vm-hysteria\.example 失败：)"
+        r"(UDP 出不去|服务器没回应)(?: \([^\r\n]*\))?"
+    )
+    for line in reversed(log.splitlines()):
+        at, _, message = line.partition(" ")
+        if start <= at <= end and (match := pattern.fullmatch(message)):
+            return {"at": at, "reason": match[1]}
+    return None
+
+
+def record_hysteria_outage_reason(guest, evidence):
+    outage = evidence.get("observed", {}).get("outage", {})
+    if "ended_at" not in outage:
+        return
+    # The split status CLI only exposes mode flags. Keep a bounded, matched
+    # reason from the guest service log and discard the rest of the log.
+    try:
+        log = guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout
+    except subprocess.SubprocessError:
+        outage["reason_log_available"] = False
+        if evidence["status"] == "pass":
+            evidence.update(status="blocked", notes="Could not read the guest Hysteria2 outage reason log")
+        return
+    outage["reason_log_available"] = True
+    outage["reason"] = hysteria_outage_reason(log, outage["started_at"], outage["ended_at"])
+    if evidence["status"] == "pass" and outage["reason"] is None:
+        evidence.update(status="fail", notes="No Hysteria2 upstream failure reason was found in the captured outage log")
+
+
+PROXY_STARTUP_WARNING = "本机 DNS 端口 53 暂不可用"
+
+
+def proxy_startup_panel_reason(rows):
+    # Vision may put the port and reason on one line or two.
+    text = re.sub(r"\s+", "", "".join(row["text"] for row in rows))
+    return PROXY_STARTUP_WARNING if re.sub(r"\s+", "", PROXY_STARTUP_WARNING) in text else None
+
+
+def observe_proxy_startup_conflict(guest):
+    panel = lifecycle_cases._open_panel(guest)
+    try:
+        reason = await_condition(12, "The proxy panel did not report the occupied DNS port",
+                                 lambda: proxy_startup_panel_reason(panel()))
+        reply = guest.call(guest.cli, "--json", "split", "status", capture_output=True, timeout=8)
+        state = json.loads(reply.stdout).get("result", {})
+        if state.get("proxy") is not True or state.get("proxy_running") is not False:
+            raise RuntimeError("The requested only-proxy session was not stopped while the DNS port was occupied")
+        return {"proxy_requested": True, "proxy_running": False, "panel_reason": reason, "dns_fixture_answers": 1}
+    finally:
+        panel(click=True)
+
+
+def launch_proxy_startup(guest, case_dir, arguments):
+    ready = case_dir / "startup-dns-requested"
+    done = case_dir / "exit-code"
+
+    def confirms_conflict():
+        try:
+            reply = guest.call("/usr/bin/dig", "+time=1", "+tries=1", "+short", "@127.0.0.1", "vm-proxy.example", "A",
+                               capture_output=True, timeout=4)
+        except subprocess.SubprocessError:
+            return False
+        return reply.stdout.strip() == DIRECT_ORIGIN_IP
+
+    receipt = {}
+    with ExitStack() as conflict:
+        try:
+            conflict.enter_context(launch_dns_peer(guest, "com.alwaysconnect.vm-tests.conflict", "127.0.0.1", {}))
+            await_condition(10, "The conflicting guest DNS socket did not answer", confirms_conflict)
+        except (RuntimeError, subprocess.SubprocessError):
+            return "The synthetic peer did not establish the guest's loopback UDP/53 conflict"
+
+        launch_detached(guest, "case", "PRX-09/result.json", *arguments)
+        try:
+            await_condition(40, "The guest did not request only-proxy mode", lambda: ready.is_file() or done.is_file())
+            if not done.is_file():
+                receipt["occupied"] = observe_proxy_startup_conflict(guest)
+        except RuntimeError as error:
+            receipt["error"] = str(error)
+        except (ValueError, subprocess.SubprocessError):
+            receipt["error"] = "Could not observe the guest proxy startup status"
+
+    # Bootout has completed. The child only observes status and traffic from here.
+    if not done.is_file():
+        batch.write_report(case_dir / "startup-dns-released", receipt)
+    return None
 
 
 def proxy_startup(guest, output):
-    label = "com.alwaysconnect.vm-tests.conflict"
-    fault = "本机 DNS 端口 53 暂不可用"
-
-    def fault_count():
-        return guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout.count(fault)
-
-    before = fault_count()
-    with test_dns(guest) as baseline:
-        with launch_dns_peer(guest, label, "127.0.0.1", baseline):
-            launch_detached(guest, "proxy-startup", "proxy-startup.json")
-            await_condition(24, "The production service did not report the DNS port conflict",
-                            lambda: fault_count() > before)
-        (output / "startup-dns-released").touch()
-        done = output / "exit-code"
-        await_condition(100, "The only-proxy startup recovery test did not finish", done.is_file)
-        if done.read_text().strip() != "0":
-            raise RuntimeError(f"Only-proxy startup recovery failed. See {output / 'guest.log'}")
-        result = json.loads((output / "proxy-startup.json").read_text())
-        result.update(sha=source_sha(), startup_failure_observed=True)
-        (output / "proxy-startup.json").write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps(result, indent=2))
+    with test_dns(guest):
+        result = run_case(guest, output, "PRX-09")
+    result["sha"] = source_sha()
+    batch.write_report(output / "proxy-startup.json", result)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["status"] != "pass":
+        raise RuntimeError(f"PRX-09 did not pass. See {output / 'proxy-startup.json'}")
 
 
 def fallback(guest, output):
@@ -737,20 +969,45 @@ def fallback_reboot(guest, output):
     print(json.dumps(result, indent=2))
 
 
-def uninstall_test(guest, output):
+def case_svc_03(guest, _output):
     def rejected_peers():
         log = guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout
-        return log.count("not the App signed like this service")
+        return sum("refused client" in line and "not the App signed like this service" in line
+                   for line in log.splitlines())
 
     before = rejected_peers()
     guest.call(f"{guest.inputs}/system-check", "verify-helper-rejection", timeout=12)
     await_condition(8, "The service did not record the unsigned client rejection", lambda: rejected_peers() > before)
-    guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/uninstall-armed", "150", timeout=15)
-    guest.root("/bin/test", "-e", FALLBACK_FILE)
+    return {"ad_hoc_client_rejected": True, "logged_signature_rejection": True}
 
-    candidate = (WORK / "current-candidate").read_text().strip()
-    script = (WORK / "input" / candidate / "uninstall-script").read_text()
-    guest.root("/bin/bash", "-c", script, timeout=80)
+
+def case_uni_01(guest, output):
+    def reported_actions(text):
+        return [line.removeprefix("• remove ").removeprefix("the App ").strip()
+                for line in text.splitlines() if line.startswith("• remove ")]
+
+    candidate = Path(guest.inputs).name
+    inputs = WORK / "input" / candidate
+    dry_run = guest.root("/bin/bash", "-c", (inputs / "uninstall-dry-run").read_text(), timeout=80).stdout
+    if "dry-run done" not in dry_run:
+        raise RuntimeError("Uninstall did not produce a completed dry-run plan")
+    planned = [line.partition("[dry-run] rm -rf ")[2].strip() for line in dry_run.splitlines()
+               if "[dry-run] rm -rf " in line]
+    if "/Applications/AlwaysConnect.app" not in planned:
+        raise RuntimeError("Uninstall dry run did not include the staged App")
+    actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
+    actions = reported_actions(actual)
+    removed = [action for action in actions if action.startswith("/")]
+    non_file = sorted(action for action in actions if not action.startswith("/"))
+    planned_non_file = sorted(action for action in reported_actions(dry_run) if not action.startswith("/"))
+    unexpected = sorted(set(removed) - set(planned))
+    batch.write_report(output / "uninstall-observation.json",
+                       {"planned": planned, "reported_removed": removed, "unexpected": unexpected,
+                        "planned_non_file": planned_non_file, "reported_non_file": non_file})
+    if unexpected:
+        raise RuntimeError("Uninstall removed paths outside the dry-run plan")
+    if non_file != planned_non_file:
+        raise RuntimeError("Uninstall reported non-file actions outside the dry-run plan")
     home = guest.call("/bin/sh", "-c", 'printf "%s" "$HOME"', capture_output=True, timeout=8).stdout
     for path in (
         "/Applications/AlwaysConnect.app",
@@ -772,10 +1029,22 @@ def uninstall_test(guest, output):
             raise RuntimeError("An AlwaysConnect job was still loaded after uninstall")
     guest.call("/usr/bin/curl", "--disable", "--noproxy", "*", "--silent", "--fail", "--output", "/dev/null",
                "--max-time", "6", f"https://{GUEST_PROBE_HOST}/", timeout=9)
-    result = {"sha": source_sha(), "ad_hoc_client_rejected": True, "app_and_service_removed": True,
-              "pending_fallback_removed": True, "https_reachable": True}
-    (output / "uninstall.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2))
+    for path in planned:
+        guest.root("/bin/sh", "-c", 'test ! -e "$1" && test ! -L "$1"', "sh", path)
+    anchor = guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip()
+    if anchor:
+        raise RuntimeError("Uninstall did not clear the guest protection anchor")
+    return {"dry_run_paths": len(planned), "removed_paths": len(removed), "app_and_service_removed": True,
+            "fallback_removed": True, "https_reachable": True}
+
+
+def uninstall_test(guest, output):
+    rejection = case_svc_03(guest, output)
+    guest.call(*guest.runner, "fallback-abandon", f"{OUTPUT}/uninstall-armed", "150", timeout=15)
+    guest.root("/bin/test", "-e", FALLBACK_FILE)
+    result = case_uni_01(guest, output)
+    batch.write_report(output / "uninstall.json", {"sha": source_sha(), **rejection, **result,
+                                                "pending_fallback_removed": True})
 
 
 def recover_test(guest, output):
@@ -1044,10 +1313,12 @@ def clone_test(test):
     info = {"sha": source_sha(), "started_at": datetime.now(timezone.utc).isoformat()}
     tart("clone", BASE, name, timeout=120)
     process = None
+    phase = "read clone resources"
     try:
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
+        phase = "launch the clone"
         with log.open("w") as stream:
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
                                         "--no-audio", "--no-clipboard", "--no-usb-accessories",
@@ -1055,22 +1326,32 @@ def clone_test(test):
                                        stdout=stream, stderr=subprocess.STDOUT,
                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
         guest = Guest(name, log)
+        phase = "guest SSH and identity"
         guest.connect()
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
+        phase = "guest graphical login"
         guest.login()
+        phase = "signed app and background service"
         try:
-            install(guest)
+            info["verified_app_version"] = install(guest)
+            guest.installed_version = info["verified_app_version"]
         except (RuntimeError, OSError, subprocess.SubprocessError):
             with suppress(OSError, ValueError):
                 connection, secret = guest.console()
                 with connection:
                     (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
             raise
+        phase = "group setup or cases"
         test(guest, output)
         with suppress(subprocess.SubprocessError):
             info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
                                       capture_output=True, timeout=8).stdout.strip()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
+        info["failure"] = {"phase": phase, "detail": detail}
+        error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
+        raise
     finally:
         if process is not None and process.poll() is None:
             try:
@@ -1078,7 +1359,11 @@ def clone_test(test):
                 process.wait(timeout=10)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 process.terminate()
-                process.wait(timeout=15)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
         tart("delete", name, timeout=60)
         if log.is_file():
             log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
@@ -1119,49 +1404,335 @@ def acceptance():
         raise RuntimeError("Guest acceptance did not pass")
 
 
-def dispatch(args):
-    if args.action == "stage":
-        stage_inputs()
-        return
-    if args.action == "clone-acceptance":
-        acceptance()
-        return
-    clone_cases = {"clone-smoke": smoke, "clone-fallback": fallback, "clone-proxy-startup": proxy_startup,
-                   "clone-reboot": fallback_reboot, "clone-doh": proxy_doh, "clone-uninstall": uninstall_test,
-                   "clone-recover": recover_test, "clone-ui": ui_test, "clone-hysteria": hysteria_recovery}
-    if args.action in clone_cases:
-        clone_test(clone_cases[args.action])
-        return
-    if not args.name.startswith("alwaysconnect-"):
-        raise RuntimeError("Choose a VM in the AlwaysConnect test store")
-    guest = Guest(args.name, args.console_log)
-    guest.connect()
-    if args.action == "enroll":
-        install(guest)
-    else:
-        output = WORK / "output"
-        if (output / "exit-code").exists():
-            raise RuntimeError("The guest output directory already contains a completed run")
-        smoke(guest, output)
+CLONE_CASES = {
+    "clone-smoke": smoke, "clone-fallback": fallback, "clone-proxy-startup": proxy_startup,
+    "clone-reboot": fallback_reboot, "clone-doh": proxy_doh, "clone-uninstall": uninstall_test,
+    "clone-recover": recover_test, "clone-ui": ui_test, "clone-hysteria": hysteria_recovery,
+}
+
+
+def dispatch_legacy(action):
+    batch.require_guard_parent()
+    with batch.lock(WORK / "automation.slot-1.lock", wait=True):
+        if action == "clone-acceptance":
+            acceptance()
+        else:
+            clone_test(CLONE_CASES[action])
+
+
+def case_sec_04(guest, directory):
+    launch_detached(guest, "case", f"{directory.name}/result.json", directory.name)
+    ready = directory / "permissions-ready"
+    done = directory / "exit-code"
+    await_condition(30, "The guest did not stage its private files", lambda: ready.is_file() or done.is_file())
+    fallback = {}
+    if ready.is_file():
+        files = {"deadline": FALLBACK_FILE, "fallback": str(Path(FALLBACK_FILE).parents[1])}
+        try:
+            for name, path in files.items():
+                try:
+                    raw = guest.root("/usr/bin/stat", "-f", "%u %Sp", path, timeout=6).stdout.strip()
+                    fields = re.fullmatch(r"(\d+) ([-dbclps?][rwxstST-]{9})", raw)
+                    fallback[name] = ({"uid": int(fields[1]), "mode": fields[2]} if fields
+                                      else {"stat_error": "unexpected output"})
+                except subprocess.SubprocessError as error:
+                    fallback[name] = {"stat_error": type(error).__name__}
+        finally:
+            (directory / "permissions-checked").touch()
+            batch.write_report(directory / "fallback-permissions.json", fallback)
+    result = lifecycle_cases._guest_result(directory, 50)
+    if not ready.is_file():
+        raise RuntimeError("The guest did not publish its live-snapshot rendezvous")
+    for name, expected in (("deadline", "-rw-------"), ("fallback", "drwx------")):
+        if fallback[name] != {"uid": 0, "mode": expected}:
+            raise RuntimeError(f"The {name} was not private and root-owned: {fallback[name]}")
+    return {**result, "fallback_owner": "root", "fallback_mode": "0700", "deadline_mode": "0600"}
+
+
+def prepare_idle_checkup(guest):
+    # The macOS Local Network prompt belongs to the guest App. An SSH
+    # probe can reach the router even before the App is allowed to probe it.
+    with subprocess.Popen(guest.ssh_args(guest.cli, "--json", "checkup"),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as probe:
+        approved = False
+
+        def completed():
+            nonlocal approved
+            if not approved:
+                approved = guest.approve_local_network_prompt()
+            return probe.poll() is not None
+
+        try:
+            await_condition(20, "The idle checkup preflight did not return", completed)
+        finally:
+            if probe.poll() is None:
+                probe.terminate()
+    return approved
+
+
+def provision_fault_worker(guest):
+    """Install the reviewed worker only in this disposable guest."""
+    directory = "/private/var/root/alwaysconnect-vm-tests"
+    worker = f"{directory}/faults.rb"
+    source = f"{guest.inputs}/scripts/vm-tests/faults.rb"
+    candidate = Path(guest.inputs).name
+    expected = hashlib.sha256((WORK / "input" / candidate / "scripts/vm-tests/faults.rb").read_bytes()).hexdigest()
+    guest.root("/bin/mkdir", "-m", "0700", directory)
+    guest.root("/usr/bin/install", "-m", "0600", "-o", "root", "-g", "wheel", source, worker)
+    actual = guest.root("/usr/bin/shasum", "-a", "256", worker).stdout.split()[0]
+    if actual != expected:
+        raise RuntimeError("The root-private guest worker differs from the staged script")
+    policy = f"vmtest ALL=(root) NOPASSWD: /usr/bin/ruby {worker} --inspect *, /usr/bin/ruby {worker} --worker *\n"
+    private_policy = f"{directory}/sudoers"
+    payload = base64.b64encode(policy.encode()).decode()
+    guest.root("/bin/sh", "-c", 'umask 077; printf %s "$1" | /usr/bin/base64 -D > "$2"',
+               "sh", payload, private_policy)
+    guest.root("/usr/sbin/visudo", "-cf", private_policy)
+    guest.root("/usr/bin/install", "-m", "0440", "-o", "root", "-g", "wheel",
+               private_policy, "/private/etc/sudoers.d/alwaysconnect-vm-faults")
+
+
+def run_case(guest, output, case_id, dns_control=None):
+    case_dir = output / case_id
+    case_dir.mkdir()
+    method = "case_" + case_id.lower().replace("-", "_")
+    host_case = next((getattr(module, method) for module in
+                      (protection_cases, lifecycle_cases, cli_extra_cases, sharing_cases)
+                      if hasattr(module, method)), globals().get(method))
+    if host_case is not None:
+        try:
+            observed = host_case(guest, case_dir)
+        except RuntimeError as error:
+            unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
+            # A failed fallback test may leave a stopped App, altered settings,
+            # or an armed deadline. Preserve the evidence and retire the clone.
+            stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03")
+            evidence = [str((case_dir / name).relative_to(WORK))
+                        for name in ("result.json", "panel-observation.json", "fallback-observation.json",
+                                     "uninstall-observation.json", "snapshot-permissions.json", "fallback-permissions.json")
+                        if (case_dir / name).is_file()]
+            if isinstance(error, lifecycle_cases.GuestCaseFailure):
+                return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
+                        "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
+            return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
+        if not isinstance(observed, dict) or not observed:
+            raise RuntimeError(f"{case_id} did not return observed evidence")
+        path = case_dir / "host-observed.json"
+        batch.write_report(path, observed)
+        return {"status": "pass", "observed": observed, "evidence": [str(path.relative_to(WORK))]}
+    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12") else None
+    with ExitStack() as cleanup:
+        if case_id == "DIAG-12":
+            cleanup.enter_context(test_dns(guest))
+        if case_id == "HY-05":
+            cleanup.enter_context(test_dns(guest))
+            cleanup.enter_context(hysteria_vault(guest))
+        if case_id == "EGR-21":
+            cleanup.enter_context(test_dns(guest, product_probe=True))
+            trust_fixture_certificate(guest)
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-22"):
+            cleanup.enter_context(direct_origin(guest, case_id))
+        arguments = (case_id, dns_control) if dns_control else (case_id,)
+        if case_id == "PRX-09":
+            injection_error = launch_proxy_startup(guest, case_dir, arguments)
+            if injection_error:
+                path = case_dir / "result.json"
+                evidence = {"status": "inject-failed", "notes": injection_error}
+                batch.write_report(path, evidence)
+                return {**evidence, "evidence": [str(path.relative_to(WORK))]}
+        else:
+            launch_detached(guest, "case", f"{case_id}/result.json", *arguments,
+                            graphical=case_id in GUI_KEYCHAIN_CASES)
+        wait_for_guest_case(guest, case_id, case_dir / "exit-code")
+    status = int((case_dir / "exit-code").read_text())
+    path = case_dir / "result.json"
+    if not path.is_file():
+        raise RuntimeError(f"{case_id} runner exited {status} without evidence")
+    evidence = json.loads(path.read_text())
+    if network_permission is not None:
+        evidence.setdefault("observed", {})["local_network_prompt_approved"] = network_permission
+    if ((status == 0) != (evidence["status"] in ("pass", "not-run"))
+            or evidence["status"] not in ("pass", "fail", "blocked", "not-run", "inject-failed")):
+        raise RuntimeError(f"{case_id} runner exit and evidence disagree")
+    if evidence["status"] == "fail" and not evidence.get("stop_clone"):
+        try:
+            guest.call(guest.cli, "version", capture_output=True, timeout=8)
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 3:
+                raise
+            observed = evidence["observed"] = evidence.get("observed") or {}
+            observed["control_available_after_case"] = False
+            evidence["stop_clone"] = True
+    if case_id == "CLI-02" and evidence["status"] == "pass":
+        version = guest.call("/bin/cat", f"{guest.inputs}/app-version", capture_output=True, timeout=8).stdout.strip()
+        if evidence["observed"]["cli_version"] != version or guest.installed_version != version:
+            evidence.update(status="fail", notes="CLI, installed and staged versions differ")
+        evidence["observed"]["archive_version"] = version
+    if case_id == "SVC-01" and evidence["status"] == "pass":
+        evidence["observed"]["installed_archive_verified"] = True
+    if case_id == "RUN-01" and evidence["status"] == "pass":
+        pending = guest.root("/bin/sh", "-c", 'if test -e "$1"; then printf pending; fi', "sh",
+                             FALLBACK_FILE).stdout.strip()
+        if pending:
+            evidence.update(status="fail", notes="Deadline record remains after run returned")
+        else:
+            evidence["observed"]["fallback_deadline_removed"] = True
+    evidence["evidence"] = [str(path.relative_to(WORK))]
+    if case_id == "EGR-04" and (case_dir / "origin-events.jsonl").is_file():
+        evidence["evidence"].append(str((case_dir / "origin-events.jsonl").relative_to(WORK)))
+    if case_id == "PRX-09" and (case_dir / "startup-dns-released").is_file():
+        evidence["evidence"].append(str((case_dir / "startup-dns-released").relative_to(WORK)))
+    if evidence["status"] == "inject-failed" and (output / "faults.jsonl").is_file():
+        evidence["evidence"].append(str((output / "faults.jsonl").relative_to(WORK)))
+    if case_id == "HY-02":
+        record_hysteria_outage_reason(guest, evidence)
+        reason_path = case_dir / "outage-evidence.json"
+        evidence["evidence"].append(str(reason_path.relative_to(WORK)))
+        batch.write_report(reason_path, evidence)
+    return evidence
+
+
+def run_group(group, rows):
+    report = {"guest_macos": None, "cases": {
+        case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
+        for case in rows
+    }}
+    pending = [case["id"] for case in rows if case.get("harness") == "batch"]
+    for case in rows:
+        if case.get("harness") != "batch":
+            report["cases"][case["id"]]["notes"] = "No individual batch entry"
+    if not pending:
+        return report
+    fault_case_ids = {"CFG-09", "EGR-21", "FB-07", "HY-04", "HY-05", "IMM-05", "PRX-14", "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
+                      "RUN-15", "UPD-02"}
+    deferred = []
+
+    def on_clone(guest, output):
+        report["guest_macos"] = guest.call("/usr/bin/sw_vers", "-productVersion",
+                                          capture_output=True, timeout=8).stdout.strip()
+        with ExitStack() as cleanup:
+            dns_control = None
+            if any(case_id in fault_case_ids for case_id in pending):
+                provision_fault_worker(guest)
+            if group == "dns":
+                dns_control = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
+                                         capture_output=True, timeout=8).stdout.strip()
+                if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_control):
+                    raise RuntimeError("Expected a dedicated guest DNS fixture directory")
+            if group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
+                cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
+                                               control_dir=dns_control))
+                if group not in ("cli-run", "residue", "sharing-diag"):
+                    trust_fixture_certificate(guest)
+                if group == "hysteria":
+                    cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in pending))
+            else:
+                probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
+            for index, case_id in enumerate(pending):
+                started = batch.now()
+                try:
+                    evidence = run_case(guest, output, case_id, dns_control)
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                    evidence = {"status": "blocked", "notes": "Guest runner could not return reliable evidence"}
+                item = report["cases"][case_id]
+                if evidence["status"] == "not-run":
+                    item["notes"] = evidence.get("notes", "No exact automation entry")
+                else:
+                    item["attempts"].append({
+                        "clone": guest.name, "started_at": started, "ended_at": batch.now(), **evidence,
+                    })
+                    item["status"] = ("flaky" if evidence["status"] == "pass" and len(item["attempts"]) > 1
+                                      else evidence["status"])
+                if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
+                    if group != "smoke":
+                        deferred.extend(pending[index + 1:])
+                    break
+
+    # A retired clone may have run a single case. Start the unattempted
+    # cases on a fresh clone, with at most two attempts per individual case.
+    for _ in range(2 if group == "smoke" else 2 * len(pending)):
+        if not pending:
+            break
+        try:
+            clone_test(on_clone)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            notes = getattr(error, "__notes__", [])
+            for case_id in pending:
+                item = report["cases"][case_id]
+                if item["status"] in ("not-run", "pass"):
+                    item.update(status="blocked", notes=notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})")
+            break
+        pending = [case_id for case_id in pending if case_id not in deferred
+                   and report["cases"][case_id]["status"] == "fail"
+                   and len(report["cases"][case_id]["attempts"]) < 2] + deferred
+        deferred.clear()
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("stage", "enroll", "smoke", "clone-smoke", "clone-fallback",
-                                           "clone-proxy-startup", "clone-reboot", "clone-doh", "clone-uninstall",
-                                           "clone-recover", "clone-ui", "clone-hysteria", "clone-acceptance"))
+    parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "_guarded-batch", "_guarded-legacy",
+                                           "_guarded-interrupt",
+                                           "clone-acceptance", *CLONE_CASES))
     parser.add_argument("--name", default=BASE)
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
+    parser.add_argument("--groups", nargs="+")
+    parser.add_argument("--slots", choices=(1, 2), type=int, default=2)
+    parser.add_argument("--case", help="batch only: retest one registered case on a single guest")
+    parser.add_argument("--reuse-app", action="store_true",
+                        help="stage only: reuse a signed archive if the App build inputs are unchanged")
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--legacy", choices=("clone-acceptance", *CLONE_CASES))
     args = parser.parse_args()
+    if args.reuse_app and args.action != "stage":
+        parser.error("--reuse-app only applies to stage")
+    if args.case:
+        if args.action not in ("batch", "_guarded-batch") or (args.action == "batch" and args.groups):
+            parser.error("--case selects a single guest case without --groups")
+        try:
+            batch.diagnostic_group(batch.catalogue(REPO), args.case)
+        except RuntimeError as error:
+            parser.error(str(error))
+        args.slots = 1
     os.umask(0o077)
     WORK.mkdir(parents=True, exist_ok=True)
-    with (WORK / "automation.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise RuntimeError("The AlwaysConnect test store is already in use") from error
-        dispatch(args)
+    host = sys.modules[__name__]
+    if args.action == "_guarded-batch":
+        if args.report is None or args.report.parent != WORK:
+            parser.error("A private worker report inside the VM test directory is required")
+        return batch.worker(host, args.groups, args.slots, args.report, run_group, case_id=args.case)
+    if args.action == "_guarded-legacy":
+        dispatch_legacy(args.legacy)
+        return 0
+    if args.action == "_guarded-interrupt":
+        batch.require_guard_parent()
+        with batch.lock(WORK / "automation.slot-1.lock", wait=True):
+            clone_test(lambda _guest, _output: time.sleep(120))
+        return 1  # the supervisor should interrupt while the clone is live
+
+    with batch.lock(WORK / "automation.lock"):
+        if args.action == "stage":
+            with batch.lock(WORK / "automation.slot-1.lock"), batch.lock(WORK / "automation.slot-2.lock"):
+                stage_inputs(args.reuse_app)
+            return 0
+        if args.action == "batch":
+            return batch.launch(host, args.groups, args.slots, case_id=args.case)
+        if args.action.startswith("clone-"):
+            return batch.launch(host, ["smoke"], 1, legacy=args.action)
+        # These legacy commands connect to a dedicated guest without starting it.
+        if not args.name.startswith("alwaysconnect-"):
+            raise RuntimeError("Choose a VM in the AlwaysConnect test store")
+        guest = Guest(args.name, args.console_log)
+        guest.connect()
+        if args.action == "enroll":
+            install(guest)
+        else:
+            output = WORK / "output"
+            if (output / "exit-code").exists():
+                raise RuntimeError("The guest output directory already contains a completed run")
+            smoke(guest, output)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

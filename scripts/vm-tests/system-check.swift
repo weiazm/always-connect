@@ -39,11 +39,14 @@ struct SystemCheck {
 
     static func main() {
         let args = CommandLine.arguments
-        if args.count == 3, args[1] == "uninstall-script" {
+        if args.count >= 3, args[1] == "uninstall-script" {
             guard args[2].range(of: "^[a-fA-F0-9]{40}$", options: .regularExpression) != nil else { exit(2) }
             let requirement = #"identifier "com.alwaysconnect.app" and certificate leaf = H"\#(args[2])""#
+            let extraArguments = Array(args.dropFirst(3))
+            guard extraArguments.isEmpty || extraArguments == ["--dry-run"] else { exit(2) }
             print(RootBootstrap.script(bundle: "/Applications/AlwaysConnect.app", requirement: requirement,
-                                       resource: "uninstall.sh", arguments: ["--user", "vmtest"], helper: false))
+                                       resource: "uninstall.sh", arguments: ["--user", "vmtest"] + extraArguments,
+                                       helper: false))
             return
         }
         guard args.count == 2, isTestGuest() else { exit(2) }
