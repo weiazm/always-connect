@@ -451,7 +451,7 @@ pub fn parse_pcblist(buf: &[u8], proto: Proto) -> Option<Vec<Socket>> {
 
 // MARK: Packets
 
-fn checksum(parts: &[&[u8]]) -> u16 {
+pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
     let mut sum: u32 = 0;
     let mut odd: Option<u8> = None;
     for part in parts {
@@ -470,7 +470,7 @@ fn checksum(parts: &[&[u8]]) -> u16 {
 /// The IPv4 header from `src` to `dst`. macOS takes a raw socket's total
 /// length and fragment offset in host order (`host_order`), a packet
 /// carried inside an ICMP error has them in network order.
-fn ip_header(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, total: u16, host_order: bool) -> [u8; 20] {
+pub(crate) fn ip_header(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, total: u16, host_order: bool) -> [u8; 20] {
     let mut h = [0u8; 20];
     h[0] = 0x45;
     let len = if host_order { total.to_ne_bytes() } else { total.to_be_bytes() };

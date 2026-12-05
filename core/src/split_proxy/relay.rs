@@ -3,14 +3,14 @@
 
 use super::hysteria::{start_stalled_peer_check, STALLED_AUTH_WAIT};
 use super::protocol::{connect_proxy, finish_handshake, no_sigpipe, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
-use super::tun_packet::{Flow as TcpFlow, Packet, TcpRewrite};
+use super::tun_packet::{self, Flow as PacketFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -142,7 +142,11 @@ pub struct Listener {
 
 enum Ingress {
     Redirect { udp: Arc<UdpSocket>, original: OriginalDestination },
-    Tunnel { device: Box<dyn crate::tun::Tun + Send>, rewrite: TcpRewrite },
+    Tunnel {
+        device: Arc<dyn crate::tun::Tun + Send + Sync>,
+        rewrite: TcpRewrite,
+        reply: DatagramReply,
+    },
 }
 
 impl Ingress {
@@ -153,14 +157,35 @@ impl Ingress {
         }
     }
 
-    fn tcp_flow(&self, stream: &TcpStream) -> Option<TcpFlow> {
+    fn tcp_flow(&self, stream: &TcpStream) -> Option<PacketFlow> {
         let peer = v4(stream.peer_addr().ok()?)?;
         match self {
             Self::Redirect { original, .. } => {
                 let local = v4(stream.local_addr().ok()?)?;
-                Some(TcpFlow { source: peer, destination: original(Proto::Tcp, peer, local)? })
+                Some(PacketFlow { source: peer, destination: original(Proto::Tcp, peer, local)? })
             }
             Self::Tunnel { rewrite, .. } => rewrite.original(peer, Instant::now()),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DatagramReply {
+    Redirect(Arc<UdpSocket>),
+    // UDP workers can finish after the listener stops. They do not keep the
+    // interface or its routes alive while waiting for a proxy reply.
+    Tunnel(Weak<dyn crate::tun::Tun + Send + Sync>),
+}
+
+impl DatagramReply {
+    fn send(&self, data: &[u8], flow: PacketFlow, buffer: &mut Vec<u8>) {
+        match self {
+            Self::Redirect(udp) => { let _ = udp.send_to(data, flow.source); }
+            Self::Tunnel(device) => {
+                if let Some(device) = device.upgrade() {
+                    if tun_packet::udp_reply(flow, data, buffer) { let _ = device.write(buffer); }
+                }
+            }
         }
     }
 }
@@ -180,16 +205,17 @@ impl Listener {
         Self::listen(routing, tcp, udp_port, Ingress::Redirect { udp, original })
     }
 
-    /// TCP ingress on an already configured point-to-point tunnel.
-    pub fn start_tcp_tun(
+    /// Ingress on an already configured point-to-point tunnel.
+    pub fn start_tun(
         routing: Arc<Routing>,
-        device: Box<dyn crate::tun::Tun + Send>,
+        device: Arc<dyn crate::tun::Tun + Send + Sync>,
         local: Ipv4Addr,
         peer: Ipv4Addr,
     ) -> io::Result<Self> {
         let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(local, 0)))?;
         let rewrite = TcpRewrite::new(SocketAddrV4::new(local, tcp.local_addr()?.port()), peer);
-        Self::listen(routing, tcp, 0, Ingress::Tunnel { device, rewrite })
+        let reply = DatagramReply::Tunnel(Arc::downgrade(&device));
+        Self::listen(routing, tcp, 0, Ingress::Tunnel { device, rewrite, reply })
     }
 
     fn listen(routing: Arc<Routing>, tcp: TcpListener, udp_port: u16, mut ingress: Ingress) -> io::Result<Self> {
@@ -217,7 +243,7 @@ impl Listener {
         let thread = std::thread::Builder::new().name("ac-proxy".into()).stack_size(STACK).spawn({
             let (open, flows, stopped) = (open.clone(), flows.clone(), stopped.clone());
             move || {
-                let mut buffer = vec![0u8; 65535];
+                let mut buffer = vec![0u8; 65535 + 4];
                 loop {
                     // Parked until a connection, a datagram or the stop pipe.
                     let mut polled = [
@@ -238,16 +264,24 @@ impl Listener {
                     if polled[1].revents & libc::POLLIN == 0 { continue; }
                     match &mut ingress {
                         Ingress::Redirect { udp, original } => {
+                            let reply = DatagramReply::Redirect(udp.clone());
+                            let Some(local) = udp.local_addr().ok().and_then(v4) else { continue; };
                             while let Ok((n, from)) = udp.recv_from(&mut buffer) {
-                                datagram(&buffer[..n], from, udp, &routing, original, &flows, &stopped);
+                                let Some(app) = v4(from) else { continue; };
+                                let Some(destination) = original(Proto::Udp, app, local) else { continue; };
+                                datagram(&buffer[..n], PacketFlow { source: app, destination }, &reply, &routing, &flows, &stopped);
                             }
                         }
-                        Ingress::Tunnel { device, rewrite } => {
+                        Ingress::Tunnel { device, rewrite, reply } => {
                             // Process one frame per readiness check. Both the
                             // TCP accept queue and stop pipe can stay responsive.
                             if let Ok(bytes) = device.read(&mut buffer) {
                                 if let Some(mut packet) = Packet::parse(bytes) {
-                                    if rewrite.rewrite(&mut packet, Instant::now()) {
+                                    if let Some(payload) = packet.udp_payload() {
+                                        if !datagram(payload, packet.flow(), reply, &routing, &flows, &stopped) {
+                                            let _ = device.write(&packet.udp_unreachable());
+                                        }
+                                    } else if rewrite.rewrite(&mut packet, Instant::now()) {
                                         let _ = device.write(packet.bytes());
                                     }
                                 }
@@ -325,7 +359,7 @@ impl Drop for Listener {
 
 // MARK: TCP
 
-fn accept(stream: TcpStream, routing: &Arc<Routing>, flow: Option<TcpFlow>, open: &Arc<Mutex<Open>>,
+fn accept(stream: TcpStream, routing: &Arc<Routing>, flow: Option<PacketFlow>, open: &Arc<Mutex<Open>>,
           active: &Arc<AtomicUsize>, stopped: &Arc<AtomicBool>) {
     no_sigpipe(&stream);
     let _ = stream.set_nonblocking(false);
@@ -349,8 +383,8 @@ fn accept(stream: TcpStream, routing: &Arc<Routing>, flow: Option<TcpFlow>, open
     if started.is_err() { active_on_failure.fetch_sub(1, Ordering::AcqRel); }
 }
 
-fn serve(client: TcpStream, routing: &Arc<Routing>, flow: TcpFlow, open: &Mutex<Open>, stopped: &AtomicBool) {
-    let TcpFlow { source: app, destination } = flow;
+fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mutex<Open>, stopped: &AtomicBool) {
+    let PacketFlow { source: app, destination } = flow;
     // A proxy on this Mac connecting for its own upstream: the ordinary
     // split, never back into the proxy (a loop).
     let local_proxy = routing.from_local_proxy(Proto::Tcp, app.port());
@@ -627,12 +661,11 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
 // MARK: UDP
 
 /// One datagram from an app: to its flow's relay, opening the flow (a
-/// SOCKS5 UDP association) on the first one. Never sent another way.
-fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Arc<Routing>,
-            original: &OriginalDestination, flows: &Flows, stopped: &Arc<AtomicBool>) {
-    let Some(app) = v4(from) else { return };
-    let Some(local) = udp.local_addr().ok().and_then(v4) else { return };
-    let Some(destination) = original(Proto::Udp, app, local) else { return };
+/// SOCKS5 UDP association) on the first one. False means the traffic has no
+/// UDP path and the tunnel should send an ICMP port unreachable.
+fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routing: &Arc<Routing>,
+            flows: &Flows, stopped: &Arc<AtomicBool>) -> bool {
+    let PacketFlow { source: app, destination } = addresses;
     let key = (app, destination);
     let now = Instant::now();
     let mut table = flows.lock().unwrap();
@@ -643,37 +676,37 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
                 if let Some(leg) = flow.leg { routing.count(leg, false, payload.len()); }
                 if flow.raw { let _ = relay.send(payload); }
                 else if let Some(packet) = udp_wrap(&flow.target, flow.port, payload) { let _ = relay.send(&packet); }
-                return;
+                return true;
             }
-            FlowState::Pending => return,
-            FlowState::Refused(until) if now < *until => return,
+            FlowState::Pending => return true,
+            FlowState::Refused(until) if now < *until => return true,
             FlowState::Refused(_) => { table.remove(&key); }
         }
     }
     let resolved = match routing.target(*destination.ip()) {
         Ok(resolved) => resolved,
-        Err((site, reason)) => { routing.failed(&site, &reason); return; }
+        Err((site, reason)) => { routing.failed(&site, &reason); return false; }
     };
     let raw = routing.from_local_proxy(Proto::Udp, app.port());
     // Drop UDP/QUIC for protected sites (§66.5, §71): browsers fall back to TCP
     // where exit protection checks before forwarding. Local protected paths
     // never forward UDP either.
     if !raw && (matches!(resolved.via, RouteVia::Local) || routing.is_egress_protected(&resolved.target, &resolved.resolved_ips)) {
-        return;
+        return false;
     }
     let pin = resolved.pin;
     let target = resolved.dial_target().into_owned();
     let (server, n, health_key) = match &resolved.via {
         RouteVia::Proxy { server, index, health_key } => (server.clone(), *index, *health_key),
-        RouteVia::Local => return,
+        RouteVia::Local => return false,
     };
     if server.kind != Kind::Socks5 && !raw {
         // HTTP CONNECT carries TCP only; the app falls back to TCP.
-        return;
+        return false;
     }
     if table.len() >= MAX_FLOWS {
         table.retain(|_, flow| flow.last.elapsed() < UDP_IDLE);
-        if table.len() >= MAX_FLOWS { routing.failed(&target.label(), "同时经代理的 UDP 太多"); return; }
+        if table.len() >= MAX_FLOWS { routing.failed(&target.label(), "同时经代理的 UDP 太多"); return true; }
     }
     let generation = Arc::new(());
     table.insert(key, Flow {
@@ -682,7 +715,7 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
     });
     drop(table);
     let first = payload.to_vec();
-    let (udp, routing, stopped) = (udp.clone(), routing.clone(), stopped.clone());
+    let (reply, routing, stopped) = (reply.clone(), routing.clone(), stopped.clone());
     let thread_flows = flows.clone();
     let started = std::thread::Builder::new().name("ac-proxy-udp".into()).stack_size(STACK).spawn(move || {
         let flows = thread_flows;
@@ -726,10 +759,11 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
         if let Some(leg) = leg { routing.count(leg, false, first.len()); }
         let mut awaiting_reply = !raw;
         let mut buffer = vec![0u8; 65535];
+        let mut reply_buffer = Vec::new();
         loop {
             match relay.recv(&mut buffer) {
-                Ok(n) => {
-                    let data = if raw { Some(&buffer[..n]) } else { udp_unwrap(&buffer[..n]) };
+                Ok(size) => {
+                    let data = if raw { Some(&buffer[..size]) } else { udp_unwrap(&buffer[..size]) };
                     if let Some(data) = data {
                         let mut table = flows.lock().unwrap();
                         let Some(flow) = table.get_mut(&key).filter(|flow| Arc::ptr_eq(&flow.generation, &generation)) else { break };
@@ -738,8 +772,7 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
                             awaiting_reply = false;
                         }
                         if let Some(leg) = leg { routing.count(leg, true, data.len()); }
-                        // pf turns our source back into the address the app used.
-                        let _ = udp.send_to(data, app);
+                        reply.send(data, addresses, &mut reply_buffer);
                         flow.last = Instant::now();
                     }
                 }
@@ -758,4 +791,5 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
         drop(control);
     });
     if started.is_err() { flows.lock().unwrap().remove(&key); }
+    true
 }

@@ -1,6 +1,7 @@
 //! IPv4 packets and TCP address translation for the proxy tunnel.
 
 use super::relay::MAX_CONNECTIONS;
+use crate::reroute::{checksum as wire_checksum, ip_header};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 const IP_HEADER: usize = 20;
 const TCP_HEADER: usize = 20;
 const UDP_HEADER: usize = 8;
+const ICMP_HEADER: usize = 8;
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
@@ -89,9 +91,27 @@ impl<'a> Packet<'a> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn udp_payload(&self) -> Option<&[u8]> {
         matches!(self.transport, Transport::Udp).then(|| &self.bytes[IP_HEADER + UDP_HEADER..])
+    }
+
+    pub(super) fn udp_unreachable(&self) -> [u8; IP_HEADER * 2 + UDP_HEADER + ICMP_HEADER] {
+        let flow = self.flow();
+        let mut message = [0; IP_HEADER * 2 + UDP_HEADER + ICMP_HEADER];
+        let header = ip_header(
+            *flow.destination.ip(),
+            *flow.source.ip(),
+            1,
+            message.len() as u16,
+            false,
+        );
+        message[..IP_HEADER].copy_from_slice(&header);
+        let icmp = &mut message[IP_HEADER..];
+        icmp[..2].copy_from_slice(&[3, 3]); // Destination unreachable / port unreachable.
+        icmp[ICMP_HEADER..].copy_from_slice(&self.bytes[..IP_HEADER + UDP_HEADER]);
+        let sum = wire_checksum(&[icmp]);
+        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+        message
     }
 
     fn rewrite_tcp(&mut self, flow: Flow) {
@@ -111,6 +131,26 @@ impl<'a> Packet<'a> {
         ip[12..20].copy_from_slice(&addresses);
         tcp[..4].copy_from_slice(&ports);
     }
+}
+
+pub(super) fn udp_reply(flow: Flow, payload: &[u8], buffer: &mut Vec<u8>) -> bool {
+    let Ok(total) = u16::try_from(IP_HEADER + UDP_HEADER + payload.len()) else {
+        return false;
+    };
+    let udp_length = total - IP_HEADER as u16;
+    let ip = ip_header(*flow.destination.ip(), *flow.source.ip(), 17, total, false);
+    let mut udp = [0; UDP_HEADER];
+    udp[..2].copy_from_slice(&flow.destination.port().to_be_bytes());
+    udp[2..4].copy_from_slice(&flow.source.port().to_be_bytes());
+    udp[4..6].copy_from_slice(&udp_length.to_be_bytes());
+    let [length_hi, length_lo] = udp_length.to_be_bytes();
+    let sum = wire_checksum(&[&ip[12..20], &[0, 17, length_hi, length_lo], &udp, payload]);
+    udp[6..8].copy_from_slice(&(if sum == 0 { u16::MAX } else { sum }).to_be_bytes());
+    buffer.clear();
+    buffer.extend_from_slice(&ip);
+    buffer.extend_from_slice(&udp);
+    buffer.extend_from_slice(payload);
+    true
 }
 
 // RFC 1624 Eq. 3: add the complement of each old word and the new word

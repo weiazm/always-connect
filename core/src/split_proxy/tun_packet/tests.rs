@@ -123,6 +123,48 @@ fn parses_udp_and_rejects_bad_ipv4_and_transport_lengths() {
 }
 
 #[test]
+fn udp_reply_restores_the_source_and_checksums() {
+    let mut reply = Vec::new();
+    assert!(udp_reply(ORIGINAL, b"abc", &mut reply));
+    assert_eq!(
+        reply,
+        fixed(
+            "45 00 00 1f 00 00 00 00 40 11 6e ac c6 13 80 01 c6 13 ff f9
+            01 bb c3 51 00 0b 6a 46 61 62 63"
+        )
+    );
+    let packet = Packet::parse(&mut reply).unwrap();
+    assert_eq!(
+        packet.flow(),
+        Flow {
+            source: DESTINATION,
+            destination: APP
+        }
+    );
+    assert_eq!(packet.udp_payload(), Some(b"abc".as_slice()));
+
+    let oversized = vec![0; usize::from(u16::MAX) - IP_HEADER - UDP_HEADER + 1];
+    assert!(!udp_reply(ORIGINAL, &oversized, &mut reply));
+}
+
+#[test]
+fn icmp_unreachable_quotes_the_original_ip_and_udp_headers() {
+    let mut udp = fixed(
+        "45 00 00 1f 00 91 00 00 40 11 6e 1b c6 13 ff f9 c6 13 80 01
+        c3 51 01 bb 00 0b 00 00 61 62 63",
+    );
+    let packet = Packet::parse(&mut udp).unwrap();
+    assert_eq!(
+        packet.udp_unreachable().as_slice(),
+        fixed(
+            "45 00 00 38 00 00 00 00 40 01 6e a3 c6 13 80 01 c6 13 ff f9
+            03 03 37 e5 00 00 00 00 45 00 00 1f 00 91 00 00 40 11 6e 1b
+            c6 13 ff f9 c6 13 80 01 c3 51 01 bb 00 0b 00 00"
+        )
+    );
+}
+
+#[test]
 fn requires_an_initial_syn_and_matches_the_full_tuple() {
     let mut table = TcpRewrite::new(LISTENER, PEER);
     let now = Instant::now();
