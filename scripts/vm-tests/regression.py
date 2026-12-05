@@ -1,0 +1,289 @@
+"""Selection and local progress reports for unattended VM regression batches."""
+
+from collections import Counter
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+
+SCHEMA = 1
+MODES = {"all", "resume", "rerun-failed"}
+FAILURES = {"fail", "flaky", "inject-failed", "blocked"}
+RESULTS = FAILURES | {"pass"}
+WORKER_PROGRESS = ("vm_counts", "queued", "guest_macos", "sample_error")
+
+
+def load(work):
+    """Read the authoritative state, or return None before the first batch."""
+    try:
+        state = json.loads((Path(work) / "regression.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(state, dict) or state.get("schema") != SCHEMA:
+        raise ValueError("Unsupported VM regression state schema")
+    return state
+
+
+def begin(work, sha, candidate, data, slots, mode):
+    """Persist the selection before running anything. case_ids is this invocation's queue."""
+    if mode not in MODES:
+        raise ValueError(f"Unknown VM regression mode: {mode}")
+    if type(slots) is not int or slots not in (1, 2):
+        raise ValueError("VM regression needs one or two slots")
+    if not isinstance(sha, str) or not sha or not isinstance(candidate, str) or not candidate:
+        raise ValueError("VM regression needs a source SHA and signed candidate identifier")
+
+    previous = load(work)
+    if mode == "resume" and (
+        previous is None or (previous["sha"], previous["candidate"]) != (sha, candidate)
+    ):
+        raise ValueError("Resume requires the saved source SHA and signed candidate")
+
+    state = previous or {
+        "schema": SCHEMA, "sha": sha, "candidate": candidate, "slots": slots,
+        "selected_case_ids": [], "completed_case_ids": [], "phase": "no-op",
+        "last_batch": None, "exit_code": None, "vm_counts": [], "queued": [],
+    }
+    old_rows = {**state.get("retired_cases", {}), **state.get("cases", {})}
+    rows = {}
+    for entry in data["case"]:
+        if entry["method"] not in ("vm", "vm-approx"):
+            continue
+        case_id = entry["id"]
+        if case_id in rows:
+            raise ValueError(f"Duplicate VM regression case: {case_id}")
+        prior = old_rows.get(case_id, {})
+        harness = entry.get("harness")
+        rows[case_id] = {
+            "status": "not-run", "sha": None, "candidate": None, "attempts": [],
+            **prior,
+            "group": entry["group"], "method": entry["method"], "priority": entry["priority"],
+            "harness": harness, "title": entry.get("title", case_id),
+            "catalogue_notes": entry.get("notes"),
+            "missing_entrance_reason": None if harness == "batch"
+            else f"No individual batch entry (harness={harness or 'unspecified'})",
+        }
+    state["cases"] = rows
+    state["retired_cases"] = {case_id: row for case_id, row in old_rows.items()
+                              if case_id not in rows and (row["sha"] is not None or row.get("pending_reason"))}
+    eligible = [case_id for case_id, row in rows.items() if row["harness"] == "batch"]
+    if mode == "resume":
+        allowed = set(eligible)
+        selected = [case_id for case_id in state["selected_case_ids"] if case_id in allowed]
+        completed = [case_id for case_id in state["completed_case_ids"] if case_id in selected]
+    else:
+        selected = [case_id for case_id in eligible if mode == "all" or rows[case_id]["status"] in FAILURES]
+        completed = []
+    done = set(completed)
+    case_ids = [case_id for case_id in selected if case_id not in done]
+    state["case_ids"] = case_ids
+    state["last_request"] = {
+        "mode": mode, "sha": sha, "candidate": candidate, "slots": slots,
+        "started_at": _now(), "no_op_reason": None,
+    }
+
+    if case_ids:
+        state.update(sha=sha, candidate=candidate, slots=slots, phase="running", exit_code=None,
+                     selected_case_ids=selected, completed_case_ids=completed, vm_counts=[], queued=[])
+        state.pop("guest_macos", None)
+        state.pop("sample_error", None)
+    else:
+        # A no-op is a request, not a new batch. Keep the previous resume point
+        # and its host evidence, even when this request names a new candidate.
+        state["last_request"]["no_op_reason"] = {
+            "all": "The catalogue has no individual VM batch entries",
+            "resume": "The saved selection has no unfinished batch entries",
+            "rerun-failed": "No failed, flaky, inject-failed or blocked batch entries were selected",
+        }[mode]
+    return _save(work, state)
+
+
+def checkpoint(work, state, worker_report):
+    """Persist newly reported case results and slot samples during a batch."""
+    _refresh(work, state)
+    if not state["case_ids"] or state["phase"] != "running":
+        return state
+    _apply_report(state, worker_report)
+    return _save(work, state)
+
+
+def finish(work, state, batch_report, exit_code):
+    """Persist final host evidence. Case results and host acceptance are independent."""
+    _refresh(work, state)
+    if not state["case_ids"] or state["phase"] != "running":
+        return state
+
+    _apply_report(state, batch_report)
+    state["exit_code"] = exit_code
+    state["phase"] = "incomplete" if _pending(state) else "finished"
+    state["last_batch"] = {
+        "sha": state["sha"], "candidate": state["candidate"], "exit_code": exit_code,
+        "finished_at": _now(),
+        "host_receipts": deepcopy(batch_report.get("host_receipts", {})),
+        "interrupt_receipts": deepcopy(batch_report.get("interrupt_receipts", {})),
+        "disk_cleanup": deepcopy(batch_report.get("disk_cleanup", {})),
+        "host_cases": {case_id: deepcopy(row) for case_id, row in batch_report.get("cases", {}).items()
+                       if row.get("group") == "host-batch" or case_id.startswith("HOST-")},
+        "batch_report": batch_report.get("batch_report"),
+        "error": batch_report.get("error"),
+    }
+    return _save(work, state)
+
+
+def _refresh(work, state):
+    # The parent may still hold begin()'s snapshot after the worker checkpointed.
+    # Batch callers serialize writes and retain the same request for both processes.
+    saved = load(work)
+    if saved is None or saved["last_request"] != state["last_request"]:
+        raise ValueError("VM regression state belongs to a different invocation")
+    state.clear()
+    state.update(saved)
+
+
+def _apply_report(state, report):
+    for key in ("sha", "candidate"):
+        if key in report and report[key] != state[key]:
+            raise ValueError(f"VM regression report does not match the active {key}")
+
+    completed = set(state["completed_case_ids"])
+    reported = report.get("cases", {})
+    for case_id in state["case_ids"]:
+        if case_id not in reported:
+            continue
+        incoming = reported[case_id]
+        row = state["cases"][case_id]
+        status = incoming.get("status")
+        if status in RESULTS:
+            row.update(status=status, sha=state["sha"], candidate=state["candidate"],
+                       notes=incoming.get("notes"), attempts=deepcopy(incoming.get("attempts", [])),
+                       observed=deepcopy(incoming.get("observed")), evidence=deepcopy(incoming.get("evidence", [])))
+            row.pop("pending_reason", None)
+            completed.add(case_id)
+        elif status == "not-run" and case_id not in completed and incoming.get("notes"):
+            # Placeholder rows cannot replace an observed result or its evidence.
+            row["pending_reason"] = incoming["notes"]
+    state["completed_case_ids"] = [case_id for case_id in state["selected_case_ids"] if case_id in completed]
+    for key in WORKER_PROGRESS:
+        if key in report:
+            state[key] = deepcopy(report[key])
+
+
+def _pending(state):
+    completed = set(state["completed_case_ids"])
+    return [case_id for case_id in state["selected_case_ids"] if case_id not in completed]
+
+
+def _summarize(state):
+    rows = state["cases"]
+    request = state["last_request"]
+    counts = Counter(row["status"] for row in rows.values()
+                     if (row["sha"], row["candidate"]) == (request["sha"], request["candidate"]))
+    samples = state["vm_counts"]
+    return {
+        "selected": len(state["selected_case_ids"]), "completed": len(state["completed_case_ids"]),
+        "pending_case_ids": _pending(state),
+        "same_candidate_counts": {status: counts[status] for status in sorted(RESULTS)},
+        "remaining_failure_ids": [case_id for case_id, row in rows.items() if row["status"] in FAILURES],
+        "missing_entrance_ids": [case_id for case_id, row in rows.items() if row["missing_entrance_reason"]],
+        "slots": {"capacity": state["slots"], "last_vm_count": samples[-1]["count"] if samples else None,
+                  "peak_vm_count": max((sample["count"] for sample in samples), default=None),
+                  "queued_groups": state["queued"]},
+    }
+
+
+def _markdown(state):
+    summary = state["summary"]
+    request = state["last_request"]
+    slots = summary["slots"]
+    rows = state["cases"]
+    counts = summary["same_candidate_counts"]
+    phases = {"running": "运行中", "finished": "已收尾", "incomplete": "未完成", "no-op": "无待跑用例"}
+
+    def ids(values):
+        return "、".join(f"`{value}`" for value in values) or "无"
+
+    def plain(value):
+        return " ".join(str(value).split())
+
+    lines = [
+        "# 虚拟机回归", "",
+        f"候选 `{request['sha'][:12]}` · {phases[state['phase']]} · `{request['mode']}`",
+        f"当前候选通过 **{counts['pass']}/{len(rows)}** 条来宾用例。",
+        f"所选用例已出结果 **{summary['completed']}/{summary['selected']}**，本次启动时待跑 {len(state['case_ids'])} 条。",
+        f"来宾槽位 {slots['capacity']}，观测峰值 {slots['peak_vm_count'] if slots['peak_vm_count'] is not None else '待采样'}。",
+    ]
+    if request["no_op_reason"]:
+        lines.append("本次未启动来宾。")
+    if slots["queued_groups"]:
+        lines.append(f"超过槽位数的组包括 {ids(slots['queued_groups'])}。")
+    lines.extend(["", "## 待复核结果", ""])
+    for case_id in summary["remaining_failure_ids"]:
+        row = rows[case_id]
+        note = f" · {plain(row['notes'])}" if row.get("notes") else ""
+        lines.append(f"- `{case_id}` · {row['status']} · `{row['sha'][:12]}`{note}")
+    if not summary["remaining_failure_ids"]:
+        lines.append("暂无失败记录。")
+    missing = summary["missing_entrance_ids"]
+    lines.extend(["", f"## 缺逐条入口（{len(missing)}）", "", ids(missing)])
+    pending_notes = [case_id for case_id in summary["pending_case_ids"] if rows.get(case_id, {}).get("pending_reason")]
+    if pending_notes:
+        lines.extend(["", "## 未执行原因", ""])
+        lines.extend(f"- `{case_id}` · {plain(rows[case_id]['pending_reason'])}" for case_id in pending_notes)
+
+    lines.extend(["", "## 最近收尾", ""])
+    host = state["last_batch"]
+    if host is None:
+        lines.append("等待宿主机收尾。")
+    else:
+        armed = host["host_receipts"].get("armed", {})
+        verified = host["host_receipts"].get("verified", {})
+        matched = (armed.get("captured") is True and verified.get("verified") is True
+                   and armed.get("fingerprint") == verified.get("fingerprint") and verified.get("remaining") == [])
+        lines.append(f"候选 `{host['sha'][:12]}` · 退出码 `{host['exit_code']}` · 网络回执{'匹配' if matched else '待核对'}。")
+        disk = host["disk_cleanup"].get("final", {})
+        if "test_disks_allocated_bytes" in disk:
+            lines.append(f"残留克隆 {len(disk['test_clones'])} 台，测试盘 {disk['test_disks_allocated_bytes']} 字节，"
+                         f"基线占用 {disk['base_disk_allocated_bytes'] / 2**30:.1f} GiB，"
+                         f"可用 {disk['available_bytes'] / 2**30:.1f} GiB。")
+        if host["error"]:
+            lines.append(f"执行问题 · {plain(host['error'])}")
+        if host["batch_report"]:
+            lines.extend(["", f"[完整批次报告]({host['batch_report']})"])
+    lines.extend(["", "[逐条结果与待跑编号](regression.json)"])
+    return "\n".join(lines) + "\n"
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _save(work, state):
+    work = Path(work)
+    work.mkdir(parents=True, mode=0o700, exist_ok=True)
+    state["updated_at"] = _now()
+    state["summary"] = _summarize(state)
+    markdown = _markdown(state)
+    # JSON is authoritative. A process interrupted between the two renames
+    # can resume from JSON and regenerate Markdown at the next checkpoint.
+    _write_private(work / "regression.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    _write_private(work / "regression.md", markdown)
+    return state
+
+
+def _write_private(path, contents):
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                prefix=f".{path.name}.", delete=False) as stream:
+            temporary = Path(stream.name)
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
