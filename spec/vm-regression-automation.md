@@ -1,6 +1,6 @@
 # 虚拟机端到端回归提速与一键执行方案
 
-状态：设计方案（待维护者审阅，暂不修改现有实现）。
+状态：设计定稿（维护者 2026-12-05 授权自行定夺 4 项方案取舍；待 0.7.0 回归收尾后按阶段排期实现，暂不修改现有代码）。
 
 本文在现有单机 Tart macOS 虚拟机测试体系（[spec/local-automation-test.md](local-automation-test.md)、[spec/vm-tests/README.md](vm-tests/README.md)、[spec/vm-tests/cases.toml](vm-tests/cases.toml) 及 `scripts/vm-tests/`）之上，系统性解决**执行慢、重复开关机、agent 依赖多次工具调用拼步骤、磁盘历史产物缺少回收、用例元信息与代码割裂、以及新功能/存量用例防遗漏不足**六个核心问题，目标是将整套端到端回归升级为**可定时无人值守全量运行、agent 只需触发单条脚本入口即可完成验证并交付结论**的工程化流水线。
 
@@ -311,7 +311,7 @@ scripts/vm-tests/
      - 电源检查（`pmset -g batt`）：默认仅在**接通交流电源**或电量 ≥ 50% 时启动；
      - 磁盘检查：可用空间 ≥ 60 GiB 且无 `host-network-incident.json` 熔断标记；
      - 无冲突活动：无运行中的 `tart run`、无 `bridge100+`、无其他正在执行的 `alwaysconnect run`；
-     - **宿主机 VPN 活跃态策略**（见第七节待拍板项）：默认检测 `alwaysconnect --json status`，若宿主机正连着真实 VPN（`connection.state != "disconnected"`），建议延迟/跳过，避免 Tart NAT 期间短暂干扰宿主机工作会话。
+     - **宿主机 VPN 活跃态策略**（见第七节已定决策）：默认检测 `alwaysconnect --json status`，若宿主机正连着真实 VPN（`connection.state != "disconnected"`），自动跳过本轮并记录 `host_vpn_active`，避免 Tart NAT 期间短暂干扰宿主机工作会话（手工调试可用 `--force` 覆盖）。
 2. **两种定时触发接入方式（共用同一套脚本入口）**：
    - **方式 A：外部本地编排器/Agent 定时任务（推荐）**：在夜间窗口（如每日 `02:30`）定时唤醒只负责触发的轻量任务，执行 `python3 scripts/vm-tests/host.py regress run --tier full --scheduled`；结束后直接读取 `summary.json` / `regression.md`，**全绿静默记账或一行报平安，有失败/阻塞/退出码 6–7 则立即推送摘要给维护者**。
    - **方式 B：macOS 原生 `launchd` LaunchAgent（备选/补充）**：仓库提供模板脚本与 `com.alwaysconnect.vm-regression.plist.example`（不自动安装、不进产品包、经维护者显式启用），在固定时间窗口执行同一命令，日志轮转写入 `.local-build/virtualization/scheduled.log`，需要时由维护者或 agent 查看最新 `regression.md`。
@@ -448,19 +448,15 @@ flowchart LR
 
 ---
 
-## 七、需要维护者拍板的 4 个关键取舍
+## 七、已定决策与取舍理由
 
-在进入代码实现前，请确认以下四个影响工作方式或安全偏好的取舍（每项均给出推荐选项）：
+维护者 2026-12-05 授权自行判断以下四项关键取舍，现全部按推荐方案定稿，作为后续三阶段实现的统一依据：
 
-1. **是否启用「每轮临时候选预烘培镜像（`alwaysconnect-cand-*`）」及测试账号自动登录？**
-   - **选项 A（推荐）**：启用。每轮回归只装 1 次候选 App 和后台服务，基于 `alwaysconnect-base` 做 APFS CoW 克隆（增量约 100–300 MB），整轮结束/中断立即销毁；初装/升级/卸载类用例强制走纯净 `alwaysconnect-base`。同时为 `alwaysconnect-base` 里的专用 `vmtest` 开启自动登录省去每次 OCR 登录。
-   - **选项 B（更保守）**：不做预烘培、不改 `alwaysconnect-base`，仅做「跨组槽位复用 + SSH 复用 + 批处理 worker」。镜像逻辑更简单，但重启/隔离组仍会重复经历装包与 VNC OCR 审批（提速幅度约为选项 A 的一半）。
-2. **定时全量回归的触发方式与宿主机避让策略？**
-   - **选项 A（推荐）**：夜间固定窗口（如每日 `02:30`）由本地编排器的定时任务触发同一脚本入口（`regress run --tier full --scheduled`），跑完直接把 `regression.md` / `summary.json` 摘要发回项目对话；**仅当 `origin/main` 有新提交、接通电源（或电量 ≥ 50%）、磁盘 ≥ 60 GiB 且宿主机未连着真实 VPN 时运行**，否则静默跳过。
-   - **选项 B**：使用 macOS 原生 `launchd` LaunchAgent 定时跑，结果只落盘在 `.local-build/virtualization/regression.md`，不主动推送通知；宿主机即使连着 VPN 也照跑（依赖 `alwaysconnect run --require-host-network-restore` 兜底）。
-3. **冒烟失败时的默认策略与 `todo` 棘轮门禁？**
-   - **选项 A（推荐）**：无人值守模式下 `smoke` 组任一 P0 失败**默认立即熔断停止**（节省 20–30 分钟无效耗时，需看全貌时传 `--continue-on-smoke-fail`）；同时在 CI 启用 `todo` 只减不增棘轮（禁止新功能或新 PR 新增 `todo`）。
-   - **选项 B**：保持现状——无人值守下即使 `smoke` 失败仍继续跑完全部剩余独立组；新功能允许先挂 `todo` 登记占位。
-4. **`host-mock`（26 条宿主机无副作用检查）是否默认并入 `regress run` 总入口？**
-   - **选项 A（推荐）**：默认并入作为 Stage 0 前置执行（支持 `--skip-mock` 显式跳过），让 agent 触发一条命令即可拿到「宿主机模拟 + 来宾端到端 + 宿主机网络回执 + 真机边界」的完整放行判定。
-   - **选项 B**：保持 `regress` 只跑虚拟机用例，`cargo test` 与 `local-checks.sh` 继续由 agent 或 CI 单独执行。
+1. **采用「每轮临时候选预烘培镜像（`alwaysconnect-cand-*`）」并开启测试账号 `vmtest` 自动登录**
+   - **理由**：每轮只做 1 次候选 App 安装与后台服务 VNC OCR 审批，是压降单机就绪耗时（90–150s → 20–35s）与消除 OCR 抖动的最大杠杆；基于 `alwaysconnect-base` 的 APFS CoW 增量仅约 100–300 MB，且无论成败/中断都在收尾立即 `tart delete` 销毁，不长期占盘。初装、升级与卸载类用例（`SVC-02/04/07`、`UPD-03`、`UNI-01/02/03`）强制 `isolation = "fresh-base"` 走纯净 `alwaysconnect-base`，保证语义零污染。
+2. **定时全量回归采用「夜间窗口（默认 `02:30`）定时触发统一脚本入口 + 宿主机友好避让」**
+   - **理由**：宿主机是维护者日常主力 Mac，定时任务调用 `regress run --tier full --scheduled`，默认仅当 `origin/main` 出现新提交（SHA 去重）、接通电源（或电量 ≥ 50%）、磁盘可用 ≥ 60 GiB 且宿主机未连着真实 VPN、无活跃虚拟机或 `alwaysconnect run` 时才启动，跑完直接回传 `summary.json` / `regression.md` 摘要（全绿简报，有失败或宿主机网络异常退出码 `6`/`7` 则立即告警并写故障锁暂停后续自动触发）。同时保留 `--force` 与 `launchd` 模板供按需切换。
+3. **无人值守模式下冒烟 P0 失败默认熔断早停，CI 启用 `todo` 只减不增棘轮**
+   - **理由**：冒烟 P0 失败通常意味着候选包安装、核心代理或控制通道已损坏，继续跑其余 17 组只会白耗 20–30 分钟资源，因此默认熔断（深度排查时可显式传 `--continue-on-smoke-fail` 放开）；CI 复刻 `feature-coverage-check.py` 已验证的 PR base 比对棘轮，将当前 41 条存量 `todo` 冻结在 `spec/vm-tests/todo-allowlist.txt` 中只减不增，防止新功能仅挂 `todo` 占位导致测试债回流。
+4. **`host-mock`（26 条宿主机无副作用检查）默认并入 `regress run` 作为 Stage 0 前置**
+   - **理由**：实现「agent 只触发一条脚本命令即完成完整回归验证」的闭环目标；一旦 `cargo test` 或 `local-checks.sh` 在 Stage 0 失败即可零开机止损，无需等虚拟机启动。定向调试单条来宾用例时可通过 `--skip-mock` 显式跳过。
