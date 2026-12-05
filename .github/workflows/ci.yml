@@ -534,6 +534,9 @@ jobs:
         run: |
           (cd core && cargo build --example proxy-tun-check)
           sudo env GITHUB_ACTIONS=true core/target/debug/examples/proxy-tun-check
+      - name: Proxy tunnel works when PF is changed (DESIGN §95)
+        timeout-minutes: 3
+        run: sudo env GITHUB_ACTIONS=true scripts/proxy-tun-pf-test.sh core/target/debug/examples/proxy-tun-check
       - name: Proxy-only lifecycle, Hysteria2 and exit protection through real utun (DESIGN §95)
         timeout-minutes: 5
         run: |
