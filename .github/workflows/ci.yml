@@ -81,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # The PR merge commit and its parents include the prior allowlist.
+          # The PR merge commit and its parents include both prior allowlists.
           fetch-depth: 2
       - name: No merge conflict markers left in tracked files
         run: |
@@ -92,6 +92,8 @@ jobs:
       - name: CI scope cases
         run: python3 -I scripts/ci-scope-test.py
       - name: Virtual machine test case registry (spec/vm-tests)
+        env:
+          VM_TEST_CASES_BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 -I scripts/test-cases-check-test.py
       - name: Release gate and publication failure cases (no secrets or network)
         run: python3 scripts/release-ci-test.py
