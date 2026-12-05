@@ -3,14 +3,17 @@
 use alwaysconnect_core::split_proxy::{Listener, Routing, Table, FAKE_NETWORK};
 use alwaysconnect_core::tun::Tun;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 const LOCAL: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 249);
 const PEER: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 250);
 const SITE: &str = "proxy-tun.example";
+const TCP_ONLY: &str = "tcp-only.example";
 const BODY: &str = "through the proxy tunnel";
+const DATAGRAM: &[u8] = b"proxy UDP echo";
 
 fn command(program: &str, arguments: &[&str]) -> io::Result<()> {
     let status = Command::new(program).args(arguments).status()?;
@@ -24,7 +27,7 @@ fn command(program: &str, arguments: &[&str]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn open_test_tun() -> io::Result<Box<dyn Tun + Send>> {
+fn open_test_tun() -> io::Result<Arc<dyn Tun + Send + Sync>> {
     let device = alwaysconnect_core::tun::darwin::open()?;
     let name = device.name();
     command(
@@ -45,11 +48,11 @@ fn open_test_tun() -> io::Result<Box<dyn Tun + Send>> {
         "/sbin/route",
         &["-n", "add", "-net", FAKE_NETWORK, "-interface", name],
     )?;
-    Ok(Box::new(device))
+    Ok(Arc::new(device))
 }
 
 #[cfg(target_os = "linux")]
-fn open_test_tun() -> io::Result<Box<dyn Tun + Send>> {
+fn open_test_tun() -> io::Result<Arc<dyn Tun + Send + Sync>> {
     let name = "acproxy0";
     let device = alwaysconnect_core::tun::linux::open(name)?;
     command(
@@ -77,20 +80,23 @@ fn open_test_tun() -> io::Result<Box<dyn Tun + Send>> {
             &LOCAL.to_string(),
         ],
     )?;
-    Ok(Box::new(device))
+    Ok(Arc::new(device))
+}
+
+fn socks_handshake(listener: &TcpListener) -> io::Result<TcpStream> {
+    let (mut stream, _) = listener.accept()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut hello = [0; 3];
+    stream.read_exact(&mut hello)?;
+    assert_eq!(hello, [5, 1, 0]);
+    stream.write_all(&[5, 0])?;
+    Ok(stream)
 }
 
 // Serve a single CONNECT to a name. The fake address itself must never
 // leave the TUN or appear in the proxy request.
-fn serve_socks(listener: TcpListener) -> io::Result<()> {
-    let (stream, _) = listener.accept()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut stream = BufReader::new(stream);
-    let mut hello = [0; 3];
-    stream.read_exact(&mut hello)?;
-    assert_eq!(hello, [5, 1, 0]);
-    stream.get_mut().write_all(&[5, 0])?;
-
+fn serve_http(listener: &TcpListener) -> io::Result<()> {
+    let mut stream = BufReader::new(socks_handshake(listener)?);
     let mut connect = [0; 5];
     stream.read_exact(&mut connect)?;
     assert_eq!(connect, [5, 1, 0, 3, SITE.len() as u8]);
@@ -121,6 +127,28 @@ fn serve_socks(listener: TcpListener) -> io::Result<()> {
     )
 }
 
+fn serve_udp(listener: &TcpListener) -> io::Result<()> {
+    let mut control = socks_handshake(listener)?;
+    let mut request = [0; 10];
+    control.read_exact(&mut request)?;
+    assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let relay = UdpSocket::bind("127.0.0.1:0")?;
+    relay.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+    reply.extend_from_slice(&relay.local_addr()?.port().to_be_bytes());
+    control.write_all(&reply)?;
+
+    let mut expected = vec![0, 0, 0, 3, SITE.len() as u8];
+    expected.extend_from_slice(SITE.as_bytes());
+    expected.extend_from_slice(&443u16.to_be_bytes());
+    expected.extend_from_slice(DATAGRAM);
+    let mut packet = [0; 256];
+    let (count, from) = relay.recv_from(&mut packet)?;
+    assert_eq!(&packet[..count], expected);
+    relay.send_to(&expected, from)?;
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") || unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::other("requires a disposable CI runner and root"));
@@ -129,12 +157,20 @@ fn main() -> io::Result<()> {
     let config = [
         format!("proxy:0 socks5 127.0.0.1 {}", socks.local_addr()?.port()),
         format!("via:0:full:{SITE}"),
+        "proxy:1 http 127.0.0.1 9".into(),
+        format!("via:1:full:{TCP_ONLY}"),
     ];
     let routing = Routing::new(Table::parse(&config));
+    // The stand-in SOCKS5 server and the UDP client share this process.
+    routing.treat_same_process_as_apps();
     let fake = routing.answer(SITE).expect("proxy answer");
+    let tcp_only = routing.answer(TCP_ONLY).expect("TCP-only proxy answer");
     let device = open_test_tun()?;
-    let _relay = Listener::start_tcp_tun(routing, device, LOCAL, PEER)?;
-    let socks = std::thread::spawn(|| serve_socks(socks));
+    let _relay = Listener::start_tun(routing, device, LOCAL, PEER)?;
+    let socks = std::thread::spawn(move || -> io::Result<()> {
+        serve_http(&socks)?;
+        serve_udp(&socks)
+    });
 
     let result = Command::new("curl")
         .args([
@@ -159,7 +195,27 @@ fn main() -> io::Result<()> {
         )));
     }
     assert_eq!(result.stdout, BODY.as_bytes());
-    socks.join().expect("SOCKS5 server")?;
     println!("proxy TUN: curl round trip and original SOCKS5 destination confirmed");
+
+    let app = UdpSocket::bind("0.0.0.0:0")?;
+    app.set_read_timeout(Some(Duration::from_secs(5)))?;
+    app.connect((fake, 443))?;
+    app.send(DATAGRAM)?;
+    let mut buffer = [0; 256];
+    let (size, from) = app.recv_from(&mut buffer)?;
+    assert_eq!(from, SocketAddr::from((fake, 443)));
+    assert_eq!(&buffer[..size], DATAGRAM);
+    socks.join().expect("SOCKS5 server")?;
+    println!("proxy TUN: SOCKS5 UDP round trip and original source confirmed");
+
+    let app = UdpSocket::bind("0.0.0.0:0")?;
+    app.set_read_timeout(Some(Duration::from_secs(2)))?;
+    app.connect((tcp_only, 443))?;
+    app.send(DATAGRAM)?;
+    assert_eq!(
+        app.recv(&mut buffer).unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    println!("proxy TUN: ICMP port unreachable confirmed for a TCP-only proxy");
     Ok(())
 }
