@@ -2,6 +2,7 @@
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import getpass
@@ -12,12 +13,14 @@ import re
 import signal
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 import tomllib
 import uuid
 
 import regression
+import regression_plan
+import regression_retention
 
 
 APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
@@ -27,6 +30,10 @@ MIN_DISK_GIB = 60
 DIAGNOSTIC_CASE = "DIAG-01"
 LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "protection")
 TEST_CLONE = re.compile(r"alwaysconnect-test-[0-9a-f]{10}")
+
+
+class StoreBusy(RuntimeError):
+    pass
 
 
 def now():
@@ -50,7 +57,7 @@ def lock(path, *, wait=False):
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as error:
-            raise RuntimeError("The AlwaysConnect VM test store is already in use") from error
+            raise StoreBusy("The AlwaysConnect VM test store is already in use") from error
         yield
 
 
@@ -71,9 +78,13 @@ def test_clone(vm):
 
 
 def disk_snapshot(host, store=None):
+    from candidate_pool import CANDIDATE_NAME
+
     store = store_inventory(host) if store is None else store
     vms = host.WORK / "store" / "vms"
     clones = [vm for vm in store if test_clone(vm)]
+    candidates = [vm["Name"] for vm in store
+                  if vm.get("Source") == "local" and CANDIDATE_NAME.fullmatch(vm["Name"])]
 
     def allocated(name):
         disk = vms / name / "disk.img"
@@ -84,6 +95,8 @@ def disk_snapshot(host, store=None):
         "available_bytes": volume.f_bavail * volume.f_frsize,
         "base_disk_allocated_bytes": allocated(host.BASE),
         "test_disks_allocated_bytes": sum(allocated(vm["Name"]) for vm in clones),
+        "candidate_disks_allocated_bytes": sum(allocated(name) for name in candidates),
+        "candidate_images": candidates,
         "test_clones": [vm["Name"] for vm in clones],
         "running_test_clones": [vm["Name"] for vm in clones if vm["Running"]],
     }
@@ -91,6 +104,8 @@ def disk_snapshot(host, store=None):
 
 def reclaim_stopped_clones(host):
     """Delete stopped test clones in this store. Running guests need the guard."""
+    from candidate_pool import cleanup_stopped_candidates
+
     removed = []
     failed = []
     for vm in store_inventory(host):
@@ -101,7 +116,9 @@ def reclaim_stopped_clones(host):
                 failed.append(vm["Name"])
             else:
                 removed.append(vm["Name"])
-    return {"removed": removed, "delete_failed": failed, **disk_snapshot(host)}
+    candidate_cleanup = cleanup_stopped_candidates(host)
+    return {"removed": removed, "delete_failed": failed, "candidate_cleanup": candidate_cleanup,
+            **disk_snapshot(host)}
 
 
 def host_snapshot(host):
@@ -148,8 +165,8 @@ def preflight(host, report, case_id=None):
         raise RuntimeError("The dedicated VM baseline is missing")
     cleaned = reclaim_stopped_clones(host)
     report["disk_cleanup"] = {"preflight": cleaned}
-    if cleaned["test_clones"]:
-        raise RuntimeError("A disposable VM clone could not be reclaimed before the batch")
+    if cleaned["test_clones"] or cleaned["candidate_images"]:
+        raise RuntimeError("A disposable VM clone or candidate image could not be reclaimed before the batch")
     baseline["removed_clones"] = cleaned["removed"]
     baseline["available_gib"] = cleaned["available_bytes"] // (1 << 30)
     minimum = MIN_DISK_GIB
@@ -171,9 +188,9 @@ def record(report, case_id, status, **evidence):
     report["cases"][case_id].update(status=status, **evidence)
 
 
-def run_guarded(host, worker_args, log, *, interrupt_test=False):
+def run_guarded(host, worker_args, log, *, interrupt_test=False, timeout=BATCH_TIMEOUT):
     script = host.REPO / "scripts/alwaysconnect"
-    args = (script, "run", RUN_OPTION, "--timeout", BATCH_TIMEOUT, "--",
+    args = (script, "run", RUN_OPTION, "--timeout", str(timeout), "--",
             sys.executable, "-B", host.__file__, *worker_args)
     with log.open("w") as stream, subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT,
                                                   start_new_session=True) as child:
@@ -295,6 +312,11 @@ def regression_groups(data, case_ids):
     return [group for group in ordered_groups(data, None) if group in members]
 
 
+def regression_timeout(data, case_ids, slots, group_count):
+    work = sum(case.get("timeout_sec", 90) for case in data["case"] if case["id"] in case_ids)
+    return min(int(BATCH_TIMEOUT), max(900, (work + slots - 1) // slots + 360 + 120 * group_count))
+
+
 def launch(host, requested, slots, legacy=None, case_id=None, regression_state=None):
     data = catalogue(host.REPO)
     unattended = regression_state is not None
@@ -348,7 +370,8 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
                 args += ("--case", case_id)
             if unattended:
                 args += ("--regression-worker",)
-        result = run_guarded(host, args, log)
+        timeout = regression_timeout(data, case_ids, slots, len(groups)) if unattended else BATCH_TIMEOUT
+        result = run_guarded(host, args, log, timeout=timeout)
         worker_completed = False
         if worker_report.exists():
             worker = json.loads(worker_report.read_text())
@@ -367,7 +390,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             record(report, "HOST-02", "fail", evidence=[log.name], notes="No matching host network receipts")
             result = 7
             return result
-        ran_normally = result == 0 or (unattended and worker_completed and result == 1)
+        ran_normally = result == 0 or (unattended and worker_completed and result in (1, 3))
         record(report, "HOST-02", "pass" if ran_normally else "fail", evidence=[log.name],
                observed={"exit": result})
         reclaimed = reclaim_stopped_clones(host)
@@ -376,7 +399,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         report["host_after"] = after
         network_ok = (after["forwarding"] == before["forwarding"]
                       and not after["shared_bridges"] and not after["running_vms"]
-                      and not reclaimed["test_clones"])
+                      and not reclaimed["test_clones"] and not reclaimed["candidate_images"])
         record(report, "HOST-03", "pass" if network_ok else "fail",
                evidence=["host_after", "host_receipts", "disk_cleanup"])
         app_ok = (after["matches_bundle"] and after["connection"] == before["connection"]
@@ -448,6 +471,8 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         report["error"] = str(error).replace(str(Path.home()), "~").replace(getpass.getuser(), "[host user]")
         if "host_receipts" not in report and report["cases"]["HOST-01"]["status"] == "not-run":
             record(report, "HOST-01", "blocked", notes=report["error"])
+            if unattended:
+                result = 3
         result = result or 1
         return result
     finally:
@@ -459,10 +484,23 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             report.setdefault("disk_cleanup", {})["final"] = {"error": type(error).__name__}
         report["ended_at"] = now()
+        if unattended:
+            boot_report = worker_report.with_suffix(".boots.json")
+            if boot_report.is_file():
+                report["guest_boots"] = json.loads(boot_report.read_text())
         write_report(report_path, report)
         if unattended:
             report["batch_report"] = report_path.name
             regression.finish(host.WORK, regression_state, report, result)
+            final = report["disk_cleanup"]["final"]
+            if (result in (0, 1) and valid_receipts(report.get("host_receipts", {}))
+                    and final.get("test_clones") == [] and final.get("candidate_images") == []):
+                cleanup = regression_retention.prune(host.WORK)
+                volume = os.statvfs(host.WORK)
+                final["available_bytes"] = volume.f_bavail * volume.f_frsize
+                report["artifact_cleanup"] = cleanup._asdict()
+                write_report(report_path, report)
+                regression.record_artifact_cleanup(host.WORK, regression_state, report["artifact_cleanup"], final)
         print(f"VM batch report: {report_path.name}", flush=True)
 
 
@@ -484,6 +522,17 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     if unattended:
         report.update(sha=regression_state["sha"], candidate=regression_state["candidate"])
     stop = Event()
+    boot_report = path.with_suffix(".boots.json")
+    boot_lock = Lock()
+    report_lock = Lock()
+    boots = {}
+
+    def record_boot(name, ssh_ready_seconds):
+        # Persist at launch and again after SSH is ready, so cancellation
+        # during boot leaves an attempt with no measured duration.
+        with boot_lock:
+            boots[name] = ssh_ready_seconds
+            write_report(boot_report, boots)
 
     def sample():
         while not stop.is_set():
@@ -493,25 +542,43 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 report["sample_error"] = "Could not sample running VMs"
             stop.wait(10)
 
-    def with_slot(slot, group):
+    use_pool = unattended and data.get("schema") == 2
+    if use_pool:
+        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids])
+    else:
+        smoke = [group for group in groups if group == "smoke"]
+        parallel = [group for group in groups if group not in ("smoke", "service-security")]
+        tail = [group for group in groups if group == "service-security"]
+    candidate = None
+
+    def with_slot(slot, task):
         try:
             with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
-                return run_group(group, rows[group])
+                if use_pool:
+                    return host.run_regression_unit(task, candidate=candidate, record_boot=record_boot, checkpoint=collect)
+                if unattended:
+                    return run_group(task, rows[task], record_boot=record_boot)
+                return run_group(task, rows[task])
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             if not unattended:
                 raise
+            task_rows = task.rows if use_pool else rows[task]
             return {"guest_macos": None, "cases": {
-                row["id"]: {"group": group, "priority": row["priority"], "status": "blocked",
+                row["id"]: {"group": row["group"], "priority": row["priority"], "status": "blocked",
                             "notes": f"Guest group could not finish ({type(error).__name__})", "attempts": []}
-                for row in rows[group]
+                for row in task_rows
             }}
 
     def collect(group_report):
-        report["guest_macos"] = group_report["guest_macos"] or report["guest_macos"]
-        report["cases"].update(group_report["cases"])
-        write_report(path, report)
-        if unattended:
-            regression.checkpoint(host.WORK, regression_state, report)
+        with report_lock:
+            report["guest_macos"] = group_report.get("guest_macos") or report["guest_macos"]
+            report["cases"].update(deepcopy(group_report["cases"]))
+            if unattended:
+                with boot_lock:
+                    report["guest_boots"] = dict(boots)
+            write_report(path, report)
+            if unattended:
+                regression.checkpoint(host.WORK, regression_state, report)
 
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
@@ -519,12 +586,30 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
         if case_id:
             collect(with_slot(1, groups[0]))
             return int(report["cases"].get(case_id, {}).get("status") != "pass")
-        if "smoke" in groups:
-            collect(with_slot(1, "smoke"))
+        if use_pool and any(task.isolation != "fresh-base" for task in (*smoke, *parallel, *tail)):
+            try:
+                from candidate_pool import prepare_candidate
+
+                candidate = prepare_candidate(host, record_boot=record_boot)
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                collect({"cases": {
+                    row["id"]: {"group": row["group"], "priority": row["priority"], "status": "blocked",
+                                "notes": f"Could not prepare the signed guest image ({type(error).__name__})",
+                                "attempts": []}
+                    for row in data["case"] if row["id"] in case_ids
+                }})
+                report["run_completed"] = True
+                return 3
+        for task in smoke:
+            collect(with_slot(1, task))
         if not unattended and any(case["status"] != "pass" for case in report["cases"].values()):
             return 1
-        queued = [group for group in groups if group not in ("smoke", "service-security")]
-        report["queued"] = queued[slots:]
+        if unattended and not regression_state.get("options", {}).get("continue_on_smoke_fail"):
+            if any(case["priority"] == "P0" and case["status"] != "pass" for case in report["cases"].values()):
+                report["run_completed"] = True
+                return 1
+        queued = parallel
+        report["queued"] = [task.name for task in queued[slots:]] if use_pool else queued[slots:]
         with ThreadPoolExecutor(max_workers=slots) as pool:
             pending = {}
             for slot in range(1, slots + 1):
@@ -537,8 +622,8 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                     collect(task.result())
                     if queued:
                         pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
-        if "service-security" in groups:
-            collect(with_slot(1, "service-security"))
+        for task in tail:
+            collect(with_slot(1, task))
         if unattended:
             report["run_completed"] = True
             return int(any(case["status"] != "pass" for case in report["cases"].values()))

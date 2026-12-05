@@ -17,7 +17,7 @@ HELPER=$REPO/.local-build/AlwaysConnectHelper
 pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
-PARALLEL="ffi-abi feature-coverage test-cases egress-notification on-demand reset-network-plan recovery-shortcut gateway-resolution
+PARALLEL="ffi-abi feature-coverage test-cases vm-regression egress-notification on-demand reset-network-plan recovery-shortcut gateway-resolution
 login-gateway egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors cisco-engine
 cisco-traffic helper-client admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
@@ -32,6 +32,10 @@ session helper-uid relay approval-wait control"
 check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
 check_test-cases() { python3 -I "$REPO/scripts/test-cases-check-test.py" && pass test-cases || fail test-cases; }
+check_vm-regression() {
+    python3 -B -m unittest discover -s "$REPO/scripts/vm-tests" -p 'test_*.py' &&
+        ruby "$REPO/scripts/vm-tests/test_guest_batch_worker.rb" && pass vm-regression || fail vm-regression
+}
 check_feature-coverage() { "$REPO/scripts/feature-coverage-check-test.sh" && pass feature-coverage || fail feature-coverage; }
 check_egress-notification() { "$REPO/scripts/egress-notification-test.sh" && pass egress-notification || fail egress-notification; }
 check_on-demand() { "$REPO/scripts/on-demand-test.sh" && pass on-demand || fail on-demand; }

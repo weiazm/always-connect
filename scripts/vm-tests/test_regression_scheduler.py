@@ -31,14 +31,15 @@ class RegressionSchedulerTests(unittest.TestCase):
             ],
         }
 
-    def run_worker(self, case_ids, runner):
+    def run_worker(self, case_ids, runner, *, keep_going=False):
         checkpoints = []
         with (
             patch.object(batch, "require_guard_parent"),
             patch.object(batch, "tart_processes", return_value=[]),
             patch.object(batch, "catalogue", return_value=self.data),
             patch.object(batch.regression, "load",
-                         return_value={"case_ids": case_ids, "sha": "sha", "candidate": "sha-archive"}),
+                         return_value={"case_ids": case_ids, "sha": "sha", "candidate": "sha-archive",
+                                       "options": {"continue_on_smoke_fail": keep_going}}),
             patch.object(batch.regression, "checkpoint",
                          side_effect=lambda _work, _state, report: checkpoints.append(set(report["cases"]))),
         ):
@@ -49,7 +50,10 @@ class RegressionSchedulerTests(unittest.TestCase):
         group_ends = set()
         two_slots = Barrier(2, timeout=8)
 
-        def runner(group, rows):
+        def runner(group, rows, *, record_boot):
+            record_boot(group, None)
+            if group != "smoke":
+                record_boot(group, 11.0)
             if group in ("proxy", "dns"):
                 self.assertIn("smoke", group_ends)
                 two_slots.wait()
@@ -57,23 +61,32 @@ class RegressionSchedulerTests(unittest.TestCase):
                 self.assertTrue({"proxy", "dns"} <= group_ends)
             group_ends.add(group)
             return {"guest_macos": None, "cases": {
-                row["id"]: {"priority": row["priority"], "status": "fail" if group == "smoke" else "pass"}
+                row["id"]: {"priority": "P0", "status": "fail" if group == "smoke" else "pass"}
                 for row in rows
             }}
 
         selected = ["SMOKE", "PROXY", "DNS", "UNINSTALL"]
-        code, checkpoints = self.run_worker(selected, runner)
+        code, checkpoints = self.run_worker(selected, runner, keep_going=True)
         self.assertEqual(code, 1)
         self.assertEqual(checkpoints[0], {"SMOKE"})
         self.assertEqual(checkpoints[-1], set(selected))
+        self.assertIn('"smoke": null', (self.work / "worker.boots.json").read_text())
+        self.assertIn('"proxy": 11.0', (self.work / "worker.boots.json").read_text())
 
     def test_resume_queues_only_unfinished_case_ids(self):
-        def runner(group, rows):
+        def runner(group, rows, *, record_boot):
             self.assertEqual(group, "dns")
             self.assertEqual([row["id"] for row in rows], ["DNS"])
             return {"guest_macos": None, "cases": {"DNS": {"priority": "P1", "status": "pass"}}}
 
         self.assertEqual(self.run_worker(["DNS"], runner), (0, [{"DNS"}]))
+
+    def test_default_stops_after_a_failed_p0_smoke(self):
+        def runner(group, rows, *, record_boot):
+            self.assertEqual(group, "smoke")
+            return {"guest_macos": None, "cases": {"SMOKE": {"priority": "P0", "status": "fail"}}}
+
+        self.assertEqual(self.run_worker(["SMOKE", "DNS"], runner), (1, [{"SMOKE"}]))
 
 
 if __name__ == "__main__":

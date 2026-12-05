@@ -11,6 +11,7 @@ require_relative 'guard'
 
 require_guest
 require_relative 'proxy_checks'
+require_relative 'guest_batch_worker'
 
 APP = '/Applications/AlwaysConnect.app'.freeze
 CLI = File.expand_path('../alwaysconnect', __dir__).freeze
@@ -20,29 +21,45 @@ PROBE_HOST = 'example.org'.freeze
 PROBE = "https://#{PROBE_HOST}/".freeze
 CONTROL_DIR = File.expand_path('~/Library/Application Support/AlwaysConnect/control').freeze
 
-class GuestCleanupIncomplete < StandardError; end
+class GuestCleanupIncomplete < StandardError
+  attr_reader :command_exit_code
 
-def command(*args, expect: 0)
-  output, stderr, status = Open3.capture3(*args)
-  if status.exitstatus == expect
-    if args.first == CLI && args[1] == 'run'
-      cleanup = stderr.lines.find { |line| line.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/) }
-      raise GuestCleanupIncomplete, safe_error(cleanup) if cleanup
-    end
-    return output
+  def initialize(message, command_exit_code: nil)
+    super(message)
+    @command_exit_code = command_exit_code
   end
+end
+
+class GuestCommandFailed < RuntimeError
+  attr_reader :command_exit_code, :command_signal
+
+  def initialize(message, status)
+    super(message)
+    @command_exit_code = status.exitstatus
+    @command_signal = status.termsig
+  end
+end
+
+def command(*args, expect: 0, check_failed_run_cleanup: false)
+  output, stderr, status = Open3.capture3(*args)
+  if args.first == CLI && args[1] == 'run' && (status.exitstatus == expect || check_failed_run_cleanup)
+    cleanup = stderr.lines.find { |line| line.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/) }
+    raise GuestCleanupIncomplete.new(safe_error(cleanup), command_exit_code: status.exitstatus) if cleanup
+  end
+  return output if status.exitstatus == expect
 
   operation = args.first == CLI ? args[1..2].join(' ') : File.basename(args.first)
-  raise "#{operation}: expected exit #{expect}, received #{status.exitstatus || status.termsig}. #{safe_error(stderr)}"
+  message = "#{operation}: expected exit #{expect}, received #{status.exitstatus || status.termsig}. #{safe_error(stderr)}"
+  raise GuestCommandFailed.new(message, status)
 end
 
 def safe_error(text)
   text.scrub.lines.map(&:strip).reject(&:empty?).first.to_s.sub(File.expand_path('~'), '~')[0, 250]
 end
 
-def cli(*args, expect: 0)
+def cli(*args, expect: 0, check_failed_run_cleanup: false)
   args = ['run', '--probe', PROBE, *args.drop(1)] if args.first == 'run'
-  command(CLI, *args, expect: expect)
+  command(CLI, *args, expect: expect, check_failed_run_cleanup: check_failed_run_cleanup)
 end
 
 def cli_json(*args, expect: 0)
@@ -405,8 +422,15 @@ def run_suite(output)
 end
 
 def load_registered_cases
+  return if @registered_cases_loaded
+
   require_relative 'faults' if File.file?(File.join(__dir__, 'faults.rb'))
   Dir.glob(File.join(__dir__, 'cases_*.rb')).sort.each { |file| require file }
+  @registered_cases_loaded = true
+end
+
+def registered_batch_case?(id)
+  respond_to?("case_#{id.downcase.tr('-', '_')}", true)
 end
 
 GUARDED_FIXTURE_CASES = %w[
@@ -417,10 +441,12 @@ GUARDED_FIXTURE_CASES = %w[
   DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-15 DNS-16 DNS-17 DNS-18
 ].freeze
 
-def run_registered_case(output, id, system_dns_dir = nil)
+def run_registered_case(output, id, system_dns_dir = nil, batch: false)
+  dns_key = 'ALWAYSCONNECT_VM_SYSTEM_DNS_DIR'
+  previous_dns_dir = ENV[dns_key]
   check(id.match?(/\A[A-Z]+-[0-9]{2}\z/), 'Expected a case ID from the test catalogue')
   load_registered_cases
-  ENV['ALWAYSCONNECT_VM_SYSTEM_DNS_DIR'] = system_dns_dir if system_dns_dir
+  ENV[dns_key] = system_dns_dir if system_dns_dir || batch
   entry = "case_#{id.downcase.tr('-', '_')}"
   result = { 'status' => 'not-run', 'notes' => 'No exact automation entry' }
   before_cleanup = nil
@@ -430,10 +456,15 @@ def run_registered_case(output, id, system_dns_dir = nil)
         if GUARDED_FIXTURE_CASES.include?(id)
           evidence = File.join(scratch, 'observed.json')
           begin
+            child_mode = batch ? ['batch'] : []
             cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
-                'registered-child', id, scratch, evidence)
+                'registered-child', id, scratch, evidence, *child_mode, check_failed_run_cleanup: batch)
           rescue GuestCleanupIncomplete
-            before_cleanup = JSON.parse(File.read(evidence)) if File.file?(evidence)
+            begin
+              before_cleanup = JSON.parse(File.read(evidence)) if File.file?(evidence)
+            rescue JSON::ParserError, SystemCallError
+              # A partial observation cannot replace the cleanup failure.
+            end
             raise
           end
           result = JSON.parse(File.read(evidence))
@@ -446,17 +477,40 @@ def run_registered_case(output, id, system_dns_dir = nil)
         end
       end
     rescue GuestCleanupIncomplete => error
-      result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => safe_error(error.message) }
+      notes = batch ? 'Guest guarded run did not complete cleanup' : safe_error(error.message)
+      result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => notes }
       result['observed'] = { 'before_cleanup' => before_cleanup } if before_cleanup
+      result['command_exit_code'] = error.command_exit_code if batch && error.command_exit_code
     rescue VMFaults::Error => error
-      result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
+      notes = batch ? 'Guest case reported a classified failure' : safe_error(error.message)
+      result = { 'status' => error.status, 'notes' => notes, 'observed' => error.observed }
+    rescue SystemExit => error
+      raise unless batch
+
+      result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => 'Guest case exited before reporting',
+                 'case_process_exit' => error.status }
     rescue StandardError => error
-      result = { 'status' => 'fail', 'notes' => safe_error(error.message) }
+      notes = batch ? 'Guest case raised an execution error' : safe_error(error.message)
+      result = { 'status' => 'fail', 'notes' => notes }
+      if batch
+        result['error_type'] = error.class.name
+        if error.is_a?(GuestCommandFailed)
+          result['command_exit_code'] = error.command_exit_code if error.command_exit_code
+          result['command_signal'] = error.command_signal if error.command_signal
+        end
+      end
     end
   end
-  File.write(output + '.partial', JSON.pretty_generate(result) + "\n")
-  File.rename(output + '.partial', output)
-  exit(%w[pass not-run].include?(result['status']) ? 0 : 1)
+  content = JSON.pretty_generate(result) + "\n"
+  if batch
+    GuestBatchWorker.write_atomic(output, content)
+  else
+    File.write(output + '.partial', content)
+    File.rename(output + '.partial', output)
+  end
+  result
+ensure
+  ENV[dns_key] = previous_dns_dir
 end
 
 def private_permissions_metadata(path)
@@ -526,9 +580,28 @@ when 'reopen-ui'
 when 'smoke'
   run_suite(ARGV.fetch(0))
 when 'case'
-  run_registered_case(*ARGV)
+  exit GuestBatchWorker.case_exit(run_registered_case(*ARGV))
+when 'batch-capabilities'
+  load_registered_cases
+  begin
+    puts JSON.generate(GuestBatchWorker.eligible_ids(ARGV, available: method(:registered_batch_case?)))
+  rescue GuestBatchWorker::ProtocolError
+    warn 'Too many case IDs for one guest batch-capabilities query.'
+    exit 2
+  end
+when 'batch-worker'
+  unless ARGV.size == 2
+    warn 'Expected batch-worker <plan.json> <output-dir>'
+    exit 2
+  end
+
+  load_registered_cases
+  code = GuestBatchWorker.run(*ARGV, available: method(:registered_batch_case?)) do |path, id, dns_dir|
+    run_registered_case(path, id, dns_dir, batch: true)
+  end
+  exit code
 when 'registered-child'
-  id, scratch, evidence = ARGV
+  id, scratch, evidence, mode = ARGV
   check(GUARDED_FIXTURE_CASES.include?(id), 'Expected a guarded guest case')
   load_registered_cases
   begin
@@ -536,9 +609,10 @@ when 'registered-child'
     result = { 'status' => 'pass', 'observed' => observed }
   rescue VMFaults::Error => error
     # Let run finish rollback before the parent reports a classified failure.
-    result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
+    notes = mode == 'batch' ? 'Guest case reported a classified failure' : safe_error(error.message)
+    result = { 'status' => error.status, 'notes' => notes, 'observed' => error.observed }
   rescue StandardError => error
-    warn safe_error(error.message)
+    warn(mode == 'batch' ? 'Guest case raised an execution error' : safe_error(error.message))
     exit 1
   end
   File.write(evidence, JSON.generate(result))
