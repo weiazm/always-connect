@@ -1067,6 +1067,14 @@ fn assert_hysteria_streams_fail_promptly(relay: &Rig, destination: SocketAddrV4,
     let accepted = origin.accepted.load(Ordering::SeqCst);
     assert_eq!(unsafe { libc::kill(server_pid, libc::SIGSTOP) }, 0);
     let resume = ResumeServer(server_pid);
+    // Model a busy machine delaying authentication setup before the child
+    // is spawned. The proxy must still act on the completed failed check.
+    struct DelayAuthSetup;
+    impl Drop for DelayAuthSetup {
+        fn drop(&mut self) { hysteria::STALLED_AUTH_TEST_SETUP_DELAY_MS.store(0, Ordering::Relaxed); }
+    }
+    hysteria::STALLED_AUTH_TEST_SETUP_DELAY_MS.store(650, Ordering::Relaxed);
+    let _delay_auth = DelayAuthSetup;
     verify_closed(idle, "idle stream sent after outage");
     assert_eq!(relay.routing.health_json()[0]["reason"], protocol::PROXY_TIMEOUT);
     assert_eq!(origin.accepted.load(Ordering::SeqCst), accepted, "outage must not fall back");
