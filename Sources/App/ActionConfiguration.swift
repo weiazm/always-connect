@@ -619,6 +619,14 @@ extension ActionDispatcher {
         }
         if beforeMode != nextMode {
             client.setSplit(on: nextMode) { ok in
+                if ok {
+                    var restored = ProfileStore.loadAppSettings()
+                    let savedMode = snapshot.settings.connectionMode
+                    if restored.connectionMode != savedMode {
+                        restored.connectionMode = savedMode
+                        ProfileStore.saveAppSettings(restored)
+                    }
+                }
                 complete(ok ? .success() : .failure("failed", "无法恢复连接方式。"))
             }
             return

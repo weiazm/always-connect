@@ -58,7 +58,18 @@ def cli_case_snapshot_matches(path, observed, bytes: false)
   saved = File.binread(path)
   current = File.binread(observed)
   same = bytes ? saved == current : JSON.parse(saved) == JSON.parse(current)
-  check(same, bytes ? 'Settings snapshots differ byte for byte' : 'Settings snapshots differ')
+  unless same
+    expected = JSON.parse(saved)
+    actual = JSON.parse(current)
+    sections = (expected.keys | actual.keys).select { |key| expected.key?(key) != actual.key?(key) || expected[key] != actual[key] }
+    old_settings = expected.fetch('settings', {})
+    new_settings = actual.fetch('settings', {})
+    changed = (old_settings.keys | new_settings.keys).select do |key|
+      old_settings.key?(key) != new_settings.key?(key) || old_settings[key] != new_settings[key]
+    end
+    raise VMFaults::Error.new('fail', bytes ? 'Settings snapshots differ byte for byte' : 'Settings snapshots differ',
+                              sections: sections.sort, setting_fields: changed.sort)
+  end
   { snapshot_bytes: current.bytesize, byte_identical: saved == current }
 end
 
