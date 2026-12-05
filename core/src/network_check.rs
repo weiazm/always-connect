@@ -230,13 +230,20 @@ fn route_check(output: &Output, expected: &Expected) -> Item {
 // forms stay unconfirmed. No endpoint or state-table text leaves this check.
 fn loopback_state(line: &str) -> bool {
     let mut fields = line.split_whitespace();
-    if fields.next() != Some("lo0") || !matches!(fields.next(), Some("tcp" | "udp")) {
+    let interface = fields.next();
+    let proxy = interface.is_some_and(crate::split_proxy::tunnel::is_proxy_interface);
+    if !(interface == Some("lo0") || proxy) || !matches!(fields.next(), Some("tcp" | "udp")) {
         return false;
     }
     let local = |field: Option<&str>| field.and_then(|v| v.parse::<std::net::SocketAddr>().ok())
         .is_some_and(|endpoint| endpoint.ip().is_loopback());
-    local(fields.next()) && matches!(fields.next(), Some("->" | "<-")) && local(fields.next())
-        && fields.next().is_some() && fields.next().is_none()
+    let left = fields.next();
+    let arrow = fields.next();
+    let right = fields.next();
+    let proxy_peer = |field: Option<&str>| field.and_then(|value| value.parse::<std::net::SocketAddrV4>().ok())
+        .is_some_and(|endpoint| matches!(*endpoint.ip(), crate::route_owner::proxy::LOCAL | crate::route_owner::proxy::PEER));
+    (if proxy { proxy_peer(left) || proxy_peer(right) } else { local(left) && local(right) })
+        && matches!(arrow, Some("->" | "<-")) && fields.next().is_some() && fields.next().is_none()
 }
 
 pub(crate) fn confirm_login_rules(pfctl: &str, expected: &str) -> Result<(), String> {
@@ -455,7 +462,7 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         // assertion that only this VPN can carry protected traffic.
         let other_tunnel = pf.text.lines().flat_map(expand_sets).any(|line| {
             let words: Vec<_> = line.split_whitespace().collect();
-            words.windows(2).any(|w| w[0] == "on" && w[1].starts_with("utun") && w[1] != tunnel)
+            words.windows(2).any(|w| w[0] == "on" && w[1].starts_with("utun") && w[1] != tunnel && !crate::split_proxy::tunnel::is_proxy_interface(w[1]))
         });
         // The DNS barrier precedes the tunnel passes: other tunnels keep their
         // ordinary traffic, not their port-53 DNS (§61.2). Say so.
@@ -602,8 +609,22 @@ pub(crate) fn run_cisco(expected: &Expected) -> Vec<Item> {
 pub(crate) struct ProxyExpected {
     pub physical: Option<String>,
     pub rules: Option<String>,
+    pub tun: Option<crate::split_proxy::tunnel::Status>,
     pub redirect_needed: bool,
     pub dns_bound: bool,
+}
+
+pub(crate) fn proxy_tunnel(status: Option<&crate::split_proxy::tunnel::Status>, needed: bool) -> Item {
+    let id = "proxy.tun";
+    let title = "分流代理网卡";
+    if !needed { return Item::new(id, title, false, "当前没有需要转发的规则").info(); }
+    let Some(status) = status else { return Item::new(id, title, false, "代理网卡尚未就绪"); };
+    let ready = status.ready && status.routes_confirmed && status.probe_ok == Some(true);
+    let detail = if status.probe_ok == Some(false) { "代理网卡自检失败".to_owned() }
+        else if !status.ready || !status.routes_confirmed { "代理网卡或实际路由未确认".to_owned() }
+        else if status.probe_ok == Some(true) { format!("已核对代理网卡、自检和 {} 条路由", status.route_count) }
+        else { "代理网卡自检尚未完成".to_owned() };
+    Item::new("proxy.tun", title, ready, detail)
 }
 
 fn proxy_entry_called(text: &str, keyword: &str) -> bool {
@@ -628,7 +649,9 @@ fn run_proxy_only_with(expected: &ProxyExpected, mut exec: impl FnMut(&str, &[St
         if touches_forwarder && expected.dns_bound { "系统首先使用本机转发器，当前上游网卡绑定有效" }
         else { "本机转发器的系统配置或上游网卡绑定未确认" }));
 
-    let row = if expected.redirect_needed {
+    let row = if expected.rules.is_none() {
+        proxy_tunnel(expected.tun.as_ref(), expected.redirect_needed)
+    } else if expected.redirect_needed {
         let info = get("/sbin/pfctl", &["-s", "info"]);
         let main_filter = get("/sbin/pfctl", &["-s", "rules"]);
         let main_nat = get("/sbin/pfctl", &["-s", "nat"]);
@@ -906,7 +929,7 @@ mod tests {
         let nat = intent.lines().filter(|line| line.starts_with("rdr ")).collect::<Vec<_>>().join("\n");
         let filter = intent.lines().filter(|line| line.starts_with("pass ") || line.starts_with("block ")).collect::<Vec<_>>().join("\n");
         let expected = ProxyExpected {
-            physical: Some("en0".into()), rules: Some(intent), redirect_needed: true, dns_bound: true,
+            physical: Some("en0".into()), rules: Some(intent), tun: None, redirect_needed: true, dns_bound: true,
         };
         let run = |hook: bool, default_dns: &str| run_proxy_only_with(&expected, |path, args| {
             let out = match args {

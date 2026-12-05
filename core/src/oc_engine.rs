@@ -288,6 +288,7 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     }
     // A running proxy-only session owns this route and redirect now.
     if proxy_only_active { return; }
+    crate::split_proxy::redirect::release_handover();
     let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
     if proxied != "none" {
         network_guard::log(&format!("proxy route on release: {proxied}"));
@@ -787,9 +788,12 @@ impl Engine {
     pub fn split_status_json(&self) -> String {
         let info = self.info();
         let proxy = info.proxy_source.upgrade();
+        let proxy_tun = self.shared.core.lock().unwrap().proxy.as_ref().and_then(|proxy| proxy.snapshot());
         let dns = info.dns_source.upgrade();
         // A proxy failure is the more actionable line (§69); same panel slot.
-        let notice = proxy.as_ref().and_then(|p| p.recent_notice())
+        let notice = proxy_tun.as_ref().is_some_and(|status| !status.ready)
+            .then(|| crate::proxy_only::REDIRECT_FAILED.to_owned())
+            .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
             .or_else(|| dns.as_ref().and_then(|source| source.recent_dns_notice()));
         let dns_health = dns.map(|source| source.dns_health(proxy.as_deref(), true)).unwrap_or_default();
         serde_json::json!({
@@ -799,6 +803,7 @@ impl Engine {
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),
+            "proxyTun": proxy_tun,
             "reroute": crate::reroute::status_value(),
         }).to_string()
     }
@@ -814,8 +819,9 @@ impl Engine {
         }
         if c.network_routes_error.is_some() && c.tunnel_if.is_some() {
             let proxied = crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).networks();
+            let proxied: HashSet<_> = proxied.iter().filter_map(|net| dns_forwarder::cidr_range(net)).collect();
             routes.extend(direct_routes::networks_to_route(&c.direct_networks(), &direct_routes::attached_networks())
-                .into_iter().filter(|n| !proxied.contains(n)));
+                .into_iter().filter(|net| !dns_forwarder::cidr_range(net).is_some_and(|range| proxied.contains(&range))));
         }
         routes.sort_unstable();
         routes.dedup();
@@ -824,7 +830,7 @@ impl Engine {
             physical: c.config.physical_if.clone(), gateway: c.physical_gateway.clone(),
             vpn_gateways: c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
             dns: c.tunnel_dns.clone(), split: c.forwarder.is_some(), protection: c.config.drop_protection,
-            proxy_rules: c.proxy.as_ref().and_then(|p| p.loaded.clone()),
+            proxy_rules: None,
             rules: self.shared.guard.expected_rules(), direct: self.shared.guard.direct_addresses(),
             routes, error: c.pf_error.clone(),
             route_error: c.route_error.clone().or_else(||c.network_routes_error.clone()),
@@ -842,6 +848,9 @@ impl Engine {
                 let active = routing.as_ref().map(|routing| routing.table().check_proxies())
                     .unwrap_or_else(|| crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).check_proxies());
                 let mut statuses = network_check::proxy_health(routing.as_deref(), &active);
+                if let Some(proxy) = &c.proxy {
+                    statuses.push(network_check::proxy_tunnel(proxy.check_status().as_ref(), true));
+                }
                 if c.forwarder.is_none() {
                     statuses.push(Item::new("dns.custom", "自定义 DNS", false, "本机 DNS 转发器尚未运行").info());
                 }
@@ -1467,9 +1476,11 @@ impl Shared {
         let gate = self.egress.lock().expect("egress").as_ref().map(|ctl| ctl.relay_gate());
         let path = c.physical_gateway.as_deref().filter(|_| c.proxy_routes_ready && !c.recovery_suspended())
             .map(|gateway| (c.config.physical_if.as_str(), gateway));
+        let mut direct = c.direct_networks();
+        direct.extend(self.routes.addresses());
         let redirected = crate::split_proxy::redirect::sync_with_egress(
             &mut c.proxy, table, forwarder, &self.proxy_routes, Some(&self.guard), c.config.no_routes, gate, false, path,
-            change);
+            change, &direct);
         if !redirected {
             c.last_error = Some(PROXY_START_ERROR.into());
             self.report(c, PROXY_START_ERROR);
@@ -1722,12 +1733,17 @@ impl Shared {
         }
         // A network the proxy rules also wrote goes to the proxy (§69).
         let proxied=crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).networks();
+        let proxied:HashSet<_>=proxied.iter().filter_map(|net|dns_forwarder::cidr_range(net)).collect();
         let wanted:HashSet<String>=direct_routes::networks_to_route(&c.direct_networks(),&direct_routes::attached_networks())
-            .into_iter().filter(|n|!proxied.contains(n)).collect();
+            .into_iter().filter(|net|!dns_forwarder::cidr_range(net).is_some_and(|range|proxied.contains(&range))).collect();
         let actual:HashSet<String>=self.routes.managed_addresses().into_iter().filter(|s|direct_routes::is_network(s)).collect();
         let now=Instant::now();
         // Withdraw obsolete routes without needing a usable router. New
         // routes/repoints stay pending until the replacement session.
+        // A more-specific direct route may have the exact prefix of a
+        // proxy forwarding half. Replan first so the direct add can win
+        // in this update rather than in the retry cycle.
+        if !suspended && c.physical_gateway.is_some() && c.proxy.is_some() { self.sync_proxy(c); }
         let install=c.physical_gateway.as_deref().filter(|_|!suspended).map(|gateway|(gateway,c.config.physical_if.as_str()));
         let step=crate::route_owner::converge_direct(&self.routes, &wanted,&actual,|n|c.network_retries.ready(&n.to_owned(),now),install);
         if suspended {

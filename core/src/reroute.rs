@@ -81,7 +81,7 @@ pub fn decide(s: &Socket, local_if: Option<&str>, route_if: Option<&str>, intent
     if local.is_loopback() || remote.is_loopback() || local.is_unspecified() || remote.is_unspecified()
         || remote.is_multicast() || remote.is_broadcast() { return None; }
     let local_if = local_if?;
-    if local_if == "lo0" { return None; }
+    if local_if == "lo0" || crate::split_proxy::tunnel::is_proxy_interface(local_if) { return None; }
     if crate::split_proxy::is_fake(remote) { return None; }
     if intent.relay { return Some(Cut::Proxy); }
     let in_tunnel = tunnel_if == Some(local_if);

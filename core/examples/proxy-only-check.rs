@@ -32,6 +32,7 @@ mod macos {
     fn stage(name: &'static str) { *STAGE.lock().unwrap() = name; println!("-- {name}"); }
 
     const SITE: &str = "proxied-only-check.example.com";
+    const KEEP_SITE: &str = "keep-proxy-check.example.com";
 
     fn command(program: &str, args: &[&str]) -> String {
         std::process::Command::new(program).args(args).output()
@@ -129,9 +130,11 @@ mod macos {
         let socks = socks5(site, tx).map_err(|e| e.to_string())?;
         let network = network()?;
         stage("start");
-        let lines = vec![format!("proxy:0 socks5 127.0.0.1 {socks}"), format!("via:0:domain:{SITE}")];
-        let mut session = ProxyOnly::start(lines, network, &work, "check".into(), 53, false).map_err(str::to_owned)?;
-        let result = check(&session, &asked);
+        let lines = vec![format!("proxy:0 socks5 127.0.0.1 {socks}"), format!("via:0:domain:{SITE}"), format!("via:0:full:{KEEP_SITE}")];
+        let mut session = ProxyOnly::start(lines, network.clone(), &work, "check".into(), 53, false).map_err(str::to_owned)?;
+        let result = check(&session, &asked).and_then(|()| {
+            verify_rule_change_and_handover(&mut session, &work, network, site, socks, &asked)
+        });
         stage("stop");
         session.stop();
         flush();
@@ -526,6 +529,15 @@ mod macos {
     fn check(session: &ProxyOnly, asked: &mpsc::Receiver<String>) -> Result<(), String> {
         // The stand-in proxy lives in this process, like the app here.
         session.routing().ok_or("no proxied sites")?.treat_same_process_as_apps();
+        stage("tunnel self-check");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status: serde_json::Value = serde_json::from_str(&session.status_json()).map_err(|error| error.to_string())?;
+            let tunnel = &status["proxyTun"];
+            if tunnel["ready"].as_bool() == Some(true) && tunnel["probeOk"].as_bool() == Some(true) { break; }
+            if std::time::Instant::now() >= deadline { return Err(format!("proxy tunnel self-check: {tunnel}")); }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         stage("dns entry");
         if !entry_present() { return Err("our DNS entry is not in configd".into()); }
         println!("{}", command("/usr/sbin/scutil", &["--dns"]).lines().take(8).collect::<Vec<_>>().join("\n"));
@@ -553,5 +565,61 @@ mod macos {
         if seen != format!("www.{SITE}:443") { return Err(format!("the proxy was asked {seen}")); }
         println!("the app's connection went through the SOCKS5 proxy by name");
         Ok(())
+    }
+
+    fn verify_rule_change_and_handover(session: &mut ProxyOnly, work: &std::path::Path, network: Network,
+                                      site: SocketAddr, socks: u16, asked: &mpsc::Receiver<String>) -> Result<(), String> {
+        stage("live route change and handover");
+        let routing = session.routing().ok_or("no proxied sites")?;
+        let changed_name = format!("www.{SITE}");
+        let changing = routing.answer(&changed_name).ok_or("no changing address")?;
+        let stable = routing.answer(KEEP_SITE).ok_or("no stable address")?;
+        let (replacement_tx, replacement_rx) = mpsc::channel();
+        let replacement = socks5(site, replacement_tx).map_err(|error| error.to_string())?;
+        let open_app = |ip: Ipv4Addr| -> Result<TcpStream, String> {
+            let socket = TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+            socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(|error| error.to_string())?;
+            Ok(socket)
+        };
+        let round_trip = |socket: &mut TcpStream| -> Result<(), String> {
+            socket.write_all(b"proxy rule").map_err(|error| error.to_string())?;
+            let mut payload = [0; 10];
+            socket.read_exact(&mut payload).map_err(|error| error.to_string())?;
+            if &payload != b"proxy rule" { return Err("wrong echoed bytes".into()); }
+            Ok(())
+        };
+        let mut old = open_app(changing)?;
+        round_trip(&mut old)?;
+        let mut kept = open_app(stable)?;
+        round_trip(&mut kept)?;
+        for expected in [format!("{changed_name}:443"), format!("{KEEP_SITE}:443")] {
+            if asked.recv_timeout(Duration::from_secs(2)).ok().as_deref() != Some(expected.as_str()) {
+                return Err("original proxy did not receive the expected destination".into());
+            }
+        }
+        let new_lines = vec![format!("proxy:0 socks5 127.0.0.1 {socks}"), format!("via:0:full:{KEEP_SITE}"),
+            format!("proxy:1 socks5 127.0.0.1 {replacement}"), format!("via:1:domain:{SITE}")];
+        session.update_rules(new_lines.clone());
+        let is_closed = match old.read(&mut [0; 1]) {
+            Ok(0) => true,
+            Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+            Ok(_) => false,
+        };
+        if !is_closed { return Err("the old connection survived its rule change".into()); }
+        round_trip(&mut kept)?;
+        round_trip(&mut open_app(changing)?)?;
+        let expected = format!("{changed_name}:443");
+        if replacement_rx.recv_timeout(Duration::from_secs(2)).ok().as_deref() != Some(expected.as_str()) {
+            return Err("a connection to the cached address did not reach the replacement proxy".into());
+        }
+        let read_tunnel = |owner: &ProxyOnly| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&owner.status_json()).unwrap()["proxyTun"]["interface"].clone()
+        };
+        let interface = read_tunnel(session);
+        session.stop_with_handover(true);
+        *session = ProxyOnly::start(new_lines, network, work, "check".into(), 53, false).map_err(str::to_owned)?;
+        if interface.is_null() || read_tunnel(session) != interface { return Err("handover replaced the proxy tunnel".into()); }
+        round_trip(&mut kept)
     }
 }

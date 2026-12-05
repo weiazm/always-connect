@@ -136,14 +136,15 @@ pub fn is_ip(s: &str) -> bool {
 
 /// The anchor text for a set (core/src/pf.rs), or None when refused.
 pub fn text(connected: bool, i: &Inputs) -> Option<String> {
+    let proxy = crate::split_proxy::tunnel::active_name();
     if let Some(port) = i.login_port.filter(|_| !connected && i.tunnel_if.is_empty()) {
-        return pf::login_rules_with_datagram(&i.physical_if, &i.gateway_ips, port, i.login_udp, &i.allow_networks, i.negotiated_flow.as_ref());
+        return pf::login_rules_with_proxy(&i.physical_if, &i.gateway_ips, port, i.login_udp, &i.allow_networks, i.negotiated_flow.as_ref(), proxy.as_deref());
     }
     // As the comma-separated C call did: entries trimmed, empty ones dropped.
     let clean = |v: &Vec<String>| -> Vec<String> {
         v.iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.contains(',')).collect()
     };
-    pf::generate(&pf::PfInput {
+    pf::generate_with_proxy(&pf::PfInput {
         physical_if: i.physical_if.clone(),
         tunnel_if: i.tunnel_if.clone(),
         gateway_ips: clean(&i.gateway_ips),
@@ -155,7 +156,7 @@ pub fn text(connected: bool, i: &Inputs) -> Option<String> {
         direct_table: i.direct_table,
         strict_dns: i.strict_dns,
         block_direct: i.block_direct,
-    })
+    }, proxy.as_deref())
     .ok()
 }
 
@@ -710,6 +711,12 @@ impl Guard {
         }
         self.clear_login_deadline(&mut s);
         self.apply_locked(&mut s,holder,connected,inputs)
+    }
+
+    pub(crate) fn refresh_proxy_interface(self: &Arc<Self>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(record) = state.record.clone() else { return true; };
+        self.apply_locked(&mut state, &record.holder, record.connected, &record.inputs).is_none()
     }
 
     fn apply_locked(self:&Arc<Self>,s:&mut State,holder:&str,connected:bool,inputs:&Inputs)->Option<String> {

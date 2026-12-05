@@ -167,6 +167,20 @@ impl Ingress {
             Self::Tunnel { rewrite, .. } => rewrite.original(peer, Instant::now()),
         }
     }
+
+    fn finish_tcp(&mut self, buffer: &mut [u8]) {
+        let Self::Tunnel { device, rewrite, .. } = self else { return; };
+        // Forward any final TCP packets queued by closing the relay sockets.
+        // No new applications are accepted after the stop pipe is signalled.
+        let mut fd = libc::pollfd { fd: device.fd(), events: libc::POLLIN, revents: 0 };
+        for _ in 0..MAX_CONNECTIONS * 2 {
+            if unsafe { libc::poll(&mut fd, 1, 0) } <= 0 || fd.revents & libc::POLLIN == 0 { break; }
+            let Ok(bytes) = device.read(buffer) else { break; };
+            if let Some(mut packet) = Packet::parse(bytes) {
+                if rewrite.rewrite(&mut packet, Instant::now()) { let _ = device.write(packet.bytes()); }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -255,7 +269,7 @@ impl Listener {
                         if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
                         return;
                     }
-                    if polled[2].revents != 0 { return; }
+                    if polled[2].revents != 0 { ingress.finish_tcp(&mut buffer); return; }
                     if polled[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { return; }
                     while let Ok((stream, _)) = crate::child_io::accept(&tcp) {
                         let flow = ingress.tcp_flow(&stream);
@@ -301,7 +315,8 @@ impl Listener {
     pub(crate) fn reroute(&self, routing: &Routing, protection_changed: bool) -> usize {
         let mut open = self.open.lock().unwrap();
         let changed: Vec<_> = open.streams.iter().filter_map(|(id, stream)| {
-            let keep = routing.target(*stream.destination.ip()).is_ok_and(|target| {
+            let ip = *stream.destination.ip();
+            let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
                 target.dial_target() == stream.route.dial_target() && target.via == stream.route.via
                     && (!protection_changed || stream.local_proxy || (!stream.protected
                         && !routing.is_egress_protected(&target.target, &target.resolved_ips)))
@@ -316,7 +331,8 @@ impl Listener {
         let mut flows = self.flows.lock().unwrap();
         let before = flows.len();
         flows.retain(|(_, destination), flow| {
-            let keep = routing.target(*destination.ip()).is_ok_and(|target| {
+            let ip = *destination.ip();
+            let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
                 target.via == flow.via && target.dial_target().as_ref() == &flow.target
                     && (flow.raw || !routing.is_egress_protected(&target.target, &target.resolved_ips))
             });
@@ -332,10 +348,6 @@ impl Listener {
     /// Ends the listener and every connection and flow it carries.
     pub fn stop(&mut self) -> usize {
         if self.stopped.swap(true, Ordering::AcqRel) { return 0; }
-        if let Some(wake) = self.wake.take() {
-            unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const libc::c_void, 1) };
-        }
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
         let mut open = self.open.lock().unwrap();
         let tcp = open.streams.len();
         for (_, stream) in open.streams.drain() {
@@ -349,6 +361,11 @@ impl Listener {
         for (_, flow) in flows.drain() {
             if let Some(control) = flow.control { let _ = control.shutdown(Shutdown::Both); }
         }
+        drop(flows);
+        // EOF also wakes a poll even if there was no reader left. It does
+        // not send SIGPIPE if the receive loop already exited.
+        drop(self.wake.take());
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
         tcp + udp
     }
 }
@@ -385,6 +402,11 @@ fn accept(stream: TcpStream, routing: &Arc<Routing>, flow: Option<PacketFlow>, o
 
 fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mutex<Open>, stopped: &AtomicBool) {
     let PacketFlow { source: app, destination } = flow;
+    use crate::route_owner::proxy::{PROBE, PROBE_PORT, PROBE_REPLY};
+    if *destination.ip() == PROBE && destination.port() == PROBE_PORT {
+        let _ = (&client).write_all(&[PROBE_REPLY]);
+        return;
+    }
     // A proxy on this Mac connecting for its own upstream: the ordinary
     // split, never back into the proxy (a loop).
     let local_proxy = routing.from_local_proxy(Proto::Tcp, app.port());
@@ -669,6 +691,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     let key = (app, destination);
     let now = Instant::now();
     let mut table = flows.lock().unwrap();
+    if stopped.load(Ordering::Acquire) { return true; }
     if let Some(flow) = table.get_mut(&key) {
         match &flow.state {
             FlowState::Ready(relay) => {

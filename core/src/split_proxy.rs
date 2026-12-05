@@ -42,6 +42,7 @@ mod protocol;
 pub mod redirect;
 mod relay;
 mod tun_packet;
+pub(crate) mod tunnel;
 pub use hysteria::HysteriaSpec;
 pub use probe::{probe, site_from_rules, Level, Probe};
 pub use redirect::RedirectSession;
@@ -493,7 +494,7 @@ impl Leg {
     pub(crate) fn of(peer: std::net::IpAddr) -> Leg {
         if peer.is_loopback() { return Leg::Local; }
         match crate::connections::route_interface(&peer.to_string()) {
-            Some(name) if name == "lo0" => Leg::Local,
+            Some(name) if name == "lo0" || tunnel::is_proxy_interface(&name) => Leg::Local,
             Some(name) if name.starts_with("utun") || name.starts_with("ipsec") || name.starts_with("ppp") => Leg::Vpn,
             _ => Leg::Direct,
         }
@@ -520,7 +521,7 @@ impl Routing {
     ) -> bool {
         let table = self.table();
         if table.server_addresses().contains(&ip) { return false; }
-        table.route_ip(ip).is_some() || (protected && self.local_egress_active())
+        tunnel::routes_address(ip).unwrap_or_else(|| table.route_ip(ip).is_some()) || (protected && self.local_egress_active())
             || names.any(|name| table.route_target(name, &[ip], rules.direct_name(name).is_none()).is_some())
     }
 

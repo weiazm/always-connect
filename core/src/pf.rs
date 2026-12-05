@@ -216,8 +216,14 @@ pub fn login_rules(physical: &str, gateways: &[String], port: u16, udp: bool, la
 
 pub(crate) fn login_rules_with_datagram(physical: &str, gateways: &[String], port: u16, udp: bool,
                                        lans: &[String], flow: Option<&crate::relay::DatagramFlow>) -> Option<String> {
+    login_rules_with_proxy(physical, gateways, port, udp, lans, flow, None)
+}
+
+pub(crate) fn login_rules_with_proxy(physical: &str, gateways: &[String], port: u16, udp: bool,
+                                   lans: &[String], flow: Option<&crate::relay::DatagramFlow>, proxy: Option<&str>) -> Option<String> {
     if port == 0 || (!valid_iface(physical) && !(physical.is_empty() && gateways.is_empty() && lans.is_empty())) { return None; }
     let mut out = String::from("pass out quick on lo0 all no state\nblock drop out quick proto { udp tcp } to any port 53\n");
+    add_proxy_interface(&mut out, proxy);
     let transport = if udp { "{ tcp udp }" } else { "tcp" };
     for raw in gateways {
         let ip = raw.parse::<std::net::IpAddr>().ok()?;
@@ -247,6 +253,10 @@ pub(crate) fn login_rules_with_datagram(physical: &str, gateways: &[String], por
 /// Generate the anchor text. Deterministic: same input, same output
 /// byte for byte (tests pin the exact text).
 pub fn generate(input: &PfInput) -> Result<String, PfError> {
+    generate_with_proxy(input, None)
+}
+
+pub(crate) fn generate_with_proxy(input: &PfInput, proxy: Option<&str>) -> Result<String, PfError> {
     if !valid_iface(&input.physical_if) || !valid_iface(&input.tunnel_if) {
         return Err(PfError::EmptyInterface);
     }
@@ -309,6 +319,7 @@ pub fn generate(input: &PfInput) -> Result<String, PfError> {
         }
         out.push_str("block drop out quick proto { udp tcp } to any port 53\n");
     }
+    add_proxy_interface(&mut out, proxy);
     // Tunnel and loopback passes are `no state` like the gateway pass
     // (§26.8): with pf's implicit `flags S/SA keep state` only a SYN
     // matches, so every connection opened before the anchor loaded —
@@ -360,6 +371,12 @@ pub fn generate(input: &PfInput) -> Result<String, PfError> {
     Ok(out)
 }
 
+fn add_proxy_interface(out: &mut String, proxy: Option<&str>) {
+    if let Some(name) = proxy.filter(|name| crate::route_owner::is_tunnel(name)) {
+        out.push_str(&format!("pass out quick on {name} inet all no state\n"));
+    }
+}
+
 /// Whether `pfctl -s Interfaces -v` lists lo0 as skipped (§94.8).
 pub fn loopback_skipped(interfaces: &str) -> bool {
     interfaces.lines().any(|line| {
@@ -380,6 +397,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn login_and_connected_filters_allow_the_owned_proxy_tunnel_below_the_dns_barrier() {
+        let expected = "pass out quick on utun74 inet all no state";
+        let gateways = vec!["192.0.2.3".into()];
+        let login = login_rules_with_proxy("en0", &gateways, 443, false, &[], None, Some("utun74")).unwrap();
+        let connected = generate_with_proxy(&PfInput {
+            physical_if: "en0".into(), tunnel_if: "utun5".into(), gateway_ips: gateways,
+            allow_direct_egress: true, strict_dns: true, ..secure_input()
+        }, Some("utun74")).unwrap();
+        for rules in [login, connected] {
+            let dns = rules.find("block drop out quick proto { udp tcp } to any port 53").unwrap();
+            assert!(rules.find(expected).unwrap() > dns);
+            assert!(!rules.contains("utun75"));
+        }
+    }
 
     #[test]
     fn proxied_range_redirects_tcp_and_refuses_the_rest() {
