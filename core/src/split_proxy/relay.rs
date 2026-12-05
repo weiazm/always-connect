@@ -446,8 +446,8 @@ impl ManagedPeer<'_> {
         let check = start_stalled_peer_check(self.routing, self.index, self.backend)?;
         if let Some(completion) = check.completion() {
             let deadline = Instant::now() + STALLED_AUTH_WAIT;
-            let (upstream_ready, completed) = socket_events(upstream, Some(completion.as_raw_fd()), Some(deadline)).ok()?;
-            if upstream_ready || !completed { return None; }
+            let (upstream_ready, _) = socket_events(upstream, Some(completion.as_raw_fd()), Some(deadline)).ok()?;
+            if upstream_ready { return None; }
         }
         let reason = check.failure(self.routing, self.index, self.backend)?;
         let (upstream_ready, _) = socket_events(upstream, None, Some(Instant::now())).ok()?;

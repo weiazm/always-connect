@@ -42,7 +42,11 @@ const HANDOVER_GRACE: Duration = Duration::from_secs(15);
 const PROBE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STALLED_AUTH_TIMEOUT: Duration = Duration::from_millis(1800);
 const STALLED_AUTH_REUSE: Duration = Duration::from_secs(2);
-pub(super) const STALLED_AUTH_WAIT: Duration = Duration::from_secs(2);
+// The caller also waits for private config setup, child spawn, and reaping.
+// The 1.8 s authentication limit starts when the child has actually spawned.
+pub(super) const STALLED_AUTH_WAIT: Duration = Duration::from_secs(3);
+#[cfg(test)]
+pub(super) static STALLED_AUTH_TEST_SETUP_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Parsed Hysteria2 server specification (rules & runtime).
 #[derive(Clone, PartialEq, Eq)]
@@ -1419,6 +1423,13 @@ fn authenticate_stalled_peer(spec: &HysteriaSpec, address: Ipv4Addr) -> Option<&
         command.uid(uid).gid(gid);
     }
     crate::reset_child_signals(&mut command);
+    #[cfg(test)]
+    {
+        let delay = STALLED_AUTH_TEST_SETUP_DELAY_MS.load(Ordering::Relaxed);
+        if delay != 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
     let mut child = crate::child_io::spawn(&mut command).ok()?;
     let deadline = Instant::now() + STALLED_AUTH_TIMEOUT;
     loop {
