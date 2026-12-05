@@ -148,6 +148,8 @@ python3 scripts/vm-tests/host.py batch --groups utun hysteria reroute residue li
 | Hysteria2 与双向交接 | TUN-08 验证 HTTPS 和 UDP。HY-02 验证上游停服及恢复，HY-04、HY-06 验证进程生命周期 | IMM-08 在授权隔离网关上观察同一代理网卡、原 TCP/UDP 连接及 Hysteria2 进程跨双向交接 |
 | 来宾与宿主机收尾 | TUN-06 回读停用后的合成路由，PRX-14 回读退出后的接口、DNS、PF 和路由。再跑恢复、卸载和 HOST-02、HOST-03、HOST-07 | 宿主机在共享网络运行期间的实测和真机资源数据另验 |
 
+开销对照在同一规格的来宾上，对旧 PF 基线与 utun 候选分别运行 `batch --case PRX-19`。本轮旧通路基线为 `a1884f9`。两边复用同一段采样代码、相同的合成 SOCKS5 夹具和每秒 10 次请求的 HTTPS 长连接负载。分别记录无代理、开启但空闲、持续请求三种状态下 App 和后台服务的 footprint、CPU 和空闲唤醒次数。每种状态隔一秒采样，舍弃第一次，共保留四次并报告中位数。保留请求数、来宾镜像与 CPU、内存配置，用来核对两轮可比性。
+
 ### GEO-01 网站清单
 
 在独立克隆里通过回环夹具提供标签、SHA-256 和新清单。CLI 回执提供 `changed`，版本和日期由落盘的版本戳读回。更新前核对目标未命中，更新后用系统 DNS、HTTPS 和 SOCKS5 请求记录确认同一条规则生效。仅此更新组用例启用 `test_dns(guest)`，为来宾断网兜底的外网 HTTPS 探测固定一个已通过证书校验的地址。真实 HTTPS 不通时仍报告阻塞。
