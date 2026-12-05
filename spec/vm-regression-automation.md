@@ -1,8 +1,8 @@
 # 虚拟机端到端回归提速与一键执行方案
 
-状态：设计定稿（维护者 2026-12-05 授权自行定夺 4 项方案取舍；待 0.7.0 回归收尾后按阶段排期实现，暂不修改现有代码）。
+状态：设计定稿（维护者 2026-12-05 明确不做本机定时回归、仅按需触发，并授权其余技术方案自行定夺；待 0.7.0 回归收尾后按阶段排期实现，暂不修改现有代码）。
 
-本文在现有单机 Tart macOS 虚拟机测试体系（[spec/local-automation-test.md](local-automation-test.md)、[spec/vm-tests/README.md](vm-tests/README.md)、[spec/vm-tests/cases.toml](vm-tests/cases.toml) 及 `scripts/vm-tests/`）之上，系统性解决**执行慢、重复开关机、agent 依赖多次工具调用拼步骤、磁盘历史产物缺少回收、用例元信息与代码割裂、以及新功能/存量用例防遗漏不足**六个核心问题，目标是将整套端到端回归升级为**可定时无人值守全量运行、agent 只需触发单条脚本入口即可完成验证并交付结论**的工程化流水线。
+本文在现有单机 Tart macOS 虚拟机测试体系（[spec/local-automation-test.md](local-automation-test.md)、[spec/vm-tests/README.md](vm-tests/README.md)、[spec/vm-tests/cases.toml](vm-tests/cases.toml) 及 `scripts/vm-tests/`）之上，系统性解决**执行慢、重复开关机、agent 依赖多次工具调用拼步骤、磁盘历史产物缺少回收、用例元信息与代码割裂、以及新功能/存量用例防遗漏不足**六个核心问题，目标是将整套端到端回归升级为**按需触发、agent 只需执行单条脚本命令即可完成全量回归并交付结论**的精简流水线。
 
 ---
 
@@ -11,7 +11,7 @@
 ### 1.1 核心目标
 
 1. **显著提速且减少重复开关机**：通过「每轮临时候选预烘培镜像 + 跨组长寿命槽位复用 + 轻量软重置门禁 + SSH 连接复用与来宾内批处理执行」，把单轮全量回归的虚拟机启停次数从当前 **25–30 次**压降到 **7–10 次**，同时消除 20+ 次高抖动的重复装包与 VNC OCR 系统授权弹窗。
-2. **真正的一键回归**：将宿主机无副作用模拟（`host-mock`）、签名候选准备、来宾两槽端到端执行、宿主机网络回执核对、磁盘与历史产物回收、以及最终放行判定收敛到**唯一脚本入口**。无论是人工、本地 agent 还是定时任务，只需触发一条命令，不再靠 agent 逐轮调用工具拼凑流程。
+2. **真正的一键按需回归**：将宿主机无副作用模拟（`host-mock`）、签名候选准备、来宾两槽端到端执行、宿主机网络回执核对、磁盘与历史产物回收、以及最终放行判定收敛到**唯一脚本入口**。人或 agent 按需触发一条命令即可跑完，不再靠 agent 逐轮调用工具拼凑流程，也不在宿主机常驻任何定时后台任务。
 3. **严格的按需生命周期与磁盘闭环**：零常驻运行虚拟机；任何临时镜像、一次性测试克隆和过期中间产物都在结束或中断时自动清理，绝不长期占用宿主机 CPU、内存或磁盘。
 4. **可持续沉淀的用例治理体系**：把用例的隔离级别、夹具依赖、超时预算与可执行入口全部声明回 `spec/vm-tests/cases.toml`，在 CI `checks` 中建立「功能登记 × 命令行动作 × 用例表 × 实际代码入口」的双向门禁，并给存量 41 条 `todo` 用例建立只减不增的收口机制。
 
@@ -43,14 +43,14 @@
 
 ### 2.2 六大真实瓶颈与短板
 
-对照代码实查，当前实现距离「高速、稳定、可定时全量跑、可持续维护」存在六处结构性瓶颈：
+对照代码实查，当前实现距离「高速、稳定、一键按需全量跑、可持续维护」存在六处结构性瓶颈：
 
 | 编号 | 瓶颈现象 | 代码实证（`origin/main`） | 实际影响 |
 | --- | --- | --- | --- |
 | **B1** | **「功能分组 = VM 克隆」导致重复开关机爆炸** | `cases.toml` 有 18 个 VM 组；`host.py` 的 `run_group()` 按组起克隆，遇到 `ISOLATED_CASES`（7 条）或 `stop_clone=True`（如 `GRAPHICAL_UPDATE_CASES` 3 条、`UNI-02`/`UNI-03` 等）还会继续拆克隆 | 一轮全量（仅 139 条已接入项）就要启停 **~25–30 台**克隆；补齐 41 条 `todo` 后可达 30–40 次。其中 9 个常规组（102 条用例）彼此完全不破坏系统，却反复开关机 9+ 次 |
 | **B2** | **每台克隆重复做冷装包 + VNC OCR 审批** | `clone_test()` 每次从旧的 `alwaysconnect-base` 启动后，均串行执行 `guest.login()`（OCR 登录）→ `install()`（解压验签 App + **VNC OCR 填密码装后台服务**）→ `trust_fixture_certificate()`（**再一次 VNC OCR 填密码**）→ `hysteria_vault()`（**再一次 OCR 点 Always Allow**） | 单台来宾光准备就绪就要 **90–150 秒**，且 VNC 帧缓冲与 Vision OCR 是无人值守环境下最主要的偶发超时/抖动源 |
 | **B3** | **通道与执行器碎片化** | `Guest.ssh_args()` 每次命令新建冷 SSH 连接（无 `ControlMaster`）；`run_case()` 对所有不断网常规用例也逐条 `launch_detached` + 起 2 秒心跳子循环 + 重载数千行 Ruby 代码 + 宿主机 0.5 秒轮询 `exit-code` | 上百次 SSH 握手 + 上百次 Ruby 冷加载与轮询，在非断网用例上额外消耗数分钟纯框架开销 |
-| **B4** | **现有 `regress` 缺少完整闭环与细粒度控制** | ① 未纳入 26 条 `host-mock`；② `regression.checkpoint()` 仅在**整组完成**后落盘（`batch.py:509–514`），长组跑一半中断必须整组重跑；③ `unattended` 模式下 `smoke` 失败仍继续跑完全部 17 组（`batch.py:524`）；④ 固定 `BATCH_TIMEOUT=21600`，缺 `--tier`/`status`/`stop`；⑤ `.local-build/virtualization/input/` 与 `runs/` 只增不删，缺乏历史产物滚动清理 | Agent 仍要手工分跑 `cargo test`、`local-checks.sh` 和 `host.py regress`；中断续跑浪费大；冒烟挂了白耗电；长期定时跑会悄悄把宿主机磁盘写满 |
+| **B4** | **现有 `regress` 缺少完整闭环与细粒度控制** | ① 未纳入 26 条 `host-mock`；② `regression.checkpoint()` 仅在**整组完成**后落盘（`batch.py:509–514`），长组跑一半中断必须整组重跑；③ `unattended` 模式下 `smoke` 失败仍继续跑完全部 17 组（`batch.py:524`）；④ 固定 `BATCH_TIMEOUT=21600`，缺 `--tier`/`status`/`stop`；⑤ `.local-build/virtualization/input/` 与 `runs/` 只增不删，缺乏历史产物滚动清理 | Agent 仍要手工分跑 `cargo test`、`local-checks.sh` 和 `host.py regress`；中断续跑浪费大；冒烟挂了白耗电；多跑几轮会悄悄把宿主机磁盘写满 |
 | **B5** | **调度元信息硬编码在 2006 行 `host.py` 中** | `HYSTERIA_VAULT_CASES`、`GUI_KEYCHAIN_CASES`、`ISOLATED_CASES`、`GRAPHICAL_UPDATE_CASES`、`fault_case_ids`、`direct_origin` 列表、`prepare_idle_checkup` 列表均以硬编码集合散落在 `host.py` 的 6+ 处 `if/else` 分支中 | 违背 `cases.toml` 作为唯一来源的原则；每补一个新用例要改多处全局集合，极易漏配夹具或误入共享克隆导致隐性串台 |
 | **B6** | **防遗漏门禁存在关键盲区** | `test-cases-check.py` 只检查 `[harness]` 名是否作为字面量出现在 `host.py`，**不验证每条 `batch` 用例在 Ruby/Python 中是否真有实现**；允许新功能用例长期挂 `todo`；41 条存量 `todo` 无棘轮限制；9 个历史 `clone-*` harness 零用例引用仍滞留 | 可能出现「表里写着 `batch` 实则跑出 `not-run`」或「新功能挂一个 `todo` 绕过 CI」的假覆盖 |
 
@@ -64,7 +64,7 @@
 
 ```mermaid
 flowchart TD
-    Trigger["触发方：定时任务 / Agent / 维护者 — 单条命令 regress run --tier full"] --> Guard["Stage 0a：前置门控与去重（锁/电量/磁盘/SHA去重/清残留）"]
+    Trigger["触发方：Agent / 维护者按需触发 — 单条命令 regress run --tier full"] --> Guard["Stage 0a：前置预检（单实例锁/工作区干净/磁盘>=60GiB/清理停机残留）"]
     Guard --> StageBuild["Stage 0b：签名候选准备（stage --reuse-app + 验签与内置组件检查）"]
     StageBuild --> HostMock["Stage 0c：宿主机无副作用模拟 host-mock（cargo test + local-checks）"]
     StageBuild --> WrapRun["进入唯一外层护栏：alwaysconnect run --require-host-network-restore"]
@@ -202,9 +202,8 @@ flowchart TD
      - `runs/`：保留最近 **10** 轮的证据目录（失败/阻塞轮次优先保留，纯通过的历史详细日志与截图按轮次滚动清理）；
      - 报告 JSON/MD：保留最近 **30** 份摘要。
    - 收尾报告继续强制输出：`可用空间`、`基线分配块占用`、`测试盘与 cand 占用（应为 0）`、`残留克隆数（应为 0）`、`本轮清理的过期历史目录体积`。
-3. **宿主机网络异常熔断（退出码 6/7）**：
-   - 若某轮外层 `alwaysconnect run` 返回 `6`（网络残留）或 `7`（缺回执/指纹不匹配），脚本立即写入本地标记 `.local-build/virtualization/host-network-incident.json` 并以对应退出码退出。
-   - 后续定时任务看到该标记存在时**自动拒绝启动并报错退出**，直到维护者排查清理并执行 `regress cleanup --ack-host-incident` 后才恢复自动调度，避免宿主机在异常网络态下反复启 VM 滚雪球。
+3. **宿主机网络异常硬中止（退出码 6/7）**：
+   - 若外层 `alwaysconnect run --require-host-network-restore` 返回 `6`（宿主机存在网络残留）或 `7`（回执缺失或指纹不一致），脚本必须立即中止并以对应退出码退出，同时在 `summary.json` 与 `regression.md` 中高亮列出残留项，交由维护者或排查流程处理，**绝不忽略或自动重试**。
 
 ### 3.8 `host.py` 模块化拆分规划
 
@@ -228,13 +227,13 @@ scripts/vm-tests/
 
 ---
 
-## 四、产出格式、Agent 一键触发与定时全量回归
+## 四、产出格式与 Agent 一键按需触发
 
 ### 4.1 三层报告契约与退出码
 
 每次回归在 `.local-build/virtualization/` 下同步原子刷新三份文件（权限 `0600`，全部脱敏，禁止包含宿主机用户名、绝对家目录路径或真实凭据）：
 
-1. **`summary.json`（极简机器摘要，< 2 KB，专为 Agent 与定时通知设计）**：
+1. **`summary.json`（极简机器摘要，< 2 KB，专为 Agent 快速消费设计）**：
    ```json
    {
      "schema": 2,
@@ -272,15 +271,15 @@ scripts/vm-tests/
 
 #### 统一退出码契约
 
-| 退出码 | 含义 | Agent / 定时任务动作 |
+| 退出码 | 含义 | Agent / 调用方动作 |
 | --- | --- | --- |
 | `0` | 全部选定项通过（满足当前 tier 放行门槛）且宿主机回执干净 | 记录通过，无需人工介入 |
 | `1` | 存在产品断言 `fail` 或 P0 `flaky`（宿主机现场已安全清理） | 读 `summary.json` 失败项与证据，进入定位或通知维护者 |
 | `2` | 参数错误、用例表校验失败或工作区脏 | 修正调用参数或提交工作区 |
-| `3` | 前置门控跳过/环境阻塞（磁盘不足、电量低、公网不通、SHA 未变） | 记为本轮跳过/阻塞，不误报产品缺陷 |
+| `3` | 环境阻塞（磁盘不足 60 GiB、来宾公网预检不通等） | 记为本轮阻塞，不误报产品缺陷 |
 | `4` | 已有回归实例正在运行（锁冲突） | 查看 `regress status --json`，不叠加启动 |
-| `6` | **宿主机存在虚拟机网络残留** | **最高级告警，写 incident 锁并通知维护者，禁止自动重试** |
-| `7` | **宿主机网络回执缺失或指纹不一致** | **最高级告警，写 incident 锁并通知维护者，禁止自动重试** |
+| `6` | **宿主机存在虚拟机网络残留** | **最高级告警，立刻停止并通知维护者处理，禁止重试** |
+| `7` | **宿主机网络回执缺失或指纹不一致** | **最高级告警，立刻停止并通知维护者处理，禁止重试** |
 
 ### 4.2 Agent 一键触发协议
 
@@ -300,21 +299,13 @@ scripts/vm-tests/
   ```
 - **Agent 唯一职责**：触发上述单条命令 → 结束后只读 `summary.json`（必要时再按 `evidence` 路径读失败用例的 `result.json`）→ 向维护者汇总结果或基于 `rerun_cmd` 精准复现修复。**Agent 不再直接调 `tart`、不手工拼 SSH/Ruby 命令、不手工拼接多份报告。**
 
-### 4.3 定时全量回归接入设计
+### 4.3 按需触发边界（不做本机定时后台调度）
 
-因为宿主机是维护者日常使用的主力 Mac，定时全量回归必须做到**零打扰、防冲突、去重跑、有通知**：
+按照维护者要求（2026-12-05），本方案**仅做按需触发，不在宿主机配置 `launchd` 定时任务、电量门控、SHA 去重或常驻后台轮询**，避免过度设计与意外打扰主力机：
 
-1. **定时前置守卫（`--scheduled` 模式自动启用）**：
-   - **SHA 去重（`--skip-if-unchanged`）**：记录上次全量通过的 `origin/main` SHA；定时触发时仅对最新干净 `main` 提交对比，若无新提交则零开机以退出码 `3`（`unchanged_sha`）退出。
-   - **干净源码隔离**：定时脚本只从干净的只读检查或独立回归工作树读取目标提交，绝不干扰维护者正在开发中的工作分支；若目标目录有未提交改动则跳过并记录原因。
-   - **宿主机状态保护**：
-     - 电源检查（`pmset -g batt`）：默认仅在**接通交流电源**或电量 ≥ 50% 时启动；
-     - 磁盘检查：可用空间 ≥ 60 GiB 且无 `host-network-incident.json` 熔断标记；
-     - 无冲突活动：无运行中的 `tart run`、无 `bridge100+`、无其他正在执行的 `alwaysconnect run`；
-     - **宿主机 VPN 活跃态策略**（见第七节已定决策）：默认检测 `alwaysconnect --json status`，若宿主机正连着真实 VPN（`connection.state != "disconnected"`），自动跳过本轮并记录 `host_vpn_active`，避免 Tart NAT 期间短暂干扰宿主机工作会话（手工调试可用 `--force` 覆盖）。
-2. **两种定时触发接入方式（共用同一套脚本入口）**：
-   - **方式 A：外部本地编排器/Agent 定时任务（推荐）**：在夜间窗口（如每日 `02:30`）定时唤醒只负责触发的轻量任务，执行 `python3 scripts/vm-tests/host.py regress run --tier full --scheduled`；结束后直接读取 `summary.json` / `regression.md`，**全绿静默记账或一行报平安，有失败/阻塞/退出码 6–7 则立即推送摘要给维护者**。
-   - **方式 B：macOS 原生 `launchd` LaunchAgent（备选/补充）**：仓库提供模板脚本与 `com.alwaysconnect.vm-regression.plist.example`（不自动安装、不进产品包、经维护者显式启用），在固定时间窗口执行同一命令，日志轮转写入 `.local-build/virtualization/scheduled.log`，需要时由维护者或 agent 查看最新 `regression.md`。
+- **什么时候跑**：由维护者或 agent 在需要验收/回归时按需触发（例如发版前跑 `--tier full`，大改后跑 `--tier p0`，快速验证跑 `--tier smoke` 或 `--groups`）；
+- **启动前只做四项必要预检**：工作区干净、可用磁盘 ≥ 60 GiB、无运行中的 `tart run` / `bridge100+` / 并发 `alwaysconnect run`、以及公网 HTTPS 基线可达；
+- **以后如确需接入定时触发**：因为总入口本身已经是无交互单命令 + 标准退出码 + `summary.json`，未来由外部调度直接调用同一条命令即可，无需在脚本内堆砌定时调度状态机。
 
 ---
 
@@ -442,21 +433,20 @@ flowchart LR
    - `spec/vm-tests/cases.toml` 升级至 schema v2，迁出 `host.py` 全部硬编码用例集合，删除零引用的旧 `clone-*` 入口；
    - 将 `host.py` 拆分为 `scripts/vm-tests/runner/` 子模块；
    - 升级 `scripts/test-cases-check.py`：双向入口校验 + `todo-allowlist.txt` 只减不增棘轮 + 调度字段校验，同步更新 `scripts/test-cases-check-test.py`。
-3. **阶段三：存量 `todo` 清零与定时全量上线（渐进 PR）**
-   - 按 5.4 节三批节奏逐步清零 41 条 `todo`（第一批 18 条优先）；
-   - 启用定时全量回归任务（按维护者选定的触发器与时间窗口），连续跑稳一周无宿主机网络残留和磁盘泄漏后定型。
+3. **阶段三：存量 `todo` 清零（渐进 PR）**
+   - 按 5.4 节三批节奏逐步清零 41 条 `todo`（第一批 18 条优先），每批合并后按需触发一轮全量回归验证并回写实测数据。
 
 ---
 
 ## 七、已定决策与取舍理由
 
-维护者 2026-12-05 授权自行判断以下四项关键取舍，现全部按推荐方案定稿，作为后续三阶段实现的统一依据：
+维护者 2026-12-05 明确「不需要本机定时回归，按需跑即可」，其余技术取舍授权自行定夺，现定稿如下：
 
-1. **采用「每轮临时候选预烘培镜像（`alwaysconnect-cand-*`）」并开启测试账号 `vmtest` 自动登录**
+1. **只做按需一键触发，不做本机定时回归**
+   - **理由**：避免在主力 Mac 上堆砌 `launchd`、电量判断、SHA 去重和故障锁等过度设计；保持脚本薄且可预测，需要时由维护者或 agent 一条命令按需跑完、用完即清。
+2. **采用「每轮临时候选预烘培镜像（`alwaysconnect-cand-*`）」并开启测试账号 `vmtest` 自动登录**
    - **理由**：每轮只做 1 次候选 App 安装与后台服务 VNC OCR 审批，是压降单机就绪耗时（90–150s → 20–35s）与消除 OCR 抖动的最大杠杆；基于 `alwaysconnect-base` 的 APFS CoW 增量仅约 100–300 MB，且无论成败/中断都在收尾立即 `tart delete` 销毁，不长期占盘。初装、升级与卸载类用例（`SVC-02/04/07`、`UPD-03`、`UNI-01/02/03`）强制 `isolation = "fresh-base"` 走纯净 `alwaysconnect-base`，保证语义零污染。
-2. **定时全量回归采用「夜间窗口（默认 `02:30`）定时触发统一脚本入口 + 宿主机友好避让」**
-   - **理由**：宿主机是维护者日常主力 Mac，定时任务调用 `regress run --tier full --scheduled`，默认仅当 `origin/main` 出现新提交（SHA 去重）、接通电源（或电量 ≥ 50%）、磁盘可用 ≥ 60 GiB 且宿主机未连着真实 VPN、无活跃虚拟机或 `alwaysconnect run` 时才启动，跑完直接回传 `summary.json` / `regression.md` 摘要（全绿简报，有失败或宿主机网络异常退出码 `6`/`7` 则立即告警并写故障锁暂停后续自动触发）。同时保留 `--force` 与 `launchd` 模板供按需切换。
-3. **无人值守模式下冒烟 P0 失败默认熔断早停，CI 启用 `todo` 只减不增棘轮**
+3. **冒烟 P0 失败默认熔断早停，CI 启用 `todo` 只减不增棘轮**
    - **理由**：冒烟 P0 失败通常意味着候选包安装、核心代理或控制通道已损坏，继续跑其余 17 组只会白耗 20–30 分钟资源，因此默认熔断（深度排查时可显式传 `--continue-on-smoke-fail` 放开）；CI 复刻 `feature-coverage-check.py` 已验证的 PR base 比对棘轮，将当前 41 条存量 `todo` 冻结在 `spec/vm-tests/todo-allowlist.txt` 中只减不增，防止新功能仅挂 `todo` 占位导致测试债回流。
 4. **`host-mock`（26 条宿主机无副作用检查）默认并入 `regress run` 作为 Stage 0 前置**
    - **理由**：实现「agent 只触发一条脚本命令即完成完整回归验证」的闭环目标；一旦 `cargo test` 或 `local-checks.sh` 在 Stage 0 失败即可零开机止损，无需等虚拟机启动。定向调试单条来宾用例时可通过 `--skip-mock` 显式跳过。
