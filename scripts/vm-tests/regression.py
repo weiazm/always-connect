@@ -27,7 +27,7 @@ def load(work):
     return state
 
 
-def begin(work, sha, candidate, data, slots, mode):
+def begin(work, sha, candidate, data, slots, mode, *, selected_ids=None, options=None):
     """Persist the selection before running anything. case_ids is this invocation's queue."""
     if mode not in MODES:
         raise ValueError(f"Unknown VM regression mode: {mode}")
@@ -67,6 +67,7 @@ def begin(work, sha, candidate, data, slots, mode):
             else f"No individual batch entry (harness={harness or 'unspecified'})",
         }
     state["cases"] = rows
+    state["real_mac_count"] = sum(entry["method"] == "real" for entry in data["case"])
     state["retired_cases"] = {case_id: row for case_id, row in old_rows.items()
                               if case_id not in rows and (row["sha"] is not None or row.get("pending_reason"))}
     eligible = [case_id for case_id, row in rows.items() if row["harness"] == "batch"]
@@ -75,7 +76,9 @@ def begin(work, sha, candidate, data, slots, mode):
         selected = [case_id for case_id in state["selected_case_ids"] if case_id in allowed]
         completed = [case_id for case_id in state["completed_case_ids"] if case_id in selected]
     else:
-        selected = [case_id for case_id in eligible if mode == "all" or rows[case_id]["status"] in FAILURES]
+        filtered = set(eligible) if selected_ids is None else set(selected_ids)
+        selected = [case_id for case_id in eligible if case_id in filtered and
+                    (mode == "all" or rows[case_id]["status"] in FAILURES)]
         completed = []
     done = set(completed)
     case_ids = [case_id for case_id in selected if case_id not in done]
@@ -90,6 +93,10 @@ def begin(work, sha, candidate, data, slots, mode):
                      selected_case_ids=selected, completed_case_ids=completed, vm_counts=[], queued=[])
         if mode != "resume":
             state["guest_boots"] = {}
+            state["options"] = options or {}
+            state["host_mock"] = {}
+        elif options is not None:
+            state["options"] = {**state.get("options", {}), **options}
         state.pop("guest_macos", None)
         state.pop("sample_error", None)
     else:
@@ -132,6 +139,14 @@ def finish(work, state, batch_report, exit_code):
         "batch_report": batch_report.get("batch_report"),
         "error": batch_report.get("error"),
     }
+    return _save(work, state)
+
+
+def record_host_mock(work, state, results, *, stop=False):
+    state["host_mock"] = results
+    if stop:
+        state["phase"] = "incomplete"
+        state["exit_code"] = 1
     return _save(work, state)
 
 
@@ -202,6 +217,45 @@ def _summarize(state):
     }
 
 
+def machine_summary(state):
+    summary = state["summary"]
+    host = state["last_batch"] or {}
+    current_host = host if state["phase"] != "running" and host.get("candidate") == state["candidate"] else {}
+    receipts = current_host.get("host_receipts", {})
+    armed, checked = receipts.get("armed", {}), receipts.get("verified", {})
+    matched = (armed.get("captured") is True and checked.get("verified") is True
+               and armed.get("fingerprint") == checked.get("fingerprint") and checked.get("remaining") == [])
+    disk = current_host.get("disk_cleanup", {}).get("final", {})
+    outcomes = Counter(row["status"] for row in state.get("host_mock", {}).values())
+    failures = summary["remaining_failure_ids"]
+    request = state["last_request"]
+    duration = datetime.fromisoformat(state["updated_at"]) - datetime.fromisoformat(request["started_at"])
+    verdict = ("pending" if state["phase"] == "running" else
+               "pass" if state["exit_code"] == 0 and matched and not summary["pending_case_ids"] else "fail")
+    return {
+        "schema": 2, "sha": state["sha"], "candidate": state["candidate"], "phase": state["phase"],
+        "run_id": f"{request['started_at']}-{request['sha'][:8]}",
+        "gate_verdict": verdict, "duration_sec": round(duration.total_seconds(), 2),
+        "tier": state.get("options", {}).get("tier", "full"), "exit_code": state["exit_code"],
+        "selected": summary["selected"], "completed": summary["completed"], "pending": len(summary["pending_case_ids"]),
+        "guest": summary["same_candidate_counts"], "host_mock": dict(outcomes),
+        "real_mac_pending": state.get("real_mac_count"),
+        "missing_entrance_count": len(summary["missing_entrance_ids"]),
+        "failure_count": len(failures), "first_failures": [
+            {"id": case_id, "status": state["cases"][case_id]["status"],
+             "priority": state["cases"][case_id]["priority"]}
+            for case_id in failures[:8]
+        ],
+        "boot": summary["boots"], "slots": summary["slots"]["capacity"],
+        "peak_vms": summary["slots"]["peak_vm_count"], "host_network_receipt": (
+            "verified_clean" if matched else "unverified" if current_host else "pending"),
+        "disk_after": {key: disk[key] for key in ("available_bytes", "base_disk_allocated_bytes",
+                                                 "test_disks_allocated_bytes") if key in disk} |
+                      ({"leftover_clones": len(disk["test_clones"])} if "test_clones" in disk else {}),
+        "report": "regression.json",
+    }
+
+
 def _markdown(state):
     summary = state["summary"]
     request = state["last_request"]
@@ -210,6 +264,8 @@ def _markdown(state):
     rows = state["cases"]
     counts = summary["same_candidate_counts"]
     phases = {"running": "运行中", "finished": "已收尾", "incomplete": "未完成", "no-op": "无待跑用例"}
+    verdict = {"pending": "待收尾", "pass": "本次所选项通过", "fail": "待复核"}
+    short = machine_summary(state)
 
     def ids(values):
         return "、".join(f"`{value}`" for value in values) or "无"
@@ -219,7 +275,8 @@ def _markdown(state):
 
     lines = [
         "# 虚拟机回归", "",
-        f"候选 `{request['sha'][:12]}` · {phases[state['phase']]} · `{request['mode']}`",
+        f"候选 `{request['sha'][:12]}` · {phases[state['phase']]} · {verdict[short['gate_verdict']]}",
+        f"`{request['mode']}` · 本次触发后 {short['duration_sec']:.1f} 秒 · 真机待另验 {short['real_mac_pending'] or 0} 条。",
         f"当前候选通过 **{counts['pass']}/{len(rows)}** 条来宾用例。",
         f"所选用例已出结果 **{summary['completed']}/{summary['selected']}**，本次启动时待跑 {len(state['case_ids'])} 条。",
         f"来宾槽位 {slots['capacity']}，观测峰值 {slots['peak_vm_count'] if slots['peak_vm_count'] is not None else '待采样'}。",
@@ -230,6 +287,9 @@ def _markdown(state):
         lines.append(f"Tart 共启动 {boots['started']} 次，{boots['ssh_ready']} 次到达 SSH 就绪。")
         if boots["average_ssh_ready_seconds"] is not None:
             lines.append(f"从启动到 SSH 就绪平均 {boots['average_ssh_ready_seconds']:.2f} 秒。")
+    if state.get("host_mock"):
+        mocked = list(state["host_mock"].values())
+        lines.append(f"宿主机模拟通过 {sum(row['status'] == 'pass' for row in mocked)}/{len(mocked)} 条。")
     if slots["queued_groups"]:
         lines.append(f"超过槽位数的组包括 {ids(slots['queued_groups'])}。")
     lines.extend(["", "## 待复核结果", ""])
@@ -265,7 +325,7 @@ def _markdown(state):
             lines.append(f"执行问题 · {plain(host['error'])}")
         if host["batch_report"]:
             lines.extend(["", f"[完整批次报告]({host['batch_report']})"])
-    lines.extend(["", "[逐条结果与待跑编号](regression.json)"])
+    lines.extend(["", "[机器摘要](summary.json) · [逐条结果与待跑编号](regression.json)"])
     return "\n".join(lines) + "\n"
 
 
@@ -283,6 +343,7 @@ def _save(work, state):
     # can resume from JSON and regenerate Markdown at the next checkpoint.
     _write_private(work / "regression.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
     _write_private(work / "regression.md", markdown)
+    _write_private(work / "summary.json", json.dumps(machine_summary(state), ensure_ascii=False, separators=(",", ":")) + "\n")
     return state
 
 

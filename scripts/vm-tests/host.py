@@ -25,7 +25,7 @@ import uuid
 sys.dont_write_bytecode = True
 
 import batch
-import regression
+import regression_cli
 from console import Console, endpoint
 import lifecycle_cases
 import protection_cases
@@ -1886,43 +1886,12 @@ def run_group(group, rows, *, record_boot=None):
     return report
 
 
-def start_regression(host, slots, mode):
-    if command("git", "status", "--porcelain", cwd=REPO, capture_output=True, timeout=8).stdout.strip():
-        raise RuntimeError("Commit the candidate before starting an unattended regression")
-    sha = source_sha()
-    staged = WORK / "current-candidate"
-    candidate = staged.read_text().strip() if staged.is_file() else ""
-    if not candidate.startswith(f"{sha}-"):
-        with batch.lock(WORK / "automation.slot-1.lock"), batch.lock(WORK / "automation.slot-2.lock"):
-            stage_inputs(reuse_app=True)
-        candidate = staged.read_text().strip()
-    state = regression.begin(WORK, sha, candidate, batch.catalogue(REPO), slots, mode)
-    if not state["case_ids"]:
-        print("No matching runnable guest cases")
-        return 0
-    return batch.launch(host, None, slots, regression_state=state)
-
-
-def start_background_regression(slots, mode):
-    # The detached supervisor takes the same exclusive store lock as batch.
-    # Check it here too so an already active run is reported to the caller.
-    with batch.lock(WORK / "automation.lock"):
-        pass
-    log = WORK / "regression-supervisor.log"
-    with log.open("a") as stream:
-        process = subprocess.Popen(
-            (sys.executable, "-B", str(Path(__file__).resolve()), "regress", f"--{mode}", "--slots", str(slots)),
-            stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-    print(f"Regression supervisor PID {process.pid}. Progress: regression.json and regression.md. Log: {log.name}")
-    return 0
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "regress", "cleanup", "_guarded-batch", "_guarded-legacy",
                                            "_guarded-interrupt",
                                            "clone-acceptance", *CLONE_CASES))
+    regression_cli.options(parser)
     parser.add_argument("--name", default=BASE)
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
     parser.add_argument("--groups", nargs="+")
@@ -1944,13 +1913,10 @@ def main():
     args = parser.parse_args()
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
-    if (args.regress_mode or args.background) and args.action != "regress":
-        parser.error("Regression options only apply to regress")
-    if args.action == "regress" and args.groups:
-        parser.error("regress takes its groups from the case catalogue")
+    regression_cli.validate(parser, args)
     if args.regression_worker and (args.action != "_guarded-batch" or args.case):
         parser.error("Expected a guarded regression worker")
-    if args.case:
+    if args.case and args.action != "regress":
         if args.action not in ("batch", "_guarded-batch") or (args.action == "batch" and args.groups):
             parser.error("--case selects a single guest case without --groups")
         try:
@@ -1961,8 +1927,18 @@ def main():
     os.umask(0o077)
     WORK.mkdir(parents=True, exist_ok=True)
     host = sys.modules[__name__]
-    if args.action == "regress" and args.background:
-        return start_background_regression(args.slots, args.regress_mode or "all")
+    if args.action == "regress":
+        try:
+            return regression_cli.dispatch(host, args)
+        except batch.StoreBusy as error:
+            print(error, file=sys.stderr)
+            return 4
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
+        except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+            print(error, file=sys.stderr)
+            return 3
     if args.action == "_guarded-batch":
         if args.report is None or args.report.parent != WORK:
             parser.error("A private worker report inside the VM test directory is required")
@@ -1988,8 +1964,6 @@ def main():
             return 0
         if args.action == "batch":
             return batch.launch(host, args.groups, args.slots, case_id=args.case)
-        if args.action == "regress":
-            return start_regression(host, args.slots, args.regress_mode or "all")
         if args.action.startswith("clone-"):
             return batch.launch(host, ["smoke"], 1, legacy=args.action)
         # These legacy commands connect to a dedicated guest without starting it.

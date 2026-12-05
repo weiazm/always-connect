@@ -198,7 +198,7 @@ class RegressionTests(unittest.TestCase):
         recovered = self.begin("resume")
         self.assertEqual(recovered["case_ids"], ["SMK-02"])
         self.assertIn("已出结果 **1/2**", (self.work / "regression.md").read_text())
-        self.assertEqual({path.name for path in self.work.iterdir()}, {"regression.json", "regression.md"})
+        self.assertEqual({path.name for path in self.work.iterdir()}, {"regression.json", "regression.md", "summary.json"})
 
     def test_unknown_schema_is_not_replaced(self):
         self.work.mkdir()

@@ -29,6 +29,10 @@ LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "prote
 TEST_CLONE = re.compile(r"alwaysconnect-test-[0-9a-f]{10}")
 
 
+class StoreBusy(RuntimeError):
+    pass
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -50,7 +54,7 @@ def lock(path, *, wait=False):
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as error:
-            raise RuntimeError("The AlwaysConnect VM test store is already in use") from error
+            raise StoreBusy("The AlwaysConnect VM test store is already in use") from error
         yield
 
 
@@ -171,9 +175,9 @@ def record(report, case_id, status, **evidence):
     report["cases"][case_id].update(status=status, **evidence)
 
 
-def run_guarded(host, worker_args, log, *, interrupt_test=False):
+def run_guarded(host, worker_args, log, *, interrupt_test=False, timeout=BATCH_TIMEOUT):
     script = host.REPO / "scripts/alwaysconnect"
-    args = (script, "run", RUN_OPTION, "--timeout", BATCH_TIMEOUT, "--",
+    args = (script, "run", RUN_OPTION, "--timeout", str(timeout), "--",
             sys.executable, "-B", host.__file__, *worker_args)
     with log.open("w") as stream, subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT,
                                                   start_new_session=True) as child:
@@ -295,6 +299,11 @@ def regression_groups(data, case_ids):
     return [group for group in ordered_groups(data, None) if group in members]
 
 
+def regression_timeout(data, case_ids, slots, group_count):
+    work = sum(case.get("timeout_sec", 90) for case in data["case"] if case["id"] in case_ids)
+    return min(int(BATCH_TIMEOUT), max(900, (work + slots - 1) // slots + 360 + 120 * group_count))
+
+
 def launch(host, requested, slots, legacy=None, case_id=None, regression_state=None):
     data = catalogue(host.REPO)
     unattended = regression_state is not None
@@ -348,7 +357,8 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
                 args += ("--case", case_id)
             if unattended:
                 args += ("--regression-worker",)
-        result = run_guarded(host, args, log)
+        timeout = regression_timeout(data, case_ids, slots, len(groups)) if unattended else BATCH_TIMEOUT
+        result = run_guarded(host, args, log, timeout=timeout)
         worker_completed = False
         if worker_report.exists():
             worker = json.loads(worker_report.read_text())
@@ -448,6 +458,8 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         report["error"] = str(error).replace(str(Path.home()), "~").replace(getpass.getuser(), "[host user]")
         if "host_receipts" not in report and report["cases"]["HOST-01"]["status"] == "not-run":
             record(report, "HOST-01", "blocked", notes=report["error"])
+            if unattended:
+                result = 3
         result = result or 1
         return result
     finally:
@@ -542,6 +554,10 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             collect(with_slot(1, "smoke"))
         if not unattended and any(case["status"] != "pass" for case in report["cases"].values()):
             return 1
+        if unattended and not regression_state.get("options", {}).get("continue_on_smoke_fail"):
+            if any(case["priority"] == "P0" and case["status"] != "pass" for case in report["cases"].values()):
+                report["run_completed"] = True
+                return 1
         queued = [group for group in groups if group not in ("smoke", "service-security")]
         report["queued"] = queued[slots:]
         with ThreadPoolExecutor(max_workers=slots) as pool:
