@@ -1236,17 +1236,20 @@ def case_cfg_09(scratch)
 end
 
 def vm_fault_proxy_denial(address, error, status)
-  return 'timeout' if status.exitstatus == 28
-  return unless status.exitstatus == 7
-  return 'no-route' if error.include?('No route to host')
+  return ['timeout', nil] if status.exitstatus == 28
+  return [nil, nil] unless status.exitstatus == 7
+  return ['no-route', nil] if error.include?('No route to host')
 
   # Curl can drop the underlying socket errno from its error message.
   # Confirm a generic connect failure directly against the same address.
   Socket.tcp(address.to_s, 443, connect_timeout: 5) { nil }
+  [nil, nil]
 rescue Errno::EHOSTUNREACH
-  'no-route'
+  ['no-route', 'EHOSTUNREACH']
 rescue Errno::ETIMEDOUT
-  'timeout'
+  ['timeout', 'ETIMEDOUT']
+rescue SystemCallError => error
+  [nil, error.class.name]
 end
 
 def case_imm_05(scratch)
@@ -1257,16 +1260,24 @@ def case_imm_05(scratch)
       cli('split', 'proxy', 'on')
       wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
       address = address_after_rule_change(PROXY_HOST, synthetic: true)
-      request = -> { proxy_curl(scratch, '--resolve', "#{PROXY_HOST}:443:#{address}") }
+      request = -> { proxy_curl(scratch, '--show-error', '--resolve', "#{PROXY_HOST}:443:#{address}") }
       correct = ->(body, status) { status.success? && body.strip == PROXY_ORIGIN }
       body, _, status = request.call
       check(correct.call(body, status), 'The proxy had no working HTTPS baseline')
 
       positive = VMFaults.with_fault('lo0-skip', seconds: 50) do |fault|
         initial_count = repairs.call
-        _, error, denied = request.call
-        failure = vm_fault_proxy_denial(address, error, denied)
-        check(failure, 'Proxy traffic did not fail with the expected timeout or routing error')
+        skipped_before = vm_fault_residue.fetch('skipped').include?('lo0')
+        body, error, denied = request.call
+        failure, socket_error = vm_fault_proxy_denial(address, error, denied)
+        denial = { fault_id: fault.applied.fetch('fault_id'), denied_exit: denied.exitstatus,
+                   socket_error: socket_error, proxied_https: correct.call(body, denied),
+                   skipped_before_request: skipped_before,
+                   skipped_after_request: vm_fault_residue.fetch('skipped').include?('lo0'),
+                   log_repairs_during_request: repairs.call - initial_count }
+        unless failure
+          raise VMFaults::Error.new('fail', 'Proxy traffic did not fail with the expected timeout or routing error', denial)
+        end
         proxy_config('proxy.rules', [PROXY_RULE, 'full:vm-unused.example'])
         count = wait_until(12, 'The rule refresh did not restore loopback filtering and log the repair') do
           actual = repairs.call
@@ -1274,8 +1285,7 @@ def case_imm_05(scratch)
         end
         body, _, available = request.call
         check(correct.call(body, available), 'The same proxy target stayed unavailable after the rule refresh')
-        { fault_id: fault.applied.fetch('fault_id'), denied_exit: denied.exitstatus,
-          denied_reason: failure, log_repairs: count - initial_count, proxied_https_recovered: true }
+        denial.merge(denied_reason: failure, log_repairs: count - initial_count, proxied_https_recovered: true)
       end
 
       cli('split', 'proxy', 'off')

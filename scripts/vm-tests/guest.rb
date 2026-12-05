@@ -418,13 +418,19 @@ def run_registered_case(output, id, system_dns_dir = nil)
   ENV['ALWAYSCONNECT_VM_SYSTEM_DNS_DIR'] = system_dns_dir if system_dns_dir
   entry = "case_#{id.downcase.tr('-', '_')}"
   result = { 'status' => 'not-run', 'notes' => 'No exact automation entry' }
+  before_cleanup = nil
   if respond_to?(entry, true)
     begin
       Dir.mktmpdir("alwaysconnect-#{id}-") do |scratch|
         if GUARDED_FIXTURE_CASES.include?(id)
           evidence = File.join(scratch, 'observed.json')
-          cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
-              'registered-child', id, scratch, evidence)
+          begin
+            cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
+                'registered-child', id, scratch, evidence)
+          rescue GuestCleanupIncomplete
+            before_cleanup = JSON.parse(File.read(evidence)) if File.file?(evidence)
+            raise
+          end
           result = JSON.parse(File.read(evidence))
         else
           result = { 'status' => 'pass', 'observed' => send(entry, scratch) }
@@ -436,6 +442,7 @@ def run_registered_case(output, id, system_dns_dir = nil)
       end
     rescue GuestCleanupIncomplete => error
       result = { 'status' => 'fail', 'stop_clone' => true, 'notes' => safe_error(error.message) }
+      result['observed'] = { 'before_cleanup' => before_cleanup } if before_cleanup
     rescue VMFaults::Error => error
       result = { 'status' => error.status, 'notes' => safe_error(error.message), 'observed' => error.observed }
     rescue StandardError => error
