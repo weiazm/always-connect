@@ -46,9 +46,9 @@ DNS_JOB = "com.alwaysconnect.vm-tests.dns"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06")
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
-ISOLATED_CASES = {"RCV-03", "IMM-09"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "UNI-02"}
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -707,7 +707,7 @@ def smoke_with_dns(guest, output):
 
 
 @contextmanager
-def hysteria_vault(guest, *, include_rejections=False):
+def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
     guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
                "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
     # Match HYSTERIA_TEST_ROUTE and the fixture server's synthetic password.
@@ -723,24 +723,27 @@ def hysteria_vault(guest, *, include_rejections=False):
     try:
         yield
     finally:
-        guest.graphical_call("/usr/bin/security", "delete-generic-password", *item)
+        # Uninstall removes this synthetic vault along with the App.
+        if not allow_uninstalled or not lifecycle_cases._file_absent(guest, lifecycle_cases.APP):
+            guest.graphical_call("/usr/bin/security", "delete-generic-password", *item)
 
 
-def wait_for_guest_case(guest, case_id, done):
+def wait_for_guest_case(guest, case_id, done, *, ready=None):
     approved = False
     next_approval = 0.0
     needs_vault = case_id in HYSTERIA_VAULT_CASES or case_id == "PRX-07"
 
     def completed():
         nonlocal approved, next_approval
-        if done.is_file():
+        if done.is_file() or (ready is not None and ready.is_file()):
             return True
         if needs_vault and not approved and time.monotonic() >= next_approval:
             approved = guest.approve_fixture_vault()
             next_approval = time.monotonic() + 2
         return False
 
-    await_condition(540, f"{case_id} did not return a detached result", completed)
+    timeout = 65 if ready is not None else 540
+    await_condition(timeout, f"{case_id} did not publish the expected detached case marker", completed)
 
 
 def hysteria_recovery(guest, output):
@@ -978,6 +981,30 @@ def fallback_reboot(guest, output):
     print(json.dumps(result, indent=2))
 
 
+def case_svc_04(guest, _output):
+    directory = "/Library/PrivilegedHelperTools"
+    helper = f"{directory}/com.alwaysconnect.app.helper"
+    receipt = "/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist"
+    try:
+        metadata = guest.root("/usr/bin/stat", "-f", "%Lp %u %HT", directory).stdout.split()
+        installed = guest.root("/usr/bin/codesign", "-d", "--verbose=4", helper).stderr
+        recorded = guest.root("/usr/bin/plutil", "-extract", "AlwaysConnectHelperCDHash",
+                              "raw", "-o", "-", receipt).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError("Could not read the guest service directory, signature or install record") from error
+    code_hashes = re.findall(r"^CDHash=([a-f0-9]{40})$", installed, re.M)
+    private_directory = metadata == ["700", "0", "Directory"]
+    matches = len(code_hashes) == 1 and code_hashes[0] == recorded
+    observed = {"private_directory_mode_0700": private_directory,
+                "installed_cdhash_matches_receipt": matches}
+    if not private_directory or not matches:
+        raise lifecycle_cases.GuestCaseFailure("SVC-04", {
+            "status": "fail", "observed": observed,
+            "notes": "Expected a root-owned 0700 service directory and a matching installed CDHash",
+        })
+    return observed
+
+
 def case_svc_03(guest, _output):
     def rejected_peers():
         log = guest.root("/usr/bin/tail", "-n", "200", "/Library/Logs/AlwaysConnect/helper.log").stdout
@@ -990,7 +1017,7 @@ def case_svc_03(guest, _output):
     return {"ad_hoc_client_rejected": True, "logged_signature_rejection": True}
 
 
-def case_uni_01(guest, output):
+def case_uni_01(guest, output, *, before_uninstall=None):
     def reported_actions(text):
         return [line.removeprefix("• remove ").removeprefix("the App ").strip()
                 for line in text.splitlines() if line.startswith("• remove ")]
@@ -1004,6 +1031,8 @@ def case_uni_01(guest, output):
                if "[dry-run] rm -rf " in line]
     if "/Applications/AlwaysConnect.app" not in planned:
         raise RuntimeError("Uninstall dry run did not include the staged App")
+    if before_uninstall is not None:
+        before_uninstall()
     actual = guest.root("/bin/bash", "-c", (inputs / "uninstall-script").read_text(), timeout=80).stdout
     actions = reported_actions(actual)
     removed = [action for action in actions if action.startswith("/")]
@@ -1045,6 +1074,87 @@ def case_uni_01(guest, output):
         raise RuntimeError("Uninstall did not clear the guest protection anchor")
     return {"dry_run_paths": len(planned), "removed_paths": len(removed), "app_and_service_removed": True,
             "fallback_removed": True, "https_reachable": True}
+
+
+def _verify_active_uninstall_start(guest):
+    lifecycle_cases._require(not lifecycle_cases._fallback_clean(guest), "The active fallback lease was lost")
+    deadline = lifecycle_cases._lease(guest, lifecycle_cases._boot(guest))
+    remaining = deadline - int(lifecycle_cases._guest_time(guest))
+    lifecycle_cases._require(remaining >= 110, "Insufficient live guest fallback time for uninstall")
+    guest.root("/bin/test", "-f", f"{lifecycle_cases.SUPPORT}/network-fallback/host-network.json")
+
+    reply = guest.call(guest.cli, "--json", "status", capture_output=True, timeout=8)
+    status = json.loads(reply.stdout)
+    split = status["split"]
+    egress = status["egress"]
+    lifecycle_cases._require(
+        status["connection"]["state"] == "disconnected" and status["drop_protection"]["holding"] is False
+        and split["proxy"] is True and split["proxy_running"] is True
+        and egress["on"] is True and egress["active"] is True,
+        "Proxy and exit protection were not active just before uninstall",
+    )
+    binary = "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria"
+    pids = guest.root("/usr/bin/pgrep", "-f", f"^{re.escape(binary)} client( |$)").stdout.split()
+    lifecycle_cases._require(len(pids) == 1 and pids[0].isdecimal(), "Expected one running managed Hysteria2 client")
+
+
+def _verify_active_uninstall_cleanup(guest):
+    support = lifecycle_cases.SUPPORT
+    paths = {
+        "host_network_record_absent": f"{support}/network-fallback/host-network.json",
+        "fallback_directory_absent": f"{support}/network-fallback",
+        "hysteria_runtime_absent": "/Library/Application Support/AlwaysConnect-hysteria",
+        "hysteria_bundle_absent": "/Library/Application Support/AlwaysConnect-hysteria-client",
+        "legacy_hysteria_bundle_absent": "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria",
+    }
+    observed = {name: lifecycle_cases._file_absent(guest, path) for name, path in paths.items()}
+    try:
+        guest.root("/usr/bin/pgrep", "-x", "hysteria")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise RuntimeError("Could not enumerate guest Hysteria2 processes") from error
+        observed["hysteria_processes_absent"] = True
+    else:
+        observed["hysteria_processes_absent"] = False
+    proxy_anchor = "com.apple/301.AlwaysConnectProxy"
+    observed.update(
+        protection_anchor_empty=not guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip(),
+        proxy_filter_empty=not guest.root("/sbin/pfctl", "-a", proxy_anchor, "-sr").stdout.strip(),
+        proxy_redirect_empty=not guest.root("/sbin/pfctl", "-a", proxy_anchor, "-sn").stdout.strip(),
+    )
+    if not all(observed.values()):
+        raise lifecycle_cases.GuestCaseFailure("UNI-02", {
+            "status": "fail", "observed": observed, "stop_clone": True,
+            "notes": "An uninstall residue was observed in the guest",
+        })
+    return observed
+
+
+def case_uni_02(guest, output):
+    case_id = "UNI-02"
+    try:
+        with test_dns(guest, product_probe=True), hysteria_vault(guest, allow_uninstalled=True):
+            lifecycle_cases._require(lifecycle_cases._fallback_clean(guest), "The guest already has a fallback lease")
+            with lifecycle_cases._observe_detached_case(guest, output, case_id):
+                ready = output / "ready"
+                wait_for_guest_case(guest, case_id, output / "exit-code", ready=ready)
+                if not ready.is_file() or (output / "exit-code").is_file():
+                    lifecycle_cases._guest_result(output, 1)
+                    raise RuntimeError("The active fixture ended before uninstall")
+                # Confirm the live prerequisites after the dry-run, before removing anything.
+                uninstall = case_uni_01(guest, output, before_uninstall=lambda: _verify_active_uninstall_start(guest))
+                (output / "uninstall-complete").touch()
+                before = lifecycle_cases._guest_result(output, 30)
+            after = _verify_active_uninstall_cleanup(guest)
+    except lifecycle_cases.GuestCaseFailure as error:
+        error.stop_clone = True
+        raise
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        raise lifecycle_cases.GuestCaseFailure(case_id, {
+            "status": "fail", "stop_clone": True,
+            "notes": f"The guarded active uninstall did not complete ({type(error).__name__})",
+        }) from error
+    return {"before_uninstall": before, "live_guest_fallback": True, **uninstall, **after}
 
 
 def uninstall_test(guest, output):
