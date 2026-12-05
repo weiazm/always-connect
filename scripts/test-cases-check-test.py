@@ -89,6 +89,8 @@ CASES = [
      "matches no module"),
     ("real case without checklist item", GOOD.replace('refs = ["L1"]', 'refs = ["DESIGN §1"]'), "",
      "must name its checklist items"),
+    ("real case retains its acceptance criteria", GOOD + 'steps = ["connect"]\nexpect = ["reachable"]\n', "", None),
+    ("real case rejects empty criteria", GOOD + 'expect = []\n', "", "real-Mac expect must be"),
     ("unknown checklist item", GOOD.replace('refs = ["L1"]', 'refs = ["L99"]'), "", "L99 does not exist"),
     ("smoke outside the smoke group", HEAD + "[groups.other]\nmethod = \"vm\"\ntitle = \"o\"\n"
      + VM.replace('group = "smoke"', 'group = "other"') + MOCK + REAL, "", "belong to the smoke group"),

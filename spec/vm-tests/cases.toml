@@ -1040,9 +1040,8 @@ id = "DROP-04"
 feature = "drop-protection"
 type = "regression"
 priority = "P0"
-method = "vm"
-group = "protection"
-harness = "todo"
+method = "real"
+group = "real-mac"
 title = "登录前旧连接清不掉不再卡住登录"
 actions = ["drop-protection.set"]
 steps = [
@@ -1056,7 +1055,7 @@ expect = [
   "旧 TCP 不再收到数据；status 里没有旧连接提示",
 ]
 refs = ["DESIGN §94.2", "L60"]
-notes = "待接非回环、非来宾局域网的受控 TCP/UDP 对端与通过正常 TLS 校验的测试网关。现有长连接夹具走回环或本地代理，防护组的占位网关只用于验证拦截。目前只有整表清理成功时记录 old connections cleared，status --json 未暴露旧连接告警。"
+notes = "真机须使用已授权试验网关及可实测的公网 TCP/UDP 对端，核对 L60 和本条断言。现有来宾的回环和代理夹具只作辅助对照。"
 
 [[case]]
 id = "DROP-05"
@@ -1893,9 +1892,8 @@ id = "DNS-07"
 feature = "route-dns"
 type = "regression"
 priority = "P0"
-method = "vm"
-group = "dns"
-harness = "todo"
+method = "real"
+group = "real-mac"
 title = "出口保护规则的 DNS 默认不回落"
 actions = ["egress.set"]
 steps = [
@@ -1904,16 +1902,15 @@ steps = [
 expect = [
   "查询失败；本机 DNS 夹具没有收到受保护域名（维护者 2026-12-04 决定不回落）",
 ]
-refs = ["DESIGN §94.7"]
+refs = ["DESIGN §94.7", "L63"]
 
 [[case]]
 id = "DNS-08"
 feature = "route-dns"
 type = "regression"
 priority = "P0"
-method = "vm"
-group = "dns"
-harness = "todo"
+method = "real"
+group = "real-mac"
 title = "每种设置变化后 DoH 都接上新的一代"
 actions = ["config.set", "egress.set"]
 steps = [
@@ -1930,9 +1927,8 @@ id = "DNS-09"
 feature = "route-dns"
 type = "regression"
 priority = "P0"
-method = "vm"
-group = "dns"
-harness = "todo"
+method = "real"
+group = "real-mac"
 title = "DNS 失败后第一次答上就刷新系统缓存"
 steps = [
   "停 DoH 夹具，用 dscacheutil -q host 查询受保护域名（系统缓存住失败）",
@@ -2936,7 +2932,7 @@ type = "functional"
 priority = "P2"
 method = "vm"
 group = "update-geo"
-harness = "todo"
+harness = "batch"
 title = "检查更新与跳过"
 actions = ["app.update.check", "app.update.skip"]
 steps = [
