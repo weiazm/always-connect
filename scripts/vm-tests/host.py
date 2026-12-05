@@ -25,6 +25,7 @@ import uuid
 sys.dont_write_bytecode = True
 
 import batch
+import candidate_pool
 import regression_cli
 from console import Console, endpoint
 import lifecycle_cases
@@ -1477,20 +1478,22 @@ def case_diag_11(guest, output):
     return ui_test(guest, output, diagnostics_only=True)
 
 
-def clone_test(test, *, record_boot=None):
+@contextmanager
+def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_boot=None):
+    batch.require_guard_parent()
     if not (WORK / "current-candidate").read_text().strip().startswith(source_sha() + "-"):
         raise RuntimeError("Stage a signed candidate from the current HEAD first")
-    name = f"alwaysconnect-test-{uuid.uuid4().hex[:10]}"
     run = WORK / "runs" / name
     output = run / "output"
     output.mkdir(parents=True)
     log = run / "console.log"
     info = {"sha": source_sha(), "started_at": datetime.now(timezone.utc).isoformat()}
     created = False
+    kept = False
     process = None
-    phase = "clone the baseline"
+    phase = "clone the source image"
     try:
-        tart("clone", BASE, name, timeout=120)
+        tart("clone", source, name, timeout=120)
         created = True
         phase = "read clone resources"
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
@@ -1517,8 +1520,12 @@ def clone_test(test, *, record_boot=None):
         guest.login()
         phase = "signed app and background service"
         try:
-            info["verified_app_version"] = install(guest)
+            if prepared is None:
+                info["verified_app_version"] = install(guest)
+            else:
+                info["verified_app_version"] = candidate_pool.verify_prepared_guest(sys.modules[__name__], guest, prepared)
             guest.installed_version = info["verified_app_version"]
+            guest.prepared_candidate = source if prepared is not None else None
         except (RuntimeError, OSError, subprocess.SubprocessError):
             with suppress(OSError, ValueError):
                 connection, secret = guest.console()
@@ -1526,10 +1533,15 @@ def clone_test(test, *, record_boot=None):
                     (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
             raise
         phase = "group setup or cases"
-        test(guest, output)
-        with suppress(subprocess.SubprocessError):
-            info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
-                                      capture_output=True, timeout=8).stdout.strip()
+        yield guest, output, process
+        if keep_stopped:
+            if process.poll() != 0:
+                raise RuntimeError("Only a cleanly stopped VM can become the prepared candidate")
+            kept = True
+        else:
+            with suppress(subprocess.SubprocessError):
+                info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
+                                          capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
         info["failure"] = {"phase": phase, "detail": detail}
@@ -1550,12 +1562,23 @@ def clone_test(test, *, record_boot=None):
                         with suppress(ProcessLookupError):
                             process.kill()
                         process.wait(timeout=10)
-            if created:
+            if created and not kept:
                 tart("delete", name, timeout=60)
         finally:
             if log.is_file():
                 log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
             (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
+
+
+def clone_test(test, *, candidate=None, fresh_base=False, record_boot=None):
+    """Run the callback in a disposable clone with the staged App ready."""
+    prepared = None
+    if candidate is not None and not fresh_base:
+        prepared = candidate_pool.candidate_for_clone(sys.modules[__name__], candidate)
+    source = BASE if prepared is None else candidate
+    name = f"alwaysconnect-test-{uuid.uuid4().hex[:10]}"
+    with _clone_lifecycle(source, name, prepared=prepared, record_boot=record_boot) as (guest, output, _):
+        test(guest, output)
     return output
 
 
