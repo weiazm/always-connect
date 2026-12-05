@@ -51,7 +51,7 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
-ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
@@ -1826,7 +1826,10 @@ def run_group(group, rows):
                                          capture_output=True, timeout=8).stdout.strip()
                 if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_control):
                     raise RuntimeError("Expected a dedicated guest DNS fixture directory")
-            if group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
+            if selected == ["PRX-19"]:
+                cleanup.enter_context(test_dns(guest))
+                trust_fixture_certificate(guest)
+            elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
                 cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
                                                control_dir=dns_control))
                 if group not in ("cli-run", "residue", "sharing-diag"):

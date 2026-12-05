@@ -2063,12 +2063,12 @@ type = "perf"
 priority = "P2"
 method = "vm"
 group = "system-edge"
-isolation = "shared"
+isolation = "fresh-clone"
 cuts_network = false
-requires = []
-entry = "todo"
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_proxy_perf:case_prx_19"
 timeout_sec = 90
-harness = "todo"
+harness = "batch"
 title = "有无代理规则时的开销趋势"
 steps = [
   "同一来宾分别在无代理、代理空闲、经代理持续访问时，采样 App 与后台服务的 footprint 和 top -stats cpu,idlew 各 4 次",
