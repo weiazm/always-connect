@@ -3423,7 +3423,7 @@ type = "ui"
 priority = "P1"
 method = "vm"
 group = "ui"
-harness = "clone-ui"
+harness = "batch"
 title = "从面板和设置导出"
 steps = [
   "分别从面板与设置 → 诊断导出；在诊断页手动体检后再导出"
