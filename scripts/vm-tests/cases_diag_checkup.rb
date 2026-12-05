@@ -130,15 +130,26 @@ rescue RuntimeError, JSON::ParserError
 end
 
 def vm_diag_12_interrupt(observed)
+  # The two signed CLI processes can reach the App in either order.
+  # Retry setup when there is no overlap, before sending any quit request.
+  [0.015, 0.030, 0.005].each_with_index do |registration_delay, index|
+    observed[:overlap_attempts] = index + 1
+    interrupted = vm_diag_12_try_interrupt(observed, registration_delay)
+    return interrupted unless interrupted.nil?
+  end
+  raise VMFaults::Error.new('inject-failed', 'Could not observe a pending checkup before sending app quit')
+end
+
+def vm_diag_12_try_interrupt(observed, registration_delay)
   started = vm_proxy_now
   deadline = started + 15
   Open3.popen2(CLI, '--json', 'checkup', err: File::NULL) do |input, output, checker|
     input.close
     begin
       # ControlStatus emits busy only while an earlier CLI checkup is active.
-      unless vm_diag_12_busy? && vm_diag_checkup_pending?(output, checker)
-        raise VMFaults::Error.new('inject-failed', 'The App did not report a busy checkup while the first CLI was still awaiting its reply')
-      end
+      sleep registration_delay
+      return nil unless vm_diag_checkup_pending?(output, checker) &&
+                        vm_diag_12_busy? && vm_diag_checkup_pending?(output, checker)
       observed[:in_progress_marker] = 'busy'
       observed[:quit_requested] = true
       quit, status, = cli_case_observe('app', 'quit', limit: 15)
