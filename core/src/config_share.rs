@@ -572,10 +572,12 @@ fn check_fields<'a>(
 }
 
 fn check_dns_fields(value: Option<&toml::Value>, scope: &str) -> Result<(), String> {
-    if let Some(dns) = value.and_then(toml::Value::as_table) {
-        check_fields(dns.keys(), &format!("{scope}.dns"), &["primary", "backup", "doh", "fallback", "company_fallback"])?;
-        if let Some(fallback) = dns.get("fallback").and_then(toml::Value::as_table) {
-            check_fields(fallback.keys(), &format!("{scope}.dns.fallback"), &["target", "server"])?;
+    let scope = format!("{scope}.dns");
+    if let Some(dns) = share_table(value, &scope, true)? {
+        check_fields(dns.keys(), &scope, &["primary", "backup", "doh", "fallback", "company_fallback"])?;
+        let scope = format!("{scope}.fallback");
+        if let Some(fallback) = share_table(dns.get("fallback"), &scope, true)? {
+            check_fields(fallback.keys(), &scope, &["target", "server"])?;
         }
     }
     Ok(())
@@ -638,7 +640,7 @@ fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Result<ShareFil
             selected: cisco.get("selected").and_then(|v| v.as_str()).map(short).filter(|s| !s.is_empty()),
             servers: Vec::new(),
         };
-        let servers = tables(cisco.get("server"));
+        let servers = tables(cisco.get("server"), "cisco.server", reject_unknown_fields)?;
         if servers.len() > MAX_ITEMS {
             return Err(format!("Cisco 服务器太多（{} 台，最多 {MAX_ITEMS} 台）。", servers.len()));
         }
@@ -655,14 +657,14 @@ fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Result<ShareFil
         f.cisco = Some(c);
     }
 
-    if let Some(split) = table.get("split").and_then(|v| v.as_table()) {
+    if let Some(split) = share_table(table.get("split"), "split", reject_unknown_fields)? {
         if reject_unknown_fields { check_fields(split.keys(), "split", &["direct"])?; }
-        if let Some(direct) = split.get("direct").and_then(|v| v.as_table()) {
+        if let Some(direct) = share_table(split.get("direct"), "split.direct", reject_unknown_fields)? {
             if reject_unknown_fields { check_fields(direct.keys(), "split.direct", &["rules", "exceptions", "group"])?; }
             let mut d = FileDirect::default();
             d.rules = rule_list(&mut f, direct.get("rules"), "分流直连", MAX_RULES)?;
             d.exceptions = rule_list(&mut f, direct.get("exceptions"), "分流直连的例外", MAX_RULES)?;
-            let groups = tables(direct.get("group"));
+            let groups = tables(direct.get("group"), "split.direct.group", reject_unknown_fields)?;
             if groups.len() > MAX_ITEMS {
                 return Err("分流直连的分组太多。".into());
             }
@@ -704,7 +706,7 @@ fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Result<ShareFil
         }
     }
 
-    let proxies = tables(table.get("proxy"));
+    let proxies = tables(table.get("proxy"), "proxy", reject_unknown_fields)?;
     if proxies.len() > MAX_ITEMS {
         return Err(format!("代理太多（{} 个，最多 {MAX_ITEMS} 个）。", proxies.len()));
     }
@@ -736,9 +738,9 @@ fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Result<ShareFil
         f.proxies.push(FileProxy { name, link, kind: kind.into(), rules, exceptions, dns });
     }
 
-    if let Some(egress) = table.get("egress").and_then(|v| v.as_table()) {
+    if let Some(egress) = share_table(table.get("egress"), "egress", reject_unknown_fields)? {
         if reject_unknown_fields { check_fields(egress.keys(), "egress", &["rule"])?; }
-        let rules = tables(egress.get("rule"));
+        let rules = tables(egress.get("rule"), "egress.rule", reject_unknown_fields)?;
         if rules.len() > MAX_ITEMS {
             return Err(format!("出口保护太多（{} 条，最多 {MAX_ITEMS} 条）。", rules.len()));
         }
@@ -849,8 +851,31 @@ fn parse_egress_backup(text: &str, reject_unknown_fields: bool) -> Result<ShareF
     Ok(f)
 }
 
-fn tables(value: Option<&toml::Value>) -> Vec<&toml::Table> {
-    value.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|t| t.as_table()).collect()).unwrap_or_default()
+fn share_table<'a>(
+    value: Option<&'a toml::Value>,
+    name: &str,
+    strict: bool,
+) -> Result<Option<&'a toml::Table>, String> {
+    match value {
+        Some(value) if strict => value.as_table().map(Some).ok_or_else(|| format!("{name} 写法不对。")),
+        _ => Ok(value.and_then(toml::Value::as_table)),
+    }
+}
+
+fn tables<'a>(
+    value: Option<&'a toml::Value>,
+    name: &str,
+    strict: bool,
+) -> Result<Vec<&'a toml::Table>, String> {
+    let Some(value) = value else { return Ok(Vec::new()); };
+    let Some(array) = value.as_array() else {
+        return if strict { Err(format!("{name} 写法不对。")) } else { Ok(Vec::new()) };
+    };
+    let rows: Vec<_> = array.iter().filter_map(toml::Value::as_table).collect();
+    if strict && rows.len() != array.len() {
+        return Err(format!("{name} 写法不对。"));
+    }
+    Ok(rows)
 }
 
 fn string(value: Option<&toml::Value>) -> Option<String> {
@@ -1522,6 +1547,9 @@ mod tests {
         }
         let sample = include_str!("../../docs/examples/share-sample.toml");
         assert!(parse_with_policy(sample, true).is_ok());
+        let malformed = format!("{header}[general]\nauto_lan = false\n[proxy]\nunknown = true\n");
+        assert!(parse(&malformed).is_ok());
+        assert!(parse_with_policy(&malformed, true).unwrap_err().contains("proxy"));
         let legacy = r#"{"enabled":true,"groups":[{"id":1,"name":"Example","sites":["example.com"],
                          "expect":["US"],"dns":{"primary":"192.0.2.53","doh":false}}]}"#;
         assert!(parse_with_policy(legacy, true).is_ok());
