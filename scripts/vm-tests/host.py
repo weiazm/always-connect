@@ -48,7 +48,7 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
-ISOLATED_CASES = {"RCV-03", "IMM-09", "UNI-02", "GEO-01"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "UNI-02", "UNI-03"}
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -1155,6 +1155,27 @@ def case_uni_02(guest, output):
             "notes": f"The guarded active uninstall did not complete ({type(error).__name__})",
         }) from error
     return {"before_uninstall": before, "live_guest_fallback": True, **uninstall, **after}
+
+
+def case_uni_03(guest, output):
+    uninstall = run_case(guest, output.parent, "UNI-02")
+    if uninstall["status"] != "pass":
+        raise lifecycle_cases.GuestCaseFailure("UNI-03", {
+            "status": uninstall["status"], "stop_clone": True,
+            "notes": "The active uninstall prerequisite did not pass",
+            "observed": {"uninstall": uninstall},
+        })
+
+    guest.installed_version = install(guest)
+    with test_dns(guest, product_probe=True):
+        service = run_case(guest, output.parent, "SVC-01")
+    if service["status"] != "pass":
+        raise lifecycle_cases.GuestCaseFailure("UNI-03", {
+            "status": service["status"], "stop_clone": True,
+            "notes": "The reinstalled App and service did not meet the installation criteria",
+            "observed": {"uninstall": uninstall, "install": service},
+        })
+    return {"uninstall": uninstall, "app_version": guest.installed_version, "install": service}
 
 
 def uninstall_test(guest, output):

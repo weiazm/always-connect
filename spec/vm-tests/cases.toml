@@ -3149,7 +3149,7 @@ type = "functional"
 priority = "P1"
 method = "vm"
 group = "service-security"
-harness = "todo"
+harness = "batch"
 title = "卸载后重装"
 steps = [
   "UNI-02 之后重新安装候选版"
