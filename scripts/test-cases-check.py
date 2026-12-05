@@ -28,7 +28,7 @@ ALLOWED = {
     "vm-approx": COMMON | {"harness", "steps", "expect"},
     "host": COMMON | {"harness", "steps", "expect"},
     "mock": COMMON | {"run", "expect"},
-    "real": COMMON | {"steps"},
+    "real": COMMON | {"steps", "expect"},
 }
 CHECKLIST_ID = re.compile(r"^[A-Z][0-9]+$")
 
@@ -129,8 +129,12 @@ class Registry:
                 self.error(case, "a mock case needs run and expect")
             for command in case.get("run", []):
                 self.check_command(case, command)
-        if method == "real" and not any(CHECKLIST_ID.match(ref) for ref in case.get("refs", [])):
-            self.error(case, "a real-Mac case must name its checklist items")
+        if method == "real":
+            if not any(CHECKLIST_ID.match(ref) for ref in case.get("refs", [])):
+                self.error(case, "a real-Mac case must name its checklist items")
+            for key in ("steps", "expect"):
+                if key in case and not strings(case[key]):
+                    self.error(case, f"real-Mac {key} must be a nonempty list of strings")
 
     def check_command(self, case, command):
         cargo = re.fullmatch(r"cd core && cargo test ([a-z_:]+)", command)
