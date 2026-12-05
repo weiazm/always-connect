@@ -2,6 +2,7 @@
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import getpass
@@ -76,9 +77,13 @@ def test_clone(vm):
 
 
 def disk_snapshot(host, store=None):
+    from candidate_pool import CANDIDATE_NAME
+
     store = store_inventory(host) if store is None else store
     vms = host.WORK / "store" / "vms"
     clones = [vm for vm in store if test_clone(vm)]
+    candidates = [vm["Name"] for vm in store
+                  if vm.get("Source") == "local" and CANDIDATE_NAME.fullmatch(vm["Name"])]
 
     def allocated(name):
         disk = vms / name / "disk.img"
@@ -89,6 +94,8 @@ def disk_snapshot(host, store=None):
         "available_bytes": volume.f_bavail * volume.f_frsize,
         "base_disk_allocated_bytes": allocated(host.BASE),
         "test_disks_allocated_bytes": sum(allocated(vm["Name"]) for vm in clones),
+        "candidate_disks_allocated_bytes": sum(allocated(name) for name in candidates),
+        "candidate_images": candidates,
         "test_clones": [vm["Name"] for vm in clones],
         "running_test_clones": [vm["Name"] for vm in clones if vm["Running"]],
     }
@@ -96,6 +103,8 @@ def disk_snapshot(host, store=None):
 
 def reclaim_stopped_clones(host):
     """Delete stopped test clones in this store. Running guests need the guard."""
+    from candidate_pool import cleanup_stopped_candidates
+
     removed = []
     failed = []
     for vm in store_inventory(host):
@@ -106,7 +115,9 @@ def reclaim_stopped_clones(host):
                 failed.append(vm["Name"])
             else:
                 removed.append(vm["Name"])
-    return {"removed": removed, "delete_failed": failed, **disk_snapshot(host)}
+    candidate_cleanup = cleanup_stopped_candidates(host)
+    return {"removed": removed, "delete_failed": failed, "candidate_cleanup": candidate_cleanup,
+            **disk_snapshot(host)}
 
 
 def host_snapshot(host):
@@ -153,8 +164,8 @@ def preflight(host, report, case_id=None):
         raise RuntimeError("The dedicated VM baseline is missing")
     cleaned = reclaim_stopped_clones(host)
     report["disk_cleanup"] = {"preflight": cleaned}
-    if cleaned["test_clones"]:
-        raise RuntimeError("A disposable VM clone could not be reclaimed before the batch")
+    if cleaned["test_clones"] or cleaned["candidate_images"]:
+        raise RuntimeError("A disposable VM clone or candidate image could not be reclaimed before the batch")
     baseline["removed_clones"] = cleaned["removed"]
     baseline["available_gib"] = cleaned["available_bytes"] // (1 << 30)
     minimum = MIN_DISK_GIB
@@ -387,7 +398,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         report["host_after"] = after
         network_ok = (after["forwarding"] == before["forwarding"]
                       and not after["shared_bridges"] and not after["running_vms"]
-                      and not reclaimed["test_clones"])
+                      and not reclaimed["test_clones"] and not reclaimed["candidate_images"])
         record(report, "HOST-03", "pass" if network_ok else "fail",
                evidence=["host_after", "host_receipts", "disk_cleanup"])
         app_ok = (after["matches_bundle"] and after["connection"] == before["connection"]
@@ -551,7 +562,7 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     def collect(group_report):
         with report_lock:
             report["guest_macos"] = group_report.get("guest_macos") or report["guest_macos"]
-            report["cases"].update(group_report["cases"])
+            report["cases"].update(deepcopy(group_report["cases"]))
             if unattended:
                 with boot_lock:
                     report["guest_boots"] = dict(boots)

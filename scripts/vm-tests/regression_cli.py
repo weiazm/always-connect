@@ -198,7 +198,7 @@ def dispatch(host, args):
         if action == "cleanup":
             details = batch.reclaim_stopped_clones(host)
             print(json.dumps(details, ensure_ascii=False, indent=2))
-            return int(bool(details["test_clones"]))
+            return int(bool(details["test_clones"] or details["candidate_images"]))
         # Claim the supervisor before preparation so status/stop still work
         # while a signed archive is being built.
         marker = host.WORK / ".regression-supervisor.json"

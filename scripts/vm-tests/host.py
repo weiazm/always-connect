@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 import batch
 import candidate_pool
 import regression_cli
+import regression_guest
 from console import Console, endpoint
 import lifecycle_cases
 import protection_cases
@@ -1823,7 +1824,7 @@ def run_case(guest, output, case_id, dns_control=None):
     return evidence
 
 
-def run_group(group, rows, *, record_boot=None):
+def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None):
     report = {"guest_macos": None, "cases": {
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
@@ -1879,6 +1880,8 @@ def run_group(group, rows, *, record_boot=None):
                     })
                     item["status"] = ("flaky" if evidence["status"] == "pass" and len(item["attempts"]) > 1
                                       else evidence["status"])
+                    if checkpoint is not None and (item["status"] != "fail" or len(item["attempts"]) > 1):
+                        checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
                 if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
                     if group != "smoke":
                         deferred.extend(selected[index + 1:])
@@ -1892,13 +1895,16 @@ def run_group(group, rows, *, record_boot=None):
         boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in ISOLATED_CASES), len(pending)))
         selected, queued = pending[:boundary], pending[boundary:]
         try:
-            clone_test(lambda guest, output: on_clone(guest, output, selected), record_boot=record_boot)
+            clone_test(lambda guest, output: on_clone(guest, output, selected), candidate=candidate,
+                       fresh_base=fresh_base, record_boot=record_boot)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             for case_id in selected:
                 item = report["cases"][case_id]
                 if item["status"] in ("not-run", "pass"):
                     item.update(status="blocked", notes=notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})")
+                if checkpoint is not None:
+                    checkpoint({"cases": {case_id: item}})
             pending = queued
             deferred.clear()
             continue
@@ -1907,6 +1913,11 @@ def run_group(group, rows, *, record_boot=None):
                    and len(report["cases"][case_id]["attempts"]) < 2] + deferred
         deferred.clear()
     return report
+
+
+def run_regression_unit(unit, *, candidate, record_boot, checkpoint):
+    return regression_guest.run(sys.modules[__name__], unit, candidate=candidate,
+                                record_boot=record_boot, checkpoint=checkpoint)
 
 
 def main():

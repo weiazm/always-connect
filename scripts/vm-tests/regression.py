@@ -250,7 +250,7 @@ def machine_summary(state):
         "peak_vms": summary["slots"]["peak_vm_count"], "host_network_receipt": (
             "verified_clean" if matched else "unverified" if current_host else "pending"),
         "disk_after": {key: disk[key] for key in ("available_bytes", "base_disk_allocated_bytes",
-                                                 "test_disks_allocated_bytes") if key in disk} |
+                                                 "test_disks_allocated_bytes", "candidate_disks_allocated_bytes") if key in disk} |
                       ({"leftover_clones": len(disk["test_clones"])} if "test_clones" in disk else {}),
         "report": "regression.json",
     }
@@ -319,6 +319,8 @@ def _markdown(state):
         disk = host["disk_cleanup"].get("final", {})
         if "test_disks_allocated_bytes" in disk:
             lines.append(f"残留克隆 {len(disk['test_clones'])} 台，测试盘 {disk['test_disks_allocated_bytes']} 字节，"
+                         f"候选镜像 {len(disk.get('candidate_images', []))} 份，"
+                         f"候选盘 {disk.get('candidate_disks_allocated_bytes', 0)} 字节，"
                          f"基线占用 {disk['base_disk_allocated_bytes'] / 2**30:.1f} GiB，"
                          f"可用 {disk['available_bytes'] / 2**30:.1f} GiB。")
         if host["error"]:
