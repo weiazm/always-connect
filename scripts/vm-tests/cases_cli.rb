@@ -818,23 +818,21 @@ end
 
 public def case_spd_01(scratch)
   baseline_route = cli_case_network_state.take(2)
-  cli_case_with_snapshot(scratch) do |original|
-    settings = JSON.parse(File.read(original)).fetch('settings')
-    settings['connectionMode'] = 'own'
-    cli_case_with_preferences(settings) do
-      states = %w[off on].map do |state|
-        cli_case_result('split', 'direct', state)
-        value = setting('local.split_direct')
-        check(value == (state == 'on'), 'Direct-split switch did not persist')
-        value
-      end
-      list = setting('split.direct.rules') + ['full:vm-direct-switch.example']
-      cli_case_set('split.direct.rules', list)
-      split = cli_case_result('split', 'status')
-      check(split['direct'] == true && setting('split.direct.rules') == list, 'Direct split or its rule did not persist')
-      check(cli_case_network_state.take(2) == baseline_route, 'Direct network changed while editing split rules')
-      { switch_values: states, direct_in_status: split.fetch('direct'), rule_count: list.length, https_reachable: true }
+  cli_case_with_snapshot(scratch) do
+    cli_case_set('local.connection_mode', 'own')
+    check(setting('local.connection_mode') == 'own', 'The guest did not switch to the own connection mode')
+    states = %w[off on].map do |state|
+      cli_case_result('split', 'direct', state)
+      value = setting('local.split_direct')
+      check(value == (state == 'on'), 'Direct-split switch did not persist')
+      value
     end
+    list = setting('split.direct.rules') + ['full:vm-direct-switch.example']
+    cli_case_set('split.direct.rules', list)
+    split = cli_case_result('split', 'status')
+    check(split['direct'] == true && setting('split.direct.rules') == list, 'Direct split or its rule did not persist')
+    check(cli_case_network_state.take(2) == baseline_route, 'Direct network changed while editing split rules')
+    { switch_values: states, direct_in_status: split.fetch('direct'), rule_count: list.length, https_reachable: true }
   end
 end
 

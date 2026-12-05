@@ -1554,6 +1554,15 @@ def run_case(guest, output, case_id, dns_control=None):
     if ((status == 0) != (evidence["status"] in ("pass", "not-run"))
             or evidence["status"] not in ("pass", "fail", "blocked", "not-run", "inject-failed")):
         raise RuntimeError(f"{case_id} runner exit and evidence disagree")
+    if evidence["status"] == "fail" and not evidence.get("stop_clone"):
+        try:
+            guest.call(guest.cli, "version", capture_output=True, timeout=8)
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 3:
+                raise
+            observed = evidence["observed"] = evidence.get("observed") or {}
+            observed["control_available_after_case"] = False
+            evidence["stop_clone"] = True
     if case_id == "CLI-02" and evidence["status"] == "pass":
         version = guest.call("/bin/cat", f"{guest.inputs}/app-version", capture_output=True, timeout=8).stdout.strip()
         if evidence["observed"]["cli_version"] != version or guest.installed_version != version:
