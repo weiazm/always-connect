@@ -294,6 +294,7 @@ end
 def relay_udp(peer, directory, egress_udp_origin: nil)
   port_file = File.join(directory, 'hysteria-udp-origin-port')
   origin_port = Integer(File.read(port_file), 10) if File.file?(port_file)
+  echo_fixture = File.file?(File.join(directory, 'socks-udp-echo'))
   udp = UDPSocket.new
   udp.bind('127.0.0.1', 0)
   socks_reply(peer, udp.addr[1])
@@ -317,7 +318,12 @@ def relay_udp(peer, directory, egress_udp_origin: nil)
                   fixture_udp_exchange(packet.byteslice(offset..-1), egress_udp_origin.ip_port,
                                        host: egress_udp_origin.ip_address)
                 elsif [HOST, ADDRESS, 'example.com'].include?(address) && port == 8443
-                  MARKER
+                  if echo_fixture && address == HOST
+                    record_proxy_request(directory, 'socks5-udp', address, port)
+                    packet.byteslice(offset..-1)
+                  else
+                    MARKER
+                  end
                 end
       udp.send(packet.byteslice(0, offset) + payload, 0, sender[3], sender[1]) if payload
     end
