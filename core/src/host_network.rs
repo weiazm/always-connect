@@ -121,7 +121,7 @@ pub fn capture(host: &mut impl HostNetwork) -> Result<Fingerprint, String> {
 
 /// A VM's shared network still running: its bridge exists. Its state is
 /// then current, not a residue, and is left alone.
-fn sharing_active(interfaces: &[String]) -> bool {
+pub(crate) fn sharing_active(interfaces: &[String]) -> bool {
     interfaces.iter().any(|name| name.strip_prefix("bridge").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 100))
 }
 

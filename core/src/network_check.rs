@@ -313,6 +313,12 @@ pub fn verify_proxy_anchor(expected: Option<&str>, get: &mut impl FnMut(&str,&[&
     if !actual_nat.passes.is_empty() || !actual_nat.blocks.is_empty() || !actual_filter.redirects.is_empty()
         || expected.redirects != actual_nat.redirects || expected.passes != actual_filter.passes
         || expected.blocks != actual_filter.blocks { return Err("分流代理实际加载的规则与当前配置不一致"); }
+    // The redirect lives on lo0: a skipped loopback (a VM's shared network,
+    // §94.8/§94.14) leaves the rules loaded and every proxied site dead.
+    if expected.redirects.is_empty() { return Ok(()); }
+    let interfaces = get("/sbin/pfctl", &["-s", "Interfaces", "-v"]);
+    if !interfaces.ok { return Err("未能读取防火墙接口列表，无法确认本机回环的转发生效"); }
+    if crate::pf::loopback_skipped(&interfaces.text) { return Err("防火墙跳过了本机回环（常见于共享网络的虚拟机），分流代理的转发不生效"); }
     Ok(())
 }
 
@@ -465,6 +471,14 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         }
     } else {
         let mut off = Item::new("protection.rules", "断线保护", false, "使用者已关闭，不能据此确认断线或 IPv6 防漏"); off.informational = true; result.push(off);
+    }
+    if let Some(rules) = expected.proxy_rules.as_deref().filter(|rules| rules.lines().any(|l| l.starts_with("rdr "))) {
+        // Proxied sites' redirect on its own row, also when drop protection
+        // is off: rules loaded but loopback skipped is invisible in the
+        // proxies' recent results (§94.14).
+        let proxy = verify_proxy_anchor(Some(rules), &mut get);
+        result.push(Item::new("proxy.anchor", "分流代理转发规则", proxy.is_ok(),
+            proxy.err().unwrap_or("已核对实际加载的转发规则，本机回环未被防火墙跳过")));
     }
     let routes = get("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
     result.push(route_check(&routes, expected));
@@ -910,6 +924,23 @@ mod tests {
         });
         let good = run(true, "127.0.0.1");
         assert!(good.iter().all(|row| row.passed));
+        // A shared network skipping loopback (§94.14): rules loaded, redirect dead.
+        let skipped = run_proxy_only_with(&expected, |path, args| {
+            if args == ["-s", "Interfaces", "-v"] { return Output { ok: true, text: "all\nen0\nlo0 (skip)\nbridge100\n".into() }; }
+            let out = match args {
+                [_, kind] if kind == "rules" => "anchor \"com.apple/*\" all".into(),
+                [_, kind] if kind == "nat" => "rdr-anchor \"com.apple/*\" all".into(),
+                [_, kind] if kind == "info" => "Status: Enabled".into(),
+                [_, _, _, kind] if kind == "Anchors" => crate::pf::PROXY_ANCHOR.into(),
+                [_, _, _, kind] if kind == "rules" => filter.clone(),
+                [_, _, _, kind] if kind == "nat" => nat.clone(),
+                _ if path.ends_with("route") => "interface: en0".into(),
+                _ => "resolver #1\n nameserver[0] : 127.0.0.1".into(),
+            };
+            Output { ok: true, text: out }
+        });
+        let anchor = skipped.iter().find(|row| row.id == "proxy.anchor").unwrap();
+        assert!(!anchor.passed && anchor.detail.contains("回环"), "{}", anchor.detail);
         let broken = run(false, "192.0.2.53");
         assert!(broken.iter().find(|row| row.id == "connection.local").unwrap().passed);
         assert!(broken.iter().filter(|row| row.id != "connection.local").all(|row| !row.passed));
@@ -1059,6 +1090,7 @@ mod tests {
         for (members, accepted) in [(Some("203.0.113.0/24\n198.19.128.0/17"), true),
                                     (Some("198.19.128.0/17"), false), (None, false)] {
             let verified = verify_proxy_anchor(Some(&intent), &mut |_, args| {
+                if args == ["-s", "Interfaces", "-v"] { return Output { ok: true, text: "all\nen0\nlo0\n".into() }; }
                 assert_eq!(args[1], crate::pf::PROXY_ANCHOR);
                 let value = match &args[2..] {
                     ["-s", "nat"] => Some(nat.join("\n")),
