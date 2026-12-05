@@ -35,8 +35,10 @@ def vm_proxy_tun_present?
   command('/sbin/ifconfig', '-a').match?(/^\s*inet\s+198\.19\.255\.249\s/)
 end
 
-def vm_proxy_checkup_row_id(rows)
-  rows.key?('proxy.tun') ? 'proxy.tun' : 'proxy.anchor'
+def vm_proxy_checkup_row_id
+  # Choose from kernel evidence so a running utun candidate cannot pass by
+  # accidentally reporting the legacy PF row.
+  vm_proxy_tun_present? ? 'proxy.tun' : 'proxy.anchor'
 end
 
 def system_ipv4(host)
@@ -143,7 +145,7 @@ def check_proxy_path(scratch)
           'SOCKS5 did not carry the primary DNS query')
     rows = proxy_checkup
     check(rows.fetch('helper.version')['passed'], 'Checkup did not recognize the matching service')
-    ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id(rows)].each do |id|
+    ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id].each do |id|
       check(rows.dig(id, 'passed'), "Only-proxy checkup did not pass #{id}")
     end
     _, _, ordinary = https_probe

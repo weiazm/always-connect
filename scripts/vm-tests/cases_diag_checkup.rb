@@ -79,7 +79,7 @@ def case_diag_05(scratch)
     proxy_config('proxy.dns', { primary: '192.0.2.53' })
     vm_proxy_on
     baseline = proxy_checkup
-    expected_path = ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id(baseline), 'dns.custom']
+    expected_path = ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id, 'dns.custom']
     observed[:baseline_path_ids] = expected_path.select { |id| baseline.dig(id, 'passed') == true }
     unless observed[:baseline_path_ids] == expected_path
       raise VMFaults::Error.new('blocked', 'Only-proxy checkup did not confirm the fixture routing and custom DNS path')

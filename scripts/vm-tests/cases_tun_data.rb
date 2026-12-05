@@ -47,7 +47,11 @@ def case_tun_01(scratch)
     check(status.success? && http_status == '200' && connected_address == address && body == PROXY_ORIGIN,
           'HTTPS did not return the fixture response over the synthetic address')
     check(observed[:socks5_connects] == 1, 'The SOCKS5 fixture did not observe one CONNECT for the target hostname')
-    observed.merge!(connected_address: connected_address, http_status: 200, origin_body_matched: true)
+    checkup = proxy_checkup
+    check(checkup.dig('proxy.tun', 'passed') == true && !checkup.key?('proxy.anchor'),
+          'The running utun candidate must pass the proxy.tun checkup row')
+    observed.merge!(connected_address: connected_address, http_status: 200, origin_body_matched: true,
+                    checkup_id: 'proxy.tun')
   end
 end
 

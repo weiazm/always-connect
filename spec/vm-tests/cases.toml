@@ -2094,7 +2094,7 @@ harness = "batch"
 title = "通过分流代理网卡的合成地址 TCP"
 actions = ["split.proxy.set"]
 steps = ["打开只开代理，用系统解析合成地址，再访问本地 HTTPS 夹具"]
-expect = ["地址经产品代理 utun，HTTPS 返回夹具标识，SOCKS5 看到一次正确的 CONNECT"]
+expect = ["地址经产品代理 utun，HTTPS 返回夹具标识，SOCKS5 看到一次正确的 CONNECT，体检 proxy.tun 通过"]
 refs = ["spec/split-proxy-tun.md §3.3"]
 
 [[case]]
