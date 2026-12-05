@@ -388,7 +388,7 @@ def stage_inputs(reuse_app=False):
         "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
         "extendedKeyUsage = serverAuth\n"
         "subjectAltName = DNS:vm-proxy.example,DNS:vm-hysteria.example,DNS:example.com,"
-        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:vm-egress-other.example\n"
+        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:vm-egress-other.example,IP:127.0.0.1\n"
     )
     command("/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
             "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",

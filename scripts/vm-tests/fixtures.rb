@@ -229,7 +229,7 @@ end
 def http_response(peer, directory, marker: MARKER)
   while request = peer.gets("\n", 4096)
     method, path, version = request.split(' ', 3)
-    break unless %w[GET POST].include?(method) && path && version
+    break unless %w[GET HEAD POST].include?(method) && path && version
 
     headers = {}
     40.times do
@@ -257,7 +257,7 @@ def http_response(peer, directory, marker: MARKER)
       content_type = 'text/plain'
     end
     peer.write("HTTP/1.1 200 OK\r\nContent-Type: #{content_type}\r\nContent-Length: #{data.bytesize}\r\n\r\n")
-    peer.write(data)
+    peer.write(data) unless method == 'HEAD'
   end
 end
 

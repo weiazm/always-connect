@@ -528,6 +528,15 @@ when 'smoke'
   run_suite(ARGV.fetch(0))
 when 'case'
   run_registered_case(*ARGV)
+when 'measure-tun-crash'
+  check(ARGV.empty?, 'measure-tun-crash takes no arguments')
+  require_relative 'tun_crash_measurement'
+  report = tun_crash_measurement
+  puts JSON.pretty_generate(report)
+  exit(report[:status] == 'observation' ? 0 : 1)
+when 'measure-tun-crash-child'
+  require_relative 'tun_crash_measurement'
+  puts JSON.generate(tun_crash_measurement_child(ARGV.fetch(0)))
 when 'registered-child'
   id, scratch, evidence = ARGV
   check(GUARDED_FIXTURE_CASES.include?(id), 'Expected a guarded guest case')
