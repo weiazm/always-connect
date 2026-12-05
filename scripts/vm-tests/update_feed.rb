@@ -1,7 +1,12 @@
 # Read-only loopback release fixture for the signed App.
+require 'digest'
 require_relative 'fixtures'
 
 VM_APP_RELEASE = '99.0.0'.freeze
+VM_GEO_OLD_TAG = '20261124090120'.freeze
+VM_GEO_NEW_TAG = '20261125090120'.freeze
+VM_GEO_LIST = 'vm-update'.freeze
+VM_GEO_DOWNLOAD = "/download/#{VM_GEO_NEW_TAG}/dlc.dat".freeze
 
 def update_feed_payload(base)
   release = lambda do |version, draft: false, prerelease: false|
@@ -17,18 +22,50 @@ def update_feed_payload(base)
                  release.call('0.1.0'), release.call(VM_APP_RELEASE)])
 end
 
+def geo_fixture_varint(value)
+  bytes = []
+  while value >= 128
+    bytes << ((value & 127) | 128)
+    value >>= 7
+  end
+  (bytes << value).pack('C*')
+end
+
+def geo_fixture_field(field, bytes)
+  geo_fixture_varint((field << 3) | 2) + geo_fixture_varint(bytes.bytesize) + bytes
+end
+
+def geo_fixture_site(name, hosts)
+  site = geo_fixture_field(1, name)
+  hosts.each do |host|
+    site << geo_fixture_field(2, "\x08\x03".b + geo_fixture_field(2, host)) # Domain.Type = Full
+  end
+  geo_fixture_field(1, site)
+end
+
+def geo_fixture_payloads
+  catalogue = geo_fixture_site(VM_GEO_LIST, [HOST])
+  # The product importer requires at least 500 lists and 20,000 rules.
+  500.times do |index|
+    catalogue << geo_fixture_site("fixture-#{index}", Array.new(40) { |item| "d#{item}.l#{index}.example" })
+  end
+  { '/api' => JSON.generate(tag_name: VM_GEO_NEW_TAG),
+    "#{VM_GEO_DOWNLOAD}.sha256sum" => "#{Digest::SHA256.hexdigest(catalogue)}  dlc.dat\n",
+    VM_GEO_DOWNLOAD => catalogue }
+end
+
 def run_update_feed(directory)
   requests = File.join(directory, 'requests.jsonl')
   listener = TCPServer.new('127.0.0.1', 0)
   port = listener.addr[1]
-  payload = update_feed_payload("http://127.0.0.1:#{port}")
+  payloads = geo_fixture_payloads.merge('/releases' => update_feed_payload("http://127.0.0.1:#{port}"))
   worker = serve(listener) do |peer|
     method, path, = peer.gets("\n", 4096).to_s.split(' ', 3)
     next unless method && path
 
     40.times { break if [nil, "\r\n"].include?(peer.gets("\n", 4096)) }
     File.open(requests, 'a') { |file| file.puts(JSON.generate([method, path])) }
-    body = payload if method == 'GET' && path == '/releases'
+    body = payloads[path] if method == 'GET'
     status = body ? '200 OK' : '404 Not Found'
     body ||= ''
     peer.write("HTTP/1.1 #{status}\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n")

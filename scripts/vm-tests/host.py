@@ -48,7 +48,7 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
-ISOLATED_CASES = {"RCV-03", "IMM-09", "UNI-02"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "UNI-02", "GEO-01"}
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -1669,14 +1669,14 @@ def run_case(guest, output, case_id, dns_control=None):
                 return {**evidence, "evidence": [str(path.relative_to(WORK))]}
         else:
             launch_detached(guest, "case", f"{case_id}/result.json", *arguments,
-                            graphical=case_id in GUI_KEYCHAIN_CASES or case_id == "UPD-01")
+                            graphical=case_id in GUI_KEYCHAIN_CASES or case_id in ("GEO-01", "UPD-01"))
         wait_for_guest_case(guest, case_id, case_dir / "exit-code")
     status = int((case_dir / "exit-code").read_text())
     path = case_dir / "result.json"
     if not path.is_file():
         raise RuntimeError(f"{case_id} runner exited {status} without evidence")
     evidence = json.loads(path.read_text())
-    if case_id == "UPD-01":
+    if case_id in ("GEO-01", "UPD-01"):
         # The signed App was opened with a loopback release feed. Later
         # cases use a clean clone with the production feed restored.
         evidence["stop_clone"] = True
@@ -1757,6 +1757,10 @@ def run_group(group, rows):
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
                     cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in selected))
+            elif selected == ["GEO-01"]:
+                # Keep its guarded preflight and final HTTPS check on the
+                # same certificate-verified address through the guest DNS peer.
+                cleanup.enter_context(test_dns(guest))
             else:
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
             for index, case_id in enumerate(selected):
