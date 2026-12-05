@@ -182,7 +182,7 @@ module VMFaults
       when 'loopback-repairs'
         lines = read('/usr/bin/tail', '-n', '400', '/Library/Logs/AlwaysConnect/helper.log').lines
         { count: lines.count { |line| line.include?('loopback filtering restored for proxied sites') },
-          connection_reroutes: lines.count { |line| line.include?('reroute:') && line.include?('连接状态改变') } }
+          connection_reroutes: lines.count { |line| line.include?('reroute:') && line.include?('连接状态改变'.b) } }
       when 'fallback'
         fallback_state
       when 'proxy-runtime'

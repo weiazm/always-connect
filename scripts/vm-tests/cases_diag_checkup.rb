@@ -168,11 +168,11 @@ def vm_diag_12_interrupt(observed)
 end
 
 public def case_diag_12(scratch)
-  observed = {}
   mode = lifecycle_status
+  observed = { mode_before: mode, https_before: https_probe('--head').last.success? }
   # An active VPN, proxy or protection hold would be torn down by app quit.
   unless mode.values_at(:connection, :holding, :proxy_on, :proxy_running, :egress_on, :egress_active) ==
-         ['disconnected', false, false, false, false, false] && online?
+         ['disconnected', false, false, false, false, false] && observed[:https_before]
     raise VMFaults::Error.new('blocked', 'DIAG-12 requires a working direct guest network with VPN, proxy and exit protection idle')
   end
   network = vm_diag_12_network
@@ -188,7 +188,7 @@ public def case_diag_12(scratch)
       end
     end
     observed[:network_unchanged_while_closed] = vm_diag_12_network == network
-    observed[:https_while_closed] = online?
+    observed[:https_while_closed] = https_probe('--head').last.success?
   ensure
     # The registered run rolls back settings after this child exits. Reopen
     # first so rollback can use the normal signed control channel.
@@ -203,7 +203,7 @@ public def case_diag_12(scratch)
   helper_version = rows.find { |row| row['id'] == 'helper.version' }
   observed[:reopened_checkup_ok] = vm_diag_checkup_idle_path?(rows) && helper_version&.fetch('passed') == true
   observed[:network_unchanged_after_reopen] = lifecycle_status == mode && vm_diag_12_network == network
-  observed[:https_after_reopen] = online?
+  observed[:https_after_reopen] = https_probe('--head').last.success?
   observed.merge!(cli_case_snapshot_matches(settings, cli_case_snapshot(scratch, 'after-reopen'), bytes: true))
 
   check(interrupted, 'The interrupted checkup did not return a nonzero CLI reply within 15 seconds')
