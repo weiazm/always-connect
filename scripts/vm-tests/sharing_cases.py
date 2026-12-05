@@ -42,10 +42,17 @@ def _green_badge_pixels(frame, location):
     return green
 
 
-def _replacement_badge(titles, badges):
+def _replacement_badge(rows):
+    titles = [row for row in rows if "".join(row["text"].split()) == "自建连接的DNS"]
+    if len(titles) != 1:
+        return None
+    title = titles[0]
+    # Vision read the standalone badge as 替換 in both original console frames.
     matches = [
-        badge for badge in badges
-        if any(abs(badge["y"] - title["y"]) < 0.025 and badge["x"] > title["x"] + 0.08 for title in titles)
+        row for row in rows
+        if row["text"].strip() in {"替换", "替換"}
+        and abs(row["y"] - title["y"]) < 0.025
+        and row["x"] > title["x"] + 0.08
     ]
     return matches[0] if len(matches) == 1 else None
 
@@ -109,11 +116,8 @@ def case_cfg_10(guest, output):
             frame = screen.screenshot()
         path.write_bytes(frame)
 
-        def recognize(label):
-            return json.loads(subprocess.check_output((str(host.OCR), str(path), label), timeout=12))
-
-        title = recognize("自建连接的 DNS") or recognize("自建连接的DNS")
-        badge = _replacement_badge(title, recognize("替换"))
+        recognized = json.loads(subprocess.check_output((str(host.OCR), str(path)), timeout=12))
+        badge = _replacement_badge(recognized)
         return (badge, _green_badge_pixels(frame, badge)) if badge else None
 
     def import_button():
