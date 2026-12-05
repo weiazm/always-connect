@@ -253,27 +253,43 @@ SMOKE_TRACE_COUNTRY = 'US'.freeze
 SMOKE_DIRECT_ADDRESS = '203.0.113.31'.freeze
 SMOKE_DIRECT_ORIGIN = 'alwaysconnect-guest-direct-origin'.freeze
 
-def smoke_serve_fixture(scratch)
-  # Share the stock SOCKS transport and certificate, with a counting HTTPS origin.
+def smoke_counted_proxy(directory, context, egress_udp_origin: nil)
   origin = TCPServer.new('127.0.0.1', 0)
   proxy = TCPServer.new('127.0.0.1', 0)
-  context = certificate_context(scratch)
   origin_port = origin.local_address.ip_port
-  workers = [serve(origin) do |peer|
-               tls = OpenSSL::SSL::SSLSocket.new(peer, context)
-               tls.accept
-               counted_origin_reply(tls, scratch, marker: MARKER, default_country: SMOKE_TRACE_COUNTRY)
-             ensure
-               tls&.close
-             end,
-             serve(proxy) { |peer| socks_request(peer, origin_port, scratch) }]
+  origin_worker = serve(origin) do |peer|
+    tls = OpenSSL::SSL::SSLSocket.new(peer, context)
+    tls.accept
+    counted_origin_reply(tls, directory, marker: MARKER, default_country: SMOKE_TRACE_COUNTRY)
+  ensure
+    tls&.close
+  end
+  proxy_worker = serve(proxy) do |peer|
+    socks_request(peer, origin_port, directory, egress_udp_origin: egress_udp_origin)
+  end
+  [proxy.local_address.ip_port, [origin_worker, proxy_worker]]
+end
+
+def smoke_serve_fixture(scratch)
+  # Share the stock SOCKS transport and certificate, with a counting HTTPS origin per proxy.
+  context = certificate_context(scratch)
+  if File.file?(File.join(scratch, 'egress-udp-origin'))
+    egress_udp_origin = Addrinfo.udp(ADDRESS, 443)
+  end
+  port, workers = smoke_counted_proxy(scratch, context, egress_udp_origin: egress_udp_origin)
+  ports = { proxy: port }
+  second = File.join(scratch, 'second-socks')
+  if File.directory?(second)
+    ports[:second_proxy], second_workers = smoke_counted_proxy(second, context)
+    workers.concat(second_workers)
+  end
   ready = File.join(scratch, 'smoke-fixture.json')
-  File.write(ready + '.partial', JSON.generate(proxy: proxy.local_address.ip_port))
+  File.write(ready + '.partial', JSON.generate(ports))
   File.rename(ready + '.partial', ready)
   workers.each(&:join)
 end
 
-def smoke_with_fixture(scratch)
+def smoke_with_fixture(scratch, sites: [PROXY_RULE])
   ready = File.join(scratch, 'smoke-fixture.json')
   log = File.join(scratch, 'smoke-fixture.log')
   pid = Process.spawn(RUBY, __FILE__, 'serve-fixture', scratch, out: log, err: log)
@@ -282,9 +298,14 @@ def smoke_with_fixture(scratch)
   settings = File.join(scratch, 'smoke-fixture-settings.json')
   cli('config', 'export', settings, '--snapshot')
   snapshot = JSON.parse(File.read(settings))
+  routes = [['proxy', PROXY_NAME]]
+  routes << ['second_proxy', 'VM SOCKS5 second'] if fixture.key?('second_proxy')
+  proxy_routes = routes.map do |key, name|
+    { id: SecureRandom.uuid, name: name, kind: 'socks5', host: '127.0.0.1',
+      port: fixture.fetch(key), sites: sites, enabled: true }
+  end
   snapshot.fetch('settings').merge!(
-    'proxyRoutes' => [{ id: SecureRandom.uuid, name: PROXY_NAME, kind: 'socks5', host: '127.0.0.1',
-                        port: fixture.fetch('proxy'), sites: [PROXY_RULE], enabled: true }],
+    'proxyRoutes' => proxy_routes,
     'proxiesPaused' => true,
     'egressPausedRules' => nil
   )
@@ -303,30 +324,31 @@ ensure
   end
 end
 
-def smoke_proxy_request(scratch, *args, expected: PROXY_ORIGIN)
-  body, _, status = proxy_curl(scratch, '--ipv4', *args)
+def smoke_proxy_request(scratch, *args, expected: PROXY_ORIGIN, host: PROXY_HOST)
+  body, _, status = proxy_curl(scratch, '--ipv4', *args, host: host)
   check(status.success? && body.strip == expected, "Expected the fixture origin response (curl #{status.exitstatus})")
   status.exitstatus
 end
 
-def smoke_origin_events(scratch, kind)
+def smoke_origin_events(scratch, kind = nil, host: PROXY_HOST)
   path = File.join(scratch, 'origin-events.jsonl')
   return [] unless File.file?(path)
 
   File.readlines(path).select { |line| line.end_with?("\n") }.map { |line| JSON.parse(line) }
-      .select { |event| event['host'] == PROXY_HOST && event['kind'] == kind }
+      .select { |event| event['host'] == host && (kind.nil? || event['kind'] == kind) }
 end
 
-def smoke_with_only_proxy(scratch, protect: false)
+def smoke_with_only_proxy(scratch, protect: false, sites: [PROXY_RULE], rules: nil, prefetch: nil)
   check(cli_json('status').dig('connection', 'state') == 'disconnected', 'Only-proxy mode requires the VPN to be disconnected')
-  smoke_with_fixture(scratch) do |fixture|
-    rules = []
+  smoke_with_fixture(scratch, sites: sites) do |fixture|
     if protect
-      rules = [{ name: 'VM smoke exit rule', rules: [PROXY_RULE], countries: [SMOKE_TRACE_COUNTRY],
-                 enabled: false, when_unverified: 'block' }]
+      rules ||= [{ name: 'VM smoke exit rule', rules: [PROXY_RULE], countries: [SMOKE_TRACE_COUNTRY],
+                   enabled: false, when_unverified: 'block' }]
       cli('drop-protection', 'on')
     end
+    rules ||= []
     cli('config', 'set', 'egress.rule', JSON.generate(rules))
+    cli('config', 'set', 'local.egress_prefetch', prefetch.to_s) unless prefetch.nil?
     cli('split', 'proxy', 'on')
     wait_until(12, 'Only-proxy mode did not start') do
       status = cli_json('status')

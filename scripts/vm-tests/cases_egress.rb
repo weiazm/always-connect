@@ -16,14 +16,15 @@ def vm_egress_expect_trace(scratch, since, country)
   matching
 end
 
-def vm_egress_path(state:, country:, rule: nil, name: '代理 #1')
+def vm_egress_path(state:, country:, rule: nil, name: '代理 #1', sole_path: true)
   result = cli_json('egress', 'status').fetch('result')
   paths = result.fetch('paths')
   check(result['on'] == true && result['active'] == true, 'Exit protection did not stay active')
-  check(paths.is_a?(Array) && paths.size == 1 && paths.first.is_a?(Hash),
-        'Expected one observed exit protection path')
-  path = paths.first
-  check(path['name'] == name && path['state'] == state, "Expected #{name} in state #{state}")
+  check(paths.is_a?(Array) && paths.all? { |path| path.is_a?(Hash) }, 'Invalid exit protection paths')
+  matching = paths.select { |path| path['name'] == name && (rule.nil? || path['rule'] == rule) }
+  check(matching.size == 1 && (!sole_path || paths.size == 1), "Expected one observation for #{name}")
+  path = matching.first
+  check(path['state'] == state, "Expected #{name} in state #{state}")
   check(path['rule'].is_a?(Integer) && path['rule'].positive? && (rule.nil? || path['rule'] == rule),
         'Exit protection status returned a different rule')
   if country
@@ -31,17 +32,17 @@ def vm_egress_path(state:, country:, rule: nil, name: '代理 #1')
   else
     check(!path.key?('country'), 'The silent trace acquired a country')
   end
-  check(state != 'ok' || result['level'] == 'ok', 'Exit protection did not return to normal')
+  check(!sole_path || state != 'ok' || result['level'] == 'ok', 'Exit protection did not return to normal')
   rendered = JSON.generate(result)
-  check(!rendered.include?(PROXY_NAME) && !rendered.include?(PROXY_HOST),
+  check([PROXY_NAME, PROXY_HOST, EGRESS_OTHER_HOST].none? { |value| rendered.include?(value) },
         'Exit protection status exposed the configured proxy or target')
   path.slice('rule', 'name', 'state', 'country')
 end
 
-def vm_egress_expect_denied(scratch, resolve, limit)
+def vm_egress_expect_denied(scratch, resolve, limit, host: PROXY_HOST)
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   connected, _, status = proxy_curl(scratch, '--ipv4', *resolve, '--max-time', limit.to_s,
-                                   '--write-out', '%{time_connect}')
+                                   '--write-out', '%{time_connect}', host: host)
   elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
   check(status.exited? && [35, 52, 55, 56].include?(status.exitstatus) &&
         connected.match?(/\A[0-9]+\.[0-9]+\z/) && connected.to_f.positive? && elapsed <= limit,
@@ -95,8 +96,242 @@ public def case_egr_03(scratch)
   end
 end
 
-def vm_local_egress_events
-  File.readlines(File.join(DIRECT_EGRESS_DIR, 'origin-events.jsonl'))
+def vm_egress_fixture_rule(name, sites, exceptions: [])
+  { name: name, rules: sites, countries: [SMOKE_TRACE_COUNTRY], exceptions: exceptions,
+    enabled: true, when_unverified: 'block' }
+end
+
+def vm_egress_resolve(host)
+  ['--resolve', "#{host}:443:#{address_after_rule_change(host, synthetic: true)}"]
+end
+
+def vm_egress_visit(scratch, host: PROXY_HOST, denied: false, origin: scratch,
+                    trace_country: nil, trace_count: nil)
+  resolve = vm_egress_resolve(host)
+  before = smoke_origin_events(origin, host: host)
+  if denied
+    client = vm_egress_expect_denied(scratch, resolve, 7, host: host)
+  else
+    client = { curl_exit: smoke_proxy_request(scratch, *resolve, host: host) }
+  end
+  after = smoke_origin_events(origin, host: host)
+  check(after.take(before.size) == before, 'The origin event log was replaced or truncated')
+  events = after.drop(before.size)
+  traces = events.select { |event| event['kind'] == 'trace' }
+  business = events.count { |event| event['kind'] == 'business' }
+  check(trace_count.nil? || traces.size == trace_count, "Unexpected trace count for #{host}: #{traces.size}")
+  check(traces.all? { |event| event['loc'] == trace_country }, "Unexpected trace result for #{host}")
+  check(business == (denied ? 0 : 1), "Unexpected business count for #{host}: #{business}")
+  check(events.map { |event| event['kind'] } == (['trace'] * traces.size + ['business'] * business),
+        "Business arrived before the exit trace for #{host}")
+  client.merge(trace_requests: traces.size, trace_countries: traces.map { |event| event.fetch('loc') },
+               business_requests: business, origin_sequence: events.map { |event| event.fetch('kind') })
+end
+
+public def case_egr_05(scratch)
+  other = "full:#{EGRESS_OTHER_HOST}"
+  rules = [vm_egress_fixture_rule('VM primary exit', [PROXY_RULE]), vm_egress_fixture_rule('VM second exit', [other])]
+  vm_egress_set_trace(scratch, VM_EGRESS_WRONG_COUNTRY)
+  smoke_with_only_proxy(scratch, protect: true, sites: [PROXY_RULE, other],
+                        rules: rules.map { |rule| rule.merge(enabled: false) }, prefetch: 0) do
+    first = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
+    rule = vm_egress_path(state: 'blocked', country: VM_EGRESS_WRONG_COUNTRY).fetch('rule')
+    second = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, denied: true,
+                            trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
+
+    cli('egress', 'rule', 'set', rule.to_s, 'off')
+    released = vm_egress_visit(scratch, trace_count: 0)
+    still_blocked = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, denied: true,
+                                  trace_country: VM_EGRESS_WRONG_COUNTRY)
+    check(cli_json('egress', 'status').dig('result', 'active') == true,
+          'Pausing a single rule stopped exit protection')
+
+    cli('egress', 'rule', 'set', rule.to_s, 'on')
+    blocked_again = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY)
+    paths = cli_json('egress', 'status').fetch('result').fetch('paths')
+    check(paths.any? { |path| path.values_at('rule', 'state', 'country') == [rule, 'blocked', VM_EGRESS_WRONG_COUNTRY] },
+          'The original rule did not return to the blocked state')
+    { rule: rule, initially_blocked: first, second_rule_baseline: second, rule_off: released,
+      second_rule_still_blocked: still_blocked, rule_on: blocked_again }
+  end
+end
+
+public def case_egr_06(scratch)
+  check(cli_json('status').dig('connection', 'state') == 'disconnected', 'Pause test requires a disconnected guest')
+  vm_proxy_settings(scratch) do |settings|
+    settings.merge!('proxyRoutes' => [], 'proxiesPaused' => true, 'egressPausedRules' => nil,
+                    'egressProtection' => { enabled: false, groups: [], prefetch: 0 })
+  end
+  wait_until(12, 'The guest relay did not stop before the pause test') { !proxy_running? }
+  FileUtils.cp(STAGED_CERTIFICATE, scratch)
+  vm_egress_set_trace(EGRESS_PAUSE_DIR, VM_EGRESS_WRONG_COUNTRY)
+
+  cli('drop-protection', 'on')
+  rule = vm_egress_fixture_rule('VM paused exit', [PROXY_RULE])
+  cli('config', 'set', 'egress.rule', JSON.generate([rule]))
+  wait_until(12, 'Exit protection did not activate without a proxy') do
+    cli_json('status').dig('egress', 'active') == true
+  end
+  blocked = vm_egress_expect_denied(scratch, vm_egress_resolve(PROXY_HOST), 7)
+  path = vm_egress_path(state: 'blocked', country: VM_EGRESS_WRONG_COUNTRY, name: '本地网络')
+  blocked_events = vm_local_egress_events(EGRESS_PAUSE_DIR)
+  blocked_counts = vm_local_egress_phase(blocked_events, country: VM_EGRESS_WRONG_COUNTRY, business: 0)
+
+  cli('egress', 'set', 'off')
+  wait_until(12, 'The relay stayed active after pausing exit protection') { !proxy_running? }
+  address = address_after_rule_change(PROXY_HOST, synthetic: false).to_s
+  check(address == ADDRESS, 'The paused rule did not return the dedicated fixture address')
+  https = smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{address}", expected: DIRECT_MARKER)
+  direct_counts = vm_local_egress_phase(vm_local_egress_events(EGRESS_PAUSE_DIR).drop(blocked_events.size),
+                                        country: nil, business: 1)
+  status = cli_json('egress', 'status').fetch('result')
+  enabled = setting('local.egress_enabled')
+  # The CLI exposes the paused state through on/active and the saved switch.
+  check(status.values_at('on', 'active', 'alerts', 'paths') == [false, false, [], []] && enabled == false,
+        'Exit protection was not reported as paused')
+  rules = setting('egress.rule')
+  check(rules.size == 1 && rules.first.fetch('rules') == [PROXY_RULE], 'Pausing removed the configured rule')
+  { initially_blocked: blocked.merge(blocked_counts), before_path: path, protection_off: direct_counts,
+    https_exit: https, status: status.slice('on', 'active', 'alerts', 'paths'), enabled: enabled }
+end
+
+def vm_egress_udp_visit(address, expect_reply:)
+  token = SecureRandom.hex(12)
+  UDPSocket.open(Socket::AF_INET) do |client|
+    client.connect(address.to_s, 443)
+    check(client.send(token, 0) == token.bytesize, 'Could not submit the UDP/443 probe')
+    ready = IO.select([client], nil, nil, expect_reply ? 5 : 3)
+    if expect_reply
+      check(ready && client.recv(256) == token, 'The UDP/443 fixture did not echo the control datagram')
+    else
+      check(!ready, 'The protected UDP/443 probe received a response')
+    end
+  end
+end
+
+public def case_egr_08(scratch)
+  File.write(File.join(scratch, 'egress-udp-origin'), '')
+  smoke_with_only_proxy(scratch, prefetch: 0) do
+    address = address_after_rule_change(PROXY_HOST, synthetic: true)
+    baseline = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size
+    vm_egress_udp_visit(address, expect_reply: true)
+    unprotected = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size
+    check(unprotected == baseline + 1, 'The UDP/443 origin did not count the unprotected probe')
+
+    cli('drop-protection', 'on')
+    rule = vm_egress_fixture_rule('VM UDP exit', [PROXY_RULE])
+    cli('config', 'set', 'egress.rule', JSON.generate([rule]))
+    tls = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY, trace_count: 1)
+    path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY)
+    protected_address = address_after_rule_change(PROXY_HOST, synthetic: true)
+    vm_egress_udp_visit(protected_address, expect_reply: false)
+    tcp_after_udp = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY)
+    protected_count = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size - unprotected
+    check(protected_count.zero?, 'The UDP/443 origin received a protected datagram')
+
+    # A fresh flow through the same origin proves it still receives datagrams.
+    cli('egress', 'set', 'off')
+    address = address_after_rule_change(PROXY_HOST, synthetic: true)
+    vm_egress_udp_visit(address, expect_reply: true)
+    final = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size
+    check(final == unprotected + 1, 'The UDP/443 origin did not count exactly one recovery control')
+    { origin: "#{ADDRESS}:443", control_before: unprotected - baseline, protected_udp_packets: protected_count,
+      protected_tcp: tls, tcp_after_udp: tcp_after_udp, path: path, control_after: final - unprotected }
+  end
+end
+
+public def case_egr_09(scratch)
+  other = "full:#{EGRESS_OTHER_HOST}"
+  sites = [PROXY_RULE, other]
+  first_rule = vm_egress_fixture_rule('VM shared exit', sites)
+  vm_egress_set_trace(scratch, VM_EGRESS_WRONG_COUNTRY)
+  smoke_with_only_proxy(scratch, protect: true, sites: sites,
+                        rules: [first_rule.merge(enabled: false)], prefetch: 0) do
+    first = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
+    rule = vm_egress_path(state: 'blocked', country: VM_EGRESS_WRONG_COUNTRY).fetch('rule')
+    second = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, denied: true,
+                            trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
+    vm_egress_path(state: 'blocked', country: VM_EGRESS_WRONG_COUNTRY, rule: rule)
+
+    exception = first_rule.merge(exceptions: [PROXY_RULE])
+    cli('config', 'set', 'egress.rule', JSON.generate([exception]))
+    released = vm_egress_visit(scratch, trace_count: 0)
+    other_blocked = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, denied: true,
+                                   trace_country: VM_EGRESS_WRONG_COUNTRY)
+
+    second_rule = vm_egress_fixture_rule('VM covering exit', [PROXY_RULE])
+    cli('config', 'set', 'egress.rule', JSON.generate([exception, second_rule]))
+    blocked_again = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
+    paths = cli_json('egress', 'status').fetch('result').fetch('paths')
+    covered_by = paths.find do |path|
+      path['rule'].is_a?(Integer) && path['rule'].positive? && path['rule'] != rule &&
+        path.values_at('state', 'country') == ['blocked', VM_EGRESS_WRONG_COUNTRY]
+    end
+    check(covered_by, 'The newly covering rule did not report the block')
+    status = cli_json('status')
+    check(status.dig('connection', 'state') == 'disconnected' && status.dig('split', 'proxy_running') == true,
+          'The exception test did not stay in only-proxy mode')
+    { initial: [first, second], excepted_host: released, other_host: other_blocked,
+      restored_block: blocked_again, original_rule: rule, covering_rule: covered_by.fetch('rule') }
+  end
+end
+
+public def case_egr_10(scratch)
+  second = File.join(scratch, 'second-socks')
+  Dir.mkdir(second)
+  smoke_with_only_proxy(scratch, protect: true, prefetch: 0) do
+    cli('config', 'set', 'local.egress_half_life', '5')
+    order = setting('local.proxy_order').fetch('ids')
+    check(order.size == 2 && order.uniq.size == 2, 'Expected two distinct test proxies')
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    first = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY, trace_count: 1)
+    rule = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY).fetch('rule')
+    cached = vm_egress_visit(scratch, trace_count: 0)
+    before_switch = smoke_origin_events(scratch)
+    check(smoke_origin_events(second).empty?, 'The second proxy was used before the reorder')
+
+    cli('config', 'set', 'local.proxy_order', JSON.generate(ids: order.reverse))
+    check(setting('local.proxy_order').fetch('ids') == order.reverse, 'The proxy order did not change')
+    # The same hostname and the same path index now lead to a different endpoint.
+    # Give the documented reroute coalescing window time to apply before measuring.
+    sleep 1.1
+    switched = vm_egress_visit(scratch, origin: second, trace_country: SMOKE_TRACE_COUNTRY, trace_count: 1)
+    check(smoke_origin_events(second).size == 2, 'The second proxy did not see just one fresh trace followed by business')
+    check(smoke_origin_events(scratch) == before_switch, 'The old proxy was used after the reorder')
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    check(elapsed < 300 && setting('local.egress_half_life') == 5, 'The old allow verdict could have expired before retesting')
+    path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY, rule: rule)
+    { before: first, cache_control: cached, after: switched, path: path, elapsed_ms: (elapsed * 1000).round }
+  end
+end
+
+public def case_egr_23(scratch)
+  second = File.join(scratch, 'second-socks')
+  Dir.mkdir(second)
+  vm_egress_set_trace(scratch, VM_EGRESS_WRONG_COUNTRY)
+  smoke_with_only_proxy(scratch, protect: true, prefetch: 0) do
+    first = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
+    rule = vm_egress_path(state: 'blocked', country: VM_EGRESS_WRONG_COUNTRY).fetch('rule')
+    previous = smoke_origin_events(scratch)
+    check(smoke_origin_events(second).empty?, 'The second proxy was used before changing the proxy rule')
+    order = setting('local.proxy_order').fetch('ids')
+    check(order.size == 2 && order.uniq.size == 2, 'Expected two distinct test proxies')
+
+    proxy_config('proxy.rules', ["full:#{EGRESS_OTHER_HOST}"])
+    check(setting('proxy.0.rules') == ["full:#{EGRESS_OTHER_HOST}"] &&
+          setting('local.proxy_order').fetch('ids') == order, 'The route edit did not preserve the second proxy index')
+    sleep 1.1
+    # The first business attempt must open through the second proxy on its own.
+    revived = vm_egress_visit(scratch, origin: second, trace_country: SMOKE_TRACE_COUNTRY, trace_count: 1)
+    check(smoke_origin_events(second).size == 2, 'The second proxy did not see just one fresh trace followed by business')
+    check(smoke_origin_events(scratch) == previous, 'The old proxy was used after the rule edit')
+    path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY, rule: rule, name: '代理 #2', sole_path: false)
+    { before: first, after: revived, path: path }
+  end
+end
+
+def vm_local_egress_events(directory = DIRECT_EGRESS_DIR)
+  File.readlines(File.join(directory, 'origin-events.jsonl'))
       .select { |line| line.end_with?("\n") }.map { |line| JSON.parse(line) }
 end
 

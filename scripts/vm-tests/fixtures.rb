@@ -12,10 +12,13 @@ require 'timeout'
 require 'uri'
 
 HOST = 'vm-proxy.example'.freeze
+EGRESS_OTHER_HOST = 'vm-egress-other.example'.freeze
 ADDRESS = '203.0.113.31'.freeze
 MARKER = 'alwaysconnect-guest-origin'.freeze
 DIRECT_MARKER = 'alwaysconnect-guest-direct-origin'.freeze
 DIRECT_EGRESS_DIR = '/Volumes/My Shared Files/output/EGR-04'.freeze
+EGRESS_PAUSE_DIR = '/Volumes/My Shared Files/output/EGR-06'.freeze
+EGRESS_UDP_DIR = '/Volumes/My Shared Files/output/EGR-08'.freeze
 TRACE_CONTROL = 'smoke-trace-country'.freeze
 TRACE_DELAY = 'smoke-trace-delay'.freeze
 TRACE_SILENT = 'silent'.freeze
@@ -51,7 +54,7 @@ def dns_name(name)
   name.split('.').map { |label| [label.bytesize].pack('C') + label }.join.b + "\0"
 end
 
-PROXY_RECORDS = { HOST => ADDRESS, 'example.com' => ADDRESS,
+PROXY_RECORDS = { HOST => ADDRESS, EGRESS_OTHER_HOST => ADDRESS, 'example.com' => ADDRESS,
                   'vm-hysteria.example' => '127.0.0.1' }.freeze
 
 LARGE_TXT = %w[a b c].map { |letter| [220].pack('C') + letter * 220 }.join.b.freeze
@@ -213,7 +216,7 @@ def certificate_context(directory)
   extension = OpenSSL::X509::ExtensionFactory.new
   extension.subject_certificate = certificate
   extension.issuer_certificate = certificate
-  hosts = [HOST, 'example.com', DOH_PRIMARY, DOH_BACKUP].map { |host| "DNS:#{host}" }
+  hosts = [HOST, EGRESS_OTHER_HOST, 'example.com', DOH_PRIMARY, DOH_BACKUP].map { |host| "DNS:#{host}" }
   certificate.add_extension(extension.create_extension('subjectAltName', (hosts + ['IP:127.0.0.1']).join(',')))
   certificate.sign(key, OpenSSL::Digest.new('SHA256'))
   File.write(File.join(directory, 'fixture-cert.pem'), certificate.to_pem)
@@ -278,9 +281,9 @@ def socks_reply(peer, port)
   peer.write([5, 0, 0, 1, 127, 0, 0, 1, port].pack('C8n'))
 end
 
-def hysteria_udp_origin(payload, port)
+def fixture_udp_exchange(payload, port, host: '127.0.0.1')
   UDPSocket.open do |origin|
-    origin.connect('127.0.0.1', port)
+    origin.connect(host, port)
     origin.send(payload, 0)
     origin.recv(4096) if IO.select([origin], nil, nil, 3)
   end
@@ -288,7 +291,7 @@ rescue SystemCallError
   nil
 end
 
-def relay_udp(peer, directory)
+def relay_udp(peer, directory, egress_udp_origin: nil)
   port_file = File.join(directory, 'hysteria-udp-origin-port')
   origin_port = Integer(File.read(port_file), 10) if File.file?(port_file)
   udp = UDPSocket.new
@@ -309,7 +312,10 @@ def relay_udp(peer, directory)
       offset = request.pos
       payload = if address == 'vm-hysteria.example' && port == origin_port
                   File.write(File.join(directory, 'hysteria-udp-forward-attempt'), '')
-                  hysteria_udp_origin(packet.byteslice(offset..-1), port)
+                  fixture_udp_exchange(packet.byteslice(offset..-1), port)
+                elsif egress_udp_origin && [HOST, ADDRESS].include?(address) && port == 443
+                  fixture_udp_exchange(packet.byteslice(offset..-1), egress_udp_origin.ip_port,
+                                       host: egress_udp_origin.ip_address)
                 elsif [HOST, ADDRESS, 'example.com'].include?(address) && port == 8443
                   MARKER
                 end
@@ -360,7 +366,7 @@ def socks_proxy_auth(peer, methods, directory, auth)
   accepted
 end
 
-def socks_request(peer, tls_port, directory, auth: nil)
+def socks_request(peer, tls_port, directory, auth: nil, egress_udp_origin: nil)
   return if File.exist?(File.join(directory, 'proxy-down'))
 
   version, count = read_exact(peer, 2).unpack('CC')
@@ -378,7 +384,7 @@ def socks_request(peer, tls_port, directory, auth: nil)
   return unless version == 5
 
   host, port = destination(peer, address_type)
-  return relay_udp(peer, directory) if operation == 3
+  return relay_udp(peer, directory, egress_udp_origin: egress_udp_origin) if operation == 3
   return relay_dns(peer, directory, host) if operation == 1 && port == 53 && [PRIMARY_DNS, BACKUP_DNS].include?(host)
   return unless operation == 1 && port == 443
 
@@ -387,7 +393,7 @@ def socks_request(peer, tls_port, directory, auth: nil)
     label = host == DOH_PRIMARY ? 'primary' : 'backup'
     File.open(File.join(directory, 'dns-events'), 'a') { |log| log.puts(label) }
     return if File.exist?(File.join(directory, "dns-#{label}-down"))
-  elsif ![HOST, ADDRESS, 'example.com'].include?(host)
+  elsif ![HOST, EGRESS_OTHER_HOST, ADDRESS, 'example.com'].include?(host)
     return
   end
 
@@ -513,10 +519,10 @@ def counted_origin_reply(tls, directory, marker:, default_country: nil)
     hostname = line[/\AHost: ([^:\r\n]+)(?::443)?\r\n\z/i, 1] || hostname if line
     line == "\r\n"
   end
-  return unless complete && hostname == HOST
+  return unless complete && [HOST, EGRESS_OTHER_HOST].include?(hostname)
 
   trace = path == '/cdn-cgi/trace'
-  event = { kind: trace ? 'trace' : 'business' }
+  event = { host: hostname, kind: trace ? 'trace' : 'business' }
   if trace
     event[:loc] = counted_trace_country(directory, default_country)
     delay_file = File.join(directory, TRACE_DELAY)
@@ -576,7 +582,7 @@ def run_system_dns
   allowed = %w[www.apple.com example.org]
   abort 'Expected IPv4 HTTPS baselines' unless baseline.keys.all? { |host| allowed.include?(host) } &&
                                                 baseline.values.all? { |address| IPAddr.new(address).ipv4? }
-  records = baseline.merge(HOST => ADDRESS, 'example.com' => '203.0.113.32', 'vm-hysteria.example' => '127.0.0.1')
+  records = baseline.merge(HOST => ADDRESS, EGRESS_OTHER_HOST => ADDRESS, 'example.com' => '203.0.113.32', 'vm-hysteria.example' => '127.0.0.1')
   resolver = FixtureDNS.new(records, directory: directory, label: 'system')
   if directory
     tcp = activate_fixture_socket(TCPServer, 'TestDNSTCP')
@@ -585,14 +591,31 @@ def run_system_dns
   start_dns(server, resolver).join
 end
 
+def serve_egress_udp(socket, directory)
+  loop do
+    payload, sender = socket.recvfrom(4096)
+    record_origin_event(directory, kind: 'udp')
+    socket.send(payload, 0, sender[3], sender[1])
+  end
+end
+
 def run_direct_origin
   listener = activate_fixture_socket(TCPServer, 'VMDirectOrigin')
   endpoint = listener.local_address
   abort "Expected VMDirectOrigin on #{ADDRESS}:443" unless endpoint.ip_address == ADDRESS && endpoint.ip_port == 443
 
-  if ARGV[1] == DIRECT_EGRESS_DIR
-    serve_direct_egress_origin(listener, staged_certificate_context, DIRECT_EGRESS_DIR).join
+  if [DIRECT_EGRESS_DIR, EGRESS_PAUSE_DIR].include?(ARGV[1])
+    serve_direct_egress_origin(listener, staged_certificate_context, ARGV[1]).join
     return
+  end
+
+  if ARGV[1] == EGRESS_UDP_DIR
+    udp = activate_fixture_socket(UDPSocket, 'VMDirectUDP')
+    endpoint = udp.local_address
+    abort "Expected VMDirectUDP on #{ADDRESS}:443" unless endpoint.ip_address == ADDRESS && endpoint.ip_port == 443
+
+    serve_https(listener, staged_certificate_context, marker: DIRECT_MARKER)
+    return serve_egress_udp(udp, EGRESS_UDP_DIR)
   end
 
   connections = ARGV[1]

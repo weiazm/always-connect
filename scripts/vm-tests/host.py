@@ -376,7 +376,7 @@ def stage_inputs(reuse_app=False):
         "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
         "extendedKeyUsage = serverAuth\n"
         "subjectAltName = DNS:vm-proxy.example,DNS:vm-hysteria.example,DNS:example.com,"
-        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example\n"
+        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:vm-egress-other.example\n"
     )
     command("/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
             "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",
@@ -531,12 +531,14 @@ def direct_origin(guest, case_id):
     guest.root("/sbin/ifconfig", "lo0", "alias", DIRECT_ORIGIN_IP, "netmask", "255.255.255.255")
     try:
         args = ("direct-origin",)
-        if case_id == "EGR-04":
+        sockets = {"VMDirectOrigin": guest_socket(DIRECT_ORIGIN_IP, 443, "stream")}
+        if case_id in ("EGR-04", "EGR-06", "EGR-08"):
             args += (f"{OUTPUT}/{case_id}",)
+        if case_id == "EGR-08":
+            sockets["VMDirectUDP"] = guest_socket(DIRECT_ORIGIN_IP, 443, "dgram")
         if case_id == "EGR-22":
             args += (f"{OUTPUT}/{case_id}/direct-connections",)
-        with guest_socket_job(guest, "com.alwaysconnect.vm-tests.direct-origin", args,
-                              {"VMDirectOrigin": guest_socket(DIRECT_ORIGIN_IP, 443, "stream")}):
+        with guest_socket_job(guest, "com.alwaysconnect.vm-tests.direct-origin", args, sockets):
             yield
     finally:
         guest.root("/sbin/ifconfig", "lo0", "-alias", DIRECT_ORIGIN_IP)
@@ -1530,7 +1532,7 @@ def run_case(guest, output, case_id, dns_control=None):
         if case_id == "EGR-21":
             cleanup.enter_context(test_dns(guest, product_probe=True))
             trust_fixture_certificate(guest)
-        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-22"):
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
         if case_id == "PRX-09":
@@ -1578,7 +1580,7 @@ def run_case(guest, output, case_id, dns_control=None):
         else:
             evidence["observed"]["fallback_deadline_removed"] = True
     evidence["evidence"] = [str(path.relative_to(WORK))]
-    if case_id == "EGR-04" and (case_dir / "origin-events.jsonl").is_file():
+    if case_id in ("EGR-04", "EGR-06", "EGR-08") and (case_dir / "origin-events.jsonl").is_file():
         evidence["evidence"].append(str((case_dir / "origin-events.jsonl").relative_to(WORK)))
     if case_id == "PRX-09" and (case_dir / "startup-dns-released").is_file():
         evidence["evidence"].append(str((case_dir / "startup-dns-released").relative_to(WORK)))
