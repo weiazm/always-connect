@@ -39,6 +39,8 @@ const MAX_MBPS: u32 = 100_000;
 const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 20, 30];
 const HANDOVER_GRACE: Duration = Duration::from_secs(15);
 const PROBE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const STALLED_AUTH_TIMEOUT: Duration = Duration::from_millis(1800);
+const STALLED_AUTH_REUSE: Duration = Duration::from_secs(2);
 
 /// Parsed Hysteria2 server specification (rules & runtime).
 #[derive(Clone, PartialEq, Eq)]
@@ -1270,6 +1272,7 @@ struct LiveProcess {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     ready: Arc<AtomicBool>,
+    stalled_auth: Arc<Mutex<Option<(Instant, Option<bool>)>>>,
 }
 
 impl LiveProcess {
@@ -1328,6 +1331,76 @@ pub fn shared() -> &'static HysteriaManager {
         inner: Arc::new(Mutex::new(ManagerInner::default())),
         next_gen: AtomicU64::new(1),
     })
+}
+
+/// Confirm the same configured peer without requesting a destination.
+/// Local setup failures are unknown and leave the original request alone.
+pub(crate) fn check_stalled_peer(routing: &Arc<Routing>, index: usize, backend: &Server) -> Option<bool> {
+    let manager = shared();
+    let (spec, address, generation, check) = {
+        let state = manager.inner.lock().unwrap();
+        let process = state.live.get(&index)?;
+        if !state.path_ready || !state.routing.as_ref().is_some_and(|r| Arc::ptr_eq(r, routing))
+            || &process.local_server != backend || !process.ready.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        (process.spec.clone(), process.resolved_ip, process.generation, process.stalled_auth.clone())
+    };
+    // This lock belongs to the current process, never to the manager or the
+    // routing table. Concurrent stalled streams share one short check.
+    let mut recent = check.lock().unwrap();
+    let (result, checked) = match *recent {
+        Some((at, result)) if at.elapsed() < STALLED_AUTH_REUSE => (result, false),
+        _ => {
+            let result = authenticate_stalled_peer(&spec, address);
+            *recent = Some((Instant::now(), result));
+            (result, true)
+        }
+    };
+    let state = manager.inner.lock().unwrap();
+    if state.path_ready && state.routing.as_ref().is_some_and(|r| Arc::ptr_eq(r, routing))
+        && state.live.get(&index).is_some_and(|p| p.generation == generation)
+    {
+        if checked && result == Some(false) {
+            network_guard::log(&format!("hysteria2[{index}]: UDP 出不去 (上游认证探测超时)"));
+        }
+        result
+    } else {
+        None
+    }
+}
+
+fn authenticate_stalled_peer(spec: &HysteriaSpec, address: Ipv4Addr) -> Option<bool> {
+    use std::os::unix::process::CommandExt;
+    let bin = resolve_verified_binary().ok()?;
+    let ids = nobody_ids();
+    // The pinned client authenticates before applying the two skip flags;
+    // no SOCKS listener or transfer to a target is opened in this command.
+    let config = spec.client_config_json(address, 0, "", "");
+    let dir = PrivateConfigDir::create(&config, ids).ok()?;
+    let mut command = Command::new(bin);
+    command.args(["speedtest", "-c"]).arg(&dir.config_file)
+        .args(["--skip-download", "--skip-upload", "--disable-update-check"])
+        .env_clear().current_dir("/")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some((uid, gid)) = ids {
+        command.uid(uid).gid(gid);
+    }
+    crate::reset_child_signals(&mut command);
+    let mut child = crate::child_io::spawn(&mut command).ok()?;
+    let deadline = Instant::now() + STALLED_AUTH_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success().then_some(true),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return outcome.is_ok().then_some(false);
+            }
+        }
+    }
 }
 
 impl HysteriaManager {
@@ -1671,6 +1744,7 @@ impl HysteriaManager {
                             stop: stop.clone(),
                             child: child_slot.clone(),
                             ready: ready.clone(),
+                            stalled_auth: Arc::new(Mutex::new(None)),
                         },
                     );
                 }
