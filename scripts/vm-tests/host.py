@@ -1544,13 +1544,17 @@ def run_case(guest, output, case_id, dns_control=None):
                 return {**evidence, "evidence": [str(path.relative_to(WORK))]}
         else:
             launch_detached(guest, "case", f"{case_id}/result.json", *arguments,
-                            graphical=case_id in GUI_KEYCHAIN_CASES)
+                            graphical=case_id in GUI_KEYCHAIN_CASES or case_id == "UPD-01")
         wait_for_guest_case(guest, case_id, case_dir / "exit-code")
     status = int((case_dir / "exit-code").read_text())
     path = case_dir / "result.json"
     if not path.is_file():
         raise RuntimeError(f"{case_id} runner exited {status} without evidence")
     evidence = json.loads(path.read_text())
+    if case_id == "UPD-01":
+        # The signed App was opened with a loopback release feed. Later
+        # cases use a clean clone with the production feed restored.
+        evidence["stop_clone"] = True
     if network_permission is not None:
         evidence.setdefault("observed", {})["local_network_prompt_approved"] = network_permission
     if ((status == 0) != (evidence["status"] in ("pass", "not-run"))
