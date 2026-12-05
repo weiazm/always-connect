@@ -85,7 +85,8 @@ enum ControlStatus {
             }])
         case "drops":
             return .success(["drops": manager.dropHistory.map(drop)])
-        case "split.status": return .success(await splitStatus(manager))
+        case "split.status":
+            return .success(await splitStatus(manager, includeDirectRules: args["include_direct_rules"] as? Bool == true))
         case "egress.status": return .success(await egressStatus(settings, manager))
         case "config.get", "config.export": return config(action, key: args["key"] as? String)
         case "checkup": return await checkup(manager)
@@ -160,12 +161,12 @@ enum ControlStatus {
         ]
     }
 
-    private static func splitStatus(_ manager: HelperClient) async -> [String: Any] {
+    private static func splitStatus(_ manager: HelperClient, includeDirectRules: Bool) async -> [String: Any] {
         await refreshFailedProxyStartup(manager)
         let settings = ProfileStore.loadAppSettings()
         var result = split(settings, manager)
         let routes = settings.activeProxyRoutes
-        var currentRoutes = routes
+        var current = settings
         var observations: [ProxyTraffic] = []
         if !routes.isEmpty, result["proxy_running"] as? Bool == true {
             let session = manager.connectedSince
@@ -173,16 +174,16 @@ enum ControlStatus {
             let json: String? = await withCheckedContinuation { continuation in
                 manager.fetchSplitStatusForDiagnostics { continuation.resume(returning: $0) }
             }
-            let current = ProfileStore.loadAppSettings()
-            currentRoutes = current.activeProxyRoutes
+            current = ProfileStore.loadAppSettings()
             result = split(current, manager)
-            if currentRoutes == routes, result["proxy_running"] as? Bool == true,
+            if current.activeProxyRoutes == routes, result["proxy_running"] as? Bool == true,
                manager.connectedSince == session, manager.proxyOnlyRunning == standalone, let json {
                 struct Status: Decodable { var proxyHealth: [ProxyTraffic]? }
                 observations = (try? JSONDecoder().decode(Status.self, from: Data(json.utf8)))?.proxyHealth ?? []
             }
         }
-        result.merge(splitProxyHealth(currentRoutes, observations)) { _, fresh in fresh }
+        result.merge(splitProxyHealth(current.activeProxyRoutes, observations)) { _, fresh in fresh }
+        if includeDirectRules { result["direct_rules"] = DirectSites.sites(current).flatMap(\.domains) }
         return result
     }
 

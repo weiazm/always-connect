@@ -233,11 +233,13 @@ enum ConfigShare {
     private struct PreviewRequest: Encodable {
         var text: String
         var local: Local
+        var reject_unknown_fields: Bool
     }
 
-    static func preview(_ text: String) -> Preview? {
+    static func preview(_ text: String, rejectUnknownFields: Bool = false) -> Preview? {
         GeoData.prepare()
-        return CiscoProfiles.callJSON(ac_share_preview, PreviewRequest(text: text, local: local()))
+        return CiscoProfiles.callJSON(ac_share_preview,
+                                     PreviewRequest(text: text, local: local(), reject_unknown_fields: rejectUnknownFields))
     }
 
     private struct ApplyRequest: Encodable {

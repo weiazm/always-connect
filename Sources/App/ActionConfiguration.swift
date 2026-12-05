@@ -513,8 +513,13 @@ extension ActionDispatcher {
             return
         }
         guard let data = ActionConfigFile.read(path, privateOnly: false),
-              let text = String(data: data, encoding: .utf8), let preview = ConfigShare.preview(text), preview.ok else {
+              let text = String(data: data, encoding: .utf8),
+              let preview = ConfigShare.preview(text, rejectUnknownFields: true) else {
             finish(.failure("failed", "读不到有效的分享配置。"))
+            return
+        }
+        guard preview.ok else {
+            finish(.failure("failed", preview.error ?? "读不到有效的分享配置。"))
             return
         }
         guard !preview.contains_secrets else {

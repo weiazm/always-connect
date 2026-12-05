@@ -875,7 +875,8 @@ public def case_cfg_06(scratch)
     empty: '',
     truncated: "[file]\nkind = \"alwaysconnect",
     future_version: header.sub('format = 1', 'format = 999'),
-    unknown_field: header + "[general]\nvm_unknown_field = true\n"
+    unknown_field: header + "[general]\nvm_unknown_field = true\n",
+    mixed_unknown_field: header + "[general]\nauto_lan = #{!setting('general.auto_lan')}\nvm_unknown_field = true\n"
   }
   paths = invalid.to_h do |name, input|
     path = File.join(scratch, "#{name}.toml")
@@ -955,6 +956,10 @@ public def case_add_01(scratch)
     state_text = JSON.generate(state)
     present = added.count { |rule| state_text.include?(JSON.generate(rule)) }
     check(present == added.length, "Split status exposed #{present} of #{added.length} new rules")
+    check((rules - state.fetch('direct_rules')).empty?, 'Split status did not return the saved direct rule list')
+    plain = command(CLI, 'split', 'status')
+    check(added.none? { |rule| plain.include?(rule) }, 'Text split status exposed private rules')
+    check(!JSON.generate(cli_json('status')).include?(added.first), 'General status exposed private rules')
     { rules_added: added, matching_rules_in_status: present }
   end
 end
