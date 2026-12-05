@@ -616,23 +616,37 @@ extern "C" fn record_interrupt(signal: libc::c_int) {
 
 /// Installed only in the dedicated CLI process. The first interruption ends
 /// the test, while the CLI stays alive to finish its bounded recovery work.
-pub(crate) struct Interrupts(Vec<(libc::c_int, libc::sigaction)>);
+pub(crate) struct Interrupts {
+    handlers: Vec<(libc::c_int, libc::sigaction)>,
+    previous_mask: Option<libc::sigset_t>,
+}
 
 impl Interrupts {
     pub(crate) fn install() -> io::Result<Self> {
         INTERRUPTED.store(0, Ordering::Relaxed);
-        let mut installed = Self(Vec::new());
+        let mut installed = Self { handlers: Vec::new(), previous_mask: None };
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = record_interrupt as *const () as libc::sighandler_t;
         action.sa_flags = libc::SA_RESTART;
         unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        let mut interrupts: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigemptyset(&mut interrupts) };
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             let mut previous = unsafe { std::mem::zeroed() };
             if unsafe { libc::sigaction(signal, &action, &mut previous) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            installed.0.push((signal, previous));
+            installed.handlers.push((signal, previous));
+            unsafe { libc::sigaddset(&mut interrupts, signal) };
         }
+        // A launcher can inherit blocked signals. The CLI needs to observe
+        // interruptions while it waits for its child and rolls back settings.
+        let mut previous_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let code = unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &interrupts, &mut previous_mask) };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        installed.previous_mask = Some(previous_mask);
         Ok(installed)
     }
 
@@ -644,7 +658,10 @@ impl Interrupts {
 
 impl Drop for Interrupts {
     fn drop(&mut self) {
-        for (signal, previous) in &self.0 {
+        if let Some(mask) = &self.previous_mask {
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) };
+        }
+        for (signal, previous) in &self.handlers {
             unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
         }
     }
@@ -1136,6 +1153,13 @@ mod tests {
             assert!(status.success());
             return;
         }
+        // Model a launcher that preserves a blocked SIGINT across exec.
+        let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut blocked);
+            libc::sigaddset(&mut blocked, libc::SIGINT);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut()), 0);
+        }
         let interrupts = Interrupts::install().unwrap();
         let mut child = Command::new("/bin/sleep");
         child.arg("5");
@@ -1151,5 +1175,11 @@ mod tests {
             .unwrap(),
             ChildOutcome::Interrupted(libc::SIGINT)
         );
+        drop(interrupts);
+        let mut current: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut current), 0);
+            assert_eq!(libc::sigismember(&current, libc::SIGINT), 1);
+        }
     }
 }

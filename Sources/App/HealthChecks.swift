@@ -68,10 +68,16 @@ struct ProxyCheck: Equatable, Codable {
 
 /// One proxy's recent results from the background service (split status).
 struct ProxyTraffic: Decodable, Equatable {
+    var proxy: Int?
     var key: String?
     var okAt: Double?
     var failedAt: Double?
     var reason: String?
+
+    var latestFailed: Bool {
+        guard let failedAt else { return false }
+        return okAt.map { failedAt >= $0 } ?? true
+    }
 }
 
 @_silgen_name("ac_proxy_health_now")

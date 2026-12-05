@@ -233,11 +233,13 @@ enum ConfigShare {
     private struct PreviewRequest: Encodable {
         var text: String
         var local: Local
+        var reject_unknown_fields: Bool
     }
 
-    static func preview(_ text: String) -> Preview? {
+    static func preview(_ text: String, rejectUnknownFields: Bool = false) -> Preview? {
         GeoData.prepare()
-        return CiscoProfiles.callJSON(ac_share_preview, PreviewRequest(text: text, local: local()))
+        return CiscoProfiles.callJSON(ac_share_preview,
+                                     PreviewRequest(text: text, local: local(), reject_unknown_fields: rejectUnknownFields))
     }
 
     private struct ApplyRequest: Encodable {
@@ -429,10 +431,13 @@ enum ConfigShare {
         func finish(egressImported: Bool = false, egressNote: String? = nil) {
             let notes = [egressNote, tunnelNote].compactMap { $0 }
             var saved = parts
-            if egressImported { saved.append("\(applied.egress_groups.count) 条出口保护（已暂停）") }
+            if egressImported {
+                saved.append("\(applied.egress_groups.count) 条出口保护（已暂停）")
+            }
             let imported = saved.isEmpty ? nil : "已导入：" + saved.joined(separator: "、")
             var line = ([imported].compactMap { $0 } + notes).joined(separator: "；")
             if line.isEmpty { line = "没有可以加的：文件里的内容你都有了。" }
+            if egressImported { line += "。重新开启新规则时需要确认出口" }
             if !newRoutes.isEmpty || !applied.egress_groups.isEmpty, let hint = hiddenHint(settings) { line += "。" + hint }
             completion(Outcome(line: line, undo: undo, partial: !notes.isEmpty))
         }

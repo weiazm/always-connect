@@ -557,11 +557,38 @@ impl ShareFile {
 }
 
 pub fn parse(text: &str) -> Result<ShareFile, String> {
+    parse_with_policy(text, false)
+}
+
+fn check_fields<'a>(
+    keys: impl IntoIterator<Item = &'a String>,
+    scope: &str,
+    allowed: &[&str],
+) -> Result<(), String> {
+    if let Some(key) = keys.into_iter().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("{scope} 含不认识的字段「{}」。", short(key)));
+    }
+    Ok(())
+}
+
+fn check_dns_fields(value: Option<&toml::Value>, scope: &str) -> Result<(), String> {
+    let scope = format!("{scope}.dns");
+    if let Some(dns) = share_table(value, &scope, true)? {
+        check_fields(dns.keys(), &scope, &["primary", "backup", "doh", "fallback", "company_fallback"])?;
+        let scope = format!("{scope}.fallback");
+        if let Some(fallback) = share_table(dns.get("fallback"), &scope, true)? {
+            check_fields(fallback.keys(), &scope, &["target", "server"])?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Result<ShareFile, String> {
     if text.len() > MAX_BYTES {
         return Err("文件太大（超过 1 MB），不像是分享配置。".into());
     }
     if text.trim_start().starts_with('{') {
-        return parse_egress_backup(text);
+        return parse_egress_backup(text, reject_unknown_fields);
     }
     let table: toml::Table = text
         .parse()
@@ -577,6 +604,10 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
         Some(n) if n >= 1 => {}
         _ => return Err("这个文件的格式版本不对。".into()),
     }
+    if reject_unknown_fields {
+        check_fields(table.keys(), "分享配置", &["file", "general", "cisco", "split", "proxy", "egress", "tunnel_dns"])?;
+        check_fields(file.keys(), "file", &["kind", "format", "app_version", "exported", "contains_secrets"])?;
+    }
     f.app_version = short(file.get("app_version").and_then(|v| v.as_str()).unwrap_or(""));
     f.exported = short(file.get("exported").and_then(|v| v.as_str()).unwrap_or(""));
     f.contains_secrets = file.get("contains_secrets").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -589,6 +620,7 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
 
     if let Some(general) = table.get("general") {
         let general = general.as_table().ok_or("[general] 写法不对。")?;
+        if reject_unknown_fields { check_fields(general.keys(), "general", &GENERAL_KEYS)?; }
         let mut g = FileGeneral::default();
         for (key, value) in general {
             match (GENERAL_KEYS.contains(&key.as_str()), value.as_bool()) {
@@ -602,16 +634,18 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
 
     if let Some(cisco) = table.get("cisco") {
         let cisco = cisco.as_table().ok_or("[cisco] 写法不对。")?;
+        if reject_unknown_fields { check_fields(cisco.keys(), "cisco", &["group", "selected", "server"])?; }
         let mut c = FileCisco {
             group: cisco.get("group").and_then(|v| v.as_str()).map(short).filter(|s| !s.is_empty()),
             selected: cisco.get("selected").and_then(|v| v.as_str()).map(short).filter(|s| !s.is_empty()),
             servers: Vec::new(),
         };
-        let servers = tables(cisco.get("server"));
+        let servers = tables(cisco.get("server"), "cisco.server", reject_unknown_fields)?;
         if servers.len() > MAX_ITEMS {
             return Err(format!("Cisco 服务器太多（{} 台，最多 {MAX_ITEMS} 台）。", servers.len()));
         }
         for s in servers {
+            if reject_unknown_fields { check_fields(s.keys(), "cisco.server", &["name", "cisco_entry", "address"])?; }
             let name = string(s.get("name"));
             let entry = string(s.get("cisco_entry"));
             let address = string(s.get("address"));
@@ -623,16 +657,19 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
         f.cisco = Some(c);
     }
 
-    if let Some(split) = table.get("split").and_then(|v| v.as_table()) {
-        if let Some(direct) = split.get("direct").and_then(|v| v.as_table()) {
+    if let Some(split) = share_table(table.get("split"), "split", reject_unknown_fields)? {
+        if reject_unknown_fields { check_fields(split.keys(), "split", &["direct"])?; }
+        if let Some(direct) = share_table(split.get("direct"), "split.direct", reject_unknown_fields)? {
+            if reject_unknown_fields { check_fields(direct.keys(), "split.direct", &["rules", "exceptions", "group"])?; }
             let mut d = FileDirect::default();
             d.rules = rule_list(&mut f, direct.get("rules"), "分流直连", MAX_RULES)?;
             d.exceptions = rule_list(&mut f, direct.get("exceptions"), "分流直连的例外", MAX_RULES)?;
-            let groups = tables(direct.get("group"));
+            let groups = tables(direct.get("group"), "split.direct.group", reject_unknown_fields)?;
             if groups.len() > MAX_ITEMS {
                 return Err("分流直连的分组太多。".into());
             }
             for g in groups {
+                if reject_unknown_fields { check_fields(g.keys(), "split.direct.group", &["name", "rules"])?; }
                 let Some(name) = string(g.get("name")) else {
                     f.skip("一个分流直连分组没有名字，已跳过".into());
                     continue;
@@ -648,6 +685,10 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
 
     if let Some(tunnel) = table.get("tunnel_dns") {
         let tunnel = tunnel.as_table().ok_or("[tunnel_dns] 写法不对。")?;
+        if reject_unknown_fields {
+            check_fields(tunnel.keys(), "tunnel_dns", &["dns", "rules", "company_domains"])?;
+            check_dns_fields(tunnel.get("dns"), "tunnel_dns")?;
+        }
         match tunnel.get("dns").and_then(parse_dns) {
             None => f.skip("自建连接的 DNS 无效，已跳过".into()),
             Some(dns) => {
@@ -665,11 +706,15 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
         }
     }
 
-    let proxies = tables(table.get("proxy"));
+    let proxies = tables(table.get("proxy"), "proxy", reject_unknown_fields)?;
     if proxies.len() > MAX_ITEMS {
         return Err(format!("代理太多（{} 个，最多 {MAX_ITEMS} 个）。", proxies.len()));
     }
     for p in proxies {
+        if reject_unknown_fields {
+            check_fields(p.keys(), "proxy", &["name", "link", "rules", "exceptions", "dns"])?;
+            check_dns_fields(p.get("dns"), "proxy")?;
+        }
         let name = string(p.get("name")).unwrap_or_default();
         let label = if name.is_empty() { "一个代理".to_string() } else { format!("代理「{name}」") };
         let Some(link) = string(p.get("link")) else {
@@ -693,12 +738,17 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
         f.proxies.push(FileProxy { name, link, kind: kind.into(), rules, exceptions, dns });
     }
 
-    if let Some(egress) = table.get("egress").and_then(|v| v.as_table()) {
-        let rules = tables(egress.get("rule"));
+    if let Some(egress) = share_table(table.get("egress"), "egress", reject_unknown_fields)? {
+        if reject_unknown_fields { check_fields(egress.keys(), "egress", &["rule"])?; }
+        let rules = tables(egress.get("rule"), "egress.rule", reject_unknown_fields)?;
         if rules.len() > MAX_ITEMS {
             return Err(format!("出口保护太多（{} 条，最多 {MAX_ITEMS} 条）。", rules.len()));
         }
         for r in rules {
+            if reject_unknown_fields {
+                check_fields(r.keys(), "egress.rule", &["name", "rules", "exceptions", "countries", "when_unverified", "dns"])?;
+                check_dns_fields(r.get("dns"), "egress.rule")?;
+            }
             let Some(name) = string(r.get("name")) else {
                 f.skip("一条出口保护没有名字，已跳过".into());
                 continue;
@@ -732,10 +782,14 @@ pub fn parse(text: &str) -> Result<ShareFile, String> {
 }
 
 /// The exit protection backup exported before sharing existed (JSON).
-fn parse_egress_backup(text: &str) -> Result<ShareFile, String> {
+fn parse_egress_backup(text: &str, reject_unknown_fields: bool) -> Result<ShareFile, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| "这个文件读不出来：不是分享配置，也不是出口保护备份。".to_string())?;
     let groups = value.get("groups").and_then(|g| g.as_array()).ok_or("这个文件读不出来：不是分享配置，也不是出口保护备份。")?;
+    if reject_unknown_fields {
+        let root = value.as_object().ok_or("出口保护备份写法不对。")?;
+        check_fields(root.keys(), "出口保护备份", &["enabled", "groups", "prefetch", "steer", "halfLife"])?;
+    }
     if groups.len() > MAX_ITEMS {
         return Err(format!("出口保护太多（{} 条，最多 {MAX_ITEMS} 条）。", groups.len()));
     }
@@ -746,6 +800,18 @@ fn parse_egress_backup(text: &str) -> Result<ShareFile, String> {
             .unwrap_or_default()
     };
     for g in groups {
+        if reject_unknown_fields {
+            if let Some(group) = g.as_object() {
+                check_fields(group.keys(), "groups", &["id", "name", "enabled", "sites", "exceptions", "expect",
+                    "unverified", "matches", "exceptionMatches", "dns"])?;
+            }
+            if let Some(dns) = g.get("dns").and_then(serde_json::Value::as_object) {
+                check_fields(dns.keys(), "groups.dns", &["primary", "backup", "doh", "fallback", "companyFallback"])?;
+                if let Some(fallback) = dns.get("fallback").and_then(serde_json::Value::as_object) {
+                    check_fields(fallback.keys(), "groups.dns.fallback", &["target", "server"])?;
+                }
+            }
+        }
         let Some(name) = g.get("name").and_then(|n| n.as_str()).map(short).filter(|n| !n.is_empty()) else {
             f.skip("一条出口保护没有名字，已跳过".into());
             continue;
@@ -785,8 +851,31 @@ fn parse_egress_backup(text: &str) -> Result<ShareFile, String> {
     Ok(f)
 }
 
-fn tables(value: Option<&toml::Value>) -> Vec<&toml::Table> {
-    value.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|t| t.as_table()).collect()).unwrap_or_default()
+fn share_table<'a>(
+    value: Option<&'a toml::Value>,
+    name: &str,
+    strict: bool,
+) -> Result<Option<&'a toml::Table>, String> {
+    match value {
+        Some(value) if strict => value.as_table().map(Some).ok_or_else(|| format!("{name} 写法不对。")),
+        _ => Ok(value.and_then(toml::Value::as_table)),
+    }
+}
+
+fn tables<'a>(
+    value: Option<&'a toml::Value>,
+    name: &str,
+    strict: bool,
+) -> Result<Vec<&'a toml::Table>, String> {
+    let Some(value) = value else { return Ok(Vec::new()); };
+    let Some(array) = value.as_array() else {
+        return if strict { Err(format!("{name} 写法不对。")) } else { Ok(Vec::new()) };
+    };
+    let rows: Vec<_> = array.iter().filter_map(toml::Value::as_table).collect();
+    if strict && rows.len() != array.len() {
+        return Err(format!("{name} 写法不对。"));
+    }
+    Ok(rows)
 }
 
 fn string(value: Option<&toml::Value>) -> Option<String> {
@@ -1029,10 +1118,11 @@ pub struct Preview {
 pub struct PreviewRequest {
     pub text: String,
     pub local: Local,
+    pub reject_unknown_fields: bool,
 }
 
 pub fn preview(req: &PreviewRequest) -> Preview {
-    let file = match parse(&req.text) {
+    let file = match parse_with_policy(&req.text, req.reject_unknown_fields) {
         Ok(file) => file,
         Err(error) => return Preview { error: Some(error), ..Default::default() },
     };
@@ -1437,6 +1527,36 @@ pub extern "C" fn ac_share_apply(request: *const c_char) -> *mut c_char {
 mod tests {
     use super::*;
 
+    #[test]
+    fn strict_share_preview_rejects_unknown_fields_before_returning_any_config() {
+        let header = "[file]\nkind = \"alwaysconnect-share\"\nformat = 2\n";
+        for section in [
+            "[general]\nauto_lan = false\nunknown = true\n",
+            "[split.direct]\nrules = [\"full:example.com\"]\nunknown = true\n",
+            "[tunnel_dns]\ndns = { primary = \"192.0.2.53\", fallback = { target = \"tunnel\", unknown = true } }\n",
+            "[[proxy]]\nname = \"示例\"\nlink = \"socks5://192.0.2.53:1080\"\nunknown = true\n",
+        ] {
+            let text = format!("{header}{section}");
+            assert!(parse(&text).is_ok());
+            let result = preview(&PreviewRequest {
+                text, reject_unknown_fields: true, ..Default::default()
+            });
+            assert!(!result.ok);
+            assert!(result.error.unwrap().contains("「unknown」"));
+            assert!(result.general.is_empty() && result.direct.is_none() && result.proxies.is_empty());
+        }
+        let sample = include_str!("../../docs/examples/share-sample.toml");
+        assert!(parse_with_policy(sample, true).is_ok());
+        let malformed = format!("{header}[general]\nauto_lan = false\n[proxy]\nunknown = true\n");
+        assert!(parse(&malformed).is_ok());
+        assert!(parse_with_policy(&malformed, true).unwrap_err().contains("proxy"));
+        let legacy = r#"{"enabled":true,"groups":[{"id":1,"name":"Example","sites":["example.com"],
+                         "expect":["US"],"dns":{"primary":"192.0.2.53","doh":false}}]}"#;
+        assert!(parse_with_policy(legacy, true).is_ok());
+        assert!(parse_with_policy(&legacy.replace("\"doh\"", "\"unknown\""), true)
+            .unwrap_err().contains("groups.dns"));
+    }
+
     fn socks() -> LocalProxy {
         LocalProxy {
             id: "p1".into(),
@@ -1591,7 +1711,7 @@ mod tests {
         // This Mac uses 隧道 DNS: the file's is taken as is.
         let mut here = local();
         here.tunnel_dns = None;
-        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone() });
+        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone(), ..Default::default() });
         let t = p.tunnel_dns.unwrap();
         assert!(!t.replaces && !t.same && t.local.is_none());
         assert!(t.dns.contains("192.0.2.53") && t.dns.contains("备用 192.0.2.54") && t.dns.contains("隧道 DNS"));
@@ -1602,7 +1722,7 @@ mod tests {
 
         // A different custom DNS here: replaced on request, rules merged.
         here.tunnel_dns = Some(tunnel("198.51.100.53", &["domain:CORP.example.", "lab.example"]));
-        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone() });
+        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone(), ..Default::default() });
         let t = p.tunnel_dns.unwrap();
         assert!(t.replaces && t.local.as_deref().unwrap().contains("198.51.100.53"));
         assert_eq!(t.rules.iter().map(|d| d.new).collect::<Vec<_>>(), vec![true, false]);
@@ -1613,7 +1733,7 @@ mod tests {
 
         // Already the same: nothing to write.
         here.tunnel_dns = from.local.tunnel_dns.clone();
-        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone() });
+        let p = preview(&PreviewRequest { text: text.clone(), local: here.clone(), ..Default::default() });
         assert!(p.tunnel_dns.unwrap().same);
         assert!(apply(&ApplyRequest { text, local: here, tunnel_dns: true, ..Default::default() }).tunnel_dns.is_none());
     }
@@ -1640,7 +1760,7 @@ mod tests {
             fallback: Some(crate::rule_dns::Fallback::RouteDefault) };
         request.local.proxies[0].dns = Some(dns.clone());
         request.local.egress[0].dns = Some(dns);
-        let p = preview(&PreviewRequest { text: export(&request).text, local: Local::default() });
+        let p = preview(&PreviewRequest { text: export(&request).text, reject_unknown_fields: true, ..Default::default() });
         assert_eq!(p.proxies[0].dns.as_deref(), Some("DoH https://dns.example.com/dns-query；查不到时回落线路默认"));
         assert!(p.proxies[1].dns.is_none());
         assert!(p.egress[0].dns.as_deref().unwrap().starts_with("DoH "));
@@ -1789,7 +1909,7 @@ countries = []
     #[test]
     fn preview_marks_what_is_already_here() {
         let text = include_str!("../../docs/examples/share-sample.toml");
-        let p = preview(&PreviewRequest { text: text.into(), local: local() });
+        let p = preview(&PreviewRequest { text: text.into(), local: local(), ..Default::default() });
         assert!(p.ok);
         let d = p.direct.unwrap();
         // example.com and 203.0.113.0/24 are already on this Mac.

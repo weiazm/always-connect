@@ -167,9 +167,20 @@ pub extern "C" fn ac_control_connect(path: *const c_char) -> i32 {
     }
 }
 
-/// Publish a complete 0600 file without following or overwriting the
-/// destination. The staging file lives beside the destination.
-fn export(path: &Path, text: &str) -> io::Result<()> {
+/// The staging file lives beside the destination. Diagnostic exports may
+/// replace a regular file owned by the calling user.
+fn export(path: &Path, text: &str, replace: bool) -> io::Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    let previous = if replace {
+        match fs::symlink_metadata(path) {
+            Ok(info) if info.is_file() && info.uid() == uid => Some((info.dev(), info.ino())),
+            Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -199,17 +210,31 @@ fn export(path: &Path, text: &str) -> io::Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o600))
         .and_then(|()| temporary.write_all(text.as_bytes()))
         .and_then(|()| temporary.sync_all())
-        .and_then(|()| fs::hard_link(staging, path));
+        .and_then(|()| {
+            if let Some(previous) = previous {
+                let current = fs::symlink_metadata(path)?;
+                if !current.is_file() || current.uid() != uid || (current.dev(), current.ino()) != previous {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(staging, path)
+            } else {
+                fs::hard_link(staging, path)
+            }
+        });
     let _ = fs::remove_file(staging);
     result
 }
 
 #[no_mangle]
-pub extern "C" fn ac_control_export_file(path: *const c_char, text: *const c_char) -> *mut c_char {
+pub extern "C" fn ac_control_export_file(
+    path: *const c_char,
+    text: *const c_char,
+    replace: u32,
+) -> *mut c_char {
     let result = input(path)
         .zip(input(text))
         .ok_or(io::ErrorKind::InvalidInput.into())
-        .and_then(|(path, text)| export(Path::new(path), text));
+        .and_then(|(path, text)| export(Path::new(path), text, replace == 1));
     match result {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => output(error.to_string()),

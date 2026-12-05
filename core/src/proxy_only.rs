@@ -38,6 +38,11 @@ pub const PORT_BUSY: &str = "本机 DNS 端口 53 暂不可用，只开代理没
 pub const REDIRECT_FAILED: &str = "代理转发没能接通，走代理的网站暂时打不开（不会改走直连）";
 pub const DNS_FAILED: &str = "没能让系统经过本机的 DNS 转发，走代理的网站暂时可能直连；已停止只开代理";
 
+/// Retry a busy DNS socket while standalone mode is still wanted.
+pub fn startup_retry_ms(reason: &str) -> u32 {
+    if reason == PORT_BUSY { 2_000 } else { 0 }
+}
+
 /// Whether the proxy-only session should run now. Only when the user wants
 /// proxies and nothing else owns them: the own connection's split runs them
 /// itself, and while Cisco's own client is connected its filter decides
@@ -332,6 +337,13 @@ pub fn remove_leftover() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_busy_dns_socket_retries_proxy_startup() {
+        assert_eq!(super::startup_retry_ms(super::PORT_BUSY), 2_000);
+        assert_eq!(super::startup_retry_ms(super::DNS_FAILED), 0);
+        assert_eq!(super::startup_retry_ms(super::REDIRECT_FAILED), 0);
+    }
+
     use super::*;
     use std::net::UdpSocket;
     use std::time::Duration;

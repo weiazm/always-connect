@@ -115,6 +115,8 @@ try:
     assert contender.returncode == 3 and sock.stat().st_ino == inode
     assert ctl("status")["connection"]["state"] == "disconnected"
     assert ctl("version")["result"]["version"] == "0.0.1"
+    assert ctl("split", "status")["result"] == {"include_direct_rules": True}
+    assert json.loads(invoke("split", "status")) == {}
     actions = ctl("actions")["result"]["actions"]
     action_ids = {action["id"] for action in actions}
     assert {"watch", "run"} <= action_ids
@@ -174,7 +176,19 @@ try:
     symlink = root / "existing-link"
     symlink.symlink_to(exported)
     assert ctl("diag", "export", str(symlink), want=1)["error"]["code"] == "failed"
+    assert symlink.is_symlink()
     assert exported.stat().st_size == 256 * 1024
+    diagnostic = root / '诊断 "报告".txt'
+    diagnostic.write_text("old report")
+    diagnostic.chmod(0o644)
+    original = root / "linked-original.txt"
+    os.link(diagnostic, original)
+    assert ctl("diag", "export", diagnostic.name)["result"]["path"] == diagnostic.name
+    assert diagnostic.read_text() == "x" * (256 * 1024)
+    assert stat.S_IMODE(diagnostic.stat().st_mode) == 0o600
+    assert original.read_text() == "old report"
+    assert ctl("diag", "export", str(root), want=1)["error"]["code"] == "failed"
+    assert not list(root.glob(".alwaysconnect-export.*"))
 
     snapshot = root / "snapshot with spaces.json"
     reply = ctl("config", "export", "--snapshot", snapshot.name)

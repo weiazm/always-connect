@@ -73,6 +73,10 @@ final class ProxyOnlySession {
         ac_proxy_only_should_run(wanted, engineActive, ciscoActive)
     }
 
+    static func startupRetryMs(for reason: String) -> UInt32 {
+        ac_proxy_only_startup_retry_ms(reason)
+    }
+
     static func removeLeftover() { ac_proxy_only_remove_leftover() }
 }
 
@@ -88,6 +92,8 @@ private func ac_proxy_only_start_with_egress_c32(_ rules: UnsafePointer<CChar>, 
 private func ac_proxy_only_start_with_egress(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer? { ac_proxy_only_start_with_egress_c32(rules, network, egress, support, boot, noRoutes ? 1 : 0, error) }
 @_silgen_name("ac_proxy_only_update_rules")
 private func ac_proxy_only_update_rules(_ handle: OpaquePointer, _ rules: UnsafePointer<CChar>)
+@_silgen_name("ac_proxy_only_startup_retry_ms")
+private func ac_proxy_only_startup_retry_ms(_ reason: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_proxy_only_update_egress")
 private func ac_proxy_only_update_egress(_ handle: OpaquePointer, _ json: UnsafePointer<CChar>?)
 @_silgen_name("ac_proxy_only_update_network")

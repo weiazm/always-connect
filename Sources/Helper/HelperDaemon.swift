@@ -279,6 +279,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
     private var proxyOnlyNetwork: PhysicalNetworkChanges?
     private var proxyOnlyOrphan: DispatchWorkItem?
+    private var proxyOnlyRetry: DispatchWorkItem?
     /// Bounded in-memory table of async Hysteria2 pre-save probes (§七十).
     private var nextProbeTicket: UInt64 = 1
     private var proxyProbes: [UInt64: (done: Bool, json: String, at: Date)] = [:]
@@ -369,6 +370,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// (crash, force quit): start the gate's grace clock and try to
     /// bring the App back (DESIGN.md §25.2).
     func ownerGone() {
+        if proxyOnlyRetry != nil {
+            proxyOnlyWanted = false
+            cancelProxyOnlyRetry()
+        }
         // After the user's own release (a quit, a disconnect) the App
         // leaving is expected: no relaunch, even if a late engine event
         // briefly re-created a hold (it is released by the engine's own
@@ -419,6 +424,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive, ciscoActive: ciscoActive)
         if run, proxyOnly == nil {
             guard !CLIOrchestrator.localNetworkHeld() else {
+                cancelProxyOnlyRetry()
                 proxyOnlyState = .failed("本地网络恢复未确认，可点「恢复网络」")
                 return
             }
@@ -426,10 +432,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                                                           egressJSON: egress.isActive && !egressJSON.isEmpty ? egressJSON : nil)
             guard let session else {
                 let reason = error ?? "只开代理没能启动"
+                let previousReason: String?
+                if case .failed(let previous) = proxyOnlyState { previousReason = previous }
+                else { previousReason = nil }
+                if previousReason != reason { Self.log("proxy only: " + reason) }
                 proxyOnlyState = .failed(reason)
-                Self.log("proxy only: " + reason)
+                scheduleProxyOnlyRetry(for: reason)
                 return
             }
+            cancelProxyOnlyRetry()
             proxyOnlyState = .running(session)
             if proxyOnlyNetwork == nil {
                 proxyOnlyNetwork = PhysicalNetworkChanges { [weak self] in
@@ -442,8 +453,27 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
+    private func scheduleProxyOnlyRetry(for reason: String) {
+        let delay = ProxyOnlySession.startupRetryMs(for: reason)
+        guard delay > 0 else { cancelProxyOnlyRetry(); return }
+        guard proxyOnlyRetry == nil else { return }
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.proxyOnlyRetry = nil
+            self.reconcileProxyOnly()
+        }
+        proxyOnlyRetry = retry
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: retry)
+    }
+
+    private func cancelProxyOnlyRetry() {
+        proxyOnlyRetry?.cancel()
+        proxyOnlyRetry = nil
+    }
+
     /// On `queue`.
     private func stopProxyOnly(handover: Bool = false) {
+        cancelProxyOnlyRetry()
         let session = proxyOnly
         proxyOnlyState = .inactive
         proxyOnlyNetwork?.cancel()

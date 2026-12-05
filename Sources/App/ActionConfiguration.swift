@@ -3,6 +3,22 @@ import Darwin
 import ServiceManagement
 
 extension ActionDispatcher {
+    /// Writable CLI keys advertised by the JSON config inventory.
+    static let configKeys = [
+        "cisco.group", "cisco.selected", "cisco.server",
+        "egress.rule",
+        "general.approval_card", "general.auto_connect_on_launch", "general.auto_lan", "general.drop_protection",
+        "general.site_lists_auto_update",
+        "local.connection_mode", "local.direct_paused", "local.egress_enabled", "local.egress_half_life",
+        "local.egress_prefetch", "local.egress_steer", "local.global_hotkey_enabled", "local.hotkey",
+        "local.login_item", "local.notification_aggregation", "local.on_demand", "local.on_demand_enabled",
+        "local.on_demand_rules", "local.proxies_paused", "local.proxy_enabled", "local.proxy_order",
+        "local.split_direct", "local.split_proxy",
+        "proxy.dns", "proxy.exceptions", "proxy.rules",
+        "split.direct.exceptions", "split.direct.group", "split.direct.rules",
+        "tunnel_dns", "tunnel_dns.dns", "tunnel_dns.rules",
+    ]
+
     static func setConfig(_ key: String, value: String, source: Source, finish: @escaping (Reply) -> Void) {
         var profile = ProfileStore.loadProfile()
         var settings = ProfileStore.loadAppSettings()
@@ -59,13 +75,15 @@ extension ActionDispatcher {
                 return
             }
         case "local.hotkey":
-            guard let hotkey = decode(Hotkey.self, value),
-                  hotkey.modifiers != 0,
-                  hotkey.modifiers & ~NSEvent.ModifierFlags.deviceIndependentFlagsMask.rawValue == 0
-            else { finish(invalid); return }
-            settings.hotkeyKeyCode = hotkey.code
-            settings.hotkeyModifiers = hotkey.modifiers
-            settings.hotkeyCharacters = hotkey.characters
+            let hotkey = decode(Hotkey.self, value)
+            if value != "null" {
+                guard let hotkey, hotkey.modifiers != 0,
+                      hotkey.modifiers & ~NSEvent.ModifierFlags.deviceIndependentFlagsMask.rawValue == 0
+                else { finish(invalid); return }
+            }
+            settings.hotkeyKeyCode = hotkey?.code
+            settings.hotkeyModifiers = hotkey?.modifiers
+            settings.hotkeyCharacters = hotkey?.characters
         case "local.on_demand_enabled":
             guard let on else { finish(invalid); return }
             settings.onDemandEnabled = on
@@ -233,6 +251,15 @@ extension ActionDispatcher {
         let value: Value
     }
 
+    private struct ProxyEnabledByID: Decodable {
+        let id: UUID
+        let value: Bool
+    }
+
+    private struct ProxyOrder: Decodable {
+        let ids: [UUID]
+    }
+
     private struct ShareEgressRule: Decodable {
         let name: String
         let rules: [String]
@@ -249,6 +276,10 @@ extension ActionDispatcher {
             let matches = routes.indices.filter { routes[$0].name == name }
             return matches.count == 1 ? matches.first : nil
         }
+        func indexByID(_ id: UUID) -> Int? {
+            let matches = routes.indices.filter { routes[$0].id == id }
+            return matches.count == 1 ? matches.first : nil
+        }
         switch key {
         case "proxy.rules", "proxy.exceptions":
             guard let edit = decode(ProxyEdit<[String]>.self, value), let i = index(edit.name),
@@ -260,14 +291,29 @@ extension ActionDispatcher {
                   validRouteDNS(edit.value) else { return false }
             routes[i].dns = edit.value
         case "local.proxy_enabled":
-            guard let edit = decode(ProxyEdit<Bool>.self, value), let i = index(edit.name),
-                  !edit.value || (ProxyRoute.validHost(routes[i].host) && !routes[i].sites.isEmpty) else { return false }
-            routes[i].enabled = edit.value
+            let edit: (index: Int?, enabled: Bool)
+            if let named = decode(ProxyEdit<Bool>.self, value) {
+                edit = (index(named.name), named.value)
+            } else if let byID = decode(ProxyEnabledByID.self, value) {
+                edit = (indexByID(byID.id), byID.value)
+            } else {
+                return false
+            }
+            guard let i = edit.index,
+                  !edit.enabled || (ProxyRoute.validHost(routes[i].host) && !routes[i].sites.isEmpty) else { return false }
+            routes[i].enabled = edit.enabled
         case "local.proxy_order":
-            guard let names = decode([String].self, value), names.count == routes.count,
-                  Set(names).count == names.count else { return false }
-            let order = names.compactMap(index)
-            guard order.count == names.count else { return false }
+            let indices: [Int?]
+            if let order = decode(ProxyOrder.self, value) {
+                indices = order.ids.map(indexByID)
+            } else if let names = decode([String].self, value) {
+                indices = names.map(index)
+            } else {
+                return false
+            }
+            let order = indices.compactMap { $0 }
+            guard indices.count == routes.count, order.count == indices.count,
+                  Set(order).count == order.count else { return false }
             routes = order.map { routes[$0] }
         default: return false
         }
@@ -467,8 +513,13 @@ extension ActionDispatcher {
             return
         }
         guard let data = ActionConfigFile.read(path, privateOnly: false),
-              let text = String(data: data, encoding: .utf8), let preview = ConfigShare.preview(text), preview.ok else {
+              let text = String(data: data, encoding: .utf8),
+              let preview = ConfigShare.preview(text, rejectUnknownFields: true) else {
             finish(.failure("failed", "读不到有效的分享配置。"))
+            return
+        }
+        guard preview.ok else {
+            finish(.failure("failed", preview.error ?? "读不到有效的分享配置。"))
             return
         }
         guard !preview.contains_secrets else {
@@ -493,7 +544,9 @@ extension ActionDispatcher {
 
     static func exportSnapshot(path: String) -> Reply {
         let snapshot = ActionSnapshot()
-        guard let data = try? JSONEncoder().encode(snapshot), ActionConfigFile.create(path, data: data) else {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let data = try? encoder.encode(snapshot), ActionConfigFile.create(path, data: data) else {
             return .failure("failed", "无法创建本机快照，请用不存在的文件路径。")
         }
         return .success(["path": path])
@@ -566,6 +619,14 @@ extension ActionDispatcher {
         }
         if beforeMode != nextMode {
             client.setSplit(on: nextMode) { ok in
+                if ok {
+                    var restored = ProfileStore.loadAppSettings()
+                    let savedMode = snapshot.settings.connectionMode
+                    if restored.connectionMode != savedMode {
+                        restored.connectionMode = savedMode
+                        ProfileStore.saveAppSettings(restored)
+                    }
+                }
                 complete(ok ? .success() : .failure("failed", "无法恢复连接方式。"))
             }
             return
@@ -578,7 +639,9 @@ extension ActionDispatcher {
             }
         }
         if writeEgressNow { complete(.success()); return }
-        saveEgress(afterEgress, previous: beforeEgress, finish: complete)
+        client.restoreEgress(next.egressProtection, replacing: beforeEgress) { ok in
+            complete(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+        }
     }
 }
 

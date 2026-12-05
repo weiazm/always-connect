@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreFoundation
+import OSLog
 
 /// One entry for explicit writes. The settings child forwards through its
 /// inherited socket; only the menu-bar process applies network changes.
@@ -12,6 +13,7 @@ enum ActionDispatcher {
     typealias Reply = ControlResult
 
     static let preferencesChanged = PassthroughSubject<Void, Never>()
+    private static let auditLog = Logger(subsystem: "com.alwaysconnect.app", category: "actions")
 
     static func notifyPreferencesChanged() {
         // Flush the writer's app-group preferences before telling the child
@@ -54,7 +56,7 @@ enum ActionDispatcher {
             // Logs contain only known action identifiers and stable codes.
             // Arguments, file paths, server names and error text stay out.
             if reply.code != "unknown_action" {
-                NSLog("AlwaysConnect: action=%@ source=%@ result=%@", id, source.rawValue, reply.code ?? "ok")
+                auditLog.notice("AlwaysConnect: action=\(id, privacy: .public) source=\(source.rawValue, privacy: .public) result=\(reply.code ?? "ok", privacy: .public)")
             }
             if reply.ok {
                 DispatchQueue.main.async { ControlServer.noteChange(source.rawValue) }

@@ -34,8 +34,8 @@ enum ControlWire {
         action == "config.export" && args["snapshot"] as? Bool == true
     }
 
-    static func writeExport(_ path: String, text: String) -> String? {
-        owned(ac_control_export_file(path, text))
+    static func writeExport(_ path: String, text: String, replace: Bool = false) -> String? {
+        owned(ac_control_export_file(path, text, replace ? 1 : 0))
     }
 
     static func owned(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
@@ -88,7 +88,7 @@ struct ControlLines {
 
 enum ControlClient {
     static func run(_ arguments: [String], socket: String = ControlWire.path) -> Int32 {
-        // --json is a global formatting option and never reaches the request.
+        // --json formats all replies and requests saved rules from split status.
         // The -- separator preserves a literal positional argument named --json.
         let separator = arguments.firstIndex(of: "--") ?? arguments.endIndex
         let options = arguments[..<separator]
@@ -127,8 +127,9 @@ enum ControlClient {
             // The App may have a different working directory. Preserve
             // path components because walking a symlink and ".." is meaningful.
             args["path"] = FileManager.default.currentDirectoryPath + "/" + path
-            request["args"] = args
         }
+        if action == "split.status", jsonMode { args["include_direct_rules"] = true }
+        request["args"] = args
         guard let wire = ControlWire.text(request), wire.utf8.count <= ControlWire.maxMessage else {
             return fail("usage", "请求超过 1 MiB", 2, jsonMode)
         }
@@ -237,7 +238,7 @@ enum ControlClient {
                 guard let text = result["text"] as? String else {
                     return fail("failed", "没有收到导出内容", 1, jsonMode)
                 }
-                if let error = ControlWire.writeExport(path, text: text) {
+                if let error = ControlWire.writeExport(path, text: text, replace: action == "diag.export") {
                     return fail("failed", "写入导出文件失败：\(error)", 1, jsonMode)
                 }
             }
@@ -275,6 +276,7 @@ private func ac_control_max_message() -> UInt32
 @_silgen_name("ac_control_connect")
 private func ac_control_connect(_ path: UnsafePointer<CChar>) -> Int32
 @_silgen_name("ac_control_export_file")
-private func ac_control_export_file(_ path: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+private func ac_control_export_file(_ path: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>,
+                                    _ replace: UInt32) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_string_free")
 private func control_string_free(_ pointer: UnsafeMutablePointer<CChar>?)
