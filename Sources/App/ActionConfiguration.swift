@@ -631,7 +631,9 @@ extension ActionDispatcher {
             }
         }
         if writeEgressNow { complete(.success()); return }
-        saveEgress(afterEgress, previous: beforeEgress, finish: complete)
+        client.restoreEgress(next.egressProtection, replacing: beforeEgress) { ok in
+            complete(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+        }
     }
 }
 

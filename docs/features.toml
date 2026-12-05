@@ -380,7 +380,7 @@ diagnostics_bundle = "none: 诊断包描述导出当时的运行状态，不记�
 share = "file / general / cisco / split.direct / proxy / egress.rule / tunnel_dns"
 uninstall = "随设置清理导入的数据，手动导出的文件由使用者管理"
 cli = ["config.export", "config.get", "config.import", "config.set"]
-tests = ["scripts/config-share-test.sh"]
+tests = ["scripts/config-share-test.sh", "scripts/vm-tests/cases_cli.rb"]
 mac_proof = "L36"
 
 [[feature]]

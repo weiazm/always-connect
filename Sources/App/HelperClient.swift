@@ -2664,6 +2664,19 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             }
             return
         }
+        applyEgress(config, replacing: previous, completion: completion)
+    }
+
+    /// A rollback snapshot can predate the first exit-protection rule.
+    func restoreEgress(_ desired: EgressProtection?, replacing previous: EgressProtection,
+                       completion: @escaping (Bool) -> Void) {
+        guard !AppRole.isSettings else { completion(false); return }
+        applyEgress(desired, replacing: previous, completion: completion)
+    }
+
+    private func applyEgress(_ desired: EgressProtection?, replacing previous: EgressProtection?,
+                             completion: @escaping (Bool) -> Void) {
+        let config = desired ?? EgressProtection()
         let settings = ProfileStore.loadAppSettings()
         let stored = settings.egressProtection ?? EgressProtection()
         let allowed = !config.enabled || (settings.isDropProtectionOn && (!usesCisco || state == .disconnected))
@@ -2679,7 +2692,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                     completion(false)
                     return
                 }
-                latest.egressProtection = config
+                latest.egressProtection = desired
                 ProfileStore.saveAppSettings(latest, updatingEgress: true)
                 if self.state == .disconnected { self.syncProxyOnly() }
                 self.updateEgressMonitoring()
