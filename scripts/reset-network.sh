@@ -97,7 +97,7 @@ direct_route_owner() {
           else {
             marked=(index($3,"U") && index($3,"S") && index($3,"1") && index($3,"2") && $3 !~ /[GBD]/ && $4==interface)
             if(mode=="reject") same=marked && index($3,"R")
-            else if(mode=="tun") same=marked && !index($3,"R") && ($2=="link#"gateway || $2=="198.19.255.249")
+            else if(mode=="tun") same=marked && !index($3,"R") && ($2=="link#"gateway || $2==interface || $2=="198.19.255.249" || $2=="198.19.255.250")
           }
         }
       }

@@ -209,7 +209,12 @@ impl Owned {
             Target::Tunnel { name, index } => {
                 row.interface == name
                     && !row.flags.contains('R')
-                    && (row.gateway == format!("link#{index}") || row.gateway.parse() == Ok(LOCAL))
+                    && (row.gateway == format!("link#{index}")
+                        || row.gateway == name
+                        || row
+                            .gateway
+                            .parse()
+                            .is_ok_and(|gateway: Ipv4Addr| gateway == LOCAL || gateway == PEER))
             }
         }
     }
@@ -282,7 +287,9 @@ fn reconcile(
                 {
                     writes.push((record, "change"))
                 }
-                Some(_) => return Err(invalid()),
+                Some(_) => {
+                    return Err(io::Error::other("proxy route conflicts with another owner"))
+                }
                 None => writes.push((record, "add")),
             }
         }
@@ -302,7 +309,11 @@ fn reconcile(
                 .flatten()
                 .is_some_and(|route| record.matches(route))
             {
-                return Err(invalid());
+                return Err(io::Error::other(if park {
+                    "proxy reject route was not confirmed"
+                } else {
+                    "proxy interface route was not confirmed"
+                }));
             }
         }
     }
@@ -361,7 +372,9 @@ pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::R
         address: LOCAL,
     };
     if kernel.identities(&tunnel) != super::Identity::Matches {
-        return Err(invalid());
+        return Err(io::Error::other(
+            "proxy interface identity was not confirmed",
+        ));
     }
     let wanted = plan
         .0
@@ -545,7 +558,23 @@ mod tests {
         let tun = crate::tun::darwin::open().unwrap();
         tun.configure_ipv4(LOCAL, PEER, 1500).unwrap();
         let plan = plan(&["203.0.113.0/24", "192.0.2.2/32"], &[], &[], &[]);
-        sync(&journal, "ci", tun.name(), &plan).unwrap();
+        if let Err(error) = sync(&journal, "ci", tun.name(), &plan) {
+            let relevant = System
+                .table()
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("203.0.113")
+                        || line.starts_with("192.0.2.2")
+                        || line.starts_with("198.19")
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            panic!(
+                "{error}. Expected: {:?}. Kernel: {relevant:?}",
+                std::fs::read_to_string(&journal)
+            );
+        }
         let initial = System.table().unwrap();
         let table = Table::parse(&initial).unwrap();
         let destination = "203.0.113.8".parse().unwrap();
