@@ -1,6 +1,5 @@
 # Guest-only. guest.rb runs these cases inside the bounded alwaysconnect run.
 
-VM_TUN_PROXY_ADDRESS = '198.19.255.249'.freeze
 VM_TUN_RESERVED = IPAddr.new('198.19.255.248/29')
 VM_TUN_UDP_PORT = 8443
 
@@ -18,13 +17,9 @@ def vm_tun_data_path(scratch)
     observed[:synthetic_address] = address.to_s
     check(!VM_TUN_RESERVED.include?(address), 'System DNS returned a reserved proxy interface address')
 
-    route = command('/sbin/route', '-n', 'get', address.to_s)
-    interface = route[/^\s*interface:\s+(\S+)/, 1]
+    interface = vm_proxy_route_tun(address)
     observed[:route_interface] = interface
-    check(interface&.match?(/\Autun\d+\z/), 'The synthetic address is not routed through utun')
-    ipv4_addresses = command('/sbin/ifconfig', interface).scan(/^\s*inet[ \t]+(\S+)/).flatten
-    check(ipv4_addresses.include?(VM_TUN_PROXY_ADDRESS), 'The route uses a utun other than the proxy interface')
-    observed[:proxy_interface_address] = VM_TUN_PROXY_ADDRESS
+    check(interface, 'The synthetic address is not routed through the product proxy utun')
 
     yield address.to_s, observed
   end

@@ -49,7 +49,7 @@ DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02")
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
@@ -1809,6 +1809,9 @@ def run_group(group, rows):
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
+    isolated = ISOLATED_CASES | {
+        row["id"] for row in rows if group == "utun" and row["isolation"] == "fresh-clone"
+    }
     deferred = []
 
     def on_clone(guest, output, selected):
@@ -1830,6 +1833,15 @@ def run_group(group, rows):
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
                     cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in selected))
+            elif group == "utun":
+                needed = {name for row in rows if row["id"] in selected for name in row["requires"]}
+                if "fault_worker" in needed:
+                    provision_fault_worker(guest)
+                cleanup.enter_context(test_dns(guest, product_probe="product_probe" in needed))
+                if "tls_cert" in needed:
+                    trust_fixture_certificate(guest)
+                if "hysteria_vault" in needed:
+                    cleanup.enter_context(hysteria_vault(guest))
             elif selected == ["GEO-01"]:
                 # Keep its guarded preflight and final HTTPS check on the
                 # same certificate-verified address through the guest DNS peer.
@@ -1861,7 +1873,7 @@ def run_group(group, rows):
     for _ in range(2 if group == "smoke" else 2 * len(pending)):
         if not pending:
             break
-        boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in ISOLATED_CASES), len(pending)))
+        boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in isolated), len(pending)))
         selected, queued = pending[:boundary], pending[boundary:]
         try:
             clone_test(lambda guest, output: on_clone(guest, output, selected))

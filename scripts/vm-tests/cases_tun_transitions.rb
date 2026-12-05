@@ -1,7 +1,20 @@
 # Signed guest acceptance for the active proxy utun.
 
+def vm_tun_pool_routes
+  command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map do |line|
+    fields = line.split
+    destination = fields.first.to_s
+    next unless destination.match?(/\A198\.19\.\d{1,3}(?:\.\d{1,3})?(?:\/\d{1,2})?\z/)
+
+    address, prefix = destination.split('/', 2)
+    address += '.0' if address.count('.') == 2
+    fields.take(4) if (prefix.nil? || prefix.to_i >= 17) && SYNTHETIC.include?(IPAddr.new(address))
+  end.compact.sort
+end
+
 def case_tun_06(scratch)
   control_host = 'vm-egress-other.example'
+  original_routes = vm_tun_pool_routes
   vm_case_proxy_fixture(scratch, sites: [PROXY_RULE, "full:#{control_host}"]) do |fixture|
     vm_proxy_settings(scratch) do |settings|
       settings.fetch('proxyRoutes') << { id: SecureRandom.uuid, name: 'VM alternate HTTP', kind: 'http',
@@ -40,7 +53,7 @@ def case_tun_06(scratch)
 
     vm_proxy_off
     wait_until(10, 'The proxy utun or synthetic route survived proxy shutdown') do
-      !vm_proxy_tun_present? && !vm_proxy_route_tun(cached) && !vm_proxy_route_tun(control_ip)
+      !vm_proxy_tun_present? && vm_tun_pool_routes == original_routes
     end
     { interface: interface, cached: cached.to_s, resolved: resolved.to_s, changed_socket_closed_ms: closed_ms,
       unchanged_socket_replied: true, new_transport: transports.first, proxy_interface_removed: true }
@@ -83,4 +96,12 @@ def case_tun_07(scratch)
     finish.call
   end
   evidence.merge(run: run)
+end
+
+def case_tun_08(scratch)
+  vm_hysteria_transport(scratch) do |address|
+    interface = vm_proxy_route_tun(address)
+    check(interface, 'The Hysteria2 synthetic target did not use the product proxy utun')
+    { proxy_interface: interface }
+  end
 end

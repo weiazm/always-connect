@@ -369,12 +369,13 @@ def case_hy_06(scratch)
   end
 end
 
-def case_hy_01(scratch)
+def vm_hysteria_transport(scratch)
   UDPSocket.open do |origin|
     origin.bind('127.0.0.1', 0)
     udp_port = origin.addr[1]
     File.write(File.join(scratch, 'hysteria-udp-origin-port'), udp_port.to_s)
     vm_with_hysteria_fixture(scratch, udp_port: udp_port) do |fixture, address|
+      path = block_given? ? yield(address) : {}
       https_exit = vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: fixture.fetch('tls'))
       reply = UDPSocket.open do |udp|
         probe = "fixture-datagram-#{SecureRandom.hex(8)}"
@@ -392,10 +393,14 @@ def case_hy_01(scratch)
         udp.recv(128)
       end
       check(reply == PROXY_ORIGIN, 'UDP through Hysteria2 returned the wrong fixture response')
-      { synthetic_address: address.to_s, https_exit: https_exit, https_body: PROXY_ORIGIN,
-        origin_udp_datagrams: 1, udp_reply: reply }
+      path.merge(synthetic_address: address.to_s, https_exit: https_exit, https_body: PROXY_ORIGIN,
+                 origin_udp_datagrams: 1, udp_reply: reply)
     end
   end
+end
+
+def case_hy_01(scratch)
+  vm_hysteria_transport(scratch)
 end
 
 def vm_hysteria_synthetic_address

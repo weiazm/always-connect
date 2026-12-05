@@ -186,7 +186,8 @@ module VMFaults
 
     def tun_crash_route
       out, err, status = capture(ROUTE, '-n', 'get', '-inet', TUN_CRASH_TARGET, limit: 2)
-      if status == 1 && (out + err).match?(/not in table|no route to host|route has not been found|network is unreachable/i)
+      if [0, 1].include?(status) && out.strip.empty? &&
+         err.match?(/not in table|no route to host|route has not been found|network is unreachable/i)
         return { state: 'no-route' }
       end
 
