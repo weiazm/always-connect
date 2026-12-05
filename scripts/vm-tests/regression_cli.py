@@ -51,6 +51,7 @@ def validate(parser, args):
 
 def _selected_rows(data, args):
     rows = data["case"]
+    smoke = [row for row in rows if row["group"] == "smoke"]
     for requested, key in ((args.groups, "group"), (args.features, "feature")):
         if requested:
             unknown = set(requested) - {row[key] for row in rows}
@@ -67,8 +68,7 @@ def _selected_rows(data, args):
         return [row for row in rows if row["group"] == "smoke"]
     regular = [row for row in rows if args.tier != "p0" or row["priority"] == "P0"]
     if args.groups or args.features:
-        return [row for row in rows if row["group"] == "smoke"] + [
-            row for row in regular if row["group"] != "smoke"]
+        return smoke + [row for row in regular if row["group"] != "smoke"]
     return regular
 
 
