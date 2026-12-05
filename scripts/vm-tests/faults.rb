@@ -180,8 +180,9 @@ module VMFaults
         { skipped: skipped_interfaces, anchors: top_anchors, forwarding: forwarding,
           bridges: interfaces.grep(/\Abridge(?:[1-9]\d{2,})\z/).sort }
       when 'loopback-repairs'
-        lines = read('/usr/bin/tail', '-n', '400', '/Library/Logs/AlwaysConnect/helper.log')
-        { count: lines.lines.count { |line| line.include?('loopback filtering restored for proxied sites') } }
+        lines = read('/usr/bin/tail', '-n', '400', '/Library/Logs/AlwaysConnect/helper.log').lines
+        { count: lines.count { |line| line.include?('loopback filtering restored for proxied sites') },
+          connection_reroutes: lines.count { |line| line.include?('reroute:') && line.include?('连接状态改变') } }
       when 'fallback'
         fallback_state
       when 'proxy-runtime'
@@ -1257,6 +1258,7 @@ def case_imm_05(scratch)
   run = vm_fault_run(scratch) do |finish|
     repairs = -> { VMFaults.inspect_guest('loopback-repairs').fetch('count') }
     with_proxy_fixture(scratch) do
+      before_start = VMFaults.inspect_guest('loopback-repairs').fetch('connection_reroutes')
       cli('split', 'proxy', 'on')
       wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
       address = address_after_rule_change(PROXY_HOST, synthetic: true)
@@ -1264,6 +1266,11 @@ def case_imm_05(scratch)
       correct = ->(body, status) { status.success? && body.strip == PROXY_ORIGIN }
       body, _, status = request.call
       check(correct.call(body, status), 'The proxy had no working HTTPS baseline')
+      # A queued reroute from enabling the proxy can repair the injected
+      # fault before the first request. Let that reroute finish first.
+      wait_until(8, 'The proxy startup reroute did not finish before injection') do
+        VMFaults.inspect_guest('loopback-repairs').fetch('connection_reroutes') > before_start
+      end
 
       positive = VMFaults.with_fault('lo0-skip', seconds: 50) do |fault|
         initial_count = repairs.call
