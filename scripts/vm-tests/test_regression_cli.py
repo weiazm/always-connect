@@ -58,6 +58,19 @@ class RegressionCliTests(unittest.TestCase):
         self.assertEqual(compact["host_mock"], {"fail": 1})
         self.assertEqual(compact["gate_verdict"], "fail")
 
+    def test_delegated_integration_checks_do_not_block_guest_startup(self):
+        args = self.args()
+        args.skip_mock = False
+        results = {"MCK-01": {"status": "partial"}, "MCK-02": {"status": "deferred"}}
+        with (
+            patch.object(regression_cli, "_run_mock", return_value=results),
+            patch.object(regression_cli.batch, "launch", return_value=0) as launch,
+        ):
+            self.assertEqual(regression_cli._start(self.host, args, self.data), 0)
+            launch.assert_called_once()
+        compact = json.loads((self.work / "summary.json").read_text())
+        self.assertEqual(compact["host_mock"], {"partial": 1, "deferred": 1})
+
     def test_stop_rejects_a_reused_pid(self):
         marker = self.work / ".regression-supervisor.json"
         marker.write_text(json.dumps({"pid": 500, "started": "old"}))

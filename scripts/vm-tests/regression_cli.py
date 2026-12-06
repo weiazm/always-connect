@@ -177,7 +177,7 @@ def _start(host, args, data):
                              selected_ids=[row["id"] for row in selected], options=settings)
     if mode == "all" and not args.skip_mock:
         results = _run_mock(host, selected)
-        failed = any(row["status"] != "pass" for row in results.values())
+        failed = any(row["status"] not in ("pass", "partial", "deferred") for row in results.values())
         regression.record_host_mock(host.WORK, state, results, stop=failed)
         if failed:
             print("Host mock checks failed before guest startup. See regression-host-mock.log")
