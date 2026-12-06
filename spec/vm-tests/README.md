@@ -194,7 +194,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 
 | 注入名 | 注入 | 自检 | 撤销 |
 | --- | --- | --- | --- |
-| `link-down` | `ifconfig $IF down` | `ifconfig $IF` 的首行没有 `UP`；`route -n get default` 失败 | `ifconfig $IF up; ipconfig waitall`；30 秒内 `route -n get default` 成功 |
+| `link-down` | 逐一关闭来宾中原先启用的物理 `en` 接口，默认出口最后关闭 | 所有物理 `en` 接口均已关闭，IPv4 路由表中没有可用的物理默认路径 | 重新启用本次关闭的接口，在原出口重新发起 DHCP 并等待恢复，30 秒内确认原物理默认路由和地址恢复 |
 | `no-address` | `ipconfig set $IF NONE` | `ipconfig getifaddr $IF` 为空 | `ipconfig set $IF DHCP` |
 | `no-route` | `route -n delete default` | `route -n get default` 失败、`ipconfig getifaddr $IF` 有地址 | `ipconfig set $IF DHCP` |
 | `blackhole` | `route -n add -net 0.0.0.0/1 127.0.0.1 -blackhole; route -n add -net 128.0.0.0/1 127.0.0.1 -blackhole` | `curl --max-time 5 https://example.org/` 失败，`ping -c1 $GW` 成功 | `route -n delete -net 0.0.0.0/1; route -n delete -net 128.0.0.0/1` |

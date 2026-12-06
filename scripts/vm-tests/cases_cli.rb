@@ -736,18 +736,24 @@ public def case_cli_09(scratch)
     cli_case_with_preferences(settings) do
       cli_case_seed_servers
       baseline = cli_case_snapshot(scratch, 'before')
-      actions = { retry: %w[retry-login], mode: %w[mode set own], connect: %w[connect],
-                  switch: %w[server switch VPN-B] }
-      results = actions.transform_values { |args| cli_case_observe(*args, limit: 15) }
+      codes = %w[failed usage unavailable needs_human timeout]
+      retry_login = cli_case_failure('retry-login', limit: 15, codes: codes)
+      cli_case_snapshot_matches(baseline, cli_case_snapshot(scratch, 'after-retry'))
+
+      mode, mode_status, mode_seconds = cli_case_observe('mode', 'set', 'own', limit: 15)
+      check(mode_status.success? && mode.dig('result', 'accepted') == true &&
+            setting('local.connection_mode') == 'own', 'Offline mode change did not take effect')
+      with_own = cli_case_snapshot(scratch, 'after-mode')
+      connect = cli_case_failure('connect', limit: 15, codes: codes)
+      cli_case_snapshot_matches(with_own, cli_case_snapshot(scratch, 'after-connect'))
+
+      switch, switch_status, switch_seconds = cli_case_observe('server', 'switch', 'VPN-B', limit: 15)
+      check(switch_status.success? && switch.dig('result', 'accepted') == true &&
+            setting('cisco.selected') == 'VPN-B', 'Offline server selection did not take effect')
       check(online?, 'Public HTTPS failed after unattended actions')
       cli_case_direct
-      after = cli_case_snapshot(scratch, 'after')
-      codes = %w[usage unavailable needs_human timeout]
-      outcomes = results.to_h do |name, (reply, status, elapsed)|
-        [name, cli_case_assert_failure(reply, status, elapsed, name, codes: codes)]
-      end
-      cli_case_snapshot_matches(baseline, after)
-      { actions: outcomes, snapshot_unchanged: true, https_reachable: true }
+      { retry: retry_login, connect: connect, mode_switch_seconds: mode_seconds.round(3),
+        server_switch_seconds: switch_seconds.round(3), https_reachable: true }
     end
   end
 end
@@ -760,6 +766,9 @@ public def case_csc_01(scratch)
   cli_case_with_snapshot(scratch) do
     cli_case_seed_servers
     network = cli_case_network_state
+    configured = cli_case_result('connections').fetch('connections')
+    check(configured.size == 2 && configured.count { |entry| entry.fetch('selected') } == 1 &&
+          configured.none? { |entry| entry.fetch('cisco_entry') }, 'Unexpected configured server list')
     failed_connect = cli_case_failure('connect', '--server', 'VPN-A', limit: 15)
     check(cli_case_network_state == network, 'Direct network changed after connecting without Cisco')
 
@@ -773,7 +782,7 @@ public def case_csc_01(scratch)
     check(accepted['accepted'] == true, 'Disconnect request was not accepted')
     cli_case_direct
     connections = cli_case_result('connections').fetch('connections')
-    check(connections == [], 'connections returned a nonempty list after disconnect')
+    check(connections == configured, 'Disconnect changed the configured server list')
     { connect: failed_connect, unknown_server: missing, selected: setting('cisco.selected'),
       configured_connections: connections.size, https_reachable: true }
   end
@@ -782,20 +791,11 @@ end
 public def case_cimp_01(_scratch)
   cli_case_guest_without_cisco
   before = cli_case_result('connections').fetch('connections')
-  reply, status, elapsed = cli_case_observe('server', 'sync')
-  result = if status.success?
-             counts = reply.fetch('result')
-             check(reply['ok'] == true && %w[found added updated detached].all? { |key| counts[key] == 0 },
-                   'Cisco sync returned entries or changes without Cisco')
-             counts
-           else
-             cli_case_assert_failure(reply, status, elapsed, 'server sync')
-             reply.fetch('error')
-           end
+  counts = cli_case_result('server', 'sync')
+  check(%w[found added updated detached].all? { |key| counts.fetch(key) == 0 },
+        'Cisco sync returned entries or changes without Cisco')
   check(cli_case_result('connections').fetch('connections') == before, 'Cisco sync changed the connections list')
-  check(result['message'].to_s.match?(/(?=.*Cisco)(?=.*(?:未安装|找不到|没有|未找到|not installed|not found|absent))/i),
-        'Cisco sync did not explain why Cisco entries were unavailable')
-  { exit: status.exitstatus, connections_unchanged: true, fixture_cisco_absent: true }
+  { sync_counts: counts, connections_unchanged: true, fixture_cisco_absent: true }
 end
 
 public def case_apr_01(_scratch)
@@ -807,11 +807,12 @@ end
 
 public def case_slp_01(_scratch)
   check(cli_case_result('drops').fetch('drops') == [], 'Expected an empty drop history')
-  reply, status, elapsed = cli_case_observe('drops', 'delete', SecureRandom.uuid)
+  invalid = cli_case_failure('drops', 'delete', 'invalid-id', codes: ['usage'])
+  cli_case_result('drops', 'delete', SecureRandom.uuid)
+  check(cli_case_result('drops').fetch('drops') == [], 'Deleting an absent record changed the empty history')
   cli_case_result('drops', 'clear')
   check(cli_case_result('drops').fetch('drops') == [], 'Drop history was not empty after clearing it')
-  failure = cli_case_assert_failure(reply, status, elapsed, 'delete absent drop')
-  { records_before: 0, absent_delete: failure, clear_exit: 0, records_after: 0 }
+  { records_before: 0, invalid_id: invalid, absent_delete_exit: 0, clear_exit: 0, records_after: 0 }
 end
 
 public def case_tdns_01(scratch)

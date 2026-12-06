@@ -749,20 +749,44 @@ module VMFaults
     end
 
     def link_down
-      @checks << -> { physical_restored }
-      up = lambda do
-        execute('undo:interface-up', IFCONFIG, @interface, 'up')
+      active = -> { read(IFCONFIG, '-l', '-u').split.grep(/\Aen[0-9]+\z/) }
+      interfaces = active.call
+      verify(interfaces.include?(@interface), 'The original physical interface is no longer up')
+      @checks << lambda do
+        restore_dhcp
         execute('undo:ipconfig-waitall', IPCONFIG, 'waitall', limit: 30)
+        restored = physical_restored
+        verify((interfaces - active.call).empty?, 'A previously active physical interface stayed down')
+        restored.merge(physical_interfaces_restored: interfaces.size)
       end
-      change('interface-down', up, IFCONFIG, @interface, 'down')
+      # Drop alternate paths before the original default interface. Each
+      # undo is registered before mutation, including on partial failures.
+      interfaces.sort_by { |interface| interface == @interface ? 1 : 0 }.each do |interface|
+        up = -> { execute('undo:interface-up', IFCONFIG, interface, 'up') }
+        change('interface-down', up, IFCONFIG, interface, 'down')
+      end
       @observe = lambda do
         observed = {}
-        VMFaults.poll(3, 'Interface remained up or the default route remained present') do
+        VMFaults.poll(3, 'Could not verify the physical path was down') do
           up = interface_up?
-          route = default_route
-          observed = { interface_up: up, default_route_present: !route.empty?,
-                       default_route_on_test_interface: route.first == @interface }
-          !up && route.empty?
+          uplinks = active.call
+          # A route lookup can return success with no interface when the
+          # last uplink disappears. Inspect all IPv4 defaults in the table.
+          rows = read('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map(&:split)
+          verify(rows.any? { |row| row.first(4) == %w[Destination Gateway Flags Netif] },
+                 'Cannot read the guest IPv4 route table')
+          defaults = rows.select { |row| row.first == 'default' }.map do |_, _, flags, device|
+            verify(flags.to_s.match?(/\A[A-Za-z]+\z/) && device.to_s.match?(/\A\w+\z/),
+                   'Cannot identify a guest default route')
+            tunnel_or_local = device.match?(/\A(?:lo0|utun[0-9]+)\z/)
+            down_link = device.match?(/\Aen[0-9]+\z/) && !uplinks.include?(device)
+            usable = flags.include?('U') && !flags.match?(/[RB]/) && !tunnel_or_local && !down_link
+            { interface: device, flags: flags, usable_physical_path: usable }
+          end
+          physical_default = defaults.any? { |route| route[:usable_physical_path] }
+          observed = { interface_up: up, defaults: defaults, default_route_present: !defaults.empty?,
+                       physical_default_present: physical_default, physical_uplink_up: !uplinks.empty? }
+          !up && uplinks.empty? && !physical_default
         end
         observed
       rescue Error => error

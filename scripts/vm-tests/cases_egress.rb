@@ -203,8 +203,18 @@ def vm_egress_udp_visit(address, expect_reply:)
     ready = IO.select([client], nil, nil, expect_reply ? 5 : 3)
     if expect_reply
       check(ready && client.recv(256) == token, 'The UDP/443 fixture did not echo the control datagram')
+      'echo'
     else
-      check(!ready, 'The protected UDP/443 probe received a response')
+      return 'timeout' unless ready
+
+      # utun returns ICMP port-unreachable. A connected UDP socket becomes
+      # readable for that error as well as for an actual datagram.
+      begin
+        client.recv(256)
+      rescue Errno::ECONNREFUSED
+        return 'port-unreachable'
+      end
+      raise 'The protected UDP/443 probe received a datagram'
     end
   end
 end
@@ -224,7 +234,7 @@ public def case_egr_08(scratch)
     tls = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY, trace_count: 1)
     path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY)
     protected_address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    vm_egress_udp_visit(protected_address, expect_reply: false)
+    protected_reply = vm_egress_udp_visit(protected_address, expect_reply: false)
     tcp_after_udp = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY)
     protected_count = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size - unprotected
     check(protected_count.zero?, 'The UDP/443 origin received a protected datagram')
@@ -236,6 +246,7 @@ public def case_egr_08(scratch)
     final = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size
     check(final == unprotected + 1, 'The UDP/443 origin did not count exactly one recovery control')
     { origin: "#{ADDRESS}:443", control_before: unprotected - baseline, protected_udp_packets: protected_count,
+      protected_udp_reply: protected_reply,
       protected_tcp: tls, tcp_after_udp: tcp_after_udp, path: path, control_after: final - unprotected }
   end
 end
@@ -491,7 +502,7 @@ public def case_egr_21(scratch)
       sleep [started + 1 - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max
       fault = VMFaults.with_fault('link-down', seconds: 10) do |lease|
         applied = lease.applied
-        check(applied.fetch('interface_up') == false && applied.fetch('default_route_present') == false,
+        check(applied.values_at('interface_up', 'physical_default_present') == [false, false],
               'The ten-second link-down was not observed')
         check(first.join(7), 'The protected request was still open while the interface was down')
         body, _, status = first.value
@@ -507,14 +518,25 @@ public def case_egr_21(scratch)
       # The interruption targets the first delayed probe. After link recovery,
       # keep the same origin and country and provide a timely verification reply.
       File.unlink(delay_file)
-      wait_until(20, 'Only-proxy mode did not recover') { proxy_running? && online? }
-      reopened = address_after_rule_change(PROXY_HOST, synthetic: true)
-      before_recheck = smoke_origin_events(scratch, 'trace').size
-      https_exit = smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{reopened}")
-      trace_requests = vm_egress_expect_trace(scratch, before_recheck, SMOKE_TRACE_COUNTRY)
+      recovery = {}
+      begin
+        wait_until(20, 'Only-proxy mode did not recover') do
+          recovery[:proxy_running] = proxy_running?
+        end
+        reopened = address_after_rule_change(PROXY_HOST, synthetic: true)
+        before_recheck = smoke_origin_events(scratch, 'trace').size
+        https_exit = smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{reopened}")
+        recovery[:fixture_https_exit] = https_exit
+        trace_requests = vm_egress_expect_trace(scratch, before_recheck, SMOKE_TRACE_COUNTRY)
+        recovered_path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY)
+        # The guarded runner checks public reachability after it restores
+        # settings. A public probe here is diagnostic alongside the fixture.
+        recovery[:public_https_exit] = https_probe.last.exitstatus
+      rescue RuntimeError => error
+        raise VMFaults::Error.new('fail', safe_error(error.message), { link_fault: fault, recovery: recovery })
+      end
       { link_fault: fault, blocked_business_requests: 0, recovered_https_exit: https_exit,
-        recovered_trace_requests: trace_requests,
-        recovered_path: vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY) }
+        recovered_trace_requests: trace_requests, recovered_path: recovered_path, recovery: recovery }
     ensure
       first.join(9)
     end

@@ -583,8 +583,8 @@ steps = [
   "未连接、没有保存凭据时依次运行 retry-login、mode set own、connect、server switch VPN-B，每条计时",
 ]
 expect = [
-  "每条在 15 秒内返回非 0，错误码属于 usage、unavailable、needs_human、timeout 之一",
-  "公网 HTTPS 仍可达，config export --snapshot 前后相同",
+  "每条在 15 秒内返回，retry-login 和 connect 给出结构化失败，前后设置快照相同",
+  "离线切换模式和服务器成功，读回选项，保持断开且公网 HTTPS 仍可达",
 ]
 refs = ["DESIGN §89.4"]
 
@@ -1799,7 +1799,7 @@ type = "fault"
 priority = "P0"
 method = "vm"
 group = "proxy"
-isolation = "relaunch"
+isolation = "fresh-clone"
 cuts_network = false
 requires = ["dns", "tls_cert", "console", "graphical", "guarded_run"]
 entry = "ruby:cases_proxy_auth:case_prx_07"
@@ -4868,7 +4868,7 @@ steps = [
 expect = [
   "connect 15 秒内返回非 0 并写明原因，网络不变",
   "选已有服务器成功并保存，选不存在的返回非 0",
-  "未连接时 disconnect 成功返回，connections 为空列表"
+  "未连接时 disconnect 成功返回，connections 仍保有相同服务器列表和选中项"
 ]
 refs = ["DESIGN §89.4"]
 
@@ -4923,7 +4923,7 @@ steps = [
   "server sync"
 ]
 expect = [
-  "返回非 0 或空结果并写明没有 Cisco，服务器列表不变"
+  "已发现、新增、更新和脱离导入的计数都为 0，服务器列表不变"
 ]
 refs = ["DESIGN §三十八"]
 
@@ -5013,10 +5013,10 @@ harness = "batch"
 title = "掉线记录为空时的命令"
 actions = ["drops", "drops.clear", "drops.delete"]
 steps = [
-  "drops --json；drops delete 不存在的 id；drops clear"
+  "drops --json；drops delete 无效的编号和不存在的 UUID；drops clear"
 ]
 expect = [
-  "列表为空；删除不存在的返回非 0；清空成功"
+  "列表为空，无效编号返回 usage，删除不存在的 UUID 和清空均成功，列表保持为空"
 ]
 refs = ["DESIGN §21.22"]
 

@@ -95,7 +95,7 @@ def case_hy_05(scratch)
     restored_at = VMFaults.with_fault('link-down', seconds: 10) do |lease|
       applied_at_ms = Time.now.to_f * 1000
       fault[:applied] = lease.applied
-      check(fault[:applied].values_at('interface_up', 'default_route_present') == [false, false],
+      check(fault[:applied].values_at('interface_up', 'physical_default_present') == [false, false],
             'The ten-second link-down was not observed')
       restored = lease.wait
       now = vm_proxy_now
