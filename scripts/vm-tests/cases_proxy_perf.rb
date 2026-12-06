@@ -8,12 +8,23 @@ def vm_proxy_perf_median(samples, key)
 end
 
 def vm_proxy_perf_samples(text, pid)
-  matcher = /^\s*#{pid}\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?\s+(\d+(?:\.\d+)?)%?\s+(\d+)\s*$/
-  rows = text.scan(matcher)
-  check(rows.size == 5, 'Expected one warm-up and four valid top samples for each process')
-  samples = rows.drop(1).map do |memory, unit, cpu, idle|
+  rows = text.lines.map(&:strip).select { |line| line.split.first == pid.to_s }
+  check(rows.size == 5, "Expected five top rows for PID #{pid}, found #{rows.size}")
+
+  counters = rows.map do |row|
+    idle = row.split.last
+    check(idle && idle.match?(/\A\d+\z/), "Missing idle-wakeup counter for PID #{pid}")
+    Integer(idle, 10)
+  end
+  matcher = /\A#{pid}[ \t]+(\d+(?:\.\d+)?)([BKMGT])[ \t]*[+-]?[ \t]+(\d+(?:\.\d+)?)%?[ \t]+\d+\z/
+  samples = rows.drop(1).each_with_index.map do |row, index|
+    match = row.match(matcher)
+    check(match, "Missing footprint or CPU in top sample #{index + 2} for PID #{pid}")
+    memory, unit, cpu = match.captures
+    wakeups = counters[index + 1] - counters[index]
+    check(wakeups >= 0, "Idle-wakeup counter reset for PID #{pid}")
     { footprint_bytes: (Float(memory) * VM_PROXY_PERF_UNITS.fetch(unit)).round,
-      cpu_percent: Float(cpu), idle_wakeups_per_second: Integer(idle, 10) }
+      cpu_percent: Float(cpu), idle_wakeups_per_second: wakeups }
   end
   { samples: samples, medians: samples.first.keys.to_h { |key| [key, vm_proxy_perf_median(samples, key)] } }
 end
@@ -22,7 +33,7 @@ def vm_proxy_perf_read
   pids = { app: vm_fault_app_pid, background_service: Integer(vm_dns_helper_pid) }
   args = pids.values.flat_map { |pid| ['-pid', pid.to_s] }
   text = Timeout.timeout(12) do
-    command('/usr/bin/top', '-l', '5', '-s', '1', *args, '-stats', 'pid,mem,cpu,idlew')
+    command('/usr/bin/top', '-c', 'n', '-l', '5', '-s', '1', *args, '-stats', 'pid,mem,cpu,idlew')
   end
   check(pids.values == [vm_fault_app_pid, Integer(vm_dns_helper_pid)], 'Process identity changed while sampling')
   pids.transform_values { |pid| vm_proxy_perf_samples(text, pid) }
