@@ -231,7 +231,8 @@ def run(host, unit, *, candidate, record_boot, checkpoint):
                 for row in queue:
                     case_id = row["id"]
                     item = report["cases"][case_id]
-                    blocked = f"Could not reuse the guest ({type(error).__name__})"
+                    reason = str(error) if isinstance(error, reuse_gate.ReuseGateError) else type(error).__name__
+                    blocked = f"Could not reuse the guest ({reason})"
                     if item["attempts"] and item["attempts"][0]["status"] == "fail":
                         item.update(status="fail", notes=f"Retry unavailable. {blocked}")
                     else:

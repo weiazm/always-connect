@@ -1707,6 +1707,10 @@ def prepare_idle_checkup(guest):
 
 def provision_fault_worker(guest):
     """Install the reviewed worker only in this disposable guest."""
+    if guest.prepared_candidate:
+        # The prepared clone's identity and worker digest were verified
+        # before it entered the case runner.
+        return
     directory = "/private/var/root/alwaysconnect-vm-tests"
     worker = f"{directory}/faults.rb"
     source = f"{guest.inputs}/scripts/vm-tests/faults.rb"
