@@ -123,9 +123,10 @@ impl<'a> Packet<'a> {
         ports[..2].copy_from_slice(&flow.source.port().to_be_bytes());
         ports[2..].copy_from_slice(&flow.destination.port().to_be_bytes());
 
-        let ip_sum = replace_words(!word(ip, 10) as u32, &ip[12..20], &addresses);
-        let tcp_sum = replace_words(!word(tcp, 16) as u32, &ip[12..20], &addresses);
-        let tcp_sum = replace_words(tcp_sum, &tcp[..4], &ports);
+        // IPv4 and the TCP pseudo-header use the same address words.
+        let address_delta = replace_words(0, &ip[12..20], &addresses);
+        let ip_sum = u32::from(!word(ip, 10)) + address_delta;
+        let tcp_sum = replace_words(u32::from(!word(tcp, 16)) + address_delta, &tcp[..4], &ports);
         ip[10..12].copy_from_slice(&checksum(ip_sum).to_be_bytes());
         tcp[16..18].copy_from_slice(&checksum(tcp_sum).to_be_bytes());
         ip[12..20].copy_from_slice(&addresses);
