@@ -25,7 +25,9 @@ import uuid
 sys.dont_write_bytecode = True
 
 import batch
-import regression
+import candidate_pool
+import regression_cli
+import regression_guest
 from console import Console, endpoint
 import lifecycle_cases
 import protection_cases
@@ -93,6 +95,7 @@ class Guest:
         self.console_log = console_log
         self.address = None
         self.dns_fixture = None
+        self.ssh_control = None
         candidate = (WORK / "current-candidate").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
             raise RuntimeError("Stage a valid guest candidate first")
@@ -101,6 +104,8 @@ class Guest:
         self.cli = f"{self.inputs}/scripts/alwaysconnect"
 
     def connect(self):
+        self.close_shared_ssh()
+
         def ready():
             try:
                 result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
@@ -129,10 +134,30 @@ class Guest:
             raise RuntimeError("The guest preflight did not return its test marker")
 
     def ssh_args(self, *args):
-        return ("/usr/bin/ssh", "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        control = ("-o", "ControlMaster=auto", "-o", "ControlPersist=10s", "-S", self.ssh_control) if self.ssh_control else ()
+        return ("/usr/bin/ssh", *control, "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", "-o",
                 f"UserKnownHostsFile={WORK / 'known-hosts'}", f"vmtest@{self.address}",
                 shlex.join(args))
+
+    @contextmanager
+    def reuse_ssh(self):
+        # The workspace can exceed the macOS Unix socket path limit. A
+        # privately owned short directory keeps each clone's master distinct.
+        with tempfile.TemporaryDirectory(prefix="ac-vm-ssh-", dir="/tmp") as directory:
+            self.ssh_control = str(Path(directory) / "control")
+            try:
+                yield
+            finally:
+                self.close_shared_ssh()
+                self.ssh_control = None
+
+    def close_shared_ssh(self):
+        if self.ssh_control and self.address and Path(self.ssh_control).exists():
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(("/usr/bin/ssh", "-S", self.ssh_control, "-O", "exit",
+                                f"vmtest@{self.address}"), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
 
     def call(self, *args, **kwargs):
         return command(*self.ssh_args(*args), **kwargs)
@@ -1477,20 +1502,22 @@ def case_diag_11(guest, output):
     return ui_test(guest, output, diagnostics_only=True)
 
 
-def clone_test(test):
+@contextmanager
+def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_boot=None):
+    batch.require_guard_parent()
     if not (WORK / "current-candidate").read_text().strip().startswith(source_sha() + "-"):
         raise RuntimeError("Stage a signed candidate from the current HEAD first")
-    name = f"alwaysconnect-test-{uuid.uuid4().hex[:10]}"
     run = WORK / "runs" / name
     output = run / "output"
     output.mkdir(parents=True)
     log = run / "console.log"
     info = {"sha": source_sha(), "started_at": datetime.now(timezone.utc).isoformat()}
     created = False
+    kept = False
     process = None
-    phase = "clone the baseline"
+    phase = "clone the source image"
     try:
-        tart("clone", BASE, name, timeout=120)
+        tart("clone", source, name, timeout=120)
         created = True
         phase = "read clone resources"
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
@@ -1498,22 +1525,31 @@ def clone_test(test):
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
         phase = "launch the clone"
         with log.open("w") as stream:
+            boot_started = time.monotonic()
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
                                         "--no-audio", "--no-clipboard", "--no-usb-accessories",
                                         f"--dir=input:{WORK / 'input'}:ro", f"--dir=output:{output}"],
                                        stdout=stream, stderr=subprocess.STDOUT,
                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
+        if record_boot is not None:
+            record_boot(name, None)
         guest = Guest(name, log)
         phase = "guest SSH and identity"
         guest.connect()
+        if record_boot is not None:
+            record_boot(name, time.monotonic() - boot_started)
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
         phase = "guest graphical login"
         guest.login()
         phase = "signed app and background service"
         try:
-            info["verified_app_version"] = install(guest)
+            if prepared is None:
+                info["verified_app_version"] = install(guest)
+            else:
+                info["verified_app_version"] = candidate_pool.verify_prepared_guest(sys.modules[__name__], guest, prepared)
             guest.installed_version = info["verified_app_version"]
+            guest.prepared_candidate = source if prepared is not None else None
         except (RuntimeError, OSError, subprocess.SubprocessError):
             with suppress(OSError, ValueError):
                 connection, secret = guest.console()
@@ -1521,10 +1557,15 @@ def clone_test(test):
                     (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
             raise
         phase = "group setup or cases"
-        test(guest, output)
-        with suppress(subprocess.SubprocessError):
-            info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
-                                      capture_output=True, timeout=8).stdout.strip()
+        yield guest, output, process
+        if keep_stopped:
+            if process.poll() != 0:
+                raise RuntimeError("Only a cleanly stopped VM can become the prepared candidate")
+            kept = True
+        else:
+            with suppress(subprocess.SubprocessError):
+                info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
+                                          capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
         info["failure"] = {"phase": phase, "detail": detail}
@@ -1545,12 +1586,23 @@ def clone_test(test):
                         with suppress(ProcessLookupError):
                             process.kill()
                         process.wait(timeout=10)
-            if created:
+            if created and not kept:
                 tart("delete", name, timeout=60)
         finally:
             if log.is_file():
                 log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
             (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
+
+
+def clone_test(test, *, candidate=None, fresh_base=False, record_boot=None):
+    """Run the callback in a disposable clone with the staged App ready."""
+    prepared = None
+    if candidate is not None and not fresh_base:
+        prepared = candidate_pool.candidate_for_clone(sys.modules[__name__], candidate)
+    source = BASE if prepared is None else candidate
+    name = f"alwaysconnect-test-{uuid.uuid4().hex[:10]}"
+    with _clone_lifecycle(source, name, prepared=prepared, record_boot=record_boot) as (guest, output, _):
+        test(guest, output)
     return output
 
 
@@ -1655,6 +1707,10 @@ def prepare_idle_checkup(guest):
 
 def provision_fault_worker(guest):
     """Install the reviewed worker only in this disposable guest."""
+    if guest.prepared_candidate:
+        # The prepared clone's identity and worker digest were verified
+        # before it entered the case runner.
+        return
     directory = "/private/var/root/alwaysconnect-vm-tests"
     worker = f"{directory}/faults.rb"
     source = f"{guest.inputs}/scripts/vm-tests/faults.rb"
@@ -1795,7 +1851,7 @@ def run_case(guest, output, case_id, dns_control=None):
     return evidence
 
 
-def run_group(group, rows):
+def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None):
     report = {"guest_macos": None, "cases": {
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
@@ -1866,6 +1922,8 @@ def run_group(group, rows):
                     })
                     item["status"] = ("flaky" if evidence["status"] == "pass" and len(item["attempts"]) > 1
                                       else evidence["status"])
+                    if checkpoint is not None and (item["status"] != "fail" or len(item["attempts"]) > 1):
+                        checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
                 if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
                     if group != "smoke":
                         deferred.extend(selected[index + 1:])
@@ -1879,13 +1937,16 @@ def run_group(group, rows):
         boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in isolated), len(pending)))
         selected, queued = pending[:boundary], pending[boundary:]
         try:
-            clone_test(lambda guest, output: on_clone(guest, output, selected))
+            clone_test(lambda guest, output: on_clone(guest, output, selected), candidate=candidate,
+                       fresh_base=fresh_base, record_boot=record_boot)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             for case_id in selected:
                 item = report["cases"][case_id]
                 if item["status"] in ("not-run", "pass"):
                     item.update(status="blocked", notes=notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})")
+                if checkpoint is not None:
+                    checkpoint({"cases": {case_id: item}})
             pending = queued
             deferred.clear()
             continue
@@ -1896,36 +1957,9 @@ def run_group(group, rows):
     return report
 
 
-def start_regression(host, slots, mode):
-    if command("git", "status", "--porcelain", cwd=REPO, capture_output=True, timeout=8).stdout.strip():
-        raise RuntimeError("Commit the candidate before starting an unattended regression")
-    sha = source_sha()
-    staged = WORK / "current-candidate"
-    candidate = staged.read_text().strip() if staged.is_file() else ""
-    if not candidate.startswith(f"{sha}-"):
-        with batch.lock(WORK / "automation.slot-1.lock"), batch.lock(WORK / "automation.slot-2.lock"):
-            stage_inputs(reuse_app=True)
-        candidate = staged.read_text().strip()
-    state = regression.begin(WORK, sha, candidate, batch.catalogue(REPO), slots, mode)
-    if not state["case_ids"]:
-        print("No matching runnable guest cases")
-        return 0
-    return batch.launch(host, None, slots, regression_state=state)
-
-
-def start_background_regression(slots, mode):
-    # The detached supervisor takes the same exclusive store lock as batch.
-    # Check it here too so an already active run is reported to the caller.
-    with batch.lock(WORK / "automation.lock"):
-        pass
-    log = WORK / "regression-supervisor.log"
-    with log.open("a") as stream:
-        process = subprocess.Popen(
-            (sys.executable, "-B", str(Path(__file__).resolve()), "regress", f"--{mode}", "--slots", str(slots)),
-            stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-    print(f"Regression supervisor PID {process.pid}. Progress: regression.json and regression.md. Log: {log.name}")
-    return 0
+def run_regression_unit(unit, *, candidate, record_boot, checkpoint):
+    return regression_guest.run(sys.modules[__name__], unit, candidate=candidate,
+                                record_boot=record_boot, checkpoint=checkpoint)
 
 
 def main():
@@ -1933,6 +1967,7 @@ def main():
     parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "regress", "cleanup", "_guarded-batch", "_guarded-legacy",
                                            "_guarded-interrupt",
                                            "clone-acceptance", *CLONE_CASES))
+    regression_cli.options(parser)
     parser.add_argument("--name", default=BASE)
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
     parser.add_argument("--groups", nargs="+")
@@ -1954,13 +1989,10 @@ def main():
     args = parser.parse_args()
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
-    if (args.regress_mode or args.background) and args.action != "regress":
-        parser.error("Regression options only apply to regress")
-    if args.action == "regress" and args.groups:
-        parser.error("regress takes its groups from the case catalogue")
+    regression_cli.validate(parser, args)
     if args.regression_worker and (args.action != "_guarded-batch" or args.case):
         parser.error("Expected a guarded regression worker")
-    if args.case:
+    if args.case and args.action != "regress":
         if args.action not in ("batch", "_guarded-batch") or (args.action == "batch" and args.groups):
             parser.error("--case selects a single guest case without --groups")
         try:
@@ -1971,8 +2003,18 @@ def main():
     os.umask(0o077)
     WORK.mkdir(parents=True, exist_ok=True)
     host = sys.modules[__name__]
-    if args.action == "regress" and args.background:
-        return start_background_regression(args.slots, args.regress_mode or "all")
+    if args.action == "regress":
+        try:
+            return regression_cli.dispatch(host, args)
+        except batch.StoreBusy as error:
+            print(error, file=sys.stderr)
+            return 4
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
+        except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+            print(error, file=sys.stderr)
+            return 3
     if args.action == "_guarded-batch":
         if args.report is None or args.report.parent != WORK:
             parser.error("A private worker report inside the VM test directory is required")
@@ -1998,8 +2040,6 @@ def main():
             return 0
         if args.action == "batch":
             return batch.launch(host, args.groups, args.slots, case_id=args.case)
-        if args.action == "regress":
-            return start_regression(host, args.slots, args.regress_mode or "all")
         if args.action.startswith("clone-"):
             return batch.launch(host, ["smoke"], 1, legacy=args.action)
         # These legacy commands connect to a dedicated guest without starting it.
