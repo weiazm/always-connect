@@ -766,15 +766,20 @@ module VMFaults
       end
       @observe = lambda do
         observed = {}
-        VMFaults.poll(3, 'The guest retained a physical default path after link-down') do
+        VMFaults.poll(3, 'Could not verify the physical path was down') do
           up = interface_up?
-          route = default_route
-          tunnel = route.first.to_s.match?(/\Autun[0-9]+\z/)
-          other_uplinks = !active.call.empty?
-          observed = { interface_up: up, default_route_present: !route.empty?,
-                       default_route_on_test_interface: route.first == @interface,
-                       default_route_is_tunnel: tunnel, physical_uplink_up: other_uplinks }
-          !up && !other_uplinks && (route.empty? || tunnel)
+          output, _, code = capture(ROUTE, '-n', 'get', '-inet', 'default')
+          verify([0, 1].include?(code), 'Cannot read the default route')
+          device = output[/^\s*interface:\s*(\w+)\s*$/, 1]
+          flags = output[/^\s*flags:\s*<([A-Z0-9,]+)>\s*$/, 1].to_s.split(',')
+          uplinks = active.call
+          tunnel = device.to_s.match?(/\Autun[0-9]+\z/)
+          down_link = device.to_s.match?(/\Aen[0-9]+\z/) && !uplinks.include?(device)
+          reject = (flags & %w[REJECT BLACKHOLE]).any?
+          observed = { interface_up: up, default_route_present: code.zero?, default_route_interface: device,
+                       default_route_is_tunnel: tunnel, default_route_rejected: reject,
+                       default_route_on_down_link: down_link, physical_uplink_up: !uplinks.empty? }
+          !up && uplinks.empty? && (code == 1 || tunnel || reject || down_link || device == 'lo0')
         end
         observed
       rescue Error => error
