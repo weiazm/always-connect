@@ -3,7 +3,7 @@
 
 def vm_proxy_quit_empty?(state)
   state.values_at('dns_tcp', 'dns_udp', 'filter_rules', 'nat_rules') == [0, 0, 0, 0] &&
-    state.fetch('synthetic_routes').empty?
+    state.fetch('synthetic_routes').empty? && !vm_proxy_tun_present?
 end
 
 def vm_proxy_quit_direct_https(scratch)
@@ -33,9 +33,12 @@ def case_prx_14(scratch)
     vm_proxy_on
     before_visit = vm_proxy_quit_proxied_https(scratch)
     before = VMFaults.inspect_guest('proxy-runtime')
-    check(before.values_at('dns_tcp', 'dns_udp', 'filter_rules', 'nat_rules').all?(&:positive?) &&
+    before['proxy_tun'] = vm_proxy_route_tun(before_visit.fetch(:synthetic_address))
+    pf_counts = before.values_at('filter_rules', 'nat_rules')
+    expected_path = before['proxy_tun'] ? pf_counts == [0, 0] : pf_counts.all?(&:positive?)
+    check(before.values_at('dns_tcp', 'dns_udp').all?(&:positive?) && expected_path &&
           before.fetch('synthetic_routes').any? { |route| route.match?(/\A198\.19\.128(?:\.0)?\/17\z/) },
-          'The running proxy did not install both DNS listeners, PF rules and the synthetic route')
+          'The running proxy did not install both DNS listeners and its expected forwarding path')
 
     begin
       quit_app

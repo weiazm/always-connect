@@ -36,13 +36,20 @@ module VMFaults
   TOP_ANCHOR = 'vmtest.sharing'.freeze
   BLACKHOLE_NETS = %w[0.0.0.0/1 128.0.0.0/1].freeze
   FALLBACK_DEADLINE = '/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json'.freeze
+  HELPER_JOB = 'system/com.alwaysconnect.app.helper'.freeze
+  LAUNCHCTL = '/bin/launchctl'.freeze
+  TUN_CRASH_TARGET = '192.0.2.55'.freeze
+  TUN_CRASH_WINDOW = 25
+  TUN_CRASH_HOLD = 34
+  TUN_CRASH_INTERVAL = 0.05
   PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
     'blackhole' => :blackhole, 'slow' => :slow,
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
     'clock-jump' => :clock_jump, 'disk-fill' => :disk_fill, 'lo0-skip' => :lo0_skip,
-    'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge
+    'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
+    'tun-crash' => :tun_crash
   }.freeze
 
   class Error < StandardError
@@ -170,11 +177,99 @@ module VMFaults
       read(IFCONFIG, '-l').split
     end
 
+    def require_tun_crash_isolation!
+      up = read(IFCONFIG, '-l', '-u').split
+      unless up.include?('lo0') && up.all? { |name| name.match?(/\A(?:lo0|utun\d+)\z/) }
+        raise Error.new('blocked', 'The TUN crash measurement requires a guest with all uplinks down')
+      end
+    end
+
+    def tun_crash_route
+      out, err, status = capture(ROUTE, '-n', 'get', '-inet', TUN_CRASH_TARGET, limit: 2)
+      if [0, 1].include?(status) && out.strip.empty? &&
+         err.match?(/not in table|no route to host|route has not been found|network is unreachable/i)
+        return { state: 'no-route' }
+      end
+
+      destination = out[/^\s*destination:\s*(\S+)\s*$/, 1]
+      mask = out[/^\s*mask:\s*(\S+)\s*$/, 1]
+      interface = out[/^\s*interface:\s*(\w+)\s*$/, 1]
+      flags = out[/^\s*flags:\s*<([A-Z0-9,]+)>\s*$/, 1].to_s.split(',')
+      assert(status == 0 && destination && !flags.empty?, 'Could not classify the test IPv4 route lookup')
+      exact = destination == TUN_CRASH_TARGET && (flags.include?('HOST') || mask == '255.255.255.255')
+      state = if (flags & %w[REJECT BLACKHOLE]).any?
+        'reject-or-blackhole'
+      elsif exact && flags.include?('UP') && interface&.match?(/\Autun\d+\z/)
+        'utun-host'
+      else
+        assert(interface, 'Selected route has no interface')
+        'other-route'
+      end
+      { state: state, interface: interface, exact_host: exact }
+    end
+
+    def tun_crash_helper_pid
+      text = read(LAUNCHCTL, 'print', HELPER_JOB, limit: 2)
+      text[/^\s+pid = ([1-9]\d*)$/, 1]&.to_i
+    end
+
+    def observe_tun_crash(before, previous_pid)
+      started = now
+      result = { signal: 'SIGKILL', window_seconds: TUN_CRASH_WINDOW,
+                 poll_delay_ms: (TUN_CRASH_INTERVAL * 1000).round,
+                 pre_signal_route: before, samples: 0, max_route_sample_gap_ms: 0 }
+      read(LAUNCHCTL, 'kill', 'SIGKILL', HELPER_JOB, limit: 2)
+      accepted = now
+      deadline = accepted + TUN_CRASH_WINDOW
+      elapsed = ->(time) { ((time - started) * 1000).round(2) }
+      result[:signal_command_ms] = elapsed.call(accepted)
+      last_sample = accepted
+      while now < deadline
+        sample_started = now
+        route = tun_crash_route
+        sample_done = now
+        break if sample_done > deadline
+
+        result[:samples] += 1
+        result[:max_route_sample_gap_ms] = [result[:max_route_sample_gap_ms],
+                                            ((sample_done - last_sample) * 1000).round(2)].max
+        last_sample = sample_done
+        sample = route.merge(started_ms: elapsed.call(sample_started), completed_ms: elapsed.call(sample_done))
+        result[:last_sample] = sample
+        if route[:state] != 'utun-host'
+          result[:first_non_utun_sample] ||= sample
+          result[:last_non_utun_sample] = sample
+        end
+
+        pid = tun_crash_helper_pid
+        break if now > deadline
+
+        result[:replacement_helper_seen_ms] ||= elapsed.call(now) if pid && pid != previous_pid
+        if pid && pid != previous_pid && route[:state] == 'utun-host' &&
+           (result[:first_non_utun_sample] || route[:interface] != before[:interface])
+          result[:replacement_route_sample] = sample
+          break
+        end
+        remaining = deadline - now
+        sleep([TUN_CRASH_INTERVAL, remaining].min) if remaining.positive?
+      end
+      result[:outcome] = if result[:replacement_route_sample]
+        'replacement-observed'
+      elsif result[:first_non_utun_sample]
+        'window-ended-without-observed-replacement'
+      else
+        'replacement-unconfirmed-without-observed-route-loss'
+      end
+      result
+    rescue Error => error
+      raise Error.new(error.status, error.message, result)
+    end
+
     def forwarding
       Integer(read(SYSCTL, '-n', FORWARDING).strip, 10)
     end
 
-    def inspect_state(kind)
+    def inspect_state(kind, uid: nil)
       case kind
       when 'residue'
         { skipped: skipped_interfaces, anchors: top_anchors, forwarding: forwarding,
@@ -189,6 +284,10 @@ module VMFaults
         proxy_runtime_state
       when 'hysteria-runtime'
         { entries: hysteria_runtime_entries }
+      when 'tun-crash-ready'
+        require_tun_crash_isolation!
+        require_recovery!(uid, TUN_CRASH_HOLD)
+        { guarded: true }
       else
         raise Error.new('blocked', 'Unknown fault observation')
       end
@@ -326,7 +425,7 @@ module VMFaults
       trusted_copy!
       action, name, duration, *parameters = args
       if action == '--inspect' && duration.nil?
-        reply($stdout, observed: inspect_state(name))
+        reply($stdout, observed: inspect_state(name, uid: account.uid))
         return 0
       end
       assert(action == '--worker' && FAULTS.key?(name), 'Unknown fault operation')
@@ -1001,6 +1100,20 @@ module VMFaults
         { bridge100_present: true }
       end
     end
+
+    def tun_crash
+      verify(@hold == TUN_CRASH_HOLD, 'Unexpected TUN crash observation window')
+      VMFaults.require_tun_crash_isolation!
+      VMFaults.require_recovery!(@uid, @hold)
+      arm
+      @observe = lambda do
+        previous = VMFaults.tun_crash_helper_pid
+        before = VMFaults.tun_crash_route
+        verify(previous && previous > 1 && before[:state] == 'utun-host',
+               'The signed helper and the exact test route must be active before SIGKILL')
+        VMFaults.observe_tun_crash(before, previous)
+      end
+    end
   end
 end
 
@@ -1263,6 +1376,10 @@ def case_imm_05(scratch)
       cli('split', 'proxy', 'on')
       wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
       address = address_after_rule_change(PROXY_HOST, synthetic: true)
+      if vm_proxy_route_tun(address)
+        observed = { proxy_on: vm_tun_observe_loopback_skip(scratch, address) }
+        next
+      end
       request = -> { proxy_curl(scratch, '--show-error', '--resolve', "#{PROXY_HOST}:443:#{address}") }
       correct = ->(body, status) { status.success? && body.strip == PROXY_ORIGIN }
       body, _, status = request.call
