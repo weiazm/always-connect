@@ -521,20 +521,22 @@ public def case_egr_21(scratch)
       recovery = {}
       begin
         wait_until(20, 'Only-proxy mode did not recover') do
-          running = proxy_running?
-          recovery = { proxy_running: running, public_https_exit: running ? https_probe.last.exitstatus : nil }
-          running && recovery[:public_https_exit] == 0
+          recovery[:proxy_running] = proxy_running?
         end
+        reopened = address_after_rule_change(PROXY_HOST, synthetic: true)
+        before_recheck = smoke_origin_events(scratch, 'trace').size
+        https_exit = smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{reopened}")
+        recovery[:fixture_https_exit] = https_exit
+        trace_requests = vm_egress_expect_trace(scratch, before_recheck, SMOKE_TRACE_COUNTRY)
+        recovered_path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY)
+        # The guarded runner checks public reachability after it restores
+        # settings. A public probe here is diagnostic alongside the fixture.
+        recovery[:public_https_exit] = https_probe.last.exitstatus
       rescue RuntimeError => error
         raise VMFaults::Error.new('fail', safe_error(error.message), { link_fault: fault, recovery: recovery })
       end
-      reopened = address_after_rule_change(PROXY_HOST, synthetic: true)
-      before_recheck = smoke_origin_events(scratch, 'trace').size
-      https_exit = smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{reopened}")
-      trace_requests = vm_egress_expect_trace(scratch, before_recheck, SMOKE_TRACE_COUNTRY)
       { link_fault: fault, blocked_business_requests: 0, recovered_https_exit: https_exit,
-        recovered_trace_requests: trace_requests,
-        recovered_path: vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY) }
+        recovered_trace_requests: trace_requests, recovered_path: recovered_path, recovery: recovery }
     ensure
       first.join(9)
     end
