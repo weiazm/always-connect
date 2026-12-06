@@ -10,6 +10,8 @@ pub mod linux;
 
 pub trait Tun {
     fn fd(&self) -> RawFd;
+    /// Whether a read of an empty queue returns `WouldBlock` immediately.
+    fn has_nonblocking_reads(&self) -> bool { false }
     fn read<'a>(&self, buffer: &'a mut [u8]) -> io::Result<&'a mut [u8]>;
     fn write(&self, packet: &[u8]) -> io::Result<()>;
 }
