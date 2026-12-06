@@ -203,8 +203,18 @@ def vm_egress_udp_visit(address, expect_reply:)
     ready = IO.select([client], nil, nil, expect_reply ? 5 : 3)
     if expect_reply
       check(ready && client.recv(256) == token, 'The UDP/443 fixture did not echo the control datagram')
+      'echo'
     else
-      check(!ready, 'The protected UDP/443 probe received a response')
+      return 'timeout' unless ready
+
+      # utun returns ICMP port-unreachable. A connected UDP socket becomes
+      # readable for that error as well as for an actual datagram.
+      begin
+        client.recv(256)
+      rescue Errno::ECONNREFUSED
+        return 'port-unreachable'
+      end
+      raise 'The protected UDP/443 probe received a datagram'
     end
   end
 end
@@ -224,7 +234,7 @@ public def case_egr_08(scratch)
     tls = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY, trace_count: 1)
     path = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY)
     protected_address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    vm_egress_udp_visit(protected_address, expect_reply: false)
+    protected_reply = vm_egress_udp_visit(protected_address, expect_reply: false)
     tcp_after_udp = vm_egress_visit(scratch, trace_country: SMOKE_TRACE_COUNTRY)
     protected_count = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size - unprotected
     check(protected_count.zero?, 'The UDP/443 origin received a protected datagram')
@@ -236,6 +246,7 @@ public def case_egr_08(scratch)
     final = smoke_origin_events(EGRESS_UDP_DIR, 'udp').size
     check(final == unprotected + 1, 'The UDP/443 origin did not count exactly one recovery control')
     { origin: "#{ADDRESS}:443", control_before: unprotected - baseline, protected_udp_packets: protected_count,
+      protected_udp_reply: protected_reply,
       protected_tcp: tls, tcp_after_udp: tcp_after_udp, path: path, control_after: final - unprotected }
   end
 end
