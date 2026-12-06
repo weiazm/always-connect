@@ -774,9 +774,7 @@ module VMFaults
           rows = read('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map(&:split)
           verify(rows.any? { |row| row.first(4) == %w[Destination Gateway Flags Netif] },
                  'Cannot read the guest IPv4 route table')
-          defaults = rows.filter_map do |destination, _, flags, device|
-            next unless destination == 'default'
-
+          defaults = rows.select { |row| row.first == 'default' }.map do |_, _, flags, device|
             verify(flags.to_s.match?(/\A[A-Za-z]+\z/) && device.to_s.match?(/\A\w+\z/),
                    'Cannot identify a guest default route')
             tunnel_or_local = device.match?(/\A(?:lo0|utun[0-9]+)\z/)
