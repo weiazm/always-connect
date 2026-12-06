@@ -332,7 +332,7 @@ def case_drop_05(scratch)
     before = protection_block_rules(id, 'held-0')
     fault = VMFaults.with_fault('link-down', seconds: 30) do |lease|
       applied = lease.applied
-      check(applied.fetch('interface_up') == false && applied.fetch('default_route_present') == false,
+      check(applied.values_at('interface_up', 'physical_default_present') == [false, false],
             'The 30-second link-down injection was not verified')
       restored = lease.wait
       check(restored.fetch('trigger') == 'deadline' && restored.fetch('interface_up') == true &&

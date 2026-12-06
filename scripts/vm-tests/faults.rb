@@ -783,8 +783,10 @@ module VMFaults
             usable = flags.include?('U') && !flags.match?(/[RB]/) && !tunnel_or_local && !down_link
             { interface: device, flags: flags, usable_physical_path: usable }
           end
-          observed = { interface_up: up, defaults: defaults, physical_uplink_up: !uplinks.empty? }
-          !up && uplinks.empty? && defaults.none? { |route| route[:usable_physical_path] }
+          physical_default = defaults.any? { |route| route[:usable_physical_path] }
+          observed = { interface_up: up, defaults: defaults, default_route_present: !defaults.empty?,
+                       physical_default_present: physical_default, physical_uplink_up: !uplinks.empty? }
+          !up && uplinks.empty? && !physical_default
         end
         observed
       rescue Error => error

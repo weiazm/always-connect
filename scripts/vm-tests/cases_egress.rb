@@ -502,7 +502,7 @@ public def case_egr_21(scratch)
       sleep [started + 1 - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max
       fault = VMFaults.with_fault('link-down', seconds: 10) do |lease|
         applied = lease.applied
-        check(applied.fetch('interface_up') == false && applied.fetch('default_route_present') == false,
+        check(applied.values_at('interface_up', 'physical_default_present') == [false, false],
               'The ten-second link-down was not observed')
         check(first.join(7), 'The protected request was still open while the interface was down')
         body, _, status = first.value
