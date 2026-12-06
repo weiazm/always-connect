@@ -20,4 +20,11 @@ class ProxyPerfSamplesTest < Minitest::Test
   def test_idle_counter_reset_invalidates_the_sample
     assert_raises(RuntimeError) { vm_proxy_perf_samples("71 4M 1 10\n" * 4 + "71 4M 1 9\n", 71) }
   end
+
+  def test_unavailable_wakeups_still_preserve_cpu_and_footprint
+    rows = "71 4M - 2,000\n71 4M 1 2,002+\n" + "71 4M 2 N/A\n" * 3
+    result = vm_proxy_perf_samples(rows, 71)
+    assert_equal({ footprint_bytes: 4 * 1024**2, cpu_percent: 2.0, idle_wakeups_per_second: nil }, result[:medians])
+    assert_equal 2, result[:samples].first[:idle_wakeups_per_second]
+  end
 end
