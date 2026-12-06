@@ -92,6 +92,15 @@ fn address_range(text:&str)->Option<(u128,u128)> {
 /// The optimizer also removes covered prefixes and may combine adjacent
 /// addresses. Compare their exact union, keeping every other rule field.
 fn normalized_passes(passes:&mut Vec<String>)->Vec<String> {
+    // Darwin removes an IPv4-only pass when an otherwise identical
+    // dual-stack pass covers it. Compare within this pass segment only:
+    // a DNS or other quick block between the two still matters.
+    let dual_stack: BTreeSet<String> = passes.iter()
+        .filter_map(|rule| rule.strip_prefix("both ").map(str::to_owned)).collect();
+    passes.retain(|rule| {
+        rule.strip_prefix("inet ").or_else(|| rule.strip_prefix("inet6 "))
+            .is_none_or(|body| !dual_stack.contains(body))
+    });
     let mut groups=std::collections::BTreeMap::<String,Vec<(u128,u128)>>::new();let mut out=Vec::new();
     for rule in passes.drain(..) {
         let mut words:Vec<_>=rule.split_whitespace().collect();
@@ -601,15 +610,18 @@ pub(crate) fn dns_job(route: String, policy: std::sync::Arc<crate::rule_dns::Pol
         };
         // A fresh DoH connection includes bootstrap, TCP and TLS. Give
         // each peer the same bound as a live tunnel DoH exchange.
-        let peer_budget = if policy.config.doh { crate::rule_dns::TUNNEL_DOH_BUDGET }
-            else { Duration::from_millis(400) };
-        let primary_deadline = Instant::now() + peer_budget;
-        let deadline = primary_deadline + peer_budget;
+        let start = Instant::now();
+        let (primary_deadline, deadline) = if policy.config.doh {
+            let budget = crate::rule_dns::TUNNEL_DOH_BUDGET;
+            (start + budget, start + budget * 2)
+        } else {
+            let end = start + Duration::from_millis(800);
+            (backup.map_or(end, |_| end - Duration::from_millis(350)), end)
+        };
         let try_peer = |endpoint, limit| {
             send(endpoint, &query, limit).and_then(|reply| crate::on_demand::dns_addresses(&reply, &query))
                 .is_some_and(|addresses| !addresses.is_empty())
         };
-        let primary_deadline = if backup.is_some() || policy.config.doh { primary_deadline } else { deadline };
         if try_peer(primary, primary_deadline) {
             let detail = if using_backup { "首选已应答，转发器仍优先使用备用" } else { "首选已应答" };
             Item::new("dns.custom", &name, true, format!("{protocol}，{detail}"))
@@ -991,6 +1003,18 @@ mod tests {
             assert!(rows.iter().filter(|i|!i.informational).any(|i|!i.passed),"{corruption}");
         }
     }
+    #[test]
+    fn family_specific_pass_can_be_omitted_only_with_an_equivalent_pass_before_the_same_block() {
+        let dual = "pass out quick on utun4 all no state";
+        let v4 = "pass out quick on utun4 inet all no state";
+        let deny_dns = "block drop out quick proto { udp tcp } to any port 53";
+        let final_block = "block drop out quick all";
+        let loaded = format!("{deny_dns}\n{dual}\n{final_block}");
+        assert!(rules_match(&loaded, &format!("{deny_dns}\n{v4}\n{dual}\n{final_block}")));
+        assert!(!rules_match(&loaded, &format!("{v4}\n{deny_dns}\n{dual}\n{final_block}")));
+        assert!(!rules_match(&loaded, &format!("{deny_dns}\n{v4}\n{final_block}")));
+    }
+
     #[test]
     fn optimized_address_tables_require_the_actual_members_and_keep_dns_barriers() {
         let mut e=expected();
