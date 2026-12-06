@@ -1596,7 +1596,7 @@ impl Inner {
             });
         let answer = if let Some(policy) = custom {
             let binding = company?;
-            let duration = if policy.config.doh { Duration::from_secs(2) } else { Duration::from_millis(700) };
+            let duration = if policy.config.doh { crate::rule_dns::TUNNEL_DOH_BUDGET } else { Duration::from_millis(700) };
             let send = |endpoint: &Endpoint, deadline: Instant| {
                 if !self.current(epoch, session) { return Err(QueryError::ServerFailure); }
                 tunnel_dns_query(endpoint, query, binding, &up.tunnel, self.upstream_port,

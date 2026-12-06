@@ -73,3 +73,8 @@ def case_tun_02(scratch)
     end
   end
 end
+
+def case_tun_09(scratch)
+  # The host runner installs and rechecks the exact former-version route.
+  case_tun_01(scratch)
+end

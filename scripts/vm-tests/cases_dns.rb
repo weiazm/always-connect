@@ -467,5 +467,20 @@ def case_dns_18(scratch)
   end
 end
 
+def case_dns_22(scratch)
+  with_proxy_fixture(scratch) do
+    vm_dns_start(VM_DNS_HTTPS)
+    vm_dns_control(scratch, 'primary', mode: 'delay', seconds: 0.7)
+    primary = vm_dns_checkup(:primary)
+    vm_dns_control(scratch, 'primary', mode: 'delay', seconds: 2.3)
+    vm_dns_control(scratch, 'backup', mode: 'delay', seconds: 0.7)
+    backup = vm_dns_checkup(:backup)
+    %w[primary backup].each { |peer| vm_dns_control(scratch, peer, mode: 'wrong-id') }
+    failed = vm_dns_checkup(:failed)
+    { delayed_primary: primary, delayed_backup: backup, invalid_replies: failed }
+  end
+end
+
 public :case_dns_01, :case_dns_02, :case_dns_03, :case_dns_04, :case_dns_05, :case_dns_06,
-       :case_dns_10, :case_dns_11, :case_dns_12, :case_dns_13, :case_dns_15, :case_dns_16, :case_dns_17, :case_dns_18
+       :case_dns_10, :case_dns_11, :case_dns_12, :case_dns_13, :case_dns_15, :case_dns_16, :case_dns_17, :case_dns_18,
+       :case_dns_22

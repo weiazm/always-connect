@@ -2211,6 +2211,25 @@ expect = ["HTTPS 返回预期源站标识，UDP 到达本地源站并将匹配�
 refs = ["spec/split-proxy-tun.md §8.10", "DESIGN §70.9"]
 
 [[case]]
+id = "TUN-09"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "utun"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_tun_data:case_tun_09"
+timeout_sec = 120
+harness = "batch"
+title = "旧版回环路由残留时代理网卡仍正常"
+actions = ["split.proxy.set", "checkup"]
+steps = ["在专用来宾留下一条旧版合成网段回环路由，开启代理并访问合成地址"]
+expect = ["更具体的 utun 路由命中，HTTPS 和体检通过，旧回环路由未被接管或删除"]
+refs = ["DESIGN §95.9"]
+
+[[case]]
 id = "HY-01"
 feature = "split-proxy"
 type = "functional"
@@ -5443,6 +5462,25 @@ expect = [
   "用备用解析后正常核实并放行，状态不停在核实中；诊断写当前：备用",
 ]
 refs = ["DESIGN §94.6", "L52"]
+
+[[case]]
+id = "DNS-22"
+feature = "route-dns"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "dns"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_dns:case_dns_22"
+timeout_sec = 90
+harness = "batch"
+title = "DoH 体检区分正常慢响应、备用应答和无效应答"
+actions = ["checkup"]
+steps = ["延迟首选 DoH 应答，再让首选超时、延迟备用应答，最后让两端返回错配应答"]
+expect = ["先显示通过，再显示备用应答的留意，最后报告失败"]
+refs = ["DESIGN §95.9"]
 
 [[case]]
 id = "CFG-12"

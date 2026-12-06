@@ -298,19 +298,24 @@ fn is_tunnel(name: &str) -> bool {
 /// physical traffic minus the tunnel's carrier (tunnel bytes plus the
 /// per-packet overhead), never below zero.
 pub fn totals(before: Option<&HashMap<String, IfCount>>, now: &HashMap<String, IfCount>, seconds: f64) -> Totals {
+    let proxy_interface = before.and_then(|_| crate::split_proxy::tunnel::reported_name());
+    totals_for_interfaces(before, now, seconds, proxy_interface.as_deref())
+}
+
+fn totals_for_interfaces(before: Option<&HashMap<String, IfCount>>, now: &HashMap<String, IfCount>,
+                         seconds: f64, proxy_interface: Option<&str>) -> Totals {
     let Some(before) = before else {
         return Totals { ready: false, total: [0, 0], vpn: [0, 0], direct: [0, 0], proxy: None };
     };
     let seconds = seconds.max(0.5);
     let grow = |new: u64, old: u64| if new >= old { new - old } else { new };
     let (mut physical, mut tunnel, mut packets) = ([0u64; 2], [0u64; 2], [0u64; 2]);
-    let proxy_interface = crate::split_proxy::tunnel::reported_name();
     for (name, c) in now {
         let o = before.get(name).copied().unwrap_or_default();
         let bytes = [grow(c.bytes_in, o.bytes_in), grow(c.bytes_out, o.bytes_out)];
         if is_physical(name) {
             physical = [physical[0] + bytes[0], physical[1] + bytes[1]];
-        } else if is_tunnel(name) && proxy_interface.as_deref() != Some(name) {
+        } else if is_tunnel(name) && proxy_interface != Some(name) {
             tunnel = [tunnel[0] + bytes[0], tunnel[1] + bytes[1]];
             packets = [packets[0] + grow(c.packets_in, o.packets_in), packets[1] + grow(c.packets_out, o.packets_out)];
         }
@@ -525,7 +530,7 @@ mod tests {
             ("utun4".to_string(), IfCount { bytes_in: 100_000, bytes_out: 20_000, packets_in: 100, packets_out: 50 }),
             ("lo0".to_string(), IfCount { bytes_in: 9_999_999, bytes_out: 9_999_999, packets_in: 1, packets_out: 1 }),
         ]);
-        let t = totals(Some(&before), &now, 2.0);
+        let t = totals_for_interfaces(Some(&before), &now, 2.0, None);
         assert!(t.ready);
         assert_eq!(t.total, [150_000, 30_000]);
         assert_eq!(t.vpn, [50_000, 10_000]);
@@ -536,7 +541,8 @@ mod tests {
         // All traffic tunnelled: direct floors at zero, not negative.
         let only_tunnel = HashMap::from([("en0".to_string(), IfCount { bytes_in: 1_000, ..Default::default() }),
             ("utun4".to_string(), IfCount { bytes_in: 1_000, packets_in: 10, ..Default::default() })]);
-        assert_eq!(totals(Some(&HashMap::new()), &only_tunnel, 1.0).direct, [0, 0]);
+        assert_eq!(totals_for_interfaces(Some(&HashMap::new()), &only_tunnel, 1.0, None).direct, [0, 0]);
+        assert_eq!(totals_for_interfaces(Some(&before), &now, 2.0, Some("utun4")).vpn, [0, 0]);
     }
 
     #[test]

@@ -39,7 +39,20 @@ pub enum RuleChainError {
 /// verifies PF is enabled and the target anchor terminates all outbound rule
 /// evaluation (including an unconditional final quick block).
 pub fn verify_rule_chain<E>(
+    run: impl FnMut(&[&str]) -> Result<PfOutput, E>,
+) -> Result<(), RuleChainError> {
+    audit_rule_chain(run, false)
+}
+
+pub(crate) fn verify_complete_rule_chain<E>(
+    run: impl FnMut(&[&str]) -> Result<PfOutput, E>,
+) -> Result<(), RuleChainError> {
+    audit_rule_chain(run, true)
+}
+
+fn audit_rule_chain<E>(
     mut run: impl FnMut(&[&str]) -> Result<PfOutput, E>,
+    complete: bool,
 ) -> Result<(), RuleChainError> {
     let mut reads = 0;
     let mut read = |args: &[&str]| {
@@ -52,7 +65,7 @@ pub fn verify_rule_chain<E>(
             .and_then(readable)
             .ok_or(RuleChainError::ReadFailed)
     };
-    if walk_rules("", &mut read, 0)? {
+    if walk_rules("", &mut read, 0, complete)? {
         Ok(())
     } else {
         Err(RuleChainError::AnchorUnreachable)
@@ -105,7 +118,7 @@ fn read_args<'a>(path: &'a str, modifier: &'a str) -> Vec<&'a str> {
 
 type RulesRead<'a> = dyn FnMut(&[&str]) -> Result<String, RuleChainError> + 'a;
 
-fn walk_rules(path: &str, read: &mut RulesRead<'_>, depth: usize) -> Result<bool, RuleChainError> {
+fn walk_rules(path: &str, read: &mut RulesRead<'_>, depth: usize, complete: bool) -> Result<bool, RuleChainError> {
     if path == crate::pf::ANCHOR {
         return Ok(true);
     }
@@ -113,6 +126,7 @@ fn walk_rules(path: &str, read: &mut RulesRead<'_>, depth: usize) -> Result<bool
         return Err(RuleChainError::UnrecognizedRules);
     }
     let rules = read(&read_args(path, "rules"))?;
+    let mut found = false;
     for line in rules.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -120,7 +134,9 @@ fn walk_rules(path: &str, read: &mut RulesRead<'_>, depth: usize) -> Result<bool
         let fields: Vec<_> = line.split_whitespace().collect();
         match fields.as_slice() {
             ["scrub" | "scrub-anchor", ..] => {}
-            ["block", "in", ..] => {}
+            // Printed filter rules may include a block action before the
+            // direction. Inbound-only rules cannot preempt our outbound quick rules.
+            ["block", "in", ..] | ["block", "drop" | "return", "in", ..] => {}
             [action @ ("pass" | "block"), options @ ..] => {
                 // PF prints modifiers before selectors. Quoted label text or
                 // a user-selected anchor name must never count as a modifier.
@@ -151,22 +167,28 @@ fn walk_rules(path: &str, read: &mut RulesRead<'_>, depth: usize) -> Result<bool
             ["anchor", name, options @ ..] if unconditional(options) => {
                 let name = quoted(name).ok_or(RuleChainError::UnrecognizedRules)?;
                 let reached = if name == "*" {
-                    walk_children(path, read, depth + 1)?
+                    walk_children(path, read, depth + 1, complete)?
                 } else if let Some(parent) = name.strip_suffix("/*") {
                     let parent = anchor_path(path, parent)?;
-                    walk_children(&parent, read, depth + 1)?
+                    walk_children(&parent, read, depth + 1, complete)?
                 } else {
                     let child = anchor_path(path, name)?;
-                    walk_rules(&child, read, depth + 1)?
+                    walk_rules(&child, read, depth + 1, complete)?
                 };
                 if reached {
-                    return Ok(true);
+                    if !complete {
+                        return Ok(true);
+                    }
+                    if found {
+                        return Err(RuleChainError::UnrecognizedRules);
+                    }
+                    found = true;
                 }
             }
             _ => return Err(RuleChainError::UnrecognizedRules),
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 fn quoted(field: &str) -> Option<&str> {
@@ -182,6 +204,7 @@ fn walk_children(
     parent: &str,
     read: &mut RulesRead<'_>,
     depth: usize,
+    complete: bool,
 ) -> Result<bool, RuleChainError> {
     let anchors = read(&read_args(parent, "Anchors"))?;
     let mut children = Vec::new();
@@ -200,12 +223,19 @@ fn walk_children(
     }
     // Darwin evaluates wildcard children in strcmp order, not display order.
     children.sort_unstable();
+    let mut found = false;
     for child in children {
-        if walk_rules(&child_path(parent, child), read, depth)? {
-            return Ok(true);
+        if walk_rules(&child_path(parent, child), read, depth, complete)? {
+            if !complete {
+                return Ok(true);
+            }
+            if found {
+                return Err(RuleChainError::UnrecognizedRules);
+            }
+            found = true;
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 #[cfg(test)]

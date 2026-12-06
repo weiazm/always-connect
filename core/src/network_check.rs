@@ -92,6 +92,15 @@ fn address_range(text:&str)->Option<(u128,u128)> {
 /// The optimizer also removes covered prefixes and may combine adjacent
 /// addresses. Compare their exact union, keeping every other rule field.
 fn normalized_passes(passes:&mut Vec<String>)->Vec<String> {
+    // Darwin removes an IPv4-only pass when an otherwise identical
+    // dual-stack pass covers it. Compare within this pass segment only:
+    // a DNS or other quick block between the two still matters.
+    let dual_stack: BTreeSet<String> = passes.iter()
+        .filter_map(|rule| rule.strip_prefix("both ").map(str::to_owned)).collect();
+    passes.retain(|rule| {
+        rule.strip_prefix("inet ").or_else(|| rule.strip_prefix("inet6 "))
+            .is_none_or(|body| !dual_stack.contains(body))
+    });
     let mut groups=std::collections::BTreeMap::<String,Vec<(u128,u128)>>::new();let mut out=Vec::new();
     for rule in passes.drain(..) {
         let mut words:Vec<_>=rule.split_whitespace().collect();
@@ -262,77 +271,20 @@ pub(crate) fn confirm_login_rules(pfctl: &str, expected: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Confirm the small, unconditional Apple wildcard/direct call chain. Unknown
-/// filter rules and populated sibling anchors are conservatively unconfirmed.
-fn anchor_calls(text: &str) -> Option<Vec<String>> {
-    let lines:Vec<_>=text.lines().map(str::trim).filter(|s|!s.is_empty()&&!s.starts_with('#')&&!s.starts_with("scrub-anchor ")).collect();
-    if lines.is_empty() || lines.len()>8 {return None;}
-    lines.into_iter().map(|line| {
-        let words:Vec<_>=line.split_whitespace().collect();
-        if words.len()!=3 || words[0]!="anchor" || words[2]!="all" {return None;}
-        Some(words[1].strip_prefix('"')?.strip_suffix('"')?.to_owned())
-    }).collect()
-}
-fn anchor_call(text: &str) -> Option<String> {
-    let mut calls=anchor_calls(text)?;
-    if calls.len()==1 {calls.pop()} else {None}
-}
+/// Use the same outbound call-chain audit as protected login. A sibling
+/// may contain rules without terminating evaluation before our anchor.
 fn anchor_chain(get: &mut impl FnMut(&str,&[&str])->Output) -> Result<(), &'static str> {
-    let main = get("/sbin/pfctl", &["-s", "rules"]);
-    if !main.ok { return Err("未能读取系统主规则"); }
-    let calls = anchor_calls(&main.text).ok_or("系统主规则含未确认的过滤或调用")?;
-    let mut target = false;
-    for name in calls {
-        match name.as_str() {
-            crate::pf::ANCHOR => {}
-            "com.apple/*" => apple_children(get)?,
-            "com.apple" => {
-                let parent = get("/sbin/pfctl", &["-a", "com.apple", "-s", "rules"]);
-                if !parent.ok { return Err("未能读取系统父规则"); }
-                match anchor_call(&parent.text).as_deref() {
-                    Some("300.AlwaysConnect") | Some(crate::pf::ANCHOR) => {}
-                    Some("*") => apple_children(get)?,
-                    _ => return Err("系统父规则未确认调用断线保护"),
-                }
-            }
-            _ => {
-                if !valid_sibling(name.strip_prefix("com.apple/").unwrap_or(&name)) { return Err("系统含无法识别的过滤分支"); }
-                empty_anchor(&name, get)?;
-                continue;
-            }
-        }
-        if target { return Err("断线保护的调用不唯一"); }
-        target = true;
-    }
-    target.then_some(()).ok_or("未找到断线保护的规则入口")
-}
-
-fn valid_sibling(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('-') && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-}
-
-fn empty_anchor(name: &str, get: &mut impl FnMut(&str,&[&str])->Output) -> Result<(), &'static str> {
-    let other = get("/sbin/pfctl", &["-a", name, "-s", "rules"]);
-    if !other.ok { return Err("未能读取其他过滤分支"); }
-    if !other.text.trim().is_empty() { return Err("其他过滤分支含未确认的规则"); }
-    Ok(())
-}
-
-fn apple_children(get: &mut impl FnMut(&str,&[&str])->Output) -> Result<(), &'static str> {
-    let names = get("/sbin/pfctl", &["-a", "com.apple", "-s", "Anchors"]);
-    if !names.ok { return Err("未能读取系统子规则列表"); }
-    let mut target = false;
-    for name in names.text.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        let name = name.trim_matches('"');
-        let name = name.strip_prefix("com.apple/").unwrap_or(name);
-        if !valid_sibling(name) { return Err("系统含无法识别的过滤分支"); }
-        let anchor = format!("com.apple/{name}");
-        match anchor.as_str() {
-            crate::pf::ANCHOR => target = true,
-            _ => empty_anchor(&anchor, get)?,
-        }
-    }
-    target.then_some(()).ok_or("未找到断线保护的系统子规则")
+    use crate::pf_verify::{verify_complete_rule_chain, PfOutput, RuleChainError};
+    verify_complete_rule_chain(|args| {
+        let result = get("/sbin/pfctl", args);
+        result.ok.then(|| PfOutput { stdout: result.text, ..Default::default() }).ok_or(())
+    }).map_err(|error| match error {
+        RuleChainError::ReadFailed => "未能读取完整的防火墙调用链",
+        RuleChainError::UnrecognizedRules => "系统含无法确认的过滤规则或调用",
+        RuleChainError::EarlierQuickPass => "存在额外的快速放行规则，无法完整确认保护",
+        RuleChainError::EarlierQuickBlock => "存在额外的快速拦截规则，无法完整确认保护",
+        RuleChainError::AnchorUnreachable => "未找到断线保护的规则入口",
+    })
 }
 
 /// `exec` is injected in tests. Missing output, permission errors and deadlines
@@ -656,12 +608,20 @@ pub(crate) fn dns_job(route: String, policy: std::sync::Arc<crate::rule_dns::Pol
         let Some(query) = dns_test_query() else {
             return Item::new("dns.custom", &name, false, "未能准备 DNS 探测").info();
         };
-        let deadline = Instant::now() + Duration::from_millis(800);
+        // A fresh DoH connection includes bootstrap, TCP and TLS. Give
+        // each peer the same bound as a live tunnel DoH exchange.
+        let start = Instant::now();
+        let (primary_deadline, deadline) = if policy.config.doh {
+            let budget = crate::rule_dns::TUNNEL_DOH_BUDGET;
+            (start + budget, start + budget * 2)
+        } else {
+            let end = start + Duration::from_millis(800);
+            (backup.map_or(end, |_| end - Duration::from_millis(350)), end)
+        };
         let try_peer = |endpoint, limit| {
             send(endpoint, &query, limit).and_then(|reply| crate::on_demand::dns_addresses(&reply, &query))
                 .is_some_and(|addresses| !addresses.is_empty())
         };
-        let primary_deadline = backup.map_or(deadline, |_| deadline - Duration::from_millis(350));
         if try_peer(primary, primary_deadline) {
             let detail = if using_backup { "首选已应答，转发器仍优先使用备用" } else { "首选已应答" };
             Item::new("dns.custom", &name, true, format!("{protocol}，{detail}"))
@@ -932,6 +892,16 @@ mod tests {
         });
         assert!(rows.iter().find(|i|i.item=="断线保护规则调用链已确认").unwrap().passed,
             "an inspected empty sibling cannot bypass our outbound protection");
+        let rows=run_with(&e,|p,a| {
+            if a==["-s","rules"] {Output{ok:true,text:main.into()}}
+            else if a==["-a","vendor.vpn","-s","rules"] {
+                Output{ok:true,text:"block drop in quick all\npass out all".into()}
+            }
+            else {fixture(&e,p,a)}
+        });
+        for id in ["protection.anchor", "protection.rules", "protection.ipv6"] {
+            assert!(rows.iter().find(|row| row.id == id).unwrap().passed, "{id}");
+        }
         for (ok,text) in [(false,""),(true,"pass out quick all"),(true,"anchor \"unknown/*\" all")] {
             let rows=run_with(&e,|p,a| {
                 if a==["-s","rules"] {Output{ok:true,text:main.into()}}
@@ -941,6 +911,59 @@ mod tests {
             assert!(!rows.iter().find(|i|i.item=="断线保护规则调用链已确认").unwrap().passed,
                 "unknown or populated vendor rules must stay unconfirmed");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pf_dry_run_prints_equivalent_connected_rules() {
+        use std::io::Write;
+        let rules = expected().rules.unwrap();
+        let mut child = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-n", "-v", "-f", "-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+        child.stdin.take().unwrap().write_all(rules.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(rules_match(&printed, &rules), "printed rules:\n{printed}\nexpected:\n{rules}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "loads rules in an uncalled fixture anchor on a dedicated disposable guest"]
+    fn guest_pf_readback_has_the_same_policy_as_generated_rules() {
+        use std::io::Write;
+        const ANCHOR: &str = "alwaysconnect-checkup-fixture";
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let vm = crate::child_io::output(Command::new("/usr/sbin/sysctl").args(["-n", "kern.hv_vmm_present"])).unwrap();
+        assert_eq!(vm.stdout, b"1\n");
+        assert_eq!(std::fs::read("/Users/vmtest/.alwaysconnect-test-guest").unwrap(), b"alwaysconnect-test-guest\n");
+        let rules = crate::pf::generate_with_proxy(&crate::pf::PfInput {
+            physical_if: "en0".into(), tunnel_if: "utun5".into(),
+            gateway_ips: vec!["203.0.113.1".into(), "2001:db8::1".into()],
+            allow_networks: vec!["192.0.2.0/25".into(), "192.0.2.128/25".into(), "2001:db8:1234::/48".into()],
+            allow_direct_egress: false, allow_dns: false, dns_servers: vec!["192.0.2.53".into()],
+            tunnel_dns_servers: vec!["198.51.100.53".into()],
+            direct_table: true, strict_dns: false, block_direct: false,
+        }, Some("utun4")).unwrap();
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                let _ = crate::child_io::output(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-F", "all"]));
+            }
+        }
+        let mut child = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-a", ANCHOR, "-f", "-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+        let _clear = Clear;
+        child.stdin.take().unwrap().write_all(rules.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut get = |path: &str, args: &[&str]| {
+            read_command(path, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(), Duration::from_secs(2))
+        };
+        let loaded = get("/sbin/pfctl", &["-a", ANCHOR, "-s", "rules"]);
+        assert!(loaded.ok && !loaded.text.is_empty());
+        let actual = expand_loaded_tables(&loaded.text, ANCHOR, &mut get).expect("read back the fixture address tables");
+        assert!(rules_match(&actual, &rules), "kernel rules:\n{actual}\nexpected:\n{rules}");
     }
 
     #[test]
@@ -980,6 +1003,18 @@ mod tests {
             assert!(rows.iter().filter(|i|!i.informational).any(|i|!i.passed),"{corruption}");
         }
     }
+    #[test]
+    fn family_specific_pass_can_be_omitted_only_with_an_equivalent_pass_before_the_same_block() {
+        let dual = "pass out quick on utun4 all no state";
+        let v4 = "pass out quick on utun4 inet all no state";
+        let deny_dns = "block drop out quick proto { udp tcp } to any port 53";
+        let final_block = "block drop out quick all";
+        let loaded = format!("{deny_dns}\n{dual}\n{final_block}");
+        assert!(rules_match(&loaded, &format!("{deny_dns}\n{v4}\n{dual}\n{final_block}")));
+        assert!(!rules_match(&loaded, &format!("{v4}\n{deny_dns}\n{dual}\n{final_block}")));
+        assert!(!rules_match(&loaded, &format!("{deny_dns}\n{v4}\n{final_block}")));
+    }
+
     #[test]
     fn optimized_address_tables_require_the_actual_members_and_keep_dns_barriers() {
         let mut e=expected();
