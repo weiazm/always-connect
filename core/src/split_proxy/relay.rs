@@ -26,6 +26,9 @@ const UDP_CHECK: Duration = Duration::from_secs(10);
 const UDP_RETRY: Duration = Duration::from_secs(15);
 const HYSTERIA_REPLY_GRACE: Duration = Duration::from_secs(1);
 const STACK: usize = 128 * 1024;
+/// Return to the readiness check after a bounded burst so neither another
+/// descriptor nor shutdown has to wait for a busy packet queue to empty.
+const PACKET_BURST: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proto { Tcp, Udp }
@@ -147,6 +150,18 @@ impl Ingress {
     }
 }
 
+/// The caller has observed read readiness. Only devices with per-call
+/// nonblocking reads can safely consume additional frames before polling.
+fn read_tunnel_burst(device: &dyn crate::tun::Tun, buffer: &mut [u8], mut receive: impl FnMut(&mut [u8])) {
+    let limit = if device.has_nonblocking_reads() { PACKET_BURST } else { 1 };
+    for _ in 0..limit {
+        match device.read(buffer) {
+            Ok(bytes) if !bytes.is_empty() => receive(bytes),
+            _ => break,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum DatagramReply {
     #[cfg(test)]
@@ -240,9 +255,11 @@ impl Listener {
                     }
                     if polled[2].revents != 0 { ingress.finish_tcp(&mut buffer); return; }
                     if polled[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { return; }
-                    while let Ok((stream, _)) = crate::child_io::accept(&tcp) {
-                        let flow = ingress.tcp_flow(&stream);
-                        accept(stream, &routing, flow, &open, &active, &stopped);
+                    if polled[0].revents & libc::POLLIN != 0 {
+                        while let Ok((stream, _)) = crate::child_io::accept(&tcp) {
+                            let flow = ingress.tcp_flow(&stream);
+                            accept(stream, &routing, flow, &open, &active, &stopped);
+                        }
                     }
                     if polled[1].revents & libc::POLLIN == 0 { continue; }
                     match &mut ingress {
@@ -257,19 +274,18 @@ impl Listener {
                             }
                         }
                         Ingress::Tunnel { device, rewrite, reply } => {
-                            // Process one frame per readiness check. Both the
-                            // TCP accept queue and stop pipe can stay responsive.
-                            if let Ok(bytes) = device.read(&mut buffer) {
+                            let now = Instant::now();
+                            read_tunnel_burst(device.as_ref(), &mut buffer, |bytes| {
                                 if let Some(mut packet) = Packet::parse(bytes) {
                                     if let Some(payload) = packet.udp_payload() {
                                         if !datagram(payload, packet.flow(), reply, &routing, &flows, &stopped) {
                                             let _ = device.write(&packet.udp_unreachable());
                                         }
-                                    } else if rewrite.rewrite(&mut packet, Instant::now()) {
+                                    } else if rewrite.rewrite(&mut packet, now) {
                                         let _ = device.write(packet.bytes());
                                     }
                                 }
-                            }
+                            });
                         }
                     }
                 }
@@ -792,4 +808,47 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     });
     if started.is_err() { flows.lock().unwrap().remove(&key); }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tun::Tun;
+    use std::cell::Cell;
+
+    struct Queue { frames: usize, calls: Cell<usize>, nonblocking: bool }
+
+    impl Tun for Queue {
+        fn fd(&self) -> RawFd { unreachable!("the caller already polled") }
+        fn has_nonblocking_reads(&self) -> bool { self.nonblocking }
+        fn read<'a>(&self, buffer: &'a mut [u8]) -> io::Result<&'a mut [u8]> {
+            let next = self.calls.get();
+            self.calls.set(next + 1);
+            if next == self.frames { return Err(io::ErrorKind::WouldBlock.into()); }
+            buffer[0] = next as u8;
+            Ok(&mut buffer[..1])
+        }
+        fn write(&self, _: &[u8]) -> io::Result<()> { unreachable!() }
+    }
+
+    #[test]
+    fn drain_is_bounded_and_preserves_order() {
+        let queue = Queue { frames: PACKET_BURST + 3, calls: Cell::new(0), nonblocking: true };
+        let mut saved = Vec::new();
+        let mut buffer = [0];
+        read_tunnel_burst(&queue, &mut buffer, |frame| saved.push(frame[0]));
+        assert_eq!(queue.calls.get(), PACKET_BURST);
+        assert_eq!(saved, (0..PACKET_BURST as u8).collect::<Vec<_>>());
+        read_tunnel_burst(&queue, &mut buffer, |frame| saved.push(frame[0]));
+        assert_eq!(queue.calls.get(), queue.frames + 1, "one empty read ends the next burst");
+        assert_eq!(saved, (0..queue.frames as u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_blocking_device_reads_at_most_one_frame_per_notification() {
+        let queue = Queue { frames: 2, calls: Cell::new(0), nonblocking: false };
+        let mut total = 0;
+        read_tunnel_burst(&queue, &mut [0], |_| total += 1);
+        assert_eq!((total, queue.calls.get()), (1, 1));
+    }
 }

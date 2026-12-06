@@ -43,6 +43,8 @@ impl Tun for Utun {
         self.fd.as_raw_fd()
     }
 
+    fn has_nonblocking_reads(&self) -> bool { true }
+
     fn read<'a>(&self, buffer: &'a mut [u8]) -> io::Result<&'a mut [u8]> {
         // Drain queued packets without a readiness syscall per packet.
         // Keep writes blocking by setting the flag only on recv.
