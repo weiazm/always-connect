@@ -749,19 +749,28 @@ module VMFaults
     end
 
     def link_down
-      @checks << -> { physical_restored }
-      up = lambda do
-        execute('undo:interface-up', IFCONFIG, @interface, 'up')
+      active = -> { read(IFCONFIG, '-l', '-u').split.grep(/\Aen[0-9]+\z/) }
+      interfaces = active.call
+      verify(interfaces.include?(@interface), 'The original physical interface is no longer up')
+      @checks << lambda do
         execute('undo:ipconfig-waitall', IPCONFIG, 'waitall', limit: 30)
+        restored = physical_restored
+        verify((interfaces - active.call).empty?, 'A previously active physical interface stayed down')
+        restored.merge(physical_interfaces_restored: interfaces.size)
       end
-      change('interface-down', up, IFCONFIG, @interface, 'down')
+      # Drop alternate paths before the original default interface. Each
+      # undo is registered before mutation, including on partial failures.
+      interfaces.sort_by { |interface| interface == @interface ? 1 : 0 }.each do |interface|
+        up = -> { execute('undo:interface-up', IFCONFIG, interface, 'up') }
+        change('interface-down', up, IFCONFIG, interface, 'down')
+      end
       @observe = lambda do
         observed = {}
         VMFaults.poll(3, 'The guest retained a physical default path after link-down') do
           up = interface_up?
           route = default_route
           tunnel = route.first.to_s.match?(/\Autun[0-9]+\z/)
-          other_uplinks = read(IFCONFIG, '-l', '-u').split.any? { |name| name.match?(/\Aen[0-9]+\z/) }
+          other_uplinks = !active.call.empty?
           observed = { interface_up: up, default_route_present: !route.empty?,
                        default_route_on_test_interface: route.first == @interface,
                        default_route_is_tunnel: tunnel, physical_uplink_up: other_uplinks }
