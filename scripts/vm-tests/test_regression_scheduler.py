@@ -88,6 +88,31 @@ class RegressionSchedulerTests(unittest.TestCase):
 
         self.assertEqual(self.run_worker(["SMOKE", "DNS"], runner), (1, [{"SMOKE"}]))
 
+    def test_guard_accepts_only_signed_runner_with_supported_timeout_and_process_group(self):
+        prefix = f"{batch.APP_EXECUTABLE} ctl run {batch.RUN_OPTION} --timeout "
+        worker = " -- python3 -B scripts/vm-tests/host.py _guarded-batch"
+        for timeout in ("900", "1234", batch.BATCH_TIMEOUT, "899", "21601", "900 --max-offline 900"):
+            with (
+                self.subTest(timeout=timeout),
+                patch.object(batch.subprocess, "run", return_value=SimpleNamespace(stdout=prefix + timeout + worker)),
+                patch.object(batch.os, "getpgrp", return_value=42),
+                patch.object(batch.os, "getpid", return_value=42),
+            ):
+                if timeout in ("900", "1234", batch.BATCH_TIMEOUT):
+                    batch.require_guard_parent()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        batch.require_guard_parent()
+
+        for command, group in ((prefix + "900" + worker, 41), ("/tmp/AlwaysConnect ctl run" + worker, 42)):
+            with (
+                patch.object(batch.subprocess, "run", return_value=SimpleNamespace(stdout=command)),
+                patch.object(batch.os, "getpgrp", return_value=group),
+                patch.object(batch.os, "getpid", return_value=42),
+                self.assertRaises(RuntimeError),
+            ):
+                batch.require_guard_parent()
+
 
 if __name__ == "__main__":
     unittest.main()

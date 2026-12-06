@@ -25,6 +25,7 @@ import regression_retention
 
 APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
 RUN_OPTION = "--require-host-network-restore"
+MIN_GUARD_TIMEOUT = 900
 BATCH_TIMEOUT = "21600"
 MIN_DISK_GIB = 60
 DIAGNOSTIC_CASE = "DIAG-01"
@@ -227,8 +228,12 @@ def run_guarded(host, worker_args, log, *, interrupt_test=False, timeout=BATCH_T
 def require_guard_parent():
     invocation = subprocess.run(("/bin/ps", "-ww", "-p", str(os.getppid()), "-o", "command="),
                                 check=True, capture_output=True, text=True, timeout=8).stdout.strip()
-    prefix = f"{APP_EXECUTABLE} ctl run {RUN_OPTION} --timeout {BATCH_TIMEOUT} -- "
-    if not invocation.startswith(prefix) or os.getpgrp() != os.getpid():
+    prefix = f"{APP_EXECUTABLE} ctl run {RUN_OPTION} --timeout "
+    timeout, separator, worker = invocation.removeprefix(prefix).partition(" -- ")
+    if (not invocation.startswith(prefix) or not separator or not worker or
+            not re.fullmatch(r"[1-9][0-9]{2,4}", timeout) or
+            not MIN_GUARD_TIMEOUT <= int(timeout) <= int(BATCH_TIMEOUT) or
+            os.getpgrp() != os.getpid()):
         raise RuntimeError("Start VMs with the guarded host.py batch entry")
 
 
@@ -314,7 +319,7 @@ def regression_groups(data, case_ids):
 
 def regression_timeout(data, case_ids, slots, group_count):
     work = sum(case.get("timeout_sec", 90) for case in data["case"] if case["id"] in case_ids)
-    return min(int(BATCH_TIMEOUT), max(900, (work + slots - 1) // slots + 360 + 120 * group_count))
+    return min(int(BATCH_TIMEOUT), max(MIN_GUARD_TIMEOUT, (work + slots - 1) // slots + 360 + 120 * group_count))
 
 
 def launch(host, requested, slots, legacy=None, case_id=None, regression_state=None):
