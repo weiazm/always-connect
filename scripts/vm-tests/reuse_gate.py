@@ -203,15 +203,33 @@ def _config_digest(guest):
 
 
 def _direct_tls(host, guest, defaults):
-    # Use only the guest's system DNS and certificate verification. The host's
-    # preflight helper can resolve via host DNS after a guest-only failure.
-    reply = _call(guest, "/usr/bin/curl", "--disable", "--noproxy", "*", "--ipv4", "--head",
-                  "--proto", "=https", "--silent", "--fail", "--max-time", "6",
-                  "--output", "/dev/null", "--write-out", "%{http_code} %{ssl_verify_result} %{remote_ip}",
-                  f"https://{host.GUEST_PROBE_HOST}/")
-    code, verified, address = reply.split()
-    address = ipaddress.IPv4Address(address)
-    _check(200 <= int(code) < 400 and verified == "0" and address.is_global, "Direct TLS probe failed")
+    name = host.GUEST_PROBE_HOST
+    pin = ()
+    if guest.dns_fixture:
+        # Check the active system resolver before pinning curl to the same
+        # fixture answer. Do not use host DNS to recover a failed guest lookup.
+        records, _ = guest.dns_fixture
+        expected = records.get(name)
+        lookup = _read("Guest probe DNS lookup failed", _call, guest,
+                       "/usr/bin/dscacheutil", "-q", "host", "-a", "name", name)
+        addresses = re.findall(r"^ip_address:\s+(\S+)$", lookup, re.M)
+        _check(expected and addresses == [expected], "Guest probe DNS did not return its fixture IPv4 address")
+        pin = ("--resolve", f"{name}:443:{expected}")
+    try:
+        reply = _call(guest, "/usr/bin/curl", "--disable", "--noproxy", "*", "--ipv4", "--head",
+                      "--proto", "=https", "--silent", "--fail", "--max-time", "6",
+                      "--output", "/dev/null", "--write-out", "%{http_code} %{ssl_verify_result} %{remote_ip}",
+                      *pin, f"https://{name}/")
+    except subprocess.CalledProcessError as error:
+        raise ReuseGateError(f"Direct TLS probe exited {error.returncode}") from None
+    except subprocess.TimeoutExpired:
+        raise ReuseGateError("Direct TLS probe timed out") from None
+    fields = reply.split()
+    _check(len(fields) == 3 and fields[0].isdecimal(), "Direct TLS probe returned incomplete results")
+    code, verified, peer = fields
+    _check(200 <= int(code) < 400 and verified == "0", "Direct TLS probe failed")
+    address = ipaddress.IPv4Address(peer)
+    _check(address.is_global and (not pin or peer == expected), "Direct TLS probe reached an unexpected IPv4 address")
     route = _call(guest, "/sbin/route", "-n", "get", str(address))
     gateway = re.search(r"^\s*gateway:\s*(\S+)\s*$", route, re.M)
     interface = re.search(r"^\s*interface:\s*(\S+)\s*$", route, re.M)

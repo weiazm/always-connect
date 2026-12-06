@@ -73,6 +73,8 @@ class Guest:
         self.en0 = EN0
         self.proxy_dns = "No such key"
         self.digest = "b" * 64
+        self.dns_fixture = None
+        self.dns_answer = "name: probe.example\nip_address: 1.1.1.1\n"
         self.tls = "200 0 1.1.1.1"
         self.tls_route = "gateway: 10.0.0.1\ninterface: en0\n"
         self.commands = []
@@ -95,10 +97,18 @@ class Guest:
             return reply(reuse_gate._SEPARATOR.join((self.routes, IPV6_ROUTES, self.lo0, self.en0, self.proxy_dns)))
         if args == ("/usr/bin/ruby", "-e", reuse_gate._CONFIG_DIGEST, self.cli):
             return reply(self.digest)
+        if args == ("/usr/bin/dscacheutil", "-q", "host", "-a", "name", "probe.example"):
+            return reply(self.dns_answer)
         if args[0] == "/usr/bin/curl":
             assert args[1:4] == ("--disable", "--noproxy", "*")
             assert args[-1] == "https://probe.example/"
-            assert "--insecure" not in args and "--resolve" not in args
+            assert "--insecure" not in args
+            if self.dns_fixture:
+                assert args[-3:-1] == ("--resolve", "probe.example:443:1.1.1.1")
+            else:
+                assert "--resolve" not in args
+            if isinstance(self.tls, Exception):
+                raise self.tls
             return reply(self.tls)
         if args[:3] == ("/sbin/route", "-n", "get"):
             return reply(self.tls_route)
@@ -224,10 +234,23 @@ class ReuseGateTests(unittest.TestCase):
         self.guest.tls = "200 60 1.1.1.1"
         self.assert_rejected("Direct TLS probe failed", without_tls=False)
         self.guest.tls = "200 0 198.19.128.1"
-        self.assert_rejected("Direct TLS probe failed", without_tls=False)
+        self.assert_rejected("Direct TLS probe reached an unexpected IPv4 address", without_tls=False)
         self.guest.tls = "200 0 1.1.1.1"
         self.guest.tls_route = "gateway: 10.0.0.1\ninterface: utun0\n"
         self.assert_rejected("TLS probe route differs from the physical default", without_tls=False)
+
+    def test_fixture_pin_requires_guest_resolver_and_matching_peer(self):
+        self.guest.dns_fixture = ({"probe.example": "1.1.1.1"}, None)
+        self.assertEqual(self.verdict(), {"ok": True, "errors": []})
+        self.guest.tls = "200 0 8.8.8.8"
+        self.assert_rejected("Direct TLS probe reached an unexpected IPv4 address", without_tls=False)
+        self.guest.commands.clear()
+        self.guest.dns_answer = f"name: {PRIVATE}\nip_address: 8.8.8.8\n"
+        self.assert_rejected("Guest probe DNS did not return its fixture IPv4 address")
+
+    def test_curl_failure_preserves_exit_code_without_private_details(self):
+        self.guest.tls = subprocess.CalledProcessError(28, [PRIVATE], stderr=PRIVATE)
+        self.assert_rejected("Direct TLS probe exited 28", without_tls=False)
 
 
 if __name__ == "__main__":
