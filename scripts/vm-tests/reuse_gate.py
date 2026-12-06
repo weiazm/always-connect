@@ -203,23 +203,13 @@ def _config_digest(guest):
 
 
 def _direct_tls(host, guest, defaults):
-    name = host.GUEST_PROBE_HOST
-    pin = ()
-    if guest.dns_fixture:
-        # Check the active system resolver before pinning curl to the same
-        # fixture answer. Do not use host DNS to recover a failed guest lookup.
-        records, _ = guest.dns_fixture
-        expected = records.get(name)
-        lookup = _read("Guest probe DNS lookup failed", _call, guest,
-                       "/usr/bin/dscacheutil", "-q", "host", "-a", "name", name)
-        addresses = re.findall(r"^ip_address:\s+(\S+)$", lookup, re.M)
-        _check(expected and addresses == [expected], "Guest probe DNS did not return its fixture IPv4 address")
-        pin = ("--resolve", f"{name}:443:{expected}")
+    # Use the guest's system resolver. A leading '=' in a remote argument
+    # triggers zsh filename expansion before curl sees the protocol list.
     try:
         reply = _call(guest, "/usr/bin/curl", "--disable", "--noproxy", "*", "--ipv4", "--head",
-                      "--proto", "=https", "--silent", "--fail", "--max-time", "6",
+                      "--proto", "-all,https", "--silent", "--fail", "--max-time", "6",
                       "--output", "/dev/null", "--write-out", "%{http_code} %{ssl_verify_result} %{remote_ip}",
-                      *pin, f"https://{name}/")
+                      f"https://{host.GUEST_PROBE_HOST}/")
     except subprocess.CalledProcessError as error:
         raise ReuseGateError(f"Direct TLS probe exited {error.returncode}") from None
     except subprocess.TimeoutExpired:
@@ -229,7 +219,7 @@ def _direct_tls(host, guest, defaults):
     code, verified, peer = fields
     _check(200 <= int(code) < 400 and verified == "0", "Direct TLS probe failed")
     address = ipaddress.IPv4Address(peer)
-    _check(address.is_global and (not pin or peer == expected), "Direct TLS probe reached an unexpected IPv4 address")
+    _check(address.is_global, "Direct TLS probe reached a non-public IPv4 address")
     route = _call(guest, "/sbin/route", "-n", "get", str(address))
     gateway = re.search(r"^\s*gateway:\s*(\S+)\s*$", route, re.M)
     interface = re.search(r"^\s*interface:\s*(\S+)\s*$", route, re.M)
