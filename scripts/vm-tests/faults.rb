@@ -753,6 +753,7 @@ module VMFaults
       interfaces = active.call
       verify(interfaces.include?(@interface), 'The original physical interface is no longer up')
       @checks << lambda do
+        restore_dhcp
         execute('undo:ipconfig-waitall', IPCONFIG, 'waitall', limit: 30)
         restored = physical_restored
         verify((interfaces - active.call).empty?, 'A previously active physical interface stayed down')
