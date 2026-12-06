@@ -8,6 +8,7 @@ use crate::direct_routes::{
 };
 use crate::dns_forwarder::{cidr_range, ipv4, subtract_networks, SplitRules};
 use crate::split_proxy::FAKE_NETWORK;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::Ipv4Addr;
@@ -89,7 +90,7 @@ enum Via {
     Tunnel,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan(BTreeMap<Prefix, Via>);
 
 impl Plan {
@@ -130,11 +131,7 @@ impl Plan {
         // Prefixes are disjoint or nested. Keep the largest at each start.
         // Do not merge siblings: that could steal a less-specific direct route.
         resolved.sort_unstable_by_key(|prefix| (prefix.start, std::cmp::Reverse(prefix.end)));
-        // An upgrade can inherit the former proxy's untagged loopback
-        // route for the whole pool. Route within the reserved range without
-        // needing to claim or delete that covering route.
-        let [low, high] = fake.halves().expect("synthetic pool is a network");
-        let mut routes = BTreeMap::from([(low, Via::Tunnel), (high, Via::Tunnel)]);
+        let mut routes = BTreeMap::from([(fake, Via::Tunnel)]);
         let mut covered: Option<Prefix> = None;
         for prefix in resolved {
             if covered.is_some_and(|prior| prior.contains(prefix)) {
@@ -153,6 +150,19 @@ impl Plan {
 
     pub(crate) fn count(&self) -> usize {
         self.0.len()
+    }
+
+    fn with_legacy_cover(&self, split: bool) -> Cow<'_, Self> {
+        if !split {
+            return Cow::Borrowed(self);
+        }
+        let fake = Prefix::read(FAKE_NETWORK).expect("valid fake-address pool");
+        let [low, high] = fake.halves().expect("synthetic pool is a network");
+        let mut plan = self.clone();
+        if plan.0.remove(&fake) == Some(Via::Tunnel) {
+            plan.0.extend([(low, Via::Tunnel), (high, Via::Tunnel)]);
+        }
+        Cow::Owned(plan)
     }
 
     pub(crate) fn forwards(&self, address: Ipv4Addr) -> bool {
@@ -395,7 +405,15 @@ fn reconcile(
     Ok(())
 }
 
-pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::Result<()> {
+fn legacy_loopback_cover(table: &Table<'_>) -> bool {
+    table.exact_route(FAKE_NETWORK).flatten().is_some_and(|row| {
+        row.gateway == "127.0.0.1" && row.interface == "lo0"
+            && ['U', 'G', 'S'].iter().all(|flag| row.flags.contains(*flag))
+            && !row.flags.contains(['1', '2', 'B', 'D', 'R'])
+    })
+}
+
+pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::Result<usize> {
     let index = interface_index(name)
         .filter(|_| super::is_tunnel(name))
         .ok_or_else(invalid)?;
@@ -410,7 +428,12 @@ pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::R
             "proxy interface identity was not confirmed",
         ));
     }
-    let wanted = plan
+    // The old proxy's untagged loopback route can survive an upgrade.
+    // Keep it in place and route more specifically within our reserved pool.
+    let text = kernel.table().ok_or_else(invalid)?;
+    let current = Table::parse(&text).ok_or_else(invalid)?;
+    let effective = plan.with_legacy_cover(legacy_loopback_cover(&current));
+    let wanted = effective
         .0
         .iter()
         .map(|(prefix, via)| Owned {
@@ -424,10 +447,11 @@ pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::R
             },
         })
         .collect();
-    reconcile(journal, boot, wanted, &kernel)
+    reconcile(journal, boot, wanted, &kernel)?;
+    Ok(effective.count())
 }
 
-pub(crate) fn verified(name: &str, plan: &Plan) -> bool {
+pub(crate) fn verified(name: &str, plan: &Plan, installed: usize) -> bool {
     let Some(index) = interface_index(name) else {
         return false;
     };
@@ -446,7 +470,8 @@ pub(crate) fn verified(name: &str, plan: &Plan) -> bool {
     let Some(table) = Table::parse(&text) else {
         return false;
     };
-    plan.0.iter().all(|(prefix, via)| {
+    let effective = plan.with_legacy_cover(installed == plan.count() + 1);
+    installed == effective.count() && effective.0.iter().all(|(prefix, via)| {
         let owned = Owned {
             prefix: *prefix,
             target: match via {
@@ -527,6 +552,28 @@ pub(crate) fn restore_at_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_the_synthetic_pool_only_for_the_legacy_loopback_cover() {
+        const HEADER: &str = "Destination Gateway Flags Netif\n";
+        let original = plan(&[], &[], &[], &[]);
+        for (row, split) in [
+            ("", false),
+            ("198.19.128/17 127.0.0.1 UGSc lo0\n", true),
+            ("198.19.128/17 127.0.0.1 UGS12 lo0\n", false),
+            ("198.19.128/17 192.0.2.1 UGSc en0\n", false),
+            ("198.19.128/17 127.0.0.1 UGScI lo0\n", false),
+        ] {
+            let routes = format!("{HEADER}{row}");
+            let table = Table::parse(&routes).unwrap();
+            assert_eq!(legacy_loopback_cover(&table), split);
+            let effective = original.with_legacy_cover(split);
+            assert_eq!(effective.count(), if split { 2 } else { 1 });
+            for address in [Ipv4Addr::new(198, 19, 128, 1), PROBE] {
+                assert!(effective.forwards(address));
+            }
+        }
+    }
 
     fn plan(proxied: &[&str], direct: &[&str], lan: &[&str], endpoints: &[&str]) -> Plan {
         Plan::new(

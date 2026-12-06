@@ -131,7 +131,7 @@ struct State {
     routing: Arc<Routing>,
     live: Option<Live>,
     plan: Arc<Plan>,
-    ready: bool,
+    installed_routes: Option<usize>,
     probe_ok: Option<bool>,
 }
 
@@ -150,18 +150,18 @@ impl State {
                         network_guard::log(&format!("proxy TUN: {error}"));
                     }
                     self.probe_ok = Some(false);
-                    self.ready = false;
+                    self.installed_routes = None;
                     return false;
                 }
             };
         }
         let live = self.live.as_ref().expect("interface started");
         *ACTIVE_PLAN.write().unwrap() = Some(self.plan.clone());
-        self.ready = proxy::sync(&self.journal, &self.boot, &live.name, &self.plan).is_ok();
-        if started || !self.ready {
+        self.installed_routes = proxy::sync(&self.journal, &self.boot, &live.name, &self.plan).ok();
+        if started || self.installed_routes.is_none() {
             self.probe_ok = None;
         }
-        self.ready
+        self.installed_routes.is_some()
     }
 
     fn close(&mut self) {
@@ -172,12 +172,12 @@ impl State {
                 network_guard::log("proxy TUN: protection refresh unconfirmed");
             }
         }
-        self.ready = false;
+        self.installed_routes = None;
     }
 
     fn check(&mut self) {
-        let was_ready = self.ready && self.probe_ok != Some(false);
-        if self.ready && self.probe() {
+        let was_ready = self.installed_routes.is_some() && self.probe_ok != Some(false);
+        if self.installed_routes.is_some() && self.probe() {
             self.probe_ok = Some(true);
             return;
         }
@@ -225,7 +225,7 @@ impl Supervisor {
             routing,
             live: None,
             plan: Arc::new(plan),
-            ready: false,
+            installed_routes: None,
             probe_ok: None,
         }));
         {
@@ -250,7 +250,7 @@ impl Supervisor {
     pub(crate) fn update(&self, plan: Plan, change: Option<&'static str>) -> bool {
         let mut state = self.state.lock().unwrap();
         let routes_changed = *state.plan != plan;
-        if routes_changed || !state.ready {
+        if routes_changed || state.installed_routes.is_none() {
             state.plan = Arc::new(plan);
             state.apply();
         }
@@ -267,16 +267,16 @@ impl Supervisor {
         if routes_changed {
             reroute::request(reroute::RULES);
         }
-        state.ready && state.probe_ok != Some(false)
+        state.installed_routes.is_some() && state.probe_ok != Some(false)
     }
 
     pub(crate) fn snapshot(&self) -> Status {
         let state = self.state.lock().unwrap();
         Status {
             interface: state.live.as_ref().map(|live| live.name.clone()),
-            route_count: if state.ready { state.plan.count() } else { 0 },
+            route_count: state.installed_routes.unwrap_or(0),
             unparked_hosts: state.plan.unparked_hosts().count(),
-            ready: state.ready && state.probe_ok != Some(false),
+            ready: state.installed_routes.is_some() && state.probe_ok != Some(false),
             probe_ok: state.probe_ok,
             routes_confirmed: false,
         }
@@ -287,7 +287,7 @@ impl Supervisor {
         let state = self.state.lock().unwrap();
         status.routes_confirmed = state.live.as_ref().is_some_and(|live| {
             status.interface.as_deref() == Some(live.name.as_str())
-                && proxy::verified(&live.name, &state.plan)
+                && proxy::verified(&live.name, &state.plan, status.route_count)
         });
         status
     }
