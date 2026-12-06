@@ -581,6 +581,31 @@ def direct_origin(guest, case_id):
         guest.root("/sbin/ifconfig", "lo0", "-alias", DIRECT_ORIGIN_IP)
 
 
+@contextmanager
+def legacy_proxy_route(guest):
+    prefix = "198.19.128.0/17"
+
+    def rows():
+        output = guest.call("/usr/sbin/netstat", "-rn", "-f", "inet", capture_output=True, timeout=8).stdout
+        return [row.split()[:4] for row in output.splitlines()
+                if row.split()[:1] in [["198.19.128/17"], [prefix]]]
+
+    if rows():
+        raise RuntimeError("A route already owns the legacy proxy fixture prefix")
+    guest.root("/sbin/route", "-n", "add", "-net", prefix, "127.0.0.1")
+    legacy = rows()
+    if len(legacy) != 1 or legacy[0][1] != "127.0.0.1" or legacy[0][3] != "lo0":
+        raise RuntimeError("Guest did not install the legacy loopback route")
+    try:
+        yield
+        if rows() != legacy:
+            raise RuntimeError("The test changed the covering loopback route")
+    finally:
+        # Reclaim only the fixture. The clone itself is retired on teardown.
+        if rows() == legacy:
+            guest.root("/sbin/route", "-n", "delete", "-net", prefix)
+
+
 @lru_cache(maxsize=2)
 def public_probe_addresses(name):
     try:
@@ -1767,6 +1792,8 @@ def run_case(guest, output, case_id, dns_control=None):
         return {"status": "pass", "observed": observed, "evidence": evidence_paths(path.name)}
     network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12") else None
     with ExitStack() as cleanup:
+        if case_id == "TUN-09":
+            cleanup.enter_context(legacy_proxy_route(guest))
         if case_id == "DIAG-12":
             cleanup.enter_context(test_dns(guest))
         if case_id == "DNS-17":

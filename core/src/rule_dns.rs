@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(crate) const TUNNEL_DOH_BUDGET: Duration = Duration::from_secs(2);
+
 use serde::{Deserialize, Serialize};
 
 const MAX_PACKET: usize = u16::MAX as usize;

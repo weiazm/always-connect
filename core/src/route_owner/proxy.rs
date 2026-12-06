@@ -130,7 +130,11 @@ impl Plan {
         // Prefixes are disjoint or nested. Keep the largest at each start.
         // Do not merge siblings: that could steal a less-specific direct route.
         resolved.sort_unstable_by_key(|prefix| (prefix.start, std::cmp::Reverse(prefix.end)));
-        let mut routes = BTreeMap::from([(fake, Via::Tunnel)]);
+        // An upgrade can inherit the former proxy's untagged loopback
+        // route for the whole pool. Route within the reserved range without
+        // needing to claim or delete that covering route.
+        let [low, high] = fake.halves().expect("synthetic pool is a network");
+        let mut routes = BTreeMap::from([(low, Via::Tunnel), (high, Via::Tunnel)]);
         let mut covered: Option<Prefix> = None;
         for prefix in resolved {
             if covered.is_some_and(|prior| prior.contains(prefix)) {
