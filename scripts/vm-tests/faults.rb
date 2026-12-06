@@ -768,18 +768,24 @@ module VMFaults
         observed = {}
         VMFaults.poll(3, 'Could not verify the physical path was down') do
           up = interface_up?
-          output, _, code = capture(ROUTE, '-n', 'get', '-inet', 'default')
-          verify([0, 1].include?(code), 'Cannot read the default route')
-          device = output[/^\s*interface:\s*(\w+)\s*$/, 1]
-          flags = output[/^\s*flags:\s*<([A-Z0-9,]+)>\s*$/, 1].to_s.split(',')
           uplinks = active.call
-          tunnel = device.to_s.match?(/\Autun[0-9]+\z/)
-          down_link = device.to_s.match?(/\Aen[0-9]+\z/) && !uplinks.include?(device)
-          reject = (flags & %w[REJECT BLACKHOLE]).any?
-          observed = { interface_up: up, default_route_present: code.zero?, default_route_interface: device,
-                       default_route_is_tunnel: tunnel, default_route_rejected: reject,
-                       default_route_on_down_link: down_link, physical_uplink_up: !uplinks.empty? }
-          !up && uplinks.empty? && (code == 1 || tunnel || reject || down_link || device == 'lo0')
+          # A route lookup can return success with no interface when the
+          # last uplink disappears. Inspect all IPv4 defaults in the table.
+          rows = read('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map(&:split)
+          verify(rows.any? { |row| row.first(4) == %w[Destination Gateway Flags Netif] },
+                 'Cannot read the guest IPv4 route table')
+          defaults = rows.filter_map do |destination, _, flags, device|
+            next unless destination == 'default'
+
+            verify(flags.to_s.match?(/\A[A-Za-z]+\z/) && device.to_s.match?(/\A\w+\z/),
+                   'Cannot identify a guest default route')
+            tunnel_or_local = device.match?(/\A(?:lo0|utun[0-9]+)\z/)
+            down_link = device.match?(/\Aen[0-9]+\z/) && !uplinks.include?(device)
+            usable = flags.include?('U') && !flags.match?(/[RB]/) && !tunnel_or_local && !down_link
+            { interface: device, flags: flags, usable_physical_path: usable }
+          end
+          observed = { interface_up: up, defaults: defaults, physical_uplink_up: !uplinks.empty? }
+          !up && uplinks.empty? && defaults.none? { |route| route[:usable_physical_path] }
         end
         observed
       rescue Error => error
