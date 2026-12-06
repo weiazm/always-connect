@@ -260,10 +260,6 @@ impl TcpRewrite {
             let Some(port) = self.application_port(flow, flags, now) else {
                 return false;
             };
-            self.mappings
-                .get_mut(&port)
-                .unwrap()
-                .observe(flags, false, now);
             Flow {
                 source: SocketAddrV4::new(self.peer_ip, port),
                 destination: self.listener,
@@ -275,7 +271,9 @@ impl TcpRewrite {
 
     fn application_port(&mut self, flow: Flow, flags: u8, now: Instant) -> Option<u16> {
         if let Some(&port) = self.ports.get(&flow) {
-            if !self.mappings[&port].expired(now) {
+            let mapping = self.mappings.get_mut(&port).expect("allocated application port");
+            if !mapping.expired(now) {
+                mapping.observe(flags, false, now);
                 return Some(port);
             }
             self.mappings.remove(&port);
