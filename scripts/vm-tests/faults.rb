@@ -757,12 +757,15 @@ module VMFaults
       change('interface-down', up, IFCONFIG, @interface, 'down')
       @observe = lambda do
         observed = {}
-        VMFaults.poll(3, 'Interface remained up or the default route remained present') do
+        VMFaults.poll(3, 'The guest retained a physical default path after link-down') do
           up = interface_up?
           route = default_route
+          tunnel = route.first.to_s.match?(/\Autun[0-9]+\z/)
+          other_uplinks = read(IFCONFIG, '-l', '-u').split.any? { |name| name.match?(/\Aen[0-9]+\z/) }
           observed = { interface_up: up, default_route_present: !route.empty?,
-                       default_route_on_test_interface: route.first == @interface }
-          !up && route.empty?
+                       default_route_on_test_interface: route.first == @interface,
+                       default_route_is_tunnel: tunnel, physical_uplink_up: other_uplinks }
+          !up && !other_uplinks && (route.empty? || tunnel)
         end
         observed
       rescue Error => error
