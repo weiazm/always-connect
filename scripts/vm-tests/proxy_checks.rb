@@ -20,6 +20,27 @@ def proxy_running?
   cli_json('status').dig('split', 'proxy_running') == true
 end
 
+def vm_proxy_route_tun(address)
+  route, _, status = Open3.capture3('/sbin/route', '-n', 'get', '-inet', address.to_s)
+  return nil unless status.success?
+
+  interface = route[/^\s*interface:\s*(utun\d+)\s*$/, 1]
+  return nil unless interface
+
+  details, _, status = Open3.capture3('/sbin/ifconfig', interface)
+  interface if status.success? && details.match?(/^\s*inet\s+198\.19\.255\.249\s/)
+end
+
+def vm_proxy_tun_present?
+  command('/sbin/ifconfig', '-a').match?(/^\s*inet\s+198\.19\.255\.249\s/)
+end
+
+def vm_proxy_checkup_row_id
+  # Choose from kernel evidence so a running utun candidate cannot pass by
+  # accidentally reporting the legacy PF row.
+  vm_proxy_tun_present? ? 'proxy.tun' : 'proxy.anchor'
+end
+
 def system_ipv4(host)
   command('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', host)
     .scan(/^ip_address: (\S+)/).flatten.map { |address| IPAddr.new(address) }
@@ -47,21 +68,33 @@ def proxy_checkup
   cli_json('checkup').dig('result', 'items').to_h { |item| [item.fetch('id'), item] }
 end
 
-def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil, kind: 'socks5')
+def with_proxy_fixture_peers(scratch)
   log = File.join(scratch, 'fixture.log')
   child = Process.spawn(RUBY, File.join(__dir__, 'fixtures.rb'), scratch, out: log, err: log)
-  settings = File.join(scratch, 'proxy-fixture-snapshot.json')
-  begin
-    ready = File.join(scratch, 'fixture.json')
-    wait_until(8, 'The SOCKS5 and DNS peers did not start') do
-      failure = Process.waitpid(child, Process::WNOHANG)
-      if failure
-        child = nil
-        raise "Fixture exited during startup. #{safe_error(File.read(log))}"
-      end
-      File.size?(ready)
+  ready = File.join(scratch, 'fixture.json')
+  wait_until(8, 'The SOCKS5 and DNS peers did not start') do
+    failure = Process.waitpid(child, Process::WNOHANG)
+    if failure
+      child = nil
+      raise "Fixture exited during startup. #{safe_error(File.read(log))}"
     end
-    ports = JSON.parse(File.read(ready))
+    File.size?(ready)
+  end
+  yield JSON.parse(File.read(ready))
+ensure
+  if child
+    begin
+      Process.kill('TERM', child)
+    rescue Errno::ESRCH
+      # The fixture exited on its own.
+    end
+    Process.wait(child)
+  end
+end
+
+def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil, kind: 'socks5')
+  with_proxy_fixture_peers(scratch) do |ports|
+    settings = File.join(scratch, 'proxy-fixture-snapshot.json')
     cli('config', 'export', settings, '--snapshot')
     snapshot = JSON.parse(File.read(settings))
     port = ports.fetch(kind == 'http' ? 'http_proxy' : 'proxy')
@@ -88,20 +121,9 @@ def with_proxy_fixture(scratch, sites: [PROXY_RULE], hysteria_port: nil, kind: '
     end
     yield ports
   ensure
-    begin
-      if Open3.capture3(CLI, 'version').last.success?
-        cli('split', 'proxy', 'off')
-        wait_until(10, 'Only-proxy mode did not stop') { !proxy_running? }
-      end
-    ensure
-      if child
-        begin
-          Process.kill('TERM', child)
-        rescue Errno::ESRCH
-          # The fixture exited on its own.
-        end
-        Process.wait(child)
-      end
+    if Open3.capture3(CLI, 'version').last.success?
+      cli('split', 'proxy', 'off')
+      wait_until(10, 'Only-proxy mode did not stop') { !proxy_running? }
     end
   end
 end
@@ -123,7 +145,7 @@ def check_proxy_path(scratch)
           'SOCKS5 did not carry the primary DNS query')
     rows = proxy_checkup
     check(rows.fetch('helper.version')['passed'], 'Checkup did not recognize the matching service')
-    %w[connection.local dns.forwarder proxy.anchor].each do |id|
+    ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id].each do |id|
       check(rows.dig(id, 'passed'), "Only-proxy checkup did not pass #{id}")
     end
     _, _, ordinary = https_probe

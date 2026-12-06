@@ -203,12 +203,11 @@ impl ProxyOnly {
         }
 
         let table = Table::parse(&self.lines);
-        let guard = network_guard::shared();
         let gate = self.egress.as_ref().map(|c| c.relay_gate());
         let ok = redirect::sync_with_egress(
-            &mut self.session, table, &self.forwarder, &self.routes, guard.as_deref(), self.no_routes, gate, local_egress,
+            &mut self.session, table, &self.forwarder, &self.routes, self.no_routes, gate, local_egress,
             self.network.interface.as_deref().map(|interface| (interface, self.network.gateway.as_deref().unwrap_or(""))),
-            change);
+            change, &[]);
         self.error = (!ok).then_some(REDIRECT_FAILED);
         if !ok { network_guard::log(REDIRECT_FAILED); }
     }
@@ -235,11 +234,7 @@ impl ProxyOnly {
         let cfg = self.egress.as_ref()?.allow_country(expected, group, started, country, evidence)?;
         let countries = cfg.group(group)?.expect.clone();
         self.egress_cfg = Some(cfg);
-        if let Some(session) = &self.session {
-            if let Some(listener) = &session.listener {
-                crate::reroute::note_relay_cut(listener.reroute(&session.routing, true));
-            }
-        }
+        if let Some(session) = &self.session { session.protection_changed(); }
         self.request_reroute(crate::reroute::PROTECTION);
         Some(countries)
     }
@@ -254,8 +249,7 @@ impl ProxyOnly {
     /// clients alive for the incoming own-connection split session.
     pub fn stop_with_handover(&mut self, handover: bool) {
         if !self.no_routes && !set_dns(false) { network_guard::log("proxy only: DNS entry removal not confirmed"); }
-        let guard = network_guard::shared();
-        redirect::stop_with_handover(&mut self.session, Some(&self.forwarder), &self.routes, guard.as_deref(), self.no_routes, handover);
+        redirect::stop_with_handover(&mut self.session, Some(&self.forwarder), self.no_routes, handover);
         let was_active = self.reroute.take().is_some();
         self.egress = None;
         self.forwarder.stop();
@@ -272,7 +266,7 @@ impl ProxyOnly {
             .unwrap_or_else(|| Table::parse(&self.lines).check_proxies());
         let expected = ProxyExpected {
             physical: self.network.interface.clone(),
-            rules: self.session.as_ref().and_then(|session| session.loaded.clone()),
+            tun: self.session.as_ref().and_then(|session| session.check_status()),
             redirect_needed: local_egress || !active.is_empty(),
             dns_bound: self.forwarder.bound_tunnel_interface().is_some(),
         };
@@ -304,7 +298,9 @@ impl ProxyOnly {
     /// The panel's part of the split status (§69.8, §69.17), same keys.
     pub fn status_json(&self) -> String {
         let proxy = self.session.as_ref().map(|s| s.routing.clone());
-        let notice = self.error.map(str::to_owned).or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
+        let proxy_tun = self.session.as_ref().and_then(|session| session.snapshot());
+        let notice = proxy_tun.as_ref().map(|status| (!status.ready).then_some(REDIRECT_FAILED))
+            .unwrap_or(self.error).map(str::to_owned).or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
             .or_else(|| self.forwarder.inner().recent_dns_notice());
         serde_json::json!({
             "proxyOnly": true,
@@ -314,6 +310,7 @@ impl ProxyOnly {
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),
+            "proxyTun": proxy_tun,
             "reroute": crate::reroute::status_value(),
         }).to_string()
     }

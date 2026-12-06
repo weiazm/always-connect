@@ -81,7 +81,7 @@ pub fn decide(s: &Socket, local_if: Option<&str>, route_if: Option<&str>, intent
     if local.is_loopback() || remote.is_loopback() || local.is_unspecified() || remote.is_unspecified()
         || remote.is_multicast() || remote.is_broadcast() { return None; }
     let local_if = local_if?;
-    if local_if == "lo0" { return None; }
+    if local_if == "lo0" || crate::split_proxy::tunnel::is_proxy_interface(local_if) { return None; }
     if crate::split_proxy::is_fake(remote) { return None; }
     if intent.relay { return Some(Cut::Proxy); }
     let in_tunnel = tunnel_if == Some(local_if);
@@ -245,7 +245,6 @@ fn worker() {
         };
         let (pending, policy, uid, relay_cut) = job;
         // A shared network that started since may have made pf skip loopback (§94.8).
-        if let Some(guard) = crate::network_guard::shared() { guard.recheck_loopback_filtering(); }
         let mut outcome = settle(&pending.reasons, pending.protection, policy.as_deref(), &System { uid });
         outcome.cut += relay_cut;
         crate::network_guard::log(&format!("reroute: {} dns={} cut={} failed={} {:?}",
@@ -451,7 +450,7 @@ pub fn parse_pcblist(buf: &[u8], proto: Proto) -> Option<Vec<Socket>> {
 
 // MARK: Packets
 
-fn checksum(parts: &[&[u8]]) -> u16 {
+pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
     let mut sum: u32 = 0;
     let mut odd: Option<u8> = None;
     for part in parts {
@@ -470,7 +469,7 @@ fn checksum(parts: &[&[u8]]) -> u16 {
 /// The IPv4 header from `src` to `dst`. macOS takes a raw socket's total
 /// length and fragment offset in host order (`host_order`), a packet
 /// carried inside an ICMP error has them in network order.
-fn ip_header(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, total: u16, host_order: bool) -> [u8; 20] {
+pub(crate) fn ip_header(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, total: u16, host_order: bool) -> [u8; 20] {
     let mut h = [0u8; 20];
     h[0] = 0x45;
     let len = if host_order { total.to_ne_bytes() } else { total.to_be_bytes() };

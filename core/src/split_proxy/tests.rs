@@ -110,6 +110,14 @@ fn the_pool_forgets_the_least_recently_used_names_first() {
     assert!(u32::from(fresh) - FAKE_BASE > MAX_NAMES as u32);
 }
 
+#[test]
+fn the_pool_wraps_before_the_tunnel_reservation() {
+    let mut pool = Pool { next: FAKE_SIZE - 10, ..Pool::default() };
+    let now = Instant::now();
+    assert_eq!(pool.assign("last.example", &[], now), Ipv4Addr::new(198, 19, 255, 247));
+    assert_eq!(pool.assign("first.example", &[], now), Ipv4Addr::new(198, 19, 128, 1));
+}
+
 // MARK: - Forwarding through test proxies
 
 struct Origin { address: SocketAddr, accepted: Arc<AtomicUsize> }
@@ -280,7 +288,7 @@ fn protocol_base64(text: &str) -> String {
     out
 }
 
-/// The listener with a stand-in for pf: each test client registers the
+/// The listener with a stand-in for TUN: each test client registers the
 /// address it "meant" under its own local port before sending.
 struct Rig { listener: Listener, routing: Arc<Routing>, meant: Arc<Mutex<HashMap<u16, SocketAddrV4>>> }
 
@@ -290,8 +298,8 @@ fn rig(lines: &[String]) -> Rig {
     routing.same_process_proxies.store(true, Ordering::Relaxed);
     let meant: Arc<Mutex<HashMap<u16, SocketAddrV4>>> = Arc::default();
     let lookup = meant.clone();
-    let original: OriginalDestination = Arc::new(move |_proto, peer: SocketAddrV4, _local| lookup.lock().unwrap().get(&peer.port()).copied());
-    Rig { listener: Listener::start(routing.clone(), original).unwrap(), routing, meant }
+    let original: FixtureDestination = Arc::new(move |_proto, peer: SocketAddrV4, _local| lookup.lock().unwrap().get(&peer.port()).copied());
+    Rig { listener: Listener::start_fixture(routing.clone(), original).unwrap(), routing, meant }
 }
 
 impl Rig {
@@ -324,12 +332,17 @@ impl Rig {
     }
 }
 
-fn round_trip(stream: &mut TcpStream, expect_prefix: &str) {
-    stream.write_all(b"ping through the proxy").unwrap();
+fn exchange(stream: &mut TcpStream, expect_prefix: &str) -> io::Result<()> {
+    stream.write_all(b"ping through the proxy")?;
     let want = format!("{expect_prefix}ping through the proxy");
     let mut got = vec![0u8; want.len()];
-    stream.read_exact(&mut got).unwrap();
-    assert_eq!(String::from_utf8(got).unwrap(), want);
+    stream.read_exact(&mut got)?;
+    assert_eq!(got, want.as_bytes());
+    Ok(())
+}
+
+fn round_trip(stream: &mut TcpStream, expect_prefix: &str) {
+    exchange(stream, expect_prefix).unwrap();
 }
 
 /// The app sees the connection end (reset or closed) without data.
@@ -1079,7 +1092,24 @@ fn assert_hysteria_streams_fail_promptly(relay: &Rig, destination: SocketAddrV4,
     assert_eq!(relay.routing.health_json()[0]["reason"], protocol::PROXY_TIMEOUT);
     assert_eq!(origin.accepted.load(Ordering::SeqCst), accepted, "outage must not fall back");
     drop(resume);
-    round_trip(&mut relay.open_address(destination), "");
+    // The short server idle timeout can expire the old QUIC session during
+    // SIGSTOP. A local SOCKS CONNECT may then succeed before the official
+    // client's new upstream session is ready. Require a complete exchange
+    // through the same proxy before using it for the next outage case.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "Hysteria2 did not recover after SIGCONT");
+        let mut stream = relay.open_address(destination);
+        stream.set_read_timeout(Some(remaining)).unwrap();
+        match exchange(&mut stream, "") {
+            Ok(()) => break,
+            Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("Hysteria2 recovery exchange failed: {error}"),
+        }
+    }
 
     assert_eq!(unsafe { libc::kill(server_pid, libc::SIGTERM) }, 0);
     let deadline = Instant::now() + Duration::from_secs(3);

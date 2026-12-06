@@ -1,20 +1,20 @@
-//! The service's end of the redirect: TCP connections and UDP flows that
-//! pf sent here, carried through the proxy their rules name.
+//! Proxy receiver for the TUN packet path.
 
 use super::hysteria::{start_stalled_peer_check, STALLED_AUTH_WAIT};
 use super::protocol::{connect_proxy, finish_handshake, no_sigpipe, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
+use super::tun_packet::{self, Flow as PacketFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Simultaneous proxied connections; more are reset.
-const MAX_CONNECTIONS: usize = 256;
+pub(super) const MAX_CONNECTIONS: usize = 256;
 /// Simultaneous UDP flows (app address + destination); more are dropped.
 const MAX_FLOWS: usize = 256;
 /// A UDP flow with no traffic either way this long is closed.
@@ -30,55 +30,11 @@ const STACK: usize = 128 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proto { Tcp, Udp }
 
-/// The address a redirected packet was originally sent to, from the
-/// app's (peer) and our (local) addresses.
-pub type OriginalDestination = Arc<dyn Fn(Proto, SocketAddrV4, SocketAddrV4) -> Option<SocketAddrV4> + Send + Sync>;
-
-/// pf's record of a redirected connection or flow (DIOCNATLOOK; root).
-#[cfg(target_os = "macos")]
-pub fn pf_original_destination() -> io::Result<OriginalDestination> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    #[repr(C, align(4))]
-    struct NatLook {
-        saddr: [u8; 16], daddr: [u8; 16], rsaddr: [u8; 16], rdaddr: [u8; 16],
-        sxport: [u8; 4], dxport: [u8; 4], rsxport: [u8; 4], rdxport: [u8; 4],
-        af: u8, proto: u8, proto_variant: u8, direction: u8,
-    }
-    const _: () = assert!(std::mem::size_of::<NatLook>() == 84);
-    // _IOWR('D', 23, struct pfioc_natlook)
-    const DIOCNATLOOK: libc::c_ulong = 0xC000_0000 | (84 << 16) | ((b'D' as libc::c_ulong) << 8) | 23;
-    const PF_OUT: u8 = 2;
-    let raw = unsafe { libc::open(c"/dev/pf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if raw < 0 { return Err(io::Error::last_os_error()); }
-    let pf = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
-    Ok(Arc::new(move |proto, peer: SocketAddrV4, local: SocketAddrV4| {
-        // xnu keys UDP states by their external filter mode as well (kept in
-        // proto_variant: 0, then APD 1, AD 2, EI 3); TCP ignores it. Measured
-        // on the CI Mac: with 0 alone every UDP lookup missed.
-        let variants: &[u8] = if proto == Proto::Tcp { &[0] } else { &[1, 0, 2, 3] };
-        variants.iter().find_map(|&variant| {
-            let mut look = NatLook {
-                saddr: [0; 16], daddr: [0; 16], rsaddr: [0; 16], rdaddr: [0; 16],
-                sxport: [0; 4], dxport: [0; 4], rsxport: [0; 4], rdxport: [0; 4],
-                af: libc::AF_INET as u8,
-                proto: if proto == Proto::Tcp { libc::IPPROTO_TCP } else { libc::IPPROTO_UDP } as u8,
-                proto_variant: variant, direction: PF_OUT,
-            };
-            look.saddr[..4].copy_from_slice(&peer.ip().octets());
-            look.daddr[..4].copy_from_slice(&local.ip().octets());
-            look.sxport[..2].copy_from_slice(&peer.port().to_be_bytes());
-            look.dxport[..2].copy_from_slice(&local.port().to_be_bytes());
-            if unsafe { libc::ioctl(pf.as_raw_fd(), DIOCNATLOOK, &mut look as *mut NatLook) } != 0 { return None; }
-            let ip = Ipv4Addr::new(look.rdaddr[0], look.rdaddr[1], look.rdaddr[2], look.rdaddr[3]);
-            Some(SocketAddrV4::new(ip, u16::from_be_bytes([look.rdxport[0], look.rdxport[1]])))
-        })
-    }))
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn pf_original_destination() -> io::Result<OriginalDestination> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "pf is macOS only"))
-}
+/// Maps a unit-test socket to a supplied application destination.
+#[cfg(test)]
+pub(super) type FixtureDestination = Arc<
+    dyn Fn(Proto, SocketAddrV4, SocketAddrV4) -> Option<SocketAddrV4> + Send + Sync
+>;
 
 fn v4(addr: SocketAddr) -> Option<SocketAddrV4> {
     match addr { SocketAddr::V4(a) => Some(a), SocketAddr::V6(_) => None }
@@ -128,7 +84,9 @@ struct Flow {
 type Flows = Arc<Mutex<HashMap<(SocketAddrV4, SocketAddrV4), Flow>>>;
 
 pub struct Listener {
+    #[cfg(test)]
     tcp_port: u16,
+    #[cfg(test)]
     udp_port: u16,
     stopped: Arc<AtomicBool>,
     /// Writing a byte here ends the waiting thread (no loopback
@@ -139,6 +97,79 @@ pub struct Listener {
     thread: Option<JoinHandle<()>>,
 }
 
+enum Ingress {
+    #[cfg(test)]
+    Fixture { udp: Arc<UdpSocket>, original: FixtureDestination },
+    Tunnel {
+        device: Arc<dyn crate::tun::Tun + Send + Sync>,
+        rewrite: TcpRewrite,
+        reply: DatagramReply,
+    },
+}
+
+impl Ingress {
+    fn fd(&self) -> RawFd {
+        match self {
+            #[cfg(test)]
+            Self::Fixture { udp, .. } => udp.as_raw_fd(),
+            Self::Tunnel { device, .. } => device.fd(),
+        }
+    }
+
+    fn tcp_flow(&self, stream: &TcpStream) -> Option<PacketFlow> {
+        let peer = v4(stream.peer_addr().ok()?)?;
+        match self {
+            #[cfg(test)]
+            Self::Fixture { original, .. } => {
+                let local = v4(stream.local_addr().ok()?)?;
+                Some(PacketFlow { source: peer, destination: original(Proto::Tcp, peer, local)? })
+            }
+            Self::Tunnel { rewrite, .. } => rewrite.original(peer, Instant::now()),
+        }
+    }
+
+    fn finish_tcp(&mut self, buffer: &mut [u8]) {
+        let (device, rewrite) = match self {
+            Self::Tunnel { device, rewrite, .. } => (device, rewrite),
+            #[cfg(test)]
+            Self::Fixture { .. } => return,
+        };
+        // Forward any final TCP packets queued by closing the relay sockets.
+        // No new applications are accepted after the stop pipe is signalled.
+        let mut fd = libc::pollfd { fd: device.fd(), events: libc::POLLIN, revents: 0 };
+        for _ in 0..MAX_CONNECTIONS * 2 {
+            if unsafe { libc::poll(&mut fd, 1, 0) } <= 0 || fd.revents & libc::POLLIN == 0 { break; }
+            let Ok(bytes) = device.read(buffer) else { break; };
+            if let Some(mut packet) = Packet::parse(bytes) {
+                if rewrite.rewrite(&mut packet, Instant::now()) { let _ = device.write(packet.bytes()); }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DatagramReply {
+    #[cfg(test)]
+    Fixture(Arc<UdpSocket>),
+    // UDP workers can finish after the listener stops. They do not keep the
+    // interface or its routes alive while waiting for a proxy reply.
+    Tunnel(Weak<dyn crate::tun::Tun + Send + Sync>),
+}
+
+impl DatagramReply {
+    fn send(&self, data: &[u8], flow: PacketFlow, buffer: &mut Vec<u8>) {
+        match self {
+            #[cfg(test)]
+            Self::Fixture(udp) => { let _ = udp.send_to(data, flow.source); }
+            Self::Tunnel(device) => {
+                if let Some(device) = device.upgrade() {
+                    if tun_packet::udp_reply(flow, data, buffer) { let _ = device.write(buffer); }
+                }
+            }
+        }
+    }
+}
+
 fn reset(stream: &TcpStream) {
     // Linger 0: close sends RST, so the app fails at once.
     let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
@@ -146,13 +177,33 @@ fn reset(stream: &TcpStream) {
 }
 
 impl Listener {
-    pub fn start(routing: Arc<Routing>, original: OriginalDestination) -> io::Result<Listener> {
+    #[cfg(test)]
+    pub(super) fn start_fixture(routing: Arc<Routing>, original: FixtureDestination) -> io::Result<Listener> {
         let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
-        tcp.set_nonblocking(true)?;
-        let tcp_port = tcp.local_addr()?.port();
         let udp = Arc::new(crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?);
         udp.set_nonblocking(true)?;
-        let udp_port = udp.local_addr()?.port();
+        Self::listen(routing, tcp, Ingress::Fixture { udp, original })
+    }
+
+    /// Ingress on an already configured point-to-point tunnel.
+    pub fn start_tun(
+        routing: Arc<Routing>,
+        device: Arc<dyn crate::tun::Tun + Send + Sync>,
+        local: Ipv4Addr,
+        peer: Ipv4Addr,
+    ) -> io::Result<Self> {
+        let tcp = crate::child_io::creation(|| TcpListener::bind(SocketAddrV4::new(local, 0)))?;
+        let rewrite = TcpRewrite::new(SocketAddrV4::new(local, tcp.local_addr()?.port()), peer);
+        let reply = DatagramReply::Tunnel(Arc::downgrade(&device));
+        Self::listen(routing, tcp, Ingress::Tunnel { device, rewrite, reply })
+    }
+
+    fn listen(routing: Arc<Routing>, tcp: TcpListener, mut ingress: Ingress) -> io::Result<Self> {
+        tcp.set_nonblocking(true)?;
+        #[cfg(test)]
+        let tcp_port = tcp.local_addr()?.port();
+        #[cfg(test)]
+        let udp_port = match &ingress { Ingress::Fixture { udp, .. } => udp.local_addr()?.port(), _ => 0 };
         let (read_end, write_end) = crate::child_io::pipe()?;
         let open = Arc::new(Mutex::new(Open::default()));
         let flows: Flows = Arc::default();
@@ -175,39 +226,74 @@ impl Listener {
         let thread = std::thread::Builder::new().name("ac-proxy".into()).stack_size(STACK).spawn({
             let (open, flows, stopped) = (open.clone(), flows.clone(), stopped.clone());
             move || {
-                let mut buffer = vec![0u8; 65535];
+                let mut buffer = vec![0u8; 65535 + 4];
                 loop {
                     // Parked until a connection, a datagram or the stop pipe.
                     let mut polled = [
                         libc::pollfd { fd: tcp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                        libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                        libc::pollfd { fd: ingress.fd(), events: libc::POLLIN, revents: 0 },
                         libc::pollfd { fd: read_end.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     ];
                     if unsafe { libc::poll(polled.as_mut_ptr(), 3, -1) } < 0 {
                         if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
                         return;
                     }
-                    if polled[2].revents != 0 { return; }
+                    if polled[2].revents != 0 { ingress.finish_tcp(&mut buffer); return; }
+                    if polled[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { return; }
                     while let Ok((stream, _)) = crate::child_io::accept(&tcp) {
-                        accept(stream, &routing, &original, &open, &active, &stopped);
+                        let flow = ingress.tcp_flow(&stream);
+                        accept(stream, &routing, flow, &open, &active, &stopped);
                     }
-                    while let Ok((n, from)) = udp.recv_from(&mut buffer) {
-                        datagram(&buffer[..n], from, &udp, &routing, &original, &flows, &stopped);
+                    if polled[1].revents & libc::POLLIN == 0 { continue; }
+                    match &mut ingress {
+                        #[cfg(test)]
+                        Ingress::Fixture { udp, original } => {
+                            let reply = DatagramReply::Fixture(udp.clone());
+                            let Some(local) = udp.local_addr().ok().and_then(v4) else { continue; };
+                            while let Ok((n, from)) = udp.recv_from(&mut buffer) {
+                                let Some(app) = v4(from) else { continue; };
+                                let Some(destination) = original(Proto::Udp, app, local) else { continue; };
+                                datagram(&buffer[..n], PacketFlow { source: app, destination }, &reply, &routing, &flows, &stopped);
+                            }
+                        }
+                        Ingress::Tunnel { device, rewrite, reply } => {
+                            // Process one frame per readiness check. Both the
+                            // TCP accept queue and stop pipe can stay responsive.
+                            if let Ok(bytes) = device.read(&mut buffer) {
+                                if let Some(mut packet) = Packet::parse(bytes) {
+                                    if let Some(payload) = packet.udp_payload() {
+                                        if !datagram(payload, packet.flow(), reply, &routing, &flows, &stopped) {
+                                            let _ = device.write(&packet.udp_unreachable());
+                                        }
+                                    } else if rewrite.rewrite(&mut packet, Instant::now()) {
+                                        let _ = device.write(packet.bytes());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         })?;
-        Ok(Listener { tcp_port, udp_port, stopped, wake: Some(write_end), open, flows, thread: Some(thread) })
+        Ok(Listener {
+            #[cfg(test)]
+            tcp_port,
+            #[cfg(test)]
+            udp_port,
+            stopped, wake: Some(write_end), open, flows, thread: Some(thread) })
     }
 
-    pub fn port(&self) -> u16 { self.tcp_port }
-    pub fn udp_port(&self) -> u16 { self.udp_port }
+    #[cfg(test)]
+    pub(super) fn port(&self) -> u16 { self.tcp_port }
+    #[cfg(test)]
+    pub(super) fn udp_port(&self) -> u16 { self.udp_port }
 
     /// Re-evaluate existing streams and UDP associations when rules change.
     pub(crate) fn reroute(&self, routing: &Routing, protection_changed: bool) -> usize {
         let mut open = self.open.lock().unwrap();
         let changed: Vec<_> = open.streams.iter().filter_map(|(id, stream)| {
-            let keep = routing.target(*stream.destination.ip()).is_ok_and(|target| {
+            let ip = *stream.destination.ip();
+            let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
                 target.dial_target() == stream.route.dial_target() && target.via == stream.route.via
                     && (!protection_changed || stream.local_proxy || (!stream.protected
                         && !routing.is_egress_protected(&target.target, &target.resolved_ips)))
@@ -222,7 +308,8 @@ impl Listener {
         let mut flows = self.flows.lock().unwrap();
         let before = flows.len();
         flows.retain(|(_, destination), flow| {
-            let keep = routing.target(*destination.ip()).is_ok_and(|target| {
+            let ip = *destination.ip();
+            let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
                 target.via == flow.via && target.dial_target().as_ref() == &flow.target
                     && (flow.raw || !routing.is_egress_protected(&target.target, &target.resolved_ips))
             });
@@ -238,10 +325,6 @@ impl Listener {
     /// Ends the listener and every connection and flow it carries.
     pub fn stop(&mut self) -> usize {
         if self.stopped.swap(true, Ordering::AcqRel) { return 0; }
-        if let Some(wake) = self.wake.take() {
-            unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr() as *const libc::c_void, 1) };
-        }
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
         let mut open = self.open.lock().unwrap();
         let tcp = open.streams.len();
         for (_, stream) in open.streams.drain() {
@@ -255,6 +338,11 @@ impl Listener {
         for (_, flow) in flows.drain() {
             if let Some(control) = flow.control { let _ = control.shutdown(Shutdown::Both); }
         }
+        drop(flows);
+        // EOF also wakes a poll even if there was no reader left. It does
+        // not send SIGPIPE if the receive loop already exited.
+        drop(self.wake.take());
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
         tcp + udp
     }
 }
@@ -265,37 +353,40 @@ impl Drop for Listener {
 
 // MARK: TCP
 
-fn accept(stream: TcpStream, routing: &Arc<Routing>, original: &OriginalDestination, open: &Arc<Mutex<Open>>,
+fn accept(stream: TcpStream, routing: &Arc<Routing>, flow: Option<PacketFlow>, open: &Arc<Mutex<Open>>,
           active: &Arc<AtomicUsize>, stopped: &Arc<AtomicBool>) {
     no_sigpipe(&stream);
     let _ = stream.set_nonblocking(false);
+    let Some(flow) = flow else {
+        reset(&stream);
+        return;
+    };
     if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
         active.fetch_sub(1, Ordering::AcqRel);
         routing.failed("网站", "同时经代理的连接太多");
         reset(&stream);
         return;
     }
-    let (routing, original, open, active, stopped) =
-        (routing.clone(), original.clone(), open.clone(), active.clone(), stopped.clone());
+    let (routing, open, active, stopped) =
+        (routing.clone(), open.clone(), active.clone(), stopped.clone());
     let active_on_failure = active.clone();
     let started = std::thread::Builder::new().name("ac-proxy-conn".into()).stack_size(STACK).spawn(move || {
-        serve(stream, &routing, &original, &open, &stopped);
+        serve(stream, &routing, flow, &open, &stopped);
         active.fetch_sub(1, Ordering::AcqRel);
     });
     if started.is_err() { active_on_failure.fetch_sub(1, Ordering::AcqRel); }
 }
 
-fn serve(client: TcpStream, routing: &Arc<Routing>, original: &OriginalDestination, open: &Mutex<Open>, stopped: &AtomicBool) {
-    let addresses = client.peer_addr().ok().and_then(v4).zip(client.local_addr().ok().and_then(v4));
-    let Some((app, destination)) = addresses.and_then(|(peer, local)| original(Proto::Tcp, peer, local)
-        .map(|destination| (peer, destination))) else {
-        // Not a redirected connection (someone connected to the port).
-        reset(&client);
+fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mutex<Open>, stopped: &AtomicBool) {
+    let PacketFlow { source: app, destination } = flow;
+    use crate::route_owner::proxy::{PROBE, PROBE_PORT, PROBE_REPLY};
+    if *destination.ip() == PROBE && destination.port() == PROBE_PORT {
+        let _ = (&client).write_all(&[PROBE_REPLY]);
         return;
-    };
+    }
     // A proxy on this Mac connecting for its own upstream: the ordinary
     // split, never back into the proxy (a loop).
-    let local_proxy = addresses.is_some_and(|(peer, _)| routing.from_local_proxy(Proto::Tcp, peer.port()));
+    let local_proxy = routing.from_local_proxy(Proto::Tcp, app.port());
     let (id, resolved) = {
         let mut open = open.lock().unwrap();
         if stopped.load(Ordering::Acquire) { reset(&client); return; }
@@ -569,15 +660,15 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
 // MARK: UDP
 
 /// One datagram from an app: to its flow's relay, opening the flow (a
-/// SOCKS5 UDP association) on the first one. Never sent another way.
-fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Arc<Routing>,
-            original: &OriginalDestination, flows: &Flows, stopped: &Arc<AtomicBool>) {
-    let Some(app) = v4(from) else { return };
-    let Some(local) = udp.local_addr().ok().and_then(v4) else { return };
-    let Some(destination) = original(Proto::Udp, app, local) else { return };
+/// SOCKS5 UDP association) on the first one. False means the traffic has no
+/// UDP path and the tunnel should send an ICMP port unreachable.
+fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routing: &Arc<Routing>,
+            flows: &Flows, stopped: &Arc<AtomicBool>) -> bool {
+    let PacketFlow { source: app, destination } = addresses;
     let key = (app, destination);
     let now = Instant::now();
     let mut table = flows.lock().unwrap();
+    if stopped.load(Ordering::Acquire) { return true; }
     if let Some(flow) = table.get_mut(&key) {
         match &flow.state {
             FlowState::Ready(relay) => {
@@ -585,37 +676,37 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
                 if let Some(leg) = flow.leg { routing.count(leg, false, payload.len()); }
                 if flow.raw { let _ = relay.send(payload); }
                 else if let Some(packet) = udp_wrap(&flow.target, flow.port, payload) { let _ = relay.send(&packet); }
-                return;
+                return true;
             }
-            FlowState::Pending => return,
-            FlowState::Refused(until) if now < *until => return,
+            FlowState::Pending => return true,
+            FlowState::Refused(until) if now < *until => return true,
             FlowState::Refused(_) => { table.remove(&key); }
         }
     }
     let resolved = match routing.target(*destination.ip()) {
         Ok(resolved) => resolved,
-        Err((site, reason)) => { routing.failed(&site, &reason); return; }
+        Err((site, reason)) => { routing.failed(&site, &reason); return false; }
     };
     let raw = routing.from_local_proxy(Proto::Udp, app.port());
     // Drop UDP/QUIC for protected sites (§66.5, §71): browsers fall back to TCP
     // where exit protection checks before forwarding. Local protected paths
     // never forward UDP either.
     if !raw && (matches!(resolved.via, RouteVia::Local) || routing.is_egress_protected(&resolved.target, &resolved.resolved_ips)) {
-        return;
+        return false;
     }
     let pin = resolved.pin;
     let target = resolved.dial_target().into_owned();
     let (server, n, health_key) = match &resolved.via {
         RouteVia::Proxy { server, index, health_key } => (server.clone(), *index, *health_key),
-        RouteVia::Local => return,
+        RouteVia::Local => return false,
     };
     if server.kind != Kind::Socks5 && !raw {
         // HTTP CONNECT carries TCP only; the app falls back to TCP.
-        return;
+        return false;
     }
     if table.len() >= MAX_FLOWS {
         table.retain(|_, flow| flow.last.elapsed() < UDP_IDLE);
-        if table.len() >= MAX_FLOWS { routing.failed(&target.label(), "同时经代理的 UDP 太多"); return; }
+        if table.len() >= MAX_FLOWS { routing.failed(&target.label(), "同时经代理的 UDP 太多"); return true; }
     }
     let generation = Arc::new(());
     table.insert(key, Flow {
@@ -624,7 +715,7 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
     });
     drop(table);
     let first = payload.to_vec();
-    let (udp, routing, stopped) = (udp.clone(), routing.clone(), stopped.clone());
+    let (reply, routing, stopped) = (reply.clone(), routing.clone(), stopped.clone());
     let thread_flows = flows.clone();
     let started = std::thread::Builder::new().name("ac-proxy-udp".into()).stack_size(STACK).spawn(move || {
         let flows = thread_flows;
@@ -668,10 +759,11 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
         if let Some(leg) = leg { routing.count(leg, false, first.len()); }
         let mut awaiting_reply = !raw;
         let mut buffer = vec![0u8; 65535];
+        let mut reply_buffer = Vec::new();
         loop {
             match relay.recv(&mut buffer) {
-                Ok(n) => {
-                    let data = if raw { Some(&buffer[..n]) } else { udp_unwrap(&buffer[..n]) };
+                Ok(size) => {
+                    let data = if raw { Some(&buffer[..size]) } else { udp_unwrap(&buffer[..size]) };
                     if let Some(data) = data {
                         let mut table = flows.lock().unwrap();
                         let Some(flow) = table.get_mut(&key).filter(|flow| Arc::ptr_eq(&flow.generation, &generation)) else { break };
@@ -680,8 +772,7 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
                             awaiting_reply = false;
                         }
                         if let Some(leg) = leg { routing.count(leg, true, data.len()); }
-                        // pf turns our source back into the address the app used.
-                        let _ = udp.send_to(data, app);
+                        reply.send(data, addresses, &mut reply_buffer);
                         flow.last = Instant::now();
                     }
                 }
@@ -700,4 +791,5 @@ fn datagram(payload: &[u8], from: SocketAddr, udp: &Arc<UdpSocket>, routing: &Ar
         drop(control);
     });
     if started.is_err() { flows.lock().unwrap().remove(&key); }
+    true
 }

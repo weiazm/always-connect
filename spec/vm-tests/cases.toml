@@ -81,6 +81,10 @@ title = "断线保护拦截"
 order = 2
 method = "vm"
 title = "分流代理（SOCKS5 / HTTP）"
+[groups.utun]
+order = 2
+method = "vm"
+title = "分流代理虚拟网卡专项验收"
 [groups.hysteria]
 order = 2
 method = "vm"
@@ -2059,12 +2063,12 @@ type = "perf"
 priority = "P2"
 method = "vm"
 group = "system-edge"
-isolation = "shared"
+isolation = "fresh-clone"
 cuts_network = false
-requires = []
-entry = "todo"
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_proxy_perf:case_prx_19"
 timeout_sec = 90
-harness = "todo"
+harness = "batch"
 title = "有无代理规则时的开销趋势"
 steps = [
   "同一来宾分别在无代理、代理空闲、经代理持续访问时，采样 App 与后台服务的 footprint 和 top -stats cpu,idlew 各 4 次",
@@ -2073,6 +2077,138 @@ expect = [
   "记录中位数；无代理时与上一版同一来宾数据对照不变差",
 ]
 refs = ["DESIGN §三十二", "L6"]
+
+[[case]]
+id = "TUN-01"
+feature = "split-proxy"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "utun"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_tun_data:case_tun_01"
+timeout_sec = 120
+harness = "batch"
+title = "通过分流代理网卡的合成地址 TCP"
+actions = ["split.proxy.set"]
+steps = ["打开只开代理，用系统解析合成地址，再访问本地 HTTPS 夹具"]
+expect = ["地址经产品代理 utun，HTTPS 返回夹具标识，SOCKS5 看到一次正确的 CONNECT，体检 proxy.tun 通过"]
+refs = ["spec/split-proxy-tun.md §3.3"]
+
+[[case]]
+id = "TUN-02"
+feature = "split-proxy"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "utun"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "guarded_run"]
+entry = "ruby:cases_tun_data:case_tun_02"
+timeout_sec = 120
+harness = "batch"
+title = "通过分流代理网卡的合成地址 UDP"
+actions = ["split.proxy.set"]
+steps = ["向经产品代理 utun 的已解析地址发合成 UDP 数据报"]
+expect = ["本地 SOCKS5 夹具看到一次正确的中继请求，客户端从原合成地址和端口收到相同数据"]
+refs = ["spec/split-proxy-tun.md §3.4"]
+
+[[case]]
+id = "TUN-03"
+feature = "split-direct"
+type = "complex"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test route_owner::proxy"
+timeout_sec = 180
+title = "更具体的分流直连优先（路由快照）"
+run = ["cd core && cargo test route_owner::proxy", "cd core && cargo test split_proxy::tun_routing_tests"]
+expect = ["重叠地址走更具体的物理直连前缀，同组其余地址仍走代理，无关地址走原默认路由"]
+refs = ["spec/split-proxy-tun.md §8.5"]
+notes = "签名来宾的实际路由与流量仍需隔离源站及授权自建网关。"
+
+[[case]]
+id = "TUN-04"
+feature = "drop-protection"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tun_routing_tests"
+timeout_sec = 180
+title = "默认路由没有被替换时，两个半默认路由仍会接管目的地址"
+run = ["cd core && cargo test split_proxy::tun_routing_tests"]
+expect = ["内存快照仍保有物理默认路由，两个 /1 覆盖内的合成目标经代理网卡，更具体的局域网路由仍生效"]
+refs = ["spec/split-proxy-tun.md §8.1、§8.7"]
+notes = "离线判定只校验路由模型。网段准入策略确定后，才对候选进行签名来宾断线保护验收。"
+
+[[case]]
+id = "TUN-06"
+feature = "immediate-routing"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "utun"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_tun_transitions:case_tun_06"
+timeout_sec = 180
+harness = "batch"
+title = "分流规则变更立即影响旧连接"
+actions = ["config.set", "split.proxy.set"]
+tags = ["reroute"]
+steps = ["通过同一代理 utun 建立一条命中目标的连接与一条不变的对照连接，随后添加代理例外使目标改用第二个代理"]
+expect = ["已建的目标连接结束，对照连接仍收到响应，复查系统解析后新连接只到第二个代理，关闭后原代理网卡及其路由撤销"]
+refs = ["spec/split-proxy-tun.md §8.4、§8.8"]
+
+[[case]]
+id = "TUN-07"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "utun"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "tls_cert", "fault_worker"]
+entry = "ruby:cases_tun_transitions:case_tun_07"
+timeout_sec = 180
+harness = "batch"
+title = "来宾跳过回环期间，代理网卡仍可转发"
+actions = ["split.proxy.set"]
+steps = ["在已有正常 HTTPS 基线的独立来宾中，用有时限的注入使防火墙跳过回环"]
+expect = ["注入在业务请求前后都存在，命中目标全程由代理 utun 和 SOCKS5 夹具响应，旧代理锚点没有规则，注入撤销的收尾可核对"]
+refs = ["spec/split-proxy-tun.md §8.10", "DESIGN §94.12"]
+
+[[case]]
+id = "TUN-08"
+feature = "split-proxy"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "utun"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "tls_cert", "hysteria_vault", "console", "guarded_run"]
+entry = "ruby:cases_tun_transitions:case_tun_08"
+timeout_sec = 180
+harness = "batch"
+title = "通过分流代理网卡的 Hysteria2 TCP 与 UDP"
+actions = ["split.proxy.set"]
+steps = ["认证到来宾本地 Hysteria2 服务，向经产品代理 utun 的合成地址分别发 HTTPS 请求和 UDP 数据报"]
+expect = ["HTTPS 返回预期源站标识，UDP 到达本地源站并将匹配源地址的响应返回应用"]
+refs = ["spec/split-proxy-tun.md §8.10", "DESIGN §70.9"]
 
 [[case]]
 id = "HY-01"
@@ -3291,17 +3427,16 @@ requires = ["dns", "product_probe", "fault_worker"]
 entry = "ruby:faults:case_imm_05"
 timeout_sec = 180
 harness = "batch"
-title = "防火墙跳过回环时自动恢复"
+title = "防火墙跳过回环时验证候选的代理通路"
 actions = ["config.set"]
 steps = [
   "代理开着时注入 lo0-skip，访问命中网站",
-  "改一条代理规则触发刷新；再访问；读 helper.log",
-  "对照：代理关着时注入 lo0-skip 并改规则",
+  "旧回环候选另外改一条代理规则触发刷新，再访问并读后台服务日志",
+  "旧回环候选另做对照，代理关着时注入 lo0-skip 并改规则",
 ]
 expect = [
-  "注入后命中网站失败（No route to host 或超时）",
-  "刷新后 pfctl -s Interfaces -v 不再有 lo0 (skip)，日志有 loopback filtering restored，访问成功",
-  "代理关着时后台服务不动这项设置",
+  "代理 utun 候选在注入期间继续转发，并留下明确的撤销回执",
+  "旧回环候选的注入会阻断命中网站。刷新规则后恢复，并写入 loopback filtering restored，代理关闭时不动该系统设置",
 ]
 refs = ["DESIGN §94.8", "L64"]
 
@@ -3359,6 +3494,8 @@ requires = []
 entry = "manual"
 timeout_sec = 0
 title = "真实隧道里的立即生效与交接"
+steps = ["用授权隔离网关连接和断开自建隧道，跨双向交接重复在同一条代理 TCP 及 UDP 流上收发，记录接口和 Hysteria2 子进程标识"]
+expect = ["已有代理连接可继续使用，两次交接保持同一代理网卡。完成停用后代理网卡、代理路由和专用 DNS 状态均回到基线"]
 refs = ["L53", "L54", "L55", "L56", "L57"]
 
 # ───────────────────────── 分流直连 split-direct / 局域网 lan / 路由 route-ownership ─────────────────────────

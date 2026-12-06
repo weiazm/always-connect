@@ -75,6 +75,29 @@ grep -Fxq '/sbin/route -n delete -host 203.0.113.5' "$WORK/calls"
 TEST_IDENTITY='119 10.8.0.3' restore_ledger_without_helper "$WORK/ledger" boot-1
 ! grep -q 'delete.*default' "$WORK/calls"
 test -f "$WORK/ledger"
+# The TUN journal removes only the exact tagged entries of this boot.
+(
+  : > "$WORK/calls"
+  direct_route_table() {
+    printf '%s\n' 'Destination Gateway Flags Netif Expire' '203.0.113/24 127.0.0.1 URS12 lo0' \
+      '203.0.113/25 link#42 US12 utun7' '203.0.113.128/25 link#42 US utun7'
+  }
+  printf '%s\n' 'boot boot-1' 'proxy-routes-v2' 'reject 203.0.113.0/24' \
+    'tun 203.0.113.0/25 utun7 42' 'tun 203.0.113.128/25 utun7 42' > "$WORK/tun-routes"
+  TEST_IDENTITY='42 198.19.255.249' retire_proxy_routes "$WORK/tun-routes" boot-1
+  grep -xF '/sbin/route -n delete -net 203.0.113.0/25' "$WORK/calls"
+  grep -xF '/sbin/route -n delete -net 203.0.113.0/24' "$WORK/calls"
+  ! grep -q 'delete.*203.0.113.128' "$WORK/calls"
+  : > "$WORK/calls"
+  TEST_IDENTITY='99 198.19.255.249' retire_proxy_routes "$WORK/tun-routes" boot-1
+  ! grep -q 'delete.*/25' "$WORK/calls"
+  : > "$WORK/calls"
+  if TEST_UNKNOWN=1 retire_proxy_routes "$WORK/tun-routes" boot-1; then exit 1; fi
+  [ ! -s "$WORK/calls" ]
+  test -f "$WORK/tun-routes"
+  printf 'unknown\n' >> "$WORK/tun-routes"
+  if retire_proxy_routes "$WORK/tun-routes" boot-1; then exit 1; fi
+)
 # Unknown facts and actual delete errors preserve only unfinished entries.
 direct_route_table() {
  printf 'Destination Gateway Flags Netif Expire\n'

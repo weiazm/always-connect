@@ -1257,7 +1257,7 @@ pub extern "C" fn ac_routes_undo_at_start(journal: *const c_char, boot: *const c
     let result = direct_routes::undo_at_start(std::path::Path::new(&journal), c_str(boot).as_deref(), no_routes);
     // The proxied range's route (§69) sits in its own journal beside it.
     if let Some(dir) = std::path::Path::new(&journal).parent() {
-        let proxied = direct_routes::undo_at_start(&dir.join(crate::oc_engine::PROXY_ROUTES), c_str(boot).as_deref(), no_routes);
+        let proxied = crate::split_proxy::tunnel::restore_at_start(&dir.join(crate::oc_engine::PROXY_ROUTES), c_str(boot).as_deref(), no_routes);
         if proxied != "none" { crate::network_guard::log(&format!("proxy route at start: {proxied}")); }
     }
     CString::new(result).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
@@ -2582,6 +2582,7 @@ pub extern "C" fn ac_hysteria_set_binary(path: *const c_char,
 /// Immediately stops all managed Hysteria2 client processes.
 #[no_mangle]
 pub extern "C" fn ac_hysteria_stop_all() {
+    crate::split_proxy::redirect::release_handover();
     crate::split_proxy::hysteria::shared().stop_all();
 }
 

@@ -434,11 +434,13 @@ def registered_batch_case?(id)
 end
 
 GUARDED_FIXTURE_CASES = %w[
+  PRX-19
   CFG-01 CFG-10
   PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-07 PRX-08 PRX-09 PRX-12 PRX-13 PRX-14 PRX-15 DIAG-02 DIAG-05 DIAG-12
   EGR-01 EGR-02 EGR-03 EGR-04 EGR-05 EGR-06 EGR-07 EGR-08 EGR-09 EGR-10 EGR-11 EGR-15 EGR-21 EGR-22 EGR-23
   HY-01 HY-02 HY-03 HY-04 HY-05 HY-06 IMM-01 IMM-02 IMM-03 IMM-04 IMM-06 IMM-09 RCV-03
   DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-15 DNS-16 DNS-17 DNS-18
+  TUN-01 TUN-02 TUN-06 TUN-08
 ].freeze
 
 def run_registered_case(output, id, system_dns_dir = nil, batch: false)
@@ -581,6 +583,15 @@ when 'smoke'
   run_suite(ARGV.fetch(0))
 when 'case'
   exit GuestBatchWorker.case_exit(run_registered_case(*ARGV))
+when 'measure-tun-crash'
+  check(ARGV.empty?, 'measure-tun-crash takes no arguments')
+  require_relative 'tun_crash_measurement'
+  report = tun_crash_measurement
+  puts JSON.pretty_generate(report)
+  exit(report[:status] == 'observation' ? 0 : 1)
+when 'measure-tun-crash-child'
+  require_relative 'tun_crash_measurement'
+  puts JSON.generate(tun_crash_measurement_child(ARGV.fetch(0)))
 when 'batch-capabilities'
   load_registered_cases
   begin

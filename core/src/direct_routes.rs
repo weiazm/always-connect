@@ -125,7 +125,13 @@ fn acknowledged(args: &[&str], success: bool, stdout: &[u8], stderr: &[u8]) -> b
         ["-n", verb @ "change", "default", rest @ ..] => (*verb, "net", "default", rest),
         _ => return false,
     };
-    let gateway = match tail { [] => String::new(), [via] | ["-interface", via] => format!(": gateway {via}"), _ => return false };
+    let gateway = match tail {
+        [] => String::new(),
+        [via] => format!(": gateway {via}"),
+        ["-interface", via, flags @ ..] if flags.iter().all(|flag| matches!(*flag, "-reject" | "-proto1" | "-proto2")) =>
+            format!(": gateway {via}"),
+        _ => return false,
+    };
     let expected = format!("{verb} {kind} {dest}{gateway}\n");
     if stdout == expected.as_bytes() { return true; }
     // Darwin may terminate its IPv4 argv at the slash while building the
@@ -311,6 +317,7 @@ pub struct DirectRoutes {
     test_attached:Mutex<Option<Vec<(u32,u32)>>>,
 }
 impl DirectRoutes {
+    pub(crate) fn location(&self) -> (&Path, &str) { (&self.journal, &self.boot) }
     pub fn new(journal:PathBuf,boot:String,no_routes:bool)->Self {
         Self {journal,boot,no_routes,state:Mutex::new(RouteState::default()),
             #[cfg(test)] test_system:Mutex::new(None), #[cfg(test)] writes_left:Mutex::new(None),
