@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Offline fixtures for the architecture guard (no build or network access)."""
+
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+
+spec = importlib.util.spec_from_file_location(
+    "arch_guard", Path(__file__).with_name("arch-guard-check.py"),
+)
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+
+WORKFLOW = """\
+jobs:
+  checks:
+    steps:
+      - name: Linux fixtures
+        run: |
+          python3 -I scripts/linux-test.py
+          cat <<'EXAMPLE'
+          scripts/unwired-test.sh
+          EXAMPLE
+      - run: >-
+          env MODE=fixture ruby
+          scripts/extra-test.rb
+"""
+LOCAL = """\
+PARALLEL="mac-test"
+SERIAL="second-test"
+check_mac-test() { "$REPO/scripts/mac-test.sh" && pass mac-test || fail mac-test; }
+check_second-test() {
+    /bin/bash "$REPO/scripts/second-test.sh"
+}
+check_unscheduled() { "$REPO/scripts/unwired-test.sh"; }
+"""
+RUST = '''\
+#[no_mangle]
+pub extern "C" fn ac_connected() {}
+pub unsafe extern "C" fn ac_fixture() {}
+// pub extern "C" fn ac_comment() {}
+const EXAMPLE: &str = r#"pub extern "C" fn ac_example() {}"#;
+#[cfg(test)]
+#[allow(dead_code)]
+mod tests {
+    pub extern "C" fn ac_test_only() {}
+}
+#[cfg(test)]
+#[no_mangle]
+pub extern "C" fn ac_test_item() {}
+'''
+APP = '''\
+@_silgen_name("ac_connected") private func connected()
+// Timer.publish(every: 1)
+/* /* nested */ Timer.publish(every: 1) */
+let example = "Timer.publish(every: 1)"
+let raw = #"Timer.publish(every: 1)"#
+let timer = Timer.publish(
+    every: period(1),
+    tolerance: 0.4,
+    on: .main,
+    in: .common
+)
+'''
+HELPER = '''\
+let idle = DispatchSource.makeTimerSource(queue: idleQueue)
+let quick = DispatchSource.makeTimerSource(queue: idleQueue)
+// let example = Timer.scheduledTimer(withTimeInterval: 1, repeats: true)
+'''
+
+
+class ArchitectureGuardTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="arch-guard-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.put("core/src/engine.rs", RUST)
+        self.put("core/scripts/Fixture.swift", '@_silgen_name("ac_fixture") func fixture()')
+        self.put("Sources/App/Screen.swift", APP)
+        self.put("Sources/Helper/Daemon.swift", HELPER)
+        self.put(".github/workflows/ci.yml", WORKFLOW)
+        self.put("scripts/local-checks.sh", LOCAL)
+        self.put("scripts/build-local.sh", 'work=$(mktemp -d /tmp/alwaysconnect-build.XXXXXX)\n')
+        scripts = ["linux-test.py", "extra-test.rb", "mac-test.sh", "second-test.sh", "drop-test.sh", "vm-tests/host.py"]
+        for script in scripts:
+            self.put(f"scripts/{script}", "")
+        self.register(*scripts)
+
+    def put(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def register(self, *scripts):
+        entries = [f"scripts/{script}" for script in scripts]
+        self.put("docs/features.toml", f"[[feature]]\nid = 'fixture'\ntests = {entries!r}\n")
+
+    def test_clean_tree(self):
+        self.put("core/src/engine/tests.rs", RUST * 200)
+        self.put("core/src/engine_tests.rs", RUST * 200)
+        self.put("scripts/fixed-test.sh", '''\
+# echo x >/tmp/ac-comment
+test -f /tmp/ac-product-output
+cat < /tmp/ac-product-output
+ls -d /tmp/alwaysconnect-product-output.*
+''')
+        self.assertEqual(guard.check(self.root), [])
+
+    def test_general_limit_accepts_1400_and_rejects_1401(self):
+        self.put("Sources/App/Large.swift", "//\n" * 1400)
+        self.put("core/src/large.rs", "//\n" * 1401)
+        self.assertEqual(guard.check(self.root), ["core/src/large.rs: 1401 lines exceed limit 1400"])
+
+    def test_legacy_hard_limit(self):
+        self.put("core/src/ffi.rs", "//\n" * 2366)
+        self.assertEqual(guard.check(self.root), ["core/src/ffi.rs: 2366 lines exceed limit 2365"])
+
+    def test_legacy_file_cannot_grow_under_fixed_ceiling(self):
+        self.put("core/src/ffi.rs", "//\n" * 2300)
+        previous = guard.read_sources(self.root)
+        self.assertEqual(guard.check(self.root, previous), [])
+        self.put("core/src/ffi.rs", "//\n" * 2301)
+        self.assertEqual(guard.check(self.root, previous), ["core/src/ffi.rs: 2301 lines exceed limit 2300"])
+        self.put("core/src/ffi.rs", "//\n" * 1400)
+        self.assertEqual(guard.check(self.root, previous), [])
+        previous = guard.read_sources(self.root)
+        self.put("core/src/ffi.rs", "//\n" * 1401)
+        self.assertEqual(guard.check(self.root, previous), ["core/src/ffi.rs: 1401 lines exceed limit 1400"])
+
+    def test_unused_ffi_requires_a_real_declaration(self):
+        self.put("core/src/dead.rs", 'pub unsafe extern "C" fn ac_unused() {}\n')
+        self.put("Sources/App/Comment.swift", '''\
+// @_silgen_name("ac_unused") func ignored()
+let name = "ac_unused"
+let example = """
+@_silgen_name("ac_unused") func alsoIgnored()
+"""
+''')
+        self.assertEqual(guard.check(self.root), ["core/src/dead.rs:1: FFI export ac_unused has no @_silgen_name declaration"])
+
+    def test_app_tolerance_must_be_a_top_level_argument(self):
+        self.put("Sources/App/Missing.swift", '''\
+let timer = Timer.publish(every: period(tolerance: 1), /* tolerance: 0.4 */ on: .main, in: .common)
+''')
+        self.assertEqual(guard.check(self.root), ["Sources/App/Missing.swift:1: Timer.publish requires an explicit tolerance:"])
+
+    def test_helper_timer_limit(self):
+        self.put("Sources/Helper/Extra.swift", "let poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true)\n")
+        self.assertTrue(guard.check(self.root)[0].startswith("Sources/Helper: 3 timers exceed limit 2"))
+
+    def test_helper_timer_count_cannot_rebound(self):
+        previous = guard.read_sources(self.root)
+        previous["Sources/Helper/Daemon.swift"] = HELPER.splitlines()[0]
+        self.assertTrue(guard.check(self.root, previous)[0].startswith("Sources/Helper: 2 timers exceed limit 1"))
+
+    def test_path_mentions_and_unscheduled_functions_do_not_count_as_runs(self):
+        self.put("scripts/unwired-test.sh", "")
+        self.register("unwired-test.sh")
+        self.put(".github/workflows/ci.yml", WORKFLOW + '''\
+      - name: scripts/unwired-test.sh
+        # run: scripts/unwired-test.sh
+        env:
+          run: scripts/unwired-test.sh
+        run: |
+          echo scripts/unwired-test.sh
+          SCRIPT=scripts/unwired-test.sh
+          bash scripts/unwired-test.sh.old
+          bash -n scripts/unwired-test.sh
+''')
+        self.assertEqual(guard.check(self.root), [
+            "docs/features.toml: scripts/unwired-test.sh is not called by CI or local-checks.sh",
+        ])
+
+    def test_shared_tmp_writes(self):
+        cases = {
+            "scripts/bad-test.sh": 'printf x > "/tmp/ac-fixed"\n',
+            "scripts/build-local.sh": 'touch /tmp/alwaysconnect-fixed\n',
+            "scripts/local-checks.sh": LOCAL + 'cat "$log" \\\n  >>/tmp/ac-local-fixed\n',
+        }
+        for path, source in cases.items():
+            with self.subTest(path=path):
+                file = self.root / path
+                before = file.read_text() if file.exists() else ""
+                self.put(path, source)
+                errors = guard.check(self.root)
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith(path + ":"))
+                self.assertIn("fixed temporary path", errors[0])
+                self.put(path, before)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -205,6 +205,7 @@ class RegistryCheck:
                 panel_reads.update(re.findall(r"\bmanager\.([A-Za-z_][A-Za-z0-9_]*)", source))
         cli_references = {}
         references = set()
+        feature_sections = set()
         for feature in features:
             feature_id = feature.get("id")
             if not isinstance(feature_id, str) or not re.fullmatch(IDENTIFIER, feature_id):
@@ -218,6 +219,7 @@ class RegistryCheck:
             for section in self.check_list(feature, "design"):
                 if section not in sections:
                     self.errors.append(f"{feature_id}: unknown DESIGN section {section}")
+                feature_sections.add(section)
                 references.add(section.split(".")[0])
             for surface in SURFACES:
                 label = f"{feature_id}.{surface}"
@@ -244,10 +246,14 @@ class RegistryCheck:
                 self.errors.append(f"{feature_id}.mac_proof: expected a checklist id or none: reason")
 
         self.check_cli_actions(cli_references)
+        maintenance_chapters = set()
         for section, reason in non_features.items():
-            if section not in major_sections or not nonempty(reason):
-                self.errors.append(f"non_features.{section}: expected a DESIGN chapter and a reason")
-            elif section in references:
+            if section not in sections or not nonempty(reason):
+                self.errors.append(f"non_features.{section}: expected a DESIGN section and a reason")
+                continue
+            chapter = section.split(".")[0]
+            maintenance_chapters.add(chapter)
+            if section in (references if section in major_sections else feature_sections):
                 self.errors.append(f"non_features.{section}: already referenced by a feature")
         for number in sorted(set(chapters)):
             if number <= LEGACY_DESIGN_MAX:
@@ -255,7 +261,7 @@ class RegistryCheck:
             section = str(number)
             if chapters.count(number) > 1:
                 self.errors.append(f"DESIGN section {section}: duplicate chapter")
-            if section not in references and section not in non_features:
+            if section not in references and section not in maintenance_chapters:
                 self.errors.append(f"DESIGN section {section}: register in a feature or non_features")
 
     def check_panel_status(self, feature_id, value, service_states, panel_reads):

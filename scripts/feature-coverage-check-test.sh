@@ -168,6 +168,13 @@ edit("unlisted Mac proof", "fixture.mac_proof: expected a checklist id", '"L1"',
 edit("empty Mac proof exemption", "fixture.mac_proof: none: requires a reason", '"L1"', '"none:"')
 edit("nonexistent DESIGN subsection", "unknown DESIGN section 86.9", "86.1", "86.9")
 verify("new unregistered DESIGN chapter", "DESIGN section 87: register", {"DESIGN.md": design + "## 八十七、新章节\n"})
+verify("maintenance subsection registers the chapter", changes={
+    "DESIGN.md": design + "## 八十七、新章节\n### 87.2 Maintenance\n",
+    "docs/features.toml": registry.replace("[non_features]", '[non_features]\n"87.2" = "Maintenance"'),
+})
+edit("unknown maintenance subsection", "non_features.85.2: expected a DESIGN section", '"85" =', '"85.2" =')
+edit("maintenance subsection already registered as a feature", "non_features.86.1: already referenced",
+     "[non_features]", '[non_features]\n"86.1" = "Maintenance"')
 verify("duplicate DESIGN chapter", "DESIGN section 86: duplicate chapter", {"DESIGN.md": design + "## 八十六、重复\n"})
 verify("new Swift setting without share decision", "settings_fields.AppSettings.tunnelDNS: missing share decision",
        {"Sources/App/ProfileStore.swift": settings.replace("    let oldVersion", "    var tunnelDNS: String?\n    let oldVersion")})
