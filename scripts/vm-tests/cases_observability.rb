@@ -19,6 +19,21 @@ def obs_section(report, title)
   report.split("\n[#{title}] ", 2).last.to_s.split("\n[", 2).first.to_s
 end
 
+def obs_login_progress
+  status = cli_json('status')
+  tags = {
+    'helper' => ['[engine] start', '[engine] exit', 'spawning openconnect', 'protected login paused'],
+    'relay' => ['relay ready', 'asking the service to start', 'service took the connect', 'step failed'],
+  }
+  logs = tags.transform_values { {} }
+  tags.each do |source, prefixes|
+    lines = cli_json('logs', '--source', source, '--since', '2m').dig('result', 'lines') || []
+    logs[source] = prefixes.to_h { |prefix| [prefix, lines.count { |line| line.include?(prefix) }] }
+  end
+  { state: status.dig('connection', 'state'), holding: status.dig('drop_protection', 'holding'),
+    waiting: status['waiting'], log_counts: logs }
+end
+
 def obs_guarded_login(scratch, protected_login: true)
   result = nil
   receipt = vm_fault_run(scratch, seconds: 150, offline: 60) do |finish|
@@ -154,12 +169,14 @@ end
 
 def case_obs_06(scratch)
   observed_events = []
+  observed_login = {}
   phase = 'login'
   obs_online
   obs_guarded_login(scratch, protected_login: false) do
     wait_until(40, 'The gateway failure was not recorded') do
       events = obs_section(obs_export(scratch, 'login.txt'), 'events')
       observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+(?: (?:role|errno)=[a-zA-Z-]+)?)\b/).flatten.uniq
+      observed_login = obs_login_progress
       observed_events.any? { |event| event.start_with?('gateway-unreachable') }
     end
     { login_failure: true }
@@ -196,7 +213,8 @@ def case_obs_06(scratch)
   { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true }
 rescue VMFaults::Error => error
   raise VMFaults::Error.new(error.status, error.message,
-                           error.observed.merge(phase: phase, observed_events: observed_events))
+                           error.observed.merge(phase: phase, observed_events: observed_events, login: observed_login))
 rescue RuntimeError => error
-  raise VMFaults::Error.new('fail', safe_error(error.message), phase: phase, observed_events: observed_events)
+  raise VMFaults::Error.new('fail', safe_error(error.message), phase: phase,
+                           observed_events: observed_events, login: observed_login)
 end
