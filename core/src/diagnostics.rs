@@ -83,6 +83,11 @@ const SECTIONS: &[Section] = &[
         render: drops,
     },
     Section {
+        id: "route.ledger",
+        title: "路由台账（脱敏汇总）",
+        render: route_ledger,
+    },
+    Section {
         id: "network.incidents",
         title: "最近网络现场（脱敏摘要）",
         render: network_incidents,
@@ -93,6 +98,24 @@ const SECTIONS: &[Section] = &[
         render: events,
     },
 ];
+
+fn route_ledger(data: &Value, out: &mut String) {
+    let Ok(summary) = serde_json::from_value::<crate::route_owner::LedgerSummary>(
+        data["route.ledger"].clone(),
+    ) else {
+        writeln!(out, "{NOT_REPORTED}").unwrap();
+        return;
+    };
+    if !summary.ledger_present && summary.pending_cleanup == 0 {
+        writeln!(out, "无活跃台账").unwrap();
+        return;
+    }
+    let _ = writeln!(out, "开机标识匹配：{}", if summary.boot_matched { "是" } else { "否" });
+    let _ = writeln!(out, "隧道默认路由：{}", if summary.tunnel_route { "有" } else { "无" });
+    let _ = writeln!(out, "直连路由条数：{}", summary.direct_routes);
+    let _ = writeln!(out, "代理路由条数：{}", summary.proxy_routes);
+    let _ = writeln!(out, "待清理记录：{}", summary.pending_cleanup);
+}
 
 fn network_incidents(data: &Value, out: &mut String) {
     let reports = crate::network_snapshot::read::sanitized_summaries(&data["network.incidents"]);
@@ -918,5 +941,55 @@ mod tests {
         assert!(text.contains("00:12"));
         assert!(!text.contains("00:02"));
         assert!(!text.contains("BLOCK_CANARY"));
+    }
+
+    #[test]
+    fn route_ledger_renders_counts_only_and_rejects_unknown_fields() {
+        let mut text = String::new();
+        route_ledger(
+            &json!({"route.ledger": {
+                "ledgerPresent": true,
+                "bootMatched": true,
+                "tunnelRoute": true,
+                "directRoutes": 4,
+                "proxyRoutes": 2,
+                "pendingCleanup": 1
+            }}),
+            &mut text,
+        );
+        assert_eq!(
+            text,
+            "开机标识匹配：是\n隧道默认路由：有\n直连路由条数：4\n代理路由条数：2\n待清理记录：1\n"
+        );
+
+        let mut empty = String::new();
+        route_ledger(
+            &json!({"route.ledger": {
+                "ledgerPresent": false,
+                "bootMatched": false,
+                "tunnelRoute": false,
+                "directRoutes": 0,
+                "proxyRoutes": 0,
+                "pendingCleanup": 0
+            }}),
+            &mut empty,
+        );
+        assert_eq!(empty, "无活跃台账\n");
+
+        let mut tampered = String::new();
+        route_ledger(
+            &json!({"route.ledger": {
+                "ledgerPresent": true,
+                "bootMatched": true,
+                "tunnelRoute": false,
+                "directRoutes": 0,
+                "proxyRoutes": 0,
+                "pendingCleanup": 0,
+                "gateway": "LEAK_CANARY"
+            }}),
+            &mut tampered,
+        );
+        assert_eq!(tampered, format!("{NOT_REPORTED}\n"));
+        assert!(!tampered.contains("LEAK_CANARY"));
     }
 }

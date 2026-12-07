@@ -481,3 +481,58 @@ fn runner_real_route_owner() {
     assert!(!owner.path().exists());
     drop(rollback);
 }
+
+#[test]
+fn sanitized_summary_counts_routes_and_pending_cleanup_without_addresses() {
+    let dir = Fixture::new();
+    assert_eq!(
+        sanitized_summary(&dir.0, "boot-a"),
+        LedgerSummary::default()
+    );
+
+    let session = Session {
+        tunnel: Some(Tunnel {
+            name: "utun7".into(),
+            index: 12,
+            address: "198.51.100.10".parse().unwrap(),
+        }),
+        physical: Some(Physical {
+            interface: "en0".into(),
+            router: "192.0.2.1".parse().unwrap(),
+        }),
+        gateway: Some("203.0.113.5".parse().unwrap()),
+        gateway_owners: vec![],
+        dns_tunnels: vec!["utun7".into(), "utun6".into()],
+    };
+    let ledger = format!(
+        "boot boot-a\n{TUNNEL_ROW}{}\n203.0.113.10 192.0.2.1\ninstall 203.0.113.11 192.0.2.1\nretire 203.0.113.12 192.0.2.1\n",
+        serde_json::to_string(&session).unwrap()
+    );
+    fs::write(dir.0.join(LEDGER), ledger).unwrap();
+    fs::write(
+        dir.0.join("proxy-routes"),
+        "boot boot-a\nproxy-routes-v2\ntun 198.19.0.0/17 utun8 15\nreject 198.19.128.0/17\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("direct-routes"), "boot boot-a\n").unwrap();
+
+    assert_eq!(
+        sanitized_summary(&dir.0, "boot-a"),
+        LedgerSummary {
+            ledger_present: true,
+            boot_matched: true,
+            tunnel_route: true,
+            direct_routes: 2,
+            proxy_routes: 2,
+            pending_cleanup: 4, // retire row + stale dns utun6 + parked reject + legacy direct-routes
+        }
+    );
+
+    let stale = sanitized_summary(&dir.0, "boot-b");
+    assert!(stale.ledger_present);
+    assert!(!stale.boot_matched);
+    assert!(!stale.tunnel_route);
+    assert_eq!(stale.direct_routes, 0);
+    assert_eq!(stale.proxy_routes, 0);
+    assert_eq!(stale.pending_cleanup, 3); // stale ledger + stale proxy-routes + legacy direct-routes
+}

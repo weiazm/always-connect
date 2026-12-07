@@ -430,10 +430,10 @@ entry = "ruby:cases_cli:case_cli_03"
 timeout_sec = 90
 harness = "batch"
 title = "只读命令不改设置和网络"
-actions = ["status", "split.status", "egress.status", "connections", "drops", "config.get", "checkup", "version", "actions", "config.export"]
+actions = ["status", "split.status", "egress.status", "connections", "traffic", "drops", "config.get", "checkup", "version", "actions", "config.export"]
 steps = [
   "config export a.json --snapshot",
-  "依次运行 status、split status、egress status、connections、drops、config get、checkup、version、actions",
+  "依次运行 status、split status、egress status、connections、traffic、drops、config get、checkup、version、actions",
   "config export b.json --snapshot",
 ]
 expect = [

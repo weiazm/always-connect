@@ -205,6 +205,7 @@ enum CiscoProfiles {
                         "connection.neighbors：留意", "connection.lan：信息"],
             "control.diagnostics": ["控制通道：可用", "最近记录的命令行修改来源：cli"],
             "drops": ["Cisco 引擎时间线：", "request-connect", "连接重试 2 轮，等待登录确认 1 次"],
+            "route.ledger": ["开机标识匹配：是", "隧道默认路由：有", "直连路由条数：3", "代理路由条数：2", "待清理记录：1"],
             "network.incidents": ["router-arp-failure", "vpn-gateway", "blackhole", "resolved"],
             "events": ["gateway-unreachable", "service-started", "attempt=00000017"],
         ]
@@ -294,6 +295,10 @@ extension DiagnosticsExporter {
         ]
         var raw = incident
         raw["paths"] = [["vpn-gateway", "198.51.100.99"]]
+        captured["route.ledger"] = [
+            "ledgerPresent": true, "bootMatched": true, "tunnelRoute": true,
+            "directRoutes": 3, "proxyRoutes": 2, "pendingCleanup": 1,
+        ]
         captured["network.incidents"] = [incident, raw]
         return DiagnosticsRedaction.report(captured) ?? ""
     }

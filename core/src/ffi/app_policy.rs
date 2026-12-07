@@ -96,3 +96,62 @@ pub extern "C" fn ac_on_demand_step(request: *const c_char) -> *mut c_char {
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())
 }
+
+/// Protected-login retry state machine (DESIGN §69.10, §100.2).
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_new() -> *mut crate::protected_login::ProtectedLoginRetry {
+    Box::into_raw(Box::new(crate::protected_login::ProtectedLoginRetry::new()))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_free(
+    state: *mut crate::protected_login::ProtectedLoginRetry,
+) {
+    if !state.is_null() {
+        unsafe { drop(Box::from_raw(state)) };
+    }
+}
+
+/// Returns retry delay in ms (1500) when another attempt should be scheduled, or 0 when exhausted.
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_no_answer(
+    state: *mut crate::protected_login::ProtectedLoginRetry,
+) -> u32 {
+    unsafe { state.as_mut() }
+        .and_then(crate::protected_login::ProtectedLoginRetry::on_no_answer)
+        .unwrap_or(0)
+}
+
+/// Returns 1 if a pending retry timer fired and was consumed, 0 otherwise.
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_fire(
+    state: *mut crate::protected_login::ProtectedLoginRetry,
+) -> u32 {
+    unsafe { state.as_mut() }
+        .is_some_and(crate::protected_login::ProtectedLoginRetry::on_timer_fire) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_reset(
+    state: *mut crate::protected_login::ProtectedLoginRetry,
+) {
+    if let Some(state) = unsafe { state.as_mut() } {
+        state.reset();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_count(
+    state: *const crate::protected_login::ProtectedLoginRetry,
+) -> u32 {
+    unsafe { state.as_ref() }
+        .map_or(0, crate::protected_login::ProtectedLoginRetry::retries)
+}
+
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_pending(
+    state: *const crate::protected_login::ProtectedLoginRetry,
+) -> u32 {
+    unsafe { state.as_ref() }
+        .is_some_and(crate::protected_login::ProtectedLoginRetry::pending) as u32
+}

@@ -1103,5 +1103,119 @@ pub(crate) fn check_paths(
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LedgerSummary {
+    pub ledger_present: bool,
+    pub boot_matched: bool,
+    pub tunnel_route: bool,
+    pub direct_routes: usize,
+    pub proxy_routes: usize,
+    pub pending_cleanup: usize,
+}
+
+/// Read current kernel boot session UUID without spawning a child process.
+#[cfg(target_os = "macos")]
+pub(crate) fn current_boot_session() -> String {
+    let mut size: libc::size_t = 0;
+    let name = c"kern.bootsessionuuid";
+    if unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size <= 1
+        || size > 128
+    {
+        return String::new();
+    }
+    let mut buffer = vec![0u8; size];
+    if unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return String::new();
+    }
+    let len = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+    String::from_utf8_lossy(&buffer[..len]).trim().to_owned()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn current_boot_session() -> String {
+    String::new()
+}
+
+/// Read-only, zero-PII route ledger summary for the diagnostics bundle (DESIGN §100.1).
+pub(crate) fn sanitized_summary(dir: &Path, boot: &str) -> LedgerSummary {
+    let mut summary = LedgerSummary::default();
+    let mut all_boot_matched = true;
+
+    let legacy_pending = usize::from(dir.join("route-state").exists())
+        + usize::from(dir.join("direct-routes").exists());
+
+    if let Ok(text) = read(&dir.join(LEDGER)) {
+        if !text.is_empty() {
+            summary.ledger_present = true;
+            if boot.is_empty() || recorded_boot(&text) != Some(boot) {
+                all_boot_matched = false;
+                summary.pending_cleanup += 1;
+            } else {
+                let rows: Vec<String> = text.lines().map(str::to_owned).collect();
+                match tunnel_row(&rows) {
+                    Ok(Some(session)) => {
+                        summary.tunnel_route = session.tunnel.is_some();
+                        let active = session.tunnel.as_ref().map(|tunnel| tunnel.name.as_str());
+                        summary.pending_cleanup += session
+                            .dns_tunnels
+                            .iter()
+                            .filter(|name| Some(name.as_str()) != active)
+                            .count();
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        all_boot_matched = false;
+                        summary.pending_cleanup += 1;
+                    }
+                }
+                for line in rows.iter().skip(1) {
+                    if let Some((kind, _, _)) = direct_routes::DirectRoutes::row(line) {
+                        if kind == "retire" {
+                            summary.pending_cleanup += 1;
+                        } else {
+                            summary.direct_routes += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(text) = read(&dir.join("proxy-routes")) {
+        if !text.is_empty() {
+            summary.ledger_present = true;
+            let (boot_ok, proxy_count, proxy_pending) = proxy::journal_summary(&text, boot);
+            if !boot_ok {
+                all_boot_matched = false;
+            }
+            summary.proxy_routes = proxy_count;
+            summary.pending_cleanup += proxy_pending;
+        }
+    }
+
+    summary.pending_cleanup += legacy_pending;
+    summary.boot_matched = summary.ledger_present && all_boot_matched;
+    summary
+}
+
 #[cfg(test)]
 mod tests;

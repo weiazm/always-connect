@@ -122,6 +122,10 @@ try:
         "source": "app", "since": "10m", "redact": True,
     }
     assert ctl("logs", "--source", "system", want=2)["error"]["code"] == "usage"
+    traffic = ctl("traffic", "--via", "proxy", "--query", "example")["result"]
+    assert traffic["matched_rows"] == 1 and traffic["rows"][0]["process"] == "curl"
+    assert "代理\tcurl\texample.com (198.19.0.1)" in invoke("traffic", "--via", "proxy")
+    assert ctl("traffic", "--via", "bogus", want=2)["error"]["code"] == "usage"
     assert json.loads(invoke("split", "status")) == {}
     actions = ctl("actions")["result"]["actions"]
     action_ids = {action["id"] for action in actions}
@@ -263,6 +267,15 @@ try:
     assert state["fixture_setting"] == "original"
     assert state["fixture_run_events"] == ["config.export", "arm", "config.set", "config.import", "recover"]
     assert not list(sock.parent.glob("alwaysconnect-run-*"))
+finally:
+    stop(server)
+
+server = start("server-offline")
+try:
+    offline = ctl("status")
+    assert offline["connection"]["state"] == "reconnecting"
+    assert offline["connection"]["pause_reason"] == "no_network"
+    assert "等待网络恢复（暂停重连）" in invoke("status")
 finally:
     stop(server)
 

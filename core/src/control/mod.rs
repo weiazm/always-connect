@@ -368,16 +368,50 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
         }
         return serde_json::to_string_pretty(result).unwrap_or_default();
     }
+    if action == "traffic" {
+        if let Some(rows) = value["result"]["rows"].as_array() {
+            if rows.is_empty() {
+                return "当前没有匹配的连接".into();
+            }
+            return rows
+                .iter()
+                .map(|row| {
+                    let via = match row["via"].as_str() {
+                        Some("vpn") => "VPN",
+                        Some("proxy") => "代理",
+                        Some("direct") => "直连",
+                        Some("local") => "本机",
+                        other => other.unwrap_or("-"),
+                    };
+                    let process = row["process"].as_str().unwrap_or("-");
+                    let address = row["address"].as_str().unwrap_or("-");
+                    let proto = row["protocol"].as_str().unwrap_or("-");
+                    let count = row["count"].as_u64().unwrap_or(1);
+                    let down = row["down_bps"].as_u64().unwrap_or(0);
+                    let up = row["up_bps"].as_u64().unwrap_or(0);
+                    let reason = row["reason"].as_str().unwrap_or("");
+                    if reason.is_empty() {
+                        format!("{via}\t{process}\t{address}\t{proto}\t×{count}\t↓{down} ↑{up}")
+                    } else {
+                        format!("{via}\t{process}\t{address}\t{proto}\t×{count}\t↓{down} ↑{up}\t({reason})")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
     if let Some(status) = value
         .get("status")
         .or_else(|| matches!(action, "status" | "wait").then(|| &value["result"]))
     {
+        let pause_reason = status["connection"]["pause_reason"].as_str();
         let state = match status["connection"]["state"].as_str() {
             Some("connected") => "已连接",
             Some("disconnected") => "已断开",
             Some("connecting") => "连接中",
             Some("authenticating") => "正在登录",
             Some("awaiting_approval") => "等手机确认",
+            Some("reconnecting") if pause_reason == Some("no_network") => "等待网络恢复（暂停重连）",
             Some("reconnecting") => "正在重连",
             Some("certificate_rejected") => "证书校验失败",
             _ => "连接状态未知",
@@ -728,5 +762,60 @@ mod tests {
         );
         assert_eq!(config_value(text, "proxy.0.name"), Some(json!("Example")));
         assert_eq!(config_value(text, "proxy.3"), None);
+    }
+
+    #[test]
+    fn offline_pause_and_traffic_render_plain_text() {
+        assert_eq!(
+            render(
+                "status",
+                &json!({"result": {
+                    "connection": {"engine": "own", "state": "reconnecting", "pause_reason": "no_network"},
+                    "drop_protection": {"holding": true},
+                    "waiting": null
+                }}),
+                false
+            ),
+            "自建连接 · 等待网络恢复（暂停重连） · 网络已拦截"
+        );
+        assert_eq!(
+            render(
+                "status",
+                &json!({"result": {
+                    "connection": {"engine": "own", "state": "reconnecting", "pause_reason": null},
+                    "drop_protection": {"holding": true},
+                    "waiting": null
+                }}),
+                false
+            ),
+            "自建连接 · 正在重连 · 网络已拦截"
+        );
+        let req = argv(&["traffic", "--via", "proxy", "--query", "example"]).unwrap();
+        assert_eq!(req.action, "traffic");
+        assert_eq!(req.args["via"], "proxy");
+        assert_eq!(req.args["query"], "example");
+        assert_eq!(
+            argv(&["traffic", "--via", "bogus"]).unwrap_err().code,
+            "usage"
+        );
+        assert_eq!(
+            render("traffic", &json!({"result": {"rows": []}}), false),
+            "当前没有匹配的连接"
+        );
+        assert!(render(
+            "traffic",
+            &json!({"result": {"rows": [{
+                "via": "proxy",
+                "process": "curl",
+                "address": "example.com (198.19.0.1)",
+                "protocol": "HTTPS (TCP 443)",
+                "count": 2,
+                "down_bps": 120,
+                "up_bps": 40,
+                "reason": "命中代理规则"
+            }]}}),
+            false
+        )
+        .contains("代理\tcurl\texample.com (198.19.0.1)\tHTTPS (TCP 443)\t×2\t↓120 ↑40\t(命中代理规则)"));
     }
 }

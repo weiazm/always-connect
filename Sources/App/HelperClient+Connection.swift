@@ -206,8 +206,7 @@ extension HelperClient {
     }
 
     func disconnectByUser() {
-        protectedLoginRetries = 0
-        protectedLoginRetryPending = false
+        protectedLoginRetry.reset()
         protection.invalidate(.manualStop)
         onDemand.userStop()
     }
@@ -472,7 +471,7 @@ extension HelperClient {
             SettingsLink.shared.send("connect")
             return true
         }
-        if manual { protectedLoginRetries = 0; protectedLoginRetryPending = false }
+        if manual { protectedLoginRetry.reset() }
         onDemand.requestConnection(manual: manual) { [weak self] in _ = self?.startStoredConnection(allowLookup: manual) }
         return hasCredentials
     }
@@ -538,24 +537,20 @@ extension HelperClient {
                 // was not cut. A service that just started (an update, a
                 // restart) is usually ready a moment later.
                 refreshHeld()
-                if protectedLoginRetries < Self.protectedLoginRetryLimit {
-                    protectedLoginRetries += 1
-                    protectedLoginRetryPending = true
+                if let delay = protectedLoginRetry.recordNoAnswer() {
                     loginProtectionNotice = ProtectedLoginNotice.serviceSlowRetrying
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                        guard let self, self.protectedLoginRetryPending else { return }
-                        self.protectedLoginRetryPending = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, self.protectedLoginRetry.takePendingTimer() else { return }
                         guard self.loginIntentActive, self.state == .disconnected, !self.networkHeld,
                               self.pendingProtectedStart == nil, !self.endingApp, !self.resettingNetwork else { return }
                         _ = self.startStoredConnection()
                     }
                     return
                 }
-                protectedLoginRetries = 0
                 loginProtectionNotice = ProtectedLoginNotice.serviceDidNotAnswer
                 return
             }
-            protectedLoginRetries = 0
+            protectedLoginRetry.reset()
             guard ok else {
                 loginProtectionNotice = notice
                 if [ProtectedLoginNotice.noTrustedAddress, ProtectedLoginNotice.preparationTimedOut,

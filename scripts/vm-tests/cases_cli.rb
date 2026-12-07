@@ -208,7 +208,7 @@ public def case_cli_03(scratch)
   actions = {
     %w[status] => ['connection', Hash], %w[split status] => ['proxy_running', [TrueClass, FalseClass]],
     %w[egress status] => ['alerts', Array], %w[connections] => ['connections', Array],
-    %w[drops] => ['drops', Array], %w[config get] => ['toml', String],
+    %w[traffic] => ['rows', Array], %w[drops] => ['drops', Array], %w[config get] => ['toml', String],
     %w[checkup] => ['items', Array], %w[version] => ['version', String], %w[actions] => ['actions', Array]
   }
   actions.each do |args, (key, type)|

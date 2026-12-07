@@ -189,8 +189,11 @@ class RegistryCheck:
                          ["Item", ":", ":", "observed", "("])
                 | code_ids(self.read("core/src/leak_probe.rs"), field, item, ["row", "("],
                            ["verdict", "(", "&", "mut", "out", ",", "reference", ",", "protection", ","])
-                | code_ids(self.read("Sources/App/SettingsPages.swift"), ["LeakCheckItem", "(", "id", ":"])
-                | code_ids(self.read("Sources/App/DiagnosticCheckup.swift"), ["LeakCheckItem", "(", "id", ":"])
+                | {
+                    identifier
+                    for path in sorted((self.root / "Sources/App").glob("*.swift"))
+                    for identifier in code_ids(path.read_text(encoding="utf-8"), ["LeakCheckItem", "(", "id", ":"])
+                }
                 | code_ids(self.read("core/src/network_snapshot/system.rs"), item)
                 | code_ids(self.read("Sources/App/ControlStatus.swift"), ["return", ".", "success", "(", "["])
             ),
