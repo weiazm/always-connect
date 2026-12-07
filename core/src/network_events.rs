@@ -66,6 +66,19 @@ mod events {
     impl Groups {
         pub(super) fn add(&mut self, data: &[u8], now: Instant, emit: &mut impl FnMut(String)) {
             let Some(event) = parse(data) else { return };
+            #[cfg(target_os = "macos")]
+            {
+                use crate::network_snapshot::{request, Reason};
+                let reason = match event.kind {
+                    "router-arp-failure" => Some(Reason::RouterArpFailure),
+                    "address-conflict" => Some(Reason::AddressConflict),
+                    "addr-deleted" if crate::split_proxy::tunnel::active_name().as_deref() != Some(&event.interface)
+                        && !crate::network_guard::shared().and_then(|guard| guard.held())
+                            .is_some_and(|(_, inputs)| inputs.tunnel_if == event.interface) => Some(Reason::AddressDeleted),
+                    _ => None,
+                };
+                if let Some(reason) = reason { request(reason); }
+            }
             if let Some((start, count)) = self.pending.get_mut(&event) {
                 if now.duration_since(*start) < WINDOW {
                     *count = count.saturating_add(1);

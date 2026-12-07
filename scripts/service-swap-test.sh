@@ -104,6 +104,8 @@ launchctl() {
 }
 swap_service 2>/dev/null
 check "the swap stops the old service, loads the new and starts it" '[ "$LOADED" = 1 ] && [ "$CALLS" = " bootout print print print bootstrap kickstart" ]'
+check "the swap leaves an owner-only marker for the old and new service" \
+    '[ "$(stat -f %Lp "$WORK/service-update.pending")" = 600 ]'
 
 echo "FAILS=$FAILS"
 [ "$FAILS" -eq 0 ]

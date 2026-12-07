@@ -28,6 +28,7 @@ pub mod network_check;
 mod network_events;
 mod network_log;
 mod network_neighbors;
+mod network_snapshot;
 pub mod oc_engine;
 pub mod offline;
 pub mod host_network;

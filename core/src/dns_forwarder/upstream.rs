@@ -151,9 +151,12 @@ fn udp_exchange_until(query: &[u8], server: &str, port: u16, interface: Option<&
 
 fn udp_exchange_to(query: &[u8], address: SocketAddrV4, interface: Option<&InterfaceBinding>, deadline: Instant) -> Result<Vec<u8>, QueryError> {
     let s = upstream_socket(Type::DGRAM, interface)?;
-    s.connect(&SockAddr::from(address))?;
+    let observe = |error: &std::io::Error| {
+        crate::network_snapshot::observe_error(crate::network_snapshot::Reason::DnsUnreachable, error);
+    };
+    s.connect(&SockAddr::from(address)).inspect_err(observe)?;
     s.set_write_timeout(Some(remaining(deadline).ok_or(QueryError::Timeout)?))?;
-    if s.send(query)? != query.len() { return Err(QueryError::ServerFailure); }
+    if s.send(query).inspect_err(observe)? != query.len() { return Err(QueryError::ServerFailure); }
     // Keep the full datagram capacity without allocating 64 KiB for every
     // small answer. Only recv's initialised prefix is copied into the result.
     let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 65535];

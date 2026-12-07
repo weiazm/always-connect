@@ -1840,6 +1840,9 @@ impl HysteriaManager {
                             LogEvent::Failure(reason) => {
                                 let st = inner.lock().unwrap();
                                 if st.attempts.get(&idx) != Some(&gen) { break; }
+                                if reason == "UDP 出不去" {
+                                    crate::network_snapshot::request(crate::network_snapshot::Reason::ProxyUnreachable);
+                                }
                                 *last_reason.lock().unwrap() = Some(reason.to_string());
                                 if let Some(r) = &st.routing {
                                     if !ready.load(Ordering::Acquire) {

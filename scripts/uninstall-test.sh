@@ -37,7 +37,7 @@ setup() {
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin" \
         "$R/Library/Application Support/AlwaysConnect-hysteria-client/bin" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc" \
-        "$S/relay" "$S/network-fallback/pending" "$R/Library/Logs/AlwaysConnect" \
+        "$S/relay" "$S/network-fallback/pending" "$S/incidents" "$R/Library/Logs/AlwaysConnect" \
         "$H/Library/Logs/AlwaysConnect" "$H/Library/Application Support/AlwaysConnect/GeoData" \
         "$H/Library/Application Support/AlwaysConnect/control/alwaysconnect-run-fixture" \
         "$H/Library/Caches/com.alwaysconnect.app" "$H/Library/Preferences" "$H/Desktop" \
@@ -57,6 +57,7 @@ setup() {
         "$S/login-gateway-cache.json" "$S/.login-gateway-cache.interrupted" \
         "$S/route-ledger" "$S/route-ledger.retire-crash" "$S/direct-routes.pending.crash" "$S/direct-routes.retire-crash" "$S/guard.json" "$S/route-state" "$S/session.json" "$S/relay/client.key" \
         "$R/Library/Logs/AlwaysConnect/helper.log" \
+        "$S/incidents/00000000000000000001-ab01cd23.txt" "$S/incidents/rate.json" "$S/service-update.pending" \
         "$H/Library/Logs/AlwaysConnect/relay.log" "$H/Library/Logs/AlwaysConnect/update.log" \
         "$H/Library/Application Support/AlwaysConnect/control/control.sock" \
         "$H/Library/Application Support/AlwaysConnect/control/run.lock" \
@@ -94,6 +95,8 @@ system_and_user_files_gone() {
     gone "$S/network-fallback/pending/deadline.json"
     gone "$S/network-fallback/host-network.json"
     gone "$R/Library/Application Support/AlwaysConnect"
+    gone "$R/Library/Application Support/AlwaysConnect/incidents"
+    gone "$R/Library/Application Support/AlwaysConnect/service-update.pending"
     gone "$R/Library/Logs/AlwaysConnect"
     gone "$H/Library/Logs/AlwaysConnect"
     gone "$H/Library/Application Support/AlwaysConnect"

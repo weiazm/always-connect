@@ -349,6 +349,7 @@ impl Shared {
             None => detail,
         };
         let code = state_code(state);
+        crate::network_snapshot::engine_state(code);
         {
             let mut last = self.last_report.lock().unwrap();
             if last.as_ref().is_some_and(|(c, d)| *c == code && d == detail) { return; }

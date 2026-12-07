@@ -1,0 +1,207 @@
+use super::{Reason, Snapshot};
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const MAX_FILES: usize = 20;
+const RATE: &CStr = c"rate.json";
+
+pub(super) struct Store {
+    path: PathBuf,
+    directory: File,
+}
+
+impl Store {
+    pub(super) fn open(support: &Path) -> io::Result<Self> {
+        let parent = private_dir(support)?;
+        let path = support.join("incidents");
+        if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&path) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        let directory = private_dir(&path)?;
+        drop(parent);
+        Ok(Self { path, directory })
+    }
+
+    pub(super) fn limiter(&self) -> io::Result<Limiter> {
+        match self.read(RATE, 4096) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Limiter::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn update_limiter(&self, limiter: &Limiter) -> io::Result<()> {
+        self.write_atomic(RATE, &serde_json::to_vec(limiter)?)
+    }
+
+    pub(super) fn save(&self, snapshot: &Snapshot) -> io::Result<()> {
+        let name = CString::new(format!("{:020}-{}.txt", snapshot.at_ms, snapshot.id)).unwrap();
+        self.write_atomic(&name, snapshot.text.as_bytes())?;
+        let mut files = fs::read_dir(&self.path)?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| incident_name(name))
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        let remove = files.len().saturating_sub(MAX_FILES);
+        for file in files.into_iter().take(remove) {
+            let file = CString::new(file).unwrap();
+            if unsafe { libc::unlinkat(self.directory.as_raw_fd(), file.as_ptr(), 0) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn open_at(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        let fd = unsafe { libc::openat(self.directory.as_raw_fd(), name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0o600) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn read(&self, name: &CStr, max: usize) -> io::Result<Vec<u8>> {
+        let file = self.open_at(name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+        let info = file.metadata()?;
+        if !info.is_file() || !owner_only(&info) || info.nlink() != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > max {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+
+    fn write_atomic(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+        let temporary = CString::new(format!(".write-{}", random_id()?)).unwrap();
+        let mut file = self.open_at(&temporary, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+        let fd = self.directory.as_raw_fd();
+        let result = file.write_all(bytes).and_then(|()| file.sync_all()).and_then(|()| {
+            if unsafe { libc::renameat(fd, temporary.as_ptr(), fd, name.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+        if result.is_err() {
+            unsafe { libc::unlinkat(fd, temporary.as_ptr(), 0) };
+        }
+        result
+    }
+}
+
+fn incident_name(name: &str) -> bool {
+    let Some((time, id)) = name.strip_suffix(".txt").and_then(|value| value.split_once('-')) else { return false };
+    time.len() == 20 && time.bytes().all(|byte| byte.is_ascii_digit())
+        && id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn owner_only(info: &fs::Metadata) -> bool {
+    info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0
+}
+
+fn private_dir(path: &Path) -> io::Result<File> {
+    let directory = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
+    if !owner_only(&directory.metadata()?) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(directory)
+}
+
+pub(super) fn random_id() -> io::Result<String> {
+    let mut bytes = [0u8; 4];
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!("{:08x}", u32::from_ne_bytes(bytes)))
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Limiter {
+    admissions: Vec<(u64, Reason)>,
+    #[serde(skip)]
+    skipped: u64,
+}
+
+impl Limiter {
+    pub(super) fn skip(&mut self) {
+        self.skipped = self.skipped.saturating_add(1);
+    }
+
+    pub(super) fn admit(&mut self, now: u64, reason: Reason) -> Option<u64> {
+        const MINUTE: u64 = 60_000;
+        const HOUR: u64 = 60 * MINUTE;
+        const DAY: u64 = 24 * HOUR;
+        self.admissions.retain(|(at, _)| now.saturating_sub(*at) < DAY);
+        if self.admissions.len() >= 30
+            || self.admissions.iter().filter(|(at, _)| now.saturating_sub(*at) < HOUR).count() >= 6
+            || self.admissions.iter().any(|(at, prior)| *prior == reason && now.saturating_sub(*at) < 5 * MINUTE)
+        {
+            self.skip();
+            return None;
+        }
+        self.admissions.push((now, reason));
+        Some(std::mem::take(&mut self.skipped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retains_only_the_twenty_newest_private_files_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let support = tempfile::tempdir().unwrap();
+        fs::set_permissions(support.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = support.path().join("incidents");
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        assert!(Store::open(support.path()).is_err());
+        fs::remove_file(&link).unwrap();
+        let store = Store::open(support.path()).unwrap();
+        for at_ms in 1..=22 {
+            store.save(&Snapshot { at_ms, id: "ab01cd23".into(), text: "test".into() }).unwrap();
+        }
+        let mut entries = fs::read_dir(&link).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        entries.sort_unstable();
+        assert_eq!(entries.len(), 20);
+        assert_eq!(entries.first().unwrap(), "00000000000000000003-ab01cd23.txt");
+        assert_eq!(store.directory.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(link.join(entries.last().unwrap())).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn applies_each_rolling_limit_and_carries_forward_skips() {
+        let mut limiter = Limiter::default();
+        let minute = 60_000;
+        assert_eq!(limiter.admit(0, Reason::Manual), Some(0));
+        assert_eq!(limiter.admit(4 * minute, Reason::Manual), None);
+        assert_eq!(limiter.admit(5 * minute, Reason::Manual), Some(1));
+        for slot in 2..6 {
+            assert_eq!(limiter.admit(slot * 5 * minute, Reason::Manual), Some(0));
+        }
+        assert_eq!(limiter.admit(59 * minute, Reason::RouterArpFailure), None);
+        assert_eq!(limiter.admit(60 * minute, Reason::RouterArpFailure), Some(1));
+        let mut limiter = Limiter::default();
+        for hour in 0..5 {
+            for slot in 0..6 {
+                assert_eq!(limiter.admit((hour * 60 + slot * 5) * minute, Reason::Manual), Some(0));
+            }
+        }
+        assert_eq!(limiter.admit(23 * 60 * minute, Reason::Manual), None);
+        assert_eq!(limiter.admit(24 * 60 * minute, Reason::Manual), Some(1));
+    }
+}

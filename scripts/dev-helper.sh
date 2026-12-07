@@ -126,7 +126,14 @@ SWAPJOB
     launchctl bootstrap system "$SWAP_PLIST"
 }
 
+mark_service_update() {
+    local marker
+    marker=$(mktemp "$SUPPORT/.service-update.XXXXXXXX") || return 0
+    mv -f "$marker" "$SUPPORT/service-update.pending" || true
+}
+
 swap_service() {
+    mark_service_update
     stop_service
     # An older daemon did not take its openconnect down on SIGTERM. HUP:
     # leave without logging the session off, so the App's reconnect can
@@ -215,6 +222,7 @@ install)
     from_service=0
     inside_service && from_service=1
     if [ $from_service = 0 ]; then
+        if launchctl print "system/$LABEL" >/dev/null 2>&1; then mark_service_update; fi
         stop_service
         pkill -HUP -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" 2>/dev/null || true
     fi
