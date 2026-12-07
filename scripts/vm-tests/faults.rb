@@ -42,14 +42,16 @@ module VMFaults
   TUN_CRASH_WINDOW = 25
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
-  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain].freeze
+  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp observability-gateway].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
     'blackhole' => :blackhole, 'slow' => :slow,
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
     'clock-jump' => :clock_jump, 'disk-fill' => :disk_fill, 'lo0-skip' => :lo0_skip,
     'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
-    'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve
+    'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve,
+    'router-arp' => :router_arp, 'observability-swap' => :observability_swap,
+    'observability-gateway' => :observability_gateway
   }.freeze
 
   class Error < StandardError
@@ -286,6 +288,17 @@ module VMFaults
         proxy_route_journal_state
       when 'hysteria-runtime'
         { entries: hysteria_runtime_entries }
+      when 'incident-disk'
+        directory = '/Library/Application Support/AlwaysConnect/incidents'
+        info = File.lstat(directory)
+        assert(info.directory? && info.uid.zero? && (info.mode & 0o777) == 0o700, 'The incident directory is not private')
+        files = Dir.children(directory).grep(/\A\d{20}-[a-f0-9]{8}\.txt\z/)
+        sizes = files.map do |name|
+          stat = File.lstat(File.join(directory, name))
+          assert(stat.file? && stat.uid.zero? && (stat.mode & 0o777) == 0o600, 'An incident file is not private')
+          stat.size
+        end
+        { files: sizes.size, largest_bytes: sizes.max || 0 }
       when 'tun-crash-ready'
         require_tun_crash_isolation!
         require_recovery!(uid, TUN_CRASH_HOLD)
@@ -449,7 +462,8 @@ module VMFaults
       assert(hold.between?(1, 330), 'Fault window must be 1–330 seconds')
       log = open_log(account)
       resource = case name
-                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor' then 'network-path'
+                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp',
+                      'observability-gateway' then 'network-path'
                  when 'dns-servers', 'search-domain' then 'resolver'
                  else name
                  end
@@ -831,6 +845,97 @@ module VMFaults
                'The default route survived or the interface lost its address')
         { default_route_present: false, original_ipv4_present: true }
       end
+    end
+
+    def router_arp
+      mask = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
+      verify(mask, 'The guest IPv4 subnet is unreadable')
+      subnet = IPAddr.new(@address).mask(IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s)
+      verify(subnet.private? && subnet.include?(@gateway), 'Expected an isolated guest NAT subnet')
+      recorded = read('/usr/sbin/arp', '-an')
+      peer = (1..8).map do |offset|
+        host = IPAddr.new(subnet.to_range.last.to_i - offset, Socket::AF_INET)
+        host.to_s if subnet.include?(host) && ![@address, @gateway].include?(host.to_s) && !recorded.include?("(#{host})")
+      end.compact.first
+      verify(peer, 'No unused address in the guest NAT subnet')
+      @checks << -> { physical_restored }
+      restore = -> { execute('undo:restore-default-gateway', ROUTE, '-n', 'change', 'default', @gateway) }
+      change('replace-default-gateway', restore, ROUTE, '-n', 'change', 'default', peer)
+      @observe = lambda do
+        verify(default_route == [@interface, peer], 'The guest did not select the unused router')
+        { router_replaced: true }
+      end
+    end
+
+    def observability_gateway
+      address = '192.0.2.29'
+      loopback = -> { read(IFCONFIG, 'lo0').match?(/\binet #{Regexp.escape(address)}\s/) }
+      verify(!loopback.call, 'The document gateway is already attached to loopback')
+      undo = -> { execute('undo:remove-gateway-alias', IFCONFIG, 'lo0', '-alias', address) }
+      change('attach-fixture-gateway', undo, IFCONFIG, 'lo0', 'alias', address, 'netmask', '255.255.255.255')
+      @observe = lambda do
+        verify(loopback.call && read(ROUTE, '-n', 'get', address).match?(/interface:\s+lo0\b/),
+               'The document gateway route did not stay inside the guest')
+        _, error, exit_code = capture('/usr/bin/nc', '-n', '-v', '-z', '-G', '1', address, '443')
+        verify(exit_code == 1 && error.include?('Connection refused'), 'The guest gateway did not refuse TCP 443')
+        { fixture_gateway_refused: true }
+      end
+      @checks << lambda do
+        verify(!loopback.call, 'The fixture gateway alias remains')
+        { fixture_gateway_restored: true }
+      end
+    end
+
+    def observability_swap
+      VMFaults.require_recovery!(@uid, @hold)
+      previous = observability_helper_pid
+      verify(previous > 1, 'The guest background service is not running')
+      support = '/Library/Application Support/AlwaysConnect'
+      marker = File.join(support, 'service-update.pending')
+      script = File.join(support, 'alwaysconnect-vpnc.sh')
+      info = File.lstat(support)
+      verify(info.directory? && info.uid.zero? && (info.mode & 0o077).zero?, 'The service directory is not private')
+      arm
+      flags = File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW
+      File.open(marker, flags, 0o600) { |file| file.write("\n") }
+      @undo << ['remove-update-marker', -> { File.unlink(marker) if File.file?(marker) }]
+      reader, writer = IO.pipe
+      begin
+        stub = Process.spawn(['/usr/bin/ruby', 'openconnect-fixture'], '-e',
+                             "trap('TERM', 'IGNORE'); trap('HUP', 'IGNORE'); STDOUT.puts('ready'); STDOUT.flush; sleep 120",
+                             '--', "--script='#{script}'", out: writer)
+        @undo << ['retire-fixture-process', lambda do
+          begin
+            Process.kill('KILL', stub)
+            Process.wait(stub)
+          rescue Errno::ESRCH, Errno::ECHILD
+            nil
+          end
+        end]
+        writer.close
+        verify(IO.select([reader], nil, nil, 3) && reader.gets&.strip == 'ready', 'The leftover fixture never started')
+      ensure
+        reader.close unless reader.closed?
+        writer.close unless writer.closed?
+      end
+      @checks << lambda do
+        VMFaults.poll(12, 'The replaced service did not stay available') { observability_helper_pid > 1 }
+        { service_running: true }
+      end
+      execute('apply:stop-old-service', LAUNCHCTL, 'kill', 'SIGTERM', HELPER_JOB)
+      VMFaults.poll(16, 'The old service did not finish') { observability_helper_pid != previous }
+      execute('apply:start-replacement', LAUNCHCTL, 'kickstart', HELPER_JOB)
+      @observe = lambda do
+        VMFaults.poll(15, 'The service PID did not change') { observability_helper_pid > 1 && observability_helper_pid != previous }
+        { service_replaced: true }
+      end
+    end
+
+    def observability_helper_pid
+      output, _, status = capture(LAUNCHCTL, 'print', HELPER_JOB)
+      return 0 unless status == 0
+
+      output[/^\s*pid = ([1-9]\d*)$/, 1].to_i
     end
 
     def blackhole_routes

@@ -9,19 +9,16 @@ enum Observability {
         case restoreComplete, restoreCancelled, restoreFailed
         case dropProtectionEnabled, dropProtectionDisabled, egressEnabled, egressDisabled
         case proxyEnabled, proxyDisabled
-        case restoreStarted
+        case restoreStarted, loginPreparationFailed
     }
 
     enum Detail: UInt32 {
         case none, panel, cli, onDemand, quit, upgrade, hostUnreachable, networkUnreachable, openconnect, hysteria, other
+        case credentialUnavailable, relayUnavailable, serviceUnavailable
     }
 
     static func start(at directory: URL) {
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            ac_event_history_init(directory.path)
-        } catch {}
+        ac_event_history_init(directory.path)
     }
 
     static func record(_ event: Event, _ detail: Detail = .none) {

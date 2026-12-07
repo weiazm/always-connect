@@ -681,6 +681,10 @@ impl Shared {
             }
         }
         c.unhooked_attempts = c.unhooked_attempts.saturating_add(1);
+        if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
+            crate::event_history::record(crate::event_history::Code::LoginTransportFailed,
+                Some(crate::event_history::Detail::VpnGateway), None);
+        }
         if c.unhooked_attempts >= 2 { self.probe_gateway_path(c); }
         self.handle_post_auth_failure(c, "child exited without connect hook");
     }

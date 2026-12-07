@@ -754,7 +754,7 @@ final class ViewLifecycle {
         failing.onDemand.configure(enabled: false, rules: [])
         DispatchQueue.main.timers = []
         _ = failing.connectWithStoredCredentials(manual: true)
-        failing.loginStepFailed("后台服务没有接受连接请求")
+        failing.loginStepFailed("后台服务没有接受连接请求", kind: .serviceUnavailable)
         check(failing.starts == 2 && failing.networkHeld, "a failed step starts again at once")
         failing.disconnect()
         let after = DispatchQueue.main.timers

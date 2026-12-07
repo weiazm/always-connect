@@ -786,7 +786,7 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
 def wait_for_guest_case(guest, case_id, done, *, ready=None):
     approved = False
     next_approval = 0.0
-    needs_vault = case_id in HYSTERIA_VAULT_CASES or case_id == "PRX-07"
+    needs_vault = case_id in HYSTERIA_VAULT_CASES or case_id in ("PRX-07", "OBS-06")
 
     def completed():
         nonlocal approved, next_approval
@@ -1593,6 +1593,8 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                                           capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
+        if isinstance(error, subprocess.CalledProcessError):
+            detail = f"{detail} (exit {error.returncode})"
         info["failure"] = {"phase": phase, "detail": detail}
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
@@ -1756,6 +1758,30 @@ def provision_fault_worker(guest):
                private_policy, "/private/etc/sudoers.d/alwaysconnect-vm-faults")
 
 
+def case_obs_05(guest, _directory):
+    result = json.loads(guest.call(guest.cli, "--json", "logs", "--source", "helper",
+                                  "--redact", capture_output=True, timeout=9).stdout)
+    if not result.get("ok") or result.get("result", {}).get("source") != "helper":
+        raise RuntimeError("The signed login user could not read the service log")
+    guest.call(f"{guest.inputs}/system-check", "verify-observability-rejection", timeout=12)
+    peer = (
+        "owner = Etc.getpwnam('vmtest'); stranger = Etc.getpwnam('_www'); "
+        "raise 'bad fixture account' unless stranger.uid.positive? && stranger.uid != owner.uid; "
+        "socket = File.join(owner.dir, 'Library/Application Support/AlwaysConnect/control/control.sock'); "
+        "raise 'missing socket' unless File.socket?(socket); "
+        "Dir.chdir('/private/tmp'); Process.groups = [stranger.gid]; "
+        "Process::GID.change_privilege(stranger.gid); Process::UID.change_privilege(stranger.uid); "
+        "begin; UNIXSocket.new(socket).close; exit 1; "
+        "rescue Errno::EACCES, Errno::EPERM; puts 'rejected'; end"
+    )
+    answer = subprocess.run(guest.root_args("/usr/bin/ruby", "-retc", "-rsocket", "-e", peer),
+                            input=password() + "\n", capture_output=True, text=True, timeout=12)
+    if answer.returncode != 0 or answer.stdout.strip() != "rejected":
+        raise RuntimeError(f"Foreign-UID live socket isolation was not proved (exit {answer.returncode})")
+    return {"same_user_no_admin": True, "unsigned_xpc_rejected": True,
+            "other_uid_socket_denied": True}
+
+
 def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()
@@ -1790,7 +1816,16 @@ def run_case(guest, output, case_id, dns_control=None):
         path = case_dir / "host-observed.json"
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": evidence_paths(path.name)}
-    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12") else None
+    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") else None
+    if case_id in ("OBS-02", "OBS-06"):
+        try:
+            lifecycle_cases._seed_hold_account(guest)
+            if case_id == "OBS-06":
+                guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
+                                     "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
+                                     "-T", batch.APP_EXECUTABLE)
+        except subprocess.CalledProcessError as error:
+            return {"status": "blocked", "notes": f"The guest login fixture could not be prepared (exit {error.returncode})"}
     with ExitStack() as cleanup:
         if case_id == "TUN-09":
             cleanup.enter_context(legacy_proxy_route(guest))
@@ -1893,7 +1928,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
     isolated = ISOLATED_CASES | {
-        row["id"] for row in rows if group == "utun" and row["isolation"] == "fresh-clone"
+        row["id"] for row in rows if group in ("utun", "diagnostics") and row["isolation"] == "fresh-clone"
     }
     deferred = []
 

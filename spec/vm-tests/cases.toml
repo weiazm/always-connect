@@ -5727,3 +5727,117 @@ actions = ["diag.snapshot", "diag.incidents", "logs"]
 run = ["cd core && cargo test network_events", "cd core && cargo test network_log", "cd core && cargo test network_snapshot", "cd core && cargo test event_history", "scripts/uninstall-test.sh", "scripts/service-swap-test.sh", "scripts/control-test.sh", "scripts/diagnostics-redaction-test.sh"]
 expect = ["读取受支持的事件并按接口合并", "防火墙摘要和路由分组符合日志格式", "快照限频、大小、轮换和更新标记符合约定", "命令行读取协议与历史脱敏符合约定"]
 refs = ["DESIGN §98.1", "DESIGN §98.2", "DESIGN §98.3"]
+
+[[case]]
+id = "OBS-01"
+feature = "network-incidents"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "fault_worker", "guarded_run", "console", "local_net_perm"]
+entry = "ruby:cases_observability:case_obs_01"
+timeout_sec = 165
+harness = "batch"
+title = "故障时记录路由器 ARP 与恢复"
+actions = ["diag.incidents", "logs", "checkup"]
+steps = ["在带自动回退的来宾上把默认路由指向同网段未使用的地址"]
+expect = ["30 秒内收到路由器 ARP 现场和日志，导出只含角色，撤销后体检通过"]
+refs = ["DESIGN §98.4"]
+
+[[case]]
+id = "OBS-02"
+feature = "network-incidents"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "guarded_run", "console"]
+entry = "ruby:cases_observability:case_obs_02"
+timeout_sec = 200
+harness = "batch"
+title = "保留登录拦截与网关实际路径"
+actions = ["diag.snapshot", "connect", "disconnect"]
+steps = ["在来宾中对文档地址启动受断线保护的自建连接"]
+expect = ["现场包含实际登录规则、网关放行条数、端口和网关路径"]
+refs = ["DESIGN §98.4"]
+
+[[case]]
+id = "OBS-03"
+feature = "network-incidents"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "fault_worker", "guarded_run"]
+entry = "ruby:cases_observability:case_obs_03"
+timeout_sec = 535
+harness = "batch"
+title = "后台服务替换的前后现场"
+actions = ["diag.incidents", "logs"]
+steps = ["用私有更新标记替换服务进程，保留一个带项目标志的来宾夹具进程"]
+expect = ["记录更新前后的现场和遗留进程采用的信号"]
+refs = ["DESIGN §98.4"]
+
+[[case]]
+id = "OBS-04"
+feature = "network-incidents"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "tls_cert", "fault_worker", "guarded_run"]
+entry = "ruby:cases_observability:case_obs_04"
+timeout_sec = 535
+harness = "batch"
+title = "持续代理故障的留证限额"
+actions = ["diag.snapshot", "diag.incidents"]
+steps = ["保持合成代理故障六分钟，重复在故障发生时请求现场"]
+expect = ["相同请求最多两份，目录总数不超过 20，每份不超过 32 KiB"]
+refs = ["DESIGN §98.4"]
+
+[[case]]
+id = "OBS-05"
+feature = "network-incidents"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = false
+requires = []
+entry = "py:host:case_obs_05"
+timeout_sec = 80
+harness = "batch"
+title = "只向已认证的本机用户提供诊断"
+actions = ["logs"]
+steps = ["分别用当前签名 App、未签名 XPC 调用方和其他 UID 读取服务日志"]
+expect = ["当前用户无需管理员密码可读，其余两种调用没有获得日志"]
+refs = ["DESIGN §98.4"]
+
+[[case]]
+id = "OBS-06"
+feature = "network-incidents"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "diagnostics"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe", "tls_cert", "fault_worker", "guarded_run", "console"]
+entry = "ruby:cases_observability:case_obs_06"
+timeout_sec = 320
+harness = "batch"
+title = "跨进程重启保留错误历史"
+actions = ["diag.export", "connect", "disconnect"]
+steps = ["触发登录和代理失败，替换后台服务再重开 App"]
+expect = ["导出包含先前的三类事件，地址、域名和账号都没有进入文件"]
+refs = ["DESIGN §98.4"]
