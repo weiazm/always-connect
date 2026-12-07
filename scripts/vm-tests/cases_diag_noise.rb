@@ -59,18 +59,17 @@ def case_diag_13(scratch)
   observed = { checkups: [] }
   physical, = vm_dns_system_peer
   vm_case_proxy_fixture(scratch, sites: [PROXY_RULE, 'keyword:vm-burst-']) do
-    vm_dns_start(VM_DNS_PLAIN)
-    address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    vm_proxy_https(scratch, PROXY_HOST, address)
-
-    # Observe both a real outage and recovery before checking stale-status behavior.
+    # Start the new DNS route with no prior success in the product health window.
     %w[primary backup].each { |peer| vm_dns_control(scratch, peer, mode: 'down') }
+    vm_dns_start(VM_DNS_PLAIN)
     check(vm_dns_dig(PROXY_HOST).fetch(:rcode) == 'timeout', 'Neither stopped DNS peer should reply')
+    observed[:outage_all_failing] = vm_dns_diag(scratch).fetch(:all_failing)
     observed[:outage_status] = cli_json('status').fetch('dns_health')
-    check(vm_dns_diag(scratch).fetch(:all_failing) && observed[:outage_status] == 'failing',
+    check(observed[:outage_all_failing] && observed[:outage_status] == 'failing',
           'An actual all-peer DNS failure did not appear in status')
     vm_dns_control(scratch, 'backup', mode: 'normal')
-    vm_dns_synthetic(vm_dns_dig(PROXY_HOST))
+    address = vm_dns_synthetic(vm_dns_dig(PROXY_HOST))
+    vm_proxy_https(scratch, PROXY_HOST, address)
     vm_dns_control(scratch, 'primary', mode: 'normal')
 
     noise = vm_diag_noise_checkups(scratch, observed)

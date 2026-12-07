@@ -70,19 +70,24 @@ def case_tun_10(scratch)
     vm_tun_soak_window(scratch, address, original, observed.fetch(:before_rebuild))
 
     vm_proxy_off
-    wait_until(10, 'The old proxy interface did not go away') { !vm_proxy_tun_present? }
-    vm_proxy_on
-    address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    replacement = vm_tun_soak_counters(address)
-    observed[:replacement] = replacement
+    old_name = original.fetch(:name)
+    wait_until(10, 'The old proxy interface did not go away') { !VMFaults.interfaces.include?(old_name) }
+    replacement = nil
+    VMFaults.with_fault('tun-reserve', seconds: 30, parameters: [old_name]) do |lease|
+      observed[:reservation] = lease.applied
+      vm_proxy_on
+      address = address_after_rule_change(PROXY_HOST, synthetic: true)
+      replacement = observed[:replacement] = vm_tun_soak_counters(address)
+      observed[:reservation_cleanup] = lease.restore
+    end
     if replacement[:index] == original[:index]
       raise VMFaults::Error.new('inject-failed', 'The rebuilt proxy interface did not acquire a new kernel index', observed)
     end
     vm_tun_soak_window(scratch, address, replacement, observed.fetch(:after_rebuild))
   end
   observed
-rescue VMFaults::Error
-  raise
+rescue VMFaults::Error => error
+  raise VMFaults::Error.new(error.status, safe_error(error.message), observed.merge(error.observed))
 rescue StandardError => error
   raise VMFaults::Error.new('fail', safe_error(error.message), observed)
 end

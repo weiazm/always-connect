@@ -1915,19 +1915,13 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
                 cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
                                                control_dir=dns_control))
-                if group not in ("cli-run", "residue", "sharing-diag"):
+                if group not in ("cli-run", "residue", "sharing-diag") or "DIAG-12" in selected:
                     trust_fixture_certificate(guest)
                 if group == "hysteria":
                     cleanup.enter_context(hysteria_vault(guest, include_rejections="HY-03" in selected))
-            elif group == "utun":
-                needed = {name for row in rows if row["id"] in selected for name in row["requires"]}
-                if "fault_worker" in needed:
-                    provision_fault_worker(guest)
-                cleanup.enter_context(test_dns(guest, product_probe="product_probe" in needed))
-                if "tls_cert" in needed:
-                    trust_fixture_certificate(guest)
-                if "hysteria_vault" in needed:
-                    cleanup.enter_context(hysteria_vault(guest))
+            elif group in ("utun", "diagnostics", "split-proxy"):
+                dns_control = cleanup.enter_context(regression_guest.prepare_fixtures(
+                    sys.modules[__name__], guest, [row for row in rows if row["id"] in selected]))
             elif selected == ["GEO-01"]:
                 # Keep its guarded preflight and final HTTPS check on the
                 # same certificate-verified address through the guest DNS peer.
