@@ -14,21 +14,13 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 LINE_LIMIT = 1400
 LEGACY_LINE_LIMITS = {
-    "core/src/ffi.rs": 2365,
     "core/src/split_proxy/hysteria.rs": 2240,
     "core/src/config_share.rs": 2005,
     "Sources/App/SettingsPages.swift": 1530,
-    "core/src/cisco.rs": 1530,
     "Sources/Helper/HelperDaemon.swift": 1420,
-    "core/src/egress_control.rs": 1410,
 }
 HELPER_TIMER_LIMIT = 2
-LEGACY_FFI = {
-    "ac_engine_resolve",       # Only called by Rust unit tests.
-    "ac_hysteria_parse_uri",   # Replaced by ac_proxy_link_parse.
-    "ac_proxy_only_start",     # Replaced by ac_proxy_only_start_with_egress.
-    "ac_proxy_only_stop",      # Replaced by ac_proxy_only_stop_handover.
-}
+LEGACY_FFI = set()
 MANUAL_TESTS = {
     "scripts/drop-test.sh", "scripts/own-drop-test.sh", "scripts/split-test.sh",
     "scripts/accept-check.sh", "scripts/soak-check.sh",

@@ -24,6 +24,7 @@ CASES = [
     ("ordinary Rust change", "pull_request", ["core/src/dns_forwarder.rs", "DESIGN.md"], {},
      {"code": True, "intel": False}),
     ("C ABI change", "pull_request", ["core/src/ffi.rs"], {}, {"code": True, "intel": True}),
+    ("C ABI submodule change", "pull_request", ["core/src/ffi/proxy.rs"], {}, {"code": True, "intel": True}),
     ("kernel table offsets", "pull_request", ["core/src/reroute.rs"], {}, {"code": True, "intel": True}),
     ("proxy packet translation", "pull_request", ["core/src/split_proxy/tun_packet.rs"], {}, {"code": True, "intel": True}),
     ("tunnel descriptor I/O", "pull_request", ["core/src/tun/darwin.rs"], {}, {"code": True, "intel": True}),
