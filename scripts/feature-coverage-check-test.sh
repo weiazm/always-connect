@@ -223,8 +223,16 @@ let raw = #"ProfileStore.saveProfile(draft)"#
 '''
     write(root, prefix + "HelperClient.swift", '''\
 final class HelperClient {
-    func switchServer(to target: String) {}
     func refreshStatus() {}
+}
+''')
+    write(root, prefix + "HelperClient+Connection.swift", '''\
+extension HelperClient {
+    func switchServer(to target: String) {}
+}
+''')
+    write(root, prefix + "HelperClient+ServiceAdmin.swift", '''\
+extension HelperClient {
     @MainActor func futureMutation() {}
 }
 ''')

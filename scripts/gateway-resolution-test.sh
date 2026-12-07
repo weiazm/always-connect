@@ -9,16 +9,16 @@ python3 - "$ROOT" "$WORK/Test.swift" <<'PY'
 from pathlib import Path
 import sys
 root=Path(sys.argv[1])
-def method(path,signature):
-    s=(root/path).read_text();start=s.index(signature);at=s.index('{',start);depth=1;end=at+1
+def method(s,signature):
+    start=s.index(signature);at=s.index('{',start);depth=1;end=at+1
     while depth:
         depth+=(s[end]=='{')-(s[end]=='}');end+=1
     return s[start:end]
-resolve=method('Sources/App/HelperClient.swift','private func resolveGatewayIPv4(').replace('private func','func',1)
+source='\n'.join(path.read_text() for path in sorted((root/'Sources/App').glob('HelperClient*.swift')))
+resolve=method(source,'func resolveGatewayIPv4(')
 resolve=resolve.replace('DispatchQueue.main.asyncAfter(deadline: .now() + 3)','Clock.after(3)').replace('DispatchQueue.main.async','Clock.enqueue')
-prepare=method('Sources/App/CertificateRelay.swift','func prepare(prefer:')
-daemon=method('Sources/Helper/HelperDaemon.swift','func resolveGatewayIPv4(').replace('DispatchQueue.global(qos: .utility).async','Clock.enqueue')
-source=(root/'Sources/App/HelperClient.swift').read_text()
+prepare=method((root/'Sources/App/CertificateRelay.swift').read_text(),'func prepare(prefer:')
+daemon=method((root/'Sources/Helper/HelperDaemon.swift').read_text(),'func resolveGatewayIPv4(').replace('DispatchQueue.global(qos: .utility).async','Clock.enqueue')
 assert 'known: authorisedAddresses ?? memory.addresses, resolved: addresses)' in source
 assert 'if let authorisedAddresses { prepare(authorisedAddresses) }' in source
 assert 'connection.setCodeSigningRequirement(requirement)' in (root/'Sources/Helper/HelperDaemon.swift').read_text()

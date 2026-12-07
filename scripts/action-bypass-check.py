@@ -77,7 +77,11 @@ def violations(root):
     app = root / "Sources/App"
     helper_source = code_text((app / "HelperClient.swift").read_text(encoding="utf-8"))
     store_source = code_text((app / "ProfileStore.swift").read_text(encoding="utf-8"))
-    helper_writes = methods(helper_source, "class", "HelperClient") - HELPER_READS
+    helper_methods = methods(helper_source, "class", "HelperClient")
+    for path in sorted(app.glob("HelperClient+*.swift")):
+        extension_source = code_text(path.read_text(encoding="utf-8"))
+        helper_methods.update(methods(extension_source, "extension", "HelperClient"))
+    helper_writes = helper_methods - HELPER_READS
     store_writes = methods(store_source, "enum", "ProfileStore") - STORE_READS
     patterns = (
         # Match by HelperClient method name so aliases and trailing closures count.

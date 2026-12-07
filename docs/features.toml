@@ -221,7 +221,7 @@ mac_proof = "I19"
 [[feature]]
 id = "background-service"
 title = "后台服务安装与更新"
-design = ["30", "36.3", "69.15", "89.6"]
+design = ["30", "36.3", "69.15", "89.6", "96.6"]
 settings = "通用页后台服务安装和更新"
 panel = "安装及更新失败提示"
 panel_status = ["helperAvailable", "helperUpdatePending", "helperUnresponsive"]
