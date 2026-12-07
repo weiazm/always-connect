@@ -6,6 +6,11 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 UNINSTALL="$ROOT/scripts/uninstall.sh"
+WORK=$(mktemp -d /tmp/ac-uninstall-test.XXXXXX) || exit 1
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 FAILS=0
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
@@ -25,7 +30,7 @@ EOF
 }
 
 setup() {
-    R=$(mktemp -d /tmp/ac-uninstall-test.XXXXXX)
+    R=$(mktemp -d "$WORK/case.XXXXXX") || exit 1
     H="$R/Users/someone"
     S="$R/Library/Application Support/AlwaysConnect"
     mkdir -p "$R/Library/LaunchDaemons" "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin" \
@@ -186,6 +191,25 @@ kept "$R/Library/Application Support/AlwaysConnect"
 kept "$S/login-gateway-cache.json"
 kept "$R/Applications/AlwaysConnect.app"
 kept "$H/Library/Preferences/com.alwaysconnect.app.plist"
+rm -rf "$R"
+
+echo "== 6 missing reset script: release only a valid legacy proxy reference"
+cp "$UNINSTALL" "$WORK/uninstall.sh"
+setup
+printf '1234\n' > "$S/proxy-pf-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+logged "pfctl -X 1234"
+not_logged "reset-network --keep-unloaded"
+gone "$S/proxy-pf-token"
+no_stage_left
+rm -rf "$R"
+
+setup
+printf '12abc34\n' > "$S/proxy-pf-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+not_logged "pfctl -X"
+gone "$S/proxy-pf-token"
+no_stage_left
 rm -rf "$R"
 
 echo

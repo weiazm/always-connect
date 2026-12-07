@@ -174,7 +174,7 @@ sys launchctl bootout "system/$FALLBACK_LABEL"
 NET_OK=1
 RESET="${STAGE:+$STAGE/reset-network.sh}"
 [ -n "$RESET" ] && [ -f "$RESET" ] || RESET="$(cd "$(dirname "$0")" && pwd)/reset-network.sh"
-if [ $TESTING = 1 ]; then
+if [ $TESTING = 1 ] && [ -f "$RESET" ]; then
     echo "reset-network --keep-unloaded" >> "$R/commands.log"
 elif [ -f "$RESET" ]; then
     say "restore the direct network"
@@ -185,10 +185,19 @@ elif [ -f "$RESET" ]; then
         [ "${PIPESTATUS[0]}" = 0 ] || NET_OK=0
     fi
 else
-    say "reset-network.sh not found: empty our pf anchor only"
+    say "reset-network.sh not found: clean up our pf and proxy DNS state"
     sys pfctl -a "$ANCHOR" -F all
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F nat
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F rules
+    PROXY_TOKEN_FILE="$R/Library/Application Support/AlwaysConnect/proxy-pf-token"
+    if [ -f "$PROXY_TOKEN_FILE" ] && [ ! -L "$PROXY_TOKEN_FILE" ]; then
+        PROXY_TOKEN=""
+        IFS= read -r PROXY_TOKEN < "$PROXY_TOKEN_FILE" || true
+        case "$PROXY_TOKEN" in
+            ''|*[!0-9]*) ;;
+            *) sys pfctl -X "$PROXY_TOKEN" || NET_OK=0 ;;
+        esac
+    fi
     # The proxy-only DNS entry (DESIGN.md §69.20).
     if [ $TESTING = 1 ] || [ $DRY = 1 ]; then sys scutil remove State:/Network/Service/AlwaysConnect-Proxy/DNS
     else printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' | scutil >/dev/null 2>&1; fi
