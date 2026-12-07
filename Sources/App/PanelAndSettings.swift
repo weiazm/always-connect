@@ -36,7 +36,7 @@ struct PanelView: View {
     @State private var siteCount = DirectSites.sites(ProfileStore.loadAppSettings()).count
     /// Other VPNs / proxies seen at panel open (§27.2).
     @State private var neighbors: [NeighborNotice] = []
-    private let activityTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+    private let activityTimer = Timer.publish(every: 2, tolerance: 0.4, on: .main, in: .common).autoconnect()
     /// Latencies only while the panel shows them: at once, then every 2 s.
     private let healthTimer = Timer.publish(every: 1, tolerance: 0.2, on: .main, in: .common).autoconnect()
     @State private var showConfirmReset = false

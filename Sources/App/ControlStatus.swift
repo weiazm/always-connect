@@ -7,6 +7,15 @@ import ServiceManagement
 enum ControlStatus {
     private static var checking = false
     private static let null = NSNull()
+    private static var dnsAllFailing = false
+    private static var dnsSessionVersion: UInt64 = 0
+    private static var dnsRead: Task<Void, Never>?
+    private static var dnsSessionChanges: AnyCancellable?
+    private static let dnsHealthChanged = PassthroughSubject<Void, Never>()
+
+    private struct DNSHealth: Decodable {
+        let allFailing: Bool
+    }
 
     static func snapshot() -> [String: Any] {
         let manager = HelperClient.shared
@@ -27,6 +36,7 @@ enum ControlStatus {
 
         let waiting = ControlPrompt.waiting ?? (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil)
         let installed = manager.helperAvailable || HelperInstaller.isInstalled
+        let helperMatches = HelperInstaller.installedHelperMatchesBundle
         return [
             "version": version,
             "connection": [
@@ -41,10 +51,10 @@ enum ControlStatus {
             "egress": egress(settings, manager),
             "helper": [
                 "installed": installed,
-                "matches_bundle": HelperInstaller.installedHelperMatchesBundle,
+                "matches_bundle": helperMatches,
                 "updating": manager.helperUpdatePending,
             ],
-            "dns_health": manager.dnsNotice == nil ? "no_alert" : "failing",
+            "dns_health": helperMatches && dnsAllFailing ? "failing" : "no_alert",
             "last_error": redactedDetail(manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice),
             "last_drop": manager.lastDrop.map(drop) as Any? ?? null,
         ]
@@ -55,7 +65,8 @@ enum ControlStatus {
         return HelperClient.shared.objectWillChange.merge(
             with: notifications.publisher(for: UserDefaults.didChangeNotification).map { _ in () },
             notifications.publisher(for: ControlPrompt.changed).map { _ in () },
-            ActionDispatcher.preferencesChanged
+            ActionDispatcher.preferencesChanged,
+            dnsHealthChanged
         ).eraseToAnyPublisher()
     }
 
@@ -66,6 +77,7 @@ enum ControlStatus {
         switch action {
         case "status":
             await refreshFailedProxyStartup(manager)
+            await refreshDNSHealth(manager)
             return .success(snapshot())
         case "version": return .success(["version": version])
         case "actions":
@@ -98,6 +110,63 @@ enum ControlStatus {
             return .success(["text": text])
         default: return .failure(code: "not_implemented", message: "这个动作尚未接入 App")
         }
+    }
+
+    private static func refreshDNSHealth(_ manager: HelperClient) async {
+        guard (!manager.usesCisco && manager.showsConnected || manager.proxyOnlyRunning),
+              HelperInstaller.installedHelperMatchesBundle else {
+            clearDNSHealth()
+            return
+        }
+        if dnsSessionChanges == nil {
+            dnsSessionChanges = manager.$state.removeDuplicates().dropFirst().map { _ in () }.merge(
+                with: manager.$connectedSince.removeDuplicates().dropFirst().map { _ in () },
+                manager.$proxyOnlyRunning.removeDuplicates().dropFirst().map { _ in () },
+                manager.$gatewayTrustFailed.removeDuplicates().dropFirst().map { _ in () }
+            ).sink { clearDNSHealth() }
+        }
+        if let dnsRead {
+            await dnsRead.value
+            return
+        }
+        let session = dnsSessionVersion
+        let proxyOnly = manager.proxyOnlyRunning
+        let read = Task {
+            defer {
+                if dnsSessionVersion == session { dnsRead = nil }
+            }
+            await readDNSHealth(manager, session: session, proxyOnly: proxyOnly)
+        }
+        dnsRead = read
+        await read.value
+    }
+
+    private static func readDNSHealth(_ manager: HelperClient, session: UInt64, proxyOnly: Bool) async {
+        let json: String? = await withCheckedContinuation { continuation in
+            manager.fetchSplitStatusForDiagnostics { continuation.resume(returning: $0) }
+        }
+        struct Status: Decodable {
+            let dnsHealth: [DNSHealth]?
+            let proxyOnly: Bool?
+        }
+        // Keep the last DNS-only observation for this session if the read times out.
+        guard dnsSessionVersion == session, HelperInstaller.installedHelperMatchesBundle, let json,
+              let status = try? JSONDecoder().decode(Status.self, from: Data(json.utf8)),
+              (status.proxyOnly == true) == proxyOnly, let rows = status.dnsHealth else { return }
+        setDNSHealth(rows.contains(where: \.allFailing))
+    }
+
+    private static func clearDNSHealth() {
+        dnsSessionVersion &+= 1
+        dnsRead = nil
+        dnsSessionChanges = nil
+        setDNSHealth(false)
+    }
+
+    private static func setDNSHealth(_ allFailing: Bool) {
+        guard dnsAllFailing != allFailing else { return }
+        dnsAllFailing = allFailing
+        dnsHealthChanged.send()
     }
 
     static func runFallback(_ action: String, _ args: [String: Any]) async -> ControlResult {

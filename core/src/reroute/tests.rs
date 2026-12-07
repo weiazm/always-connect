@@ -293,6 +293,28 @@ fn nothing_happens_until_the_service_enables_it() {
     assert_eq!(status_value()["last"], serde_json::Value::Null);
 }
 
+#[test]
+fn nearby_connection_changes_share_one_dns_flush() {
+    let mut state = State::default();
+    let now = Instant::now();
+    for (elapsed, reason) in [
+        (0, CONNECTION),
+        (200, PROTECTION),
+        (400, CONNECTION),
+        (600, DNS_RECOVERED),
+        (800, CONNECTION),
+    ] {
+        state.queue(now + Duration::from_millis(elapsed), reason);
+    }
+    let pending = state.pending.take().unwrap();
+    assert_eq!(pending.due(), now + AT_MOST);
+    assert!(pending.protection);
+    let mac = FakeMac::default();
+    let outcome = settle(&pending.reasons, pending.protection, None, &mac);
+    assert_eq!(outcome.reasons.len(), 3);
+    assert_eq!(*mac.flushed.borrow(), 1);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires an isolated macOS CI runner with root"]

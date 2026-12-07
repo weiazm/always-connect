@@ -620,14 +620,14 @@ fn drops(data: &Value, out: &mut String) {
             count(&drop["approvals"]),
             detail(&drop["reason"]),
             seconds(&drop["downSeconds"])
-                .map(|n| format!("；实际掉线 {n} 秒"))
+                .map(|n| format!("；实际掉线 {n:.1} 秒"))
                 .unwrap_or_default(),
             drop["sleep"]
                 .as_bool()
                 .map(|sleep| if sleep {
-                    "；睡眠记录 true"
+                    "；睡眠期间：是"
                 } else {
-                    "；睡眠记录 false"
+                    "；睡眠期间：否"
                 })
                 .unwrap_or_default(),
             drop["sleepDrops"]
@@ -638,10 +638,16 @@ fn drops(data: &Value, out: &mut String) {
         )
         .unwrap();
     }
-    out.push_str("Cisco 引擎时间线：\n");
-    out.push_str(&crate::cisco::diagnostic_timeline(
-        data["timeline"].as_str().unwrap_or(""),
-    ));
+    let timeline = data["timeline"].as_str().unwrap_or("");
+    // The exporter can return a placeholder when there is no Cisco engine or reply.
+    let has_timeline = !matches!(
+        timeline.trim(),
+        "" | "Cisco 引擎不可用" | "未收到菜单栏 App 的时间线回复"
+    );
+    if data["connection"]["engine"] == "cisco" || has_timeline {
+        out.push_str("Cisco 引擎时间线：\n");
+        out.push_str(&crate::cisco::diagnostic_timeline(timeline));
+    }
 }
 
 fn list(value: &Value) -> &[Value] {
@@ -738,6 +744,33 @@ fn timestamp(value: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn drop_history_formats_seconds_and_sleep_as_display_text() {
+        let text = report(&json!({"drops": [
+            {"downSeconds": 1.23456789, "sleep": true, "sleepDrops": 3},
+            {"downSeconds": 7, "sleep": false, "sleepDrops": 1}
+        ]}).to_string()).unwrap();
+        assert!(text.contains("；实际掉线 1.2 秒；睡眠期间：是；睡眠期间断开 3 次"));
+        assert!(text.contains("；实际掉线 7.0 秒；睡眠期间：否\n"));
+        assert!(!text.contains("1.23456789"));
+    }
+
+    #[test]
+    fn only_cisco_or_a_supplied_timeline_has_a_timeline_section() {
+        let mut data = json!({"connection": {"engine": "own"}});
+        for placeholder in ["", "Cisco 引擎不可用\n", "未收到菜单栏 App 的时间线回复\n"] {
+            data["timeline"] = json!(placeholder);
+            let text = report(&data.to_string()).unwrap();
+            assert!(!text.contains("Cisco 引擎时间线"));
+        }
+        data["timeline"] = json!("arbitrary input");
+        let text = report(&data.to_string()).unwrap();
+        assert!(text.contains("Cisco 引擎时间线：\n时间线不可用或格式未知（已省略）"));
+        data["connection"]["engine"] = json!("cisco");
+        data["timeline"] = json!("");
+        assert!(report(&data.to_string()).unwrap().contains("Cisco 引擎时间线"));
+    }
 
     #[test]
     fn malformed_inputs_never_produce_a_report() {
