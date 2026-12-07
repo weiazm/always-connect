@@ -85,6 +85,10 @@ title = "分流代理（SOCKS5 / HTTP）"
 order = 2
 method = "vm"
 title = "分流代理虚拟网卡专项验收"
+[groups.split-proxy]
+order = 2
+method = "vm"
+title = "分流代理并发开销"
 [groups.hysteria]
 order = 2
 method = "vm"
@@ -119,6 +123,10 @@ title = "进程生命周期与恢复网络"
 order = 2
 method = "vm"
 title = "配置分享与诊断"
+[groups.diagnostics]
+order = 2
+method = "vm"
+title = "后台解析期间的体检与状态"
 [groups.ui]
 order = 2
 method = "vm"
@@ -2228,6 +2236,25 @@ actions = ["split.proxy.set", "checkup"]
 steps = ["在专用来宾留下一条旧版合成网段回环路由，开启代理并访问合成地址"]
 expect = ["旧回环路由自动清除，只剩一条合成网段 /17 指向代理 utun，HTTPS 和体检通过"]
 refs = ["DESIGN §96.1"]
+
+[[case]]
+id = "TUN-10"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "utun"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "tls_cert", "fault_worker", "guarded_run"]
+entry = "ruby:cases_tun_soak:case_tun_10"
+timeout_sec = 360
+harness = "batch"
+title = "代理网卡重建前后的周期检查不打断长连接"
+actions = ["split.proxy.set", "checkup", "diag.export"]
+steps = ["经代理网卡保持 TLS 长连接 130 秒，关闭再开启代理形成新内核编号，再用一条长连接持续 130 秒"]
+expect = ["每轮的原连接持续往返，接口身份及收发计数稳定，体检通过，路由台账与诊断条数一致且大于零"]
+refs = ["DESIGN §95.10", "DESIGN §97.1"]
 
 [[case]]
 id = "HY-01"
@@ -5598,6 +5625,44 @@ expect = [
   "checkup 在 15 秒内返回非 0，网络与设置不变；重新打开 App 后体检正常",
 ]
 refs = ["DESIGN §九十二"]
+
+[[case]]
+id = "DIAG-13"
+feature = "diagnostics"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "diagnostics"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "dns_control", "tls_cert", "guarded_run"]
+entry = "ruby:cases_diag_noise:case_diag_13"
+timeout_sec = 150
+harness = "batch"
+title = "持续解析期间的体检与命令行 DNS 状态"
+actions = ["split.proxy.set", "checkup", "status", "diag.export"]
+steps = ["确认双 DNS 故障与恢复，再同时查询普通和代理域名，连续采集三次体检与命令行状态"]
+expect = ["两个工作负载均与每次体检重叠并得到应答，三次条目标识一致、核心项通过，近期无全失败时状态始终为 no_alert"]
+refs = ["DESIGN §96.1", "DESIGN §96.2", "DESIGN §97.1"]
+
+[[case]]
+id = "PRX-21"
+feature = "split-proxy"
+type = "perf"
+priority = "P1"
+method = "vm"
+group = "split-proxy"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_proxy_concurrency:case_prx_21"
+timeout_sec = 150
+harness = "batch"
+title = "代理并发长连接的线程与物理内存"
+actions = ["split.proxy.set"]
+steps = ["经代理网卡保持 20 条同时活跃的 TLS 长连接，分别采样后台服务空闲、带载、关闭连接后的线程与物理内存"]
+expect = ["线程数最多增加 26 个，关闭后至多比空闲多 4 个，带载及关闭后物理内存增量分别不超过 16 MiB 和 8 MiB"]
+refs = ["DESIGN §96.3", "DESIGN §97.1"]
 
 [[case]]
 id = "IMM-09"

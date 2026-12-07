@@ -282,6 +282,8 @@ module VMFaults
         fallback_state
       when 'proxy-runtime'
         proxy_runtime_state
+      when 'proxy-route-journal'
+        proxy_route_journal_state
       when 'hysteria-runtime'
         { entries: hysteria_runtime_entries }
       when 'tun-crash-ready'
@@ -297,6 +299,20 @@ module VMFaults
       Dir.children('/Library/Application Support/AlwaysConnect-hysteria').size
     rescue Errno::ENOENT
       0
+    end
+
+    def proxy_route_journal_state
+      path = '/Library/Application Support/AlwaysConnect/proxy-routes'
+      File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+        assert(file.stat.file? && file.stat.uid.zero? && file.stat.size <= 65_536, 'Invalid proxy route journal')
+        header, version, *routes = file.read(65_537).lines(chomp: true)
+        assert(header&.start_with?('boot ') && version == 'proxy-routes-v2', 'Unknown proxy route journal format')
+        interfaces = routes.map do |row|
+          match = row.match(/\Atun \S+ (utun\d+) ([1-9]\d*)\z/)
+          [match[1], Integer(match[2])] if match
+        end.compact
+        { routes: routes.size, interfaces: interfaces.uniq }
+      end
     end
 
     def proxy_runtime_state
