@@ -1,6 +1,10 @@
 # Guest-only checks. Route and service faults run through the private worker.
 OBS_LOGIN_GATEWAY = '192.0.2.29'.freeze
 
+def obs_online
+  wait_until(24, 'Guest HTTPS did not recover before the next observability phase') { online? }
+end
+
 def obs_incidents
   cli_json('diag', 'incidents', '--last', '20', '--redact').fetch('result').fetch('incidents')
 end
@@ -150,9 +154,11 @@ end
 
 def case_obs_06(scratch)
   observed_events = []
+  phase = 'login'
   settings = JSON.parse(File.read(cli_case_snapshot(scratch, 'login-settings'))).fetch('settings')
   settings['clientCertificate'] = 'none'
   cli_case_with_preferences(settings, username: 'vm-fixture') do
+    obs_online
     obs_guarded_login(scratch, protected_login: false) do
       wait_until(40, 'The gateway failure was not recorded') do
         events = obs_section(obs_export(scratch, 'login.txt'), 'events')
@@ -162,6 +168,8 @@ def case_obs_06(scratch)
       { login_failure: true }
     end
   end
+  phase = 'proxy'
+  obs_online
   vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
     obs_proxy_failure(scratch) do
       wait_until(20, 'The proxy outage was not recorded') do
@@ -170,6 +178,8 @@ def case_obs_06(scratch)
     end
     finish.call
   end
+  phase = 'service-replacement'
+  obs_online
   vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
     VMFaults.with_fault('observability-swap', seconds: 48) do
       wait_until(15, 'The service restart was not recorded') do
@@ -178,6 +188,7 @@ def case_obs_06(scratch)
     end
     finish.call
   end
+  phase = 'after-restart'
   quit_app
   command('/usr/bin/open', '-g', APP)
   wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
@@ -187,8 +198,9 @@ def case_obs_06(scratch)
   check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) &&
         [PROXY_HOST, 'vm-fixture', 'VPN-A'].none? { |secret| events.include?(secret) }, 'The diagnostic history includes private fields')
   { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true }
-rescue VMFaults::Error
-  raise
+rescue VMFaults::Error => error
+  raise VMFaults::Error.new(error.status, error.message,
+                           error.observed.merge(phase: phase, observed_events: observed_events))
 rescue RuntimeError => error
-  raise VMFaults::Error.new('fail', safe_error(error.message), observed_events: observed_events)
+  raise VMFaults::Error.new('fail', safe_error(error.message), phase: phase, observed_events: observed_events)
 end
