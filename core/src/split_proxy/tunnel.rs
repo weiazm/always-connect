@@ -133,6 +133,8 @@ struct State {
     plan: Arc<Plan>,
     installed_routes: Option<usize>,
     probe_ok: Option<bool>,
+    /// The last route sync failure, logged once until it changes.
+    sync_error: Option<String>,
 }
 
 impl State {
@@ -157,7 +159,22 @@ impl State {
         }
         let live = self.live.as_ref().expect("interface started");
         *ACTIVE_PLAN.write().unwrap() = Some(self.plan.clone());
-        self.installed_routes = proxy::sync(&self.journal, &self.boot, &live.name, &self.plan).ok();
+        self.installed_routes = match proxy::sync(&self.journal, &self.boot, &live.name, &self.plan) {
+            Ok(count) => {
+                if self.sync_error.take().is_some() {
+                    network_guard::log("proxy TUN: routes confirmed");
+                }
+                Some(count)
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if self.sync_error.as_deref() != Some(error.as_str()) {
+                    network_guard::log(&format!("proxy TUN: route sync failed: {error}"));
+                    self.sync_error = Some(error);
+                }
+                None
+            }
+        };
         if started || self.installed_routes.is_none() {
             self.probe_ok = None;
         }
@@ -177,9 +194,20 @@ impl State {
 
     fn check(&mut self) {
         let was_ready = self.installed_routes.is_some() && self.probe_ok != Some(false);
-        if self.installed_routes.is_some() && self.probe() {
-            self.probe_ok = Some(true);
-            return;
+        match repair(self.probe(), self.installed_routes.is_some()) {
+            Repair::None => {
+                self.probe_ok = Some(true);
+                return;
+            }
+            Repair::Routes => {
+                let resynced = self.apply();
+                self.probe_ok = Some(true);
+                if resynced {
+                    reroute::request(reroute::NETWORK);
+                }
+                return;
+            }
+            Repair::Interface => (),
         }
         self.close();
         let recovered = self.apply() && self.probe();
@@ -190,6 +218,24 @@ impl State {
             network_guard::log("proxy TUN: self-check failed");
         }
         self.probe_ok = Some(recovered);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Repair {
+    None,
+    Routes,
+    Interface,
+}
+
+/// What a periodic check repairs. While the interface still answers,
+/// unconfirmed routes only need another sync: rebuilding the interface
+/// would cut every proxied connection on each interval.
+fn repair(interface_answers: bool, routes_confirmed: bool) -> Repair {
+    match (interface_answers, routes_confirmed) {
+        (false, _) => Repair::Interface,
+        (true, false) => Repair::Routes,
+        (true, true) => Repair::None,
     }
 }
 
@@ -227,6 +273,7 @@ impl Supervisor {
             plan: Arc::new(plan),
             installed_routes: None,
             probe_ok: None,
+            sync_error: None,
         }));
         {
             let mut inner = state.lock().unwrap();
@@ -345,9 +392,11 @@ fn supervise(state: Arc<Mutex<State>>, stop: UnixStream) {
             return;
         }
         let mut state = state.lock().unwrap();
-        // A failed rebuild produces its own interface events. Retry it on
-        // the next interval instead of rebuilding in response to itself.
-        if state.probe_ok == Some(false) && Instant::now() < periodic {
+        // A failed rebuild or route sync produces its own interface events.
+        // Retry it on the next interval instead of responding to itself.
+        if (state.probe_ok == Some(false) || state.installed_routes.is_none())
+            && Instant::now() < periodic
+        {
             continue;
         }
         state.check();
@@ -402,4 +451,17 @@ fn open(routing: Arc<Routing>) -> io::Result<Live> {
 fn open(_: Arc<Routing>) -> io::Result<Live> {
     let _ = (LOCAL, PEER, MTU);
     Err(io::Error::other("proxy utun requires macOS"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_routes_on_a_working_interface_are_resynced_not_rebuilt() {
+        assert_eq!(repair(true, true), Repair::None);
+        assert_eq!(repair(true, false), Repair::Routes);
+        assert_eq!(repair(false, true), Repair::Interface);
+        assert_eq!(repair(false, false), Repair::Interface);
+    }
 }

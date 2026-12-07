@@ -368,6 +368,9 @@ fn reconcile(
     if !stale.is_empty() {
         let text = kernel.table().ok_or_else(invalid)?;
         let current = Table::parse(&text).ok_or_else(invalid)?;
+        // An interface route reads back by name only. A recreated utun can
+        // reuse the name with another index; its routes are not this record's.
+        let mut replaced = Vec::new();
         for record in &stale {
             let row = current
                 .exact_route(&record.prefix.cidr())
@@ -382,7 +385,10 @@ fn reconcile(
                     address: LOCAL,
                 }) {
                     super::Identity::Matches => (),
-                    super::Identity::Gone => continue,
+                    super::Identity::Gone => {
+                        replaced.push(*record);
+                        continue;
+                    }
                     super::Identity::Unknown => return Err(invalid()),
                 }
             }
@@ -391,6 +397,9 @@ fn reconcile(
         let text = kernel.table().ok_or_else(invalid)?;
         let after = Table::parse(&text).ok_or_else(invalid)?;
         for record in stale {
+            if replaced.contains(&record) {
+                continue;
+            }
             if after
                 .exact_route(&record.prefix.cidr())
                 .ok_or_else(invalid)?
@@ -689,6 +698,84 @@ mod tests {
             flags: "US12"
         }));
         assert!(load(&text.replace("utun7", "en0"), "current").is_err());
+    }
+
+    /// Interface routes read back by name, as `netstat -rn` shows them.
+    struct NameOnly {
+        rows: std::cell::RefCell<BTreeMap<String, String>>,
+        index: u32,
+    }
+
+    impl Kernel for NameOnly {
+        fn table(&self) -> Option<String> {
+            let mut text = String::from("Destination Gateway Flags Netif Expire\n");
+            for (prefix, name) in self.rows.borrow().iter() {
+                text.push_str(&format!("{prefix} {name} US12c {name}\n"));
+            }
+            Some(text)
+        }
+        fn interface_exists(&self, _: &str) -> bool {
+            true
+        }
+        fn identities(&self, tunnel: &Tunnel) -> super::super::Identity {
+            if tunnel.index == self.index {
+                super::super::Identity::Matches
+            } else {
+                super::super::Identity::Gone
+            }
+        }
+        fn physical(&self, _: &Table<'_>, _: Option<&super::super::Physical>) -> Option<super::super::Physical> {
+            None
+        }
+        fn route(&self, args: &[&str]) -> bool {
+            let mut rows = self.rows.borrow_mut();
+            match args {
+                ["-n", "add", _, prefix, "-interface", name, ..] => {
+                    rows.insert((*prefix).into(), (*name).into()).is_none()
+                }
+                ["-n", "delete", _, prefix] => rows.remove(*prefix).is_some(),
+                _ => false,
+            }
+        }
+        fn remove_dns(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn recreated_tunnel_with_reused_name_replaces_the_old_records() {
+        // The old utun4 is gone with its routes; the new utun4 has another
+        // index. Its route must not read back as the old record's leftover.
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("proxy-routes");
+        std::fs::write(
+            &journal,
+            format!("boot b1\n{VERSION}\ntun 198.19.128.0/18 utun4 36\ntun 198.19.192.0/18 utun4 36\n"),
+        )
+        .unwrap();
+        let kernel = NameOnly {
+            rows: Default::default(),
+            index: 37,
+        };
+        let wanted: BTreeSet<_> = ["198.19.128.0/18", "198.19.192.0/18"]
+            .iter()
+            .map(|prefix| Owned {
+                prefix: Prefix::read(prefix).unwrap(),
+                target: Target::Tunnel {
+                    name: "utun4".into(),
+                    index: 37,
+                },
+            })
+            .collect();
+        reconcile(&journal, "b1", wanted.clone(), &kernel).unwrap();
+        assert_eq!(kernel.rows.borrow().len(), 2);
+        assert_eq!(load(&read(&journal).unwrap(), "b1").unwrap(), wanted);
+        // The next check finds everything in place.
+        reconcile(&journal, "b1", wanted, &kernel).unwrap();
+        // Release removes the current routes.
+        reconcile(&journal, "b1", BTreeSet::new(), &kernel).unwrap();
+        assert!(kernel.rows.borrow().is_empty());
+        assert!(!journal.exists());
     }
 
     #[cfg(target_os = "macos")]
