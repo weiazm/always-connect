@@ -1762,17 +1762,22 @@ def case_obs_05(guest, _directory):
     if not result.get("ok") or result.get("result", {}).get("source") != "helper":
         raise RuntimeError("The signed login user could not read the service log")
     guest.call(f"{guest.inputs}/system-check", "verify-observability-rejection", timeout=12)
-    app = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
-    answer = subprocess.run(guest.root_args("/usr/bin/sudo", "-u", "nobody", "--", app,
-                                             "ctl", "--json", "logs", "--source", "helper"),
+    peer = (
+        "owner = Etc.getpwnam('vmtest'); stranger = Etc.getpwnam('_www'); "
+        "raise 'bad fixture account' unless stranger.uid.positive? && stranger.uid != owner.uid; "
+        "socket = File.join(owner.dir, 'Library/Application Support/AlwaysConnect/control/control.sock'); "
+        "raise 'missing socket' unless File.socket?(socket); "
+        "Dir.chdir('/private/tmp'); Process.groups = [stranger.gid]; "
+        "Process::GID.change_privilege(stranger.gid); Process::UID.change_privilege(stranger.uid); "
+        "begin; UNIXSocket.new(socket).close; exit 1; "
+        "rescue Errno::EACCES, Errno::EPERM; puts 'rejected'; end"
+    )
+    answer = subprocess.run(guest.root_args("/usr/bin/ruby", "-retc", "-rsocket", "-e", peer),
                             input=password() + "\n", capture_output=True, text=True, timeout=12)
-    if answer.returncode not in (3, 4):
-        raise RuntimeError("Another local UID was able to read or did not hit the application authorization")
-    verdict = json.loads(answer.stdout).get("error", {}).get("code")
-    if verdict not in ("unavailable", "rejected"):
-        raise RuntimeError("Another local UID did not receive an authorization refusal")
+    if answer.returncode != 0 or answer.stdout.strip() != "rejected":
+        raise RuntimeError(f"Foreign-UID live socket isolation was not proved (exit {answer.returncode})")
     return {"same_user_no_admin": True, "unsigned_xpc_rejected": True,
-            "other_uid_result": verdict}
+            "other_uid_socket_denied": True}
 
 
 def run_case(guest, output, case_id, dns_control=None):
