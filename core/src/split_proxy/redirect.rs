@@ -26,6 +26,10 @@ impl RedirectSession {
         self.tunnel.as_ref().map(tunnel::Supervisor::check_status)
     }
 
+    pub(crate) fn status_checker(&self) -> Option<tunnel::StatusChecker> {
+        self.tunnel.as_ref().map(tunnel::Supervisor::status_checker)
+    }
+
     pub(crate) fn protection_changed(&self) {
         if let Some(tunnel) = &self.tunnel {
             tunnel.reroute(true);

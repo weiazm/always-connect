@@ -52,6 +52,7 @@ def case_tun_01(scratch)
           'The running utun candidate must pass the proxy.tun checkup row')
     observed.merge!(connected_address: connected_address, http_status: 200, origin_body_matched: true,
                     checkup_id: 'proxy.tun')
+    yield observed if block_given?
   end
 end
 
@@ -75,6 +76,15 @@ def case_tun_02(scratch)
 end
 
 def case_tun_09(scratch)
-  # The host runner installs and rechecks the exact former-version route.
-  case_tun_01(scratch)
+  # The host runner installs the old route before starting this case.
+  case_tun_01(scratch) do |observed|
+    covers = vm_tun_pool_routes.select do |row|
+      row.first.match?(%r{\A198\.19\.(128|192)(\.0)?/(17|18)\z})
+    end
+    check(covers.length == 1 &&
+          %w[198.19.128/17 198.19.128.0/17].include?(covers.first[0]) &&
+          covers.first[3] == observed.fetch(:route_interface),
+          'Expected only one synthetic /17 on the active proxy utun after migration')
+    observed[:synthetic_cover] = covers.first
+  end
 end

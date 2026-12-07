@@ -598,8 +598,8 @@ def legacy_proxy_route(guest):
         raise RuntimeError("Guest did not install the legacy loopback route")
     try:
         yield
-        if rows() != legacy:
-            raise RuntimeError("The test changed the covering loopback route")
+        if legacy[0] in rows():
+            raise RuntimeError("The legacy loopback route survived proxy startup")
     finally:
         # Reclaim only the fixture. The clone itself is retired on teardown.
         if rows() == legacy:

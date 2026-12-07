@@ -558,6 +558,7 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "connection.neighbors",
         "connection.lan",
         "checkup.service",
+        "checkup.timeout",
     ];
     if let Some(id) = id.as_str() {
         return IDS

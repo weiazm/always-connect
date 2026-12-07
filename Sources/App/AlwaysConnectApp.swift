@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import SwiftUI
 
 @main
@@ -38,6 +39,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var wizardWindow: NSWindow?
     private var controlServer: ControlServer?
 
+    private static func removeLegacyUserScript(in directory: URL) {
+        let path = directory.path
+        let fd = open(path.hasSuffix("/") ? String(path.dropLast()) : path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let name = "alwaysconnect-vpnc.sh"
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG else { return }
+        _ = unlinkat(fd, name, 0)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // One administrator AppleScript for the App, then gone (§32.16).
         if AdminScript.isChild { AdminScript.serveAndExit() }
@@ -54,6 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let other = Self.otherRunningCopy() {
             other.activate(options: [])
             exit(0)
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            if let support {
+                Self.removeLegacyUserScript(in: support.appendingPathComponent("AlwaysConnect", isDirectory: true))
+            }
         }
         ControlServer.writeHandler = { action, args in
             await ActionDispatcher.perform(action, args: args, source: .cli)

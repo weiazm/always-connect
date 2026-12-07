@@ -393,14 +393,38 @@ fn active_probe(mode: crate::leak_probe::Mode, physical: String, local_dns: Vec<
 /// Only fixed system binaries and read-only arguments are used.
 pub fn run(expected: &Expected) -> Vec<Item> {
     use crate::leak_probe::Mode;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_millis(3500);
+    let limit = || deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(600));
+    let read = |path: &str, args: &[String]| read_command(path, args, limit());
+    let connected = expected.tunnel.is_some();
     std::thread::scope(|scope| {
-        let probes = expected.tunnel.is_some().then(|| scope.spawn(||
+        let probes = connected.then(|| scope.spawn(||
             active_probe(Mode::Tunnel, expected.physical.clone(), expected.local_dns.clone())));
-        let mut routes = expected.tunnel.as_ref().map(|_| scope.spawn(|| read_routes(Duration::from_millis(400))));
-        let mut items = run_with(expected, |path,args| {
-            if path == "/usr/sbin/netstat" { return routes.take().and_then(|job| job.join().ok()).unwrap_or_default(); }
-            read_system(path, args, deadline)
+        let mut routes = connected.then(|| scope.spawn(|| read_routes(limit())));
+        let commands: [(&str, &[&str], bool); 4] = [
+            ("/usr/sbin/scutil", &["--dns"], connected),
+            ("/sbin/pfctl", &["-s", "info"], connected || expected.protection),
+            ("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"], connected || expected.protection),
+            ("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-t", crate::pf::DIRECT_TABLE, "-T", "show"],
+                connected && expected.protection && expected.split),
+        ];
+        let mut reads = commands.map(|(path, args, needed)| {
+            let job = needed.then(|| scope.spawn(move || {
+                let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+                read(path, &args)
+            }));
+            (path, args, job)
+        });
+        let mut items = run_with(expected, |path, args| {
+            if path == "/usr/sbin/netstat" {
+                return routes.take().and_then(|job| job.join().ok()).unwrap_or_default();
+            }
+            if let Some((_, _, job)) = reads.iter_mut().find(|(program, flags, job)| {
+                job.is_some() && *program == path && args.iter().map(String::as_str).eq(flags.iter().copied())
+            }) {
+                return job.take().and_then(|job| job.join().ok()).unwrap_or_default();
+            }
+            read(path, args)
         });
         if let Some(probes) = probes {
             let report = probes.join().ok().flatten();

@@ -545,6 +545,35 @@ pub struct Shared {
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
 }
 
+#[derive(PartialEq, Eq)]
+struct CheckSessionKey {
+    tunnel: Option<String>,
+    dns_interface: Option<String>,
+    physical: String,
+    gateway: Option<String>,
+    vpn_gateways: Vec<String>,
+    dns: Vec<String>,
+    split: bool,
+    protection: bool,
+    epoch: u64,
+}
+
+impl CheckSessionKey {
+    fn capture(core: &Core) -> Self {
+        Self {
+            tunnel: core.tunnel_if.clone(),
+            dns_interface: core.forwarder.as_ref().and_then(|f| f.bound_tunnel_interface()),
+            physical: core.config.physical_if.clone(),
+            gateway: core.physical_gateway.clone(),
+            vpn_gateways: core.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
+            dns: core.tunnel_dns.clone(),
+            split: core.forwarder.is_some(),
+            protection: core.config.drop_protection,
+            epoch: core.forwarder.as_ref().map(|f| f.epoch()).unwrap_or(core.generation),
+        }
+    }
+}
+
 pub struct Engine {
     shared: Arc<Shared>,
 }
@@ -807,8 +836,9 @@ impl Engine {
         }).to_string()
     }
 
-    fn check_expected(&self) -> crate::network_check::Expected {
+    fn check_expected(&self) -> (crate::network_check::Expected, CheckSessionKey) {
         let c = self.shared.core.lock().unwrap();
+        let key = CheckSessionKey::capture(&c);
         let mut routes = self.shared.routes.tracked_targets();
         // Include outstanding required routes. Relinquishing a conflicting
         // route must not turn a later diagnostic green while it is still wanted.
@@ -824,40 +854,47 @@ impl Engine {
         }
         routes.sort_unstable();
         routes.dedup();
-        crate::network_check::Expected {
-            tunnel: c.tunnel_if.clone(), dns_interface: c.forwarder.as_ref().and_then(|f| f.bound_tunnel_interface()),
-            physical: c.config.physical_if.clone(), gateway: c.physical_gateway.clone(),
-            vpn_gateways: c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
-            dns: c.tunnel_dns.clone(), split: c.forwarder.is_some(), protection: c.config.drop_protection,
+        let expected = crate::network_check::Expected {
+            tunnel: key.tunnel.clone(),
+            dns_interface: key.dns_interface.clone(),
+            physical: key.physical.clone(),
+            gateway: key.gateway.clone(),
+            vpn_gateways: key.vpn_gateways.clone(),
+            dns: key.dns.clone(),
+            split: key.split,
+            protection: key.protection,
             rules: self.shared.guard.expected_rules(), direct: self.shared.guard.direct_addresses(),
             routes, error: c.pf_error.clone(),
             route_error: c.route_error.clone().or_else(||c.network_routes_error.clone()),
             attached: direct_routes::attached_networks(),
-            epoch: c.forwarder.as_ref().map(|f| f.epoch()).unwrap_or(c.generation),
+            epoch: key.epoch,
             local_dns: c.local_dns.clone(),
-        }
+        };
+        (expected, key)
     }
     pub fn run_network_check(&self) -> String {
         self.run_network_check_with(|expected| {
             use crate::network_check::{self, Item};
-            let (jobs, mut statuses, egress) = {
+            let (jobs, mut statuses, egress, proxy_check) = {
                 let c = self.shared.core.lock().unwrap();
                 let routing = c.proxy.as_ref().map(|session| session.routing.clone());
                 let active = routing.as_ref().map(|routing| routing.table().check_proxies())
                     .unwrap_or_else(|| crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).check_proxies());
                 let mut statuses = network_check::proxy_health(routing.as_deref(), &active);
-                if let Some(proxy) = &c.proxy {
-                    statuses.push(network_check::proxy_tunnel(proxy.check_status().as_ref(), true));
-                }
                 if c.forwarder.is_none() {
                     statuses.push(Item::new("dns.custom", "自定义 DNS", false, "本机 DNS 转发器尚未运行").info());
                 }
-                (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone())
+                (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone(),
+                    c.proxy.as_ref().map(|proxy| proxy.status_checker()))
             };
             statuses.extend(network_check::egress_state(egress.as_ref(), &self.egress_status()));
             std::thread::scope(|scope| {
                 let dns = jobs.map(|jobs| scope.spawn(move || network_check::run_dns(jobs)));
+                let proxy = proxy_check.map(|checker| scope.spawn(move || checker.and_then(|checker| checker.check())));
                 let mut rows = network_check::run(expected);
+                if let Some(proxy) = proxy {
+                    statuses.push(network_check::proxy_tunnel(proxy.join().ok().flatten().as_ref(), true));
+                }
                 rows.extend(statuses);
                 if let Some(dns) = dns { rows.extend(dns.join().unwrap_or_default()); }
                 rows
@@ -866,9 +903,10 @@ impl Engine {
     }
 
     fn run_network_check_with(&self, collect: impl FnOnce(&crate::network_check::Expected) -> Vec<crate::network_check::Item>) -> String {
-        let expected = self.check_expected();
+        let (expected, key) = self.check_expected();
         let mut items = collect(&expected);
-        if expected != self.check_expected() {
+        // DNS answers can add direct routes without changing the session.
+        if key != CheckSessionKey::capture(&self.shared.core.lock().unwrap()) {
             items = crate::network_check::changed();
         }
         serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
@@ -3671,7 +3709,7 @@ mod tests {
             assert!(!engine.shared.guard.direct_contains(ip));
             assert!(c.split_needs_sync);
         }
-        assert!(engine.check_expected().routes.contains(&ip.to_string()), "pending conflict stays visible in diagnostics");
+        assert!(engine.check_expected().0.routes.contains(&ip.to_string()), "pending conflict stays visible in diagnostics");
         {
             *observed.lock().unwrap() = None;
             let mut c = engine.shared.core.lock().unwrap();
@@ -3840,6 +3878,24 @@ mod tests {
         assert_eq!(crate::route_owner::restore_at_start(&dir,None,true),"pending");
         assert!(route_state_path(&dir).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn self_check_keeps_its_results_when_dns_adds_a_direct_route() {
+        let (engine, support) = split_engine("check-direct-route");
+        let result = engine.run_network_check_with(|expected| {
+            assert!(expected.routes.is_empty());
+            assert!(dns_event(&engine, expected.epoch, "direct.example", true));
+            assert_eq!(engine.check_expected().0.routes, ["203.0.113.9"]);
+            vec![crate::network_check::Item::new("connection.tunnel", "fixture", true, "sampled pass")]
+        });
+        let rows: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(rows[0]["passed"], true);
+        assert_eq!(rows[0]["detail"], "sampled pass");
+        engine.stop(false, false);
+        assert!(!dns_event(&engine, 0, "old.example", true));
+        drop(engine);
+        std::fs::remove_dir_all(support).unwrap();
     }
 
     #[test]

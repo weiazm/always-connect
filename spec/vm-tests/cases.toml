@@ -2226,8 +2226,8 @@ harness = "batch"
 title = "旧版回环路由残留时代理网卡仍正常"
 actions = ["split.proxy.set", "checkup"]
 steps = ["在专用来宾留下一条旧版合成网段回环路由，开启代理并访问合成地址"]
-expect = ["更具体的 utun 路由命中，HTTPS 和体检通过，旧回环路由未被接管或删除"]
-refs = ["DESIGN §95.9"]
+expect = ["旧回环路由自动清除，只剩一条合成网段 /17 指向代理 utun，HTTPS 和体检通过"]
+refs = ["DESIGN §96.1"]
 
 [[case]]
 id = "HY-01"
