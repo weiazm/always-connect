@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location(
@@ -114,20 +115,32 @@ ls -d /tmp/alwaysconnect-product-output.*
         self.assertEqual(guard.check(self.root), ["core/src/large.rs: 1401 lines exceed limit 1400"])
 
     def test_legacy_hard_limit(self):
-        self.put("core/src/ffi.rs", "//\n" * 2366)
-        self.assertEqual(guard.check(self.root), ["core/src/ffi.rs: 2366 lines exceed limit 2365"])
+        path = "core/src/legacy_fixture.rs"
+        self.put(path, "//\n" * 1501)
+        with patch.object(guard, "LEGACY_LINE_LIMITS", {path: 1500}):
+            self.assertEqual(guard.check(self.root), [f"{path}: 1501 lines exceed limit 1500"])
 
     def test_legacy_file_cannot_grow_under_fixed_ceiling(self):
-        self.put("core/src/ffi.rs", "//\n" * 2300)
-        previous = guard.read_sources(self.root)
-        self.assertEqual(guard.check(self.root, previous), [])
-        self.put("core/src/ffi.rs", "//\n" * 2301)
-        self.assertEqual(guard.check(self.root, previous), ["core/src/ffi.rs: 2301 lines exceed limit 2300"])
-        self.put("core/src/ffi.rs", "//\n" * 1400)
-        self.assertEqual(guard.check(self.root, previous), [])
-        previous = guard.read_sources(self.root)
-        self.put("core/src/ffi.rs", "//\n" * 1401)
-        self.assertEqual(guard.check(self.root, previous), ["core/src/ffi.rs: 1401 lines exceed limit 1400"])
+        path = "core/src/legacy_fixture.rs"
+        with patch.object(guard, "LEGACY_LINE_LIMITS", {path: 1500}):
+            self.put(path, "//\n" * 1450)
+            previous = guard.read_sources(self.root)
+            self.assertEqual(guard.check(self.root, previous), [])
+            self.put(path, "//\n" * 1451)
+            self.assertEqual(guard.check(self.root, previous), [f"{path}: 1451 lines exceed limit 1450"])
+            self.put(path, "//\n" * 1400)
+            self.assertEqual(guard.check(self.root, previous), [])
+            previous = guard.read_sources(self.root)
+            self.put(path, "//\n" * 1401)
+            self.assertEqual(guard.check(self.root, previous), [f"{path}: 1401 lines exceed limit 1400"])
+
+    def test_legacy_ffi_only_exempts_the_listed_symbol(self):
+        self.put("core/src/legacy_fixture.rs", 'pub extern "C" fn ac_fixture_legacy() {}\n')
+        self.put("core/src/dead.rs", 'pub extern "C" fn ac_unused() {}\n')
+        with patch.object(guard, "LEGACY_FFI", {"ac_fixture_legacy"}):
+            self.assertEqual(guard.check(self.root), [
+                "core/src/dead.rs:1: FFI export ac_unused has no @_silgen_name declaration",
+            ])
 
     def test_unused_ffi_requires_a_real_declaration(self):
         self.put("core/src/dead.rs", 'pub unsafe extern "C" fn ac_unused() {}\n')
