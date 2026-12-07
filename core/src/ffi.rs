@@ -2255,6 +2255,23 @@ pub extern "C" fn ac_proxy_only_stop_handover(handle: *mut ProxyOnlyHandle, hand
     handle.0.lock().unwrap().stop_with_handover(handover);
 }
 
+/// Parses a proxy link for the editor and configuration import. The input
+/// length excludes the terminator so embedded NULs reach the parser.
+/// Returns JSON with either a `link` or an `error`. Free with `ac_string_free`.
+#[no_mangle]
+pub extern "C" fn ac_proxy_link_parse(bytes: *const c_char, count: usize) -> *mut c_char {
+    if bytes.is_null() || count > isize::MAX as usize {
+        return std::ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), count) };
+    let Ok(text) = std::str::from_utf8(bytes) else { return std::ptr::null_mut() };
+    let json = match crate::split_proxy::link::parse(text) {
+        Ok(link) => serde_json::json!({ "link": link }),
+        Err(error) => serde_json::json!({ "error": error }),
+    };
+    CString::new(json.to_string()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
 // MARK: - Hysteria2 managed proxy (§七十)
 
 /// Parses a `hysteria2://` or `hy2://` share URI. Returns JSON:

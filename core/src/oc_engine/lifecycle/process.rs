@@ -1,0 +1,433 @@
+//! OpenConnect child setup and output handling.
+
+use super::super::*;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::process::{Command, Stdio};
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CookieRecord {
+    cookie: String,
+    gateway: String,
+    server_fingerprint: String,
+    saved_at_unix: i64,
+}
+
+fn cookie_load(path: &str, gateway: &str) -> Option<String> {
+    let record: CookieRecord = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (record.gateway == gateway && !record.cookie.is_empty()).then_some(record.cookie)
+}
+
+fn cookie_save(path: &str, cookie: &str, gateway: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let record = CookieRecord {
+        cookie: cookie.to_string(),
+        gateway: gateway.to_string(),
+        server_fingerprint: String::new(),
+        saved_at_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+    };
+    let p = Path::new(path);
+    let ok = (|| -> std::io::Result<()> {
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&record)?)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, p)
+    })();
+    if ok.is_err() {
+        network_guard::log("CookieStore: save failed, continuing without cache");
+    }
+}
+impl Shared {
+    // MARK: Spawn
+
+    pub(super) fn executable(c: &Core) -> Option<String> {
+        if let Some(p) = c.config.openconnect_path.as_ref().filter(|p| !p.is_empty()) {
+            return Some(p.clone());
+        }
+        if c.config.test_active {
+            return Some(c.config.test_openconnect.clone().unwrap_or_else(|| "/usr/bin/false".into()));
+        }
+        Self::default_executable(unsafe { libc::geteuid() } == 0)
+    }
+
+    pub(in crate::oc_engine) fn default_executable(root: bool) -> Option<String> {
+        let bundled = format!("{BUNDLED_DIR}/bin/openconnect");
+        if bundled_is_trusted(&bundled) {
+            return Some(bundled);
+        }
+        // The daemon never executes a user's Homebrew or PATH entry.
+        if root { return None; }
+        for candidate in ["/opt/homebrew/bin/openconnect", "/usr/local/bin/openconnect", "/usr/sbin/openconnect", "/usr/bin/openconnect"] {
+            if is_executable(candidate) {
+                return Some(candidate.into());
+            }
+        }
+        Some("/usr/bin/env".into())
+    }
+
+    pub(in crate::oc_engine) fn prepare_datagram(&self, c: &mut Core) {
+        let Some(flow) = &c.datagram else { return; };
+        if c.datagram_started || !c.config.drop_protection || c.hook_fired || c.stop_requested || c.recovery_suspended()
+            || !c.child_alive() || c.cstp_dns.listener() != Some(flow.listener)
+            || c.config.relay.as_ref().and_then(|r| r.gateway_ip.parse().ok()) != Some(*flow.peer.ip())
+            || c.direct_certificate_error.is_some() || c.gate_lost || c.finished { return; }
+        c.datagram_started = self.guard.allow_login_flow(&self.holder, flow);
+    }
+
+    pub(in crate::oc_engine) fn retire_datagram(&self, c: &mut Core) {
+        if let Some(flow) = c.datagram.take() {
+            if std::mem::take(&mut c.datagram_started) {
+                self.guard.expire_login_flow(&self.holder, &flow);
+            }
+        }
+    }
+
+    pub(in crate::oc_engine) fn require_login_hold(&self, c: &mut Core) -> bool {
+        let Some(port) = c.config.login_port.filter(|_| c.config.drop_protection) else { return true; };
+        let inputs = Inputs::login(&c.config.physical_if, c.config.login_gateways.clone(), port, false);
+        let applied = self.guard.install_login(&self.holder, &inputs).and_then(|()| self.guard.verify_login(&self.holder));
+        if let Err(error) = applied {
+            c.pf_error = Some(error.clone());
+            self.report(c, &error);
+            return false;
+        }
+        c.pf_error = None;
+        // Login goes ahead even when old connections were not all cleared;
+        // say so on the panel instead of stopping (§94.2).
+        if let Some(notice) = self.guard.old_state_notice() {
+            self.report(c, &notice);
+        }
+        !inputs.gateway_ips.is_empty()
+    }
+
+    pub(in crate::oc_engine) fn spawn_next(self: &Arc<Self>, c: &mut Core) {
+        if c.stop_requested || c.network.paused || c.child.is_some() || c.finished {
+            return;
+        }
+        if c.physical_gateway.is_some() && c.last_path_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+            self.check_paths(c, "重试前", false);
+        }
+        if self.guard.was_superseded(&self.holder) {
+            // A delayed backoff timer may outlive the handover to another engine.
+            return;
+        }
+        if !self.require_login_hold(c) {
+            self.respawn_after(c, 5.0);
+            return;
+        }
+        // An inherited or dropped session may have failed to install its
+        // blocking rules. Retry that operation before opening another login.
+        if c.config.login_port.is_none() && c.config.drop_protection && c.last_pf.is_some() && c.pf_needs_load {
+            c.last_allow_direct_egress = false;
+            if !self.apply_base_pf(c) {
+                // The bounded command-line runner must finish even when it
+                // cannot install PF. The resident engine has no attempt limit.
+                if let Some(max) = c.config.max_attempts {
+                    c.attempts = c.attempts.saturating_add(1);
+                    if c.attempts >= max {
+                        self.finish_terminal(c, Terminal::AttemptsExhausted, "attempt limit reached while installing protection");
+                        return;
+                    }
+                }
+                self.respawn_after(c, 5.0);
+                return;
+            }
+        }
+        if let Some(max) = c.config.max_attempts {
+            if c.attempts >= max {
+                self.finish_terminal(c, Terminal::AttemptsExhausted, "attempt limit reached");
+                return;
+            }
+        }
+        // No generation may inherit output suppression for a previous child.
+        c.resume_after_exit = false;
+        c.attempts += 1;
+        self.retire_datagram(c);
+        c.proxy_routes_ready = false;
+        c.hook_fired = false;
+        c.tunnel_retrying = false;
+        c.script_tun = false;
+        c.saw_login_failed = false;
+        c.tunnel_dns.clear();
+        c.cstp_dns = Default::default();
+        c.tunnel_lease = None;
+        c.tunnel_if = None;
+        self.update_forwarder(c);
+        if c.in_drop_episode {
+            c.episode_retries += 1;
+        }
+        let cookie = cookie_load(&c.config.cookie_store_path, &c.config.server);
+        let Some(executable) = Self::executable(c) else {
+            let detail = "内置连接组件缺失或不可信，请重新安装后台服务";
+            self.stop_split(c);
+            c.last_error = Some(detail.into());
+            c.driver.on_manual_disconnect();
+            self.finish_terminal(c, Terminal::ComponentMissing, detail);
+            return;
+        };
+        let mut args: Vec<String> = Vec::new();
+        if executable == "/usr/bin/env" {
+            args.push("openconnect".into());
+        }
+        args.push(format!("--server={}", c.config.server));
+        if !c.config.group.is_empty() {
+            args.push(format!("--authgroup={}", c.config.group));
+        }
+        args.push(format!("--user={}", c.config.username));
+        if let Some(cafile) = c.config.cafile.as_ref().filter(|f| !f.is_empty()) {
+            args.push(format!("--cafile={cafile}"));
+        } else if c.config.relay.is_none() && !c.config.test_active {
+            // Straight to the gateway: the bundled GnuTLS has no trust
+            // store of its own on other Macs (§27.3).
+            if let Some(roots) = (self.hooks.system_roots)() {
+                args.push(format!("--cafile={roots}"));
+            }
+        }
+        if let Some(relay) = &c.config.relay {
+            args.extend(relay.arguments.iter().cloned());
+        } else if c.config.drop_protection && c.config.login_port.is_some() && !c.config.login_gateways.is_empty() {
+            let index = c.attempts.saturating_sub(1) as usize % c.config.login_gateways.len();
+            args.push(format!("--resolve={}:{}", c.config.login_host, c.config.login_gateways[index]));
+        }
+        let mut credential = match cookie {
+            Some(cookie) => {
+                args.push("--cookie-on-stdin".into());
+                c.fed = Credential::Cookie;
+                cookie
+            }
+            None => {
+                args.push("--passwd-on-stdin".into());
+                c.fed = Credential::Password;
+                c.config.password.clone()
+            }
+        };
+        // openconnect hands --script to /bin/sh -c as a command line, and
+        // the installed path has a space ("Application Support").
+        let gate = if egress_active(&c.config) {
+            match self.start_egress(c) {
+                Ok(g) => Some(g),
+                Err(detail) => {
+                    self.stop_split(c);
+                    c.last_error = Some(detail.clone());
+                    c.driver.on_manual_disconnect();
+                    self.finish_terminal(c, Terminal::ComponentMissing, &detail);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        c.script_tun = gate.is_some();
+        if let Some(gate) = &gate {
+            // §66.5: the gate owns the utun and runs the same vpnc-script,
+            // whose path stays on openconnect's command line.
+            args.push("--script-tun".into());
+            args.push(format!("--script={} {}", shell_quoted(gate), shell_quoted(&c.config.script_path)));
+        } else {
+            args.push(format!("--script={}", shell_quoted(&c.config.script_path)));
+        }
+        args.push("--dump-http-traffic".into());
+
+        let support = c.support();
+        let mut cmd = Command::new(&executable);
+        crate::reset_child_signals(&mut cmd);
+        cmd.args(&args)
+            .env("LC_MESSAGES", "C")
+            .env("LANGUAGE", "C")
+            .env_remove("ALWAYSCONNECT_MANUAL_DISCONNECT")
+            // The script's disconnect branch reads a FILE (stop() creates
+            // it before terminating the child); a stale one is removed now.
+            .env("ALWAYSCONNECT_MANUAL_FLAG_PATH", c.manual_flag_path())
+            .env_remove("ALWAYSCONNECT_GATEWAY_IP")
+            .env_remove("ALWAYSCONNECT_DNS_FIRST")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.remove_manual_flag(c);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::create_dir_all(&support);
+            let _ = std::fs::set_permissions(&support, std::fs::Permissions::from_mode(0o700));
+        }
+        if c.config.no_routes {
+            cmd.env("ALWAYSCONNECT_NO_ROUTES", "1");
+        }
+        if let Some(relay) = &c.config.relay {
+            cmd.env("ALWAYSCONNECT_GATEWAY_IP", &relay.gateway_ip);
+        }
+        if c.forwarder.is_some() {
+            cmd.env("ALWAYSCONNECT_DNS_FIRST", "127.0.0.1");
+        }
+        cmd.env_remove("AC_GATE_CONTROL").env_remove("AC_GATE_TUN").env_remove("AC_GATE_VPNC_SCRIPT");
+        if gate.is_some() {
+            cmd.env("AC_GATE_CONTROL", egress_socket(&support)).env("AC_GATE_TUN", "utun");
+        }
+        c.driver.on_authenticated();
+        let label = if c.fed == Credential::Cookie { "cookie" } else { "password" };
+        self.report(c, &format!("spawning openconnect (attempt {}, credential {label})", c.attempts));
+        let mut child = match crate::child_io::spawn(&mut cmd) {
+            Ok(child) => child,
+            Err(e) => {
+                wipe(&mut credential);
+                self.handle_post_auth_failure(c, &format!("spawn failed: {e}"));
+                return;
+            }
+        };
+        c.generation += 1;
+        let generation = c.generation;
+        let alive = Arc::new(AtomicBool::new(true));
+        let pid = child.id() as i32;
+        c.child = Some(Child { pid, generation, alive: Arc::clone(&alive) });
+        *self.child_pid.lock().unwrap() = Some((pid, Arc::clone(&alive)));
+        c.out_buffer.clear();
+        c.err_buffer.clear();
+        // Feed the credential once, then close stdin at once: a second
+        // read (a re-prompt) sees EOF and the child exits instead of
+        // hanging (measured 2026-10-31).
+        if let Some(mut stdin) = child.stdin.take() {
+            // macOS only: elsewhere the Rust runtime already ignores SIGPIPE.
+            #[cfg(target_os = "macos")]
+            unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+            credential.push('\n');
+            let _ = stdin.write_all(credential.as_bytes());
+        }
+        wipe(&mut credential);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        for (stream, is_stdout) in [
+            (child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), true),
+            (child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>), false),
+        ] {
+            let Some(mut stream) = stream else { let _ = done_tx.send(()); continue };
+            let me = Arc::downgrade(self);
+            let done = done_tx.clone();
+            let _ = std::thread::Builder::new().name("ac-engine-pipe".into()).stack_size(64 * 1024).spawn(move || {
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let Some(me) = me.upgrade() else { break };
+                            me.send(Event::Output { generation, stdout: is_stdout, bytes: buffer[..n].to_vec() });
+                        }
+                    }
+                }
+                let _ = done.send(());
+            });
+        }
+        drop(done_tx);
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ac-engine-wait".into()).stack_size(64 * 1024).spawn(move || {
+            let _ = child.wait();
+            alive.store(false, Ordering::SeqCst);
+            // What the pipes still hold first — but never wait on a write
+            // end something else inherited (a hang is worse than a lost
+            // straggler line; the deciding lines come well before exit).
+            let deadline = Instant::now() + Duration::from_millis(500);
+            for _ in 0..2 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if done_rx.recv_timeout(left).is_err() {
+                    break;
+                }
+            }
+            if let Some(me) = me.upgrade() {
+                me.send(Event::Exited { generation });
+            }
+        });
+    }
+
+    // MARK: Output
+
+    pub(in crate::oc_engine) fn consume(self: &Arc<Self>, c: &mut Core, stdout: bool, bytes: &[u8]) {
+        let buffer = if stdout { &mut c.out_buffer } else { &mut c.err_buffer };
+        buffer.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(i) = buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=i).collect();
+            lines.push(String::from_utf8_lossy(&line).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
+        }
+        for line in lines {
+            self.handle_line(c, &line, stdout);
+        }
+    }
+
+    pub(in crate::oc_engine) fn handle_line(self: &Arc<Self>, c: &mut Core, line: &str, stdout: bool) {
+        // The CLI emits this final verification error before aborting the TLS
+        // handshake. A warning alone can precede successful pin verification.
+        if !stdout && c.config.relay.is_none()
+            && line.starts_with("Certificate from VPN server \"") && line.ends_with("\" failed verification.") {
+            self.reject_certificate(c, 0, true);
+            return;
+        }
+        let redacted = redact(line);
+        if c.config.debug_child_output {
+            let _ = std::io::stderr().write_all(format!("CHILD {}: {}\n", if stdout { "out" } else { "err" }, redacted).as_bytes());
+        }
+        c.tail.push(redacted);
+        if c.tail.len() > 40 {
+            let extra = c.tail.len() - 40;
+            c.tail.drain(..extra);
+        }
+        if let Some(payload) = line.strip_prefix("AC_HOOK ") {
+            self.handle_hook(c, payload);
+            return;
+        }
+        if stdout && c.script_tun && c.hook_fired && !c.tunnel_retrying && !c.stop_requested && c.child_alive()
+            && !c.recovery_suspended() && (line == cstp_dns::CONNECT_REQUEST || cstp_dns::is_retry_wait(line)) {
+            self.begin_script_tun_reconnect(c);
+        }
+        let negotiated = stdout && c.cstp_dns.observe(line);
+        if negotiated { self.prepare_datagram(c); }
+        if negotiated && !c.hook_fired && !c.stop_requested && !c.recovery_suspended()
+            && matches!(c.driver.state, SessionStatus::Authenticating | SessionStatus::AwaitingApproval) {
+            self.report(c, TUNNEL_NEGOTIATED);
+        }
+        if negotiated && c.hook_fired {
+            // A script-tun gate survives an internal transport reconnect.
+            // Its previous checks no longer describe the new connection.
+            self.egress_invalidate();
+            let servers = c.cstp_dns.accepted().expect("completed CSTP negotiation");
+            if c.script_tun && c.tunnel_retrying && !c.stop_requested && c.child_alive()
+                && !c.recovery_suspended() && !c.gate_lost && c.direct_certificate_error.is_none() {
+                c.tunnel_dns = servers.to_vec();
+                self.finish_script_tun_reconnect(c);
+            } else if servers != c.tunnel_dns {
+                c.tunnel_dns = servers.to_vec();
+                self.update_forwarder(c);
+                // Script-tun gets no reconnect hook. The gate's confirmed
+                // interface remains the owner; native mode rearms in its hook.
+                if !c.tunnel_retrying && !c.recovery_suspended() && c.child_alive() {
+                    if let (Some(tun), Some((_, gateways))) = (c.tunnel_if.clone(), c.last_pf.clone()) {
+                        self.load_pf(c, Some(tun), gateways, c.last_allow_direct_egress);
+                    }
+                }
+            }
+        }
+        if let Some(cookie) = capture_cookie(line) {
+            cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
+            return;
+        }
+        if line.starts_with("> ") && line.contains("<password>") {
+            self.credential_sent(c);
+        } else if line.starts_with("Got HTTP response:") && c.credential_sent_at.is_some() {
+            self.credential_answered(c);
+        }
+        if !stdout && line.contains("Login failed.") {
+            // The child re-prompts after this line; stdin is closed, so
+            // it exits; a terminate 3 s later is the backstop.
+            c.saw_login_failed = true;
+            self.timer(c, Timer::ForceKill, 3.0);
+        }
+    }
+}
+fn wipe(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}

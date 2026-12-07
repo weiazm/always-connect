@@ -1,0 +1,149 @@
+//! On-demand connection status and network checks.
+
+use super::*;
+#[derive(PartialEq, Eq)]
+pub(super) struct CheckSessionKey {
+    tunnel: Option<String>,
+    dns_interface: Option<String>,
+    physical: String,
+    gateway: Option<String>,
+    vpn_gateways: Vec<String>,
+    dns: Vec<String>,
+    split: bool,
+    protection: bool,
+    epoch: u64,
+}
+
+impl CheckSessionKey {
+    fn capture(core: &Core) -> Self {
+        Self {
+            tunnel: core.tunnel_if.clone(),
+            dns_interface: core.forwarder.as_ref().and_then(|f| f.bound_tunnel_interface()),
+            physical: core.config.physical_if.clone(),
+            gateway: core.physical_gateway.clone(),
+            vpn_gateways: core.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
+            dns: core.tunnel_dns.clone(),
+            split: core.forwarder.is_some(),
+            protection: core.config.drop_protection,
+            epoch: core.forwarder.as_ref().map(|f| f.epoch()).unwrap_or(core.generation),
+        }
+    }
+}
+impl Engine {
+    /// Site names from failed lookups belong only in the local status UI.
+    pub fn split_status_json(&self) -> String {
+        let info = self.info();
+        let proxy = info.proxy_source.upgrade();
+        let proxy_tun = self.shared.core.lock().unwrap().proxy.as_ref().and_then(|proxy| proxy.snapshot());
+        let dns = info.dns_source.upgrade();
+        // A proxy failure is the more actionable line (§69); same panel slot.
+        let notice = proxy_tun.as_ref().is_some_and(|status| !status.ready)
+            .then(|| crate::proxy_only::REDIRECT_FAILED.to_owned())
+            .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
+            .or_else(|| dns.as_ref().and_then(|source| source.recent_dns_notice()));
+        let dns_health = dns.map(|source| source.dns_health(proxy.as_deref(), true)).unwrap_or_default();
+        serde_json::json!({
+            "splitRunning": info.split_running, "splitHits": info.split_hits,
+            "splitAddresses": info.split_addresses, "splitWarning": info.split_warning,
+            "pfError": info.pf_error, "dnsNotice": notice, "dnsHealth": dns_health,
+            "proxyConnections": proxy.as_ref().map(|p| p.connections()),
+            "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
+            "proxyHealth": proxy.map(|p| p.health_json()),
+            "proxyTun": proxy_tun,
+            "reroute": crate::reroute::status_value(),
+        }).to_string()
+    }
+
+    pub(super) fn check_expected(&self) -> (crate::network_check::Expected, CheckSessionKey) {
+        let c = self.shared.core.lock().unwrap();
+        let key = CheckSessionKey::capture(&c);
+        let mut routes = self.shared.routes.tracked_targets();
+        // Include outstanding required routes. Relinquishing a conflicting
+        // route must not turn a later diagnostic green while it is still wanted.
+        if !c.direct_retries.is_empty() {
+            let pending = c.direct_retries.keys().map(ToString::to_string).collect();
+            routes.extend(c.routable_hosts(&pending));
+        }
+        if c.network_routes_error.is_some() && c.tunnel_if.is_some() {
+            let proxied = crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).networks();
+            let proxied: HashSet<_> = proxied.iter().filter_map(|net| dns_forwarder::cidr_range(net)).collect();
+            routes.extend(direct_routes::networks_to_route(&c.direct_networks(), &direct_routes::attached_networks())
+                .into_iter().filter(|net| !dns_forwarder::cidr_range(net).is_some_and(|range| proxied.contains(&range))));
+        }
+        routes.sort_unstable();
+        routes.dedup();
+        let expected = crate::network_check::Expected {
+            tunnel: key.tunnel.clone(),
+            dns_interface: key.dns_interface.clone(),
+            physical: key.physical.clone(),
+            gateway: key.gateway.clone(),
+            vpn_gateways: key.vpn_gateways.clone(),
+            dns: key.dns.clone(),
+            split: key.split,
+            protection: key.protection,
+            rules: self.shared.guard.expected_rules(), direct: self.shared.guard.direct_addresses(),
+            routes, error: c.pf_error.clone(),
+            route_error: c.route_error.clone().or_else(||c.network_routes_error.clone()),
+            attached: direct_routes::attached_networks(),
+            epoch: key.epoch,
+            local_dns: c.local_dns.clone(),
+        };
+        (expected, key)
+    }
+    pub fn run_network_check(&self) -> String {
+        self.run_network_check_with(|expected| {
+            use crate::network_check::{self, Item};
+            let (jobs, mut statuses, egress, proxy_check) = {
+                let c = self.shared.core.lock().unwrap();
+                let routing = c.proxy.as_ref().map(|session| session.routing.clone());
+                let active = routing.as_ref().map(|routing| routing.table().check_proxies())
+                    .unwrap_or_else(|| crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).check_proxies());
+                let mut statuses = network_check::proxy_health(routing.as_deref(), &active);
+                if c.forwarder.is_none() {
+                    statuses.push(Item::new("dns.custom", "自定义 DNS", false, "本机 DNS 转发器尚未运行").info());
+                }
+                (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone(),
+                    c.proxy.as_ref().map(|proxy| proxy.status_checker()))
+            };
+            statuses.extend(network_check::egress_state(egress.as_ref(), &self.egress_status()));
+            std::thread::scope(|scope| {
+                let dns = jobs.map(|jobs| scope.spawn(move || network_check::run_dns(jobs)));
+                let proxy = proxy_check.map(|checker| scope.spawn(move || checker.and_then(|checker| checker.check())));
+                let mut rows = network_check::run(expected);
+                if let Some(proxy) = proxy {
+                    statuses.push(network_check::proxy_tunnel(proxy.join().ok().flatten().as_ref(), true));
+                }
+                rows.extend(statuses);
+                if let Some(dns) = dns { rows.extend(dns.join().unwrap_or_default()); }
+                rows
+            })
+        })
+    }
+
+    pub(super) fn run_network_check_with(&self, collect: impl FnOnce(&crate::network_check::Expected) -> Vec<crate::network_check::Item>) -> String {
+        let (expected, key) = self.check_expected();
+        let mut items = collect(&expected);
+        // DNS answers can add direct routes without changing the session.
+        if key != CheckSessionKey::capture(&self.shared.core.lock().unwrap()) {
+            items = crate::network_check::changed();
+        }
+        serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// The connections page for this session (§28.7).
+    pub fn connections_json(&self, fallback_gateways: &[String]) -> String {
+        let c = self.shared.core.lock().unwrap();
+        let mut gateways = c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+        if gateways.is_empty() {
+            gateways = fallback_gateways.to_vec();
+        }
+        let context = crate::connections::Context {
+            gateway_ips: gateways,
+            direct_addresses: self.shared.routes.addresses(),
+            direct_networks: c.direct_networks(),
+            names: c.forwarder.as_ref(),
+            proxy: c.proxy.as_ref().map(|session| session.routing.as_ref()),
+        };
+        crate::connections::to_json(&crate::connections::list(&context))
+    }
+}

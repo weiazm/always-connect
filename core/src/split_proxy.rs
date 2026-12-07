@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub mod hysteria;
+pub(crate) mod link;
 pub(crate) mod owner;
 mod probe;
 mod protocol;

@@ -1,0 +1,732 @@
+//! Session events, retries and shutdown.
+
+use super::*;
+use std::sync::mpsc::Receiver;
+
+mod process;
+
+impl Core {
+    pub(super) fn retry_now_allowed(&self) -> bool {
+        self.respawn_waiting && !self.stop_requested && self.child.is_none() && !self.finished && !self.network.paused
+    }
+
+    /// A cancelled child is unavailable even after the physical path returns.
+    /// Mandatory protection/retirement continues; optional permissions do not.
+    pub(super) fn recovery_suspended(&self) -> bool {
+        self.network.paused || self.resume_after_exit || self.gate_lost
+    }
+
+    pub(super) fn support(&self) -> PathBuf {
+        PathBuf::from(&self.config.support_dir)
+    }
+
+    fn manual_flag_path(&self) -> PathBuf {
+        self.support().join("manual-disconnect")
+    }
+
+    pub(super) fn child_alive(&self) -> bool {
+        self.child.as_ref().is_some_and(|c| c.alive.load(Ordering::SeqCst))
+    }
+}
+
+impl Shared {
+    pub(super) fn publish(&self, c: &Core) {
+        let info = Info {
+            tunnel_if: c.last_pf.as_ref().map(|p| p.0.clone()),
+            gateway_ips: c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
+            physical_if: c.config.physical_if.clone(),
+            tunnel_dns: c.tunnel_dns.clone(),
+            episode_retries: c.episode_retries,
+            last_error: c.last_error.clone(),
+            pf_error: c.pf_error.clone().or_else(||c.route_error.clone()).or_else(||c.network_routes_error.clone()),
+            last_terminal: c.last_terminal.map(|t| t as i32),
+            split_running: c.forwarder.is_some(),
+            dns_source: c.forwarder.as_ref().map(|f| Arc::downgrade(f.inner())).unwrap_or_default(),
+            proxy_source: c.proxy.as_ref().map(|p| Arc::downgrade(&p.routing)).unwrap_or_default(),
+            split_hits: if c.forwarder.is_some() { c.split_hits.clone() } else { Vec::new() },
+            split_warning: if c.split_policy.is_saturated() {Some(SPLIT_CAPACITY_ERROR.into())}else{c.direct_retry_warning.clone()},
+            split_addresses: if c.forwarder.is_some() { c.split_addresses.len() } else { 0 },
+            direct_networks: c.direct_networks(),
+            tail: c.tail.clone(),
+        };
+        *self.info.lock().unwrap() = info;
+    }
+
+    pub(super) fn send(&self, e: Event) {
+        let _ = self.tx.lock().unwrap().send(e);
+    }
+
+    pub(super) fn timer(self: &Arc<Self>, c: &mut Core, timer: Timer, after: f64) {
+        let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        c.tokens[timer as usize] = token;
+        self.after(after, Event::Fire { timer, token });
+    }
+
+    pub(super) fn cancel(c: &mut Core, timer: Timer) {
+        c.tokens[timer as usize] = 0;
+    }
+
+    pub(super) fn after(self: &Arc<Self>, secs: f64, event: Event) {
+        let tx = self.tx.lock().unwrap().clone();
+        let _ = std::thread::Builder::new().name("ac-engine-timer".into()).stack_size(32 * 1024).spawn(move || {
+            std::thread::sleep(Duration::from_secs_f64(secs.max(0.0)));
+            let _ = tx.send(event);
+        });
+    }
+
+    pub(super) fn run(self: Arc<Self>, rx: Receiver<Event>) {
+        while let Ok(event) = rx.recv() {
+            let mut c = self.core.lock().unwrap();
+            match event {
+                Event::Start => {
+                    c.network.start();
+                    self.network_event(&mut c, None, (self.hooks.network_available)());
+                    self.begin(&mut c);
+                }
+                Event::Availability(available) => self.network_event(&mut c, None, available),
+                Event::OfflineDeadline(token) => {
+                    self.network_event(&mut c, Some(token), (self.hooks.network_available)());
+                }
+                Event::Stop { keep_session, notify } => self.stop(&mut c, keep_session, notify),
+                Event::Output { generation, stdout, bytes } => {
+                    if generation == c.generation && c.child.is_some() && !c.recovery_suspended() {
+                        self.consume(&mut c, stdout, &bytes);
+                    }
+                }
+                Event::Exited { generation } => {
+                    if generation == c.generation && c.child.is_some() {
+                        self.child_exited(&mut c);
+                    }
+                }
+                Event::NetWatch { gateway_routes } => {
+                    c.route_audit_pending |= gateway_routes;
+                    if c.watching && !c.stop_requested { self.refresh_network(&mut c); }
+                }
+                Event::Fire { timer, token } => {
+                    if c.tokens[timer as usize] == token {
+                        c.tokens[timer as usize] = 0;
+                        self.fire(&mut c, timer);
+                    }
+                }
+                Event::StopKill { pid, generation } => {
+                    if c.child.as_ref().is_some_and(|ch| ch.generation == generation && ch.pid == pid) && c.child_alive() {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+                Event::NetworkChanged => {
+                    c.route_audit_pending = true;
+                    self.egress_invalidate();
+                    if c.watching && !c.stop_requested { self.refresh_network(&mut c); }
+                }
+                Event::Datagram(flow) => {
+                    if !c.hook_fired && c.child_alive() && !c.stop_requested && !c.recovery_suspended() {
+                        if c.datagram_started || c.datagram.as_ref() == Some(&flow) { continue; }
+                        self.retire_datagram(&mut c);
+                        c.datagram = Some(flow);
+                        self.prepare_datagram(&mut c);
+                    }
+                }
+                Event::DirectDomains(d) => {
+                    let change = (c.config.direct_domains.as_ref() != Some(&d)).then_some(crate::reroute::RULES);
+                    c.config.direct_domains = Some(d);
+                    c.reset_direct_retries();
+                    let rules = c.split_rules();
+                    c.install_dns_rules(&rules);
+                    c.split_policy.revalidate(&rules);
+                    self.sync_split_routes(&mut c);
+                    self.sync_proxy_for_change(&mut c, change);
+                    if let Some(reason) = change { c.request_reroute(reason); }
+                }
+                Event::DropProtection(on) => self.update_drop_protection(&mut c, on),
+                Event::EgressGateLost(generation) => self.recover_lost_gate(&mut c, generation),
+                Event::Egress(cfg) => {
+                    if c.config.egress.as_ref() == Some(&cfg) { continue; }
+                    if let Some(ctl) = self.egress.lock().expect("egress").as_ref() {
+                        ctl.update(cfg.clone());
+                    }
+                    c.config.egress = Some(cfg);
+                    let was_active = c.protected_sites.is_some();
+                    c.protected_sites = egress_active(&c.config)
+                        .then(|| Arc::new(c.config.egress.as_ref().expect("active").protected_sites()));
+                    if was_active || c.protected_sites.is_some() {
+                        // Protected sites stay in the VPN and lose their ECH configs (§66.25).
+                        let rules = c.split_rules();
+                        c.install_dns_rules(&rules);
+                        c.split_policy.revalidate(&rules);
+                        c.reset_direct_retries();
+                        self.sync_split_routes(&mut c);
+                        self.sync_proxy_for_change(&mut c, Some(crate::reroute::PROTECTION));
+                        c.request_reroute(crate::reroute::PROTECTION);
+                    }
+                }
+                Event::AllowNetworks(n) => {
+                    let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())
+                        .filter(|x| crate::kill_switch::is_cidr(x)).collect();
+                    let changed = c.config.allow_networks != networks;
+                    c.reset_direct_retries();
+                    c.config.allow_networks = networks;
+                    self.sync_split_routes(&mut c);
+                    self.route_networks_direct(&mut c);
+                    if let Some((tun, gws)) = c.last_pf.clone() {
+                        let allow = c.last_allow_direct_egress;
+                        self.load_pf(&mut c, Some(tun), gws, allow);
+                    }
+                    if changed { c.request_reroute(crate::reroute::DROP_PROTECTION); }
+                }
+                Event::DnsAnswer(answer, reply) => {
+                    // Do not acknowledge cancelled-session work, even if a
+                    // local/direct query acquired the current DNS epoch.
+                    if c.recovery_suspended() && c.pf_needs_load { self.apply_base_pf(&mut c); }
+                    let current = !c.stop_requested && !c.recovery_suspended()
+                        && c.forwarder.as_ref().is_some_and(|f| f.is_current(answer.epoch));
+                    let committed = if current {
+                        let direct=if answer.direct.is_empty() {Vec::new()} else {
+                            direct_routes::assigned_ipv4().map(|own|answer.direct.iter().copied().filter(|ip|!own.contains(ip)).collect()).unwrap_or_else(||answer.direct.clone())
+                        };
+                        let changed = c.split_policy.observe(answer.name, &answer.addresses, &direct);
+                        let needs_answer_sync=c.split_needs_sync&&!self.dns_observation_ready(&c,&answer.addresses);
+                        let now=Instant::now();
+                        let retry_ready=answer.addresses.iter().any(|ip|!c.split_policy.allows(ip)||c.direct_retry_ready(ip,now));
+                        if changed || c.pf_needs_load || (needs_answer_sync && retry_ready) {
+                            self.sync_split_routes(&mut c);
+                        }
+                        if c.split_policy.is_saturated() && c.last_error.as_deref()!=Some(SPLIT_CAPACITY_ERROR) {
+                            c.last_error=Some(SPLIT_CAPACITY_ERROR.into());self.report(&c,SPLIT_CAPACITY_ERROR);
+                        } else if !c.split_policy.is_saturated() && c.last_error.as_deref()==Some(SPLIT_CAPACITY_ERROR) {
+                            c.last_error=None;self.report(&c,"按网站分流已恢复");
+                        }
+                        let ok=self.dns_observation_ready(&c,&answer.addresses);
+                        if let Some(entry) = answer.entry {
+                            c.split_hits.retain(|e| *e != entry);
+                            c.split_hits.insert(0, entry);
+                            c.split_hits.truncate(20);
+                        }
+                        ok
+                    } else { false };
+                    let _ = reply.send(committed);
+                }
+                Event::Respawn(epoch) => {
+                    if epoch == c.respawn_epoch && !c.stop_requested {
+                        c.respawn_waiting = false;
+                        self.spawn_next(&mut c);
+                    }
+                }
+                Event::RetryNow => {
+                    if c.retry_now_allowed() {
+                        c.respawn_epoch += 1;
+                        c.respawn_waiting = false;
+                        self.report(&c, "retry requested by the user");
+                        self.spawn_next(&mut c);
+                    }
+                }
+                #[cfg(test)]
+                Event::Barrier(done) => {
+                    let _ = done.send(());
+                }
+                Event::Release => c.released = true,
+                Event::PathProbe { token, reachable } => self.path_probed(&mut c, token, reachable),
+            }
+            self.publish(&c);
+            if c.released && c.finished && !c.child_alive() {
+                return;
+            }
+        }
+    }
+
+    /// Availability changes never traverse stop(), the manual-release path.
+    pub(super) fn network_event(self: &Arc<Self>, c: &mut Core, token: Option<u64>, available: bool) {
+        let actions = match token {
+            Some(token) => c.network.deadline(token, available),
+            None => c.network.observe(available),
+        };
+        for action in actions {
+            match action {
+                crate::offline::Action::Deadline(token) => {
+                    self.after(2.0, Event::OfflineDeadline(token))
+                }
+                crate::offline::Action::Cancel => {
+                    if c.hook_fired && c.child_alive() {
+                        // An established session rides the outage out on
+                        // openconnect's own reconnect, exactly as before
+                        // (§64.2): a SIGTERM would log it off and cost a new
+                        // approval, and automatic VPN disconnects must be
+                        // opt-in (AGENTS.md). Only its exit, if still offline,
+                        // pauses the engine (child_exited).
+                        c.network.hold();
+                        continue;
+                    }
+                    self.suspend_offline(c);
+                }
+                crate::offline::Action::Resume => {
+                    if !c.stop_requested && !c.finished {
+                        // Reaped is not yet retired: buffered output/Exited may
+                        // still be queued for this cancelled generation.
+                        if c.child.is_some() {
+                            c.resume_after_exit = true;
+                        } else {
+                            self.spawn_next(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pause for a lost physical network: a login still in progress is
+    /// cancelled; protection stays (tightened to blocking) and no respawn
+    /// runs until the network returns. Never the manual-release path.
+    fn suspend_offline(self: &Arc<Self>, c: &mut Core) {
+        c.cstp_dns.retire_listener();
+        self.retire_datagram(c);
+        // Preserve the guard and its owner. A normal (non-manual)
+        // openconnect exit leaves drop protection in place.
+        c.in_drop_episode |= c.hook_fired;
+        // Retire both the pinned interface and in-flight answers
+        // before attempting PF work, which may itself fail.
+        c.tunnel_if = None;
+        self.update_forwarder(c);
+        if c.config.drop_protection {
+            if let Some((tunnel, gateways)) = c.last_pf.clone() {
+                self.load_pf(c, Some(tunnel), gateways, false);
+            }
+        }
+        c.driver.on_drop(false);
+        Self::cancel(c, Timer::ApprovalTimeout);
+        Self::cancel(c, Timer::ApprovalProbe);
+        if let Some(child) = c.child.as_ref().filter(|_| c.child_alive()) {
+            let (pid, generation) = (child.pid, child.generation);
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            self.after(8.0, Event::StopKill { pid, generation });
+        }
+        self.report(c, "等待网络恢复");
+    }
+
+    pub(super) fn reject_certificate(&self, c: &mut Core, incident: u64, direct: bool) -> bool {
+        c.cstp_dns = Default::default();
+        self.retire_datagram(c);
+        if c.stop_requested || self.guard.was_superseded(&self.holder) { return false; }
+        if c.finished {
+            // The TLS refusal and child exit can arrive in either order.
+            // A terminal engine can attest only to its still-installed hold.
+            return c.config.drop_protection && c.config.login_port.is_some() && self.guard.verify_login(&self.holder).is_ok();
+        }
+        c.certificate_incident = incident;
+        c.tunnel_retrying = true;
+        c.tunnel_if = None;
+        self.update_forwarder(c);
+        let held = c.config.drop_protection && c.config.login_port.is_some() && self.require_login_hold(c);
+        if direct { c.direct_certificate_error = Some(held); }
+        self.report(c, "Cisco 网关证书校验失败");
+        held
+    }
+
+    pub(super) fn report(&self, c: &Core, detail: &str) {
+        if c.stop_requested && c.last_terminal.is_none() {
+            // Disconnect is not externally complete until the child, DNS,
+            // tunnel routes and firewall have finished winding down.
+            self.publish(c);
+            return;
+        }
+        let mut state = c.driver.state;
+        if c.recovery_suspended() && !c.stop_requested && !c.finished {
+            state = SessionStatus::Reconnecting;
+        }
+        if (c.tunnel_retrying || (c.config.login_port.is_some() && c.config.drop_protection && c.pf_needs_load)
+            || (c.hook_fired && (c.script_tun || c.forwarder.is_some()) && c.tunnel_if.is_none()))
+            && state == SessionStatus::Connected {
+            state = SessionStatus::Reconnecting;
+        }
+        // Re-authenticating inside a drop episode is, to the user, still
+        // "dropped, network blocked, reconnecting"; approval waits stay
+        // visible as such (they need the phone).
+        if c.in_drop_episode && matches!(state, SessionStatus::Connecting | SessionStatus::Authenticating) {
+            state = SessionStatus::Reconnecting;
+        }
+        self.publish(c);
+        let detail = match c.direct_certificate_error.filter(|_| !c.stop_requested) {
+            Some(true) if c.config.drop_protection && c.pf_error.is_none() => "Cisco 网关证书校验失败，网络已拦截",
+            Some(_) => "Cisco 网关证书校验失败",
+            None => detail,
+        };
+        let code = state_code(state);
+        {
+            let mut last = self.last_report.lock().unwrap();
+            if last.as_ref().is_some_and(|(c, d)| *c == code && d == detail) { return; }
+            *last = Some((code, detail.to_owned()));
+        }
+        (self.hooks.state)(code, detail);
+    }
+
+    // MARK: Lifecycle
+
+    fn begin(self: &Arc<Self>, c: &mut Core) {
+        c.driver.start();
+        if c.config.login_port.is_none() { self.take_over_held_set(c); }
+        self.report(c, "starting");
+        if Self::executable(c).is_none() {
+            self.spawn_next(c);
+            return;
+        }
+        self.start_forwarder(c);
+        self.watch_physical_network(c);
+        self.spawn_next(c);
+    }
+
+    /// A set already held when this engine starts (§30.1) is taken over
+    /// at once, blocking as before, with this session's gateway let
+    /// through. With drop protection off the set goes.
+    pub(super) fn take_over_held_set(self: &Arc<Self>, c: &mut Core) {
+        let Some((held_by, mut inputs)) = self.guard.held() else { return };
+        if held_by == CISCO_HOLDER {
+            return;
+        }
+        if !c.config.drop_protection {
+            self.guard.release(None, network_guard::reason::USER);
+            network_guard::log(&format!("engine start: 断线保护 off, released the set left by {held_by}"));
+            return;
+        }
+        if let Some(relay) = &c.config.relay {
+            inputs.gateway_ips = vec![relay.gateway_ip.clone()];
+        }
+        inputs.allow_networks = c.direct_networks();
+        // This session has not reconciled the previous engine's DNS policy.
+        // Preserve its base guard, never re-enable its dynamic bypasses.
+        inputs.block_direct = inputs.direct_table;
+        c.last_pf = Some((inputs.tunnel_if.clone(), inputs.gateway_ips.clone()));
+        c.last_allow_direct_egress = false;
+        c.pf_needs_load = true;
+        if let Some(problem) = self.guard.apply(&self.holder, false, &inputs) {
+            c.pf_error = Some(problem);
+            network_guard::log("engine start: taking over the held set failed");
+            return;
+        }
+        c.pf_needs_load = false;
+        c.in_drop_episode = true;
+        network_guard::log(&format!("engine start: took over the set held by {held_by}"));
+    }
+
+    fn stop(self: &Arc<Self>, c: &mut Core, keep_session: bool, notify: bool) {
+        self.retire_datagram(c);
+        if notify {
+            // A replacement waiting for this engine (HelperDaemon.startEngine)
+            // must hear "stopped" even when its request arrives after the
+            // engine already finished; it used to wait out the fallback (§80).
+            if c.finished { (self.hooks.stopped)(); } else { c.pending_stop_notices += 1; }
+        }
+        if c.stop_requested {
+            return;
+        }
+        c.stop_requested = true;
+        c.network.stop();
+        Self::cancel(c, Timer::ApprovalTimeout);
+        Self::cancel(c, Timer::ForceKill);
+        c.driver.on_manual_disconnect();
+        self.publish(c);
+        // Flag file first: the script's disconnect path reads it.
+        self.install_manual_flag(c);
+        if c.child_alive() {
+            let child = c.child.as_ref().unwrap();
+            let (pid, generation) = (child.pid, child.generation);
+            unsafe { libc::kill(pid, if keep_session { libc::SIGHUP } else { libc::SIGTERM }) };
+            // openconnect logs out on SIGTERM and can hang there when the
+            // gateway (or the App's relay) is already gone.
+            self.after(8.0, Event::StopKill { pid, generation });
+        } else {
+            self.finish_manual_stop(c);
+        }
+    }
+
+    pub(super) fn finish_terminal(&self, c: &mut Core, reason: Terminal, detail: &str) {
+        // Retire the offline intent before guard cleanup and terminal callbacks:
+        // queued network events must not revive a completed engine.
+        c.network.stop();
+        self.egress.lock().expect("egress").take();
+        self.guard.own_engine_finished(&self.holder);
+        c.last_terminal = Some(reason);
+        c.in_drop_episode = false;
+        self.report(c, detail);
+        self.publish(c);
+        (self.hooks.terminal)(reason as i32);
+        c.finished = true;
+    }
+
+    // MARK: Timers
+
+    fn fire(self: &Arc<Self>, c: &mut Core, timer: Timer) {
+        match timer {
+            Timer::ForceKill => {
+                if c.child_alive() {
+                    unsafe { libc::kill(c.child.as_ref().unwrap().pid, libc::SIGTERM) };
+                }
+            }
+            Timer::ApprovalProbe => {
+                // Still no answer to the password: the gateway waits for
+                // the phone (§30.9).
+                if c.credential_sent_at.is_some() && !c.stop_requested && c.child_alive() {
+                    self.handle_approval_signal(c);
+                }
+            }
+            Timer::ApprovalTimeout => {
+                // openconnect still waits: the request is the gateway's to
+                // expire; re-initiating here started a second login.
+                if c.child_alive() {
+                    return;
+                }
+                if let DriverAction::Reauthenticate { delay } = c.driver.on_approval_timeout() {
+                    self.respawn_after(c, delay.as_secs_f64());
+                }
+            }
+
+        }
+    }
+
+    /// A respawn that no-ops when a manual stop landed first.
+    pub(super) fn respawn_after(self: &Arc<Self>, c: &mut Core, delay: f64) {
+        c.respawn_waiting = true;
+        let epoch = c.respawn_epoch;
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+            std::thread::sleep(Duration::from_secs_f64(delay.max(0.0)));
+            if let Some(me) = weak.upgrade() {
+                me.send(Event::Respawn(epoch));
+            }
+        });
+    }
+
+    // MARK: Approval wait (§30.9)
+
+    pub(super) fn credential_sent(self: &Arc<Self>, c: &mut Core) {
+        c.credential_sent_at = Some(Instant::now());
+        c.last_credential_wait = 0.0;
+        c.approval_waited = false;
+        let quiet = c.config.approval_quiet_secs;
+        self.timer(c, Timer::ApprovalProbe, quiet);
+    }
+
+    pub(super) fn credential_answered(self: &Arc<Self>, c: &mut Core) {
+        if let Some(sent) = c.credential_sent_at.take() {
+            c.last_credential_wait = sent.elapsed().as_secs_f64();
+        }
+        Self::cancel(c, Timer::ApprovalProbe);
+        let detail = if c.cstp_dns.accepted().is_some() { TUNNEL_NEGOTIATED } else { "approval answered" };
+        self.leave_approval_wait(c, detail);
+    }
+
+    /// Back to Authenticating, so the outcome that follows is classified
+    /// as usual.
+    fn leave_approval_wait(&self, c: &mut Core, detail: &str) {
+        if c.driver.state != SessionStatus::AwaitingApproval {
+            return;
+        }
+        Self::cancel(c, Timer::ApprovalTimeout);
+        c.driver.on_approval_timeout();
+        self.report(c, detail);
+    }
+
+    pub(super) fn handle_approval_signal(self: &Arc<Self>, c: &mut Core) {
+        if c.driver.state != SessionStatus::Authenticating {
+            return;
+        }
+        if let DriverAction::WaitApproval { timeout } = c.driver.on_auth_outcome(AuthOutcome::NeedsApproval) {
+            c.approval_waited = true;
+            self.report(c, "awaiting approval");
+            self.timer(c, Timer::ApprovalTimeout, timeout.as_secs_f64());
+        }
+    }
+
+    // MARK: Child exit
+
+    fn child_exited(self: &Arc<Self>, c: &mut Core) {
+        self.retire_datagram(c);
+        // This intent belongs to the exiting child, even when another offline
+        // episode currently prevents its requested restart.
+        if !c.stop_requested && c.hook_fired && c.config.drop_protection && c.config.login_port.is_some() {
+            c.tunnel_if = None;
+            self.require_login_hold(c);
+        }
+        let resume_after_exit = std::mem::take(&mut c.resume_after_exit);
+        let gate_lost = std::mem::take(&mut c.gate_lost);
+        // Partial trailing lines.
+        for stdout in [true, false] {
+            if c.network.paused || resume_after_exit || gate_lost {
+                break;
+            }
+            let rest = std::mem::take(if stdout { &mut c.out_buffer } else { &mut c.err_buffer });
+            if !rest.is_empty() {
+                let line = String::from_utf8_lossy(&rest).trim_matches(|ch| ch == '\n' || ch == '\r').to_string();
+                self.handle_line(c, &line, stdout);
+            }
+        }
+        c.child = None;
+        Self::cancel(c, Timer::ForceKill);
+        Self::cancel(c, Timer::ApprovalProbe);
+        if let Some(sent) = c.credential_sent_at.take() {
+            c.last_credential_wait = sent.elapsed().as_secs_f64();
+        }
+        self.leave_approval_wait(c, "openconnect exited");
+        if c.stop_requested {
+            self.finish_manual_stop(c);
+            return;
+        }
+        if c.network.held() {
+            // The session kept through the outage ended: pause now if the
+            // network is still gone, otherwise retry as usual.
+            if (self.hooks.network_available)() {
+                c.network.observe(true);
+            } else {
+                c.network.release_hold();
+                self.suspend_offline(c);
+                return;
+            }
+        }
+        if c.network.paused {
+            self.report(c, "等待网络恢复");
+            return;
+        }
+        if resume_after_exit {
+            self.spawn_next(c);
+            return;
+        }
+        if c.saw_login_failed && c.last_credential_wait >= c.config.approval_expiry_minimum {
+            // The password waited for the phone that long, then failed:
+            // the approval expired. Ask again later instead of stopping.
+            self.reinitiate_expired_approval(c);
+            return;
+        }
+        if c.saw_login_failed && c.approval_waited {
+            // The gateway held the password for the phone, so the password
+            // was right; the confirmation failed before it could expire —
+            // declined, or the phone off the network (a router restart
+            // takes both down, §43). Ask once more, then stop: never a
+            // stream of pushes after a real "decline".
+            c.saw_login_failed = false;
+            c.approval_waited = false;
+            if c.declined_approvals == 0 {
+                c.declined_approvals += 1;
+                let delay = c.config.push_backoff.first().copied().unwrap_or(DECLINED_RETRY) * jitter();
+                self.report(c, &format!("手机上的登录确认没有通过，{} 秒后重新发起", delay.round() as i64));
+                self.respawn_after(c, delay);
+                return;
+            }
+            c.driver.on_auth_outcome(AuthOutcome::Rejected);
+            let e = "手机上的登录确认没有通过，已停止重连。确认手机能上网后点「重新连接」".to_string();
+            c.last_error = Some(e.clone());
+            self.report(c, &e);
+            self.finish_terminal(c, Terminal::ApprovalDeclined, &e);
+            return;
+        }
+        if c.saw_login_failed {
+            // Rejection: stop, never retry (anti-lockout).
+            c.driver.on_auth_outcome(AuthOutcome::Rejected);
+            let e = "账号或密码被拒绝，请检查凭据".to_string();
+            c.last_error = Some(e.clone());
+            self.report(c, &e);
+            self.finish_terminal(c, Terminal::AuthFailure, &e);
+            return;
+        }
+        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost {
+            // Cookie refused before any tunnel: drop it, password once.
+            let _ = std::fs::remove_file(&c.config.cookie_store_path);
+            if !c.cookie_fallback_used {
+                c.cookie_fallback_used = true;
+                self.spawn_next(c);
+                return;
+            }
+        }
+        c.tunnel_if = None;
+        self.update_forwarder(c);
+        if c.hook_fired {
+            if let DriverAction::Reauthenticate { delay } = c.driver.on_drop(false) {
+                c.in_drop_episode = true;
+                self.report(c, "dropped, retrying");
+                if !c.config.drop_protection {
+                    self.give_back_local_network(c);
+                } else if let Some((tun, gws)) = c.last_pf.clone() {
+                    // The drop window is fail-closed again (§17.5).
+                    self.load_pf(c, Some(tun), gws, false);
+                }
+                c.request_reroute(crate::reroute::CONNECTION);
+                self.respawn_after(c, delay.as_secs_f64());
+                return;
+            }
+        }
+        c.unhooked_attempts = c.unhooked_attempts.saturating_add(1);
+        if c.unhooked_attempts >= 2 { self.probe_gateway_path(c); }
+        self.handle_post_auth_failure(c, "child exited without connect hook");
+    }
+
+    fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {
+        let since = *c.unanswered_since.get_or_insert_with(Instant::now);
+        let backoff = if c.config.push_backoff.is_empty() { vec![30.0, 60.0, 120.0, 300.0] } else { c.config.push_backoff.clone() };
+        let mut delay = backoff[c.expired_approvals.min(backoff.len() - 1)];
+        if since.elapsed().as_secs_f64() >= QUIET_AFTER {
+            delay = QUIET_INTERVAL;
+        }
+        c.expired_approvals += 1;
+        delay *= jitter();
+        c.saw_login_failed = false;
+        let when = if delay < 90.0 { format!("{} 秒", delay.round() as i64) } else { format!("{} 分钟", (delay / 60.0).round() as i64) };
+        self.report(c, &format!("手机上的批准已超时，{when}后重新发起批准"));
+        self.respawn_after(c, delay);
+    }
+
+    fn handle_post_auth_failure(self: &Arc<Self>, c: &mut Core, detail: &str) {
+        if c.in_drop_episode && !c.config.drop_protection {
+            self.give_back_local_network(c);
+        }
+        if let DriverAction::Reauthenticate { delay } = c.driver.on_auth_outcome(AuthOutcome::Transient) {
+            self.report(c, detail);
+            self.respawn_after(c, delay.as_secs_f64());
+        } else if let DriverAction::Reauthenticate { delay } = c.driver.on_drop(false) {
+            self.respawn_after(c, delay.as_secs_f64());
+        } else {
+            self.finish_terminal(c, Terminal::AttemptsExhausted, detail);
+        }
+    }
+
+    fn remove_manual_flag(&self, c: &mut Core) {
+        let _ = std::fs::remove_file(c.manual_flag_path());
+        c.manual_flag_installed = false;
+    }
+
+    fn install_manual_flag(&self, c: &mut Core) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = c.support();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        if std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(c.manual_flag_path()).is_ok() {
+            c.manual_flag_installed = true;
+        } else {
+            network_guard::log("CLIOrchestrator: manual flag install failed");
+        }
+    }
+
+    fn finish_manual_stop(&self, c: &mut Core) {
+        // The split's own changes first: the forwarder, then the routes.
+        self.stop_split(c);
+        // Idempotent restore (a child stopped between retries never ran
+        // the script's manual path).
+        let restored = self.restore_tunnel_routes(c);
+        self.guard.release(Some(&self.holder), network_guard::reason::USER);
+        // Disconnected means the local network works: nothing dead in front
+        // of DNS or the default route (§81).
+        self.check_paths(c, "断开", false);
+        c.request_reroute(crate::reroute::CONNECTION);
+        c.last_pf = None;
+        c.pf_needs_load = false;
+        self.remove_manual_flag(c);
+        let detail = if restored && !self.guard.is_holding() {
+            ""
+        } else {
+            "本地网络恢复未确认，可点「恢复网络」"
+        };
+        self.finish_terminal(c, Terminal::StoppedManual, detail);
+        for _ in 0..std::mem::take(&mut c.pending_stop_notices) {
+            (self.hooks.stopped)();
+        }
+    }
+}
+fn jitter() -> f64 {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    0.8 + (n % 1_000_000) as f64 / 1_000_000.0 * 0.4
+}

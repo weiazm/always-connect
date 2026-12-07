@@ -2,6 +2,7 @@
 //! openconnect runs in --script-tun mode through the gate program, keeps the
 //! vpnc-script path on its command line, and finds a running controller.
 use super::*;
+use std::sync::mpsc::Receiver;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;

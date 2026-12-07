@@ -211,6 +211,14 @@ struct ListRulesTest {
         let surge = link("VPS = socks5, 203.0.113.7, 443, bob, secret, udp-relay=true")
         check("Surge / Clash comma form with a name", surge?.name == "VPS" && surge?.host == "203.0.113.7" && surge?.port == 443
               && surge?.username == "bob" && surge?.password == "secret")
+        check("proxy link keeps Swift character boundaries and Foundation whitespace",
+              link("\u{200B}socks5://u:\u{0301}p@h:+80\u{0085}")?.username == "u:\u{0301}p"
+              && link("socks5,h,1,u,p,\u{0301}rest")?.password == "p,\u{0301}rest"
+              && ProxyLink.parse("socks5://h:1#\u{0301}name").problem == "端口是 1–65535 之间的数字")
+        check("proxy link preserves invalid escape, NUL, and credential length handling",
+              link("socks5://u:%+1@h:1#%FF")?.password == nil && link("socks5://u:%+1@h:1#%FF")?.name == nil
+              && link("socks5://u:p\0q@h:1")?.password == "p\0q"
+              && ProxyLink.parse("socks5://\(String(repeating: "é", count: 128))@h:1").problem == "用户名和密码各最多 255 字节")
         check("bad lines say why", ProxyLink.parse("https://h:443").problem?.contains("HTTPS") == true
               && ProxyLink.parse("socks4://h:1").problem?.contains("SOCKS4") == true
               && ProxyLink.parse("1.2.3.4").problem?.contains("端口") == true
