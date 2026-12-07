@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Check source size, FFI references, Swift timers and test wiring (DESIGN §97.2)."""
+
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LINE_LIMIT = 1400
+LEGACY_LINE_LIMITS = {
+    "core/src/ffi.rs": 2365,
+    "core/src/split_proxy/hysteria.rs": 2240,
+    "core/src/config_share.rs": 2005,
+    "Sources/App/SettingsPages.swift": 1530,
+    "core/src/cisco.rs": 1530,
+    "Sources/Helper/HelperDaemon.swift": 1420,
+    "core/src/egress_control.rs": 1410,
+}
+HELPER_TIMER_LIMIT = 2
+LEGACY_FFI = {
+    "ac_engine_resolve",       # Only called by Rust unit tests.
+    "ac_hysteria_parse_uri",   # Replaced by ac_proxy_link_parse.
+    "ac_proxy_only_start",     # Replaced by ac_proxy_only_start_with_egress.
+    "ac_proxy_only_stop",      # Replaced by ac_proxy_only_stop_handover.
+}
+MANUAL_TESTS = {
+    "scripts/drop-test.sh", "scripts/own-drop-test.sh", "scripts/split-test.sh",
+    "scripts/accept-check.sh", "scripts/soak-check.sh",
+}
+FFI_EXPORT = re.compile(
+    r'(?P<attrs>(?:#\s*\[[^\[\]]*\]\s*)*)\bpub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(?P<name>\w+)\s*\('
+)
+SILGEN = re.compile(
+    r'@_silgen_name\s*\(\s*"(\w+)"\s*\)\s*(?:(?:private|fileprivate|internal|public|package)\s+)?func\s+\w+\s*\('
+)
+TEST_CFG = r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]'
+TEST_MODULE = re.compile(TEST_CFG + r'(?:\s*#\s*\[[^\[\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{')
+APP_TIMER = re.compile(r'\bTimer\s*\.\s*publish\s*\(')
+HELPER_TIMER = re.compile(r'\b(?:DispatchSource\s*\.\s*makeTimerSource|Timer\s*\.\s*(?:scheduledTimer|publish))\b')
+CODE_LITERAL = re.compile(
+    r'//[^\n]*|/\*|\b[bc]?r(?P<rust_hash>\#*)".*?"(?P=rust_hash)'
+    r'|(?P<swift_hash>\#+)(?:""".*?"""|"[^\n]*?")(?P=swift_hash)'
+    r'|""".*?"""|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'',
+    re.DOTALL,
+)
+BLOCK_MARKER = re.compile(r'/\*|\*/')
+IDENTIFIER_STRING = re.compile(r'"\w+"')
+SCRIPT = re.compile(r'scripts/[^/\s]+\.(?:sh|py|rb)')
+SHELL_TOKEN = re.compile(
+    r'''(?P<comment>\#[^\n]*)|(?P<separator>[\n;|&()]+)|[<>]+'''
+    r'''|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\[^\n]|[^\s;|&()<>"'\\])+'''
+)
+HEREDOC = re.compile(r'''(?<!<)<<(-?)\s*['"]?(\w+)''')
+TMP_PATH = re.compile(r'/tmp/(?:ac|alwaysconnect)-[^\s"\'`;|&()<>]*')
+
+
+def blank(text):
+    return re.sub(r'[^\n]', ' ', text)
+
+
+def code_only(text):
+    """Keep offsets and identifier literals such as the FFI ABI and symbol names."""
+    parts = []
+    offset = 0
+    while match := CODE_LITERAL.search(text, offset):
+        start, end = match.span()
+        parts.append(text[offset:start])
+        if match[0] == "/*":
+            depth = 1
+            for marker in BLOCK_MARKER.finditer(text, end):
+                depth += 1 if marker[0] == "/*" else -1
+                if depth == 0:
+                    break
+            end = marker.end() if depth == 0 else len(text)
+        literal = text[start:end]
+        parts.append(literal if IDENTIFIER_STRING.fullmatch(literal) else blank(literal))
+        offset = end
+    parts.append(text[offset:])
+    return "".join(parts)
+
+
+def argument_has_tolerance(code, start):
+    depth = 0
+    for token in re.finditer(r'[()\[\]{},]|\w+|\S', code[start:]):
+        if token[0] == ")" and depth == 0:
+            break
+        if depth == 0 and token[0] == "tolerance" and re.match(r'\s*:', code[start + token.end():]):
+            return True
+        if token[0] in {"(", "[", "{"}:
+            depth += 1
+        elif token[0] in {")", "]", "}"}:
+            depth -= 1
+    return False
+
+
+def helper_timers(sources):
+    for path, source in sources.items():
+        if path.startswith("Sources/Helper/"):
+            code = code_only(source)
+            for timer in HELPER_TIMER.finditer(code):
+                line = code.count("\n", 0, timer.start()) + 1
+                yield f"{path}:{line}"
+
+
+def check_sources(sources, harnesses, previous):
+    errors = []
+    exports = {}
+    imports = {match[1] for source in harnesses for match in SILGEN.finditer(code_only(source))}
+    for path, source in sources.items():
+        size = len(source.splitlines())
+        limit = LEGACY_LINE_LIMITS.get(path, LINE_LIMIT)
+        if previous is not None and path in LEGACY_LINE_LIMITS:
+            before = len(previous.get(path, "").splitlines())
+            limit = min(limit, max(LINE_LIMIT, before))
+        if size > limit:
+            errors.append(f"{path}: {size} lines exceed limit {limit}")
+
+        code = code_only(source)
+        if path.endswith(".rs"):
+            # Exclude inline #[cfg(test)] modules as well as tests.rs / *_tests.rs.
+            offset = 0
+            while module := TEST_MODULE.search(code, offset):
+                depth = 1
+                for brace in re.finditer(r'[{}]', code[module.end():]):
+                    depth += 1 if brace[0] == "{" else -1
+                    if depth == 0:
+                        break
+                offset = module.end() + brace.end() if depth == 0 else len(code)
+                code = code[:module.start()] + blank(code[module.start():offset]) + code[offset:]
+            for export in FFI_EXPORT.finditer(code):
+                if not re.search(TEST_CFG, export["attrs"]):
+                    exports[export["name"]] = (path, code.count("\n", 0, export.start("name")) + 1)
+            continue
+
+        imports.update(match[1] for match in SILGEN.finditer(code))
+        if path.startswith("Sources/App/"):
+            for timer in APP_TIMER.finditer(code):
+                if not argument_has_tolerance(code, timer.end()):
+                    line = code.count("\n", 0, timer.start()) + 1
+                    errors.append(f"{path}:{line}: Timer.publish requires an explicit tolerance:")
+
+    unused = exports.keys() - imports
+    for name in sorted(unused - LEGACY_FFI):
+        path, line = exports[name]
+        errors.append(f"{path}:{line}: FFI export {name} has no @_silgen_name declaration")
+
+    timers = list(helper_timers(sources))
+    limit = HELPER_TIMER_LIMIT
+    if previous is not None:
+        limit = min(limit, sum(1 for _ in helper_timers(previous)))
+    if len(timers) > limit:
+        errors.append(f"Sources/Helper: {len(timers)} timers exceed limit {limit} ({', '.join(timers)})")
+    return errors
+
+
+def run_steps(workflow):
+    """Read the workflow's run scalars, including literal and folded shell blocks."""
+    lines = workflow.splitlines()
+    steps_indent = step_indent = None
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        content = line.lstrip()
+        indent = len(line) - len(content)
+        if not content or content.startswith("#"):
+            continue
+        if re.fullmatch(r'steps:\s*(?:#.*)?', content):
+            steps_indent, step_indent = indent, None
+            continue
+        if steps_indent is None:
+            continue
+        if indent <= steps_indent and not content.startswith("- "):
+            steps_indent = None
+            continue
+        if step_indent is None and content.startswith("- "):
+            step_indent = indent
+        if indent == step_indent and content.startswith("- "):
+            content = content[2:]
+        elif step_indent is None or indent != step_indent + 2:
+            continue
+        if not content.startswith("run:"):
+            continue
+        value = content.removeprefix("run:").strip()
+        key_indent = step_indent + 2
+        if not value.startswith(("|", ">")):
+            if value.startswith("'") and value.endswith("'"):
+                value = value[1:-1].replace("''", "'")
+            elif value.startswith('"') and value.endswith('"'):
+                value = value[1:-1].replace(r'\"', '"')
+            yield value
+            continue
+        block = []
+        while index < len(lines):
+            body = lines[index]
+            if body.strip() and len(body) - len(body.lstrip()) <= key_indent:
+                break
+            block.append(body)
+            index += 1
+        yield ("\n" if value.startswith("|") else " ").join(block)
+
+
+def shell_commands(shell):
+    """Yield shell words by command segment, preserving quotes on each word."""
+    words = []
+    start = 0
+    for token in SHELL_TOKEN.finditer(shell):
+        if not words:
+            start = token.start()
+        if token.lastgroup == "separator":
+            if words:
+                yield start, words
+                words = []
+        elif token.lastgroup != "comment":
+            words.append(token[0])
+    if words:
+        yield start, words
+
+
+def script_calls(shell):
+    # Quoted heredoc bodies are input data, not shell commands of the run step.
+    lines = []
+    delimiter = None
+    for line in shell.splitlines():
+        if delimiter:
+            if line.strip() == delimiter:
+                delimiter = None
+            continue
+        lines.append(line)
+        if match := HEREDOC.search(line):
+            delimiter = match[2]
+    for _, words in shell_commands("\n".join(lines).replace("\\\n", "")):
+        interpreter = None
+        for word in words:
+            word = word.strip('"\'')
+            if word in {"if", "then", "elif", "else", "do", "!", "{", "sudo", "env", "exec", "command"}:
+                continue
+            if (interpreter in {"bash", "sh", "ruby"} and word in {"-n", "--noexec"}
+                    or interpreter in {"python", "python3"} and word == "-m"):
+                break
+            if re.match(r'\w+=', word) or word.startswith("-"):
+                continue
+            if interpreter is None and Path(word).name in {"bash", "sh", "ruby", "python", "python3"}:
+                interpreter = Path(word).name
+                continue
+            for prefix in ("./", "$REPO/", "${REPO}/", "$PWD/", "${PWD}/"):
+                if word.startswith(prefix):
+                    word = word[len(prefix):]
+                    break
+            if SCRIPT.fullmatch(word):
+                yield word
+            break
+
+
+def local_checks(shell):
+    scheduled = set()
+    for match in re.finditer(r'(?m)^(?:PARALLEL|SERIAL)="([^"]*)"', shell):
+        scheduled.update(match[1].split())
+    for function in re.finditer(r'(?m)^check_([\w-]+)\(\)\s*\{([^\n]*?)(?:;\s*}\s*$|\n([\s\S]*?)^})', shell):
+        if function[1] in scheduled:
+            yield function[2] + "\n" + (function[3] or "")
+
+
+def check_test_wiring(root, local):
+    features = tomllib.loads((root / "docs/features.toml").read_text(encoding="utf-8"))
+    scripts = {
+        path for feature in features.get("feature", []) for path in feature.get("tests", [])
+        if SCRIPT.fullmatch(path) and path not in MANUAL_TESTS
+    }
+    workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    called = {script for block in (*run_steps(workflow), *local_checks(local)) for script in script_calls(block)}
+    return [f"docs/features.toml: {script} is not called by CI or local-checks.sh" for script in sorted(scripts - called)]
+
+
+def check_tmp_files(root):
+    files = sorted((root / "scripts").glob("*-test.sh"))
+    files.extend(root / "scripts" / name for name in ("local-checks.sh", "build-local.sh"))
+    for path in files:
+        source = path.read_text(encoding="utf-8")
+        for offset, words in shell_commands(source.replace("\\\n", "  ")):
+            command = next((word for word in words if word not in {"if", "then", "elif", "!", "{"}), "")
+            for index, word in enumerate(words):
+                if not (match := TMP_PATH.search(word)):
+                    continue
+                redirected = index > 0 and ">" in words[index - 1]
+                if not redirected and command in {"[", "[[", "test", "cat", "ls", "grep", "readlink", "stat"}:
+                    continue
+                if not redirected and command in {"mktemp", "/usr/bin/mktemp"} and match[0].endswith("XXXXXX"):
+                    continue
+                line = source.count("\n", 0, offset) + 1
+                yield f"{path.relative_to(root)}:{line}: fixed temporary path {match[0]}; use mktemp"
+
+
+def read_sources(root):
+    sources = {}
+    for directory, extension in (("core/src", "rs"), ("Sources", "swift")):
+        for path in sorted((root / directory).rglob(f"*.{extension}")):
+            if extension == "rs" and (path.name == "tests.rs" or path.name.endswith("_tests.rs")):
+                continue
+            sources[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8")
+    return sources
+
+
+def read_baseline(root, ref):
+    # Git is already required by CI. The static scan and fixture tests can run without it.
+    archive = subprocess.run(
+        ["git", "archive", ref, "--", "Sources/Helper", *LEGACY_LINE_LIMITS],
+        cwd=root, check=True, capture_output=True,
+    )
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as snapshot:
+        return {
+            member.name: snapshot.extractfile(member).read().decode("utf-8")
+            for member in snapshot if member.isfile() and member.name.endswith((".rs", ".swift"))
+        }
+
+
+def check(root, previous=None):
+    sources = read_sources(root)
+    harnesses = [path.read_text(encoding="utf-8") for path in sorted((root / "core/scripts").rglob("*.swift"))]
+    local = (root / "scripts/local-checks.sh").read_text(encoding="utf-8")
+    return check_sources(sources, harnesses, previous) + check_test_wiring(root, local) + list(check_tmp_files(root))
+
+
+def main():
+    try:
+        ref = os.environ.get("ARCH_GUARD_BASE")
+        errors = check(ROOT, read_baseline(ROOT, ref) if ref else None)
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        print(f"arch guard: {error}", file=sys.stderr)
+        return 1
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    print("arch guard: source size, FFI, timers and test wiring passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
