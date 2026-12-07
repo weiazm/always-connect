@@ -42,7 +42,7 @@ module VMFaults
   TUN_CRASH_WINDOW = 25
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
-  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp].freeze
+  PHYSICAL_FAULTS = %w[link-down no-address no-route blackhole slow dns-servers search-domain router-arp observability-gateway].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address, 'no-route' => :no_route,
     'blackhole' => :blackhole, 'slow' => :slow,
@@ -50,7 +50,8 @@ module VMFaults
     'clock-jump' => :clock_jump, 'disk-fill' => :disk_fill, 'lo0-skip' => :lo0_skip,
     'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
     'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve,
-    'router-arp' => :router_arp, 'observability-swap' => :observability_swap
+    'router-arp' => :router_arp, 'observability-swap' => :observability_swap,
+    'observability-gateway' => :observability_gateway
   }.freeze
 
   class Error < StandardError
@@ -862,6 +863,23 @@ module VMFaults
       @observe = lambda do
         verify(default_route == [@interface, peer], 'The guest did not select the unused router')
         { router_replaced: true }
+      end
+    end
+
+    def observability_gateway
+      address = '192.0.2.29'
+      rows = read('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map { |line| line.split.first }
+      verify(!rows.include?(address), 'The document gateway already has an exact route')
+      undo = -> { execute('undo:remove-gateway-reject', ROUTE, '-n', 'delete', '-host', address) }
+      change('reject-fixture-gateway', undo, ROUTE, '-n', 'add', '-host', address,
+             '-interface', '127.0.0.1', '-reject')
+      @observe = lambda do
+        verify(read(ROUTE, '-n', 'get', address).match?(/\bREJECT\b/), 'No installed reject route to the fixture gateway')
+        { fixture_gateway_rejected: true }
+      end
+      @checks << lambda do
+        verify(!read(ROUTE, '-n', 'get', address).match?(/\bREJECT\b/), 'The fixture gateway is still rejected')
+        { fixture_gateway_restored: true }
       end
     end
 

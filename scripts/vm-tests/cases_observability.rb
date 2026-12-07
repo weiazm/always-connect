@@ -27,11 +27,14 @@ def obs_guarded_login(scratch, protected_login: true)
       command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
       if protected_login
         protection_hold
+        result = yield
       else
         cli('drop-protection', 'off')
-        cli('connect')
+        VMFaults.with_fault('observability-gateway', seconds: 65) do
+          cli('connect')
+          result = yield
+        end
       end
-      result = yield
     ensure
       cli('disconnect')
       cli('wait', '--until', 'direct', '--timeout', '15')
@@ -94,7 +97,17 @@ def case_obs_02(scratch)
 end
 
 def case_obs_03(scratch)
-  previous = obs_incidents.map { |row| row['id'] }
+  original = obs_incidents
+  previous = original.map { |row| row['id'] }
+  last_update = original.select { |row| %w[update-before update-after].include?(row['reason']) }
+                        .map { |row| row['at'] }.max
+  # Candidate enrollment can also replace a service. Let the per-reason
+  # capture window expire before testing a separate replacement.
+  if last_update
+    delay = last_update + 302 - Time.now.to_i
+    sleep delay if delay.positive?
+  end
+  reasons = []
   receipt = vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
     VMFaults.with_fault('observability-swap', seconds: 48) do
       wait_until(15, 'The old and new service did not both capture their network state') do
@@ -107,6 +120,10 @@ def case_obs_03(scratch)
     finish.call
   end
   { before_and_after: true, forced_process_logged: true, run_exit: receipt.fetch(:exit) }
+rescue VMFaults::Error
+  raise
+rescue RuntimeError => error
+  raise VMFaults::Error.new('fail', safe_error(error.message), capture_reasons: reasons)
 end
 
 def case_obs_04(scratch)
@@ -132,9 +149,12 @@ def case_obs_04(scratch)
 end
 
 def case_obs_06(scratch)
+  observed_events = []
   obs_guarded_login(scratch, protected_login: false) do
     wait_until(40, 'The gateway failure was not recorded') do
-      obs_section(obs_export(scratch, 'login.txt'), 'events').include?('gateway-unreachable')
+      events = obs_section(obs_export(scratch, 'login.txt'), 'events')
+      observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+)\b/).flatten.uniq
+      observed_events.include?('gateway-unreachable')
     end
     { login_failure: true }
   end
@@ -163,4 +183,8 @@ def case_obs_06(scratch)
   check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) &&
         [PROXY_HOST, 'vm-fixture', 'VPN-A'].none? { |secret| events.include?(secret) }, 'The diagnostic history includes private fields')
   { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true }
+rescue VMFaults::Error
+  raise
+rescue RuntimeError => error
+  raise VMFaults::Error.new('fail', safe_error(error.message), observed_events: observed_events)
 end
