@@ -18,11 +18,7 @@ enum Observability {
     }
 
     static func start(at directory: URL) {
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            ac_event_history_init(directory.path)
-        } catch {}
+        ac_event_history_init(directory.path)
     }
 
     static func record(_ event: Event, _ detail: Detail = .none) {

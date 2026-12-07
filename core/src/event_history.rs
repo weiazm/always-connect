@@ -5,9 +5,10 @@
 use crate::network_snapshot::store::Store;
 use std::ffi::{c_char, CStr, CString};
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE: &CStr = c"events.jsonl";
@@ -127,15 +128,17 @@ pub(crate) struct Entry {
 
 struct Writer {
     dir: PathBuf,
-    tx: mpsc::SyncSender<Message>,
+    queue: Mutex<Queue>,
+    idle: Condvar,
 }
 
-enum Message {
-    Event(Entry),
-    Flush(mpsc::SyncSender<()>),
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Entry>,
+    running: bool,
 }
 
-static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
+static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
 static ATTEMPT: AtomicU32 = AtomicU32::new(0);
 static RELAY_FAILURES: AtomicU32 = AtomicU32::new(0);
 
@@ -152,28 +155,51 @@ pub(crate) fn suffix() -> String {
     attempt().map_or_else(String::new, |id| format!(" attempt={id:08x}"))
 }
 
-fn start(dir: PathBuf) -> Option<Writer> {
-    let (tx, rx) = mpsc::sync_channel::<Message>(128);
-    let target = dir.clone();
-    std::thread::Builder::new().name("ac-event-history".into()).stack_size(128 * 1024).spawn(move || {
-        while let Ok(first) = rx.recv() {
-            let mut events = Vec::new();
-            let mut flushes = Vec::new();
-            for message in std::iter::once(first).chain(rx.try_iter().take(127)) {
-                match message {
-                    Message::Event(row) => events.push(row),
-                    Message::Flush(done) => flushes.push(done),
-                }
-            }
-            if !events.is_empty() { let _ = write(&target, events, now()); }
-            for flushed in flushes { let _ = flushed.send(()); }
+impl Writer {
+    fn new(dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self { dir, queue: Mutex::new(Queue::default()), idle: Condvar::new() })
+    }
+
+    fn enqueue(self: &Arc<Self>, entry: Entry) {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.pending.len() < 128 {
+            queue.pending.push(entry);
         }
-    }).ok()?;
-    Some(Writer { dir, tx })
+        if queue.running { return; }
+        let writer = Arc::clone(self);
+        queue.running = std::thread::Builder::new().name("ac-event-history".into())
+            .stack_size(128 * 1024).spawn(move || writer.drain()).is_ok();
+    }
+
+    fn drain(&self) {
+        loop {
+            let pending = {
+                let mut queue = self.queue.lock().unwrap();
+                if queue.pending.is_empty() {
+                    queue.running = false;
+                    self.idle.notify_all();
+                    return;
+                }
+                std::mem::take(&mut queue.pending)
+            };
+            let _ = write(&self.dir, pending, now());
+        }
+    }
+
+    fn flush(&self) {
+        let queue = self.queue.lock().unwrap();
+        let _ = self.idle.wait_timeout_while(queue, std::time::Duration::from_millis(350), |queue| queue.running);
+    }
 }
 
 fn write(dir: &Path, entries: impl IntoIterator<Item = Entry>, now: u64) -> io::Result<()> {
-    let store = Store::open_history(dir)?;
+    let store = match Store::open_history(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            Store::open_history(dir)?
+        }
+        result => result?,
+    };
     store.lock()?;
     let mut history = decode(&store.read(FILE, MAX_BYTES).unwrap_or_default(), now);
     for entry in entries {
@@ -211,20 +237,14 @@ fn decode(bytes: &[u8], now: u64) -> Vec<Entry> {
 }
 
 pub(crate) fn record(code: Code, detail: Option<Detail>, index: Option<u16>) {
-    let Some(Some(writer)) = WRITER.get() else { return };
-    let _ = writer.tx.try_send(Message::Event(Entry { at: now(), code, detail, index, attempt: attempt(), count: 1 }));
-}
-
-fn flush(writer: &Writer) {
-    let (done, reply) = mpsc::sync_channel(1);
-    if writer.tx.try_send(Message::Flush(done)).is_ok() {
-        let _ = reply.recv_timeout(std::time::Duration::from_millis(350));
+    if let Some(writer) = WRITER.get() {
+        writer.enqueue(Entry { at: now(), code, detail, index, attempt: attempt(), count: 1 });
     }
 }
 
 pub(crate) fn list() -> Vec<Entry> {
-    let Some(Some(writer)) = WRITER.get() else { return Vec::new() };
-    flush(writer);
+    let Some(writer) = WRITER.get() else { return Vec::new() };
+    writer.flush();
     Store::open_history(&writer.dir).and_then(|store| store.read(FILE, MAX_BYTES))
         .map_or_else(|_| Vec::new(), |bytes| decode(&bytes, now()))
 }
@@ -257,7 +277,7 @@ pub(crate) fn format_entry(entry: &Entry) -> String {
 pub unsafe extern "C" fn ac_event_history_init(path: *const c_char) {
     if path.is_null() { return; }
     let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else { return };
-    let _ = WRITER.get_or_init(|| start(path.into()));
+    let _ = WRITER.get_or_init(|| Writer::new(path.into()));
 }
 
 #[no_mangle]
@@ -307,12 +327,26 @@ pub extern "C" fn ac_event_history_list() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn ac_event_history_flush() {
-    if let Some(Some(writer)) = WRITER.get() { flush(writer); }
+    if let Some(writer) = WRITER.get() { writer.flush(); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pending_events_start_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("support");
+        let writer = Writer::new(path.clone());
+        assert!(!path.exists() && !writer.queue.lock().unwrap().running);
+        writer.enqueue(Entry { at: now(), code: Code::LoginStart, attempt: None, detail: None, index: None, count: 1 });
+        writer.flush();
+        let store = Store::open_history(&path).unwrap();
+        assert_eq!(decode(&store.read(FILE, MAX_BYTES).unwrap(), now()).len(), 1);
+        let queue = writer.queue.lock().unwrap();
+        assert!(!queue.running && queue.pending.capacity() == 0);
+    }
 
     #[test]
     fn merges_counts_and_survives_reopening_the_store() {
