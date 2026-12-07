@@ -326,14 +326,14 @@ mac_proof = "I22"
 [[feature]]
 id = "uninstall"
 title = "干净卸载"
-design = ["31", "37"]
+design = ["31", "37", "96.4"]
 settings = "通用页卸载入口及保留选项"
 panel = "none: 卸载入口在通用页"
 panel_status = "none: 面板不显示卸载状态"
 checkup = "none: 卸载会退出 App，卸载前的体检不代表清理结果"
 diagnostics_bundle = "none: 卸载不生成诊断包"
 share = "none: 卸载保留选项在当次操作中选择"
-uninstall = "scripts/uninstall.sh"
+uninstall = "scripts/uninstall.sh；缺少网络恢复脚本时释放本项目旧版代理防火墙引用"
 cli = "none: 维护者已选定卸载只走界面或独立卸载脚本（§89）"
 tests = ["scripts/uninstall-test.sh", "scripts/quit-test.sh"]
 mac_proof = "I17"

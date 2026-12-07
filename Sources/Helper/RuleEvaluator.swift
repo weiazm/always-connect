@@ -2,12 +2,10 @@ import Foundation
 
 /// Rule tester evaluation inside the Helper (DESIGN.md §十八).
 ///
-/// The App cannot evaluate rules itself: the App target does not link
-/// the Rust staticlib (only the Helper does). So the App sends
-/// its rules as JSON with the request, and the Helper builds a throwaway
-/// engine, feeds the rules in, and answers with direction + reason
-/// code from ac_engine_resolve_detail. The engine lives only for this
-/// call; it never touches the live session.
+/// The existing XPC rule evaluation request sends rules as JSON. The
+/// Helper loads them into a temporary Rust engine and returns the
+/// direction and reason from ac_engine_resolve_detail. The evaluator
+/// uses only the rules in the request.
 enum RuleEvaluator {
     /// Returns (direction, reason): direction 0 = VPN, 1 = direct,
     /// -1 = bad input (undecodable rules or bad mode).
