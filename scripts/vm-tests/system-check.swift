@@ -5,6 +5,7 @@ import Foundation
 
 @objc private protocol AlwaysConnectHelperProtocol {
     func getStatus(withReply reply: @escaping (Int, String) -> Void)
+    func readObservability(_ action: String, args: String, withReply reply: @escaping (String) -> Void)
 }
 
 @main
@@ -54,13 +55,17 @@ struct SystemCheck {
             menuButton()
             return
         }
-        guard args[1] == "verify-helper-rejection" else { exit(2) }
+        guard ["verify-helper-rejection", "verify-observability-rejection"].contains(args[1]) else { exit(2) }
         let link = NSXPCConnection(machServiceName: "com.alwaysconnect.app.helper", options: .privileged)
         link.remoteObjectInterface = NSXPCInterface(with: AlwaysConnectHelperProtocol.self)
         link.resume()
         let peer = link.remoteObjectProxyWithErrorHandler { _ in exit(0) } as? AlwaysConnectHelperProtocol
         guard let peer else { exit(2) }
-        peer.getStatus { _, _ in exit(1) }
+        if args[1] == "verify-observability-rejection" {
+            peer.readObservability("logs", args: "{}") { _ in exit(1) }
+        } else {
+            peer.getStatus { _, _ in exit(1) }
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + 8) { exit(2) }
         withExtendedLifetime(link) { dispatchMain() }
     }

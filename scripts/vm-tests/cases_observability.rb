@@ -1,0 +1,164 @@
+# Guest-only checks. Route and service faults run through the private worker.
+OBS_LOGIN_GATEWAY = '192.0.2.29'.freeze
+
+def obs_incidents
+  cli_json('diag', 'incidents', '--last', '20', '--redact').fetch('result').fetch('incidents')
+end
+
+def obs_export(scratch, name)
+  path = File.join(scratch, name)
+  cli('diag', 'export', path)
+  File.read(path)
+end
+
+def obs_section(report, title)
+  report.split("\n[#{title}] ", 2).last.to_s.split("\n[", 2).first.to_s
+end
+
+def obs_guarded_login(scratch, protected_login: true)
+  result = nil
+  receipt = vm_fault_run(scratch, seconds: 150, offline: 60) do |finish|
+    begin
+      cli('config', 'set', 'general.auto_connect_on_launch', 'off')
+      cli('config', 'set', 'local.on_demand_enabled', 'off')
+      cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: OBS_LOGIN_GATEWAY }]))
+      cli('mode', 'set', 'own')
+      cli('server', 'select', 'VPN-A')
+      command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
+      if protected_login
+        protection_hold
+      else
+        cli('drop-protection', 'off')
+        cli('connect')
+      end
+      result = yield
+    ensure
+      cli('disconnect')
+      cli('wait', '--until', 'direct', '--timeout', '15')
+    end
+    finish.call
+  end
+  result.merge(run_exit: receipt.fetch(:exit))
+end
+
+def obs_proxy_failure(scratch)
+  smoke_with_only_proxy(scratch) do |address, fixture|
+    control = File.join(scratch, 'proxy-down')
+    smoke_proxy_request(scratch, '--resolve', "#{PROXY_HOST}:443:#{address}")
+    File.write(control, "offline\n")
+    begin
+      smoke_verify_socks_outage(fixture.fetch('proxy'))
+      _, _, request = proxy_curl(scratch, '--resolve', "#{PROXY_HOST}:443:#{address}", '--max-time', '3')
+      check(!request.success?, 'The proxy request unexpectedly succeeded during the outage')
+      yield
+    ensure
+      File.unlink(control) if File.exist?(control)
+      cli('split', 'proxy', 'off')
+    end
+  end
+end
+
+def case_obs_01(scratch)
+  previous = obs_incidents.map { |row| row['id'] }
+  incident = nil
+  receipt = vm_fault_run(scratch, seconds: 120, offline: 55) do |finish|
+    VMFaults.with_fault('router-arp', seconds: 40) do
+      incident = wait_until(30, 'No automatic router ARP snapshot within 30 seconds') do
+        Open3.capture3('/sbin/ping', '-c', '1', '-W', '350', '203.0.113.31')
+        obs_incidents.find { |row| row['reason'] == 'router-arp-failure' && !previous.include?(row['id']) }
+      end
+      log = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines')
+      check(log.any? { |line| line.include?('[net] router-arp-failure') }, 'No kernel ARP failure in the service log')
+    end
+    wait_until(18, 'The restored router did not pass the checkup') do
+      online? && cli_json('checkup').dig('result', 'items').any? { |row| row['id'] == 'router.reachable' && row['passed'] }
+    end
+    finish.call
+  end
+  section = obs_section(obs_export(scratch, 'arp-diagnostics.txt'), 'network.incidents')
+  check(section.include?('router-arp-failure') && !section.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/),
+        'The report missed the router event or included a network address')
+  { snapshot: incident.fetch('id'), router_restored: true, run_exit: receipt.fetch(:exit) }
+end
+
+def case_obs_02(scratch)
+  obs_guarded_login(scratch) do
+    snapshot = cli_json('diag', 'snapshot').fetch('result').fetch('text')
+    check(snapshot.match?(/^pf .*kind=login rules=[1-9]/), 'The snapshot did not verify the installed login rules')
+    check(snapshot.match?(/^pf-holder=\S+ gateways=\d+ port=443$/), 'Login gateway count or port is missing')
+    check(snapshot.include?("path role=vpn-gateway address=#{OBS_LOGIN_GATEWAY} "), 'The configured gateway path is missing')
+    { login_rules: true, gateway_path: true }
+  end
+end
+
+def case_obs_03(scratch)
+  previous = obs_incidents.map { |row| row['id'] }
+  receipt = vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
+    VMFaults.with_fault('observability-swap', seconds: 48) do
+      wait_until(15, 'The old and new service did not both capture their network state') do
+        reasons = obs_incidents.reject { |row| previous.include?(row['id']) }.map { |row| row['reason'] }
+        %w[update-before update-after].all? { |reason| reasons.include?(reason) }
+      end
+      log = cli_json('logs', '--source', 'helper', '--since', '3m').dig('result', 'lines')
+      check(log.any? { |line| line.match?(/\[service\] retired name=\S+ signal=SIGKILL/) }, 'No forced leftover process in the service log')
+    end
+    finish.call
+  end
+  { before_and_after: true, forced_process_logged: true, run_exit: receipt.fetch(:exit) }
+end
+
+def case_obs_04(scratch)
+  previous = obs_incidents.map { |row| row['id'] }
+  receipt = vm_fault_run(scratch, seconds: 500, offline: 65) do |finish|
+    obs_proxy_failure(scratch) do
+      began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      until Process.clock_gettime(Process::CLOCK_MONOTONIC) - began > 360
+        stdout, _, status = Open3.capture3(CLI, '--json', 'diag', 'snapshot', '--redact')
+        result = JSON.parse(stdout)
+        check(status.success? || result.dig('error', 'message').to_s.include?('限频'), 'Unexpected snapshot refusal')
+        sleep 12
+      end
+    end
+    finish.call
+  end
+  incidents = obs_incidents
+  fresh = incidents.reject { |row| previous.include?(row['id']) || row['reason'] != 'manual' }
+  check(fresh.length.between?(1, 2), 'A repeated trigger escaped the five-minute limit')
+  sizes = VMFaults.inspect_guest('incident-disk')
+  check(sizes.fetch('files') <= 20 && sizes.fetch('largest_bytes') <= 32 * 1024, 'Incident retention exceeded its bound')
+  { consecutive_seconds: 360, manual_snapshots: fresh.length, retention: sizes, run_exit: receipt.fetch(:exit) }
+end
+
+def case_obs_06(scratch)
+  obs_guarded_login(scratch, protected_login: false) do
+    wait_until(40, 'The gateway failure was not recorded') do
+      obs_section(obs_export(scratch, 'login.txt'), 'events').include?('gateway-unreachable')
+    end
+    { login_failure: true }
+  end
+  vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
+    obs_proxy_failure(scratch) do
+      wait_until(20, 'The proxy outage was not recorded') do
+        obs_section(obs_export(scratch, 'proxy.txt'), 'events').include?('proxy-unreachable')
+      end
+    end
+    finish.call
+  end
+  vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
+    VMFaults.with_fault('observability-swap', seconds: 48) do
+      wait_until(15, 'The service restart was not recorded') do
+        obs_section(obs_export(scratch, 'replaced.txt'), 'events').include?('service-replaced')
+      end
+    end
+    finish.call
+  end
+  quit_app
+  command('/usr/bin/open', '-g', APP)
+  wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
+  events = obs_section(obs_export(scratch, 'after-restart.txt'), 'events')
+  check(%w[gateway-unreachable proxy-unreachable service-replaced].all? { |event| events.include?(event) },
+        'At least one earlier failure was lost across restart')
+  check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) &&
+        [PROXY_HOST, 'vm-fixture', 'VPN-A'].none? { |secret| events.include?(secret) }, 'The diagnostic history includes private fields')
+  { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true }
+end

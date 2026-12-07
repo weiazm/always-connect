@@ -1756,6 +1756,25 @@ def provision_fault_worker(guest):
                private_policy, "/private/etc/sudoers.d/alwaysconnect-vm-faults")
 
 
+def case_obs_05(guest, _directory):
+    result = json.loads(guest.call(guest.cli, "--json", "logs", "--source", "helper",
+                                  "--redact", capture_output=True, timeout=9).stdout)
+    if not result.get("ok") or result.get("result", {}).get("source") != "helper":
+        raise RuntimeError("The signed login user could not read the service log")
+    guest.call(f"{guest.inputs}/system-check", "verify-observability-rejection", timeout=12)
+    app = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
+    answer = subprocess.run(guest.root_args("/usr/bin/sudo", "-u", "nobody", "--", app,
+                                             "ctl", "--json", "logs", "--source", "helper"),
+                            input=password() + "\n", capture_output=True, text=True, timeout=12)
+    if answer.returncode not in (3, 4):
+        raise RuntimeError("Another local UID was able to read or did not hit the application authorization")
+    verdict = json.loads(answer.stdout).get("error", {}).get("code")
+    if verdict not in ("unavailable", "rejected"):
+        raise RuntimeError("Another local UID did not receive an authorization refusal")
+    return {"same_user_no_admin": True, "unsigned_xpc_rejected": True,
+            "other_uid_result": verdict}
+
+
 def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()
@@ -1790,7 +1809,9 @@ def run_case(guest, output, case_id, dns_control=None):
         path = case_dir / "host-observed.json"
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": evidence_paths(path.name)}
-    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12") else None
+    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") else None
+    if case_id in ("OBS-02", "OBS-06"):
+        lifecycle_cases._seed_hold_account(guest)
     with ExitStack() as cleanup:
         if case_id == "TUN-09":
             cleanup.enter_context(legacy_proxy_route(guest))
