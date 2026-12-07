@@ -36,6 +36,7 @@ end
 
 def obs_guarded_login(scratch, protected_login: true)
   result = nil
+  reopened_for_cleanup = false
   receipt = vm_fault_run(scratch, seconds: 150, offline: 60) do |finish|
     begin
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
@@ -56,11 +57,22 @@ def obs_guarded_login(scratch, protected_login: true)
       end
     ensure
       cli('disconnect')
-      cli('wait', '--until', 'direct', '--timeout', '25')
+      begin
+        cli('wait', '--until', 'direct', '--timeout', '15')
+      rescue GuestCommandFailed => error
+        raise unless !protected_login && error.command_exit_code == 5
+
+        cli('app', 'quit')
+        wait_for_app_quit
+        command('/usr/bin/open', '-g', APP)
+        wait_until(22, 'The guest App did not reopen for login cleanup') { Open3.capture3(CLI, 'version').last.success? }
+        cli('wait', '--until', 'direct', '--timeout', '15')
+        reopened_for_cleanup = true
+      end
     end
     finish.call
   end
-  result.merge(run_exit: receipt.fetch(:exit))
+  result.merge(run_exit: receipt.fetch(:exit), reopened_for_cleanup: reopened_for_cleanup)
 end
 
 def obs_proxy_failure(scratch)
@@ -177,7 +189,7 @@ def case_obs_06(scratch)
       events = obs_section(obs_export(scratch, 'login.txt'), 'events')
       observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+(?: (?:role|errno)=[a-zA-Z-]+)?)\b/).flatten.uniq
       observed_login = obs_login_progress
-      observed_events.any? { |event| event.start_with?('gateway-unreachable') }
+      observed_events.any? { |event| event.start_with?('gateway-unreachable', 'login-transport-failed') }
     end
     { login_failure: true }
   end
@@ -206,7 +218,8 @@ def case_obs_06(scratch)
   command('/usr/bin/open', '-g', APP)
   wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
   events = obs_section(obs_export(scratch, 'after-restart.txt'), 'events')
-  check(%w[gateway-unreachable proxy-unreachable service-replaced].all? { |event| events.include?(event) },
+  check((events.include?('gateway-unreachable') || events.include?('login-transport-failed')) &&
+        %w[proxy-unreachable service-replaced].all? { |event| events.include?(event) },
         'At least one earlier failure was lost across restart')
   check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) &&
         [PROXY_HOST, 'vm-fixture', 'VPN-A'].none? { |secret| events.include?(secret) }, 'The diagnostic history includes private fields')

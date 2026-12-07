@@ -58,6 +58,7 @@ pub(crate) enum Code {
     SplitProxyDisabled,
     RestoreStarted,
     LoginPreparationFailed,
+    LoginTransportFailed,
 }
 
 const APP_CODES: &[(u32, Code)] = &[
