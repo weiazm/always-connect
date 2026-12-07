@@ -13,7 +13,6 @@ struct WizardView: View {
     var onDone: () -> Void
     @ObservedObject private var helper = HelperClient.shared
     @State private var step = 0
-    @State private var mode = ProfileStore.loadProfile().defaultMode
     @State private var installMessage: String?
     @State private var installOK = HelperInstaller.status == .enabled
     @State private var credentialsOK = false
@@ -98,7 +97,7 @@ struct WizardView: View {
         // A service installed from the terminal (dev install) tells
         // nobody: ask it every 2 s while this step waits, so the step
         // turns green by itself instead of looking stuck.
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+        .onReceive(Timer.publish(every: 2, tolerance: 0.4, on: .main, in: .common).autoconnect()) { _ in
             if step == 1, !installOK, !helper.helperAvailable {
                 HelperClient.shared.refreshStatus()
             }

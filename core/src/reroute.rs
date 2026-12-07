@@ -161,6 +161,23 @@ struct State {
 
 struct Pending { first: Instant, last: Instant, reasons: BTreeSet<&'static str>, protection: bool }
 
+impl Pending {
+    fn due(&self) -> Instant {
+        (self.last + SETTLE).min(self.first + AT_MOST)
+    }
+}
+
+impl State {
+    fn queue(&mut self, now: Instant, reason: &'static str) {
+        let pending = self.pending.get_or_insert_with(|| Pending {
+            first: now, last: now, reasons: BTreeSet::new(), protection: false,
+        });
+        pending.last = now;
+        pending.reasons.insert(reason);
+        pending.protection |= reason == PROTECTION;
+    }
+}
+
 fn state() -> &'static Mutex<State> {
     static STATE: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
     STATE.get_or_init(Mutex::default)
@@ -214,11 +231,7 @@ pub fn note_relay_cut(n: usize) {
 pub(crate) fn request(reason: &'static str) {
     let mut s = state().lock().unwrap();
     if s.uid.is_none() { return; }
-    let now = Instant::now();
-    let pending = s.pending.get_or_insert_with(|| Pending { first: now, last: now, reasons: BTreeSet::new(), protection: false });
-    pending.last = now;
-    pending.reasons.insert(reason);
-    pending.protection |= reason == PROTECTION;
+    s.queue(Instant::now(), reason);
     if s.running { return; }
     s.running = true;
     drop(s);
@@ -232,7 +245,7 @@ fn worker() {
         let job = {
             let mut s = state().lock().unwrap();
             let Some(p) = s.pending.as_ref() else { s.running = false; return };
-            let due = (p.last + SETTLE).min(p.first + AT_MOST);
+            let due = p.due();
             let now = Instant::now();
             if due > now {
                 drop(s);
@@ -244,7 +257,6 @@ fn worker() {
             (p, policy, s.uid.expect("enabled"), std::mem::take(&mut s.relay_cut))
         };
         let (pending, policy, uid, relay_cut) = job;
-        // A shared network that started since may have made pf skip loopback (§94.8).
         let mut outcome = settle(&pending.reasons, pending.protection, policy.as_deref(), &System { uid });
         outcome.cut += relay_cut;
         crate::network_guard::log(&format!("reroute: {} dns={} cut={} failed={} {:?}",

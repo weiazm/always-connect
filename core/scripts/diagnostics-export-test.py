@@ -213,6 +213,10 @@ enum CiscoProfiles {
             !exported.contains($0) && !malformed.contains($0)
         })
         check("malformed timeline omitted", malformed.contains("时间线不可用或格式未知（已省略）") && !malformed.contains("request-connect"))
+        client.usesCisco = false
+        let own = render("Cisco 引擎不可用\n", run: nil)
+        check("own connection without a Cisco timeline", !own.contains("Cisco 引擎时间线"))
+        client.usesCisco = true
         check("panel export without a checkup", malformed.contains("导出时未体检"))
         check("obsolete report sections removed", !exported.contains("默认模式：") && !exported.contains("规则（"))
 
@@ -230,19 +234,19 @@ enum CiscoProfiles {
         client.dropHistory[0].downSeconds = 900
         let longDrop = historyLine()
         check("sleep metadata kept separately from the episode span", shortDrop != longDrop
-            && shortDrop.contains("实际掉线 7 秒") && shortDrop.contains("睡眠记录 true") && shortDrop.contains("睡眠期间断开 3 次")
-            && longDrop.contains("实际掉线 900 秒") && longDrop.contains("睡眠记录 true") && longDrop.contains("睡眠期间断开 30 次"))
+            && shortDrop.contains("实际掉线 7.0 秒") && shortDrop.contains("睡眠期间：是") && shortDrop.contains("睡眠期间断开 3 次")
+            && longDrop.contains("实际掉线 900.0 秒") && longDrop.contains("睡眠期间：是") && longDrop.contains("睡眠期间断开 30 次"))
         client.dropHistory = [DropRecord(droppedAt: start, recoveredAt: start.addingTimeInterval(0.375),
             outcome: .recovered)]
         let ordinary = historyLine()
-        check("subsecond duration survives FFI", ordinary.contains("实际掉线 0.375 秒")
-            && ordinary.contains("睡眠记录 false") && !ordinary.contains("睡眠期间断开"))
+        check("subsecond duration rounds at display time", ordinary.contains("实际掉线 0.4 秒")
+            && ordinary.contains("睡眠期间：否") && !ordinary.contains("睡眠期间断开"))
         client.dropHistory[0].sleepSince = start
         client.dropHistory[0].downSeconds = .infinity
         client.dropHistory[0].sleepDrops = Int.max
         let invalid = historyLine()
         check("invalid history metadata omitted", !invalid.contains("实际掉线")
-            && !invalid.contains("睡眠期间断开") && invalid.contains("睡眠记录 true"))
+            && !invalid.contains("睡眠期间断开") && invalid.contains("睡眠期间：是"))
         var done = false
         engine.disconnect { done = true }
         let stopped = Date().addingTimeInterval(10)

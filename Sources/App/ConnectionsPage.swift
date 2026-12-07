@@ -100,7 +100,7 @@ struct ConnectionsPage: View {
         var text: String
         var rule: UInt32?
     }
-    private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+    private let timer = Timer.publish(every: 5, tolerance: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
