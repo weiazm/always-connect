@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 repo, output = map(Path, sys.argv[1:])
-source = (repo/'Sources/App/HelperClient.swift').read_text()
+source = '\n'.join(path.read_text() for path in sorted((repo / 'Sources/App').glob('HelperClient*.swift')))
 
 def declaration(prefix):
     start = source.index(prefix)
@@ -13,13 +13,13 @@ def declaration(prefix):
     while level:
         level += (source[end] == '{') - (source[end] == '}')
         end += 1
-    return source[start:end].removeprefix('private ')
+    return source[start:end]
 
 members = [
     'enum State: Int', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'var showsConnected: Bool',
-    'var certificateProtectionText: String', 'private func showGatewayRejection()',
-    'private func observeRelayTrust(', 'private func confirmRelayRecovery()',
-    'private func updateCiscoTrust(',
+    'var certificateProtectionText: String', 'func showGatewayRejection()',
+    'func observeRelayTrust(', 'func confirmRelayRecovery()',
+    'func updateCiscoTrust(',
 ]
 output.write_text('''import Foundation
 struct ProfileStore {

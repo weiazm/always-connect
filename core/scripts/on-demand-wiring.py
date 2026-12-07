@@ -5,7 +5,7 @@ Policy fault sequences live in Rust on_demand/runtime.rs, not duplicated here.
 from pathlib import Path
 import sys
 root, output = map(Path, sys.argv[1:])
-source = (root / 'Sources/App/HelperClient.swift').read_text()
+source = '\n'.join(path.read_text() for path in sorted((root / 'Sources/App').glob('HelperClient*.swift')))
 service = (root / 'Sources/Helper/HelperDaemon.swift').read_text()
 def block(text, marker):
     start = text.index(marker)
@@ -29,16 +29,16 @@ def block(text, marker):
     raise ValueError(marker)
 
 methods = [
-    'private func setupOnDemandDisconnection()', 'private func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'private func startStoredConnection(', 'func disconnect(\n', 'private func watchRestore(',
+    'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func watchRestore(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
-    'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()', 'private func setKillSwitch(', 'func setConnectionMode(',
-    'private var mayPrepareLoginGateway:', 'private func resetGatewayPreparation(', 'func expireGatewayPreparation()',
+    'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()', 'func setKillSwitch(', 'func setConnectionMode(',
+    'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
     'func prepareGatewayForConnection(',
-    'func prepareGatewayWhileDirect(', 'private func isGatewayPreparationCurrent(', 'private func prepareUncachedGateway(',
-    'private func watchLogin(', 'private var loginAwaitsEngine:', 'private func loginStepFailed('
+    'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
+    'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed('
 ]
-body = '\n'.join(block(source, marker).replace('private func ', 'func ', 1) for marker in methods)
+body = '\n'.join(block(source, marker) for marker in methods)
 # The ordering fixtures use a synthetic engine start. Entry fixtures opt in to the complete production method.
 body = body.replace('func startStoredConnection(allowLookup:', 'func exerciseStoredConnection(allowLookup:', 1)
 readiness = block((root / 'Sources/App/LoginGatewayPreparation.swift').read_text(), 'enum LoginGatewayReadiness')
