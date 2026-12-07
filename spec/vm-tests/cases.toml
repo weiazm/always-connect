@@ -5709,3 +5709,20 @@ expect = [
   "全程仍为 holding，抓包里不允许的目的地址包为 0",
 ]
 refs = ["DESIGN §21.23", "L21"]
+
+[[case]]
+id = "OBS-00"
+feature = "network-incidents"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_events"
+timeout_sec = 120
+title = "内核网络事件解析和写操作留痕"
+run = ["cd core && cargo test network_events", "cd core && cargo test network_log"]
+expect = ["读取受支持的事件并按接口合并", "防火墙摘要和路由分组符合日志格式"]
+refs = ["DESIGN §98.1"]

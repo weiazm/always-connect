@@ -92,6 +92,7 @@ struct HelperMain {
 
     static func daemon() {
         HelperSession.trimLog()
+        _ = NetworkEvents.shared
         let daemon = HelperDaemon()
         retainedDaemon = daemon
         // launchd stops the daemon with SIGTERM (an update, an uninstall)
@@ -101,6 +102,7 @@ struct HelperMain {
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
         term.setEventHandler {
             daemon.shutdown()
+            ac_network_events_flush(1)
             exit(0)
         }
         term.resume()

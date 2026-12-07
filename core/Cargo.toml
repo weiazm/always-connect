@@ -30,6 +30,7 @@ toml = { version = "1.1", default-features = false, features = ["std", "serde", 
 # selected path. HTTP/1.1 header parsing stays inside a bounded response.
 native-tls = "0.2"
 httparse = "1"
+sha2 = "0.10"
 # Keep the proxy editor's Swift Character boundaries for link delimiters.
 unicode-segmentation = "1.13"
 

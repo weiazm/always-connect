@@ -1,0 +1,51 @@
+import Foundation
+
+extension HelperDaemon {
+    /// Before the daemon exits (idle, or SIGTERM from launchd) and when
+    /// it starts: its own children (openconnect, a vpnc-script, a pfctl
+    /// or route call), and any openconnect an earlier run left behind —
+    /// found by our installed vpnc-script on its command line
+    /// (`--script`) (§23.7, §23.11, F6).
+    static func endOwnProcesses(includeChildren: Bool = true) {
+        var targets = includeChildren ? ProcessSweep.descendants() : []
+        for (program, marker) in leftoverMarkers {
+            for pid in ProcessSweep.pids(commandContaining: marker) where !targets.contains(pid) {
+                // Our exact arguments AND the program: a `tail -f` on the
+                // log or a recover running the script is not a leftover.
+                guard let line = ProcessSweep.commandLine(of: pid), line.contains(program) else { continue }
+                targets.append(pid)
+            }
+        }
+        // SIGHUP: an openconnect that outlived a crashed service leaves
+        // without logging the session off, so the App's reconnect can
+        // reuse the cookie (§30.3; SIGTERM cost a phone approval).
+        let names = Dictionary(uniqueKeysWithValues: targets.map { ($0, ProcessSweep.name(of: $0)) })
+        let killed = ProcessSweep.terminate(targets, grace: 2, signal: includeChildren ? SIGTERM : SIGHUP)
+        let forced = Set(killed)
+        for pid in targets {
+            let initial = includeChildren ? "SIGTERM" : "SIGHUP"
+            let signal = forced.contains(pid) ? "SIGKILL" : initial
+            HelperSession.log("[service] retired name=\(names[pid] ?? "unknown") signal=\(signal)")
+        }
+        if !targets.isEmpty {
+            HelperSession.log("ended \(targets.count) leftover process(es), \(killed.count) by SIGKILL")
+        }
+    }
+
+    /// (program, exact argument) pairs of what an earlier run started:
+    /// openconnect with our installed vpnc-script.
+    static var leftoverMarkers: [(String, String)] {
+        let dir = CLIOrchestrator.defaultSupportDir
+        let script = dir.appendingPathComponent("alwaysconnect-vpnc.sh").path
+        let gate = ClientRequirement.egressGatePath
+        let hysteria = ClientRequirement.hysteriaPath
+        let quotedScript = CLIOrchestrator.shellQuoted(script)
+        return [
+            ("openconnect", "--script=" + quotedScript),
+            ("openconnect", "--script=" + CLIOrchestrator.shellQuoted(gate) + " " + quotedScript),
+            (gate, gate + " " + script),
+            (hysteria, hysteria + " client"),
+            (ClientRequirement.legacyHysteriaPath, ClientRequirement.legacyHysteriaPath + " client"),
+        ]
+    }
+}

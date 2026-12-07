@@ -361,6 +361,7 @@ impl Shared {
 
     fn begin(self: &Arc<Self>, c: &mut Core) {
         c.driver.start();
+        self.log_path(c, "start", None);
         if c.config.login_port.is_none() { self.take_over_held_set(c); }
         self.report(c, "starting");
         if Self::executable(c).is_none() {
@@ -370,6 +371,13 @@ impl Shared {
         self.start_forwarder(c);
         self.watch_physical_network(c);
         self.spawn_next(c);
+    }
+
+    pub(super) fn log_path(&self, c: &Core, action: &str, tunnel: Option<&str>) {
+        let physical = c.config.physical_if.as_str();
+        let router = c.physical_gateway.as_deref().unwrap_or("-");
+        let tunnel = tunnel.or(c.tunnel_if.as_deref()).unwrap_or("-");
+        network_guard::log(&format!("[engine] {action} physical={physical} router={router} tunnel={tunnel}"));
     }
 
     /// A set already held when this engine starts (§30.1) is taken over
@@ -537,6 +545,7 @@ impl Shared {
     // MARK: Child exit
 
     fn child_exited(self: &Arc<Self>, c: &mut Core) {
+        self.log_path(c, "exit", None);
         self.retire_datagram(c);
         // This intent belongs to the exiting child, even when another offline
         // episode currently prevents its requested restart.

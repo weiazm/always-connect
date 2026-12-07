@@ -245,7 +245,7 @@ impl Guard {
         let rules = text(false, inputs).ok_or("登录保护规则无效")?;
         state
             .pf
-            .load_before(&rules, Instant::now() + PF_LOAD_LIMIT)
+            .load_before(&rules, inputs, Instant::now() + PF_LOAD_LIMIT)
             .map_err(|()| LOAD_FAILED)?;
         self.record_applied(state, holder, false, inputs);
         self.verify_login_locked(state, holder, Instant::now() + PF_VERIFY_LIMIT)

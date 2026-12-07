@@ -95,6 +95,8 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         timer.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(3))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            ac_network_events_flush(0)
+            HelperSession.trimLog()
             self.idleChecks = self.isFullyIdle ? self.idleChecks + 1 : 0
             if self.idleChecks >= 2 { self.exitIdle() }
         }
@@ -138,48 +140,8 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         HelperSession.log("idle, exiting")
         ac_hysteria_stop_all()
         Self.endOwnProcesses()
+        ac_network_events_flush(1)
         exit(0)
-    }
-
-    /// Before the daemon exits (idle, or SIGTERM from launchd) and when
-    /// it starts: its own children (openconnect, a vpnc-script, a pfctl
-    /// or route call), and any openconnect an earlier run left behind —
-    /// found by our installed vpnc-script on its command line
-    /// (`--script`) (§23.7, §23.11, F6).
-    static func endOwnProcesses(includeChildren: Bool = true) {
-        var targets = includeChildren ? ProcessSweep.descendants() : []
-        for (program, marker) in leftoverMarkers {
-            for pid in ProcessSweep.pids(commandContaining: marker) where !targets.contains(pid) {
-                // Our exact arguments AND the program: a `tail -f` on the
-                // log or a recover running the script is not a leftover.
-                guard let line = ProcessSweep.commandLine(of: pid), line.contains(program) else { continue }
-                targets.append(pid)
-            }
-        }
-        // SIGHUP: an openconnect that outlived a crashed service leaves
-        // without logging the session off, so the App's reconnect can
-        // reuse the cookie (§30.3; SIGTERM cost a phone approval).
-        let killed = ProcessSweep.terminate(targets, grace: 2, signal: includeChildren ? SIGTERM : SIGHUP)
-        if !targets.isEmpty {
-            HelperSession.log("ended \(targets.count) leftover process(es), \(killed.count) by SIGKILL")
-        }
-    }
-
-    /// (program, exact argument) pairs of what an earlier run started:
-    /// openconnect with our installed vpnc-script.
-    static var leftoverMarkers: [(String, String)] {
-        let dir = CLIOrchestrator.defaultSupportDir
-        let script = dir.appendingPathComponent("alwaysconnect-vpnc.sh").path
-        let gate = ClientRequirement.egressGatePath
-        let hysteria = ClientRequirement.hysteriaPath
-        let quotedScript = CLIOrchestrator.shellQuoted(script)
-        return [
-            ("openconnect", "--script=" + quotedScript),
-            ("openconnect", "--script=" + CLIOrchestrator.shellQuoted(gate) + " " + quotedScript),
-            (gate, gate + " " + script),
-            (hysteria, hysteria + " client"),
-            (ClientRequirement.legacyHysteriaPath, ClientRequirement.legacyHysteriaPath + " client"),
-        ]
     }
 
     // MARK: - NSXPCListenerDelegate

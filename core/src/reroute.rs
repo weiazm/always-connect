@@ -125,12 +125,22 @@ pub struct Outcome {
     /// The kernel accepted a local error for these still-open UDP sockets.
     #[serde(rename = "udpNotified")]
     pub udp_notified: usize,
+    #[serde(skip)]
+    skipped: SkippedConnections,
     /// Programs whose connections were reset, most first, at most 5.
     pub programs: Vec<String>,
     #[serde(rename = "failedPrograms")]
     pub failed_programs: Vec<String>,
     /// Why, per kind ("改走代理" …), most first.
     pub why: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SkippedConnections {
+    relayed: usize,
+    no_local_address: usize,
+    unchanged_or_local: usize,
+    exempt: usize,
 }
 
 const KEPT: usize = 10;
@@ -259,8 +269,11 @@ fn worker() {
         let (pending, policy, uid, relay_cut) = job;
         let mut outcome = settle(&pending.reasons, pending.protection, policy.as_deref(), &System { uid });
         outcome.cut += relay_cut;
-        crate::network_guard::log(&format!("reroute: {} dns={} cut={} failed={} {:?}",
-            outcome.reasons.join("、"), outcome.dns_flushed, outcome.cut, outcome.failed, outcome.programs));
+        let skipped = &outcome.skipped;
+        crate::network_guard::log(&format!("reroute: {} dns={} cut={} failed={} skipped={} no-local-address={} relayed={} exempt={} unchanged-or-local={} {:?}",
+            outcome.reasons.join("、"), outcome.dns_flushed, outcome.cut, outcome.failed,
+            skipped.no_local_address + skipped.relayed + skipped.exempt + skipped.unchanged_or_local,
+            skipped.no_local_address, skipped.relayed, skipped.exempt, skipped.unchanged_or_local, outcome.programs));
         let mut s = state().lock().unwrap();
         if s.recent.len() >= KEPT { s.recent.pop_front(); }
         s.recent.push_back(outcome);
@@ -301,12 +314,16 @@ pub fn settle(reasons: &BTreeSet<&'static str>, protection: bool, policy: Option
     let mut routes = std::collections::HashMap::new();
     let mut wanted: Vec<(Socket, Cut)> = Vec::new();
     for s in sockets {
-        if relayed.contains(&(s.proto, s.local, s.remote)) { continue; }
+        if relayed.contains(&(s.proto, s.local, s.remote)) { outcome.skipped.relayed += 1; continue; }
         let local_if = interfaces.entry(*s.local.ip()).or_insert_with(|| mac.interface_of(*s.local.ip())).clone();
         let route_if = routes.entry(*s.remote.ip()).or_insert_with(|| mac.route_of(*s.remote.ip())).clone();
         let intent = policy.map(|p| (p.intent)(*s.remote.ip())).unwrap_or_default();
         if let Some(cut) = decide(&s, local_if.as_deref(), route_if.as_deref(), intent, tunnel_if.as_deref(), protection) {
             wanted.push((s, cut));
+        } else if local_if.is_none() && !s.local.ip().is_unspecified() && !s.local.ip().is_loopback() {
+            outcome.skipped.no_local_address += 1;
+        } else {
+            outcome.skipped.unchanged_or_local += 1;
         }
     }
     let mut programs: std::collections::BTreeMap<String, usize> = Default::default();
@@ -318,7 +335,10 @@ pub fn settle(reasons: &BTreeSet<&'static str>, protection: bool, policy: Option
         let owner = owners.get(&(s.proto, s.local.port())).cloned();
         // A proxy on this Mac, and this App itself (its checks of the proxy
         // servers and the exit go their own way on purpose).
-        if owner.as_ref().is_some_and(|(pid, name)| exempt.contains(pid) || name.starts_with("AlwaysConnect")) { continue; }
+        if owner.as_ref().is_some_and(|(pid, name)| exempt.contains(pid) || name.starts_with("AlwaysConnect")) {
+            outcome.skipped.exempt += 1;
+            continue;
+        }
         *programs.entry(owner.map(|(_, name)| name).unwrap_or_else(|| "未知程序".into())).or_default() += 1;
         *why.entry(cut.label()).or_default() += 1;
         todo.push(s);

@@ -666,6 +666,7 @@ impl Shared {
                     }
                     gateway = Some(peer);
                 }
+                self.log_path(c, "tunnel", tun.as_deref());
                 c.hook_fired = true;
                 if let Some(servers) = c.cstp_dns.accepted() {
                     c.tunnel_dns = servers.to_vec();

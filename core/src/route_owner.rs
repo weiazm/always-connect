@@ -304,7 +304,7 @@ impl Kernel for System {
     }
 
     fn route(&self, args: &[&str]) -> bool {
-        direct_routes::route(args) == 0
+        direct_routes::route_in_scope(args, crate::network_log::RouteScope::Owner) == 0
     }
 
     fn remove_dns(&self, tunnel: &str) -> bool {
@@ -573,6 +573,7 @@ impl<K: Kernel> RouteOwner<'_, K> {
     }
 
     fn install_defaults(&self, session: &Session) -> io::Result<()> {
+        let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Owner);
         let tunnel = session.tunnel.as_ref().ok_or_else(invalid)?;
         let name = tunnel.name.as_str();
         for scope in [Some(name), None] {

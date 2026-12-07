@@ -322,6 +322,7 @@ fn reconcile_locked(
     kernel: &impl Kernel,
 ) -> io::Result<()> {
     for park in [true, false] {
+        let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Proxy);
         let text = kernel.table().ok_or_else(invalid)?;
         let current = Table::parse(&text).ok_or_else(invalid)?;
         let mut writes = Vec::new();
@@ -342,6 +343,7 @@ fn reconcile_locked(
                     writes.push((record, "change"))
                 }
                 Some(_) => {
+                    crate::network_guard::log(&format!("[route] write proxy-tun destination={} result=foreign-owner", record.prefix.cidr()));
                     return Err(io::Error::other("proxy route conflicts with another owner"))
                 }
                 None => writes.push((record, "add")),
@@ -363,6 +365,7 @@ fn reconcile_locked(
                 .flatten()
                 .is_some_and(|route| record.matches(route))
             {
+                crate::network_guard::log(&format!("[route] readback proxy-tun destination={} result=unconfirmed", record.prefix.cidr()));
                 return Err(io::Error::other(if park {
                     "proxy reject route was not confirmed"
                 } else {
@@ -376,6 +379,7 @@ fn reconcile_locked(
     let mut stale: Vec<_> = known.difference(&wanted).collect();
     stale.sort_unstable_by_key(|row| row.target == Target::Reject);
     if !stale.is_empty() {
+        let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Proxy);
         let text = kernel.table().ok_or_else(invalid)?;
         let current = Table::parse(&text).ok_or_else(invalid)?;
         // An interface route reads back by name only. A recreated utun can
@@ -415,6 +419,7 @@ fn reconcile_locked(
                 .ok_or_else(invalid)?
                 .is_some_and(|route| record.matches(route))
             {
+                crate::network_guard::log(&format!("[route] delete proxy-tun destination={} result=still-present", record.prefix.cidr()));
                 return Err(invalid());
             }
         }
@@ -462,6 +467,7 @@ fn sync_plan(
     let current = Table::parse(&text).ok_or_else(invalid)?;
     let mut legacy = legacy_loopback_cover(&current);
     if legacy {
+        let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Proxy);
         kernel.route(&["-n", "delete", "-net", FAKE_NETWORK, "127.0.0.1"]);
         let text = kernel.table().ok_or_else(invalid)?;
         let after = Table::parse(&text).ok_or_else(invalid)?;
