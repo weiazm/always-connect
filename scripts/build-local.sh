@@ -28,6 +28,11 @@ LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
 DEPLOY=13.0
 ARCH=$(uname -m)
 SWIFTC=(swiftc -target "$ARCH-apple-macos$DEPLOY" -sdk "$(xcrun --show-sdk-path)" -O)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$OUT"
 echo "== Rust staticlib"
@@ -44,11 +49,9 @@ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-p
 
 # swiftc, minus the Homebrew-std "built for newer macOS" link noise.
 sw() {
-    local log rc=0
-    log=$(mktemp)
+    local log="$WORK/swiftc.log" rc=0
     "${SWIFTC[@]}" "$@" >"$log" 2>&1 || rc=$?
     grep -v "was built for newer 'macOS' version" "$log" || true
-    rm -f "$log"
     return $rc
 }
 
@@ -107,17 +110,18 @@ fi
 IDENTITY=${SIGN_IDENTITY:--}
 # The App's own openconnect and libraries (DESIGN.md §27.3): users need
 # no Homebrew. The build machine does (brew install openconnect).
-if ! "$ROOT/scripts/bundle-openconnect.sh" "$APP/Contents/Resources/openconnect" "$IDENTITY" >/tmp/ac-bundle-oc.log 2>&1; then
-    echo "warning: openconnect not bundled (see /tmp/ac-bundle-oc.log)" >&2
+if ! "$ROOT/scripts/bundle-openconnect.sh" "$APP/Contents/Resources/openconnect" "$IDENTITY" >"$WORK/bundle-openconnect.log" 2>&1; then
+    tail -20 "$WORK/bundle-openconnect.log" >&2
+    echo "warning: openconnect not bundled" >&2
 fi
 # The App's own pinned official Hysteria2 client (DESIGN.md §七十).
-if ! "$ROOT/scripts/bundle-hysteria.sh" "$APP/Contents/Resources/hysteria" "$IDENTITY" >/tmp/ac-bundle-hy2.log 2>&1; then
+if ! "$ROOT/scripts/bundle-hysteria.sh" "$APP/Contents/Resources/hysteria" "$IDENTITY" >"$WORK/bundle-hysteria.log" 2>&1; then
+    tail -20 "$WORK/bundle-hysteria.log" >&2
     if [ "${1:-}" = "--release" ]; then
-        cat /tmp/ac-bundle-hy2.log >&2
         echo "error: hysteria not bundled for release" >&2
         exit 1
     fi
-    echo "warning: hysteria not bundled (see /tmp/ac-bundle-hy2.log)" >&2
+    echo "warning: hysteria not bundled" >&2
 fi
 GATE="$APP/Contents/Resources/openconnect/bin/alwaysconnect-gate"
 mkdir -p "$(dirname "$GATE")"

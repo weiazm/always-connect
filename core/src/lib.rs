@@ -14,7 +14,6 @@ pub mod connections;
 pub mod diagnostics;
 pub mod direct_routes;
 pub mod dns_forwarder;
-pub mod dns_routes;
 pub mod egress_control;
 pub mod egress_gate;
 pub mod ffi;

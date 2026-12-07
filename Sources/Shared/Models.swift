@@ -129,17 +129,6 @@ enum SessionStatus: String, Codable {
     case reconnecting       // Kill switch active, traffic blackholed.
 }
 
-struct SessionState: Codable, Equatable {
-    var status: SessionStatus = .disconnected
-    var gateway: String = ""
-    var tunnelAddress: String = ""
-    var connectedSince: Date?
-    var reconnectCount: Int = 0
-    var lastDropAt: Date?
-    var bytesIn: Int64 = 0
-    var bytesOut: Int64 = 0
-}
-
 // MARK: - Leak check
 
 /// One leak-check row for the Diagnostics page. `informational` rows
