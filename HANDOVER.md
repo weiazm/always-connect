@@ -4,15 +4,15 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 ## 当前状态
 
-- **0.7.3（构建 43）** 加固一键体检并清理升级残留。命令行按需读取 DNS 健康状态，分流代理每条 TCP 连接改用一个线程转发。改动与验证级别见 [DESIGN §九十六](DESIGN.md#九十六072-后的加固与清理)。
-- **0.7.2** 修复分流代理每分钟断开长连接的问题。网卡自检通过时，路由未确认只会触发路由同步。见 [DESIGN §95.10](DESIGN.md#9510-代理网卡自检不再每分钟断开代理连接)。
+- **0.7.5（构建 45）** 补齐网络可观测性与 14 天脱敏事件历史（[DESIGN §九十八](DESIGN.md#九十八网络现场留证)）、一键体检系统读回短暂失败自动重读（[DESIGN §九十九](DESIGN.md#九十九一键体检重读与防火墙判定)），并清零 CI 架构门禁历史豁免与功能登记全部 `todo:`（[DESIGN §97.2](DESIGN.md#972-ci-与本机架构门禁)、[DESIGN §一百](DESIGN.md#一百历史豁免清零与功能覆盖收口)）。
+- **0.7.4（构建 44）** 完成核心 Rust/Swift 大文件拆分与 `ProxyLink` 解析迁入 Rust（[DESIGN §九十六](DESIGN.md#九十六072-后的加固与清理)），并在签名来宾中补齐代理长连接、DNS 噪声体检与 20 并发回归（[DESIGN §97.1](DESIGN.md#971-代理长连接体检背景负载与并发开销)）。
 - **0.7.x 分流代理** 通过自建虚拟网卡接收流量，支持 SOCKS5、HTTP 和 Hysteria2。[DESIGN §九十五](DESIGN.md#九十五分流代理虚拟网卡) 记录路由、断线与出口保护、旧版状态清理及验证范围。
-- **本地回归** 已有签名候选、两槽复用、续跑和失败项复跑入口。完整命令、环境要求和证据位置见 [虚拟机用例与执行指南](spec/vm-tests/README.md#无人值守回归)。PR 按改动范围选 CI job，发版要求全套通过。见 [DESIGN §八十二](DESIGN.md#八十二加快-ci-与发布2026-12-02)。
+- **本地回归与门禁** 已有签名候选、两槽复用、续跑、失败项复跑和 `OBS-01`–`OBS-06` 留证回归（见 [虚拟机用例与执行指南](spec/vm-tests/README.md#无人值守回归)）。PR 按改动范围选 CI job，发版要求主线全套通过（含 `macos-intel`），见 [DESIGN §八十二](DESIGN.md#八十二加快-ci-与发布2026-12-02)。
 
 ## 未结事项
 
-- 现场回归统一看 [Mac 实测清单](docs/mac-proof-checklist.md)。当前重点是分流代理网卡、旧版升级、长连接和后台服务开销（L68–L72），Hysteria2 停服与恢复（L19、HY-02），以及 Intel 安装和运行（N1–N6）。
-- 功能覆盖的剩余缺口在 [功能登记](docs/features.toml) 标为 `todo:`，范围见 [WP6](spec/post-072-hardening-and-cleanup.md#wp6文档瘦身同步与-docsfeaturestoml-缺口收口)。
+- 现场回归统一看 [Mac 实测清单](docs/mac-proof-checklist.md)。当前重点是分流代理网卡、旧版升级、长连接、后台服务开销与实际工作网络留证（L68–L74），Hysteria2 停服与恢复（L19、HY-02），以及 Intel 安装和运行（N1–N6）。
+- [功能登记](docs/features.toml) 29 项功能均已补齐（0 pending entries），[架构门禁](scripts/arch-guard-check.py) 历史大文件与旧 FFI 豁免均已清零。
 
 ## 工作入口
 
