@@ -358,12 +358,17 @@ impl Shared {
         if !stdout && !c.hook_fired && !c.stop_requested {
             use crate::event_history::{record, Code, Detail};
             use crate::network_snapshot::{request, Reason};
+            let line = line.trim_end_matches('.');
             let kind = if line.ends_with("No route to host") { Some(Detail::HostUnreachable) }
                 else if line.ends_with("Network is unreachable") { Some(Detail::NetworkUnreachable) }
+                else if line.ends_with("Connection refused") { Some(Detail::ConnectionRefused) }
+                else if line.ends_with("Operation timed out") || line.ends_with("Connection timed out") { Some(Detail::ConnectionTimeout) }
                 else { None };
             if let Some(kind) = kind {
                 record(Code::GatewayUnreachable, Some(kind), None);
-                request(Reason::GatewayUnreachable);
+                if matches!(kind, Detail::HostUnreachable | Detail::NetworkUnreachable) {
+                    request(Reason::GatewayUnreachable);
+                }
             }
         }
         // The CLI emits this final verification error before aborting the TLS

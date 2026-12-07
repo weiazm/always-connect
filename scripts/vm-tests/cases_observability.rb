@@ -41,7 +41,7 @@ def obs_guarded_login(scratch, protected_login: true)
       end
     ensure
       cli('disconnect')
-      cli('wait', '--until', 'direct', '--timeout', '15')
+      cli('wait', '--until', 'direct', '--timeout', '25')
     end
     finish.call
   end

@@ -868,17 +868,19 @@ module VMFaults
 
     def observability_gateway
       address = '192.0.2.29'
-      rows = read('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map { |line| line.split.first }
-      verify(!rows.include?(address), 'The document gateway already has an exact route')
-      undo = -> { execute('undo:remove-gateway-reject', ROUTE, '-n', 'delete', '-host', address) }
-      change('reject-fixture-gateway', undo, ROUTE, '-n', 'add', '-host', address,
-             '-interface', '127.0.0.1', '-reject')
+      loopback = -> { read(IFCONFIG, 'lo0').match?(/\binet #{Regexp.escape(address)}\s/) }
+      verify(!loopback.call, 'The document gateway is already attached to loopback')
+      undo = -> { execute('undo:remove-gateway-alias', IFCONFIG, 'lo0', '-alias', address) }
+      change('attach-fixture-gateway', undo, IFCONFIG, 'lo0', 'alias', address, 'netmask', '255.255.255.255')
       @observe = lambda do
-        verify(read(ROUTE, '-n', 'get', address).match?(/\bREJECT\b/), 'No installed reject route to the fixture gateway')
-        { fixture_gateway_rejected: true }
+        verify(loopback.call && read(ROUTE, '-n', 'get', address).match?(/interface:\s+lo0\b/),
+               'The document gateway route did not stay inside the guest')
+        _, error, exit_code = capture('/usr/bin/nc', '-n', '-z', '-G', '1', address, '443')
+        verify(exit_code == 1 && error.include?('Connection refused'), 'The guest gateway did not refuse TCP 443')
+        { fixture_gateway_refused: true }
       end
       @checks << lambda do
-        verify(!read(ROUTE, '-n', 'get', address).match?(/\bREJECT\b/), 'The fixture gateway is still rejected')
+        verify(!loopback.call, 'The fixture gateway alias remains')
         { fixture_gateway_restored: true }
       end
     end

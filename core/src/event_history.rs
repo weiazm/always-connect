@@ -108,6 +108,8 @@ pub(crate) enum Detail {
     CredentialUnavailable,
     RelayUnavailable,
     ServiceUnavailable,
+    ConnectionRefused,
+    ConnectionTimeout,
     Other,
 }
 
@@ -240,6 +242,8 @@ pub(crate) fn format_entry(entry: &Entry) -> String {
     match entry.detail {
         Some(Detail::HostUnreachable) => line.push_str(" errno=EHOSTUNREACH"),
         Some(Detail::NetworkUnreachable) => line.push_str(" errno=ENETUNREACH"),
+        Some(Detail::ConnectionRefused) => line.push_str(" errno=ECONNREFUSED"),
+        Some(Detail::ConnectionTimeout) => line.push_str(" errno=ETIMEDOUT"),
         _ => if let Some(detail) = item["detail"].as_str() { line.push_str(&format!(" role={detail}")); },
     }
     if let Some(index) = entry.index { line.push_str(&format!(" index={index}")); }
