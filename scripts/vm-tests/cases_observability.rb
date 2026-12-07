@@ -150,13 +150,17 @@ end
 
 def case_obs_06(scratch)
   observed_events = []
-  obs_guarded_login(scratch, protected_login: false) do
-    wait_until(40, 'The gateway failure was not recorded') do
-      events = obs_section(obs_export(scratch, 'login.txt'), 'events')
-      observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+)\b/).flatten.uniq
-      observed_events.include?('gateway-unreachable')
+  settings = JSON.parse(File.read(cli_case_snapshot(scratch, 'login-settings'))).fetch('settings')
+  settings['clientCertificate'] = 'none'
+  cli_case_with_preferences(settings, username: 'vm-fixture') do
+    obs_guarded_login(scratch, protected_login: false) do
+      wait_until(40, 'The gateway failure was not recorded') do
+        events = obs_section(obs_export(scratch, 'login.txt'), 'events')
+        observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+)\b/).flatten.uniq
+        observed_events.include?('gateway-unreachable')
+      end
+      { login_failure: true }
     end
-    { login_failure: true }
   end
   vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
     obs_proxy_failure(scratch) do

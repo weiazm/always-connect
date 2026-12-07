@@ -57,6 +57,7 @@ pub(crate) enum Code {
     SplitProxyEnabled,
     SplitProxyDisabled,
     RestoreStarted,
+    LoginPreparationFailed,
 }
 
 const APP_CODES: &[(u32, Code)] = &[
@@ -70,6 +71,7 @@ const APP_CODES: &[(u32, Code)] = &[
     (34, Code::EgressProtectionEnabled), (35, Code::EgressProtectionDisabled),
     (36, Code::SplitProxyEnabled), (37, Code::SplitProxyDisabled),
     (38, Code::RestoreStarted),
+    (39, Code::LoginPreparationFailed),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -103,6 +105,9 @@ pub(crate) enum Detail {
     UpdateBefore,
     UpdateAfter,
     ManualCapture,
+    CredentialUnavailable,
+    RelayUnavailable,
+    ServiceUnavailable,
     Other,
 }
 
@@ -278,7 +283,9 @@ pub extern "C" fn ac_event_history_record(code: u32, detail: u32) {
     let detail = match detail {
         1 => Some(Detail::Panel), 2 => Some(Detail::Cli), 3 => Some(Detail::OnDemand), 4 => Some(Detail::Quit),
         5 => Some(Detail::Upgrade), 6 => Some(Detail::HostUnreachable), 7 => Some(Detail::NetworkUnreachable),
-        8 => Some(Detail::Openconnect), 9 => Some(Detail::Hysteria), 10 => Some(Detail::Other), _ => None,
+        8 => Some(Detail::Openconnect), 9 => Some(Detail::Hysteria), 10 => Some(Detail::Other),
+        11 => Some(Detail::CredentialUnavailable), 12 => Some(Detail::RelayUnavailable),
+        13 => Some(Detail::ServiceUnavailable), _ => None,
     };
     record(*code, detail, None);
     if unsafe { libc::geteuid() } != 0 {

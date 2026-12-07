@@ -107,10 +107,11 @@ extension HelperClient {
             && !endingApp && !resettingNetwork && !gatewayTrustFailed && !usesCisco
     }
 
-    private func loginStepFailed(_ reason: String) {
+    private func loginStepFailed(_ reason: String, kind: Observability.Detail) {
         preparingEngine = false
         loginStepFailure = reason
         RelayLog.write("login: step failed: " + reason)
+        Observability.record(.loginPreparationFailed, kind)
         watchLogin("failed")
     }
 
@@ -648,7 +649,7 @@ extension HelperClient {
                 self.watchLogin("keychain_finished")
                 guard let password else {
                     self.preparingEngine = false
-                    self.loginStepFailed("未能读取钥匙串中的登录密码")
+                    self.loginStepFailed("未能读取钥匙串中的登录密码", kind: .credentialUnavailable)
                     return
                 }
                 self.startOwnConnection(profile, username: username, password: password,
@@ -667,7 +668,7 @@ extension HelperClient {
             if let error {
                 self.lastError = error
                 self.detail = error
-                self.loginStepFailed(error)
+                self.loginStepFailed(error, kind: .relayUnavailable)
                 return
             }
             RelayLog.write("login: relay ready")
@@ -693,7 +694,7 @@ extension HelperClient {
                     RelayLog.write("login: the service took the connect")
                     self.watchLogin("progress")
                 }, onRefused: {
-                    self.loginStepFailed("后台服务没有接受连接请求")
+                    self.loginStepFailed("后台服务没有接受连接请求", kind: .serviceUnavailable)
                 })
             }
             let settings = ProfileStore.loadAppSettings()
@@ -706,7 +707,7 @@ extension HelperClient {
                     else {
                         self.lastError = "后台服务未接受出口保护设置。请更新后台服务后再连接。"
                         self.detail = self.lastError ?? ""
-                        self.loginStepFailed("后台服务没有及时接受出口保护设置")
+                        self.loginStepFailed("后台服务没有及时接受出口保护设置", kind: .serviceUnavailable)
                     }
                 }
             } else if !self.usesCisco, settings.isDropProtectionOn, settings.egressProtection != nil {

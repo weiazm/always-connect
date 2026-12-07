@@ -9,11 +9,12 @@ enum Observability {
         case restoreComplete, restoreCancelled, restoreFailed
         case dropProtectionEnabled, dropProtectionDisabled, egressEnabled, egressDisabled
         case proxyEnabled, proxyDisabled
-        case restoreStarted
+        case restoreStarted, loginPreparationFailed
     }
 
     enum Detail: UInt32 {
         case none, panel, cli, onDemand, quit, upgrade, hostUnreachable, networkUnreachable, openconnect, hysteria, other
+        case credentialUnavailable, relayUnavailable, serviceUnavailable
     }
 
     static func start(at directory: URL) {
