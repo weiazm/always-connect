@@ -5585,14 +5585,14 @@ method = "vm"
 group = "sharing-diag"
 isolation = "relaunch"
 cuts_network = false
-requires = ["dns", "console", "local_net_perm", "guarded_run"]
+requires = ["dns", "tls_cert", "console", "local_net_perm", "guarded_run"]
 entry = "ruby:cases_diag_checkup:case_diag_12"
 timeout_sec = 180
 harness = "batch"
 title = "体检进行中 App 退出"
 actions = ["checkup", "app.quit"]
 steps = [
-  "checkup --json 开始后立即 app quit",
+  "暂开带受控慢 DoH 的只开代理，观察体检探针到达夹具后调用 app quit",
 ]
 expect = [
   "checkup 在 15 秒内返回非 0，网络与设置不变；重新打开 App 后体检正常",
