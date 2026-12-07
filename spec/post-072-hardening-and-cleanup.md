@@ -1,6 +1,6 @@
 # 0.7.2 后清理、加固与结构拆分方案
 
-状态：维护者 2026-12-07 巡检后确认执行（"全都做吧，你设计好方案，然后让codex去落地推进，可以启动多个codex的thread并行加速推进""尽量让codex仅做执行"）。本文面向执行侧（Codex），每个工作包均给出明确的文件范围、实现步骤、禁区和验收标准，**执行侧按方案直接落地，不自行扩展范围或重做架构选型**。
+**状态** · Wave 1（WP1–WP4）已合入 `main` 并纳入 0.7.3，验证记录见 [DESIGN §96.1–96.4](../DESIGN.md#九十六072-后的加固与清理)。维护者于 2026-12-07 确认按本方案执行，Wave 2 的范围与验收见第三节。
 
 背景：本机 0.7.1 巡检发现的 `proxy.tun` 每 60 秒自毁重建问题已在 0.7.2（PR #115，DESIGN §95.10）修复。本方案基于 `v0.7.2`（`9c562ca`）之后的剩余问题、升级残留自动清理、自检稳定性、常驻开销、死代码与大文件拆分。
 
@@ -20,7 +20,7 @@
 
 **合并与发版约定**：
 - Wave 1 合并顺序建议：`WP1 → WP2 → WP3 → WP4`；每个 PR 合并前先 rebase 最新 `main`，CI 选中 job 全绿且通过敏感词扫描后按维护者 2026-12-03 授权自行合并。
-- **DESIGN 预分配小节号与实测号**（避免并行冲突）：WP1 用 §96.1 / L71，WP2 用 §96.2，WP3 用 §96.3 / L72，WP4 用 §96.4，WP5 用 §96.5，WP6 用 §96.6。
+- **DESIGN 预分配小节号与实测号**（避免并行冲突）：WP1 用 §96.1 / L71，WP2 用 §96.2，WP3 用 §96.3 / L72，WP4 用 §96.4，WP5A 用 §96.5，WP5B 用 §96.6，WP6 用 §96.7。
 - **何时发版**：Wave 1 全部合入后发 `0.7.3`（双架构 Apple Silicon + Intel）；Wave 2 全部合入后按需发 `0.7.4`。**严禁往 `/Applications` 安装或替换本机 App**（须等维护者明确说「装」）。
 
 ---
@@ -190,12 +190,10 @@
 
 ### WP6：文档瘦身同步与 `docs/features.toml` 缺口收口
 
-**独占文件范围**：`HANDOVER.md`、`README.md`、`spec/split-proxy-tun.md`、`spec/vm-regression-automation.md`、`docs/features.toml`（以及对应只读核验）
+**文档范围**包括 [HANDOVER.md](../HANDOVER.md)、[README.md](../README.md)、[分流代理虚拟网卡方案](split-proxy-tun.md)、[虚拟机回归方案](vm-regression-automation.md)、本方案、[功能登记](../docs/features.toml) 及 [DESIGN §96.7](../DESIGN.md#967-文档同步与功能覆盖核对)。
 
 **具体改动**：
 1. 精简 `HANDOVER.md`：移除「后续方向」中已落地的 §71、移除已删的 `PumpTest` 和过时 3-job CI 描述、修正末尾孤立段落、折叠/归档 0.6.x 之前流水账，只留 0.7.x 当前状态与真实未结事项。
 2. 修正 `README.md`：第 104 行改为四步向导、第 144/231 行更新为 utun 分流代理与 Hysteria2。
-3. 在 `spec/split-proxy-tun.md` 与 `spec/vm-regression-automation.md` 顶部补充「状态：已落地（见 DESIGN §95 / `scripts/vm-tests/`）」。
-4. 逐项核对并收口 `docs/features.toml` 的 5 处 `todo:`（第 154、187、260、397、417 行）：
-   - 凡已在当前代码覆盖的直接填真实实现标识；
-   - 涉及用户可见行为取舍（如通知开关是否进配置分享、是否改 CLI `status` 增加新字段）且本轮未实现的，在合并前向维护者一次性确认 `none:` 理由或单开跟进项，确保 `scripts/feature-coverage-check-test.sh` 全绿。
+3. 同步三份方案顶部的落地状态，并链接已实现的入口与待验收清单。
+4. 核对 [功能登记](../docs/features.toml) 的五处 `todo:`。已实现的诊断能力登记真实标识，未覆盖部分继续标为 `todo:`。涉及分享范围或 CLI 行为的取舍请维护者决定。验收命令为 `scripts/feature-coverage-check-test.sh`。

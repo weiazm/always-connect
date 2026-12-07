@@ -151,7 +151,7 @@ settings = "none: 内部机制"
 panel = "连接状态及直连路由异常"
 panel_status = ["state", "splitWarning"]
 checkup = ["connection.bound_route", "split.direct_routes"]
-diagnostics_bundle = "todo: 工作包 6 复核路由台账和待清理记录的诊断覆盖"
+diagnostics_bundle = ["checkup", "todo: 现有体检结果可附入诊断包，路由台账和待清理记录仍待补齐脱敏汇总"]
 share = "none: 路由台账和下一跳是当前网络的运行状态"
 uninstall = "清除自建连接路由与运行台账"
 cli = "none: 使用 checkup 和 split.status 查看当前路由相关状态"
@@ -184,7 +184,7 @@ checkup = "none: 暂停发生在可测网络通路消失时"
 diagnostics_bundle = "connection"
 share = "none: 物理网络状态随本机网络变化"
 uninstall = "停止网络监视与重试"
-cli = "todo: 在 status 中区分无物理网络的暂停原因"
+cli = "todo: status 和 watch 目前只显示重连状态，待区分无物理网络导致的暂停"
 tests = ["scripts/on-demand-test.sh", "scripts/session-test.sh"]
 mac_proof = "I40"
 
@@ -257,7 +257,7 @@ panel = "none: macOS 通知独立送达，面板已有连接状态"
 panel_status = "none: 面板不为通知单独显示状态"
 checkup = "none: 通知送达由 macOS 控制，体检核对网络"
 diagnostics_bundle = "none: 连接和掉线状态在连接、掉线段汇总"
-share = "todo: 工作包 6 复核掉线通知开关的分享取舍"
+share = "todo: 掉线通知合并开关目前仅在本机设置，待维护者确认是否纳入配置分享"
 uninstall = "清除本项目的通知偏好"
 cli = "none: 使用 config.set 的 local.notification_aggregation"
 tests = ["scripts/approval-prompt-test.sh", "scripts/drop-history-test.sh"]
@@ -394,7 +394,7 @@ checkup = "none: 流量展示统计已发生的连接，体检判断实际通路
 diagnostics_bundle = "none: 详细的流量记录留在流量页，诊断包只留功能状态"
 share = "none: 当前连接和流量由本机产生，菜单栏显示属于本机偏好"
 uninstall = "关闭统计，清除偏好与 App 数据"
-cli = "todo: 补齐逐连接流量和过滤查询"
+cli = "todo: 逐连接流量和过滤查询；现有 connections 命令只列 VPN 服务器"
 tests = ["scripts/cisco-traffic-test.sh", "scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
 mac_proof = "L15"
 
@@ -414,7 +414,7 @@ tests = ["core/src/reroute/tests.rs", "core/src/split_proxy/tests.rs", "scripts/
 mac_proof = "L53"
 
 [settings_fields."AppSettings"]
-notificationAggregation = "todo: 工作包 6 复核掉线通知开关的分享取舍"
+notificationAggregation = "todo: 掉线通知合并开关目前仅在本机设置，待维护者确认是否纳入配置分享"
 globalHotkeyEnabled = "none: 热键在本机设置（§75.2）"
 hotkeyKeyCode = "none: 本机登记的快捷键键码"
 hotkeyModifiers = "none: 本机登记的快捷键修饰键"

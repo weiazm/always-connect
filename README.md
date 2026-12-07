@@ -101,7 +101,7 @@
     <td colspan="2"><img src="docs/images/share-export.png" width="820" alt="导出配置：左边勾选分流直连、分流代理、出口保护、Cisco 服务器、通用开关和代理的完整链接，右边是带注释的 TOML 文件，代理地址和密码写成橙色占位"></td>
   </tr>
   <tr>
-    <th>第一次打开：三步向导</th>
+    <th>第一次打开：四步向导</th>
     <th>菜单栏图标：一眼看出状态</th>
   </tr>
   <tr>
@@ -141,7 +141,7 @@ AlwaysConnect 由两个程序组成：**菜单栏 App** 和**后台服务**。�
 | App 给后台服务发指令 | XPC：`Sources/Shared/HelperXPC.swift`；后台服务外壳在 `Sources/Helper/` |
 | 运行 openconnect、掉线重连 | `core/src/oc_engine.rs`；配置隧道接口和 DNS 的 vpnc-script 在 `Sources/Helper/VpncScript.swift` |
 | 按网站分流 | `core/src/dns_forwarder.rs`（本机 DNS 转发）、`core/src/direct_routes.rs`（直连路由）；名单写法的解析在 `Sources/App/ListRules.swift` |
-| 分流代理 | `core/src/split_proxy/`（SOCKS5 / HTTP CONNECT 客户端、接收被重定向的连接、代理检测）；一行地址的解析在 `Sources/App/ProxyRoutes.swift` |
+| 分流代理 | `core/src/split_proxy/`（经 utun 虚拟网卡收发流量、SOCKS5 / HTTP CONNECT 转发、启动内置 Hysteria2 客户端、代理检测）；一行地址的解析在 `Sources/App/ProxyRoutes.swift` |
 | 断线保护 | `core/src/network_guard.rs`（全项目唯一修改 pf 的地方）、`core/src/kill_switch.rs`（经 Cisco 时的掉线监视） |
 | 路由设置与恢复 | Rust 的 `core/src/route_owner.rs`；自建连接与分流直连共用一本路由台账 |
 
@@ -165,7 +165,7 @@ curl -fsSL https://raw.githubusercontent.com/weiazm/always-connect/main/install.
 然后：
 
 1. 如果你用经 Cisco 的方式连接，先退出 Cisco Secure Client 的窗口程序。它的后台服务保持运行即可。
-2. 在 AlwaysConnect 里按向导走：安装后台服务（输一次电脑开机密码）→ 填账号密码（Cisco 里保存的服务器已自动导入，默认选上次连的那台；没有 Cisco 时手动添加）→ 连接 → 在手机上确认登录。
+2. 打开 AlwaysConnect，依次完成欢迎页、安装后台服务、填写账号和检查局域网四步。安装时输入电脑开机密码。账号页会导入 Cisco 里保存的服务器并默认选上次连的那台，也可手动添加。最后点「完成并连接」，在手机上确认登录。
 3. 系统问是否允许使用钥匙串里的密码和证书时，选「始终允许」。以后打开就会自动连上。
 
 <details>
@@ -228,7 +228,7 @@ xattr -dr com.apple.quarantine /Applications/AlwaysConnect.app
 | 断线期间不漏网 | ✅ 本机实测：逐秒探测零泄漏，DNS 与局域网可用 |
 | 掉线后自动重新登录 | ✅ 本机实测：确认后 25 秒连回 |
 | 按网站分流（App 内证书转接） | ✅ 本机实测：连通、掉线 8 秒自动连回且零泄漏、退出干净 |
-| 分流代理（SOCKS5 / HTTP / Hysteria2）、只开代理 | ✅ CI 互通与 pf 通路；断开交接和状态提示见 L44、L47 |
+| 分流代理（SOCKS5 / HTTP / Hysteria2）、只开代理 | ✅ CI 验证虚拟网卡 TCP/UDP 通路、代理互通及只开代理交接；⏳ 真机与签名来宾复测见 L47、L68 和 HY-02 |
 | 出口保护 | ✅ CI 整环；⏳ 真实网关待实测（清单 K 节） |
 | 分享配置（导出、导入、撤销） | ✅ CI 整环（隔离的设置与钥匙串）；⏳ 两台 Mac 之间待实测（L36） |
 | 编译、引擎整环、脚本分支、pf 规则解析、证书转接 | ✅ CI（Linux + macOS） |
