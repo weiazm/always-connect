@@ -183,6 +183,10 @@ def case_obs_06(scratch)
   observed_events = []
   observed_login = {}
   phase = 'login'
+  # The synthetic account persists across App reopen. Keep all guarded
+  # phases on the same no-autoconnect baseline, including rollback.
+  cli('config', 'set', 'general.auto_connect_on_launch', 'off')
+  cli('config', 'set', 'local.on_demand_enabled', 'off')
   obs_online
   login = obs_guarded_login(scratch, protected_login: false) do
     wait_until(40, 'The gateway failure was not recorded') do
