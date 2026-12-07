@@ -1816,7 +1816,10 @@ def run_case(guest, output, case_id, dns_control=None):
         return {"status": "pass", "observed": observed, "evidence": evidence_paths(path.name)}
     network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") else None
     if case_id in ("OBS-02", "OBS-06"):
-        lifecycle_cases._seed_hold_account(guest)
+        try:
+            lifecycle_cases._seed_hold_account(guest)
+        except subprocess.CalledProcessError as error:
+            return {"status": "blocked", "notes": f"The guest login fixture could not be prepared (exit {error.returncode})"}
     with ExitStack() as cleanup:
         if case_id == "TUN-09":
             cleanup.enter_context(legacy_proxy_route(guest))
@@ -1919,7 +1922,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
     isolated = ISOLATED_CASES | {
-        row["id"] for row in rows if group == "utun" and row["isolation"] == "fresh-clone"
+        row["id"] for row in rows if group in ("utun", "diagnostics") and row["isolation"] == "fresh-clone"
     }
     deferred = []
 

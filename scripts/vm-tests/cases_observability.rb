@@ -65,10 +65,12 @@ def case_obs_01(scratch)
     VMFaults.with_fault('router-arp', seconds: 40) do
       incident = wait_until(30, 'No automatic router ARP snapshot within 30 seconds') do
         Open3.capture3('/sbin/ping', '-c', '1', '-W', '350', '203.0.113.31')
-        obs_incidents.find { |row| row['reason'] == 'router-arp-failure' && !previous.include?(row['id']) }
+        row = obs_incidents.find { |entry| entry['reason'] == 'router-arp-failure' && !previous.include?(entry['id']) }
+        if row
+          log = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines')
+          row if log.any? { |line| line.include?('[net] router-arp-failure') }
+        end
       end
-      log = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines')
-      check(log.any? { |line| line.include?('[net] router-arp-failure') }, 'No kernel ARP failure in the service log')
     end
     wait_until(18, 'The restored router did not pass the checkup') do
       online? && cli_json('checkup').dig('result', 'items').any? { |row| row['id'] == 'router.reachable' && row['passed'] }
