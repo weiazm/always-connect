@@ -462,7 +462,8 @@ module VMFaults
       assert(hold.between?(1, 330), 'Fault window must be 1–330 seconds')
       log = open_log(account)
       resource = case name
-                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp' then 'network-path'
+                 when 'link-down', 'no-address', 'no-route', 'blackhole', 'slow', 'lo0-skip', 'top-anchor', 'router-arp',
+                      'observability-gateway' then 'network-path'
                  when 'dns-servers', 'search-domain' then 'resolver'
                  else name
                  end
@@ -875,7 +876,7 @@ module VMFaults
       @observe = lambda do
         verify(loopback.call && read(ROUTE, '-n', 'get', address).match?(/interface:\s+lo0\b/),
                'The document gateway route did not stay inside the guest')
-        _, error, exit_code = capture('/usr/bin/nc', '-n', '-z', '-G', '1', address, '443')
+        _, error, exit_code = capture('/usr/bin/nc', '-n', '-v', '-z', '-G', '1', address, '443')
         verify(exit_code == 1 && error.include?('Connection refused'), 'The guest gateway did not refuse TCP 443')
         { fixture_gateway_refused: true }
       end
