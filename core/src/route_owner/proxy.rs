@@ -310,7 +310,17 @@ fn reconcile(
     kernel: &impl Kernel,
 ) -> io::Result<()> {
     let _lock = lock(journal.parent().ok_or_else(invalid)?)?;
-    let mut known = load(&read(journal)?, boot)?;
+    let known = load(&read(journal)?, boot)?;
+    reconcile_locked(journal, boot, wanted, known, kernel)
+}
+
+fn reconcile_locked(
+    journal: &Path,
+    boot: &str,
+    wanted: BTreeSet<Owned>,
+    mut known: BTreeSet<Owned>,
+    kernel: &impl Kernel,
+) -> io::Result<()> {
     for park in [true, false] {
         let text = kernel.table().ok_or_else(invalid)?;
         let current = Table::parse(&text).ok_or_else(invalid)?;
@@ -426,22 +436,39 @@ pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::R
     let index = interface_index(name)
         .filter(|_| super::is_tunnel(name))
         .ok_or_else(invalid)?;
-    let kernel = System;
     let tunnel = Tunnel {
         name: name.to_owned(),
         index,
         address: LOCAL,
     };
-    if kernel.identities(&tunnel) != super::Identity::Matches {
+    if System.identities(&tunnel) != super::Identity::Matches {
         return Err(io::Error::other(
             "proxy interface identity was not confirmed",
         ));
     }
-    // The old proxy's untagged loopback route can survive an upgrade.
-    // Keep it in place and route more specifically within our reserved pool.
+    sync_plan(journal, boot, &tunnel, plan, &System)
+}
+
+fn sync_plan(
+    journal: &Path,
+    boot: &str,
+    tunnel: &Tunnel,
+    plan: &Plan,
+    kernel: &impl Kernel,
+) -> io::Result<usize> {
+    let _lock = lock(journal.parent().ok_or_else(invalid)?)?;
+    let known = load(&read(journal)?, boot)?;
     let text = kernel.table().ok_or_else(invalid)?;
     let current = Table::parse(&text).ok_or_else(invalid)?;
-    let effective = plan.with_legacy_cover(legacy_loopback_cover(&current));
+    let mut legacy = legacy_loopback_cover(&current);
+    if legacy {
+        kernel.route(&["-n", "delete", "-net", FAKE_NETWORK, "127.0.0.1"]);
+        let text = kernel.table().ok_or_else(invalid)?;
+        let after = Table::parse(&text).ok_or_else(invalid)?;
+        legacy = legacy_loopback_cover(&after);
+    }
+    // A failed removal still allows the two narrower routes to carry traffic.
+    let effective = plan.with_legacy_cover(legacy);
     let wanted = effective
         .0
         .iter()
@@ -450,13 +477,13 @@ pub(crate) fn sync(journal: &Path, boot: &str, name: &str, plan: &Plan) -> io::R
             target: match via {
                 Via::Reject => Target::Reject,
                 Via::Tunnel => Target::Tunnel {
-                    name: name.into(),
-                    index,
+                    name: tunnel.name.clone(),
+                    index: tunnel.index,
                 },
             },
         })
         .collect();
-    reconcile(journal, boot, wanted, &kernel)?;
+    reconcile_locked(journal, boot, wanted, known, kernel)?;
     Ok(effective.count())
 }
 
@@ -704,11 +731,16 @@ mod tests {
     struct NameOnly {
         rows: std::cell::RefCell<BTreeMap<String, String>>,
         index: u32,
+        legacy: std::cell::Cell<bool>,
+        can_delete_legacy: bool,
     }
 
     impl Kernel for NameOnly {
         fn table(&self) -> Option<String> {
             let mut text = String::from("Destination Gateway Flags Netif Expire\n");
+            if self.legacy.get() {
+                text.push_str("198.19.128/17 127.0.0.1 UGSc lo0\n");
+            }
             for (prefix, name) in self.rows.borrow().iter() {
                 text.push_str(&format!("{prefix} {name} US12c {name}\n"));
             }
@@ -730,6 +762,13 @@ mod tests {
         fn route(&self, args: &[&str]) -> bool {
             let mut rows = self.rows.borrow_mut();
             match args {
+                ["-n", "delete", "-net", FAKE_NETWORK, "127.0.0.1"] => {
+                    if self.can_delete_legacy {
+                        self.legacy.set(false);
+                    }
+                    // The route tool exit status alone is not proof.
+                    true
+                }
                 ["-n", "add", _, prefix, "-interface", name, ..] => {
                     rows.insert((*prefix).into(), (*name).into()).is_none()
                 }
@@ -739,6 +778,41 @@ mod tests {
         }
         fn remove_dns(&self, _: &str) -> bool {
             true
+        }
+    }
+
+    #[test]
+    fn removes_the_legacy_loopback_cover_or_keeps_a_working_split_cover() {
+        let tunnel = Tunnel {
+            name: "utun4".into(),
+            index: 37,
+            address: LOCAL,
+        };
+        let plan = plan(&[], &[], &[], &[]);
+        for can_delete_legacy in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("proxy-routes");
+            let kernel = NameOnly {
+                rows: Default::default(),
+                index: tunnel.index,
+                legacy: true.into(),
+                can_delete_legacy,
+            };
+            let prefixes = if can_delete_legacy {
+                vec![FAKE_NETWORK]
+            } else {
+                vec!["198.19.128.0/18", "198.19.192.0/18"]
+            };
+            for _ in 0..2 {
+                assert_eq!(sync_plan(&journal, "b1", &tunnel, &plan, &kernel).unwrap(), prefixes.len());
+                assert_eq!(kernel.legacy.get(), !can_delete_legacy);
+                let routes = kernel.rows.borrow();
+                assert!(routes.keys().map(String::as_str).eq(prefixes.iter().copied()));
+                assert!(routes.values().all(|name| name == &tunnel.name));
+            }
+            reconcile(&journal, "b1", BTreeSet::new(), &kernel).unwrap();
+            assert!(kernel.rows.borrow().is_empty());
+            assert_eq!(kernel.legacy.get(), !can_delete_legacy);
         }
     }
 
@@ -756,6 +830,8 @@ mod tests {
         let kernel = NameOnly {
             rows: Default::default(),
             index: 37,
+            legacy: false.into(),
+            can_delete_legacy: false,
         };
         let wanted: BTreeSet<_> = ["198.19.128.0/18", "198.19.192.0/18"]
             .iter()
@@ -794,6 +870,20 @@ mod tests {
             }
         }
         let _retire = Retire(&journal);
+        let before = System.table().unwrap();
+        assert_eq!(Table::parse(&before).unwrap().contains(FAKE_NETWORK), Some(false));
+        struct LegacyFixture;
+        impl Drop for LegacyFixture {
+            fn drop(&mut self) {
+                if System.table().as_deref().and_then(Table::parse).as_ref().is_some_and(legacy_loopback_cover) {
+                    System.route(&["-n", "delete", "-net", FAKE_NETWORK, "127.0.0.1"]);
+                }
+            }
+        }
+        let _legacy = LegacyFixture;
+        assert!(System.route(&["-n", "add", "-net", FAKE_NETWORK, "127.0.0.1"]));
+        let legacy = System.table().unwrap();
+        assert!(legacy_loopback_cover(&Table::parse(&legacy).unwrap()));
         let tun = crate::tun::darwin::open().unwrap();
         tun.configure_ipv4(LOCAL, PEER, 1500).unwrap();
         let plan = plan(&["203.0.113.0/24", "192.0.2.2/32"], &[], &[], &[]);
@@ -816,6 +906,11 @@ mod tests {
         }
         let initial = System.table().unwrap();
         let table = Table::parse(&initial).unwrap();
+        assert!(!legacy_loopback_cover(&table));
+        assert_eq!(table.exact_route(FAKE_NETWORK).flatten().unwrap().interface, tun.name());
+        for half in ["198.19.128.0/18", "198.19.192.0/18"] {
+            assert_eq!(table.contains(half), Some(false));
+        }
         let destination = "203.0.113.8".parse().unwrap();
         assert_eq!(
             table.effective(destination).flatten().unwrap().interface,

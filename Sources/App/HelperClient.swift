@@ -2854,27 +2854,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
     }
 
-    func runLeakCheck(completion: @escaping ([LeakCheckItem]?) -> Void) {
-        let done: ([LeakCheckItem]?) -> Void = { [weak self] result in
+    func runLeakCheck(completion: @escaping (DiagnosticCheckupPolicy.Reply) -> Void) {
+        DiagnosticCheckupPolicy.request(send: { reply in
+            ensureConnection { $0.runLeakCheck(withReply: reply) }
+        }) { [weak self] result in
             self?.endReadOnlyConnection()
             completion(result)
-        }
-        var finished = false
-        // Start the fallback even when the XPC proxy cannot be created.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-            if !finished { finished = true; done(nil) }
-        }
-        ensureConnection { proxy in
-            proxy.runLeakCheck { json in
-                DispatchQueue.main.async {
-                    if !finished {
-                        finished = true
-                        let items = json.data(using: .utf8)
-                            .flatMap { try? JSONDecoder().decode([LeakCheckItem].self, from: $0) }
-                        done(items)
-                    }
-                }
-            }
         }
     }
 

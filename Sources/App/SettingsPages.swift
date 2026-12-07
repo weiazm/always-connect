@@ -1166,7 +1166,7 @@ struct DiagnosticsPage: View {
                 if checking {
                     Text("正在检查当前网络和配置…").foregroundStyle(.secondary)
                 } else if let leakItems {
-                    Text(checkSummary(leakItems)).foregroundStyle(.secondary)
+                    Text(DiagnosticCheckupPolicy.summary(leakItems)).foregroundStyle(.secondary)
                 }
             } header: {
                 PageHeader(symbol: "stethoscope", color: SettingsTone.diagnostics,
@@ -1323,13 +1323,6 @@ struct DiagnosticsPage: View {
         }
     }
 
-    private func checkSummary(_ rows: [LeakCheckItem]) -> String {
-        let passed = rows.filter { $0.passed && !$0.informational }.count
-        let needsAttention = rows.filter { !$0.passed && !$0.informational }.count
-        let informational = rows.filter(\.informational).count
-        return "\(passed) 项通过 · \(needsAttention) 项需留意 · \(informational) 项仅供参考"
-    }
-
     private func checkRow(_ row: LeakCheckItem, group: CheckGroup) -> some View {
         let result: (String, String, Color) =
             if row.informational { ("信息", "info.circle", .secondary) }
@@ -1481,17 +1474,26 @@ enum DiagnosticCheckup {
         }
         if needsHelper {
             group.enter()
-            manager.runLeakCheck { items in
-                if let items, !items.isEmpty, items.allSatisfy({ $0.id != nil }) {
-                    finish(items)
-                } else {
-                    finish([LeakCheckItem(id: "checkup.service", item: "线路体检", passed: false,
-                                          detail: "后台服务未返回新版体检结果，请在「通用」确认后台服务状态")])
-                }
-            }
+            manager.runLeakCheck { finish(Self.helperItems($0)) }
         }
         group.notify(queue: .main) {
             completion(rows.sorted { ($0.id ?? "", $0.item) < ($1.id ?? "", $1.item) })
+        }
+    }
+
+    private static func helperItems(_ reply: DiagnosticCheckupPolicy.Reply) -> [LeakCheckItem] {
+        switch reply {
+        case .items(let items):
+            return items
+        case .timeout:
+            return [LeakCheckItem(id: "checkup.timeout", item: "线路体检", passed: false,
+                                  detail: "线路体检超时，请稍后重试")]
+        case .legacy:
+            return [LeakCheckItem(id: "checkup.service", item: "线路体检", passed: false,
+                                  detail: "后台服务返回了旧版体检结果，请在「通用」确认后台服务版本")]
+        case .invalid:
+            return [LeakCheckItem(id: "checkup.service", item: "线路体检", passed: false,
+                                  detail: "未能读取线路体检结果，请稍后重试")]
         }
     }
 

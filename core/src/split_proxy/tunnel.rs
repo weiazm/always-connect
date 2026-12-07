@@ -14,7 +14,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -138,6 +138,17 @@ struct State {
 }
 
 impl State {
+    fn snapshot(&self) -> Status {
+        Status {
+            interface: self.live.as_ref().map(|live| live.name.clone()),
+            route_count: self.installed_routes.unwrap_or(0),
+            unparked_hosts: self.plan.unparked_hosts().count(),
+            ready: self.installed_routes.is_some() && self.probe_ok != Some(false),
+            probe_ok: self.probe_ok,
+            routes_confirmed: false,
+        }
+    }
+
     fn probe(&self) -> bool {
         self.live.as_ref().is_some_and(|live| probe(&live.name))
     }
@@ -245,6 +256,24 @@ pub(crate) struct Supervisor {
     worker: Option<JoinHandle<()>>,
 }
 
+/// A checkup can observe the netif without becoming another owner of it.
+pub(crate) struct StatusChecker(Weak<Mutex<State>>);
+
+impl StatusChecker {
+    pub(crate) fn check(&self) -> Option<Status> {
+        let state = self.0.upgrade()?;
+        let (mut status, plan) = {
+            let state = state.lock().unwrap();
+            (state.snapshot(), Arc::clone(&state.plan))
+        };
+        drop(state);
+        status.routes_confirmed = status.interface.as_deref().is_some_and(|name| {
+            proxy::verified(name, &plan, status.route_count)
+        });
+        Some(status)
+    }
+}
+
 impl Supervisor {
     pub(crate) fn start(
         routing: Arc<Routing>,
@@ -318,25 +347,15 @@ impl Supervisor {
     }
 
     pub(crate) fn snapshot(&self) -> Status {
-        let state = self.state.lock().unwrap();
-        Status {
-            interface: state.live.as_ref().map(|live| live.name.clone()),
-            route_count: state.installed_routes.unwrap_or(0),
-            unparked_hosts: state.plan.unparked_hosts().count(),
-            ready: state.installed_routes.is_some() && state.probe_ok != Some(false),
-            probe_ok: state.probe_ok,
-            routes_confirmed: false,
-        }
+        self.state.lock().unwrap().snapshot()
+    }
+
+    pub(crate) fn status_checker(&self) -> StatusChecker {
+        StatusChecker(Arc::downgrade(&self.state))
     }
 
     pub(crate) fn check_status(&self) -> Status {
-        let mut status = self.snapshot();
-        let state = self.state.lock().unwrap();
-        status.routes_confirmed = state.live.as_ref().is_some_and(|live| {
-            status.interface.as_deref() == Some(live.name.as_str())
-                && proxy::verified(&live.name, &state.plan, status.route_count)
-        });
-        status
+        self.status_checker().check().unwrap_or_default()
     }
 
     pub(crate) fn reroute(&self, protection: bool) {
