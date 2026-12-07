@@ -1818,6 +1818,10 @@ def run_case(guest, output, case_id, dns_control=None):
     if case_id in ("OBS-02", "OBS-06"):
         try:
             lifecycle_cases._seed_hold_account(guest)
+            if case_id == "OBS-06":
+                guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
+                                     "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
+                                     "-T", batch.APP_EXECUTABLE)
         except subprocess.CalledProcessError as error:
             return {"status": "blocked", "notes": f"The guest login fixture could not be prepared (exit {error.returncode})"}
     with ExitStack() as cleanup:

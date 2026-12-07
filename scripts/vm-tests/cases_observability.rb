@@ -155,18 +155,14 @@ end
 def case_obs_06(scratch)
   observed_events = []
   phase = 'login'
-  settings = JSON.parse(File.read(cli_case_snapshot(scratch, 'login-settings'))).fetch('settings')
-  settings['clientCertificate'] = 'none'
-  cli_case_with_preferences(settings, username: 'vm-fixture') do
-    obs_online
-    obs_guarded_login(scratch, protected_login: false) do
-      wait_until(40, 'The gateway failure was not recorded') do
-        events = obs_section(obs_export(scratch, 'login.txt'), 'events')
-        observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+)\b/).flatten.uniq
-        observed_events.include?('gateway-unreachable')
-      end
-      { login_failure: true }
+  obs_online
+  obs_guarded_login(scratch, protected_login: false) do
+    wait_until(40, 'The gateway failure was not recorded') do
+      events = obs_section(obs_export(scratch, 'login.txt'), 'events')
+      observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+(?: (?:role|errno)=[a-zA-Z-]+)?)\b/).flatten.uniq
+      observed_events.any? { |event| event.start_with?('gateway-unreachable') }
     end
+    { login_failure: true }
   end
   phase = 'proxy'
   obs_online
