@@ -13,16 +13,16 @@
 [[feature]]
 id = "network-incidents"
 title = "网络现场留证"
-design = ["98", "98.1", "98.2"]
+design = ["98", "98.1", "98.2", "98.3"]
 settings = "none: 留证常开，没有开关（维护者 2026-12-07 确认）"
 panel = "none: 现场和摘要在诊断入口呈现"
 panel_status = "none: 面板不展示现场"
-checkup = "todo: 第三批接入路由器可达"
-diagnostics_bundle = "todo: 第三批接入脱敏现场和持久错误历史"
+checkup = "router.reachable"
+diagnostics_bundle = ["network.incidents", "events"]
 share = "none: 本机运行数据"
-uninstall = "清除后台服务日志、现场目录与服务更新标记"
-cli = "todo: 第三批接入现场、历史与日志读取"
-tests = ["core/src/network_events.rs", "core/src/network_log.rs", "core/src/network_snapshot.rs", "scripts/uninstall-test.sh", "scripts/service-swap-test.sh"]
+uninstall = "清除两侧日志、错误历史、现场目录和服务更新标记"
+cli = ["diag.snapshot", "diag.incidents", "logs"]
+tests = ["core/src/network_events.rs", "core/src/network_log.rs", "core/src/network_snapshot.rs", "core/src/event_history.rs", "scripts/uninstall-test.sh", "scripts/service-swap-test.sh", "scripts/control-test.sh", "scripts/diagnostics-redaction-test.sh"]
 mac_proof = "none: 真机验收随第四批登记"
 
 [[feature]]

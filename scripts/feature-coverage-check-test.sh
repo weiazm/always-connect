@@ -75,6 +75,7 @@ files = {
     "Sources/Shared/Models.swift": "struct Profile: Codable {}\n",
     "Sources/App/ProxyRoutes.swift": "struct ProxyRoute: Codable {}\n",
     "Sources/App/ControlStatus.swift": "",
+    "Sources/App/DiagnosticCheckup.swift": "",
     "Sources/App/SettingsPages.swift": 'let row = LeakCheckItem(id: "connection.neighbors")\n',
     "Sources/Shared/EgressProtection.swift": '''\
 struct EgressProtection: Codable { struct Group: Codable { var enabled = false } }
@@ -95,6 +96,7 @@ row("fixture.probe", "Fixture");
 verdict(&mut out, reference, protection, "probe.dns", "Fixture");
 ''',
     "core/src/diagnostics.rs": 'Section { id: "fixture.bundle" }\n',
+    "core/src/network_snapshot/system.rs": "",
     "scripts/example-test.sh": "",
     "Sources/App/HelperClient.swift": (
         "final class HelperClient {\n"

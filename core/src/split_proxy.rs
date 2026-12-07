@@ -990,7 +990,13 @@ impl Routing {
         if entry.key != key { *entry = Health { key, ..Health::default() }; }
         match failure {
             None => entry.ok = Some(now),
-            Some(reason) => entry.failed = Some((now, reason.to_owned())),
+            Some(reason) => {
+                if entry.failed.as_ref().is_none_or(|(when, _)| entry.ok.is_some_and(|at| at > *when)) {
+                    crate::event_history::record(crate::event_history::Code::ProxyUnreachable,
+                        Some(crate::event_history::Detail::Other), u16::try_from(n + 1).ok());
+                }
+                entry.failed = Some((now, reason.to_owned()));
+            }
         }
     }
 

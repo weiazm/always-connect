@@ -76,6 +76,7 @@ enum RecoveryPath {
 struct RecoveryFlush {
     failed: u8,
     last: Option<Instant>,
+    incident_failures: [u8; 3],
 }
 
 impl RecoveryFlush {
@@ -316,7 +317,27 @@ impl Inner {
     /// replies, background PTR timeouts, and stale-epoch drops neither mask
     /// failures nor trigger idle 30-second cache flushes.
     fn note_outcome(&self, path: RecoveryPath, succeeded: bool) {
-        if self.recovery.lock().unwrap().on_outcome(path, succeeded, Instant::now()) {
+        use crate::event_history::{record, Code, Detail};
+        let (refresh, event) = {
+            let mut state = self.recovery.lock().unwrap();
+            let failures = &mut state.incident_failures[(path as u8).trailing_zeros() as usize];
+            let event = if succeeded {
+                (std::mem::take(failures) >= 2).then_some(Code::DnsRecovered)
+            } else {
+                *failures = failures.saturating_add(1);
+                (*failures == 2).then_some(Code::DnsFailed)
+            };
+            (state.on_outcome(path, succeeded, Instant::now()), event)
+        };
+        if let Some(event) = event {
+            let role = match path {
+                RecoveryPath::Local => Detail::LocalDns,
+                RecoveryPath::Tunnel => Detail::TunnelDns,
+                RecoveryPath::Proxy => Detail::ProxyDns,
+            };
+            record(event, Some(role), None);
+        }
+        if refresh {
             crate::reroute::request(crate::reroute::DNS_RECOVERED);
         }
     }

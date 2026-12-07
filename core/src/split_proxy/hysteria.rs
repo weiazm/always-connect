@@ -1842,6 +1842,7 @@ impl HysteriaManager {
                                 if st.attempts.get(&idx) != Some(&gen) { break; }
                                 if reason == "UDP 出不去" {
                                     crate::network_snapshot::request(crate::network_snapshot::Reason::ProxyUnreachable);
+                                    crate::event_history::record(crate::event_history::Code::ProxyUnreachable, None, u16::try_from(idx + 1).ok());
                                 }
                                 *last_reason.lock().unwrap() = Some(reason.to_string());
                                 if let Some(r) = &st.routing {

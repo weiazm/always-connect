@@ -757,12 +757,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         connection.interruptionHandler = { [weak self, weak connection] in
             DispatchQueue.main.async {
                 guard let self, self.connection === connection else { return }
+                Observability.record(.xpcDisconnected)
                 self.helperTransportLost(invalidated: false)
             }
         }
         connection.invalidationHandler = { [weak self, weak connection] in
             DispatchQueue.main.async {
                 guard let self, self.connection === connection else { return }
+                Observability.record(.xpcDisconnected)
                 self.connection = nil
                 self.helperTransportLost(invalidated: true)
             }

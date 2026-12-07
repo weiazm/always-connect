@@ -108,6 +108,27 @@ enum ControlStatus {
             }
             guard let text else { return .failure(code: "failed", message: "无法生成脱敏诊断包") }
             return .success(["text": text])
+        case "diag.snapshot", "diag.incidents", "logs":
+            guard let encoded = ControlWire.text(args) else {
+                return .failure(code: "usage", message: "诊断参数无效。")
+            }
+            let source = args["source"] as? String ?? "helper"
+            let text: String?
+            if action == "logs" && source != "helper" {
+                text = await Task.detached(priority: .utility) {
+                    Observability.read(action, encoded, helper: false)
+                }.value
+            } else {
+                text = await withCheckedContinuation { continuation in
+                    manager.fetchObservability(action, args: encoded) { continuation.resume(returning: $0) }
+                }
+            }
+            guard let text,
+                  let result = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
+                return .failure(code: "unavailable", message: "后台服务暂不可用。")
+            }
+            if let error = result["error"] as? String { return .failure(code: "failed", message: error) }
+            return .success(result)
         default: return .failure(code: "not_implemented", message: "这个动作尚未接入 App")
         }
     }

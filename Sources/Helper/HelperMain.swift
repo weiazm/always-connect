@@ -92,7 +92,12 @@ struct HelperMain {
 
     static func daemon() {
         HelperSession.trimLog()
-        if !TestSeam.isActive { ac_network_snapshot_init(CLIOrchestrator.defaultSupportDir.path) }
+        if !TestSeam.isActive {
+            let support = CLIOrchestrator.defaultSupportDir
+            Observability.start(at: support)
+            Observability.record(.serviceStarted)
+            ac_network_snapshot_init(support.path)
+        }
         _ = NetworkEvents.shared
         let daemon = HelperDaemon()
         retainedDaemon = daemon
@@ -105,6 +110,7 @@ struct HelperMain {
             ac_network_snapshot_update(1)
             daemon.shutdown()
             ac_network_events_flush(1)
+            Observability.flush()
             exit(0)
         }
         term.resume()

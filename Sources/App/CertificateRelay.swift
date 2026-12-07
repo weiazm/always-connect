@@ -47,6 +47,7 @@ import Security
 /// the login trace), the DTLS datagram channel and the gateway address
 /// choice are Rust (core/src/relay.rs), called through ac_relay_*.
 final class CertificateRelay {
+    var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
     struct ClientIdentity {
         let identity: SecIdentity
         let name: String
@@ -386,6 +387,7 @@ final class CertificateRelay {
                         gatewayIp: ip)
         let key = ObjectIdentifier(pair)
         pair.onDatagramFlow = onDatagramFlow
+        pair.onGatewayNetworkFailure = onGatewayNetworkFailure
         pair.onClose = { [weak self] outcome in
             guard let self else { return }
             self.pairs.removeValue(forKey: key)
@@ -504,6 +506,8 @@ private final class Pair {
     enum Outcome { case carried, gatewaySilent, other }
     var onDatagramFlow: ((String) -> Void)?
     var onClose: ((Outcome) -> Void)?
+    var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
+    private var lastGatewayError = "none"
     /// The plaintext side — request and answer headers, CSTP packets,
     /// the login trace, the DTLS channel — is Rust (core/src/relay.rs,
     /// §32.7); this class keeps the two TLS connections.
@@ -563,11 +567,11 @@ private final class Pair {
         // has not after 10 s while openconnect is there is not going to.
         queue.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self, !self.started, self.incomingReady, !self.outgoingReady else { return }
-            self.close("handshake timeout (openconnect ready: true, gateway ready: false)")
+            self.handshakeTimeout()
         }
         queue.asyncAfter(deadline: .now() + 20) { [weak self] in
             guard let self, !self.started else { return }
-            self.close("handshake timeout (openconnect ready: \(self.incomingReady), gateway ready: \(self.outgoingReady))")
+            self.handshakeTimeout()
         }
     }
 
@@ -600,6 +604,8 @@ private final class Pair {
         case .ready:
             if incoming { incomingReady = true } else {
                 outgoingReady = true
+                Observability.record(.gatewayConnected)
+                onGatewayNetworkFailure?(.none)
                 // The DTLS channel leaves through the interface this TLS
                 // connection uses (never a tunnel, §23.6).
                 let path = outgoing.currentPath
@@ -616,14 +622,37 @@ private final class Pair {
                 pump(self.outgoing, self.incoming)
             }
         case .failed(let error):
+            if !incoming { observeGatewayError(error) }
             close("\(side(incoming)) failed: \(error)")
         case .waiting(let error):
+            if !incoming { observeGatewayError(error) }
             close("\(side(incoming)) waiting: \(error)")
         case .cancelled:
             close("\(side(incoming)) cancelled")
         default:
             break
         }
+    }
+
+    private func observeGatewayError(_ error: NWError) {
+        let detail: Observability.Detail
+        if case .posix(.EHOSTUNREACH) = error {
+            lastGatewayError = "EHOSTUNREACH"
+            detail = .hostUnreachable
+        } else if case .posix(.ENETUNREACH) = error {
+            lastGatewayError = "ENETUNREACH"
+            detail = .networkUnreachable
+        } else {
+            lastGatewayError = "other"
+            detail = .none
+        }
+        onGatewayNetworkFailure?(detail)
+    }
+
+    private func handshakeTimeout() {
+        Observability.record(.handshakeTimeout)
+        let interface = outgoing.currentPath?.availableInterfaces.first { $0.type != .other }?.name ?? "-"
+        close("handshake timeout (openconnect ready: \(incomingReady), gateway ready: \(outgoingReady)) errno=\(lastGatewayError) if=\(interface)")
     }
 
     private func pump(_ source: NWConnection, _ destination: NWConnection) {

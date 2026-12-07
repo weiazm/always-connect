@@ -500,6 +500,7 @@ extension HelperClient {
         let session = protection.startSession(usesCisco: native)
         let server = CiscoProfiles.resolve(profile.server)
         let target = GatewayAddress(server)
+        startObservationAttempt(withHelper: !native || protectsDrops, gateway: target?.host)
         guard protectsDrops else {
             resetGatewayPreparation()
             loginProtectionNotice = nil
@@ -675,6 +676,7 @@ extension HelperClient {
                 return
             }
             RelayLog.write("login: relay ready")
+            Observability.record(.relayReady)
             self.watchLogin("progress")
             // The split's list and 断线保护 go first; XPC keeps the
             // order (§26.5, §26.19).
@@ -794,6 +796,12 @@ extension HelperClient {
             let relay = CertificateRelay(host: address.host, port: address.port,
                                          identity: identity.identity, expires: identity.expires,
                                          renewal: choice == nil ? { CertificateRelay.loginCandidates().first } : nil)
+            let attempt = Observability.attempt
+            relay.onGatewayNetworkFailure = { [weak self] detail in
+                if Observability.relayFailure(attempt: attempt, detail: detail) {
+                    DispatchQueue.main.async { self?.noteObservation(.gatewayUnreachable, detail: detail, attempt: attempt) }
+                }
+            }
             let memory = GatewayMemory.load(address.host)
             let avoid = DispatchQueue.main.sync { () -> String? in
                 defer { self.gatewayToAvoid = nil }
@@ -862,6 +870,7 @@ extension HelperClient {
     func showGatewayRejection() {
         guard !gatewayTrustFailed else { return }
         gatewayTrustFailed = true
+        Observability.record(.certificateRejected)
         Notifier.shared.notifyGatewayCertificateFailure()
     }
 

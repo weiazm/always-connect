@@ -1,8 +1,9 @@
 //! Bounded, local network evidence. Only the daemon enables collection.
 
-mod store;
+pub(crate) mod store;
 #[cfg(target_os = "macos")]
 mod system;
+pub(crate) mod read;
 
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -52,6 +53,24 @@ impl Reason {
     fn is_failure(self) -> bool {
         matches!(self, Self::RouterArpFailure | Self::AddressConflict | Self::GatewayProbe |
             Self::GatewayUnreachable | Self::ProxyUnreachable | Self::DnsUnreachable | Self::RelayUnreachable)
+    }
+
+    fn detail(self) -> crate::event_history::Detail {
+        use crate::event_history::Detail;
+        match self {
+            Self::RouterArpFailure => Detail::RouterArpFailure,
+            Self::AddressConflict => Detail::AddressConflict,
+            Self::AddressDeleted => Detail::AddressDeleted,
+            Self::GatewayProbe => Detail::GatewayProbe,
+            Self::GatewayUnreachable => Detail::GatewayUnreachable,
+            Self::ProxyUnreachable => Detail::ProxyUnreachable,
+            Self::DnsUnreachable => Detail::DnsUnreachable,
+            Self::RelayUnreachable => Detail::RelayUnreachable,
+            Self::AfterRelease => Detail::AfterRelease,
+            Self::UpdateBefore => Detail::UpdateBefore,
+            Self::UpdateAfter => Detail::UpdateAfter,
+            Self::Manual => Detail::ManualCapture,
+        }
     }
 }
 
@@ -133,7 +152,7 @@ pub(crate) fn request(reason: Reason) {
     let _ = start(reason);
 }
 
-fn start(trigger: Reason) -> Option<std::sync::mpsc::Receiver<()>> {
+fn start(trigger: Reason) -> Option<std::sync::mpsc::Receiver<Option<Snapshot>>> {
     let runtime = RUNTIME.get()?;
     let at_ms = now_ms();
     let mut state = runtime.state.lock().unwrap();
@@ -149,10 +168,10 @@ fn start(trigger: Reason) -> Option<std::sync::mpsc::Receiver<()>> {
         .spawn(move || {
             let result = capture(runtime, at_ms, reason, trigger, skipped, after_release);
             runtime.state.lock().unwrap().running = false;
-            if let Err(error) = result {
+            let result = result.map_err(|error| {
                 crate::network_guard::log(&format!("[snapshot] write-failed errno={}", error.raw_os_error().unwrap_or(0)));
-            }
-            let _ = done.send(());
+            }).ok();
+            let _ = done.send(result);
         });
     if result.is_err() {
         state.limiter.skip();
@@ -162,18 +181,24 @@ fn start(trigger: Reason) -> Option<std::sync::mpsc::Receiver<()>> {
     Some(completion)
 }
 
-fn capture(runtime: &Runtime, at_ms: u64, reason: Reason, trigger: Reason, skipped: u64, after_release: bool) -> std::io::Result<()> {
+fn capture(runtime: &Runtime, at_ms: u64, reason: Reason, trigger: Reason, skipped: u64, after_release: bool) -> std::io::Result<Snapshot> {
     let store = Store::open(&runtime.support)?;
     let limiter = runtime.state.lock().unwrap().limiter.clone();
     store.update_limiter(&limiter)?;
     let mut snapshot = Snapshot::new(store::random_id()?, at_ms, reason, trigger, skipped, after_release);
+    if let Some(attempt) = crate::event_history::attempt() {
+        use std::fmt::Write;
+        let _ = writeln!(snapshot.text, "attempt={attempt:08x}");
+    }
     #[cfg(target_os = "macos")]
     system::collect(&runtime.support, &mut snapshot.text);
     #[cfg(not(target_os = "macos"))]
     snapshot.text.push_str("kernel=unsupported\n");
     let snapshot = snapshot.finish();
     crate::network_guard::log(&snapshot.text);
-    store.save(&snapshot)
+    store.save(&snapshot)?;
+    crate::event_history::record(crate::event_history::Code::NetworkIncident, Some(reason.detail()), None);
+    Ok(snapshot)
 }
 
 pub(crate) fn observe_error(reason: Reason, error: &std::io::Error) {
@@ -182,6 +207,7 @@ pub(crate) fn observe_error(reason: Reason, error: &std::io::Error) {
 
 type AddressTarget = (&'static str, std::net::IpAddr);
 static TARGETS: Mutex<Vec<AddressTarget>> = Mutex::new(Vec::new());
+static VPN_TARGET: Mutex<Option<std::net::IpAddr>> = Mutex::new(None);
 
 pub(crate) fn update_targets(dns: &[String], proxy: &[std::net::Ipv4Addr]) {
     if RUNTIME.get().is_none() { return; }
@@ -199,7 +225,9 @@ pub(crate) fn managed_proxy_target(ip: std::net::Ipv4Addr) {
 
 #[cfg(target_os = "macos")]
 fn targets() -> Vec<AddressTarget> {
-    TARGETS.lock().unwrap().clone()
+    let mut targets = TARGETS.lock().unwrap().clone();
+    if let Some(ip) = *VPN_TARGET.lock().unwrap() { targets.insert(0, ("vpn-gateway", ip)); }
+    targets
 }
 
 #[cfg(target_os = "macos")]
@@ -231,11 +259,31 @@ mod ffi {
             let _ = std::fs::remove_file(&marker);
         }
         if !fresh { return; }
+        crate::event_history::record(crate::event_history::Code::ServiceReplaced, Some(crate::event_history::Detail::Upgrade), None);
         if before == 0 {
             request(Reason::UpdateAfter);
         } else if let Some(done) = start(Reason::UpdateBefore) {
             let _ = done.recv_timeout(Duration::from_millis(2200));
         }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn ac_network_snapshot_relay_unreachable(attempt: u32, detail: u32) {
+        if attempt == 0 || crate::event_history::attempt() != Some(attempt) { return; }
+        let reason = match detail {
+            6 => crate::event_history::Detail::HostUnreachable,
+            7 => crate::event_history::Detail::NetworkUnreachable,
+            _ => return,
+        };
+        crate::event_history::record(crate::event_history::Code::GatewayUnreachable, Some(reason), None);
+        request(Reason::RelayUnreachable);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn ac_network_snapshot_gateway(gateway: *const c_char) {
+        if gateway.is_null() { return; }
+        let gateway = unsafe { CStr::from_ptr(gateway) };
+        *VPN_TARGET.lock().unwrap() = gateway.to_str().ok().and_then(|ip| ip.parse().ok());
     }
 }
 

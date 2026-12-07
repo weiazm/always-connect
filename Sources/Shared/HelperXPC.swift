@@ -147,6 +147,9 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// Additive structured split status, including visible capacity warnings.
     /// The client asks only an exactly matching service, with a 3-second limit.
     func getSplitStatus(withReply reply: @escaping (String) -> Void)
+    func readObservability(_ action: String, args: String, withReply reply: @escaping (String) -> Void)
+    func noteObservability(_ event: UInt32, detail: UInt32, attempt: UInt32, gateway: String,
+                           withReply reply: @escaping () -> Void)
     /// Proxies with Cisco off (DESIGN.md §69.20): whether the user wants
     /// the split's proxies to run when no connection owns them. The service
     /// starts or stops its proxy-only session to match, and hands over to a

@@ -41,6 +41,7 @@ enum DiagnosticsExporter {
         var splitJSON: String?
         var certificate: [String: Any] = [:]
         var control: [String: Any] = [:]
+        var observation: [String: Any] = [:]
 
         group.enter()
         manager.ciscoTimelineForDiagnostics { timeline = $0; group.leave() }
@@ -63,11 +64,20 @@ enum DiagnosticsExporter {
         } else {
             control = controlFacts()
         }
+        group.enter()
+        manager.fetchObservability("summary") {
+            observation = statusObject($0)
+            group.leave()
+        }
         group.notify(queue: .main) {
             GeoUpdater.shared.reload()
-            let collected = snapshot(manager: manager, settings: settings, profile: profile, at: Date(),
+            var collected = snapshot(manager: manager, settings: settings, profile: profile, at: Date(),
                                      timeline: timeline, egressJSON: egressJSON, splitJSON: splitJSON,
                                      certificate: certificate, checkup: checkup, control: control)
+            collected["network.incidents"] = observation["incidents"]
+            let helper = observation["events"] as? [[String: Any]] ?? []
+            let app = AppRole.isSettings ? observation["appEvents"] as? [[String: Any]] ?? [] : Observability.events()
+            collected["events"] = ["helper": helper, "app": app]
             completion(DiagnosticsRedaction.report(collected))
         }
     }

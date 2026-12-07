@@ -21,7 +21,7 @@ UI_FILENAME = re.compile(r"(?:Page|Panel|View|Window)s?$")
 # Calls that read data, test a draft, or refresh presentation from existing state.
 HELPER_READS = set("""
     certificateDER ciscoTimelineForDiagnostics evaluateRule fetchConnections fetchEgressJSON
-    fetchNetworkHeld fetchSessionInfo fetchSplitStatusForDiagnostics fetchStats fetchTrustedLoginGateway
+    fetchNetworkHeld fetchObservability fetchSessionInfo fetchSplitStatusForDiagnostics fetchStats fetchTrustedLoginGateway
     probeHysteriaProxy refreshEgress refreshSplitActivity refreshStatus remoteSnapshot runLeakCheck
     storedPassword waitUntilServiceAnswers
 """.split())

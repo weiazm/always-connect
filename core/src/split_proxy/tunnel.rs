@@ -222,6 +222,9 @@ impl State {
         }
         self.close();
         let recovered = self.apply() && self.probe();
+        if recovered {
+            crate::event_history::record(crate::event_history::Code::ProxyRebuilt, None, None);
+        }
         if recovered || was_ready {
             reroute::request(reroute::NETWORK);
         }

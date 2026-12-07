@@ -9,12 +9,29 @@ use std::path::{Path, PathBuf};
 const MAX_FILES: usize = 20;
 const RATE: &CStr = c"rate.json";
 
-pub(super) struct Store {
+pub(crate) struct Store {
     path: PathBuf,
     directory: File,
 }
 
 impl Store {
+    pub(crate) fn open_history(path: &Path) -> io::Result<Self> {
+        let directory = OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
+        let metadata = directory.metadata()?;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self { path: path.into(), directory })
+    }
+
+    pub(crate) fn lock(&self) -> io::Result<()> {
+        loop {
+            if unsafe { libc::flock(self.directory.as_raw_fd(), libc::LOCK_EX) } == 0 { return Ok(()); }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+        }
+    }
     pub(super) fn open(support: &Path) -> io::Result<Self> {
         let parent = private_dir(support)?;
         let path = support.join("incidents");
@@ -43,12 +60,7 @@ impl Store {
     pub(super) fn save(&self, snapshot: &Snapshot) -> io::Result<()> {
         let name = CString::new(format!("{:020}-{}.txt", snapshot.at_ms, snapshot.id)).unwrap();
         self.write_atomic(&name, snapshot.text.as_bytes())?;
-        let mut files = fs::read_dir(&self.path)?
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| incident_name(name))
-            .collect::<Vec<_>>();
-        files.sort_unstable();
+        let files = self.names()?;
         let remove = files.len().saturating_sub(MAX_FILES);
         for file in files.into_iter().take(remove) {
             let file = CString::new(file).unwrap();
@@ -57,6 +69,26 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    fn names(&self) -> io::Result<Vec<String>> {
+        let mut files = fs::read_dir(&self.path)?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| incident_name(name))
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        Ok(files)
+    }
+
+    pub(super) fn snapshots(&self, last: usize, id: Option<&str>) -> Vec<Snapshot> {
+        self.names().unwrap_or_default().into_iter().rev().filter_map(|name| {
+            let (time, stored_id) = name.strip_suffix(".txt")?.split_once('-')?;
+            if id.is_some_and(|id| id != stored_id) { return None; }
+            let file = CString::new(name.as_str()).ok()?;
+            let text = String::from_utf8(self.read(&file, super::MAX_BYTES).ok()?).ok()?;
+            Some(Snapshot { at_ms: time.parse().ok()?, id: stored_id.into(), text })
+        }).take(last.clamp(1, MAX_FILES)).collect()
     }
 
     fn open_at(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
@@ -68,7 +100,7 @@ impl Store {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn read(&self, name: &CStr, max: usize) -> io::Result<Vec<u8>> {
+    pub(crate) fn read(&self, name: &CStr, max: usize) -> io::Result<Vec<u8>> {
         let file = self.open_at(name, libc::O_RDONLY | libc::O_NONBLOCK)?;
         let info = file.metadata()?;
         if !info.is_file() || !owner_only(&info) || info.nlink() != 1 {
@@ -82,7 +114,7 @@ impl Store {
         Ok(bytes)
     }
 
-    fn write_atomic(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_atomic(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
         let temporary = CString::new(format!(".write-{}", random_id()?)).unwrap();
         let mut file = self.open_at(&temporary, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
         let fd = self.directory.as_raw_fd();

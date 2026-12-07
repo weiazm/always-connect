@@ -98,6 +98,7 @@ final class HelperClient {
     func ciscoTimelineForDiagnostics(_ done: @escaping (String) -> Void) { done("") }
     func fetchEgressJSON(_ done: @escaping (String?) -> Void) { done(nil) }
     func fetchSplitStatusForDiagnostics(_ done: @escaping (String?) -> Void) { done(nil) }
+    func fetchObservability(_ action: String, completion: @escaping (String?) -> Void) { completion(nil) }
 }
 enum CiscoProfiles {
     static func resolve(_ value: String) -> String { "" }
@@ -185,7 +186,8 @@ enum CiscoProfiles {
             "internal-canary.example.com", "192.0.2.171", "192.0.2.172", "DNS_NOTICE_CANARY", "DNS_ERROR_CANARY",
             "CERTIFICATE_CANARY", "ON_DEMAND_CANARY", "CHECKUP_ID_CANARY", "CHECKUP_ITEM_CANARY", "CHECKUP_DETAIL_CANARY",
             "EGRESS_GROUP_CANARY", "egress-canary.example.com", "198.51.100.77", "2001:db8:9::7",
-            "EGRESS_ERROR_CANARY", "PROGRAM_CANARY", "REASON_CANARY", "CONTROL_CANARY", "ZZ", "YY", proxyKey]
+            "EGRESS_ERROR_CANARY", "PROGRAM_CANARY", "REASON_CANARY", "CONTROL_CANARY", "ZZ", "YY", proxyKey,
+            "history-canary.example", "observability-user-canary", "198.51.100.99"]
         let expected = [
             "app": ["系统：macOS", "后台服务版本：0.6.12"],
             "connection": ["经 Cisco", "认证中", "启动自动连接：开"],
@@ -203,6 +205,8 @@ enum CiscoProfiles {
                         "connection.neighbors：留意", "connection.lan：信息"],
             "control.diagnostics": ["控制通道：可用", "最近记录的命令行修改来源：cli"],
             "drops": ["Cisco 引擎时间线：", "request-connect", "连接重试 2 轮，等待登录确认 1 次"],
+            "network.incidents": ["router-arp-failure", "vpn-gateway", "blackhole", "resolved"],
+            "events": ["gateway-unreachable", "service-started", "attempt=00000017"],
         ]
         for (section, values) in expected.sorted(by: { $0.key < $1.key }) {
             let content = exported.components(separatedBy: "\n[\(section)] ").last?.components(separatedBy: "\n[").first ?? ""
@@ -271,10 +275,26 @@ def main():
 extension DiagnosticsExporter {
     static func fixtureText(_ manager: HelperClient, _ settings: AppSettings, _ profile: Profile,
                             _ timeline: String, _ egress: String, _ split: String, _ checkup: [LeakCheckItem]?) -> String {
-        let captured = snapshot(manager: manager, settings: settings, profile: profile,
+        var captured = snapshot(manager: manager, settings: settings, profile: profile,
             at: Date(timeIntervalSince1970: 480), timeline: timeline, egressJSON: egress, splitJSON: split,
             certificate: ["selected": true, "daysRemaining": 15, "name": settings.clientCertificate!],
             checkup: checkup, control: ["state": "listening", "source": "cli", "extra": "CONTROL_CANARY"])
+        let now = Int(Date().timeIntervalSince1970) - 60
+        let event: [String: Any] = [
+            "at": now, "code": "gateway-unreachable", "detail": "host-unreachable", "count": 2, "attempt": 23,
+        ]
+        var malicious = event
+        malicious["detail"] = "history-canary.example"
+        malicious["username"] = "observability-user-canary"
+        captured["events"] = ["app": [event, malicious],
+                              "helper": [["at": now + 1, "code": "service-started", "count": 1]]]
+        let incident: [String: Any] = [
+            "at": now, "id": "decafbad", "reason": "router-arp-failure", "after_release": true,
+            "paths": [["vpn-gateway", "blackhole"]], "arp": "resolved", "firewall": "block", "rules": 9,
+        ]
+        var raw = incident
+        raw["paths"] = [["vpn-gateway", "198.51.100.99"]]
+        captured["network.incidents"] = [incident, raw]
         return DiagnosticsRedaction.report(captured) ?? ""
     }
 }
@@ -292,7 +312,7 @@ esac
         cli.chmod(0o700)
         executable = work / "test"
         sources = [
-            "Shared/Models.swift", "Shared/PhysicalConnectivity.swift", "Shared/EgressProtection.swift",
+            "Shared/Models.swift", "Shared/PhysicalConnectivity.swift", "Shared/EgressProtection.swift", "Shared/Observability.swift",
             "App/CiscoEngine.swift", "App/DropHistory.swift", "App/DiagnosticsRedaction.swift",
         ]
         subprocess.run([

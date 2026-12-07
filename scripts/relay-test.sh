@@ -41,6 +41,7 @@ ssl() { /usr/bin/openssl "$@" >/dev/null 2>&1; }
 (cd "$ROOT/core" && cargo build --release --quiet)
 swiftc -parse-as-library -module-name RelayHarness \
     "$ROOT/Sources/App/CertificateRelay.swift" "$ROOT/Sources/Shared/GatewayAddress.swift" \
+    "$ROOT/Sources/Shared/Observability.swift" \
     "$ROOT/core/scripts/RelayHarness.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$W/RelayHarness" 2>&1 | grep -v -e warning -e "built for newer" || true
 [ -x "$W/RelayHarness" ] || { echo "FAIL relay harness build"; exit 1; }

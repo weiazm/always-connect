@@ -58,6 +58,7 @@ setup() {
         "$S/route-ledger" "$S/route-ledger.retire-crash" "$S/direct-routes.pending.crash" "$S/direct-routes.retire-crash" "$S/guard.json" "$S/route-state" "$S/session.json" "$S/relay/client.key" \
         "$R/Library/Logs/AlwaysConnect/helper.log" \
         "$S/incidents/00000000000000000001-ab01cd23.txt" "$S/incidents/rate.json" "$S/service-update.pending" \
+        "$S/events.jsonl" "$H/Library/Application Support/AlwaysConnect/events.jsonl" \
         "$H/Library/Logs/AlwaysConnect/relay.log" "$H/Library/Logs/AlwaysConnect/update.log" \
         "$H/Library/Application Support/AlwaysConnect/control/control.sock" \
         "$H/Library/Application Support/AlwaysConnect/control/run.lock" \
@@ -96,10 +97,12 @@ system_and_user_files_gone() {
     gone "$S/network-fallback/host-network.json"
     gone "$R/Library/Application Support/AlwaysConnect"
     gone "$R/Library/Application Support/AlwaysConnect/incidents"
+    gone "$R/Library/Application Support/AlwaysConnect/events.jsonl"
     gone "$R/Library/Application Support/AlwaysConnect/service-update.pending"
     gone "$R/Library/Logs/AlwaysConnect"
     gone "$H/Library/Logs/AlwaysConnect"
     gone "$H/Library/Application Support/AlwaysConnect"
+    gone "$H/Library/Application Support/AlwaysConnect/events.jsonl"
     gone "$H/Library/Caches/com.alwaysconnect.app"
     gone "$H/Library/Saved Application State/com.alwaysconnect.app.savedState"
     gone "$H/Library/Preferences/group.com.alwaysconnect.render.plist"
