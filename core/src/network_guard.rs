@@ -127,7 +127,8 @@ pub struct Settings {
 
 pub fn log(line: &str) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = std::io::stderr().write_all(format!("{} {}\n", crate::relay_log::stamp(now), line).as_bytes());
+    let suffix = if line.contains('\n') { String::new() } else { crate::event_history::suffix() };
+    let _ = std::io::stderr().write_all(format!("{} {}{suffix}\n", crate::relay_log::stamp(now), line).as_bytes());
 }
 
 pub fn is_ip(s: &str) -> bool {
@@ -895,6 +896,14 @@ impl Guard {
             self.write_release(why);
         }
         crate::network_snapshot::guard_released();
+        let detail = match why {
+            reason::USER => crate::event_history::Detail::User,
+            reason::APP_GONE => crate::event_history::Detail::AppGone,
+            reason::REBOOT => crate::event_history::Detail::Reboot,
+            reason::UPGRADE => crate::event_history::Detail::Upgrade,
+            _ => crate::event_history::Detail::Other,
+        };
+        crate::event_history::record(crate::event_history::Code::GuardRelease, Some(detail), None);
         log(&format!("guard: released ({why})"));
     }
 

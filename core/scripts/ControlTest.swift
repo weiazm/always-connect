@@ -87,6 +87,7 @@ enum ControlTest {
             case "status": return .success(snapshot())
             case "version": return .success(["version": "0.0.1"])
             case "split.status": return .success(args)
+            case "diag.snapshot", "diag.incidents", "logs": return .success(args)
             case "config.export", "diag.export": return .success(["text": String(repeating: "x", count: 256 * 1024)])
             case "actions":
                 let data = Data((ControlWire.owned(ac_control_actions_json()) ?? "[]").utf8)

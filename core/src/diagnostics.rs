@@ -82,7 +82,35 @@ const SECTIONS: &[Section] = &[
         title: "掉线历史",
         render: drops,
     },
+    Section {
+        id: "network.incidents",
+        title: "最近网络现场（脱敏摘要）",
+        render: network_incidents,
+    },
+    Section {
+        id: "events",
+        title: "最近事件（14 天内，最多 200 条）",
+        render: events,
+    },
 ];
+
+fn network_incidents(data: &Value, out: &mut String) {
+    let reports = crate::network_snapshot::read::sanitized_summaries(&data["network.incidents"]);
+    if reports.is_empty() { writeln!(out, "{NOT_REPORTED}").unwrap(); }
+    for report in reports {
+        let _ = writeln!(out, "{} {}", crate::relay_log::stamp(report["at"].as_u64().unwrap_or(0)), report);
+    }
+}
+
+fn events(data: &Value, out: &mut String) {
+    let mut rows = crate::event_history::sanitized(&data["events"]["helper"]);
+    rows.extend(crate::event_history::sanitized(&data["events"]["app"]));
+    rows.sort_by_key(|row| row.at);
+    if rows.is_empty() { writeln!(out, "{NOT_REPORTED}").unwrap(); }
+    for row in rows.iter().skip(rows.len().saturating_sub(200)) {
+        let _ = writeln!(out, "{}", crate::event_history::format_entry(row));
+    }
+}
 
 /// Malformed or oversized JSON has no report. A missing or unknown field in
 /// a valid snapshot affects only that field, without exposing the input.
@@ -556,6 +584,7 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "certificate.expiry",
         "geodata.version",
         "connection.neighbors",
+        "router.reachable",
         "connection.lan",
         "checkup.service",
         "checkup.timeout",

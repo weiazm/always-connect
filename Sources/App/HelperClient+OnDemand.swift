@@ -62,6 +62,7 @@ extension HelperClient {
     private func setupOnDemandDisconnection() {
         onDemandDisconnect.stop = { [weak self] token, localStopped, replied in
             guard let self else { return }
+            Observability.record(.disconnected, .onDemand)
             self.disconnect(
                 completion: replied,
                 onLocalStopped: localStopped,

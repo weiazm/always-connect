@@ -141,6 +141,7 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         ac_hysteria_stop_all()
         Self.endOwnProcesses()
         ac_network_events_flush(1)
+        Observability.flush()
         exit(0)
     }
 

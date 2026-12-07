@@ -354,6 +354,20 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
             .unwrap_or("未知版本")
             .into();
     }
+    if matches!(action, "diag.snapshot" | "diag.incidents" | "logs") {
+        let result = &value["result"];
+        if let Some(text) = result["text"].as_str() { return text.into(); }
+        if let Some(lines) = result["lines"].as_array() {
+            return lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        }
+        if let Some(incidents) = result["incidents"].as_array() {
+            return incidents.iter().map(|item| format!("{} {} {}",
+                item["id"].as_str().unwrap_or("-"),
+                crate::relay_log::stamp(item["at"].as_u64().unwrap_or(0)),
+                item["reason"].as_str().unwrap_or("-"))).collect::<Vec<_>>().join("\n");
+        }
+        return serde_json::to_string_pretty(result).unwrap_or_default();
+    }
     if let Some(status) = value
         .get("status")
         .or_else(|| matches!(action, "status" | "wait").then(|| &value["result"]))

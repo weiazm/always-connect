@@ -34,6 +34,11 @@ fn guard_line(rules: &str, connected: bool, inputs: &Inputs, ok: bool) -> String
 
 pub(crate) fn guard_load(rules: &str, connected: bool, inputs: &Inputs, ok: bool) {
     log(&guard_line(rules, connected, inputs, ok));
+    use crate::event_history::{record, Code};
+    let code = if !ok { Code::GuardFailed } else if connected { Code::GuardConnected }
+        else if inputs.login_port.is_some() && inputs.tunnel_if.is_empty() { Code::GuardLogin }
+        else { Code::GuardBlock };
+    record(code, None, None);
 }
 
 #[derive(Clone, Copy)]

@@ -355,10 +355,22 @@ impl Shared {
     }
 
     pub(in crate::oc_engine) fn handle_line(self: &Arc<Self>, c: &mut Core, line: &str, stdout: bool) {
+        if !stdout && !c.hook_fired && !c.stop_requested {
+            use crate::event_history::{record, Code, Detail};
+            use crate::network_snapshot::{request, Reason};
+            let kind = if line.ends_with("No route to host") { Some(Detail::HostUnreachable) }
+                else if line.ends_with("Network is unreachable") { Some(Detail::NetworkUnreachable) }
+                else { None };
+            if let Some(kind) = kind {
+                record(Code::GatewayUnreachable, Some(kind), None);
+                request(Reason::GatewayUnreachable);
+            }
+        }
         // The CLI emits this final verification error before aborting the TLS
         // handshake. A warning alone can precede successful pin verification.
         if !stdout && c.config.relay.is_none()
             && line.starts_with("Certificate from VPN server \"") && line.ends_with("\" failed verification.") {
+            crate::event_history::record(crate::event_history::Code::CertificateRejected, None, None);
             self.reject_certificate(c, 0, true);
             return;
         }

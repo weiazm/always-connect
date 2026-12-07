@@ -13,7 +13,7 @@
 #   3 system files: the LaunchDaemon, the background service, the bundled
 #     openconnect copy, /Library/Application Support/AlwaysConnect
 #     (held state, session cookie, relay key, verified gateway cache,
-#     network incident snapshots, and journals), its logs
+#     network incident snapshots, event history, and journals), its logs
 #   4 the user's files: logs, caches, the Desktop reset copy; settings
 #     (both preference domains) unless --keep-settings; the keychain
 #     password unless --keep-password (from the App, the App has already
@@ -223,7 +223,7 @@ remove "$R/Library/Logs/AlwaysConnect"
 if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then
     L="$USER_HOME/Library"
     remove "$L/Logs/AlwaysConnect"
-    remove "$L/Application Support/AlwaysConnect"  # incl. site lists, control socket and private test snapshots (§89.5)
+    remove "$L/Application Support/AlwaysConnect"  # includes site lists, control, test snapshots and event history
     remove "$L/Caches/$BUNDLE_ID"
     remove "$L/HTTPStorages/$BUNDLE_ID"
     remove "$L/HTTPStorages/$BUNDLE_ID.binarycookies"

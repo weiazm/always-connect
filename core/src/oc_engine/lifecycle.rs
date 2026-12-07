@@ -353,6 +353,20 @@ impl Shared {
         {
             let mut last = self.last_report.lock().unwrap();
             if last.as_ref().is_some_and(|(c, d)| *c == code && d == detail) { return; }
+            if last.as_ref().is_none_or(|(prior, _)| *prior != code) {
+                use crate::event_history::{record, Code};
+                match state {
+                    SessionStatus::AwaitingApproval => record(Code::ApprovalWaiting, None, None),
+                    SessionStatus::Connected => {
+                        if last.as_ref().is_some_and(|(prior, _)| *prior == 3) {
+                            record(Code::ApprovalAccepted, None, None);
+                        }
+                        record(if c.in_drop_episode { Code::Recovered } else { Code::TunnelReady }, None, None);
+                    }
+                    SessionStatus::Reconnecting if c.in_drop_episode => record(Code::Dropped, None, None),
+                    _ => (),
+                }
+            }
             *last = Some((code, detail.to_owned()));
         }
         (self.hooks.state)(code, detail);
@@ -446,6 +460,11 @@ impl Shared {
     }
 
     pub(super) fn finish_terminal(&self, c: &mut Core, reason: Terminal, detail: &str) {
+        use crate::event_history::{record, Code};
+        match reason {
+            Terminal::AuthFailure | Terminal::ApprovalDeclined => record(Code::AuthenticationRejected, None, None),
+            _ => (),
+        }
         // Retire the offline intent before guard cleanup and terminal callbacks:
         // queued network events must not revive a completed engine.
         c.network.stop();
@@ -476,6 +495,7 @@ impl Shared {
                 }
             }
             Timer::ApprovalTimeout => {
+                crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
                 // openconnect still waits: the request is the gateway's to
                 // expire; re-initiating here started a second login.
                 if c.child_alive() {

@@ -26,6 +26,12 @@ extension HelperDaemon {
             let initial = includeChildren ? "SIGTERM" : "SIGHUP"
             let signal = forced.contains(pid) ? "SIGKILL" : initial
             HelperSession.log("[service] retired name=\(names[pid] ?? "unknown") signal=\(signal)")
+            if forced.contains(pid) {
+                let name = names[pid] ?? ""
+                let detail: Observability.Detail = name.contains("openconnect") ? .openconnect
+                    : name.contains("hysteria") ? .hysteria : .other
+                Observability.record(.forcedProcess, detail)
+            }
         }
         if !targets.isEmpty {
             HelperSession.log("ended \(targets.count) leftover process(es), \(killed.count) by SIGKILL")

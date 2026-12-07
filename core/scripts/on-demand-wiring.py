@@ -106,6 +106,7 @@ enum CLIOrchestrator { static let defaultSupportDir = URL(fileURLWithPath: "/") 
 enum LoginGatewayCache { static func rememberConnected(in dir: URL, target: String, peer: String) -> Bool { true } }
 struct GatewayAddress: Equatable {
     let server: String
+    var host: String { server }
     init?(_ server: String) { self.server = server }
 }
 enum CiscoProfiles { static func resolve(_ name: String) -> String { name } }
@@ -297,6 +298,7 @@ final class Client {
         call(proxy) { completion($0) }
     }
     var exerciseCommonLogin = false
+    func startObservationAttempt(withHelper: Bool, gateway: String?) {}
     func startStoredConnection(allowLookup: Bool = false) -> Bool {
         if exerciseCommonLogin { return exerciseStoredConnection(allowLookup: allowLookup) }
         protection.startSession(usesCisco: usesCisco)

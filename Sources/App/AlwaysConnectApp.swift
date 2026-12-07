@@ -68,6 +68,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             other.activate(options: [])
             exit(0)
         }
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            Observability.start(at: support.appendingPathComponent("AlwaysConnect", isDirectory: true))
+        }
         DispatchQueue.global(qos: .utility).async {
             let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             if let support {
@@ -251,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if AppRole.isSettings { return .terminateNow }
         if quitting { return .terminateNow }
         quitting = true
+        Observability.record(.disconnected, .quit)
         // Answer the click at once (DESIGN.md §23.8): the icon and any
         // window go now; the VPN wind-down below can take a while when
         // Cisco is in the middle of a login waiting for the phone.
@@ -264,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let reply = {
             guard !replied else { return }
             replied = true
+            Observability.flush()
             // Nothing of ours outlives the App (DESIGN.md §23.11): a
             // Cisco CLI call the 15 s cap cut short, an openssl or ping
             // still running, and Cisco's own windows.

@@ -354,7 +354,11 @@ impl Shared {
         let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("ac-path-probe".into()).stack_size(64 * 1024).spawn(move || {
             let reachable = crate::route_health::probe(gateway, port, &interface, Duration::from_secs(3));
-            if !reachable { crate::network_snapshot::request(crate::network_snapshot::Reason::GatewayProbe); }
+            if !reachable {
+                use crate::event_history::{record, Code, Detail};
+                record(Code::GatewayUnreachable, Some(Detail::VpnGateway), None);
+                crate::network_snapshot::request(crate::network_snapshot::Reason::GatewayProbe);
+            }
             if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable }); }
         });
     }

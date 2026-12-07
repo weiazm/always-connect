@@ -11,6 +11,8 @@ config.set	write	none	config-share	config set <key> <value>
 connect	write	phone	cisco	connect [--server <server>]
 connections	read	none	cisco	connections
 diag.export	read	none	diagnostics	diag export <path>
+diag.incidents	read	none	network-incidents	diag incidents [<id>] [--last <last>] [--redact]
+diag.snapshot	read	none	network-incidents	diag snapshot [--redact]
 disconnect	write	none	cisco	disconnect
 drop-protection.set	write	none	drop-protection	drop-protection <on|off>
 drops	read	none	sleep-drop-history	drops
@@ -22,6 +24,7 @@ egress.set	write	none	egress	egress set <on|off>
 egress.status	read	none	egress	egress status
 geo.update	write	none	site-lists	geo update
 helper.install	write	admin	background-service	helper install
+logs	read	none	network-incidents	logs [--since <since>] [--source <helper|relay|app>] [--redact]
 mode.set	write	phone	own-connection	mode set <cisco|own>
 recover	write	admin	network-recovery	recover
 retry-login	write	phone	phone-approval	retry-login

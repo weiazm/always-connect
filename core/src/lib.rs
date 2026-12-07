@@ -16,6 +16,7 @@ pub mod direct_routes;
 pub mod dns_forwarder;
 pub mod egress_control;
 pub mod egress_gate;
+mod event_history;
 pub mod ffi;
 pub mod kill_switch;
 pub mod leak_probe;

@@ -110,4 +110,17 @@ pub const ACTIONS: &[Action] = &[
         "diagnostics",
         "导出脱敏诊断包",
     ),
+    Action::read("diag.snapshot", &["diag", "snapshot"], &[
+        Arg { name: "redact", kind: "bool", required: false, flag: Some("--redact"), values: &[] },
+    ], "network-incidents", "立即采集一份网络现场"),
+    Action::read("diag.incidents", &["diag", "incidents"], &[
+        Arg::positional("id", "string", false),
+        Arg { name: "last", kind: "int", required: false, flag: Some("--last"), values: &[] },
+        Arg { name: "redact", kind: "bool", required: false, flag: Some("--redact"), values: &[] },
+    ], "network-incidents", "列出网络现场或查看指定编号"),
+    Action::read("logs", &["logs"], &[
+        Arg { name: "since", kind: "string", required: false, flag: Some("--since"), values: &[] },
+        Arg { name: "source", kind: "enum", required: false, flag: Some("--source"), values: &["helper", "relay", "app"] },
+        Arg { name: "redact", kind: "bool", required: false, flag: Some("--redact"), values: &[] },
+    ], "network-incidents", "读取当前机器的日志"),
 ];

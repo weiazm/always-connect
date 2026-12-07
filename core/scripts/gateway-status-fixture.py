@@ -22,6 +22,10 @@ members = [
     'func updateCiscoTrust(',
 ]
 output.write_text('''import Foundation
+enum Observability {
+    enum Event { case certificateRejected }
+    static func record(_ event: Event) {}
+}
 struct ProfileStore {
     struct Profile { var server = "gateway.example" }
     static func loadProfile() -> Profile { Profile() }

@@ -60,6 +60,15 @@ enum ActionDispatcher {
             }
             if reply.ok {
                 DispatchQueue.main.async { ControlServer.noteChange(source.rawValue) }
+                let on = bool(args["on"]) == true
+                let event: Observability.Event?
+                switch id {
+                case "drop-protection.set": event = on ? .dropProtectionEnabled : .dropProtectionDisabled
+                case "egress.set": event = on ? .egressEnabled : .egressDisabled
+                case "split.proxy.set": event = on ? .proxyEnabled : .proxyDisabled
+                default: event = nil
+                }
+                if let event { Observability.record(event, source == .cli ? .cli : .panel) }
             }
             completion(reply)
         }
@@ -84,6 +93,7 @@ enum ActionDispatcher {
                     ? .success(["accepted": true]) : .failure("failed", "请先在账号页填写服务器、账号和密码。"))
             }
         case "disconnect":
+            Observability.record(.disconnected, source == .cli ? .cli : .panel)
             client.disconnectByUser()
             finish(.success(["accepted": true]))
         case "retry-login":
@@ -218,26 +228,35 @@ enum ActionDispatcher {
             finish(.success())
         case "recover":
             guard !client.resettingNetwork else { finish(.failure("busy", "正在恢复网络。")); return }
+            Observability.record(.restoreStarted, source == .cli ? .cli : .panel)
             client.prepareForNetworkReset()
             notifyPreferencesChanged()
             NetworkReset.run { outcome in
                 client.networkResetFinished()
                 switch outcome {
-                case .restored(let text): finish(.success(["message": text]))
+                case .restored(let text):
+                    Observability.record(.restoreComplete, source == .cli ? .cli : .panel)
+                    finish(.success(["message": text]))
                 case .failed(let text):
+                    Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
                     finish(.failure("failed", source == .ui ? "没有完全恢复：\(text)" : "网络没有完全恢复。"))
-                case .cancelled: finish(.failure("needs_human", "需要在系统对话框输入电脑密码。"))
+                case .cancelled:
+                    Observability.record(.restoreCancelled, source == .cli ? .cli : .panel)
+                    finish(.failure("needs_human", "需要在系统对话框输入电脑密码。"))
                 }
             }
         case "recover.force" where source == .ui:
             guard !client.resettingNetwork else { finish(.failure("busy", "正在恢复网络。")); return }
+            Observability.record(.restoreStarted, .panel)
             client.prepareForForcedRestore()
             HelperInstaller.forceRecover { result in
                 switch result {
                 case .success:
+                    Observability.record(.restoreComplete, .panel)
                     client.forcedRestoreDone()
                     finish(.success(["message": "网络已恢复直连"]))
                 case .failure(HelperInstaller.InstallError.cancelled):
+                    Observability.record(.restoreCancelled, .panel)
                     client.forcedRestoreAbandoned()
                     finish(.failure("needs_human", "已取消：需要输入电脑密码才能强制恢复"))
                 case .failure(let error):
@@ -296,6 +315,7 @@ enum ActionDispatcher {
                 finish(.success(["version": update.version]))
             } else {
                 updates.install(update)
+                if updates.installing { Observability.record(.disconnected, .upgrade) }
                 finish(updates.installing ? .success(["accepted": true])
                     : .failure("failed", updates.installError ?? "更新没有开始。"))
             }

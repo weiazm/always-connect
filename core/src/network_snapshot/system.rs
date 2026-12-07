@@ -193,6 +193,36 @@ fn arp_table() -> Option<Vec<Arp>> {
     Some(rows)
 }
 
+pub(super) fn router_check(helper: bool) -> crate::network_check::Item {
+    use crate::network_check::Item;
+    let routes = crate::network_check::read_routes(READ_LIMIT);
+    let table = routes.ok.then(|| Table::parse(&routes.text)).flatten();
+    let local = interfaces();
+    let router = table.as_ref().and_then(|table| {
+        std::iter::once(None).chain(local.iter().filter(|(name, _)| name.starts_with("en") || name.starts_with("bridge"))
+            .map(|(name, _)| Some(name.as_str()))).filter_map(|scope| table.default_route(scope).flatten())
+            .find_map(|row| {
+                if !row.interface.starts_with("en") && !row.interface.starts_with("bridge") { return None; }
+                Some((row.interface, row.gateway.parse::<Ipv4Addr>().ok()?))
+            })
+    });
+    let Some((interface, router)) = router else {
+        return Item::new("router.reachable", "路由器可达", false, "当前没有可检查的物理路由器").info();
+    };
+    let failures = if helper { super::read::recent_arp_failures(interface) } else { 0 };
+    let index = crate::route_owner::interface_index(interface);
+    let entries = arp_table();
+    let arp = entries.as_ref().and_then(|entries| entries.iter().find(|arp| arp.ip == router && index == Some(u32::from(arp.index))));
+    if arp.is_some_and(|arp| arp.resolved && !arp.reject) {
+        return Item::new("router.reachable", "路由器可达", true, format!("路由器地址已解析，最近 10 分钟失败 {failures} 次"));
+    }
+    if failures > 0 || arp.is_some_and(|arp| arp.reject || !arp.resolved) {
+        return Item::new("router.reachable", "路由器可达", false,
+            format!("这台 Mac 暂时找不到路由器。可关开一次 Wi-Fi。最近 10 分钟失败 {failures} 次")).warn();
+    }
+    Item::new("router.reachable", "路由器可达", false, "当前尚未确认路由器地址").info()
+}
+
 fn interfaces() -> Vec<(String, Ipv4Addr)> {
     let mut list = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 { return Vec::new(); }

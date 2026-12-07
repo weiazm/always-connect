@@ -172,6 +172,19 @@ final class SettingsLink {
         case "diagnosticsSplitStatus":
             client.fetchSplitStatusForDiagnostics { [weak self] json in self?.reply(id, json) }
             return
+        case "observabilitySummary":
+            client.fetchObservability("summary") { [weak self] text in
+                var result = text.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any] ?? [:]
+                result["appEvents"] = Observability.events()
+                self?.reply(id, ControlWire.text(result))
+            }
+            return
+        case "observabilityRouter":
+            client.fetchObservability("router") { [weak self] json in self?.reply(id, json) }
+            return
+        case "observabilitySnapshot":
+            client.fetchObservability("diag.snapshot", args: "{\"redact\":true}") { [weak self] json in self?.reply(id, json) }
+            return
         case "hotkey": HotkeyManager.shared.apply(ProfileStore.loadAppSettings())
         case "approvalCard": ApprovalPrompt.shared.settingsChanged()
         case "quit": AppQuit.request()  // the uninstaller, from Settings (not from this block, §37)

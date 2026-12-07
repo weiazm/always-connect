@@ -116,6 +116,12 @@ try:
     assert ctl("status")["connection"]["state"] == "disconnected"
     assert ctl("version")["result"]["version"] == "0.0.1"
     assert ctl("split", "status")["result"] == {"include_direct_rules": True}
+    assert ctl("diag", "snapshot", "--redact")["result"] == {"redact": True}
+    assert ctl("diag", "incidents", "0a12b34c", "--last", "3")["result"] == {"id": "0a12b34c", "last": 3}
+    assert ctl("logs", "--source", "app", "--since", "10m", "--redact")["result"] == {
+        "source": "app", "since": "10m", "redact": True,
+    }
+    assert ctl("logs", "--source", "system", want=2)["error"]["code"] == "usage"
     assert json.loads(invoke("split", "status")) == {}
     actions = ctl("actions")["result"]["actions"]
     action_ids = {action["id"] for action in actions}
