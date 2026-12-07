@@ -545,20 +545,28 @@ impl ManagedPeer<'_> {
     }
 
     fn check_reply(&self, upstream: &TcpStream, grace: &mut Option<Instant>) -> Option<&'static str> {
-        let deadline = (*grace)?;
-        if socket_events(upstream, None, Some(deadline)).ok()?.0 {
-            return None;
+        self.check_reply_with(grace, |other, deadline| {
+            socket_events(upstream, other, Some(deadline)).map(|(ready, _)| ready)
+        }).ok().flatten()
+    }
+
+    fn check_reply_with(
+        &self,
+        grace: &mut Option<Instant>,
+        mut wait: impl FnMut(Option<RawFd>, Instant) -> io::Result<bool>,
+    ) -> io::Result<Option<&'static str>> {
+        let Some(deadline) = *grace else { return Ok(None) };
+        if wait(None, deadline)? {
+            return Ok(None);
         }
         *grace = None;
-        let check = start_stalled_peer_check(self.routing, self.index, self.backend)?;
+        let Some(check) = start_stalled_peer_check(self.routing, self.index, self.backend) else { return Ok(None) };
         if let Some(completion) = check.completion() {
             let deadline = Instant::now() + STALLED_AUTH_WAIT;
-            let (upstream_ready, _) = socket_events(upstream, Some(completion.as_raw_fd()), Some(deadline)).ok()?;
-            if upstream_ready { return None; }
+            if wait(Some(completion.as_raw_fd()), deadline)? { return Ok(None); }
         }
-        let reason = check.failure(self.routing, self.index, self.backend)?;
-        let (upstream_ready, _) = socket_events(upstream, None, Some(Instant::now())).ok()?;
-        (!upstream_ready).then_some(reason)
+        let Some(reason) = check.failure(self.routing, self.index, self.backend) else { return Ok(None) };
+        Ok((!wait(None, Instant::now())?).then_some(reason))
     }
 }
 
@@ -587,40 +595,143 @@ fn socket_events(upstream: &TcpStream, other: Option<RawFd>, deadline: Option<In
         libc::pollfd { fd: upstream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         libc::pollfd { fd: other.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
     ];
+    poll_sockets(&mut fds, deadline)?;
+    Ok((fds[0].revents != 0, fds[1].revents != 0))
+}
+
+fn poll_sockets(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {
     loop {
         let timeout = deadline.map_or(-1, |end| {
             let left = end.saturating_duration_since(Instant::now());
             left.as_nanos().div_ceil(1_000_000) as libc::c_int
         });
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } >= 0 {
-            return Ok((fds[0].revents != 0, fds[1].revents != 0));
+            return Ok(());
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
     }
 }
 
-/// One direction, counting as it goes (the panel's 代理 speed, §69.17).
-fn pump(from: &TcpStream, to: &TcpStream, mut counted: impl FnMut(usize)) {
-    let mut buffer = vec![0u8; 64 * 1024];
-    while let Some(n) = pump_chunk(from, to, &mut buffer) { counted(n); }
-}
-
-fn pump_chunk(from: &TcpStream, to: &TcpStream, buffer: &mut [u8]) -> Option<usize> {
+#[inline(never)]
+fn first_upload(client: &TcpStream, upstream: &TcpStream) -> Option<usize> {
+    // This buffer is needed only once there is data to send.
+    let mut buffer = [0; 2048];
     loop {
-        match (&*from).read(buffer) {
+        match (&*client).read(&mut buffer) {
             Ok(0) => return None,
-            Ok(n) => return (&*to).write_all(&buffer[..n]).ok().map(|_| n),
+            Ok(n) => return (&*upstream).write_all(&buffer[..n]).ok().map(|_| n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
     }
 }
 
-#[inline(never)]
-fn first_upload(client: &TcpStream, upstream: &TcpStream) -> Option<usize> {
-    // This buffer is needed only once there is data to send.
-    pump_chunk(client, upstream, &mut [0; 2048])
+const SPLICE_BUFFER_SIZE: usize = 16 * 1024;
+
+#[derive(Default)]
+struct SpliceDirection {
+    buffer: Vec<u8>,
+    pos: usize,
+    len: usize,
+    read_eof: bool,
+    write_closed: bool,
+}
+
+impl SpliceDirection {
+    fn read_interest(&self) -> libc::c_short {
+        if self.pos == self.len && !self.read_eof { libc::POLLIN } else { 0 }
+    }
+
+    fn write_interest(&self) -> libc::c_short {
+        if self.pos < self.len { libc::POLLOUT } else { 0 }
+    }
+
+    fn forward(
+        &mut self,
+        mut source: &TcpStream,
+        mut destination: &TcpStream,
+        source_events: libc::c_short,
+        destination_events: libc::c_short,
+    ) -> io::Result<usize> {
+        let mut read_data = false;
+        if self.read_interest() != 0 && source_events & (libc::POLLIN | libc::POLLHUP) != 0 {
+            self.buffer.resize(SPLICE_BUFFER_SIZE, 0);
+            match source.read(&mut self.buffer) {
+                Ok(0) => {
+                    self.read_eof = true;
+                    destination.shutdown(Shutdown::Write)?;
+                    self.write_closed = true;
+                }
+                Ok(n) => {
+                    self.pos = 0;
+                    self.len = n;
+                    read_data = true;
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // A fresh read can usually be written immediately. Wait for POLLOUT
+        // only if a nonblocking write leaves bytes queued.
+        if self.pos < self.len && (read_data || destination_events & libc::POLLOUT != 0) {
+            match destination.write(&self.buffer[self.pos..self.len]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    self.pos += n;
+                    return Ok(n);
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn splice_pollfd(stream: &TcpStream, events: libc::c_short) -> libc::pollfd {
+    // Ignore a socket with no work in either direction, including any
+    // persistent HUP after its last byte was forwarded.
+    let fd = if events == 0 { -1 } else { stream.as_raw_fd() };
+    libc::pollfd { fd, events, revents: 0 }
+}
+
+fn splice_poll_error(fd: &libc::pollfd) -> bool {
+    // Darwin can report HUP for the read half even while the write half
+    // remains usable. Drain that read half before polling only for writes.
+    fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0
+        || (fd.revents & libc::POLLHUP != 0 && fd.events & libc::POLLIN == 0)
+}
+
+/// Advance uploads while waiting for the managed peer's first reply.
+/// Authentication and its deadlines are shared with the SOCKS handshake.
+fn wait_for_managed_reply(
+    client: &TcpStream,
+    upstream: &TcpStream,
+    upload: &mut SpliceDirection,
+    other: Option<RawFd>,
+    deadline: Instant,
+    mut counted: impl FnMut(usize),
+) -> io::Result<bool> {
+    loop {
+        let mut fds = [
+            splice_pollfd(client, upload.read_interest()),
+            splice_pollfd(upstream, libc::POLLIN | upload.write_interest()),
+            libc::pollfd { fd: other.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+        ];
+        poll_sockets(&mut fds, Some(deadline))?;
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Ok(true);
+        }
+        if fds[2].revents != 0 || Instant::now() >= deadline {
+            return Ok(false);
+        }
+        if splice_poll_error(&fds[0]) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let sent = upload.forward(client, upstream, fds[0].revents, fds[1].revents)?;
+        if sent != 0 { counted(sent); }
+    }
 }
 
 /// Both directions until both ends are done; one end finishing closes
@@ -643,33 +754,52 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
             }
         }
     }
-    let (Ok(client_read), Ok(upstream_write)) = (client.try_clone(), upstream.try_clone()) else { return };
-    let up_routing = routing.clone();
-    let up = std::thread::Builder::new().name("ac-proxy-up".into()).stack_size(STACK).spawn(move || {
-        if !upload_finished {
-            pump(&client_read, &upstream_write, |n| {
-                if let Some(leg) = leg { up_routing.count(leg, false, n); }
-            });
+    let result = (|| -> io::Result<()> {
+        client.set_nonblocking(true)?;
+        upstream.set_nonblocking(true)?;
+        let mut upload = SpliceDirection {
+            read_eof: upload_finished,
+            write_closed: upload_finished,
+            ..Default::default()
+        };
+        let mut download = SpliceDirection::default();
+        let count_upload = |sent| {
+            if let Some(leg) = leg { routing.count(leg, false, sent); }
+        };
+        if let (Some(peer), Some((index, key))) = (managed, awaiting_reply) {
+            let failure = peer.check_reply_with(&mut grace, |other, deadline| {
+                wait_for_managed_reply(client, upstream, &mut upload, other, deadline, count_upload)
+            })?;
+            if let Some(reason) = failure {
+                routing.record_for(index, key, Some(reason));
+                reset(client);
+                let _ = upstream.shutdown(Shutdown::Both);
+                return Ok(());
+            }
         }
-        let _ = upstream_write.shutdown(Shutdown::Write);
-    });
-    if let (Some(peer), Some((index, key))) = (managed, awaiting_reply) {
-        if let Some(reason) = peer.check_reply(upstream, &mut grace) {
-            routing.record_for(index, key, Some(reason));
-            reset(client);
-            let _ = upstream.shutdown(Shutdown::Both);
-            if let Ok(thread) = up { let _ = thread.join(); }
-            return;
+        while !upload.write_closed || !download.write_closed {
+            let mut fds = [
+                splice_pollfd(client, upload.read_interest() | download.write_interest()),
+                splice_pollfd(upstream, download.read_interest() | upload.write_interest()),
+            ];
+            poll_sockets(&mut fds, None)?;
+            if fds.iter().any(splice_poll_error) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let [client_events, upstream_events] = fds.map(|fd| fd.revents);
+            let sent = upload.forward(client, upstream, client_events, upstream_events)?;
+            if sent != 0 { count_upload(sent); }
+            let received = download.forward(upstream, client, upstream_events, client_events)?;
+            if received != 0 {
+                if let Some((index, key)) = awaiting_reply.take() { routing.record_for(index, key, None); }
+                if let Some(leg) = leg { routing.count(leg, true, received); }
+            }
         }
-    }
-    pump(upstream, client, |n| {
-        if let Some((index, key)) = awaiting_reply.take() { routing.record_for(index, key, None); }
-        if let Some(leg) = leg { routing.count(leg, true, n); }
-    });
-    let _ = client.shutdown(Shutdown::Write);
-    match up {
-        Ok(thread) => { let _ = thread.join(); }
-        Err(_) => { let _ = upstream.shutdown(Shutdown::Both); }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = upstream.shutdown(Shutdown::Both);
     }
 }
 
@@ -815,6 +945,156 @@ mod tests {
     use super::*;
     use crate::tun::Tun;
     use std::cell::Cell;
+    use std::sync::mpsc::{self, Receiver};
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (relay, _) = listener.accept().unwrap();
+        for stream in [&peer, &relay] {
+            no_sigpipe(stream);
+            let limit = Some(Duration::from_secs(8));
+            stream.set_read_timeout(limit).unwrap();
+            stream.set_write_timeout(limit).unwrap();
+        }
+        (peer, relay)
+    }
+
+    fn start_splice(
+        client: TcpStream,
+        upstream: TcpStream,
+        managed: bool,
+    ) -> (Arc<Routing>, Receiver<()>) {
+        let backend = upstream.peer_addr().unwrap();
+        let routing = Routing::new(super::super::Table::parse(&[
+            format!("proxy:0 socks5 {} {}", backend.ip(), backend.port()),
+        ]));
+        let (finished, completion) = mpsc::channel();
+        let route = routing.clone();
+        std::thread::spawn(move || {
+            let key = route.health_tag(&route.table(), 0);
+            let backend = Server { kind: Kind::Socks5, host: backend.ip().to_string(), port: backend.port(), auth: None };
+            let managed = managed.then_some(ManagedPeer { routing: &route, index: 0, backend: &backend });
+            splice(&client, &upstream, &route, Some(Leg::Local), Some((0, key)), managed);
+            drop((client, upstream));
+            let _ = finished.send(());
+        });
+        (routing, completion)
+    }
+
+    fn send_then_eof(mut stream: &TcpStream, payload: &[u8]) {
+        stream.write_all(payload).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+    }
+
+    fn receive_to_eof(mut stream: &TcpStream) -> Vec<u8> {
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).unwrap();
+        data
+    }
+
+    #[test]
+    fn splice_carries_large_simultaneous_transfers() {
+        let (client, from_client) = tcp_pair();
+        let (upstream, to_upstream) = tcp_pair();
+        for stream in [&client, &from_client, &upstream, &to_upstream] {
+            socket2::SockRef::from(stream).set_send_buffer_size(8 * 1024).unwrap();
+        }
+        let (routing, done) = start_splice(from_client, to_upstream, false);
+        let upload: Vec<u8> = (0..305_119).map(|index| (index % 251) as u8).collect();
+        let download: Vec<u8> = (0..342_019).map(|index| (index % 239) as u8).collect();
+        std::thread::scope(|scope| {
+            scope.spawn(|| send_then_eof(&client, &upload));
+            scope.spawn(|| send_then_eof(&upstream, &download));
+            let uploaded = scope.spawn(|| receive_to_eof(&upstream));
+            let downloaded = receive_to_eof(&client);
+            let uploaded = uploaded.join().unwrap();
+            assert_eq!(downloaded.len(), download.len());
+            assert_eq!(uploaded.len(), upload.len());
+            assert!(downloaded == download && uploaded == upload, "forwarded payload was corrupted");
+        });
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(routing.traffic_json()["local"], serde_json::json!([download.len(), upload.len()]));
+        assert!(routing.health_json()[0]["okAgo"].is_u64());
+    }
+
+    fn assert_half_close(first: &TcpStream, second: &TcpStream) {
+        send_then_eof(first, b"first half");
+        assert_eq!(receive_to_eof(second), b"first half");
+        send_then_eof(second, b"return after EOF");
+        assert_eq!(receive_to_eof(first), b"return after EOF");
+    }
+
+    #[test]
+    fn splice_preserves_the_reply_after_client_half_close() {
+        let (client, from_client) = tcp_pair();
+        let (upstream, to_upstream) = tcp_pair();
+        let (_, done) = start_splice(from_client, to_upstream, false);
+        assert_half_close(&client, &upstream);
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn splice_keeps_upload_open_after_upstream_half_close() {
+        let (client, from_client) = tcp_pair();
+        let (upstream, to_upstream) = tcp_pair();
+        let (_, done) = start_splice(from_client, to_upstream, false);
+        assert_half_close(&upstream, &client);
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn splice_exits_when_either_peer_resets() {
+        for reset_client in [true, false] {
+            let (client, from_client) = tcp_pair();
+            let (upstream, to_upstream) = tcp_pair();
+            let (_, done) = start_splice(from_client, to_upstream, false);
+            let (closed, mut other) = if reset_client { (client, upstream) } else { (upstream, client) };
+            socket2::SockRef::from(&closed).set_linger(Some(Duration::ZERO)).unwrap();
+            drop(closed);
+            done.recv_timeout(Duration::from_secs(2)).unwrap();
+            let read = other.read(&mut [0]);
+            assert!(matches!(read, Ok(0)) || read.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset));
+        }
+    }
+
+    #[test]
+    fn managed_large_first_request_progresses_during_reply_grace() {
+        let (client, from_client) = tcp_pair();
+        let (upstream, to_upstream) = tcp_pair();
+        let (routing, done) = start_splice(from_client, to_upstream, true);
+        let request = [42; 8192];
+        send_then_eof(&client, &request);
+        upstream.set_read_timeout(Some(HYSTERIA_REPLY_GRACE.mul_f32(0.75))).unwrap();
+        assert!(receive_to_eof(&upstream) == request);
+        send_then_eof(&upstream, b"reply");
+        assert_eq!(receive_to_eof(&client), b"reply");
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(routing.traffic_json()["local"], serde_json::json!([5, request.len()]));
+    }
+
+    #[test]
+    fn managed_first_upload_detects_a_closed_write_half() {
+        let (mut client, from_client) = tcp_pair();
+        let (_upstream, to_upstream) = tcp_pair();
+        to_upstream.shutdown(Shutdown::Write).unwrap();
+        client.write_all(b"first upload").unwrap();
+        assert_eq!(first_upload(&from_client, &to_upstream), None);
+    }
+
+    #[test]
+    fn managed_first_upload_eof_keeps_the_return_direction() {
+        let (client, from_client) = tcp_pair();
+        let (upstream, to_upstream) = tcp_pair();
+        client.shutdown(Shutdown::Write).unwrap();
+        let (routing, done) = start_splice(from_client, to_upstream, true);
+        assert!(receive_to_eof(&upstream).is_empty());
+        assert_eq!(routing.health_json(), serde_json::json!([]));
+        send_then_eof(&upstream, b"upstream reply");
+        assert_eq!(receive_to_eof(&client), b"upstream reply");
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(routing.traffic_json()["local"], serde_json::json!([14, 0]));
+    }
 
     struct Queue { frames: usize, calls: Cell<usize>, nonblocking: bool }
 
