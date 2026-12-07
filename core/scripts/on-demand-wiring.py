@@ -228,10 +228,10 @@ final class Client {
     var endingApp = false
     var protectsDrops: Bool { ProfileStore.loadAppSettings().isDropProtectionOn }
     var pendingProtectedStart: UInt64?
-    var protectedLoginRetries = 0
+    let protectedLoginRetry = ProtectedLoginRetryMachine()
+    var protectedLoginRetries: Int { protectedLoginRetry.retries }
     var preparingEngine = false
-    var protectedLoginRetryPending = false
-    static let protectedLoginRetryLimit = 2
+    var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
     let loginWatch = OnDemandMachine("login_watch")
     var loginWatchRetrying = false
     var loginStepFailure: String?

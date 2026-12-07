@@ -289,6 +289,26 @@ fn load(text: &str, boot: &str) -> io::Result<BTreeSet<Owned>> {
     lines.map(Owned::parse).collect()
 }
 
+/// Sanitized counts for the diagnostics bundle: `(boot_matched, active_routes, pending_cleanup)`.
+pub(crate) fn journal_summary(text: &str, boot: &str) -> (bool, usize, usize) {
+    if text.is_empty() {
+        return (true, 0, 0);
+    }
+    if boot.is_empty() || recorded_boot(text) != Some(boot) {
+        return (false, 0, 1);
+    }
+    match load(text, boot) {
+        Ok(rows) => {
+            let pending = rows
+                .iter()
+                .filter(|row| matches!(row.target, Target::Reject))
+                .count();
+            (true, rows.len(), pending)
+        }
+        Err(_) => (false, 0, 1),
+    }
+}
+
 fn save(journal: &Path, boot: &str, rows: &BTreeSet<Owned>) -> io::Result<()> {
     if rows.is_empty() {
         return match std::fs::remove_file(journal) {

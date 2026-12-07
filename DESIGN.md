@@ -1860,7 +1860,7 @@ helper.log 原先只增不减（本机安装会记下每次登录的 openconnect
 建议分批：① UDP（DTLS）数据报转发移进 Rust（纯字节转发，不涉证书，一个线程用 kqueue 批量收发，预期唤醒与 CPU 明显下降），
 App 首次链接 Rust 静态库；② DNS 转发器移进 Rust（后台服务已链接 Rust 核）；③ TLS 一侧因要用钥匙串里不可导出的私钥签名，
 仍需 Swift/Security.framework 完成握手，评估后再定。每批都要真实网关实测（需用户在场），改动涉及其他 Thread 负责的模块时先协调。
-待迁：App 侧受保护登录"后台服务不回答时重试两次"的计数与延时（HelperClient，§69.10）。
+App 侧受保护登录"后台服务不回答时重试两次"的计数与延时（HelperClient，§69.10）已迁入 Rust（`core/src/protected_login.rs`，§100.2），本清单已清空。
 Cisco 的体检判定和局域网检查已移入 Rust，Swift 只保留按需采集和结果展示（§九十二）。
 
 验证级别：32.1–32.4 本机构建与全套检查（local-checks 全部 PASS）；日志截断用临时程序在追加方式打开的文件上验证（超限后只留尾部、
@@ -5964,3 +5964,23 @@ App 和后台服务各将结构化事件原子地保存到自己的 `events.json
 判定影响诊断页、命令行与诊断包中的体检结果，复用既有项目标识和「留意」状态。读取重试只在体检期间运行。登录保护的核验与防火墙写入沿用原路径。
 
 Rust 单测覆盖第一次读不到、重读成功、连续读不到、明确禁用及读取不全时仍发现规则不匹配。同一台 Apple Silicon macOS 26.6.2 来宾运行改前、改后签名测试程序，注入防火墙状态命令超时，正常时读取来宾真实防火墙状态，其他输入用夹具。0.7.4 首轮三项报「有问题」，立即复测全部通过。修复版首轮在本轮内重读成功，连续两次超时时三项显示「留意」。真实网关上的回归按 L73 核对。
+
+## 一百、历史豁免清零与功能覆盖收口
+
+### 100.1 路由台账脱敏汇总与命令行缺口补齐
+
+补齐功能登记中剩余的五项历史待办，使 `docs/features.toml` 待办数归零：
+
+- **诊断包路由台账脱敏汇总（`route.ledger`）**：`core/src/route_owner.rs` 新增只读 `sanitized_summary`，核对当前开机标识并仅输出布尔与计数（开机标识是否匹配、隧道默认路由有无、直连路由条数、代理路由条数、待清理记录数），不带任何地址、域名或网关信息。经既有可观测性汇总通道送入诊断包 `[route.ledger]`，不新增 XPC 方法。
+- **离线暂停命令行区分**：`ControlStatus.snapshot()` 保持 `connection.state = "reconnecting"` 向下兼容，同时补充 `connection.pause_reason`（无物理网络暂停时为 `"no_network"`，否则 `null`）；`status` / `watch` 文本输出显示「等待网络恢复（暂停重连）」。
+- **命令行逐连接流量查询（`traffic`）**：新增只读动作 `traffic [--via <all|vpn|proxy|direct|local>] [--query <关键字>] [--json]`，按需向后台服务读取当前连接并复用界面分组与筛选规则，不留常驻轮询或内存快照。
+- **掉线通知合并开关（`notificationAggregation`）**：与菜单栏网速、全局热键同属本机展示偏好（命令行键为 `local.notification_aggregation`），在功能登记中明确记为不随配置分享（维护者 2026-12-07 确认按建议收口）。
+
+验证级别：Rust 单测覆盖路由台账计数、严格反序列化拒收未知字段、离线暂停与 `traffic` 参数及文本渲染；`scripts/diagnostics-redaction-test.sh` 校验 `[route.ledger]` 零敏感信息；`scripts/control-test.sh` 覆盖 `traffic` 筛选与离线暂停状态；`scripts/feature-coverage-check.py` 与 `scripts/feature-coverage-check-test.sh` 核对 0 pending entries。真实联网下的逐连接流量与台账汇总仍属真机验证范围。
+
+### 100.2 设置页拆分与受保护登录重试状态机迁入 Rust
+
+- 按设置页职责将 `Sources/App/SettingsPages.swift` 拆分为 `SettingsPages.swift`（容器与通用辅助）及 `GeneralSettingsPage.swift`、`CredentialsSettingsPage.swift`、`SplitSettingsPage.swift`、`DiagnosticsSettingsPage.swift` 五份文件（均低于 450 行），同步将 `scripts/feature-coverage-check.py` 对 `LeakCheckItem(id:` 的扫描扩展至 `Sources/App/*.swift`，并将 `Sources/App/SettingsPages.swift` 与已低于 1,400 行的 `Sources/Helper/HelperDaemon.swift` 移出 `scripts/arch-guard-check.py` 的 `LEGACY_LINE_LIMITS`。
+- 将 `§69.10` 受保护登录在后台服务无响应时最多重试两次、每次间隔 1,500 ms 的状态与计数迁入 Rust（`core/src/protected_login.rs`，经 32 位整数 C ABI 供 `Sources/App/ProtectedLoginRetry.swift` 薄壳调用），`HelperClient+Connection.swift` 仅保留延时触发壳与提示文案；`§32.5` 迁移清单全部清空。
+
+验证级别：Rust 单测覆盖重试次数上限、定时消费与重置；`scripts/on-demand-test.sh` 以真实 Rust 静态库和生产接线断言覆盖 §69.10 全路径；`scripts/ffi-abi-check.py`、`scripts/arch-guard-check.py`、`scripts/build-local.sh --tests` 与 CI（含 `macos-intel`）通过。

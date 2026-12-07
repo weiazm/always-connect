@@ -53,6 +53,28 @@ pub const ACTIONS: &[Action] = &[
         "列出配置的连接线路",
     ),
     Action::read(
+        "traffic",
+        &["traffic"],
+        &[
+            Arg {
+                name: "via",
+                kind: "enum",
+                required: false,
+                flag: Some("--via"),
+                values: &["all", "vpn", "proxy", "direct", "local"],
+            },
+            Arg {
+                name: "query",
+                kind: "string",
+                required: false,
+                flag: Some("--query"),
+                values: &[],
+            },
+        ],
+        "traffic",
+        "查看当前逐连接流量并按去向或关键字过滤",
+    ),
+    Action::read(
         "drops",
         &["drops"],
         &[],

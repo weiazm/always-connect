@@ -34,6 +34,7 @@ enum ControlStatus {
             }
         }
 
+        let pauseReason: String? = (state == "reconnecting" && manager.detail == "等待网络恢复") ? "no_network" : nil
         let waiting = ControlPrompt.waiting ?? (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil)
         let installed = manager.helperAvailable || HelperInstaller.isInstalled
         let helperMatches = HelperInstaller.installedHelperMatchesBundle
@@ -42,6 +43,7 @@ enum ControlStatus {
             "connection": [
                 "engine": manager.usesCisco ? "cisco" : "own",
                 "state": state,
+                "pause_reason": pauseReason as Any? ?? null,
                 "server": profile.server.isEmpty ? null as Any : "<已隐去>",
                 "since": manager.showsConnected ? date(manager.connectedSince) : null,
             ],
@@ -95,6 +97,8 @@ enum ControlStatus {
                     "cisco_entry": server.ciscoName != nil,
                 ] as [String: Any]
             }])
+        case "traffic":
+            return await traffic(manager, args)
         case "drops":
             return .success(["drops": manager.dropHistory.map(drop)])
         case "split.status":
@@ -208,6 +212,50 @@ enum ControlStatus {
             default: continuation.resume(returning: .failure(code: "usage", message: "无效的断网兜底请求"))
             }
         }
+    }
+
+    private static func traffic(_ manager: HelperClient, _ args: [String: Any]) async -> ControlResult {
+        let via = (args["via"] as? String ?? "all").lowercased()
+        guard ["all", "vpn", "proxy", "direct", "local"].contains(via) else {
+            return .failure(code: "usage", message: "无效的流量筛选去向")
+        }
+        let query = (args["query"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let connections: [ConnectionRow]? = await withCheckedContinuation { continuation in
+            manager.fetchConnections { continuation.resume(returning: $0) }
+        }
+        guard let connections else {
+            return .failure(code: "failed", message: "后台服务没有回复连接列表")
+        }
+        let grouped = ConnectionsPage.group(connections)
+        let filtered = grouped.filter { row in
+            if via != "all" && row.via != via { return false }
+            guard !query.isEmpty else { return true }
+            return row.process.lowercased().contains(query)
+                || row.address.lowercased().contains(query)
+                || (row.host?.lowercased().contains(query) ?? false)
+                || row.remote.lowercased().contains(query)
+                || row.protocolName.lowercased().contains(query)
+                || row.via.lowercased().contains(query)
+                || row.reason.lowercased().contains(query)
+        }
+        return .success([
+            "rows": filtered.map { row in
+                [
+                    "process": row.process,
+                    "address": row.address,
+                    "protocol": row.protocolName,
+                    "via": row.via,
+                    "reason": row.reason,
+                    "count": row.count,
+                    "down_bps": row.down,
+                    "up_bps": row.up,
+                ] as [String: Any]
+            },
+            "total_connections": connections.count,
+            "matched_rows": filtered.count,
+        ])
     }
 
     private static var version: String {

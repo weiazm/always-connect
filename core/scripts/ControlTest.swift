@@ -47,9 +47,11 @@ enum ControlTest {
         let testRun = role == "server-run" || role == "server-run-old"
         let changed = PassthroughSubject<Void, Never>()
         let snapshot: () -> [String: Any] = {
-            [
-                "connection": ["engine": "own", "state": connected ? "connected" : "disconnected"],
-                "drop_protection": ["on": true, "holding": false],
+            let state = role == "server-offline" ? "reconnecting" : (connected ? "connected" : "disconnected")
+            let pauseReason: Any = role == "server-offline" ? "no_network" : NSNull()
+            return [
+                "connection": ["engine": "own", "state": state, "pause_reason": pauseReason],
+                "drop_protection": ["on": true, "holding": role == "server-offline"],
                 "waiting": NSNull(),
                 "fixture_setting": fixtureSetting,
                 "fixture_run_events": runEvents,
@@ -87,6 +89,19 @@ enum ControlTest {
             case "status": return .success(snapshot())
             case "version": return .success(["version": "0.0.1"])
             case "split.status": return .success(args)
+            case "traffic":
+                let via = args["via"] as? String ?? "all"
+                let query = (args["query"] as? String ?? "").lowercased()
+                let rows: [[String: Any]] = [
+                    ["process": "curl", "address": "example.com (198.19.0.1)", "protocol": "HTTPS (TCP 443)",
+                     "via": "proxy", "reason": "命中代理规则", "count": 2, "down_bps": 120, "up_bps": 40],
+                    ["process": "Safari", "address": "local.example (192.0.2.10)", "protocol": "HTTPS (TCP 443)",
+                     "via": "direct", "reason": "命中直连规则", "count": 1, "down_bps": 0, "up_bps": 0],
+                ].filter { row in
+                    (via == "all" || row["via"] as? String == via)
+                        && (query.isEmpty || (row["address"] as? String ?? "").lowercased().contains(query))
+                }
+                return .success(["rows": rows, "total_connections": 2, "matched_rows": rows.count, "args": args])
             case "diag.snapshot", "diag.incidents", "logs": return .success(args)
             case "config.export", "diag.export": return .success(["text": String(repeating: "x", count: 256 * 1024)])
             case "actions":

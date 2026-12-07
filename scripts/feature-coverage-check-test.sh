@@ -76,7 +76,8 @@ files = {
     "Sources/App/ProxyRoutes.swift": "struct ProxyRoute: Codable {}\n",
     "Sources/App/ControlStatus.swift": "",
     "Sources/App/DiagnosticCheckup.swift": "",
-    "Sources/App/SettingsPages.swift": 'let row = LeakCheckItem(id: "connection.neighbors")\n',
+    "Sources/App/DiagnosticsSettingsPage.swift": 'let row = LeakCheckItem(id: "connection.neighbors")\n',
+    "Sources/App/SettingsPages.swift": "",
     "Sources/Shared/EgressProtection.swift": '''\
 struct EgressProtection: Codable { struct Group: Codable { var enabled = false } }
 struct TunnelDNSSettings: Codable {}

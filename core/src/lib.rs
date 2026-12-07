@@ -35,6 +35,7 @@ pub mod offline;
 pub mod host_network;
 pub mod pf;
 pub mod pf_verify;
+pub mod protected_login;
 pub mod proxy_only;
 pub mod proxy_health;
 pub mod relay;

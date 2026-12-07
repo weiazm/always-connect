@@ -60,11 +60,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var loginIntentActive = false
     var pendingProtectedStart: UInt64?
     /// The background service did not answer the protected-login request
-    /// in time (it had just started, e.g. after an update): tries again
-    /// itself, twice, before saying so (§69.10).
-    var protectedLoginRetries = 0
-    var protectedLoginRetryPending = false
-    static let protectedLoginRetryLimit = 2
+    /// in time (it had just started, e.g. after an update): Rust decides
+    /// when to retry (twice, 1.5 s apart) before saying so (§69.10, §100.2).
+    let protectedLoginRetry = ProtectedLoginRetryMachine()
+    var protectedLoginRetries: Int { protectedLoginRetry.retries }
+    var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
     /// §69.18: a login that holds the network must reach the engine. Rust
     /// (LoginWatch) decides when it is stuck and when to start it again.
     let loginWatch = OnDemandMachine("login_watch")

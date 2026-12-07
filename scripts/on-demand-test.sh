@@ -15,7 +15,7 @@ swiftc -O -target "$(uname -m)-apple-macos13.0" -parse-as-library \
 python3 "$ROOT/core/scripts/on-demand-wiring.py" "$ROOT" "$WORK/Wiring.swift"
 swiftc -O -target "$(uname -m)-apple-macos13.0" -parse-as-library \
     "$ROOT/Sources/App/OnDemand.swift" "$ROOT/Sources/App/OnDemandDisconnect.swift" \
-    "$ROOT/Sources/Shared/Observability.swift" \
+    "$ROOT/Sources/App/ProtectedLoginRetry.swift" "$ROOT/Sources/Shared/Observability.swift" \
     "$WORK/Wiring.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$WORK/wiring" >"$WORK/wiring-build.log" 2>&1 || { cat "$WORK/wiring-build.log"; exit 1; }
 "$WORK/wiring"

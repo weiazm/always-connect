@@ -158,10 +158,17 @@ fn reply(action: &str, args: &Value, helper: bool) -> Value {
     match action {
         #[cfg(target_os = "macos")]
         "router" => serde_json::to_value(super::system::router_check(helper)).unwrap_or(Value::Null),
-        "summary" if helper => json!({
-            "incidents": snapshots(5, None).iter().filter_map(summary).collect::<Vec<_>>(),
-            "events": crate::event_history::list(),
-        }),
+        "summary" if helper => {
+            let route_ledger = RUNTIME.get().map(|runtime| {
+                let boot = crate::route_owner::current_boot_session();
+                crate::route_owner::sanitized_summary(&runtime.support, &boot)
+            });
+            json!({
+                "incidents": snapshots(5, None).iter().filter_map(summary).collect::<Vec<_>>(),
+                "events": crate::event_history::list(),
+                "routeLedger": route_ledger,
+            })
+        }
         "diag.snapshot" if helper => {
             let result = super::start(Reason::Manual).and_then(|done| done.recv_timeout(Duration::from_millis(2450)).ok()).flatten();
             result.as_ref().map_or_else(|| json!({"error": "暂未采到新现场，已有限频或采集正在进行。"}), |snapshot| present(snapshot, true, redact))

@@ -13,10 +13,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 LINE_LIMIT = 1400
-LEGACY_LINE_LIMITS = {
-    "Sources/App/SettingsPages.swift": 1530,
-    "Sources/Helper/HelperDaemon.swift": 1420,
-}
+LEGACY_LINE_LIMITS = {}
 HELPER_TIMER_LIMIT = 2
 LEGACY_FFI = set()
 MANUAL_TESTS = {

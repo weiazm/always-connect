@@ -74,6 +74,7 @@ enum DiagnosticsExporter {
             var collected = snapshot(manager: manager, settings: settings, profile: profile, at: Date(),
                                      timeline: timeline, egressJSON: egressJSON, splitJSON: splitJSON,
                                      certificate: certificate, checkup: checkup, control: control)
+            collected["route.ledger"] = observation["routeLedger"]
             collected["network.incidents"] = observation["incidents"]
             let helper = observation["events"] as? [[String: Any]] ?? []
             let app = AppRole.isSettings ? observation["appEvents"] as? [[String: Any]] ?? [] : Observability.events()
