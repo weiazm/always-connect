@@ -36,9 +36,7 @@ def vm_proxy_tun_present?
 end
 
 def vm_proxy_checkup_row_id
-  # Choose from kernel evidence so a running utun candidate cannot pass by
-  # accidentally reporting the legacy PF row.
-  vm_proxy_tun_present? ? 'proxy.tun' : 'proxy.anchor'
+  'proxy.tun'
 end
 
 def system_ipv4(host)

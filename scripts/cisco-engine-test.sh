@@ -7,7 +7,11 @@
 # and adopting an already-connected session. Touches nothing real.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 1
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # The engine is Rust (DESIGN.md §32.11); CiscoEngine.swift is its shell.
 (cd "$ROOT/core" && cargo build --release --quiet) || exit 1
 swiftc -O -parse-as-library -module-name CiscoHarness \
@@ -120,6 +124,5 @@ need recovery "$RECOVERY" "state=connected .*certificateRejected=false"
 need feedback "$S" "DONE"
 LOGINS=$(cat "$WORK/a/commands" "$WORK/b/commands" 2>/dev/null | grep -c . || true)
 echo "logins attempted: $LOGINS"
-rm -rf "$WORK"
 echo "cisco-engine FAILS=$FAILS"
 [ "$FAILS" -eq 0 ]

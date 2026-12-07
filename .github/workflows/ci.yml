@@ -99,6 +99,9 @@ jobs:
         run: |
           python3 -B -m unittest discover -s scripts/vm-tests -p 'test_*.py'
           ruby scripts/vm-tests/test_guest_batch_worker.rb
+          ruby scripts/tun-crash-measurement-test.rb
+          ruby scripts/tun-checkup-id-test.rb
+          ruby scripts/proxy-perf-samples-test.rb
       - name: Release gate and publication failure cases (no secrets or network)
         run: python3 scripts/release-ci-test.py
       - name: Swift -> Rust parameters are 32-bit or wider (DESIGN §79.5)
