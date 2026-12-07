@@ -21,7 +21,7 @@ def _case_row(row):
 
 
 @contextmanager
-def _fixtures(host, guest, rows):
+def prepare_fixtures(host, guest, rows):
     requirements = {item for row in rows for item in row["requires"]}
     with ExitStack() as stack:
         dns_dir = None
@@ -180,7 +180,7 @@ def run(host, unit, *, candidate, record_boot, checkpoint):
     def on_clone(guest, output, queue):
         report["guest_macos"] = guest.call("/usr/bin/sw_vers", "-productVersion",
                                           capture_output=True, timeout=8).stdout.strip()
-        with guest.reuse_ssh(), _fixtures(host, guest, queue) as dns_dir:
+        with guest.reuse_ssh(), prepare_fixtures(host, guest, queue) as dns_dir:
             baseline = reuse_gate.snapshot(host, guest)
             capable = _batch_capabilities(guest, queue)
 

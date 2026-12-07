@@ -40,7 +40,7 @@ class RegressionGuestTests(unittest.TestCase):
                                run_case=lambda _g, _o, row_id, _dns: {"status": next(results[row_id])})
         unit = Unit("mixed", (row("PRX-01"), row("DNS-01", group="dns")), "shared")
         with (
-            patch.object(regression_guest, "_fixtures", return_value=nullcontext()),
+            patch.object(regression_guest, "prepare_fixtures", return_value=nullcontext()),
             patch.object(regression_guest, "_batch_capabilities", return_value=set()),
             patch.object(regression_guest.reuse_gate, "snapshot", return_value=object()),
             patch.object(regression_guest.reuse_gate, "verify", side_effect=gates),

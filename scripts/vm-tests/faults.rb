@@ -49,7 +49,7 @@ module VMFaults
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
     'clock-jump' => :clock_jump, 'disk-fill' => :disk_fill, 'lo0-skip' => :lo0_skip,
     'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
-    'tun-crash' => :tun_crash
+    'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve
   }.freeze
 
   class Error < StandardError
@@ -282,6 +282,8 @@ module VMFaults
         fallback_state
       when 'proxy-runtime'
         proxy_runtime_state
+      when 'proxy-route-journal'
+        proxy_route_journal_state
       when 'hysteria-runtime'
         { entries: hysteria_runtime_entries }
       when 'tun-crash-ready'
@@ -297,6 +299,20 @@ module VMFaults
       Dir.children('/Library/Application Support/AlwaysConnect-hysteria').size
     rescue Errno::ENOENT
       0
+    end
+
+    def proxy_route_journal_state
+      path = '/Library/Application Support/AlwaysConnect/proxy-routes'
+      File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+        assert(file.stat.file? && file.stat.uid.zero? && file.stat.size <= 65_536, 'Invalid proxy route journal')
+        header, version, *routes = file.read(65_537).lines(chomp: true)
+        assert(header&.start_with?('boot ') && version == 'proxy-routes-v2', 'Unknown proxy route journal format')
+        interfaces = routes.map do |row|
+          match = row.match(/\Atun \S+ (utun\d+) ([1-9]\d*)\z/)
+          [match[1], Integer(match[2])] if match
+        end.compact
+        { routes: routes.size, interfaces: interfaces.uniq }
+      end
     end
 
     def proxy_runtime_state
@@ -592,7 +608,7 @@ module VMFaults
       case @name
       when 'slow'
         verify(@parameters.length == 2, 'slow requires delay milliseconds and packet loss')
-      when 'dns-servers', 'search-domain', 'clock-jump', 'disk-fill'
+      when 'dns-servers', 'search-domain', 'clock-jump', 'disk-fill', 'tun-reserve'
         verify(@parameters.length == 1, "#{@name} requires one argument")
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
@@ -1136,6 +1152,34 @@ module VMFaults
         verify(previous && previous > 1 && before[:state] == 'utun-host',
                'The signed helper and the exact test route must be active before SIGKILL')
         VMFaults.observe_tun_crash(before, previous)
+      end
+    end
+
+    def tun_reserve
+      name = @parameters.first
+      verify(name.match?(/\Autun(?:0|[1-9]\d?)\z/) && !VMFaults.interfaces.include?(name),
+             'The previous proxy interface slot must be free')
+      verify(@hold <= 30, 'The slot reservation must be short')
+      VMFaults.require_recovery!(@uid, @hold)
+      arm
+
+      # Darwin sys/kern_control.h: CTLIOCGINFO and a 32-byte sockaddr_ctl.
+      control_protocol = 2 # SYSPROTO_CONTROL
+      socket = Socket.new(Socket::PF_SYSTEM, Socket::SOCK_DGRAM, control_protocol)
+      @undo << ['utun-reserve', -> { socket.close }]
+      @checks << lambda do
+        VMFaults.poll(5, 'The reserved utun survived closing its socket') { !VMFaults.interfaces.include?(name) }
+        { reserved_interface_removed: true }
+      end
+      info = [0, 'com.apple.net.utun_control'].pack('La96')
+      socket.ioctl(0xc0644e03, info)
+      unit = Integer(name.delete_prefix('utun')) + 1
+      address = [32, Socket::AF_SYSTEM, 2, info.unpack1('L'), unit, 0, 0, 0, 0, 0].pack('CCSL7')
+      socket.connect(address)
+      @observe = lambda do
+        assigned = socket.getsockopt(control_protocol, 2).data.split("\0", 2).first # UTUN_OPT_IFNAME
+        verify(assigned == name && VMFaults.interfaces.include?(name), 'The old utun slot was not reserved')
+        { reserved_interface: assigned }
       end
     end
   end

@@ -122,35 +122,30 @@ def vm_diag_12_network
   [gateway, interface, command('/usr/sbin/scutil', '--dns')]
 end
 
-def vm_diag_12_busy?
-  reply, status, = cli_case_observe('checkup', limit: 4)
-  !status.success? && reply['ok'] == false && reply.dig('error', 'code') == 'busy'
-rescue RuntimeError, JSON::ParserError
-  false
-end
-
-def vm_diag_12_interrupt(observed)
-  # The two signed CLI processes can reach the App in either order.
-  # Retry setup when there is no overlap, before sending any quit request.
-  [0.015, 0.030, 0.005].each_with_index do |registration_delay, index|
-    observed[:overlap_attempts] = index + 1
-    interrupted = vm_diag_12_try_interrupt(observed, registration_delay)
-    return interrupted unless interrupted.nil?
+def vm_diag_12_interrupt(scratch, observed)
+  name = 'example.com'
+  before = vm_dns_events(scratch, name).size
+  # Hold the checkup in its two real DoH peer budgets. An idle LAN check
+  # can finish between a busy reply and the quit request reaching the App.
+  %w[primary backup].each do |peer|
+    vm_dns_control(scratch, peer, names: { name => { mode: 'delay', seconds: 6 } })
   end
-  raise VMFaults::Error.new('inject-failed', 'Could not observe a pending checkup before sending app quit')
-end
-
-def vm_diag_12_try_interrupt(observed, registration_delay)
   started = vm_proxy_now
   deadline = started + 15
   Open3.popen2(CLI, '--json', 'checkup', err: File::NULL) do |input, output, checker|
     input.close
     begin
-      # ControlStatus emits busy only while an earlier CLI checkup is active.
-      sleep registration_delay
-      return nil unless vm_diag_checkup_pending?(output, checker) &&
-                        vm_diag_12_busy? && vm_diag_checkup_pending?(output, checker)
-      observed[:in_progress_marker] = 'busy'
+      loop do
+        unless vm_diag_checkup_pending?(output, checker) && vm_proxy_now < started + 4
+          raise VMFaults::Error.new('inject-failed', 'No delayed DoH checkup was observed before app quit')
+        end
+        break if vm_dns_events(scratch, name).drop(before).any? do |event|
+          event.values_at('peer', 'transport', 'type', 'delay_ms') == ['primary', 'doh', 1, 6000]
+        end
+
+        sleep 0.02
+      end
+      observed[:in_progress_marker] = 'delayed_doh_query'
       observed[:quit_requested] = true
       quit, status, = cli_case_observe('app', 'quit', limit: 15)
       observed[:quit_accepted] = status.success? && quit['ok'] == true && quit.dig('result', 'accepted') == true
@@ -189,23 +184,26 @@ public def case_diag_12(scratch)
   network = vm_diag_12_network
   settings = cli_case_snapshot(scratch, 'before-quit')
 
-  begin
+  interrupted = nil
+  vm_case_proxy_fixture(scratch) do
+    vm_dns_start(VM_DNS_HTTPS)
     begin
-      interrupted = vm_diag_12_interrupt(observed)
-    ensure
-      if observed[:quit_requested]
-        wait_for_app_quit
-        observed[:app_closed] = true
+      begin
+        interrupted = vm_diag_12_interrupt(scratch, observed)
+      ensure
+        if observed[:quit_requested]
+          wait_for_app_quit
+          observed[:app_closed] = true
+        end
       end
-    end
-    observed[:network_unchanged_while_closed] = vm_diag_12_network == network
-    observed[:https_while_closed] = https_probe('--head').last.success?
-  ensure
-    # The registered run rolls back settings after this child exits. Reopen
-    # first so rollback can use the normal signed control channel.
-    if observed[:quit_requested]
-      command('/usr/bin/open', '-g', APP)
-      wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
+      observed[:network_unchanged_while_closed] = vm_diag_12_network == network
+      observed[:https_while_closed] = https_probe('--head').last.success?
+    ensure
+      # Reopen before the fixture and the enclosing run restore the idle settings.
+      if observed[:quit_requested]
+        command('/usr/bin/open', '-g', APP)
+        wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
+      end
     end
   end
 
