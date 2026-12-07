@@ -556,6 +556,7 @@ impl Routing {
 
     /// Registers a running managed Hysteria2 backend for proxy `n`.
     pub fn set_managed_ready(&self, n: usize, server: Server, server_ip: Ipv4Addr, ports: String) {
+        crate::network_snapshot::managed_proxy_target(server_ip);
         self.managed.lock().unwrap().insert(n, ManagedProxy::Ready { server, server_ip, ports });
         if let Some(gate) = self.egress.read().unwrap().as_ref() {
             gate.invalidate_path(crate::egress_control::EgressPath::Proxy(n));

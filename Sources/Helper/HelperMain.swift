@@ -92,6 +92,7 @@ struct HelperMain {
 
     static func daemon() {
         HelperSession.trimLog()
+        if !TestSeam.isActive { ac_network_snapshot_init(CLIOrchestrator.defaultSupportDir.path) }
         _ = NetworkEvents.shared
         let daemon = HelperDaemon()
         retainedDaemon = daemon
@@ -101,6 +102,7 @@ struct HelperMain {
         signal(SIGTERM, SIG_IGN)
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
         term.setEventHandler {
+            ac_network_snapshot_update(1)
             daemon.shutdown()
             ac_network_events_flush(1)
             exit(0)
@@ -108,6 +110,7 @@ struct HelperMain {
         term.resume()
         retainedSignal = term
         daemon.start()
+        ac_network_snapshot_update(0)
         dispatchMain()
     }
 

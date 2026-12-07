@@ -108,6 +108,19 @@ pub(crate) fn current_rows(path: &Path, boot: &str) -> io::Result<Vec<String>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn observation_rows(dir: &Path) -> Vec<String> {
+    read(&dir.join(LEDGER)).unwrap_or_default().lines().skip(1).map(str::to_owned).collect()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn observed_gateway_is_owned(rows: &[String], dest: &str, interface: &str, via: &str) -> bool {
+    tunnel_row(rows).ok().flatten().is_some_and(|session| {
+        dest.parse::<Ipv4Addr>().ok() == session.gateway && session.gateway_owners.iter()
+            .any(|owner| owner.interface == interface && via.parse() == Ok(owner.router))
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Physical {
     interface: String,

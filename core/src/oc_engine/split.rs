@@ -132,6 +132,7 @@ impl Shared {
 
     pub(super) fn sync_proxy_for_change(&self, c: &mut Core, change: Option<&'static str>) {
         let table = crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default());
+        crate::network_snapshot::update_targets(&c.local_dns, &table.server_addresses());
         let Some(forwarder) = c.forwarder.as_ref() else { self.stop_proxy(c); return; };
         let gate = self.egress.lock().expect("egress").as_ref().map(|ctl| ctl.relay_gate());
         let path = c.physical_gateway.as_deref().filter(|_| c.proxy_routes_ready && !c.recovery_suspended())
@@ -353,6 +354,7 @@ impl Shared {
         let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("ac-path-probe".into()).stack_size(64 * 1024).spawn(move || {
             let reachable = crate::route_health::probe(gateway, port, &interface, Duration::from_secs(3));
+            if !reachable { crate::network_snapshot::request(crate::network_snapshot::Reason::GatewayProbe); }
             if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable }); }
         });
     }

@@ -126,12 +126,21 @@ pub(crate) fn probe(gateway: Ipv4Addr, port: u16, interface: &str, limit: Durati
         address.sin_addr.s_addr = u32::from(gateway).to_be();
         let started = libc::connect(fd, (&address as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t);
         if started == 0 { return true; }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) { return false; }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            crate::network_snapshot::observe_error(crate::network_snapshot::Reason::GatewayUnreachable, &error);
+            return false;
+        }
         let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
         if libc::poll(&mut poll, 1, limit.as_millis().min(i32::MAX as u128) as i32) != 1 { return false; }
         let mut error: libc::c_int = 0;
         let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut error as *mut libc::c_int).cast(), &mut length) == 0 && error == 0
+        let read = libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut error as *mut libc::c_int).cast(), &mut length);
+        if read == 0 && error != 0 {
+            crate::network_snapshot::observe_error(crate::network_snapshot::Reason::GatewayUnreachable,
+                &std::io::Error::from_raw_os_error(error));
+        }
+        read == 0 && error == 0
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     { let _ = (gateway, port, interface, limit); false }

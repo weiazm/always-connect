@@ -203,6 +203,7 @@ impl ProxyOnly {
         }
 
         let table = Table::parse(&self.lines);
+        crate::network_snapshot::update_targets(&self.network.dns, &table.server_addresses());
         let gate = self.egress.as_ref().map(|c| c.relay_gate());
         let ok = redirect::sync_with_egress(
             &mut self.session, table, &self.forwarder, &self.routes, self.no_routes, gate, local_egress,

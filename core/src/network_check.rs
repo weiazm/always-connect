@@ -164,7 +164,7 @@ fn canonical_rules(text: &str) -> Vec<String> {
     }
     ordered.extend(normalized_passes(&mut passes)); ordered
 }
-fn rules_match(actual: &str, expected: &str) -> bool {
+pub(crate) fn rules_match(actual: &str, expected: &str) -> bool {
     let lines: Vec<_> = actual.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     lines.last().is_some_and(|l| l.starts_with("block drop out quick") && (l.contains(" all") || l.contains("from any to any")))
         && canonical_rules(actual) == canonical_rules(expected)

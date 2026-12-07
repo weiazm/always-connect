@@ -894,6 +894,7 @@ impl Guard {
         if why != reason::USER {
             self.write_release(why);
         }
+        crate::network_snapshot::guard_released();
         log(&format!("guard: released ({why})"));
     }
 

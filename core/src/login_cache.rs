@@ -175,6 +175,14 @@ pub fn lookup(dir: &Path, host: &str, port: u16) -> Vec<String> {
     checked_lookup(dir, host, port).unwrap_or_default()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn recent_addresses(dir: &Path) -> Vec<IpAddr> {
+    let Ok(now) = unix_time() else { return Vec::new() };
+    let Ok(cache) = open_private_directory(dir).and_then(|dir| read_cache(&dir)) else { return Vec::new() };
+    cache.gateways.into_iter().flat_map(|entry| entry.peers)
+        .filter(|peer| peer.fresh(now)).map(|peer| peer.address).take(12).collect()
+}
+
 fn checked_lookup(dir: &Path, host: &str, port: u16) -> io::Result<Vec<String>> {
     let gateway = Gateway::new(host, port).ok_or(io::ErrorKind::InvalidInput)?;
     let now = unix_time()?;
