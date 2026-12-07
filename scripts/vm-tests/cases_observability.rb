@@ -184,7 +184,7 @@ def case_obs_06(scratch)
   observed_login = {}
   phase = 'login'
   obs_online
-  obs_guarded_login(scratch, protected_login: false) do
+  login = obs_guarded_login(scratch, protected_login: false) do
     wait_until(40, 'The gateway failure was not recorded') do
       events = obs_section(obs_export(scratch, 'login.txt'), 'events')
       observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+(?: (?:role|errno)=[a-zA-Z-]+)?)\b/).flatten.uniq
@@ -205,10 +205,12 @@ def case_obs_06(scratch)
   end
   phase = 'service-replacement'
   obs_online
+  previous_service_events = obs_section(obs_export(scratch, 'before-replacement.txt'), 'events').lines.grep(/ service-replaced\b/)
   vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
     VMFaults.with_fault('observability-swap', seconds: 48) do
       wait_until(15, 'The service restart was not recorded') do
-        obs_section(obs_export(scratch, 'replaced.txt'), 'events').include?('service-replaced')
+        current = obs_section(obs_export(scratch, 'replaced.txt'), 'events').lines.grep(/ service-replaced\b/)
+        !(current - previous_service_events).empty?
       end
     end
     finish.call
@@ -223,7 +225,9 @@ def case_obs_06(scratch)
         'At least one earlier failure was lost across restart')
   check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) &&
         [PROXY_HOST, 'vm-fixture', 'VPN-A'].none? { |secret| events.include?(secret) }, 'The diagnostic history includes private fields')
-  { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true }
+  obs_online
+  { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true,
+    reopened_for_login_cleanup: login.fetch(:reopened_for_cleanup) }
 rescue VMFaults::Error => error
   raise VMFaults::Error.new(error.status, error.message,
                            error.observed.merge(phase: phase, observed_events: observed_events, login: observed_login))

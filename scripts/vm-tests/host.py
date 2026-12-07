@@ -1593,6 +1593,8 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                                           capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
+        if isinstance(error, subprocess.CalledProcessError):
+            detail = f"{detail} (exit {error.returncode})"
         info["failure"] = {"phase": phase, "detail": detail}
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
