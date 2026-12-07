@@ -273,12 +273,14 @@ impl Pfctl {
         }
     }
 
-    fn load(&mut self, anchor_text: &str) -> Result<(), String> {
+    fn load(&mut self, anchor_text: &str, connected: bool, inputs: &Inputs) -> Result<(), String> {
         self.acquire_enable()?;
-        self.run_input(&["-a", ANCHOR, "-f", "-"], Some(anchor_text)).map(|_| ())
+        let result = self.run_input(&["-a", ANCHOR, "-f", "-"], Some(anchor_text));
+        crate::network_log::guard_load(anchor_text, connected, inputs, result.is_ok());
+        result.map(|_| ())
     }
 
-    fn load_before(&mut self, anchor_text: &str, deadline: Instant) -> Result<(), ()> {
+    fn load_before(&mut self, anchor_text: &str, inputs: &Inputs, deadline: Instant) -> Result<(), ()> {
         #[cfg(test)]
         {
             self.bounded_load_attempts += 1;
@@ -291,12 +293,15 @@ impl Pfctl {
                 return Err(());
             }
         }
-        self.audit_input(&["-a", ANCHOR, "-f", "-"], Some(anchor_text), deadline)?;
-        Ok(())
+        let result = self.audit_input(&["-a", ANCHOR, "-f", "-"], Some(anchor_text), deadline);
+        crate::network_log::guard_load(anchor_text, false, inputs, result.is_ok());
+        result.map(|_| ())
     }
 
-    fn unload(&mut self) -> Result<(), String> {
-        self.run(&["-a", ANCHOR, "-F", "rules"])?;
+    fn unload(&mut self, why: &str) -> Result<(), String> {
+        let result = self.run(&["-a", ANCHOR, "-F", "rules"]);
+        log(&format!("[guard] flush reason={why} result={}", if result.is_ok() { "ok" } else { "failed" }));
+        result?;
         // The anchor's tables too, scoped to our anchor; never `-F all`.
         let _ = self.run(&["-a", ANCHOR, "-F", "Tables"]);
         self.release_enable();
@@ -391,6 +396,8 @@ impl Guard {
         let state = self.state.lock().unwrap();
         let nat = state.pf.run(&["-a", LEGACY_ANCHOR, "-F", "nat"]);
         let rules = state.pf.run(&["-a", LEGACY_ANCHOR, "-F", "rules"]);
+        log(&format!("[guard] flush reason=legacy-proxy result={}",
+            if nat.is_ok() && rules.is_ok() { "ok" } else { "failed" }));
         if let Ok(token) = std::fs::read_to_string(&path) {
             let token = token.trim();
             if nat.is_ok() && rules.is_ok() && !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
@@ -571,14 +578,14 @@ impl Guard {
             let staged=s.record.as_ref().is_some_and(|r|r.holder==holder&&r.connected==connected&&r.inputs==base);
             if !staged {
                 let Some(base_text)=text(connected,&base) else {return Some("基础保护规则被拒".into())};
-                if s.pf.load(&base_text).is_err(){return Some("基础断线保护未能装载".into());}
+                if s.pf.load(&base_text,connected,&base).is_err(){return Some("基础断线保护未能装载".into());}
                 self.record_applied(s,holder,connected,&base);
             }
             let all:Vec<_>=s.direct.iter().cloned().collect();
             let op=if all.is_empty(){"flush"}else{"replace"};
             if s.pf.table(op,&all).is_err(){return Some("基础保护保持，直连表尚未就绪".into());}
         }
-        if s.pf.load(&anchor).is_err(){return Some("pf 兜底未生效，断线时无法封网".into());}
+        if s.pf.load(&anchor,connected,inputs).is_err(){return Some("pf 兜底未生效，断线时无法封网".into());}
         self.record_applied(s,holder,connected,inputs);
         // A persist declaration normally retains its table. Re-establish the
         // exact contents after load too, so either kernel behaviour is safe.
@@ -588,7 +595,7 @@ impl Guard {
             if s.pf.table(op,&all).is_err() {
                 let mut base=inputs.clone();base.block_direct=true;
                 if let Some(rules)=text(connected,&base) {
-                    if s.pf.load(&rules).is_ok() {self.record_applied(s,holder,connected,&base);}
+                    if s.pf.load(&rules,connected,&base).is_ok() {self.record_applied(s,holder,connected,&base);}
                 }
                 return Some("直连表重载未确认；已尝试保留基础保护".into());
             }
@@ -802,7 +809,7 @@ impl Guard {
         let legacy = self.settings.support_dir.join("pf-state.json");
         if legacy.exists() {
             let _ = std::fs::remove_file(&legacy);
-            let _ = s.pf.unload();
+            let _ = s.pf.unload(reason::UPGRADE);
             self.write_release(reason::UPGRADE);
             log("guard: dropped an older build's pf-state; network direct");
         }
@@ -811,7 +818,7 @@ impl Guard {
             let _ = std::fs::remove_file(self.record_path());
             // No record, nothing may be held: a crash between a load and
             // its record must not leave an invisible block.
-            let _ = s.pf.unload();
+            let _ = s.pf.unload("startup-no-record");
             return;
         };
         let current = matches!(&self.settings.boot, Some(b) if *b == saved.boot_session);
@@ -819,7 +826,7 @@ impl Guard {
             // pf, its references and our routes did not survive the
             // reboot; only the file did.
             let _ = std::fs::remove_file(self.record_path());
-            let _ = s.pf.unload();
+            let _ = s.pf.unload(reason::REBOOT);
             self.write_release(reason::REBOOT);
             log("guard: record from an earlier boot dropped; network direct");
             return;
@@ -836,7 +843,7 @@ impl Guard {
             saved.connected = false;
             saved.direct = None;
             s.direct.clear();
-            if text(false, &saved.inputs).is_none_or(|rules| s.pf.load(&rules).is_err()) {
+            if text(false, &saved.inputs).is_none_or(|rules| s.pf.load(&rules, false, &saved.inputs).is_err()) {
                 log("guard: restored login policy could not be confirmed");
             }
         } else if saved.connected || saved.inputs.direct_table {
@@ -844,7 +851,7 @@ impl Guard {
             // ownership or DNS policy. Keep base protection without bypasses.
             if saved.inputs.direct_table { saved.inputs.block_direct=true; }
             if let Some(anchor) = text(false, &saved.inputs) {
-                let _ = s.pf.load(&anchor);
+                let _ = s.pf.load(&anchor, false, &saved.inputs);
                 saved.connected = false;
             }
         }
@@ -868,10 +875,10 @@ impl Guard {
         self.grace_wake.notify_all();
         if s.record.is_none() && !self.record_path().exists() {
             // Nothing recorded; still make sure our anchor is empty.
-            if s.pf.unload().is_ok() { s.login_deadline_needs_recovery = false; }
+            if s.pf.unload(why).is_ok() { s.login_deadline_needs_recovery = false; }
             return;
         }
-        if s.pf.unload().is_err() {
+        if s.pf.unload(why).is_err() {
             // Keep the record: never a blocked network that claims to be
             // open. With no App, the grace clock tries again.
             log("guard: pf unload failed, still holding");

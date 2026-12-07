@@ -45,7 +45,7 @@ render() {
         mit=""
         for f in LICENSE-MIT LICENSE-MIT.md LICENSE; do [ -f "$dir/$f" ] && { mit="$dir/$f"; break; }; done
         [ -n "$mit" ] || { echo "no MIT licence file for $name in $dir" >&2; exit 1; }
-        cat "$mit"
+        sed $'s/\\r$//' "$mit"
         echo
     done <<< "$crates"
 }

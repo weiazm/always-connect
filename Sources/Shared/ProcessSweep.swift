@@ -67,6 +67,15 @@ enum ProcessSweep {
         return info.pbi_status != UInt32(SZOMB)
     }
 
+    static func name(of pid: pid_t) -> String {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let count = proc_name(pid, &buffer, UInt32(buffer.count))
+        guard count > 0 else { return "unknown" }
+        let name = buffer.prefix(min(Int(count), buffer.count)).prefix { $0 != 0 }
+        let safe = name.filter { (32...126).contains($0) }
+        return safe.isEmpty ? "unknown" : String(decoding: safe, as: UTF8.self)
+    }
+
     /// The full command line of a process (argv joined by spaces), or
     /// nil when it cannot be read (gone, or another user's process
     /// without root).

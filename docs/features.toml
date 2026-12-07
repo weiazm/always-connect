@@ -11,6 +11,21 @@
 "97.2" = "架构门禁与自测，属于仓库维护流程。"
 
 [[feature]]
+id = "network-incidents"
+title = "网络现场留证"
+design = ["98", "98.1"]
+settings = "none: 留证常开，没有开关（维护者 2026-12-07 确认）"
+panel = "none: 现场和摘要在诊断入口呈现"
+panel_status = "none: 面板不展示现场"
+checkup = "todo: 第三批接入路由器可达"
+diagnostics_bundle = "todo: 第三批接入脱敏现场和持久错误历史"
+share = "none: 本机运行数据"
+uninstall = "清除后台服务日志，现场目录和两侧事件历史随落盘接入卸载"
+cli = "todo: 第三批接入现场、历史与日志读取"
+tests = ["core/src/network_events.rs", "core/src/network_log.rs"]
+mac_proof = "none: 真机验收随第四批登记"
+
+[[feature]]
 id = "cisco"
 title = "Cisco 连接"
 design = ["21", "64.4"]

@@ -141,10 +141,16 @@ fn acknowledged(args: &[&str], success: bool, stdout: &[u8], stderr: &[u8]) -> b
 }
 
 pub(crate) fn route(args: &[&str]) -> i32 {
+    route_in_scope(args, crate::network_log::RouteScope::Direct)
+}
+
+pub(crate) fn route_in_scope(args: &[&str], scope: crate::network_log::RouteScope) -> i32 {
     let mut command = Command::new("/sbin/route");
     command.args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let output = crate::child_io::spawn(&mut command).and_then(|child| child.wait_with_output());
-    if output.is_ok_and(|o| acknowledged(args, o.status.success(), &o.stdout, &o.stderr)) { 0 } else { -1 }
+    let accepted = output.as_ref().is_ok_and(|o| acknowledged(args, o.status.success(), &o.stdout, &o.stderr));
+    crate::network_log::route_result(args, scope, accepted, &output);
+    if accepted { 0 } else { -1 }
 }
 
 /// Takes one of our routes out. A network the Mac has meanwhile moved
@@ -443,6 +449,7 @@ impl DirectRoutes {
         let mut ok = true;
         let mut attached = None;
         for group in fresh.chunks(32) {
+            let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Direct);
             if self.intent(group,"install").is_err(){return false;}
             let mut conflicts = Vec::new();
             for (entry, _) in group {
@@ -458,7 +465,11 @@ impl DirectRoutes {
                 let attached = attached.get_or_insert_with(|| self.attached());
                 let mut moved = Vec::new();
                 for entry in conflicts {
-                    match conflict(table.as_ref(), entry, gateway, interface, attached) {
+                    let observed = conflict(table.as_ref(), entry, gateway, interface, attached);
+                    if !self.skip_routes() {
+                        crate::network_guard::log(&format!("[route] add conflict destination={entry} result={observed:?}"));
+                    }
+                    match observed {
                         Conflict::Borrow => { state.active.insert(entry.clone(), OwnedRoute { gateway: gateway.into(), owned: false, pending: None }); }
                         // The journal already holds this entry's install intent.
                         Conflict::TakeOver => if self.command(&["-n", "change", kind(entry), entry, gateway]) == 0 { moved.push(entry); } else { ok = false; },
@@ -525,6 +536,7 @@ impl DirectRoutes {
         let Some(own) = assigned_ipv4() else { return false; };
         let mut ok = true;
         for chunk in entries.chunks(32) {
+            let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Direct);
             let mut changes = Vec::new();
             for entry in chunk {
                 let Some(tracked) = state.active.get(entry) else { continue; };
@@ -596,6 +608,7 @@ impl DirectRoutes {
         let targets:Vec<_>=entries.iter().filter_map(|e|state.active.get(e).map(|r|(e.clone(),r.clone()))).collect();
         let mut ok=true;
         for chunk in targets.chunks(32) {
+            let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Direct);
             let owned:Vec<_>=chunk.iter().filter(|(_,r)|r.owned).map(|(e,r)|(e.clone(),r.gateway.clone())).collect();
             if !owned.is_empty()&&self.intent(&owned,"retire").is_err(){return false;}
             let live=!owned.is_empty()&&!self.skip_routes();
