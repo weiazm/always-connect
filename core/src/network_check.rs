@@ -1,6 +1,7 @@
 //! Read-only checks of the configuration actually loaded by macOS (§48).
 //! Decisions and parsers are Rust; nothing here changes the network. The
 //! active leak probes (leak_probe.rs, §63) run alongside as an ordinary user.
+use crate::pf_verify::RuleChainError;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -48,6 +49,11 @@ impl Item {
     pub(crate) fn warn(mut self) -> Self {
         self.warning = true;
         self
+    }
+
+    fn observed(id: &'static str, name: &str, verdict: Option<bool>, detail: &str) -> Self {
+        let row = Self::new(id, name, verdict == Some(true), detail);
+        if verdict.is_none() { row.warn() } else { row }
     }
 }
 
@@ -273,22 +279,51 @@ pub(crate) fn confirm_login_rules(pfctl: &str, expected: &str) -> Result<(), Str
 
 /// Use the same outbound call-chain audit as protected login. A sibling
 /// may contain rules without terminating evaluation before our anchor.
-fn anchor_chain(get: &mut impl FnMut(&str,&[&str])->Output) -> Result<(), &'static str> {
-    use crate::pf_verify::{verify_complete_rule_chain, PfOutput, RuleChainError};
+fn anchor_chain(get: &mut impl FnMut(&str,&[&str])->Output) -> Result<(), RuleChainError> {
+    use crate::pf_verify::{verify_complete_rule_chain, PfOutput};
     verify_complete_rule_chain(|args| {
         let result = get("/sbin/pfctl", args);
         result.ok.then(|| PfOutput { stdout: result.text, ..Default::default() }).ok_or(())
-    }).map_err(|error| match error {
+    })
+}
+
+fn anchor_detail(error: RuleChainError) -> &'static str {
+    match error {
         RuleChainError::ReadFailed => "未能读取完整的防火墙调用链",
         RuleChainError::UnrecognizedRules => "系统含无法确认的过滤规则或调用",
         RuleChainError::EarlierQuickPass => "存在额外的快速放行规则，无法完整确认保护",
         RuleChainError::EarlierQuickBlock => "存在额外的快速拦截规则，无法完整确认保护",
         RuleChainError::AnchorUnreachable => "未找到断线保护的规则入口",
-    })
+    }
 }
 
-/// `exec` is injected in tests. Missing output, permission errors and deadlines
-/// are failed observations, never inferred success from the engine's memory.
+fn anchor_verdict(result: &Result<(), RuleChainError>) -> Option<bool> {
+    match result {
+        Ok(()) => Some(true),
+        Err(RuleChainError::ReadFailed) => None,
+        Err(_) => Some(false),
+    }
+}
+
+fn pf_enabled(output: &Output) -> Option<bool> {
+    if !output.ok { return None; }
+    match output.text.lines().find_map(|line| line.trim_start().strip_prefix("Status: "))
+        .and_then(|status| status.split_whitespace().next()) {
+        Some("Enabled") => Some(true),
+        Some("Disabled") => Some(false),
+        _ => None,
+    }
+}
+
+/// A confirmed fault still counts when another required read is unavailable.
+fn all_observed(observations: &[Option<bool>]) -> Option<bool> {
+    if observations.contains(&Some(false)) { Some(false) }
+    else if observations.contains(&None) { None }
+    else { Some(true) }
+}
+
+/// `exec` is injected in tests. The engine's memory cannot substitute for a
+/// successful system read.
 pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Output) -> Vec<Item> {
     let mut result = Vec::new();
     let mut get = |path: &str, args: &[&str]| exec(path, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -297,16 +332,15 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         if expected.protection {
             let loaded = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"]);
             let enabled = get("/sbin/pfctl", &["-s", "info"]);
-            let matches = loaded.ok && expected.rules.as_ref().is_some_and(|rules| {
-                expand_loaded_tables(&loaded.text, crate::pf::ANCHOR, &mut get).is_some_and(|actual|
-                    rules_match(&actual, rules))
-            });
-            let reached = enabled.ok && enabled.text.contains("Status: Enabled") && matches && anchor_chain(&mut get).is_ok();
-            result.push(Item::new("protection.rules", "当前拦截规则与调用链", reached,
-                "核对防火墙启用状态、拦截规则和上级锚点，规则内的例外仍然适用"));
+            let actual = loaded.ok.then(|| expand_loaded_tables(&loaded.text, crate::pf::ANCHOR, &mut get)).flatten();
+            let matches = actual.as_ref().map(|actual| expected.rules.as_ref().is_some_and(|rules| rules_match(actual, rules)));
+            let reached = all_observed(&[pf_enabled(&enabled), matches, anchor_verdict(&anchor_chain(&mut get))]);
+            result.push(Item::observed("protection.rules", "当前拦截规则与调用链", reached,
+                if reached.is_none() { "未能读取完整的防火墙状态、规则或调用链" }
+                else { "核对防火墙启用状态、拦截规则和上级锚点，规则内的例外仍然适用" }));
             let states = get("/sbin/pfctl", &["-s", "states"]);
             let only_loopback = states.ok && states.text.lines().filter(|s| !s.trim().is_empty()).all(loopback_state);
-            result.push(Item::new("protection.states", "已有防火墙状态不影响外部拦截", only_loopback,
+            result.push(Item::observed("protection.states", "已有防火墙状态不影响外部拦截", states.ok.then_some(only_loopback),
                 if only_loopback { "状态表为空或仅含绑定回环接口的状态" }
                 else { "无法排除其他连接沿用旧状态，现有流量的拦截尚未确认" }));
         }
@@ -333,26 +367,37 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
     result.push(Item::new("connection.gateway", "网关经当前物理口直连", gateway_ok, "核对实际网关路由"));
     let pf = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"]);
     let info = get("/sbin/pfctl", &["-s", "info"]);
-    let enabled=info.ok&&info.text.contains("Status: Enabled");
-    let chain = expected.protection.then(|| anchor_chain(&mut get));
-    let reachable = matches!(chain, Some(Ok(())));
-    let actual_rules=if pf.ok {expand_loaded_tables(&pf.text,crate::pf::ANCHOR,&mut get)} else {None};
-    let configured=actual_rules.as_ref().zip(expected.rules.as_ref()).is_some_and(|(a,e)|rules_match(a,e));
-    let effective=enabled&&reachable&&configured;
     if expected.protection {
-        let config_detail = if !pf.ok { "未能读取实际防火墙规则" }
-            else if actual_rules.is_none() { "实际规则中的地址表未能核对" }
-            else if !configured { "实际加载的规则与当前策略不一致" }
+        let enabled = pf_enabled(&info);
+        let chain = anchor_chain(&mut get);
+        let reachable = anchor_verdict(&chain);
+        let actual = pf.ok.then(|| expand_loaded_tables(&pf.text, crate::pf::ANCHOR, &mut get)).flatten();
+        let configured = actual.as_ref().map(|actual| expected.rules.as_ref().is_some_and(|rules| rules_match(actual, rules)));
+        let effective = all_observed(&[enabled, reachable, configured]);
+        let config_verdict = all_observed(&[effective, Some(expected.error.is_none())]);
+        let config_detail = if configured == Some(false) { "实际加载的规则与当前策略不一致" }
             else if expected.error.is_some() { "后台服务报告防火墙规则操作未完成" }
-            else if !enabled { "规则内容匹配，防火墙启用状态未确认" }
-            else if !reachable { "规则内容匹配，但系统调用链未确认" }
+            else if enabled == Some(false) { "防火墙未启用" }
+            else if reachable == Some(false) { "系统调用链未通过核对" }
+            else if !pf.ok { "未能读取实际防火墙规则" }
+            else if actual.is_none() { "实际规则中的地址表未能核对" }
+            else if enabled.is_none() { "未能读取防火墙启用状态" }
+            else if reachable.is_none() { "未能读取完整的防火墙调用链" }
             else { "已核对实际加载的规则及系统调用链" };
-        result.push(Item::new("protection.rules", "实际防火墙配置与当前策略一致", effective && expected.error.is_none(), config_detail));
-        result.push(Item::new("protection.pf", "pf 已开启", enabled, "读取系统实际过滤状态"));
-        result.push(Item::new("protection.anchor", "断线保护规则调用链已确认", reachable, chain.and_then(Result::err).unwrap_or("已核对系统主规则及其过滤分支")));
-        let ipv6_ok=effective && pf.text.lines().last().is_some_and(|l|l.trim().starts_with("block drop out quick"))
-            && pf.text.contains("inet proto udp")&&!pf.text.contains(&format!("on {} all",expected.physical));
-        result.push(Item::new("protection.ipv6", "物理公网 IPv6 受保护", ipv6_ok, if !effective { "防火墙规则或调用链未确认，暂无法判断物理公网 IPv6 保护" } else { "默认封堵包含 IPv6；DHCP 限 IPv4，链路本地发现保留；显式地址例外另计" }));
+        result.push(Item::observed("protection.rules", "实际防火墙配置与当前策略一致", config_verdict, config_detail));
+        result.push(Item::observed("protection.pf", "pf 已开启", enabled,
+            if enabled.is_none() { "未能读取防火墙启用状态" } else { "读取系统实际过滤状态" }));
+        result.push(Item::observed("protection.anchor", "断线保护规则调用链已确认", reachable,
+            chain.err().map_or("已核对系统主规则及其过滤分支", anchor_detail)));
+        let ipv6_ok = effective.map(|confirmed| confirmed
+            && pf.text.lines().last().is_some_and(|line| line.trim().starts_with("block drop out quick"))
+            && pf.text.contains("inet proto udp") && !pf.text.contains(&format!("on {} all", expected.physical)));
+        let ipv6_detail = match ipv6_ok {
+            Some(true) => "默认封堵包含 IPv6；DHCP 限 IPv4，链路本地发现保留；显式地址例外另计",
+            Some(false) => "已读取的防火墙状态或规则无法证明物理公网 IPv6 受保护",
+            None => "防火墙状态、规则或调用链未能完整读取，暂无法判断物理公网 IPv6 保护",
+        };
+        result.push(Item::observed("protection.ipv6", "物理公网 IPv6 受保护", ipv6_ok, ipv6_detail));
         // The pre-existing broad tunnel allowance is visible, never a green
         // assertion that only this VPN can carry protected traffic.
         let other_tunnel = pf.text.lines().flat_map(expand_sets).any(|line| {
@@ -369,7 +414,9 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
         if expected.split {
             let table = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-t", crate::pf::DIRECT_TABLE, "-T", "show"]);
             let actual: BTreeSet<_> = table.text.split_whitespace().map(str::to_owned).collect();
-            result.push(Item::new("split.direct_table", "实际直连放行名单一致", table.ok && actual == expected.direct.iter().cloned().collect(), "核对内核中的完整 ac_direct 表，不读取缓存作为实际结果"));
+            result.push(Item::observed("split.direct_table", "实际直连放行名单一致",
+                table.ok.then(|| actual == expected.direct.iter().cloned().collect()),
+                if table.ok { "核对内核中的完整直连放行名单" } else { "未能读取内核中的完整直连放行名单" }));
         }
     } else {
         let mut off = Item::new("protection.rules", "断线保护", false, "使用者已关闭，不能据此确认断线或 IPv6 防漏"); off.informational = true; result.push(off);
@@ -379,8 +426,18 @@ pub fn run_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> Ou
     result
 }
 
+fn retry_system_read(deadline: Instant, per_attempt: Duration, mut read: impl FnMut(Duration) -> Output) -> Output {
+    let limit = || deadline.saturating_duration_since(Instant::now()).min(per_attempt);
+    let first = limit();
+    if first.is_zero() { return Output::default(); }
+    let output = read(first);
+    if output.ok { return output; }
+    let remaining = limit();
+    if remaining.is_zero() { output } else { read(remaining) }
+}
+
 fn read_system(path: &str, args: &[String], deadline: Instant) -> Output {
-    read_command(path, args, deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(400)))
+    retry_system_read(deadline, Duration::from_millis(400), |limit| read_command(path, args, limit))
 }
 
 fn active_probe(mode: crate::leak_probe::Mode, physical: String, local_dns: Vec<String>) -> Option<crate::leak_probe::Report> {
@@ -394,13 +451,15 @@ fn active_probe(mode: crate::leak_probe::Mode, physical: String, local_dns: Vec<
 pub fn run(expected: &Expected) -> Vec<Item> {
     use crate::leak_probe::Mode;
     let deadline = Instant::now() + Duration::from_millis(3500);
-    let limit = || deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(600));
-    let read = |path: &str, args: &[String]| read_command(path, args, limit());
+    let per_attempt = Duration::from_millis(600);
+    let read = |path: &str, args: &[String]| {
+        retry_system_read(deadline, per_attempt, |limit| read_command(path, args, limit))
+    };
     let connected = expected.tunnel.is_some();
     std::thread::scope(|scope| {
         let probes = connected.then(|| scope.spawn(||
             active_probe(Mode::Tunnel, expected.physical.clone(), expected.local_dns.clone())));
-        let mut routes = connected.then(|| scope.spawn(|| read_routes(limit())));
+        let mut routes = connected.then(|| scope.spawn(|| retry_system_read(deadline, per_attempt, read_routes)));
         let commands: [(&str, &[&str], bool); 4] = [
             ("/usr/sbin/scutil", &["--dns"], connected),
             ("/sbin/pfctl", &["-s", "info"], connected || expected.protection),
@@ -475,13 +534,15 @@ fn run_cisco_with(expected: &Expected, mut exec: impl FnMut(&str, &[String]) -> 
         let enabled = get("/sbin/pfctl", &["-s", "info"]);
         let loaded = get("/sbin/pfctl", &["-a", crate::pf::ANCHOR, "-s", "rules"]);
         let actual = loaded.ok.then(|| expand_loaded_tables(&loaded.text, crate::pf::ANCHOR, &mut get)).flatten();
-        let matched = actual.as_deref().zip(expected.rules.as_deref())
-            .is_some_and(|(actual, expected)| !actual.trim().is_empty() && canonical_rules(actual) == canonical_rules(expected));
-        let reached = anchor_chain(&mut get).is_ok();
-        let enabled = enabled.ok && enabled.text.contains("Status: Enabled");
-        rows.push(Item::new("protection.rules", "Cisco 断线保护规则", enabled && matched && reached,
-            if enabled && matched && reached { "已核对当前规则和调用链" }
-            else { "防火墙启用状态、已加载规则或调用链未通过核对" }));
+        let matched = actual.as_deref().map(|actual| expected.rules.as_deref()
+            .is_some_and(|expected| !actual.trim().is_empty() && canonical_rules(actual) == canonical_rules(expected)));
+        let verdict = all_observed(&[pf_enabled(&enabled), matched, anchor_verdict(&anchor_chain(&mut get))]);
+        let detail = match verdict {
+            Some(true) => "已核对当前规则和调用链",
+            Some(false) => "防火墙启用状态、已加载规则或调用链未通过核对",
+            None => "未能完整读取防火墙启用状态、规则或调用链",
+        };
+        rows.push(Item::observed("protection.rules", "Cisco 断线保护规则", verdict, detail));
     }
     rows.push(Item::new("split.direct_table", "Cisco 分流", false, "路由和直连名单由 Cisco 管理").info());
     let dns = get("/usr/sbin/scutil", &["--dns"]);
@@ -782,6 +843,54 @@ mod tests {
         else { "Destination Gateway Flags Netif Expire\n198.51.100.9 192.168.1.1 UGHS en0".into() };
         Output{ok:true,text}
     }
+
+    #[test]
+    fn checkup_retries_missing_firewall_status_without_masking_real_failures() {
+        let expected = expected();
+        let check = |answers: &[Option<&str>]| {
+            let mut answers = answers.iter();
+            let rows = run_with(&expected, |path, args| {
+                if path != "/sbin/pfctl" || args != ["-s", "info"] {
+                    return fixture(&expected, path, args);
+                }
+                retry_system_read(Instant::now() + Duration::from_secs(1), Duration::from_millis(600), |limit| {
+                    assert!(limit <= Duration::from_millis(600));
+                    match answers.next().expect("at most two attempts") {
+                        Some(text) => Output { ok: true, text: (*text).into() },
+                        None => Output::default(),
+                    }
+                })
+            });
+            assert_eq!(answers.next(), None, "the expected reads must have run");
+            ["protection.rules", "protection.pf", "protection.ipv6"].map(|id| {
+                let row = rows.iter().find(|row| row.id == id).unwrap();
+                (row.passed, row.warning)
+            })
+        };
+        assert_eq!(check(&[None, Some("Status: Enabled")]), [(true, false); 3]);
+        assert_eq!(check(&[None, None]), [(false, true); 3]);
+        assert_eq!(check(&[None, Some("Status: Disabled")]), [(false, false); 3]);
+        assert_eq!(check(&[Some("Status: Disabled")]), [(false, false); 3]);
+        assert!(!retry_system_read(Instant::now(), Duration::from_millis(600),
+            |_| panic!("an expired checkup must not launch another process")).ok);
+    }
+
+    #[test]
+    fn incomplete_firewall_read_preserves_a_confirmed_rule_mismatch() {
+        let expected = expected();
+        let rows = run_with(&expected, |path, args| {
+            if args == ["-s", "info"] { return Output::default(); }
+            if args == ["-a", crate::pf::ANCHOR, "-s", "rules"] {
+                return Output { ok: true, text: String::new() };
+            }
+            fixture(&expected, path, args)
+        });
+        let rules = rows.iter().find(|row| row.id == "protection.rules").unwrap();
+        let info = rows.iter().find(|row| row.id == "protection.pf").unwrap();
+        assert!(!rules.passed && !rules.warning);
+        assert!(!info.passed && info.warning);
+    }
+
     #[test]
     fn cisco_snapshot_checks_rules_even_when_split_and_does_not_expose_resolvers() {
         let inputs = crate::network_guard::Inputs {

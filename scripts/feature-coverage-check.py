@@ -185,7 +185,8 @@ class RegistryCheck:
         item = ["Item", ":", ":", "new", "("]
         ids_by_surface = {
             "checkup": (
-                code_ids(self.read("core/src/network_check.rs"), field, item)
+                code_ids(self.read("core/src/network_check.rs"), field, item,
+                         ["Item", ":", ":", "observed", "("])
                 | code_ids(self.read("core/src/leak_probe.rs"), field, item, ["row", "("],
                            ["verdict", "(", "&", "mut", "out", ",", "reference", ",", "protection", ","])
                 | code_ids(self.read("Sources/App/SettingsPages.swift"), ["LeakCheckItem", "(", "id", ":"])
