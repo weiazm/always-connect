@@ -85,6 +85,7 @@ struct DNSOverride: Codable { struct Fallback: Codable {} }
 Item { id: "fixture.check" }
 let trimmed = value.trim_matches('"');
 Item::new("connection.lan", "Fixture")
+Item::observed("protection.pf", "Fixture")
 // Item { id: "commented.check" }
 let sample = "Item { id: \\"example.check\\" }";
 let raw = r#"Item { id: "raw.check" }"#;
@@ -158,6 +159,7 @@ edit("checkup id inside a raw string", "fixture.checkup: unknown id raw.check", 
 edit("real active probe id", None, "fixture.check", "fixture.probe")
 edit("probe verdict id", None, "fixture.check", "probe.dns")
 edit("Rust constructor checkup id", None, "fixture.check", "connection.lan")
+edit("Rust observed checkup id", None, "fixture.check", "protection.pf")
 edit("Swift checkup id", None, "fixture.check", "connection.neighbors")
 edit("several checkup ids", None, 'checkup = "fixture.check"', 'checkup = ["fixture.check", "fixture.probe"]')
 edit("unknown id in a list", "fixture.checkup: unknown id fixture.bundle",
