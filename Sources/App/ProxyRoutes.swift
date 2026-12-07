@@ -1,7 +1,7 @@
 import Foundation
 
-@_silgen_name("ac_hysteria_parse_uri")
-private func ac_hysteria_parse_uri(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_proxy_link_parse")
+private func ac_proxy_link_parse(_ bytes: UnsafePointer<CChar>, _ count: Int) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_string_free")
 private func proxy_routes_string_free(_ s: UnsafeMutablePointer<CChar>?)
 
@@ -288,7 +288,7 @@ extension AppSettings {
 /// `socks5://user:pass@1.2.3.4:1080`, `socks5h://…`, `http://host:8080`,
 /// `hysteria2://…` / `hy2://…`, `user:pass@host:port` or `host:port` (SOCKS5),
 /// `[::1]:1080`, and the Surge / Clash style `socks5, host, port[, user, pass]`.
-struct ProxyLink: Equatable {
+struct ProxyLink: Equatable, Decodable {
     var kind: ProxyRoute.Kind
     var host: String
     var port: Int
@@ -364,142 +364,19 @@ struct ProxyLink: Equatable {
     }
 
     static func parse(_ input: String) -> Parsed {
-        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return .problem("填一个代理地址，例如 socks5://1.2.3.4:1080 或 hy2://密码@主机:443") }
-        let lower = text.lowercased()
-        if lower.hasPrefix("hysteria2://") || lower.hasPrefix("hy2://")
-            || lower.hasPrefix("hysteria2+realm://") || lower.hasPrefix("hy2+realm://")
-            || lower.hasPrefix("hysteria2+realm+http://") || lower.hasPrefix("hy2+realm+http://") {
-            return parseHysteria(text)
+        struct Response: Decodable {
+            let link: ProxyLink?
+            let error: String?
         }
-        if text.contains(",") { return parseList(text) }
-        var kind = ProxyRoute.Kind.socks5
-        var assumed = true
-        if let range = text.range(of: "://") {
-            switch text[..<range.lowerBound].lowercased() {
-            case "socks5", "socks5h", "socks": kind = .socks5
-            case "http": kind = .http
-            case "https": return .problem("暂不支持 HTTPS（加密）代理，请用 http:// 或 socks5://")
-            case "socks4", "socks4a": return .problem("不支持 SOCKS4，请用 SOCKS5")
-            default: return .problem("认不出代理类型，支持 socks5://、http:// 和 hysteria2://（hy2://）")
-            }
-            assumed = false
-            text = String(text[range.upperBound...])
+        let raw = input.utf8CString.withUnsafeBufferPointer { bytes in
+            ac_proxy_link_parse(bytes.baseAddress!, bytes.count - 1)
         }
-        // A "#name" names it; a path or query after the address is not part of it.
-        var name: String?
-        if let hash = text.firstIndex(of: "#") {
-            name = String(text[text.index(after: hash)...]).removingPercentEncoding.flatMap { $0.isEmpty ? nil : $0 }
-            text = String(text[..<hash])
-        }
-        if let cut = text.firstIndex(where: { $0 == "/" || $0 == "?" }) { text = String(text[..<cut]) }
-        var username: String?
-        var password: String?
-        if let at = text.lastIndex(of: "@") {
-            let login = text[..<at]
-            text = String(text[text.index(after: at)...])
-            let parts = login.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-            username = parts.first.flatMap { String($0).removingPercentEncoding }
-            password = parts.count > 1 ? String(parts[1]).removingPercentEncoding : nil
-            if username?.isEmpty ?? true { return .problem("@ 前面的用户名是空的") }
-            if password?.isEmpty == true { password = nil }
-        }
-        let host: String
-        let portText: Substring
-        if text.hasPrefix("[") {
-            guard let close = text.firstIndex(of: "]") else { return .problem("IPv6 地址少了 ]") }
-            host = String(text[text.index(after: text.startIndex)..<close])
-            let rest = text[text.index(after: close)...]
-            guard rest.hasPrefix(":") else { return .problem("缺端口，例如 [::1]:1080") }
-            portText = rest.dropFirst()
-        } else {
-            guard let colon = text.lastIndex(of: ":") else { return .problem("缺端口，例如 1.2.3.4:1080") }
-            host = String(text[..<colon])
-            portText = text[text.index(after: colon)...]
-        }
-        return build(kind: kind, assumed: assumed, host: host, port: String(portText), username: username, password: password, name: name)
-    }
-
-    private static func parseHysteria(_ input: String) -> Parsed {
-        guard let raw = ac_hysteria_parse_uri(input) else { return .problem("无法解析 Hysteria2 链接") }
+        guard let raw else { return .problem("无法解析代理链接") }
         defer { proxy_routes_string_free(raw) }
-        struct WireURI: Decodable {
-            var host: String
-            var ports: String
-            var firstPort: Int
-            var auth: String?
-            var sni: String?
-            var pinSha256: String?
-            var obfs: String?
-            var obfsPassword: String?
-            var ech: String?
-            var upMbps: Int?
-            var downMbps: Int?
-            var hopSecs: Int?
-            var name: String?
-            var summary: String
+        guard let response = try? JSONDecoder().decode(Response.self, from: Data(String(cString: raw).utf8)) else {
+            return .problem("无法解析代理链接")
         }
-        struct Envelope: Decodable {
-            var ok: Bool
-            var uri: WireURI?
-            var error: String?
-        }
-        guard let out = try? JSONDecoder().decode(Envelope.self, from: Data(String(cString: raw).utf8)) else {
-            return .problem("无法解析 Hysteria2 链接")
-        }
-        guard out.ok, let u = out.uri else {
-            return .problem(out.error ?? "Hysteria2 链接格式不对")
-        }
-        return .link(ProxyLink(
-            kind: .hysteria2,
-            host: u.host,
-            port: u.firstPort,
-            username: nil,
-            password: u.auth,
-            name: u.name,
-            assumedKind: false,
-            ports: u.ports,
-            sni: u.sni,
-            pinSHA256: u.pinSha256,
-            obfs: u.obfs,
-            obfsPassword: u.obfsPassword,
-            ech: u.ech,
-            upMbps: u.upMbps,
-            downMbps: u.downMbps,
-            hopSeconds: u.hopSecs,
-            hysteriaSummary: u.summary
-        ))
-    }
-
-    /// `[name =] socks5|http, host, port[, user, pass][, key=value…]`.
-    private static func parseList(_ line: String) -> Parsed {
-        var text = line
-        var name: String?
-        if let equals = text.firstIndex(of: "="), !text[..<equals].contains(",") {
-            name = text[..<equals].trimmingCharacters(in: .whitespaces)
-            text = String(text[text.index(after: equals)...])
-        }
-        let fields = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.contains("=") }
-        guard fields.count >= 3 else { return .problem("逗号写法要有 类型, 地址, 端口") }
-        let kind: ProxyRoute.Kind
-        switch fields[0].lowercased() {
-        case "socks5", "socks5h", "socks": kind = .socks5
-        case "http": kind = .http
-        case "https", "socks5-tls": return .problem("暂不支持加密的代理，请用 http 或 socks5")
-        default: return .problem("认不出代理类型 \(fields[0])，支持 socks5 和 http")
-        }
-        let host = fields[1].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        return build(kind: kind, assumed: false, host: host, port: fields[2],
-                     username: fields.count > 3 && !fields[3].isEmpty ? fields[3] : nil,
-                     password: fields.count > 4 && !fields[4].isEmpty ? fields[4] : nil, name: name)
-    }
-
-    private static func build(kind: ProxyRoute.Kind, assumed: Bool, host: String, port: String,
-                              username: String?, password: String?, name: String?) -> Parsed {
-        guard ProxyRoute.validHost(host) else { return .problem("地址只能是 IP 或域名，例如 1.2.3.4 或 proxy.example.com") }
-        guard let number = Int(port), ProxyRoute.validPort(number) else { return .problem("端口是 1–65535 之间的数字") }
-        if (username?.utf8.count ?? 0) > 255 || (password?.utf8.count ?? 0) > 255 { return .problem("用户名和密码各最多 255 字节") }
-        return .link(ProxyLink(kind: kind, host: host, port: number, username: username, password: password,
-                                  name: name, assumedKind: assumed))
+        if let link = response.link { return .link(link) }
+        return .problem(response.error ?? "无法解析代理链接")
     }
 }

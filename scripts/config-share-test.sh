@@ -7,6 +7,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# Import uses both the TOML and proxy-link parsers in the Rust static library.
 (cd "$ROOT/core" && cargo build --release --quiet)
 sed 's/group\.com\.alwaysconnect\.app/com.example.alwaysconnect.sharetest/g' "$ROOT/Sources/Shared/Models.swift" > "$WORK/Models.swift"
 SHARED=()

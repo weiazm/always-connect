@@ -1,0 +1,861 @@
+use super::*;
+
+fn split_engine(name: &str) -> (Engine, PathBuf) {
+    split_engine_with_hooks(name, Hooks {
+        state: Box::new(|_, _| {}), terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true), physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+    })
+}
+fn split_engine_with_hooks(name: &str, hooks: Hooks) -> (Engine, PathBuf) {
+    let support = std::env::temp_dir().join(format!("ac-split-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&support);
+    std::fs::create_dir_all(&support).unwrap();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: support.clone(), boot: Some("test-boot".into()),
+        grace: Duration::from_secs(120), pfctl: None,
+    }));
+    let engine = Engine::new(Config { no_routes: true, test_active: true,
+        support_dir: support.to_string_lossy().into_owned(), boot_session: "test-boot".into(),
+        script_path: "/usr/bin/true".into(), ..Config::default() }, hooks, guard);
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.physical_gateway = Some("192.168.1.1".into());
+        c.forwarder = Some(Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 53,
+            Duration::from_millis(50), vec!["direct.example".into()],
+            Upstreams { tunnel: vec![], local: vec![], physical_if: None, tunnel_if: None }, None));
+    }
+    (engine, support)
+}
+#[test]
+fn a_direct_network_another_owner_holds_does_not_hold_the_proxies_back() {
+    let (engine,support)=split_engine("proxy-readiness");
+    // Every add is refused and the table shows another owner's route.
+    engine.shared.routes.test_commands(Box::new(|args| if args.contains(&"add") {1} else {0}),
+        crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n198.51.100/24 192.0.2.1 UGSc en0\n".into()});
+    {
+        let mut c=engine.shared.core.lock().unwrap();
+        c.config.allow_networks=vec!["198.51.100.0/24".into()];c.hook_fired=true;
+        engine.shared.route_networks_direct(&mut c);
+        assert!(c.network_routes_error.is_some());
+        assert!(c.proxy_routes_ready,"the physical path is ready although one direct network is not (§80)");
+        // The move to a new router is what the proxies do wait for.
+        c.routes_need_repoint=true;c.physical_gateway=None;
+        engine.shared.route_networks_direct(&mut c);
+        assert!(!c.proxy_routes_ready);
+    }
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn a_stop_request_after_the_engine_finished_is_answered_at_once() {
+    let stopped=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=stopped.clone();
+    let (engine,support)=split_engine_with_hooks("late-stop",Hooks {
+        state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),
+        local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None),stopped:Box::new(move ||{count.fetch_add(1,Ordering::SeqCst);}),
+    });
+    let barrier=|engine:&Engine|{let (done,rx)=mpsc::channel();engine.send(Event::Barrier(done));rx.recv_timeout(Duration::from_secs(5)).unwrap();};
+    engine.stop(false,true);barrier(&engine);
+    assert_eq!(stopped.load(Ordering::SeqCst),1);
+    assert!(engine.shared.core.lock().unwrap().finished);
+    // The replacement's own stop request, queued behind the first stop.
+    engine.stop(true,true);barrier(&engine);
+    assert_eq!(stopped.load(Ordering::SeqCst),2,"a late request must not wait for a notice that will never come");
+    drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+/// A routing table behind the fake route(8) and netstat (§81 tests).
+fn fake_kernel(engine: &Engine, rows: &[(&str, &str, &'static str)]) -> Arc<Mutex<std::collections::BTreeMap<String, (String, &'static str)>>> {
+    let kernel = Arc::new(Mutex::new(rows.iter().map(|(d, g, f)| (d.to_string(), (g.to_string(), *f))).collect::<std::collections::BTreeMap<_, _>>()));
+    let (run, read) = (kernel.clone(), kernel.clone());
+    engine.shared.routes.test_route_table(Box::new(move |args| {
+        let mut k = run.lock().unwrap();
+        match args {
+            ["-n", "change", "default", gw] => match k.get_mut("default") { Some(r) => { r.0 = gw.to_string(); 0 } None => 1 },
+            ["-n", "change", _, dst, gw] => match k.get_mut(*dst) { Some(r) => { r.0 = gw.to_string(); 0 } None => 1 },
+            ["-n", "delete", _, dst] => if k.remove(*dst).is_some() { 0 } else { 1 },
+            ["-n", "add", _, dst, gw] => if k.contains_key(*dst) { 1 } else { k.insert(dst.to_string(), (gw.to_string(), "UGHS")); 0 },
+            _ => 1,
+        }
+    }), Box::new(move || {
+        let mut text = "Destination Gateway Flags Netif Expire\n".to_string();
+        for (d, (g, f)) in read.lock().unwrap().iter() {
+            let netif = if g.starts_with("link#") { "utun4" } else { "en0" };
+            let shown = d.strip_suffix(".0.0.0/8").map(|a| format!("{a}/8")).unwrap_or_else(|| d.clone());
+            text.push_str(&format!("{shown} {g} {f} {netif}\n"));
+        }
+        crate::network_check::Output { ok: true, text }
+    }));
+    engine.shared.routes.test_attached_networks(vec![(0xC633_6400, 0xC633_64FF)]); // 198.51.100.0/24
+    kernel
+}
+
+#[test]
+fn routes_a_previous_network_left_in_front_of_the_gateway_and_dns_are_repaired() {
+    let (engine, support) = split_engine("path-check");
+    // The Mac woke on 198.51.100.0/24; the previous network's router was 192.0.2.1.
+    let kernel = fake_kernel(&engine, &[("default", "192.0.2.1", "UGScg"), ("203.0.113.10", "192.0.2.1", "UGHS"),
+        ("10.0.0.0/8", "192.0.2.1", "UGSc"), ("203.0.113.77", "192.0.2.1", "UGHS"), ("203.0.113.78", "198.51.100.1", "UGHS")]);
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.physical_gateway = Some("198.51.100.1".into());
+        c.config.login_gateways = vec!["203.0.113.10".into()];
+        c.local_dns = vec!["10.1.2.3".into()];
+        engine.shared.check_paths(&mut c, "换网", false);
+    }
+    {
+        let k = kernel.lock().unwrap();
+        assert_eq!(k["default"].0, "198.51.100.1", "a dead default moves to the live router");
+        assert_eq!(k["203.0.113.10"].0, "198.51.100.1", "the gateway's host route moves");
+        assert!(!k.contains_key("10.0.0.0/8"), "a dead network in front of DNS is removed");
+        assert_eq!(k["203.0.113.77"].0, "192.0.2.1", "a dead route nothing depends on is only reported");
+    }
+    // Escalation: the gateway does not answer over the physical interface.
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.path_probe = Some(7);
+        engine.shared.path_probed(&mut c, 6, false);
+        assert!(kernel.lock().unwrap().contains_key("203.0.113.77"), "a stale probe result is ignored");
+        engine.shared.path_probed(&mut c, 7, false);
+        assert!(!kernel.lock().unwrap().contains_key("203.0.113.77"), "an unreachable gateway sweeps every dead route");
+        assert_eq!(kernel.lock().unwrap()["203.0.113.78"].0, "198.51.100.1", "live routes stay");
+        kernel.lock().unwrap().insert("203.0.113.79".into(), ("192.0.2.1".into(), "UGHS"));
+        c.path_probe = Some(8);
+        engine.shared.path_probed(&mut c, 8, false);
+        assert!(kernel.lock().unwrap().contains_key("203.0.113.79"), "at most one sweep a minute");
+        c.path_probe = Some(9);
+        engine.shared.path_probed(&mut c, 9, true);
+        assert!(c.path_probe.is_none());
+    }
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn an_unchanged_state_is_handed_to_the_service_once() {
+    let notices=Arc::new(Mutex::new(Vec::<String>::new()));let output=notices.clone();
+    let (engine,support)=split_engine_with_hooks("report-dedupe",Hooks {
+        state:Box::new(move |_,detail|output.lock().unwrap().push(detail.into())),
+        terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),
+        system_roots:Box::new(||None),stopped:Box::new(||{}),
+    });
+    {
+        let c=engine.shared.core.lock().unwrap();
+        for _ in 0..50 {engine.shared.report(&c,"部分直连路由安装失败");}
+        engine.shared.report(&c,"tunnel up");engine.shared.report(&c,"部分直连路由安装失败");
+    }
+    assert_eq!(*notices.lock().unwrap(),vec!["部分直连路由安装失败","tunnel up","部分直连路由安装失败"]);
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn successful_split_recovery_replaces_a_stale_warning_without_repeated_pushes() {
+    let notices=Arc::new(Mutex::new(Vec::<String>::new()));let output=notices.clone();
+    let (engine,support)=split_engine_with_hooks("warning-recovery",Hooks {
+        state:Box::new(move |_,detail|output.lock().unwrap().push(detail.into())),
+        terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),
+        system_roots:Box::new(||None),stopped:Box::new(||{}),
+    });
+    let (message,quiet,preserved)={let mut c=engine.shared.core.lock().unwrap();
+        c.pf_error=Some("直连例外清理失败，网络保护状态未确认".into());
+        engine.shared.report(&c,c.pf_error.as_deref().unwrap());
+        assert!(engine.shared.sync_split_routes(&mut c));assert!(c.pf_error.is_none());
+        let message=notices.lock().unwrap().last().cloned().unwrap();
+        let before=notices.lock().unwrap().len();
+        for _ in 0..4 {assert!(engine.shared.sync_split_routes(&mut c));}
+        let quiet=notices.lock().unwrap().len()==before;
+        c.pf_error=Some("prior split error".into());c.network_routes_error=Some("直连网段仍待核验".into());
+        assert!(engine.shared.sync_split_routes(&mut c));
+        let preserved=notices.lock().unwrap().last().is_some_and(|detail|detail=="直连网段仍待核验");
+        (message,quiet,preserved)
+    };
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+    assert!(!message.contains("失败")&&!message.contains("未确认"),"a recovered structured error must not leave the old status detail visible");
+    assert!(quiet,"healthy synchronizations must not add state pushes or wakeups");
+    assert!(preserved,"successful host-route recovery cannot hide another pending network error");
+}
+fn dns_event(engine: &Engine, epoch: u64, name: &str, direct: bool) -> bool {
+    let (tx, rx) = mpsc::channel();
+    let ip = Ipv4Addr::new(203, 0, 113, 9);
+    engine.send(Event::DnsAnswer(dns_forwarder::Observation {
+        epoch, name: name.into(), entry: direct.then(|| name.into()),
+        addresses: vec![ip], direct: if direct { vec![ip] } else { vec![] },
+    }, tx));
+    rx.recv_timeout(Duration::from_secs(2)).unwrap()
+}
+#[test]
+fn queued_rule_removal_revokes_route_pf_and_rejects_late_reply() {
+    let (engine, support) = split_engine("remove");
+    let epoch = engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(dns_event(&engine, epoch, "direct.example", true));
+    assert_eq!(engine.shared.routes.addresses(), vec!["203.0.113.9"]);
+    assert_eq!(engine.shared.guard.direct_addresses(), vec!["203.0.113.9"]);
+    engine.update_direct_domains(vec![]);
+    assert!(!dns_event(&engine, epoch, "direct.example", true), "old query must stay invalid after removal");
+    assert!(engine.shared.routes.addresses().is_empty());
+    assert!(engine.shared.guard.direct_addresses().is_empty());
+    assert!(!std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9"));
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, epoch, "direct.example", true));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn socket_late_answers_cannot_restore_revoked_routes_or_cross_dns_sessions() {
+    use std::net::{TcpListener, TcpStream};
+
+    fn reply(query: &[u8], last: u8) -> Vec<u8> {
+        let mut answer = query.to_vec();
+        answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, last]);
+        answer
+    }
+    fn request(tcp: bool, query: &[u8], timeout: Duration) -> Option<Vec<u8>> {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15353);
+        if tcp {
+            let socket = crate::child_io::socket(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).ok()?;
+            socket.connect_timeout(&socket2::SockAddr::from(address), Duration::from_secs(1)).ok()?;
+            let mut peer: TcpStream = socket.into();
+            peer.set_read_timeout(Some(timeout)).ok()?;
+            peer.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
+            dns_forwarder::write_framed(&mut peer, query).ok()?;
+            dns_forwarder::read_framed(&mut peer)
+        } else {
+            let peer = crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).ok()?;
+            peer.set_read_timeout(Some(timeout)).ok()?;
+            peer.send_to(query, address).ok()?;
+            let mut bytes = [0; 512];
+            let n = peer.recv(&mut bytes).ok()?;
+            Some(bytes[..n].to_vec())
+        }
+    }
+    // The production engine listener uses this test-only high port. No
+    // real resolver, routing command or PF command is used by this test.
+    let reservation = crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15353)).unwrap();
+    let tcp_reservation = crate::child_io::creation(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 15353))).unwrap();
+    drop((reservation, tcp_reservation));
+    for client_tcp in [false, true] {
+        for upstream_tcp in [false, true] {
+            for change in ["rules", "upstreams", "listener"] {
+                // A random UDP port may already carry another test's TCP
+                // socket; pick again until both protocols bind.
+                let (udp, tcp) = (0..200).find_map(|_| {
+                    let udp = crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).ok()?;
+                    let address = udp.local_addr().ok()?;
+                    let tcp = crate::child_io::creation(|| TcpListener::bind(address)).ok()?;
+                    Some((udp, tcp))
+                }).expect("a loopback port free for both UDP and TCP");
+                udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let server = udp.local_addr().unwrap();
+                tcp.set_nonblocking(true).unwrap();
+                let (seen_tx, seen_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let upstream = std::thread::spawn(move || {
+                    for round in 0..3 {
+                        let mut bytes = [0; 512];
+                        let (n, from) = udp.recv_from(&mut bytes).unwrap();
+                        let mut query = bytes[..n].to_vec();
+                        let mut stream = if upstream_tcp {
+                            let mut truncated = query.clone();
+                            truncated[2..12].copy_from_slice(&[0x83, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+                            udp.send_to(&truncated, from).unwrap();
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            let mut peer = loop {
+                                match crate::child_io::accept(&tcp) {
+                                    Ok((peer, _)) => break peer,
+                                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                        assert!(Instant::now() < deadline, "TCP fallback did not arrive");
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    Err(error) => panic!("TCP fallback: {error}"),
+                                }
+                            };
+                            peer.set_nonblocking(false).unwrap();
+                            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            peer.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                            query = dns_forwarder::read_framed(&mut peer).unwrap();
+                            Some(peer)
+                        } else { None };
+                        if round == 1 {
+                            seen_tx.send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                        }
+                        let answer = reply(&query, [9, 19, 29][round]);
+                        if let Some(peer) = &mut stream {
+                            dns_forwarder::write_framed(peer, &answer).unwrap();
+                        } else {
+                            udp.send_to(&answer, from).unwrap();
+                        }
+                    }
+                });
+                let (engine, support) = split_engine(&format!("wire-{client_tcp}-{upstream_tcp}-{change}"));
+                let upstreams = || Upstreams {
+                    tunnel: vec![server.to_string()], local: vec![server.to_string()],
+                    physical_if: None,
+                    tunnel_if: Some(if cfg!(target_os = "macos") { "lo0" } else { "lo" }.into()),
+                };
+                {
+                    let mut c = engine.shared.core.lock().unwrap();
+                    c.config.direct_domains = Some(vec!["full:direct.example".into()]);
+                    c.config.test_dns_port = 15353;
+                    engine.shared.start_forwarder(&mut c);
+                    c.forwarder.as_ref().unwrap().set_upstreams(upstreams());
+                }
+                let query = crate::on_demand::dns_query("direct.example").unwrap();
+                assert_eq!(dns_forwarder::ipv4_answers(&request(client_tcp, &query, Duration::from_secs(3)).unwrap()),
+                    vec![Ipv4Addr::new(203, 0, 113, 9)]);
+                assert_eq!(engine.shared.routes.addresses(), vec!["203.0.113.9"]);
+                assert_eq!(engine.shared.guard.direct_addresses(), vec!["203.0.113.9"]);
+                let pending_query = query.clone();
+                let pending = std::thread::spawn(move || request(client_tcp, &pending_query, Duration::from_millis(400)));
+                seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                if change == "rules" {
+                    engine.update_direct_domains(vec![]);
+                    assert!(!dns_event(&engine, 0, "barrier.example", false));
+                } else {
+                    let c = engine.shared.core.lock().unwrap();
+                    let forwarder = c.forwarder.as_ref().unwrap();
+                    if change == "upstreams" { forwarder.set_upstreams(upstreams()); }
+                    else { forwarder.stop(); forwarder.start().unwrap(); }
+                }
+                release_tx.send(()).unwrap();
+                let late = pending.join().unwrap();
+                let stale_route = engine.shared.routes.addresses().contains(&"203.0.113.19".into());
+                let stale_permit = engine.shared.guard.direct_addresses().contains(&"203.0.113.19".into());
+                let journal = std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap();
+                let withdrawn = !engine.shared.routes.addresses().contains(&"203.0.113.9".into());
+                let fresh = request(client_tcp, &query, Duration::from_secs(3));
+                upstream.join().unwrap();
+                engine.stop(false, false);
+                assert!(!dns_event(&engine, 0, "barrier.example", false));
+                drop(engine);
+                std::fs::remove_dir_all(support).unwrap();
+                assert!(late.is_none(), "old DNS answer reached {client_tcp}/{upstream_tcp}/{change} client");
+                assert!(!stale_route && !stale_permit && !journal.contains("203.0.113.19"),
+                    "late answer recreated a route, PF permission or journal entry");
+                assert!(change != "rules" || withdrawn, "rule removal did not retire the original route");
+                let fresh = fresh.unwrap_or_else(|| panic!("no fresh DNS answer for {client_tcp}/{upstream_tcp}/{change}"));
+                assert_eq!(dns_forwarder::ipv4_answers(&fresh), vec![Ipv4Addr::new(203, 0, 113, 29)],
+                    "a fresh query must still work after the transition");
+            }
+        }
+    }
+}
+#[test]
+fn vpn_observation_revokes_shared_ip_before_ack_and_protection_rearm() {
+    let (engine, support) = split_engine("shared");
+    let epoch = engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(dns_event(&engine, epoch, "direct.example", true));
+    assert!(dns_event(&engine, epoch, "vpn.example", false));
+    assert!(engine.shared.routes.addresses().is_empty());
+    assert!(engine.shared.guard.direct_addresses().is_empty());
+    // Reconciliation after a guard release cannot resurrect stale IPs.
+    engine.shared.guard.release(Some(&engine.holder()), network_guard::reason::USER);
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        assert!(engine.shared.sync_split_routes(&mut c));
+        assert!(c.split_addresses.is_empty());
+    }
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, epoch, "direct.example", true));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+#[test]
+fn login_progress_distinguishes_http_reply_and_cstp_from_tunnel_readiness() {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sink = reports.clone();
+    let (engine, support) = split_engine_with_hooks("login-progress", Hooks {
+        state: Box::new(move |state, detail| sink.lock().unwrap().push((state, detail.to_owned()))),
+        terminal: Box::new(|_| {}), network_available: Box::new(|| true),
+        physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+    });
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.driver.start();
+        c.driver.on_authenticated();
+        c.driver.on_auth_outcome(AuthOutcome::NeedsApproval);
+        c.credential_sent_at = Some(Instant::now());
+        engine.shared.handle_line(&mut c, "Got HTTP response: HTTP/1.1 200 OK", true);
+        let auth = state_code(SessionStatus::Authenticating);
+        assert_eq!(*reports.lock().unwrap(), [(auth, "approval answered".to_owned())]);
+        let request = "> CONNECT /CSCOSSLC/tunnel HTTP/1.1";
+        let ok = "Got CONNECT response: HTTP/1.1 200 OK";
+        let complete = "CSTP connected. DPD 30, Keepalive 20";
+        for line in [request, "Got CONNECT response: HTTP/1.1 403 Forbidden", complete, request, ok] {
+            engine.shared.handle_line(&mut c, line, true);
+        }
+        assert_eq!(reports.lock().unwrap().len(), 1, "an incomplete negotiation cannot advance progress");
+        engine.shared.handle_line(&mut c, complete, true);
+        engine.shared.handle_line(&mut c, complete, true);
+        assert_eq!(*reports.lock().unwrap(), [(auth, "approval answered".to_owned()), (auth, TUNNEL_NEGOTIATED.to_owned())]);
+        assert!(!c.hook_fired);
+        assert_eq!(c.driver.state, SessionStatus::Authenticating);
+        c.stop_requested = true;
+        for line in [request, ok, complete] { engine.shared.handle_line(&mut c, line, true); }
+        assert_eq!(reports.lock().unwrap().len(), 2, "a stopping session cannot re-show the card");
+    }
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn script_tun_reconnect_requires_new_transport_before_reusing_the_device() {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sink = reports.clone();
+    let (engine, support) = split_engine_with_hooks("script-tun-reconnect", Hooks {
+        state: Box::new(move |state, detail| sink.lock().unwrap().push((state, detail.to_owned()))),
+        terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true),
+        physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
+        local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None),
+        stopped: Box::new(|| {}),
+    });
+    let iface = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+    let connected = state_code(SessionStatus::Connected);
+    let reconnecting = state_code(SessionStatus::Reconnecting);
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.script_tun = true;
+        c.child = Some(Child { pid: i32::MAX, generation: c.generation, alive: Arc::new(AtomicBool::new(true)) });
+        c.driver.start();
+        c.driver.on_authenticated();
+        engine.shared.handle_hook(&mut c, &format!("connect tun={iface} gateway=198.51.100.7 phys=en0 physgw=192.0.2.1"));
+        assert_eq!(reports.lock().unwrap().last().unwrap().0, connected);
+
+        engine.shared.handle_line(&mut c, "sleep 10s, remaining timeout 300s", true);
+        assert!(c.tunnel_retrying);
+        assert!(c.tunnel_if.is_none());
+        assert_eq!(reports.lock().unwrap().last().unwrap().0, reconnecting);
+        engine.shared.refresh_network(&mut c);
+        assert!(c.tunnel_if.is_none(), "physical network alone cannot recover the transport");
+
+        for line in [cstp_dns::CONNECT_REQUEST, "Got CONNECT response: HTTP/1.1 401 Unauthorized",
+                     "CSTP connected. DPD 30, Keepalive 20"] {
+            engine.shared.handle_line(&mut c, line, true);
+        }
+        assert!(c.tunnel_retrying);
+        assert!(c.tunnel_if.is_none());
+
+        for line in [cstp_dns::CONNECT_REQUEST, "Got CONNECT response: HTTP/1.1 200 OK", "X-CSTP-DNS: 192.0.2.9"] {
+            engine.shared.handle_line(&mut c, line, true);
+        }
+        assert!(c.tunnel_if.is_none(), "response headers alone cannot recover the transport");
+        engine.shared.handle_line(&mut c, "CSTP connected. DPD 30, Keepalive 20", true);
+        assert_eq!(c.tunnel_if.as_deref(), Some(iface));
+        assert_eq!(c.tunnel_dns, ["192.0.2.9"]);
+        assert!(!c.tunnel_retrying);
+        assert_eq!(reports.lock().unwrap().last().unwrap().0, connected);
+        c.stop_requested = true;
+        engine.shared.handle_line(&mut c, "sleep 10s, remaining timeout 300s", true);
+        assert!(!c.tunnel_retrying, "stopped children cannot start a reconnect");
+        c.child.take();
+    }
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn reconnect_uses_current_cstp_dns_even_if_the_script_reports_the_initial_servers() {
+    let (engine, support) = split_engine("cstp-dns");
+    let mut c = engine.shared.core.lock().unwrap();
+    let upstream = crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let iface = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+    c.forwarder = Some(Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), port,
+        Duration::from_millis(400), vec![],
+        Upstreams { tunnel: vec![], local: vec![], physical_if: None, tunnel_if: None }, None));
+    let dns = c.forwarder.as_ref().unwrap().inner().clone();
+    let receive = |c: &mut Core, dns: Option<&str>| {
+        for line in ["> CONNECT /CSCOSSLC/tunnel HTTP/1.1", "Got CONNECT response: HTTP/1.1 200 OK"] {
+            engine.shared.handle_line(c, line, true);
+        }
+        if let Some(server) = dns {
+            engine.shared.handle_line(c, &format!("X-CSTP-DNS: {server}"), true);
+        }
+        engine.shared.handle_line(c, "CSTP connected. DPD 30, Keepalive 20", true);
+    };
+    receive(&mut c, Some("192.0.2.11"));
+    engine.shared.handle_hook(&mut c, &format!("connect tun={iface} gateway=198.51.100.1 dns=192.0.2.11"));
+    engine.shared.handle_hook(&mut c, "attempt-reconnect");
+    receive(&mut c, Some("127.0.0.1"));
+    engine.shared.handle_hook(&mut c, &format!("reconnect tun={iface} dns=192.0.2.11"));
+    let refreshed = c.tunnel_dns.clone();
+    let server = std::thread::spawn(move || {
+        let mut bytes = [0; 512];
+        let (len, peer) = upstream.recv_from(&mut bytes).unwrap();
+        let mut answer = bytes[..len].to_vec();
+        answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 29]);
+        upstream.send_to(&answer, peer).unwrap();
+    });
+    let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04site\x07example\x00\x00\x01\x00\x01";
+    let answer = dns.resolve(query);
+    // In script-tun mode the still-running gate gets no second hook.
+    receive(&mut c, Some("192.0.2.33"));
+    let without_hook = c.tunnel_dns.clone();
+    engine.shared.handle_hook(&mut c, "attempt-reconnect");
+    receive(&mut c, None);
+    engine.shared.handle_hook(&mut c, &format!("reconnect tun={iface} dns=192.0.2.11"));
+    let withdrawn = c.tunnel_dns.clone();
+    let after_withdrawal = dns.resolve(query);
+    drop(c);
+    engine.stop(false, false);
+    let (done, stopped) = mpsc::channel();
+    engine.send(Event::Barrier(done));
+    stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+    assert_eq!(refreshed, ["127.0.0.1"], "old hook env replaced the newly negotiated upstream");
+    server.join().unwrap();
+    assert_eq!(dns_forwarder::ipv4_answers(&answer.expect("the new upstream answered")),
+               [Ipv4Addr::new(203, 0, 113, 29)]);
+    assert!(withdrawn.is_empty(), "an explicitly withdrawn upstream was reinstated");
+    assert!(after_withdrawal.is_none());
+    assert_eq!(without_hook, ["192.0.2.33"]);
+}
+
+#[test]
+fn reconnect_and_network_change_invalidate_vpn_dns_interface() {
+    let (engine, support) = split_engine("reconnect");
+    let mut c = engine.shared.core.lock().unwrap();
+    c.last_pf = Some(("utun5".into(), vec!["198.51.100.1".into()]));
+    c.tunnel_if = Some("utun5".into());
+    engine.shared.update_forwarder(&c);
+    let epoch = c.forwarder.as_ref().unwrap().epoch();
+    engine.shared.handle_hook(&mut c, "attempt-reconnect");
+    assert_eq!(c.tunnel_if, None);
+    assert!(!c.forwarder.as_ref().unwrap().is_current(epoch));
+    engine.shared.handle_hook(&mut c, "reconnect");
+    assert_eq!(c.tunnel_if.as_deref(), Some("utun5"));
+    engine.shared.handle_hook(&mut c, "reconnect tun=utun6 dns=10.2.2.2");
+    assert_eq!(c.tunnel_if.as_deref(), Some("utun6"));
+    assert_eq!(c.tunnel_dns, vec!["10.2.2.2"]);
+    let epoch = c.forwarder.as_ref().unwrap().epoch();
+    engine.shared.follow_network(&mut c, "192.168.2.1", "en5", false);
+    assert_eq!(c.tunnel_if, None, "new physical path cannot silently reuse an unconfirmed VPN interface");
+    assert!(!c.forwarder.as_ref().unwrap().is_current(epoch));
+    drop(c);
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, epoch, "direct.example", true));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn unchanged_interface_and_gateway_still_refresh_changed_dns_and_invalidate_old_answers() {
+    let facts = Arc::new(Mutex::new(Some(("192.168.1.1".into(), "en0".into()))));
+    let dns = Arc::new(Mutex::new(vec!["192.168.1.2".into(), "192.168.1.3".into()]));
+    let f = facts.clone(); let d = dns.clone();
+    let (engine, support) = split_engine_with_hooks("dns-only", Hooks {
+        state: Box::new(|_, _| {}), terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true), physical_network: Box::new(move |_| f.lock().unwrap().clone()),
+        local_dns: Box::new(move |_| d.lock().unwrap().clone()),
+        system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+    });
+    let epoch = {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.physical_if = "en0".into(); c.watching = true;
+        c.local_dns = vec!["192.168.1.1".into()]; c.tunnel_if = Some("utun5".into());
+        engine.shared.update_forwarder(&c); c.forwarder.as_ref().unwrap().epoch()
+    };
+    engine.network_changed();
+    assert!(!dns_event(&engine, epoch, "direct.example", true));
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        assert_eq!(c.local_dns, *dns.lock().unwrap());
+        assert_eq!(c.tunnel_if.as_deref(), Some("utun5"), "DNS-only updates do not falsely disconnect the VPN");
+        let epoch = c.forwarder.as_ref().unwrap().epoch();
+        engine.shared.refresh_network(&mut c);
+        assert!(c.forwarder.as_ref().unwrap().is_current(epoch), "same facts do not churn configuration");
+        *facts.lock().unwrap() = None; // sleep/offline: no physical service
+        engine.shared.refresh_network(&mut c);
+        assert!(c.local_dns.is_empty() && c.tunnel_if.is_none() && c.physical_gateway.is_none());
+        assert!(!c.forwarder.as_ref().unwrap().is_current(epoch));
+    }
+    engine.stop(false, false); assert!(!dns_event(&engine, epoch, "direct.example", true));
+    drop(engine); std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn sinkhole_and_local_dns_answers_cannot_install_routes_or_poison_other_names() {
+    let (engine,support)=split_engine("special-addresses");
+    engine.shared.routes.test_commands(Box::new(|_|panic!("special answer must not mutate routes")),crate::network_check::Output::default());
+    let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    for ip in ["0.0.0.0","127.0.0.1","127.0.0.2","169.254.1.2","224.0.0.1","255.255.255.255"] {
+        let (tx,rx)=mpsc::channel();let ip=ip.parse().unwrap();
+        engine.send(Event::DnsAnswer(dns_forwarder::Observation { epoch,name:"direct.example".into(),entry:Some("direct.example".into()),addresses:vec![ip],direct:vec![ip] },tx));
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(engine.shared.routes.addresses().is_empty()); assert!(engine.shared.guard.direct_addresses().is_empty());
+        assert!(dns_event(&engine,epoch,"vpn.example",false));
+    }
+    engine.stop(false,false); assert!(!dns_event(&engine,0,"old.example",true));
+    drop(engine); std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn static_network_add_and_delete_failures_are_retried_without_changing_intent() {
+    let (engine,support)=split_engine("network-retries");
+    let fail=Arc::new(AtomicBool::new(true));let f=fail.clone();
+    let adds=Arc::new(std::sync::atomic::AtomicUsize::new(0));let counted=adds.clone();
+    engine.shared.routes.test_commands(Box::new(move |args|{if args.contains(&"add"){counted.fetch_add(1,Ordering::SeqCst);} if f.load(Ordering::SeqCst){1}else{0}}),
+        crate::network_check::Output {ok:true,text:"Destination Gateway Flags Netif Expire\n".into()});
+    {
+        let mut c=engine.shared.core.lock().unwrap();c.config.allow_networks=vec!["198.51.100.0/24".into()];
+        engine.shared.route_networks_direct(&mut c);assert!(c.routed_networks.is_empty());assert!(c.network_routes_error.is_some());
+        // A failed network waits like a failed host address: further
+        // routing events within the backoff issue no command (§80).
+        for _ in 0..5 {engine.shared.route_networks_direct(&mut c);}
+        assert_eq!(adds.load(Ordering::SeqCst),1);
+        for retry in c.network_retries.values_mut(){retry.until=Instant::now()-Duration::from_secs(1);}
+        fail.store(false,Ordering::SeqCst);engine.shared.route_networks_direct(&mut c);
+        assert!(c.routed_networks.contains("198.51.100.0/24"));assert!(c.network_routes_error.is_none());
+        let f=fail.clone();
+        engine.shared.routes.test_commands(Box::new(move |_|if f.load(Ordering::SeqCst){1}else{0}),crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n198.51.100/24 192.168.1.1 UGSc en0\n".into()});
+        c.config.allow_networks.clear();fail.store(true,Ordering::SeqCst);engine.shared.route_networks_direct(&mut c);
+        assert!(c.routed_networks.contains("198.51.100.0/24"));assert!(c.network_routes_error.is_some());
+        fail.store(false,Ordering::SeqCst);engine.shared.route_networks_direct(&mut c);
+        assert!(c.routed_networks.is_empty());assert!(c.network_routes_error.is_none());
+    }
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn gateway_repoint_failure_remains_pending_until_the_same_network_refresh_retries() {
+    let (engine,support)=split_engine("repoint-retry");
+    let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(dns_event(&engine,epoch,"direct.example",true));
+    let fail=Arc::new(AtomicBool::new(true));let failure=fail.clone();
+    let changed = Arc::new(AtomicBool::new(false));
+    let written = changed.clone();
+    let visible = changed.clone();
+    engine.shared.routes.test_route_table(Box::new(move |args| {
+        if args.contains(&"change") {
+            if failure.load(Ordering::SeqCst) { return 1; }
+            written.store(true, Ordering::SeqCst);
+        }
+        0
+    }), Box::new(move || {
+        let gateway = if visible.load(Ordering::SeqCst) { "192.168.2.1" } else { "192.168.1.1" };
+        crate::network_check::Output { ok: true, text: format!("Destination Gateway Flags Netif Expire\n203.0.113.9 {gateway} UGHS en0\n") }
+    }));
+    {
+        let mut c=engine.shared.core.lock().unwrap();c.config.physical_if="en0".into();c.physical_gateway=Some("192.168.2.1".into());c.routes_need_repoint=true;
+        assert!(!engine.shared.sync_split_routes(&mut c));assert!(c.routes_need_repoint);assert!(c.network_routes_error.is_some());
+        fail.store(false,Ordering::SeqCst);
+        assert!(engine.shared.sync_split_routes(&mut c));assert!(!c.routes_need_repoint);
+        engine.shared.route_networks_direct(&mut c);assert!(c.network_routes_error.is_none());
+        assert!(std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9 192.168.2.1"));
+    }
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn watcher_withdraws_drifted_host_permission_and_reinstalls_only_after_conflict_clears() {
+    let (engine, support) = split_engine("route-drift");
+    let epoch = engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(dns_event(&engine, epoch, "direct.example", true));
+    let ip = "203.0.113.9";
+    let current = "192.168.1.1";
+    let foreign = "192.0.2.77";
+    let observed = Arc::new(Mutex::new(Some(foreign.to_owned())));
+    let read = observed.clone();
+    let write = observed.clone();
+    engine.shared.routes.test_route_table(Box::new(move |args| {
+        assert!(args.contains(&"add"), "a replaced route must never be changed or deleted");
+        let mut installed = write.lock().unwrap();
+        if installed.is_some() { return 1; }
+        *installed = Some(current.into());
+        0
+    }), Box::new(move || {
+        let mut text = "Destination Gateway Flags Netif Expire\n".to_string();
+        if let Some(via) = &*read.lock().unwrap() { text += &format!("{ip} {via} UGHS en0\n"); }
+        crate::network_check::Output { ok: true, text }
+    }));
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.hook_fired = true;
+        c.tunnel_if = Some("lo0".into());
+        c.config.physical_if = "en0".into();
+        c.last_route_audit = Instant::now() - Duration::from_secs(61);
+        engine.shared.audit_direct_routes(&mut c, current, "en0");
+        assert_eq!(observed.lock().unwrap().as_deref(), Some(foreign));
+        assert!(engine.shared.routes.addresses().is_empty());
+        assert!(!c.split_addresses.contains(ip));
+        assert!(!engine.shared.guard.direct_contains(ip));
+        assert!(c.split_needs_sync);
+    }
+    assert!(engine.check_expected().0.routes.contains(&ip.to_string()), "pending conflict stays visible in diagnostics");
+    {
+        *observed.lock().unwrap() = None;
+        let mut c = engine.shared.core.lock().unwrap();
+        c.reset_direct_retries();
+        assert!(engine.shared.sync_split_routes(&mut c));
+        assert_eq!(observed.lock().unwrap().as_deref(), Some(current));
+        assert!(engine.shared.guard.direct_contains(ip));
+        // The fixture now models a native disappearance; teardown has no
+        // permission to delete a successor and needs no real OS command.
+        *observed.lock().unwrap() = None;
+    }
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn connect_rechecks_routes_after_unknown_gateway_or_interface_only_change() {
+    let (engine,support)=split_engine("hook-path-recheck");
+    let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(dns_event(&engine,epoch,"direct.example",true));
+    {
+        let mut c=engine.shared.core.lock().unwrap();c.physical_gateway=None;
+        engine.shared.handle_hook(&mut c,"connect tun=lo0 gateway=198.51.100.1 phys=en0 physgw=192.168.2.1");
+        assert!(!c.routes_need_repoint);
+        assert!(std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9 192.168.2.1"));
+        // Same gateway, different physical interface: the journal must
+        // be checked again, not skipped because the address is unchanged.
+        let path=support.join(crate::route_owner::LEDGER);std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
+        engine.shared.handle_hook(&mut c,"connect tun=lo0 gateway=198.51.100.1 phys=en5 physgw=192.168.2.1");
+        assert!(c.routes_need_repoint);assert!(c.network_routes_error.is_some());
+        std::fs::remove_dir(&path).unwrap();
+    }
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn optional_route_failure_keeps_initial_and_reenabled_base_protection() {
+    use std::os::unix::fs::PermissionsExt;
+    let support=std::env::temp_dir().join(format!("ac-base-protection-{}",std::process::id()));
+    let _=std::fs::remove_dir_all(&support);std::fs::create_dir_all(&support).unwrap();
+    let tool=support.join("pfctl-stub");
+    std::fs::write(&tool,"#!/bin/sh\nif [ \"$1\" = -E ]; then echo 'Token : 123' >&2; fi\ncase \"$*\" in *delete*|*replace*|*flush*) [ ! -f \"$0.fail\" ] || exit 1;; esac\ncat >/dev/null\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
+    let guard=Arc::new(Guard::new(network_guard::Settings {support_dir:support.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())}));
+    guard.owner_attached();
+    let engine=Engine::new(Config {no_routes:true,test_active:true,support_dir:support.to_string_lossy().into(),boot_session:"B1".into(),script_path:"/usr/bin/true".into(),drop_protection:true,..Config::default()},Hooks {
+        state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None),stopped:Box::new(||{}),
+    },guard);
+    {
+        let mut c=engine.shared.core.lock().unwrap();c.physical_gateway=Some("192.168.1.1".into());
+        c.forwarder=Some(Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST,0),53,Duration::from_millis(50),vec!["direct.example".into()],Upstreams {tunnel:vec![],local:vec![],physical_if:None,tunnel_if:None},None));
+    }
+    engine.shared.routes.test_commands(Box::new(|_|1),crate::network_check::Output::default());
+    let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(!dns_event(&engine,epoch,"direct.example",true));
+    {
+        let mut c=engine.shared.core.lock().unwrap();
+        engine.shared.handle_hook(&mut c,"connect tun=lo0 gateway=198.51.100.1 phys=en0 physgw=192.168.1.1");
+        assert!(engine.shared.guard.is_holding(),"optional failure must not skip base PF");
+        assert!(c.last_pf.is_some());
+        assert!(engine.shared.guard.direct_addresses().is_empty(),"failed optional installs must grant no dynamic address");
+        assert!(c.route_error.as_deref().unwrap().contains("直连路由安装失败"));
+        assert!(c.pf_error.is_none(),"a route failure is not a firewall failure (§80)");
+        engine.shared.update_drop_protection(&mut c,false);assert!(!engine.shared.guard.is_holding());
+        engine.shared.update_drop_protection(&mut c,true);assert!(engine.shared.guard.is_holding());
+        c.split_policy=crate::split_policy::SplitPolicy::default();
+        engine.shared.load_pf(&mut c,Some("lo0".into()),vec!["198.51.100.1".into()],false);
+        assert!(engine.shared.guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
+        assert!(engine.shared.guard.add_direct(&["203.0.113.9".into()]));
+        let failure=tool.with_extension("fail");std::fs::write(&failure,"").unwrap();
+        assert!(!engine.shared.sync_split_routes(&mut c));
+        assert!(engine.shared.guard.is_holding());
+        assert!(!engine.shared.guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>"),"table revocation failure must disable dynamic bypasses");
+        std::fs::remove_file(failure).unwrap();
+        assert!(engine.shared.sync_split_routes(&mut c));assert!(c.pf_error.is_none());
+        // Table replacement failure while enabling exceptions also keeps
+        // the already-loaded conservative base set in force.
+        let failure=tool.with_extension("fail");std::fs::write(&failure,"").unwrap();
+        let (_,inputs)=engine.shared.guard.held().unwrap();
+        assert!(engine.shared.guard.apply(&engine.holder(),false,&inputs).is_some());
+        assert!(!engine.shared.guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
+        std::fs::remove_file(failure).unwrap();
+    }
+    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn withdrawn_route_already_removed_by_system_does_not_poison_other_dns_answers() {
+    let (engine,support)=split_engine("absent-route");
+    engine.shared.routes.test_commands(Box::new(|args| if args.contains(&"delete") {1}else{0}),
+        crate::network_check::Output { ok:true,text:"Destination Gateway Flags Netif Expire\ndefault 192.168.1.1 UGSc en0\n".into() });
+    let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(dns_event(&engine,epoch,"direct.example",true));
+    engine.update_direct_domains(vec![]); assert!(!dns_event(&engine,epoch,"direct.example",true));
+    let current=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    assert!(engine.shared.routes.addresses().is_empty());
+    assert!(dns_event(&engine,current,"vpn.example",false));
+    assert!(dns_event(&engine,current,"another.example",false));
+    engine.stop(false,false); assert!(!dns_event(&engine,0,"old.example",true));
+    drop(engine); std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn live_tunnel_binding_recovers_after_short_outage_without_another_hook() {
+    let facts = Arc::new(Mutex::new(Some(("192.168.1.1".into(), "en0".into()))));
+    let observed = facts.clone();
+    let (engine, support) = split_engine_with_hooks("live-binding", Hooks {
+        state: Box::new(|_,_| {}), terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true), physical_network: Box::new(move |_| observed.lock().unwrap().clone()),
+        local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+    });
+    let iface = if cfg!(target_os="macos") { "lo0" } else { "lo" };
+    let udp=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let server=udp.local_addr().unwrap().to_string();
+    let done=Arc::new(AtomicBool::new(false)); let stop=done.clone();
+    let packets=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=packets.clone();
+    let responder=std::thread::spawn(move || {
+        let mut bytes=[0;512];
+        while !stop.load(Ordering::SeqCst) { if let Ok((n,peer))=udp.recv_from(&mut bytes) {
+            count.fetch_add(1,Ordering::SeqCst); let mut reply=bytes[..n].to_vec();
+            reply[2]=0x81;reply[3]=0x80;reply[7]=1;
+            reply.extend([0xc0,12,0,1,0,1,0,0,0,60,0,4,198,51,100,1]);let _=udp.send_to(&reply,peer);
+        }}
+    });
+    let query=crate::on_demand::dns_query("vpn.example").unwrap();
+    let mut c = engine.shared.core.lock().unwrap();
+    c.tunnel_dns=vec![server];
+    c.config.physical_if = "en0".into(); c.generation = 7; c.hook_fired = true;
+    c.child = Some(Child { pid: i32::MAX, generation: 7, alive: Arc::new(AtomicBool::new(true)) });
+    c.tunnel_if = Some(iface.into()); engine.shared.remember_tunnel(&mut c); engine.shared.update_forwarder(&c);
+    *facts.lock().unwrap() = None; engine.shared.refresh_network(&mut c); assert!(c.tunnel_if.is_none());
+    *facts.lock().unwrap() = Some(("192.168.1.1".into(), "en0".into()));
+    engine.shared.refresh_network(&mut c);
+    assert_eq!(c.forwarder.as_ref().unwrap().bound_tunnel_interface().as_deref(), Some(iface));
+    assert!(c.forwarder.as_ref().unwrap().inner().resolve(&query).is_some());
+    let before=packets.load(Ordering::SeqCst);
+    let epoch=c.forwarder.as_ref().unwrap().epoch();
+    let index=c.tunnel_lease.as_ref().unwrap().index;
+    c.tunnel_lease.as_mut().unwrap().index=index+10000;
+    engine.shared.refresh_network(&mut c);
+    assert!(c.tunnel_if.is_none());
+    assert!(!c.forwarder.as_ref().unwrap().is_current(epoch));
+    assert!(c.forwarder.as_ref().unwrap().bound_tunnel_interface().is_none());
+    assert!(c.forwarder.as_ref().unwrap().inner().resolve(&query).is_none());
+    assert_eq!(packets.load(Ordering::SeqCst),before);
+    c.tunnel_lease.as_mut().unwrap().index=index;
+    engine.shared.refresh_network(&mut c);
+    assert_eq!(c.forwarder.as_ref().unwrap().bound_tunnel_interface().as_deref(),Some(iface));
+    c.tunnel_if = None; c.tunnel_retrying = true; engine.shared.refresh_network(&mut c);
+    assert!(c.tunnel_if.is_none(), "an internal reconnect still needs its own confirmation");
+    c.tunnel_retrying = false; c.generation = 8; engine.shared.refresh_network(&mut c);
+    assert!(c.tunnel_if.is_none(), "old ownership cannot confirm a new child generation");
+    c.child = None; drop(c); engine.stop(false,false); assert!(!dns_event(&engine,0,"old.example",true));
+    done.store(true,Ordering::SeqCst);responder.join().unwrap();
+    drop(engine); std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn startup_cleanup_reports_pending_when_script_exits_unsuccessfully() {
+    let dir=std::env::temp_dir().join(format!("ac-pending-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(route_state_path(&dir),"AC_BOOT=B1\n").unwrap();
+    assert_eq!(crate::route_owner::restore_at_start(&dir,None,true),"pending");
+    assert!(route_state_path(&dir).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+mod session_and_policy_tests;

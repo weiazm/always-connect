@@ -1,5 +1,6 @@
 //! Multiple physical-network flaps through the real queue and child readers.
 use super::*;
+use std::sync::mpsc::Receiver;
 use std::os::unix::fs::PermissionsExt;
 
 struct Fixture {
