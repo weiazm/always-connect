@@ -790,7 +790,8 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
 def wait_for_guest_case(guest, case_id, done, *, ready=None):
     approved = False
     next_approval = 0.0
-    needs_vault = case_id in HYSTERIA_VAULT_CASES or case_id in ("PRX-07", "OBS-06")
+    needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
+                   or case_id in ("PRX-07", "OBS-06"))
 
     def completed():
         nonlocal approved, next_approval

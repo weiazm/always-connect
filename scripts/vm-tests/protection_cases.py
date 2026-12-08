@@ -17,6 +17,9 @@ from lifecycle_cases import (
 # This program is passed directly to the guest's system Ruby through its existing
 # administrator connection. It never executes code from the guest output share.
 # Only the vmtest child opens output paths. The root process reads fixed markers.
+OWN_VAULT_CASES = frozenset(("DROP-11", "OWN-01", "OWN-03", "OFF-01"))
+
+
 _OBSERVER = r'''
 require 'etc'
 require 'ipaddr'
@@ -397,7 +400,7 @@ def _run(guest, output, case_id):
             _require(_file_absent(guest, f"{SUPPORT}/login-gateway-cache.json"),
                      "The synthetic guest has a trusted gateway cache")
             phase = "fixture account setup"
-            if case_id in ("DROP-11", "OWN-01", "OWN-03", "OFF-01"):
+            if case_id in OWN_VAULT_CASES:
                 account_key = "vm-fixture@account"
                 # The App checks the vault's non-secret name index before
                 # it attempts to read the credential payload.
@@ -432,6 +435,8 @@ def _run(guest, output, case_id):
 
                 host.await_condition(18, "The guest root observer did not start", ready)
                 _launch(guest, output, case_id)
+                if case_id in OWN_VAULT_CASES:
+                    host.wait_for_guest_case(guest, case_id, output / "exit-code")
                 panel = {}
                 if case_id == "DROP-09":
                     snapshot = json.loads(_await_file(output, "panel-ready", 115).read_text())
