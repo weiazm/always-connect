@@ -5,10 +5,12 @@ from contextlib import ExitStack
 import json
 import subprocess
 import sys
+import time
 
 from lifecycle_cases import (
-    GuestCaseFailure, SUPPORT, _await_file, _fallback_clean, _file_absent, _guest_result, _host,
-    _launch, _open_panel, _require, _seed_hold_account,
+    FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SUPPORT, _await_file, _fallback_clean,
+    _fallback_events, _file_absent, _guest_result, _guest_time, _host, _https, _launch, _open_panel,
+    _require, _seed_hold_account, _wait_fallback_clean,
 )
 
 
@@ -22,6 +24,7 @@ require 'json'
 require 'open3'
 require 'socket'
 require 'tempfile'
+require 'time'
 
 PF = '/sbin/pfctl'
 ANCHOR = 'com.apple/300.AlwaysConnect'
@@ -30,6 +33,8 @@ DEADLINE = '/Library/Application Support/AlwaysConnect/network-fallback/pending/
 TCPDUMP = '/usr/sbin/tcpdump'
 IPCONFIG = '/usr/sbin/ipconfig'
 TARGET = '192.0.2.29'
+NEW_DNS = '192.0.2.53'
+OPENCONNECT = '/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect'
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -60,6 +65,7 @@ def guard!(account, minimum)
     lease = JSON.parse(record.read(513))
     raise 'No live fallback for this guest action' unless lease.fetch('uid') == account.uid &&
       lease.fetch('boot') == boot && lease.fetch('deadline') > Time.now.to_i + minimum
+    lease.fetch('deadline')
   end
 end
 
@@ -79,7 +85,40 @@ end
 
 def anchor
   rules = read_command(PF, '-a', ANCHOR, '-sr').lines.map(&:strip).reject(&:empty?)
-  { rules: rules.size, block_rules: rules.count { |line| line.start_with?('block ') } }
+  { rules: rules.size, block_rules: rules.count { |line| line.start_with?('block ') },
+    fixture_network_allowed: rules.any? { |line| line.start_with?('pass ') &&
+      line.match?(/\b203\.0\.113(?:\.0)?\/24\b/) } }
+end
+
+def anchor_snapshot
+  rules = read_command(PF, '-a', ANCHOR, '-sr')
+  tables = read_command(PF, '-a', ANCHOR, '-s', 'Tables').split
+  entries = tables.sort.map do |table|
+    raise 'Unexpected PF table name' unless table.match?(/\A[\w.-]+\z/)
+    [table, read_command(PF, '-a', ANCHOR, '-t', table, '-T', 'show').lines.map(&:strip).sort]
+  end
+  require 'digest'
+  { block_rules: rules.lines.count { |line| line.start_with?('block ') },
+    digest: Digest::SHA256.hexdigest(JSON.generate([rules, entries])) }
+end
+
+def own_children
+  read_command('/bin/ps', '-axo', 'pid=,ppid=,comm=').lines.map do |line|
+    pid, parent, executable = line.strip.split(/\s+/, 3)
+    [Integer(pid, 10), Integer(parent, 10)] if executable == OPENCONNECT
+  end.compact
+end
+
+def kill_openconnect(account)
+  guard!(account, 10)
+  processes = own_children
+  pid, parent = processes.first
+  raise 'Expected exactly one live child of the guest background service' unless processes.size == 1 && parent == helper_pid
+  read_command('/bin/kill', '-9', pid.to_s)
+  killed_at = now
+  wait_for(2, 'The killed OpenConnect was not reaped') do
+    { signal: 9, pid: pid, killed_at: killed_at } unless own_children.any? { |child, _| child == pid }
+  end
 end
 
 def helper_pid
@@ -146,11 +185,14 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
   allowed = ['arp', dhcp, lan, gateway, link, mdns, dhcp6].map { |rule| "(#{rule})" }.join(' or ')
   ping = "icmp and dst host #{route.fetch(:gateway)} and icmp[0] = 8"
   { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: packet_count(pcap, "not (#{allowed})"),
+    new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
     kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
 end
 
-def capture_packets(directory, account, route, fixed_window)
-  guard!(account, 48)
+def capture_packets(directory, account, route, case_id)
+  fixed_window = %w[DROP-02 DROP-05].include?(case_id)
+  limit = case_id == 'DROP-06' ? 65 : 40
+  guard!(account, limit + 8)
   outgoing = "ether src #{route.fetch(:mac)} and (ip or ip6 or arp)"
   # -U only flushes the output file. Deliver packets as they arrive for
   # the short capture that stops immediately after the final control ping.
@@ -167,7 +209,7 @@ def capture_packets(directory, account, route, fixed_window)
       begin_at = now
       answer(directory, 'capture-start', account, { capture_started: true, gateway: route.fetch(:gateway) })
       until fixed_window ? now - begin_at >= 30 : File.file?(File.join(directory, 'capture-stop.request'))
-        raise 'The capture exceeded its time or packet bound' if now - begin_at >= 40 || !reader.alive? || !packets.alive?
+        raise 'The capture exceeded its time or packet bound' if now - begin_at >= limit || !reader.alive? || !packets.alive?
         raise 'The test stopped before capture finished' if File.file?(File.join(directory, 'observer-stop'))
         sleep 0.05
       end
@@ -198,8 +240,44 @@ def capture_packets(directory, account, route, fixed_window)
   end
 end
 
+def fallback_link_down(account, directory)
+  ready = File.join(directory, 'fallback-abandoned')
+  wait_for(14, 'The guarded 60-second run did not leave a registration') { File.file?(ready) }
+  deadline = guard!(account, 35)
+  raise 'Expected the 60-second fallback registration' unless (deadline - Time.now.to_f).between?(40, 61)
+  route = network
+  interface = route.fetch(:interface)
+  up = -> { read_command('/sbin/ifconfig', '-l', '-u').split.grep(/\Aen[0-9]+\z/) }
+  raise 'Expected only the verified guest NAT interface to be up' unless up.call == [interface]
+  wait_for(61, 'The fallback deadline did not approach') { Time.now.to_f >= deadline - 10 }
+  raise 'The guest fallback registration changed' unless guard!(account, 8) == deadline
+  started_at = now
+  seconds_to_expiry = deadline - Time.now.to_f
+  raise 'The link fault missed the fallback deadline window' unless seconds_to_expiry.between?(9, 10)
+  begin
+    read_command('/sbin/ifconfig', interface, 'down')
+    raise 'The guest interface stayed up' unless up.call.empty?
+    wait_for(41, 'The 40-second link fault did not elapse') { now >= started_at + 40 }
+    raise 'The guest link returned before the fault was released' unless up.call.empty?
+  ensure
+    read_command('/sbin/ifconfig', interface, 'up')
+    read_command(IPCONFIG, 'set', interface, 'DHCP')
+  end
+  wait_for(24, 'The guest interface did not regain its route and address') do
+    address, _, ip_status = Open3.capture3(IPCONFIG, 'getifaddr', interface)
+    current, _, route_status = Open3.capture3('/sbin/route', '-n', 'get', 'default')
+    ip_status.success? && IPAddr.new(route.fetch(:lan)).include?(address.strip) && up.call == [interface] &&
+      route_status.success? && current.match?(/^\s*interface:\s*#{interface}\s*$/)
+  end
+  { fallback_deadline: deadline, seconds_to_expiry: seconds_to_expiry.round(3), link_down_seconds: 40,
+    address_restored: true }
+end
+
 case_id = ARGV.fetch(0)
-raise 'Expected a registered protection case' unless %w[DROP-01 DROP-02 DROP-03 DROP-05 DROP-08 DROP-09 DROP-16 LAN-01].include?(case_id)
+raise 'Expected a registered protection case' unless %w[
+  DROP-01 DROP-02 DROP-03 DROP-05 DROP-06 DROP-07 DROP-08 DROP-09 DROP-10 DROP-11 DROP-16
+  DIAG-06 LAN-01 OWN-01 OWN-03 OFF-01 FB-06
+].include?(case_id)
 account = Etc.getpwnam('vmtest')
 raise 'Expected the dedicated guest sudo identity' unless Process.euid.zero? && account.uid.positive? &&
   ENV['SUDO_USER'] == account.name && ENV['SUDO_UID'] == account.uid.to_s &&
@@ -216,6 +294,13 @@ worker = nil
 route = nil
 Signal.trap('HUP', 'IGNORE')
 answer(directory, 'observer', account, { ready: true })
+if case_id == 'FB-06'
+  begin
+    answer(directory, 'fallback-link', account, fallback_link_down(account, directory))
+  rescue StandardError => error
+    answer(directory, 'fallback-link', account, { error: error.message })
+  end
+end
 wait_for(280, 'The guest observer exceeded its deadline') do
   break if File.file?(File.join(directory, 'observer-stop'))
 
@@ -239,11 +324,24 @@ wait_for(280, 'The guest observer exceeded its deadline') do
       when 'restart-helper'
         raise 'Unexpected restart request' unless case_id == 'DROP-09'
         answer(directory, name, account, restart_helper(account))
+      when /\Aanchor-[0-9]\z/
+        raise 'Unexpected anchor snapshot request' unless case_id == 'DIAG-06'
+        guard!(account, 5)
+        answer(directory, name, account, anchor_snapshot)
+      when 'own-clean'
+        raise 'Unexpected own connection inspection' unless %w[OWN-01 OWN-03].include?(case_id)
+        guard!(account, 5)
+        routes = '/Library/Application Support/AlwaysConnect/direct-routes'
+        answer(directory, name, account, { openconnect_processes: own_children.size,
+                                           direct_routes_absent: !(File.exist?(routes) || File.symlink?(routes)) })
+      when /\Akill-openconnect-[1-3]\z/
+        raise 'Unexpected OpenConnect kill request' unless case_id == 'OWN-03'
+        answer(directory, name, account, kill_openconnect(account))
       when 'capture-start'
-        raise 'Unexpected capture request' unless %w[DROP-02 DROP-05 DROP-16].include?(case_id) && worker.nil?
+        raise 'Unexpected capture request' unless %w[DROP-02 DROP-05 DROP-06 DROP-07 DROP-16].include?(case_id) && worker.nil?
         route = network
         worker = Thread.new do
-          capture_packets(directory, account, route, case_id != 'DROP-16')
+          capture_packets(directory, account, route, case_id)
         rescue StandardError => error
           answer(directory, File.file?(File.join(directory, 'capture-start.reply')) ? 'capture-result' : 'capture-start',
                  account, { error: error.message })
@@ -290,7 +388,16 @@ def _run(guest, output, case_id):
             _require(_file_absent(guest, f"{SUPPORT}/login-gateway-cache.json"),
                      "The synthetic guest has a trusted gateway cache")
             phase = "fixture account setup"
-            _seed_hold_account(guest)
+            if case_id != "FB-06":
+                _seed_hold_account(guest)
+            if case_id in ("DROP-06", "DROP-07", "OFF-01") and _file_absent(
+                    guest, "/private/var/root/alwaysconnect-vm-tests/faults.rb"):
+                phase = "private fault worker setup"
+                host.provision_fault_worker(guest)
+            if case_id == "FB-06":
+                phase = "fallback HTTPS baseline"
+                _https(guest)
+                since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             observed = {"setup_stage": phase, "error_type": type(error).__name__}
             if isinstance(error, subprocess.CalledProcessError):
@@ -317,9 +424,11 @@ def _run(guest, output, case_id):
                                                    lambda: _panel_caption(read_panel(), snapshot["holding"]))
                     panel = {"panel_caption": caption}
                     (output / "panel-verified").touch()
-                observed = _guest_result(output, 270 if case_id == "DROP-08" else 160)
-                if case_id == "DROP-05":
+                observed = _guest_result(output, 270 if case_id == "DROP-08" else 180)
+                if case_id in ("DROP-05", "DROP-06", "OFF-01", "FB-06"):
                     guest.connect()
+                if case_id == "FB-06":
+                    observed.update(_fb_06_verdict(guest, output, since, observed))
                 host.await_condition(5, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))
                 return {**observed, **panel}
             finally:
@@ -352,6 +461,14 @@ def case_drop_05(guest, output):
     return _run(guest, output, "DROP-05")
 
 
+def case_drop_06(guest, output):
+    return _run(guest, output, "DROP-06")
+
+
+def case_drop_07(guest, output):
+    return _run(guest, output, "DROP-07")
+
+
 def case_drop_08(guest, output):
     return _run(guest, output, "DROP-08")
 
@@ -360,9 +477,68 @@ def case_drop_09(guest, output):
     return _run(guest, output, "DROP-09")
 
 
+def case_drop_10(guest, output):
+    return _run(guest, output, "DROP-10")
+
+
+def case_drop_11(guest, output):
+    return _run(guest, output, "DROP-11")
+
+
 def case_drop_16(guest, output):
     return _run(guest, output, "DROP-16")
 
 
 def case_lan_01(guest, output):
     return _run(guest, output, "LAN-01")
+
+
+def case_diag_06(guest, output):
+    return _run(guest, output, "DIAG-06")
+
+
+def case_own_01(guest, output):
+    return _run(guest, output, "OWN-01")
+
+
+def case_own_03(guest, output):
+    return _run(guest, output, "OWN-03")
+
+
+def case_off_01(guest, output):
+    return _run(guest, output, "OFF-01")
+
+
+def case_egr_14(guest, output):
+    host = _host()
+    with host.test_dns(guest):
+        host.trust_fixture_certificate(guest)
+        if _file_absent(guest, "/private/var/root/alwaysconnect-vm-tests/faults.rb"):
+            host.provision_fault_worker(guest)
+        _launch(guest, output, "EGR-14")
+        try:
+            observed = _guest_result(output, 180)
+        finally:
+            guest.connect()
+        host.await_condition(5, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))
+        return observed
+
+
+def _fb_06_verdict(guest, output, since, observed):
+    clean = _wait_fallback_clean(guest, output, "after link restoration", 24, **observed)
+    http = _https(guest)
+    # Check the full interval again after the queue has settled.
+    observed_until = time.monotonic() + 10
+    failure = "network reset did not verify connectivity"
+    while True:
+        events = _fallback_events(guest, since)
+        _require(events in ([FALLBACK_RESETTING, FALLBACK_VERIFIED], [FALLBACK_RESETTING, failure]),
+                 f"Expected exactly one offline reset and its outcome, got {events}")
+        if time.monotonic() >= observed_until:
+            break
+        time.sleep(1)
+    return {**clean, "https_status": http, "fallback_events": events, "recovery_runs": 1}
+
+
+def case_fb_06(guest, output):
+    return _run(guest, output, "FB-06")
