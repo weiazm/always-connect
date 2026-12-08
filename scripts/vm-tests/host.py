@@ -871,17 +871,13 @@ end
 
 %w[direct holding].each do |phase|
   wait_for(directory, "#{phase}.request", 180)
-  Open3.popen3({'LC_ALL' => 'C'}, '/usr/sbin/tcpdump', '--immediate-mode', '-nnql',
-               '-s', '96', '-i', 'en0', "ip and dst host #{address} and tcp dst port 443") do |input, output, errors, capture|
+  Open3.popen3({'LC_ALL' => 'C'}, '/usr/sbin/tcpdump', '--immediate-mode', '-nn',
+               '-s', '96', '-i', 'en0', '-w', File::NULL, "ip and dst host #{address} and tcp dst port 443") do |input, _, errors, capture|
     input.close
-    packets = Thread.new { output.each_line.count }
     begin
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 6
-      while (remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)).positive? &&
-            IO.select([errors], nil, nil, remaining) && (line = errors.gets)
-        break if line.start_with?('tcpdump: listening on en0,')
-      end
-      abort 'Packet capture did not listen on en0' unless line.to_s.start_with?('tcpdump: listening on en0,')
+      line = IO.select([errors], nil, nil, 6) && errors.gets
+      abort "Packet capture did not listen on en0 (#{line.to_s.scrub.strip})" unless
+        line.to_s.start_with?('tcpdump: listening on en0,')
       report(directory, account, "#{phase}.ready", {})
       wait_for(directory, "#{phase}.stop", 20)
     ensure
@@ -892,9 +888,10 @@ end
       end
     end
     stats = errors.read
+    packets = stats[/^([0-9]+) packets? captured$/, 1]
     drops = stats.scan(/^([0-9]+) packets? dropped by /).flatten
-    abort 'Packet capture did not return complete statistics' unless capture.value.success? && !drops.empty?
-    report(directory, account, "#{phase}.json", { packets: packets.value, drops: drops.sum(&:to_i) })
+    abort 'Packet capture did not return complete statistics' unless capture.value.success? && packets && !drops.empty?
+    report(directory, account, "#{phase}.json", { packets: packets.to_i, drops: drops.sum(&:to_i) })
   end
 end
 """
