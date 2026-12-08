@@ -786,12 +786,17 @@ def stage_cstp_identities(directory, address):
             "-config", options, "-keyout", "ca.key", "-out", "ca.pem")
     for index, (name, usage) in enumerate((("server", "serverAuth"), ("client", "clientAuth")), 1):
         extra = f"subjectAltName=IP:{address}\n" if name == "server" else ""
+        usage_flags = "digitalSignature,keyEncipherment" if name == "server" else "digitalSignature"
         options.write_text(
-            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
+            f"basicConstraints=CA:FALSE\nkeyUsage={usage_flags}\n"
             f"extendedKeyUsage={usage}\nauthorityKeyIdentifier=keyid:always\n{extra}"
         )
-        openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", f"/CN=CSTP fixture {name}",
-                "-keyout", f"{name}.key", "-out", f"{name}.csr")
+        if name == "client":
+            openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "client.key")
+            openssl("req", "-new", "-key", "client.key", "-subj", "/CN=CSTP fixture client", "-out", "client.csr")
+        else:
+            openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=CSTP fixture server",
+                    "-keyout", "server.key", "-out", "server.csr")
         openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
                 "-set_serial", str(index), "-days", "1", "-extfile", options, "-out", f"{name}.pem")
     openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
@@ -928,6 +933,27 @@ def cstp_packet_observer(guest, local, remote, address):
 
 
 @contextmanager
+def cstp_guest_identity(guest, p12):
+    security = ("/usr/bin/security",)
+    original = shlex.split(guest.graphical_call(*security, "list-keychains", "-d", "user").stdout)
+    password = "cstp-fixture"
+    keychain = f"/Users/vmtest/Library/Keychains/cstp-{uuid.uuid4().hex[:10]}.keychain-db"
+    guest.graphical_call(*security, "create-keychain", "-p", password, keychain)
+    with ExitStack() as cleanup:
+        cleanup.callback(guest.graphical_call, *security, "delete-keychain", keychain)
+        cleanup.callback(guest.graphical_call, *security, "list-keychains", "-d", "user", "-s", *original)
+        guest.graphical_call(*security, "unlock-keychain", "-p", password, keychain)
+        guest.graphical_call(*security, "import", p12, "-k", keychain, "-f", "pkcs12",
+                             "-P", password, "-T", batch.APP_EXECUTABLE)
+        # TLS may ask a system signer to use the private key. Set the
+        # partitions on the one-key disposable fixture keychain only.
+        guest.graphical_call(*security, "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
+                             "-t", "private", "-s", "-k", password, keychain)
+        guest.graphical_call(*security, "list-keychains", "-d", "user", "-s", keychain, *original)
+        yield
+
+
+@contextmanager
 def own_tunnel_fixture(guest, output, case_id):
     route = guest.call("/sbin/route", "-n", "get", "-inet", "default", capture_output=True, timeout=8).stdout
     interface = re.search(r"^\s*interface:\s+en0\s*$", route, re.M)
@@ -958,14 +984,7 @@ def own_tunnel_fixture(guest, output, case_id):
         baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir))
         stage_cstp_identities(local, address)
         trust_fixture_certificate(guest, f"{remote}/ca.pem")
-        der = subprocess.run(("/usr/bin/openssl", "x509", "-in", local / "client.pem", "-outform", "DER"),
-                             check=True, capture_output=True, timeout=8).stdout
-        fingerprint = hashlib.sha256(der).hexdigest()
-        # Only this newly minted mock identity is available to the guest
-        # TLS signer without an interactive Keychain approval.
-        guest.graphical_call(*security, "import", f"{remote}/client.p12", "-k", keychain, "-f", "pkcs12",
-                             "-P", "cstp-fixture", "-x", "-A")
-        cleanup.callback(guest.graphical_call, *security, "delete-identity", "-Z", fingerprint, keychain)
+        cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
         guest.graphical_call(*security, "add-generic-password", "-a", "vault", "-s", service,

@@ -100,7 +100,8 @@ rescue GuestCommandFailed => error
   status = cli_json('status')
   events = %w[tls-handshake-failed login-username-form login-password-form login-complete connected connect-rejected]
   counts = events.to_h { |name| [name, own_tun_events(directory, name).size] }
-  failures = own_tun_events(directory, 'tls-handshake-failed').map { |event| event.fetch('reason') }.tally
+  failures = own_tun_events(directory, 'tls-handshake-failed')
+             .group_by { |event| event.fetch('reason') }.transform_values(&:size)
   raise VMFaults::Error.new('fail', safe_error(error.message),
                             { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
                               waiting: status['waiting'], gateway_events: counts, gateway_tls_failures: failures })
