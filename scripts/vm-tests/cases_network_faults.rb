@@ -59,8 +59,9 @@ def case_fb_06(_scratch)
   lifecycle_mark(id, 'fallback-abandoned')
   link = protection_message(id, 'fallback-link', seconds: 125)
   check(link.fetch('address_restored'), 'The guest did not recover its original network')
-  check(online?, 'Public HTTPS did not return after the guest link was restored')
-  link.merge('https_reachable' => true)
+  # The host checks the fallback's own TLS target and log after the lease
+  # settles. These checks still run if the recovery stops the menu bar App.
+  link
 end
 
 def case_egr_14(scratch)

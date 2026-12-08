@@ -9,7 +9,7 @@ import time
 
 from lifecycle_cases import (
     APP_EXEC, FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SUPPORT, _await_file,
-    _fallback_clean, _fallback_events, _file_absent, _guest_result, _guest_time, _host, _https,
+    _fallback_clean, _fallback_events, _file_absent, _guest_result, _guest_time, _host,
     _launch, _open_panel, _require, _seed_hold_account, _wait_fallback_clean,
 )
 
@@ -398,9 +398,12 @@ def _run(guest, output, case_id):
                      "The synthetic guest has a trusted gateway cache")
             phase = "fixture account setup"
             if case_id in ("DROP-11", "OWN-01", "OWN-03", "OFF-01"):
+                account_key = "vm-fixture@account"
+                # The App checks the vault's non-secret name index before
+                # it attempts to read the credential payload.
                 guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
-                                     "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
-                                     "-T", APP_EXEC)
+                                     "-a", "vault", "-w", json.dumps({account_key: "synthetic-vm-password"}),
+                                     "-G", json.dumps([account_key]), "-T", APP_EXEC)
             elif case_id != "FB-06":
                 _seed_hold_account(guest)
             if case_id in ("DROP-06", "DROP-07", "OFF-01") and _file_absent(
@@ -409,7 +412,7 @@ def _run(guest, output, case_id):
                 host.provision_fault_worker(guest)
             if case_id == "FB-06":
                 phase = "fallback HTTPS baseline"
-                _https(guest)
+                host.probe_guest_https(guest, host.FALLBACK_PROBE_HOST, use_system_dns=True)
                 since = _guest_time(guest, "+%Y-%m-%d %H:%M:%S")
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             observed = {"setup_stage": phase, "error_type": type(error).__name__}
@@ -541,7 +544,6 @@ def case_egr_14(guest, output):
 
 def _fb_06_verdict(guest, output, since, observed):
     clean = _wait_fallback_clean(guest, output, "after link restoration", 24, **observed)
-    http = _https(guest)
     # Check the full interval again after the queue has settled.
     observed_until = time.monotonic() + 10
     failure = "network reset did not verify connectivity"
@@ -552,7 +554,10 @@ def _fb_06_verdict(guest, output, since, observed):
         if time.monotonic() >= observed_until:
             break
         time.sleep(1)
-    return {**clean, "https_status": http, "fallback_events": events, "recovery_runs": 1}
+    host = _host()
+    host.batch.write_report(output / "fallback-observation.json", {**observed, **clean, "fallback_events": events})
+    host.probe_guest_https(guest, host.FALLBACK_PROBE_HOST, use_system_dns=True)
+    return {**clean, "https_reachable": True, "fallback_events": events, "recovery_runs": 1}
 
 
 def case_fb_06(guest, output):
