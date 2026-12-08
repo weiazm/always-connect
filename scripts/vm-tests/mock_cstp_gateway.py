@@ -163,6 +163,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(400)
             return
         if self.path == "/":
+            self.server.record("login-username-form")
             self.xml(login_form("username"), f"webvpncontext={self.server.user_context}")
             return
         if self.path != "/auth":
@@ -176,8 +177,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # OpenConnect can reopen TLS between the form requests.
         context = self.cookie("webvpncontext")
         if context == self.server.user_context and form.findtext(".//username"):
+            self.server.record("login-password-form")
             self.xml(login_form("password"), f"webvpncontext={self.server.context_cookie}")
         elif context == self.server.context_cookie and form.findtext(".//password"):
+            self.server.record("login-complete")
             self.xml(LOGIN_COMPLETE, f"webvpn={self.server.cookie}", f"webvpncontext={self.server.context_cookie}")
         else:
             self.send_error(401)
@@ -257,9 +260,14 @@ class Gateway(http.server.ThreadingHTTPServer):
 
     def process_request_thread(self, raw, address):
         # Keep slow TLS clients off the listener thread, and bound the handshake.
+        raw.settimeout(5)
         try:
-            raw.settimeout(5)
-            with self.tls.wrap_socket(raw, server_side=True) as stream:
+            try:
+                stream = self.tls.wrap_socket(raw, server_side=True)
+            except OSError:
+                self.record("tls-handshake-failed")
+                return
+            with stream:
                 self.finish_request(stream, address)
         except OSError:
             pass

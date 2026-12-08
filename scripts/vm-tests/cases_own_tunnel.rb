@@ -1,5 +1,6 @@
 # The ordinary signed App connects to the staged fixture through CertificateRelay.
 require 'securerandom'
+require 'socket'
 
 OWN_TUN_NAME = 'corp-tunnel.example'.freeze
 OWN_TUN_ADDRESS = '198.18.200.2'.freeze
@@ -33,6 +34,10 @@ def own_tun_gateway(directory)
                         '--require-client-cert', File.join(directory, 'ca.pem'), '--control-dir', directory,
                         out: File::NULL, err: File::NULL)
   wait_until(8, 'The client-certificate gateway did not start') { File.file?(ready) }
+  Socket.tcp(options.fetch('address'), options.fetch('port'), connect_timeout: 3, &:close)
+  wait_until(5, 'The NAT TCP relay did not reach the guest gateway') do
+    !own_tun_events(directory, 'tls-handshake-failed').empty?
+  end
   yield "https://#{options.fetch('address')}:#{options.fetch('port')}", options
 ensure
   if child
@@ -91,6 +96,13 @@ def own_tun_connected(directory, connects: 1)
   _, _, ping = Open3.capture3('/sbin/ping', '-n', '-c', '1', '-W', '1500', OWN_TUN_ANSWER)
   check(ping.success?, 'The tunnel did not carry an ICMP round trip')
   tunnel
+rescue GuestCommandFailed => error
+  status = cli_json('status')
+  events = %w[tls-handshake-failed login-username-form login-password-form login-complete connected connect-rejected]
+  counts = events.to_h { |name| [name, own_tun_events(directory, name).size] }
+  raise VMFaults::Error.new('fail', safe_error(error.message),
+                            { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
+                              waiting: status['waiting'], gateway_events: counts })
 end
 
 def own_tun_dns(directory, options)

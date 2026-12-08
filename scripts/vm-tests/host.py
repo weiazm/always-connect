@@ -294,13 +294,13 @@ class Guest:
             time.sleep(0.4)
             return True
 
-    def approve_fixture_vault(self):
+    def approve_fixture_vault(self, name="com.alwaysconnect.app"):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
             text = " ".join(row["text"] for row in rows).casefold()
-            if not all(label in text for label in ("alwaysconnect wants to access", "com.alwaysconnect.app",
+            if not all(label in text for label in ("alwaysconnect wants to access", name,
                                                     "in your keychain", "login")):
                 return False
             button = next((row for row in rows if row["text"].strip() == "Always Allow"), None)
@@ -876,8 +876,10 @@ end
     input.close
     packets = Thread.new { output.each_line.count }
     begin
-      abort 'Packet capture did not listen on en0' unless IO.select([errors], nil, nil, 6) &&
-        errors.gets.to_s.start_with?('tcpdump: listening on en0,')
+      first_line = IO.select([errors], nil, nil, 6) && errors.gets
+      unless first_line.to_s.start_with?('tcpdump: listening on en0,')
+        abort "Packet capture did not listen on en0 (#{first_line.to_s.scrub.strip})"
+      end
       report(directory, account, "#{phase}.ready", {})
       wait_for(directory, "#{phase}.stop", 20)
     ensure
@@ -907,9 +909,12 @@ def cstp_packet_observer(guest, local, remote, address):
             (local / "observer-stop").touch()
             try:
                 observer.result(timeout=10)
-            except subprocess.CalledProcessError:
+            except subprocess.CalledProcessError as error:
                 # A cancelled case can stop the observer before either
                 # window begins. Missing receipts also fail the guest case.
+                detail = error.stderr.splitlines()
+                if detail and detail[-1] != "Packet observer stopped":
+                    print(f"CSTP packet observer exit {error.returncode}: {detail[-1][:160]}", flush=True)
                 if (local / "holding.json").is_file():
                     raise
 
@@ -1038,6 +1043,9 @@ def wait_for_guest_case(guest, case_id, done, *, ready=None):
         if needs_vault and not approved and time.monotonic() >= next_approval:
             approved = guest.approve_fixture_vault()
             next_approval = time.monotonic() + 2
+        if case_id in OWN_TUN_CASES:
+            guest.approve_fixture_vault("cstp fixture client")
+            guest.approve_local_network_prompt()
         return False
 
     timeout = 65 if ready is not None else 540
@@ -2060,7 +2068,9 @@ def run_case(guest, output, case_id, dns_control=None):
         path = case_dir / "host-observed.json"
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": evidence_paths(path.name)}
-    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") else None
+    network_permission = (prepare_idle_checkup(guest)
+                          if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") or case_id in OWN_TUN_CASES
+                          else None)
     if case_id in ("OBS-02", "OBS-06"):
         try:
             lifecycle_cases._seed_hold_account(guest)
