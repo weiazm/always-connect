@@ -807,9 +807,18 @@ def cstp_nat_relay(guest, router):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve:
         reserve.bind((router, 0))
         port = reserve.getsockname()[1]
+    # CertificateRelay uses the advertised port on the guest loopback.
+    # Have the mock gateway listen on a different guest loopback port.
+    remote = guest.call(
+        "/usr/bin/ruby", "-rsocket", "-e",
+        "loop do; port = TCPServer.open('127.0.0.1', 0) { |s| s.local_address.ip_port }; "
+        "next if port.to_s == ARGV.fetch(0); puts port; break; end",
+        str(port), capture_output=True, timeout=8).stdout.strip()
+    if not remote.isdecimal() or not 1024 < int(remote) < 65536 or int(remote) == port:
+        raise RuntimeError("Expected a separate guest loopback port for the CSTP gateway")
     ssh = guest.ssh_args()
     args = (ssh[0], "-S", "none", "-o", "ControlMaster=no", *ssh[1:-2],
-            "-o", "ExitOnForwardFailure=yes", "-N", "-L", f"{router}:{port}:127.0.0.1:{port}", ssh[-2])
+            "-o", "ExitOnForwardFailure=yes", "-N", "-L", f"{router}:{port}:127.0.0.1:{remote}", ssh[-2])
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as forward:
         def ready():
@@ -823,7 +832,7 @@ def cstp_nat_relay(guest, router):
 
         try:
             await_condition(8, "The guest-only CSTP TCP relay did not listen", ready)
-            yield port
+            yield port, int(remote)
         finally:
             if forward.poll() is None:
                 forward.terminate()
@@ -966,8 +975,9 @@ def own_tunnel_fixture(guest, output, case_id):
         suite = "group.com.alwaysconnect.app"
         guest.graphical_call(*defaults, "write", suite, "username", "-string", "vm-cstp-fixture")
         cleanup.callback(guest.graphical_call, *defaults, "delete", suite, "username")
-        port = cleanup.enter_context(cstp_nat_relay(guest, address))
-        batch.write_report(local / "options.json", {"address": address, "port": port, "physical_dns": dns_dir,
+        port, gateway_port = cleanup.enter_context(cstp_nat_relay(guest, address))
+        batch.write_report(local / "options.json", {"address": address, "port": port, "gateway_port": gateway_port,
+                                                   "physical_dns": dns_dir,
                                                    "public_probe": baseline[GUEST_PROBE_HOST]})
         if case_id == "OWN-TUN-02":
             cleanup.enter_context(cstp_packet_observer(guest, local, remote, baseline[GUEST_PROBE_HOST]))

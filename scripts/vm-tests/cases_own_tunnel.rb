@@ -29,7 +29,7 @@ def own_tun_gateway(directory)
   ready = File.join(directory, 'ready.json')
   File.unlink(ready) if File.exist?(ready)
   child = Process.spawn(python, '-I', '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
-                        '--port', options.fetch('port').to_s,
+                        '--port', options.fetch('gateway_port').to_s,
                         '--cert', File.join(directory, 'server.pem'), '--key', File.join(directory, 'server.key'),
                         '--require-client-cert', File.join(directory, 'ca.pem'), '--control-dir', directory,
                         out: File::NULL, err: File::NULL)
@@ -191,7 +191,7 @@ def own_tun_exercise(id, scratch, proxy:)
       end
       check(observed[:baseline_probe_packets].positive?, 'Packet observer missed the direct HTTPS control')
     end
-    exercise = lambda do
+    exercise = lambda do |_ports = nil|
       cli('connect')
       begin
         tunnel = own_tun_connected(directory)
