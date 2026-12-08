@@ -135,6 +135,9 @@ final class OnDemandProtection {
     func isSessionCurrent(_ session: UInt64) -> Bool {
         machine.send(["kind": "session_current", "session": session])
     }
+    func claimOrphanedOwnSession() -> Bool {
+        machine.send(["kind": "claim_orphaned_own_session"])
+    }
     private func query(_ kind: String, _ ticket: Ticket) -> Bool {
         machine.send(["kind": kind, "session": ticket.session, "intent": ticket.intent])
     }
