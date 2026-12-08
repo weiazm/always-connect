@@ -1543,7 +1543,7 @@ def case_diag_11(guest, output):
 
 
 @contextmanager
-def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_boot=None):
+def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_boot=None, fixture_only=False):
     batch.require_guard_parent()
     if not (WORK / "current-candidate").read_text().strip().startswith(source_sha() + "-"):
         raise RuntimeError("Stage a signed candidate from the current HEAD first")
@@ -1580,6 +1580,10 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
             record_boot(name, time.monotonic() - boot_started)
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
+        if fixture_only:
+            phase = "guest network fixture"
+            yield guest, output, process
+            return
         phase = "guest graphical login"
         guest.login()
         phase = "signed app and background service"
@@ -1797,7 +1801,7 @@ def case_obs_05(guest, _directory):
             "other_uid_socket_denied": True}
 
 
-def run_case(guest, output, case_id, dns_control=None):
+def run_case(guest, output, case_id, dns_control=None, *, peer_dns=False):
     case_dir = output / case_id
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
@@ -1814,7 +1818,7 @@ def run_case(guest, output, case_id, dns_control=None):
                     if (case_dir / name).is_file()]
 
         try:
-            observed = host_case(guest, case_dir)
+            observed = host_case(guest, case_dir, peer_dns=True) if peer_dns else host_case(guest, case_dir)
         except RuntimeError as error:
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
             # A failed fallback test may leave a stopped App, altered settings,
@@ -1929,7 +1933,7 @@ def run_case(guest, output, case_id, dns_control=None):
     return evidence
 
 
-def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None):
+def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None, peer_dns=False):
     report = {"guest_macos": None, "cases": {
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
@@ -1983,7 +1987,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             for index, case_id in enumerate(selected):
                 started = batch.now()
                 try:
-                    evidence = run_case(guest, output, case_id, dns_control)
+                    evidence = run_case(guest, output, case_id, dns_control, peer_dns=peer_dns)
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                     evidence = {"status": "blocked", "notes": "Guest runner could not return reliable evidence"}
                 item = report["cases"][case_id]

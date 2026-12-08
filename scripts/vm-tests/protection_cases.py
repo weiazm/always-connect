@@ -2,10 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from ipaddress import IPv4Address
 import json
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 from lifecycle_cases import (
     APP_EXEC, FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SUPPORT, _await_file,
@@ -524,8 +526,26 @@ def _run(guest, output, case_id):
                         raise RuntimeError("The guest root observer did not exit cleanly") from error
 
 
-def case_drop_01(guest, output):
-    return _run(guest, output, "DROP-01")
+def case_drop_01(guest, output, *, peer_dns=False):
+    if not peer_dns:
+        return _run(guest, output, "DROP-01")
+
+    host = _host()
+    name = f"alwaysconnect-test-{uuid4().hex[:10]}"
+    with host._clone_lifecycle(host.BASE, name, fixture_only=True) as (peer, peer_output, _):
+        address = IPv4Address(peer.address)
+        _require(address.is_private and str(address) != guest.address, "Expected a distinct peer on the guest NAT network")
+        directory = peer_output / "dns-control"
+        directory.mkdir()
+        with host.launch_dns_peer(peer, host.DNS_JOB, str(address), {}, f"{host.OUTPUT}/{directory.name}"):
+            host.batch.write_report(output / "peer-dns.json", {"address": str(address)})
+            observed = _run(guest, output, "DROP-01")
+            events = [json.loads(line) for line in (directory / "dns-queries.jsonl").read_text().splitlines()]
+            queries = [event for event in events if event["name"] == "vm-local.example"]
+            _require(len(queries) == 2 and all(event["transport"] == "udp" and event["reply_bytes"] > 0
+                                               for event in queries),
+                     "The peer did not observe exactly the two unprotected UDP controls")
+            return {**observed, "peer_udp_controls": len(queries), "held_queries_at_peer": 0}
 
 
 def case_drop_02(guest, output):
