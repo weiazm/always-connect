@@ -54,6 +54,7 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
+CSTP_GATEWAY_NAME = "vm-cstp.example"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
@@ -682,7 +683,7 @@ def probe_guest_https(guest, name, *, use_system_dns=False):
 
 
 @contextmanager
-def test_dns(guest, *, product_probe=False, control_dir=None):
+def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
     hosts = [GUEST_PROBE_HOST]
     if product_probe:
@@ -696,6 +697,8 @@ def test_dns(guest, *, product_probe=False, control_dir=None):
     address = str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
     baseline = {name: probe_guest_https(guest, name) for name in hosts}
+    if cstp_gateway is not None:
+        baseline[CSTP_GATEWAY_NAME] = str(ipaddress.IPv4Address(cstp_gateway))
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
     service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
     if service is None:
@@ -785,7 +788,7 @@ def stage_cstp_identities(directory, address):
     openssl("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
             "-config", options, "-keyout", "ca.key", "-out", "ca.pem")
     for index, (name, usage) in enumerate((("server", "serverAuth"), ("client", "clientAuth")), 1):
-        extra = f"subjectAltName=IP:{address}\n" if name == "server" else ""
+        extra = f"subjectAltName=DNS:{CSTP_GATEWAY_NAME},IP:{address}\n" if name == "server" else ""
         usage_flags = "digitalSignature,keyEncipherment" if name == "server" else "digitalSignature"
         options.write_text(
             f"basicConstraints=CA:FALSE\nkeyUsage={usage_flags}\n"
@@ -801,6 +804,8 @@ def stage_cstp_identities(directory, address):
                 "-set_serial", str(index), "-days", "1", "-extfile", options, "-out", f"{name}.pem")
     openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
             "-out", "client.p12", "-passout", "pass:cstp-fixture")
+    with (directory / "server.pem").open("ab") as chain:
+        chain.write((directory / "ca.pem").read_bytes())
     for name in ("ca.key", "client.key", "client.csr", "server.csr", "cert.cnf"):
         (directory / name).unlink()
 
@@ -971,19 +976,18 @@ def own_tunnel_fixture(guest, output, case_id):
     security = ("/usr/bin/security",)
     with ExitStack() as cleanup:
         cleanup.callback(shutil.rmtree, local)
-        if guest.dns_fixture is None:
-            dns_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
-                                 capture_output=True, timeout=8).stdout.strip()
-            if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_dir):
-                raise RuntimeError("Expected a dedicated guest DNS fixture directory")
-            cleanup.callback(guest.call, "/usr/bin/find", dns_dir, "-depth", "-delete", timeout=8)
-        else:
-            _, dns_dir = guest.dns_fixture
-            if dns_dir is None:
-                raise RuntimeError("The existing physical DNS fixture must record queries")
-        baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir))
+        if guest.dns_fixture is not None:
+            raise RuntimeError("CSTP needs its own guest DNS fixture")
+        dns_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
+                             capture_output=True, timeout=8).stdout.strip()
+        if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_dir):
+            raise RuntimeError("Expected a dedicated guest DNS fixture directory")
+        cleanup.callback(guest.call, "/usr/bin/find", dns_dir, "-depth", "-delete", timeout=8)
+        baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir, cstp_gateway=address))
         stage_cstp_identities(local, address)
         trust_fixture_certificate(guest, f"{remote}/ca.pem")
+        guest.graphical_call(*security, "verify-cert", "-q", "-L", "-p", "ssl", "-n",
+                             CSTP_GATEWAY_NAME, "-c", f"{remote}/server.pem")
         cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
@@ -997,7 +1001,8 @@ def own_tunnel_fixture(guest, output, case_id):
         guest.graphical_call(*defaults, "write", suite, "username", "-string", "vm-cstp-fixture")
         cleanup.callback(guest.graphical_call, *defaults, "delete", suite, "username")
         port, gateway_port = cleanup.enter_context(cstp_nat_relay(guest, address))
-        batch.write_report(local / "options.json", {"address": address, "port": port, "gateway_port": gateway_port,
+        batch.write_report(local / "options.json", {"address": address, "hostname": CSTP_GATEWAY_NAME,
+                                                   "port": port, "gateway_port": gateway_port,
                                                    "physical_dns": dns_dir,
                                                    "public_probe": baseline[GUEST_PROBE_HOST]})
         if case_id == "OWN-TUN-02":

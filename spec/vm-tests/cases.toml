@@ -46,6 +46,7 @@ dns_switch = "DNS-17 的第二个来宾 DNS 端点和独立控制目录"
 graphical = "在来宾的图形登录会话中启动脚本"
 proxy_startup = "PRX-09 的来宾代理启动协调入口"
 guarded_run = "使用 guest.rb 已有的来宾 alwaysconnect run 包装"
+own_cstp = "独立自建隧道网关、证书和带查询记录的来宾物理 DNS"
 
 # entry 按 scripts/vm-tests 下的文件定位。mock 的完整命令顺序仍取 run。
 # HOST-* 由 batch.launch 记录。manual 的 timeout_sec = 0 表示无自动化超时。
@@ -170,7 +171,7 @@ method = "vm"
 group = "own-tunnel"
 isolation = "fresh-clone"
 cuts_network = true
-requires = ["dns", "dns_control", "product_probe", "guarded_run"]
+requires = ["own_cstp", "guarded_run"]
 entry = "ruby:cases_own_tunnel:case_own_tun_01"
 timeout_sec = 360
 harness = "batch"
@@ -195,7 +196,7 @@ method = "vm"
 group = "own-tunnel"
 isolation = "fresh-clone"
 cuts_network = true
-requires = ["dns", "dns_control", "product_probe", "guarded_run"]
+requires = ["own_cstp", "guarded_run"]
 entry = "ruby:cases_own_tunnel:case_own_tun_02"
 timeout_sec = 460
 harness = "batch"

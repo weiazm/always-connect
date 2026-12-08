@@ -585,7 +585,7 @@ def run_system_dns
   server = activate_fixture_socket(UDPSocket, 'TestDNS')
   directory = ARGV[2]
   baseline = JSON.parse(ARGV.fetch(1))
-  allowed = %w[www.apple.com example.org]
+  allowed = %w[www.apple.com example.org vm-cstp.example]
   abort 'Expected IPv4 HTTPS baselines' unless baseline.keys.all? { |host| allowed.include?(host) } &&
                                                 baseline.values.all? { |address| IPAddr.new(address).ipv4? }
   records = baseline.merge(HOST => ADDRESS, EGRESS_OTHER_HOST => ADDRESS, 'example.com' => '203.0.113.32', 'vm-hysteria.example' => '127.0.0.1')

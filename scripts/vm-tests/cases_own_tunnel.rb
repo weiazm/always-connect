@@ -38,7 +38,7 @@ def own_tun_gateway(directory)
   wait_until(5, 'The NAT TCP relay did not reach the guest gateway') do
     !own_tun_events(directory, 'tls-handshake-failed').empty?
   end
-  yield "https://#{options.fetch('address')}:#{options.fetch('port')}", options
+  yield "https://#{options.fetch('hostname')}:#{options.fetch('port')}", options
 ensure
   if child
     begin
