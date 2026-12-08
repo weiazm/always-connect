@@ -14,7 +14,7 @@
 [[feature]]
 id = "network-incidents"
 title = "网络现场留证"
-design = ["98", "98.1", "98.2", "98.3", "98.4"]
+design = ["98", "98.1", "98.2", "98.3", "98.4", "101.2"]
 settings = "none: 留证常开，没有开关（维护者 2026-12-07 确认）"
 panel = "none: 现场和摘要在诊断入口呈现"
 panel_status = "none: 面板不展示现场"
@@ -404,7 +404,7 @@ mac_proof = "L36"
 [[feature]]
 id = "traffic"
 title = "流量和连接详情"
-design = ["28.7", "45", "69.17", "100.1"]
+design = ["28.7", "45", "69.17", "100.1", "101.2"]
 settings = "流量页及通用页菜单栏网速偏好"
 panel = "网速卡，菜单栏网速可选"
 panel_status = "none: 网速卡直接读系统网卡计数，不经后台服务"
