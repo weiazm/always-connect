@@ -264,8 +264,9 @@ class Gateway(http.server.ThreadingHTTPServer):
         try:
             try:
                 stream = self.tls.wrap_socket(raw, server_side=True)
-            except OSError:
-                self.record("tls-handshake-failed")
+            except OSError as error:
+                reason = error.reason if isinstance(error, ssl.SSLError) else type(error).__name__
+                self.record("tls-handshake-failed", reason=reason)
                 return
             with stream:
                 self.finish_request(stream, address)

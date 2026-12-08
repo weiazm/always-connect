@@ -294,13 +294,13 @@ class Guest:
             time.sleep(0.4)
             return True
 
-    def approve_fixture_vault(self, name="com.alwaysconnect.app"):
+    def approve_fixture_vault(self):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
             text = " ".join(row["text"] for row in rows).casefold()
-            if not all(label in text for label in ("alwaysconnect wants to access", name,
+            if not all(label in text for label in ("alwaysconnect wants to access", "com.alwaysconnect.app",
                                                     "in your keychain", "login")):
                 return False
             button = next((row for row in rows if row["text"].strip() == "Always Allow"), None)
@@ -961,8 +961,10 @@ def own_tunnel_fixture(guest, output, case_id):
         der = subprocess.run(("/usr/bin/openssl", "x509", "-in", local / "client.pem", "-outform", "DER"),
                              check=True, capture_output=True, timeout=8).stdout
         fingerprint = hashlib.sha256(der).hexdigest()
+        # Only this newly minted mock identity is available to the guest
+        # TLS signer without an interactive Keychain approval.
         guest.graphical_call(*security, "import", f"{remote}/client.p12", "-k", keychain, "-f", "pkcs12",
-                             "-P", "cstp-fixture", "-T", batch.APP_EXECUTABLE)
+                             "-P", "cstp-fixture", "-x", "-A")
         cleanup.callback(guest.graphical_call, *security, "delete-identity", "-Z", fingerprint, keychain)
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
@@ -1053,7 +1055,6 @@ def wait_for_guest_case(guest, case_id, done, *, ready=None):
             approved = guest.approve_fixture_vault()
             next_approval = time.monotonic() + 2
         if case_id in OWN_TUN_CASES:
-            guest.approve_fixture_vault("cstp fixture client")
             guest.approve_local_network_prompt()
         return False
 
