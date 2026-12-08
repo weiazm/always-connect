@@ -152,7 +152,38 @@ def network
   raise 'Expected a guest Ethernet address and IPv4 subnet' unless mac && address && mask
   lan = IPAddr.new(address).mask(IPAddr.new(Integer(mask, 16), Socket::AF_INET).to_s)
   raise 'The NAT gateway is outside the guest private subnet' unless lan.private? && lan.include?(gateway)
-  { interface: interface, gateway: gateway, mac: mac, lan: "#{lan}/#{lan.prefix}" }
+  { interface: interface, gateway: gateway, mac: mac, lan: "#{lan}/#{lan.prefix}", address: address }
+end
+
+def restore_dhcp_service(account, route)
+  guard!(account, 40)
+  raise 'The protection anchor is still active' unless anchor.fetch(:rules).zero?
+  interface = route.fetch(:interface)
+  tool = '/usr/sbin/networksetup'
+  services = read_command(tool, '-listnetworkserviceorder').scan(
+    /^\(\d+\) (.+)\n\(Hardware Port: .+, Device: #{Regexp.escape(interface)}\)$/).flatten
+  raise 'Expected one configured guest NAT service' unless services.one?
+  service = services.first
+  dns = read_command(tool, '-getdnsservers', service).split
+  raise 'Expected the guest DNS fixture on the original address' unless dns == [route.fetch(:address)]
+  raise 'Expected the guest NAT service to be enabled' unless read_command(tool, '-getnetworkserviceenabled', service).strip == 'Enabled'
+
+  begin
+    read_command(tool, '-setnetworkserviceenabled', service, 'off')
+  ensure
+    read_command(tool, '-setnetworkserviceenabled', service, 'on')
+  end
+  wait_for(22, 'The configured DHCP service did not restore its address, route, and resolver') do
+    current = begin
+      network
+    rescue RuntimeError
+      nil
+    end
+    nameservers = read_command('/usr/sbin/scutil', '--dns').scan(/^\s*nameserver\[\d+\]\s*:\s*(\S+)\s*$/).flatten
+    current && current.values_at(:interface, :gateway, :address) == route.values_at(:interface, :gateway, :address) &&
+      (dns - nameservers).empty?
+  end
+  { original_dhcp_route: true, configured_resolver_active: true }
 end
 
 def dhcp_renew(account, route)
@@ -374,6 +405,10 @@ wait_for(280, 'The guest observer exceeded its deadline') do
       when 'renew-dhcp'
         raise 'Unexpected DHCP renewal request' unless case_id == 'DROP-02' && worker&.alive? && route
         answer(directory, name, account, dhcp_renew(account, route))
+      when 'restore-dhcp-service'
+        raise 'Unexpected DHCP cleanup request' unless %w[DROP-05 DROP-06].include?(case_id) &&
+          route && !worker&.alive? && File.file?(File.join(directory, 'capture-result.reply'))
+        answer(directory, name, account, restore_dhcp_service(account, route))
       end
     rescue StandardError => error
       answer(directory, name, account, { error: error.message })

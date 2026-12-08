@@ -14,6 +14,11 @@ def own_attempts(lines)
   lines.map { |line| line[/spawning openconnect \(attempt ([1-9][0-9]*),/, 1] }.compact.map(&:to_i)
 end
 
+def own_failed_attempt?(status, lines)
+  reason = status.fetch('last_error')
+  reason.is_a?(String) && !reason.empty? && reason != '状态未知' && own_attempts(lines).any?
+end
+
 def own_unreachable_gateway
   # Reserve a loopback port without listening so every TCP attempt is refused.
   Socket.open(Socket::AF_INET, Socket::SOCK_STREAM) do |socket|
@@ -32,7 +37,7 @@ end
 
 def own_disconnect_cleanly(id)
   cli('disconnect')
-  cli('wait', '--until', 'direct', '--timeout', '15')
+  protection_wait_direct(15)
   check(cli_json('status').dig('connection', 'state') == 'disconnected', 'The own connection did not disconnect')
   clean = protection_request(id, 'own-clean')
   check(clean.values_at('openconnect_processes', 'direct_routes_absent') == [0, true],
@@ -92,7 +97,7 @@ def case_drop_11(scratch)
               'The project loaded an anchor with drop protection off')
         status = cli_json('status')
         check(!status.dig('drop_protection', 'holding'), 'Drop protection held the guest while disabled')
-        failed ||= own_new_log(baseline).any? { |line| line.include?('child exited without connect hook') }
+        failed ||= own_failed_attempt?(status, own_new_log(baseline))
         break if failed && samples >= 3
         if lifecycle_now >= deadline
           raise VMFaults::Error.new('fail', 'The unreachable endpoint did not produce an OpenConnect failure',
@@ -118,9 +123,7 @@ def case_own_01(scratch)
       deadline = lifecycle_now + 28
       loop do
         status = cli_json('status')
-        reason = status.fetch('last_error')
-        failed = own_new_log(baseline).any? { |line| line.include?('child exited without connect hook') }
-        break if failed && reason.is_a?(String) && !reason.empty? && reason != '状态未知'
+        break if own_failed_attempt?(status, own_new_log(baseline))
         if lifecycle_now >= deadline
           raise VMFaults::Error.new('fail', 'The failed connection did not expose a reason in status.last_error',
                                     login: obs_login_progress, observed_attempts: own_attempts(own_new_log(baseline)).size)

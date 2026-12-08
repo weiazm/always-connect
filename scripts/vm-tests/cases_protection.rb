@@ -83,17 +83,27 @@ def protection_app_pid
   Integer(pids.strip, 10)
 end
 
-def protection_cleanup(address, verify_system_https: false)
+def protection_wait_direct(seconds)
+  cli('wait', '--until', 'direct', '--timeout', seconds.to_s)
+rescue GuestCommandFailed => error
+  status = lifecycle_status
+  raise "#{safe_error(error.message)} (state=#{status.fetch(:connection)}, holding=#{status.fetch(:holding)})"
+end
+
+def protection_cleanup(id, address)
   unless protection_app_pid
     command('/usr/bin/open', '-g', APP)
     wait_until(22, 'Could not reopen the guest App for guarded rollback') { Open3.capture3(CLI, 'version').last.success? }
   end
   cli('disconnect')
-  cli('wait', '--until', 'direct', '--timeout', '12')
+  protection_wait_direct(12)
   wait_until(8, 'The guest did not recover HTTPS for guarded rollback') { protection_https(address).zero? }
-  if verify_system_https
-    # The guarded CLI probes by hostname. After DHCP returns, the pinned
-    # request can succeed before macOS restores the active resolver.
+  if %w[DROP-05 DROP-06].include?(id) && !https_probe('--head', '--max-time', '2').last.success? &&
+     File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply'))
+    # ipconfig restores an address, but it may leave a temporary service
+    # without the original system resolver. Restore the configured NAT service
+    # only after the packet capture and blocked-access assertions are done.
+    protection_request(id, 'restore-dhcp-service', seconds: 28)
     wait_until(20, 'The guest system DNS and HTTPS did not recover for guarded rollback') do
       https_probe('--head', '--max-time', '2').last.success?
     end
@@ -109,6 +119,7 @@ def protection_guard(scratch, id, seconds: 140)
   protection_blocked('Public HTTPS control is unavailable before the hold') unless ip && protection_https(ip, seconds: 6).zero?
   outcome = nil
   receipt = vm_fault_run(scratch, seconds: seconds, offline: 35) do |finish|
+    failure = nil
     begin
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.on_demand_enabled', 'off')
@@ -118,8 +129,17 @@ def protection_guard(scratch, id, seconds: 140)
       cli('server', 'select', 'VPN-A')
       command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
       outcome = yield ip
+    rescue StandardError => error
+      failure = error
+      raise
     ensure
-      protection_cleanup(ip, verify_system_https: id == 'DROP-06')
+      begin
+        protection_cleanup(id, ip)
+      rescue GuestCleanupIncomplete => error
+        raise unless failure
+
+        raise GuestCleanupIncomplete, "#{error.message}. Case failed with #{safe_error(failure.message)}"
+      end
     end
     finish.call
   end

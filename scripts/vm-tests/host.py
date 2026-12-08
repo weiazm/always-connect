@@ -56,10 +56,6 @@ GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
-PROTECTION_FAULT_CASES = {
-    "FB-06", "DROP-06", "DROP-07", "DROP-10", "DROP-11",
-    "OWN-01", "OWN-03", "EGR-14", "OFF-01", "DIAG-06",
-}
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -1932,8 +1928,9 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
-    isolated = ISOLATED_CASES | PROTECTION_FAULT_CASES | {
-        row["id"] for row in rows if group in ("utun", "diagnostics") and row["isolation"] == "fresh-clone"
+    isolated = ISOLATED_CASES | {
+        row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
+        and row["isolation"] == "fresh-clone"
     }
     deferred = []
 
