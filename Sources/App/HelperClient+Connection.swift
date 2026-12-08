@@ -217,6 +217,7 @@ extension HelperClient {
         onLocalStopped: (() -> Void)? = nil,
         isCurrent: @escaping () -> Bool = { true }
     ) {
+        let keepRelayForLogout = showsConnected
         watchLogin("stopped")
         pendingProtectedStart = nil
         preparingEngine = false
@@ -275,7 +276,11 @@ extension HelperClient {
             return
         }
         let relay = takeRelay()
-        if onLocalStopped != nil { retire(relay) }
+        if keepRelayForLogout {
+            if onLocalStopped != nil { retire(relay) }
+        } else {
+            relay?.stop()
+        }
         watchRestore(managed: onLocalStopped != nil, isCurrent: isCurrent) { answered in
             ensureConnection { proxy in
                 proxy.disconnect { [weak self] in
@@ -284,7 +289,7 @@ extension HelperClient {
                     // pushes nothing; re-read state and the held flag.
                     DispatchQueue.main.async {
                         guard isCurrent() else { return }
-                        if onLocalStopped == nil { self?.retire(relay) }
+                        if keepRelayForLogout && onLocalStopped == nil { self?.retire(relay) }
                         self?.refreshStatus()
                         completion?()
                     }
@@ -492,6 +497,7 @@ extension HelperClient {
         }
         let profile = ProfileStore.loadProfile()
         guard hasCredentials, let username = ProfileStore.loadUsername() else { return false }
+        clearOwnLoginError()
         let allowPreparation = allowLookup && !loginIntentActive && state == .disconnected && !networkHeld && !gatewayTrustFailed
         splitWarning = nil
         loginIntentActive = true
@@ -512,15 +518,15 @@ extension HelperClient {
             loginProtectionNotice = "请更新后台服务。网络拦截尚未确认，已停止登录。"
             return false
         }
+        // The service uses the current static networks when it installs
+        // the login firewall, before the relay and engine are ready.
+        if !native { pushDirectDomains() }
         pendingProtectedStart = session
         loginProtectionNotice = "正在确认登录前的网络保护"
         let status = target.map { loginPreparation.status(for: $0) }
         var candidate = ""
         var rejected = false
         if status == .ready || status == .certificateRejected || !allowPreparation {
-        // The service uses the current static networks when it installs
-        // the login firewall, before the relay and engine are ready.
-        if !native { pushDirectDomains() }
             let result = loginPreparation.takeResultForIntent(target)
             candidate = result.address ?? ""
             rejected = result.certificateRejected
@@ -837,10 +843,12 @@ extension HelperClient {
                             guard generation == self.relayGeneration else { return }
                             self.sendPrepareRelay(gatewayIp: prepared.gatewayIp,
                                                   serverPin: prepared.serverPin) { pem in
+                                guard generation == self.relayGeneration else { return }
                                 guard let pem, let der = Self.certificateDER(pem: pem) else {
                                     finish("后台服务需要更新：在菜单栏面板里点「更新」")
                                     return
                                 }
+                                self.relay = relay
                                 relay.start(clientCertificate: der) { error in
                                     DispatchQueue.main.async {
                                         guard generation == self.relayGeneration else {
@@ -848,11 +856,11 @@ extension HelperClient {
                                             return
                                         }
                                         if let error {
+                                            self.relay = nil
                                             relay.stop()
                                             completion(error.localizedDescription)
                                             return
                                         }
-                                        self.relay = relay
                                         completion(nil)
                                     }
                                 }

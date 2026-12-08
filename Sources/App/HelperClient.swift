@@ -300,8 +300,25 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The Helper answered or pushed: it is up and talking.
     func markHelperReachable() {
         helperAvailable = true
-        lastError = nil
+        if lastError.flatMap(Self.ownLoginError) == nil { lastError = nil }
         helperUnresponsive = false
+    }
+
+    private static func ownLoginError(_ detail: String) -> String? {
+        ControlWire.owned(ac_control_status_label("own_login_failure", detail))
+    }
+
+    func clearOwnLoginError() {
+        if lastError.flatMap(Self.ownLoginError) != nil { lastError = nil }
+    }
+
+    private func updateOwnLoginError(state: State, detail: String) {
+        guard !usesCisco else { return }
+        if let error = Self.ownLoginError(detail) {
+            lastError = error
+        } else if state == .connected || state == .disconnected {
+            clearOwnLoginError()
+        }
     }
 
     var connection: NSXPCConnection?
@@ -501,6 +518,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             revalidatedRelayPin = ""
             loginProtectionNotice = nil
         }
+        updateOwnLoginError(state: parsed, detail: detail)
         if parsed != .disconnected && preparingEngine { preparingEngine = false }
         state = parsed
         if parsed != .disconnected && old == .disconnected { watchLogin("started") }

@@ -36,11 +36,13 @@ methods = [
     'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
     'func prepareGatewayForConnection(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
-    'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed('
+    'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
+    'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError('
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
 # The ordering fixtures use a synthetic engine start. Entry fixtures opt in to the complete production method.
 body = body.replace('func startStoredConnection(allowLookup:', 'func exerciseStoredConnection(allowLookup:', 1)
+body = body.replace('private func updateOwnLoginError(', 'func updateOwnLoginError(', 1)
 readiness = block((root / 'Sources/App/LoginGatewayPreparation.swift').read_text(), 'enum LoginGatewayReadiness')
 panel_action = block((root / 'Sources/App/PanelAndSettings.swift').read_text(), 'private var primaryButton:')
 assert 'manager.loginGatewayReadiness' not in panel_action
@@ -157,7 +159,20 @@ final class Resource {
     func cancel() { cancelled = true }
 }
 struct FactsReader { func watch(enabled: Bool) {} }
-final class Relay {}
+final class Relay {
+    var stopped = false
+    func stop() { stopped = true }
+}
+@_silgen_name("ac_control_status_label")
+func ac_control_status_label(_ kind: UnsafePointer<CChar>, _ detail: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_string_free") func ac_string_free(_ text: UnsafeMutablePointer<CChar>)
+enum ControlWire {
+    static func owned(_ raw: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let raw else { return nil }
+        defer { ac_string_free(raw) }
+        return String(cString: raw)
+    }
+}
 final class Cisco {
     var completion: (() -> Void)?
     var isManaging = true
@@ -222,7 +237,7 @@ final class Proxy {
     }
 }
 final class Client {
-    enum State { case disconnected }
+    enum State { case disconnected, connecting, connected }
     var state = State.disconnected
     var networkHeld = false
     var endingApp = false
@@ -266,6 +281,10 @@ final class Client {
     var pfWarning: String?
     var oldStateNotice: String?
     var cisco: Cisco?
+    var lastError: String?
+    var relay = Relay()
+    var retiredRelay: Relay?
+    var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
     var ownConnection = false
     var splitActivity: String?
     var switchIsOn: Bool { proxy.code != 0 || proxy.held }
@@ -281,8 +300,8 @@ final class Client {
         ProfileStore.settings = Settings(onDemandEnabled: true, onDemandRules: [rule])
     }
     func ensureConnection(_ body: (Proxy) -> Void) { body(proxy) }
-    func takeRelay() -> Relay? { Relay() }
-    func retire(_ relay: Relay?) {}
+    func takeRelay() -> Relay? { let current = relay; relay = Relay(); return current }
+    func retire(_ relay: Relay?) { retiredRelay = relay }
     func refreshHeld() {}
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { holdReplies.append(completion) }
     func fetchTrustedLoginGateway(_ server: String, cisco: Bool, completion: @escaping (Bool?) -> Void) {
@@ -309,6 +328,7 @@ final class Client {
     }
     func showGatewayRejection() { gatewayTrustFailed = true }
     func syncProxyOnly() {}
+    func pushDirectDomains() {}
     func continueStoredConnection(_ profile: Profile, username: String, server: String, addresses: [String]?, session: UInt64) -> Bool {
         cisco?.isManaging = true
         starts += 1
@@ -328,7 +348,6 @@ final class NWPathMonitor {
 final class NetworkFacts {
     static var authorizationRequested = false
     func collect(path: Int, needsSSID: Bool, requestLocationAuthorization: Bool) -> OnDemandFacts {
-    func pushDirectDomains() {}
         Self.authorizationRequested = requestLocationAuthorization
         return OnDemandFacts(network: "wifi", ssid: nil, domains: ["corp.example.com", "example.net"], servers: ["192.0.2.53"])
     }
@@ -362,6 +381,26 @@ final class ViewLifecycle {
     }
     static func main() {
         setbuf(stdout, nil)
+        let prelogin = Client()
+        prelogin.state = .connecting
+        prelogin.proxy.blocked = true
+        prelogin.proxy.held = true
+        let waitingRelay = prelogin.relay
+        prelogin.disconnect()
+        check(waitingRelay.stopped && prelogin.retiredRelay == nil, "pre-login disconnect stops the relay before XPC replies")
+        prelogin.proxy.blocked = false
+        prelogin.proxy.drain()
+        check(prelogin.proxy.code == 0 && !prelogin.proxy.held, "disconnect goes direct")
+        let connected = Client()
+        connected.state = .connected
+        let activeRelay = connected.relay
+        connected.disconnect(onLocalStopped: {})
+        check(!activeRelay.stopped && connected.retiredRelay === activeRelay, "connected disconnect keeps the relay for logout")
+        prelogin.updateOwnLoginError(state: .connecting, detail: "VPN 网关拒绝连接")
+        let statusError = prelogin.lastError.flatMap { ControlWire.owned(ac_control_status_label("detail", $0)) }
+        check(statusError == "VPN 网关拒绝连接", "status has the allowlisted first connection error")
+        prelogin.updateOwnLoginError(state: .disconnected, detail: "")
+        check(prelogin.lastError == nil, "disconnected status clears the transport error")
         let client = Client()
         client.onDemandSettingsChanged()
         check(client.onDemandPaused && !client.onDemandDisconnect.waiting,

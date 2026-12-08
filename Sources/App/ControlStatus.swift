@@ -534,7 +534,7 @@ enum ControlPrompt {
 @_silgen_name("ac_control_config_value")
 private func ac_control_config_value(_ text: UnsafePointer<CChar>, _ key: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_control_status_label")
-private func ac_control_status_label(_ kind: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+func ac_control_status_label(_ kind: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("ac_control_checkup_id")
 private func ac_control_checkup_id(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

@@ -672,7 +672,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.lastRetryCount = retries
                 var detail = self.terminalDetail ?? ""
                 self.terminalDetail = nil
-                if reason == .authFailure || reason == .approvalDeclined, let error {
+                if reason != .stoppedManual, let error {
                     detail = error
                 }
                 // The App reads proxy status in response to disconnected.
@@ -721,6 +721,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         pendingLogin = nil
         startGeneration += 1 // a replacement waiting to start never does
         preparedLogin = nil
+        relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
         NetworkGuard.shared.release(holder: nil, reason: reason)
         // The Cisco kill switch, always: an own-connection engine
@@ -730,14 +731,33 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             // A running own connection restores routes itself once
             // openconnect has logged out.
             engine.stop()
+        } else if let stoppingEngine {
+            let generation = startGeneration
+            stoppingEngine.stop { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.startGeneration == generation else { return }
+                    self.stoppingEngine = nil
+                    self.publishManualStop()
+                }
+            }
         } else {
             engine = nil
             activeParameters = nil
             // No engine running: a Cisco session, or a service
             // restarted under a held set (DESIGN.md §20.4, §二十一).
             CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: reason, proxyOnlyActive: proxyOnly != nil)
-            reconcileProxyOnly()
+            publishManualStop()
         }
+    }
+
+    private func publishManualStop() {
+        reconcileProxyOnly()
+        lastStateCode = SessionDriverClient.State.disconnected.rawValue
+        lastDetail = ""
+        lastReasonCode = 1
+        lastRetryCount = 0
+        push(state: lastStateCode, detail: lastDetail)
     }
 
     func setDirectDomains(_ domains: [String], withReply reply: @escaping (Bool) -> Void) {
@@ -749,9 +769,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             // Rules as the App's Rust core expanded them; SplitRules ignores
             // what it does not understand (§26.13, §66.30).
             self.directRuleText = text
+            let error = NetworkGuard.shared.updateLoginNetworks(text)
             self.engine?.updateDirectRules(text)
             self.proxyOnly?.update(rules: text)
-            reply(true)
+            if let error { Self.log(error) }
+            reply(error == nil)
         }
     }
 
@@ -769,7 +791,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.egress.enabled = false
                 self.proxyOnly?.updateEgress(nil)
                 self.reconcileProxyOnly()
-            let error = NetworkGuard.shared.updateLoginNetworks(text)
                 if wasGated && self.restartForEgressChange() { reply(true); return }
             }
             if let engine = self.engine {
@@ -783,8 +804,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.reconcileProxyOnly()
             }
             if changed && self.engine == nil { ac_reroute_drop_protection_changed() }
-            if let error { Self.log(error) }
-            reply(error == nil)
+            reply(true)
         }
     }
 
