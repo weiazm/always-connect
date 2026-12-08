@@ -1315,7 +1315,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 return
             }
             DispatchQueue.global(qos: .utility).async {
-                reply(NetworkGuard.take(ac_cisco_network_check()) ?? "[]")
+                reply(NetworkGuard.take(ac_network_check_without_engine()) ?? "[]")
             }
         }
     }
@@ -1356,8 +1356,8 @@ private func ac_hysteria_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@
 @_silgen_name("ac_hysteria_clean_runtime") private func ac_hysteria_clean_runtime()
 @_silgen_name("ac_hysteria_probe") private func ac_hysteria_probe(_ server: UnsafePointer<CChar>, _ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
-@_silgen_name("ac_cisco_network_check")
-private func ac_cisco_network_check() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_network_check_without_engine")
+private func ac_network_check_without_engine() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_proxy_only_network_check_run")
 private func ac_proxy_only_network_check_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 
