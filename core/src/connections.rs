@@ -263,13 +263,16 @@ fn rows_with_routes(lsof_output: &str, c: &Context, proxy_interface: Option<&str
     let mut attached: std::collections::HashMap<String, Option<(u32, u32)>> = Default::default();
     parse_lsof(lsof_output)
         .into_iter()
-        .map(|(pid, process, proto, remote, port)| {
+        .filter_map(|(pid, process, proto, remote, port)| {
+            let ip = remote.parse::<Ipv4Addr>().ok()?;
+            if ip == crate::route_owner::proxy::LOCAL || ip == crate::route_owner::proxy::PEER {
+                return None;
+            }
             let iface = route(&remote).unwrap_or_else(|| "?".into());
             let net = *attached.entry(iface.clone()).or_insert_with(|| attached_network(&iface));
-            let ip = Ipv4Addr::from_str(&remote).ok();
             let via_proxy_tun = proxy_interface == Some(iface.as_str());
-            let proxied = if via_proxy_tun { c.proxy.zip(ip).and_then(|(p, ip)| p.proxy_for(ip)) } else { None };
-            let upstream = c.proxy.zip(ip).and_then(|(p, ip)| p.upstream_proxy(ip, port));
+            let proxied = if via_proxy_tun { c.proxy.and_then(|p| p.proxy_for(ip)) } else { None };
+            let upstream = c.proxy.and_then(|p| p.upstream_proxy(ip, port));
             let (via, reason) = match (proxied, upstream) {
                 (Some(_), _) => ("proxy", "分流代理"),
                 _ if via_proxy_tun => ("proxy", "分流代理"),
@@ -279,8 +282,8 @@ fn rows_with_routes(lsof_output: &str, c: &Context, proxy_interface: Option<&str
                 },
                 _ => classify(&remote, &iface, c, net),
             };
-            let host = c.names.and_then(|f| ip.and_then(|ip| f.name_for(ip)));
-            Row { process, pid, proto, remote, port, host, via, interface: iface, reason, proxy: proxied.or(upstream) }
+            let host = c.names.and_then(|f| f.name_for(ip));
+            Some(Row { process, pid, proto, remote, port, host, via, interface: iface, reason, proxy: proxied.or(upstream) })
         })
         .collect()
 }
@@ -409,6 +412,40 @@ p2\ncrelay\nPTCP\nn10.0.0.2:6000->192.0.2.10:1080\nn10.0.0.2:6001->192.0.2.10:22
         assert_ne!(direct[1].via, "proxy", "a more specific direct route wins");
         c.proxy = None;
         assert_eq!(rows(&out, &c)[2].proxy, None);
+    }
+
+    #[test]
+    fn hides_only_the_proxy_transport_endpoints() {
+        use crate::route_owner::proxy::{LOCAL, PEER};
+
+        let out = format!(
+            "p1\ncBrowser\nPTCP\n\
+             n192.0.2.2:5000->198.19.128.3:443\n\
+             n192.0.2.2:5001->203.0.113.9:443\n\
+             n192.0.2.2:5002->198.51.100.10:443\n\
+             n127.0.0.1:5003->127.0.0.1:8080\n\
+             p2\ncrelay\nPTCP\n\
+             n{LOCAL}:5004->{PEER}:6000\n\
+             n{PEER}:6000->{LOCAL}:5004\n"
+        );
+        let rows = rows_with_routes(&out, &ctx(), Some("utun74"), |ip| {
+            Some(match ip {
+                "198.19.128.3" => "utun74",
+                "203.0.113.9" => "en0",
+                "198.51.100.10" => "utun75",
+                "127.0.0.1" => "lo0",
+                _ => panic!("unexpected route lookup for {ip}"),
+            }.to_owned())
+        });
+        let destinations: Vec<_> = rows.iter()
+            .map(|row| (row.remote.as_str(), row.via, row.reason))
+            .collect();
+        assert_eq!(destinations, [
+            ("198.19.128.3", "proxy", "分流代理"),
+            ("203.0.113.9", "direct", "名单直连"),
+            ("198.51.100.10", "vpn", "VPN"),
+            ("127.0.0.1", "local", "本机"),
+        ]);
     }
 
     #[cfg(target_os = "macos")]

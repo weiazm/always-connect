@@ -126,12 +126,38 @@ fn network_incidents(data: &Value, out: &mut String) {
 }
 
 fn events(data: &Value, out: &mut String) {
-    let mut rows = crate::event_history::sanitized(&data["events"]["helper"]);
-    rows.extend(crate::event_history::sanitized(&data["events"]["app"]));
-    rows.sort_by_key(|row| row.at);
-    if rows.is_empty() { writeln!(out, "{NOT_REPORTED}").unwrap(); }
-    for row in rows.iter().skip(rows.len().saturating_sub(200)) {
-        let _ = writeln!(out, "{}", crate::event_history::format_entry(row));
+    use crate::event_history::{format_entry, sanitized, Entry};
+
+    let mut rows = Vec::new();
+    for source in ["helper", "app"] {
+        rows.extend(sanitized(&data["events"][source]).into_iter().map(|row| (row, Some(source))));
+    }
+    rows.sort_by_key(|(row, _)| row.at);
+    let mut merged: Vec<(Entry, Option<&str>)> = Vec::with_capacity(rows.len());
+    for (row, source) in rows {
+        let duplicate = row.attempt.and_then(|attempt| {
+            // Pair the oldest eligible record first so it does not age out
+            // while a newer record could still pair with the next event.
+            merged.iter_mut().rev()
+                .take_while(|(prior, _)| row.at - prior.at <= 2)
+                .filter(|(prior, prior_source)| {
+                    prior_source.is_some() && *prior_source != source
+                        && prior.attempt == Some(attempt)
+                        && prior.code == row.code && prior.detail == row.detail && prior.index == row.index
+                })
+                .last()
+        });
+        if let Some((prior, prior_source)) = duplicate {
+            prior.count = prior.count.max(row.count);
+            // Each row can match only once, preserving other events from the same source.
+            *prior_source = None;
+        } else {
+            merged.push((row, source));
+        }
+    }
+    if merged.is_empty() { writeln!(out, "{NOT_REPORTED}").unwrap(); }
+    for (row, _) in merged.iter().skip(merged.len().saturating_sub(200)) {
+        let _ = writeln!(out, "{}", format_entry(row));
     }
 }
 
@@ -695,7 +721,7 @@ fn drops(data: &Value, out: &mut String) {
     // The exporter can return a placeholder when there is no Cisco engine or reply.
     let has_timeline = !matches!(
         timeline.trim(),
-        "" | "Cisco 引擎不可用" | "未收到菜单栏 App 的时间线回复"
+        "" | "Cisco 引擎尚未启动" | "Cisco 引擎不可用" | "未收到菜单栏 App 的时间线回复"
     );
     if data["connection"]["engine"] == "cisco" || has_timeline {
         out.push_str("Cisco 引擎时间线：\n");
@@ -812,7 +838,9 @@ mod tests {
     #[test]
     fn only_cisco_or_a_supplied_timeline_has_a_timeline_section() {
         let mut data = json!({"connection": {"engine": "own"}});
-        for placeholder in ["", "Cisco 引擎不可用\n", "未收到菜单栏 App 的时间线回复\n"] {
+        for placeholder in [
+            "", "Cisco 引擎尚未启动\n", "Cisco 引擎不可用\n", "未收到菜单栏 App 的时间线回复\n",
+        ] {
             data["timeline"] = json!(placeholder);
             let text = report(&data.to_string()).unwrap();
             assert!(!text.contains("Cisco 引擎时间线"));
@@ -820,9 +848,90 @@ mod tests {
         data["timeline"] = json!("arbitrary input");
         let text = report(&data.to_string()).unwrap();
         assert!(text.contains("Cisco 引擎时间线：\n时间线不可用或格式未知（已省略）"));
+        let timeline = "最近至多 200 条 / 2 小时；时间为距导出的墙钟秒数（含休眠）；仅白名单分类\n\
+                        last-tick-state=Connected dwell-within-window=2.000s\n";
+        data["timeline"] = json!(timeline);
+        assert!(report(&data.to_string()).unwrap().contains(&format!("Cisco 引擎时间线：\n{timeline}")));
         data["connection"]["engine"] = json!("cisco");
-        data["timeline"] = json!("");
+        data["timeline"] = json!("Cisco 引擎尚未启动\n");
         assert!(report(&data.to_string()).unwrap().contains("Cisco 引擎时间线"));
+    }
+
+    fn login_event() -> crate::event_history::Entry {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 60;
+        crate::event_history::Entry {
+            at, code: crate::event_history::Code::LoginStart, detail: None,
+            attempt: Some(7), index: None, count: 1,
+        }
+    }
+
+    #[test]
+    fn events_pair_each_cross_source_duplicate_once() {
+        use crate::event_history::{format_entry, Code, Entry};
+
+        let login = login_event();
+        let interleaved = Entry { at: login.at + 1, code: Code::RelayReady, ..login.clone() };
+        let duplicate = Entry { at: login.at + 2, count: 4, ..login.clone() };
+        let repeat = Entry { at: login.at + 2, ..login.clone() };
+        for (helper, app) in [
+            (vec![login.clone()], vec![interleaved.clone(), duplicate.clone(), repeat.clone()]),
+            (vec![interleaved.clone(), duplicate.clone(), repeat.clone()], vec![login.clone()]),
+        ] {
+            let mut out = String::new();
+            events(&json!({"events": {"helper": helper, "app": app}}), &mut out);
+            let merged = Entry { count: 4, ..login.clone() };
+            let expected = [merged, interleaved.clone(), repeat.clone()].iter()
+                .map(format_entry).collect::<Vec<_>>();
+            assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+        }
+
+        let same_second = Entry { count: 3, ..login.clone() };
+        let mut out = String::new();
+        events(&json!({"events": {"helper": [login], "app": [same_second]}}), &mut out);
+        assert_eq!(out.lines().collect::<Vec<_>>(), [format_entry(&same_second)]);
+    }
+
+    #[test]
+    fn events_match_older_duplicates_before_their_window_closes() {
+        use crate::event_history::{format_entry, Entry};
+
+        let first = login_event();
+        let second = Entry { at: first.at + 1, ..first.clone() };
+        let first_app = Entry { at: first.at + 2, count: 2, ..first.clone() };
+        let second_app = Entry { at: first.at + 3, count: 3, ..first.clone() };
+        let mut out = String::new();
+        events(&json!({"events": {"helper": [first, second], "app": [first_app, second_app]}}), &mut out);
+        let expected = [
+            format_entry(&Entry { count: 2, ..first }),
+            format_entry(&Entry { count: 3, ..second }),
+        ];
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn events_preserve_unmatched_rows() {
+        use crate::event_history::{format_entry, Code, Detail, Entry};
+
+        let login = login_event();
+        for other in [
+            Entry { at: login.at + 3, ..login.clone() },
+            Entry { attempt: Some(8), ..login.clone() },
+            Entry { code: Code::RelayReady, ..login.clone() },
+            Entry { detail: Some(Detail::Panel), ..login.clone() },
+            Entry { index: Some(0), ..login.clone() },
+        ] {
+            let mut out = String::new();
+            events(&json!({"events": {"helper": [login], "app": [other]}}), &mut out);
+            assert_eq!(out.lines().collect::<Vec<_>>(), [format_entry(&login), format_entry(&other)]);
+        }
+
+        let independent = Entry { attempt: None, ..login.clone() };
+        let mut out = String::new();
+        events(&json!({"events": {"helper": [login, login, independent], "app": [independent]}}), &mut out);
+        let expected = [&login, &login, &independent, &independent].map(format_entry);
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected);
     }
 
     #[test]

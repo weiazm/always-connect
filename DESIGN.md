@@ -5992,3 +5992,13 @@ Rust 单测覆盖第一次读不到、重读成功、连续读不到、明确禁
 - 将 `§69.10` 受保护登录在后台服务无响应时最多重试两次、每次间隔 1,500 ms 的状态与计数迁入 Rust（`core/src/protected_login.rs`，经 32 位整数 C ABI 供 `Sources/App/ProtectedLoginRetry.swift` 薄壳调用），`HelperClient+Connection.swift` 仅保留延时触发壳与提示文案；`§32.5` 迁移清单全部清空。
 
 验证级别：Rust 单测覆盖重试次数上限、定时消费与重置；`scripts/on-demand-test.sh` 以真实 Rust 静态库和生产接线断言覆盖 §69.10 全路径；`scripts/ffi-abi-check.py`、`scripts/arch-guard-check.py`、`scripts/build-local.sh --tests` 与 CI（含 `macos-intel`）通过。
+
+## 一百零一、0.7.5 本机复检与遗留问题收口
+
+### 101.2 流量连接过滤与诊断包整理
+
+- 流量页与 `alwaysconnect traffic` 共用 Rust 连接列表。生成记录前跳过远端地址为代理网卡两端保留地址的套接字。应用使用的代理合成地址、代理服务器连接、回环及普通直连和 VPN 连接仍按实际线路分类。
+- 自建连接导出诊断包时省略未启动的 Cisco 引擎时间线。当前使用 Cisco 或快照提供了时间线时，继续按 §64.4 的白名单重建。
+- 诊断包 `[events]` 仅配对 App 与后台服务各自记录的同一登录轮次事件。事件类型、细节、索引和登录轮次都相同，时间相隔两秒以内时，保留较早时间和较大计数。每条事件最多参与一次配对，同源或没有登录轮次的事件各自保留。配对后按时间升序取 14 天内最近 200 条。
+
+Rust 单测覆盖保留地址过滤、其他线路分类、Cisco 时间线和跨源去重边界。`scripts/diagnostics-redaction-test.sh` 与 `scripts/control-test.sh` 使用模拟数据验证诊断脱敏和命令行。真实网关下的流量列表与诊断导出仍需实测，相关场景见 I34、L48 和 L74。
