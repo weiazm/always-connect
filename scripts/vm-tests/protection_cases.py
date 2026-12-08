@@ -538,6 +538,25 @@ def case_drop_01(guest, output, *, peer_dns=False):
         directory = peer_output / "dns-control"
         directory.mkdir()
         with host.launch_dns_peer(peer, host.DNS_JOB, str(address), {}, f"{host.OUTPUT}/{directory.name}"):
+            def answers(caller):
+                try:
+                    response = caller("/usr/bin/dig", "-4", "+notcp", "+ignore", "+short", "+time=2",
+                                      "+tries=1", f"@{address}", "example.com", "A",
+                                      capture_output=True, timeout=5)
+                    return response.stdout.strip() == "203.0.113.32"
+                except subprocess.SubprocessError:
+                    return False
+
+            if not answers(guest.call):
+                observed = {"peer_answers_locally": answers(peer.call),
+                            "peer_answers_from_host": answers(host.command), "peer_answers_from_test_guest": False}
+                try:
+                    guest.call("/usr/bin/nc", "-z", "-G", "2", str(address), "22", timeout=5)
+                    observed["peer_ssh_from_test_guest"] = True
+                except subprocess.SubprocessError:
+                    observed["peer_ssh_from_test_guest"] = False
+                raise GuestCaseFailure("DROP-01", {"status": "blocked", "observed": observed,
+                                                  "notes": "The peer DNS endpoint could not be reached before the hold"})
             host.batch.write_report(output / "peer-dns.json", {"address": str(address)})
             observed = _run(guest, output, "DROP-01")
             events = [json.loads(line) for line in (directory / "dns-queries.jsonl").read_text().splitlines()]
