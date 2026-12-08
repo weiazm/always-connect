@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from ipaddress import IPv4Address
 import json
+import re
 import subprocess
 import sys
 import time
@@ -533,8 +534,18 @@ def case_drop_01(guest, output, *, peer_dns=False):
     host = _host()
     name = f"alwaysconnect-test-{uuid4().hex[:10]}"
     with host._clone_lifecycle(host.BASE, name, fixture_only=True) as (peer, peer_output, _):
-        address = IPv4Address(peer.address)
-        _require(address.is_private and str(address) != guest.address, "Expected a distinct peer on the guest NAT network")
+        def physical_network(machine):
+            route = machine.call("/sbin/route", "-n", "get", "default", capture_output=True, timeout=8).stdout
+            fields = dict(line.strip().split(": ", 1) for line in route.splitlines() if ": " in line)
+            interface = fields["interface"].strip()
+            _require(re.fullmatch(r"en[0-9]+", interface), "Expected a physical NAT interface")
+            ip = machine.call("/usr/sbin/ipconfig", "getifaddr", interface, capture_output=True, timeout=8).stdout
+            return IPv4Address(ip.strip()), fields["gateway"].strip()
+
+        address, peer_gateway = physical_network(peer)
+        subject_address, subject_gateway = physical_network(guest)
+        _require(address.is_private and address != subject_address and peer_gateway == subject_gateway,
+                 "Expected distinct guest addresses on the same physical NAT network")
         directory = peer_output / "dns-control"
         directory.mkdir()
         with host.launch_dns_peer(peer, host.DNS_JOB, str(address), {}, f"{host.OUTPUT}/{directory.name}"):
@@ -548,7 +559,8 @@ def case_drop_01(guest, output, *, peer_dns=False):
                     return False
 
             if not answers(guest.call):
-                observed = {"peer_answers_locally": answers(peer.call),
+                observed = {"peer_answers_locally": answers(peer.call), "same_nat_gateway": True,
+                            "ssh_uses_peer_physical_address": str(address) == peer.address,
                             "peer_answers_from_host": answers(host.command), "peer_answers_from_test_guest": False}
                 try:
                     guest.call("/usr/bin/nc", "-z", "-G", "2", str(address), "22", timeout=5)
