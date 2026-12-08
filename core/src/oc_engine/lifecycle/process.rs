@@ -108,6 +108,13 @@ impl Shared {
         if c.stop_requested || c.network.paused || c.child.is_some() || c.finished {
             return;
         }
+        // Debounce before interrupting a running child. With nothing to
+        // interrupt, an elapsed retry must still check the physical path.
+        if !(self.hooks.network_available)() {
+            c.network.pause();
+            self.suspend_offline(c);
+            return;
+        }
         if c.physical_gateway.is_some() && c.last_path_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
             self.check_paths(c, "重试前", false);
         }
