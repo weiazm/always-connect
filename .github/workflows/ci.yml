@@ -244,6 +244,8 @@ jobs:
           key: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
       - name: Gateway resolution XPC wiring (substitutes only)
         run: scripts/gateway-resolution-test.sh
+      - name: Helper compatibility cache and read-only XPC cleanup
+        run: scripts/helper-installer-test.sh
       - name: Protected login gateway preparation (loopback TLS)
         run: scripts/login-gateway-test.sh
       - name: Egress probe over a numeric peer with a DNS-name certificate

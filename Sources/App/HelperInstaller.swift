@@ -51,7 +51,7 @@ enum HelperInstaller {
         return "安装失败：\(error.localizedDescription)"
     }
 
-    static var isTeamSigned: Bool {
+    static let isTeamSigned: Bool = {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess,
               let code else { return false }
@@ -59,7 +59,7 @@ enum HelperInstaller {
         guard SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
               let dict = info as? [String: Any] else { return false }
         return dict[kSecCodeInfoTeamIdentifier as String] != nil
-    }
+    }()
 
     static var status: SMAppService.Status {
         SMAppService.daemon(plistName: plistName).status
@@ -81,6 +81,7 @@ enum HelperInstaller {
         let doneWaiting = ControlPrompt.begin("admin")
         PrivilegedBundle.run(resource: "dev-helper.sh", arguments: ["install"], helper: true,
                              prompt: prompt) { result in
+            invalidateMatchCache()
             doneWaiting()
             if let code = result.errorNumber {
                 completion(.failure(code == -128 ? InstallError.cancelled
@@ -179,6 +180,7 @@ enum HelperInstaller {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             if installedHelperMatchesBundle {
                 HelperClient.shared.waitUntilServiceAnswers(deadline: deadline, replacing: old) { answered in
+                    if answered { invalidateMatchCache() }
                     completion(answered ? .updated : .didNotReturn("新的后台服务没有回应"))
                 }
             } else if Date() >= deadline {
@@ -206,11 +208,8 @@ enum HelperInstaller {
         }
     }
 
-    private static var bundledHelperPath: String? {
-        let path = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Library/LaunchDaemons/AlwaysConnectHelper").path
-        return FileManager.default.isExecutableFile(atPath: path) ? path : nil
-    }
+    private static let bundledHelperPath = Bundle.main.bundleURL
+        .appendingPathComponent("Contents/Library/LaunchDaemons/AlwaysConnectHelper").path
 
     /// Dev install only: the installed daemon's code differs from the
     /// one in this App (the App was rebuilt), so the panel offers an
@@ -228,6 +227,11 @@ enum HelperInstaller {
     }
 
     private static let installedHelperPath = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
+    private static let matchCache = HelperMatchCache()
+
+    static func invalidateMatchCache() {
+        matchCache.invalidate()
+    }
 
     static var isInstalled: Bool {
         if FileManager.default.isExecutableFile(atPath: installedHelperPath) || installedHelperReceipt() != nil {
@@ -238,7 +242,17 @@ enum HelperInstaller {
     }
 
     private static var installedHelperMatch: Bool? {
-        guard let bundled = bundledHelperPath, let current = codeHash(atPath: bundled) else { return nil }
+        matchCache.match(stamp: {
+            HelperMatchCache.Key(
+                bundled: .read(bundledHelperPath),
+                installed: .read(installedHelperPath),
+                receipt: .read(servicePlistPath, followSymlinks: false))
+        }, compute: computeInstalledHelperMatch)
+    }
+
+    private static func computeInstalledHelperMatch() -> Bool? {
+        guard FileManager.default.isExecutableFile(atPath: bundledHelperPath),
+              let current = codeHash(atPath: bundledHelperPath) else { return nil }
         if let installed = codeHash(atPath: installedHelperPath) { return installed == current }
         guard let recorded = installedHelperReceipt() else { return nil }
         return recorded == current.map { String(format: "%02x", $0) }.joined()
@@ -306,6 +320,7 @@ enum HelperInstaller {
         do {
             if service.status != .requiresApproval {
                 try service.register()
+                invalidateMatchCache()
             }
             switch service.status {
             case .enabled:
@@ -319,5 +334,58 @@ enum HelperInstaller {
         } catch {
             completion(.failure(error))
         }
+    }
+}
+
+/// One cached compatibility result per App process, including an unknown result.
+/// The lock protects all reads and writes of the cached entry.
+final class HelperMatchCache: @unchecked Sendable {
+    struct FileStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: time_t
+        let modifiedNanoseconds: Int
+        let changedSeconds: time_t
+        let changedNanoseconds: Int
+
+        static func read(_ path: String, followSymlinks: Bool = true) -> FileStamp? {
+            var info = stat()
+            let result = followSymlinks ? stat(path, &info) : lstat(path, &info)
+            guard result == 0 else { return nil }
+            return FileStamp(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                             modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                             changedSeconds: info.st_ctimespec.tv_sec, changedNanoseconds: info.st_ctimespec.tv_nsec)
+        }
+    }
+
+    struct Key: Equatable {
+        let bundled: FileStamp?
+        let installed: FileStamp?
+        let receipt: FileStamp?
+    }
+
+    private let lock = NSLock()
+    private var cached: (key: Key, value: Bool?)?
+
+    func match(stamp: () -> Key, compute: () -> Bool?) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = stamp()
+        if let cached, cached.key == key { return cached.value }
+        let value = compute()
+        // An install can replace the files while Security.framework is reading them.
+        guard key == stamp() else {
+            cached = nil
+            return nil
+        }
+        cached = (key, value)
+        return value
+    }
+
+    func invalidate() {
+        lock.lock()
+        cached = nil
+        lock.unlock()
     }
 }

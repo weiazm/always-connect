@@ -27,7 +27,7 @@ pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
 PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression egress-notification on-demand reset-network-plan recovery-shortcut gateway-resolution
 login-gateway egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors cisco-engine
-cisco-traffic helper-client admin-parent diagnostics-redaction boot-session drop-history approval-prompt
+cisco-traffic helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport update-check install-script
 install-policy dns-forwarder rust-notices app-notices"
@@ -149,6 +149,7 @@ check_cisco-traffic() { "$REPO/scripts/cisco-traffic-test.sh" && pass cisco-traf
 check_process-sweep() { "$REPO/scripts/process-sweep-test.sh" > "$WORK/ac-process-sweep.log" 2>&1 && pass process-sweep || { fail process-sweep; grep FAIL "$WORK/ac-process-sweep.log" || true; }; }
 # 4d3a who may drive the root background service (§36.3)
 check_helper-client() { "$REPO/scripts/helper-client-test.sh" > "$WORK/ac-helper-client.log" 2>&1 && pass helper-client || { fail helper-client; grep -E "FAIL" "$WORK/ac-helper-client.log" || tail -5 "$WORK/ac-helper-client.log"; }; }
+check_helper-installer() { "$REPO/scripts/helper-installer-test.sh" && pass helper-installer || fail helper-installer; }
 check_admin-parent() { "$REPO/scripts/admin-parent-test.sh" && pass admin-parent || fail admin-parent; }
 check_diagnostics-redaction() { "$REPO/scripts/diagnostics-redaction-test.sh" > "$WORK/ac-diag-redaction.log" 2>&1 && pass diagnostics-redaction || { fail diagnostics-redaction; grep FAIL "$WORK/ac-diag-redaction.log" || true; }; }
 # 4d3 boot staleness: no blocking set from an earlier boot (§23.12)

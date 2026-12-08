@@ -610,7 +610,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     func egressRPC<Value>(_ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
                           completion: @escaping (Value?) -> Void) {
-        guard !HelperInstaller.installedHelperOutdated, HelperInstaller.installedHelperMatchesBundle else {
+        guard HelperInstaller.installedHelperMatchesBundle else {
             completion(nil)
             return
         }
@@ -719,13 +719,18 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// App's hold would then never lose its owner).
     func endReadOnlyConnection() {
         guard AppRole.isSettings else { return }
-        connection?.invalidate()
+        let closing = connection
         connection = nil
+        closing?.interruptionHandler = nil
+        closing?.invalidationHandler = nil
+        closing?.invalidate()
     }
 
     private func helperTransportLost(invalidated: Bool) {
+        HelperInstaller.invalidateMatchCache()
         serviceLosses += 1
         guard !AppRole.isSettings else { return }
+        Observability.record(.xpcDisconnected)
         helperAvailable = false
         rejectedLoginHeld = false
         // Pending replies from the stopped service cannot confirm that its
@@ -756,15 +761,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         connection.exportedObject = self
         connection.interruptionHandler = { [weak self, weak connection] in
             DispatchQueue.main.async {
-                guard let self, self.connection === connection else { return }
-                Observability.record(.xpcDisconnected)
+                guard let self, let connection, self.connection === connection else { return }
                 self.helperTransportLost(invalidated: false)
             }
         }
         connection.invalidationHandler = { [weak self, weak connection] in
             DispatchQueue.main.async {
-                guard let self, self.connection === connection else { return }
-                Observability.record(.xpcDisconnected)
+                guard let self, let connection, self.connection === connection else { return }
                 self.connection = nil
                 self.helperTransportLost(invalidated: true)
             }
