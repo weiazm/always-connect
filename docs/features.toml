@@ -195,7 +195,7 @@ mac_proof = "I35"
 [[feature]]
 id = "offline-pause"
 title = "无物理网络时暂停重试"
-design = ["64", "100.1"]
+design = ["64", "64.8", "100.1"]
 settings = "none: 自动判定物理网络状态"
 panel = "离线暂停和重新连接状态"
 panel_status = ["state", "detail"]
@@ -204,7 +204,7 @@ diagnostics_bundle = "connection"
 share = "none: 物理网络状态随本机网络变化"
 uninstall = "停止网络监视与重试"
 cli = "none: 使用 status 和 watch 查看，无物理网络暂停时通过 connection.pause_reason 区分"
-tests = ["scripts/on-demand-test.sh", "scripts/session-test.sh"]
+tests = ["scripts/on-demand-test.sh", "scripts/session-test.sh", "core/src/offline.rs", "core/src/oc_engine/recovery_tests.rs"]
 mac_proof = "I40"
 
 [[feature]]

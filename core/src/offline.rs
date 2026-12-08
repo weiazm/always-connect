@@ -54,8 +54,7 @@ impl Gate {
         if available {
             return self.observe(true);
         }
-        self.pending = None;
-        self.paused = true;
+        self.pause();
         if self.wanted {
             vec![Action::Cancel]
         } else {
@@ -71,11 +70,17 @@ impl Gate {
     pub fn held(&self) -> bool {
         self.held
     }
+    /// Enter pause on confirmed loss and retire any queued debounce deadline.
+    pub(crate) fn pause(&mut self) {
+        self.pending = None;
+        self.held = false;
+        self.paused = true;
+    }
     /// The held session ended while still offline: pause without a new
     /// debounce, so restoration resumes exactly once.
     pub fn release_hold(&mut self) {
-        if std::mem::take(&mut self.held) {
-            self.paused = true;
+        if self.held {
+            self.pause();
         }
     }
 }

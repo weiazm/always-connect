@@ -84,7 +84,6 @@ impl Shared {
             match event {
                 Event::Start => {
                     c.network.start();
-                    self.network_event(&mut c, None, (self.hooks.network_available)());
                     self.begin(&mut c);
                 }
                 Event::Availability(available) => self.network_event(&mut c, None, available),
@@ -279,7 +278,10 @@ impl Shared {
     /// Pause for a lost physical network: a login still in progress is
     /// cancelled; protection stays (tightened to blocking) and no respawn
     /// runs until the network returns. Never the manual-release path.
+    #[cold]
     fn suspend_offline(self: &Arc<Self>, c: &mut Core) {
+        c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
+        c.respawn_waiting = false;
         c.cstp_dns.retire_listener();
         self.retire_datagram(c);
         // Preserve the guard and its owner. A normal (non-manual)

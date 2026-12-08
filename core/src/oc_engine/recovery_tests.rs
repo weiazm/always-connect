@@ -554,6 +554,63 @@ fn suspended_rule_events_retire_routes_without_adding_optional_bypasses() {
 }
 
 #[test]
+fn new_attempt_reads_the_link_before_the_offline_deadline() {
+    for retry_now in [false, true] {
+        let f = Fixture::new();
+        let old_epoch = {
+            let mut c = f.engine.shared.core.lock().unwrap();
+            c.driver.start();
+            c.network.start();
+            c.respawn_waiting = true;
+            c.network.observe(false); // Deliver the deadline explicitly below.
+            c.respawn_epoch
+        };
+        f.available.store(false, Ordering::SeqCst);
+        assert!(!f.engine.shared.core.lock().unwrap().network.paused);
+        // A timer or an explicit retry can arrive during the debounce.
+        if retry_now {
+            assert!(f.engine.retry_now());
+        } else {
+            f.engine.send(Event::Respawn(old_epoch));
+        }
+        f.barrier();
+        let (attempts, paused, waiting, epoch) = {
+            let c = f.engine.shared.core.lock().unwrap();
+            (c.attempts, c.network.paused, c.respawn_waiting, c.respawn_epoch)
+        };
+        assert_eq!(attempts, 0, "an offline retry must not spawn");
+        assert!(paused);
+        assert!(!waiting);
+        assert_ne!(epoch, old_epoch);
+        f.network(true, None);
+        f.engine.send(Event::Respawn(old_epoch));
+        f.engine.send(Event::OfflineDeadline(1));
+        f.barrier();
+        assert!(wait_until(|| f.dir.join("ready").exists()));
+        assert_eq!(f.engine.shared.core.lock().unwrap().attempts, 1);
+    }
+}
+
+#[test]
+fn a_fresh_start_waits_for_a_physical_path() {
+    let f = Fixture::new();
+    // No watcher notification has arrived yet.
+    f.available.store(false, Ordering::SeqCst);
+    f.engine.start();
+    f.barrier();
+    let (attempts, paused) = {
+        let c = f.engine.shared.core.lock().unwrap();
+        (c.attempts, c.network.paused)
+    };
+    assert_eq!(attempts, 0, "an offline start must not spawn");
+    assert!(paused);
+    f.engine.stop(false, true);
+    f.stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    f.network(true, None);
+    assert_eq!(f.engine.shared.core.lock().unwrap().attempts, 0);
+}
+
+#[test]
 fn queued_respawn_waits_for_exit_event_after_process_is_reaped() {
     let f = Fixture::new();
     {
