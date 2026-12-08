@@ -518,6 +518,9 @@ extension HelperClient {
         var candidate = ""
         var rejected = false
         if status == .ready || status == .certificateRejected || !allowPreparation {
+        // The service uses the current static networks when it installs
+        // the login firewall, before the relay and engine are ready.
+        if !native { pushDirectDomains() }
             let result = loginPreparation.takeResultForIntent(target)
             candidate = result.address ?? ""
             rejected = result.certificateRejected

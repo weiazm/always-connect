@@ -741,15 +741,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     func setDirectDomains(_ domains: [String], withReply reply: @escaping (Bool) -> Void) {
-        queue.async {
-            // Rules as the App expanded them (§26.13); SplitRules ignores
-            // what it does not understand.
-            self.directRuleText = domains.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            self.engine?.updateDirectRules(self.directRuleText)
-            self.proxyOnly?.update(rules: self.directRuleText)
-            reply(true)
-        }
+        setDirectRuleText(domains.joined(separator: "\n"), withReply: reply)
     }
 
     func setDirectRuleText(_ text: String, withReply reply: @escaping (Bool) -> Void) {
@@ -777,6 +769,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.egress.enabled = false
                 self.proxyOnly?.updateEgress(nil)
                 self.reconcileProxyOnly()
+            let error = NetworkGuard.shared.updateLoginNetworks(text)
                 if wasGated && self.restartForEgressChange() { reply(true); return }
             }
             if let engine = self.engine {
@@ -790,7 +783,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.reconcileProxyOnly()
             }
             if changed && self.engine == nil { ac_reroute_drop_protection_changed() }
-            reply(true)
+            if let error { Self.log(error) }
+            reply(error == nil)
         }
     }
 

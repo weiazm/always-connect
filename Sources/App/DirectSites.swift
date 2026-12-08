@@ -143,16 +143,22 @@ extension DirectSites {
 extension AppSettings {
     /// The rules the own connection's DNS forwarder gets: names, site
     /// lists and geoip expanded (§26.13) by the Rust core into one
-    /// newline-joined text (§66.30); networks go elsewhere. The proxies'
+    /// newline-joined text (§66.30). Static networks carry their own tag
+    /// for the pre-login firewall. The proxies'
     /// lines ride along after it (§69): an older service ignores them.
     var directRuleText: String {
-        let direct = GeoData.expand(listRules.map(\.text), networks: false)
+        let rules = listRules
+        let direct = GeoData.expand(rules.map(\.text), networks: false)
+        let staticNetworks = rules.compactMap { rule -> String? in
+            guard case .network(let cidr) = rule else { return nil }
+            return "directnet:\(cidr)"
+        }
         let tunnel = tunnelDNS?.backgroundServiceRule ?? ""
         guard directOn, let directExceptions, !directExceptions.isEmpty else {
-            return [direct, tunnel, proxyRuleText].filter { !$0.isEmpty }.joined(separator: "\n")
+            return ([direct, tunnel, proxyRuleText] + staticNetworks).filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let excluded = GeoData.expand(directExceptions, networks: true).split(separator: "\n")
-        return ([direct, tunnel] + excluded.map { "except:\($0)" } + proxyServerDNSLines + proxyLines)
+        return ([direct, tunnel] + staticNetworks + excluded.map { "except:\($0)" } + proxyServerDNSLines + proxyLines)
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }

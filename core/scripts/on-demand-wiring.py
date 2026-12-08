@@ -328,6 +328,7 @@ final class NWPathMonitor {
 final class NetworkFacts {
     static var authorizationRequested = false
     func collect(path: Int, needsSSID: Bool, requestLocationAuthorization: Bool) -> OnDemandFacts {
+    func pushDirectDomains() {}
         Self.authorizationRequested = requestLocationAuthorization
         return OnDemandFacts(network: "wifi", ssid: nil, domains: ["corp.example.com", "example.net"], servers: ["192.0.2.53"])
     }
