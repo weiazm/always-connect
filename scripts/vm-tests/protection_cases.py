@@ -187,9 +187,22 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
   dhcp6 = 'ip6 and udp src port 546 and udp dst port 547 and dst host ff02::1:2'
   allowed = ['arp', dhcp, lan, gateway, link, mdns, dhcp6].map { |rule| "(#{rule})" }.join(' or ')
   ping = "icmp and dst host #{route.fetch(:gateway)} and icmp[0] = 8"
-  { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: packet_count(pcap, "not (#{allowed})"),
-    new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
-    kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
+  forbidden = "not (#{allowed})"
+  count = packet_count(pcap, forbidden)
+  evidence = { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: count,
+               new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
+               kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
+  if count.positive?
+    # Keep only aggregate counts. Packet contents and destination addresses stay
+    # in the temporary root-only capture.
+    filters = { ipv4: 'ip', ipv6: 'ip6', dns: '(tcp or udp) and dst port 53',
+                https_tcp: 'tcp and dst port 443', other_udp: 'udp and not dst port 53',
+                icmp: 'icmp or icmp6' }
+    evidence[:forbidden_counts] = filters.transform_values do |expression|
+      packet_count(pcap, "#{forbidden} and (#{expression})")
+    end
+  end
+  evidence
 end
 
 def capture_packets(directory, account, route, case_id)

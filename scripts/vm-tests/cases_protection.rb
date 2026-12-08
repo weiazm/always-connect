@@ -83,7 +83,7 @@ def protection_app_pid
   Integer(pids.strip, 10)
 end
 
-def protection_cleanup(address)
+def protection_cleanup(address, verify_system_https: false)
   unless protection_app_pid
     command('/usr/bin/open', '-g', APP)
     wait_until(22, 'Could not reopen the guest App for guarded rollback') { Open3.capture3(CLI, 'version').last.success? }
@@ -91,6 +91,13 @@ def protection_cleanup(address)
   cli('disconnect')
   cli('wait', '--until', 'direct', '--timeout', '12')
   wait_until(8, 'The guest did not recover HTTPS for guarded rollback') { protection_https(address).zero? }
+  if verify_system_https
+    # The guarded CLI probes by hostname. After DHCP returns, the pinned
+    # request can succeed before macOS restores the active resolver.
+    wait_until(20, 'The guest system DNS and HTTPS did not recover for guarded rollback') do
+      https_probe('--head', '--max-time', '2').last.success?
+    end
+  end
 rescue StandardError => error
   raise GuestCleanupIncomplete, "Guest protection recovery failed: #{safe_error(error.message)}"
 end
@@ -112,7 +119,7 @@ def protection_guard(scratch, id, seconds: 140)
       command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
       outcome = yield ip
     ensure
-      protection_cleanup(ip)
+      protection_cleanup(ip, verify_system_https: id == 'DROP-06')
     end
     finish.call
   end
