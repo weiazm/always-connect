@@ -393,6 +393,47 @@ struct SessionHarness {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
             }
             assertReleased("own-disconnect")
+        case "held-login-network-update":
+            let firewall = NetworkGuard.shared
+            let initial: Bool? = sync { session.setDirectRuleText("directnet:198.51.100.0/24", withReply: $0) }
+            check(initial == true, "direct rules received before login")
+            let accepted: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", cisco: false, candidate: "") { ok, _, _ in reply(ok) }
+            }
+            check(accepted == false && firewall.isHolding, "missing trusted peer leaves a held login")
+            check(lastRules().contains("to 198.51.100.0/24 no state"), "first hold includes the saved direct network")
+            let holder = firewall.held?.holder
+            let changed: Bool? = sync { session.setDirectDomains(["directnet:203.0.113.0/24", "except:ipcidr:203.0.113.128/25"], withReply: $0) }
+            check(changed == true && lastRules().contains("to 203.0.113.0/25 no state")
+                  && !lastRules().contains("198.51.100.0/24"), "legacy rules call updates the active anchor immediately")
+            let cleared: Bool? = sync { session.setDirectRuleText("", withReply: $0) }
+            check(cleared == true && !lastRules().contains("203.0.113.")
+                  && firewall.held?.holder == holder, "turning direct split off removes its network and keeps the login hold")
+            check(disconnect(session), "disconnect replied")
+            assertReleased("held-login-network-update")
+        case "preconnect-stop", "preconnect-error":
+            let blocked = scenario == "preconnect-stop"
+            setenv("FAKE_PRECONNECT", blocked ? "blocked" : "refused", 1)
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop protection off")
+            check(connect(session) == true, "own connection accepted")
+            let marker = root.appendingPathComponent("preconnect.pid")
+            if blocked {
+                check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "child ignores TERM before the connect hook")
+            } else {
+                check(waitFor(5) {
+                    sync { reply in session.getStatus { _, detail in reply(detail) } } == "VPN 网关拒绝连接"
+                }, "first failed attempt publishes a fixed error without its endpoint")
+            }
+            check(disconnect(session), "disconnect replied")
+            check(waitFor(4) {
+                status(session) == 0
+                    && sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } == 1
+                    && !NetworkGuard.shared.isHolding
+            }, "manual stop reaches disconnected and direct within four seconds")
+            if let text = try? String(contentsOf: marker, encoding: .utf8),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                check(kill(pid, 0) == -1 && errno == ESRCH, "no pre-connect child remains")
+            }
         case "own-lan-direct":
             // §40.1: without the domain split's forwarder (no relay here),
             // the gateway's private excludes still go via the physical

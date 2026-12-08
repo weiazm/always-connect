@@ -15,6 +15,15 @@ for arg in "$@"; do
   case "$arg" in --script=*) script=${arg#--script=} ;; esac
 done
 read -r credential || true
+case "${FAKE_PRECONNECT:-}" in
+  refused)
+    echo "Failed to connect to vpn.example.test: Connection refused" >&2
+    exit 1 ;;
+  blocked)
+    trap '' TERM
+    printf '%s\n' "$$" > "$(dirname "$0")/preconnect.pid"
+    while :; do sleep 0.05; done ;;
+esac
 # FAKE_SIGNAL_LOG: record how the engine ended this process (HUP keeps
 # the session, TERM logs it off, DESIGN.md §30.1).
 if [ -n "${FAKE_SIGNAL_LOG:-}" ]; then

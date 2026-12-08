@@ -146,6 +146,10 @@ final class NetworkGuard {
         ac_guard_update_held_allow_networks(networks.joined(separator: ","))
     }
 
+    func updateLoginNetworks(_ rules: String) -> String? {
+        Self.take(ac_guard_update_login_networks(rules))
+    }
+
     // MARK: - Direct-address table (plan v2, DESIGN.md §25.8)
 
     /// In pf when this returns true; invalid entries fail the whole call.
@@ -259,6 +263,8 @@ func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs:
 @_silgen_name("ac_guard_holder") func ac_guard_holder() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_supersede_own_holders") func ac_guard_supersede_own_holders()
 @_silgen_name("ac_guard_update_held_allow_networks") func ac_guard_update_held_allow_networks(_ n: UnsafePointer<CChar>)
+@_silgen_name("ac_guard_update_login_networks")
+private func ac_guard_update_login_networks(_ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_add_direct") func ac_guard_add_direct(_ ips: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_guard_remove_direct") func ac_guard_remove_direct(_ ips: UnsafePointer<CChar>)
 @_silgen_name("ac_guard_flush_direct") func ac_guard_flush_direct()

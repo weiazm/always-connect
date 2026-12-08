@@ -152,6 +152,7 @@ impl Shared {
         c.tunnel_retrying = false;
         c.script_tun = false;
         c.saw_login_failed = false;
+        c.transport_error = None;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
         c.tunnel_lease = None;
@@ -365,6 +366,11 @@ impl Shared {
                 else if line.ends_with("Operation timed out") || line.ends_with("Connection timed out") { Some(Detail::ConnectionTimeout) }
                 else { None };
             if let Some(kind) = kind {
+                c.transport_error = Some(match kind {
+                    Detail::ConnectionRefused => LOGIN_REFUSED,
+                    Detail::ConnectionTimeout => LOGIN_TIMEOUT,
+                    _ => LOGIN_UNREACHABLE,
+                });
                 record(Code::GatewayUnreachable, Some(kind), None);
                 if matches!(kind, Detail::HostUnreachable | Detail::NetworkUnreachable) {
                     request(Reason::GatewayUnreachable);

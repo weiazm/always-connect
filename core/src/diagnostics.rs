@@ -785,7 +785,10 @@ fn engine(value: &Value) -> &'static str {
 pub(crate) fn detail(value: &Value) -> &'static str {
     match value.as_str() {
         Some("等待网络恢复") => "等待网络恢复",
-        other => crate::cisco::diagnostic_detail(other.unwrap_or("")),
+        other => {
+            let text = other.unwrap_or("");
+            crate::oc_engine::login_failure_detail(text).unwrap_or_else(|| crate::cisco::diagnostic_detail(text))
+        }
     }
 }
 

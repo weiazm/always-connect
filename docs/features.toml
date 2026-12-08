@@ -45,31 +45,31 @@ mac_proof = "H1"
 [[feature]]
 id = "own-connection"
 title = "自建连接与证书转接"
-design = ["23", "26", "45", "91"]
+design = ["23", "26", "45", "91", "102.3"]
 settings = "账号页选择证书、连接页选择模式"
 panel = "连接开关、转接阶段与错误"
-panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice"]
+panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice", "lastError"]
 checkup = ["connection.tunnel", "connection.bound_route", "certificate.expiry"]
 diagnostics_bundle = ["connection", "certificate"]
 share = "none: 连接方式留在本机，登录证书选项绑定本机钥匙串"
 uninstall = "停止引擎与转接，清除 App 证书选择和会话状态，保留系统登录证书"
 cli = ["mode.set"]
-tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs"]
+tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/oc_engine/tests.rs"]
 mac_proof = "I1"
 
 [[feature]]
 id = "drop-protection"
 title = "断线保护"
-design = ["21.6", "25", "68", "94", "95.9"]
+design = ["21.6", "25", "68", "94", "95.9", "102.1"]
 settings = "连接页断线保护"
 panel = "断线保护开关及重连状态"
 panel_status = ["protectsDrops", "networkHeld", "pfWarning", "oldStateNotice"]
-checkup = ["protection.rules", "protection.anchor", "probe.physical"]
+checkup = ["protection.rules", "protection.pf", "protection.anchor", "protection.ipv6", "protection.states", "probe.physical"]
 diagnostics_bundle = "connection"
 share = "general.drop_protection"
 uninstall = "恢复网络，清除防火墙锚点及持有记录"
 cli = ["drop-protection.set"]
-tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "core/src/network_check.rs"]
+tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "core/src/network_check.rs", "core/src/network_guard.rs"]
 mac_proof = "H8"
 
 [[feature]]
@@ -375,7 +375,7 @@ mac_proof = "L58"
 [[feature]]
 id = "diagnostics"
 title = "体检与诊断包"
-design = ["63", "64.4", "64.5", "74", "89.8", "90", "92", "96.1", "96.2", "99", "99.1"]
+design = ["63", "64.4", "64.5", "74", "89.8", "90", "92", "96.1", "96.2", "99", "99.1", "102.2"]
 settings = "诊断页体检、诊断包与历史"
 panel = "面板显示当前状态并可导出诊断包"
 panel_status = ["state"]

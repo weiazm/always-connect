@@ -64,6 +64,21 @@ fn a_stop_request_after_the_engine_finished_is_answered_at_once() {
     drop(engine);std::fs::remove_dir_all(support).unwrap();
 }
 
+#[test]
+fn stop_grace_depends_on_the_current_child_having_reached_a_tunnel() {
+    let (engine, support) = split_engine("stop-grace");
+    let mut core = engine.shared.core.lock().unwrap();
+    assert_eq!(Shared::stop_kill_grace(&core), 1.0);
+    core.hook_fired = true;
+    assert_eq!(Shared::stop_kill_grace(&core), 8.0);
+    core.hook_fired = false;
+    core.tunnel_if = Some("utun99".into());
+    assert_eq!(Shared::stop_kill_grace(&core), 8.0);
+    drop(core);
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
 /// A routing table behind the fake route(8) and netstat (§81 tests).
 fn fake_kernel(engine: &Engine, rows: &[(&str, &str, &'static str)]) -> Arc<Mutex<std::collections::BTreeMap<String, (String, &'static str)>>> {
     let kernel = Arc::new(Mutex::new(rows.iter().map(|(d, g, f)| (d.to_string(), (g.to_string(), *f))).collect::<std::collections::BTreeMap<_, _>>()));

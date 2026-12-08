@@ -81,23 +81,39 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn login(physical: &str, gateways: Vec<String>, port: u16, udp: bool) -> Self {
-        let mut lans = Vec::new();
-        if !physical.is_empty() {
-            for (interface, (lo, hi)) in crate::direct_routes::attached_interfaces() {
-                if interface != physical { continue; }
-                let (first, last) = (std::net::Ipv4Addr::from(lo), std::net::Ipv4Addr::from(hi));
-                let prefix = (lo ^ hi).leading_zeros();
-                if first.is_private() && last.is_private() && prefix >= 8 {
-                    lans.push(format!("{first}/{prefix}"));
-                }
-            }
-        }
-        Self { physical_if: physical.to_owned(), gateway_ips: gateways, allow_networks: lans,
+        Self { physical_if: physical.to_owned(), gateway_ips: gateways, allow_networks: login_networks(physical, &[]),
             login_port: Some(port), login_udp: udp, strict_dns: true, ..Self::default() }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+fn login_networks(physical: &str, configured: &[String]) -> Vec<String> {
+    if physical.is_empty() { return Vec::new(); }
+    let mut networks: BTreeSet<_> = configured.iter().cloned().collect();
+    for (interface, (lo, hi)) in crate::direct_routes::attached_interfaces() {
+        if interface != physical { continue; }
+        let (first, last) = (std::net::Ipv4Addr::from(lo), std::net::Ipv4Addr::from(hi));
+        let prefix = (lo ^ hi).leading_zeros();
+        if first.is_private() && last.is_private() && prefix >= 8 {
+            networks.insert(format!("{first}/{prefix}"));
+        }
+    }
+    networks.into_iter().collect()
+}
+
+fn static_login_networks(text: &str) -> Vec<String> {
+    use crate::dns_forwarder::{cidr_range, SplitRules};
+    // GeoIP entries in the DNS matcher do not denote static direct routes.
+    let entries = text.lines().map(str::trim);
+    let matcher = SplitRules::new(&entries.clone().filter(|line| line.starts_with("except:ipcidr:")).collect::<Vec<_>>());
+    let written = entries.filter_map(|line| line.strip_prefix("directnet:"))
+        .filter(|cidr| cidr_range(cidr).is_some());
+    matcher.effective_networks(written).into_iter().filter_map(|network| {
+        let (lo, hi) = cidr_range(&network)?;
+        Some(format!("{}/{}", std::net::Ipv4Addr::from(lo), (lo ^ hi).leading_zeros()))
+    }).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
     pub boot_session: String,
@@ -320,6 +336,7 @@ impl Pfctl {
 
 struct State {
     record: Option<Record>,
+    login_networks: Vec<String>,
     own_generation: u64,
     active_own: Option<String>,
     owner_present: bool,
@@ -372,6 +389,7 @@ impl Guard {
             settings,
             state: Mutex::new(State {
                 record: None,
+                login_networks: Vec::new(),
                 own_generation: 0,
                 active_own: None,
                 owner_present: false,
@@ -445,9 +463,49 @@ impl Guard {
         if Self::is_stale(&state, holder) { return Err("连接请求已过期".into()); }
         self.clear_login_deadline(&mut state);
         let mut next = inputs.clone();
+        if holder != CISCO_HOLDER {
+            next.allow_networks = login_networks(&inputs.physical_if, &state.login_networks);
+        }
         next.login_generation = state.own_generation;
         if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
         Ok(())
+    }
+
+    /// Keep the login policy current even before a login holder exists.
+    pub(crate) fn update_login_networks(self: &Arc<Self>, rules: &str) -> Option<String> {
+        let networks = static_login_networks(rules);
+        let mut state = self.state.lock().unwrap();
+        if let Some(task) = state.login_deadline.as_mut().filter(|task| task.holder != CISCO_HOLDER) {
+            task.update_networks(&networks);
+        }
+        state.login_networks = networks;
+        let Some(record) = state.record.as_ref().filter(|record| {
+            !record.connected && record.holder != CISCO_HOLDER && record.inputs.login_port.is_some()
+        }) else { return None };
+        let allow_networks = login_networks(&record.inputs.physical_if, &state.login_networks);
+        if record.inputs.allow_networks == allow_networks { return None; }
+        let removed = record.inputs.allow_networks.iter().any(|network| !allow_networks.contains(network));
+        let holder = record.holder.clone();
+        let next = Inputs { allow_networks, ..record.inputs.clone() };
+        if let Some(error) = self.apply_locked(&mut state, &holder, false, &next) {
+            return Some(error);
+        }
+        let error = if removed {
+            // Existing PF states can outlive a rules reload. Keep states
+            // still allowed by the new policy and never flush them all here.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let policy = crate::pf_verify::BlockingPolicy::new(&next.physical_if, &next.gateway_ips,
+                next.login_port.unwrap(), next.login_udp, &next.allow_networks);
+            policy.and_then(|policy| crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)))
+                .err().map(|_| "放行规则已更新，旧连接清理未确认".to_owned())
+        } else { None };
+        drop(state);
+        crate::reroute::request(crate::reroute::RULES);
+        error
+    }
+
+    pub(crate) fn held_record(&self) -> Option<Record> {
+        self.state.lock().unwrap().record.clone()
     }
 
     /// Only amend the narrow login policy of this exact engine. Returning to
@@ -975,6 +1033,55 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_login_networks_load_once_per_change_and_preserve_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("pfctl-stub");
+        std::fs::write(&tool, r#"#!/bin/sh
+d=$(dirname "$0")
+case "$*" in
+    -E) echo "Token: 42" >&2 ;;
+    *" -f -") echo load >> "$d/loads"; cat > "$d/rules" ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard = Arc::new(Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
+            grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) }));
+        guard.owner_attached();
+        let count = || std::fs::read_to_string(dir.path().join("loads")).unwrap().lines().count();
+        let rules = || std::fs::read_to_string(dir.path().join("rules")).unwrap();
+        assert_eq!(guard.update_login_networks("directnet:198.51.100.0/24"), None);
+        let holder = guard.new_own_holder();
+        let inputs = Inputs::login("en0", vec!["192.0.2.1".into()], 443, false);
+        guard.install_login(&holder, &inputs).unwrap();
+        let original = guard.held_record().unwrap();
+        assert!(rules().contains("to 198.51.100.0/24 no state"));
+        let updated = "directnet:203.0.113.0/24\nexcept:ipcidr:203.0.113.128/25\n\
+                       directnet:1.2.3.4/33\ndirectnet:::1/128\nipcidr:192.0.2.0/24";
+        assert_eq!(guard.update_login_networks(updated), None);
+        let after = guard.held_record().unwrap();
+        assert_eq!(after, Record {
+            inputs: Inputs { allow_networks: login_networks("en0", &["203.0.113.0/25".into()]), ..original.inputs.clone() },
+            ..original
+        });
+        assert!(rules().contains("to 203.0.113.0/25 no state"));
+        for forbidden in ["203.0.113.128", "198.51.100.", "1.2.3.4", "::1/128", "192.0.2.0/24"] {
+            assert!(!rules().contains(forbidden), "{forbidden}");
+        }
+        assert_eq!(guard.update_login_networks(updated), None);
+        assert_eq!(count(), 2);
+        assert_eq!(guard.update_login_networks(""), None);
+        assert!(!rules().contains("to 203.0.113."));
+        assert_eq!(count(), 3);
+
+        let cisco = Inputs::login("en0", inputs.gateway_ips, 443, true);
+        guard.install_login(CISCO_HOLDER, &cisco).unwrap();
+        let original = guard.held_record().unwrap();
+        assert_eq!(guard.update_login_networks(updated), None);
+        assert_eq!(guard.held_record(), Some(original));
+        assert_eq!(count(), 4);
+    }
 
     #[test]
     fn startup_removes_the_legacy_proxy_anchor_and_reference_only() {

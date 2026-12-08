@@ -674,6 +674,9 @@ impl Shared {
                 }
                 self.log_path(c, "tunnel", tun.as_deref());
                 c.hook_fired = true;
+                if c.last_error.as_deref().and_then(login_failure_detail).is_some() {
+                    c.last_error = None;
+                }
                 if let Some(servers) = c.cstp_dns.accepted() {
                     c.tunnel_dns = servers.to_vec();
                 }

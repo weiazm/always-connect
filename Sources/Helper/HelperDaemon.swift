@@ -672,7 +672,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.lastRetryCount = retries
                 var detail = self.terminalDetail ?? ""
                 self.terminalDetail = nil
-                if reason == .authFailure || reason == .approvalDeclined, let error {
+                if reason != .stoppedManual, let error {
                     detail = error
                 }
                 // The App reads proxy status in response to disconnected.
@@ -721,6 +721,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         pendingLogin = nil
         startGeneration += 1 // a replacement waiting to start never does
         preparedLogin = nil
+        relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
         NetworkGuard.shared.release(holder: nil, reason: reason)
         // The Cisco kill switch, always: an own-connection engine
@@ -730,26 +731,37 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             // A running own connection restores routes itself once
             // openconnect has logged out.
             engine.stop()
+        } else if let stoppingEngine {
+            let generation = startGeneration
+            stoppingEngine.stop { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.startGeneration == generation else { return }
+                    self.stoppingEngine = nil
+                    self.publishManualStop()
+                }
+            }
         } else {
             engine = nil
             activeParameters = nil
             // No engine running: a Cisco session, or a service
             // restarted under a held set (DESIGN.md §20.4, §二十一).
             CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: reason, proxyOnlyActive: proxyOnly != nil)
-            reconcileProxyOnly()
+            publishManualStop()
         }
     }
 
+    private func publishManualStop() {
+        reconcileProxyOnly()
+        lastStateCode = SessionDriverClient.State.disconnected.rawValue
+        lastDetail = ""
+        lastReasonCode = 1
+        lastRetryCount = 0
+        push(state: lastStateCode, detail: lastDetail)
+    }
+
     func setDirectDomains(_ domains: [String], withReply reply: @escaping (Bool) -> Void) {
-        queue.async {
-            // Rules as the App expanded them (§26.13); SplitRules ignores
-            // what it does not understand.
-            self.directRuleText = domains.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            self.engine?.updateDirectRules(self.directRuleText)
-            self.proxyOnly?.update(rules: self.directRuleText)
-            reply(true)
-        }
+        setDirectRuleText(domains.joined(separator: "\n"), withReply: reply)
     }
 
     func setDirectRuleText(_ text: String, withReply reply: @escaping (Bool) -> Void) {
@@ -757,9 +769,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             // Rules as the App's Rust core expanded them; SplitRules ignores
             // what it does not understand (§26.13, §66.30).
             self.directRuleText = text
+            let error = NetworkGuard.shared.updateLoginNetworks(text)
             self.engine?.updateDirectRules(text)
             self.proxyOnly?.update(rules: text)
-            reply(true)
+            if let error { Self.log(error) }
+            reply(error == nil)
         }
     }
 
@@ -1321,7 +1335,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 return
             }
             DispatchQueue.global(qos: .utility).async {
-                reply(NetworkGuard.take(ac_cisco_network_check()) ?? "[]")
+                reply(NetworkGuard.take(ac_network_check_without_engine()) ?? "[]")
             }
         }
     }
@@ -1362,8 +1376,8 @@ private func ac_hysteria_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@
 @_silgen_name("ac_hysteria_clean_runtime") private func ac_hysteria_clean_runtime()
 @_silgen_name("ac_hysteria_probe") private func ac_hysteria_probe(_ server: UnsafePointer<CChar>, _ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
-@_silgen_name("ac_cisco_network_check")
-private func ac_cisco_network_check() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_network_check_without_engine")
+private func ac_network_check_without_engine() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_proxy_only_network_check_run")
 private func ac_proxy_only_network_check_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 

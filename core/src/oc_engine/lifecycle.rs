@@ -30,6 +30,10 @@ impl Core {
 }
 
 impl Shared {
+    pub(super) fn stop_kill_grace(c: &Core) -> f64 {
+        if c.hook_fired || c.tunnel_if.is_some() { 8.0 } else { 1.0 }
+    }
+
     pub(super) fn publish(&self, c: &Core) {
         let info = Info {
             tunnel_if: c.last_pf.as_ref().map(|p| p.0.clone()),
@@ -296,7 +300,7 @@ impl Shared {
         if let Some(child) = c.child.as_ref().filter(|_| c.child_alive()) {
             let (pid, generation) = (child.pid, child.generation);
             unsafe { libc::kill(pid, libc::SIGTERM) };
-            self.after(8.0, Event::StopKill { pid, generation });
+            self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
         }
         self.report(c, "等待网络恢复");
     }
@@ -451,9 +455,8 @@ impl Shared {
             let child = c.child.as_ref().unwrap();
             let (pid, generation) = (child.pid, child.generation);
             unsafe { libc::kill(pid, if keep_session { libc::SIGHUP } else { libc::SIGTERM }) };
-            // openconnect logs out on SIGTERM and can hang there when the
-            // gateway (or the App's relay) is already gone.
-            self.after(8.0, Event::StopKill { pid, generation });
+            // Only a child that reached a tunnel needs time to log out.
+            self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
         } else {
             self.finish_manual_stop(c);
         }
@@ -681,12 +684,15 @@ impl Shared {
             }
         }
         c.unhooked_attempts = c.unhooked_attempts.saturating_add(1);
+        let mut detail = "child exited without connect hook";
         if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
+            detail = c.transport_error.unwrap_or(LOGIN_NO_TUNNEL);
+            c.last_error = Some(detail.to_owned());
             crate::event_history::record(crate::event_history::Code::LoginTransportFailed,
                 Some(crate::event_history::Detail::VpnGateway), None);
         }
         if c.unhooked_attempts >= 2 { self.probe_gateway_path(c); }
-        self.handle_post_auth_failure(c, "child exited without connect hook");
+        self.handle_post_auth_failure(c, detail);
     }
 
     fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {
@@ -712,6 +718,7 @@ impl Shared {
             self.report(c, detail);
             self.respawn_after(c, delay.as_secs_f64());
         } else if let DriverAction::Reauthenticate { delay } = c.driver.on_drop(false) {
+            self.report(c, detail);
             self.respawn_after(c, delay.as_secs_f64());
         } else {
             self.finish_terminal(c, Terminal::AttemptsExhausted, detail);
@@ -736,6 +743,8 @@ impl Shared {
     }
 
     fn finish_manual_stop(&self, c: &mut Core) {
+        let check_paths = c.hook_fired || c.tunnel_if.is_some() || c.last_pf.is_some()
+            || crate::route_owner::held(&c.support()) || !self.routes.tracked_targets().is_empty();
         // The split's own changes first: the forwarder, then the routes.
         self.stop_split(c);
         // Idempotent restore (a child stopped between retries never ran
@@ -744,10 +753,11 @@ impl Shared {
         self.guard.release(Some(&self.holder), network_guard::reason::USER);
         // Disconnected means the local network works: nothing dead in front
         // of DNS or the default route (§81).
-        self.check_paths(c, "断开", false);
+        if check_paths { self.check_paths(c, "断开", false); }
         c.request_reroute(crate::reroute::CONNECTION);
         c.last_pf = None;
         c.pf_needs_load = false;
+        c.last_error = None;
         self.remove_manual_flag(c);
         let detail = if restored && !self.guard.is_holding() {
             ""

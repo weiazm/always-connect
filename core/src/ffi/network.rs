@@ -391,6 +391,12 @@ pub extern "C" fn ac_guard_update_held_allow_networks(networks: *const c_char) {
 }
 
 #[no_mangle]
+pub extern "C" fn ac_guard_update_login_networks(rules: *const c_char) -> *mut c_char {
+    guard().zip(c_str(rules)).and_then(|(g, rules)| g.update_login_networks(&rules))
+        .map(owned).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "C" fn ac_guard_add_direct(ips: *const c_char) -> bool {
     guard().is_some_and(|g| g.add_direct(&c_list(ips, ',')))
 }

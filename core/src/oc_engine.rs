@@ -145,6 +145,16 @@ enum Credential {
     Cookie,
 }
 
+const LOGIN_NO_TUNNEL: &str = "连接在隧道建立前中断";
+const LOGIN_UNREACHABLE: &str = "无法到达 VPN 网关";
+const LOGIN_REFUSED: &str = "VPN 网关拒绝连接";
+const LOGIN_TIMEOUT: &str = "连接 VPN 网关超时";
+
+pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
+    [LOGIN_NO_TUNNEL, LOGIN_UNREACHABLE, LOGIN_REFUSED, LOGIN_TIMEOUT]
+        .into_iter().find(|label| *label == detail)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Timer {
     ForceKill,
@@ -407,6 +417,7 @@ struct Core {
     direct_certificate_error: Option<bool>,
     gate_lost: bool,
     saw_login_failed: bool,
+    transport_error: Option<&'static str>,
     fed: Credential,
     cookie_fallback_used: bool,
     attempts: u32,
@@ -535,6 +546,7 @@ impl Engine {
                 direct_certificate_error: None,
                 gate_lost: false,
                 saw_login_failed: false,
+                transport_error: None,
                 fed: Credential::Password,
                 cookie_fallback_used: false,
                 attempts: 0,

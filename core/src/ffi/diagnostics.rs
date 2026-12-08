@@ -64,14 +64,19 @@ pub extern "C" fn ac_lan_network_check() -> *mut c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_cisco_network_check() -> *mut c_char {
+pub extern "C" fn ac_network_check_without_engine() -> *mut c_char {
+    use crate::network_check;
     let guard = crate::network_guard::shared();
-    let snapshot = || guard.as_ref().and_then(|g| g.held())
-        .filter(|(holder, _)| holder == crate::network_guard::CISCO_HOLDER);
+    let snapshot = || guard.as_ref().and_then(|g| g.held_record());
     let before = snapshot();
-    let expected = before.as_ref().map(|(_, i)| crate::network_check::cisco_expected(i)).unwrap_or_default();
-    let mut rows = crate::network_check::run_cisco(&expected);
-    if before != snapshot() { rows = crate::network_check::changed(); }
+    let mut rows = if let Some(expected) = before.as_ref().and_then(network_check::held_own_expected) {
+        network_check::run(&expected)
+    } else {
+        let expected = before.as_ref().filter(|r| r.holder == crate::network_guard::CISCO_HOLDER)
+            .map(|r| network_check::cisco_expected(&r.inputs)).unwrap_or_default();
+        network_check::run_cisco(&expected)
+    };
+    if before != snapshot() { rows = network_check::changed(); }
     owned(serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into()))
 }
 
