@@ -20,11 +20,17 @@ def own_failed_attempt?(status, lines)
 end
 
 def own_unreachable_gateway
-  # Reserve a loopback port without listening so every TCP attempt is refused.
-  Socket.open(Socket::AF_INET, Socket::SOCK_STREAM) do |socket|
-    socket.bind(Socket.sockaddr_in(0, '127.0.0.1'))
-    yield "127.0.0.1:#{socket.local_address.ip_port}"
+  # macOS can silently drop SYNs to a bound socket that has not called
+  # listen. Release the ephemeral listener and prove the intended refusal.
+  host = '127.0.0.1'
+  port = TCPServer.open(host, 0) { |server| server.addr.fetch(1) }
+  refused = begin
+    Socket.tcp(host, port, connect_timeout: 1) { false }
+  rescue Errno::ECONNREFUSED
+    true
   end
+  check(refused, 'The guest fixture endpoint did not refuse TCP')
+  yield "#{host}:#{port}"
 end
 
 def own_set_gateway(target)

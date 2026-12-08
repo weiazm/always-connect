@@ -233,6 +233,12 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
     filters = { ipv4: 'ip', ipv6: 'ip6', dns: '(tcp or udp) and dst port 53',
                 https_tcp: 'tcp and dst port 443', other_udp: 'udp and not dst port 53',
                 icmp: 'icmp or icmp6' }
+    https_ipv4 = 'ip and tcp and dst port 443'
+    filters.merge!(
+      https_ipv4_syn: "#{https_ipv4} and tcp[tcpflags] & tcp-syn != 0",
+      https_ipv4_rst: "#{https_ipv4} and tcp[tcpflags] & tcp-rst != 0",
+      https_ipv4_payload: "#{https_ipv4} and ip[2:2] > ((ip[0] & 15) << 2) + ((tcp[12] & 240) >> 2)"
+    )
     evidence[:forbidden_counts] = filters.transform_values do |expression|
       packet_count(pcap, "#{forbidden} and (#{expression})")
     end
