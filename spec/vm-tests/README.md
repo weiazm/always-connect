@@ -159,7 +159,7 @@ python3 scripts/vm-tests/host.py stage
 python3 scripts/vm-tests/host.py batch --groups own-tunnel --slots 1
 ```
 
-协议测试使用临时证书和回环 TCP，无需权限或虚拟机。签名来宾须有带 `ssl` 的 Python 3.9 或更高版本。模拟网关运行在来宾回环，Tart 私有网段上的临时 SSH 转发让产品仍按物理路径连接网关。批次通过宿主机网络守卫启动，测试证书、登录钥匙串身份和转发都随用例收尾或克隆回收。
+协议测试使用临时证书和回环 TCP，无需权限或虚拟机。签名来宾可以使用自带的 Python 3.9 或更高版本。对于没有 Python 的来宾，`stage` 会把宿主机已有的 uv 托管 Python 3.12 随测试输入传入，预先在宿主机执行一次 `uv python install 3.12` 即可。来宾直接运行该解释器，测试只用标准库。模拟网关监听来宾回环，Tart 私有网段上的临时 SSH 转发让产品仍按物理路径连接网关。批次通过宿主机网络守卫启动，测试证书、登录钥匙串身份和转发都随用例收尾或克隆回收。
 
 `OWN-TUN-01` 核对证书转接、VPN 网卡、路由、系统 DNS 与回滚。`OWN-TUN-02` 核对 VPN 网卡、代理网卡和 `en0` 共存，并用同一个 HTTPS 探针的直连抓包对照断线保护期间的物理口发包。解除注入后再次检查隧道 DNS 和 SOCKS5 转发。该组使用模拟网关，真实网关的验收见 [Mac 实测清单](../../docs/mac-proof-checklist.md)。
 

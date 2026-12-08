@@ -19,14 +19,15 @@ end
 
 def own_tun_gateway(directory)
   options = JSON.parse(File.read(File.join(directory, 'options.json')))
-  python = '/usr/bin/python3'
-  _, _, available = Open3.capture3(python, '-c', 'import ssl, sys; sys.exit(sys.version_info < (3, 9))')
+  staged = File.expand_path('../../guest-python/bin/python3.12', __dir__)
+  python = File.executable?(staged) ? staged : '/usr/bin/python3'
+  _, _, available = Open3.capture3(python, '-I', '-B', '-c', 'import ssl, sys; sys.exit(sys.version_info < (3, 9))')
   unless available.success?
-    raise VMFaults::Error.new('blocked', 'The disposable guest needs Python 3.9 or newer with ssl')
+    raise VMFaults::Error.new('blocked', 'No usable guest Python; stage with a uv-managed Python 3.12 on the host')
   end
   ready = File.join(directory, 'ready.json')
   File.unlink(ready) if File.exist?(ready)
-  child = Process.spawn(python, '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
+  child = Process.spawn(python, '-I', '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
                         '--port', options.fetch('port').to_s,
                         '--cert', File.join(directory, 'server.pem'), '--key', File.join(directory, 'server.key'),
                         '--require-client-cert', File.join(directory, 'ca.pem'), '--control-dir', directory,

@@ -372,6 +372,31 @@ def verify_staged_app(app):
     return pin, metadata["CFBundleShortVersionString"]
 
 
+def stage_guest_python(inputs):
+    """Copy an already installed standalone runtime for guests without CLT."""
+    uv = shutil.which("uv")
+    if not uv:
+        return
+    found = subprocess.run((uv, "python", "find", "--offline", "--managed-python", "3.12"),
+                           cwd=REPO, text=True, capture_output=True, timeout=12)
+    if found.returncode != 0:
+        return
+    source = Path(found.stdout.strip()).resolve().parent.parent
+    target = inputs.resolve() / "guest-python"
+    # Preserve the runtime's relative symlinks. Omit user-installed packages
+    # and build files: the fixture imports only standard-library modules.
+    target.mkdir()
+    shutil.copytree(source / "bin", target / "bin", symlinks=True)
+    shutil.copytree(source / "lib", target / "lib", symlinks=True,
+                    ignore=shutil.ignore_patterns("site-packages", "__pycache__"))
+    for path in target.rglob("*"):
+        if path.is_symlink() and (Path(os.readlink(path)).is_absolute() or not path.resolve().is_relative_to(target)):
+            raise RuntimeError("The standalone guest Python has a non-relocatable symlink")
+    command(target / "bin/python3.12", "-I", "-B", "-c",
+            "import pathlib, ssl, sys; assert pathlib.Path(sys.prefix) == pathlib.Path(sys.argv[1])",
+            target, capture_output=True, timeout=10)
+
+
 def stage_inputs(reuse_app=False):
     sha = source_sha()
     paths = (*APP_BUILD_PATHS, "spec/vm-tests", "docs/cli-actions.txt")
@@ -394,6 +419,7 @@ def stage_inputs(reuse_app=False):
         shutil.copy2(script, scripts / "vm-tests" / script.name)
     fixture = "mock_cstp_gateway.py"
     shutil.copy2(REPO / "scripts/vm-tests" / fixture, scripts / "vm-tests" / fixture)
+    stage_guest_python(inputs)
     (inputs / "docs").mkdir()
     shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
     archive = inputs / "AlwaysConnect.zip"
