@@ -8,9 +8,9 @@ import sys
 import time
 
 from lifecycle_cases import (
-    FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SUPPORT, _await_file, _fallback_clean,
-    _fallback_events, _file_absent, _guest_result, _guest_time, _host, _https, _launch, _open_panel,
-    _require, _seed_hold_account, _wait_fallback_clean,
+    APP_EXEC, FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SUPPORT, _await_file,
+    _fallback_clean, _fallback_events, _file_absent, _guest_result, _guest_time, _host, _https,
+    _launch, _open_panel, _require, _seed_hold_account, _wait_fallback_clean,
 )
 
 
@@ -248,28 +248,37 @@ def fallback_link_down(account, directory)
   route = network
   interface = route.fetch(:interface)
   up = -> { read_command('/sbin/ifconfig', '-l', '-u').split.grep(/\Aen[0-9]+\z/) }
-  raise 'Expected only the verified guest NAT interface to be up' unless up.call == [interface]
+  interfaces = up.call
+  raise 'The verified NAT interface is not up' unless interfaces.include?(interface)
   wait_for(61, 'The fallback deadline did not approach') { Time.now.to_f >= deadline - 10 }
   raise 'The guest fallback registration changed' unless guard!(account, 8) == deadline
-  started_at = now
   seconds_to_expiry = deadline - Time.now.to_f
   raise 'The link fault missed the fallback deadline window' unless seconds_to_expiry.between?(9, 10)
+  changed = []
   begin
-    read_command('/sbin/ifconfig', interface, 'down')
-    raise 'The guest interface stayed up' unless up.call.empty?
-    wait_for(41, 'The 40-second link fault did not elapse') { now >= started_at + 40 }
+    interfaces.sort_by { |device| device == interface ? 1 : 0 }.each do |device|
+      changed << device
+      read_command('/sbin/ifconfig', device, 'down')
+    end
+    raise 'A guest Ethernet interface stayed up' unless up.call.empty?
+    link_down_at = now
+    wait_for(41, 'The 40-second link fault did not elapse') { now >= link_down_at + 40 }
+    link_down_seconds = now - link_down_at
     raise 'The guest link returned before the fault was released' unless up.call.empty?
   ensure
-    read_command('/sbin/ifconfig', interface, 'up')
+    # Roll back all mutation attempts even if restoring one adapter fails.
+    failed = changed.reverse.reject { |device| system('/sbin/ifconfig', device, 'up', out: File::NULL, err: File::NULL) }
     read_command(IPCONFIG, 'set', interface, 'DHCP')
+    raise 'Could not restore every guest interface' unless failed.empty?
   end
   wait_for(24, 'The guest interface did not regain its route and address') do
     address, _, ip_status = Open3.capture3(IPCONFIG, 'getifaddr', interface)
     current, _, route_status = Open3.capture3('/sbin/route', '-n', 'get', 'default')
-    ip_status.success? && IPAddr.new(route.fetch(:lan)).include?(address.strip) && up.call == [interface] &&
-      route_status.success? && current.match?(/^\s*interface:\s*#{interface}\s*$/)
+    ip_status.success? && IPAddr.new(route.fetch(:lan)).include?(address.strip) && (interfaces - up.call).empty? &&
+      route_status.success? && current.match?(/^\s*interface:\s*#{interface}\s*$/) &&
+      current.match?(/^\s*gateway:\s*#{Regexp.escape(route.fetch(:gateway))}\s*$/)
   end
-  { fallback_deadline: deadline, seconds_to_expiry: seconds_to_expiry.round(3), link_down_seconds: 40,
+  { fallback_deadline: deadline, seconds_to_expiry: seconds_to_expiry.round(3), link_down_seconds: link_down_seconds.round(3),
     address_restored: true }
 end
 
@@ -388,7 +397,11 @@ def _run(guest, output, case_id):
             _require(_file_absent(guest, f"{SUPPORT}/login-gateway-cache.json"),
                      "The synthetic guest has a trusted gateway cache")
             phase = "fixture account setup"
-            if case_id != "FB-06":
+            if case_id in ("DROP-11", "OWN-01", "OWN-03", "OFF-01"):
+                guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
+                                     "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
+                                     "-T", APP_EXEC)
+            elif case_id != "FB-06":
                 _seed_hold_account(guest)
             if case_id in ("DROP-06", "DROP-07", "OFF-01") and _file_absent(
                     guest, "/private/var/root/alwaysconnect-vm-tests/faults.rb"):
@@ -424,9 +437,11 @@ def _run(guest, output, case_id):
                                                    lambda: _panel_caption(read_panel(), snapshot["holding"]))
                     panel = {"panel_caption": caption}
                     (output / "panel-verified").touch()
-                observed = _guest_result(output, 270 if case_id == "DROP-08" else 180)
-                if case_id in ("DROP-05", "DROP-06", "OFF-01", "FB-06"):
-                    guest.connect()
+                try:
+                    observed = _guest_result(output, 270 if case_id == "DROP-08" else 180)
+                finally:
+                    if case_id in ("DROP-05", "DROP-06", "OFF-01", "FB-06"):
+                        guest.connect()
                 if case_id == "FB-06":
                     observed.update(_fb_06_verdict(guest, output, since, observed))
                 host.await_condition(5, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))

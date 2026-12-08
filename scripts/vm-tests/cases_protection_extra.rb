@@ -54,17 +54,21 @@ def case_drop_10(scratch)
 
     observations = [[rule], []].each_with_index.map do |rules, index|
       cli('config', 'set', key, JSON.generate(rules))
+      check(setting(key) == rules, 'The CLI did not persist the requested allowed networks')
       sleep 5
       anchor = protection_block_rules(id, "held-#{index + 1}")
-      check(anchor.fetch('fixture_network_allowed') == !rules.empty?, 'The active anchor did not apply the network edit')
       status = cli_json('status')
       check(status.fetch('connection') == before && status.dig('drop_protection', 'holding'),
             'The connection state changed or protection released while editing the allowed network')
       anchor.fetch('fixture_network_allowed')
     end
     # status carries the connection state; the service logs each real attempt.
-    reconnects = own_new_log(baseline).grep(/spawning openconnect|\[engine\] start/)
+    reconnects = own_new_log(baseline).grep(/spawning openconnect|\[engine\] start|protected login (?:paused|verified)/)
     check(reconnects.empty?, 'The connection restarted while editing the allowed network')
+    unless observations == [true, false]
+      raise VMFaults::Error.new('fail', 'The active anchor did not apply the network edits',
+                                network_allowed_after_add_and_remove: observations, new_connection_attempts: reconnects.size)
+    end
     { network_allowed_after_add_and_remove: observations, new_connection_attempts: reconnects.size }
   end
 end
@@ -80,7 +84,8 @@ def case_drop_11(scratch)
       cli('connect')
       failed = false
       samples = 0
-      wait_until(30, 'The unreachable endpoint did not produce an OpenConnect failure') do
+      deadline = lifecycle_now + 30
+      loop do
         samples += 1
         check(protection_https(address).zero?, 'Public HTTPS stopped during the failed connection')
         check(protection_anchor(id, "sample-#{samples}").fetch('rules').zero?,
@@ -88,7 +93,14 @@ def case_drop_11(scratch)
         status = cli_json('status')
         check(!status.dig('drop_protection', 'holding'), 'Drop protection held the guest while disabled')
         failed ||= own_new_log(baseline).any? { |line| line.include?('child exited without connect hook') }
-        failed && samples >= 3
+        break if failed && samples >= 3
+        if lifecycle_now >= deadline
+          raise VMFaults::Error.new('fail', 'The unreachable endpoint did not produce an OpenConnect failure',
+                                    observed_attempts: own_attempts(own_new_log(baseline)).size,
+                                    waiting_for_keychain: status['waiting'] == 'keychain',
+                                    connection_state: status.dig('connection', 'state'), https_samples: samples + 1)
+        end
+        sleep 0.1
       end
       { https_samples: samples + 1, maximum_anchor_rules: 0, openconnect_failure: failed }
     end
@@ -101,12 +113,21 @@ def case_own_01(scratch)
     own_unreachable_gateway do |target|
       own_set_gateway(target)
       check(cli_json('status').fetch('last_error').nil?, 'A previous connection failure was already present')
+      baseline = own_helper_log
       cli('connect')
-      reason = wait_until(28, 'The failed connection did not expose a reason in status.last_error') do
-        error = cli_json('status').fetch('last_error')
-        error if error.is_a?(String) && !error.empty? && error != '状态未知'
+      deadline = lifecycle_now + 28
+      loop do
+        status = cli_json('status')
+        reason = status.fetch('last_error')
+        failed = own_new_log(baseline).any? { |line| line.include?('child exited without connect hook') }
+        break if failed && reason.is_a?(String) && !reason.empty? && reason != '状态未知'
+        if lifecycle_now >= deadline
+          raise VMFaults::Error.new('fail', 'The failed connection did not expose a reason in status.last_error',
+                                    login: obs_login_progress, observed_attempts: own_attempts(own_new_log(baseline)).size)
+        end
+        sleep 0.1
       end
-      own_disconnect_cleanly(id).merge(failure_reason_reported: !reason.empty?)
+      own_disconnect_cleanly(id).merge(failure_reason_reported: true)
     end
   end
 end
@@ -164,11 +185,13 @@ def case_diag_06(scratch)
     settings = cli_case_snapshot(scratch, 'held-before')
     rows = cli_json('checkup').fetch('result').fetch('items')
     protection = rows.select { |row| row['id'] == 'protection.rules' }
-    check(protection.size == 1 && protection.first.values_at('passed', 'informational', 'warning') == [true, false, false],
-          'The checkup did not confirm the active protection rules')
     check(protection_request(id, 'anchor-1') == before && lifecycle_status.fetch(:holding),
           'The anchor or holding state changed during checkup')
-    cli_case_snapshot_matches(settings, cli_case_snapshot(scratch, 'held-after'), bytes: true)
-      .merge(anchor_unchanged: true, checkup_confirmed_block_rules: true)
+    observed = cli_case_snapshot_matches(settings, cli_case_snapshot(scratch, 'held-after'), bytes: true)
+    observed = observed.merge(anchor_unchanged: true, protection_rows: protection)
+    unless protection.size == 1 && protection.first.values_at('passed', 'informational', 'warning') == [true, false, false]
+      raise VMFaults::Error.new('fail', 'The checkup did not confirm the active protection rules', observed)
+    end
+    observed
   end
 end
