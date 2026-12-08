@@ -544,11 +544,14 @@ def case_drop_01(guest, output, *, peer_dns=False):
 
         address, peer_gateway = physical_network(peer)
         subject_address, subject_gateway = physical_network(guest)
-        _require(address.is_private and address != subject_address and peer_gateway == subject_gateway,
+        gateway = IPv4Address(subject_gateway)
+        _require(address.is_private and gateway.is_private and address not in (subject_address, gateway)
+                 and peer_gateway == subject_gateway,
                  "Expected distinct guest addresses on the same physical NAT network")
         directory = peer_output / "dns-control"
         directory.mkdir()
-        with host.launch_dns_peer(peer, host.DNS_JOB, str(address), {}, f"{host.OUTPUT}/{directory.name}"):
+        with ExitStack() as fixtures:
+            fixtures.enter_context(host.launch_dns_peer(peer, host.DNS_JOB, str(address), {}, f"{host.OUTPUT}/{directory.name}"))
             def answers(caller):
                 try:
                     response = caller("/usr/bin/dig", "-4", "+notcp", "+ignore", "+short", "+time=2",
@@ -558,7 +561,16 @@ def case_drop_01(guest, output, *, peer_dns=False):
                 except subprocess.SubprocessError:
                     return False
 
-            if not answers(guest.call):
+            reachable = answers(guest.call)
+            via_gateway = False
+            if not reachable:
+                # Some NAT setups cannot deliver layer-2 traffic between
+                # guests. Route only the fixture's address through the
+                # already verified NAT gateway, inside the test guest.
+                guest.root("/sbin/route", "-n", "add", "-host", str(address), str(gateway))
+                fixtures.callback(guest.root, "/sbin/route", "-n", "delete", "-host", str(address), str(gateway))
+                via_gateway = reachable = answers(guest.call)
+            if not reachable:
                 observed = {"peer_answers_locally": answers(peer.call), "same_nat_gateway": True,
                             "ssh_uses_peer_physical_address": str(address) == peer.address,
                             "peer_answers_from_host": answers(host.command), "peer_answers_from_test_guest": False}
@@ -568,7 +580,7 @@ def case_drop_01(guest, output, *, peer_dns=False):
                 except subprocess.SubprocessError:
                     observed["peer_ssh_from_test_guest"] = False
                 raise GuestCaseFailure("DROP-01", {"status": "blocked", "observed": observed,
-                                                  "notes": "The peer DNS endpoint could not be reached before the hold"})
+                                                  "notes": "The peer DNS endpoint could not be reached directly or via the NAT gateway"})
             host.batch.write_report(output / "peer-dns.json", {"address": str(address)})
             observed = _run(guest, output, "DROP-01")
             events = [json.loads(line) for line in (directory / "dns-queries.jsonl").read_text().splitlines()]
@@ -576,7 +588,8 @@ def case_drop_01(guest, output, *, peer_dns=False):
             _require(len(queries) == 2 and all(event["transport"] == "udp" and event["reply_bytes"] > 0
                                                for event in queries),
                      "The peer did not observe exactly the two unprotected UDP controls")
-            return {**observed, "peer_udp_controls": len(queries), "held_queries_at_peer": 0}
+            return {**observed, "peer_udp_controls": len(queries), "held_queries_at_peer": 0,
+                    "peer_routed_via_nat_gateway": via_gateway}
 
 
 def case_drop_02(guest, output):
