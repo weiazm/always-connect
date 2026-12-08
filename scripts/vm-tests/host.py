@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import lru_cache
 from datetime import datetime, timezone
@@ -52,7 +53,8 @@ DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
-GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
+OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
+GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
@@ -390,6 +392,8 @@ def stage_inputs(reuse_app=False):
     shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
     for script in sorted((REPO / "scripts/vm-tests").glob("*.rb")):
         shutil.copy2(script, scripts / "vm-tests" / script.name)
+    fixture = "mock_cstp_gateway.py"
+    shutil.copy2(REPO / "scripts/vm-tests" / fixture, scripts / "vm-tests" / fixture)
     (inputs / "docs").mkdir()
     shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
     archive = inputs / "AlwaysConnect.zip"
@@ -701,10 +705,10 @@ def smoke(guest, output):
         smoke_with_dns(guest, output)
 
 
-def trust_fixture_certificate(guest):
+def trust_fixture_certificate(guest, certificate=None):
     # This is called only after cloning. Deleting the clone discards the
     # test keychain and any authorization state together with the guest.
-    certificate = f"{guest.inputs}/fixture-cert.pem"
+    certificate = certificate or f"{guest.inputs}/fixture-cert.pem"
     keychain = "/Library/Keychains/System.keychain"
     fingerprint = guest.call("/usr/bin/openssl", "x509", "-noout", "-fingerprint", "-sha256",
                              "-in", certificate, capture_output=True, timeout=8).stdout.strip()
@@ -740,6 +744,204 @@ def trust_fixture_certificate(guest):
                     task.terminate()
 
     set_trust("add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", keychain, certificate)
+
+
+def stage_cstp_identities(directory, address):
+    def openssl(*args):
+        command("/usr/bin/openssl", *args, cwd=directory, capture_output=True, timeout=15)
+
+    options = directory / "cert.cnf"
+    options.write_text(
+        "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ca\n"
+        "[dn]\nCN=AlwaysConnect CSTP fixture CA\n[ca]\n"
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+    )
+    openssl("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+            "-config", options, "-keyout", "ca.key", "-out", "ca.pem")
+    for index, (name, usage) in enumerate((("server", "serverAuth"), ("client", "clientAuth")), 1):
+        extra = f"subjectAltName=IP:{address}\n" if name == "server" else ""
+        options.write_text(
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
+            f"extendedKeyUsage={usage}\nauthorityKeyIdentifier=keyid:always\n{extra}"
+        )
+        openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", f"/CN=CSTP fixture {name}",
+                "-keyout", f"{name}.key", "-out", f"{name}.csr")
+        openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                "-set_serial", str(index), "-days", "1", "-extfile", options, "-out", f"{name}.pem")
+    openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
+            "-out", "client.p12", "-passout", "pass:cstp-fixture")
+    for name in ("ca.key", "client.key", "client.csr", "server.csr", "cert.cnf"):
+        (directory / name).unlink()
+
+
+@contextmanager
+def cstp_nat_relay(guest, router):
+    # The upstream must have a physical route. Reflect a single TCP port on
+    # the Tart NAT interface back to the mock gateway in the same clone.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve:
+        reserve.bind((router, 0))
+        port = reserve.getsockname()[1]
+    ssh = guest.ssh_args()
+    args = (ssh[0], "-S", "none", "-o", "ControlMaster=no", *ssh[1:-2],
+            "-o", "ExitOnForwardFailure=yes", "-N", "-L", f"{router}:{port}:127.0.0.1:{port}", ssh[-2])
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as forward:
+        def ready():
+            if forward.poll() is not None:
+                raise RuntimeError("The guest-only CSTP TCP relay did not start")
+            try:
+                with socket.create_connection((router, port), timeout=0.2):
+                    return True
+            except OSError:
+                return False
+
+        try:
+            await_condition(8, "The guest-only CSTP TCP relay did not listen", ready)
+            yield port
+        finally:
+            if forward.poll() is None:
+                forward.terminate()
+            try:
+                forward.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forward.kill()
+                forward.wait(timeout=5)
+
+
+# This root command invokes the system tcpdump, writes as the test user,
+# and exports only counts from the two bounded probe windows.
+CSTP_PACKET_OBSERVER = r"""
+require 'etc'
+require 'json'
+require 'open3'
+require 'ipaddr'
+directory, address = ARGV
+account = Etc.getpwnam('vmtest')
+abort unless Process.euid.zero? && IPAddr.new(address).ipv4?
+abort unless directory == '/Volumes/My Shared Files/output/OWN-TUN-02/cstp'
+
+def wait_for(directory, path, seconds)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+  until File.file?(File.join(directory, path))
+    abort 'Packet observer stopped' if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline ||
+      File.file?(File.join(directory, 'observer-stop'))
+    sleep 0.05
+  end
+end
+
+def report(directory, account, name, data)
+  writer = fork do
+    Process::GID.change_privilege(account.gid)
+    Process::UID.change_privilege(account.uid)
+    path = File.join(directory, name)
+    File.open(path + '.partial', File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0600) do |file|
+      file.write(JSON.generate(data))
+    end
+    File.rename(path + '.partial', path)
+    exit! 0
+  end
+  abort 'Packet observer could not write its result' unless Process.wait2(writer).last.success?
+end
+
+%w[direct holding].each do |phase|
+  wait_for(directory, "#{phase}.request", 180)
+  Open3.popen3({'LC_ALL' => 'C'}, '/usr/sbin/tcpdump', '--immediate-mode', '-nnql',
+               '-s', '96', '-i', 'en0', "ip and dst host #{address} and tcp dst port 443") do |input, output, errors, capture|
+    input.close
+    packets = Thread.new { output.each_line.count }
+    begin
+      abort 'Packet capture did not listen on en0' unless IO.select([errors], nil, nil, 6) &&
+        errors.gets.to_s.start_with?('tcpdump: listening on en0,')
+      report(directory, account, "#{phase}.ready", {})
+      wait_for(directory, "#{phase}.stop", 20)
+    ensure
+      Process.kill('INT', capture.pid) if capture.alive?
+      unless capture.join(4)
+        Process.kill('KILL', capture.pid)
+        capture.join
+      end
+    end
+    stats = errors.read
+    drops = stats.scan(/^([0-9]+) packets? dropped by /).flatten
+    abort 'Packet capture did not return complete statistics' unless capture.value.success? && !drops.empty?
+    report(directory, account, "#{phase}.json", { packets: packets.value, drops: drops.sum(&:to_i) })
+  end
+end
+"""
+
+
+@contextmanager
+def cstp_packet_observer(guest, local, remote, address):
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", CSTP_PACKET_OBSERVER, remote, address,
+                                 timeout=415)
+        try:
+            yield
+        finally:
+            (local / "observer-stop").touch()
+            try:
+                observer.result(timeout=10)
+            except subprocess.CalledProcessError:
+                # A cancelled case can stop the observer before either
+                # window begins. Missing receipts also fail the guest case.
+                if (local / "holding.json").is_file():
+                    raise
+
+
+@contextmanager
+def own_tunnel_fixture(guest, output, case_id):
+    route = guest.call("/sbin/route", "-n", "get", "-inet", "default", capture_output=True, timeout=8).stdout
+    interface = re.search(r"^\s*interface:\s+en0\s*$", route, re.M)
+    gateway = re.search(r"^\s*gateway:\s+(\S+)\s*$", route, re.M)
+    if not interface or not gateway:
+        raise RuntimeError("Expected a guest IPv4 route through the Tart NAT interface")
+    address = ipaddress.IPv4Address(gateway[1])
+    if not address.is_private or address.is_loopback:
+        raise RuntimeError("Expected the private Tart NAT router")
+    address = str(address)
+    local = output / "cstp"
+    local.mkdir(mode=0o700)
+    remote = f"{OUTPUT}/{case_id}/cstp"
+    keychain = "login.keychain-db"
+    security = ("/usr/bin/security",)
+    with ExitStack() as cleanup:
+        cleanup.callback(shutil.rmtree, local)
+        if guest.dns_fixture is None:
+            dns_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
+                                 capture_output=True, timeout=8).stdout.strip()
+            if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_dir):
+                raise RuntimeError("Expected a dedicated guest DNS fixture directory")
+            cleanup.callback(guest.call, "/usr/bin/find", dns_dir, "-depth", "-delete", timeout=8)
+        else:
+            _, dns_dir = guest.dns_fixture
+            if dns_dir is None:
+                raise RuntimeError("The existing physical DNS fixture must record queries")
+        baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir))
+        stage_cstp_identities(local, address)
+        trust_fixture_certificate(guest, f"{remote}/ca.pem")
+        der = subprocess.run(("/usr/bin/openssl", "x509", "-in", local / "client.pem", "-outform", "DER"),
+                             check=True, capture_output=True, timeout=8).stdout
+        fingerprint = hashlib.sha256(der).hexdigest()
+        guest.graphical_call(*security, "import", f"{remote}/client.p12", "-k", keychain, "-f", "pkcs12",
+                             "-P", "cstp-fixture", "-T", batch.APP_EXECUTABLE)
+        cleanup.callback(guest.graphical_call, *security, "delete-identity", "-Z", fingerprint, keychain)
+        account = "vm-cstp-fixture@account"
+        service = "com.alwaysconnect.app"
+        guest.graphical_call(*security, "add-generic-password", "-a", "vault", "-s", service,
+                             "-G", json.dumps([account]), "-w", json.dumps({account: "synthetic-cstp-fixture"}),
+                             "-T", batch.APP_EXECUTABLE, keychain)
+        cleanup.callback(guest.graphical_call, *security, "delete-generic-password", "-a", "vault",
+                         "-s", service, keychain)
+        defaults = ("/usr/bin/defaults",)
+        suite = "group.com.alwaysconnect.app"
+        guest.graphical_call(*defaults, "write", suite, "username", "-string", "vm-cstp-fixture")
+        cleanup.callback(guest.graphical_call, *defaults, "delete", suite, "username")
+        port = cleanup.enter_context(cstp_nat_relay(guest, address))
+        batch.write_report(local / "options.json", {"address": address, "port": port, "physical_dns": dns_dir,
+                                                   "public_probe": baseline[GUEST_PROBE_HOST]})
+        if case_id == "OWN-TUN-02":
+            cleanup.enter_context(cstp_packet_observer(guest, local, remote, baseline[GUEST_PROBE_HOST]))
+        yield
 
 
 def proxy_doh(guest, output):
@@ -801,7 +1003,7 @@ def wait_for_guest_case(guest, case_id, done, *, ready=None):
     approved = False
     next_approval = 0.0
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
-                   or case_id in ("PRX-07", "OBS-06"))
+                   or case_id in OWN_TUN_CASES or case_id in ("PRX-07", "OBS-06"))
 
     def completed():
         nonlocal approved, next_approval
@@ -1863,6 +2065,8 @@ def run_case(guest, output, case_id, dns_control=None):
             trust_fixture_certificate(guest)
         if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
+        if case_id in OWN_TUN_CASES:
+            cleanup.enter_context(own_tunnel_fixture(guest, case_dir, case_id))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
         if case_id == "PRX-09":
             injection_error = launch_proxy_startup(guest, case_dir, arguments)
@@ -1943,7 +2147,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
-    isolated = ISOLATED_CASES | {
+    isolated = ISOLATED_CASES | OWN_TUN_CASES | {
         row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
         and row["isolation"] == "fresh-clone"
     }

@@ -85,6 +85,11 @@ title = "分流代理（SOCKS5 / HTTP）"
 order = 2
 method = "vm"
 title = "分流代理虚拟网卡专项验收"
+[groups.own-tunnel]
+order = 2
+method = "vm"
+cuts_network = true
+title = "自建隧道、分流代理与断线重连"
 [groups.split-proxy]
 order = 2
 method = "vm"
@@ -153,6 +158,59 @@ title = "宿主机模拟检查（与虚拟机并行）"
 order = 9
 method = "real"
 title = "真机清单（维护者执行）"
+
+# ───────────────────────── 模拟网关与自建隧道 ─────────────────────────
+
+[[case]]
+id = "OWN-TUN-01"
+feature = "own-connection"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "dns_control", "product_probe", "guarded_run"]
+entry = "ruby:cases_own_tunnel:case_own_tun_01"
+timeout_sec = 360
+harness = "batch"
+title = "签名来宾经证书转接建立自建隧道"
+steps = [
+  "导入测试客户端身份，连接要求双向 TLS 的模拟网关",
+  "检查网卡、系统 DNS、隧道 ICMP 和一键体检，再断开",
+]
+expect = [
+  "自建引擎为 connected，网关验过客户端证书，VPN utun 持有 198.18.200.2",
+  "DNS 答案为 198.18.200.20，查询只出现在隧道侧，ICMP 往返成功",
+  "隧道路由和 DNS 体检通过，断开后直连、路由及系统 DNS 恢复",
+]
+refs = ["DESIGN §二十三", "spec/vm-automation-upgrade.md"]
+
+[[case]]
+id = "OWN-TUN-02"
+feature = "drop-protection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "dns_control", "product_probe", "guarded_run"]
+entry = "ruby:cases_own_tunnel:case_own_tun_02"
+timeout_sec = 460
+harness = "batch"
+title = "自建隧道与代理网卡共存时的断线保护和恢复"
+steps = [
+  "直连执行带物理口抓包的 HTTPS 对照，连接模拟网关，启用分流代理和断线保护",
+  "拒绝新 CONNECT 并断开隧道，采集 holding 状态、pf 体检和同地址 HTTPS 探针的 en0 发包计数",
+  "解除拒绝，等待自动重连，再测隧道 DNS、ICMP 与代理 HTTPS，最后断开",
+]
+expect = [
+  "VPN utun、代理 utun 和 en0 同时生效；代理请求到达 SOCKS5 夹具的源站",
+  "直连抓到探针发包，holding 的 pf 调用链通过；HTTPS 被拦，探针未从 en0 发出且抓包无丢包",
+  "网关见到新的双向 TLS CSTP 连接，隧道 DNS 与代理实际转发恢复，断开后撤回路由和 DNS",
+]
+refs = ["DESIGN §二十三", "DESIGN §九十五", "spec/vm-automation-upgrade.md"]
 
 # ───────────────────────── 宿主机安全 host-safety ─────────────────────────
 

@@ -1,0 +1,223 @@
+# The ordinary signed App connects to the staged fixture through CertificateRelay.
+require 'securerandom'
+
+OWN_TUN_NAME = 'corp-tunnel.example'.freeze
+OWN_TUN_ADDRESS = '198.18.200.2'.freeze
+OWN_TUN_ANSWER = '198.18.200.20'.freeze
+
+def own_tun_dir(id)
+  File.join('/Volumes/My Shared Files/output', id, 'cstp')
+end
+
+def own_tun_events(directory, event)
+  path = File.join(directory, 'events.jsonl')
+  return [] unless File.file?(path)
+
+  File.readlines(path).select { |line| line.end_with?("\n") }
+      .map { |line| JSON.parse(line) }.select { |item| item.fetch('event') == event }
+end
+
+def own_tun_gateway(directory)
+  options = JSON.parse(File.read(File.join(directory, 'options.json')))
+  python = '/usr/bin/python3'
+  _, _, available = Open3.capture3(python, '-c', 'import ssl, sys; sys.exit(sys.version_info < (3, 9))')
+  unless available.success?
+    raise VMFaults::Error.new('blocked', 'The disposable guest needs Python 3.9 or newer with ssl')
+  end
+  ready = File.join(directory, 'ready.json')
+  File.unlink(ready) if File.exist?(ready)
+  child = Process.spawn(python, '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
+                        '--port', options.fetch('port').to_s,
+                        '--cert', File.join(directory, 'server.pem'), '--key', File.join(directory, 'server.key'),
+                        '--require-client-cert', File.join(directory, 'ca.pem'), '--control-dir', directory,
+                        out: File::NULL, err: File::NULL)
+  wait_until(8, 'The client-certificate gateway did not start') { File.file?(ready) }
+  yield "https://#{options.fetch('address')}:#{options.fetch('port')}", options
+ensure
+  if child
+    begin
+      Process.kill('TERM', child)
+    rescue Errno::ESRCH
+      nil
+    end
+    Process.wait(child)
+  end
+end
+
+def own_tun_configure(scratch, endpoint)
+  snapshot = File.join(scratch, 'tunnel-settings.json')
+  cli('config', 'export', snapshot, '--snapshot')
+  configuration = JSON.parse(File.read(snapshot))
+  configuration.fetch('profile').merge!(
+    'server' => endpoint, 'group' => '', 'autoConnectOnLaunch' => false, 'allowNetworks' => [],
+    'servers' => [{ 'id' => SecureRandom.uuid, 'name' => 'VM CSTP', 'address' => endpoint }]
+  )
+  settings = configuration.fetch('settings')
+  settings.merge!('connectionMode' => 'own', 'dropProtection' => false, 'egressProtection' => nil,
+                  'directSites' => [], 'directExceptions' => [], 'tunnelDNS' => nil, 'onDemandEnabled' => false)
+  File.write(snapshot, JSON.generate(configuration))
+  cli('config', 'import', snapshot, '--snapshot')
+end
+
+def own_tun_state
+  cli_json('status').fetch('connection').values_at('engine', 'state')
+end
+
+def own_tun_interface
+  interfaces = command('/sbin/ifconfig', '-a').split(/(?=^\S+: flags=)/)
+  match = interfaces.find { |row| row.match?(/^\s*inet #{Regexp.escape(OWN_TUN_ADDRESS)}\s/) }
+  match&.match(/\A(utun\d+):/)&.[](1)
+end
+
+def own_tun_route(target = 'default')
+  route = command('/sbin/route', '-n', 'get', '-inet', target)
+  %w[gateway interface].map { |field| route[/^\s*#{field}:\s+(\S+)/, 1] }
+end
+
+def own_tun_network
+  [own_tun_route, own_tun_route(OWN_TUN_ANSWER), command('/usr/sbin/scutil', '--dns')]
+end
+
+def own_tun_connected(directory, connects: 1)
+  cli('wait', '--until', 'connected', '--timeout', '75')
+  check(own_tun_state == %w[own connected], 'The connected engine was not OpenConnect')
+  wait_until(12, 'The gateway did not see a verified client identity and a CSTP upgrade') do
+    events = own_tun_events(directory, 'connected')
+    events.size >= connects && events.all? { |item| item.fetch('client_certificate') == true }
+  end
+  tunnel = own_tun_interface
+  check(tunnel && own_tun_route(OWN_TUN_ANSWER).last == tunnel, 'The test VPN address did not have a real utun route')
+  _, _, ping = Open3.capture3('/sbin/ping', '-n', '-c', '1', '-W', '1500', OWN_TUN_ANSWER)
+  check(ping.success?, 'The tunnel did not carry an ICMP round trip')
+  tunnel
+end
+
+def own_tun_dns(directory, options)
+  seen = own_tun_events(directory, 'dns').count { |event| event['name'] == OWN_TUN_NAME }
+  wait_until(10, 'The system resolver did not use the tunnel DNS') do
+    system_ipv4(OWN_TUN_NAME).map(&:to_s).include?(OWN_TUN_ANSWER) &&
+      own_tun_events(directory, 'dns').count { |event| event['name'] == OWN_TUN_NAME } > seen
+  end
+  check(vm_dns_events(options.fetch('physical_dns'), OWN_TUN_NAME).empty?,
+        'The physical DNS peer received a tunnel-only lookup')
+end
+
+def own_tun_proxy(scratch, tunnel)
+  address = wait_until(12, 'DNS did not return the proxy synthetic address') do
+    system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+  end
+  proxy = vm_proxy_route_tun(address)
+  check(proxy && proxy != tunnel && proxy != 'en0', 'Tunnel, proxy and physical interfaces were not distinct')
+  check(command('/sbin/ifconfig', 'en0').match?(/^\s*inet /), 'Physical Ethernet interface was inactive')
+  body, _, status = proxy_curl(scratch)
+  check(status.success? && body.strip == PROXY_ORIGIN, 'HTTPS did not cross the SOCKS5 proxy')
+  proxy
+end
+
+def own_tun_capture(directory, phase)
+  request = File.join(directory, "#{phase}.request")
+  File.write(request, '')
+  wait_until(10, "Packet observer did not start #{phase}") { File.file?(File.join(directory, "#{phase}.ready")) }
+  begin
+    yield
+  ensure
+    File.write(File.join(directory, "#{phase}.stop"), '')
+  end
+  reply = File.join(directory, "#{phase}.json")
+  wait_until(10, "Packet observer did not finish #{phase}") { File.file?(reply) }
+  result = JSON.parse(File.read(reply))
+  check(result.fetch('drops').zero?, 'Packet observer lost packets')
+  result.fetch('packets')
+end
+
+def own_tun_drop(directory, options, scratch, tunnel)
+  proxy = own_tun_proxy(scratch, tunnel)
+  File.write(File.join(directory, 'reject-connect'), '')
+  File.write(File.join(directory, 'drop-tunnel'), '')
+  wait_until(12, 'The gateway did not forcibly drop the CSTP tunnel') do
+    !own_tun_events(directory, 'tunnel-dropped').empty?
+  end
+  File.unlink(File.join(directory, 'drop-tunnel'))
+  cli('wait', '--until', 'holding', '--timeout', '50')
+  check(cli_json('status').dig('drop_protection', 'holding') == true, 'Expected a protection hold')
+  check(proxy_checkup.dig('protection.rules', 'passed') == true, 'The loaded pf rule chain did not pass checkup')
+  packets = own_tun_capture(directory, 'holding') do
+    code = protection_https(options.fetch('public_probe'), seconds: 3)
+    check(protection_curl_is_blocked(code), 'Public HTTPS was not blocked during holding')
+    check(cli_json('status').dig('drop_protection', 'holding') == true, 'Protection released during the probe')
+  end
+  check(packets.zero?, 'The physical interface carried forbidden probe packets')
+  wait_until(20, 'The guest did not try to reconnect while the gateway rejected CONNECT') do
+    !own_tun_events(directory, 'connect-rejected').empty?
+  end
+  File.unlink(File.join(directory, 'reject-connect'))
+  recovered = own_tun_connected(directory, connects: 2)
+  own_tun_dns(directory, options)
+  active_proxy = own_tun_proxy(scratch, recovered)
+  { proxy_interface: proxy, recovered_vpn_interface: recovered, recovered_proxy_interface: active_proxy,
+    pf_holding: true, forbidden_probe_packets: packets }
+end
+
+def own_tun_exercise(id, scratch, proxy:)
+  directory = own_tun_dir(id)
+  baseline = own_tun_network
+  check(baseline.first.last == 'en0', 'Expected a direct IPv4 baseline on en0')
+  observed = { physical_interface: 'en0' }
+  own_tun_gateway(directory) do |endpoint, options|
+    own_tun_configure(scratch, endpoint)
+    physical_dns = command('/usr/sbin/ipconfig', 'getifaddr', 'en0').strip
+    probe_name = 'example.com'
+    initial_queries = vm_dns_events(options.fetch('physical_dns'), probe_name).size
+    answer = vm_dns_dig(probe_name, server: physical_dns)
+    check(vm_dns_a(answer) == ['203.0.113.32'] &&
+          vm_dns_events(options.fetch('physical_dns'), probe_name).size > initial_queries,
+          'The physical DNS fixture did not record the control query')
+    if proxy
+      observed[:baseline_probe_packets] = own_tun_capture(directory, 'direct') do
+        check(protection_https(options.fetch('public_probe'), seconds: 5).zero?, 'Direct HTTPS control failed')
+      end
+      check(observed[:baseline_probe_packets].positive?, 'Packet observer missed the direct HTTPS control')
+    end
+    exercise = lambda do
+      cli('connect')
+      begin
+        tunnel = own_tun_connected(directory)
+        own_tun_dns(directory, options)
+        observed.merge!(engine: 'own', vpn_interface: tunnel, client_certificate: true,
+                        tunnel_dns_answer: OWN_TUN_ANSWER, physical_dns_queries: 0, icmp_echo: true)
+        rows = proxy_checkup
+        checks = %w[connection.default_route connection.bound_route dns.company]
+        check(checks.all? { |name| rows.dig(name, 'passed') == true }, 'Tunnel route or DNS path failed checkup')
+        observed[:checkup] = checks
+        if proxy
+          vm_proxy_on
+          cli('drop-protection', 'on')
+          check(proxy_checkup.dig('protection.rules', 'passed') == true, 'Protection was not active before injection')
+          observed.merge!(own_tun_drop(directory, options, scratch, tunnel))
+        end
+      ensure
+        cli('disconnect')
+        cli('wait', '--until', 'direct', '--timeout', '20')
+        vm_proxy_off if proxy
+      end
+    end
+    proxy ? with_proxy_fixture(scratch, &exercise) : exercise.call
+  end
+  wait_until(15, 'Routes, interface or system DNS did not return to direct mode') do
+    own_tun_state.last == 'disconnected' && !own_tun_interface && !vm_proxy_tun_present? &&
+      own_tun_network == baseline && online?
+  end
+  observed.merge(routes_restored: true, dns_restored: true)
+rescue VMFaults::Error => error
+  raise VMFaults::Error.new(error.status, error.message, (observed || {}).merge(error.observed || {}))
+rescue StandardError => error
+  raise VMFaults::Error.new('fail', safe_error(error.message), (observed || {}).merge(stage_failure: safe_error(error.message)))
+end
+
+def case_own_tun_01(scratch)
+  own_tun_exercise('OWN-TUN-01', scratch, proxy: false)
+end
+
+def case_own_tun_02(scratch)
+  own_tun_exercise('OWN-TUN-02', scratch, proxy: true)
+end

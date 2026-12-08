@@ -441,12 +441,13 @@ GUARDED_FIXTURE_CASES = %w[
   HY-01 HY-02 HY-03 HY-04 HY-05 HY-06 IMM-01 IMM-02 IMM-03 IMM-04 IMM-06 IMM-09 RCV-03
   DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-15 DNS-16 DNS-17 DNS-18 DNS-22
   TUN-01 TUN-02 TUN-06 TUN-08 TUN-09 TUN-10
+  OWN-TUN-01 OWN-TUN-02
 ].freeze
 
 def run_registered_case(output, id, system_dns_dir = nil, batch: false)
   dns_key = 'ALWAYSCONNECT_VM_SYSTEM_DNS_DIR'
   previous_dns_dir = ENV[dns_key]
-  check(id.match?(/\A[A-Z]+-[0-9]{2}\z/), 'Expected a case ID from the test catalogue')
+  check(GuestBatchWorker::CASE_ID.match?(id), 'Expected a case ID from the test catalogue')
   load_registered_cases
   ENV[dns_key] = system_dns_dir if system_dns_dir || batch
   entry = "case_#{id.downcase.tr('-', '_')}"

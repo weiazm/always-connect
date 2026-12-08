@@ -7,7 +7,7 @@ require 'time'
 class GuestBatchWorker
   OUTPUT_ROOT = '/Volumes/My Shared Files/output'.freeze
   PLAN_ROOTS = [OUTPUT_ROOT, '/Volumes/My Shared Files/input'].freeze
-  CASE_ID = /\A[A-Z]+-[0-9]{2}\z/.freeze
+  CASE_ID = /\A(?:[A-Z]+-)+[0-9]{2}\z/.freeze
   DNS_DIRECTORY = /\A\/tmp\/alwaysconnect-dns\.[A-Za-z0-9]{8}\z/.freeze
   MAX_CASES = 256
   PLAN_LIMIT = 8192
@@ -20,7 +20,7 @@ class GuestBatchWorker
   DETACHED_ONLY = %w[
     CFG-07 CFG-09 CFG-10 CLI-02 CLI-10 DIAG-01 DIAG-05 DIAG-12 DNS-17
     EGR-04 EGR-06 EGR-08 EGR-12 EGR-13 EGR-21 EGR-22 GEO-01 GEO-02
-    HY-02 HY-04 HY-05 IMM-01 IMM-03 IMM-04 IMM-05 IMM-09 LAN-01
+    HY-02 HY-04 HY-05 IMM-01 IMM-03 IMM-04 IMM-05 IMM-09 LAN-01 OWN-TUN-01 OWN-TUN-02
     PRX-01 PRX-02 PRX-06 PRX-07 PRX-09 PRX-14 RCV-01 RCV-03
     RUN-01 RUN-08 RUN-10 RUN-11 RUN-12 RUN-13 RUN-14 RUN-15
     SVC-01 UNI-02 UPD-01 UPD-02
