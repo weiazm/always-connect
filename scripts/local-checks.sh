@@ -45,6 +45,7 @@ check_arch-guard() {
 }
 check_test-cases() { python3 -I "$REPO/scripts/test-cases-check-test.py" && pass test-cases || fail test-cases; }
 check_vm-regression() {
+    # Discovery includes the change selector and read-only plan tests.
     python3 -B -m unittest discover -s "$REPO/scripts/vm-tests" -p 'test_*.py' &&
         ruby "$REPO/scripts/vm-tests/test_guest_batch_worker.rb" &&
         ruby "$REPO/scripts/tun-crash-measurement-test.rb" &&

@@ -11,10 +11,13 @@ from time import monotonic
 
 import batch
 import regression
+import regression_plan
 import regression_retention
+import regression_scope
 
 
 COMMANDS = ("run", "resume", "rerun-failed", "status", "stop", "cleanup")
+TIERS = ("smoke", "p0", "full")
 DELEGATED_MOCKS = {
     "scripts/proxy-redirect-test.sh": "ci",
     "scripts/socks5-interop-test.sh": "ci",
@@ -24,17 +27,20 @@ DELEGATED_MOCKS = {
 
 def options(parser):
     parser.add_argument("regression_command", nargs="?", choices=COMMANDS, metavar="regress-command")
-    parser.add_argument("--tier", choices=("smoke", "p0", "full"), help="regress run: choose the acceptance tier")
+    parser.add_argument("--tier", choices=TIERS, help="regress run: choose the acceptance tier")
     parser.add_argument("--features", nargs="+", help="regress run: select registered feature IDs")
+    parser.add_argument("--changed-from", metavar="GIT_REF", help="regress run: select groups changed since a Git ref")
+    parser.add_argument("--plan-only", action="store_true", help="regress run: preview selection without starting work")
     parser.add_argument("--skip-mock", action="store_true", help="regress run: skip host-mock checks")
     parser.add_argument("--continue-on-smoke-fail", action="store_true",
                         help="regress run: continue independent groups after a smoke failure")
-    parser.add_argument("--json", action="store_true", help="regress status: print the compact JSON report")
+    parser.add_argument("--json", action="store_true", help="regress status or run --plan-only: print JSON")
 
 
 def validate(parser, args):
     supplied = (args.regression_command, args.tier, args.features, args.skip_mock,
-                args.continue_on_smoke_fail, args.json, args.regress_mode, args.background)
+                args.continue_on_smoke_fail, args.json, args.regress_mode, args.background,
+                args.changed_from is not None, args.plan_only)
     if args.action != "regress":
         if any(supplied):
             parser.error("Regression options only apply to regress")
@@ -42,25 +48,27 @@ def validate(parser, args):
     if args.regression_command and args.regress_mode:
         parser.error("Choose a regression command or a legacy mode flag")
     action = args.regression_command or {"all": "run"}.get(args.regress_mode, args.regress_mode) or "run"
-    if action != "run" and any((args.tier, args.groups, args.features, args.case, args.skip_mock)):
+    if action != "run" and any((args.tier, args.groups, args.features, args.case, args.skip_mock,
+                                args.changed_from is not None, args.plan_only)):
         parser.error("Case selection and mock options only apply to regress run")
     if args.continue_on_smoke_fail and action in ("status", "stop", "cleanup"):
         parser.error("The smoke option requires a command that starts a regression")
-    if sum(bool(choice) for choice in (args.groups, args.features, args.case)) > 1:
-        parser.error("Choose one of --groups, --features, or --case")
-    if args.json and action != "status":
-        parser.error("--json only applies to regress status")
+    if sum(bool(choice) for choice in (args.groups, args.features, args.case, args.changed_from is not None)) > 1:
+        parser.error("Choose one of --groups, --features, --case, or --changed-from")
+    if args.json and action != "status" and not args.plan_only:
+        parser.error("--json only applies to regress status or regress run --plan-only")
     if args.background and action in ("status", "stop", "cleanup"):
         parser.error("--background requires a command that starts a regression")
     args.regression_command = action
 
 
-def _selected_rows(data, args):
+def _selected_rows(data, args, tier, groups):
     rows = data["case"]
     smoke = [row for row in rows if row["group"] == "smoke"]
-    for requested, key in ((args.groups, "group"), (args.features, "feature")):
+    for requested, key, known in ((groups, "group", data["groups"]),
+                                 (args.features, "feature", {row["feature"] for row in rows})):
         if requested:
-            unknown = set(requested) - {row[key] for row in rows}
+            unknown = set(requested) - set(known)
             if unknown:
                 raise ValueError(f"Unknown {key} values: {', '.join(sorted(unknown))}")
             rows = [row for row in rows if row[key] in requested]
@@ -70,12 +78,59 @@ def _selected_rows(data, args):
         except RuntimeError as error:
             raise ValueError(str(error)) from error
         return [row for row in rows if row["id"] == args.case]
-    if args.tier == "smoke":
+    if tier == "smoke":
         return [row for row in rows if row["group"] == "smoke"]
-    regular = [row for row in rows if args.tier != "p0" or row["priority"] == "P0"]
-    if args.groups or args.features:
+    regular = [row for row in rows if tier != "p0" or row["priority"] == "P0"]
+    if groups or args.features:
         return smoke + [row for row in regular if row["group"] != "smoke"]
     return regular
+
+
+def _run_selection(repo, data, args):
+    tier = args.tier or "full"
+    groups = args.groups
+    mode = next((selector for selector in ("groups", "features", "case") if getattr(args, selector)), tier)
+    details = {"mode": mode, "tier": tier}
+    if args.changed_from is not None:
+        files = regression_scope.changed_files(repo, args.changed_from)
+        scope = regression_scope.select_for_files(files, data)
+        if scope.mode == "p0" and tier == "full":
+            tier = "p0"
+        details.update(mode=scope.mode, tier=tier, base_ref=args.changed_from, doc_only=scope.doc_only,
+                       changed_file_count=None if files is None else len(files), changed_files=(files or [])[:20])
+        if scope.mode == "none":
+            return [], details
+        if scope.mode == "selected":
+            groups = scope.groups
+    return _selected_rows(data, args, tier, groups), details
+
+
+def _print_plan(data, args, rows, details):
+    selected = {row["id"] for row in rows}
+    guests = [row for row in data["case"] if row["id"] in selected and
+              row["method"] in ("vm", "vm-approx") and row.get("harness") == "batch"]
+    groups = batch.regression_groups(data, (row["id"] for row in guests))
+    waves = {name: [{"name": unit.name, "case_ids": [row["id"] for row in unit.rows]} for unit in units]
+             for name, units in zip(("smoke", "guest", "service"), regression_plan.waves(guests)) if units}
+    if args.json:
+        print(json.dumps({**details, "groups": groups, "waves": waves, "guest_cases": len(guests),
+                          "slots": args.slots}, ensure_ascii=True))
+        return
+    print(f"Selection: {details['mode']} (tier {details['tier']})")
+    if "base_ref" in details:
+        count = details["changed_file_count"]
+        if count is None:
+            print("Git changes unavailable. Using the P0 fallback.")
+        else:
+            print(f"Changed files: {count}")
+            for path in details["changed_files"]:
+                print(f"  {path!r}")
+            if remaining := count - len(details["changed_files"]):
+                print(f"  ... {remaining} more")
+    print(f"Guest groups: {', '.join(groups) or 'none'}")
+    print(f"Guest cases: {len(guests)} (up to {args.slots} slots)")
+    for name, units in waves.items():
+        print(f"  {name}: cases={sum(len(unit['case_ids']) for unit in units)}, units={len(units)}")
 
 
 def _mock_arguments(repo, entry):
@@ -151,7 +206,7 @@ def _stop(host):
     return 0
 
 
-def _start(host, args, data):
+def _start(host, args, data, selected, tier):
     if host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True, timeout=8).stdout.strip():
         raise ValueError("Commit the candidate before starting an unattended regression")
     mode = "all" if args.regression_command == "run" else args.regression_command
@@ -166,9 +221,8 @@ def _start(host, args, data):
         with batch.lock(host.WORK / "automation.slot-1.lock"), batch.lock(host.WORK / "automation.slot-2.lock"):
             host.stage_inputs(reuse_app=True)
         candidate = marker.read_text().strip()
-    selected = _selected_rows(data, args) if mode == "all" else data["case"]
     settings = None if mode == "resume" else {
-        "tier": args.tier or "full",
+        "tier": tier,
         "continue_on_smoke_fail": args.continue_on_smoke_fail,
     }
     if mode == "resume" and args.continue_on_smoke_fail:
@@ -202,6 +256,21 @@ def dispatch(host, args):
     if action == "stop":
         return _stop(host)
 
+    if action != "cleanup":
+        data = batch.catalogue(host.REPO)
+        selected, details = (_run_selection(host.REPO, data, args) if action == "run"
+                             else (data["case"], {"tier": "full"}))
+        if args.plan_only:
+            _print_plan(data, args, selected, details)
+            return 0
+        if details.get("mode") == "none":
+            print("No guest regression scheduled for documentation-only or empty changes")
+            return 0
+        if args.changed_from is not None:
+            print(f"Change selection: {details['mode']} (tier {details['tier']})")
+            if details["changed_file_count"] is None:
+                print("Git changes unavailable. Using the P0 fallback.")
+
     lock_path = host.WORK / "automation.lock"
     if args.background:
         with batch.lock(lock_path):
@@ -226,6 +295,6 @@ def dispatch(host, args):
         marker = host.WORK / ".regression-supervisor.json"
         batch.write_report(marker, {"pid": os.getpid(), "started": _identity(os.getpid())})
         try:
-            return _start(host, args, batch.catalogue(host.REPO))
+            return _start(host, args, data, selected, details["tier"])
         finally:
             marker.unlink(missing_ok=True)

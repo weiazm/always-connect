@@ -1,13 +1,17 @@
 """Verify on-demand selection and mocked launch without touching a VM."""
 
 from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import host
 import regression_cli
 
 
@@ -32,13 +36,17 @@ class RegressionCliTests(unittest.TestCase):
     @staticmethod
     def args():
         return Namespace(regression_command="run", tier="p0", groups=None, features=None, case=None,
-                         skip_mock=True, slots=2, continue_on_smoke_fail=False)
+                         changed_from=None, skip_mock=True, slots=2, continue_on_smoke_fail=False)
+
+    def start(self, args):
+        selected, details = regression_cli._run_selection(self.host.REPO, self.data, args)
+        return regression_cli._start(self.host, args, self.data, selected, details["tier"])
 
     def test_selects_p0_and_preserves_real_mac_boundary(self):
         args = self.args()
         args.features = ["proxy"]
         with patch.object(regression_cli.batch, "launch", return_value=0) as launch:
-            self.assertEqual(regression_cli._start(self.host, args, self.data), 0)
+            self.assertEqual(self.start(args), 0)
         state = launch.call_args.kwargs["regression_state"]
         self.assertEqual(state["case_ids"], ["CLI-01", "PRX-01"])
         compact = json.loads((self.work / "summary.json").read_text())
@@ -52,7 +60,7 @@ class RegressionCliTests(unittest.TestCase):
             patch.object(regression_cli, "_run_mock", return_value={"MCK-01": {"status": "fail"}}),
             patch.object(regression_cli.batch, "launch") as launch,
         ):
-            self.assertEqual(regression_cli._start(self.host, args, self.data), 1)
+            self.assertEqual(self.start(args), 1)
             launch.assert_not_called()
         compact = json.loads((self.work / "summary.json").read_text())
         self.assertEqual(compact["host_mock"], {"fail": 1})
@@ -66,10 +74,112 @@ class RegressionCliTests(unittest.TestCase):
             patch.object(regression_cli, "_run_mock", return_value=results),
             patch.object(regression_cli.batch, "launch", return_value=0) as launch,
         ):
-            self.assertEqual(regression_cli._start(self.host, args, self.data), 0)
+            self.assertEqual(self.start(args), 0)
             launch.assert_called_once()
         compact = json.loads((self.work / "summary.json").read_text())
         self.assertEqual(compact["host_mock"], {"partial": 1, "deferred": 1})
+
+    def invoke_host(self, *args):
+        stdout, stderr = StringIO(), StringIO()
+        with (patch.object(sys, "argv", ["host.py", *args]), patch.object(host, "WORK", self.work / "vm"),
+              patch.object(host.os, "umask"), redirect_stdout(stdout), redirect_stderr(stderr)):
+            try:
+                result = host.main()
+            except SystemExit as error:
+                result = error.code
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_changed_from_rejects_manual_selectors(self):
+        for option in ("--groups", "--features", "--case"):
+            with self.subTest(option=option):
+                code, _, error = self.invoke_host("regress", "run", "--changed-from", "HEAD", option, "example")
+                self.assertEqual(code, 2)
+                self.assertIn("Choose one of", error)
+
+    def test_changed_from_and_plan_only_require_regress_run(self):
+        for command in (("regress", "resume"), ("regress", "status"), ("batch",)):
+            for option in (("--plan-only",), ("--changed-from", "HEAD")):
+                with self.subTest(command=command, option=option):
+                    code, _, error = self.invoke_host(*command, *option)
+                    self.assertEqual(code, 2)
+                    self.assertIn("only apply", error)
+
+    def test_regress_rejects_unknown_group_before_staging(self):
+        with patch.object(host, "stage_inputs") as stage:
+            code, _, error = self.invoke_host("regress", "run", "--groups", "typo", "--background")
+        self.assertEqual(code, 2)
+        self.assertIn("Unknown group values: typo", error)
+        stage.assert_not_called()
+        self.assertFalse((self.work / "vm" / "regression.json").exists())
+
+    def test_plan_uses_guest_scheduler_without_staging_or_launching(self):
+        with (
+            patch.object(regression_cli.regression_scope, "changed_files", return_value=["core/src/rule_dns.rs"]),
+            patch.object(host, "stage_inputs") as stage,
+            patch.object(regression_cli, "_run_mock") as mock,
+            patch.object(regression_cli.batch, "launch") as launch,
+            patch.object(regression_cli.batch, "lock") as lock,
+            patch.object(regression_cli.subprocess, "Popen") as popen,
+        ):
+            code, output, error = self.invoke_host("regress", "run", "--changed-from", "HEAD", "--plan-only",
+                                                  "--json", "--background", "--slots", "1")
+        self.assertEqual((code, error), (0, ""))
+        for operation in (stage, mock, launch, lock, popen):
+            operation.assert_not_called()
+        self.assertFalse((self.work / "vm").exists())
+        plan = json.loads(output)
+        self.assertEqual(plan["mode"], "selected")
+        self.assertEqual(plan["groups"], ["smoke", "proxy", "dns"])
+        self.assertEqual(plan["slots"], 1)
+        self.assertEqual(list(plan["waves"]), ["smoke", "guest"])
+        planned = [case for wave in plan["waves"].values() for unit in wave for case in unit["case_ids"]]
+        self.assertEqual(len(set(planned)), plan["guest_cases"])
+        self.assertGreater(plan["guest_cases"], 0)
+
+    def test_docs_only_plan_and_run_do_not_replace_saved_state(self):
+        work = self.work / "vm"
+        work.mkdir()
+        report = work / "regression.json"
+        report.write_text("saved regression")
+        with patch.object(regression_cli.regression_scope, "changed_files", return_value=["README.md"]):
+            code, output, _ = self.invoke_host("regress", "run", "--changed-from", "HEAD", "--plan-only", "--json")
+            self.assertEqual(code, 0)
+            plan = json.loads(output)
+            self.assertTrue(plan["doc_only"])
+            self.assertEqual((plan["groups"], plan["waves"], plan["guest_cases"]), ([], {}, 0))
+            code, _, _ = self.invoke_host("regress", "run", "--changed-from", "HEAD")
+            self.assertEqual(code, 0)
+        self.assertEqual(report.read_text(), "saved regression")
+
+    def test_unknown_diff_uses_p0_cases_in_plan(self):
+        with patch.object(regression_cli.regression_scope, "changed_files", return_value=None):
+            code, output, _ = self.invoke_host("regress", "run", "--changed-from", "absent", "--plan-only", "--json")
+        self.assertEqual(code, 0)
+        plan = json.loads(output)
+        self.assertEqual((plan["mode"], plan["tier"], plan["changed_file_count"]), ("p0", "p0", None))
+        catalogue = regression_cli.batch.catalogue(host.REPO)
+        guest_count = sum(row["priority"] == "P0" and row["method"] in ("vm", "vm-approx")
+                          and row.get("harness") == "batch" for row in catalogue["case"])
+        self.assertEqual(plan["guest_cases"], guest_count)
+
+    def test_changed_selection_uses_same_ids_for_launch_and_plan(self):
+        args = self.args()
+        args.changed_from = "HEAD"
+        args.tier = None
+        args.json = True
+        data = regression_cli.batch.catalogue(host.REPO)
+        output = StringIO()
+        with (
+            patch.object(regression_cli.regression_scope, "changed_files", return_value=["core/src/rule_dns.rs"]),
+            patch.object(regression_cli.batch, "launch", return_value=0) as launch,
+            redirect_stdout(output),
+        ):
+            rows, details = regression_cli._run_selection(self.work, data, args)
+            regression_cli._print_plan(data, args, rows, details)
+            self.assertEqual(regression_cli._start(self.host, args, data, rows, details["tier"]), 0)
+        plan = json.loads(output.getvalue())
+        planned = {case for wave in plan["waves"].values() for unit in wave for case in unit["case_ids"]}
+        self.assertEqual(planned, set(launch.call_args.kwargs["regression_state"]["case_ids"]))
 
     def test_stop_rejects_a_reused_pid(self):
         marker = self.work / ".regression-supervisor.json"
