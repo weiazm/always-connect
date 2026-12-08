@@ -876,10 +876,12 @@ end
     input.close
     packets = Thread.new { output.each_line.count }
     begin
-      first_line = IO.select([errors], nil, nil, 6) && errors.gets
-      unless first_line.to_s.start_with?('tcpdump: listening on en0,')
-        abort "Packet capture did not listen on en0 (#{first_line.to_s.scrub.strip})"
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 6
+      while (remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)).positive? &&
+            IO.select([errors], nil, nil, remaining) && (line = errors.gets)
+        break if line.start_with?('tcpdump: listening on en0,')
       end
+      abort 'Packet capture did not listen on en0' unless line.to_s.start_with?('tcpdump: listening on en0,')
       report(directory, account, "#{phase}.ready", {})
       wait_for(directory, "#{phase}.stop", 20)
     ensure
