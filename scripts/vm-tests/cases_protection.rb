@@ -83,10 +83,47 @@ def protection_app_pid
   Integer(pids.strip, 10)
 end
 
-def protection_wait_direct(seconds)
+def protection_disconnect_trace(id, requested, status)
+  filters = {
+    'helper' => [
+      /\Astate=\d+ spawning openconnect \(attempt \d+/,
+      /\Astate=\d+ (?:连接在隧道建立前中断|无法到达 VPN 网关|VPN 网关拒绝连接|连接 VPN 网关超时)/,
+      /\Astate=\d+/,
+      /\Aterminal=(?:stoppedManual|authFailure|attemptsExhausted|componentMissing|approvalDeclined)/,
+      /\Apath check \((?:重试前|换网|断开|网关探测)\)/
+    ],
+    'relay' => [
+      /\Aapp state: [a-zA-Z]+ -> [a-zA-Z]+/,
+      /\Alogin: (?:relay ready|asking the service to start the engine|the service took the connect|step failed)/
+    ]
+  }
+  lines = filters.each_with_object({}) do |(source, patterns), result|
+    log = cli_json('logs', '--source', source, '--since', '1m').fetch('result').fetch('lines')
+    result[source] = log.map do |line|
+      stamp, message = line.split(' ', 2)
+      next unless stamp&.match?(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z/)
+
+      offset = Time.iso8601(stamp).to_i - requested.to_i
+      event = patterns.lazy.map { |pattern| message&.[](pattern) }.find(&:itself)
+      { seconds_from_disconnect: offset, event: event } if event && offset.between?(-15, 15)
+    end.compact
+  end
+  lifecycle_mark(id, 'disconnect-trace.json', requested_at: requested.utc.iso8601(3),
+                 state_after_timeout: status.fetch(:connection), holding_after_timeout: status.fetch(:holding), logs: lines)
+rescue StandardError => error
+  lifecycle_mark(id, 'disconnect-trace.json', capture_error: error.class.name)
+end
+
+def protection_disconnect(id, seconds)
+  requested = Time.now
+  cli('disconnect')
   cli('wait', '--until', 'direct', '--timeout', seconds.to_s)
 rescue GuestCommandFailed => error
   status = lifecycle_status
+  if %w[DROP-11 OWN-01 OWN-03 OFF-01].include?(id) &&
+     !File.file?(File.join(lifecycle_case_dir(id), 'disconnect-trace.json'))
+    protection_disconnect_trace(id, requested, status)
+  end
   raise "#{safe_error(error.message)} (state=#{status.fetch(:connection)}, holding=#{status.fetch(:holding)})"
 end
 
@@ -95,8 +132,7 @@ def protection_cleanup(id, address)
     command('/usr/bin/open', '-g', APP)
     wait_until(22, 'Could not reopen the guest App for guarded rollback') { Open3.capture3(CLI, 'version').last.success? }
   end
-  cli('disconnect')
-  protection_wait_direct(12)
+  protection_disconnect(id, 12)
   wait_until(8, 'The guest did not recover HTTPS for guarded rollback') { protection_https(address).zero? }
   if %w[DROP-05 DROP-06].include?(id) && !https_probe('--head', '--max-time', '2').last.success? &&
      File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply'))

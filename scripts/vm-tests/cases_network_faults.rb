@@ -166,8 +166,7 @@ def case_off_01(scratch)
         { fault: applied, restored: restored, offline_seconds: duration.round(3), offline_attempts: 0,
           app_cpu_percent: cpu_percent.round(3), resumed_after_seconds: [resumed - recovered_at, 0].max.round(3) }
       end
-      cli('disconnect')
-      protection_wait_direct(15)
+      protection_disconnect(id, 15)
       fault_evidence
     end
   end

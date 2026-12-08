@@ -1807,7 +1807,8 @@ def run_case(guest, output, case_id, dns_control=None):
             # or an armed deadline. Preserve the evidence and retire the clone.
             stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03", "FB-06")
             evidence = evidence_paths("result.json", "panel-observation.json", "fallback-observation.json",
-                                      "uninstall-observation.json", "snapshot-permissions.json", "fallback-permissions.json")
+                                      "uninstall-observation.json", "snapshot-permissions.json",
+                                      "fallback-permissions.json", "disconnect-trace.json")
             if isinstance(error, lifecycle_cases.GuestCaseFailure):
                 return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}

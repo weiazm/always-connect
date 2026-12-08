@@ -36,8 +36,7 @@ def own_set_gateway(target)
 end
 
 def own_disconnect_cleanly(id)
-  cli('disconnect')
-  protection_wait_direct(15)
+  protection_disconnect(id, 15)
   check(cli_json('status').dig('connection', 'state') == 'disconnected', 'The own connection did not disconnect')
   clean = protection_request(id, 'own-clean')
   check(clean.values_at('openconnect_processes', 'direct_routes_absent') == [0, true],

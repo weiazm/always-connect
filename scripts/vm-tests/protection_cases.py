@@ -213,15 +213,19 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
   dhcp = 'ip and udp src port 68 and udp dst port 67'
   lan = "ip and dst net #{route.fetch(:lan)} and not ((tcp or udp) and dst port 53)"
   gateway = "ip and dst host #{TARGET} and (tcp or udp) and dst port 443"
-  link = 'ip6 and ((dst net fe80::/10 and not ((tcp or udp) and dst port 53)) or (icmp6 and dst net ff02::/16))'
+  # PF permits ICMPv6 on link-local multicast. Follow the next-header chain
+  # so e.g. MLD's hop-by-hop header does not turn that traffic into a leak.
+  multicast_icmp = 'ip6 protochain 58 and dst net ff02::/16'
+  link = 'ip6 and dst net fe80::/10 and not ((tcp or udp) and dst port 53)'
   mdns = 'udp dst port 5353 and (dst host 224.0.0.251 or dst host ff02::fb)'
   dhcp6 = 'ip6 and udp src port 546 and udp dst port 547 and dst host ff02::1:2'
-  allowed = ['arp', dhcp, lan, gateway, link, mdns, dhcp6].map { |rule| "(#{rule})" }.join(' or ')
+  allowed = ['arp', dhcp, lan, gateway, link, multicast_icmp, mdns, dhcp6].map { |rule| "(#{rule})" }.join(' or ')
   ping = "icmp and dst host #{route.fetch(:gateway)} and icmp[0] = 8"
   forbidden = "not (#{allowed})"
   count = packet_count(pcap, forbidden)
   evidence = { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: count,
                new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
+               multicast_icmpv6_with_extension: packet_count(pcap, "(#{multicast_icmp}) and not icmp6"),
                kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
   if count.positive?
     # Keep only aggregate counts. Packet contents and destination addresses stay
