@@ -27,6 +27,7 @@ python3 scripts/vm-tests/host.py stage           # 生成本次提交的签名�
 python3 scripts/vm-tests/host.py stage --reuse-app # 只改来宾测试时复用已经验签的 App
 python3 scripts/vm-tests/host.py batch --slots 2   # 冒烟先跑，最多两台来宾
 python3 scripts/vm-tests/host.py batch --case DIAG-01 # 单台来宾复测空闲体检
+python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-only # 预览本次改动的来宾回归
 ```
 
 ## 二、用例怎么分
@@ -158,12 +159,18 @@ python3 scripts/vm-tests/host.py batch --groups utun hysteria reroute residue li
 
 ```bash
 python3 scripts/vm-tests/host.py regress run --tier full --slots 2 --background
+python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-only --json
+python3 scripts/vm-tests/host.py regress run --changed-from origin/main --slots 2
 python3 scripts/vm-tests/host.py regress status --json
 python3 scripts/vm-tests/host.py regress resume --slots 2 --background
 python3 scripts/vm-tests/host.py regress rerun-failed --slots 2 --background
 ```
 
 从干净的提交启动。脚本检查或自动准备签名候选，执行登记的宿主机模拟，然后一次登记宿主机断网兜底。冒烟先跑，P0 冒烟失败就收尾。其他组失败会写入报告，独立组继续运行。卸载组最后跑。可用 `--continue-on-smoke-fail` 继续诊断，用 `--skip-mock` 只跑来宾，或用 `--groups`、`--features` 定向筛选。
+
+`--changed-from` 读取与指定 Git 引用的共同祖先到 `HEAD` 的改动。预览也计入本地修改和未跟踪文件，正式运行仍须先提交。命中功能路径时先跑冒烟，再跑受影响的组。核心连接编排改动走全量。共享测试脚本、用例登记表、未匹配代码和无法读取的 Git 差异回退到 P0。纯文档或空差异无需执行来宾回归。可用 `--tier p0` 或 `--tier smoke` 进一步限制范围。`--changed-from` 与 `--groups`、`--features`、`--case` 只能选一个。
+
+`--plan-only` 也可预览手动选择。它显示选组模式、改动文件摘要、来宾组、调度波次及有批次入口的用例总数，加 `--json` 可读到各波次的用例编号。预览只读 Git 和用例登记表，不准备签名候选、不写回归报告、不启动虚拟机。
 
 `.local-build/virtualization/regression.json` 是当前进度与续跑状态，`summary.json` 供工具读取，`regression.md` 供人查看。后台启动会输出监管进程 PID，启动、签名与运行错误写入 `regression-supervisor.log`。省略 `--background` 可以等待运行和退出码。需要中止时使用 `regress stop`，等报告记录清理结果后再续跑。
 

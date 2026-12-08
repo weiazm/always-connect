@@ -95,7 +95,7 @@ jobs:
         env:
           VM_TEST_CASES_BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 -I scripts/test-cases-check-test.py
-      - name: Regression supervisor and guest worker (offline)
+      - name: Regression change selection, supervisor and guest worker (offline)
         run: |
           python3 -B -m unittest discover -s scripts/vm-tests -p 'test_*.py'
           ruby scripts/vm-tests/test_guest_batch_worker.rb

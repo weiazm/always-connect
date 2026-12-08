@@ -2028,7 +2028,7 @@ def main():
     parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
     parser.add_argument("--groups", nargs="+")
     parser.add_argument("--slots", choices=(1, 2), type=int, default=2)
-    parser.add_argument("--case", help="batch only: retest one registered case on a single guest")
+    parser.add_argument("--case", help="batch or regress run: select one registered guest case")
     regress_mode = parser.add_mutually_exclusive_group()
     regress_mode.add_argument("--all", dest="regress_mode", action="store_const", const="all",
                               help="regress: schedule every registered guest entry (default)")
@@ -2057,7 +2057,8 @@ def main():
             parser.error(str(error))
         args.slots = 1
     os.umask(0o077)
-    WORK.mkdir(parents=True, exist_ok=True)
+    if not args.plan_only:
+        WORK.mkdir(parents=True, exist_ok=True)
     host = sys.modules[__name__]
     if args.action == "regress":
         try:
