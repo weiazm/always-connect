@@ -2073,10 +2073,13 @@ def main():
         if args.action not in ("batch", "_guarded-batch") or (args.action == "batch" and args.groups):
             parser.error("--case selects a single guest case without --groups")
         try:
-            batch.diagnostic_group(batch.catalogue(REPO), args.case)
+            catalogue = batch.catalogue(REPO)
+            batch.diagnostic_group(catalogue, args.case)
         except RuntimeError as error:
             parser.error(str(error))
-        args.slots = 1
+        case = next(row for row in catalogue["case"] if row["id"] == args.case)
+        if "peer_dns" not in case["requires"]:
+            args.slots = 1
     os.umask(0o077)
     if not args.plan_only:
         WORK.mkdir(parents=True, exist_ok=True)
