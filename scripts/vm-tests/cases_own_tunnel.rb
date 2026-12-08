@@ -96,15 +96,19 @@ def own_tun_connected(directory, connects: 1)
   _, _, ping = Open3.capture3('/sbin/ping', '-n', '-c', '1', '-W', '1500', OWN_TUN_ANSWER)
   check(ping.success?, 'The tunnel did not carry an ICMP round trip')
   tunnel
-rescue GuestCommandFailed => error
+end
+
+def own_tun_failure_evidence(directory)
   status = cli_json('status')
   events = %w[tls-handshake-failed login-username-form login-password-form login-complete connected connect-rejected]
-  counts = events.to_h { |name| [name, own_tun_events(directory, name).size] }
   failures = own_tun_events(directory, 'tls-handshake-failed')
              .group_by { |event| event.fetch('reason') }.transform_values(&:size)
-  raise VMFaults::Error.new('fail', safe_error(error.message),
-                            { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
-                              waiting: status['waiting'], gateway_events: counts, gateway_tls_failures: failures })
+  relay = cli_json('logs', '--source', 'relay', '--redact').dig('result', 'lines')
+  { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
+    waiting: status['waiting'], gateway_events: events.to_h { |name| [name, own_tun_events(directory, name).size] },
+    gateway_tls_failures: failures, relay_events: relay.last(8) }
+rescue StandardError
+  {}
 end
 
 def own_tun_dns(directory, options)
@@ -194,9 +198,11 @@ def own_tun_exercise(id, scratch, proxy:)
       check(observed[:baseline_probe_packets].positive?, 'Packet observer missed the direct HTTPS control')
     end
     exercise = lambda do |_ports = nil|
-      cli('connect')
       begin
+        observed[:phase] = 'initial-connect'
+        cli('connect')
         tunnel = own_tun_connected(directory)
+        observed[:phase] = 'tunnel-dns'
         own_tun_dns(directory, options)
         observed.merge!(engine: 'own', vpn_interface: tunnel, client_certificate: true,
                         tunnel_dns_answer: OWN_TUN_ANSWER, physical_dns_queries: 0, icmp_echo: true)
@@ -205,15 +211,25 @@ def own_tun_exercise(id, scratch, proxy:)
         check(checks.all? { |name| rows.dig(name, 'passed') == true }, 'Tunnel route or DNS path failed checkup')
         observed[:checkup] = checks
         if proxy
+          observed[:phase] = 'protected-reconnect'
           vm_proxy_on
           cli('drop-protection', 'on')
           check(proxy_checkup.dig('protection.rules', 'passed') == true, 'Protection was not active before injection')
           observed.merge!(own_tun_drop(directory, options, scratch, tunnel))
         end
+      rescue StandardError
+        observed.merge!(own_tun_failure_evidence(directory))
+        raise
       ensure
-        cli('disconnect')
-        cli('wait', '--until', 'direct', '--timeout', '20')
-        vm_proxy_off if proxy
+        failure = $!
+        begin
+          cli('disconnect')
+          vm_proxy_off if proxy
+          cli('wait', '--until', 'direct', '--timeout', '20')
+        rescue StandardError => cleanup
+          observed[:disconnect_failure] = safe_error(cleanup.message)
+          raise unless failure
+        end
       end
     end
     proxy ? with_proxy_fixture(scratch, &exercise) : exercise.call
@@ -222,6 +238,7 @@ def own_tun_exercise(id, scratch, proxy:)
     own_tun_state.last == 'disconnected' && !own_tun_interface && !vm_proxy_tun_present? &&
       own_tun_network == baseline && online?
   end
+  observed.delete(:phase)
   observed.merge(routes_restored: true, dns_restored: true)
 rescue VMFaults::Error => error
   raise VMFaults::Error.new(error.status, error.message, (observed || {}).merge(error.observed || {}))
