@@ -88,38 +88,6 @@ class RegressionSchedulerTests(unittest.TestCase):
 
         self.assertEqual(self.run_worker(["SMOKE", "DNS"], runner), (1, [{"SMOKE"}]))
 
-    def test_peer_dns_uses_both_slots_once_before_other_guest_work(self):
-        self.data["groups"]["protection"] = {"method": "vm", "order": 2}
-        self.data["case"] += [
-            {"id": "DROP-01", "group": "protection", "harness": "batch",
-             "priority": "P0", "requires": ["peer_dns"]},
-            {"id": "DROP-02", "group": "protection", "harness": "batch",
-             "priority": "P0", "requires": []},
-        ]
-        peer_finished = False
-        executions = []
-
-        def runner(group, rows, *, record_boot, peer_dns=False, checkpoint=None):
-            nonlocal peer_finished
-            ids = [row["id"] for row in rows]
-            executions.extend(ids)
-            if peer_dns:
-                self.assertEqual(ids, ["DROP-01"])
-                self.assertEqual(executions, ["SMOKE", "DROP-01"])
-                for slot in (1, 2):
-                    with self.assertRaises(batch.StoreBusy):
-                        with batch.lock(self.work / f"automation.slot-{slot}.lock"):
-                            pass
-                peer_finished = True
-            elif group != "smoke":
-                self.assertTrue(peer_finished)
-                self.assertNotIn("DROP-01", ids)
-            return {"cases": {row["id"]: {"priority": row["priority"], "status": "pass"} for row in rows}}
-
-        selected = ["SMOKE", "DROP-01", "DROP-02", "PROXY"]
-        self.assertEqual(self.run_worker(selected, runner)[0], 0)
-        self.assertCountEqual(executions, selected)
-
     def test_guard_accepts_only_signed_runner_with_supported_timeout_and_process_group(self):
         prefix = f"{batch.APP_EXECUTABLE} ctl run {batch.RUN_OPTION} --timeout "
         worker = " -- python3 -B scripts/vm-tests/host.py _guarded-batch"

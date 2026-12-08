@@ -523,10 +523,6 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     rows = {name: [case for case in data["case"] if case["group"] == name
                    and (case_id is None or case["id"] == case_id)
                    and (case_ids is None or case["id"] in case_ids)] for name in groups}
-    peer_dns = next((row for row in rows.get("protection", [])
-                     if slots == 2 and "peer_dns" in row["requires"]), None)
-    if peer_dns is not None:
-        rows["protection"].remove(peer_dns)
     report = {"guest_macos": None, "vm_counts": [], "cases": {}, "queued": []}
     if unattended:
         report.update(sha=regression_state["sha"], candidate=regression_state["candidate"])
@@ -553,8 +549,7 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
 
     use_pool = unattended and data.get("schema") == 2
     if use_pool:
-        smoke, parallel, tail = regression_plan.waves([row for row in data["case"]
-                                                        if row["id"] in case_ids and row is not peer_dns])
+        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids])
     else:
         smoke = [group for group in groups if group == "smoke"]
         parallel = [group for group in groups if group not in ("smoke", "service-security")]
@@ -590,20 +585,11 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             if unattended:
                 regression.checkpoint(host.WORK, regression_state, report)
 
-    def run_peer_dns():
-        with lock(host.WORK / "automation.slot-1.lock", wait=True), lock(host.WORK / "automation.slot-2.lock", wait=True):
-            collect(run_group(peer_dns["group"], [peer_dns], peer_dns=True,
-                              record_boot=record_boot if unattended else None,
-                              checkpoint=collect if unattended else None))
-
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
     try:
         if case_id:
-            if peer_dns is not None:
-                run_peer_dns()
-            else:
-                collect(with_slot(1, groups[0]))
+            collect(with_slot(1, groups[0]))
             return int(report["cases"].get(case_id, {}).get("status") != "pass")
         if use_pool and any(task.isolation != "fresh-base" for task in (*smoke, *parallel, *tail)):
             try:
@@ -627,8 +613,6 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             if any(case["priority"] == "P0" and case["status"] != "pass" for case in report["cases"].values()):
                 report["run_completed"] = True
                 return 1
-        if peer_dns is not None:
-            run_peer_dns()
         queued = parallel
         report["queued"] = [task.name for task in queued[slots:]] if use_pool else queued[slots:]
         with ThreadPoolExecutor(max_workers=slots) as pool:

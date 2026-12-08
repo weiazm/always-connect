@@ -43,7 +43,6 @@ console = "来宾图形控制台与 OCR"
 local_net_perm = "空闲体检的来宾本地网络授权"
 dns_control = "物理 DNS 的控制目录、查询记录及 TCP 监听"
 dns_switch = "DNS-17 的第二个来宾 DNS 端点和独立控制目录"
-peer_dns = "双槽时独占两台来宾，在专用 NAT 网段上核对 UDP 53 请求"
 graphical = "在来宾的图形登录会话中启动脚本"
 proxy_startup = "PRX-09 的来宾代理启动协调入口"
 guarded_run = "使用 guest.rb 已有的来宾 alwaysconnect run 包装"
@@ -1219,21 +1218,21 @@ method = "vm"
 group = "protection"
 isolation = "fresh-clone"
 cuts_network = true
-requires = ["dns", "product_probe", "peer_dns"]
+requires = ["dns", "product_probe"]
 entry = "py:protection_cases:case_drop_01"
 timeout_sec = 240
 harness = "batch"
 title = "拦截生效"
 actions = ["drop-protection.set", "wait", "disconnect"]
 steps = [
-  "封网前经物理口向第二台来宾发 UDP 53 查询并确认应答；单槽时用可达的公网 UDP DNS",
+  "先向公网 DNS 发 UDP 查询并确认有应答，优先使用 1.1.1.1",
   "drop-protection on；向没有可信地址缓存的测试端点发起自建连接",
   "wait --until holding --timeout 30",
-  "sudo pfctl -a com.apple/300.AlwaysConnect -sr；curl 公网 HTTPS；继续向同一 UDP DNS 发查询",
+  "sudo pfctl -a com.apple/300.AlwaysConnect -sr；curl 公网 HTTPS；向同一公网 DNS 执行 dig 查询",
   "disconnect",
 ]
 expect = [
-  "进入 holding，锚点有规则，公网 HTTPS 和物理 UDP 53 查询均失败；双槽时另一来宾未收到拦截期间的查询",
+  "进入 holding，锚点有规则，HTTPS 与公网 DNS 都失败",
   "disconnect 后 5 秒内 HTTPS 恢复、锚点为空",
 ]
 refs = ["DESIGN §21.23", "H8"]

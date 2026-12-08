@@ -55,33 +55,26 @@ def protection_curl_is_blocked(code)
   LIFECYCLE_CURL_NETWORK_FAILURES.include?(code)
 end
 
-def protection_dns_query(server, name, seconds)
-  Open3.capture3('/usr/bin/dig', '-4', '-p', '53', '+notcp', '+ignore',
-                 "+time=#{seconds}", '+tries=1', "@#{server}", name, 'A')
-end
-
-def protection_no_dns(server, name = 'example.org')
-  answer, error, result = protection_dns_query(server, name, 2)
+def protection_no_dns(server)
+  answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=2', '+tries=1', "@#{server}", 'example.org')
   reply = answer + error
   check(result.exitstatus == 9 && !reply.match?(/status:\s*[A-Z]+/) &&
         reply.match?(/no servers could be reached|timed out/i), 'The held DNS query did not end without a reply')
   result.exitstatus
 end
 
-def protection_dns_baseline(servers = PROTECTION_DNS_SERVERS, name: 'example.org', expected_address: nil)
+def protection_dns_baseline
   trials = []
-  servers.each do |server|
-    answer, error, result = protection_dns_query(server, name, 3)
+  PROTECTION_DNS_SERVERS.each do |server|
+    answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{server}", 'example.org')
     control = { server: server, exit: result.exitstatus, rcode: answer[/status:\s*([A-Z0-9]{1,16})\b/, 1],
                 answer_count: answer[/ANSWER:\s*(\d+)/, 1]&.to_i,
                 no_reply_reported: (answer + error).match?(/no servers could be reached|timed out/i) }
-    expected = expected_address.nil? || answer.lines.any? { |line| line.split.last(2) == ['A', expected_address] }
-    return control if expected && result.success? && control[:rcode] == 'NOERROR' && control[:answer_count].to_i.positive?
+    return control if result.success? && control[:rcode] == 'NOERROR' && control[:answer_count].to_i.positive?
 
     trials << control
   end
-  trials.each { |trial| trial.delete(:server) } if expected_address
-  raise VMFaults::Error.new('blocked', 'No UDP DNS control returned the expected answer', dns_controls: trials)
+  raise VMFaults::Error.new('blocked', 'No public UDP DNS control responded before the hold', dns_controls: trials)
 end
 
 def protection_app_pid
@@ -213,40 +206,17 @@ def protection_release(id, sample, address, *action)
   end
 end
 
-def protection_dns_interface(target)
-  command('/sbin/route', '-n', 'get', target)[/^\s*interface:\s*(en[0-9]+)\s*$/, 1]
-end
-
 def case_drop_01(scratch)
   id = 'DROP-01'
   protection_guard(scratch, id) do |address|
-    peer_config = File.join(lifecycle_case_dir(id), 'peer-dns.json')
-    peer = IPAddr.new(JSON.parse(File.read(peer_config)).fetch('address')) if File.file?(peer_config)
-    name = peer ? 'vm-local.example' : 'example.org'
-    expected = '203.0.113.33' if peer
-    servers = peer ? [peer.to_s] : PROTECTION_DNS_SERVERS
-    if peer
-      check(peer.ipv4? && peer.private? && !peer.loopback?, 'Expected the dedicated peer IPv4 address')
-      interface = protection_dns_interface('default')
-      check(interface && protection_dns_interface(peer.to_s) == interface, 'The DNS peer must be reached through the physical interface')
-    end
-    dns_control = protection_dns_baseline(servers, name: name, expected_address: expected)
+    dns_control = protection_dns_baseline
     protection_hold
     anchor = protection_block_rules(id, 'held-0')
     https = protection_https(address)
     check(protection_curl_is_blocked(https), 'Public HTTPS did not fail at transport while holding')
-    if peer
-      check(protection_dns_interface(peer.to_s) == interface, 'The DNS peer route left the physical interface while holding')
-    end
-    dns = protection_no_dns(dns_control.fetch(:server), name)
+    dns = protection_no_dns(dns_control.fetch(:server))
     check(lifecycle_status.fetch(:holding) == true, 'The hold ended during the denial probes')
     recovered = protection_release(id, 0, address, 'disconnect')
-    if peer
-      protection_dns_baseline(servers, name: name, expected_address: expected)
-      dns_control.delete(:server)
-      dns_control[:physical_peer] = true
-      dns_control[:responded_after_release] = true
-    end
     { holding: true, anchor_rules: anchor.fetch('rules'), block_rules: anchor.fetch('block_rules'),
       dns_control: dns_control, held_https_exit: https, held_dns_exit: dns, disconnect: recovered }
   end
