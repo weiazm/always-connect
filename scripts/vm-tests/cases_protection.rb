@@ -6,7 +6,7 @@ require 'socket'
 require 'timeout'
 
 PROTECTION_TARGET = '192.0.2.29'.freeze
-PROTECTION_DNS = '1.1.1.1'.freeze
+PROTECTION_DNS_SERVERS = %w[1.1.1.1 8.8.8.8 9.9.9.9].freeze
 
 def protection_blocked(message)
   raise VMFaults::Error.new('blocked', message)
@@ -64,15 +64,17 @@ def protection_no_dns(server)
 end
 
 def protection_dns_baseline
-  answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{PROTECTION_DNS}", 'example.org')
-  control = { exit: result.exitstatus, rcode: answer[/status:\s*([A-Z0-9]{1,16})\b/, 1],
-              answer_count: answer[/ANSWER:\s*(\d+)/, 1]&.to_i,
-              no_reply_reported: (answer + error).match?(/no servers could be reached|timed out/i) }
-  unless result.success? && answer.include?('status: NOERROR') && answer.match?(/ANSWER:\s*[1-9]\d*/)
-    raise VMFaults::Error.new('blocked', 'The public DNS control did not confirm a positive answer before the hold',
-                              dns_control: control)
+  trials = []
+  PROTECTION_DNS_SERVERS.each do |server|
+    answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{server}", 'example.org')
+    control = { server: server, exit: result.exitstatus, rcode: answer[/status:\s*([A-Z0-9]{1,16})\b/, 1],
+                answer_count: answer[/ANSWER:\s*(\d+)/, 1]&.to_i,
+                no_reply_reported: (answer + error).match?(/no servers could be reached|timed out/i) }
+    return control if result.success? && control[:rcode] == 'NOERROR' && control[:answer_count].to_i.positive?
+
+    trials << control
   end
-  control
+  raise VMFaults::Error.new('blocked', 'No public UDP DNS control responded before the hold', dns_controls: trials)
 end
 
 def protection_app_pid
@@ -212,7 +214,7 @@ def case_drop_01(scratch)
     anchor = protection_block_rules(id, 'held-0')
     https = protection_https(address)
     check(protection_curl_is_blocked(https), 'Public HTTPS did not fail at transport while holding')
-    dns = protection_no_dns(PROTECTION_DNS)
+    dns = protection_no_dns(dns_control.fetch(:server))
     check(lifecycle_status.fetch(:holding) == true, 'The hold ended during the denial probes')
     recovered = protection_release(id, 0, address, 'disconnect')
     { holding: true, anchor_rules: anchor.fetch('rules'), block_rules: anchor.fetch('block_rules'),

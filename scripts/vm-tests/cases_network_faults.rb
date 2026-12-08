@@ -130,7 +130,10 @@ def case_off_01(scratch)
       own_set_gateway(target)
       baseline = own_helper_log
       cli('connect')
-      wait_until(16, 'The unreachable endpoint did not start retrying') { own_attempts(own_new_log(baseline)).size >= 2 }
+      attempts_before_fault = wait_until(16, 'The unreachable endpoint did not start retrying') do
+        attempts = own_new_log(baseline).grep(/spawning openconnect \(attempt /)
+        attempts if attempts.size >= 2
+      end
       initial_pid, cpu_before = offline_app_cpu_seconds
       resumed = nil
       fault_evidence = VMFaults.with_fault('link-down', seconds: 60) do |fault|
@@ -153,15 +156,23 @@ def case_off_01(scratch)
         check(cpu_percent < 1.0, "The App used #{cpu_percent.round(3)}% CPU during the outage")
 
         resumed = wait_until(10 - (Time.now - recovered_at), 'No new attempt within 10 seconds of physical recovery') do
-          attempts = own_new_log(baseline).grep(/spawning openconnect \(attempt /).map do |line|
+          attempts = own_new_log(baseline).grep(/spawning openconnect \(attempt /)
+          check(attempts.take(attempts_before_fault.size) == attempts_before_fault,
+                'The attempt log changed across the confirmed offline window')
+          # Log stamps are rounded to seconds. A witnessed pre-cut attempt
+          # belongs to the baseline even when it shares the cutoff second.
+          stamps = attempts.drop(attempts_before_fault.size).map do |line|
             stamp = line[/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/]
             check(stamp, 'Missing timestamp on an OpenConnect attempt')
             Time.iso8601(stamp)
           end
-          check(attempts.none? { |stamp| stamp.to_i >= applied_at.to_i && stamp.to_i < link_up.to_i },
-                'OpenConnect started new attempts while the link was down')
+          early = stamps.select { |stamp| stamp.to_i >= applied_at.to_i && stamp.to_i < link_up.to_i }
+          unless early.empty?
+            raise VMFaults::Error.new('fail', 'OpenConnect started new attempts while the link was down',
+                                      attempt_offsets_seconds: early.map { |stamp| stamp.to_i - applied_at.to_i })
+          end
           # The service records wall time to whole seconds.
-          attempts.find { |stamp| stamp.to_i >= link_up.to_i } if Time.now - recovered_at <= 10
+          stamps.find { |stamp| stamp.to_i >= link_up.to_i } if Time.now - recovered_at <= 10
         end
         { fault: applied, restored: restored, offline_seconds: duration.round(3), offline_attempts: 0,
           app_cpu_percent: cpu_percent.round(3), resumed_after_seconds: [resumed - recovered_at, 0].max.round(3) }

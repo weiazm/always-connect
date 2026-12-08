@@ -94,6 +94,7 @@ class Guest:
         self.name = name
         self.console_log = console_log
         self.address = None
+        self.boot_session = None
         self.dns_fixture = None
         self.ssh_control = None
         candidate = (WORK / "current-candidate").read_text().strip()
@@ -103,10 +104,31 @@ class Guest:
         self.runner = ("/usr/bin/ruby", f"{self.inputs}/scripts/vm-tests/guest.rb")
         self.cli = f"{self.inputs}/scripts/alwaysconnect"
 
-    def connect(self):
+    def connect(self, *, same_boot=False):
         self.close_shared_ssh()
+        previous_address = self.address if same_boot else None
+        expected_boot = self.boot_session if same_boot else None
+
+        def confirmed(address):
+            self.address = address
+            try:
+                probe = command(*self.ssh_args("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present", "kern.bootsessionuuid"),
+                                capture_output=True, timeout=8)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                return False
+            fields = probe.stdout.split()
+            if len(fields) != 2 or fields[0] != "1" or not re.fullmatch(r"[a-fA-F0-9-]{36}", fields[1]):
+                raise RuntimeError("The guest identity check rejected this destination")
+            if expected_boot is not None and fields[1] != expected_boot:
+                return False
+            self.boot_session = fields[1]
+            return True
 
         def ready():
+            # DHCP after a fault can make Tart prefer a different interface.
+            # Reuse the authenticated address only for the same verified boot.
+            if previous_address is not None and expected_boot is not None and confirmed(previous_address):
+                return True
             try:
                 result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
                                         env=os.environ | {"TART_HOME": str(WORK / "store")})
@@ -117,15 +139,7 @@ class Guest:
             address = ipaddress.IPv4Address(result.stdout.strip())
             if address.is_loopback or not address.is_private:
                 raise RuntimeError("Expected a private VM NAT address")
-            self.address = str(address)
-            try:
-                probe = command(*self.ssh_args("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"),
-                                capture_output=True, timeout=8)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                return False
-            if probe.stdout.strip() != "1":
-                raise RuntimeError("The guest identity check rejected this destination")
-            return True
+            return confirmed(str(address))
 
         await_condition(150, "The VM did not accept the dedicated SSH key", ready)
         reply = self.call("/bin/sh", "-c", '/bin/cat "$HOME/.alwaysconnect-test-guest"',

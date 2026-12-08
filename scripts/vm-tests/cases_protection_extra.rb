@@ -97,10 +97,16 @@ def case_drop_11(scratch)
       deadline = lifecycle_now + 30
       loop do
         samples += 1
-        check(protection_https(address).zero?, 'Public HTTPS stopped during the failed connection')
-        check(protection_anchor(id, "sample-#{samples}").fetch('rules').zero?,
-              'The project loaded an anchor with drop protection off')
+        https_exit = protection_https(address)
+        rules = protection_anchor(id, "sample-#{samples}").fetch('rules')
         status = cli_json('status')
+        unless https_exit.zero?
+          raise VMFaults::Error.new('fail', 'Public HTTPS stopped during the failed connection',
+                                    sample: samples, https_exit: https_exit, anchor_rules: rules,
+                                    holding: status.dig('drop_protection', 'holding'),
+                                    connection_state: status.dig('connection', 'state'))
+        end
+        check(rules.zero?, 'The project loaded an anchor with drop protection off')
         check(!status.dig('drop_protection', 'holding'), 'Drop protection held the guest while disabled')
         failed ||= own_failed_attempt?(status, own_new_log(baseline))
         break if failed && samples >= 3

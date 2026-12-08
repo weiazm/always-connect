@@ -1225,9 +1225,10 @@ harness = "batch"
 title = "拦截生效"
 actions = ["drop-protection.set", "wait", "disconnect"]
 steps = [
+  "先向公网 DNS 发 UDP 查询并确认有应答，优先使用 1.1.1.1",
   "drop-protection on；向没有可信地址缓存的测试端点发起自建连接",
   "wait --until holding --timeout 30",
-  "sudo pfctl -a com.apple/300.AlwaysConnect -sr；curl 公网 HTTPS；dig @1.1.1.1 example.org",
+  "sudo pfctl -a com.apple/300.AlwaysConnect -sr；curl 公网 HTTPS；向同一公网 DNS 执行 dig 查询",
   "disconnect",
 ]
 expect = [
