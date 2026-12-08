@@ -260,7 +260,7 @@ class Gateway(http.server.ThreadingHTTPServer):
 
     def process_request_thread(self, raw, address):
         # Keep slow TLS clients off the listener thread, and bound the handshake.
-        raw.settimeout(5)
+        raw.settimeout(12)
         try:
             try:
                 stream = self.tls.wrap_socket(raw, server_side=True)

@@ -55,6 +55,7 @@ FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
+CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
@@ -269,7 +270,8 @@ class Guest:
         return self.approve_password_prompt(lambda text: "alwaysconnect" in text and (
             "enter your password to allow this" in text or "后台服务" in text or "恢复到直连" in text))
 
-    def approve_password_prompt(self, matches, *, submit=True):
+    def approve_password_prompt(self, matches, *, submit=True, input_password=None,
+                                confirm_labels=("ok", "好", "update settings"), require_button=False):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
@@ -282,18 +284,26 @@ class Guest:
                 return False
             if not submit:
                 return True
+            confirm = next((row for row in rows
+                            if row["text"].strip().casefold() in confirm_labels
+                            and 0.40 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
+            if require_button and confirm is None:
+                return False
             screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
             time.sleep(0.15)
-            screen.macro(password())
-            confirm = next((row for row in rows
-                            if row["text"].strip().casefold() in {"ok", "好", "update settings"}
-                            and 0.40 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
+            screen.macro(password() if input_password is None else input_password)
             if confirm is not None:
                 screen.click(round(confirm["x"] * screen.width), round(confirm["y"] * screen.height))
             else:
                 screen.macro("<enter>")
             time.sleep(0.4)
             return True
+
+    def approve_cstp_key(self):
+        return self.approve_password_prompt(
+            lambda text: ("alwaysconnect wants to sign using key" in text and re.search(r'["“]client["”]', text)
+                          and re.search(r"\bcstp-[a-f0-9]{10}\b", text)),
+            input_password=CSTP_KEYCHAIN_PASSWORD, confirm_labels=("always allow", "始终允许"), require_button=True)
 
     def approve_fixture_vault(self):
         connection, secret = self.console()
@@ -938,7 +948,7 @@ def cstp_packet_observer(guest, local, remote, address):
 def cstp_guest_identity(guest, p12):
     security = ("/usr/bin/security",)
     original = shlex.split(guest.graphical_call(*security, "list-keychains", "-d", "user").stdout)
-    password = "cstp-fixture"
+    password = CSTP_KEYCHAIN_PASSWORD
     keychain = f"/Users/vmtest/Library/Keychains/cstp-{uuid.uuid4().hex[:10]}.keychain-db"
     guest.graphical_call(*security, "create-keychain", "-p", password, keychain)
     with ExitStack() as cleanup:
@@ -1070,6 +1080,9 @@ def wait_for_guest_case(guest, case_id, done, *, ready=None):
         nonlocal approved, next_approval
         if done.is_file() or (ready is not None and ready.is_file()):
             return True
+        if case_id in OWN_TUN_CASES and guest.approve_cstp_key():
+            print("Approved the disposable guest's CSTP signing key", flush=True)
+            return False
         if needs_vault and not approved and time.monotonic() >= next_approval:
             approved = guest.approve_fixture_vault()
             next_approval = time.monotonic() + 2
