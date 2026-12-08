@@ -37,7 +37,8 @@ methods = [
     'func prepareGatewayForConnection(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
-    'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError('
+    'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
+    'func refreshStatus()', 'func resumeOwnSessionIfOrphaned(',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
 # The ordering fixtures use a synthetic engine start. Entry fixtures opt in to the complete production method.
@@ -77,7 +78,7 @@ final class Queue {
 struct AppRole { static let isSettings = false }
 enum RelayLog { static var lines: [String] = []; static func write(_ line: String) { lines.append(line) } }
 final class SettingsLink { static let shared = SettingsLink(); func send(_ action: String) {} }
-struct Settings { var onDemandEnabled: Bool?; var onDemandRules: [OnDemandRule]?; var isDropProtectionOn = true; var connectionMode = "cisco" }
+struct Settings { var onDemandEnabled: Bool?; var onDemandRules: [OnDemandRule]?; var isDropProtectionOn = true; var connectionMode = "cisco"; var clientCertificate: String? }
 struct Profile { var server = "vpn-a.example" }
 enum ProfileStore {
     static var settings = Settings(onDemandEnabled: true, onDemandRules: [])
@@ -178,6 +179,7 @@ final class Cisco {
     var isManaging = true
     var rearms = 0
     func rearm() { rearms += 1 }
+    func refresh() {}
     func disconnect(completion: @escaping () -> Void) {
         isManaging = false
         self.completion = completion
@@ -215,6 +217,7 @@ final class Proxy {
         reply(!candidate.isEmpty, candidate.isEmpty ? [] : [candidate], candidate.isEmpty ? ProtectedLoginNotice.noTrustedAddress : "")
     }
     var blocked = false
+    var stopPending = false
     var dropsStatus = false
     var delayedStatus: [() -> Void] = []
     var queue: [() -> Void] = []
@@ -223,7 +226,12 @@ final class Proxy {
     func enqueue(_ work: @escaping () -> Void) { queue.append(work); drain() }
     func drain() { while !blocked && !queue.isEmpty { queue.removeFirst()() } }
     func disconnect(_ reply: @escaping () -> Void) {
-        enqueue { self.calls.append("disconnect"); self.code = 0; self.held = false; self.replies.append(reply) }
+        enqueue {
+            self.calls.append("disconnect")
+            if !self.stopPending { self.code = 0 }
+            self.held = false
+            self.replies.append(reply)
+        }
     }
     func getStatus(_ reply: @escaping (Int, String) -> Void) {
         enqueue { self.calls.append("status"); if !self.dropsStatus { reply(self.code, "") } else { self.delayedStatus.append { reply(self.code, "") } } }
@@ -237,7 +245,7 @@ final class Proxy {
     }
 }
 final class Client {
-    enum State { case disconnected, connecting, connected }
+    enum State: Int { case disconnected, connecting, authenticating, awaitingApproval, connected, reconnecting }
     var state = State.disconnected
     var networkHeld = false
     var endingApp = false
@@ -282,8 +290,9 @@ final class Client {
     var oldStateNotice: String?
     var cisco: Cisco?
     var lastError: String?
-    var relay = Relay()
-    var retiredRelay: Relay?
+    var relay: Relay? = Relay()
+    var retiringRelay: Relay?
+    var statusReadVersion: UInt64 = 0
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
     var ownConnection = false
     var splitActivity: String?
@@ -300,14 +309,14 @@ final class Client {
         ProfileStore.settings = Settings(onDemandEnabled: true, onDemandRules: [rule])
     }
     func ensureConnection(_ body: (Proxy) -> Void) { body(proxy) }
-    func takeRelay() -> Relay? { let current = relay; relay = Relay(); return current }
-    func retire(_ relay: Relay?) { retiredRelay = relay }
+    func takeRelay() -> Relay? { let current = relay; relay = nil; return current }
+    func retire(_ relay: Relay?) { retiringRelay = relay }
     func refreshHeld() {}
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { holdReplies.append(completion) }
     func fetchTrustedLoginGateway(_ server: String, cisco: Bool, completion: @escaping (Bool?) -> Void) {
         cachedReplies.append(completion)
     }
-    func refreshStatus() { onDemandDisconnect.recheck() }
+    func applyState(stateCode: Int, detail: String) { state = State(rawValue: stateCode)! }
     func markHelperReachable() { helperUnresponsive = false }
     func scheduleRestartRecovery(wasActive: Bool) {}
     /// The service gives no answer within the App's 3 s.
@@ -385,22 +394,47 @@ final class ViewLifecycle {
         prelogin.state = .connecting
         prelogin.proxy.blocked = true
         prelogin.proxy.held = true
-        let waitingRelay = prelogin.relay
+        let waitingRelay = prelogin.relay!
         prelogin.disconnect()
-        check(waitingRelay.stopped && prelogin.retiredRelay == nil, "pre-login disconnect stops the relay before XPC replies")
+        check(waitingRelay.stopped && prelogin.retiringRelay == nil, "pre-login disconnect stops the relay before XPC replies")
         prelogin.proxy.blocked = false
         prelogin.proxy.drain()
         check(prelogin.proxy.code == 0 && !prelogin.proxy.held, "disconnect goes direct")
         let connected = Client()
         connected.state = .connected
-        let activeRelay = connected.relay
+        let activeRelay = connected.relay!
         connected.disconnect(onLocalStopped: {})
-        check(!activeRelay.stopped && connected.retiredRelay === activeRelay, "connected disconnect keeps the relay for logout")
+        check(!activeRelay.stopped && connected.retiringRelay === activeRelay, "connected disconnect keeps the relay for logout")
         prelogin.updateOwnLoginError(state: .connecting, detail: "VPN 网关拒绝连接")
         let statusError = prelogin.lastError.flatMap { ControlWire.owned(ac_control_status_label("detail", $0)) }
         check(statusError == "VPN 网关拒绝连接", "status has the allowlisted first connection error")
         prelogin.updateOwnLoginError(state: .disconnected, detail: "")
         check(prelogin.lastError == nil, "disconnected status clears the transport error")
+
+        let stopDuringLogin = Client()
+        ProfileStore.settings.onDemandEnabled = false
+        stopDuringLogin.onDemandSettingsChanged()
+        stopDuringLogin.state = .authenticating
+        stopDuringLogin.proxy.code = Client.State.authenticating.rawValue
+        stopDuringLogin.proxy.stopPending = true
+        stopDuringLogin.disconnectByUser()
+        check(stopDuringLogin.proxy.replies.count == 1, "the background service accepted disconnect")
+        stopDuringLogin.proxy.replies.removeFirst()()
+        check(stopDuringLogin.state == .authenticating && stopDuringLogin.starts == 0,
+              "disconnect acknowledgement may still show authentication but never starts a new engine")
+        stopDuringLogin.proxy.code = Client.State.disconnected.rawValue
+        stopDuringLogin.refreshStatus()
+        check(stopDuringLogin.state == .disconnected && stopDuringLogin.starts == 0,
+              "status settles after the background service finishes the stop")
+
+        let atLaunch = Client()
+        ProfileStore.settings.onDemandEnabled = false
+        atLaunch.onDemandSettingsChanged()
+        atLaunch.relay = nil
+        atLaunch.proxy.code = Client.State.authenticating.rawValue
+        atLaunch.refreshStatus()
+        atLaunch.refreshStatus()
+        check(atLaunch.starts == 1, "a fresh App recovers an orphaned connection only once")
         let client = Client()
         client.onDemandSettingsChanged()
         check(client.onDemandPaused && !client.onDemandDisconnect.waiting,

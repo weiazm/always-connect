@@ -468,13 +468,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         cisco?.refresh()
     }
 
-    /// Own connection (§25.5, F12): the background service is still
-    /// trying (the App crashed and was reopened, auto-connect off or
-    /// not), but its relay died with the old App. Start a new relay and
-    /// reconnect once per App run, else it retries forever through a
-    /// relay nothing will bring back.
-    var resumedOwnSession = false
-
     // MARK: - AlwaysConnectHelperClientProtocol (Helper -> App pushes)
 
     func statusChanged(state: Int, detail: String) {

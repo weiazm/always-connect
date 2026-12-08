@@ -76,6 +76,12 @@ impl Protection {
             }
             "is_current" => return self.current(event),
             "session_current" => return event["session"].as_u64() == Some(self.session),
+            "claim_orphaned_own_session" if self.session == 0 => {
+                // Only a freshly launched App can inherit an orphan. Its own
+                // start or stop has already taken precedence over adoption.
+                self.boundary(false);
+                return true;
+            }
             _ => (),
         }
         false
@@ -1128,6 +1134,7 @@ mod protection_tests {
                 let mut state = Protection::default();
                 let old = request(&mut state, mode);
                 state.event(&json!({"kind":kind}), &mut vec![]);
+                assert!(!state.event(&json!({"kind":"claim_orphaned_own_session"}), &mut vec![]));
                 assert!(!check(&mut state, &old, "claim"), "{kind} / {mode}");
                 assert!(!check(&mut state, &old, "is_current"));
                 assert!(
@@ -1137,6 +1144,17 @@ mod protection_tests {
                 assert!(!request(&mut state, 0).is_null());
             }
         }
+    }
+    #[test]
+    fn only_a_fresh_app_can_adopt_an_orphaned_own_session_once() {
+        let claim = json!({"kind":"claim_orphaned_own_session"});
+        let mut at_launch = Protection::default();
+        assert!(at_launch.event(&claim, &mut vec![]));
+        assert!(!at_launch.event(&claim, &mut vec![]));
+
+        let mut started_here = Protection::default();
+        started_here.event(&json!({"kind":"session_start","uses_cisco":false}), &mut vec![]);
+        assert!(!started_here.event(&claim, &mut vec![]));
     }
     #[test]
     fn latest_intent_wins_in_both_callback_orders_and_claims_once() {

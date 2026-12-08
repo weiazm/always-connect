@@ -972,12 +972,14 @@ extension HelperClient {
         return Data(base64Encoded: body)
     }
 
+    /// §25.5: only a newly launched App may replace a relay lost with
+    /// its predecessor. A stop can leave an active status until cleanup.
     func resumeOwnSessionIfOrphaned(stateCode: Int) {
-        guard !resumedOwnSession, stateCode != State.disconnected.rawValue,
+        guard stateCode != State.disconnected.rawValue,
               relay == nil, retiringRelay == nil,
-              ProfileStore.loadAppSettings().clientCertificate != "none"
+              ProfileStore.loadAppSettings().clientCertificate != "none",
+              protection.claimOrphanedOwnSession()
         else { return }
-        resumedOwnSession = true
         _ = connectWithStoredCredentials()
     }
 
