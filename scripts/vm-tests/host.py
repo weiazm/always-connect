@@ -56,6 +56,7 @@ HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "U
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
+CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
@@ -301,7 +302,8 @@ class Guest:
 
     def approve_cstp_key(self):
         return self.approve_password_prompt(
-            lambda text: ("alwaysconnect wants to sign using key" in text and re.search(r'["“]client["”]', text)
+            lambda text: ("alwaysconnect wants to sign using key" in text
+                          and (CSTP_CLIENT_LABEL.casefold() in text or re.search(r'["“]client["”]', text))
                           and re.search(r"\bcstp-[a-f0-9]{10}\b", text)),
             input_password=CSTP_KEYCHAIN_PASSWORD, confirm_labels=("always allow", "始终允许"), require_button=True)
 
@@ -812,7 +814,7 @@ def stage_cstp_identities(directory, address):
     openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-set_serial", "1", "-days", "1", "-extfile", options, "-out", "client.pem")
     openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
-            "-out", "client.p12", "-passout", "pass:cstp-fixture")
+            "-name", CSTP_CLIENT_LABEL, "-out", "client.p12", "-passout", f"pass:{CSTP_KEYCHAIN_PASSWORD}")
     for name in ("ca.key", "client.key", "client.csr", "cert.cnf"):
         (directory / name).unlink()
 
@@ -959,7 +961,13 @@ def cstp_guest_identity(guest, p12):
                              "-P", password, "-T", batch.APP_EXECUTABLE)
         # TLS may ask a system signer to use the private key. Set the
         # partitions on the one-key disposable fixture keychain only.
-        guest.graphical_call(*security, "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
+        signed = guest.call("/usr/bin/codesign", "-dv", "--verbose=4", batch.APP_EXECUTABLE,
+                            capture_output=True, timeout=8).stderr
+        cdhash = re.search(r"^CDHash=([0-9a-f]{40})$", signed, re.M)
+        if not cdhash:
+            raise RuntimeError("Could not identify the signed guest App's key partition")
+        partitions = f"apple-tool:,apple:,cdhash:{cdhash[1]}"
+        guest.graphical_call(*security, "set-key-partition-list", "-S", partitions,
                              "-t", "private", "-s", "-k", password, keychain)
         guest.graphical_call(*security, "list-keychains", "-d", "user", "-s", keychain, *original)
         yield

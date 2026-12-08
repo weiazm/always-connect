@@ -35,10 +35,11 @@ def own_tun_gateway(directory)
                         out: File::NULL, err: File::NULL)
   wait_until(8, 'The client-certificate gateway did not start') { File.file?(ready) }
   Socket.tcp(options.fetch('address'), options.fetch('port'), connect_timeout: 3, &:close)
-  wait_until(5, 'The NAT TCP relay did not reach the guest gateway') do
-    !own_tun_events(directory, 'tls-handshake-failed').empty?
+  probe_handshakes = wait_until(5, 'The NAT TCP relay did not reach the guest gateway') do
+    count = own_tun_events(directory, 'tls-handshake-failed').size
+    count if count.positive?
   end
-  yield "https://#{options.fetch('hostname')}:#{options.fetch('port')}", options
+  yield "https://#{options.fetch('hostname')}:#{options.fetch('port')}", options, probe_handshakes
 ensure
   if child
     begin
@@ -84,6 +85,25 @@ def own_tun_network
   [own_tun_route, own_tun_route(OWN_TUN_ANSWER), command('/usr/sbin/scutil', '--dns')]
 end
 
+def own_tun_preflight(directory, options, observed)
+  hostname = options.fetch('hostname')
+  address = options.fetch('address')
+  _, _, trust = Open3.capture3('/usr/bin/security', 'verify-cert', '-q', '-L', '-p', 'ssl',
+                               '-n', hostname, '-c', File.join(directory, 'server.pem'))
+  status = cli_json('status')
+  observed[:preflight] = {
+    certificate_trusted: trust.success?,
+    gateway_dns_matches: system_ipv4(hostname).map(&:to_s) == [address],
+    gateway_interface: own_tun_route(address).last,
+    drop_protection_on: status.dig('drop_protection', 'on'),
+    firewall_holding: status.dig('drop_protection', 'holding'),
+  }
+  unless observed[:preflight].values_at(:certificate_trusted, :gateway_dns_matches, :gateway_interface,
+                                        :drop_protection_on, :firewall_holding) == [true, true, 'en0', false, false]
+    raise VMFaults::Error.new('blocked', 'Guest SSL trust, DNS, route or drop protection did not match the handshake preflight')
+  end
+end
+
 def own_tun_connected(directory, connects: 1)
   cli('wait', '--until', 'connected', '--timeout', '75')
   check(own_tun_state == %w[own connected], 'The connected engine was not OpenConnect')
@@ -98,15 +118,35 @@ def own_tun_connected(directory, connects: 1)
   tunnel
 end
 
-def own_tun_failure_evidence(directory)
+def own_tun_last_handshake_timeout
+  path = File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')
+  tail = File.open(path, 'rb') do |log|
+    log.seek([log.size - 8192, 0].max)
+    log.read(8192).to_s.scrub
+  end
+  record = tail.scan(/handshake timeout \(openconnect ready: (true|false), gateway ready: (true|false)\) errno=(\w+) if=(en\d+|lo0|-)/).last
+  return unless record
+
+  { openconnect_ready: record[0] == 'true', gateway_ready: record[1] == 'true',
+    gateway_errno: record[2], interface: record[3] }
+rescue SystemCallError
+  nil
+end
+
+def own_tun_failure_evidence(directory, probe_handshakes)
   status = cli_json('status')
-  events = %w[tls-handshake-failed login-username-form login-password-form login-complete connected connect-rejected]
-  failures = own_tun_events(directory, 'tls-handshake-failed')
+  events = %w[tls-established login-username-form login-password-form login-complete connected connect-rejected]
+  failures = own_tun_events(directory, 'tls-handshake-failed').drop(probe_handshakes)
              .group_by { |event| event.fetch('reason') }.transform_values(&:size)
-  relay = cli_json('logs', '--source', 'relay', '--redact').dig('result', 'lines')
+  relay = begin
+    Array(cli_json('logs', '--source', 'relay', '--redact').dig('result', 'lines')).last(8)
+  rescue GuestCommandFailed, JSON::ParserError
+    []
+  end
   { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
     waiting: status['waiting'], gateway_events: events.to_h { |name| [name, own_tun_events(directory, name).size] },
-    gateway_tls_failures: failures, relay_events: relay.last(8) }
+    gateway_tls_failures: failures, relay_handshake_timeout: own_tun_last_handshake_timeout,
+    relay_events: relay }
 rescue StandardError
   {}
 end
@@ -182,7 +222,7 @@ def own_tun_exercise(id, scratch, proxy:)
   baseline = own_tun_network
   check(baseline.first.last == 'en0', 'Expected a direct IPv4 baseline on en0')
   observed = { physical_interface: 'en0' }
-  own_tun_gateway(directory) do |endpoint, options|
+  own_tun_gateway(directory) do |endpoint, options, probe_handshakes|
     own_tun_configure(scratch, endpoint)
     physical_dns = command('/usr/sbin/ipconfig', 'getifaddr', 'en0').strip
     probe_name = 'example.com'
@@ -199,6 +239,8 @@ def own_tun_exercise(id, scratch, proxy:)
     end
     exercise = lambda do |_ports = nil|
       begin
+        observed[:phase] = 'handshake-preflight'
+        own_tun_preflight(directory, options, observed)
         observed[:phase] = 'initial-connect'
         cli('connect')
         tunnel = own_tun_connected(directory)
@@ -218,7 +260,7 @@ def own_tun_exercise(id, scratch, proxy:)
           observed.merge!(own_tun_drop(directory, options, scratch, tunnel))
         end
       rescue StandardError
-        observed.merge!(own_tun_failure_evidence(directory))
+        observed.merge!(own_tun_failure_evidence(directory, probe_handshakes))
         raise
       ensure
         failure = $!

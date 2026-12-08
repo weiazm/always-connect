@@ -198,6 +198,9 @@ class GatewayTest(unittest.TestCase):
             peer[0].sendall(frame(5))
             self.assertEqual(peer[0].recv(1), b"")
         self.assertEqual(self.events("connected"), [{"event": "connected", "client_certificate": True}])
+        established = self.events("tls-established")
+        self.assertTrue(established)
+        self.assertTrue(all(event["client_certificate"] for event in established))
 
     def test_frames_and_tunnel_packets(self):
         with self.connect_tls() as peer:

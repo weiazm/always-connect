@@ -163,6 +163,8 @@ python3 scripts/vm-tests/host.py batch --groups own-tunnel --slots 1
 
 `OWN-TUN-01` 核对证书转接、VPN 网卡、路由、系统 DNS 与回滚。`OWN-TUN-02` 核对 VPN 网卡、代理网卡和 `en0` 共存，并用同一个 HTTPS 探针的直连抓包对照断线保护期间的物理口发包。解除注入后再次检查隧道 DNS 和 SOCKS5 转发。该组使用模拟网关，真实网关的验收见 [Mac 实测清单](../../docs/mac-proof-checklist.md)。
 
+首次连接前，来宾使用系统 SSL 信任策略检查网关证书，并核对解析地址、`en0` 网关路由和断线保护状态。失败报告记录网关是否完成双向 TLS、是否收到认证表单，并区分 TCP 预检产生的关闭和转接失败。
+
 ### GEO-01 网站清单
 
 在独立克隆里通过回环夹具提供标签、SHA-256 和新清单。CLI 回执提供 `changed`，版本和日期由落盘的版本戳读回。更新前核对目标未命中，更新后用系统 DNS、HTTPS 和 SOCKS5 请求记录确认同一条规则生效。仅此更新组用例启用 `test_dns(guest)`，为来宾断网兜底的外网 HTTPS 探测固定一个已通过证书校验的地址。真实 HTTPS 不通时仍报告阻塞。

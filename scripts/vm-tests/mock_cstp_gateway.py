@@ -269,6 +269,7 @@ class Gateway(http.server.ThreadingHTTPServer):
                 self.record("tls-handshake-failed", reason=reason)
                 return
             with stream:
+                self.record("tls-established", client_certificate=bool(stream.getpeercert()))
                 self.finish_request(stream, address)
         except OSError:
             pass
