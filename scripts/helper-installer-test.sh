@@ -1,0 +1,126 @@
+#!/bin/bash
+# Use disposable file fixtures. No installed service, XPC connection or network.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+python3 - "$ROOT" "$WORK/HelperMatchCache.swift" <<'PY'
+from pathlib import Path
+import sys
+
+app = Path(sys.argv[1]) / "Sources/App"
+installer = (app / "HelperInstaller.swift").read_text()
+client = (app / "HelperClient.swift").read_text()
+connection = (app / "HelperClient+Connection.swift").read_text()
+
+assert "static let isTeamSigned: Bool = {" in installer
+assert "compute: computeInstalledHelperMatch" in installer
+for source, name in ((client, "egressRPC"), (connection, "retryLoginNow")):
+    body = source.split(f"func {name}", 1)[1].split("\n    }", 1)[0]
+    assert "guard HelperInstaller.installedHelperMatchesBundle else" in body, name
+    assert "installedHelperOutdated" not in body, name
+
+close = client.split("func endReadOnlyConnection()", 1)[1].split("\n    }", 1)[0]
+order = [close.index(step) for step in (
+    "guard AppRole.isSettings", "let closing = connection", "connection = nil",
+    "closing?.interruptionHandler = nil", "closing?.invalidationHandler = nil", "closing?.invalidate()",
+)]
+assert order == sorted(order), "Detach the read-only connection and its handlers before closing"
+loss = client.split("func helperTransportLost", 1)[1].split("\n    }", 1)[0]
+assert "HelperInstaller.invalidateMatchCache()" in loss
+event = "Observability.record(.xpcDisconnected)"
+assert client.count(event) == 1 and loss.index("guard !AppRole.isSettings") < loss.index(event)
+for handler, invalidated in (("interruptionHandler", "false"), ("invalidationHandler", "true")):
+    body = client.split(f"connection.{handler} = {{", 1)[1].split("\n        }", 1)[0]
+    assert "let connection, self.connection === connection" in body
+    assert f"helperTransportLost(invalidated: {invalidated})" in body
+
+marker = "final class HelperMatchCache: @unchecked Sendable {"
+cache = installer.split(marker, 1)[1]
+Path(sys.argv[2]).write_text("import Darwin\nimport Foundation\n\n" + marker + cache)
+print("PASS helper installer and read-only XPC wiring")
+PY
+
+cat > "$WORK/CacheTest.swift" <<'SWIFT'
+import Foundation
+import os
+
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else { fatalError(message) }
+}
+
+@main
+struct CacheTest {
+    static func main() throws {
+        let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let bundled = directory.appendingPathComponent("bundled")
+        let installed = directory.appendingPathComponent("installed")
+        let receipt = directory.appendingPathComponent("receipt")
+        let files = FileManager.default
+        let cache = HelperMatchCache()
+        let computations = OSAllocatedUnfairLock(initialState: 0)
+        var computationCount: Int { computations.withLock { $0 } }
+
+        let stamp: @Sendable () -> HelperMatchCache.Key = {
+            HelperMatchCache.Key(bundled: .read(bundled.path), installed: .read(installed.path),
+                                 receipt: .read(receipt.path, followSymlinks: false))
+        }
+
+        let compute: @Sendable () -> Bool? = {
+            computations.withLock { $0 += 1 }
+            guard let expected = try? Data(contentsOf: bundled),
+                  let found = (try? Data(contentsOf: installed)) ?? (try? Data(contentsOf: receipt))
+            else { return nil }
+            return found == expected
+        }
+
+        try Data("v1".utf8).write(to: bundled)
+        try Data("v1".utf8).write(to: installed)
+        try Data("v2".utf8).write(to: receipt)
+        for _ in 0..<16 {
+            expect(cache.match(stamp: stamp, compute: compute) == true, "Matching installed file")
+        }
+        expect(computationCount == 1, "Steady reads should compute once")
+
+        try Data("v2".utf8).write(to: installed, options: .atomic)
+        expect(cache.match(stamp: stamp, compute: compute) == false, "Installed replacement must recompute")
+        try Data("v2".utf8).write(to: bundled, options: .atomic)
+        expect(cache.match(stamp: stamp, compute: compute) == true, "Bundle replacement must recompute")
+        try files.removeItem(at: installed)
+        expect(cache.match(stamp: stamp, compute: compute) == true && computationCount == 4,
+               "Installed removal must fall back to the receipt")
+
+        let oldReceipt = stamp().receipt
+        try Data("v1".utf8).write(to: receipt)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: receipt.path)
+        expect(stamp().receipt?.inode == oldReceipt?.inode, "Receipt fixture must be changed in place")
+        expect(cache.match(stamp: stamp, compute: compute) == false, "Receipt rewrite must recompute")
+        try files.removeItem(at: receipt)
+        for _ in 0..<16 {
+            expect(cache.match(stamp: stamp, compute: compute) == nil, "No installed file or receipt")
+        }
+        expect(computationCount == 6, "Unknown compatibility must be cached too")
+
+        cache.invalidate()
+        DispatchQueue.concurrentPerform(iterations: 64) { _ in
+            expect(cache.match(stamp: stamp, compute: compute) == nil, "Concurrent readers agree")
+        }
+        expect(computationCount == 7, "Concurrent reads after invalidation should compute once")
+
+        cache.invalidate()
+        let duringReplacement = cache.match(stamp: stamp) {
+            try! Data("v2".utf8).write(to: installed, options: .atomic)
+            return false
+        }
+        expect(duringReplacement == nil, "Discard results from files changed during computation")
+        expect(cache.match(stamp: stamp, compute: compute) == true && computationCount == 8,
+               "Read the replacement on the next call")
+        print("PASS helper match cache (hits, updates, receipt fallback, invalidation, concurrency)")
+    }
+}
+SWIFT
+
+swiftc -O -target "$(uname -m)-apple-macos13.0" -parse-as-library \
+    "$WORK/HelperMatchCache.swift" "$WORK/CacheTest.swift" -o "$WORK/test"
+"$WORK/test" "$WORK"

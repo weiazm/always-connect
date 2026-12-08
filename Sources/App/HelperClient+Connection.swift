@@ -1128,7 +1128,7 @@ extension HelperClient {
             completion(true)
             return
         }
-        guard !HelperInstaller.installedHelperOutdated, HelperInstaller.installedHelperMatchesBundle else {
+        guard HelperInstaller.installedHelperMatchesBundle else {
             completion(false)
             return
         }
