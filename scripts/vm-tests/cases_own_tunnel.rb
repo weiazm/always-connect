@@ -31,6 +31,7 @@ def own_tun_gateway(directory)
   child = Process.spawn(python, '-I', '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
                         '--port', options.fetch('gateway_port').to_s,
                         '--cert', File.join(directory, 'server.pem'), '--key', File.join(directory, 'server.key'),
+                        '--expected-server-name', options.fetch('hostname'),
                         '--require-client-cert', File.join(directory, 'ca.pem'), '--control-dir', directory,
                         out: File::NULL, err: File::NULL)
   wait_until(8, 'The client-certificate gateway did not start') { File.file?(ready) }
@@ -138,6 +139,8 @@ def own_tun_failure_evidence(directory, probe_handshakes)
   events = %w[tls-established login-username-form login-password-form login-complete connected connect-rejected]
   failures = own_tun_events(directory, 'tls-handshake-failed').drop(probe_handshakes)
              .group_by { |event| event.fetch('reason') }.transform_values(&:size)
+  server_names = own_tun_events(directory, 'tls-server-name')
+                 .group_by { |event| event.fetch('outcome') }.transform_values(&:size)
   relay = begin
     Array(cli_json('logs', '--source', 'relay', '--redact').dig('result', 'lines')).last(8)
   rescue GuestCommandFailed, JSON::ParserError
@@ -145,7 +148,7 @@ def own_tun_failure_evidence(directory, probe_handshakes)
   end
   { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
     waiting: status['waiting'], gateway_events: events.to_h { |name| [name, own_tun_events(directory, name).size] },
-    gateway_tls_failures: failures, relay_handshake_timeout: own_tun_last_handshake_timeout,
+    gateway_tls_failures: failures, tls_server_names: server_names, relay_handshake_timeout: own_tun_last_handshake_timeout,
     relay_events: relay }
 rescue StandardError
   {}

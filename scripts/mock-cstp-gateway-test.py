@@ -22,6 +22,7 @@ DNS = socket.inet_aton("198.18.200.1")
 TARGET = socket.inet_aton("198.18.200.20")
 FRAME = struct.Struct("!4sHBB")
 NAME = "corp-tunnel.example"
+GATEWAY_NAME = "vm-cstp.example"
 
 
 def openssl(directory, *args):
@@ -39,7 +40,7 @@ def certificates(directory):
         ext = ("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
                f"extendedKeyUsage={usage}\nauthorityKeyIdentifier=keyid:always\n")
         if name == "server":
-            ext += "subjectAltName=IP:127.0.0.1\n"
+            ext += f"subjectAltName=DNS:{GATEWAY_NAME},IP:127.0.0.1\n"
         directory.joinpath("leaf.ext").write_text(ext)
         openssl(directory, "req", "-new", "-nodes", "-newkey", "rsa:2048",
                 "-subj", f"/CN=Mock CSTP {name}", "-keyout", f"{name}.key", "-out", f"{name}.csr")
@@ -79,6 +80,7 @@ class GatewayTest(unittest.TestCase):
         self.gateway = subprocess.Popen(
             [sys.executable, "-B", str(GATEWAY), "--cert", self.certs / "server.pem",
              "--key", self.certs / "server.key", "--require-client-cert", self.certs / "ca.pem",
+             "--expected-server-name", GATEWAY_NAME,
              "--control-dir", self.control], stderr=subprocess.PIPE)
         self.addCleanup(self.stop_gateway)
         ready = self.control / "ready.json"
@@ -99,12 +101,12 @@ class GatewayTest(unittest.TestCase):
             self.gateway.communicate(timeout=3)
 
     @contextmanager
-    def connect_tls(self, identity="client"):
+    def connect_tls(self, identity="client", *, server_name="127.0.0.1"):
         context = ssl.create_default_context(cafile=str(self.certs / "ca.pem"))
         if identity:
             context.load_cert_chain(self.certs / f"{identity}.pem", self.certs / f"{identity}.key")
         with socket.create_connection(("127.0.0.1", self.port), timeout=2) as raw:
-            with context.wrap_socket(raw, server_hostname="127.0.0.1") as stream:
+            with context.wrap_socket(raw, server_hostname=server_name) as stream:
                 with stream.makefile("rb", buffering=0) as reply:
                     yield stream, reply
 
@@ -201,6 +203,16 @@ class GatewayTest(unittest.TestCase):
         established = self.events("tls-established")
         self.assertTrue(established)
         self.assertTrue(all(event["client_certificate"] for event in established))
+
+    def test_records_server_name_outcomes(self):
+        for name in (GATEWAY_NAME, "127.0.0.1"):
+            with self.connect_tls(server_name=name) as peer:
+                self.assertEqual(self.tunnel(peer, "")[0], 401)
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            with self.connect_tls(server_name="wrong.example"):
+                self.fail("TLS accepted a certificate for the wrong hostname")
+        self.assertEqual([row["outcome"] for row in self.events("tls-server-name")],
+                         ["match", "absent", "mismatch"])
 
     def test_frames_and_tunnel_packets(self):
         with self.connect_tls() as peer:

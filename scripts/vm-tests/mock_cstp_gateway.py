@@ -293,6 +293,7 @@ def main():
     parser.add_argument("--cert", required=True, type=Path)
     parser.add_argument("--key", required=True, type=Path)
     parser.add_argument("--require-client-cert", type=Path, metavar="CA.PEM")
+    parser.add_argument("--expected-server-name", help="Record whether TLS SNI matches this fixture hostname")
     parser.add_argument("--control-dir", required=True, type=Path)
     args = parser.parse_args()
 
@@ -303,6 +304,16 @@ def main():
         tls.verify_mode = ssl.CERT_REQUIRED
     args.control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with Gateway((args.listen, args.port), tls, args.control_dir) as gateway:
+        if args.expected_server_name:
+            expected = args.expected_server_name.casefold()
+
+            def observe_server_name(_stream, server_name, _context):
+                outcome = "absent"
+                if server_name:
+                    outcome = "match" if server_name.casefold() == expected else "mismatch"
+                gateway.record("tls-server-name", outcome=outcome)
+
+            tls.set_servername_callback(observe_server_name)
         ready = args.control_dir / "ready.json"
         staging = ready.with_suffix(".partial")
         staging.write_text(json.dumps({"port": gateway.server_port}), encoding="utf-8")
