@@ -389,6 +389,11 @@ esac
         drop(c);
         assert_eq!(engine.check_expected().0.tunnel.as_deref(), Some("utun5"));
         assert_eq!(guard.held_record().unwrap().inputs.tunnel_if, "utun5");
+        engine.stop(false, false);
+        let (sent, done) = mpsc::channel();
+        engine.send(Event::Barrier(sent));
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!guard.is_holding());
         drop(engine);
         std::fs::remove_dir_all(support).unwrap();
     }
