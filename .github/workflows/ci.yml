@@ -254,7 +254,7 @@ jobs:
         run: scripts/egress-proxy-bridge-test.sh
       - name: DNS and fixed-address connectivity sampler (fixtures)
         run: python3 core/scripts/connectivity-sample-test.py
-      - name: Emergency recovery route plan (stubbed, no network changes)
+      - name: Emergency recovery process stop and route plan (stubbed)
         run: |
           scripts/reset-network-test.sh
           scripts/recovery-shortcut-test.sh

@@ -30,6 +30,10 @@ Path(sys.argv[2]).write_text(s[native:native_end]+'\n'+s[retire:retire_end]+'\n'
 Path(sys.argv[2]).with_name('verify.sh').write_text(s[s.index('# 6 verify'):])
 anchor=s.index('clear_our_anchor() {'); anchor_end=s.index('\n}',anchor)+2
 Path(sys.argv[2]).with_name('anchor.sh').write_text(s[anchor:anchor_end]+'\n')
+start=s.index('DAEMON_PATTERN='); end=s.index('for p in $(pgrep -f', start)
+Path(sys.argv[2]).with_name('stop.sh').write_text(s[start:end])
+start=s.index('# Sweep a launch already handed off'); end=s.index('# 6 verify', start)
+Path(sys.argv[2]).with_name('restart.sh').write_text(s[start:end])
 PY
 source "$WORK/reader.sh"
 for address in 0.0.0.0 127.0.0.1 127.0.0.0/8 169.254.1.2 224.0.0.1 240.0.0.1 255.255.255.255 203.0.113.8; do
@@ -213,6 +217,7 @@ cat > "$WORK/verify-harness.sh" <<'SH'
 #!/bin/bash
 set -u
 WORK=$1; DRY=$2; PROBE_STATUS=$3
+FROM_APP=1; PROCESSES_CONFIRMED=${PROCESSES_CONFIRMED:-1}
 say() { printf '%s\n' "$*"; }
 sleep() { :; }
 route() { printf 'interface: en0\n'; }
@@ -283,13 +288,96 @@ done
 bash "$WORK/verify-harness.sh" "$WORK" 1 1 > "$WORK/verify-output"
 [ ! -s "$WORK/probe-calls" ]
 [ ! -s "$WORK/pf-calls" ]
-# The deadline worker runs the same binary and waits for reset-network.sh.
-daemon_pattern=$(sed -n "s/^for p in \\\$(pgrep -fx '\(.*\)'); do$/\1/p" "$ROOT/scripts/reset-network.sh")
-[ -n "$daemon_pattern" ]
-printf '%s\n' '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper daemon' | grep -Exq "$daemon_pattern"
-if printf '%s\n' '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper network-fallback' | grep -Exq "$daemon_pattern"; then
-    echo "reset would stop its own deadline worker" >&2
-    exit 1
+if PROCESSES_CONFIRMED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+    echo 'FAIL a working page hid a process stop failure'; exit 1
 fi
+grep -q '没能确认 AlwaysConnect 已停止' "$WORK/verify-output"
+
+# Only the two extracted process blocks run here. Model bootout removing the
+# job before its daemon exits, with both a crash relaunch and a queued launch.
+cat > "$WORK/process-harness.sh" <<'SH'
+#!/bin/bash
+set -u
+WORK=$1; MODE=$2; DRY=$3; FROM_APP=$4; KEEP_UNLOADED=$5
+LABEL=com.alwaysconnect.app.helper
+job=1; daemon=1; app=1; ticks=0
+record() { printf '%s\n' "$*" >> "$WORK/process-calls"; }
+say() { :; }
+sleep() {
+    ticks=$((ticks + 1))
+    if [ "$MODE" = graceful ] && [ "$ticks" = 3 ]; then daemon=0; record daemon-exited; fi
+}
+launchctl() {
+    case "$1" in
+        print) [ "$job" = 1 ] ;;
+        bootout) job=0; record bootout ;;
+        kill) record term ;;
+        bootstrap) job=1; record bootstrap ;;
+        *) return 99 ;;
+    esac
+}
+pgrep() {
+    if [ "$*" = '-x AlwaysConnect' ]; then
+        if [ "$app" = 1 ]; then echo 41; return 0; fi
+        if [ "$app" = 2 ]; then echo 42; return 0; fi
+        return 1
+    fi
+    [ "$1" = '-u' ] && [ "$2" = 0 ] && [ "$3" = '-fx' ] || return 2
+    if [ "$daemon" = 1 ]; then echo 31; return 0; fi
+    return 1
+}
+kill() {
+    case "$2" in
+        31) record force-daemon; if [ "$MODE" != stuck ]; then daemon=0; record daemon-exited; fi ;;
+        41|42)
+            record "kill-app-$2"
+            if [ "$daemon" = 1 ]; then app=2; record relaunched; else app=0; fi ;;
+        *) return 99 ;;
+    esac
+}
+run() { [ "$DRY" = 1 ] || "$@"; }
+source "$WORK/stop.sh"
+case "$MODE" in
+    graceful) [ "$ticks" = 3 ] && [ "$daemon" = 0 ] && [ "$app" = 0 ] || exit 1 ;;
+    force) [ "$daemon" = 0 ] && { [ "$FROM_APP" = 1 ] || [ "$app" = 0 ]; } || exit 1 ;;
+    stuck) [ "$daemon" = 1 ] && [ "$app" = 1 ] && [ "$PROCESSES_CONFIRMED" = 0 ] || exit 1 ;;
+esac
+record clear-network
+# Simulate an earlier open request completing while routes are being cleared.
+if [ "$MODE" = graceful ] && [ "$DRY" = 0 ]; then app=2; fi
+PLIST="$WORK/daemon.plist"
+source "$WORK/restart.sh"
+if [ "$MODE" = graceful ]; then [ "$app" = 0 ] || exit 1; fi
+if [ "$FROM_APP" = 1 ]; then [ "$app" = 1 ] && [ "$job" = 1 ] || exit 1; fi
+if [ "$DRY" = 1 ]; then [ "$ticks$daemon$app$job" = 0111 ] || exit 1; fi
+SH
+touch "$WORK/daemon.plist"
+assert_process_calls() {
+    local mode=$1 dry=$2 from_app=$3 keep_unloaded=$4 expected=$5
+    : > "$WORK/process-calls"
+    bash "$WORK/process-harness.sh" "$WORK" "$mode" "$dry" "$from_app" "$keep_unloaded"
+    if [ "$(cat "$WORK/process-calls")" != "$expected" ]; then
+        echo "FAIL recovery process order ($mode)"; cat "$WORK/process-calls"; exit 1
+    fi
+}
+assert_process_calls graceful 0 0 0 $'bootout\ndaemon-exited\nkill-app-41\nclear-network\nkill-app-42\nbootstrap'
+assert_process_calls force 0 0 1 $'bootout\nforce-daemon\ndaemon-exited\nkill-app-41\nclear-network'
+assert_process_calls stuck 0 0 0 $'bootout\nforce-daemon\nclear-network'
+assert_process_calls force 0 1 0 $'term\nforce-daemon\ndaemon-exited\nclear-network'
+assert_process_calls preview 1 0 0 'clear-network'
+
+daemon_pattern=$(sed -n "s/^DAEMON_PATTERN='\(.*\)'$/\1/p" "$WORK/stop.sh")
+[ -n "$daemon_pattern" ]
+for command in '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper daemon' \
+               '/Applications/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper daemon' \
+               'AlwaysConnectHelper daemon'; do
+    printf '%s\n' "$command" | grep -Exq "$daemon_pattern"
+done
+for command in '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper network-fallback' \
+               'bash /Applications/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper daemon'; do
+    if printf '%s\n' "$command" | grep -Exq "$daemon_pattern"; then
+        echo 'FAIL recovery would stop an unrelated command'; exit 1
+    fi
+done
 bash -n "$ROOT/scripts/reset-network.sh"
-echo 'PASS emergency recovery: journal ownership, failure handling and shared PF preservation (stubbed)'
+echo 'PASS emergency recovery: process order, journal ownership, failure handling and shared PF preservation (stubbed)'

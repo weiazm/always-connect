@@ -361,7 +361,7 @@ mac_proof = "I17"
 [[feature]]
 id = "network-recovery"
 title = "一键恢复网络"
-design = ["25", "30", "35", "89.2", "94.3"]
+design = ["25", "30", "30.3", "35", "89.2", "94.3"]
 settings = "none: 恢复是一次性操作，面板与独立恢复工具提供入口"
 panel = "恢复网络按钮"
 panel_status = ["networkHeld"]

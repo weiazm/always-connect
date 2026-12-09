@@ -319,36 +319,78 @@ webok() { case "$(web)" in 200|301|302) return 0;; *) return 1;; esac; }
 
 echo "== AlwaysConnect 恢复网络 $( [ $DRY = 1 ] && echo '(dry-run)')"
 
-# 1 our processes, matched narrowly: by the App's executable name and by
-# command lines that START with our programs, never by a name merely
-# mentioned in some other command (a terminal running `launchctl print
-# system/<our label>` was killed by the old patterns, DESIGN.md §31.5).
-# Run by hand: the background service is unloaded
-# FIRST — killed after the App, it saw the App vanish while holding and
-# reopened it at once, and the reopened App connected again behind the
-# reset (DESIGN.md §30.3). It is loaded again (idle) at the end.
+# Match the classic and bundled daemon forms. The independent deadline worker
+# uses a different subcommand and may be waiting for this very script.
+DAEMON_PATTERN='(/Library/PrivilegedHelperTools/com\.alwaysconnect\.app\.helper|/Applications/AlwaysConnect\.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper|AlwaysConnectHelper) daemon'
+daemon_pids() { pgrep -u 0 -fx "$DAEMON_PATTERN"; }
+app_pids() { pgrep -x AlwaysConnect; }
+daemon_registered() { launchctl print "system/$LABEL" >/dev/null 2>&1; }
+
+processes_absent() {
+    local status=0
+    "$@" >/dev/null || status=$?
+    [ "$status" = 1 ]   # pgrep: exactly one means no match; other errors are unknown.
+}
+
+daemon_quiescent() {
+    processes_absent daemon_pids && { [ "$FROM_APP" = 1 ] || ! daemon_registered; }
+}
+
+wait_for_stop() {
+    local waits=10
+    until "$@"; do
+        [ "$waits" -gt 0 ] || return 1
+        sleep 0.2
+        waits=$((waits - 1))
+    done
+}
+
+stop_background_service() {
+    local p pids status=0
+    if daemon_registered; then
+        if [ "$FROM_APP" = 0 ]; then
+            say "unload the background service"
+            run launchctl bootout "system/$LABEL"
+            UNLOADED=1
+        else
+            say "stop the background service"
+            run launchctl kill SIGTERM "system/$LABEL"
+        fi
+    fi
+    if [ "$DRY" = 0 ] && wait_for_stop daemon_quiescent; then return 0; fi
+    pids=$(daemon_pids) || status=$?
+    [ "$status" -le 1 ] || return 1
+    for p in $pids; do
+        say "background service still running (pid $p): kill"
+        run kill -9 "$p"
+    done
+    [ "$DRY" = 1 ] || wait_for_stop daemon_quiescent
+}
+
+stop_recovery_app() {
+    local p pids status=0
+    pids=$(app_pids) || status=$?
+    [ "$status" -le 1 ] || return 1
+    for p in $pids; do
+        say "stop AlwaysConnect App (pid $p)"
+        run kill -9 "$p"
+    done
+    [ "$DRY" = 1 ] || wait_for_stop processes_absent app_pids
+}
+
+# 1 Stop the daemon before ending the App. A bootout can remove the job
+# while its process is still handling shutdown and XPC callbacks (§30.3).
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 UNLOADED=0
-if [ $FROM_APP = 0 ] && launchctl print "system/$LABEL" >/dev/null 2>&1; then
-    say "unload the background service"
-    run launchctl bootout "system/$LABEL"
-    UNLOADED=1
+PROCESSES_CONFIRMED=1
+if stop_background_service; then
+    if [ "$FROM_APP" = 0 ]; then
+        stop_recovery_app || PROCESSES_CONFIRMED=0
+    fi
+else
+    PROCESSES_CONFIRMED=0
+    say "could not confirm the background service stopped"
 fi
-if [ $FROM_APP = 0 ]; then
-    for p in $(pgrep -x AlwaysConnect); do
-        say "stop AlwaysConnect App (pid $p)"; run kill -9 "$p"
-    done
-fi
-if launchctl print "system/$LABEL" >/dev/null 2>&1; then
-    say "stop the background service"
-    run launchctl kill SIGTERM "system/$LABEL"
-    [ $DRY = 1 ] || sleep 2
-fi
-# The independent deadline worker uses the same binary with a different
-# subcommand and can be waiting for this very script to finish.
-for p in $(pgrep -fx '/Library/PrivilegedHelperTools/com\.alwaysconnect\.app\.helper daemon'); do
-    say "background service still running (pid $p): kill"; run kill -9 "$p"
-done
 for p in $(pgrep -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh"); do
     say "stop our openconnect (pid $p)"; run kill -9 "$p"
 done
@@ -509,9 +551,19 @@ run pfctl -a "$PROXY_ANCHOR" -F nat
 run pfctl -a "$PROXY_ANCHOR" -F rules
 [ -n "$PROXY_TOKEN" ] && { say "release the proxied sites' pf enable reference"; run pfctl -X "$PROXY_TOKEN"; }
 
+# Sweep a launch already handed off to LaunchServices before re-registering
+# the idle service. If the service stop failed, avoid another App exit callback.
+if [ "$FROM_APP" = 0 ] && [ "$DRY" = 0 ]; then
+    if daemon_quiescent; then
+        stop_recovery_app || PROCESSES_CONFIRMED=0
+    else
+        PROCESSES_CONFIRMED=0
+    fi
+fi
+
 # The background service back in place, idle: nothing is held any more,
 # so it starts only when the App asks and exits again without it.
-if [ $UNLOADED = 1 ] && [ $KEEP_UNLOADED = 0 ] && [ -f "$PLIST" ]; then
+if [ "$UNLOADED" = 1 ] && [ "$KEEP_UNLOADED" = 0 ] && [ "$PROCESSES_CONFIRMED" = 1 ] && [ -f "$PLIST" ]; then
     say "load the background service again (idle)"
     run launchctl bootstrap system "$PLIST"
 fi
@@ -520,6 +572,11 @@ fi
 [ $DRY = 1 ] && { echo "== dry-run done, nothing changed"; exit 0; }
 sleep 2
 if webok; then
+    if [ "$FROM_APP" = 0 ] && ! processes_absent app_pids; then PROCESSES_CONFIRMED=0; fi
+    if [ "$PROCESSES_CONFIRMED" = 0 ]; then
+        echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止。若再次断网，请重试恢复网络或重启电脑。"
+        exit 1
+    fi
     # Success also needs our anchor confirmed clear: a working page alone
     # does not prove our rules are gone (they may bite after a network change).
     if [ "${ANCHOR_CONFIRMED:-0}" = 1 ]; then
