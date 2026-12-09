@@ -42,6 +42,8 @@ import release_recovery_cases
 import sharing_cases
 import security_cases
 import proxy_input_cases
+import quality_system_cases
+import quality_ui_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1160,7 +1162,7 @@ def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
     next_approval = 0.0
     cstp = case_id in CSTP_KEY_CASES or case_id == "ROUTE-01"
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
-                   or cstp or case_id in ("PRX-07", "OBS-06"))
+                   or cstp or case_id in ("PRX-07", "OBS-06", "OD-02", "DIAG-08"))
 
     def completed():
         nonlocal approved, next_approval
@@ -2170,12 +2172,17 @@ def run_case(guest, output, case_id, dns_control=None):
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
                       (protection_cases, lifecycle_cases, cli_extra_cases, service_cases,
-                       release_recovery_cases, sharing_cases, security_cases, proxy_input_cases)
+                       release_recovery_cases, sharing_cases, security_cases, proxy_input_cases,
+                       quality_system_cases, quality_ui_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
+        quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases))
+        if quality_case:
+            attachments = ("quality-observation.json", "quality-ui.png", "result.json",
+                           "previous/result.json", "candidate/result.json")
 
         def evidence_paths(*names):
             return [str((case_dir / name).relative_to(WORK)) for name in (*names, *attachments)
@@ -2184,10 +2191,15 @@ def run_case(guest, output, case_id, dns_control=None):
         try:
             observed = host_case(guest, case_dir)
         except RuntimeError as error:
+            if hasattr(quality_ui_cases, method):
+                with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    with quality_ui_cases.GuestUI(guest).screen() as screen:
+                        (case_dir / "quality-ui.png").write_bytes(screen.screenshot())
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
-            stop_clone = unsettled or case_id in service_cases.ISOLATED or case_id in ("FB-01", "FB-02", "FB-03", "FB-06")
+            stop_clone = (unsettled or case_id in service_cases.ISOLATED or
+                          case_id in ("FB-01", "FB-02", "FB-03", "FB-06", "DROP-13"))
             evidence = evidence_paths("result.json", "panel-observation.json", "fallback-observation.json",
                                       "uninstall-observation.json", "snapshot-permissions.json",
                                       "fallback-permissions.json", "disconnect-trace.json",
@@ -2198,7 +2210,7 @@ def run_case(guest, output, case_id, dns_control=None):
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
         except subprocess.SubprocessError as error:
-            if case_id not in service_cases.ISOLATED:
+            if case_id not in service_cases.ISOLATED and not quality_case:
                 raise
             detail = (f"Guest command exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
                       else "Guest command did not finish in its time limit")
@@ -2325,7 +2337,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
-    isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | {
+    isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | quality_system_cases.PERFORMANCE_CASES | {
         row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
         and row["isolation"] == "fresh-clone"
     }
@@ -2336,7 +2348,9 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                           capture_output=True, timeout=8).stdout.strip()
         with ExitStack() as cleanup:
             dns_control = None
-            declared_fixtures = not service_cases.ISOLATED.isdisjoint(selected)
+            declared_fixtures = (not service_cases.ISOLATED.isdisjoint(selected) or
+                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16",
+                                                 "EGR-16", "EGR-17", "TRF-02"} for case_id in selected))
             if declared_fixtures:
                 dns_control = cleanup.enter_context(regression_guest.prepare_fixtures(
                     sys.modules[__name__], guest, [row for row in rows if row["id"] in selected]))
@@ -2403,7 +2417,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         try:
             clone_test(lambda guest, output: on_clone(guest, output, selected), candidate=candidate,
                        fresh_base=fresh_base, record_boot=record_boot,
-                       install_app=selected != ["UPD-03"])
+                       install_app=not (len(selected) == 1 and selected[0] in
+                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03"}))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             for case_id in selected:

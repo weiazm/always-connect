@@ -244,7 +244,15 @@ def http_response(peer, directory, marker: MARKER)
       name, value = line.split(':', 2)
       headers[name.downcase] = value.strip if value
     end
-    if directory && path.start_with?('/dns-query')
+    if directory && path == '/speed' && File.file?(File.join(directory, 'serve-speed'))
+      size = 50 * 1024 * 1024
+      peer.write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: #{size}\r\n\r\n")
+      if method == 'GET'
+        chunk = 's' * (64 * 1024)
+        (size / chunk.bytesize).times { peer.write(chunk) }
+      end
+      next
+    elsif directory && path.start_with?('/dns-query')
       size = headers.fetch('content-length', '0').to_i
       break unless (0..4096).cover?(size)
       dns = method == 'POST' ? peer.read(size) : Base64.urlsafe_decode64(URI.decode_www_form(path.split('?', 2).last).to_h.fetch('dns'))
@@ -531,7 +539,9 @@ def counted_origin_reply(tls, directory, marker:, default_country: nil)
     hostname = line[/\AHost: ([^:\r\n]+)(?::443)?\r\n\z/i, 1] || hostname if line
     line == "\r\n"
   end
-  return unless complete && [HOST, EGRESS_OTHER_HOST].include?(hostname)
+  hosts = [HOST, EGRESS_OTHER_HOST]
+  hosts << 'example.com' if File.file?(File.join(directory, 'quality-egress-control'))
+  return unless complete && hosts.include?(hostname)
 
   trace = path == '/cdn-cgi/trace'
   event = { host: hostname, kind: trace ? 'trace' : 'business' }

@@ -56,10 +56,10 @@ rescue Timeout::Error
   raise 'System DNS did not adopt the route change within two seconds'
 end
 
-def proxy_curl(scratch, *args, host: PROXY_HOST, port: 443)
+def proxy_curl(scratch, *args, host: PROXY_HOST, port: 443, path: '/')
   Open3.capture3('/usr/bin/curl', '--disable', '--silent', '--fail', '--max-time', '7',
                  '--noproxy', '*', '--cacert', File.join(scratch, 'fixture-cert.pem'),
-                 *args, "https://#{host}:#{port}/")
+                 *args, "https://#{host}:#{port}#{path}")
 end
 
 def proxy_checkup
