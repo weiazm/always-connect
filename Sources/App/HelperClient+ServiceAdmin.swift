@@ -241,14 +241,16 @@ extension HelperClient {
     }
 
     func armNetworkFallback(_ deadline: Int64, completion: @escaping (Bool, String) -> Void) {
-        networkFallbackRPC({ $0.armNetworkFallback(deadline, withReply: $1) }, completion: completion)
+        networkFallbackRPC(timeout: 3, { $0.armNetworkFallback(deadline, withReply: $1) }, completion: completion)
     }
 
     func disarmNetworkFallback(completion: @escaping (Bool, String) -> Void) {
-        networkFallbackRPC({ $0.disarmNetworkFallback(withReply: $1) }, completion: completion)
+        // Allow time for the service's host network restore and readback (§94.9).
+        networkFallbackRPC(timeout: 25, { $0.disarmNetworkFallback(withReply: $1) }, completion: completion)
     }
 
     private func networkFallbackRPC(
+        timeout: Int,
         _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Bool, String) -> Void) -> Void,
         completion: @escaping (Bool, String) -> Void
     ) {
@@ -266,8 +268,8 @@ extension HelperClient {
             pending = false
             completion(ok, message)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            finish(false, "后台服务 3 秒内没有确认断网兜底")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(timeout)) {
+            finish(false, "后台服务 \(timeout) 秒内没有确认断网兜底")
         }
         ensureConnection { proxy in
             call(proxy) { ok, message in DispatchQueue.main.async { finish(ok, message) } }

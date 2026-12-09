@@ -47,6 +47,8 @@ const OFFLINE_PROBES: u32 = 2;
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const CONFIRM_INTERVAL: Duration = Duration::from_secs(1);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
+// Leave time for the App's 25 s XPC wait and control-channel delivery (§94.9).
+const DISARM_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -428,7 +430,7 @@ impl RunBackend for ControlBackend {
     }
 
     fn disarm(&mut self, (): ()) -> Result<Option<crate::host_network::Report>, RunError> {
-        let result = self.request("run", json!({"operation":"disarm"}), CONTROL_TIMEOUT)?;
+        let result = self.request("run", json!({"operation":"disarm"}), DISARM_TIMEOUT)?;
         Ok(result["host_network"].as_str()
             .and_then(|text| serde_json::from_str::<crate::host_network::Report>(text).ok()))
     }
@@ -920,6 +922,33 @@ mod tests {
         let options = RunOptions::parse(&args).unwrap();
         assert!(options.require_host_network);
         run(&options, stub, &std::env::temp_dir())
+    }
+
+    #[test]
+    fn delayed_disarm_receipt_reaches_run() {
+        extern "C" fn exchange(_: *const c_void, request: *const c_char, timeout_ms: u32) -> *mut c_char {
+            let reply = if input(request).and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|request| request["action"] == "run" && request["args"]["operation"] == "disarm")
+                && timeout_ms >= 25_000
+            {
+                // Emulate the App replying after its former 3 s limit and
+                // the former 4 s socket limit. No real timer is needed.
+                json!({"ok":true,"result":{"host_network":serde_json::to_string(&report(&[], &[])).unwrap()}})
+            } else {
+                json!({"ok":false,"error":{"code":"timeout","message":"等候 App 回复超时"}})
+            };
+            unsafe { libc::strdup(CString::new(reply.to_string()).unwrap().as_ptr()) }
+        }
+
+        let mut control = ControlBackend {
+            exchange,
+            context: std::ptr::null(),
+            interrupts: Interrupts { handlers: Vec::new(), previous_mask: None },
+        };
+        let mut stub = Stub { arm_receipt: captured(), host_report: control.disarm(()).unwrap(), ..Stub::default() };
+        let outcome = exercise_required(&mut stub).unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        assert!(outcome.warnings[1].starts_with("host-network: verified "));
     }
 
     #[test]

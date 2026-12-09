@@ -369,7 +369,7 @@ diagnostics_bundle = ["connection", "split"]
 share = "none: 恢复是针对当前网络状态的一次性操作"
 uninstall = "卸载清除桌面快捷方式，停止测试兜底任务并删除其私有脚本和截止记录"
 cli = ["recover"]
-tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
+tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "core/src/network_fallback.rs", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "L58"
 
 [[feature]]
@@ -527,7 +527,7 @@ server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server / tunnel_d
 [[feature]]
 id = "cli-control"
 title = "命令行操作入口"
-design = ["89", "89.1", "89.3", "89.4", "89.5", "94.9", "94.12", "96.2"]
+design = ["89", "89.1", "89.3", "89.4", "89.5", "94.9", "94.10", "94.12", "96.2"]
 settings = "none: 默认开启，不设开关（维护者 2026-12-03 选定）"
 panel = "none: 命令行的改动经同一套动作直接反映在面板上，不另加提示"
 panel_status = "none: 命令行改动经同一套动作反映在各功能自己的状态上"
@@ -536,5 +536,5 @@ diagnostics_bundle = "control.diagnostics"
 share = "none: 命令行入口没有可分享的设置；回滚快照仅用于本机恢复"
 uninstall = "scripts/uninstall.sh 删除用户支持目录（含 control、测试锁和快照）；兜底任务见 network-recovery"
 cli = ["actions", "app.quit", "run", "status", "version", "wait", "watch"]
-tests = ["scripts/control-test.sh", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
+tests = ["scripts/control-test.sh", "core/src/control/run.rs", "core/src/host_network.rs", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "O2"
