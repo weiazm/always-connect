@@ -2,6 +2,7 @@
 use super::{decide, transition, Request, Rule, Runtime, Transition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+mod proxy_startup;
 
 /// Revocable protection intent. Swift holds only the returned session/intent ticket.
 #[derive(Debug, Serialize, Deserialize)]
@@ -568,6 +569,9 @@ impl LoginWatch {
 
 /// The common FFI envelope: opaque state + event + physical context -> state/actions.
 pub fn step(request: Value) -> Value {
+    if request["kind"] == "proxy_startup" {
+        return proxy_startup::step(&request);
+    }
     let mut actions = Vec::new();
     let event = &request["event"];
     if request["kind"] == "disconnect" {

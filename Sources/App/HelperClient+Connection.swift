@@ -406,7 +406,7 @@ extension HelperClient {
         endingApp = true
         watchLogin("stopped")
         // Quit = nothing of ours keeps running, the proxies included (§69.20).
-        sendProxyOnly()
+        stopProxyOnly()
         protection.invalidate(.manualStop)
         resetGatewayPreparation()
         if let record = dropTracker.finishForQuit() {

@@ -202,7 +202,7 @@ extension HelperClient {
         if pauseProxies || pauseEgress {
             ProfileStore.saveAppSettings(stored, updatingEgress: pauseEgress)
         }
-        sendProxyOnly()
+        stopProxyOnly()
         resetGatewayPreparation()
         if loginIntentActive || switchIsOn || networkHeld { disconnect() }
     }
