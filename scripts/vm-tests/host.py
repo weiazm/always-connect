@@ -800,13 +800,14 @@ def stage_cstp_identities(directory, address):
     openssl("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
             "-config", options, "-keyout", "ca.key", "-out", "ca.pem")
     options.write_text(
-        "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=server\n"
-        "[dn]\nCN=AlwaysConnect CSTP fixture server\n[server]\n"
-        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\n"
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "authorityKeyIdentifier=keyid:always\n"
         f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{CSTP_GATEWAY_NAME},IP:{address}\n"
     )
-    openssl("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-            "-config", options, "-keyout", "server.key", "-out", "server.pem")
+    openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=CSTP fixture server",
+            "-keyout", "server.key", "-out", "server.csr")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-set_serial", "2", "-days", "1", "-extfile", options, "-out", "server.pem")
     options.write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
                        "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n")
     openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "client.key")
@@ -815,7 +816,7 @@ def stage_cstp_identities(directory, address):
             "-set_serial", "1", "-days", "1", "-extfile", options, "-out", "client.pem")
     openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
             "-name", CSTP_CLIENT_LABEL, "-out", "client.p12", "-passout", f"pass:{CSTP_KEYCHAIN_PASSWORD}")
-    for name in ("ca.key", "client.key", "client.csr", "cert.cnf"):
+    for name in ("ca.key", "client.key", "client.csr", "server.csr", "cert.cnf"):
         (directory / name).unlink()
 
 
@@ -1000,7 +1001,7 @@ def own_tunnel_fixture(guest, output, case_id):
         cleanup.callback(guest.call, "/usr/bin/find", dns_dir, "-depth", "-delete", timeout=8)
         baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir, cstp_gateway=address))
         stage_cstp_identities(local, address)
-        trust_fixture_certificate(guest, f"{remote}/server.pem")
+        trust_fixture_certificate(guest, f"{remote}/ca.pem")
         cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
