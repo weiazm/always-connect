@@ -20,7 +20,7 @@ RUN = re.compile(r"alwaysconnect-(?:test-(?:[12]-)?|cand-[0-9a-f]{8}-)[0-9a-f]{1
 REPORT = re.compile(r"((?:acceptance|diagnostic)-[0-9a-f]{10})"
                     r"(\.json|\.md|\.log|\.interrupt\.log|\.worker\.json|\.worker\.boots\.json)")
 STAGED_FILES = {
-    "AlwaysConnect.zip", "AlwaysConnect.sha256", "app-version", "source-sha", "system-check",
+    "AlwaysConnect.zip", "AlwaysConnect.sha256", "app-version", "app-signer", "install.sh", "source-sha", "system-check",
     "uninstall-script", "uninstall-dry-run", "fixture-tls.cnf", "fixture-key.pem", "fixture-cert.pem",
 }
 OPTIONAL_HOST_CASES = {"HOST-06", "HOST-07"}
@@ -233,10 +233,10 @@ def _entries(parent, root, allowed, path=()):
 
 def _staged_layout(path, is_dir):
     if len(path) == 1:
-        return path[0] in ({"scripts", "docs"} if is_dir else STAGED_FILES)
+        return path[0] in ({"scripts", "docs", "service-update-fixture"} if is_dir else STAGED_FILES)
     if is_dir:
         return path == ("scripts", "vm-tests")
-    return (path in {("scripts", "alwaysconnect"), ("docs", "cli-actions.txt")}
+    return (path in {("scripts", "alwaysconnect"), ("docs", "cli-actions.txt"), ("service-update-fixture", "AlwaysConnect.zip")}
             or (len(path) == 3 and path[:2] == ("scripts", "vm-tests") and path[-1].endswith(".rb")))
 
 
