@@ -80,7 +80,7 @@ pub trait HostNetwork {
     fn sysctl(&mut self, name: &str) -> Option<u32>;
     fn set_sysctl(&mut self, name: &str, value: u32) -> bool;
     /// Interfaces that exist now (`ifconfig -l`).
-    fn interfaces(&mut self) -> Vec<String>;
+    fn interfaces(&mut self) -> Option<Vec<String>>;
 }
 
 pub fn skipped_interfaces(list: &str) -> BTreeSet<String> {
@@ -131,8 +131,12 @@ pub fn restore(before: &Fingerprint, host: &mut impl HostNetwork) -> Report {
         Ok(now) => now,
         Err(error) => return Report { fingerprint: Some(before.digest()), ..Report::unverified(&error) },
     };
-    let mut report = Report { verified: true, fingerprint: Some(before.digest()), ..Report::default() };
-    let sharing = sharing_active(&host.interfaces());
+    let fingerprint = Some(before.digest());
+    let Some(interfaces) = host.interfaces() else {
+        return Report { fingerprint, ..Report::unverified("读不到宿主机网络接口") };
+    };
+    let mut report = Report { verified: true, fingerprint, ..Report::default() };
+    let sharing = sharing_active(&interfaces);
 
     let new_skips: Vec<_> = now.skipped.difference(&before.skipped).cloned().collect();
     if !new_skips.is_empty() {
@@ -140,8 +144,10 @@ pub fn restore(before: &Fingerprint, host: &mut impl HostNetwork) -> Report {
         // Options only: pfctl clears interface skip flags when it loads
         // options; rules, anchors and states are untouched (§94.8).
         let reloaded = !sharing && host.pfctl(&["-O", "-f", "/etc/pf.conf"]).is_some();
-        let after = host.pfctl(&["-s", "Interfaces", "-v"]).map(|out| skipped_interfaces(&out)).unwrap_or_default();
-        if reloaded && new_skips.iter().all(|name| !after.contains(name)) {
+        let cleared = reloaded && host.pfctl(&["-s", "Interfaces", "-v"])
+            .map(|out| skipped_interfaces(&out))
+            .is_some_and(|after| new_skips.iter().all(|name| !after.contains(name)));
+        if cleared {
             report.restored.push(format!("防火墙跳过的接口（{label}）已恢复过滤"));
         } else if sharing {
             report.remaining.push(format!("防火墙仍跳过 {label}：虚拟机共享网络还在运行"));
@@ -176,32 +182,40 @@ pub fn restore(before: &Fingerprint, host: &mut impl HostNetwork) -> Report {
 #[cfg(target_os = "macos")]
 pub mod system {
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
-    pub struct System;
+    pub struct System {
+        deadline: Instant,
+    }
 
-    fn output(program: &str, args: &[&str]) -> Option<String> {
-        let out = crate::child_io::output(Command::new(program)
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"))
-            .ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    impl System {
+        pub fn new(budget: Duration) -> Self {
+            Self { deadline: Instant::now() + budget }
+        }
+
+        fn output(&self, program: &str, args: &[&str]) -> Option<String> {
+            let out = crate::network_check::read_bounded_command(
+                Command::new(program).args(args).env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+                self.deadline.saturating_duration_since(Instant::now()),
+                512 * 1024,
+            );
+            out.ok.then_some(out.text)
+        }
     }
 
     impl super::HostNetwork for System {
         fn pfctl(&mut self, args: &[&str]) -> Option<String> {
-            output("/sbin/pfctl", args)
+            self.output("/sbin/pfctl", args)
         }
         fn sysctl(&mut self, name: &str) -> Option<u32> {
-            output("/usr/sbin/sysctl", &["-n", name])?.trim().parse().ok()
+            self.output("/usr/sbin/sysctl", &["-n", name])?.trim().parse().ok()
         }
         fn set_sysctl(&mut self, name: &str, value: u32) -> bool {
-            output("/usr/sbin/sysctl", &["-w", &format!("{name}={value}")]).is_some()
+            self.output("/usr/sbin/sysctl", &["-w", &format!("{name}={value}")]).is_some()
         }
-        fn interfaces(&mut self) -> Vec<String> {
-            output("/sbin/ifconfig", &["-l"])
+        fn interfaces(&mut self) -> Option<Vec<String>> {
+            self.output("/sbin/ifconfig", &["-l"])
                 .map(|out| out.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default()
         }
     }
 }
@@ -219,12 +233,15 @@ mod tests {
         interfaces: Vec<String>,
         calls: Vec<String>,
         options_reload_works: bool,
+        interfaces_unreadable: bool,
+        pf_readback_unreadable: bool,
     }
 
     impl HostNetwork for Fake {
         fn pfctl(&mut self, args: &[&str]) -> Option<String> {
             self.calls.push(args.join(" "));
             match args {
+                ["-s", "Interfaces", "-v"] if self.pf_readback_unreadable && self.skipped.is_empty() => None,
                 ["-s", "Interfaces", "-v"] => Some(["all", "en0", "lo0", "utun4"].iter().map(|name| {
                     if self.skipped.contains(*name) { format!("{name} (skip)\n") } else { format!("{name}\n") }
                 }).collect()),
@@ -242,7 +259,9 @@ mod tests {
             self.sysctls.insert(name.into(), value);
             true
         }
-        fn interfaces(&mut self) -> Vec<String> { self.interfaces.clone() }
+        fn interfaces(&mut self) -> Option<Vec<String>> {
+            (!self.interfaces_unreadable).then(|| self.interfaces.clone())
+        }
     }
 
     fn host() -> Fake {
@@ -313,6 +332,31 @@ mod tests {
         let report = restore(&before, &mut fake);
         assert!(report.restored.is_empty());
         assert_eq!(report.remaining, vec!["防火墙仍跳过 lo0，未能恢复".to_owned()]);
+    }
+
+    #[test]
+    fn a_skip_reload_without_readback_is_never_reported_as_restored() {
+        let mut fake = host();
+        let before = capture(&mut fake).unwrap();
+        fake.skipped.insert("lo0".into());
+        fake.pf_readback_unreadable = true;
+        let report = restore(&before, &mut fake);
+        assert!(report.restored.is_empty());
+        assert_eq!(report.remaining, ["防火墙仍跳过 lo0，未能恢复"]);
+        assert!(fake.skipped.is_empty(), "the reload ran before readback failed");
+    }
+
+    #[test]
+    fn unreadable_interfaces_prevent_writes() {
+        let mut fake = host();
+        let before = capture(&mut fake).unwrap();
+        fake.skipped.insert("lo0".into());
+        fake.interfaces_unreadable = true;
+        fake.sysctls.insert(FORWARDING.into(), 1);
+        let report = restore(&before, &mut fake);
+        assert!(!report.verified);
+        assert_eq!(report.error.as_deref(), Some("读不到宿主机网络接口"));
+        assert!(!fake.calls.iter().any(|call| call.contains("-O") || call.starts_with("sysctl")));
     }
 
     #[test]

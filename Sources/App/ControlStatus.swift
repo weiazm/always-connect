@@ -195,9 +195,9 @@ enum ControlStatus {
     }
 
     static func runFallback(_ action: String, _ args: [String: Any]) async -> ControlResult {
+        // Wait for the XPC operation's own deadline and forward its host network receipt (§94.9).
         await withCheckedContinuation { continuation in
             let reply: (Bool, String) -> Void = { ok, message in
-                // A successful disarm carries the host network report (§94.9).
                 continuation.resume(returning: ok ? .success(message.isEmpty ? [:] : ["host_network": message])
                                                   : .failure(code: "failed", message: message))
             }

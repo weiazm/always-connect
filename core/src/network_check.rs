@@ -794,9 +794,12 @@ pub(crate) fn read_routes(limit: Duration) -> Output {
 }
 
 fn read_bounded(path: &str, args: &[String], limit: Duration, cap: usize) -> Output {
+    read_bounded_command(Command::new(path).args(args), limit, cap)
+}
+
+pub(crate) fn read_bounded_command(command: &mut Command, limit: Duration, cap: usize) -> Output {
     if limit.is_zero() { return Output::default(); }
-    let mut command=Command::new(path);
-    let Ok(mut child) = crate::child_io::spawn(command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())) else { return Output::default() };
+    let Ok(mut child) = crate::child_io::spawn(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())) else { return Output::default() };
     let Some(stdout) = child.stdout.take() else { let _ = child.kill(); let _ = child.wait(); return Output::default() };
     let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = stdout.take(cap as u64 + 1).read_to_end(&mut bytes); bytes });
     let stop = Instant::now() + limit;

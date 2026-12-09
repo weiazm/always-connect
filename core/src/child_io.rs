@@ -36,6 +36,7 @@ pub(crate) fn status(command: &mut Command) -> io::Result<std::process::ExitStat
 }
 /// `Command::output` with stdin closed and both outputs captured. The spawn
 /// shares the window; reading the pipes and waiting happen after it.
+#[cfg(test)]
 pub(crate) fn output(command: &mut Command) -> io::Result<std::process::Output> {
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     spawn(command)?.wait_with_output()
