@@ -504,7 +504,7 @@ pub struct Shared {
     timer_seq: AtomicU64,
     /// The last state and detail handed to the service: an unchanged one is
     /// not handed again (§80; a stuck retry once wrote ~5 lines a second).
-    last_report: Mutex<Option<(i32, String)>>,
+    last_report: Mutex<Option<(i32, String, bool)>>,
     /// What the service reads, published before every callback: the
     /// callbacks may read it, and must never wait for the core.
     info: Mutex<Info>,

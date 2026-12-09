@@ -308,6 +308,9 @@ impl Shared {
             }
         }
         c.request_reroute(crate::reroute::DROP_PROTECTION);
+        // A toggle can change the hold while the connection is still retrying.
+        let detail = self.last_report.lock().unwrap().as_ref().map(|(_, detail, _)| detail.clone());
+        if let Some(detail) = detail { self.report(c, &detail); }
     }
 
     /// Drop protection off, tunnel down (§26.19): no pf set, the saved

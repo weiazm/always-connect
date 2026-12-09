@@ -11,7 +11,7 @@ enum DiagnosticCheckup {
         let proxyOnly = manager.proxyOnlyRunning
         let split = manager.ownConnection
         let settings = ProfileStore.loadAppSettings()
-        let needsHelper = vpn || proxyOnly || manager.networkHeld
+        let needsHelper = vpn || proxyOnly || manager.networkHeld || (!cisco && manager.state != .disconnected)
         let group = DispatchGroup()
         var rows: [LeakCheckItem] = []
         func finish(_ result: [LeakCheckItem]) {

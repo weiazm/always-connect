@@ -506,7 +506,7 @@ pub(crate) fn cisco_expected(inputs: &crate::network_guard::Inputs) -> Expected 
 }
 
 pub(crate) fn held_own_expected(record: &crate::network_guard::Record) -> Option<Expected> {
-    if record.connected || record.holder == crate::network_guard::CISCO_HOLDER {
+    if !record.blocks_own() {
         return None;
     }
     let inputs = &record.inputs;

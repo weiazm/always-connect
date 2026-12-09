@@ -127,6 +127,7 @@ final class NetworkGuard {
     func release(holder: String?, reason: String) { ac_guard_release(holder, reason) }
 
     var isHolding: Bool { ac_guard_is_holding() }
+    var isBlockingOwn: Bool { ac_guard_is_blocking_own() }
 
     var held: (holder: String, inputs: Inputs)? {
         struct Held: Decodable { var holder: String; var inputs: Inputs }
@@ -258,6 +259,7 @@ private func ac_guard_apply_c32(_ holder: UnsafePointer<CChar>, _ connected: UIn
 func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { ac_guard_apply_c32(holder, connected ? 1 : 0, inputs) }
 @_silgen_name("ac_guard_release") func ac_guard_release(_ holder: UnsafePointer<CChar>?, _ reason: UnsafePointer<CChar>)
 @_silgen_name("ac_guard_is_holding") func ac_guard_is_holding() -> Bool
+@_silgen_name("ac_guard_is_blocking_own") func ac_guard_is_blocking_own() -> Bool
 @_silgen_name("ac_guard_held") func ac_guard_held() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_gateway_context") func ac_gateway_context() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_holder") func ac_guard_holder() -> UnsafeMutablePointer<CChar>?

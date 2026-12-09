@@ -1008,6 +1008,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.async { reply(CLIOrchestrator.localNetworkHeld()) }
     }
 
+    func getOwnProtectionHeld(withReply reply: @escaping (Bool) -> Void) {
+        queue.async { reply(NetworkGuard.shared.isBlockingOwn) }
+    }
+
     func armNetworkFallback(_ deadline: Int64, withReply reply: @escaping (Bool, String) -> Void) {
         NetworkFallback.arm(deadline, reply)
     }

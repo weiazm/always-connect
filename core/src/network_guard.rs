@@ -127,6 +127,12 @@ pub struct Record {
     pub direct: Option<Vec<String>>,
 }
 
+impl Record {
+    pub(crate) fn blocks_own(&self) -> bool {
+        self.holder != CISCO_HOLDER && !self.connected
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Release {
     pub reason: String,
@@ -689,6 +695,10 @@ impl Guard {
 
     pub fn is_holding(&self) -> bool {
         self.state.lock().unwrap().record.is_some()
+    }
+
+    pub(crate) fn is_blocking_own(&self) -> bool {
+        self.state.lock().unwrap().record.as_ref().is_some_and(Record::blocks_own)
     }
 
     pub fn held(&self) -> Option<(String, Inputs)> {
