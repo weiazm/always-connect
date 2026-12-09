@@ -182,7 +182,13 @@ pub(crate) fn run(
 
     let armed_at = backend.now();
     let lease_duration = options.timeout + options.max_offline;
-    let (lease, armed) = backend.arm(lease_duration)?;
+    let (lease, armed) = backend.arm(lease_duration).map_err(|error| {
+        if options.require_host_network {
+            missing_host_receipt(&error.message)
+        } else {
+            error
+        }
+    })?;
     let mut warnings = Vec::new();
     if let Some(receipt) = &armed {
         warnings.push(format!("host-network: armed {}", serde_json::to_string(receipt).unwrap_or_default()));
@@ -193,10 +199,7 @@ pub(crate) fn run(
         let _ = backend.disarm(lease);
         let reason = armed.and_then(|receipt| receipt.error)
             .unwrap_or_else(|| "菜单栏 App 或后台服务版本过旧，没有给出回执".into());
-        return Err(RunError {
-            exit_code: HOST_RECEIPT_EXIT,
-            message: format!("没有取得宿主机网络指纹（{reason}），未运行测试命令。"),
-        });
+        return Err(missing_host_receipt(&reason));
     }
     let child = backend.run_child(options.command, armed_at + options.timeout);
     let deadline = (backend.now() + options.max_offline).min(armed_at + lease_duration);
@@ -292,6 +295,13 @@ pub(crate) const HOST_RESIDUE_EXIT: i32 = 6;
 /// Exit code under `--require-host-network-restore` when the capture or the
 /// final comparison was not confirmed by a matching receipt (§94.9).
 pub(crate) const HOST_RECEIPT_EXIT: i32 = 7;
+
+fn missing_host_receipt(reason: &str) -> RunError {
+    RunError {
+        exit_code: HOST_RECEIPT_EXIT,
+        message: format!("没有取得宿主机网络指纹（{reason}），未运行测试命令。"),
+    }
+}
 
 // The Swift client performs the same signed exchange as every other ctl
 // action. A test command never gets a control descriptor or a privileged API.
@@ -1034,6 +1044,14 @@ mod tests {
         };
         assert_eq!(exercise(&mut stub).unwrap_err().message, "请先更新后台服务");
         assert_eq!(stub.events, ["export", "arm"]);
+        assert!(!stub.path.parent().unwrap().exists());
+
+        stub.events.clear();
+        stub.arm_error = Some(RunError { exit_code: 1, message: "请先更新后台服务".into() });
+        let error = exercise_required(&mut stub).unwrap_err();
+        assert_eq!(error.exit_code, HOST_RECEIPT_EXIT);
+        assert!(error.message.contains("请先更新后台服务"));
+        assert_eq!(stub.events, ["export", "arm"], "a rejected arm owns no lease to disarm");
         assert!(!stub.path.parent().unwrap().exists());
     }
 
