@@ -86,6 +86,7 @@ import Foundation
         check(OnDemandRuleInput.merge(["Corp.Example.COM"], ["corp.example.com", "example.net"], caseInsensitive: true)
               == ["Corp.Example.COM", "example.net"], "fill deduplicates DNS names without changing input spelling")
         check(OnDemandRuleInput.merge(["192.0.2.53"], []) == ["192.0.2.53"], "missing facts never erase input")
+        testProxyOnlyStartup()
         print("\(count) on-demand assertions passed")
     }
 }

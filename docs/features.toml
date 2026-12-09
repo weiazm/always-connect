@@ -115,7 +115,7 @@ diagnostics_bundle = "proxy"
 share = "proxy"
 uninstall = "停止受管代理与网卡，清除路由台账、DNS 接管状态及本项目的钥匙串项"
 cli = ["split.proxy.set"]
-tests = ["core/src/route_owner/proxy.rs", "scripts/reset-network-test.sh", "core/src/split_proxy/relay.rs", "core/src/split_proxy/tun_packet/tests.rs", "core/src/tun/darwin.rs", "core/examples/proxy-tun-check.rs", "scripts/proxy-redirect-test.sh", "scripts/proxy-tun-pf-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb", "core/src/split_proxy/tun_routing_tests.rs", "scripts/vm-tests/cases_tun_data.rb", "scripts/vm-tests/cases_tun_transitions.rb", "scripts/tun-crash-measurement-test.rb", "scripts/tun-checkup-id-test.rb", "scripts/proxy-perf-samples-test.rb"]
+tests = ["core/src/route_owner/proxy.rs", "scripts/reset-network-test.sh", "core/src/split_proxy/relay.rs", "core/src/split_proxy/tun_packet/tests.rs", "core/src/tun/darwin.rs", "core/examples/proxy-tun-check.rs", "scripts/proxy-redirect-test.sh", "scripts/proxy-tun-pf-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb", "core/src/split_proxy/tun_routing_tests.rs", "scripts/vm-tests/cases_tun_data.rb", "scripts/vm-tests/cases_tun_transitions.rb", "scripts/tun-crash-measurement-test.rb", "scripts/tun-checkup-id-test.rb", "scripts/proxy-perf-samples-test.rb", "scripts/on-demand-test.sh"]
 mac_proof = "L68"
 
 [[feature]]
@@ -130,7 +130,7 @@ diagnostics_bundle = "egress"
 share = "egress.rule"
 uninstall = "停止出口检查，清除设置和拦截记录"
 cli = ["egress.recheck", "egress.rule.set", "egress.set", "egress.status"]
-tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs", "scripts/vm-tests/cases_smoke.rb", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_lifecycle.rb"]
+tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs", "scripts/vm-tests/cases_smoke.rb", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_lifecycle.rb", "scripts/on-demand-test.sh"]
 mac_proof = "L31"
 
 [[feature]]

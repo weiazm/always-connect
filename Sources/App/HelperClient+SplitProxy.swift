@@ -40,41 +40,56 @@ extension HelperClient {
 
     func syncProxyOnly() { pushDirectDomains() }
 
-    /// After the rules: XPC keeps the order. Only to a service built from
-    /// this App (an unknown method drops the connection, §26.14).
-    func sendProxyOnly() {
+    func stopProxyOnly() {
         guard !AppRole.isSettings else { return }
+        proxyOnlyStartup.cancel()
         proxyOnlyStatusVersion &+= 1
         let version = proxyOnlyStatusVersion
-        let settings = ProfileStore.loadAppSettings()
         guard HelperInstaller.installedHelperMatchesBundle else {
             proxyOnlyRunning = false
+            let settings = ProfileStore.loadAppSettings()
             proxyOnlyError = settings.activeProxyRoutes.isEmpty ? nil : "要先更新后台服务"
             updateEgressMonitoring()
             return
         }
-        let on = proxyOnlyWanted
-        let sendFlag: () -> Void = {
-            guard self.proxyOnlyStatusVersion == version else { return }
+        egressRPC({ proxy, done in proxy.setProxyOnly(false) { running, _ in done(running) } }) { [weak self] (running: Bool?) in
+            guard let self, let running, self.proxyOnlyStatusVersion == version else { return }
+            self.setProxyStartupResult(running, reason: "")
+        }
+    }
+
+    private func startProxyOnly(rules: String, egress: EgressProtection?, completion: ((Bool?) -> Void)?) {
+        proxyOnlyStatusVersion &+= 1
+        proxyOnlyStartup.start(open: { [weak self] ready in
+            guard let self, self.proxyOnlyWanted, HelperInstaller.installedHelperMatchesBundle else { return }
+            let lossCount = self.serviceMark.losses
             self.ensureConnection { proxy in
-                var finished = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finished = true }
-                proxy.setProxyOnly(on) { running, error in
-                    DispatchQueue.main.async {
-                        guard !finished, self.proxyOnlyStatusVersion == version else { return }
-                        finished = true
-                        self.proxyOnlyRunning = running
-                        self.proxyOnlyError = on && !running && !error.isEmpty ? error : nil
-                        self.updateEgressMonitoring()
+                let setEgress: ((@escaping (Bool) -> Void) -> Void)? = egress.map { config in
+                    { done in
+                        guard let text = config.backgroundServiceJSON, text.utf8.count <= 524_288 else { done(false); return }
+                        proxy.setEgressProtection(text) { accepted in DispatchQueue.main.async { done(accepted) } }
                     }
                 }
+                ready(ProxyOnlyStartup.Service(isCurrent: { [weak self] in
+                    guard let self else { return false }
+                    return self.serviceMark.losses == lossCount && self.proxyOnlyWanted
+                }, rules: { done in
+                    proxy.setDirectRuleText(rules) { accepted in DispatchQueue.main.async { done(accepted) } }
+                }, egress: setEgress, activate: { done in
+                    proxy.setProxyOnly(true) { running, reason in DispatchQueue.main.async { done(running, reason) } }
+                }))
             }
-        }
-        if on, settings.isDropProtectionOn, let egress = settings.egressProtection, egress.isActive {
-            sendEgress(egress) { _ in sendFlag() }
-        } else {
-            sendFlag()
-        }
+        }, rulesReply: completion, result: { [weak self] running, reason in
+            guard let self, self.proxyOnlyWanted else { return }
+            if running { self.markHelperReachable() }
+            self.setProxyStartupResult(running, reason: reason)
+        })
+    }
+
+    private func setProxyStartupResult(_ running: Bool, reason: String) {
+        proxyOnlyRunning = running
+        proxyOnlyError = !running && !reason.isEmpty ? reason : nil
+        updateEgressMonitoring()
     }
 
     /// Hysteria2 pre-save / settings check (§七十): asks a matching background
@@ -353,7 +368,13 @@ extension HelperClient {
         let text = settings.splitOn ? settings.directRuleText : settings.proxyRuleText
         // A background service built before §66.30 only knows the list form.
         let legacy = HelperInstaller.installedHelperOutdated
-        defer { sendProxyOnly() }
+        if !legacy && proxyOnlyWanted {
+            let egress = settings.isDropProtectionOn && settings.egressProtection?.isActive == true
+                ? settings.egressProtection : nil
+            startProxyOnly(rules: text, egress: egress, completion: completion)
+            return
+        }
+        defer { stopProxyOnly() }
         ensureConnection { proxy in
             var finished = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {

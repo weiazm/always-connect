@@ -387,6 +387,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     /// The service runs the proxies by themselves (no connection owns them).
     @Published var proxyOnlyRunning = false
+    let proxyOnlyStartup = ProxyOnlyStartup()
     @Published var proxyOnlyError: String?
     var proxyOnlyStatusVersion: UInt64 = 0
 
