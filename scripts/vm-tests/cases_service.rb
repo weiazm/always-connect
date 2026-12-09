@@ -35,3 +35,38 @@ public def case_uni_02(scratch)
     end
   end
 end
+
+def case_svc_07(scratch)
+  id = 'SVC-07'
+  lifecycle_require_host(id)
+  vm_with_hysteria_fixture(scratch) do |fixture, address, log|
+    rule = { name: 'VM service upgrade', rules: ['full:example.org'], countries: ['AQ'],
+             enabled: true, when_unverified: 'block' }
+    vm_egress_enable(rule)
+    before = vm_hysteria_running(scratch, address, fixture.fetch('tls'))
+    authenticated = vm_hysteria_connection_times(log).size
+    check(lifecycle_status.values_at(:connection, :holding, :proxy_running, :egress_on, :egress_active) ==
+          ['disconnected', false, true, true, true], 'Proxy and exit protection were not active before the upgrade')
+    before[:protected_https] = lifecycle_assert_denied(scratch, PROBE_HOST)
+    lifecycle_mark(id, 'ready', before)
+    lifecycle_wait(id, 'updated', 160)
+    wait_until(30, 'Proxy and exit protection did not resume together') do
+      lifecycle_status.values_at(:connection, :holding, :proxy_running, :egress_on, :egress_active) ==
+        ['disconnected', false, true, true, true]
+    end
+    wait_until(15, 'The new Hysteria2 client did not authenticate') do
+      vm_hysteria_connection_times(log).size > authenticated
+    end
+    fresh = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
+    after = vm_hysteria_running(scratch, fresh, fixture.fetch('tls'))
+    check((before.fetch(:client_pids) & after.fetch(:client_pids)).empty?,
+          'The old Hysteria2 client survived the service upgrade')
+    check(VMFaults.inspect_guest('hysteria-runtime').fetch('entries') == 1, 'Hysteria2 runtime has stale entries')
+    after[:protected_https] = lifecycle_assert_denied(scratch, PROBE_HOST)
+    { before: before, after: after, egress_active: true, old_hysteria_client_gone: true }
+  ensure
+    # The fixture owns both settings. Leaving exit protection enabled
+    # keeps the standalone network engine alive after the proxy is disabled.
+    cli('egress', 'set', 'off') if Open3.capture3(CLI, 'version').last.success?
+  end
+end

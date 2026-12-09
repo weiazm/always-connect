@@ -51,7 +51,7 @@ module VMFaults
     'forwarding' => :forwarding, 'top-anchor' => :top_anchor, 'bridge' => :bridge,
     'tun-crash' => :tun_crash, 'tun-reserve' => :tun_reserve,
     'router-arp' => :router_arp, 'observability-swap' => :observability_swap,
-    'observability-gateway' => :observability_gateway
+    'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
   }.freeze
 
   class Error < StandardError
@@ -1225,6 +1225,33 @@ module VMFaults
         verify(VMFaults.top_anchors == (baseline + [TOP_ANCHOR]).sort && project_rules == rules,
                'The top-level anchor did not appear or project rules changed')
         { top_anchor_present: true, project_rules_unchanged: true }
+      end
+    end
+
+    def recovery_residue
+      verify(@hold == 250, 'Expected the bounded recovery residue window')
+      VMFaults.require_recovery!(@uid, 40)
+      anchor = 'com.apple/300.AlwaysConnect'
+      rules = -> { read(PF, '-a', anchor, '-sr').strip }
+      verify(rules.call.empty?, 'The guest already has project firewall rules')
+      rule = "block drop out quick inet proto tcp from any to any port 443\n"
+      read(PF, '-n', '-a', anchor, '-f', '-', input: rule)
+      arm
+      token = nil
+      @undo << ['pf-reference', -> { execute('undo:pf-reference', PF, '-X', token) if token }]
+      clear = -> { execute('undo:recovery-residue', PF, '-a', anchor, '-f', '-', input: '') unless rules.call.empty? }
+      change('recovery-residue', clear, PF, '-a', anchor, '-f', '-', input: rule)
+      out, err, status = capture(PF, '-E')
+      token = [out, err].join("\n")[/^\s*Token\s*:\s*(\d+)\s*$/i, 1]
+      verify(status.zero? && token, 'Could not acquire a guest PF reference')
+      @observe = lambda do
+        verify(rules.call.start_with?('block drop out quick inet proto tcp '),
+               'The stale project HTTPS rule was not loaded')
+        { stale_https_rule: true }
+      end
+      @checks << lambda do
+        verify(rules.call.empty?, 'The project HTTPS rule survived cleanup')
+        { stale_https_rule_removed: true }
       end
     end
 

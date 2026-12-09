@@ -70,6 +70,8 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(set(scope.groups), {"smoke", "protection", "network-faults"})
         scope = select_for_files(["scripts/vm-tests/cases_observability.rb"], self.catalogue)
         self.assertEqual(scope.groups, ("smoke", "diagnostics"))
+        scope = select_for_files(["scripts/vm-tests/cases_release_recovery.rb"], self.catalogue)
+        self.assertEqual(set(scope.groups), {"smoke", "cli-run", "lifecycle", "reboot"})
 
     def test_multiple_paths_deduplicate_and_ignore_documentation(self):
         paths = ["core/src/dns_forwarder.rs", "core/src/split_proxy/README.md", "Sources/App/ProxyPage.swift",

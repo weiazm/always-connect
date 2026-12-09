@@ -66,9 +66,10 @@ def proxy_checkup
   cli_json('checkup').dig('result', 'items').to_h { |item| [item.fetch('id'), item] }
 end
 
-def with_proxy_fixture_peers(scratch)
+def with_proxy_fixture_peers(scratch, socks_port: 0)
   log = File.join(scratch, 'fixture.log')
-  child = Process.spawn(RUBY, File.join(__dir__, 'fixtures.rb'), scratch, out: log, err: log)
+  child = Process.spawn({ 'ALWAYSCONNECT_VM_SOCKS_PORT' => socks_port.to_s },
+                        RUBY, File.join(__dir__, 'fixtures.rb'), scratch, out: log, err: log)
   ready = File.join(scratch, 'fixture.json')
   wait_until(8, 'The SOCKS5 and DNS peers did not start') do
     failure = Process.waitpid(child, Process::WNOHANG)

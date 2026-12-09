@@ -40,6 +40,7 @@ RUBY_CASE_GROUPS = {
     "cases_lifecycle.rb": ("fallback", "lifecycle", "reboot"),
     "cases_protection.rb": ("protection", "network-faults"),
     "cases_recovery.rb": ("lifecycle", "reroute"),
+    "cases_release_recovery.rb": ("cli-run", "lifecycle", "reboot"),
     "cases_service.rb": ("service-security",),
 }
 CATALOGUE = "spec/vm-tests/cases.toml"

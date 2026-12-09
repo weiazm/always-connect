@@ -205,13 +205,13 @@ def _fallback_events(guest, since):
     return [row["eventMessage"].removeprefix("AlwaysConnect-network-fallback: ") for row in json.loads(logs)]
 
 
-def _expect_fallback_events(guest, since, expected):
+def _expect_fallback_events(guest, since, expected, *, seconds=12):
     def read():
         events = _fallback_events(guest, since)
         _require(events == list(expected)[:len(events)], f"The independent fallback logged unexpected actions: {events}")
         return {"fallback_events": events} if events == list(expected) else None
 
-    return _host().await_condition(12, "The independent fallback did not log the expected outcome", read)
+    return _host().await_condition(seconds, "The independent fallback did not log the expected outcome", read)
 
 
 def _https(guest):

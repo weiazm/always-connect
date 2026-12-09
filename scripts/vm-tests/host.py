@@ -37,6 +37,8 @@ from console import Console, endpoint
 import lifecycle_cases
 import protection_cases
 import cli_extra_cases
+import service_cases
+import release_recovery_cases
 import sharing_cases
 
 
@@ -56,7 +58,7 @@ DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
+HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
@@ -432,6 +434,7 @@ def stage_inputs(reuse_app=False, *, output=None):
     scripts = inputs / "scripts"
     (scripts / "vm-tests").mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
+    shutil.copy2(REPO / "install.sh", inputs / "install.sh")
     for script in sorted((REPO / "scripts/vm-tests").glob("*.rb")):
         shutil.copy2(script, scripts / "vm-tests" / script.name)
     fixture = "mock_cstp_gateway.py"
@@ -480,6 +483,7 @@ def stage_inputs(reuse_app=False, *, output=None):
             "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",
             "-out", inputs / "fixture-cert.pem", capture_output=True)
     (inputs / "app-version").write_text(version + "\n")
+    (inputs / "app-signer").write_text(pin + "\n")
     (inputs / "source-sha").write_text(sha + "\n")
     final_status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
                            cwd=REPO, capture_output=True).stdout
@@ -488,9 +492,10 @@ def stage_inputs(reuse_app=False, *, output=None):
     (WORK / "current-candidate").write_text(candidate + "\n")
 
 
-def install(guest):
+def install(guest, *, app_already_open=False):
     guest.keep_awake()
-    guest.call(*guest.runner, "install", guest.inputs, timeout=50)
+    if not app_already_open:
+        guest.call(*guest.runner, "install", guest.inputs, timeout=50)
 
     def state():
         reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
@@ -699,7 +704,7 @@ def probe_guest_https(guest, name, *, use_system_dns=False):
 
 
 @contextmanager
-def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None):
+def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None, loopback=False):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
     hosts = [GUEST_PROBE_HOST]
     if product_probe:
@@ -710,7 +715,7 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None)
             raise RuntimeError("The active guest DNS fixture does not cover the nested case")
         yield baseline
         return
-    address = str(ipaddress.IPv4Address(guest.call(
+    address = "127.0.0.1" if loopback else str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
     baseline = {name: probe_guest_https(guest, name) for name in hosts}
     if cstp_gateway is not None:
@@ -1141,27 +1146,28 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
             guest.graphical_call("/usr/bin/security", "delete-generic-password", *item)
 
 
-def wait_for_guest_case(guest, case_id, done, *, ready=None):
+def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
     approved = False
     next_approval = 0.0
+    cstp = case_id in OWN_TUN_CASES or case_id == "ROUTE-01"
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
-                   or case_id in OWN_TUN_CASES or case_id in ("PRX-07", "OBS-06"))
+                   or cstp or case_id in ("PRX-07", "OBS-06"))
 
     def completed():
         nonlocal approved, next_approval
         if done.is_file() or (ready is not None and ready.is_file()):
             return True
-        if case_id in OWN_TUN_CASES and guest.approve_cstp_key():
+        if cstp and guest.approve_cstp_key():
             print("Approved the disposable guest's CSTP signing key", flush=True)
             return False
         if needs_vault and not approved and time.monotonic() >= next_approval:
             approved = guest.approve_fixture_vault()
             next_approval = time.monotonic() + 2
-        if case_id in OWN_TUN_CASES:
+        if cstp:
             guest.approve_local_network_prompt()
         return False
 
-    timeout = 65 if ready is not None else 540
+    timeout = timeout or (65 if ready is not None else 540)
     await_condition(timeout, f"{case_id} did not publish the expected detached case marker", completed)
 
 
@@ -1892,7 +1898,7 @@ def case_diag_11(guest, output):
 
 
 @contextmanager
-def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_boot=None):
+def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_boot=None, install_app=True):
     batch.require_guard_parent()
     if not (WORK / "current-candidate").read_text().strip().startswith(source_sha() + "-"):
         raise RuntimeError("Stage a signed candidate from the current HEAD first")
@@ -1933,7 +1939,9 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         guest.login()
         phase = "signed app and background service"
         try:
-            if prepared is None:
+            if not install_app:
+                info["verified_app_version"] = None
+            elif prepared is None:
                 info["verified_app_version"] = install(guest)
             else:
                 info["verified_app_version"] = candidate_pool.verify_prepared_guest(sys.modules[__name__], guest, prepared)
@@ -1985,14 +1993,15 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
             (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
 
 
-def clone_test(test, *, candidate=None, fresh_base=False, record_boot=None):
-    """Run the callback in a disposable clone with the staged App ready."""
+def clone_test(test, *, candidate=None, fresh_base=False, record_boot=None, install_app=True):
+    """Run the callback in a disposable clone, normally with the staged App ready."""
     prepared = None
-    if candidate is not None and not fresh_base:
+    if candidate is not None and not fresh_base and install_app:
         prepared = candidate_pool.candidate_for_clone(sys.modules[__name__], candidate)
     source = BASE if prepared is None else candidate
     name = f"alwaysconnect-test-{uuid.uuid4().hex[:10]}"
-    with _clone_lifecycle(source, name, prepared=prepared, record_boot=record_boot) as (guest, output, _):
+    with _clone_lifecycle(source, name, prepared=prepared, record_boot=record_boot,
+                          install_app=install_app) as (guest, output, _):
         test(guest, output)
     return output
 
@@ -2151,7 +2160,7 @@ def run_case(guest, output, case_id, dns_control=None):
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
-                      (protection_cases, lifecycle_cases, cli_extra_cases, sharing_cases)
+                      (protection_cases, lifecycle_cases, cli_extra_cases, service_cases, release_recovery_cases, sharing_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
@@ -2168,14 +2177,24 @@ def run_case(guest, output, case_id, dns_control=None):
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
-            stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03", "FB-06")
+            stop_clone = unsettled or case_id in service_cases.ISOLATED or case_id in ("FB-01", "FB-02", "FB-03", "FB-06")
             evidence = evidence_paths("result.json", "panel-observation.json", "fallback-observation.json",
                                       "uninstall-observation.json", "snapshot-permissions.json",
-                                      "fallback-permissions.json", "disconnect-trace.json")
+                                      "fallback-permissions.json", "disconnect-trace.json",
+                                      "service-observation.json", "route-observation.json", "run-observation.json",
+                                      "link-restored-approved", "run-returned-approved")
             if isinstance(error, lifecycle_cases.GuestCaseFailure):
                 return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
+        except subprocess.SubprocessError as error:
+            if case_id not in service_cases.ISOLATED:
+                raise
+            detail = (f"Guest command exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
+                      else "Guest command did not finish in its time limit")
+            return {"status": "blocked", "notes": detail, "stop_clone": True,
+                    "evidence": evidence_paths("result.json", "service-observation.json",
+                                               "route-observation.json", "run-observation.json")}
         if not isinstance(observed, dict) or not observed:
             raise RuntimeError(f"{case_id} did not return observed evidence")
         path = case_dir / "host-observed.json"
@@ -2296,7 +2315,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
-    isolated = ISOLATED_CASES | OWN_TUN_CASES | {
+    isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | {
         row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
         and row["isolation"] == "fresh-clone"
     }
@@ -2307,14 +2326,20 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                           capture_output=True, timeout=8).stdout.strip()
         with ExitStack() as cleanup:
             dns_control = None
-            if any(case_id in fault_case_ids for case_id in selected):
+            declared_fixtures = not service_cases.ISOLATED.isdisjoint(selected)
+            if declared_fixtures:
+                dns_control = cleanup.enter_context(regression_guest.prepare_fixtures(
+                    sys.modules[__name__], guest, [row for row in rows if row["id"] in selected]))
+            if not declared_fixtures and any(case_id in fault_case_ids for case_id in selected):
                 provision_fault_worker(guest)
-            if group == "dns":
+            if not declared_fixtures and group == "dns":
                 dns_control = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
                                          capture_output=True, timeout=8).stdout.strip()
                 if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_control):
                     raise RuntimeError("Expected a dedicated guest DNS fixture directory")
-            if selected == ["PRX-19"]:
+            if declared_fixtures:
+                pass
+            elif selected == ["PRX-19"]:
                 cleanup.enter_context(test_dns(guest))
                 trust_fixture_certificate(guest)
             elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
@@ -2350,7 +2375,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                       else evidence["status"])
                     if checkpoint is not None and (item["status"] != "fail" or len(item["attempts"]) > 1):
                         checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
-                if evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
+                if case_id in service_cases.ISOLATED or evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
                     if group != "smoke":
                         deferred.extend(selected[index + 1:])
                     break
@@ -2364,7 +2389,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         selected, queued = pending[:boundary], pending[boundary:]
         try:
             clone_test(lambda guest, output: on_clone(guest, output, selected), candidate=candidate,
-                       fresh_base=fresh_base, record_boot=record_boot)
+                       fresh_base=fresh_base, record_boot=record_boot,
+                       install_app=selected != ["UPD-03"])
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             for case_id in selected:
