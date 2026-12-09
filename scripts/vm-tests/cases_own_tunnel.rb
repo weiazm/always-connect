@@ -204,7 +204,22 @@ def own_tun_drop(directory, options, scratch, tunnel)
     !own_tun_events(directory, 'tunnel-dropped').empty?
   end
   File.unlink(File.join(directory, 'drop-tunnel'))
-  cli('wait', '--until', 'holding', '--timeout', '50')
+  begin
+    cli('wait', '--until', 'holding', '--timeout', '50')
+  rescue GuestCommandFailed => error
+    status = cli_json('status')
+    rules_confirmed = proxy_checkup.dig('protection.rules', 'passed') == true
+    probe_exit = nil
+    packets = own_tun_capture(directory, 'holding') do
+      probe_exit = protection_https(options.fetch('public_probe'), seconds: 3)
+    end
+    raise VMFaults::Error.new('fail', safe_error(error.message),
+                              { reconnect_blocking: { state: status.dig('connection', 'state'),
+                                                       reported_holding: status.dig('drop_protection', 'holding'),
+                                                       rules_confirmed: rules_confirmed,
+                                                       https_blocked: protection_curl_is_blocked(probe_exit),
+                                                       physical_probe_packets: packets } })
+  end
   check(cli_json('status').dig('drop_protection', 'holding') == true, 'Expected a protection hold')
   check(proxy_checkup.dig('protection.rules', 'passed') == true, 'The loaded pf rule chain did not pass checkup')
   packets = own_tun_capture(directory, 'holding') do
