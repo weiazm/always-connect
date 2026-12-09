@@ -28,7 +28,7 @@ FEATURES = "docs/features.toml"
 ACTIONS = "docs/cli-actions.txt"
 CHECKLIST = "docs/mac-proof-checklist.md"
 RUNNER = "scripts/vm-tests"
-CASE_ID = re.compile(r"[A-Z]+-[0-9]{2}")
+CASE_ID = re.compile(r"(?:[A-Z]+-)+[0-9]{2}")
 VM_METHODS = {"vm", "vm-approx"}
 ISOLATIONS = ("shared", "relaunch", "fresh-clone", "fresh-base")
 FRESH_BASE = {"SVC-01", "SVC-02", "SVC-04", "SVC-07", "UNI-01", "UNI-02", "UNI-03", "UPD-03", "SEC-02", "SEC-03"}
@@ -294,7 +294,7 @@ class Registry:
     def check_case(self, case, seen, types, methods, groups, harness):
         ident = case.get("id")
         if not isinstance(ident, str) or not CASE_ID.fullmatch(ident):
-            self.error(case, "id must look like ABC-01")
+            self.error(case, "id must look like ABC-01 or ABC-DEF-01")
         elif ident in seen:
             self.error(case, "duplicate id")
         else:

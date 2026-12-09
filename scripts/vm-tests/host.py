@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import lru_cache
 from datetime import datetime, timezone
@@ -13,12 +14,15 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import shlex
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 import uuid
 
@@ -52,7 +56,11 @@ DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08")
-GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07")
+OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
+CSTP_GATEWAY_NAME = "vm-cstp.example"
+CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
+CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
+GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
@@ -188,9 +196,9 @@ class Guest:
             raise RuntimeError("Expected the dedicated graphical test account")
         return uid
 
-    def graphical_call(self, *args):
+    def graphical_call(self, *args, timeout=12):
         return self.root("/bin/launchctl", "asuser", self.graphical_uid(),
-                         "/usr/bin/sudo", "-u", "vmtest", "-H", *args)
+                         "/usr/bin/sudo", "-u", "vmtest", "-H", *args, timeout=timeout)
 
     def login(self):
         submitted = False
@@ -266,7 +274,8 @@ class Guest:
         return self.approve_password_prompt(lambda text: "alwaysconnect" in text and (
             "enter your password to allow this" in text or "后台服务" in text or "恢复到直连" in text))
 
-    def approve_password_prompt(self, matches, *, submit=True):
+    def approve_password_prompt(self, matches, *, submit=True, input_password=None,
+                                confirm_labels=("ok", "好", "update settings"), require_button=False):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
@@ -279,18 +288,27 @@ class Guest:
                 return False
             if not submit:
                 return True
+            confirm = next((row for row in rows
+                            if row["text"].strip().casefold() in confirm_labels
+                            and 0.40 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
+            if require_button and confirm is None:
+                return False
             screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
             time.sleep(0.15)
-            screen.macro(password())
-            confirm = next((row for row in rows
-                            if row["text"].strip().casefold() in {"ok", "好", "update settings"}
-                            and 0.40 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
+            screen.macro(password() if input_password is None else input_password)
             if confirm is not None:
                 screen.click(round(confirm["x"] * screen.width), round(confirm["y"] * screen.height))
             else:
                 screen.macro("<enter>")
             time.sleep(0.4)
             return True
+
+    def approve_cstp_key(self):
+        return self.approve_password_prompt(
+            lambda text: ("alwaysconnect wants to sign using key" in text
+                          and (CSTP_CLIENT_LABEL.casefold() in text or re.search(r'["“]client["”]', text))
+                          and re.search(r"\bcstp-[a-f0-9]{10}\b", text)),
+            input_password=CSTP_KEYCHAIN_PASSWORD, confirm_labels=("always allow", "始终允许"), require_button=True)
 
     def approve_fixture_vault(self):
         connection, secret = self.console()
@@ -370,6 +388,31 @@ def verify_staged_app(app):
     return pin, metadata["CFBundleShortVersionString"]
 
 
+def stage_guest_python(inputs):
+    """Copy an already installed standalone runtime for guests without CLT."""
+    uv = shutil.which("uv")
+    if not uv:
+        return
+    found = subprocess.run((uv, "python", "find", "--offline", "--managed-python", "3.12"),
+                           cwd=REPO, text=True, capture_output=True, timeout=12)
+    if found.returncode != 0:
+        return
+    source = Path(found.stdout.strip()).resolve().parent.parent
+    target = inputs.resolve() / "guest-python"
+    # Preserve the runtime's relative symlinks. Omit user-installed packages
+    # and build files: the fixture imports only standard-library modules.
+    target.mkdir()
+    shutil.copytree(source / "bin", target / "bin", symlinks=True)
+    shutil.copytree(source / "lib", target / "lib", symlinks=True,
+                    ignore=shutil.ignore_patterns("site-packages", "__pycache__"))
+    for path in target.rglob("*"):
+        if path.is_symlink() and (Path(os.readlink(path)).is_absolute() or not path.resolve().is_relative_to(target)):
+            raise RuntimeError("The standalone guest Python has a non-relocatable symlink")
+    command(target / "bin/python3.12", "-I", "-B", "-c",
+            "import pathlib, ssl, sys; assert pathlib.Path(sys.prefix) == pathlib.Path(sys.argv[1])",
+            target, capture_output=True, timeout=10)
+
+
 def stage_inputs(reuse_app=False):
     sha = source_sha()
     paths = (*APP_BUILD_PATHS, "spec/vm-tests", "docs/cli-actions.txt")
@@ -390,6 +433,9 @@ def stage_inputs(reuse_app=False):
     shutil.copy2(REPO / "scripts/alwaysconnect", scripts / "alwaysconnect")
     for script in sorted((REPO / "scripts/vm-tests").glob("*.rb")):
         shutil.copy2(script, scripts / "vm-tests" / script.name)
+    fixture = "mock_cstp_gateway.py"
+    shutil.copy2(REPO / "scripts/vm-tests" / fixture, scripts / "vm-tests" / fixture)
+    stage_guest_python(inputs)
     (inputs / "docs").mkdir()
     shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
     archive = inputs / "AlwaysConnect.zip"
@@ -652,7 +698,7 @@ def probe_guest_https(guest, name, *, use_system_dns=False):
 
 
 @contextmanager
-def test_dns(guest, *, product_probe=False, control_dir=None):
+def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
     hosts = [GUEST_PROBE_HOST]
     if product_probe:
@@ -666,6 +712,8 @@ def test_dns(guest, *, product_probe=False, control_dir=None):
     address = str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
     baseline = {name: probe_guest_https(guest, name) for name in hosts}
+    if cstp_gateway is not None:
+        baseline[CSTP_GATEWAY_NAME] = str(ipaddress.IPv4Address(cstp_gateway))
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
     service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
     if service is None:
@@ -701,10 +749,10 @@ def smoke(guest, output):
         smoke_with_dns(guest, output)
 
 
-def trust_fixture_certificate(guest):
+def trust_fixture_certificate(guest, certificate=None):
     # This is called only after cloning. Deleting the clone discards the
     # test keychain and any authorization state together with the guest.
-    certificate = f"{guest.inputs}/fixture-cert.pem"
+    certificate = certificate or f"{guest.inputs}/fixture-cert.pem"
     keychain = "/Library/Keychains/System.keychain"
     fingerprint = guest.call("/usr/bin/openssl", "x509", "-noout", "-fingerprint", "-sha256",
                              "-in", certificate, capture_output=True, timeout=8).stdout.strip()
@@ -740,6 +788,301 @@ def trust_fixture_certificate(guest):
                     task.terminate()
 
     set_trust("add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", keychain, certificate)
+
+
+def stage_cstp_identities(directory, address):
+    def openssl(*args):
+        command("/usr/bin/openssl", *args, cwd=directory, capture_output=True, timeout=15)
+
+    options = directory / "cert.cnf"
+    options.write_text(
+        "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ca\n"
+        "[dn]\nCN=AlwaysConnect CSTP fixture CA\n[ca]\n"
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+    )
+    openssl("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+            "-config", options, "-keyout", "ca.key", "-out", "ca.pem")
+    options.write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "authorityKeyIdentifier=keyid:always\n"
+        f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{CSTP_GATEWAY_NAME},IP:{address}\n"
+    )
+    openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=CSTP fixture server",
+            "-keyout", "server.key", "-out", "server.csr")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-set_serial", "2", "-days", "1", "-extfile", options, "-out", "server.pem")
+    options.write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+                       "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n")
+    openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "client.key")
+    openssl("req", "-new", "-key", "client.key", "-subj", "/CN=CSTP fixture client", "-out", "client.csr")
+    openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-set_serial", "1", "-days", "1", "-extfile", options, "-out", "client.pem")
+    openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
+            "-name", CSTP_CLIENT_LABEL, "-out", "client.p12", "-passout", f"pass:{CSTP_KEYCHAIN_PASSWORD}")
+    for name in ("ca.key", "client.key", "client.csr", "server.csr", "cert.cnf"):
+        (directory / name).unlink()
+
+
+def cstp_host_address(guest, router):
+    interfaces = command("/sbin/ifconfig", "-a", capture_output=True, timeout=8).stdout
+    for device in re.split(r"(?=^\S+: flags=)", interfaces, flags=re.M):
+        if not re.match(r"en[0-9]+:", device) or "status: active" not in device:
+            continue
+        for value in re.findall(r"^\s*inet\s+(\S+)", device, re.M):
+            address = ipaddress.IPv4Address(value)
+            if not address.is_private or address.is_loopback or address.is_link_local or value == router:
+                continue
+            route = guest.call("/sbin/route", "-n", "get", "-inet", value,
+                               capture_output=True, timeout=8).stdout
+            if re.search(r"^\s*interface:\s+en0\s*$", route, re.M) and re.search(
+                    rf"^\s*gateway:\s+{re.escape(router)}\s*$", route, re.M):
+                return value
+    raise GuestNetworkUnavailable("No distinct host IPv4 endpoint is routed through the guest NAT router")
+
+
+@contextmanager
+def cstp_nat_relay(guest, address):
+    # Only the designated guest can reach this relay. SSH remains bound to
+    # host loopback; the TLS handshake itself stays between App and fixture.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        forward_port = reserve.getsockname()[1]
+
+    class Relay(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+
+        def verify_request(self, request, client_address):
+            return client_address[0] == guest.address
+
+    class RelayConnection(socketserver.BaseRequestHandler):
+        def handle(self):
+            with suppress(OSError), socket.create_connection(("127.0.0.1", forward_port), timeout=5) as upstream:
+                self.request.settimeout(5)
+                peers = {self.request: upstream, upstream: self.request}
+                while True:
+                    readable, _, _ = select.select(list(peers), [], [])
+                    for peer in readable:
+                        data = peer.recv(16384)
+                        if not data:
+                            return
+                        peers[peer].sendall(data)
+
+    with Relay((address, 0), RelayConnection) as relay:
+        port = relay.server_address[1]
+        with cstp_ssh_forward(guest, port, forward_port) as remote:
+            thread = Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield port, remote
+            finally:
+                relay.shutdown()
+                thread.join()
+
+
+@contextmanager
+def cstp_ssh_forward(guest, port, forward_port):
+    # CertificateRelay uses the advertised port on the guest loopback.
+    # Have the mock gateway listen on a different guest loopback port.
+    remote = guest.call(
+        "/usr/bin/ruby", "-rsocket", "-e",
+        "loop do; port = TCPServer.open('127.0.0.1', 0) { |s| s.local_address.ip_port }; "
+        "next if port.to_s == ARGV.fetch(0); puts port; break; end",
+        str(port), capture_output=True, timeout=8).stdout.strip()
+    if not remote.isdecimal() or not 1024 < int(remote) < 65536 or int(remote) == port:
+        raise RuntimeError("Expected a separate guest loopback port for the CSTP gateway")
+    ssh = guest.ssh_args()
+    args = (ssh[0], "-S", "none", "-o", "ControlMaster=no", *ssh[1:-2],
+            "-o", "ExitOnForwardFailure=yes", "-N",
+            "-L", f"127.0.0.1:{forward_port}:127.0.0.1:{remote}", ssh[-2])
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as forward:
+        def ready():
+            if forward.poll() is not None:
+                raise RuntimeError("The guest-only CSTP TCP relay did not start")
+            try:
+                with socket.create_connection(("127.0.0.1", forward_port), timeout=0.2):
+                    return True
+            except OSError:
+                return False
+
+        try:
+            await_condition(8, "The guest-only CSTP TCP relay did not listen", ready)
+            yield int(remote)
+        finally:
+            if forward.poll() is None:
+                forward.terminate()
+            try:
+                forward.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forward.kill()
+                forward.wait(timeout=5)
+
+
+# This root command invokes the system tcpdump, writes as the test user,
+# and exports only counts from the two bounded probe windows.
+CSTP_PACKET_OBSERVER = r"""
+require 'etc'
+require 'json'
+require 'open3'
+require 'ipaddr'
+directory, address = ARGV
+account = Etc.getpwnam('vmtest')
+abort unless Process.euid.zero? && IPAddr.new(address).ipv4?
+abort unless directory == '/Volumes/My Shared Files/output/OWN-TUN-02/cstp'
+
+def wait_for(directory, path, seconds)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+  until File.file?(File.join(directory, path))
+    abort 'Packet observer stopped' if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline ||
+      File.file?(File.join(directory, 'observer-stop'))
+    sleep 0.05
+  end
+end
+
+def report(directory, account, name, data)
+  writer = fork do
+    Process::GID.change_privilege(account.gid)
+    Process::UID.change_privilege(account.uid)
+    path = File.join(directory, name)
+    File.open(path + '.partial', File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0600) do |file|
+      file.write(JSON.generate(data))
+    end
+    File.rename(path + '.partial', path)
+    exit! 0
+  end
+  abort 'Packet observer could not write its result' unless Process.wait2(writer).last.success?
+end
+
+%w[direct holding].each do |phase|
+  wait_for(directory, "#{phase}.request", 180)
+  Open3.popen3({'LC_ALL' => 'C'}, '/usr/sbin/tcpdump', '--immediate-mode', '-nn',
+               '-s', '96', '-i', 'en0', '-w', File::NULL, "ip and dst host #{address} and tcp dst port 443") do |input, _, errors, capture|
+    input.close
+    begin
+      line = IO.select([errors], nil, nil, 6) && errors.gets
+      abort "Packet capture did not listen on en0 (#{line.to_s.scrub.strip})" unless
+        line.to_s.start_with?('tcpdump: listening on en0,')
+      report(directory, account, "#{phase}.ready", {})
+      wait_for(directory, "#{phase}.stop", 20)
+    ensure
+      Process.kill('INT', capture.pid) if capture.alive?
+      unless capture.join(4)
+        Process.kill('KILL', capture.pid)
+        capture.join
+      end
+    end
+    stats = errors.read
+    packets = stats[/^([0-9]+) packets? captured$/, 1]
+    drops = stats.scan(/^([0-9]+) packets? dropped by /).flatten
+    abort 'Packet capture did not return complete statistics' unless capture.value.success? && packets && !drops.empty?
+    report(directory, account, "#{phase}.json", { packets: packets.to_i, drops: drops.sum(&:to_i) })
+  end
+end
+"""
+
+
+@contextmanager
+def cstp_packet_observer(guest, local, remote, address):
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", CSTP_PACKET_OBSERVER, remote, address,
+                                 timeout=415)
+        try:
+            yield
+        finally:
+            (local / "observer-stop").touch()
+            try:
+                observer.result(timeout=10)
+            except subprocess.CalledProcessError as error:
+                # A cancelled case can stop the observer before either
+                # window begins. Missing receipts also fail the guest case.
+                detail = error.stderr.splitlines()
+                if detail and detail[-1] != "Packet observer stopped":
+                    print(f"CSTP packet observer exit {error.returncode}: {detail[-1][:160]}", flush=True)
+                if (local / "holding.json").is_file():
+                    raise
+
+
+@contextmanager
+def cstp_guest_identity(guest, p12):
+    security = ("/usr/bin/security",)
+    original = shlex.split(guest.graphical_call(*security, "list-keychains", "-d", "user").stdout)
+    password = CSTP_KEYCHAIN_PASSWORD
+    keychain = f"/Users/vmtest/Library/Keychains/cstp-{uuid.uuid4().hex[:10]}.keychain-db"
+    guest.graphical_call(*security, "create-keychain", "-p", password, keychain)
+    with ExitStack() as cleanup:
+        cleanup.callback(guest.graphical_call, *security, "delete-keychain", keychain)
+        cleanup.callback(guest.graphical_call, *security, "list-keychains", "-d", "user", "-s", *original)
+        guest.graphical_call(*security, "unlock-keychain", "-p", password, keychain)
+        guest.graphical_call(*security, "import", p12, "-k", keychain, "-f", "pkcs12",
+                             "-P", password, "-T", batch.APP_EXECUTABLE)
+        # TLS may ask a system signer to use the private key. Set the
+        # partitions on the one-key disposable fixture keychain only.
+        signed = guest.call("/usr/bin/codesign", "-dv", "--verbose=4", batch.APP_EXECUTABLE,
+                            capture_output=True, timeout=8).stderr
+        cdhash = re.search(r"^CDHash=([0-9a-f]{40})$", signed, re.M)
+        if not cdhash:
+            raise RuntimeError("Could not identify the signed guest App's key partition")
+        partitions = f"apple-tool:,apple:,cdhash:{cdhash[1]}"
+        guest.graphical_call(*security, "set-key-partition-list", "-S", partitions,
+                             "-t", "private", "-s", "-k", password, keychain)
+        guest.graphical_call(*security, "list-keychains", "-d", "user", "-s", keychain, *original)
+        yield
+
+
+@contextmanager
+def own_tunnel_fixture(guest, output, case_id):
+    route = guest.call("/sbin/route", "-n", "get", "-inet", "default", capture_output=True, timeout=8).stdout
+    interface = re.search(r"^\s*interface:\s+en0\s*$", route, re.M)
+    gateway = re.search(r"^\s*gateway:\s+(\S+)\s*$", route, re.M)
+    if not interface or not gateway:
+        raise RuntimeError("Expected a guest IPv4 route through the Tart NAT interface")
+    router = ipaddress.IPv4Address(gateway[1])
+    if not router.is_private or router.is_loopback:
+        raise RuntimeError("Expected the private Tart NAT router")
+    address = cstp_host_address(guest, str(router))
+    local = output / "cstp"
+    local.mkdir(mode=0o700)
+    remote = f"{OUTPUT}/{case_id}/cstp"
+    keychain = "login.keychain-db"
+    security = ("/usr/bin/security",)
+    with ExitStack() as cleanup:
+        cleanup.callback(shutil.rmtree, local)
+        if guest.dns_fixture is not None:
+            raise RuntimeError("CSTP needs its own guest DNS fixture")
+        dns_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
+                             capture_output=True, timeout=8).stdout.strip()
+        if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_dir):
+            raise RuntimeError("Expected a dedicated guest DNS fixture directory")
+        cleanup.callback(guest.call, "/usr/bin/find", dns_dir, "-depth", "-delete", timeout=8)
+        baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir, cstp_gateway=address))
+        stage_cstp_identities(local, address)
+        trust_fixture_certificate(guest, f"{remote}/ca.pem")
+        cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
+        account = "vm-cstp-fixture@account"
+        service = "com.alwaysconnect.app"
+        guest.call(guest.cli, "config", "set", "general.auto_connect_on_launch", "off", timeout=12)
+        guest.graphical_call(*security, "add-generic-password", "-a", "vault", "-s", service,
+                             "-G", json.dumps([account]), "-w", json.dumps({account: "synthetic-cstp-fixture"}),
+                             "-A", keychain)
+        cleanup.callback(guest.graphical_call, *security, "delete-generic-password", "-a", "vault",
+                         "-s", service, keychain)
+        defaults = ("/usr/bin/defaults",)
+        suite = "group.com.alwaysconnect.app"
+        guest.graphical_call(*defaults, "write", suite, "username", "-string", "vm-cstp-fixture")
+        cleanup.callback(guest.graphical_call, *defaults, "delete", suite, "username")
+        certificate_der = subprocess.run(
+            ("/usr/bin/openssl", "x509", "-in", local / "client.pem", "-outform", "DER"),
+            capture_output=True, check=True, timeout=10).stdout
+        guest.graphical_call(*guest.runner, "cstp-select-identity",
+                             hashlib.sha256(certificate_der).hexdigest(), timeout=60)
+        port, gateway_port = cleanup.enter_context(cstp_nat_relay(guest, address))
+        batch.write_report(local / "options.json", {"address": address, "hostname": CSTP_GATEWAY_NAME,
+                                                   "port": port, "gateway_port": gateway_port,
+                                                   "physical_dns": dns_dir,
+                                                   "public_probe": baseline[GUEST_PROBE_HOST]})
+        if case_id == "OWN-TUN-02":
+            cleanup.enter_context(cstp_packet_observer(guest, local, remote, baseline[GUEST_PROBE_HOST]))
+        yield
 
 
 def proxy_doh(guest, output):
@@ -801,15 +1144,20 @@ def wait_for_guest_case(guest, case_id, done, *, ready=None):
     approved = False
     next_approval = 0.0
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
-                   or case_id in ("PRX-07", "OBS-06"))
+                   or case_id in OWN_TUN_CASES or case_id in ("PRX-07", "OBS-06"))
 
     def completed():
         nonlocal approved, next_approval
         if done.is_file() or (ready is not None and ready.is_file()):
             return True
+        if case_id in OWN_TUN_CASES and guest.approve_cstp_key():
+            print("Approved the disposable guest's CSTP signing key", flush=True)
+            return False
         if needs_vault and not approved and time.monotonic() >= next_approval:
             approved = guest.approve_fixture_vault()
             next_approval = time.monotonic() + 2
+        if case_id in OWN_TUN_CASES:
+            guest.approve_local_network_prompt()
         return False
 
     timeout = 65 if ready is not None else 540
@@ -1832,7 +2180,9 @@ def run_case(guest, output, case_id, dns_control=None):
         path = case_dir / "host-observed.json"
         batch.write_report(path, observed)
         return {"status": "pass", "observed": observed, "evidence": evidence_paths(path.name)}
-    network_permission = prepare_idle_checkup(guest) if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") else None
+    network_permission = (prepare_idle_checkup(guest)
+                          if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") or case_id in OWN_TUN_CASES
+                          else None)
     if case_id in ("OBS-02", "OBS-06"):
         try:
             lifecycle_cases._seed_hold_account(guest)
@@ -1863,6 +2213,8 @@ def run_case(guest, output, case_id, dns_control=None):
             trust_fixture_certificate(guest)
         if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08", "EGR-22"):
             cleanup.enter_context(direct_origin(guest, case_id))
+        if case_id in OWN_TUN_CASES:
+            cleanup.enter_context(own_tunnel_fixture(guest, case_dir, case_id))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
         if case_id == "PRX-09":
             injection_error = launch_proxy_startup(guest, case_dir, arguments)
@@ -1943,7 +2295,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
-    isolated = ISOLATED_CASES | {
+    isolated = ISOLATED_CASES | OWN_TUN_CASES | {
         row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
         and row["isolation"] == "fresh-clone"
     }
