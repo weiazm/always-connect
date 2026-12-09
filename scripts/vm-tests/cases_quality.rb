@@ -47,6 +47,7 @@ def case_od_02(scratch)
     TCPServer.open('127.0.0.1', 0) do |server|
       cli('config', 'set', 'local.connection_mode', 'own')
       own_set_gateway("127.0.0.1:#{server.addr[1]}")
+      cli('config', 'set', 'general.auto_connect_on_launch', 'on')
       match = quality_on_demand_rule('Fixture search domain', domains: [domain], action: 'connect')
       fallback = quality_on_demand_rule('Fixture other wired network', domains: [], action: 'disconnect')
       fallback[:network] = 'wired'
@@ -60,7 +61,13 @@ def case_od_02(scratch)
       check(own_tun_state.last == 'disconnected', 'The baseline network started a connection')
       VMFaults.with_fault('search-domain', seconds: 30, parameters: [domain]) do |fault|
         check(fault.applied.fetch('injected_value_present'), 'The search domain did not reach the system resolver')
-        peer = own_fixture_accept(server, 19)
+        unless IO.select([server], nil, nil, 19)
+          raise VMFaults::Error.new('fail', 'The injected search domain did not start an automatic connection',
+                                    search_domain_present: true, status: own_tun_state,
+                                    waiting: cli_json('status').fetch('waiting'),
+                                    new_engine_attempts: own_attempts(own_new_log(baseline)).size)
+        end
+        peer = server.accept
         observed[:during] = own_tun_state
         check(observed[:during].first == 'own' && observed[:during].last != 'disconnected',
               'The matching DNS search domain did not start the saved connection')
@@ -172,17 +179,17 @@ ensure
   worker&.join
 end
 
-def quality_stage(id, phase, observed = {}, seconds: 35)
+def quality_stage(id, phase, observed = {}, seconds = 35)
   lifecycle_mark(id, phase, observed)
   lifecycle_wait(id, "#{phase}-observed", seconds)
 end
 
 def case_cli_11(scratch)
   id = 'CLI-11'
-  directory = lifecycle_case_dir(id)
   FileUtils.mkdir(File.join(scratch, 'second-socks'))
   smoke_with_only_proxy(scratch, protect: true) do |_, fixture|
-    rollback = File.join(directory, 'rollback.json')
+    rollback = File.join(scratch, 'rollback.json')
+    share = File.join(scratch, 'configuration.toml')
     cli('split', 'proxy', 'off')
     vm_proxy_settings(scratch) { |settings| settings['proxyRoutes'] = settings.fetch('proxyRoutes').take(1) }
     cli('config', 'export', rollback, '--snapshot')
@@ -191,16 +198,11 @@ def case_cli_11(scratch)
                                         host: '127.0.0.1', port: fixture.fetch('second_proxy'),
                                         sites: ['full:vm-share.example'], enabled: true }
     end
-    cli('config', 'export', File.join(directory, 'configuration.toml'))
+    cli('config', 'export', share)
     cli('config', 'import', rollback, '--snapshot')
     vm_proxy_on
-    quality_stage(id, 'fixture', seconds: 110)
+    quality_stage(id, 'fixture', { rollback: rollback, share: share }, 110)
     { fixture_proxy_count: 1, shared_proxy_count: 2, snapshot_restored_by_console: true }
-  ensure
-    %w[rollback.json configuration.toml].each do |name|
-      file = File.join(directory, name)
-      File.unlink(file) if File.exist?(file)
-    end
   end
 end
 

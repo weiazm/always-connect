@@ -2191,7 +2191,7 @@ def run_case(guest, output, case_id, dns_control=None):
         try:
             observed = host_case(guest, case_dir)
         except RuntimeError as error:
-            if hasattr(quality_ui_cases, method):
+            if hasattr(quality_ui_cases, method) and not (case_dir / "quality-ui.png").is_file():
                 with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     with quality_ui_cases.GuestUI(guest).screen() as screen:
                         (case_dir / "quality-ui.png").write_bytes(screen.screenshot())

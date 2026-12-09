@@ -1,6 +1,6 @@
 """Read the real menu bar and Settings in the signed, disposable guest."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import re
 import subprocess
@@ -21,6 +21,10 @@ def _normalize(text):
 class GuestUI:
     def __init__(self, guest):
         self.guest = guest
+
+    def prepare(self):
+        self.guest.graphical_call(*self.guest.runner, "reopen-ui", timeout=55)
+        _host().prepare_idle_checkup(self.guest)
 
     @contextmanager
     def screen(self):
@@ -105,6 +109,19 @@ def _ui_report(output, evidence):
     _host().batch.write_report(output / "quality-observation.json", evidence)
 
 
+@contextmanager
+def _observe_ui(guest, output, ui):
+    ui.prepare()
+    with _observe_detached_case(guest, output, output.name):
+        try:
+            yield
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                with ui.screen() as screen:
+                    (output / "quality-ui.png").write_bytes(screen.screenshot())
+            raise
+
+
 def _neighboring_caption(rows, title, captions):
     for row in rows:
         if _normalize(row["text"]) != _normalize(title):
@@ -137,9 +154,9 @@ def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, setti
 
 
 def case_cli_11(guest, output):
-    with _observe_detached_case(guest, output, "CLI-11"):
-        _phase(guest, output, "fixture")
-        ui = GuestUI(guest)
+    ui = GuestUI(guest)
+    with _observe_ui(guest, output, ui):
+        fixture = _phase(guest, output, "fixture")
         changes = {}
         ui.settings("分流")
         ui.click("分流代理")
@@ -160,11 +177,10 @@ def case_cli_11(guest, output):
             state=lambda status: status["drop_protection"] == {"on": False, "holding": False})
         ui.settings("分流", reopen=False)
         ui.click("分流代理")
-        root = f"{_host().OUTPUT}/CLI-11"
         _require(_read(guest, "config", "get", "local.split_proxy")["value"] is False, "Proxy was not paused")
         ui.panel()
         started = time.monotonic()
-        _cli(guest, "config", "import", f"{root}/configuration.toml")
+        _cli(guest, "config", "import", fixture["share"])
         ui.click("分流代理")
         ui.expect("The panel and settings did not show the imported proxy",
                   lambda rows: any(_normalize(row["text"]).startswith("VMsharefixture：") for row in rows) and
@@ -174,7 +190,7 @@ def case_cli_11(guest, output):
         changes["import"] = round(time.monotonic() - started, 3)
         ui.keys("<esc>")
         changes["rollback"] = _synchronized_change(
-            guest, ui, action=("config", "import", f"{root}/rollback.json", "--snapshot"),
+            guest, ui, action=("config", "import", fixture["rollback"], "--snapshot"),
             panel_title="分流代理", panel_caption="关", settings_caption="分流代理已在菜单栏面板上关闭",
             state=lambda status: not status["split"]["proxy"] and status["drop_protection"]["on"] and
             status["egress"]["on"] and len(_read(guest, "config", "get", "local.proxy_order")["value"]["ids"]) == 1)
@@ -187,6 +203,7 @@ def case_cli_11(guest, output):
 def case_drop_13(guest, output):
     _seed_hold_account(guest)
     host = _host()
+    ui = GuestUI(guest)
 
     def verify(phase):
         holding = _status(guest)["drop_protection"]["holding"]
@@ -194,14 +211,17 @@ def case_drop_13(guest, output):
         pf_enabled = guest.root("/sbin/pfctl", "-s", "info").stdout.startswith("Status: Enabled")
         blocks = sum(row.startswith("block") for row in rules.splitlines())
         _require(holding and pf_enabled and blocks > 0, f"Protection is not holding in the CLI and kernel {phase}")
-        ui = GuestUI(guest)
+        return {"cli_holding": holding, "blocking_rules": blocks, "pf_enabled": pf_enabled}
+
+    def caption(holding):
         caption = ui.expect("The panel did not report the verified packet filter hold",
                             lambda rows: _panel_caption(rows, holding), read=ui.panel())
-        return {"cli_holding": holding, "blocking_rules": blocks, "pf_enabled": pf_enabled, "panel": caption}
+        return caption
 
-    with _observe_detached_case(guest, output, "DROP-13"):
+    with _observe_ui(guest, output, ui):
         _phase(guest, output, "held")
         evidence = {"before_crash": verify("before the crash")}
+        evidence["before_crash"]["panel"] = caption(True)
         _ui_report(output, evidence)
         previous = _app_pid(guest)
         _require(previous is not None, "The protected App process was absent")
@@ -212,6 +232,8 @@ def case_drop_13(guest, output):
         _phase(guest, output, "resumed")
         evidence["after_crash"] = verify("after the crash")
         _ui_report(output, evidence)
+        evidence["after_crash"]["panel"] = caption(True)
+        _ui_report(output, evidence)
         _ack(output, "resumed")
         return {**_guest_result(output, 25), **evidence}
 
@@ -219,7 +241,7 @@ def case_drop_13(guest, output):
 def case_prx_16(guest, output):
     ui = GuestUI(guest)
     evidence = {}
-    with _observe_detached_case(guest, output, "PRX-16"):
+    with _observe_ui(guest, output, ui):
         for phase in ("healthy", "mixed"):
             status = _phase(guest, output, phase)
             read_panel = ui.panel()
@@ -251,18 +273,32 @@ def case_egr_16(guest, output):
     host = _host()
     ui = GuestUI(guest)
     evidence = {}
-    with _observe_detached_case(guest, output, "EGR-16"):
+    with _observe_ui(guest, output, ui):
         for phase, panel, settings in (
             ("normal", "正常", "一切正常"),
             ("blocked", "拦截", "已拦下"),
         ):
             actual = _phase(guest, output, phase)
             read_panel = ui.panel()
-            ui.text(panel, read=read_panel)
+            if phase == "normal":
+                observed_rows = ui.expect("The panel did not report normal exit protection",
+                                          lambda rows: rows if (
+                                              _panel_state(rows, "出口保护", panel) or
+                                              _neighboring_caption(rows, "出口保护", [panel])) else None,
+                                          read=read_panel)
+            else:
+                ui.text(panel, read=read_panel)
+                observed_rows = read_panel()
+            evidence[phase] = {
+                "cli": actual,
+                "panel_caption": _panel_state(observed_rows, "出口保护", panel),
+                "panel_named_proxy": any("VMSOCKS5" in _normalize(row["text"]) for row in observed_rows),
+            }
+            _ui_report(output, evidence)
             ui.text("VM SOCKS5" if phase == "normal" else "加拿大", read=read_panel)
             ui.settings("出口保护")
             ui.text(settings)
-            evidence[phase] = actual
+            evidence[phase]["settings_confirmed"] = True
             _ack(output, phase)
         _phase(guest, output, "restart")
         previous = _job_pid(guest, HELPER)
@@ -295,9 +331,20 @@ def case_egr_16(guest, output):
 
 def case_egr_17(guest, output):
     ui = GuestUI(guest)
-    with _observe_detached_case(guest, output, "EGR-17"):
+    with _observe_ui(guest, output, ui):
         denied = _phase(guest, output, "country")
-        ui.text("加拿大", read=ui.panel())
+        read_panel = ui.panel()
+        def blocked_caption(rows):
+            text = "".join(_normalize(row["text"]) for row in rows)
+            return text if any(label in text for label in ("重新检查出口", "暂停这个保护", "允许加拿大")) else None
+
+        captions = ui.expect("The panel did not show an exit-protection alert", blocked_caption, read=read_panel)
+        _ui_report(output, {"before": denied,
+                            "panel_recheck": "重新检查出口" in captions,
+                            "panel_pause": "暂停这个保护" in captions,
+                            "panel_allow_country": "允许加拿大" in captions,
+                            "panel_add_exception": "加入例外" in captions})
+        ui.text("加拿大", read=read_panel)
         ui.click("允许加拿大")
         ui.text("以后也允许从加拿大出去")
         ui.click("允许加拿大", bottom=True)
@@ -342,7 +389,7 @@ def _read_speed(rows):
 
 def case_trf_02(guest, output):
     ui = GuestUI(guest)
-    with _observe_detached_case(guest, output, "TRF-02"):
+    with _observe_ui(guest, output, ui):
         _phase(guest, output, "idle-before")
         panel = ui.panel()
         idle = ui.expect("The panel did not report an idle proxy", lambda rows: (
@@ -368,6 +415,7 @@ def case_trf_02(guest, output):
 
 def case_od_03(guest, output):
     ui = GuestUI(guest)
+    ui.prepare()
     ui.settings("连接")
     ui.scroll_to("添加第一条规则")
 

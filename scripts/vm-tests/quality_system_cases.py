@@ -34,6 +34,7 @@ def _seed_account(guest):
 
 def case_od_02(guest, output):
     _seed_account(guest)
+    guest.graphical_call(*guest.runner, "reopen", timeout=55)
     with _observe_detached_case(guest, output, "OD-02"):
         _host().wait_for_guest_case(guest, "OD-02", output / "exit-code", timeout=135)
         return _guest_result(output, 5)
