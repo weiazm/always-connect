@@ -575,6 +575,19 @@ when 'verify'
   puts verify_install
 when 'reopen'
   reopen_app
+when 'cstp-select-identity'
+  fingerprint = ARGV.fetch(0)
+  check(ARGV.size == 1 && fingerprint.match?(/\A[0-9a-f]{64}\z/), 'Expected a fixture certificate fingerprint')
+  Dir.mktmpdir('cstp-settings-') do |directory|
+    path = File.join(directory, 'settings.json')
+    cli('config', 'export', path, '--snapshot')
+    settings = JSON.parse(File.read(path)).fetch('settings')
+    settings['clientCertificate'] = fingerprint
+    reopen_app do
+      command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'appSettings',
+              '-data', JSON.generate(settings).unpack1('H*'))
+    end
+  end
 when 'reopen-ui'
   reopen_app do
     command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-ui')

@@ -92,15 +92,19 @@ def own_tun_preflight(directory, options, observed)
   _, _, trust = Open3.capture3('/usr/bin/security', 'verify-cert', '-q', '-L', '-p', 'ssl',
                                '-n', hostname, '-c', File.join(directory, 'server.pem'))
   status = cli_json('status')
+  router = own_tun_route.first
+  gateway, interface = own_tun_route(address)
   observed[:preflight] = {
     certificate_trusted: trust.success?,
     gateway_dns_matches: system_ipv4(hostname).map(&:to_s) == [address],
-    gateway_interface: own_tun_route(address).last,
+    gateway_interface: interface,
+    gateway_uses_default_router: address != router && gateway == router,
     drop_protection_on: status.dig('drop_protection', 'on'),
     firewall_holding: status.dig('drop_protection', 'holding'),
   }
   unless observed[:preflight].values_at(:certificate_trusted, :gateway_dns_matches, :gateway_interface,
-                                        :drop_protection_on, :firewall_holding) == [true, true, 'en0', false, false]
+                                        :gateway_uses_default_router, :drop_protection_on,
+                                        :firewall_holding) == [true, true, 'en0', true, false, false]
     raise VMFaults::Error.new('blocked', 'Guest SSL trust, DNS, route or drop protection did not match the handshake preflight')
   end
 end

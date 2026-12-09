@@ -14,12 +14,15 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import shlex
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 import uuid
 
@@ -193,9 +196,9 @@ class Guest:
             raise RuntimeError("Expected the dedicated graphical test account")
         return uid
 
-    def graphical_call(self, *args):
+    def graphical_call(self, *args, timeout=12):
         return self.root("/bin/launchctl", "asuser", self.graphical_uid(),
-                         "/usr/bin/sudo", "-u", "vmtest", "-H", *args)
+                         "/usr/bin/sudo", "-u", "vmtest", "-H", *args, timeout=timeout)
 
     def login(self):
         submitted = False
@@ -820,13 +823,64 @@ def stage_cstp_identities(directory, address):
         (directory / name).unlink()
 
 
+def cstp_host_address(guest, router):
+    interfaces = command("/sbin/ifconfig", "-a", capture_output=True, timeout=8).stdout
+    for device in re.split(r"(?=^\S+: flags=)", interfaces, flags=re.M):
+        if not re.match(r"en[0-9]+:", device) or "status: active" not in device:
+            continue
+        for value in re.findall(r"^\s*inet\s+(\S+)", device, re.M):
+            address = ipaddress.IPv4Address(value)
+            if not address.is_private or address.is_loopback or address.is_link_local or value == router:
+                continue
+            route = guest.call("/sbin/route", "-n", "get", "-inet", value,
+                               capture_output=True, timeout=8).stdout
+            if re.search(r"^\s*interface:\s+en0\s*$", route, re.M) and re.search(
+                    rf"^\s*gateway:\s+{re.escape(router)}\s*$", route, re.M):
+                return value
+    raise GuestNetworkUnavailable("No distinct host IPv4 endpoint is routed through the guest NAT router")
+
+
 @contextmanager
-def cstp_nat_relay(guest, router):
-    # The upstream must have a physical route. Reflect a single TCP port on
-    # the Tart NAT interface back to the mock gateway in the same clone.
+def cstp_nat_relay(guest, address):
+    # Only the designated guest can reach this relay. SSH remains bound to
+    # host loopback; the TLS handshake itself stays between App and fixture.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve:
-        reserve.bind((router, 0))
-        port = reserve.getsockname()[1]
+        reserve.bind(("127.0.0.1", 0))
+        forward_port = reserve.getsockname()[1]
+
+    class Relay(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+
+        def verify_request(self, request, client_address):
+            return client_address[0] == guest.address
+
+    class RelayConnection(socketserver.BaseRequestHandler):
+        def handle(self):
+            with suppress(OSError), socket.create_connection(("127.0.0.1", forward_port), timeout=5) as upstream:
+                self.request.settimeout(5)
+                peers = {self.request: upstream, upstream: self.request}
+                while True:
+                    readable, _, _ = select.select(list(peers), [], [])
+                    for peer in readable:
+                        data = peer.recv(16384)
+                        if not data:
+                            return
+                        peers[peer].sendall(data)
+
+    with Relay((address, 0), RelayConnection) as relay:
+        port = relay.server_address[1]
+        with cstp_ssh_forward(guest, port, forward_port) as remote:
+            thread = Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield port, remote
+            finally:
+                relay.shutdown()
+                thread.join()
+
+
+@contextmanager
+def cstp_ssh_forward(guest, port, forward_port):
     # CertificateRelay uses the advertised port on the guest loopback.
     # Have the mock gateway listen on a different guest loopback port.
     remote = guest.call(
@@ -838,21 +892,22 @@ def cstp_nat_relay(guest, router):
         raise RuntimeError("Expected a separate guest loopback port for the CSTP gateway")
     ssh = guest.ssh_args()
     args = (ssh[0], "-S", "none", "-o", "ControlMaster=no", *ssh[1:-2],
-            "-o", "ExitOnForwardFailure=yes", "-N", "-L", f"{router}:{port}:127.0.0.1:{remote}", ssh[-2])
+            "-o", "ExitOnForwardFailure=yes", "-N",
+            "-L", f"127.0.0.1:{forward_port}:127.0.0.1:{remote}", ssh[-2])
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as forward:
         def ready():
             if forward.poll() is not None:
                 raise RuntimeError("The guest-only CSTP TCP relay did not start")
             try:
-                with socket.create_connection((router, port), timeout=0.2):
+                with socket.create_connection(("127.0.0.1", forward_port), timeout=0.2):
                     return True
             except OSError:
                 return False
 
         try:
             await_condition(8, "The guest-only CSTP TCP relay did not listen", ready)
-            yield port, int(remote)
+            yield int(remote)
         finally:
             if forward.poll() is None:
                 forward.terminate()
@@ -981,10 +1036,10 @@ def own_tunnel_fixture(guest, output, case_id):
     gateway = re.search(r"^\s*gateway:\s+(\S+)\s*$", route, re.M)
     if not interface or not gateway:
         raise RuntimeError("Expected a guest IPv4 route through the Tart NAT interface")
-    address = ipaddress.IPv4Address(gateway[1])
-    if not address.is_private or address.is_loopback:
+    router = ipaddress.IPv4Address(gateway[1])
+    if not router.is_private or router.is_loopback:
         raise RuntimeError("Expected the private Tart NAT router")
-    address = str(address)
+    address = cstp_host_address(guest, str(router))
     local = output / "cstp"
     local.mkdir(mode=0o700)
     remote = f"{OUTPUT}/{case_id}/cstp"
@@ -1005,6 +1060,7 @@ def own_tunnel_fixture(guest, output, case_id):
         cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
+        guest.call(guest.cli, "config", "set", "general.auto_connect_on_launch", "off", timeout=12)
         guest.graphical_call(*security, "add-generic-password", "-a", "vault", "-s", service,
                              "-G", json.dumps([account]), "-w", json.dumps({account: "synthetic-cstp-fixture"}),
                              "-A", keychain)
@@ -1014,6 +1070,11 @@ def own_tunnel_fixture(guest, output, case_id):
         suite = "group.com.alwaysconnect.app"
         guest.graphical_call(*defaults, "write", suite, "username", "-string", "vm-cstp-fixture")
         cleanup.callback(guest.graphical_call, *defaults, "delete", suite, "username")
+        certificate_der = subprocess.run(
+            ("/usr/bin/openssl", "x509", "-in", local / "client.pem", "-outform", "DER"),
+            capture_output=True, check=True, timeout=10).stdout
+        guest.graphical_call(*guest.runner, "cstp-select-identity",
+                             hashlib.sha256(certificate_der).hexdigest(), timeout=60)
         port, gateway_port = cleanup.enter_context(cstp_nat_relay(guest, address))
         batch.write_report(local / "options.json", {"address": address, "hostname": CSTP_GATEWAY_NAME,
                                                    "port": port, "gateway_port": gateway_port,
