@@ -1336,7 +1336,14 @@ end
 
 def vm_fault_run_report(code, stderr, expected, require_receipt)
   check(code == expected, "Guarded run exited #{code.inspect}; expected #{expected}")
-  check(!stderr.match?(/设置回滚失败|未能确认外网恢复|无法撤销系统断网兜底/), 'Guarded run reported incomplete cleanup')
+  cleanup = {
+    settings: stderr.include?('设置回滚失败'),
+    https: stderr.include?('未能确认外网恢复'),
+    fallback: stderr.include?('无法撤销系统断网兜底')
+  }
+  if cleanup.values.any?
+    raise VMFaults::Error.new('fail', 'Guarded run reported incomplete cleanup', cleanup_errors: cleanup)
+  end
   evidence = { exit: code }
   return evidence unless require_receipt
 

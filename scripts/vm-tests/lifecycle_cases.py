@@ -444,7 +444,10 @@ def _open_panel(guest):
             return screen.text(str(host.OCR))
 
     def visible(rows):
-        return any("分流直连和断线保护" in row["text"].replace(" ", "") for row in rows)
+        text = "".join(row["text"].replace(" ", "") for row in rows)
+        # The inactive-connection caption disappears during a protection
+        # hold. The toolbar is present in both states.
+        return "诊断包" in text and "恢复网络" in text
 
     if not visible(read()):
         read(click=True)

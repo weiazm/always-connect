@@ -94,6 +94,7 @@ class Guest:
         self.name = name
         self.console_log = console_log
         self.address = None
+        self.boot_session = None
         self.dns_fixture = None
         self.ssh_control = None
         candidate = (WORK / "current-candidate").read_text().strip()
@@ -103,10 +104,31 @@ class Guest:
         self.runner = ("/usr/bin/ruby", f"{self.inputs}/scripts/vm-tests/guest.rb")
         self.cli = f"{self.inputs}/scripts/alwaysconnect"
 
-    def connect(self):
+    def connect(self, *, same_boot=False):
         self.close_shared_ssh()
+        previous_address = self.address if same_boot else None
+        expected_boot = self.boot_session if same_boot else None
+
+        def confirmed(address):
+            self.address = address
+            try:
+                probe = command(*self.ssh_args("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present", "kern.bootsessionuuid"),
+                                capture_output=True, timeout=8)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                return False
+            fields = probe.stdout.split()
+            if len(fields) != 2 or fields[0] != "1" or not re.fullmatch(r"[a-fA-F0-9-]{36}", fields[1]):
+                raise RuntimeError("The guest identity check rejected this destination")
+            if expected_boot is not None and fields[1] != expected_boot:
+                return False
+            self.boot_session = fields[1]
+            return True
 
         def ready():
+            # DHCP after a fault can make Tart prefer a different interface.
+            # Reuse the authenticated address only for the same verified boot.
+            if previous_address is not None and expected_boot is not None and confirmed(previous_address):
+                return True
             try:
                 result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
                                         env=os.environ | {"TART_HOME": str(WORK / "store")})
@@ -117,15 +139,7 @@ class Guest:
             address = ipaddress.IPv4Address(result.stdout.strip())
             if address.is_loopback or not address.is_private:
                 raise RuntimeError("Expected a private VM NAT address")
-            self.address = str(address)
-            try:
-                probe = command(*self.ssh_args("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"),
-                                capture_output=True, timeout=8)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                return False
-            if probe.stdout.strip() != "1":
-                raise RuntimeError("The guest identity check rejected this destination")
-            return True
+            return confirmed(str(address))
 
         await_condition(150, "The VM did not accept the dedicated SSH key", ready)
         reply = self.call("/bin/sh", "-c", '/bin/cat "$HOME/.alwaysconnect-test-guest"',
@@ -786,7 +800,8 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
 def wait_for_guest_case(guest, case_id, done, *, ready=None):
     approved = False
     next_approval = 0.0
-    needs_vault = case_id in HYSTERIA_VAULT_CASES or case_id in ("PRX-07", "OBS-06")
+    needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
+                   or case_id in ("PRX-07", "OBS-06"))
 
     def completed():
         nonlocal approved, next_approval
@@ -1804,9 +1819,10 @@ def run_case(guest, output, case_id, dns_control=None):
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
-            stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03")
+            stop_clone = unsettled or case_id in ("FB-01", "FB-02", "FB-03", "FB-06")
             evidence = evidence_paths("result.json", "panel-observation.json", "fallback-observation.json",
-                                      "uninstall-observation.json", "snapshot-permissions.json", "fallback-permissions.json")
+                                      "uninstall-observation.json", "snapshot-permissions.json",
+                                      "fallback-permissions.json", "disconnect-trace.json")
             if isinstance(error, lifecycle_cases.GuestCaseFailure):
                 return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
@@ -1928,7 +1944,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
     isolated = ISOLATED_CASES | {
-        row["id"] for row in rows if group in ("utun", "diagnostics") and row["isolation"] == "fresh-clone"
+        row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
+        and row["isolation"] == "fresh-clone"
     }
     deferred = []
 

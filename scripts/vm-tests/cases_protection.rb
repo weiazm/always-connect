@@ -6,7 +6,7 @@ require 'socket'
 require 'timeout'
 
 PROTECTION_TARGET = '192.0.2.29'.freeze
-PROTECTION_DNS = '1.1.1.1'.freeze
+PROTECTION_DNS_SERVERS = %w[1.1.1.1 8.8.8.8 9.9.9.9].freeze
 
 def protection_blocked(message)
   raise VMFaults::Error.new('blocked', message)
@@ -64,15 +64,17 @@ def protection_no_dns(server)
 end
 
 def protection_dns_baseline
-  answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{PROTECTION_DNS}", 'example.org')
-  control = { exit: result.exitstatus, rcode: answer[/status:\s*([A-Z0-9]{1,16})\b/, 1],
-              answer_count: answer[/ANSWER:\s*(\d+)/, 1]&.to_i,
-              no_reply_reported: (answer + error).match?(/no servers could be reached|timed out/i) }
-  unless result.success? && answer.include?('status: NOERROR') && answer.match?(/ANSWER:\s*[1-9]\d*/)
-    raise VMFaults::Error.new('blocked', 'The public DNS control did not confirm a positive answer before the hold',
-                              dns_control: control)
+  trials = []
+  PROTECTION_DNS_SERVERS.each do |server|
+    answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{server}", 'example.org')
+    control = { server: server, exit: result.exitstatus, rcode: answer[/status:\s*([A-Z0-9]{1,16})\b/, 1],
+                answer_count: answer[/ANSWER:\s*(\d+)/, 1]&.to_i,
+                no_reply_reported: (answer + error).match?(/no servers could be reached|timed out/i) }
+    return control if result.success? && control[:rcode] == 'NOERROR' && control[:answer_count].to_i.positive?
+
+    trials << control
   end
-  control
+  raise VMFaults::Error.new('blocked', 'No public UDP DNS control responded before the hold', dns_controls: trials)
 end
 
 def protection_app_pid
@@ -83,14 +85,67 @@ def protection_app_pid
   Integer(pids.strip, 10)
 end
 
-def protection_cleanup(address)
+def protection_disconnect_trace(id, requested, status)
+  filters = {
+    'helper' => [
+      /\Astate=\d+ spawning openconnect \(attempt \d+/,
+      /\Astate=\d+ (?:连接在隧道建立前中断|无法到达 VPN 网关|VPN 网关拒绝连接|连接 VPN 网关超时)/,
+      /\Astate=\d+/,
+      /\Aterminal=(?:stoppedManual|authFailure|attemptsExhausted|componentMissing|approvalDeclined)/,
+      /\Apath check \((?:重试前|换网|断开|网关探测)\)/
+    ],
+    'relay' => [
+      /\Aapp state: [a-zA-Z]+ -> [a-zA-Z]+/,
+      /\Alogin: (?:relay ready|asking the service to start the engine|the service took the connect|step failed)/
+    ]
+  }
+  lines = filters.each_with_object({}) do |(source, patterns), result|
+    log = cli_json('logs', '--source', source, '--since', '1m').fetch('result').fetch('lines')
+    result[source] = log.map do |line|
+      stamp, message = line.split(' ', 2)
+      next unless stamp&.match?(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z/)
+
+      offset = Time.iso8601(stamp).to_i - requested.to_i
+      event = patterns.lazy.map { |pattern| message&.[](pattern) }.find(&:itself)
+      { seconds_from_disconnect: offset, event: event } if event && offset.between?(-15, 15)
+    end.compact
+  end
+  lifecycle_mark(id, 'disconnect-trace.json', requested_at: requested.utc.iso8601(3),
+                 state_after_timeout: status.fetch(:connection), holding_after_timeout: status.fetch(:holding), logs: lines)
+rescue StandardError => error
+  lifecycle_mark(id, 'disconnect-trace.json', capture_error: error.class.name)
+end
+
+def protection_disconnect(id, seconds)
+  requested = Time.now
+  cli('disconnect')
+  cli('wait', '--until', 'direct', '--timeout', seconds.to_s)
+rescue GuestCommandFailed => error
+  status = lifecycle_status
+  if %w[DROP-11 OWN-01 OWN-03 OFF-01].include?(id) &&
+     !File.file?(File.join(lifecycle_case_dir(id), 'disconnect-trace.json'))
+    protection_disconnect_trace(id, requested, status)
+  end
+  raise "#{safe_error(error.message)} (state=#{status.fetch(:connection)}, holding=#{status.fetch(:holding)})"
+end
+
+def protection_cleanup(id, address)
   unless protection_app_pid
     command('/usr/bin/open', '-g', APP)
     wait_until(22, 'Could not reopen the guest App for guarded rollback') { Open3.capture3(CLI, 'version').last.success? }
   end
-  cli('disconnect')
-  cli('wait', '--until', 'direct', '--timeout', '12')
+  protection_disconnect(id, 12)
   wait_until(8, 'The guest did not recover HTTPS for guarded rollback') { protection_https(address).zero? }
+  if %w[DROP-05 DROP-06].include?(id) && !https_probe('--head', '--max-time', '2').last.success? &&
+     File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply'))
+    # ipconfig restores an address, but it may leave a temporary service
+    # without the original system resolver. Restore the configured NAT service
+    # only after the packet capture and blocked-access assertions are done.
+    protection_request(id, 'restore-dhcp-service', seconds: 28)
+    wait_until(20, 'The guest system DNS and HTTPS did not recover for guarded rollback') do
+      https_probe('--head', '--max-time', '2').last.success?
+    end
+  end
 rescue StandardError => error
   raise GuestCleanupIncomplete, "Guest protection recovery failed: #{safe_error(error.message)}"
 end
@@ -102,6 +157,7 @@ def protection_guard(scratch, id, seconds: 140)
   protection_blocked('Public HTTPS control is unavailable before the hold') unless ip && protection_https(ip, seconds: 6).zero?
   outcome = nil
   receipt = vm_fault_run(scratch, seconds: seconds, offline: 35) do |finish|
+    failure = nil
     begin
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.on_demand_enabled', 'off')
@@ -111,8 +167,17 @@ def protection_guard(scratch, id, seconds: 140)
       cli('server', 'select', 'VPN-A')
       command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
       outcome = yield ip
+    rescue StandardError => error
+      failure = error
+      raise
     ensure
-      protection_cleanup(ip)
+      begin
+        protection_cleanup(id, ip)
+      rescue GuestCleanupIncomplete => error
+        raise unless failure
+
+        raise GuestCleanupIncomplete, "#{error.message}. Case failed with #{safe_error(failure.message)}"
+      end
     end
     finish.call
   end
@@ -149,7 +214,7 @@ def case_drop_01(scratch)
     anchor = protection_block_rules(id, 'held-0')
     https = protection_https(address)
     check(protection_curl_is_blocked(https), 'Public HTTPS did not fail at transport while holding')
-    dns = protection_no_dns(PROTECTION_DNS)
+    dns = protection_no_dns(dns_control.fetch(:server))
     check(lifecycle_status.fetch(:holding) == true, 'The hold ended during the denial probes')
     recovered = protection_release(id, 0, address, 'disconnect')
     { holding: true, anchor_rules: anchor.fetch('rules'), block_rules: anchor.fetch('block_rules'),
