@@ -60,6 +60,26 @@ struct GatewayStatusHarness {
         check(retrying.stateLine == "网络已拦截 · 连接重试 29 轮", "reconnection count identifies transport attempts")
         retrying.detail = "等待网络恢复"
         check(retrying.stateLine == "等待网络恢复", "offline waiting does not imply another retry")
+        let own = HelperClient()
+        for (phase, state, held) in [("protected_login", HelperClient.State.authenticating, true),
+                                     ("reconnecting", .reconnecting, true), ("engine_less_hold", .disconnected, true),
+                                     ("connected", .connected, false), ("disconnected", .disconnected, false)] {
+            own.state = state
+            own.updateNetworkHeld(for: state)
+            switch state {
+            case .connected: break
+            case .disconnected: own.networkHoldReplies.last!(held)
+            default: own.service.holds.last!(held)
+            }
+            check(reportedHolding(own) == held, "\(phase): CLI status matches the service hold")
+        }
+        own.state = .reconnecting
+        own.updateNetworkHeld(for: .reconnecting)
+        let lateHold = own.service.holds.last!
+        own.state = .connected
+        own.updateNetworkHeld(for: .connected)
+        lateHold(true)
+        check(!reportedHolding(own), "late reconnect reply cannot set holding after connection")
         let login = HelperClient()
         for (state, detail, expected) in [(HelperClient.State.authenticating, "approval answered", "网关已回应，等待连接结果"),
                                           (.awaitingApproval, "tunnel negotiation accepted", "隧道协商完成，正在配置 Cisco 网络")] {
@@ -82,6 +102,7 @@ struct GatewayStatusHarness {
                 check(c.certificateProtectionText.contains("尚未确认"), "before protection reply")
                 c.service.rejections.last!.1(true)
                 check(c.certificateProtectionText.contains("网络已拦截"), "after verified hold")
+                check(reportedHolding(c), "certificate rejection hold reaches CLI status")
                 for raw in 0...5 {
                     c.state = HelperClient.State(rawValue: raw)!
                     c.confirmRelayRecovery()

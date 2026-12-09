@@ -206,7 +206,7 @@ def _stop(host):
     return 0
 
 
-def _start(host, args, data, selected, tier):
+def _start(host, args, data, selected, tier, *, min_free_gib=None, output=None):
     if host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True, timeout=8).stdout.strip():
         raise ValueError("Commit the candidate before starting an unattended regression")
     mode = "all" if args.regression_command == "run" else args.regression_command
@@ -219,7 +219,10 @@ def _start(host, args, data, selected, tier):
             raise ValueError("Resume requires the saved source SHA and signed candidate")
     elif not candidate.startswith(f"{sha}-"):
         with batch.lock(host.WORK / "automation.slot-1.lock"), batch.lock(host.WORK / "automation.slot-2.lock"):
-            host.stage_inputs(reuse_app=True)
+            if output is None:
+                host.stage_inputs(reuse_app=True)
+            else:
+                host.stage_inputs(reuse_app=True, output=output)
         candidate = marker.read_text().strip()
     settings = None if mode == "resume" else {
         "tier": tier,
@@ -239,7 +242,18 @@ def _start(host, args, data, selected, tier):
     if not state["case_ids"]:
         print("No matching runnable guest cases")
         return 0
-    return batch.launch(host, None, args.slots, regression_state=state)
+    extra = {} if min_free_gib is None else {"min_free_gib": min_free_gib}
+    return batch.launch(host, None, args.slots, regression_state=state, **extra)
+
+
+def run_supervised(host, args, data, selected, tier, **kwargs):
+    """Run a regression while the caller owns the shared automation lock."""
+    marker = host.WORK / ".regression-supervisor.json"
+    batch.write_report(marker, {"pid": os.getpid(), "started": _identity(os.getpid())})
+    try:
+        return _start(host, args, data, selected, tier, **kwargs)
+    finally:
+        marker.unlink(missing_ok=True)
 
 
 def dispatch(host, args):
@@ -290,11 +304,4 @@ def dispatch(host, args):
                 details["artifact_cleanup"] = regression_retention.prune(host.WORK)._asdict()
             print(json.dumps(details, ensure_ascii=False, indent=2))
             return int(bool(details["test_clones"] or details["candidate_images"]))
-        # Claim the supervisor before preparation so status/stop still work
-        # while a signed archive is being built.
-        marker = host.WORK / ".regression-supervisor.json"
-        batch.write_report(marker, {"pid": os.getpid(), "started": _identity(os.getpid())})
-        try:
-            return _start(host, args, data, selected, details["tier"])
-        finally:
-            marker.unlink(missing_ok=True)
+        return run_supervised(host, args, data, selected, details["tier"])

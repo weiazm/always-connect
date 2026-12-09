@@ -1,4 +1,58 @@
 use super::*;
+
+#[test]
+fn malformed_upstream_answer_cannot_publish_a_route_or_poison_the_next_query() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let server = socket.local_addr().unwrap().to_string();
+    let upstream = std::thread::spawn(move || {
+        let mut request = [0; 512];
+        for valid in [false, true] {
+            let (size, peer) = socket.recv_from(&mut request).unwrap();
+            let mut response = answer(&request[..size], [192, 0, 2, 32], false);
+            if !valid { response.pop(); }
+            socket.send_to(&response, peer).unwrap();
+        }
+    });
+    let (observed, routes) = mpsc::channel();
+    let forwarder = Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 53,
+        Duration::from_millis(150), vec!["example.test".into()],
+        Upstreams { tunnel: vec![], local: vec![server], physical_if: None, tunnel_if: None },
+        Some(Box::new(move |_, addresses| { observed.send(addresses.to_vec()).unwrap(); })));
+    let inner = forwarder.inner();
+    let bad = inner.resolve(&query("example.test", TYPE_A, 1));
+    assert!(bad.as_ref().is_none_or(|reply| ipv4_answers(reply).is_empty()));
+    assert!(routes.try_recv().is_err());
+    let good = inner.resolve(&query("example.test", TYPE_A, 2)).unwrap();
+    let expected = [Ipv4Addr::new(192, 0, 2, 32)];
+    assert_eq!(ipv4_answers(&good), expected);
+    assert_eq!(routes.recv_timeout(Duration::from_secs(1)).unwrap(), expected);
+    upstream.join().unwrap();
+}
+
+#[test]
+fn protected_group_dns_tries_backup_after_primary_failure() {
+    use crate::egress_control::{EgressConfig, Group};
+    use crate::rule_dns::{Config, Endpoint};
+
+    let protection = EgressConfig { enabled: true, groups: vec![Group {
+        enabled: true, sites: vec!["full:protected.example.test".into()], expect: vec!["ZZ".into()],
+        dns: Some(Config { primary: "192.0.2.53".into(), backup: Some("192.0.2.54".into()),
+                           doh: false, fallback: None }), ..Group::default()
+    }], ..EgressConfig::default() };
+    let sites = protection.protected_sites();
+    let policy = sites.dns_for_name("protected.example.test").unwrap();
+    let request = query("protected.example.test", TYPE_A, 21);
+    let response = answer(&request, [192, 0, 2, 11], false);
+    let mut attempts = Vec::new();
+    let result = policy.exchange(&request, 1, Duration::from_millis(200), |endpoint, _| {
+        attempts.push(endpoint.clone());
+        if attempts.len() == 1 { Err(QueryError::ConnectionRefused) } else { Ok(response.clone()) }
+    });
+    assert_eq!(result, Some(response));
+    assert_eq!(attempts, [Endpoint::Plain(Ipv4Addr::new(192, 0, 2, 53)), Endpoint::Plain(Ipv4Addr::new(192, 0, 2, 54))]);
+    assert!(policy.check_endpoints(1).2);
+}
 #[test]
 fn rule_change_rejects_late_direct_answer() {
   for change in ["rules", "network", "stop"] {

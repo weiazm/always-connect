@@ -611,6 +611,9 @@ mod tests {
         let receipt = store.arm(UID, 20, 10, || store.capture_host_network(&mut host)).unwrap();
         assert!(receipt.captured);
         let original = fs::read(store.fingerprint_path()).unwrap();
+        assert_eq!(store.disarm(UID + 1, || unreachable!()).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(store.fingerprint_path()).unwrap(), original);
+        assert!(store.path().exists());
         let blocked = || {
             assert!(store.path().exists());
             assert_eq!(fs::read(store.fingerprint_path()).unwrap(), original);

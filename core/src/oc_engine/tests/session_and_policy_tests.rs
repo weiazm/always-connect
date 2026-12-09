@@ -256,6 +256,9 @@ use std::process::Command;
         assert_eq!(redact("Cookie: webvpncontext=xyz webvpn=q"), "Cookie: webvpncontext=*** webvpn=***");
         assert_eq!(redact("> <auth><password>hunter2</password></auth>"), "> <auth><password>***</password></auth>");
         assert_eq!(redact("webvpn="), "webvpn=***");
+        let fixture = "fixture-password-only";
+        let trace = format!("webvpn={fixture}; webvpncontext={fixture} <password>{fixture}</password> <password>{fixture}</password>");
+        assert_eq!(redact(&trace), "webvpn=***; webvpncontext=*** <password>***</password> <password>***</password>");
         assert_eq!(capture_cookie("Cookie: webvpn=ABC123; webvpnc=x").as_deref(), Some("ABC123"));
         assert_eq!(capture_cookie("Set-Cookie: webvpn=<elided>"), None);
         assert_eq!(capture_cookie("Cookie: webvpncontext=zz"), None);
@@ -389,11 +392,21 @@ esac
         drop(c);
         assert_eq!(engine.check_expected().0.tunnel.as_deref(), Some("utun5"));
         assert_eq!(guard.held_record().unwrap().inputs.tunnel_if, "utun5");
+        assert!(guard.expected_rules().unwrap().contains("pass out quick on utun5 all"));
+        assert_eq!(engine.shared.last_report.lock().unwrap().as_ref().map(|(code, _, held)| (*code, *held)), Some((4, false)));
+        let rows = engine.run_network_check_with(|expected| network_check::run_with(expected, |program, args| {
+            if program != "/sbin/pfctl" { return Output::default(); }
+            let output = crate::child_io::output(Command::new(&pfctl).args(args)).unwrap();
+            Output { ok: output.status.success(), text: String::from_utf8(output.stdout).unwrap() }
+        }));
+        let rows: serde_json::Value = serde_json::from_str(&rows).unwrap();
+        assert!(rows.as_array().unwrap().iter().any(|row| row["id"] == "protection.rules" && row["passed"] == true));
         engine.stop(false, false);
         let (sent, done) = mpsc::channel();
         engine.send(Event::Barrier(sent));
         done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!guard.is_holding());
+        assert!(engine.check_expected().0.rules.is_none());
         drop(engine);
         std::fs::remove_dir_all(support).unwrap();
     }

@@ -29,9 +29,12 @@ class ScopeTests(unittest.TestCase):
             "core/src/egress_gate/state.rs": {"egress"},
             "Sources/App/EgressViews.swift": {"egress"},
             "Sources/Helper/EgressProbe.swift": {"egress"},
-            "core/src/pf_verify.rs": {"protection", "fallback", "network-faults"},
+            "core/src/pf_verify.rs": {"protection", "fallback", "network-faults", "own-tunnel"},
+            "core/src/network_guard.rs": {"protection", "fallback", "network-faults", "own-tunnel"},
             "core/src/network_fallback.rs": {"protection", "fallback", "network-faults"},
-            "Sources/Helper/KillSwitch.swift": {"protection", "fallback", "network-faults"},
+            "Sources/Helper/KillSwitch.swift": {"protection", "fallback", "network-faults", "own-tunnel"},
+            "Sources/App/CertificateRelay.swift": {"own-tunnel", "protection", "network-faults"},
+            "scripts/vm-tests/mock_cstp_gateway.py": {"own-tunnel", "protection", "network-faults"},
             "core/src/route_owner.rs": {"reroute", "utun", "protection"},
             "Sources/Helper/DirectRoutes.swift": {"reroute", "utun", "protection"},
             "core/src/control/run.rs": {"cli-run"},
@@ -55,6 +58,10 @@ class ScopeTests(unittest.TestCase):
                 scope = select_for_files(["core/src/lib.rs", path], self.catalogue)
                 self.assertEqual((scope.mode, scope.groups[0]), ("full", "smoke"))
                 self.assertIn("service-security", scope.groups)
+                self.assertIn("own-tunnel", scope.groups)
+                targeted = select_for_files([path], self.catalogue, broaden=False)
+                self.assertEqual((targeted.mode, targeted.groups[0]), ("selected", "smoke"))
+                self.assertIn("own-tunnel", targeted.groups)
 
     def test_guest_script_uses_all_registered_groups(self):
         scope = select_for_files(["scripts/vm-tests/cases_proxy.rb"], self.catalogue)

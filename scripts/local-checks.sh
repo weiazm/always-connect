@@ -48,6 +48,7 @@ check_mock-cstp-gateway() {
     python3 -I "$REPO/scripts/mock-cstp-gateway-test.py" && pass mock-cstp-gateway || fail mock-cstp-gateway
 }
 check_vm-regression() {
+    # Discovery includes test_scheduled.py. The schedule tests stub all guest starts.
     # Discovery includes the change selector and read-only plan tests.
     python3 -B -m unittest discover -s "$REPO/scripts/vm-tests" -p 'test_*.py' &&
         ruby "$REPO/scripts/vm-tests/test_guest_batch_worker.rb" &&

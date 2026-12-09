@@ -153,7 +153,7 @@ def host_snapshot(host):
     }
 
 
-def preflight(host, report, case_id=None):
+def preflight(host, report, case_id=None, *, min_free_gib=None):
     baseline = host_snapshot(host)
     report["host_baseline"] = baseline
     if baseline["matches_bundle"] is not True:
@@ -170,7 +170,7 @@ def preflight(host, report, case_id=None):
         raise RuntimeError("A disposable VM clone or candidate image could not be reclaimed before the batch")
     baseline["removed_clones"] = cleaned["removed"]
     baseline["available_gib"] = cleaned["available_bytes"] // (1 << 30)
-    minimum = MIN_DISK_GIB
+    minimum = MIN_DISK_GIB if min_free_gib is None else min_free_gib
     if case_id == DIAGNOSTIC_CASE:
         image = host.WORK / "store" / "vms" / host.BASE / "disk.img"
         allocated = image.stat().st_blocks * 512
@@ -322,7 +322,7 @@ def regression_timeout(data, case_ids, slots, group_count):
     return min(int(BATCH_TIMEOUT), max(MIN_GUARD_TIMEOUT, (work + slots - 1) // slots + 360 + 120 * group_count))
 
 
-def launch(host, requested, slots, legacy=None, case_id=None, regression_state=None):
+def launch(host, requested, slots, legacy=None, case_id=None, regression_state=None, *, min_free_gib=None):
     data = catalogue(host.REPO)
     unattended = regression_state is not None
     case_ids = set(regression_state["case_ids"]) if unattended else None
@@ -349,8 +349,12 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
     worker_report = report_path.with_suffix(".worker.json")
     result = 1
     try:
-        preflight(host, report, case_id)
-        if report["host_baseline"]["available_gib"] < MIN_DISK_GIB:
+        if min_free_gib is None:
+            preflight(host, report, case_id)
+        else:
+            preflight(host, report, case_id, min_free_gib=min_free_gib)
+        minimum = MIN_DISK_GIB if min_free_gib is None else min_free_gib
+        if report["host_baseline"]["available_gib"] < minimum:
             record(report, "HOST-01", "blocked", evidence=["host_baseline"],
                    notes="Space is sufficient for one idle check; full acceptance needs 60 GiB")
         else:

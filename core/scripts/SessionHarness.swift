@@ -116,6 +116,22 @@ struct SessionHarness {
         return text.components(separatedBy: "=== load").last ?? ""
     }
 
+    static func assertProtection(_ session: HelperSession, _ phase: String, held: Bool, rules: Bool) {
+        if phase != "connected" { // The App clears its hold flag when the tunnel connects.
+            let networkHeld: Bool? = sync { session.getNetworkHeld(withReply: $0) }
+            check(networkHeld == held, "\(phase): service hold reported as \(held)")
+        }
+        if phase == "reconnecting" {
+            let ownHeld: Bool? = sync { session.getOwnProtectionHeld(withReply: $0) }
+            check(ownHeld == true, "reconnecting: the App's own-connection hold query agrees")
+        }
+        let loaded = (try? String(contentsOf: root.appendingPathComponent("current.rules"), encoding: .utf8)) ?? ""
+        check(loaded.contains("block drop out quick all") == rules, "\(phase): loaded protection rules")
+        if phase == "connected" {
+            check(loaded.contains("pass out quick on utun99 all"), "connected: policy permits the tunnel")
+        }
+    }
+
     static func prepareRelay(_ s: HelperSession, gateway: String) -> Bool {
         let pin = "pin-sha256:" + Data(repeating: 7, count: 32).base64EncodedString()
         let pem: String? = sync { reply in s.prepareRelay(gatewayIp: gateway, serverPin: pin, withReply: reply) }
@@ -401,6 +417,7 @@ struct SessionHarness {
                 session.beginProtectedLogin("vpn.example.test", cisco: false, candidate: "") { ok, _, _ in reply(ok) }
             }
             check(accepted == false && firewall.isHolding, "missing trusted peer leaves a held login")
+            assertProtection(session, "protected_login", held: true, rules: true)
             check(lastRules().contains("to 198.51.100.0/24 no state"), "first hold includes the saved direct network")
             let holder = firewall.held?.holder
             let changed: Bool? = sync { session.setDirectDomains(["directnet:203.0.113.0/24", "except:ipcidr:203.0.113.128/25"], withReply: $0) }
@@ -751,6 +768,7 @@ struct SessionHarness {
             writeOwnRecord(connected: true)
             NetworkGuard.shared.adoptAtStart()
             check(NetworkGuard.shared.holder == "own:9", "adopted the old engine's set")
+            assertProtection(session, "engine_less_hold", held: true, rules: true)
             check(lastRules().contains("198.51.100.7"), "adopted set passes the old gateway")
             // The App supplies the currently detected LAN. An old journal
             // alone must not authorise keeping obsolete network exceptions.
@@ -767,12 +785,15 @@ struct SessionHarness {
             check(!pfLog().contains("-a com.apple/300.AlwaysConnect -F rules"), "never released in between")
             check(waitFor(2) { status(session) == SessionDriverClient.State.reconnecting.rawValue },
                   "shown as a drop being recovered, not a fresh login (\(status(session)))")
+            assertProtection(session, "reconnecting", held: true, rules: true)
             check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue }, "tunnel up")
+            assertProtection(session, "connected", held: false, rules: true)
             check(disconnect(session), "disconnect replied")
             _ = waitFor(15) {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
             }
             assertReleased("takeover-adopted", adoptedReferences: 1)
+            assertProtection(session, "disconnected", held: false, rules: false)
         case "takeover-replace":
             // §30.1: a new relay of the same App (reopened, or another
             // gateway address) replaces the engine without opening the

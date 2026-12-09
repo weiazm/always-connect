@@ -1099,10 +1099,15 @@ mod controller_sequences {
         let out = send(&mut s, old_facts.clone(), true, false);
         let p = out.into_iter().find(|a| a["kind"] == "probe").unwrap();
         assert!(send(&mut s, old_facts, true, false).is_empty());
-        send(&mut s, json!({"kind":"manual"}), true, false);
+        s.pending_resume = true;
+        s.pending_auto = true;
+        let stop = send(&mut s, json!({"kind":"user_stop"}), true, false);
+        assert!(has(&stop, "stop_user"));
         let late = json!({"kind":"probe","token":p["token"],"probe_epoch":p["probe_epoch"],"rule_id":p["rule_id"],"facts":p["facts"],"matched":true});
         assert!(send(&mut s, late, true, false).is_empty());
         assert!(s.policy.manual && !s.policy.paused);
+        let settled = send(&mut s, json!({"kind":"disconnect_settled"}), false, false);
+        assert!(!has(&settled, "start") && !has(&settled, "start_auto"));
     }
 }
 
