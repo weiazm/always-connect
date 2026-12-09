@@ -217,6 +217,7 @@ cat > "$WORK/verify-harness.sh" <<'SH'
 #!/bin/bash
 set -u
 WORK=$1; DRY=$2; PROBE_STATUS=$3
+CLEANUP_ONLY=${CLEANUP_ONLY:-0}
 FROM_APP=1; PROCESSES_CONFIRMED=${PROCESSES_CONFIRMED:-1}
 say() { printf '%s\n' "$*"; }
 sleep() { :; }
@@ -292,6 +293,18 @@ if PROCESSES_CONFIRMED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WOR
     echo 'FAIL a working page hid a process stop failure'; exit 1
 fi
 grep -q '没能确认 AlwaysConnect 已停止' "$WORK/verify-output"
+
+: > "$WORK/probe-calls"
+CLEANUP_ONLY=1 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 1 > "$WORK/verify-output"
+grep -q '网络状态已清理' "$WORK/verify-output"
+[ ! -s "$WORK/probe-calls" ]
+for pending in 'PROCESSES_CONFIRMED=0' 'ANCHOR_CONFIRMED=0' 'ROUTE_PENDING=1'; do
+    if env CLEANUP_ONLY=1 ANCHOR_CONFIRMED=1 "$pending" bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+        echo "FAIL cleanup-only accepted $pending"; exit 1
+    fi
+    grep -q '未能确认 AlwaysConnect 网络状态已清理' "$WORK/verify-output"
+done
+[ ! -s "$WORK/probe-calls" ]
 
 # Only the two extracted process blocks run here. Model bootout removing the
 # job before its daemon exits, with both a crash relaunch and a queued launch.

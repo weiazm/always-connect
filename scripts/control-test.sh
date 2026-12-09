@@ -249,6 +249,9 @@ try:
     error = ctl("run", "--", "/usr/bin/touch", str(marker), want=1)["error"]
     assert "更新后台服务" in error["message"] and not marker.exists()
     assert ctl("status")["fixture_run_events"] == ["config.export", "arm"]
+    error = ctl("run", "--require-host-network-restore", "--", "/usr/bin/touch", str(marker), want=7)["error"]
+    assert "宿主机网络指纹" in error["message"] and not marker.exists()
+    assert ctl("status")["fixture_run_events"] == ["config.export", "arm", "config.export", "arm"]
     assert not list(sock.parent.glob("alwaysconnect-run-*"))
 finally:
     stop(server)
@@ -265,7 +268,7 @@ try:
                "sh", str(fixture), str(sock), want=23)
     state = ctl("status")
     assert state["fixture_setting"] == "original"
-    assert state["fixture_run_events"] == ["config.export", "arm", "config.set", "config.import", "recover"]
+    assert state["fixture_run_events"] == ["config.export", "arm", "config.set", "config.import", "cleanup"]
     assert not list(sock.parent.glob("alwaysconnect-run-*"))
 finally:
     stop(server)

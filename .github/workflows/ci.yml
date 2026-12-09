@@ -461,7 +461,7 @@ jobs:
         run: scripts/process-sweep-test.sh
       - name: Background-service client check (same certificate only, DESIGN.md §36.3)
         run: scripts/helper-client-test.sh
-      - name: Signed command-line control channel with simulated App state
+      - name: Signed control channel and guarded recovery with simulated App state
         run: scripts/control-test.sh
       - name: Administrator child authenticates its parent
         run: scripts/admin-parent-test.sh

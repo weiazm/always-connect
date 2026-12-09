@@ -231,11 +231,12 @@ enum ActionDispatcher {
             Observability.record(.restoreStarted, source == .cli ? .cli : .panel)
             client.prepareForNetworkReset()
             notifyPreferencesChanged()
-            NetworkReset.run { outcome in
+            let cleanupOnly = args["cleanup_only"] as? Bool == true
+            NetworkReset.run(cleanupOnly: cleanupOnly) { outcome in
                 client.networkResetFinished()
                 switch outcome {
                 case .restored(let text):
-                    Observability.record(.restoreComplete, source == .cli ? .cli : .panel)
+                    if !cleanupOnly { Observability.record(.restoreComplete, source == .cli ? .cli : .panel) }
                     finish(.success(["message": text]))
                 case .failed(let text):
                     Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
