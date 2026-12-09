@@ -25,15 +25,24 @@
 #   scripts/reset-network.sh --dry-run       show what it would do, change nothing
 #   reset-network.sh --from-app              the App's "恢复网络" button: the App
 #                                            has already disconnected and stays open
+#                  --cleanup-only           with --from-app, report cleanup and leave
+#                                            the HTTPS check to the guarded CLI run
 #   reset-network.sh --keep-unloaded         leave the background service unloaded
 #                                            afterwards (the uninstaller, DESIGN.md §31)
 set -u
 DRY=0
 FROM_APP=0
+CLEANUP_ONLY=0
 KEEP_UNLOADED=0
 for a in "$@"; do
-    case "$a" in --dry-run) DRY=1;; --from-app) FROM_APP=1;; --keep-unloaded) KEEP_UNLOADED=1;; esac
+    case "$a" in
+        --dry-run) DRY=1;;
+        --from-app) FROM_APP=1;;
+        --cleanup-only) CLEANUP_ONLY=1;;
+        --keep-unloaded) KEEP_UNLOADED=1;;
+    esac
 done
+[ "$CLEANUP_ONLY" = 0 ] || [ "$FROM_APP" = 1 ] || exit 2
 if [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then
     echo "需要管理员权限，请输入这台电脑的开机密码："
     exec sudo /bin/bash "$0" "$@"
@@ -570,6 +579,15 @@ fi
 
 # 6 verify
 [ $DRY = 1 ] && { echo "== dry-run done, nothing changed"; exit 0; }
+if [ "$CLEANUP_ONLY" = 1 ]; then
+    if [ "$PROCESSES_CONFIRMED" = 1 ] && [ "${ANCHOR_CONFIRMED:-0}" = 1 ] &&
+       [ "${ROUTE_PENDING:-0}${SCOPED_PENDING:-0}${DIRECT_PENDING:-0}${PROXY_PENDING:-0}" = 0000 ]; then
+        echo "== AlwaysConnect 网络状态已清理，正在核对网页连通性。"
+        exit 0
+    fi
+    echo "== 未能确认 AlwaysConnect 网络状态已清理。"
+    exit 1
+fi
 sleep 2
 if webok; then
     if [ "$FROM_APP" = 0 ] && ! processes_absent app_pids; then PROCESSES_CONFIRMED=0; fi

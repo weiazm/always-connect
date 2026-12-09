@@ -157,7 +157,7 @@ impl Action {
                         .get("deadline")
                         .and_then(Value::as_i64)
                         .is_some_and(|n| n > 0) => {}
-                Some("disarm") if !args.contains_key("deadline") => {}
+                Some("disarm" | "recover") if !args.contains_key("deadline") => {}
                 _ => return Err(Error::usage("无效的断网兜底请求")),
             }
         }
@@ -174,7 +174,7 @@ const RUN: Action = Action {
             kind: "enum",
             required: true,
             flag: None,
-            values: &["arm", "disarm"],
+            values: &["arm", "disarm", "recover"],
         },
         Arg::positional("deadline", "int", false),
     ],

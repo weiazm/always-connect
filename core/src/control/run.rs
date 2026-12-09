@@ -50,6 +50,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
 // Leave time for the App's 25 s XPC wait and control-channel delivery (§94.9).
 const DISARM_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+// Recovery can include a system authorization prompt and privileged cleanup.
+const RECOVER_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunError {
@@ -435,8 +437,17 @@ impl RunBackend for ControlBackend {
     }
 
     fn recover(&mut self, budget: Duration) -> Result<(), RunError> {
-        self.request("recover", json!({}), budget.min(SNAPSHOT_TIMEOUT))?;
-        Ok(())
+        let timeout = budget.min(RECOVER_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+        match self.request("run", json!({"operation":"recover"}), timeout) {
+            // Older App versions validate their action arguments before applying them.
+            Err(error) if error.exit_code == 2 => self.request(
+                "recover",
+                json!({}),
+                deadline.saturating_duration_since(Instant::now()),
+            ).map(|_| ()),
+            result => result.map(|_| ()),
+        }
     }
 
     fn disarm(&mut self, (): ()) -> Result<Option<crate::host_network::Report>, RunError> {
@@ -1067,6 +1078,63 @@ mod tests {
             stub.events,
             ["export", "arm", "child", "import", "probe", "probe", "recover", "probe", "disarm"]
         );
+    }
+
+    #[test]
+    fn approved_cleanup_can_finish_before_https_returns() {
+        let mut stub = Stub {
+            child: Ok(23),
+            probes: VecDeque::from([false, false, false, false, false, true]),
+            ..Stub::default()
+        };
+        let started = stub.clock;
+        let outcome = exercise(&mut stub).unwrap();
+        assert_eq!(outcome.exit_code, 23);
+        assert!(outcome.warnings.is_empty());
+        assert!(stub.clock - started >= Duration::from_secs(40));
+        assert_eq!(stub.events,
+            ["export", "arm", "child", "import", "probe", "probe", "recover",
+             "probe", "probe", "probe", "probe", "disarm"]);
+    }
+
+    #[test]
+    fn recovery_wire_falls_back_only_when_the_older_app_rejects_the_operation() {
+        struct Fixture {
+            mode: &'static str,
+            calls: Vec<(Value, u32)>,
+        }
+        extern "C" fn exchange(ctx: *const c_void, request: *const c_char, timeout: u32) -> *mut c_char {
+            let fixture = unsafe { &mut *ctx.cast_mut().cast::<Fixture>() };
+            let request: Value = serde_json::from_str(&input(request).unwrap()).unwrap();
+            let reply = if request["action"] == "run" && fixture.mode == "old" {
+                json!({"ok":false,"error":{"code":"usage"}})
+            } else if fixture.mode == "cancelled" {
+                json!({"ok":false,"error":{"code":"needs_human"}})
+            } else {
+                json!({"ok":true,"result":{}})
+            };
+            fixture.calls.push((request, timeout));
+            unsafe { libc::strdup(CString::new(reply.to_string()).unwrap().as_ptr()) }
+        }
+        for mode in ["current", "old", "cancelled"] {
+            let mut fixture = Fixture { mode, calls: Vec::new() };
+            let mut control = ControlBackend {
+                exchange,
+                context: (&mut fixture as *mut Fixture).cast(),
+                interrupts: Interrupts { handlers: Vec::new(), previous_mask: None },
+            };
+            let result = control.recover(Duration::from_secs(40));
+            assert_eq!(result.is_ok(), mode != "cancelled");
+            assert_eq!(fixture.calls[0].0["args"]["operation"], "recover");
+            assert_eq!(fixture.calls[0].1, 40_000);
+            if mode == "old" {
+                assert_eq!(fixture.calls.len(), 2);
+                assert_eq!(fixture.calls[1].0["action"], "recover");
+                assert!(fixture.calls[1].1 <= 40_000);
+            } else {
+                assert_eq!(fixture.calls.len(), 1);
+            }
+        }
     }
 
     #[test]

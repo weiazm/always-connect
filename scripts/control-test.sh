@@ -268,7 +268,7 @@ try:
                "sh", str(fixture), str(sock), want=23)
     state = ctl("status")
     assert state["fixture_setting"] == "original"
-    assert state["fixture_run_events"] == ["config.export", "arm", "config.set", "config.import", "recover"]
+    assert state["fixture_run_events"] == ["config.export", "arm", "config.set", "config.import", "cleanup"]
     assert not list(sock.parent.glob("alwaysconnect-run-*"))
 finally:
     stop(server)

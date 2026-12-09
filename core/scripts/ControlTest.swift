@@ -81,7 +81,9 @@ enum ControlTest {
         }
         let server = ControlServer(snapshot: snapshot, observe: { changed.eraseToAnyPublisher() },
                                    runFallback: { _, args in
-            if testRun, let operation = args["operation"] as? String { runEvents.append(operation) }
+            if testRun, let operation = args["operation"] as? String {
+                runEvents.append(operation == "recover" ? "cleanup" : operation)
+            }
             if role == "server-run-old" { return .failure(code: "failed", message: "要先安装或更新后台服务") }
             return .success(args)
         }) { id, args in
