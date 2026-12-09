@@ -201,10 +201,14 @@ struct ConfigShareTest {
         check("preview: a link with placeholders is refused",
               ConfigShare.parseLink("socks5://{host}:1080")?.problem != nil && ConfigShare.parseLink("  ") == nil)
 
-        HelperClient.shared.calls = []
         var choices = ConfigShare.Choices(direct: true, proxies: true, egress: true, cisco: true, general: true,
                                           tunnelDNS: preview.tunnel_dns?.shouldImport() ?? false)
-        choices.links = [0: "socks5://bob:pw@198.51.100.30:1080", 1: ""]
+        choices.links = [0: "  socks5://bob:pw@198.51.100.30:1080\n", 1: ""]
+        HelperClient.shared.calls = []
+        let invalid = wait { done in ConfigShare.importNow(hidden.text + "\n[", choices: choices, completion: done) }
+        check("CFG-12: a malformed document changes none of the selected sections",
+              invalid.undo == nil && ProfileStore.loadAppSettings() == beforeSettings
+              && ProfileStore.loadProfile() == beforeProfile && HelperClient.shared.calls.isEmpty)
         let outcome = wait { done in ConfigShare.importNow(hidden.text, choices: choices, completion: done) }
         let after = ProfileStore.loadAppSettings()
         let afterProfile = ProfileStore.loadProfile()
@@ -231,8 +235,9 @@ struct ConfigShareTest {
         check("the ticked switch changed", after.autoLAN == true)
         check("import sets the tunnel DNS and reports it", after.tunnelDNS == tunnel && outcome.line.contains("自建连接的 DNS"))
         let calls = HelperClient.shared.calls
-        check("the service was told as the pages tell it", calls.contains("pushNetworks") && calls.contains("pushDirectDomains")
-              && calls.contains("saveEgress") && !calls.contains("dropProtectionChanged"))
+        check("CFG-12: a single import notifies the service about the proxy, DNS and exit protection",
+              calls.contains("pushNetworks") && calls.filter { $0 == "pushDirectDomains" }.count == 1
+              && calls.filter { $0 == "saveEgress" }.count == 1 && !calls.contains("dropProtectionChanged"))
         check("the result line counts what was added", outcome.line.contains("已导入") && outcome.line.contains("1 条直连规则")
               && outcome.line.contains("2 个代理（1 个待填链接）") && outcome.line.contains("1 条出口保护（已暂停）"))
 

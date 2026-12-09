@@ -14,9 +14,14 @@ GROUPS_BY_PREFIX = (
      ("dns", "proxy")),
     (("core/src/egress_", "Sources/App/Egress", "Sources/Helper/Egress"),
      ("egress",)),
-    (("core/src/pf", "core/src/kill_switch", "core/src/network_guard", "core/src/network_fallback",
-      "Sources/Helper/KillSwitch", "Sources/Helper/NetworkGuard", "Sources/Helper/NetworkFallback",
-      "Sources/Helper/PfAnchor"), ("protection", "fallback", "network-faults")),
+    (("core/src/pf", "core/src/kill_switch", "core/src/network_guard", "Sources/Helper/KillSwitch",
+      "Sources/Helper/NetworkGuard", "Sources/Helper/Pf"), ("protection", "fallback", "network-faults", "own-tunnel")),
+    (("core/src/network_fallback", "Sources/Helper/NetworkFallback"), ("protection", "fallback", "network-faults")),
+    (("core/src/oc_engine", "Sources/App/CertificateRelay", "scripts/vm-tests/mock_cstp_gateway.py",
+      "scripts/mock-cstp-gateway-test.py"), ("own-tunnel", "protection", "network-faults")),
+    (("Sources/Helper/HelperDaemon", "Sources/Helper/HelperMain", "Sources/App/HelperInstaller"),
+     ("own-tunnel", "protection", "fallback", "lifecycle", "reboot", "service-security")),
+    (("Sources/App/HelperClient",), ("own-tunnel", "cli-run", "lifecycle", "protection")),
     (("core/src/route_owner", "core/src/reroute", "core/src/direct_routes", "Sources/Helper/DirectRoutes"),
      ("reroute", "utun", "protection")),
     (("core/src/control/", "Sources/App/Control", "docs/cli-actions.txt"), ("cli-run",)),
@@ -75,7 +80,7 @@ def _groups_for_test_files(catalogue):
     return groups
 
 
-def select_for_files(files, catalogue):
+def select_for_files(files, catalogue, *, broaden=True):
     """Prefer full for engine changes, then P0 for unresolved code, then matched groups."""
     guest_groups = {name for name, info in catalogue["groups"].items() if info["method"] == "vm"}
     declared = ({"smoke"} | {name for _, groups in GROUPS_BY_PREFIX for name in groups}
@@ -95,7 +100,7 @@ def select_for_files(files, catalogue):
                 path.endswith(".md") or path.startswith(("docs/", "spec/"))):
             doc_only = True
             continue
-        if path.startswith(FULL_PREFIXES):
+        if broaden and path.startswith(FULL_PREFIXES):
             return Selection("full", order)
         if path == CATALOGUE or (path.startswith(VM_TESTS) and Path(path).name in SHARED_TEST_FILES):
             use_p0 = True
@@ -107,7 +112,7 @@ def select_for_files(files, catalogue):
         use_p0 |= not matched
         selected.update(matched)
     if use_p0:
-        return Selection("p0", order)
+        return Selection("p0", order if broaden else tuple(name for name in order if name in selected))
     if selected:
         selected.add("smoke")
         return Selection("selected", tuple(name for name in order if name in selected))

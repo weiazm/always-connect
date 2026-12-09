@@ -14,6 +14,29 @@ fn static_proxy_networks_exclude_addresses_for_each_proxy_in_order() {
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[test]
+fn proxy_links_and_rules_trim_outer_whitespace() {
+    let link = super::link::parse("\n\t socks5://proxy.example.test:1080 \t").unwrap();
+    let link = serde_json::to_value(link).unwrap();
+    assert_eq!(link["host"], "proxy.example.test");
+    assert_eq!(link["port"], 1080);
+    let table = Table::parse(&["  proxy:0 socks5 proxy.example.test 1080 \t", "\tvia:0:full:app.example.test \n"]);
+    assert_eq!(table.named_route("app.example.test", &[]).unwrap().0, 0);
+    assert_eq!(table.server(0).unwrap().host, "proxy.example.test");
+}
+
+#[test]
+fn invalid_proxy_links_are_rejected_without_touching_other_routes() {
+    for input in ["ftp://proxy.example.test:1080", "socks5://proxy.example.test:0",
+                  "socks5://proxy.example.test:65536", "http://invalid host:8080", "http://:8080"] {
+        assert!(super::link::parse(input).is_err(), "accepted {input}");
+    }
+    let table = Table::parse(&["proxy:0 socks5 proxy.example.test 1080", "via:0:full:app.example.test",
+                               "proxy:1 http proxy.example.test 0", "via:1:full:other.example.test"]);
+    assert_eq!(table.named_route("app.example.test", &[]).unwrap().0, 0);
+    assert!(table.server(0).is_some() && table.server(1).is_none());
+}
 use std::sync::mpsc;
 
 fn list(lines: &[&str]) -> Vec<String> { lines.iter().map(|s| s.to_string()).collect() }

@@ -32,6 +32,7 @@ import batch
 import candidate_pool
 import regression_cli
 import regression_guest
+import scheduled
 from console import Console, endpoint
 import lifecycle_cases
 import protection_cases
@@ -413,7 +414,7 @@ def stage_guest_python(inputs):
             target, capture_output=True, timeout=10)
 
 
-def stage_inputs(reuse_app=False):
+def stage_inputs(reuse_app=False, *, output=None):
     sha = source_sha()
     paths = (*APP_BUILD_PATHS, "spec/vm-tests", "docs/cli-actions.txt")
     status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
@@ -423,7 +424,7 @@ def stage_inputs(reuse_app=False):
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
     cached = reusable_app_archive(sha) if reuse_app else None
     if cached is None:
-        command(REPO / "scripts/build-local.sh", cwd=REPO)
+        command(REPO / "scripts/build-local.sh", cwd=REPO, stdout=output)
     if source_sha() != sha:
         raise RuntimeError("HEAD changed while building the candidate")
     candidate = f"{sha}-{uuid.uuid4().hex[:10]}"
@@ -2388,8 +2389,11 @@ def run_regression_unit(unit, *, candidate, record_boot, checkpoint):
 
 
 def main():
+    if sys.argv[1:2] == ["schedule"]:
+        os.umask(0o077)
+        return scheduled.main(sys.modules[__name__], sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "regress", "cleanup", "_guarded-batch", "_guarded-legacy",
+    parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "regress", "schedule", "cleanup", "_guarded-batch", "_guarded-legacy",
                                            "_guarded-interrupt",
                                            "clone-acceptance", *CLONE_CASES))
     regression_cli.options(parser)

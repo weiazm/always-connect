@@ -95,15 +95,13 @@ jobs:
         env:
           VM_TEST_CASES_BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 -I scripts/test-cases-check-test.py
-      - name: Regression change selection, supervisor and guest worker (offline)
+      - name: Regression selection, scheduled patrol, supervisor and guest worker (offline)
         run: |
           python3 -B -m unittest discover -s scripts/vm-tests -p 'test_*.py'
           ruby scripts/vm-tests/test_guest_batch_worker.rb
           ruby scripts/tun-crash-measurement-test.rb
           ruby scripts/tun-checkup-id-test.rb
           ruby scripts/proxy-perf-samples-test.rb
-      - name: Mock CSTP gateway protocol (offline)
-        run: python3 -I scripts/mock-cstp-gateway-test.py
       - name: Release gate and publication failure cases (no secrets or network)
         run: python3 scripts/release-ci-test.py
       - name: Swift -> Rust parameters are 32-bit or wider (DESIGN §79.5)
@@ -656,6 +654,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Mock CSTP gateway protocol (loopback TLS, no tunnel device)
+        run: python3 -I scripts/mock-cstp-gateway-test.py
       - name: Restore the Cargo cache (macos-release)
         # Main's last run warms it; pull requests only read it (§82.4).
         uses: actions/cache/restore@v6

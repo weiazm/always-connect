@@ -925,6 +925,18 @@ mod tests {
     }
 
     #[test]
+    fn disarm_timeouts_allow_the_background_service_to_restore_and_report() {
+        let service = include_str!("../network_fallback.rs").split_once("pub fn disarm_with_report(").unwrap().1;
+        let budgets: Vec<u64> = service.split_once("Ok(report)").unwrap().0.split("Duration::from_secs(")
+            .skip(1).map(|tail| tail.split_once(')').unwrap().0.parse().unwrap()).collect();
+        assert_eq!(budgets.len(), 2, "restore/readback and reporting each have a budget");
+        let app = include_str!("../../../Sources/App/HelperClient+ServiceAdmin.swift");
+        let timeout: u64 = app.split_once("func disarmNetworkFallback(").unwrap().1
+            .split_once("networkFallbackRPC(timeout: ").unwrap().1.split_once(',').unwrap().0.parse().unwrap();
+        assert!(budgets.iter().sum::<u64>() < timeout && Duration::from_secs(timeout) < DISARM_TIMEOUT);
+    }
+
+    #[test]
     fn delayed_disarm_receipt_reaches_run() {
         extern "C" fn exchange(_: *const c_void, request: *const c_char, timeout_ms: u32) -> *mut c_char {
             let reply = if input(request).and_then(|text| serde_json::from_str::<Value>(text).ok())

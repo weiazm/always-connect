@@ -194,6 +194,21 @@ python3 scripts/vm-tests/host.py regress rerun-failed --slots 2 --background
 
 `regress resume` 在同一签名候选上执行尚未落盘的用例。`regress rerun-failed` 从上一次记录选择失败、波动、环境阻塞和注入失败的入口。修复后可以在新提交上重跑，报告按用例注明实际验证的提交。缺入口和真机项仍需另做验收，发版前仍核对完整用例与宿主机中断演练。
 
+### 本机巡检
+
+```bash
+python3 scripts/vm-tests/host.py schedule --profile nightly --plan-only --json
+python3 scripts/vm-tests/host.py schedule --profile changed --plan-only
+python3 scripts/vm-tests/host.py schedule --profile full --plan-only
+python3 scripts/vm-tests/host.py schedule --print-launchd --hour 3 --minute 30
+```
+
+`changed` 从当前分支可达的最新正式版本标签选组，也可用 `--changed-from` 指定比较基线。先跑冒烟，再跑命中组。遇到未映射路径时追加 P0 用例。`nightly` 按当前用例登记选择冒烟、断线保护、网络故障、自建隧道、断网兜底、生命周期、后台服务安全和重启。`full` 选择全量来宾矩阵。预览显示选组、当前可用磁盘与预计命令。打印的模板含本地路径占位符和手动启停步骤，适用于维护者自己安装。
+
+正式运行省略 `--plan-only`。巡检和手动回归共用同一测试存储锁。磁盘门槛在清理已停止的克隆后检查，默认 35 GiB，可用 `--min-free-gib` 调整。宿主机网络回执缺失或仍有残留时，本轮以退出码 6 或 7 结束。`--json` 输出结构化摘要。
+
+每轮在 `.local-build/virtualization/history/` 保存 JSON、Markdown 和本轮日志。摘要给出同档位的新增失败、已修复项、计数差异、宿主机网络回执以及可用空间和克隆数。`--keep-reports` 默认保留最近 30 轮；更详细的回归证据继续由批次保留策略管理。
+
 ## 五、注入做法（来宾里固定的命令）
 
 在来宾里以 root 执行。开始前先取默认网卡与对应的网络服务名：

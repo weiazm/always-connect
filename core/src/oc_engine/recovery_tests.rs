@@ -611,6 +611,27 @@ fn a_fresh_start_waits_for_a_physical_path() {
 }
 
 #[test]
+fn manual_stop_fences_a_queued_reconnect_even_after_the_link_returns() {
+    let fixture = Fixture::new();
+    let epoch = {
+        let mut core = fixture.engine.shared.core.lock().unwrap();
+        core.driver.start();
+        core.network.start();
+        core.network.observe(false);
+        core.respawn_waiting = true;
+        core.respawn_epoch
+    };
+    fixture.engine.stop(false, true);
+    fixture.stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    fixture.network(true, None);
+    fixture.engine.send(Event::Respawn(epoch));
+    fixture.barrier();
+    let core = fixture.engine.shared.core.lock().unwrap();
+    assert_eq!(core.attempts, 0);
+    assert!(core.child.is_none() && !fixture.dir.join("ready").exists());
+}
+
+#[test]
 fn queued_respawn_waits_for_exit_event_after_process_is_reaped() {
     let f = Fixture::new();
     {
