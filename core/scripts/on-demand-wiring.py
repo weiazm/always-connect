@@ -39,8 +39,11 @@ methods = [
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
     'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
     'func refreshStatus()', 'func resumeOwnSessionIfOrphaned(',
+    'func updateNetworkHeld(for',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
+assert 'updateNetworkHeld(for: parsed)' in block(source, 'func applyState(')
+assert '(!cisco && manager.state != .disconnected)' in (root / 'Sources/App/DiagnosticCheckup.swift').read_text()
 # The ordering fixtures use a synthetic engine start. Entry fixtures opt in to the complete production method.
 body = body.replace('func startStoredConnection(allowLookup:', 'func exerciseStoredConnection(allowLookup:', 1)
 body = body.replace('private func updateOwnLoginError(', 'func updateOwnLoginError(', 1)
@@ -239,6 +242,8 @@ final class Proxy {
     func getNetworkHeld(_ reply: @escaping (Bool) -> Void) {
         enqueue { self.calls.append("held"); reply(self.held) }
     }
+    var ownHoldReplies: [(Bool) -> Void] = []
+    func getOwnProtectionHeld(withReply reply: @escaping (Bool) -> Void) { ownHoldReplies.append(reply) }
     func setKillSwitch(_ mode: Int, tunnelIf: String, gatewayIps: [String], reply: @escaping (Bool, String) -> Void) {
         let apply = { self.calls.append("arm"); self.held = mode != 0; reply(true, "") }
         if HelperInstaller.installedHelperMatchesBundle { enqueue(apply) } else { apply() }
@@ -293,6 +298,7 @@ final class Client {
     var relay: Relay? = Relay()
     var retiringRelay: Relay?
     var statusReadVersion: UInt64 = 0
+    var holdReadVersion: UInt64 = 0
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
     var ownConnection = false
     var splitActivity: String?
@@ -410,6 +416,32 @@ final class ViewLifecycle {
         check(statusError == "VPN 网关拒绝连接", "status has the allowlisted first connection error")
         prelogin.updateOwnLoginError(state: .disconnected, detail: "")
         check(prelogin.lastError == nil, "disconnected status clears the transport error")
+
+        let retrying = Client()
+        retrying.state = .reconnecting
+        retrying.proxy.held = true // Legacy recovery may still have a route journal.
+        retrying.updateNetworkHeld(for: .reconnecting)
+        retrying.proxy.ownHoldReplies.removeFirst()(false)
+        check(!retrying.networkHeld, "reconnecting and a route journal alone do not mean blocked")
+        retrying.updateNetworkHeld(for: .reconnecting)
+        retrying.proxy.ownHoldReplies.removeFirst()(true)
+        check(retrying.networkHeld, "a confirmed own hold is visible while reconnecting")
+        retrying.updateNetworkHeld(for: .reconnecting)
+        let staleHold = retrying.proxy.ownHoldReplies.removeFirst()
+        retrying.updateNetworkHeld(for: .reconnecting)
+        retrying.proxy.ownHoldReplies.removeFirst()(false)
+        staleHold(true)
+        check(!retrying.networkHeld, "a stale reply cannot restore a released hold in the same phase")
+        retrying.updateNetworkHeld(for: .reconnecting)
+        retrying.proxy.ownHoldReplies.removeFirst()(true)
+        retrying.state = .awaitingApproval
+        retrying.updateNetworkHeld(for: .awaitingApproval)
+        let approvalHold = retrying.proxy.ownHoldReplies.removeFirst()
+        check(retrying.networkHeld, "holding stays visible while waiting for approval")
+        retrying.state = .connected
+        retrying.updateNetworkHeld(for: .connected)
+        approvalHold(true)
+        check(!retrying.networkHeld, "tunnel recovery clears the hold and invalidates the earlier reply")
 
         let stopDuringLogin = Client()
         ProfileStore.settings.onDemandEnabled = false

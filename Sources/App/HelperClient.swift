@@ -90,10 +90,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published private(set) var dropRetryCount = 0 {
         didSet { dropTracker.noteRetries(dropRetryCount) }
     }
-    /// Disconnected but the local network is still held closed
-    /// (DESIGN.md §20.9): credentials rejected mid-drop, or a Helper
-    /// restart reloaded the blocking set. The switch stays on so the
-    /// user can confirm the manual disconnect that restores it.
+    /// The service reports an active own-connection block or a hold
+    /// remaining after disconnect (DESIGN.md §20.9, §103).
     @Published var networkHeld = false {
         didSet { updateHoldReminder() }
     }
@@ -182,10 +180,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         case .reconnecting:
             if detail == "等待网络恢复" { return detail }
             let progress = dropRetryCount > 0 ? "连接重试 \(dropRetryCount) 轮" : "正在重连"
+            if networkHeld || (usesCisco && protectsDrops) { return "网络已拦截 · " + progress }
             if !protectsDrops {
                 return "断线保护已关，流量走本地网络 · " + progress
             }
-            return "网络已拦截 · " + progress
+            return progress
         }
     }
 
@@ -438,6 +437,30 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     var gatewayToAvoid: String?
     private var statusReadVersion: UInt64 = 0
+    private var holdReadVersion: UInt64 = 0
+
+    func updateNetworkHeld(for phase: State) {
+        holdReadVersion &+= 1
+        let version = holdReadVersion
+        let wasCisco = usesCisco
+        let apply: (Bool?) -> Void = { [weak self] held in
+            guard let self, self.holdReadVersion == version, self.state == phase, self.usesCisco == wasCisco else { return }
+            if phase == .disconnected {
+                self.networkHeld = held ?? false
+                if held == true && self.loginGatewayReadiness != .idle { self.resetGatewayPreparation() }
+                if held == false && self.loginGatewayReadiness == .idle { self.prepareGatewayWhileDirect() }
+            } else if let held, self.networkHeld != held {
+                self.networkHeld = held
+            }
+        }
+        if phase == .disconnected {
+            fetchNetworkHeld(completion: apply)
+        } else if phase == .connected || wasCisco {
+            networkHeld = false
+        } else {
+            egressRPC({ $0.getOwnProtectionHeld(withReply: $1) }, completion: apply)
+        }
+    }
 
     func refreshStatus() {
         if AppRole.isSettings {
@@ -570,18 +593,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         } else {
             connectionCheck.stop()
         }
-        if parsed == .disconnected { sessionProven = false }
         if parsed == .disconnected {
+            sessionProven = false
             connectedSince = nil
-            fetchNetworkHeld { [weak self] held in
-                guard let self, self.state == .disconnected else { return }
-                self.networkHeld = held ?? false
-                if held == true && self.loginGatewayReadiness != .idle { self.resetGatewayPreparation() }
-                if held == false && self.loginGatewayReadiness == .idle { self.prepareGatewayWhileDirect() }
-            }
-        } else {
-            networkHeld = false
         }
+        updateNetworkHeld(for: parsed)
         if !gatewayTrustFailed {
             Notifier.shared.handleTransition(from: old, to: parsed, blocking: protectsDrops)
         }
@@ -743,6 +759,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         guard !AppRole.isSettings else { return }
         Observability.record(.xpcDisconnected)
         helperAvailable = false
+        holdReadVersion &+= 1
         rejectedLoginHeld = false
         // Pending replies from the stopped service cannot confirm that its
         // replacement is already running the standalone proxy.

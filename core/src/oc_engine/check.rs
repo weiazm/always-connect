@@ -12,12 +12,17 @@ pub(super) struct CheckSessionKey {
     split: bool,
     protection: bool,
     epoch: u64,
+    hold: Option<network_guard::Record>,
 }
 
 impl CheckSessionKey {
-    fn capture(core: &Core) -> Self {
+    fn capture(core: &Core, guard: &Guard) -> Self {
+        let tunnel = core.tunnel_if.clone().filter(|_| !core.tunnel_retrying && !core.recovery_suspended());
+        let hold = guard.held_record().filter(|record| {
+            record.blocks_own() && (tunnel.is_none() || record.inputs.tunnel_if.is_empty())
+        });
         Self {
-            tunnel: core.tunnel_if.clone(),
+            tunnel,
             dns_interface: core.forwarder.as_ref().and_then(|f| f.bound_tunnel_interface()),
             physical: core.config.physical_if.clone(),
             gateway: core.physical_gateway.clone(),
@@ -26,6 +31,7 @@ impl CheckSessionKey {
             split: core.forwarder.is_some(),
             protection: core.config.drop_protection,
             epoch: core.forwarder.as_ref().map(|f| f.epoch()).unwrap_or(core.generation),
+            hold,
         }
     }
 }
@@ -56,7 +62,11 @@ impl Engine {
 
     pub(super) fn check_expected(&self) -> (crate::network_check::Expected, CheckSessionKey) {
         let c = self.shared.core.lock().unwrap();
-        let key = CheckSessionKey::capture(&c);
+        let key = CheckSessionKey::capture(&c, &self.shared.guard);
+        if let Some(mut expected) = key.hold.as_ref().and_then(crate::network_check::held_own_expected) {
+            expected.error = c.pf_error.clone();
+            return (expected, key);
+        }
         let mut routes = self.shared.routes.tracked_targets();
         // Include outstanding required routes. Relinquishing a conflicting
         // route must not turn a later diagnostic green while it is still wanted.
@@ -124,7 +134,7 @@ impl Engine {
         let (expected, key) = self.check_expected();
         let mut items = collect(&expected);
         // DNS answers can add direct routes without changing the session.
-        if key != CheckSessionKey::capture(&self.shared.core.lock().unwrap()) {
+        if key != CheckSessionKey::capture(&self.shared.core.lock().unwrap(), &self.shared.guard) {
             items = crate::network_check::changed();
         }
         serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())

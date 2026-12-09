@@ -55,6 +55,8 @@ struct GatewayStatusHarness {
         let retrying = HelperClient()
         retrying.state = .reconnecting
         retrying.dropRetryCount = 29
+        check(retrying.stateLine == "连接重试 29 轮", "reconnection alone does not claim the network is blocked")
+        retrying.networkHeld = true
         check(retrying.stateLine == "网络已拦截 · 连接重试 29 轮", "reconnection count identifies transport attempts")
         retrying.detail = "等待网络恢复"
         check(retrying.stateLine == "等待网络恢复", "offline waiting does not imply another retry")

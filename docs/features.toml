@@ -60,16 +60,16 @@ mac_proof = "I1"
 [[feature]]
 id = "drop-protection"
 title = "断线保护"
-design = ["21.6", "25", "68", "94", "95.9", "102.1"]
+design = ["21.6", "25", "68", "94", "95.9", "102.1", "103"]
 settings = "连接页断线保护"
-panel = "断线保护开关及重连状态"
+panel = "断线保护开关及重连时后台服务报告的封网状态"
 panel_status = ["protectsDrops", "networkHeld", "pfWarning", "oldStateNotice"]
 checkup = ["protection.rules", "protection.pf", "protection.anchor", "protection.ipv6", "protection.states", "probe.physical"]
 diagnostics_bundle = "connection"
 share = "general.drop_protection"
 uninstall = "恢复网络，清除防火墙锚点及持有记录"
 cli = ["drop-protection.set"]
-tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "core/src/network_check.rs", "core/src/network_guard.rs"]
+tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "scripts/on-demand-test.sh", "core/src/network_check.rs", "core/src/network_guard.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs"]
 mac_proof = "H8"
 
 [[feature]]

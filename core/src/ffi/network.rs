@@ -361,6 +361,11 @@ pub extern "C" fn ac_guard_is_holding() -> bool {
     guard().is_some_and(|g| g.is_holding())
 }
 
+#[no_mangle]
+pub extern "C" fn ac_guard_is_blocking_own() -> bool {
+    guard().is_some_and(|g| g.is_blocking_own())
+}
+
 /// {"holder":..,"inputs":{..}} or null.
 #[no_mangle]
 pub extern "C" fn ac_guard_held() -> *mut c_char {

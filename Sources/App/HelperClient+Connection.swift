@@ -171,12 +171,14 @@ extension HelperClient {
 
     /// The switch changed: the reminder and the status line follow it.
     private func refreshAfterDropSetting() {
+        refreshHeld()
         updateHoldReminder()
         objectWillChange.send()
     }
 
     func updateHoldReminder() {
-        let paused = (state == .reconnecting && protectsDrops) || (state == .disconnected && networkHeld)
+        let paused = (state == .reconnecting && (usesCisco ? protectsDrops : networkHeld))
+            || (state == .disconnected && networkHeld)
         if !paused {
             holdReminder?.invalidate()
             holdReminder = nil
@@ -985,12 +987,7 @@ extension HelperClient {
 
     func refreshHeld() {
         guard state == .disconnected else { return }
-        fetchNetworkHeld { [weak self] held in
-            guard let self, self.state == .disconnected else { return }
-            self.networkHeld = held ?? false
-            if held == true { self.resetGatewayPreparation() }
-            if held == false { self.prepareGatewayWhileDirect() }
-        }
+        updateNetworkHeld(for: .disconnected)
     }
 
     private var mayPrepareLoginGateway: Bool {

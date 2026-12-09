@@ -313,11 +313,7 @@ use std::process::Command;
         let _ = std::fs::remove_dir_all(support);
     }
 
-    #[test]
-    fn protected_login_checks_loaded_rules_before_the_child_and_holds_after_failure() {
-        use std::os::unix::fs::PermissionsExt;
-        let (support, guard, pfctl) = recovery_guard("strict-cold");
-        let script = r#"#!/bin/sh
+    const STRICT_PF_FIXTURE: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 case "$*" in
     -E) echo 'Token : 99' >&2 ;;
@@ -328,7 +324,85 @@ case "$*" in
     "-a com.apple/300.AlwaysConnect -s rules") cat "$d/anchor" ;;
 esac
 "#;
-        std::fs::write(&pfctl, script).unwrap();
+
+    #[test]
+    fn reconnect_checkup_reads_the_current_hold_until_the_tunnel_recovers() {
+        use crate::network_check::{self, Output};
+        let (support, guard, pfctl) = recovery_guard("check-reconnect-hold");
+        std::fs::write(&pfctl, STRICT_PF_FIXTURE).unwrap();
+        std::fs::write(support.join("states"), "").unwrap();
+        let engine = recovery_engine(&support, guard.clone());
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.config.login_port = Some(443);
+            c.config.login_gateways = vec!["192.0.2.23".into()];
+            c.driver.state = SessionStatus::Authenticating;
+            c.forwarder = Some(Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 53,
+                Duration::from_millis(50), vec![], Upstreams { tunnel: vec![], local: vec![], physical_if: None, tunnel_if: None }, None));
+            engine.shared.handle_hook(&mut c, "connect tun=utun5 gateway=192.0.2.23 dns=192.0.2.53");
+            assert_eq!(c.driver.state, SessionStatus::Connected);
+            engine.shared.handle_hook(&mut c, "attempt-reconnect");
+            assert!(c.forwarder.is_some() && c.pf_error.is_none());
+        }
+        assert!(guard.is_blocking_own());
+        let check = |altered: bool| engine.run_network_check_with(|expected| {
+            assert!(expected.tunnel.is_none() && !expected.split);
+            assert_eq!(expected.rules, guard.expected_rules());
+            network_check::run_with(expected, |program, args| {
+                assert_eq!(program, "/sbin/pfctl");
+                if altered && args == ["-a", crate::pf::ANCHOR, "-s", "rules"] {
+                    return Output { ok: true, text: "block drop out quick all\n".into() };
+                }
+                let output = crate::child_io::output(Command::new(&pfctl).args(args)).unwrap();
+                Output { ok: output.status.success(), text: String::from_utf8(output.stdout).unwrap() }
+            })
+        });
+        let rows: serde_json::Value = serde_json::from_str(&check(false)).unwrap();
+        for id in ["protection.rules", "protection.pf", "protection.anchor", "protection.ipv6", "protection.states"] {
+            assert!(rows.as_array().unwrap().iter().any(|row| row["id"] == id && row["passed"] == true), "{id}: {rows}");
+        }
+        let rows: serde_json::Value = serde_json::from_str(&check(true)).unwrap();
+        assert!(rows.as_array().unwrap().iter().any(|row| row["id"] == "protection.rules" && row["passed"] == false));
+
+        let rows = engine.run_network_check_with(|_| {
+            let record = guard.held_record().unwrap();
+            let mut inputs = record.inputs;
+            inputs.allow_networks.push("198.51.100.0/24".into());
+            assert!(guard.apply(&record.holder, false, &inputs).is_none());
+            vec![network_check::Item::new("protection.rules", "fixture", true, "old rules")]
+        });
+        assert!(rows.contains("已变化") && !rows.contains("old rules"));
+
+        let rows = engine.run_network_check_with(|_| {
+            let mut c = engine.shared.core.lock().unwrap();
+            engine.shared.update_drop_protection(&mut c, false);
+            assert!(!guard.is_blocking_own());
+            let last = engine.shared.last_report.lock().unwrap();
+            assert_eq!(last.as_ref().map(|(code, _, holding)| (*code, *holding)), Some((5, false)));
+            vec![network_check::Item::new("protection.rules", "fixture", true, "old pass")]
+        });
+        assert!(rows.contains("已变化") && !rows.contains("old pass"));
+        let mut c = engine.shared.core.lock().unwrap();
+        engine.shared.update_drop_protection(&mut c, true);
+        assert!(guard.is_blocking_own());
+        engine.shared.handle_hook(&mut c, "reconnect tun=utun5 dns=192.0.2.53");
+        drop(c);
+        assert_eq!(engine.check_expected().0.tunnel.as_deref(), Some("utun5"));
+        assert_eq!(guard.held_record().unwrap().inputs.tunnel_if, "utun5");
+        engine.stop(false, false);
+        let (sent, done) = mpsc::channel();
+        engine.send(Event::Barrier(sent));
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!guard.is_holding());
+        drop(engine);
+        std::fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn protected_login_checks_loaded_rules_before_the_child_and_holds_after_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let (support, guard, pfctl) = recovery_guard("strict-cold");
+        std::fs::write(&pfctl, STRICT_PF_FIXTURE).unwrap();
         // Unconfirmed rules stop the login; an unfamiliar old state that
         // cannot be cleared no longer does (§94.2).
         std::fs::write(support.join("disabled"), "").unwrap();

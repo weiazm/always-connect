@@ -355,16 +355,17 @@ impl Shared {
             None => detail,
         };
         let code = state_code(state);
+        let holding = !matches!(state, SessionStatus::Connected | SessionStatus::Disconnected) && self.guard.is_blocking_own();
         crate::network_snapshot::engine_state(code);
         {
             let mut last = self.last_report.lock().unwrap();
-            if last.as_ref().is_some_and(|(c, d)| *c == code && d == detail) { return; }
-            if last.as_ref().is_none_or(|(prior, _)| *prior != code) {
+            if last.as_ref().is_some_and(|(c, d, h)| *c == code && d == detail && *h == holding) { return; }
+            if last.as_ref().is_none_or(|(prior, _, _)| *prior != code) {
                 use crate::event_history::{record, Code};
                 match state {
                     SessionStatus::AwaitingApproval => record(Code::ApprovalWaiting, None, None),
                     SessionStatus::Connected => {
-                        if last.as_ref().is_some_and(|(prior, _)| *prior == 3) {
+                        if last.as_ref().is_some_and(|(prior, _, _)| *prior == 3) {
                             record(Code::ApprovalAccepted, None, None);
                         }
                         record(if c.in_drop_episode { Code::Recovered } else { Code::TunnelReady }, None, None);
@@ -373,7 +374,7 @@ impl Shared {
                     _ => (),
                 }
             }
-            *last = Some((code, detail.to_owned()));
+            *last = Some((code, detail.to_owned(), holding));
         }
         (self.hooks.state)(code, detail);
     }
