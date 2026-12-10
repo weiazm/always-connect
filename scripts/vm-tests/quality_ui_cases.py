@@ -15,7 +15,7 @@ from service_cases import _status
 
 
 def _normalize(text):
-    return re.sub(r"\s+", "", text).replace("...", "…")
+    return re.sub(r"\s+", "", text).replace("...", "…").translate(str.maketrans("•・", "··"))
 
 
 class GuestUI:
@@ -160,13 +160,21 @@ class GuestUI:
         row = self.scroll_to(label)
         self.point(row["x"], row["y"])
 
-    def paste(self, label, value):
-        self.guest.graphical_call("/bin/sh", "-c", 'printf %s "$1" | /usr/bin/pbcopy', "guest-paste", value)
-        try:
-            self.click_scrolled(label)
-            self.keys("<cmd-down>a<cmd-up><cmd-down>v<cmd-up>")
-        finally:
-            self.guest.graphical_call("/bin/sh", "-c", "/usr/bin/pbcopy </dev/null")
+    def enter_field(self, label, value):
+        row = self.scroll_to(label)
+        x, _, width, _ = self.settings_bounds
+        with self.screen() as screen:
+            # Click near the leading edge of the text editor rather than
+            # the sample at the end of a multiline placeholder.
+            screen.click(round((x + width * 0.16) * screen.width), round(row["y"] * screen.height))
+            screen.macro("<wait0.25s>" + value)
+        self.text(value, read=lambda: self.rows(region=self.settings_bounds))
+
+    def select(self, label, current, desired):
+        row = self.scroll_to(label)
+        x, _, width, _ = self.settings_bounds
+        self.click(current, region=(x + width * 0.5, row["y"] - 0.018, width * 0.5, 0.036))
+        self.click(desired)
 
 
 def _cli(guest, *args):
@@ -242,7 +250,8 @@ def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, setti
     samples = []
 
     def all_surfaces(rows):
-        panel = _panel_state(rows, panel_title, panel_caption)
+        normalized = [{**row, "text": _normalize(row["text"])} for row in rows]
+        panel = _panel_state(normalized, panel_title, _normalize(panel_caption))
         joined = "".join(_normalize(row["text"]) for row in rows)
         cli = _status(guest)
         matched = {"panel": bool(panel), "settings": _normalize(settings_caption) in joined, "cli": state(cli)}
@@ -291,7 +300,7 @@ def case_cli_11(guest, output):
         _ack(output, "fixture")
         fixture = _phase(guest, output, "connected", seconds=100)
         ui.settings("连接", reopen=False)
-        ui.scroll_to("断线了怎么办")
+        ui.scroll_to("Cisco 断开时暂停上网")
         changes["drop"] = _synchronized_change(
             guest, ui, action=("drop-protection", "off"), panel_title="断线保护",
             panel_caption="关·掉线走本地网络", settings_caption="Cisco 断开后直接用本地网络上网",
@@ -539,10 +548,6 @@ def case_od_03(guest, output):
     def begin(first):
         ui.click_scrolled("添加第一条规则" if first else "添加规则")
 
-    def entry(label, value):
-        ui.paste(label, value)
-        ui.text(value, read=lambda: ui.rows(region=ui.settings_bounds))
-
     def save_rule(count):
         ui.click_scrolled("保存")
 
@@ -554,29 +559,30 @@ def case_od_03(guest, output):
 
     evidence = {}
     for index, (label, field, value) in enumerate(
-            (("Wi-Fi 名称", "Office-WiFi", "Fixture-WiFi"),
+            (("Wi-Fi 名称", "Office-WiFi", "fixture-wifi"),
              ("DNS 搜索域", "DNS 搜索域", "corp.test"),
              ("URL 返回 200", "https://intranet.example.com/", "http://fixture.example/"))):
         begin(first=index == 0)
         if label == "URL 返回 200":
-            ui.click("不使用")
-            ui.click("URL 返回 200", contains=True)
-        entry(field, value)
+            ui.select("探针", "不使用", "URL 返回 200")
+            # A plaintext probe cannot authorize a disconnect. Keep the
+            # HTTP draft valid by assigning it the ignore action.
+            ui.select("命中后", "断开", "忽略")
+        ui.enter_field(field, value)
         ui.text("条件可被伪造")
         ui.text("受系统信任的内网 HTTPS 探针")
         evidence[label] = "warning and HTTPS alternative visible"
         save_rule(index + 1)
     begin(first=False)
-    ui.click("不使用")
-    ui.click("URL 返回 200", contains=True)
-    entry("https://intranet.example.com/", "https://fixture.example/")
+    ui.select("探针", "不使用", "URL 返回 200")
+    ui.enter_field("https://intranet.example.com/", "https://fixture.example/")
     ui.text("仅经物理网卡")
     _require(not any("条件可被伪造" in _normalize(r["text"]) for r in ui.rows()),
              "The editor still marked the certificate-validated HTTPS option as spoofable")
     seen = save_rule(4)
     rules = _read(guest, "config", "get", "local.on_demand")["value"]
     _require(not rules["enabled"] and len(rules["rules"]) == 4, "The Settings editor did not save all four rules")
-    _require(seen[0]["ssids"] == ["Fixture-WiFi"] and seen[1]["domains"] == ["corp.test"] and
+    _require(seen[0]["ssids"] == ["fixture-wifi"] and seen[1]["domains"] == ["corp.test"] and
              seen[2]["probe"]["target"] == "http://fixture.example/" and
              seen[3]["probe"]["target"] == "https://fixture.example/", "The saved conditions differed from the editor")
     return {"weak_conditions": evidence, "https_selectable": True, "saved_rule_count": len(seen)}
