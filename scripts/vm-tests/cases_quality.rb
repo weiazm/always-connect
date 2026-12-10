@@ -276,11 +276,11 @@ def case_egr_17(scratch)
   smoke_with_only_proxy(scratch, protect: true, sites: [PROXY_RULE, other, control], rules: rules) do
     vm_egress_set_trace(scratch, VM_EGRESS_WRONG_COUNTRY)
     before = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY)
-    quality_stage(id, 'country', before)
+    quality_stage(id, 'country', before, 55)
     country = vm_egress_visit(scratch, trace_country: VM_EGRESS_WRONG_COUNTRY)
     before_other = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, denied: true,
                                   trace_country: VM_EGRESS_WRONG_COUNTRY)
-    quality_stage(id, 'exception', before_other)
+    quality_stage(id, 'exception', before_other, 55)
     exception = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, trace_count: 0)
     control_still_denied = vm_egress_visit(scratch, host: 'example.com', denied: true,
                                           trace_country: VM_EGRESS_WRONG_COUNTRY)
@@ -290,7 +290,7 @@ def case_egr_17(scratch)
     check(country_rule.fetch('expect').include?(VM_EGRESS_WRONG_COUNTRY) &&
           !exception_rule.fetch('expect').include?(VM_EGRESS_WRONG_COUNTRY) &&
           exception_rule.fetch('exceptions') == [other], 'The UI did not persist both scoped changes')
-    quality_stage(id, 'persisted')
+    quality_stage(id, 'persisted', {}, 55)
     { country_before: before, country_after: country, exception_before: before_other,
       exception_after: exception, control_still_denied: control_still_denied, settings_persisted: true }
   end

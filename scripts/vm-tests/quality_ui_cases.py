@@ -46,6 +46,14 @@ class GuestUI:
         raw = self.guest.graphical_call(f"{self.guest.inputs}/system-check", kind, timeout=7).stdout
         return tuple(map(float, raw.split()))
 
+    def labels(self, label, region):
+        rows = self.rows(label, region=region)
+        if rows or region is None:
+            return rows
+        x, y, width, height = region
+        return [row for row in self.rows(label)
+                if x <= row["x"] <= x + width and y <= row["y"] <= y + height]
+
     def expect(self, description, predicate, *, seconds=9, read=None):
         read = read or self.rows
         return _host().await_condition(seconds, description, lambda: predicate(read()))
@@ -66,24 +74,26 @@ class GuestUI:
             return None
 
         row = self.expect(f"The guest did not show the control {label}", matches, seconds=seconds,
-                          read=lambda: self.rows(None if contains else label, region=region))
+                          read=lambda: self.rows(region=region) if contains else self.labels(label, region))
         self.point(row["x"], row["y"])
 
     def keys(self, macro):
         with self.screen() as screen:
             screen.macro(macro)
 
-    def settings(self, page, *, reopen=True):
+    def settings(self, page, *, reopen=True, via_panel_row=False):
         if reopen:
-            menu_x, _ = self.menu_point()
             self.panel()
-            footer = self.expect("The menu panel toolbar was not visible",
-                                 lambda rows: max(rows, key=lambda row: row["y"], default=None),
-                                 read=lambda: self.rows("恢复网络"))
-            # The four buttons share the width of the native popover.
-            # Use the row of the verified recovery button and the distinct
-            # horizontal center of Settings, as in host.ui_test.
-            self.point(menu_x - 224 / 2048, footer["y"])
+            if via_panel_row:
+                self.click(page, region=(0.58, 0.06, 0.37, 0.70))
+            else:
+                footer = self.expect("The menu panel toolbar was not visible",
+                                     lambda rows: max(rows, key=lambda row: row["y"], default=None),
+                                     read=lambda: self.rows("恢复网络"))
+                x, y = footer["x"], footer["y"]
+                region = (max(0, x - 0.23), y - 0.022, 0.155, 0.044)
+                label = self.labels("设置", region) or self.labels("没置", region)
+                self.point(label[0]["x"] if label else x - 0.15, y)
 
         def settings_window():
             try:
@@ -94,7 +104,22 @@ class GuestUI:
 
         self.settings_bounds = _host().await_condition(12, "The App did not show its Settings window", settings_window)
         x, y, width, height = self.settings_bounds
-        self.click(page, region=(x, y, width, min(height, 0.09)))
+        if not via_panel_row:
+            entries = ("通用", "账号", "连接", "分流", "出口保护", "流量", "诊断")
+            bar = (x, y, width, min(height, 0.09))
+            labels = self.labels(page, bar)
+            if labels:
+                self.point(labels[0]["x"], labels[0]["y"])
+            else:
+                with self.screen() as screen:
+                    _require((screen.width, screen.height) == (2048, 1536), "Unexpected guest console dimensions")
+                    # SettingsTabBar centers seven 62-point buttons with 2-point
+                    # spacing in a 52-point bar. This Retina fixture is 2x.
+                    offset = (entries.index(page) - 3) * 128
+                    screen.click(round((x + width / 2) * screen.width + offset), round(y * screen.height + 52))
+        heading = {"连接": "打开 App 时自动连接", "分流": "按网站分流", "出口保护": "添加保护"}.get(page)
+        if heading:
+            self.text(heading, read=lambda: self.rows(region=self.settings_bounds))
         return self.settings_bounds
 
     def menu_point(self):
@@ -121,12 +146,18 @@ class GuestUI:
 
     def scroll_to(self, label):
         x, y, width, height = self.settings_bounds
-        for _ in range(9):
-            if self.rows(label, region=self.settings_bounds):
-                return
+        for ticks in (4,) * 8 + (-5,) * 10:
+            matches = self.labels(label, self.settings_bounds)
+            if matches:
+                return matches[0]
             with self.screen() as screen:
-                screen.scroll_down(round(screen.width * (x + width * 0.67)), round(screen.height * (y + height * 0.63)), 4)
+                screen.scroll_down(round(screen.width * (x + width * 0.67)),
+                                   round(screen.height * (y + height * 0.63)), ticks)
         raise RuntimeError(f"Settings did not reveal {label}")
+
+    def click_scrolled(self, label):
+        row = self.scroll_to(label)
+        self.point(row["x"], row["y"])
 
 
 def _cli(guest, *args):
@@ -182,6 +213,8 @@ def _health_text(text, expected):
     if expected == "正常":
         # A measured latency is the healthy label's optional suffix.
         return "正常" in text or bool(re.search(r"\b\d+(?:\.\d+)?\s*ms\b", text, re.I))
+    if expected == "连不上":
+        return any(reason in _normalize(text) for reason in ("连不上", "与代理通信出错"))
     return expected in _normalize(text)
 
 
@@ -191,21 +224,32 @@ def _proxy_menu_health(rows, name, expected):
                if ":" in row["text"] or "：" in row["text"])
 
 
-def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, settings_caption, state):
+def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, settings_caption, state, output):
     """The panel stays open over the existing Settings window during the CLI change."""
     read_panel = ui.panel()
     started = time.monotonic()
     _cli(guest, *action)
+    samples = []
 
     def all_surfaces(rows):
         panel = _panel_state(rows, panel_title, panel_caption)
         joined = "".join(_normalize(row["text"]) for row in rows)
-        if panel and _normalize(settings_caption) in joined and state(_status(guest)):
-            return round(time.monotonic() - started, 3)
+        cli = _status(guest)
+        matched = {"panel": bool(panel), "settings": _normalize(settings_caption) in joined, "cli": state(cli)}
+        elapsed = round(time.monotonic() - started, 3)
+        samples.append({**matched, "seconds": elapsed})
+        if all(matched.values()):
+            return elapsed
         return None
 
-    elapsed = ui.expect(f"{panel_title} did not converge in the panel, Settings and CLI",
-                        all_surfaces, seconds=5, read=read_panel)
+    try:
+        elapsed = ui.expect(f"{panel_title} did not converge in the panel, Settings and CLI",
+                            all_surfaces, seconds=max(0.01, 5 - (time.monotonic() - started)), read=read_panel)
+    finally:
+        found = output / "quality-observation.json"
+        evidence = json.loads(found.read_text()) if found.is_file() else {}
+        evidence[panel_title + " " + panel_caption] = samples
+        _ui_report(output, evidence)
     _require(elapsed <= 5, "The three views converged after the five-second limit")
     ui.keys("<esc>")
     return elapsed
@@ -221,18 +265,18 @@ def case_cli_11(guest, output):
         changes["proxy"] = _synchronized_change(
             guest, ui, action=("split", "proxy", "off"), panel_title="分流代理", panel_caption="关",
             settings_caption="分流代理已在菜单栏面板上关闭",
-            state=lambda status: status["split"]["proxy"] is False and not status["split"]["proxy_running"])
+            state=lambda status: status["split"]["proxy"] is False and not status["split"]["proxy_running"], output=output)
         ui.settings("出口保护", reopen=False)
         changes["egress"] = _synchronized_change(
             guest, ui, action=("egress", "set", "off"), panel_title="出口保护", panel_caption="已暂停",
             settings_caption="已全部暂停",
-            state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"])
+            state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"], output=output)
         ui.settings("连接", reopen=False)
         ui.scroll_to("断线了怎么办")
         changes["drop"] = _synchronized_change(
             guest, ui, action=("drop-protection", "off"), panel_title="断线保护",
             panel_caption="关·掉线走本地网络", settings_caption="Cisco 断开后直接用本地网络上网",
-            state=lambda status: status["drop_protection"] == {"on": False, "holding": False})
+            state=lambda status: status["drop_protection"] == {"on": False, "holding": False}, output=output)
         ui.settings("分流", reopen=False)
         ui.click("分流直连", region=ui.settings_bounds)
         _require(_read(guest, "config", "get", "local.split_proxy")["value"] is False, "Proxy was not paused")
@@ -240,13 +284,13 @@ def case_cli_11(guest, output):
             guest, ui, action=("config", "import", fixture["share"]), panel_title="分流直连",
             panel_caption="2条不走Cisco", settings_caption="分流直连·2条",
             state=lambda status: status["split"]["direct"] and set(_read(
-                guest, "config", "get", "split.direct.rules")["value"]) == set(fixture["share_rules"]))
+                guest, "config", "get", "split.direct.rules")["value"]) == set(fixture["share_rules"]), output=output)
         changes["rollback"] = _synchronized_change(
             guest, ui, action=("config", "import", fixture["rollback"], "--snapshot"),
             panel_title="分流直连", panel_caption="1条不走Cisco", settings_caption="分流直连·1条",
             state=lambda status: not status["split"]["proxy"] and status["drop_protection"]["on"] and
             status["egress"]["on"] and _read(
-                guest, "config", "get", "split.direct.rules")["value"] == fixture["baseline_rules"])
+                guest, "config", "get", "split.direct.rules")["value"] == fixture["baseline_rules"], output=output)
         _ui_report(output, changes)
         _ack(output, "fixture")
         return {**_guest_result(output, 20), "seconds_to_converge": changes}
@@ -384,23 +428,21 @@ def case_egr_17(guest, output):
     ui = GuestUI(guest)
     with _observe_ui(guest, output, ui):
         denied = _phase(guest, output, "country")
-        ui.settings("出口保护")
-        ui.scroll_to("允许加拿大")
-        ui.click("允许加拿大", region=ui.settings_bounds)
+        ui.settings("出口保护", via_panel_row=True)
+        ui.click_scrolled("允许加拿大")
         ui.text("以后也允许从加拿大出去")
         ui.click("允许加拿大", bottom=True)
         _ui_report(output, {"before": denied, "settings_allowed_country": True})
         _ack(output, "country")
         _phase(guest, output, "exception")
         ui.scroll_to("vm-egress-other.example")
-        ui.scroll_to("加入例外…")
-        ui.click("加入例外…", region=ui.settings_bounds)
+        ui.click_scrolled("加入例外…")
         ui.text("跳过 vm-egress-other.example 的出口检查")
         ui.click("加入例外", bottom=True)
         _ack(output, "exception")
         _phase(guest, output, "persisted")
         ui.keys("<cmd-down>w<cmd-up>")
-        ui.settings("出口保护")
+        ui.settings("出口保护", via_panel_row=True)
         ui.text("美国", read=lambda: ui.rows(region=ui.settings_bounds))
         ui.text("加拿大", read=lambda: ui.rows(region=ui.settings_bounds))
         ui.click("Exception fixture", region=ui.settings_bounds)
@@ -424,7 +466,7 @@ def _speed_regions(rows):
     if len(columns) == 2 and abs(columns["代理"]["y"] - columns["直连"]["y"]) < 0.01:
         # The labels anchor the download line. Crop out the arrows and the
         # upload line so Vision cannot read an arrow as a leading digit.
-        return {label: (r["x"] + (0 if label == "代理" else -0.011), r["y"] + 0.01, 0.085, 0.026)
+        return {label: (r["x"] + (0 if label == "代理" else -0.003), r["y"] + 0.01, 0.085, 0.026)
                 for label, r in columns.items()}
     return {}
 
@@ -475,19 +517,17 @@ def case_od_03(guest, output):
     ui.settings("连接")
     ui.scroll_to("添加第一条规则")
 
-    def begin():
-        ui.scroll_to("添加第一条规则")
-        ui.click("添加第一条规则", region=ui.settings_bounds)
-        ui.scroll_to("保存")
+    def begin(first):
+        ui.click_scrolled("添加第一条规则" if first else "添加规则")
 
     def entry(label, value):
-        ui.scroll_to(label)
-        ui.click(label, region=ui.settings_bounds)
+        ui.click_scrolled(label)
         ui.keys(value)
 
     evidence = {}
-    for label, value in (("Wi-Fi 名称", "Fixture-WiFi"), ("DNS 搜索域", "corp.test"), ("URL 返回 200", None)):
-        begin()
+    for index, (label, value) in enumerate(
+            (("Wi-Fi 名称", "Fixture-WiFi"), ("DNS 搜索域", "corp.test"), ("URL 返回 200", None))):
+        begin(first=index == 0)
         if value is None:
             ui.click("不使用")
             ui.click("URL 返回 200", contains=True)
@@ -497,15 +537,19 @@ def case_od_03(guest, output):
         ui.text("条件可被伪造")
         ui.text("受系统信任的内网 HTTPS 探针")
         evidence[label] = "warning and HTTPS alternative visible"
-        ui.scroll_to("取消")
-        ui.click("取消", region=ui.settings_bounds)
-    begin()
+        ui.click_scrolled("保存")
+    begin(first=False)
     ui.click("不使用")
     ui.click("URL 返回 200", contains=True)
     entry("https://intranet.example.com/", "https://fixture.example/")
     ui.text("仅经物理网卡")
     _require(not any("条件可被伪造" in _normalize(r["text"]) for r in ui.rows()),
              "The editor still marked the certificate-validated HTTPS option as spoofable")
-    ui.scroll_to("取消")
-    ui.click("取消", region=ui.settings_bounds)
-    return {"weak_conditions": evidence, "https_selectable": True}
+    ui.click_scrolled("保存")
+    rules = _read(guest, "config", "get", "local.on_demand")["value"]
+    _require(not rules["enabled"] and len(rules["rules"]) == 4, "The Settings editor did not save all four rules")
+    seen = rules["rules"]
+    _require(seen[0]["ssids"] == ["Fixture-WiFi"] and seen[1]["domains"] == ["corp.test"] and
+             seen[2]["probe"]["target"] == "http://fixture.example/" and
+             seen[3]["probe"]["target"] == "https://fixture.example/", "The saved conditions differed from the editor")
+    return {"weak_conditions": evidence, "https_selectable": True, "saved_rule_count": len(seen)}
