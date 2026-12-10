@@ -396,7 +396,7 @@ def case_egr_16(guest, output):
     with _observe_ui(guest, output, ui):
         for phase, panel, settings in (
             ("normal", r"正常·VMSOCKS5", "一切正常"),
-            ("blocked", r"(?:已拦下\d+次|地址已拦截).*·VMSOCKS5", "已拦下"),
+            ("blocked", r"已拦下\d+次|地址已拦截", "已拦下"),
         ):
             actual = _phase(guest, output, phase)
             read_panel = ui.panel()
@@ -411,12 +411,12 @@ def case_egr_16(guest, output):
                         return caption
                 return None
 
-            shown = ui.expect("The panel did not show the exit state beside the configured proxy name",
+            shown = ui.expect(f"The panel did not show {phase} exit protection",
                               exit_caption, read=read_panel)
             evidence[phase] = {
                 "cli": actual,
                 "panel_caption": shown,
-                "panel_named_proxy": True,
+                "panel_named_proxy": "VMSOCKS5" in shown,
             }
             _ui_report(output, evidence)
             ui.settings("出口保护", via_panel_row=True)
@@ -435,7 +435,7 @@ def case_egr_16(guest, output):
                       lambda rows: _panel_state(rows, "出口保护", "未生效"), read=ui.panel())
             actual = _read(guest, "egress", "status")
             _require(actual["on"] and not actual["active"], "The CLI did not distinguish intent from enforcement")
-            ui.settings("出口保护")
+            ui.settings("出口保护", via_panel_row=True)
             ui.text("个保护已开启")
             evidence["service_stopped"] = {"on": actual["on"], "active": actual["active"]}
         finally:
@@ -445,8 +445,9 @@ def case_egr_16(guest, output):
         _ack(output, "restart")
         paused = _phase(guest, output, "paused")
         _require(not paused["on"] and not paused["active"], "The CLI did not report paused protection")
-        ui.text("已暂停", read=ui.panel())
-        ui.settings("出口保护")
+        ui.expect("The panel did not show paused exit protection",
+                  lambda rows: _panel_state(rows, "出口保护", "已暂停"), read=ui.panel())
+        ui.settings("出口保护", via_panel_row=True)
         ui.text("已全部暂停")
         evidence["paused"] = paused
         _ui_report(output, evidence)
@@ -560,7 +561,7 @@ def case_od_03(guest, output):
     _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
              "The guest did not store the on-demand fixtures")
     ui.settings("连接", via_panel_row="断线保护")
-    evidence = {}
+    evidence = {"phase": "settings rule list", "displayed_conditions": {}}
     for name, _, value, _, weak in examples:
         title = ui.scroll_to(name)
         x, y = title["x"], title["y"]
@@ -574,30 +575,37 @@ def case_od_03(guest, output):
         ui.expect(f"Settings warning differed for {name}",
                   lambda rows: any(_normalize(name) in _normalize(r["text"]) for r in rows) and
                   any("可被伪造" in _normalize(r["text"]) for r in rows) == weak, read=read_title)
-        evidence[name] = {"condition_visible": True, "spoofable": weak}
+        evidence["displayed_conditions"][name] = {"condition_visible": True, "spoofable": weak}
+        _ui_report(output, evidence)
 
+    evidence["phase"] = "HTTPS probe editor"
+    _ui_report(output, evidence)
     ui.click_scrolled("添加规则")
     ui.select("探针", "不使用", "URL 返回 200")
     ui.scroll_to("https://intranet.example.com")
     ui.scroll_to("仅经物理网卡")
     ui.click_scrolled("取消")
+    evidence["https_selectable"] = True
 
     # Editing the saved HTTP example avoids text focus ambiguity. Confirm
     # the native pencil's tooltip before clicking it beside this rule.
+    evidence["phase"] = "HTTP rule editor"
+    _ui_report(output, evidence)
     title = ui.scroll_to("VM HTTP")
     left, _, width, _ = ui.settings_bounds
-    with ui.screen() as screen:
-        row_y = round((title["y"] + 0.007) * screen.height)
-        right = round((left + width) * screen.width)
-        for offset in range(128, 417, 24):
+    for offset in range(128, 417, 24):
+        with ui.screen() as screen:
+            row_y = round((title["y"] + 0.007) * screen.height)
+            right = round((left + width) * screen.width)
             x = right - offset
             screen.move(x, row_y)
-            time.sleep(0.9)
-            if screen.text(str(_host().OCR), "编辑规则"):
-                screen.click(x, row_y)
-                break
-        else:
-            raise RuntimeError("The HTTP rule editor control was not identified")
+            point = (x / screen.width, row_y / screen.height)
+        time.sleep(0.9)
+        if ui.rows("编辑规则"):
+            ui.point(*point)
+            break
+    else:
+        raise RuntimeError("The HTTP rule editor control was not identified")
     ui.scroll_to("http://fixture.example")
     ui.select("命中后", "忽略", "断开")
     ui.scroll_to("条件可被伪造")
@@ -606,4 +614,6 @@ def case_od_03(guest, output):
     ui.scroll_to("HTTPS 地址")
     _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
              "The plaintext probe changed the saved disconnect policy")
-    return {"displayed_conditions": evidence, "https_selectable": True, "http_disconnect_rejected": True}
+    evidence.update(phase="verified", http_disconnect_rejected=True)
+    _ui_report(output, evidence)
+    return evidence

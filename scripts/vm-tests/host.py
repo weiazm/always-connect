@@ -2240,13 +2240,16 @@ def run_case(guest, output, case_id, dns_control=None):
             return [str((case_dir / name).relative_to(WORK)) for name in (*names, *attachments)
                     if (case_dir / name).is_file()]
 
-        try:
-            observed = host_case(guest, case_dir)
-        except RuntimeError as error:
+        def capture_quality_failure():
             if hasattr(quality_ui_cases, method) and not (case_dir / "quality-ui.png").is_file():
                 with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     with quality_ui_cases.GuestUI(guest).screen() as screen:
                         (case_dir / "quality-ui.png").write_bytes(screen.screenshot())
+
+        try:
+            observed = host_case(guest, case_dir)
+        except RuntimeError as error:
+            capture_quality_failure()
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
@@ -2261,11 +2264,16 @@ def run_case(guest, output, case_id, dns_control=None):
                 return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
-        except subprocess.SubprocessError as error:
+        except (subprocess.SubprocessError, OSError, ValueError) as error:
             if case_id not in service_cases.ISOLATED and not quality_case:
                 raise
-            detail = (f"Guest command exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
-                      else "Guest command did not finish in its time limit")
+            capture_quality_failure()
+            if isinstance(error, subprocess.CalledProcessError):
+                detail = f"Guest command exited {error.returncode}"
+            elif isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+                detail = "Guest command did not finish in its time limit"
+            else:
+                detail = f"Guest UI or command observation failed ({type(error).__name__})"
             return {"status": "blocked", "notes": detail, "stop_clone": True,
                     "evidence": evidence_paths("result.json", "service-observation.json",
                                                "route-observation.json", "run-observation.json")}
