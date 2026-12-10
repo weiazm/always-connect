@@ -198,7 +198,10 @@ final class SettingsLink {
                 reply(id, "0")
                 return
             }
-            client.saveEgress(update.config, replacing: update.previous) { [weak self] ok in self?.reply(id, ok ? "1" : "0") }
+            client.saveEgress(update.config, replacing: update.previous) { [weak self] ok in
+                if ok { ProfileStore.syncPreferences() }
+                self?.reply(id, ok ? "1" : "0")
+            }
             return
         case "egressStatus":
             client.fetchEgressJSON { [weak self] json in self?.reply(id, json) }

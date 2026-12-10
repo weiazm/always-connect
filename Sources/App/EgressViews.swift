@@ -57,6 +57,19 @@ struct EgressStatusPill: View {
 /// Human-readable name and route tone for an egress path wire value
 /// ("cisco", "proxy:<n>", "local"; DESIGN §71).
 enum EgressRouteDisplay {
+    static func panelCaption(_ caption: String, status: EgressProtection.Status?,
+                             rules: Set<UInt32>, routes: [ProxyRoute]) -> String {
+        guard !routes.isEmpty, let status, status.running else { return caption }
+        let paths = Set(status.groups.filter { rules.contains($0.id) }.flatMap { group in
+            (group.paths ?? []).map(\.path) + (group.path.map { [$0] } ?? [])
+        })
+        var seen = Set<String>()
+        let names = routes.enumerated().compactMap { index, route in
+            paths.contains("proxy:\(index)") && !route.name.isEmpty && seen.insert(route.name).inserted ? route.name : nil
+        }
+        return names.isEmpty ? caption : caption + " · " + names.joined(separator: "、")
+    }
+
     static func info(for path: String?, routes: [ProxyRoute]) -> (name: String, color: Color)? {
         guard let path, !path.isEmpty else { return nil }
         if path == "cisco" { return ("Cisco", SettingsTone.vpn) }

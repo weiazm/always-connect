@@ -232,7 +232,8 @@ enum ControlStatus {
         guard let connections else {
             return .failure(code: "failed", message: "后台服务没有回复连接列表")
         }
-        let grouped = ConnectionsPage.group(connections)
+        let names = ProfileStore.loadAppSettings().activeProxyRoutes.map(\.name)
+        let grouped = ConnectionsPage.group(connections, proxyNames: names)
         let filtered = grouped.filter { row in
             if via != "all" && row.via != via { return false }
             guard !query.isEmpty else { return true }
@@ -243,10 +244,11 @@ enum ControlStatus {
                 || row.protocolName.lowercased().contains(query)
                 || row.via.lowercased().contains(query)
                 || row.reason.lowercased().contains(query)
+                || (row.proxyName?.lowercased().contains(query) ?? false)
         }
         return .success([
             "rows": filtered.map { row in
-                [
+                var fields: [String: Any] = [
                     "process": row.process,
                     "address": row.address,
                     "protocol": row.protocolName,
@@ -255,7 +257,9 @@ enum ControlStatus {
                     "count": row.count,
                     "down_bps": row.down,
                     "up_bps": row.up,
-                ] as [String: Any]
+                ]
+                fields["proxy_name"] = row.proxyName
+                return fields
             },
             "total_connections": connections.count,
             "matched_rows": filtered.count,

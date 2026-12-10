@@ -1,6 +1,6 @@
 //! Proxy-only sessions, proxy links, and managed Hysteria2 clients.
 
-use super::{c_str, owned};
+use super::{c_list, c_str, owned};
 use std::ffi::{c_char, c_void, CString};
 
 #[no_mangle]
@@ -74,6 +74,37 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
 
 /// The proxy-only session behind an opaque handle.
 pub struct ProxyOnlyHandle(std::sync::Mutex<crate::proxy_only::ProxyOnly>);
+
+pub struct ProxyConnectionsJob {
+    routing: std::sync::Arc<crate::split_proxy::Routing>,
+    gateways: Vec<String>,
+}
+
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_connections_job(
+    handle: *const ProxyOnlyHandle,
+    gateways: *const c_char,
+) -> *mut ProxyConnectionsJob {
+    let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.0.lock().unwrap().routing());
+    routing.map_or(std::ptr::null_mut(), |routing| Box::into_raw(Box::new(ProxyConnectionsJob {
+        routing,
+        gateways: c_list(gateways, ','),
+    })))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_connections_run(job: *mut ProxyConnectionsJob) -> *mut c_char {
+    if job.is_null() { return owned("[]".into()); }
+    let ProxyConnectionsJob { routing, gateways } = *unsafe { Box::from_raw(job) };
+    let context = crate::connections::Context {
+        gateway_ips: gateways,
+        direct_addresses: Vec::new(),
+        direct_networks: Vec::new(),
+        names: None,
+        proxy: Some(&routing),
+    };
+    owned(crate::connections::to_json(&crate::connections::list(&context)))
+}
 
 static PROXY_ONLY_EGRESS_PROBE: std::sync::OnceLock<std::sync::Mutex<Option<crate::egress_control::ProbeHook>>> =
     std::sync::OnceLock::new();

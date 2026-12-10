@@ -72,8 +72,8 @@ struct ShareSection: View {
         undoing = true
         ActionDispatcher.undoImportFromUI(change) { ok in
             undoing = false
-            undo = nil
-            message = ok ? "已撤销这次导入。" : "已撤销，但出口保护没能改回去，请到「出口保护」页看一下。"
+            if ok { undo = nil }
+            message = ok ? "已撤销这次导入。" : "后台服务还没确认恢复，可再试一次撤销。"
         }
     }
 }

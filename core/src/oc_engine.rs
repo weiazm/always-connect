@@ -153,9 +153,10 @@ const LOGIN_NO_TUNNEL: &str = "连接在隧道建立前中断";
 const LOGIN_UNREACHABLE: &str = "无法到达 VPN 网关";
 const LOGIN_REFUSED: &str = "VPN 网关拒绝连接";
 const LOGIN_TIMEOUT: &str = "连接 VPN 网关超时";
+const LOGIN_COMPONENT_UNTRUSTED: &str = "内置连接组件缺失或不可信，请重新安装后台服务";
 
 pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
-    [LOGIN_NO_TUNNEL, LOGIN_UNREACHABLE, LOGIN_REFUSED, LOGIN_TIMEOUT]
+    [LOGIN_NO_TUNNEL, LOGIN_UNREACHABLE, LOGIN_REFUSED, LOGIN_TIMEOUT, LOGIN_COMPONENT_UNTRUSTED]
         .into_iter().find(|label| *label == detail)
 }
 

@@ -130,6 +130,12 @@ struct ConnectionsUITest {
         }
         let first = ProxyRoute(name: "A", kind: .hysteria2, host: "192.0.2.1", port: 443, sites: [])
         let second = ProxyRoute(name: "B", kind: .socks5, host: "192.0.2.2", port: 1080, sites: [])
+        let livePaths = #"{"running":true,"checking":[1],"groups":[{"id":1,"name":"Test","state":"ok","lastCheck":1,"observed":[],"path":"proxy:1"},{"id":2,"name":"Inactive","state":"ok","lastCheck":1,"observed":[],"path":"proxy:0"}],"records":[]}"#
+        let pathStatus = EgressProtection.Status.monitoring(Data(livePaths.utf8))
+        for status in ["正常", "部分地址已拦截", "正在核对出口", "尚未核实出口"] {
+            check(EgressRouteDisplay.panelCaption(status, status: pathStatus, rules: [1], routes: [first, second])
+                  == status + " · B", "panel retains the status and names the active proxy")
+        }
         let health = ProxyHealth()
         health.preview([first.id: ProxyCheck(level: .ok, text: "OK", millis: 80, at: Date()),
                         second.id: ProxyCheck(level: .fail, text: "timeout", at: Date())])
@@ -144,6 +150,12 @@ struct ConnectionsUITest {
         // Use the real settings process' snapshot entry. A late engine state
         // can still say connected while the menu App reports a trust failure.
         let manager = HelperClient.shared
+        let componentFailure = "内置连接组件缺失或不可信，请重新安装后台服务"
+        manager.lastError = componentFailure
+        manager.markHelperReachable()
+        check(manager.lastError == componentFailure, "component repair remains visible after a successful status read")
+        manager.clearOwnLoginError()
+        check(manager.lastError == nil, "a new login clears the old component repair hint")
         manager.applyRemoteSnapshot(#"{"state":0,"preparingEngine":true,"ownConnection":true}"#)
         check(manager.panelConnectionState == .connecting && manager.switchIsOn && !manager.showsConnected,
               "accepted login shows preparation before the engine pushes state")
@@ -269,8 +281,9 @@ struct ConnectionsUITest {
         // Proxied connections (§69.12): their own way, by proxy, before VPN.
         var proxied = Fixture.row(3)
         proxied.via = "proxy"; proxied.reason = "分流代理"; proxied.proxy = 0
-        let grouped = ConnectionsPage.group([Fixture.row(2), proxied, proxied])
+        let grouped = ConnectionsPage.group([Fixture.row(2), proxied, proxied], proxyNames: [first.name, second.name])
         check(grouped.first?.via == "proxy" && grouped.first?.proxy == 0 && grouped.first?.count == 2
+              && grouped.first?.proxyName == first.name && grouped.last?.proxyName == nil
               && ConnectionsPage.wayName("proxy") == "代理" && ConnectionsPage.Filter.allCases.map(\.rawValue).contains("走代理"),
               "proxied connections group by proxy and show as 代理")
         print("PASS connection table scrolls both ways, tracks resizing and keeps position across row updates")

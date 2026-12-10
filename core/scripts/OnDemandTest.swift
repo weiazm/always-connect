@@ -9,6 +9,13 @@ import Foundation
         precondition(condition(), "FAIL \(label)"); count += 1; print("PASS \(label)")
     }
     static func main() {
+        check(NetworkFacts.searchDomains(state: [:], setup: ["SearchDomains": ["static.example"]]) == ["static.example"],
+              "physical service search domain can come from Setup alone")
+        check(NetworkFacts.searchDomains(state: ["SearchDomains": ["dhcp.example"], "DomainName": "link.example"],
+                                         setup: ["SearchDomains": ["static.example"]]) == ["static.example", "link.example"],
+              "manual search list takes precedence and preserves the physical domain")
+        check(NetworkFacts.searchDomains(state: ["SearchDomains": ["dhcp.example"]], setup: [:]) == ["dhcp.example"],
+              "removing the manual search list restores the physical State value")
         let c = OnDemandController()
         var facts = OnDemandFacts(network: "wifi", ssid: "Office-WiFi")
         var reads = 0, stops = 0, starts = 0, probes = 0

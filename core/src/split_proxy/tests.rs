@@ -468,8 +468,19 @@ fn changed_routes_close_only_their_existing_streams() {
         other => panic!("old connection still open: {other:?}"),
     }
     round_trip(&mut same, "");
-    round_trip(&mut rig.open("a.example", 443), "");
+    let mut imported = rig.open("a.example", 443);
+    round_trip(&mut imported, "");
     assert_eq!(second.asked.recv_timeout(Duration::from_secs(1)).unwrap(), "a.example:443");
+
+    // Undo: even an address held over from before import uses the restored
+    // proxy. The unchanged stream keeps forwarding over the same socket.
+    let cached = rig.routing.answer("a.example").unwrap();
+    rig.routing.set_table(Table::parse(&list(&[&first_line, "via:0:full:a.example", "via:0:full:b.example"])));
+    assert_eq!(rig.listener.reroute(&rig.routing, false), 1);
+    round_trip(&mut same, "");
+    round_trip(&mut rig.open_address(SocketAddrV4::new(cached, 443)), "");
+    let calls: Vec<_> = first.asked.try_iter().collect();
+    assert_eq!(calls.iter().filter(|name| *name == "a.example:443").count(), 2);
 }
 
 #[test]
