@@ -33,8 +33,7 @@ AlwaysConnect 本身按 [LICENSE](LICENSE)（MIT）发布。App 安装包里还�
   **把 App 交给别人的人**，应同时附上这些源码包，或在同一位置提供下载；对方索取时须提供。
 - **可替换**：AlwaysConnect 不链接这些库，只把 `bin/openconnect` 当作独立程序运行；`bin/openconnect` 经
   `@loader_path` 加载旁边 `lib/` 里的库。用户可以用自己编译的同名文件替换其中任意一个，做法见同目录的
-  `README-LGPL.txt`（替换后 `codesign --force --sign -` 重签，再在 App 里点"安装/更新后台服务"）。
-  App 不校验这些文件的哈希，不阻止替换。
+  `README-LGPL.txt`。从源码构建后，用同一张自有证书签名 App、后台服务与组件。
 
 ## 2. Hysteria2 客户端（MIT）
 

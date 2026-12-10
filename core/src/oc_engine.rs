@@ -111,6 +111,8 @@ pub const QUIET_INTERVAL: f64 = 900.0;
 /// (±20%; the first push backoff when configured) before giving up (§43).
 pub const DECLINED_RETRY: f64 = 30.0;
 
+type BundledCodeVerifier = dyn Fn(&Path) -> bool + Send + Sync;
+
 pub struct Hooks {
     /// (state code 0-5, detail).
     pub state: Box<dyn Fn(i32, &str) + Send + Sync>,
@@ -123,6 +125,8 @@ pub struct Hooks {
     pub local_dns: Box<dyn Fn(&str) -> Vec<String> + Send + Sync>,
     /// macOS's root certificates as a PEM path (Security), or None.
     pub system_roots: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Strict code signature check against the running service's certificate.
+    pub verify_bundled_code: Box<BundledCodeVerifier>,
     /// A stop() asked to be told: openconnect is gone, routes and pf restored.
     pub stopped: Box<dyn Fn() + Send + Sync>,
 }
@@ -234,22 +238,43 @@ fn is_ipv4(s: &str) -> bool {
 }
 
 pub const BUNDLED_DIR: &str = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect";
+const BUNDLED_OPENCONNECT: &str = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect";
 
-/// The bundled openconnect, run as root only when root owns it and
-/// nobody else can write it or any ancestor. Symlinks are refused.
+/// Check ownership and mode of an executable and its ancestors. The
+/// caller must also check its signature before executing it as root.
 pub fn bundled_is_trusted(file: &str) -> bool {
+    bundled_private_file(Path::new(file)) && is_executable(file)
+}
+
+fn bundled_private_file(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let path = Path::new(file);
     if !path.is_absolute() || !path.starts_with(BUNDLED_DIR) {
         return false;
     }
-    for cursor in path.ancestors() {
+    for (index, cursor) in path.ancestors().enumerate() {
         let Ok(meta) = std::fs::symlink_metadata(cursor) else { return false };
-        if meta.file_type().is_symlink() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        let expected_type = if index == 0 { meta.is_file() } else { meta.is_dir() };
+        if !expected_type || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return false;
         }
     }
-    is_executable(file)
+    true
+}
+
+fn verify_openconnect_bundle(verify: &BundledCodeVerifier) -> bool {
+    if !bundled_is_trusted(BUNDLED_OPENCONNECT) || !verify(Path::new(BUNDLED_OPENCONNECT)) {
+        return false;
+    }
+    // The packaged executable loads the files in this directory through
+    // @loader_path. They execute in the same root process.
+    let Ok(libraries) = std::fs::read_dir(Path::new(BUNDLED_DIR).join("lib")) else { return false };
+    let mut libraries = libraries.peekable();
+    libraries.peek().is_some() && libraries.all(|entry| {
+        entry.is_ok_and(|entry| {
+            let path = entry.path();
+            bundled_private_file(&path) && verify(&path)
+        })
+    })
 }
 
 fn is_executable(path: &str) -> bool {

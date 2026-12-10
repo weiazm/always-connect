@@ -4,7 +4,7 @@ fn split_engine(name: &str) -> (Engine, PathBuf) {
     split_engine_with_hooks(name, Hooks {
         state: Box::new(|_, _| {}), terminal: Box::new(|_| {}),
         network_available: Box::new(|| true), physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
-        system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
     })
 }
 fn split_engine_with_hooks(name: &str, hooks: Hooks) -> (Engine, PathBuf) {
@@ -52,7 +52,7 @@ fn a_stop_request_after_the_engine_finished_is_answered_at_once() {
     let stopped=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=stopped.clone();
     let (engine,support)=split_engine_with_hooks("late-stop",Hooks {
         state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),
-        local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None),stopped:Box::new(move ||{count.fetch_add(1,Ordering::SeqCst);}),
+        local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None), verify_bundled_code: Box::new(|_| false),stopped:Box::new(move ||{count.fetch_add(1,Ordering::SeqCst);}),
     });
     let barrier=|engine:&Engine|{let (done,rx)=mpsc::channel();engine.send(Event::Barrier(done));rx.recv_timeout(Duration::from_secs(5)).unwrap();};
     engine.stop(false,true);barrier(&engine);
@@ -151,7 +151,7 @@ fn an_unchanged_state_is_handed_to_the_service_once() {
     let (engine,support)=split_engine_with_hooks("report-dedupe",Hooks {
         state:Box::new(move |_,detail|output.lock().unwrap().push(detail.into())),
         terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),
-        system_roots:Box::new(||None),stopped:Box::new(||{}),
+        system_roots:Box::new(||None), verify_bundled_code: Box::new(|_| false),stopped:Box::new(||{}),
     });
     {
         let c=engine.shared.core.lock().unwrap();
@@ -168,7 +168,7 @@ fn successful_split_recovery_replaces_a_stale_warning_without_repeated_pushes() 
     let (engine,support)=split_engine_with_hooks("warning-recovery",Hooks {
         state:Box::new(move |_,detail|output.lock().unwrap().push(detail.into())),
         terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),
-        system_roots:Box::new(||None),stopped:Box::new(||{}),
+        system_roots:Box::new(||None), verify_bundled_code: Box::new(|_| false),stopped:Box::new(||{}),
     });
     let (message,quiet,preserved)={let mut c=engine.shared.core.lock().unwrap();
         c.pf_error=Some("直连例外清理失败，网络保护状态未确认".into());
@@ -384,7 +384,7 @@ fn login_progress_distinguishes_http_reply_and_cstp_from_tunnel_readiness() {
         state: Box::new(move |state, detail| sink.lock().unwrap().push((state, detail.to_owned()))),
         terminal: Box::new(|_| {}), network_available: Box::new(|| true),
         physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
-        system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
     });
     {
         let mut c = engine.shared.core.lock().unwrap();
@@ -426,6 +426,7 @@ fn script_tun_reconnect_requires_new_transport_before_reusing_the_device() {
         physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
         local_dns: Box::new(|_| vec![]),
         system_roots: Box::new(|| None),
+        verify_bundled_code: Box::new(|_| false),
         stopped: Box::new(|| {}),
     });
     let iface = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
@@ -569,7 +570,7 @@ fn unchanged_interface_and_gateway_still_refresh_changed_dns_and_invalidate_old_
         state: Box::new(|_, _| {}), terminal: Box::new(|_| {}),
         network_available: Box::new(|| true), physical_network: Box::new(move |_| f.lock().unwrap().clone()),
         local_dns: Box::new(move |_| d.lock().unwrap().clone()),
-        system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
     });
     let epoch = {
         let mut c = engine.shared.core.lock().unwrap();
@@ -752,7 +753,7 @@ fn optional_route_failure_keeps_initial_and_reenabled_base_protection() {
     let guard=Arc::new(Guard::new(network_guard::Settings {support_dir:support.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())}));
     guard.owner_attached();
     let engine=Engine::new(Config {no_routes:true,test_active:true,support_dir:support.to_string_lossy().into(),boot_session:"B1".into(),script_path:"/usr/bin/true".into(),drop_protection:true,..Config::default()},Hooks {
-        state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None),stopped:Box::new(||{}),
+        state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None), verify_bundled_code: Box::new(|_| false),stopped:Box::new(||{}),
     },guard);
     {
         let mut c=engine.shared.core.lock().unwrap();c.physical_gateway=Some("192.168.1.1".into());
@@ -815,7 +816,7 @@ fn live_tunnel_binding_recovers_after_short_outage_without_another_hook() {
     let (engine, support) = split_engine_with_hooks("live-binding", Hooks {
         state: Box::new(|_,_| {}), terminal: Box::new(|_| {}),
         network_available: Box::new(|| true), physical_network: Box::new(move |_| observed.lock().unwrap().clone()),
-        local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None), stopped: Box::new(|| {}),
+        local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
     });
     let iface = if cfg!(target_os="macos") { "lo0" } else { "lo" };
     let udp=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

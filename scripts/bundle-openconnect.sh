@@ -141,22 +141,22 @@ scripts/fetch-third-party-sources.sh from the AlwaysConnect source tree).
 
 They are separate files, not linked into AlwaysConnect itself: the App
 runs bin/openconnect as its own program, and bin/openconnect loads the
-libraries in lib/ through @loader_path. To use your own build, replace
-any of these files with a compatible one (same library name), then sign
-the folder ad hoc so macOS will load it:
-    codesign --force --sign - lib/*.dylib bin/openconnect
-Quit AlwaysConnect first (this disconnects the VPN). Then deliberately
-install your modified components from Terminal, adjusting APP if needed:
-    APP=/Applications/AlwaysConnect.app
+libraries in lib/ through @loader_path. To use compatible replacements,
+build AlwaysConnect from source with your own code-signing certificate.
+Run the following commands from the source tree after setting IDENTITY
+to your certificate's name:
+    SIGN_IDENTITY="$IDENTITY" scripts/build-local.sh
+    APP="$PWD/.local-build/AlwaysConnect.app"
+Replace the files (keeping the same filenames), then sign the components
+and reseal the App with that same certificate:
+    OC="$APP/Contents/Resources/openconnect"
+    codesign --force --sign "$IDENTITY" "$OC"/lib/*.dylib "$OC/bin/openconnect"
+    codesign --force --options runtime --sign "$IDENTITY" "$APP"
+Quit any running copy of AlwaysConnect (this disconnects the VPN), then
+deliberately install the background service from Terminal:
     sudo /bin/bash "$APP/Contents/Resources/dev-helper.sh" install "$APP/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
-The script copies the component folder next to that Helper into
-/Library/PrivilegedHelperTools/AlwaysConnect-openconnect.
-
-App management buttons accept only a complete, unmodified App signed
-with its original certificate. Replacing a component breaks the bundle
-seal; ad-hoc signing does not restore that certificate. Automatic root
-execution rejects modified bundles to prevent user-writable files from
-becoming administrator code. The explicit Terminal command above is a
-user-authorized replacement path; it does not weaken automatic verification.
+Open your custom App to use the service. At runtime the background
+service checks that the installed OpenConnect executable and its
+libraries are signed with the service's own certificate.
 EOF
 echo "bundled $(ls "$OUT/lib" | wc -l | tr -d ' ') libraries into $OUT ($(du -sh "$OUT" | cut -f1))"

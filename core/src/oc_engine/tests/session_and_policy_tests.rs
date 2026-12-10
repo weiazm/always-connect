@@ -52,7 +52,7 @@ use std::process::Command;
             relay: Some(RelayConfig { gateway_ip: peer.into(), arguments: vec![] }), ..Config::default() };
         let engine = Engine::new(config, Hooks { state: Box::new(|_,_| {}), terminal: Box::new(|_| {}),
             network_available: Box::new(|| true), physical_network: Box::new(|_| None),
-            local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None), stopped: Box::new(|| {}) }, guard.clone());
+            local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}) }, guard.clone());
         let base = Inputs { physical_if: "en99".into(), gateway_ips: vec![peer.into()], login_port: Some(443),
             ..Inputs::default() };
         guard.install_login(&engine.holder(), &base).unwrap();
@@ -156,6 +156,7 @@ use std::process::Command;
                 physical_network: Box::new(|_| None),
                 local_dns: Box::new(|_| vec![]),
                 system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
                 stopped: Box::new(|| {}),
             },
             guard.clone(),
@@ -215,6 +216,7 @@ use std::process::Command;
             Hooks {
                 state: Box::new(|_, _| {}), terminal: Box::new(|_| {}), network_available: Box::new(|| true),
                 physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
                 stopped: Box::new(|| {}),
             },
             guard,
@@ -236,18 +238,21 @@ use std::process::Command;
     }
 
     #[test]
-    fn root_default_never_falls_back_to_user_tools() {
-        let selected = Shared::default_executable(true);
-        match selected {
-            Some(path) => {
-                assert_eq!(path, format!("{BUNDLED_DIR}/bin/openconnect"));
-                assert!(bundled_is_trusted(&path));
-            }
-            None => assert!(!bundled_is_trusted(&format!("{BUNDLED_DIR}/bin/openconnect"))),
-        }
+    fn root_requires_a_fresh_signature_check_before_selecting_openconnect() {
+        let config = Config::default();
+        assert_eq!(Shared::executable(&config, true, || true).as_deref(), Some(BUNDLED_OPENCONNECT));
+        // A reconnect must refuse the same path if its component no longer verifies.
+        assert_eq!(Shared::executable(&config, true, || false), None);
         assert!(!bundled_is_trusted("/usr/bin/true"));
         assert!(!bundled_is_trusted("relative/bin/openconnect"));
-        assert!(Shared::default_executable(false).is_some());
+        let custom = Config { openconnect_path: Some("/usr/bin/true".into()), ..config };
+        assert_eq!(Shared::executable(&custom, true, || panic!("must refuse an override before verification")), None);
+        assert_eq!(Shared::executable(&custom, false, || panic!("unprivileged override")), custom.openconnect_path);
+    }
+
+    #[test]
+    fn unprivileged_default_can_use_system_openconnect_without_a_verifier() {
+        assert!(Shared::executable(&Config::default(), false, || panic!("unprivileged fallback")).is_some());
     }
 
     #[test]
@@ -276,7 +281,7 @@ use std::process::Command;
     }
     fn recovery_engine(support: &Path,guard: Arc<Guard>)->Engine {
         Engine::new(Config {no_routes:true,test_active:true,support_dir:support.to_string_lossy().into(),boot_session:"B1".into(),script_path:"/usr/bin/true".into(),physical_if:"en0".into(),drop_protection:true,direct_domains:Some(vec![]),..Config::default()},Hooks {
-            state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|Some(("192.168.1.1".into(),"en0".into()))),local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None),stopped:Box::new(||{}),
+            state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|Some(("192.168.1.1".into(),"en0".into()))),local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None), verify_bundled_code: Box::new(|_| false),stopped:Box::new(||{}),
         },guard)
     }
     #[test]
@@ -287,7 +292,7 @@ use std::process::Command;
             state: Box::new(move |code, detail| pushed.lock().unwrap().push((code, detail.to_owned()))),
             terminal: Box::new(|_| ()), network_available: Box::new(|| true),
             physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]),
-            system_roots: Box::new(|| None), stopped: Box::new(|| ()),
+            system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| ()),
         });
         let mut child = crate::child_io::spawn(Command::new("/bin/sleep").arg("10")).unwrap();
         {

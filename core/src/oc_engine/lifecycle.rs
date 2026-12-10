@@ -386,7 +386,10 @@ impl Shared {
         self.log_path(c, "start", None);
         if c.config.login_port.is_none() { self.take_over_held_set(c); }
         self.report(c, "starting");
-        if Self::executable(c).is_none() {
+        // Cheap preflight before starting the listeners. Only spawn_next
+        // authorizes a root launch, with the live signature check.
+        let root = unsafe { libc::geteuid() } == 0;
+        if Self::executable(&c.config, root, || bundled_is_trusted(BUNDLED_OPENCONNECT)).is_none() {
             self.spawn_next(c);
             return;
         }

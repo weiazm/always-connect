@@ -46,7 +46,7 @@ mac_proof = "H1"
 [[feature]]
 id = "own-connection"
 title = "自建连接与证书转接"
-design = ["23", "26", "45", "91", "102.3", "102.4"]
+design = ["23", "26", "45", "91", "102.3", "102.4", "104"]
 settings = "账号页选择证书、连接页选择模式"
 panel = "连接开关、转接阶段与错误"
 panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice", "lastError"]
@@ -55,7 +55,7 @@ diagnostics_bundle = ["connection", "certificate"]
 share = "none: 连接方式留在本机，登录证书选项绑定本机钥匙串"
 uninstall = "停止引擎与转接，清除 App 证书选择和会话状态，保留系统登录证书"
 cli = ["mode.set"]
-tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs"]
+tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh"]
 mac_proof = "I1"
 
 [[feature]]

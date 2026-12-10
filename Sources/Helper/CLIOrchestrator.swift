@@ -156,6 +156,10 @@ final class CLIOrchestrator {
             systemRoots: { _ in
                 SystemRoots.ensure(supportDir: CLIOrchestrator.defaultSupportDir).flatMap { strdup($0) }
             },
+            verifyBundledCode: { path in
+                guard let path, let decoded = String(validatingUTF8: path) else { return 0 }
+                return ClientRequirement.verifiesBundledBinary(atPath: decoded) ? 1 : 0
+            },
             stopped: { ctx in
                 guard let ctx else { return }
                 let box = Unmanaged<Box>.fromOpaque(ctx).takeUnretainedValue()
@@ -321,6 +325,7 @@ struct AcEngineHooks {
     var physicalNetwork: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
     var localDNS: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
     var systemRoots: @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+    var verifyBundledCode: @convention(c) (UnsafePointer<CChar>?) -> UInt32
     var stopped: @convention(c) (UnsafeMutableRawPointer?) -> Void
     var release: @convention(c) (UnsafeMutableRawPointer?) -> Void
 }
