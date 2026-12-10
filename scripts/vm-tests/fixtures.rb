@@ -127,6 +127,12 @@ class FixtureDNS
     when 'down' then return nil
     when 'bad-packet' then return "\xA5\xC3\x7E".b
     when 'short-header' then return packet.byteslice(0, 2) + [0x8180, 1].pack('n2')
+    when 'cyclic-name'
+      # One answer whose owner points to itself. The packet stays on the
+      # disposable guest's fixture link.
+      owner = 0xc000 | (12 + question.bytesize)
+      return packet.byteslice(0, 2) + [0x8180, 1, 1, 0, 0].pack('n5') + question +
+             [owner, 1, 1, 600, 4].pack('nnnNn') + IPAddr.new('203.0.113.39').hton
     when 'normal', 'delay', 'wrong-id', 'truncate' then nil
     else raise ArgumentError, "Unknown DNS fixture mode: #{mode}"
     end

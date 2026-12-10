@@ -162,11 +162,11 @@ class GatewayTest(unittest.TestCase):
         records = (json.loads(line) for line in path.read_text().splitlines()) if path.exists() else ()
         return [row for row in records if row["event"] == kind]
 
-    def dns_request(self, name=NAME, kind=1):
+    def dns_request(self, name=NAME, kind=1, destination=DNS):
         question = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
         query = struct.pack("!6H", 1234, 0x0100, 1, 0, 0, 0) + question + b"\0" + struct.pack("!HH", kind, 1)
         payload = struct.pack("!4H", 31337, 53, len(query) + 8, 0) + query
-        return frame(0, packet(DNS, 17, payload)), query
+        return frame(0, packet(destination, 17, payload)), query
 
     def assert_packet(self, reply, source, protocol):
         self.assertEqual(reply[0], 69)
@@ -174,6 +174,80 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(struct.unpack_from("!H", reply, 2)[0], len(reply))
         self.assertEqual(reply[12:20], source + CLIENT)
         self.assertEqual(checksum(reply[:20]), 0)
+
+    def test_tunnel_https_uses_the_requested_doh_peer(self):
+        (self.control / "serve-doh").touch()
+        (self.control / "primary-doh-down").touch()
+        _, query = self.dns_request("vm-proxy.example")
+        with self.connect_tls() as peer:
+            self.assertEqual(self.tunnel(peer, self.login(peer))[0], 200)
+            for port, target, expected in ((31338, "198.18.200.4", 503), (31339, "198.18.200.5", 200)):
+                address = socket.inet_aton(target)
+                sequence, acknowledge = 218, 0
+
+                def send(flags, content=b""):
+                    nonlocal sequence
+                    tcp = struct.pack("!HHIIBBHHH", port, 443, sequence, acknowledge, 0x50, flags, 16384, 0, 0)
+                    peer[0].sendall(frame(0, packet(address, 6, tcp + content)))
+                    sequence += len(content) + bool(flags & 3)
+
+                def receive():
+                    nonlocal acknowledge
+                    kind, reply = self.read_frame(peer)
+                    self.assertEqual(kind, 0)
+                    self.assert_packet(reply, address, 6)
+                    tcp = reply[20:]
+                    _, _, remote_seq, remote_ack, offset, flags, *_ = struct.unpack_from("!HHIIBBHHH", tcp)
+                    self.assertEqual(remote_ack, sequence)
+                    pseudo = address + CLIENT + struct.pack("!BBH", 0, 6, len(tcp))
+                    self.assertEqual(checksum(pseudo + tcp), 0)
+                    data = tcp[(offset >> 4) * 4:]
+                    acknowledge = (remote_seq + len(data) + bool(flags & 3)) & 0xffffffff
+                    return flags, data
+
+                send(2)
+                self.assertEqual(receive(), (18, b""))
+                send(16)
+                incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+                context = ssl.create_default_context(cafile=str(self.certs / "ca.pem"))
+                https = context.wrap_bio(incoming, outgoing, server_hostname=GATEWAY_NAME)
+                for _ in range(12):
+                    try:
+                        https.do_handshake()
+                        break
+                    except ssl.SSLWantReadError:
+                        if outgoing.pending:
+                            send(24, outgoing.read())
+                        _, data = receive()
+                        if data:
+                            incoming.write(data)
+                else:
+                    self.fail("Inner TLS did not complete")
+                # Flush the final handshake flight before checking the HTTP reply.
+                https.write(b"POST /dns-query HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\nContent-Length: " +
+                            str(len(query)).encode() + b"\r\n\r\n" + query)
+                send(24, outgoing.read())
+                for _ in range(12):
+                    _, data = receive()
+                    if data:
+                        incoming.write(data)
+                    try:
+                        reply = https.read()
+                    except ssl.SSLWantReadError:
+                        continue
+                    self.assertEqual(int(reply.split(b" ", 2)[1]), expected)
+                    if expected == 200:
+                        self.assertTrue(reply.endswith(TARGET))
+                    break
+                else:
+                    self.fail("No DoH response followed the inner TLS handshake")
+                for _ in range(4):
+                    flags, _ = receive()
+                    if flags & 1:
+                        break
+                else:
+                    self.fail("HTTPS peer did not close a connection that requested EOF")
+        self.assertEqual([item["peer"] for item in self.events("doh")], ["primary", "backup"])
 
     def test_authentication_upgrade_and_client_certificate(self):
         for identity in (None, "server"):
@@ -249,6 +323,21 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(checksum(reply[20:]), 0)
                 self.assertEqual(reply[24:], echo[4:])
         self.assertEqual([row["name"] for row in self.events("dns")], [NAME, NAME])
+
+    def test_share_dns_switch_and_undo_use_distinct_cacheable_answers(self):
+        (self.control / "cache-dns").touch()
+        backup = socket.inet_aton("198.18.200.3")
+        alternate_host = socket.inet_aton("198.18.200.21")
+        with self.connect_tls() as peer:
+            self.assertEqual(self.tunnel(peer, self.login(peer))[0], 200)
+            for destination, expected in ((DNS, TARGET), (backup, alternate_host), (DNS, TARGET)):
+                request, query = self.dns_request(destination=destination)
+                peer[0].sendall(request)
+                kind, reply = self.read_frame(peer)
+                self.assertEqual(kind, 0)
+                self.assert_packet(reply, destination, 17)
+                self.assertEqual(reply[28 + len(query):], struct.pack("!HHHIH4s", 0xc00c, 1, 1, 60, 4, expected))
+        self.assertEqual([row["alternate"] for row in self.events("dns")], [False, True, False])
 
     def test_faults_clear_and_reconnect(self):
         with self.connect_tls() as first, self.connect_tls() as second:

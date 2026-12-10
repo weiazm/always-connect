@@ -40,6 +40,8 @@ import cli_extra_cases
 import service_cases
 import release_recovery_cases
 import sharing_cases
+import security_cases
+import proxy_input_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -60,11 +62,14 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
+CSTP_KEY_CASES = OWN_TUN_CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
+CSTP_FIXTURE_PASSWORD = "synthetic-cstp-fixture"
 CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
-ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19"}
+ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19",
+                  "SEC-06", "CFG-12", "DNS-21"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
@@ -437,8 +442,8 @@ def stage_inputs(reuse_app=False, *, output=None):
     shutil.copy2(REPO / "install.sh", inputs / "install.sh")
     for script in sorted((REPO / "scripts/vm-tests").glob("*.rb")):
         shutil.copy2(script, scripts / "vm-tests" / script.name)
-    fixture = "mock_cstp_gateway.py"
-    shutil.copy2(REPO / "scripts/vm-tests" / fixture, scripts / "vm-tests" / fixture)
+    for fixture in ("mock_cstp_gateway.py", "cstp_https.py"):
+        shutil.copy2(REPO / "scripts/vm-tests" / fixture, scripts / "vm-tests" / fixture)
     stage_guest_python(inputs)
     (inputs / "docs").mkdir()
     shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
@@ -811,7 +816,8 @@ def stage_cstp_identities(directory, address):
     options.write_text(
         "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
         "authorityKeyIdentifier=keyid:always\n"
-        f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{CSTP_GATEWAY_NAME},IP:{address}\n"
+        f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{CSTP_GATEWAY_NAME},IP:{address},"
+        "DNS:vm-proxy.example,DNS:vm-dns-primary.example,DNS:vm-dns-backup.example\n"
     )
     openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=CSTP fixture server",
             "-keyout", "server.key", "-out", "server.csr")
@@ -1067,8 +1073,11 @@ def own_tunnel_fixture(guest, output, case_id):
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
         guest.call(guest.cli, "config", "set", "general.auto_connect_on_launch", "off", timeout=12)
+        vault = {account: CSTP_FIXTURE_PASSWORD}
+        if case_id == "SEC-06":
+            vault[f"proxy@proxy-{security_cases.PROXY_ROUTE}"] = security_cases.PROXY_PASSWORD
         guest.graphical_call(*security, "add-generic-password", "-a", "vault", "-s", service,
-                             "-G", json.dumps([account]), "-w", json.dumps({account: "synthetic-cstp-fixture"}),
+                             "-G", json.dumps(list(vault)), "-w", json.dumps(vault),
                              "-A", keychain)
         cleanup.callback(guest.graphical_call, *security, "delete-generic-password", "-a", "vault",
                          "-s", service, keychain)
@@ -1149,7 +1158,7 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
 def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
     approved = False
     next_approval = 0.0
-    cstp = case_id in OWN_TUN_CASES or case_id == "ROUTE-01"
+    cstp = case_id in CSTP_KEY_CASES or case_id == "ROUTE-01"
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
                    or cstp or case_id in ("PRX-07", "OBS-06"))
 
@@ -2160,7 +2169,8 @@ def run_case(guest, output, case_id, dns_control=None):
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
-                      (protection_cases, lifecycle_cases, cli_extra_cases, service_cases, release_recovery_cases, sharing_cases)
+                      (protection_cases, lifecycle_cases, cli_extra_cases, service_cases,
+                       release_recovery_cases, sharing_cases, security_cases, proxy_input_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
@@ -2342,6 +2352,9 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             elif selected == ["PRX-19"]:
                 cleanup.enter_context(test_dns(guest))
                 trust_fixture_certificate(guest)
+            elif selected in (["SEC-06"], ["CFG-12"], ["DNS-21"]):
+                # The isolated CSTP cases install their own controlled DNS.
+                probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
             elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):
                 cleanup.enter_context(test_dns(guest, product_probe=group in ("smoke", "cli-run", "residue"),
                                                control_dir=dns_control))

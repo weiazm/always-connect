@@ -1645,22 +1645,22 @@ method = "vm"
 group = "service-security"
 isolation = "fresh-base"
 cuts_network = false
-requires = ["console"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
-title = "内置组件被替换时停止"
+requires = ["console", "own_cstp", "guarded_run"]
+entry = "py:security_cases:case_own_02"
+timeout_sec = 360
+harness = "batch"
+title = "内置组件验签拒绝后保留断线保护，重装后恢复"
 steps = [
-  "sudo 用 ad-hoc 签名的同名副本替换 /Library/PrivilegedHelperTools/AlwaysConnect-openconnect",
-  "发起自建连接；期间 ps -axo user,comm",
-  "用控制台重新安装后台服务",
+  "来宾的组件目录加入不可执行的空文件，开启断线保护后连接隔离网关",
+  "核对拒绝提示、断线保护与手动恢复，再用控制台重新安装后台服务",
+  "重装后实测连接，模拟网关断开后核对重连",
 ]
 expect = [
-  "连接停止，状态提示重新安装后台服务",
-  "没有从 PATH、Homebrew 或用户目录启动的 openconnect",
-  "重装后组件恢复，连接流程回到正常的失败原因",
+  "验签拒绝后停止连接，状态提示重新安装后台服务，无 OpenConnect 子进程启动",
+  "断线保护持续拦截，手动恢复后公网 HTTPS 可用",
+  "重装签名组件后，连接、断开和重连均正常",
 ]
-refs = ["I24", "DESIGN §27"]
+refs = ["I24", "DESIGN §104"]
 
 [[case]]
 id = "OWN-03"
@@ -1939,17 +1939,18 @@ method = "vm"
 group = "proxy"
 isolation = "shared"
 cuts_network = false
-requires = ["dns", "tls_cert"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["dns", "tls_cert", "console", "guarded_run"]
+entry = "py:proxy_input_cases:case_prx_10"
+timeout_sec = 220
+harness = "batch"
 title = "代理地址与规则的首尾空白自动清理"
 actions = ["config.set", "config.get"]
 steps = [
-  "config set 代理地址与规则时带首尾空格和换行，再 config get",
+  "从设置编辑代理地址，从 config set 提交代理规则；两处输入带有首尾空白",
+  "读回快照与规则，访问 HTTPS 夹具",
 ]
 expect = [
-  "保存的值没有首尾空白，代理可用",
+  "保存的地址和规则无首尾空白，新代理监听端收到匹配的 HTTPS 连接",
 ]
 refs = ["L30"]
 
@@ -1962,17 +1963,17 @@ method = "vm"
 group = "proxy"
 isolation = "shared"
 cuts_network = false
-requires = ["dns", "tls_cert"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["dns", "tls_cert", "console", "guarded_run"]
+entry = "py:proxy_input_cases:case_prx_11"
+timeout_sec = 220
+harness = "batch"
 title = "非法代理配置被拒"
-actions = ["config.set"]
+actions = ["config.export"]
 steps = [
-  "依次 config set：端口 0、端口 65536、未知协议、空主机名、hy2:// 缺密码",
+  "通过设置窗口逐个输入端口 0、端口 65536、未知协议、空主机名和缺密码的 hy2://，尝试完成编辑",
 ]
 expect = [
-  "每条退出码 2，设置不变",
+  "每种输入都显示明确的校验提示并留在编辑器内，取消后快照逐字节相同，原代理继续可用",
 ]
 refs = ["DESIGN §69.8"]
 
@@ -2777,10 +2778,10 @@ method = "vm"
 group = "dns"
 isolation = "shared"
 cuts_network = false
-requires = ["dns", "tls_cert", "dns_control"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["dns", "tls_cert", "dns_control", "guarded_run"]
+entry = "ruby:cases_dns_boundaries:case_dns_14"
+timeout_sec = 120
+harness = "batch"
 title = "上游返回坏包"
 steps = [
   "夹具依次返回：随机字节、只有半个头、ID 不对、压缩指针成环",
@@ -5324,15 +5325,15 @@ group = "service-security"
 isolation = "fresh-base"
 cuts_network = false
 requires = []
-entry = "todo"
+entry = "ruby:cases_security_boundaries:case_sec_02"
 timeout_sec = 90
-harness = "todo"
+harness = "batch"
 title = "外部进程直接启动管理员脚本"
 steps = [
-  "终端直接运行 App 的 --admin-script 入口"
+  "外部进程启动签名 App 的 --admin-script 入口，保留空的标准输入管道且不关闭",
 ]
 expect = [
-  "读取脚本前退出，不弹管理员框"
+  "子进程在读取标准输入前以 77 退出，标准输出没有脚本执行回执",
 ]
 refs = ["I25"]
 
@@ -5346,16 +5347,16 @@ group = "service-security"
 isolation = "fresh-base"
 cuts_network = false
 requires = []
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+entry = "py:security_cases:case_sec_03"
+timeout_sec = 125
+harness = "batch"
 title = "第二个用户不能控制或读取"
 actions = ["status"]
 steps = [
-  "sysadminctl 新建标准用户 actest2；用该用户运行 alwaysconnect status，并尝试读取第一个用户的 control 目录"
+  "来宾新增标准用户 actest2，以该用户运行签名 App 的 status，读取主账号控制目录并尝试打开现有套接字",
 ]
 expect = [
-  "status 返回 unavailable 或 rejected；读取目录被拒绝"
+  "status 返回 unavailable 或 rejected，控制目录和套接字均返回权限拒绝，主账号仍能读取状态",
 ]
 refs = ["I30", "DESIGN §36.3"]
 
@@ -5391,15 +5392,16 @@ group = "lifecycle"
 isolation = "fresh-base"
 cuts_network = false
 requires = ["console"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+entry = "py:security_cases:case_sec_05"
+timeout_sec = 300
+harness = "batch"
 title = "root 只执行私有且验过签名的程序"
 steps = [
-  "在恢复网络、安装后台服务和卸载期间每秒采样 ps -axo user,comm"
+  "通过已签名 App 恢复网络和安装后台服务，再通过同一签名副本引导执行卸载；采样三个阶段的 root 进程",
 ]
 expect = [
-  "root 进程的路径只在 /Library/PrivilegedHelperTools、系统目录和 root 私有副本目录；没有来自 /Applications、/tmp、/Users 的"
+  "分别观察安装、恢复、卸载脚本从 root 所有且权限为 0700 的私有副本目录执行",
+  "后台服务版本目录也为 root 私有，安装后的签名可验证且 CDHash 与安装记录一致",
 ]
 refs = ["DESIGN §36.3", "I26"]
 
@@ -5410,18 +5412,18 @@ type = "security"
 priority = "P1"
 method = "vm"
 group = "sharing-diag"
-isolation = "shared"
+isolation = "fresh-clone"
 cuts_network = false
-requires = ["dns"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["console", "tls_cert", "own_cstp", "guarded_run"]
+entry = "py:security_cases:case_sec_06"
+timeout_sec = 300
+harness = "batch"
 title = "日志里没有夹具密码"
 steps = [
-  "所有组跑完后在来宾的 ~/Library/Logs/AlwaysConnect 和 /Library/Logs/AlwaysConnect 搜索夹具密码与代理账号"
+  "完成模拟自建连接登录和代理认证后，导出诊断包，检索来宾 App、后台服务、转接与系统日志",
 ]
 expect = [
-  "0 处"
+  "夹具登录密码、代理账号与密码的明文命中都是 0",
 ]
 refs = ["DESIGN §九十"]
 
@@ -5535,12 +5537,12 @@ type = "complex"
 priority = "P1"
 method = "vm"
 group = "dns"
-isolation = "shared"
+isolation = "fresh-clone"
 cuts_network = false
-requires = ["dns", "tls_cert", "dns_control"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["console", "own_cstp", "guarded_run"]
+entry = "py:sharing_cases:case_dns_21"
+timeout_sec = 240
+harness = "batch"
 title = "出口保护的 DNS 首选挂了照常核实"
 steps = [
   "出口保护规则 DNS 的首选 DoH 停、备用正常，访问受保护网站，导出诊断",
@@ -5576,22 +5578,25 @@ type = "complex"
 priority = "P1"
 method = "vm"
 group = "sharing-diag"
-isolation = "shared"
+isolation = "fresh-clone"
 cuts_network = false
-requires = ["dns"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
-title = "一次导入同时改代理、出口保护和 DNS"
-actions = ["config.import"]
+requires = ["console", "own_cstp", "tls_cert", "guarded_run"]
+entry = "py:sharing_cases:case_cfg_12"
+timeout_sec = 360
+harness = "batch"
+title = "分享导入与撤销同步更新代理、暂停的出口规则和 DNS"
+actions = ["config.export", "egress.rule.set"]
 steps = [
-  "保持一条受影响、一条不受影响的连接；导入同时改了代理规则、出口保护规则和线路 DNS 的分享（--replace-dns）",
-  "再用快照回滚",
+  "在设置中预览含完整代理链接、出口保护规则和自建 DNS 的分享文件，勾选替换 DNS",
+  "连上隔离自建隧道，预热系统 DNS 并建立两条连接，完成导入",
+  "手动开启新增出口规则，核对实际拦截，再用分享界面里的撤销回滚",
 ]
 expect = [
-  "导入与回滚后系统解析都立即是新结果，受影响的连接被结束，不受影响的持续可用",
+  "系统 DNS 立即切换，完整链接的代理启用并处理实际 HTTPS 请求，新出口规则导入后暂停",
+  "开启新增规则立即结束受保护的旧连接并拦截新连接，另一条连接持续可用",
+  "撤销还原导入前的代理、出口规则和 DNS，原先受保护的网站恢复可访问",
 ]
-refs = ["DESIGN §九十三", "L54"]
+refs = ["DESIGN §75.3", "DESIGN §九十三", "L54"]
 
 [[case]]
 id = "RUN-17"
