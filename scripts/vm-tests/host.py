@@ -1160,7 +1160,7 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
 def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
     approved = False
     next_approval = 0.0
-    cstp = case_id in CSTP_KEY_CASES or case_id == "ROUTE-01"
+    cstp = case_id in CSTP_KEY_CASES or case_id in ("ROUTE-01", "CLI-11")
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
                    or cstp or case_id in ("PRX-07", "OBS-06", "OD-02", "DIAG-08"))
 

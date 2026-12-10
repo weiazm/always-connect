@@ -40,15 +40,19 @@ def quality_on_demand_rule(name, domains:, action:)
     probe: nil, action: action }
 end
 
-def quality_primary_dns_search_domain?(domain)
+def quality_primary_dns_search_domain(domain)
   global = Open3.capture3('/usr/sbin/scutil', stdin_data: "show State:/Network/Global/IPv4\n").first
   service = global[/^\s*PrimaryService\s*:\s*([\da-f-]{36})\s*$/i, 1]
-  return false unless service
+  on_ethernet = global.match?(/^\s*PrimaryInterface\s*:\s*en0\s*$/)
+  return { primary_service_on_en0: on_ethernet, configured_search_domain: false, scoped_search_domain: false } unless service
 
-  data = Open3.capture3('/usr/sbin/scutil', stdin_data: "show State:/Network/Service/#{service}/DNS\n").first
-  search = data[/^\s*SearchDomains\s*:\s*<array>\s*\{\n(.*?)^\s*\}/m, 1].to_s
-  search.match?(/^\s*\d+\s*:\s*#{Regexp.escape(domain)}\s*$/) ||
-    data.match?(/^\s*DomainName\s*:\s*#{Regexp.escape(domain)}\s*$/)
+  configured, scoped = %w[Setup State].map do |namespace|
+    data = Open3.capture3('/usr/sbin/scutil', stdin_data: "show #{namespace}:/Network/Service/#{service}/DNS\n").first
+    search = data[/^\s*SearchDomains\s*:\s*<array>\s*\{\n(.*?)^\s*\}/m, 1].to_s
+    search.match?(/^\s*\d+\s*:\s*#{Regexp.escape(domain)}\s*$/) ||
+      data.match?(/^\s*DomainName\s*:\s*#{Regexp.escape(domain)}\s*$/)
+  end
+  { primary_service_on_en0: on_ethernet, configured_search_domain: configured, scoped_search_domain: scoped }
 end
 
 def case_od_02(scratch)
@@ -77,10 +81,10 @@ def case_od_02(scratch)
       check(own_tun_state.last == 'disconnected', 'The baseline network started a connection')
       VMFaults.with_fault('search-domain', seconds: 30, parameters: [domain]) do |fault|
         check(fault.applied.fetch('injected_value_present'), 'The search domain did not reach the system resolver')
+        observed.merge!(quality_primary_dns_search_domain(domain))
         unless IO.select([server], nil, nil, 19)
           raise VMFaults::Error.new('fail', 'The injected search domain did not start an automatic connection',
                                     observed.merge(search_domain_present: true, status: own_tun_state,
-                                    primary_service_has_search_domain: quality_primary_dns_search_domain?(domain),
                                     policy_enabled: setting('local.on_demand_enabled'),
                                     launch_auto_connect: setting('general.auto_connect_on_launch'),
                                     waiting: cli_json('status').fetch('waiting'),
@@ -206,10 +210,18 @@ end
 def case_cli_11(scratch)
   id = 'CLI-11'
   smoke_with_only_proxy(scratch, protect: true) do
+    quality_stage(id, 'fixture', {}, 90)
+  end
+
+  directory = own_tun_dir(id)
+  own_tun_gateway(directory) do |endpoint, options, _|
+    own_tun_configure(scratch, endpoint)
+    own_tun_preflight(directory, options, {})
+    cli('connect')
+    tunnel = own_tun_connected(directory)
+    cli('drop-protection', 'on')
     rollback = File.join(scratch, 'rollback.json')
     share = File.join(scratch, 'configuration.toml')
-    cli('split', 'proxy', 'off')
-    cli('mode', 'set', 'own')
     cli('split', 'direct', 'on')
     direct_rules = ['full:vm-cli-base.example']
     cli('config', 'set', 'split.direct.rules', JSON.generate(direct_rules))
@@ -218,11 +230,21 @@ def case_cli_11(scratch)
     cli('config', 'set', 'split.direct.rules', JSON.generate(share_rules))
     cli('config', 'export', share)
     cli('config', 'import', rollback, '--snapshot')
-    vm_proxy_on
-    quality_stage(id, 'fixture', { rollback: rollback, share: share, baseline_rules: direct_rules,
-                                  share_rules: share_rules }, 110)
-    { direct_rule_counts: [1, 2, 1], snapshot_restored_by_console: true }
+    quality_stage(id, 'connected', { rollback: rollback, share: share, baseline_rules: direct_rules,
+                                    share_rules: share_rules }, 85)
+    check(own_tun_state == %w[own connected] && own_tun_interface == tunnel,
+          'The connection did not persist through the console changes')
+  ensure
+    failure = $!
+    begin
+      cli('disconnect')
+      cli('wait', '--until', 'direct', '--timeout', '20')
+    rescue StandardError
+      raise unless failure
+    end
   end
+  check(online?, 'Direct HTTPS did not recover after the connected CLI test')
+  { live_tunnel: true, direct_rule_counts: [1, 2, 1], snapshot_restored_by_console: true }
 end
 
 def case_drop_13(scratch)

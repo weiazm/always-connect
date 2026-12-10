@@ -85,7 +85,8 @@ class GuestUI:
         if reopen:
             self.panel()
             if via_panel_row:
-                self.click(page, region=(0.58, 0.06, 0.37, 0.70))
+                label = via_panel_row if isinstance(via_panel_row, str) else page
+                self.click(label, region=(0.58, 0.06, 0.37, 0.70))
             else:
                 footer = self.expect("The menu panel toolbar was not visible",
                                      lambda rows: max(rows, key=lambda row: row["y"], default=None),
@@ -159,6 +160,14 @@ class GuestUI:
         row = self.scroll_to(label)
         self.point(row["x"], row["y"])
 
+    def paste(self, label, value):
+        self.guest.graphical_call("/bin/sh", "-c", 'printf %s "$1" | /usr/bin/pbcopy', "guest-paste", value)
+        try:
+            self.click_scrolled(label)
+            self.keys("<cmd-down>a<cmd-up><cmd-down>v<cmd-up>")
+        finally:
+            self.guest.graphical_call("/bin/sh", "-c", "/usr/bin/pbcopy </dev/null")
+
 
 def _cli(guest, *args):
     return guest.call(guest.cli, *args, capture_output=True, timeout=12).stdout
@@ -186,8 +195,9 @@ def _ui_report(output, evidence):
 
 
 @contextmanager
-def _observe_ui(guest, output, ui):
-    ui.prepare()
+def _observe_ui(guest, output, ui, *, prepared=False):
+    if not prepared:
+        ui.prepare()
     with _observe_detached_case(guest, output, output.name):
         try:
             yield
@@ -257,8 +267,11 @@ def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, setti
 
 def case_cli_11(guest, output):
     ui = GuestUI(guest)
-    with _observe_ui(guest, output, ui):
-        fixture = _phase(guest, output, "fixture")
+    ui.prepare()
+    host = _host()
+    host.trust_fixture_certificate(guest)
+    with host.own_tunnel_fixture(guest, output, "CLI-11"), _observe_ui(guest, output, ui, prepared=True):
+        _phase(guest, output, "fixture")
         changes = {}
         ui.settings("分流")
         ui.click("分流代理", region=ui.settings_bounds)
@@ -275,6 +288,8 @@ def case_cli_11(guest, output):
             settings_caption="已全部暂停",
             state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"] and
             not status["split"]["proxy_running"], output=output)
+        _ack(output, "fixture")
+        fixture = _phase(guest, output, "connected", seconds=100)
         ui.settings("连接", reopen=False)
         ui.scroll_to("断线了怎么办")
         changes["drop"] = _synchronized_change(
@@ -293,11 +308,11 @@ def case_cli_11(guest, output):
             guest, ui, action=("config", "import", fixture["rollback"], "--snapshot"),
             panel_title="分流直连", panel_caption="1条不走Cisco", settings_caption="分流直连·1条",
             state=lambda status: not status["split"]["proxy"] and status["drop_protection"]["on"] and
-            status["egress"]["on"] and _read(
+            not status["egress"]["on"] and _read(
                 guest, "config", "get", "split.direct.rules")["value"] == fixture["baseline_rules"], output=output)
         _ui_report(output, changes)
-        _ack(output, "fixture")
-        return {**_guest_result(output, 20), "seconds_to_converge": changes}
+        _ack(output, "connected")
+        return {**_guest_result(output, 40), "seconds_to_converge": changes}
 
 
 def case_drop_13(guest, output):
@@ -518,15 +533,14 @@ def case_trf_02(guest, output):
 def case_od_03(guest, output):
     ui = GuestUI(guest)
     ui.prepare()
-    ui.settings("连接")
+    ui.settings("连接", via_panel_row="断线保护")
     ui.scroll_to("添加第一条规则")
 
     def begin(first):
         ui.click_scrolled("添加第一条规则" if first else "添加规则")
 
     def entry(label, value):
-        ui.click_scrolled(label)
-        ui.keys(value)
+        ui.paste(label, value)
         ui.text(value, read=lambda: ui.rows(region=ui.settings_bounds))
 
     def save_rule(count):
