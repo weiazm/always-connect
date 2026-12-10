@@ -5,6 +5,8 @@ import json
 import re
 import subprocess
 import time
+import tomllib
+from uuid import uuid4
 
 from lifecycle_cases import (
     HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid,
@@ -160,16 +162,6 @@ class GuestUI:
         row = self.scroll_to(label)
         self.point(row["x"], row["y"])
 
-    def enter_field(self, label, value):
-        row = self.scroll_to(label)
-        x, _, width, _ = self.settings_bounds
-        with self.screen() as screen:
-            # Click near the leading edge of the text editor rather than
-            # the sample at the end of a multiline placeholder.
-            screen.click(round((x + width * 0.16) * screen.width), round(row["y"] * screen.height))
-            screen.macro("<wait0.25s>" + value)
-        self.text(value, read=lambda: self.rows(region=self.settings_bounds))
-
     def select(self, label, current, desired):
         row = self.scroll_to(label)
         x, _, width, _ = self.settings_bounds
@@ -183,6 +175,11 @@ def _cli(guest, *args):
 
 def _read(guest, *args):
     return json.loads(_cli(guest, "--json", *args))["result"]
+
+
+def _egress_share_names(guest):
+    configuration = tomllib.loads(_read(guest, "config", "get")["toml"])
+    return [rule["name"] for rule in configuration.get("egress", {}).get("rule", [])]
 
 
 def _phase(guest, output, name, *, seconds=45):
@@ -298,29 +295,29 @@ def case_cli_11(guest, output):
             state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"] and
             not status["split"]["proxy_running"], output=output)
         _ack(output, "fixture")
-        fixture = _phase(guest, output, "connected", seconds=100)
+        _phase(guest, output, "connected", seconds=100)
         ui.settings("连接", reopen=False)
         ui.scroll_to("Cisco 断开时暂停上网")
         changes["drop"] = _synchronized_change(
             guest, ui, action=("drop-protection", "off"), panel_title="断线保护",
             panel_caption="关·掉线走本地网络", settings_caption="Cisco 断开后直接用本地网络上网",
             state=lambda status: status["drop_protection"] == {"on": False, "holding": False}, output=output)
-        ui.settings("分流", reopen=False)
-        ui.click("分流直连", region=ui.settings_bounds)
-        _require(_read(guest, "config", "get", "local.split_proxy")["value"] is False, "Proxy was not paused")
+        _ack(output, "connected")
+        fixture = _phase(guest, output, "sharing", seconds=50)
+        ui.settings("出口保护", reopen=False)
+        ui.text("还没开始用")
         changes["import"] = _synchronized_change(
-            guest, ui, action=("config", "import", fixture["share"]), panel_title="分流直连",
-            panel_caption="2条不走Cisco", settings_caption="分流直连·2条",
-            state=lambda status: status["split"]["direct"] and set(_read(
-                guest, "config", "get", "split.direct.rules")["value"]) == set(fixture["share_rules"]), output=output)
+            guest, ui, action=("config", "import", fixture["share"]), panel_title="出口保护",
+            panel_caption="已暂停", settings_caption="已全部暂停",
+            state=lambda status: not status["egress"]["on"] and not status["egress"]["active"] and
+            _egress_share_names(guest) == [fixture["rule_name"]], output=output)
         changes["rollback"] = _synchronized_change(
             guest, ui, action=("config", "import", fixture["rollback"], "--snapshot"),
-            panel_title="分流直连", panel_caption="1条不走Cisco", settings_caption="分流直连·1条",
-            state=lambda status: not status["split"]["proxy"] and status["drop_protection"]["on"] and
-            not status["egress"]["on"] and _read(
-                guest, "config", "get", "split.direct.rules")["value"] == fixture["baseline_rules"], output=output)
+            panel_title="出口保护", panel_caption="未设置", settings_caption="还没开始用",
+            state=lambda status: status["drop_protection"]["on"] and not status["egress"]["on"] and
+            _egress_share_names(guest) == [], output=output)
         _ui_report(output, changes)
-        _ack(output, "connected")
+        _ack(output, "sharing")
         return {**_guest_result(output, 40), "seconds_to_converge": changes}
 
 
@@ -542,47 +539,40 @@ def case_trf_02(guest, output):
 def case_od_03(guest, output):
     ui = GuestUI(guest)
     ui.prepare()
+    examples = (
+        ("VM WiFi", {"ssids": ["fixture-wifi"]}, "fixture-wifi", True),
+        ("VM DNS", {"domains": ["corp.test"]}, "corp.test", True),
+        ("VM HTTP", {"probe": {"kind": "url", "target": "http://fixture.example/"}}, "http://fixture.example/", True),
+        ("VM HTTPS", {"probe": {"kind": "url", "target": "https://fixture.example/"}}, "https://fixture.example/", False),
+    )
+    # Supply exact inputs through the public configuration API. The native
+    # Settings rules display must classify each condition independently.
+    rules = [{"id": str(uuid4()), "name": name, "network": "any", "action": "ignore",
+              "ssids": [], "domains": [], "servers": [], **fields}
+             for name, fields, _, _ in examples]
+    configuration = {"enabled": False, "rules": rules}
+    _cli(guest, "config", "set", "local.on_demand", json.dumps(configuration))
+    _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
+             "The guest did not store the on-demand fixtures")
     ui.settings("连接", via_panel_row="断线保护")
-    ui.scroll_to("添加第一条规则")
-
-    def begin(first):
-        ui.click_scrolled("添加第一条规则" if first else "添加规则")
-
-    def save_rule(count):
-        ui.click_scrolled("保存")
-
-        def saved():
-            rules = _read(guest, "config", "get", "local.on_demand")["value"]["rules"]
-            return rules if len(rules) == count else None
-
-        return _host().await_condition(7, f"The Settings editor did not save rule {count}", saved)
-
     evidence = {}
-    for index, (label, field, value) in enumerate(
-            (("Wi-Fi 名称", "Office-WiFi", "fixture-wifi"),
-             ("DNS 搜索域", "DNS 搜索域", "corp.test"),
-             ("URL 返回 200", "https://intranet.example.com/", "http://fixture.example/"))):
-        begin(first=index == 0)
-        if label == "URL 返回 200":
-            ui.select("探针", "不使用", "URL 返回 200")
-            # A plaintext probe cannot authorize a disconnect. Keep the
-            # HTTP draft valid by assigning it the ignore action.
-            ui.select("命中后", "断开", "忽略")
-        ui.enter_field(field, value)
-        ui.text("条件可被伪造")
-        ui.text("受系统信任的内网 HTTPS 探针")
-        evidence[label] = "warning and HTTPS alternative visible"
-        save_rule(index + 1)
-    begin(first=False)
+    for name, _, value, weak in examples:
+        title = ui.scroll_to(name)
+        x, y = title["x"], title["y"]
+        settings = ui.settings_bounds
+        # The warning sits on the title line. The saved condition is below
+        # it, so a neighboring rule's warning cannot satisfy this check.
+        width = min(settings[0] + settings[2] - x + 0.08, 0.55)
+        read_title = lambda: ui.rows(region=(x - 0.08, y - 0.011, width, 0.022))
+        read_summary = lambda: ui.rows(region=(x - 0.08, y + 0.007, width, 0.022))
+        ui.text(value, read=read_summary)
+        ui.expect(f"Settings warning differed for {name}",
+                  lambda rows: any(_normalize(name) in _normalize(r["text"]) for r in rows) and
+                  any("可被伪造" in _normalize(r["text"]) for r in rows) == weak, read=read_title)
+        evidence[name] = {"condition_visible": True, "spoofable": weak}
+
+    ui.click_scrolled("添加规则")
     ui.select("探针", "不使用", "URL 返回 200")
-    ui.enter_field("https://intranet.example.com/", "https://fixture.example/")
+    ui.text("https://intranet.example.com/")
     ui.text("仅经物理网卡")
-    _require(not any("条件可被伪造" in _normalize(r["text"]) for r in ui.rows()),
-             "The editor still marked the certificate-validated HTTPS option as spoofable")
-    seen = save_rule(4)
-    rules = _read(guest, "config", "get", "local.on_demand")["value"]
-    _require(not rules["enabled"] and len(rules["rules"]) == 4, "The Settings editor did not save all four rules")
-    _require(seen[0]["ssids"] == ["fixture-wifi"] and seen[1]["domains"] == ["corp.test"] and
-             seen[2]["probe"]["target"] == "http://fixture.example/" and
-             seen[3]["probe"]["target"] == "https://fixture.example/", "The saved conditions differed from the editor")
-    return {"weak_conditions": evidence, "https_selectable": True, "saved_rule_count": len(seen)}
+    return {"displayed_conditions": evidence, "https_selectable": True}

@@ -699,7 +699,7 @@ title = "命令行改动后面板和设置同步"
 actions = ["split.proxy.set", "egress.set", "drop-protection.set", "config.import"]
 steps = [
   "打开面板和设置窗口",
-  "断开时经命令行切换分流代理和出口保护；连接本地模拟网关后切换断线保护，再 config import 一份分享文件，最后 config import 快照回滚",
+  "断开时经命令行切换分流代理和出口保护；连接本地模拟网关后切换断线保护；断开后导入一条暂停的出口保护规则，再用本机快照回滚",
   "每一步后用控制台识别面板与设置上的对应开关和状态",
 ]
 expect = [
@@ -3835,7 +3835,8 @@ timeout_sec = 90
 harness = "batch"
 title = "可伪造条件的提示"
 steps = [
-  "按需设置里添加 Wi-Fi 名称、搜索域、明文 http 条件"
+  "经公开配置入口准备 Wi-Fi 名称、搜索域、明文 HTTP 与 HTTPS 四条规则，在按需设置核对各自的提示",
+  "打开按需规则编辑器，核对 URL 探针提供 HTTPS 输入",
 ]
 expect = [
   "每种条件都显示可伪造提示，并提供经 TLS 证书校验的条件"

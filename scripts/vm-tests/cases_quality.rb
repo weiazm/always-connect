@@ -220,18 +220,7 @@ def case_cli_11(scratch)
     cli('connect')
     tunnel = own_tun_connected(directory)
     cli('drop-protection', 'on')
-    rollback = File.join(scratch, 'rollback.json')
-    share = File.join(scratch, 'configuration.toml')
-    cli('split', 'direct', 'on')
-    direct_rules = ['full:vm-cli-base.example']
-    cli('config', 'set', 'split.direct.rules', JSON.generate(direct_rules))
-    cli('config', 'export', rollback, '--snapshot')
-    share_rules = [*direct_rules, 'full:vm-cli-share.example']
-    cli('config', 'set', 'split.direct.rules', JSON.generate(share_rules))
-    cli('config', 'export', share)
-    cli('config', 'import', rollback, '--snapshot')
-    quality_stage(id, 'connected', { rollback: rollback, share: share, baseline_rules: direct_rules,
-                                    share_rules: share_rules }, 85)
+    quality_stage(id, 'connected', {}, 55)
     check(own_tun_state == %w[own connected] && own_tun_interface == tunnel,
           'The connection did not persist through the console changes')
   ensure
@@ -244,7 +233,21 @@ def case_cli_11(scratch)
     end
   end
   check(online?, 'Direct HTTPS did not recover after the connected CLI test')
-  { live_tunnel: true, direct_rule_counts: [1, 2, 1], snapshot_restored_by_console: true }
+
+  # Exit protection's configured and paused states remain visible on the
+  # panel while disconnected. Use those states for the sharing round trip.
+  rollback = File.join(scratch, 'rollback.json')
+  share = File.join(scratch, 'configuration.toml')
+  rule_name = 'VM CLI Share'
+  cli('drop-protection', 'on')
+  cli('config', 'set', 'egress.rule', '[]')
+  cli('config', 'export', rollback, '--snapshot')
+  rule = vm_egress_fixture_rule(rule_name, ['full:vm-cli-share.example']).merge(enabled: false)
+  cli('config', 'set', 'egress.rule', JSON.generate([rule]))
+  cli('config', 'export', share)
+  cli('config', 'import', rollback, '--snapshot')
+  quality_stage(id, 'sharing', { rollback: rollback, share: share, rule_name: rule_name }, 85)
+  { live_tunnel: true, egress_rule_counts: [0, 1, 0], snapshot_restored_by_console: true }
 end
 
 def case_drop_13(scratch)
