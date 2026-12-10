@@ -118,8 +118,8 @@ class Console:
             self.connection.sendall(struct.pack("!BBHH", 5, buttons, x, y))
 
     def scroll_down(self, x, y, ticks):
-        for _ in range(ticks):
-            for buttons in (16, 0):
+        for _ in range(abs(ticks)):
+            for buttons in (16 if ticks > 0 else 8, 0):
                 self.connection.sendall(struct.pack("!BBHH", 5, buttons, x, y))
             time.sleep(0.08)
 
@@ -132,6 +132,10 @@ class Console:
         self.connection.sendall(struct.pack("!BBHH", 5, 0, x, bottom))
 
     def screenshot(self):
+        pixels = self.frame_pixels()
+        return png(self.width, self.height, pixels)
+
+    def frame_pixels(self):
         bits, _, big_endian, true_color, red, green, blue, *shifts = struct.unpack(
             "!BBBBHHHBBBxxx", self.pixel_format,
         )
@@ -177,15 +181,17 @@ class Console:
                 self.read(size)  # Server clipboard messages do not affect screenshots.
                 continue
             raise ValueError(f"Unexpected console message {kind}")
-        return png(self.width, self.height, pixels)
+        return pixels
 
-    def text(self, ocr, label=None):
+    def text(self, ocr, label=None, *, region=None, image=None):
         with tempfile.TemporaryDirectory(prefix="ac-guest-console-") as directory:
             frame = Path(directory) / "console.png"
-            frame.write_bytes(self.screenshot())
+            frame.write_bytes(image if image is not None else self.screenshot())
             query = [ocr, str(frame)]
             if label is not None:
                 query.append(label)
+            if region is not None:
+                query.extend(("--region", *map(str, region)))
             return json.loads(subprocess.check_output(query, timeout=12))
 
 

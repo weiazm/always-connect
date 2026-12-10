@@ -689,17 +689,17 @@ type = "ui"
 priority = "P1"
 method = "vm"
 group = "ui"
-isolation = "relaunch"
-cuts_network = false
-requires = ["console"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "own_cstp", "guarded_run"]
+entry = "py:quality_ui_cases:case_cli_11"
+timeout_sec = 320
+harness = "batch"
 title = "命令行改动后面板和设置同步"
 actions = ["split.proxy.set", "egress.set", "drop-protection.set", "config.import"]
 steps = [
   "打开面板和设置窗口",
-  "经命令行依次切换分流代理、出口保护、断线保护，再 config import 一份分享文件，最后 config import 快照回滚",
+  "断开时经命令行切换分流代理和出口保护；连接本地模拟网关后切换断线保护；断开后导入一条暂停的出口保护规则，再用本机快照回滚",
   "每一步后用控制台识别面板与设置上的对应开关和状态",
 ]
 expect = [
@@ -1564,10 +1564,10 @@ method = "vm"
 group = "ui"
 isolation = "fresh-clone"
 cuts_network = true
-requires = ["console"]
-entry = "todo"
+requires = ["console", "dns", "product_probe"]
+entry = "py:quality_ui_cases:case_drop_13"
 timeout_sec = 180
-harness = "todo"
+harness = "batch"
 title = "拦截期间面板等于实际"
 steps = [
   "holding 时识别面板文字；再 kill -9 App 等它恢复后识别一次",
@@ -2079,10 +2079,10 @@ method = "vm"
 group = "ui"
 isolation = "relaunch"
 cuts_network = false
-requires = ["console"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["console", "dns", "tls_cert"]
+entry = "py:quality_ui_cases:case_prx_16"
+timeout_sec = 135
+harness = "batch"
 title = "面板的代理数量与告警等于实际"
 steps = [
   "PRX-13 的状态下识别面板与设置的代理行",
@@ -3333,10 +3333,10 @@ method = "vm"
 group = "ui"
 isolation = "relaunch"
 cuts_network = false
-requires = ["console"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["console", "dns", "tls_cert"]
+entry = "py:quality_ui_cases:case_egr_16"
+timeout_sec = 165
+harness = "batch"
 title = "出口保护行等于实际"
 steps = [
   "分别在正常、拦截、后台服务重启中、已暂停四种状态识别面板与设置的出口保护行",
@@ -3355,18 +3355,18 @@ method = "vm"
 group = "ui"
 isolation = "relaunch"
 cuts_network = false
-requires = ["console"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["console", "dns", "tls_cert"]
+entry = "py:quality_ui_cases:case_egr_17"
+timeout_sec = 135
+harness = "batch"
 title = "拦截提示里允许某国与加入例外"
 steps = [
-  "拦截状态下在面板提示里点允许某国；另一域名点加入例外",
+  "拦截状态下在设置 → 出口保护的规则提示里点允许某国；另一域名点加入例外",
 ]
 expect = [
   "允许后该规则放行该国；例外只对该域名生效；重开设置条目仍在",
 ]
-refs = ["L27", "L37"]
+refs = ["DESIGN §七十六", "L27", "L37"]
 
 [[case]]
 id = "EGR-18"
@@ -3407,12 +3407,12 @@ type = "perf"
 priority = "P2"
 method = "vm"
 group = "system-edge"
-isolation = "shared"
+isolation = "fresh-base"
 cuts_network = false
 requires = []
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+entry = "py:quality_system_cases:case_egr_20"
+timeout_sec = 360
+harness = "batch"
 title = "出口保护的开销趋势"
 steps = [
   "未开、只开代理加出口保护空闲、经代理持续访问受保护网站三组，各采样 4 次",
@@ -3804,12 +3804,12 @@ type = "functional"
 priority = "P2"
 method = "vm"
 group = "network-faults"
-isolation = "shared"
+isolation = "fresh-clone"
 cuts_network = false
-requires = ["fault_worker"]
-entry = "todo"
+requires = ["fault_worker", "graphical", "console", "dns"]
+entry = "py:quality_system_cases:case_od_02"
 timeout_sec = 180
-harness = "todo"
+harness = "batch"
 title = "DNS 搜索域条件触发"
 actions = ["config.set"]
 steps = [
@@ -3827,15 +3827,17 @@ type = "ui"
 priority = "P2"
 method = "vm"
 group = "ui"
-isolation = "relaunch"
+isolation = "fresh-clone"
 cuts_network = false
 requires = ["console"]
-entry = "todo"
+entry = "py:quality_ui_cases:case_od_03"
 timeout_sec = 90
-harness = "todo"
+harness = "batch"
 title = "可伪造条件的提示"
 steps = [
-  "按需设置里添加 Wi-Fi 名称、搜索域、明文 http 条件"
+  "经公开配置入口准备 Wi-Fi 名称、搜索域、明文 HTTP 与 HTTPS 四条规则，在按需设置核对各自的提示",
+  "把明文 HTTP 规则的草稿改为断开，核对风险提示与无法保存的原因",
+  "打开按需规则编辑器，核对 URL 探针提供 HTTPS 输入",
 ]
 expect = [
   "每种条件都显示可伪造提示，并提供经 TLS 证书校验的条件"
@@ -4190,9 +4192,9 @@ group = "system-edge"
 isolation = "fresh-base"
 cuts_network = false
 requires = []
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+entry = "py:quality_system_cases:case_svc_06"
+timeout_sec = 360
+harness = "batch"
 title = "空闲开销趋势"
 steps = [
   "面板关着、无连接时采样 App 与后台服务的 footprint、CPU、每秒空闲唤醒各 4 次"
@@ -4558,12 +4560,12 @@ type = "edge"
 priority = "P2"
 method = "vm"
 group = "system-edge"
-isolation = "shared"
+isolation = "fresh-clone"
 cuts_network = false
 requires = []
-entry = "todo"
+entry = "py:quality_system_cases:case_diag_08"
 timeout_sec = 540
-harness = "todo"
+harness = "batch"
 title = "日志有上限"
 actions = ["config.set"]
 steps = [
@@ -4887,13 +4889,13 @@ group = "proxy"
 isolation = "shared"
 cuts_network = false
 requires = ["dns", "tls_cert"]
-entry = "todo"
+entry = "ruby:cases_quality:case_trf_01"
 timeout_sec = 90
-harness = "todo"
+harness = "batch"
 title = "连接列表标出代理"
-actions = ["connections"]
+actions = ["traffic"]
 steps = [
-  "经代理保持一条连接、直连一条，connections --json"
+  "经代理保持一条连接、直连一条，traffic --json"
 ]
 expect = [
   "经代理的一行走向为代理并带代理名；另一行为直连"
@@ -4909,10 +4911,10 @@ method = "vm"
 group = "ui"
 isolation = "relaunch"
 cuts_network = false
-requires = ["console"]
-entry = "todo"
-timeout_sec = 90
-harness = "todo"
+requires = ["console", "dns", "tls_cert"]
+entry = "py:quality_ui_cases:case_trf_02"
+timeout_sec = 110
+harness = "batch"
 title = "面板网速"
 steps = [
   "经代理下载 50 MB 夹具文件，期间识别面板网速卡"

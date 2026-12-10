@@ -190,6 +190,7 @@ def case_prx_13(scratch)
     check(baseline[:matching_connects] == [1, 1], 'Both SOCKS5 listeners did not carry their own target')
     stage = 'baseline health'
     prx_13_health(%w[ok ok], baseline, observed)
+    yield('healthy', baseline) if block_given?
 
     stage = 'one SOCKS5 listener stopped answering'
     File.write(File.join(second, 'proxy-down'), '')
@@ -205,6 +206,7 @@ def case_prx_13(scratch)
           'The healthy listener did not carry only its own target during the outage')
     stage = 'mixed health'
     prx_13_health(%w[ok failing], outage, observed)
+    yield('mixed', outage) if block_given?
     stage = 'fixture cleanup'
   end
   observed

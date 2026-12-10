@@ -42,6 +42,8 @@ import release_recovery_cases
 import sharing_cases
 import security_cases
 import proxy_input_cases
+import quality_system_cases
+import quality_ui_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -124,13 +126,29 @@ class Guest:
         self.close_shared_ssh()
         previous_address = self.address if same_boot else None
         expected_boot = self.boot_session if same_boot else None
+        last_observation = "No address reported for this clone"
+        console_submitted = False
+        next_console_check = time.monotonic() + 12
 
         def confirmed(address):
+            nonlocal last_observation
             self.address = address
             try:
                 probe = command(*self.ssh_args("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present", "kern.bootsessionuuid"),
                                 capture_output=True, timeout=8)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            except subprocess.CalledProcessError as error:
+                stderr = (error.stderr or "").lower()
+                if "host key verification failed" in stderr:
+                    last_observation = "SSH did not accept the clone's host key"
+                elif "permission denied" in stderr:
+                    last_observation = "SSH did not accept the dedicated guest key"
+                elif "timed out" in stderr:
+                    last_observation = "SSH timed out at the clone's reported address"
+                else:
+                    last_observation = f"SSH guest identity command exited {error.returncode}"
+                return False
+            except subprocess.TimeoutExpired:
+                last_observation = "SSH guest identity check did not finish"
                 return False
             fields = probe.stdout.split()
             if len(fields) != 2 or fields[0] != "1" or not re.fullmatch(r"[a-fA-F0-9-]{36}", fields[1]):
@@ -141,23 +159,43 @@ class Guest:
             return True
 
         def ready():
+            nonlocal console_submitted, next_console_check
             # DHCP after a fault can make Tart prefer a different interface.
             # Reuse the authenticated address only for the same verified boot.
             if previous_address is not None and expected_boot is not None and confirmed(previous_address):
                 return True
-            try:
-                result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
-                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
-            except subprocess.TimeoutExpired:
-                return False
-            if result.returncode != 0:
-                return False
-            address = ipaddress.IPv4Address(result.stdout.strip())
-            if address.is_loopback or not address.is_private:
-                raise RuntimeError("Expected a private VM NAT address")
-            return confirmed(str(address))
+            seen = set()
+            for resolver in ("dhcp", "arp"):
+                try:
+                    result = subprocess.run([TART, "ip", self.name, "--resolver", resolver],
+                                            text=True, capture_output=True, timeout=5,
+                                            env=os.environ | {"TART_HOME": str(WORK / "store")})
+                except subprocess.TimeoutExpired:
+                    continue
+                if result.returncode != 0:
+                    continue
+                address = ipaddress.IPv4Address(result.stdout.strip())
+                if address.is_loopback or not address.is_private:
+                    raise RuntimeError("Expected a private VM NAT address")
+                if address not in seen and confirmed(str(address)):
+                    return True
+                seen.add(address)
+            if not console_submitted and time.monotonic() >= next_console_check:
+                next_console_check = time.monotonic() + 12
+                # A stopped base can boot to its login screen before SSH
+                # responds. Unlock only the named, disposable guest account.
+                with suppress(OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    connection, secret = self.console()
+                    with connection:
+                        connection.settimeout(4)
+                        console_submitted = self.unlock_screen(Console(connection, secret))
+            return False
 
-        await_condition(150, "The VM did not accept the dedicated SSH key", ready)
+        try:
+            await_condition(150, "The virtual machine did not pass its SSH identity check", ready)
+        except RuntimeError as error:
+            error.add_note(last_observation)
+            raise
         reply = self.call("/bin/sh", "-c", '/bin/cat "$HOME/.alwaysconnect-test-guest"',
                           capture_output=True, timeout=10)
         if reply.stdout.strip() != "alwaysconnect-test-guest":
@@ -246,11 +284,17 @@ class Guest:
         with connection:
             screen = Console(connection, secret)
             screen.macro("<shift-down><shift-up><wait1s>")
-            rows = screen.text(str(OCR))
-            field = next((row for row in rows if row["text"] == "Enter Password"), None)
-            if field and any(row["text"] == "vmtest" for row in rows):
-                screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
-                screen.macro(password() + "<enter><wait3s>")
+            self.unlock_screen(screen)
+
+    @staticmethod
+    def unlock_screen(screen):
+        rows = screen.text(str(OCR))
+        field = next((row for row in rows if row["text"] == "Enter Password"), None)
+        if field and any(row["text"] == "vmtest" for row in rows):
+            screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
+            screen.macro(password() + "<enter><wait3s>")
+            return True
+        return False
 
     def approve_app_authorization(self, *action):
         with subprocess.Popen(self.ssh_args(self.cli, "--json", *action), text=True,
@@ -1158,9 +1202,9 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
 def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
     approved = False
     next_approval = 0.0
-    cstp = case_id in CSTP_KEY_CASES or case_id == "ROUTE-01"
+    cstp = case_id in CSTP_KEY_CASES or case_id in ("ROUTE-01", "CLI-11")
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
-                   or cstp or case_id in ("PRX-07", "OBS-06"))
+                   or cstp or case_id in ("PRX-07", "OBS-06", "OD-02", "DIAG-08"))
 
     def completed():
         nonlocal approved, next_approval
@@ -1973,7 +2017,17 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                 info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
                                           capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        if phase == "guest SSH and identity":
+            # Save only the disposable guest console. This is read-only and
+            # does not relax the authenticated SSH identity checks.
+            with suppress(OSError, ValueError, RuntimeError):
+                connection, secret = guest.console()
+                with connection:
+                    connection.settimeout(4)
+                    (output / "ssh-readiness.png").write_bytes(Console(connection, secret).screenshot())
         detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
+        if phase == "guest SSH and identity" and getattr(error, "__notes__", None):
+            detail = error.__notes__[-1]
         if isinstance(error, subprocess.CalledProcessError):
             detail = f"{detail} (exit {error.returncode})"
         info["failure"] = {"phase": phase, "detail": detail}
@@ -2170,24 +2224,37 @@ def run_case(guest, output, case_id, dns_control=None):
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
                       (protection_cases, lifecycle_cases, cli_extra_cases, service_cases,
-                       release_recovery_cases, sharing_cases, security_cases, proxy_input_cases)
+                       release_recovery_cases, sharing_cases, security_cases, proxy_input_cases,
+                       quality_system_cases, quality_ui_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
+        quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases))
+        if quality_case:
+            attachments = ("quality-observation.json", "quality-ui.png", "result.json",
+                           "previous/result.json", "candidate/result.json")
 
         def evidence_paths(*names):
             return [str((case_dir / name).relative_to(WORK)) for name in (*names, *attachments)
                     if (case_dir / name).is_file()]
 
+        def capture_quality_failure():
+            if hasattr(quality_ui_cases, method) and not (case_dir / "quality-ui.png").is_file():
+                with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    with quality_ui_cases.GuestUI(guest).screen() as screen:
+                        (case_dir / "quality-ui.png").write_bytes(screen.screenshot())
+
         try:
             observed = host_case(guest, case_dir)
         except RuntimeError as error:
+            capture_quality_failure()
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
-            stop_clone = unsettled or case_id in service_cases.ISOLATED or case_id in ("FB-01", "FB-02", "FB-03", "FB-06")
+            stop_clone = (unsettled or case_id in service_cases.ISOLATED or
+                          case_id in ("FB-01", "FB-02", "FB-03", "FB-06", "DROP-13"))
             evidence = evidence_paths("result.json", "panel-observation.json", "fallback-observation.json",
                                       "uninstall-observation.json", "snapshot-permissions.json",
                                       "fallback-permissions.json", "disconnect-trace.json",
@@ -2197,11 +2264,16 @@ def run_case(guest, output, case_id, dns_control=None):
                 return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
-        except subprocess.SubprocessError as error:
-            if case_id not in service_cases.ISOLATED:
+        except (subprocess.SubprocessError, OSError, ValueError) as error:
+            if case_id not in service_cases.ISOLATED and not quality_case:
                 raise
-            detail = (f"Guest command exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
-                      else "Guest command did not finish in its time limit")
+            capture_quality_failure()
+            if isinstance(error, subprocess.CalledProcessError):
+                detail = f"Guest command exited {error.returncode}"
+            elif isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+                detail = "Guest command did not finish in its time limit"
+            else:
+                detail = f"Guest UI or command observation failed ({type(error).__name__})"
             return {"status": "blocked", "notes": detail, "stop_clone": True,
                     "evidence": evidence_paths("result.json", "service-observation.json",
                                                "route-observation.json", "run-observation.json")}
@@ -2325,7 +2397,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
-    isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | {
+    isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | quality_system_cases.PERFORMANCE_CASES | {
         row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
         and row["isolation"] == "fresh-clone"
     }
@@ -2336,7 +2408,9 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                           capture_output=True, timeout=8).stdout.strip()
         with ExitStack() as cleanup:
             dns_control = None
-            declared_fixtures = not service_cases.ISOLATED.isdisjoint(selected)
+            declared_fixtures = (not service_cases.ISOLATED.isdisjoint(selected) or
+                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16",
+                                                 "EGR-16", "EGR-17", "TRF-02"} for case_id in selected))
             if declared_fixtures:
                 dns_control = cleanup.enter_context(regression_guest.prepare_fixtures(
                     sys.modules[__name__], guest, [row for row in rows if row["id"] in selected]))
@@ -2403,7 +2477,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         try:
             clone_test(lambda guest, output: on_clone(guest, output, selected), candidate=candidate,
                        fresh_base=fresh_base, record_boot=record_boot,
-                       install_app=selected != ["UPD-03"])
+                       install_app=not (len(selected) == 1 and selected[0] in
+                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03"}))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             for case_id in selected:
