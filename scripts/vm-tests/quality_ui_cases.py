@@ -265,12 +265,16 @@ def case_cli_11(guest, output):
         changes["proxy"] = _synchronized_change(
             guest, ui, action=("split", "proxy", "off"), panel_title="分流代理", panel_caption="关",
             settings_caption="分流代理已在菜单栏面板上关闭",
-            state=lambda status: status["split"]["proxy"] is False and not status["split"]["proxy_running"], output=output)
+            # Exit protection still uses the shared service session after
+            # the proxy rules have been paused (DESIGN §71).
+            state=lambda status: status["split"]["proxy"] is False and status["split"]["proxy_running"] and
+            status["egress"]["on"] and status["egress"]["active"], output=output)
         ui.settings("出口保护", reopen=False)
         changes["egress"] = _synchronized_change(
             guest, ui, action=("egress", "set", "off"), panel_title="出口保护", panel_caption="已暂停",
             settings_caption="已全部暂停",
-            state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"], output=output)
+            state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"] and
+            not status["split"]["proxy_running"], output=output)
         ui.settings("连接", reopen=False)
         ui.scroll_to("断线了怎么办")
         changes["drop"] = _synchronized_change(
@@ -523,21 +527,31 @@ def case_od_03(guest, output):
     def entry(label, value):
         ui.click_scrolled(label)
         ui.keys(value)
+        ui.text(value, read=lambda: ui.rows(region=ui.settings_bounds))
+
+    def save_rule(count):
+        ui.click_scrolled("保存")
+
+        def saved():
+            rules = _read(guest, "config", "get", "local.on_demand")["value"]["rules"]
+            return rules if len(rules) == count else None
+
+        return _host().await_condition(7, f"The Settings editor did not save rule {count}", saved)
 
     evidence = {}
-    for index, (label, value) in enumerate(
-            (("Wi-Fi 名称", "Fixture-WiFi"), ("DNS 搜索域", "corp.test"), ("URL 返回 200", None))):
+    for index, (label, field, value) in enumerate(
+            (("Wi-Fi 名称", "Office-WiFi", "Fixture-WiFi"),
+             ("DNS 搜索域", "DNS 搜索域", "corp.test"),
+             ("URL 返回 200", "https://intranet.example.com/", "http://fixture.example/"))):
         begin(first=index == 0)
-        if value is None:
+        if label == "URL 返回 200":
             ui.click("不使用")
             ui.click("URL 返回 200", contains=True)
-            entry("https://intranet.example.com/", "http://fixture.example/")
-        else:
-            entry(label, value)
+        entry(field, value)
         ui.text("条件可被伪造")
         ui.text("受系统信任的内网 HTTPS 探针")
         evidence[label] = "warning and HTTPS alternative visible"
-        ui.click_scrolled("保存")
+        save_rule(index + 1)
     begin(first=False)
     ui.click("不使用")
     ui.click("URL 返回 200", contains=True)
@@ -545,10 +559,9 @@ def case_od_03(guest, output):
     ui.text("仅经物理网卡")
     _require(not any("条件可被伪造" in _normalize(r["text"]) for r in ui.rows()),
              "The editor still marked the certificate-validated HTTPS option as spoofable")
-    ui.click_scrolled("保存")
+    seen = save_rule(4)
     rules = _read(guest, "config", "get", "local.on_demand")["value"]
     _require(not rules["enabled"] and len(rules["rules"]) == 4, "The Settings editor did not save all four rules")
-    seen = rules["rules"]
     _require(seen[0]["ssids"] == ["Fixture-WiFi"] and seen[1]["domains"] == ["corp.test"] and
              seen[2]["probe"]["target"] == "http://fixture.example/" and
              seen[3]["probe"]["target"] == "https://fixture.example/", "The saved conditions differed from the editor")

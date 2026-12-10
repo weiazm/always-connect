@@ -40,6 +40,17 @@ def quality_on_demand_rule(name, domains:, action:)
     probe: nil, action: action }
 end
 
+def quality_primary_dns_search_domain?(domain)
+  global = Open3.capture3('/usr/sbin/scutil', stdin_data: "show State:/Network/Global/IPv4\n").first
+  service = global[/^\s*PrimaryService\s*:\s*([\da-f-]{36})\s*$/i, 1]
+  return false unless service
+
+  data = Open3.capture3('/usr/sbin/scutil', stdin_data: "show State:/Network/Service/#{service}/DNS\n").first
+  search = data[/^\s*SearchDomains\s*:\s*<array>\s*\{\n(.*?)^\s*\}/m, 1].to_s
+  search.match?(/^\s*\d+\s*:\s*#{Regexp.escape(domain)}\s*$/) ||
+    data.match?(/^\s*DomainName\s*:\s*#{Regexp.escape(domain)}\s*$/)
+end
+
 def case_od_02(scratch)
   domain = 'corp.test'
   observed = {}
@@ -69,6 +80,9 @@ def case_od_02(scratch)
         unless IO.select([server], nil, nil, 19)
           raise VMFaults::Error.new('fail', 'The injected search domain did not start an automatic connection',
                                     observed.merge(search_domain_present: true, status: own_tun_state,
+                                    primary_service_has_search_domain: quality_primary_dns_search_domain?(domain),
+                                    policy_enabled: setting('local.on_demand_enabled'),
+                                    launch_auto_connect: setting('general.auto_connect_on_launch'),
                                     waiting: cli_json('status').fetch('waiting'),
                                     new_engine_attempts: own_attempts(own_new_log(baseline)).size))
         end
