@@ -212,12 +212,13 @@ struct HelperMain {
     ///   AlwaysConnectHelper run-once --server <url> --user <name>
     ///       [--group <group>] [--phys <if>] [--allow <cidr,...>]
     ///       [--cookie-store <path>] [--support-dir <path>]
-    ///       [--openconnect <path>] [--cafile <path>] [--script <path>]
+    ///       [--openconnect <path> (non-root)] [--cafile <path>] [--script <path>]
     ///       [--max-attempts <n>] [--no-routes]
     ///       [--relay-ip <ipv4> --relay-pin <pin-sha256:...>]
     ///   Password is read as one line from stdin (piped, not prompted).
     /// Exit codes: 0 manual stop (SIGINT/SIGTERM), 1 auth failure,
-    /// 2 usage error, 3 attempt limit reached.
+    /// 2 usage error, 3 attempt limit reached, 4 component unavailable,
+    /// 5 phone approval declined.
     static func runOnce(args: ArraySlice<String>) {
         var args = args
         var server: String?

@@ -98,6 +98,7 @@ while [ ! -f "$root/exit" ]; do sleep 0.01; done
             network_available: Box::new(|| true),
             local_dns: Box::new(|_| vec![]),
             system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
             stopped: Box::new(|| {}),
         },
         guard,

@@ -91,6 +91,7 @@ fi
                 network_available: Box::new(move || network.load(Ordering::SeqCst)),
                 local_dns: Box::new(|_| vec![]),
                 system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
                 stopped: Box::new(move || {
                     let _ = stopped_tx.send(());
                 }),

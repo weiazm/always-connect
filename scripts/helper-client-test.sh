@@ -47,4 +47,47 @@ OTHER=$(printf '%s' "$REQ" | sed -E 's/H"[0-9a-f]{40}"/H"0123456789abcdef0123456
 "$WORK/test" check "$WORK/appAdhoc" "$REQ" && no "ad-hoc App accepted" || ok "ad-hoc App is refused"
 [ "$("$WORK/test" req "$WORK/helperAdhoc")" = none ] && ok "ad-hoc service accepts nobody" || no "ad-hoc service derived a requirement"
 
+# Exercise the running service's component check (§104), without executing
+# any of the component fixtures or touching an installed background service.
+cp "$WORK/test" "$WORK/test-adhoc"
+codesign --force --sign "$NAME" "$WORK/test" 2>/dev/null
+cat >"$WORK/component.c" <<'EOF'
+const char component_marker[] = "original-component-content";
+int main(void) { return component_marker[0] == 'o' ? 0 : 1; }
+EOF
+cc "$WORK/component.c" -o "$WORK/openconnect"
+cc -dynamiclib "$WORK/component.c" -o "$WORK/libopenconnect.dylib"
+codesign --force --sign "$NAME" "$WORK/openconnect" 2>/dev/null
+codesign --force --sign "$NAME" "$WORK/libopenconnect.dylib" 2>/dev/null
+
+check_component() { # expected exit code, label, target
+    local status=0
+    "$WORK/test" bundled "$3" || status=$?
+    [ "$status" -eq "$1" ] && ok "$2" || no "$2 (exit $status)"
+}
+check_component 0 "same-signer OpenConnect accepted" "$WORK/openconnect"
+check_component 0 "same-signer library accepted" "$WORK/libopenconnect.dylib"
+check_component 1 "different signer refused" /usr/bin/true
+check_component 1 "ad-hoc component refused" "$WORK/appAdhoc"
+cp "$WORK/openconnect" "$WORK/unsigned"
+codesign --remove-signature "$WORK/unsigned"
+check_component 1 "unsigned component refused" "$WORK/unsigned"
+status=0
+"$WORK/test-adhoc" bundled "$WORK/openconnect" || status=$?
+[ "$status" -eq 1 ] && ok "ad-hoc service cannot approve a component" || no "ad-hoc service did not reject with exit 1"
+
+python3 - "$WORK/openconnect" "$WORK/libopenconnect.dylib" <<'PY'
+from pathlib import Path
+import sys
+
+for filename in sys.argv[1:]:
+    path = Path(filename)
+    original = path.read_bytes()
+    marker = b"original-component-content\0"
+    assert original.count(marker) == 1
+    path.write_bytes(original.replace(marker, b"modified-component-content\0"))
+PY
+check_component 1 "OpenConnect modified after verification refused" "$WORK/openconnect"
+check_component 1 "library modified after verification refused" "$WORK/libopenconnect.dylib"
+
 [ $FAILS -eq 0 ] && echo "ALL PASS" || { echo "FAILS=$FAILS"; exit 1; }

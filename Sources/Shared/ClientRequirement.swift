@@ -95,21 +95,26 @@ enum ClientRequirement {
         path == hysteriaPath && verifiesBundledBinary(atPath: path)
     }
 
-    private static func verifiesBundledBinary(atPath path: String) -> Bool {
+    /// The installed components have the same leaf as this running service,
+    /// including when the leaf is self-signed.
+    private static let bundledCodeRequirement: SecRequirement? = {
         var running: SecCode?
         var helper: SecStaticCode?
-        var target: SecStaticCode?
-        var information: CFDictionary?
         guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
+              SecCodeCheckValidity(running, [], nil) == errSecSuccess,
               SecCodeCopyStaticCode(running, [], &helper) == errSecSuccess, let helper,
-              SecCodeCopySigningInformation(helper, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
-              let values = information as? [String: Any],
-              let leaf = (values[kSecCodeInfoCertificates as String] as? [SecCertificate])?.first,
+              let leaf = signingIdentity(helper)?.leaf else { return nil }
+        let digest = Insecure.SHA1.hash(data: leaf).map { String(format: "%02x", $0) }.joined()
+        return compile("certificate leaf = H\"\(digest)\"")
+    }()
+
+    static func verifiesBundledBinary(atPath path: String) -> Bool {
+        var target: SecStaticCode?
+        guard let bundledCodeRequirement,
               SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &target) == errSecSuccess,
               let target else { return false }
-        let digest = Insecure.SHA1.hash(data: SecCertificateCopyData(leaf) as Data)
-            .map { String(format: "%02x", $0) }.joined()
-        return staticCode(target, satisfies: "certificate leaf = H\"\(digest)\"")
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+        return SecStaticCodeCheckValidity(target, flags, bundledCodeRequirement) == errSecSuccess
     }
 
     static func make(team: String?, leafDER: Data?) -> String? {

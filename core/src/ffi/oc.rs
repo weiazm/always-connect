@@ -17,6 +17,7 @@ pub struct AcEngineHooks {
     pub local_dns: extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
     /// A PEM path (malloc'd) or null.
     pub system_roots: extern "C" fn(*mut c_void) -> *mut c_char,
+    pub verify_bundled_code: extern "C" fn(*const c_char) -> u32,
     pub stopped: extern "C" fn(*mut c_void),
     pub release: extern "C" fn(*mut c_void),
 }
@@ -43,6 +44,7 @@ pub extern "C" fn ac_oc_new(config: *const c_char, hooks: *const AcEngineHooks) 
     let c = || std::sync::Arc::clone(&ctx);
     let (state, terminal, physical_network, local_dns, system_roots, stopped) =
         (h.state, h.terminal, h.physical_network, h.local_dns, h.system_roots, h.stopped);
+    let verify_bundled_code = h.verify_bundled_code;
     let hooks = oc_engine::Hooks {
         state: { let x = c(); Box::new(move |s, d| state(x.0, s, cstring(d).as_ptr())) },
         terminal: { let x = c(); Box::new(move |t| terminal(x.0, t)) },
@@ -64,6 +66,11 @@ pub extern "C" fn ac_oc_new(config: *const c_char, hooks: *const AcEngineHooks) 
             })
         },
         system_roots: { let x = c(); Box::new(move || take_malloced(system_roots(x.0)).filter(|p| !p.is_empty())) },
+        verify_bundled_code: Box::new(move |path| {
+            use std::os::unix::ffi::OsStrExt;
+            CString::new(path.as_os_str().as_bytes())
+                .is_ok_and(|path| verify_bundled_code(path.as_ptr()) == 1)
+        }),
         stopped: { let x = c(); Box::new(move || stopped(x.0)) },
     };
     drop(ctx);

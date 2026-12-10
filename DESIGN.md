@@ -2116,11 +2116,7 @@ DNS 归 Cisco，我们不插手，§二十二）。
   失败时回落到 ftp.gnu.org，单个下载有超时。把 App 交给别人的人附上这些源码包或在同一位置提供下载。
 - 补齐许可证正文：Homebrew 对 gnutls、nettle、gettext、libtasn1 只装了 GPL 正文或缺 LGPL 正文，现在 `openconnect/licenses/`
   另放 LGPL-2.1、LGPL-3.0、GPL-2.0、GPL-3.0 全文（仓库 `third_party/licenses/`）。
-- 可替换：App 不链接这些库，只把 `bin/openconnect` 当独立程序运行，它经 `@loader_path` 加载 `lib/`。替换同名兼容组件并在组件目录执行
-  `codesign --force --sign - lib/*.dylib bin/openconnect` 后，先退出 App（VPN 断开），再由用户主动在终端安装：
-  `APP=/Applications/AlwaysConnect.app`，然后执行 `sudo /bin/bash "$APP/Contents/Resources/dev-helper.sh" install "$APP/Contents/Library/LaunchDaemons/AlwaysConnectHelper"`。
-  脚本从所给 Helper 同一 App 的 Resources/openconnect 复制组件到 root 专属位置。App 内管理按钮只接受原证书签名且完整未改动的 App；组件替换破坏整包封印，ad-hoc 签名不能恢复原证书，自动提权必须拒绝（§39.4）。
-  `openconnect/README-LGPL.txt` 随包给出该手动流程；用户明确执行的终端路径不放宽自动验签。替换后实际能否运行需实测。
+- 可替换：App 独立运行 `bin/openconnect`，它经 `@loader_path` 加载 `lib/`。从源码构建时可用自有证书签名，替换同名兼容组件，再用该证书重签组件和 App。后台服务及其启动的组件需要使用同一张证书（§104）。随包的 `openconnect/README-LGPL.txt` 给出构建、签名和终端安装步骤。替换后的实际连接需实测。
 - 更正 README 旧说法："OpenConnect CLI 是 GPL"不对，openconnect 整个项目是 LGPL-2.1。
 
 ### 34.3 定位与示例（界面改动，见 UI-DESIGN；验证级别：编译 + ListRulesTest）
@@ -2370,8 +2366,7 @@ DNS 归 Cisco，我们不插手，§二十二）。
 验证级别：Rust 单测、CI harness（session-test）；真实 pf 装载需实测（I23）。未运行 App，改前/改后 footprint、CPU、每秒唤醒均需实测；只增加装规则时短暂的管道写入线程，没有新增轮询。
 
 ### 39.2 F3：root 不回落到用户的 openconnect
-后台服务默认只运行受信的内置组件，缺失时停止重试，返回「内置连接组件缺失或不可信，请重新安装后台服务」。校验包含文件和直到根目录的所有祖先：root 属主、没有组/他人写权限、没有符号链接。显式 openconnectPath 和测试 seam 保留；普通用户仍可用 Homebrew/PATH，run-once harness 不变。新增组件缺失终态（session reason 4）并显示面板红字，不把组件故障说成账号错误；封网仍需用户显式恢复。
-验证级别：Rust 单测覆盖 root 默认路径不回落与非 root 默认选择；CI harness 覆盖现有显式路径。真实缺失组件的面板提示、断开出口需实测（I24）。
+后台服务只运行安装在固定目录的内置组件。校验包含文件和直到根目录的所有祖先：root 属主、没有组/他人写权限、没有符号链接。普通用户的 `run-once` 仍支持显式路径、Homebrew/PATH 和测试夹具。组件缺失时停止重试并进入组件错误终态（session reason 4），面板提示重新安装后台服务，保留已生效的断线保护和手动恢复入口。运行时签名校验与验收范围见 §104。
 
 ### 39.3 F5：管理员脚本子进程校验父进程
 `--admin-script` 在读取 stdin 前通过 Security.framework 校验父进程的运行代码、同一叶子证书和可执行文件真实路径，校验前后确认 ppid 没变；动态代码校验和路径校验一起限制 PID 复用与替换路径。ad-hoc 开发构建要求相同 designated requirement（代码哈希）及相同路径。外部进程启动此入口会立即以 77 退出，不执行脚本。校验仍是系统 API 薄壳，没有新增常驻计时器。
@@ -5358,6 +5353,10 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 
 验证级别：分类规则和发版门槛用例在本机通过（脚本级）；各 job 的实际耗时以本 PR 及之后 main 的 run 为准，记录在 PR 描述里。
 
+### 82.5 Intel CI 的 OpenConnect 测试依赖
+
+Intel CI 优先按 Homebrew 版本和打包脚本精确查缓存。当前版本缺少 Intel bottle 时，缓存未精确命中可复用先前的 x86_64 组件包，并保留其原缓存键。App 构建使用本次构建的身份重新签名，并写入当前的组件替换说明。Intel job 仍编译 App、检查产物架构并运行原有本机检查和模拟网关测试。发布流程仍从构建机重新打包。
+
 ## 八十三、DNS 随线路设置（0.6.11，2026-12-02）
 
 维护者选择把 DNS 配置放在三处现有设置中。普通自建连接在「连接」设置，出口保护与分流代理各随规则生效。默认使用公司下发的 DNS 或代理端解析，分流直连使用当前网络 DNS。网站同时命中保护和代理时，由实际选中的代理决定 DNS。自定义项适用于解析前能从域名确定线路的查询。地址规则或必须核对 IP 的例外先沿现有路径取得地址。
@@ -6072,3 +6071,11 @@ Rust 单测覆盖保留地址过滤、其他线路分类、Cisco 时间线和跨
 一键体检在自建连接重连或等登录时也查询后台服务。处于封网时，Rust 按防火墙持有记录核对规则、启用状态、调用链、IPv6 防护和已有状态。转发器留在运行时仍按封网规则核对。独立读回失败和发现异常沿用原有判定，采样期间规则或会话改变时提示重查。`holding` 表示后台服务的持有记录，`protection.*` 反映体检当时的系统读回。
 
 验证级别为 Rust 单测和 Swift 模拟调用。覆盖重连钩子、后台服务持有记录、实际规则读回、规则不匹配、保护释放、迟到回执和恢复连接。签名来宾的系统防火墙与网关复验见 L76。
+
+## 一百零四、自建连接组件的运行时验签
+
+每次后台服务以 root 拉起 OpenConnect 时，Rust 核对固定路径的主程序和随附的动态库。文件和上级目录须由 root 持有、禁止组及其他用户写入，且路径中没有符号链接。后台服务通过 Security.framework 严格验证各文件的代码签名，所有架构的叶证书均须与运行中的后台服务一致。每次重连重新核验文件，证书要求在进程内复用。检查仅在准备启动子进程时运行。
+
+组件缺失、签名损坏或证书不一致时，当前连接结束并停止重试。面板提示重新安装后台服务，已生效的断线保护继续拦截，用户可手动恢复直连。固定路径校验失败时禁止回落到其他 OpenConnect 路径。
+
+验证级别为 Rust 单测与 macOS 签名脚本回归。Rust 检查 root 路径选择与重连时重新验签，脚本用签名的测试进程检查同一证书、其他证书、ad-hoc、无签名及文件签名后被修改。签名来宾中的实际后台服务、断线保护与重装恢复见 I24。

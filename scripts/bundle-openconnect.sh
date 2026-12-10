@@ -16,12 +16,14 @@
 set -euo pipefail
 OUT=${1:?out dir}
 IDENTITY=${2:--}
+README_LGPL="$(cd "$(dirname "$0")/.." && pwd)/third_party/openconnect-replacement.txt"
 if [ -n "${ALWAYSCONNECT_OPENCONNECT_BUNDLE:-}" ]; then
     PRE=$ALWAYSCONNECT_OPENCONNECT_BUNDLE
     [ -x "$PRE/bin/openconnect" ] && [ -s "$PRE/SOURCES" ] || { echo "no bundle in $PRE" >&2; exit 2; }
     rm -rf "$OUT"
     mkdir -p "$(dirname "$OUT")"
     cp -R "$PRE" "$OUT"
+    cp "$README_LGPL" "$OUT/README-LGPL.txt"
     for f in "$OUT"/lib/*.dylib "$OUT/bin/openconnect"; do
         codesign --force --sign "$IDENTITY" --timestamp=none "$f" >/dev/null 2>&1
     done
@@ -132,31 +134,5 @@ done
 # Homebrew installs only some of the licence files; the full LGPL/GPL
 # texts every one of these libraries refers to come from the repository.
 cp "$(cd "$(dirname "$0")/.." && pwd)"/third_party/licenses/*.txt "$OUT/licenses/"
-cat > "$OUT/README-LGPL.txt" <<'EOF'
-This folder holds OpenConnect and the libraries it loads. They are free
-software under the GNU LGPL (and, for some, GPL/BSD/public-domain terms):
-see licenses/ for each one's licence and SOURCES for the exact source
-archive of every version shipped (fetch and verify them with
-scripts/fetch-third-party-sources.sh from the AlwaysConnect source tree).
-
-They are separate files, not linked into AlwaysConnect itself: the App
-runs bin/openconnect as its own program, and bin/openconnect loads the
-libraries in lib/ through @loader_path. To use your own build, replace
-any of these files with a compatible one (same library name), then sign
-the folder ad hoc so macOS will load it:
-    codesign --force --sign - lib/*.dylib bin/openconnect
-Quit AlwaysConnect first (this disconnects the VPN). Then deliberately
-install your modified components from Terminal, adjusting APP if needed:
-    APP=/Applications/AlwaysConnect.app
-    sudo /bin/bash "$APP/Contents/Resources/dev-helper.sh" install "$APP/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
-The script copies the component folder next to that Helper into
-/Library/PrivilegedHelperTools/AlwaysConnect-openconnect.
-
-App management buttons accept only a complete, unmodified App signed
-with its original certificate. Replacing a component breaks the bundle
-seal; ad-hoc signing does not restore that certificate. Automatic root
-execution rejects modified bundles to prevent user-writable files from
-becoming administrator code. The explicit Terminal command above is a
-user-authorized replacement path; it does not weaken automatic verification.
-EOF
+cp "$README_LGPL" "$OUT/README-LGPL.txt"
 echo "bundled $(ls "$OUT/lib" | wc -l | tr -d ' ') libraries into $OUT ($(du -sh "$OUT" | cut -f1))"

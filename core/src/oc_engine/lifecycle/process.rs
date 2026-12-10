@@ -44,23 +44,25 @@ fn cookie_save(path: &str, cookie: &str, gateway: &str) {
 impl Shared {
     // MARK: Spawn
 
-    pub(super) fn executable(c: &Core) -> Option<String> {
-        if let Some(p) = c.config.openconnect_path.as_ref().filter(|p| !p.is_empty()) {
+    pub(in crate::oc_engine) fn executable(
+        config: &Config, root: bool, verify_bundle: impl FnOnce() -> bool,
+    ) -> Option<String> {
+        let override_path = config.openconnect_path.as_ref().filter(|p| !p.is_empty());
+        // Only in-process Rust tests may exercise fixture executables as
+        // root. The installed service must use its verified component.
+        if root && !(cfg!(test) && config.test_active) {
+            return (override_path.is_none_or(|p| p == BUNDLED_OPENCONNECT) && verify_bundle())
+                .then(|| BUNDLED_OPENCONNECT.into());
+        }
+        if let Some(p) = override_path {
             return Some(p.clone());
         }
-        if c.config.test_active {
-            return Some(c.config.test_openconnect.clone().unwrap_or_else(|| "/usr/bin/false".into()));
+        if config.test_active {
+            return Some(config.test_openconnect.clone().unwrap_or_else(|| "/usr/bin/false".into()));
         }
-        Self::default_executable(unsafe { libc::geteuid() } == 0)
-    }
-
-    pub(in crate::oc_engine) fn default_executable(root: bool) -> Option<String> {
-        let bundled = format!("{BUNDLED_DIR}/bin/openconnect");
-        if bundled_is_trusted(&bundled) {
-            return Some(bundled);
+        if bundled_is_trusted(BUNDLED_OPENCONNECT) {
+            return Some(BUNDLED_OPENCONNECT.into());
         }
-        // The daemon never executes a user's Homebrew or PATH entry.
-        if root { return None; }
         for candidate in ["/opt/homebrew/bin/openconnect", "/usr/local/bin/openconnect", "/usr/sbin/openconnect", "/usr/bin/openconnect"] {
             if is_executable(candidate) {
                 return Some(candidate.into());
@@ -169,7 +171,10 @@ impl Shared {
             c.episode_retries += 1;
         }
         let cookie = cookie_load(&c.config.cookie_store_path, &c.config.server);
-        let Some(executable) = Self::executable(c) else {
+        let root = unsafe { libc::geteuid() } == 0;
+        let Some(executable) = Self::executable(&c.config, root, || {
+            verify_openconnect_bundle(&*self.hooks.verify_bundled_code)
+        }) else {
             let detail = "内置连接组件缺失或不可信，请重新安装后台服务";
             self.stop_split(c);
             c.last_error = Some(detail.into());

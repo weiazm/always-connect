@@ -8,6 +8,7 @@ import Security
 //                                 service signed as <binary> would use
 //                                 ("none" when it has no certificate)
 //   test check <binary> <req>     exit 0 when <binary> satisfies <req>
+//   test bundled <file>           check the file against this running test
 
 @main
 struct ClientRequirementTest {
@@ -44,8 +45,10 @@ struct ClientRequirementTest {
             print(ClientRequirement.derived(from: staticCode(args[2])) ?? "none")
         case "check" where args.count == 4:
             exit(ClientRequirement.staticCode(staticCode(args[2]), satisfies: args[3]) ? 0 : 1)
+        case "bundled" where args.count == 3:
+            exit(ClientRequirement.verifiesBundledBinary(atPath: args[2]) ? 0 : 1)
         default:
-            print("usage: test unit | req <binary> | check <binary> <requirement>")
+            print("usage: test unit | req <binary> | check <binary> <requirement> | bundled <file>")
             exit(2)
         }
     }
