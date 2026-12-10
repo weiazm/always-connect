@@ -16,12 +16,14 @@
 set -euo pipefail
 OUT=${1:?out dir}
 IDENTITY=${2:--}
+README_LGPL="$(cd "$(dirname "$0")/.." && pwd)/third_party/openconnect-replacement.txt"
 if [ -n "${ALWAYSCONNECT_OPENCONNECT_BUNDLE:-}" ]; then
     PRE=$ALWAYSCONNECT_OPENCONNECT_BUNDLE
     [ -x "$PRE/bin/openconnect" ] && [ -s "$PRE/SOURCES" ] || { echo "no bundle in $PRE" >&2; exit 2; }
     rm -rf "$OUT"
     mkdir -p "$(dirname "$OUT")"
     cp -R "$PRE" "$OUT"
+    cp "$README_LGPL" "$OUT/README-LGPL.txt"
     for f in "$OUT"/lib/*.dylib "$OUT/bin/openconnect"; do
         codesign --force --sign "$IDENTITY" --timestamp=none "$f" >/dev/null 2>&1
     done
@@ -132,31 +134,5 @@ done
 # Homebrew installs only some of the licence files; the full LGPL/GPL
 # texts every one of these libraries refers to come from the repository.
 cp "$(cd "$(dirname "$0")/.." && pwd)"/third_party/licenses/*.txt "$OUT/licenses/"
-cat > "$OUT/README-LGPL.txt" <<'EOF'
-This folder holds OpenConnect and the libraries it loads. They are free
-software under the GNU LGPL (and, for some, GPL/BSD/public-domain terms):
-see licenses/ for each one's licence and SOURCES for the exact source
-archive of every version shipped (fetch and verify them with
-scripts/fetch-third-party-sources.sh from the AlwaysConnect source tree).
-
-They are separate files, not linked into AlwaysConnect itself: the App
-runs bin/openconnect as its own program, and bin/openconnect loads the
-libraries in lib/ through @loader_path. To use compatible replacements,
-build AlwaysConnect from source with your own code-signing certificate.
-Run the following commands from the source tree after setting IDENTITY
-to your certificate's name:
-    SIGN_IDENTITY="$IDENTITY" scripts/build-local.sh
-    APP="$PWD/.local-build/AlwaysConnect.app"
-Replace the files (keeping the same filenames), then sign the components
-and reseal the App with that same certificate:
-    OC="$APP/Contents/Resources/openconnect"
-    codesign --force --sign "$IDENTITY" "$OC"/lib/*.dylib "$OC/bin/openconnect"
-    codesign --force --options runtime --sign "$IDENTITY" "$APP"
-Quit any running copy of AlwaysConnect (this disconnects the VPN), then
-deliberately install the background service from Terminal:
-    sudo /bin/bash "$APP/Contents/Resources/dev-helper.sh" install "$APP/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
-Open your custom App to use the service. At runtime the background
-service checks that the installed OpenConnect executable and its
-libraries are signed with the service's own certificate.
-EOF
+cp "$README_LGPL" "$OUT/README-LGPL.txt"
 echo "bundled $(ls "$OUT/lib" | wc -l | tr -d ' ') libraries into $OUT ($(du -sh "$OUT" | cut -f1))"

@@ -722,7 +722,8 @@ jobs:
   # whole local check suite, real pf, and the bundle's architecture.
   # openconnect comes from the Intel bottles the runner image's Homebrew
   # still has (DESIGN.md §79.2); the bundle is cached by formula versions
-  # and the scripts that make it (a release always bundles afresh).
+  # and the scripts that make it. CI can also test with a previous Intel
+  # bundle when Homebrew removes bottles (releases always bundle afresh).
   macos-intel:
     needs: [reuse, changes]
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
@@ -750,14 +751,15 @@ jobs:
         with:
           path: ~/oc-bundle
           key: ${{ steps.oc.outputs.key }}
+          restore-keys: openconnect-bundle-x86_64-
       - name: Install openconnect (Intel bottles only, no source builds)
-        if: steps.restore.outputs.cache-hit != 'true'
+        if: steps.restore.outputs.cache-matched-key == ''
         timeout-minutes: 20
         run: |
           scripts/install-openconnect.sh
           scripts/bundle-openconnect.sh ~/oc-bundle -
       - name: Save the openconnect bundle
-        if: steps.restore.outputs.cache-hit != 'true'
+        if: steps.restore.outputs.cache-matched-key == ''
         uses: actions/cache/save@v6
         with:
           path: ~/oc-bundle
