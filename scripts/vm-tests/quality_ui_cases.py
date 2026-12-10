@@ -552,8 +552,8 @@ def case_od_03(guest, output):
     examples = (
         ("VM WiFi", {"ssids": ["fixture-wifi"]}, "fixture-wifi", "disconnect", True),
         ("VM DNS", {"domains": ["corp.test"]}, "corp.test", "disconnect", True),
-        ("VM HTTP", {"probe": {"kind": "url", "target": "http://fixture.example/"}}, "http://fixture.example/", "ignore", False),
-        ("VM HTTPS", {"probe": {"kind": "url", "target": "https://fixture.example/"}}, "https://fixture.example/", "disconnect", False),
+        ("VM Plain", {"probe": {"kind": "url", "target": "http://fixture.example/"}}, "http://fixture.example/", "ignore", False),
+        ("VM TLS", {"probe": {"kind": "url", "target": "https://fixture.example/"}}, "https://fixture.example/", "disconnect", False),
     )
     # Supply exact inputs through the public configuration API. The native
     # Settings rules display must classify each condition independently.
@@ -591,16 +591,18 @@ def case_od_03(guest, output):
     ui.click_scrolled("取消")
     evidence["https_selectable"] = True
 
-    # Edit the saved HTTP example using the pencil on its row. Its center
-    # is one button to the left of the remove control in the Retina fixture.
+    # Edit the saved HTTP example using the pencil on its row.
     evidence["phase"] = "HTTP rule editor"
     _ui_report(output, evidence)
-    title = ui.scroll_to("VM HTTP")
+    title = ui.scroll_to("VM Plain")
     left, _, width, _ = ui.settings_bounds
     with ui.screen() as screen:
         _require((screen.width, screen.height) == (2048, 1536), "The rule editor needs the Retina test console")
         row_y = round((title["y"] + 0.007) * screen.height)
-        screen.click(round((left + width * 0.844) * screen.width), row_y)
+        target = _rule_editor_point(screen.frame_pixels(), screen.width, screen.height, row_y,
+                                    round((left + width * 0.5) * screen.width),
+                                    round((left + width) * screen.width))
+        screen.click(*target)
     ui.scroll_to("规则名称")
     ui.scroll_to("http://fixture.example")
     ui.select("命中后", "忽略", "断开")
@@ -612,3 +614,19 @@ def case_od_03(guest, output):
     evidence.update(phase="verified", http_disconnect_rejected=True)
     _ui_report(output, evidence)
     return evidence
+
+
+def _rule_editor_point(pixels, width, height, row_y, left, right):
+    # The red remove circle anchors the row's controls. The native pencil
+    # sits 49 pixels to its left at the disposable Retina console's 2x scale.
+    marked = []
+    for y in range(max(0, row_y - 8), min(height, row_y + 9)):
+        for x in range(max(0, left), min(width, right)):
+            start = (y * width + x) * 3
+            red, green, blue = pixels[start:start + 3]
+            if red > 195 and green < 108 and blue < 125:
+                marked.append((x, y))
+    _require(len(marked) >= 45 and 12 <= max(x for x, _ in marked) - min(x for x, _ in marked) <= 32,
+             "The rule row did not have one visible remove circle")
+    center = round(sum(x for x, _ in marked) / len(marked))
+    return center - 49, row_y

@@ -132,6 +132,10 @@ class Console:
         self.connection.sendall(struct.pack("!BBHH", 5, 0, x, bottom))
 
     def screenshot(self):
+        pixels = self.frame_pixels()
+        return png(self.width, self.height, pixels)
+
+    def frame_pixels(self):
         bits, _, big_endian, true_color, red, green, blue, *shifts = struct.unpack(
             "!BBBBHHHBBBxxx", self.pixel_format,
         )
@@ -177,7 +181,7 @@ class Console:
                 self.read(size)  # Server clipboard messages do not affect screenshots.
                 continue
             raise ValueError(f"Unexpected console message {kind}")
-        return png(self.width, self.height, pixels)
+        return pixels
 
     def text(self, ocr, label=None, *, region=None, image=None):
         with tempfile.TemporaryDirectory(prefix="ac-guest-console-") as directory:
