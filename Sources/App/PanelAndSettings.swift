@@ -111,6 +111,7 @@ struct PanelView: View {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let notice = manager.autoStopNotice, manager.state == .disconnected {
                 Text(notice)

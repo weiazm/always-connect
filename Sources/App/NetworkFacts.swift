@@ -5,8 +5,8 @@ import CoreLocation
 import SystemConfiguration
 import Security
 
-/// Only physical-service keys are read; Global/DNS belongs to the tunnel
-/// while a VPN is connected. No preferences or network state are written.
+/// DNS is read from the chosen physical service. No preferences or network
+/// state are written.
 final class NetworkFacts: NSObject, CLLocationManagerDelegate {
     private var location: CLLocationManager?
     private var store: SCDynamicStore?
@@ -41,7 +41,9 @@ final class NetworkFacts: NSObject, CLLocationManagerDelegate {
                 Unmanaged<NetworkFacts>.fromOpaque(info).takeUnretainedValue().networkChanged()
             }, &context)
         if let store {
-            SCDynamicStoreSetNotificationKeys(store, nil, ["State:/Network/Service/[^/]+/(DNS|IPv4|IPv6)"] as CFArray)
+            SCDynamicStoreSetNotificationKeys(store,
+                ["State:/Network/Global/IPv4", "Setup:/Network/Global/IPv4"] as CFArray,
+                ["State:/Network/Service/[^/]+/(DNS|IPv4|IPv6)", "Setup:/Network/Service/[^/]+/DNS"] as CFArray)
             source = SCDynamicStoreCreateRunLoopSource(nil, store, 0)
             if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
         }
@@ -69,6 +71,7 @@ final class NetworkFacts: NSObject, CLLocationManagerDelegate {
         // to choose an interface, never to obtain DNS.
         let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
         let primary = global?["PrimaryInterface"] as? String
+        let primaryService = global?["PrimaryService"] as? String
         let setup = SCDynamicStoreCopyValue(store, "Setup:/Network/Global/IPv4" as CFString) as? [String: Any]
         let order = setup?["ServiceOrder"] as? [String] ?? []
         candidates.sort { a, b in
@@ -76,7 +79,8 @@ final class NetworkFacts: NSObject, CLLocationManagerDelegate {
             let rankB = order.firstIndex(of: b.1.components(separatedBy: "/").last ?? "") ?? Int.max
             return rankA < rankB
         }
-        let chosen = candidates.first { $0.0.name == primary } ?? candidates.first
+        let chosen = candidates.first { $0.0.name == primary && $0.1 == "State:/Network/Service/\(primaryService ?? "")" }
+            ?? candidates.first { $0.0.name == primary } ?? candidates.first
         guard let (i, prefix) = chosen else {
             interface = nil
             return OnDemandFacts()
@@ -87,7 +91,9 @@ final class NetworkFacts: NSObject, CLLocationManagerDelegate {
         let ip = SCDynamicStoreCopyValue(store, (prefix + "/IPv4") as CFString) as? [String: Any] ?? [:]
         facts.link_addresses = (ip["Addresses"] as? [String] ?? []) + ((ip["Router"] as? String).map { [$0] } ?? [])
         let dns = SCDynamicStoreCopyValue(store, (prefix + "/DNS") as CFString) as? [String: Any] ?? [:]
-        facts.domains = (dns["SearchDomains"] as? [String] ?? []) + ((dns["DomainName"] as? String).map { [$0] } ?? [])
+        let setupKey = "Setup:" + prefix.dropFirst("State:".count) + "/DNS"
+        let configuredDNS = SCDynamicStoreCopyValue(store, setupKey as CFString) as? [String: Any] ?? [:]
+        facts.domains = Self.searchDomains(state: dns, setup: configuredDNS)
         facts.servers = dns["ServerAddresses"] as? [String] ?? []
         if !needsSSID { location = nil }
         if needsSSID {
@@ -103,6 +109,12 @@ final class NetworkFacts: NSObject, CLLocationManagerDelegate {
             }
         }
         return facts
+    }
+
+    static func searchDomains(state: [String: Any], setup: [String: Any]) -> [String] {
+        let search = setup["SearchDomains"] as? [String] ?? state["SearchDomains"] as? [String] ?? []
+        let domain = setup["DomainName"] as? String ?? state["DomainName"] as? String
+        return search + (domain.map { [$0] } ?? [])
     }
     deinit { if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) } }
 }

@@ -29,6 +29,7 @@ struct ConnectionsPage: View {
         var reason: String
         /// The proxy's index among the proxies in use (§69.12).
         var proxy: Int? = nil
+        var proxyName: String? = nil
         var count: Int
         /// Bytes per second since the previous refresh (§四十五).
         var down: Int = 0
@@ -55,8 +56,6 @@ struct ConnectionsPage: View {
     @ObservedObject private var settingsWindow = SettingsWindow.shared
     /// The "不走 VPN" list, read on appear and after each change here.
     @State private var sites: [DirectSite] = []
-    /// The names of the proxies in use, by the index the service reports.
-    @State private var proxyNames: [String] = []
     @State private var notice: Notice?
     @State private var egressAddition: EgressAddition?
     @State private var egressNotice: EgressAction?
@@ -227,7 +226,6 @@ struct ConnectionsPage: View {
             egressVisible = true
             consumeVPNFilter()
             let settings = ProfileStore.loadAppSettings()
-            proxyNames = settings.activeProxyRoutes.map(\.name)
             if preview == nil { sites = DirectSites.sites(settings) }
             refreshEgressState()
             refresh()
@@ -278,10 +276,9 @@ struct ConnectionsPage: View {
     /// allowlist. A network the user put on the list is the list's doing
     /// (user, 2026-11-12: an added server address showed as 局域网).
     private func reason(_ row: Row) -> String {
-        if let index = row.proxy {
-            let name = proxyNames.indices.contains(index) ? proxyNames[index] : nil
-            if row.via == "proxy" { return name.map { "经「\($0)」" } ?? "分流代理" }
-            if row.reason == "代理本身" { return name.map { "代理「\($0)」本身" } ?? "代理本身" }
+        if let name = row.proxyName {
+            if row.via == "proxy" { return "经「\(name)」" }
+            if row.reason == "代理本身" { return "代理「\(name)」本身" }
         }
         if row.reason == "局域网", DirectSites.covering(sites, host: nil, address: row.remote) != nil {
             return "名单直连"
@@ -521,7 +518,8 @@ struct ConnectionsPage: View {
 
     private func update(_ result: [ConnectionRow], speeds: Speeds? = nil) {
         updated = Date()
-        rows = Self.group(result, speeds: speeds?.ready == true ? speeds?.rows : nil)
+        let names = ProfileStore.loadAppSettings().activeProxyRoutes.map(\.name)
+        rows = Self.group(result, speeds: speeds?.ready == true ? speeds?.rows : nil, proxyNames: names)
         if egressVisible { updateProtectedTargets() }
         if let speeds, speeds.ready, speeds.vpn.count == 2, speeds.direct.count == 2 {
             totals = (speeds.vpn, speeds.direct)
@@ -548,7 +546,7 @@ struct ConnectionsPage: View {
         }
     }
 
-    static func group(_ connections: [ConnectionRow], speeds: [[Int]]? = nil) -> [Row] {
+    static func group(_ connections: [ConnectionRow], speeds: [[Int]]? = nil, proxyNames: [String] = []) -> [Row] {
         var grouped: [String: Row] = [:]
         for (index, c) in connections.enumerated() {
             let rate = speeds.flatMap { $0.indices.contains(index) && $0[index].count == 2 ? $0[index] : nil } ?? [0, 0]
@@ -563,8 +561,10 @@ struct ConnectionsPage: View {
                 row.up += rate[1]
                 grouped[key] = row
             } else {
+                let name = c.proxy.flatMap { proxyNames.indices.contains($0) ? proxyNames[$0] : nil }
                 grouped[key] = Row(process: c.process, address: address, host: c.host, remote: c.remote,
-                                   protocolName: proto, via: c.via, reason: c.reason, proxy: c.proxy, count: 1,
+                                   protocolName: proto, via: c.via, reason: c.reason, proxy: c.proxy,
+                                   proxyName: name == "" ? nil : name, count: 1,
                                    down: rate[0], up: rate[1])
             }
         }

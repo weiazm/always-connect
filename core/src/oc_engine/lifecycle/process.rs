@@ -175,7 +175,7 @@ impl Shared {
         let Some(executable) = Self::executable(&c.config, root, || {
             verify_openconnect_bundle(&*self.hooks.verify_bundled_code)
         }) else {
-            let detail = "内置连接组件缺失或不可信，请重新安装后台服务";
+            let detail = LOGIN_COMPONENT_UNTRUSTED;
             self.stop_split(c);
             c.last_error = Some(detail.into());
             c.driver.on_manual_disconnect();

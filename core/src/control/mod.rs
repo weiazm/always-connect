@@ -390,6 +390,10 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
                     let down = row["down_bps"].as_u64().unwrap_or(0);
                     let up = row["up_bps"].as_u64().unwrap_or(0);
                     let reason = row["reason"].as_str().unwrap_or("");
+                    let via = match row["proxy_name"].as_str() {
+                        Some(name) if row["via"] == "proxy" => format!("{via}「{name}」"),
+                        _ => via.to_owned(),
+                    };
                     if reason.is_empty() {
                         format!("{via}\t{process}\t{address}\t{proto}\t×{count}\t↓{down} ↑{up}")
                     } else {
@@ -814,10 +818,11 @@ mod tests {
                 "count": 2,
                 "down_bps": 120,
                 "up_bps": 40,
-                "reason": "命中代理规则"
+                "reason": "命中代理规则",
+                "proxy_name": "Example Proxy"
             }]}}),
             false
         )
-        .contains("代理\tcurl\texample.com (198.19.0.1)\tHTTPS (TCP 443)\t×2\t↓120 ↑40\t(命中代理规则)"));
+        .contains("代理「Example Proxy」\tcurl\texample.com (198.19.0.1)\tHTTPS (TCP 443)\t×2\t↓120 ↑40\t(命中代理规则)"));
     }
 }

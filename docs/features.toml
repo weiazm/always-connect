@@ -46,16 +46,16 @@ mac_proof = "H1"
 [[feature]]
 id = "own-connection"
 title = "自建连接与证书转接"
-design = ["23", "26", "45", "91", "102.3", "102.4", "104"]
+design = ["23", "26", "45", "91", "102.3", "102.4", "104", "105.1"]
 settings = "账号页选择证书、连接页选择模式"
-panel = "连接开关、转接阶段与错误"
+panel = "连接开关、转接阶段、连接错误与组件重装提示"
 panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice", "lastError"]
 checkup = ["connection.tunnel", "connection.bound_route", "certificate.expiry"]
 diagnostics_bundle = ["connection", "certificate"]
 share = "none: 连接方式留在本机，登录证书选项绑定本机钥匙串"
 uninstall = "停止引擎与转接，清除 App 证书选择和会话状态，保留系统登录证书"
 cli = ["mode.set"]
-tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh"]
+tests = ["scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh", "scripts/connections-ui-test.sh"]
 mac_proof = "I1"
 
 [[feature]]
@@ -121,9 +121,9 @@ mac_proof = "L68"
 [[feature]]
 id = "egress"
 title = "出口保护"
-design = ["66", "71", "76", "77", "89.1", "91", "94.4", "94.6", "94.13"]
+design = ["66", "71", "76", "77", "89.1", "91", "94.4", "94.6", "94.13", "105.3"]
 settings = "出口保护页及检查方式"
-panel = "保护开关、状态和拦截通知"
+panel = "保护开关、状态、保护所用代理名称和拦截通知"
 panel_status = ["egressActiveNow", "egressLine", "egressLevel", "egressNotices"]
 checkup = "egress.state"
 diagnostics_bundle = "egress"
@@ -131,7 +131,7 @@ share = "egress.rule"
 uninstall = "停止出口检查，清除设置和拦截记录"
 cli = ["egress.recheck", "egress.rule.set", "egress.set", "egress.status"]
 tests = ["scripts/egress-notification-test.sh", "scripts/egress-proxy-bridge-test.sh", "scripts/config-share-test.sh", "core/src/egress_control/tests.rs", "scripts/vm-tests/cases_smoke.rb", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_lifecycle.rb", "scripts/on-demand-test.sh"]
-mac_proof = "L31"
+mac_proof = "L78"
 
 [[feature]]
 id = "route-dns"
@@ -181,7 +181,7 @@ mac_proof = "L44"
 [[feature]]
 id = "on-demand"
 title = "按需连接"
-design = ["46"]
+design = ["46", "105.4"]
 settings = "连接页按需连接规则"
 panel = "按需暂停、命中规则、仍然连接"
 panel_status = ["onDemandPaused"]
@@ -391,8 +391,8 @@ mac_proof = "L73"
 [[feature]]
 id = "config-share"
 title = "配置分享"
-design = ["75", "86", "89.1", "89.4", "89.8"]
-settings = "通用页分享配置，提供导出、导入和撤销"
+design = ["75", "86", "89.1", "89.4", "89.8", "105", "105.2"]
+settings = "通用页分享配置，提供导出、导入和可重试的撤销"
 panel = "none: 分享、预览、确认和撤销在设置窗口完成"
 panel_status = "none: 面板不显示分享状态"
 checkup = "none: 分享是文件操作，不改变体检的执行路径"
@@ -400,14 +400,14 @@ diagnostics_bundle = "none: 诊断包描述导出当时的运行状态，不记�
 share = "file / general / cisco / split.direct / proxy / egress.rule / tunnel_dns"
 uninstall = "随设置清理导入的数据，手动导出的文件由使用者管理"
 cli = ["config.export", "config.get", "config.import", "config.set"]
-tests = ["scripts/config-share-test.sh", "scripts/vm-tests/cases_cli.rb"]
-mac_proof = "L36"
+tests = ["scripts/config-share-test.sh", "scripts/vm-tests/cases_cli.rb", "core/src/split_proxy/tests.rs"]
+mac_proof = "L77"
 
 [[feature]]
 id = "traffic"
 title = "流量和连接详情"
-design = ["28.7", "45", "69.17", "100.1", "101.2"]
-settings = "流量页及通用页菜单栏网速偏好"
+design = ["28.7", "45", "69.17", "100.1", "101.2", "105.3"]
+settings = "流量页的逐连接线路和代理名称，通用页菜单栏网速偏好"
 panel = "网速卡，菜单栏网速可选"
 panel_status = "none: 网速卡直接读系统网卡计数，不经后台服务"
 checkup = "none: 流量展示统计已发生的连接，体检判断实际通路"
@@ -416,7 +416,7 @@ share = "none: 当前连接和流量由本机产生，菜单栏显示属于本�
 uninstall = "关闭统计，清除偏好与 App 数据"
 cli = "traffic"
 tests = ["scripts/cisco-traffic-test.sh", "scripts/connections-test.sh", "scripts/connections-ui-test.sh"]
-mac_proof = "L15"
+mac_proof = "L78"
 
 [[feature]]
 id = "immediate-routing"

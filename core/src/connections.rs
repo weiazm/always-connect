@@ -282,7 +282,8 @@ fn rows_with_routes(lsof_output: &str, c: &Context, proxy_interface: Option<&str
                 },
                 _ => classify(&remote, &iface, c, net),
             };
-            let host = c.names.and_then(|f| f.name_for(ip));
+            let host = c.proxy.and_then(|routing| routing.name_for(ip))
+                .or_else(|| c.names.and_then(|f| f.name_for(ip)));
             Some(Row { process, pid, proto, remote, port, host, via, interface: iface, reason, proxy: proxied.or(upstream) })
         })
         .collect()
@@ -403,6 +404,7 @@ p2\ncrelay\nPTCP\nn10.0.0.2:6000->192.0.2.10:1080\nn10.0.0.2:6001->192.0.2.10:22
         }.to_owned());
         let r = rows_with_routes(&out, &c, Some("utun74"), route);
         assert_eq!((r[0].via, r[0].reason, r[0].proxy), ("proxy", "分流代理", Some(0)));
+        assert_eq!(r[0].host.as_deref(), Some("www.example.com"));
         assert_eq!((r[1].via, r[1].reason, r[1].proxy), ("proxy", "分流代理", Some(0)));
         assert_eq!((r[2].reason, r[2].proxy), ("代理本身", Some(0)));
         assert_ne!(r[3].reason, "代理本身");

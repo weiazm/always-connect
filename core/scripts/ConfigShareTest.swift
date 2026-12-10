@@ -12,11 +12,16 @@ final class HelperClient {
     static let shared = HelperClient()
     var usesCisco = false
     var state = State.disconnected
+    var proxyOnlyRunning = false
     var refuseEgress = false
+    var holdRules = false
+    var pendingRules: ((Bool?) -> Void)?
     var calls: [String] = []
 
-    func pushDirectDomains(completion: ((Bool?) -> Void)? = nil) { calls.append("pushDirectDomains"); completion?(true) }
-    func syncProxyOnly() { calls.append("syncProxyOnly") }
+    func pushDirectDomains(completion: ((Bool?) -> Void)? = nil) {
+        calls.append("pushDirectDomains")
+        if holdRules { pendingRules = completion } else { completion?(true) }
+    }
     func dropProtectionChanged() { calls.append("dropProtectionChanged") }
     func updateAllowNetworks(_ networks: [String], completion: @escaping (Bool?) -> Void) {
         calls.append("updateAllowNetworks")
@@ -250,7 +255,21 @@ struct ConfigShareTest {
               && ProfileStore.loadProfile().servers == afterProfile.servers && again.line.contains("没有可以加的"))
 
         // MARK: Undo
+        let client = HelperClient.shared
+        client.state = .connected
+        client.holdRules = true
+        client.calls = []
+        var undoResult: Bool?
+        ConfigShare.undo(outcome.undo!) { undoResult = $0 }
+        check("live undo sends restored rules before changing exit protection",
+              client.calls.last == "pushDirectDomains" && !client.calls.contains("saveEgress") && undoResult == nil)
+        client.pendingRules?(nil)
+        check("a live rules timeout does not finish undo or remove exit protection",
+              undoResult == false && !client.calls.contains("saveEgress"))
+        client.pendingRules = nil
+        client.holdRules = false
         let undone = wait { done in ConfigShare.undo(outcome.undo!, completion: done) }
+        client.state = .disconnected
         let back = ProfileStore.loadAppSettings()
         check("undo puts the settings back", undone && back.directSites == beforeSettings.directSites
               && back.directExceptions == beforeSettings.directExceptions && back.proxyRoutes == beforeSettings.proxyRoutes

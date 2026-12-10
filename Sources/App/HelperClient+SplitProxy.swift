@@ -634,9 +634,11 @@ extension HelperClient {
             if status?.checking.isEmpty == false {
                 if self.egressCheckSeen == nil { self.egressCheckSeen = now }
             } else { self.egressCheckSeen = nil }
-            let line = status?.panelCaption(checkingFor: self.egressCheckSeen.map { now.timeIntervalSince($0) } ?? 0,
+            let caption = status?.panelCaption(checkingFor: self.egressCheckSeen.map { now.timeIntervalSince($0) } ?? 0,
                                             expectedRules: self.egressActiveRules)
                 ?? "尚未取得保护状态"
+            let line = EgressRouteDisplay.panelCaption(caption, status: status, rules: self.egressActiveRules,
+                                                       routes: ProfileStore.loadAppSettings().activeProxyRoutes)
             let level = status?.displayLevel(expectedRules: self.egressActiveRules) ?? .unknown
             let recheckRule = notices.first?.id
             if self.egressLine != line { self.egressLine = line }

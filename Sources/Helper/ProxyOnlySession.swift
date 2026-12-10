@@ -50,6 +50,10 @@ final class ProxyOnlySession {
         handle.flatMap { ac_proxy_only_network_check_job($0) }
     }
 
+    func connectionsJob(gateways: [String]) -> OpaquePointer? {
+        handle.flatMap { ac_proxy_only_connections_job($0, gateways.joined(separator: ",")) }
+    }
+
     func recheckEgressFailures(_ group: UInt32) -> Bool {
         handle.map { ac_proxy_only_recheck_egress($0, group) } ?? false
     }
@@ -92,6 +96,8 @@ private func ac_proxy_only_start_with_egress_c32(_ rules: UnsafePointer<CChar>, 
 private func ac_proxy_only_start_with_egress(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer? { ac_proxy_only_start_with_egress_c32(rules, network, egress, support, boot, noRoutes ? 1 : 0, error) }
 @_silgen_name("ac_proxy_only_update_rules")
 private func ac_proxy_only_update_rules(_ handle: OpaquePointer, _ rules: UnsafePointer<CChar>)
+@_silgen_name("ac_proxy_only_connections_job")
+private func ac_proxy_only_connections_job(_ handle: OpaquePointer, _ gateways: UnsafePointer<CChar>) -> OpaquePointer?
 @_silgen_name("ac_proxy_only_startup_retry_ms")
 private func ac_proxy_only_startup_retry_ms(_ reason: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_proxy_only_update_egress")

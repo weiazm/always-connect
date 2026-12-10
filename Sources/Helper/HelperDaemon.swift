@@ -966,9 +966,13 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func getConnections(withReply reply: @escaping (String) -> Void) {
         queue.async {
             let engine = self.engine
-            let cisco = KillSwitch.shared.snapshot
+            let fallback = KillSwitch.shared.snapshot?.gatewayIps ?? []
+            let proxyJob = engine == nil ? self.proxyOnly?.connectionsJob(gateways: fallback) : nil
             DispatchQueue.global(qos: .userInitiated).async {
-                let fallback = cisco?.gatewayIps ?? []
+                if let proxyJob {
+                    reply(NetworkGuard.take(ac_proxy_only_connections_run(proxyJob)) ?? "[]")
+                    return
+                }
                 reply(engine?.connectionsJSON(fallbackGateways: fallback)
                       ?? CLIOrchestrator.connectionsJSONWithoutEngine(gateways: fallback))
             }
@@ -1384,6 +1388,9 @@ private func ac_hysteria_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@
 private func ac_network_check_without_engine() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_proxy_only_network_check_run")
 private func ac_proxy_only_network_check_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("ac_proxy_only_connections_run")
+private func ac_proxy_only_connections_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("ac_reroute_enable")
 private func ac_reroute_enable(_ uid: UInt32)

@@ -458,27 +458,37 @@ enum ConfigShare {
         let current = ProfileStore.loadAppSettings()
         let dropChanged = current.isDropProtectionOn != undo.settings.isDropProtectionOn
         let approvalChanged = current.isApprovalCardOn != undo.settings.isApprovalCardOn
+        let client = HelperClient.shared
+        let needsRuleReply = client.state != .disconnected || client.proxyOnlyRunning
         ProfileStore.saveAppSettings(undo.settings)
         ProfileStore.saveProfile(undo.profile)
         for route in undo.newProxies { ProxyPasswords.delete(for: route) }
-        notify(dropChanged: dropChanged, approvalChanged: approvalChanged)
-        let egressNow = ProfileStore.loadAppSettings().egressProtection ?? EgressProtection()
-        guard egressNow != undo.egress else { completion(true); return }
-        HelperClient.shared.saveEgress(undo.egress, replacing: egressNow) { ok in
-            DispatchQueue.main.async { completion(ok) }
+
+        // Keep the imported protection in force until the service has taken
+        // the restored split rules. Never report a live rollback on a timeout.
+        notify(dropChanged: dropChanged, approvalChanged: approvalChanged) { taken in
+            guard !needsRuleReply || taken == true else { completion(false); return }
+            let egressNow = ProfileStore.loadAppSettings().egressProtection ?? EgressProtection()
+            guard egressNow != undo.egress else { completion(true); return }
+            client.saveEgress(undo.egress, replacing: egressNow) { ok in
+                DispatchQueue.main.async { completion(ok) }
+            }
         }
     }
 
     /// The same pushes the split, proxy and connection pages make after saving.
-    private static func notify(dropChanged: Bool, approvalChanged: Bool) {
+    private static func notify(dropChanged: Bool, approvalChanged: Bool, rulesTaken: ((Bool?) -> Void)? = nil) {
+        // The menu process reads these values when it receives the action.
+        ProfileStore.syncPreferences()
         DirectList.pushNetworks()
-        if !HelperClient.shared.usesCisco {
-            HelperClient.shared.pushDirectDomains()
-        } else if HelperClient.shared.state == .disconnected {
-            HelperClient.shared.syncProxyOnly()
-        }
         if dropChanged { HelperClient.shared.dropProtectionChanged() }
         if approvalChanged { ApprovalPrompt.shared.settingsChanged() }
+        let client = HelperClient.shared
+        if !client.usesCisco || client.state == .disconnected {
+            client.pushDirectDomains(completion: rulesTaken)
+        } else {
+            rulesTaken?(true)
+        }
     }
 
     /// Why the imported proxies or protections will not work yet, if so.
