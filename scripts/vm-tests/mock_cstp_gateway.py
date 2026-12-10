@@ -2,6 +2,7 @@
 """Local AnyConnect-compatible fixture for disposable guest and protocol tests."""
 
 import argparse
+import base64
 import http.cookies
 import http.server
 import json
@@ -10,13 +11,21 @@ import socket
 import socketserver
 import ssl
 import struct
+import sys
 import threading
+from urllib.parse import parse_qs, urlsplit
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+# The staged interpreter uses -I. Load only the peer beside this fixture.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cstp_https import BACKUP_IP, HTTPSPeer, NAMES, ORIGIN_IP, PRIMARY_IP
+
 
 DNS_IP = socket.inet_aton("198.18.200.1")
+ALTERNATE_DNS_IP = socket.inet_aton("198.18.200.3")
 HOST_IP = socket.inet_aton("198.18.200.20")
+ALTERNATE_HOST_IP = socket.inet_aton("198.18.200.21")
 TUNNEL_NAME = "corp-tunnel.example"
 CSTP_HEADERS = {
     "X-CSTP-Version": "1",
@@ -54,7 +63,7 @@ def udp(source, destination, sport, dport, payload):
     return segment[:6] + struct.pack("!H", checksum(pseudo + segment) or 0xffff) + segment[8:]
 
 
-def dns_answer(query, record):
+def dns_answer(query, record, *, tunnel_answer=HOST_IP, ttl=0, extra=None):
     if len(query) < 17:
         return None
     ident, flags, questions, _, _, _ = struct.unpack_from("!6H", query)
@@ -77,8 +86,9 @@ def dns_answer(query, record):
     name = ".".join(labels).lower()
     record(name)
     # An empty successful reply to AAAA keeps IPv4 usable with dual-stack resolvers.
-    known = name == TUNNEL_NAME
-    answer = struct.pack("!HHHIH4s", 0xc00c, 1, 1, 0, 4, HOST_IP) if known and kind == cls == 1 else b""
+    address = tunnel_answer if name == TUNNEL_NAME else (extra or {}).get(name)
+    known = address is not None
+    answer = struct.pack("!HHHIH4s", 0xc00c, 1, 1, ttl, 4, address) if known and kind == cls == 1 else b""
     flags = 0x8080 | (flags & 0x0100) | (0 if known else 3)
     return struct.pack("!6H", ident, flags, 1, bool(answer), 0, 0) + query[12:cursor + 4] + answer
 
@@ -92,11 +102,17 @@ def echo_answer(packet, gateway):
         return None
     source, destination, protocol = packet[12:16], packet[16:20], packet[9]
     payload = packet[offset:length]
-    if protocol == socket.IPPROTO_UDP and destination == DNS_IP and len(payload) >= 8:
+    if protocol == socket.IPPROTO_UDP and destination in (DNS_IP, ALTERNATE_DNS_IP) and len(payload) >= 8:
+        cache_dns = gateway.flag("cache-dns")
+        alternate = destination == ALTERNATE_DNS_IP
+        if alternate and not cache_dns:
+            return None
         sport, dport, size, _ = struct.unpack_from("!4H", payload)
         if dport != 53 or size != len(payload):
             return None
-        response = dns_answer(payload[8:], lambda name: gateway.record("dns", name=name))
+        response = dns_answer(payload[8:], lambda name: gateway.record("dns", name=name, alternate=alternate),
+                              tunnel_answer=ALTERNATE_HOST_IP if alternate else HOST_IP, ttl=60 if cache_dns else 0,
+                              extra=NAMES if gateway.flag("serve-doh") else None)
         if response and not gateway.flag("dns-down"):
             return ipv4(destination, source, protocol, udp(destination, source, 53, sport, response))
     if (protocol == socket.IPPROTO_ICMP and destination in (DNS_IP, HOST_IP)
@@ -211,6 +227,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def tunnel(self):
         self.connection.settimeout(0.1)
         pending = bytearray()
+        https = HTTPSPeer(self.server.https, self.server.https_request, checksum, ipv4) if self.server.flag("serve-doh") else None
         while not self.server.flag("drop-tunnel"):
             try:
                 chunk = self.connection.recv(16384)
@@ -234,6 +251,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     response = echo_answer(payload, self.server)
                     if response:
                         self.frame(DATA, response)
+                    elif https:
+                        for reply in https.reply(payload):
+                            self.frame(DATA, reply)
                 elif kind == DPD_REQ:
                     self.frame(DPD_RESP, payload)
                 elif kind == KEEPALIVE:
@@ -245,14 +265,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Gateway(http.server.ThreadingHTTPServer):
-    def __init__(self, address, tls, control_dir):
+    def __init__(self, address, tls, control_dir, https=None):
         self.tls = tls
+        self.https = https
         self.control_dir = control_dir
         self.event_lock = threading.Lock()
         self.cookie = secrets.token_hex(16)
         self.user_context = secrets.token_hex(16)
         self.context_cookie = secrets.token_hex(16)
         super().__init__(address, Handler)
+
+    def https_request(self, address, first_line, body):
+        method, target, _ = first_line.decode("ascii").split()
+        url = urlsplit(target)
+        if address in (PRIMARY_IP, BACKUP_IP) and url.path == "/dns-query":
+            if method == "GET":
+                text = parse_qs(url.query)["dns"][0]
+                body = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+            peer = "primary" if address == PRIMARY_IP else "backup"
+            answer = dns_answer(body, lambda name: self.record("doh", peer=peer, name=name), extra=NAMES)
+            if answer and not (address == PRIMARY_IP and self.flag("primary-doh-down")):
+                return "200 OK", "application/dns-message", answer
+            return "503 Service Unavailable", "text/plain", b"fixture endpoint unavailable\n"
+        if address == ORIGIN_IP and url.path == "/cdn-cgi/trace":
+            self.record("exit-trace", country="US")
+            return "200 OK", "text/plain", b"loc=US\nip=198.18.200.20\n"
+        if address == ORIGIN_IP and url.path == "/":
+            self.record("exit-business")
+            return "200 OK", "text/plain", b"alwaysconnect-cstp-origin\n"
+        return "404 Not Found", "text/plain", b"not a fixture endpoint\n"
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
@@ -299,11 +340,13 @@ def main():
 
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(args.cert, args.key)
+    https = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    https.load_cert_chain(args.cert, args.key)
     if args.require_client_cert:
         tls.load_verify_locations(cafile=str(args.require_client_cert))
         tls.verify_mode = ssl.CERT_REQUIRED
     args.control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with Gateway((args.listen, args.port), tls, args.control_dir) as gateway:
+    with Gateway((args.listen, args.port), tls, args.control_dir, https) as gateway:
         if args.expected_server_name:
             expected = args.expected_server_name.casefold()
 

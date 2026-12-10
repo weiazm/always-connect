@@ -1,10 +1,24 @@
-"""Console observations for the guarded CFG-10 guest fixture."""
+"""Native configuration share actions and signed guest import cases."""
 
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import struct
 import subprocess
+import tempfile
 import zlib
+
+
+def case_dns_21(guest, output):
+    from lifecycle_cases import _guest_result, _host
+
+    host = _host()
+    case_id = "DNS-21"
+    host.trust_fixture_certificate(guest)
+    with host.own_tunnel_fixture(guest, output, case_id):
+        host.launch_detached(guest, "case", f"{case_id}/result.json", case_id, graphical=True)
+        host.wait_for_guest_case(guest, case_id, output / "exit-code")
+        return _guest_result(output, 1)
 
 
 def _green_badge_pixels(frame, location):
@@ -57,73 +71,138 @@ def _replacement_badge(rows):
     return matches[0] if len(matches) == 1 else None
 
 
+class _ShareImportConsole:
+    def __init__(self, guest):
+        from lifecycle_cases import _host
+
+        self.guest = guest
+        self.host = _host()
+
+    @contextmanager
+    def connect(self):
+        connection, secret = self.guest.console()
+        with connection:
+            connection.settimeout(4)
+            yield self.host.Console(connection, secret)
+
+    def rows(self, label):
+        with self.connect() as screen:
+            return screen.text(str(self.host.OCR), label)
+
+    def click(self, row):
+        with self.connect() as screen:
+            screen.click(round(row["x"] * screen.width), round(row["y"] * screen.height))
+
+    def offset(self, row, *, dx=0, dy=0):
+        with self.connect() as screen:
+            return {"x": row["x"] + dx / screen.width, "y": row["y"] + dy / screen.height}
+
+    def visible(self, *labels):
+        for label in labels:
+            items = self.rows(label)
+            if items:
+                return max(items, key=lambda row: row["y"])
+        return None
+
+    def wait(self, label, seconds=10):
+        return self.host.await_condition(seconds, f"Guest did not display {label}", lambda: self.visible(label))
+
+    def open_preview(self, filename, *, downloads=False):
+        try:
+            button = self.guest.graphical_call(f"{self.guest.inputs}/system-check", "menu-button").stdout.split()
+            x, y = map(float, button)
+        except (subprocess.CalledProcessError, ValueError):
+            x, y = 0.767, 0.018  # Baseline position used by host.ui_test.
+        if not self.visible("分流直连和断线保护"):
+            self.click({"x": x, "y": y})
+        footer = self.wait("分流直连和断线保护", 9)
+        fallback = self.offset({"x": x, "y": footer["y"]}, dx=-224, dy=86)
+        row_y = fallback["y"]
+        settings = next((row for row in self.rows("设置") if abs(row["y"] - row_y) < 0.012), None)
+        self.click(settings or fallback)
+        self.click(self.wait("通用", 12))
+        for _ in range(4):
+            row = self.visible("导入…")
+            if row:
+                self.click(row)
+                break
+            with self.connect() as screen:
+                screen.drag_down(screen.width - 17, screen.height * 22 // 100, screen.height * 83 // 100)
+        else:
+            raise RuntimeError("The Share Configuration import button was unavailable")
+
+        open_button = lambda: self.visible("Open", "打开")
+        self.host.await_condition(10, "The native Open panel did not appear", open_button)
+        stem = filename.removesuffix(".toml")
+        if not self.visible(stem):
+            sidebar = self.visible("Downloads", "下载", "Documents", "文稿") if downloads else None
+            if sidebar:
+                self.click(sidebar)
+            else:
+                with self.connect() as screen:
+                    screen.macro("<cmd-down><shift-down>g<shift-up><cmd-up><wait0.6s>~/<enter>")
+        self.click(self.wait(stem, 12))
+        self.click(self.host.await_condition(8, "The native Open button was unavailable", open_button))
+        self.wait("导入配置", 12)
+
+    def capture_badge(self, path):
+        with self.connect() as screen:
+            frame = screen.screenshot()
+        if path is not None:
+            path.write_bytes(frame)
+        with tempfile.TemporaryDirectory(prefix="alwaysconnect-share-ocr-") as directory:
+            temporary_frame = Path(directory) / "preview.png"
+            temporary_frame.write_bytes(frame)
+            recognized = json.loads(subprocess.check_output((str(self.host.OCR), str(temporary_frame)), timeout=12))
+        badge = _replacement_badge(recognized)
+        return (badge, _green_badge_pixels(frame, badge)) if badge else None
+
+    def import_button(self):
+        cancel = self.visible("取消")
+        return next((row for row in self.rows("导入") if cancel and abs(row["y"] - cancel["y"]) < 0.012
+                     and row["x"] > cancel["x"]), None)
+
+
+def case_cfg_12(guest, output):
+    from lifecycle_cases import _await_file, _guest_result, _host, _observe_detached_case, _require
+
+    case_id = "CFG-12"
+    host = _host()
+    ui = _ShareImportConsole(guest)
+    guest.call(*guest.runner, "reopen-ui", timeout=55)
+    host.trust_fixture_certificate(guest)
+    with host.own_tunnel_fixture(guest, output, case_id), _observe_detached_case(guest, output, case_id):
+        done = output / "exit-code"
+        host.wait_for_guest_case(guest, case_id, done, ready=output / "preview-ready", timeout=55)
+        ready = json.loads(_await_file(output, "preview-ready", 1).read_text())
+        filename = ready["filename"]
+        _require(filename == "guestshare.toml", "Unexpected multi-section share fixture")
+        ui.open_preview(filename, downloads=True)
+        badge, unchecked = host.await_condition(10, "The import sheet did not show the DNS replacement",
+                                               lambda: ui.capture_badge(None))
+        _require(unchecked == 0, "The DNS replacement started selected")
+        ui.click(ui.offset(badge, dx=74))
+        host.await_condition(10, "The DNS replacement did not become selected",
+                             lambda: (observed := ui.capture_badge(None)) and observed[1] >= 16)
+        (output / "preview-selected").touch()
+        host.wait_for_guest_case(guest, case_id, done, ready=output / "tunnel-ready", timeout=115)
+        _await_file(output, "tunnel-ready", 1)
+        ui.click(host.await_condition(6, "The selected share could not be imported", ui.import_button))
+        ui.wait("撤销", 8)
+        (output / "imported").touch()
+        _await_file(output, "rollback-ready", 35)
+        ui.click(ui.wait("撤销", 4))
+        (output / "rolled-back").touch()
+        return _guest_result(output, 40)
+
+
 def case_cfg_10(guest, output):
     from lifecycle_cases import _await_file, _guest_result, _host, _launch, _require
 
     host = _host()
     guest.call(*guest.runner, "reopen-ui", timeout=55)
     _launch(guest, output, "CFG-10")
-
-    @contextmanager
-    def console():
-        connection, secret = guest.console()
-        with connection:
-            connection.settimeout(4)
-            screen = host.Console(connection, secret)
-            _require((screen.width, screen.height) == (2048, 1536), "Expected the guest UI baseline resolution")
-            yield screen
-
-    def rows(label):
-        with console() as screen:
-            return screen.text(str(host.OCR), label)
-
-    def click(row):
-        with console() as screen:
-            screen.click(round(row["x"] * screen.width), round(row["y"] * screen.height))
-
-    def visible(*labels):
-        for label in labels:
-            items = rows(label)
-            if items:
-                return max(items, key=lambda row: row["y"])
-        return None
-
-    def open_settings():
-        try:
-            button = guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split()
-            x, y = map(float, button)
-        except (subprocess.CalledProcessError, ValueError):
-            x, y = 0.767, 0.018  # Baseline position used by host.ui_test.
-        if not visible("分流直连和断线保护"):
-            click({"x": x, "y": y})
-        footer = host.await_condition(9, "The menu panel did not open", lambda: visible("分流直连和断线保护"))
-        row_y = footer["y"] + 86 / 1536
-        settings = next((row for row in rows("设置") if abs(row["y"] - row_y) < 0.012), None)
-        click(settings or {"x": x - 224 / 2048, "y": row_y})
-        click(host.await_condition(12, "Settings did not open", lambda: visible("通用")))
-        for _ in range(4):
-            row = visible("导入…")
-            if row:
-                click(row)
-                return
-            with console() as screen:
-                screen.drag_down(screen.width - 17, screen.height * 22 // 100, screen.height * 83 // 100)
-        raise RuntimeError("The Share Configuration import button was unavailable")
-
-    def capture_badge(filename):
-        path = output / filename
-        with console() as screen:
-            frame = screen.screenshot()
-        path.write_bytes(frame)
-
-        recognized = json.loads(subprocess.check_output((str(host.OCR), str(path)), timeout=12))
-        badge = _replacement_badge(recognized)
-        return (badge, _green_badge_pixels(frame, badge)) if badge else None
-
-    def import_button():
-        cancel = visible("取消")
-        return next((row for row in rows("导入") if cancel and abs(row["y"] - cancel["y"]) < 0.012
-                     and row["x"] > cancel["x"]), None)
+    ui = _ShareImportConsole(guest)
 
     def current_dns():
         result = guest.call(guest.cli, "--json", "config", "get", "tunnel_dns", timeout=8, capture_output=True)
@@ -136,36 +215,28 @@ def case_cfg_10(guest, output):
         filename = ready["filename"]
         _require(filename == "vm-dns-preview.toml", "Unexpected DNS-only fixture name")
         local = current_dns()
-        open_settings()
-        host.await_condition(10, "The native Open panel did not appear", lambda: visible("Open", "打开"))
-        with console() as screen:
-            screen.macro("<cmd-down><shift-down>g<shift-up><cmd-up><wait0.6s>~/<enter>")
-        row = host.await_condition(12, "The DNS-only share was unavailable",
-                                   lambda: visible(filename.removesuffix(".toml")))
-        click(row)
-        click(host.await_condition(8, "The native Open button was unavailable", lambda: visible("Open", "打开")))
-        host.await_condition(12, "The share preview did not open", lambda: visible("导入配置"))
+        ui.open_preview(filename)
         badge, default_green = host.await_condition(12, "The preview did not offer DNS replacement",
-                                                    lambda: capture_badge("dns-default.png"))
+                                                    lambda: ui.capture_badge(output / "dns-default.png"))
         _require(default_green == 0, "The replacement row was already selected on opening the preview")
 
         # The DNS-only sheet cannot import anything while the DNS switch is off.
-        click(host.await_condition(8, "The preview import button was unavailable", import_button))
+        ui.click(host.await_condition(8, "The preview import button was unavailable", ui.import_button))
         _, green_after_click = host.await_condition(8, "Default selection allowed the DNS-only share to import",
-                                                    lambda: capture_badge("dns-default-after-click.png"))
+                                                    lambda: ui.capture_badge(output / "dns-default-after-click.png"))
         _require(green_after_click == 0, "The DNS replacement switch changed during the default import attempt")
         _require(current_dns() == local, "The default preview changed the configured DNS")
 
         # The small switch is immediately right of the replacement badge.
-        click({"x": badge["x"] + 74 / 2048, "y": badge["y"]})
+        ui.click(ui.offset(badge, dx=74))
 
         def checked():
-            observed = capture_badge("dns-checked.png")
+            observed = ui.capture_badge(output / "dns-checked.png")
             return observed if observed and observed[1] >= 16 else None
 
         _, checked_green = host.await_condition(12, "The DNS replacement switch did not turn on", checked)
-        click(host.await_condition(8, "The selected DNS could not be imported", import_button))
-        host.await_condition(12, "The explicit DNS import did not finish", lambda: visible("撤销"))
+        ui.click(host.await_condition(8, "The selected DNS could not be imported", ui.import_button))
+        host.await_condition(12, "The explicit DNS import did not finish", lambda: ui.visible("撤销"))
         (output / "preview-confirmed").touch()
     except Exception as error:
         (output / "preview-aborted").touch()
