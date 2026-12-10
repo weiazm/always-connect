@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 import json
 
-from lifecycle_cases import APP_EXEC, _guest_result, _host, _observe_detached_case, _require
+from lifecycle_cases import APP_EXEC, _guest_result, _host, _observe_detached_case, _require, _seed_hold_account
 from service_cases import _app_control_available, _bundle_installer, _open, _release, _version, _lower_release
 
 
@@ -33,8 +33,9 @@ def _seed_account(guest):
 
 
 def case_od_02(guest, output):
-    _seed_account(guest)
-    guest.graphical_call(*guest.runner, "reopen", timeout=55)
+    _seed_hold_account(guest)
+    guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
+                         "username", "-string", "vm-fixture")
     with _observe_detached_case(guest, output, "OD-02"):
         _host().wait_for_guest_case(guest, "OD-02", output / "exit-code", timeout=135)
         return _guest_result(output, 5)

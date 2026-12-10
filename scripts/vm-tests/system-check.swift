@@ -22,7 +22,7 @@ struct SystemCheck {
             && (try? String(contentsOf: marker, encoding: .utf8)) == "alwaysconnect-test-guest\n"
     }
 
-    static func menuButton() {
+    static func uiWindow(_ kind: String) {
         let applicationPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.alwaysconnect.app")
             .map(\.processIdentifier))
         let display = CGDisplayBounds(CGMainDisplayID())
@@ -30,10 +30,21 @@ struct SystemCheck {
         for row in windows {
             guard let pid = row[kCGWindowOwnerPID as String] as? pid_t, applicationPIDs.contains(pid),
                   let raw = row[kCGWindowBounds as String] as? [String: Any],
-                  let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary), bounds.minY < 8,
-                  bounds.width >= 16, bounds.width <= 65, bounds.height >= 12, bounds.height <= 48 else { continue }
-            print("\((bounds.midX - display.minX) / display.width) \((bounds.midY - display.minY) / display.height)")
-            return
+                  let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary) else { continue }
+            switch kind {
+            case "menu-button":
+                if bounds.minY < 8, (16...65).contains(bounds.width), (12...48).contains(bounds.height) {
+                    print("\((bounds.midX - display.minX) / display.width) \((bounds.midY - display.minY) / display.height)")
+                    return
+                }
+            case "settings-window":
+                if bounds.width >= 850, bounds.height >= 400 {
+                    print("\((bounds.minX - display.minX) / display.width) \((bounds.minY - display.minY) / display.height) \(bounds.width / display.width) \(bounds.height / display.height)")
+                    return
+                }
+            default:
+                exit(2)
+            }
         }
         exit(2)
     }
@@ -51,8 +62,8 @@ struct SystemCheck {
             return
         }
         guard args.count == 2, isTestGuest() else { exit(2) }
-        if args[1] == "menu-button" {
-            menuButton()
+        if ["menu-button", "settings-window"].contains(args[1]) {
+            uiWindow(args[1])
             return
         }
         guard ["verify-helper-rejection", "verify-observability-rejection"].contains(args[1]) else { exit(2) }

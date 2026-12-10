@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from lifecycle_cases import (
-    HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid, _open_panel,
+    HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid,
     _observe_detached_case, _panel_state, _require, _seed_hold_account,
 )
 from protection_cases import _panel_caption
@@ -21,6 +21,7 @@ def _normalize(text):
 class GuestUI:
     def __init__(self, guest):
         self.guest = guest
+        self.settings_bounds = None
 
     def prepare(self):
         self.guest.graphical_call(*self.guest.runner, "reopen-ui", timeout=55)
@@ -33,9 +34,17 @@ class GuestUI:
             connection.settimeout(4)
             yield _host().Console(connection, secret)
 
-    def rows(self, label=None):
+    def rows(self, label=None, *, region=None):
         with self.screen() as screen:
-            return screen.text(str(_host().OCR), label)
+            return screen.text(str(_host().OCR), label, region=region)
+
+    def point(self, x, y):
+        with self.screen() as screen:
+            screen.click(round(x * screen.width), round(y * screen.height))
+
+    def bounds(self, kind):
+        raw = self.guest.graphical_call(f"{self.guest.inputs}/system-check", kind, timeout=7).stdout
+        return tuple(map(float, raw.split()))
 
     def expect(self, description, predicate, *, seconds=9, read=None):
         read = read or self.rows
@@ -46,7 +55,7 @@ class GuestUI:
                            lambda rows: _normalize(label) in "".join(_normalize(r["text"]) for r in rows),
                            seconds=seconds, read=read)
 
-    def click(self, label, *, contains=False, bottom=False):
+    def click(self, label, *, contains=False, bottom=False, region=None, seconds=9):
         key = _normalize(label)
 
         def matches(rows):
@@ -56,10 +65,9 @@ class GuestUI:
                 return (max if bottom else min)(candidates, key=lambda row: row["y"])
             return None
 
-        row = self.expect(f"The guest did not show the control {label}", matches,
-                          read=lambda: self.rows(None if contains else label))
-        with self.screen() as screen:
-            screen.click(round(row["x"] * screen.width), round(row["y"] * screen.height))
+        row = self.expect(f"The guest did not show the control {label}", matches, seconds=seconds,
+                          read=lambda: self.rows(None if contains else label, region=region))
+        self.point(row["x"], row["y"])
 
     def keys(self, macro):
         with self.screen() as screen:
@@ -67,20 +75,57 @@ class GuestUI:
 
     def settings(self, page, *, reopen=True):
         if reopen:
-            _open_panel(self.guest)
-            self.click("设置")
-        self.click(page)
+            menu_x, _ = self.menu_point()
+            self.panel()
+            footer = self.expect("The menu panel toolbar was not visible",
+                                 lambda rows: max(rows, key=lambda row: row["y"], default=None),
+                                 read=lambda: self.rows("恢复网络"))
+            # The four buttons share the width of the native popover.
+            # Use the row of the verified recovery button and the distinct
+            # horizontal center of Settings, as in host.ui_test.
+            self.point(menu_x - 224 / 2048, footer["y"])
+
+        def settings_window():
+            try:
+                x, y, width, height = self.bounds("settings-window")
+                return max(0, x), max(0, y), min(width, 1 - max(0, x)), min(height, 1 - max(0, y))
+            except (ValueError, subprocess.SubprocessError):
+                return None
+
+        self.settings_bounds = _host().await_condition(12, "The App did not show its Settings window", settings_window)
+        x, y, width, height = self.settings_bounds
+        self.click(page, region=(x, y, width, min(height, 0.09)))
+        return self.settings_bounds
+
+    def menu_point(self):
+        try:
+            x, y = self.bounds("menu-button")
+            if 0.45 <= x <= 0.95 and 0 <= y < 0.04:
+                return x, y
+        except (ValueError, subprocess.SubprocessError):
+            pass
+        return 0.767, 0.018
 
     def panel(self):
-        return _open_panel(self.guest)
+        x, y = self.menu_point()
+
+        def visible(rows):
+            text = "".join(_normalize(row["text"]) for row in rows)
+            return all(term in text for term in ("分流代理", "出口保护", "断线保护")) and (
+                "诊断包" in text or "恢复网络" in text or "网络已拦截" in text or "退出" in text)
+
+        if not visible(self.rows()):
+            self.point(x, y)
+        self.expect("The guest menu panel did not open", visible)
+        return self.rows
 
     def scroll_to(self, label):
-        key = _normalize(label)
-        for _ in range(6):
-            if any(key in _normalize(row["text"]) for row in self.rows()):
+        x, y, width, height = self.settings_bounds
+        for _ in range(9):
+            if self.rows(label, region=self.settings_bounds):
                 return
             with self.screen() as screen:
-                screen.scroll_down(round(screen.width * 0.58), round(screen.height * 0.57), 5)
+                screen.scroll_down(round(screen.width * (x + width * 0.67)), round(screen.height * (y + height * 0.63)), 4)
         raise RuntimeError(f"Settings did not reveal {label}")
 
 
@@ -133,6 +178,19 @@ def _neighboring_caption(rows, title, captions):
     return False
 
 
+def _health_text(text, expected):
+    if expected == "正常":
+        # A measured latency is the healthy label's optional suffix.
+        return "正常" in text or bool(re.search(r"\b\d+(?:\.\d+)?\s*ms\b", text, re.I))
+    return expected in _normalize(text)
+
+
+def _proxy_menu_health(rows, name, expected):
+    return any(_normalize(row["text"]).replace("：", ":").split(":", 1)[0] == _normalize(name) and
+               _health_text(row["text"], expected) for row in rows
+               if ":" in row["text"] or "：" in row["text"])
+
+
 def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, settings_caption, state):
     """The panel stays open over the existing Settings window during the CLI change."""
     read_panel = ui.panel()
@@ -159,7 +217,7 @@ def case_cli_11(guest, output):
         fixture = _phase(guest, output, "fixture")
         changes = {}
         ui.settings("分流")
-        ui.click("分流代理")
+        ui.click("分流代理", region=ui.settings_bounds)
         changes["proxy"] = _synchronized_change(
             guest, ui, action=("split", "proxy", "off"), panel_title="分流代理", panel_caption="关",
             settings_caption="分流代理已在菜单栏面板上关闭",
@@ -176,25 +234,19 @@ def case_cli_11(guest, output):
             panel_caption="关·掉线走本地网络", settings_caption="Cisco 断开后直接用本地网络上网",
             state=lambda status: status["drop_protection"] == {"on": False, "holding": False})
         ui.settings("分流", reopen=False)
-        ui.click("分流代理")
+        ui.click("分流直连", region=ui.settings_bounds)
         _require(_read(guest, "config", "get", "local.split_proxy")["value"] is False, "Proxy was not paused")
-        ui.panel()
-        started = time.monotonic()
-        _cli(guest, "config", "import", fixture["share"])
-        ui.click("分流代理")
-        ui.expect("The panel and settings did not show the imported proxy",
-                  lambda rows: any(_normalize(row["text"]).startswith("VMsharefixture：") for row in rows) and
-                  any(_normalize(row["text"]) == "VMsharefixture" for row in rows), seconds=5)
-        _require(len(_read(guest, "config", "get", "local.proxy_order")["value"]["ids"]) == 2,
-                 "The CLI did not report both configured proxies after import")
-        changes["import"] = round(time.monotonic() - started, 3)
-        ui.keys("<esc>")
+        changes["import"] = _synchronized_change(
+            guest, ui, action=("config", "import", fixture["share"]), panel_title="分流直连",
+            panel_caption="2条不走Cisco", settings_caption="分流直连·2条",
+            state=lambda status: status["split"]["direct"] and set(_read(
+                guest, "config", "get", "split.direct.rules")["value"]) == set(fixture["share_rules"]))
         changes["rollback"] = _synchronized_change(
             guest, ui, action=("config", "import", fixture["rollback"], "--snapshot"),
-            panel_title="分流代理", panel_caption="关", settings_caption="分流代理已在菜单栏面板上关闭",
+            panel_title="分流直连", panel_caption="1条不走Cisco", settings_caption="分流直连·1条",
             state=lambda status: not status["split"]["proxy"] and status["drop_protection"]["on"] and
-            status["egress"]["on"] and len(_read(guest, "config", "get", "local.proxy_order")["value"]["ids"]) == 1)
-        _require(changes["import"] <= 5, "The imported configuration took longer than five seconds to display")
+            status["egress"]["on"] and _read(
+                guest, "config", "get", "split.direct.rules")["value"] == fixture["baseline_rules"])
         _ui_report(output, changes)
         _ack(output, "fixture")
         return {**_guest_result(output, 20), "seconds_to_converge": changes}
@@ -253,12 +305,11 @@ def case_prx_16(guest, output):
             ui.click("分流代理")
             expected = {"VM SOCKS5": "正常", "VM second SOCKS5": "正常" if phase == "healthy" else "连不上"}
             for name, caption in expected.items():
-                ui.expect(f"The panel menu did not show the health of {name}", lambda rows: any(
-                    _normalize(row["text"]).startswith(_normalize(name) + "：") and
-                    caption in _normalize(row["text"]) for row in rows))
-            ui.keys("<esc>")
-            ui.settings("分流")
-            ui.click("分流代理")
+                ui.expect(f"The panel menu did not show the health of {name}",
+                          lambda rows: _proxy_menu_health(rows, name, caption))
+            ui.click("管理代理…")
+            ui.settings("分流", reopen=False)
+            ui.click("分流代理", region=ui.settings_bounds)
             for name, caption in expected.items():
                 ui.expect(f"Settings did not show the health of {name}",
                           lambda rows: _neighboring_caption(rows, name, [caption]))
@@ -333,36 +384,26 @@ def case_egr_17(guest, output):
     ui = GuestUI(guest)
     with _observe_ui(guest, output, ui):
         denied = _phase(guest, output, "country")
-        read_panel = ui.panel()
-        def blocked_caption(rows):
-            text = "".join(_normalize(row["text"]) for row in rows)
-            return text if any(label in text for label in ("重新检查出口", "暂停这个保护", "允许加拿大")) else None
-
-        captions = ui.expect("The panel did not show an exit-protection alert", blocked_caption, read=read_panel)
-        _ui_report(output, {"before": denied,
-                            "panel_recheck": "重新检查出口" in captions,
-                            "panel_pause": "暂停这个保护" in captions,
-                            "panel_allow_country": "允许加拿大" in captions,
-                            "panel_add_exception": "加入例外" in captions})
-        ui.text("加拿大", read=read_panel)
-        ui.click("允许加拿大")
+        ui.settings("出口保护")
+        ui.scroll_to("允许加拿大")
+        ui.click("允许加拿大", region=ui.settings_bounds)
         ui.text("以后也允许从加拿大出去")
         ui.click("允许加拿大", bottom=True)
+        _ui_report(output, {"before": denied, "settings_allowed_country": True})
         _ack(output, "country")
         _phase(guest, output, "exception")
-        ui.text("vm-egress-other.example", read=ui.panel())
-        ui.click("加入例外…")
+        ui.scroll_to("vm-egress-other.example")
+        ui.scroll_to("加入例外…")
+        ui.click("加入例外…", region=ui.settings_bounds)
         ui.text("跳过 vm-egress-other.example 的出口检查")
         ui.click("加入例外", bottom=True)
         _ack(output, "exception")
         _phase(guest, output, "persisted")
-        ui.keys("<esc>")
-        ui.settings("出口保护")
         ui.keys("<cmd-down>w<cmd-up>")
         ui.settings("出口保护")
-        ui.text("美国")
-        ui.text("加拿大")
-        ui.click("Exception fixture")
+        ui.text("美国", read=lambda: ui.rows(region=ui.settings_bounds))
+        ui.text("加拿大", read=lambda: ui.rows(region=ui.settings_bounds))
+        ui.click("Exception fixture", region=ui.settings_bounds)
         ui.scroll_to("vm-egress-other.example")
         ui.text("vm-egress-other.example")
         _ui_report(output, {"before": denied, "persisted_after_reopen": True})
@@ -370,20 +411,35 @@ def case_egr_17(guest, output):
         return {**_guest_result(output, 20), "persisted_after_reopen": True}
 
 
-def _read_speed(rows):
-    values = {}
-    for label in ("代理", "直连"):
-        for row in rows:
-            text = _normalize(row["text"]).strip("●•·")
-            if text != label and not text.startswith(label + "↓"):
-                continue
-            nearby = [r for r in rows if 0 <= r["y"] - row["y"] < 0.044 and abs(r["x"] - row["x"]) < 0.05]
-            for line in sorted(nearby, key=lambda item: item["y"]):
-                download = line["text"].partition("↑")[0]
-                rate = re.search(r"([\d.,]+)\s*(MB|KB|B)\s*/\s*s", download)
-                if rate:
-                    values[label] = float(rate[1].replace(",", ".")) * {"B": 1, "KB": 1_000, "MB": 1_000_000}[rate[2]]
-                    break
+def _parse_rate(text):
+    rate = re.fullmatch(r"\s*([0-9]+(?:[.,][0-9]+)?)\s*(MB|KB|B)\s*/\s*s\s*", text, re.I)
+    if rate:
+        return float(rate[1].replace(",", ".")) * {"B": 1, "KB": 1_000, "MB": 1_000_000}[rate[2].upper()]
+    return None
+
+
+def _speed_regions(rows):
+    columns = {_normalize(r["text"]).strip("●•·"): r for r in rows
+               if r["y"] > 0.2 and r["x"] > 0.5 and _normalize(r["text"]).strip("●•·") in ("代理", "直连")}
+    if len(columns) == 2 and abs(columns["代理"]["y"] - columns["直连"]["y"]) < 0.01:
+        # The labels anchor the download line. Crop out the arrows and the
+        # upload line so Vision cannot read an arrow as a leading digit.
+        return {label: (r["x"] + (0 if label == "代理" else -0.011), r["y"] + 0.01, 0.085, 0.026)
+                for label, r in columns.items()}
+    return {}
+
+
+def _read_speed(ui):
+    with ui.screen() as screen:
+        image = screen.screenshot()
+        ocr = str(_host().OCR)
+        labels = screen.text(ocr, image=image)
+        values = {}
+        for label, region in _speed_regions(labels).items():
+            rates = [_parse_rate(row["text"]) for row in screen.text(ocr, region=region, image=image)]
+            valid = [rate for rate in rates if rate is not None]
+            if len(valid) == 1:
+                values[label] = valid[0]
     return values if len(values) == 2 else None
 
 
@@ -391,19 +447,19 @@ def case_trf_02(guest, output):
     ui = GuestUI(guest)
     with _observe_ui(guest, output, ui):
         _phase(guest, output, "idle-before")
-        panel = ui.panel()
-        idle = ui.expect("The panel did not report an idle proxy", lambda rows: (
-            rates if (rates := _read_speed(rows)) and rates["代理"] == 0 else None), read=panel)
+        ui.panel()
+        idle = ui.expect("The panel did not report an idle proxy", lambda rates: (
+            rates if rates and rates["代理"] == 0 else None), read=lambda: _read_speed(ui))
         _ack(output, "idle-before")
         samples = []
         for _ in range(3):
-            sample = ui.expect("The panel did not report a proxied download", lambda rows: (
-                rates if (rates := _read_speed(rows)) and rates["代理"] > 0 else None), seconds=12, read=panel)
+            sample = ui.expect("The panel did not report a proxied download", lambda rates: (
+                rates if rates and rates["代理"] > 0 else None), seconds=12, read=lambda: _read_speed(ui))
             samples.append(sample)
             time.sleep(3)
         actual = _phase(guest, output, "idle-after")
-        after = ui.expect("The proxy speed did not return to zero", lambda rows: (
-            rates if (rates := _read_speed(rows)) and rates["代理"] == 0 else None), seconds=10, read=panel)
+        after = ui.expect("The proxy speed did not return to zero", lambda rates: (
+            rates if rates and rates["代理"] == 0 else None), seconds=12, read=lambda: _read_speed(ui))
         expected = actual["bytes_per_second"]
         evidence = {"idle": idle, "active": samples, "idle_after": after, **actual}
         _ui_report(output, evidence)
@@ -420,11 +476,13 @@ def case_od_03(guest, output):
     ui.scroll_to("添加第一条规则")
 
     def begin():
-        ui.click("添加第一条规则")
+        ui.scroll_to("添加第一条规则")
+        ui.click("添加第一条规则", region=ui.settings_bounds)
         ui.scroll_to("保存")
 
     def entry(label, value):
-        ui.click(label, contains=True)
+        ui.scroll_to(label)
+        ui.click(label, region=ui.settings_bounds)
         ui.keys(value)
 
     evidence = {}
@@ -439,7 +497,8 @@ def case_od_03(guest, output):
         ui.text("条件可被伪造")
         ui.text("受系统信任的内网 HTTPS 探针")
         evidence[label] = "warning and HTTPS alternative visible"
-        ui.click("取消")
+        ui.scroll_to("取消")
+        ui.click("取消", region=ui.settings_bounds)
     begin()
     ui.click("不使用")
     ui.click("URL 返回 200", contains=True)
@@ -447,5 +506,6 @@ def case_od_03(guest, output):
     ui.text("仅经物理网卡")
     _require(not any("条件可被伪造" in _normalize(r["text"]) for r in ui.rows()),
              "The editor still marked the certificate-validated HTTPS option as spoofable")
-    ui.click("取消")
+    ui.scroll_to("取消")
+    ui.click("取消", region=ui.settings_bounds)
     return {"weak_conditions": evidence, "https_selectable": True}

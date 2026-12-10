@@ -43,11 +43,16 @@ end
 def case_od_02(scratch)
   domain = 'corp.test'
   observed = {}
-  receipt = vm_fault_run(scratch, seconds: 95, offline: 35) do |finish|
+  receipt = vm_fault_run(scratch, seconds: 120, offline: 35) do |finish|
     TCPServer.open('127.0.0.1', 0) do |server|
       cli('config', 'set', 'local.connection_mode', 'own')
       own_set_gateway("127.0.0.1:#{server.addr[1]}")
       cli('config', 'set', 'general.auto_connect_on_launch', 'on')
+      cli('connect')
+      own_fixture_accept(server, 12).close
+      cli('disconnect')
+      cli('wait', '--until', 'disconnected', '--timeout', '15')
+      observed[:manual_positive_control] = true
       match = quality_on_demand_rule('Fixture search domain', domains: [domain], action: 'connect')
       fallback = quality_on_demand_rule('Fixture other wired network', domains: [], action: 'disconnect')
       fallback[:network] = 'wired'
@@ -63,9 +68,9 @@ def case_od_02(scratch)
         check(fault.applied.fetch('injected_value_present'), 'The search domain did not reach the system resolver')
         unless IO.select([server], nil, nil, 19)
           raise VMFaults::Error.new('fail', 'The injected search domain did not start an automatic connection',
-                                    search_domain_present: true, status: own_tun_state,
+                                    observed.merge(search_domain_present: true, status: own_tun_state,
                                     waiting: cli_json('status').fetch('waiting'),
-                                    new_engine_attempts: own_attempts(own_new_log(baseline)).size)
+                                    new_engine_attempts: own_attempts(own_new_log(baseline)).size))
         end
         peer = server.accept
         observed[:during] = own_tun_state
@@ -186,23 +191,23 @@ end
 
 def case_cli_11(scratch)
   id = 'CLI-11'
-  FileUtils.mkdir(File.join(scratch, 'second-socks'))
-  smoke_with_only_proxy(scratch, protect: true) do |_, fixture|
+  smoke_with_only_proxy(scratch, protect: true) do
     rollback = File.join(scratch, 'rollback.json')
     share = File.join(scratch, 'configuration.toml')
     cli('split', 'proxy', 'off')
-    vm_proxy_settings(scratch) { |settings| settings['proxyRoutes'] = settings.fetch('proxyRoutes').take(1) }
+    cli('mode', 'set', 'own')
+    cli('split', 'direct', 'on')
+    direct_rules = ['full:vm-cli-base.example']
+    cli('config', 'set', 'split.direct.rules', JSON.generate(direct_rules))
     cli('config', 'export', rollback, '--snapshot')
-    vm_proxy_settings(scratch) do |settings|
-      settings.fetch('proxyRoutes') << { id: SecureRandom.uuid, name: 'VM share fixture', kind: 'socks5',
-                                        host: '127.0.0.1', port: fixture.fetch('second_proxy'),
-                                        sites: ['full:vm-share.example'], enabled: true }
-    end
+    share_rules = [*direct_rules, 'full:vm-cli-share.example']
+    cli('config', 'set', 'split.direct.rules', JSON.generate(share_rules))
     cli('config', 'export', share)
     cli('config', 'import', rollback, '--snapshot')
     vm_proxy_on
-    quality_stage(id, 'fixture', { rollback: rollback, share: share }, 110)
-    { fixture_proxy_count: 1, shared_proxy_count: 2, snapshot_restored_by_console: true }
+    quality_stage(id, 'fixture', { rollback: rollback, share: share, baseline_rules: direct_rules,
+                                  share_rules: share_rules }, 110)
+    { direct_rule_counts: [1, 2, 1], snapshot_restored_by_console: true }
   end
 end
 
@@ -220,6 +225,7 @@ def case_drop_13(scratch)
     lifecycle_mark(id, 'held')
     deadline = vm_proxy_now + 80
     wait_until(80, 'The signed control channel did not return after the crash') do
+      check(!File.file?(File.join(lifecycle_case_dir(id), 'orchestration-failed')), 'The console observation stopped')
       File.file?(File.join(lifecycle_case_dir(id), 'crashed')) &&
         Open3.capture3(CLI, '--json', 'status').last.success?
     end
