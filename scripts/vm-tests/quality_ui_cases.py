@@ -165,8 +165,10 @@ class GuestUI:
     def select(self, label, current, desired):
         row = self.scroll_to(label)
         x, _, width, _ = self.settings_bounds
-        self.click(current, region=(x + width * 0.5, row["y"] - 0.018, width * 0.5, 0.036))
-        self.click(desired)
+        right = x + width * 0.5
+        self.click(current, region=(right, row["y"] - 0.018, width * 0.5, 0.036))
+        top = max(0, row["y"] - 0.12)
+        self.click(desired, region=(right, top, width * 0.5, min(0.24, 1 - top)))
 
 
 def _cli(guest, *args):
@@ -438,8 +440,10 @@ def case_egr_16(guest, output):
             ui.settings("出口保护", via_panel_row=True)
             ui.text("个保护已开启")
             evidence["service_stopped"] = {"on": actual["on"], "active": actual["active"]}
+            _ui_report(output, evidence)
         finally:
             guest.root("/bin/launchctl", "bootstrap", "system", plist)
+            guest.root("/bin/launchctl", "kickstart", HELPER)
         host.await_condition(12, "launchd did not replace the service process",
                              lambda: (pid := _job_pid(guest, HELPER)) and pid != previous)
         _ack(output, "restart")
@@ -587,31 +591,22 @@ def case_od_03(guest, output):
     ui.click_scrolled("取消")
     evidence["https_selectable"] = True
 
-    # Editing the saved HTTP example avoids text focus ambiguity. Confirm
-    # the native pencil's tooltip before clicking it beside this rule.
+    # Edit the saved HTTP example using the pencil on its row. Its center
+    # is one button to the left of the remove control in the Retina fixture.
     evidence["phase"] = "HTTP rule editor"
     _ui_report(output, evidence)
     title = ui.scroll_to("VM HTTP")
     left, _, width, _ = ui.settings_bounds
-    for offset in range(128, 417, 24):
-        with ui.screen() as screen:
-            row_y = round((title["y"] + 0.007) * screen.height)
-            right = round((left + width) * screen.width)
-            x = right - offset
-            screen.move(x, row_y)
-            point = (x / screen.width, row_y / screen.height)
-        time.sleep(0.9)
-        if ui.rows("编辑规则"):
-            ui.point(*point)
-            break
-    else:
-        raise RuntimeError("The HTTP rule editor control was not identified")
+    with ui.screen() as screen:
+        _require((screen.width, screen.height) == (2048, 1536), "The rule editor needs the Retina test console")
+        row_y = round((title["y"] + 0.007) * screen.height)
+        screen.click(round((left + width * 0.844) * screen.width), row_y)
+    ui.scroll_to("规则名称")
     ui.scroll_to("http://fixture.example")
     ui.select("命中后", "忽略", "断开")
     ui.scroll_to("条件可被伪造")
     ui.click_scrolled("保存")
     ui.scroll_to("断开规则不能使用")
-    ui.scroll_to("HTTPS 地址")
     _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
              "The plaintext probe changed the saved disconnect policy")
     evidence.update(phase="verified", http_disconnect_rejected=True)
