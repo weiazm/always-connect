@@ -127,6 +127,8 @@ class Guest:
         previous_address = self.address if same_boot else None
         expected_boot = self.boot_session if same_boot else None
         last_observation = "No address reported for this clone"
+        console_submitted = False
+        next_console_check = time.monotonic() + 12
 
         def confirmed(address):
             nonlocal last_observation
@@ -157,6 +159,7 @@ class Guest:
             return True
 
         def ready():
+            nonlocal console_submitted, next_console_check
             # DHCP after a fault can make Tart prefer a different interface.
             # Reuse the authenticated address only for the same verified boot.
             if previous_address is not None and expected_boot is not None and confirmed(previous_address):
@@ -177,6 +180,15 @@ class Guest:
                 if address not in seen and confirmed(str(address)):
                     return True
                 seen.add(address)
+            if not console_submitted and time.monotonic() >= next_console_check:
+                next_console_check = time.monotonic() + 12
+                # A stopped base can boot to its login screen before SSH
+                # responds. Unlock only the named, disposable guest account.
+                with suppress(OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    connection, secret = self.console()
+                    with connection:
+                        connection.settimeout(4)
+                        console_submitted = self.unlock_screen(Console(connection, secret))
             return False
 
         try:
@@ -272,11 +284,17 @@ class Guest:
         with connection:
             screen = Console(connection, secret)
             screen.macro("<shift-down><shift-up><wait1s>")
-            rows = screen.text(str(OCR))
-            field = next((row for row in rows if row["text"] == "Enter Password"), None)
-            if field and any(row["text"] == "vmtest" for row in rows):
-                screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
-                screen.macro(password() + "<enter><wait3s>")
+            self.unlock_screen(screen)
+
+    @staticmethod
+    def unlock_screen(screen):
+        rows = screen.text(str(OCR))
+        field = next((row for row in rows if row["text"] == "Enter Password"), None)
+        if field and any(row["text"] == "vmtest" for row in rows):
+            screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
+            screen.macro(password() + "<enter><wait3s>")
+            return True
+        return False
 
     def approve_app_authorization(self, *action):
         with subprocess.Popen(self.ssh_args(self.cli, "--json", *action), text=True,
