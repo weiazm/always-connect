@@ -578,8 +578,8 @@ def case_od_03(guest, output):
 
     ui.click_scrolled("添加规则")
     ui.select("探针", "不使用", "URL 返回 200")
-    ui.text("https://intranet.example.com/")
-    ui.text("仅经物理网卡")
+    ui.scroll_to("https://intranet.example.com")
+    ui.scroll_to("仅经物理网卡")
     ui.click_scrolled("取消")
 
     # Editing the saved HTTP example avoids text focus ambiguity. Confirm
@@ -598,12 +598,12 @@ def case_od_03(guest, output):
                 break
         else:
             raise RuntimeError("The HTTP rule editor control was not identified")
-    ui.text("http://fixture.example/")
+    ui.scroll_to("http://fixture.example")
     ui.select("命中后", "忽略", "断开")
-    ui.text("条件可被伪造")
+    ui.scroll_to("条件可被伪造")
     ui.click_scrolled("保存")
-    ui.text("断开规则不能使用")
-    ui.text("HTTPS 地址")
+    ui.scroll_to("断开规则不能使用")
+    ui.scroll_to("HTTPS 地址")
     _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
              "The plaintext probe changed the saved disconnect policy")
     return {"displayed_conditions": evidence, "https_selectable": True, "http_disconnect_rejected": True}

@@ -289,14 +289,19 @@ end
 
 def case_egr_16(scratch)
   id = 'EGR-16'
-  smoke_with_only_proxy(scratch, protect: true) do |address|
+  sites = [PROXY_RULE, "full:#{EGRESS_OTHER_HOST}"]
+  rule = vm_egress_fixture_rule('VM exit states', sites).merge(enabled: false)
+  smoke_with_only_proxy(scratch, protect: true, sites: sites, rules: [rule], prefetch: 0) do |address|
     vm_proxy_https(scratch, PROXY_HOST, address)
-    quality_stage(id, 'normal', vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY))
-    rule = vm_egress_status.fetch('paths').first.fetch('rule')
+    normal = vm_egress_path(state: 'ok', country: SMOKE_TRACE_COUNTRY)
+    quality_stage(id, 'normal', normal)
     vm_egress_set_trace(scratch, VM_EGRESS_WRONG_COUNTRY)
-    cli('egress', 'recheck', rule.to_s)
-    blocked = vm_egress_visit(scratch, denied: true, trace_country: VM_EGRESS_WRONG_COUNTRY)
-    quality_stage(id, 'blocked', blocked.merge(path: vm_egress_path(state: 'blocked', country: VM_EGRESS_WRONG_COUNTRY)))
+    # A new site on the same rule and proxy forces a real exit verification.
+    # Explicit recheck is reserved for observations already marked blocked.
+    blocked = vm_egress_visit(scratch, host: EGRESS_OTHER_HOST, denied: true,
+                              trace_country: VM_EGRESS_WRONG_COUNTRY, trace_count: 1)
+    path = vm_egress_path(state: 'blocked', country: VM_EGRESS_WRONG_COUNTRY, rule: normal.fetch('rule'))
+    quality_stage(id, 'blocked', blocked.merge(path: path))
     quality_stage(id, 'restart')
     wait_until(15, 'The matching service did not return') { cli_json('status').dig('helper', 'matches_bundle') }
     cli('egress', 'set', 'off')
