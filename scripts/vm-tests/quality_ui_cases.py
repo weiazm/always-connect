@@ -395,29 +395,34 @@ def case_egr_16(guest, output):
     evidence = {}
     with _observe_ui(guest, output, ui):
         for phase, panel, settings in (
-            ("normal", "正常", "一切正常"),
-            ("blocked", "拦截", "已拦下"),
+            ("normal", r"正常·VMSOCKS5", "一切正常"),
+            ("blocked", r"(?:已拦下\d+次|地址已拦截).*·VMSOCKS5", "已拦下"),
         ):
             actual = _phase(guest, output, phase)
             read_panel = ui.panel()
-            if phase == "normal":
-                observed_rows = ui.expect("The panel did not report normal exit protection",
-                                          lambda rows: rows if (
-                                              _panel_state(rows, "出口保护", panel) or
-                                              _neighboring_caption(rows, "出口保护", [panel])) else None,
-                                          read=read_panel)
-            else:
-                ui.text(panel, read=read_panel)
-                observed_rows = read_panel()
+            def exit_caption(rows):
+                for title in rows:
+                    if title["x"] < 0.57 or "出口保护" not in _normalize(title["text"]):
+                        continue
+                    trailing = [row for row in rows if abs(row["y"] - title["y"]) <= 0.01 and
+                                0 < row["x"] - title["x"] < 0.27]
+                    caption = "".join(_normalize(row["text"]) for row in sorted(trailing, key=lambda row: row["x"]))
+                    if re.search(panel, caption):
+                        return caption
+                return None
+
+            shown = ui.expect("The panel did not show the exit state beside the configured proxy name",
+                              exit_caption, read=read_panel)
             evidence[phase] = {
                 "cli": actual,
-                "panel_caption": _panel_state(observed_rows, "出口保护", panel),
-                "panel_named_proxy": any("VMSOCKS5" in _normalize(row["text"]) for row in observed_rows),
+                "panel_caption": shown,
+                "panel_named_proxy": True,
             }
             _ui_report(output, evidence)
-            ui.text("VM SOCKS5" if phase == "normal" else "加拿大", read=read_panel)
-            ui.settings("出口保护")
+            ui.settings("出口保护", via_panel_row=True)
             ui.text(settings)
+            if phase == "blocked":
+                ui.text("加拿大")
             evidence[phase]["settings_confirmed"] = True
             _ack(output, phase)
         _phase(guest, output, "restart")
@@ -540,23 +545,23 @@ def case_od_03(guest, output):
     ui = GuestUI(guest)
     ui.prepare()
     examples = (
-        ("VM WiFi", {"ssids": ["fixture-wifi"]}, "fixture-wifi", True),
-        ("VM DNS", {"domains": ["corp.test"]}, "corp.test", True),
-        ("VM HTTP", {"probe": {"kind": "url", "target": "http://fixture.example/"}}, "http://fixture.example/", True),
-        ("VM HTTPS", {"probe": {"kind": "url", "target": "https://fixture.example/"}}, "https://fixture.example/", False),
+        ("VM WiFi", {"ssids": ["fixture-wifi"]}, "fixture-wifi", "disconnect", True),
+        ("VM DNS", {"domains": ["corp.test"]}, "corp.test", "disconnect", True),
+        ("VM HTTP", {"probe": {"kind": "url", "target": "http://fixture.example/"}}, "http://fixture.example/", "ignore", False),
+        ("VM HTTPS", {"probe": {"kind": "url", "target": "https://fixture.example/"}}, "https://fixture.example/", "disconnect", False),
     )
     # Supply exact inputs through the public configuration API. The native
     # Settings rules display must classify each condition independently.
-    rules = [{"id": str(uuid4()), "name": name, "network": "any", "action": "ignore",
+    rules = [{"id": str(uuid4()), "name": name, "network": "any", "action": action,
               "ssids": [], "domains": [], "servers": [], **fields}
-             for name, fields, _, _ in examples]
+             for name, fields, _, action, _ in examples]
     configuration = {"enabled": False, "rules": rules}
     _cli(guest, "config", "set", "local.on_demand", json.dumps(configuration))
     _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
              "The guest did not store the on-demand fixtures")
     ui.settings("连接", via_panel_row="断线保护")
     evidence = {}
-    for name, _, value, weak in examples:
+    for name, _, value, _, weak in examples:
         title = ui.scroll_to(name)
         x, y = title["x"], title["y"]
         settings = ui.settings_bounds
@@ -575,4 +580,30 @@ def case_od_03(guest, output):
     ui.select("探针", "不使用", "URL 返回 200")
     ui.text("https://intranet.example.com/")
     ui.text("仅经物理网卡")
-    return {"displayed_conditions": evidence, "https_selectable": True}
+    ui.click_scrolled("取消")
+
+    # Editing the saved HTTP example avoids text focus ambiguity. Confirm
+    # the native pencil's tooltip before clicking it beside this rule.
+    title = ui.scroll_to("VM HTTP")
+    left, _, width, _ = ui.settings_bounds
+    with ui.screen() as screen:
+        row_y = round((title["y"] + 0.007) * screen.height)
+        right = round((left + width) * screen.width)
+        for offset in range(128, 417, 24):
+            x = right - offset
+            screen.move(x, row_y)
+            time.sleep(0.9)
+            if screen.text(str(_host().OCR), "编辑规则"):
+                screen.click(x, row_y)
+                break
+        else:
+            raise RuntimeError("The HTTP rule editor control was not identified")
+    ui.text("http://fixture.example/")
+    ui.select("命中后", "忽略", "断开")
+    ui.text("条件可被伪造")
+    ui.click_scrolled("保存")
+    ui.text("断开规则不能使用")
+    ui.text("HTTPS 地址")
+    _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
+             "The plaintext probe changed the saved disconnect policy")
+    return {"displayed_conditions": evidence, "https_selectable": True, "http_disconnect_rejected": True}
