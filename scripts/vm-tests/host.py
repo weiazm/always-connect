@@ -126,13 +126,27 @@ class Guest:
         self.close_shared_ssh()
         previous_address = self.address if same_boot else None
         expected_boot = self.boot_session if same_boot else None
+        last_observation = "No address reported for this clone"
 
         def confirmed(address):
+            nonlocal last_observation
             self.address = address
             try:
                 probe = command(*self.ssh_args("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present", "kern.bootsessionuuid"),
                                 capture_output=True, timeout=8)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            except subprocess.CalledProcessError as error:
+                stderr = (error.stderr or "").lower()
+                if "host key verification failed" in stderr:
+                    last_observation = "SSH did not accept the clone's host key"
+                elif "permission denied" in stderr:
+                    last_observation = "SSH did not accept the dedicated guest key"
+                elif "timed out" in stderr:
+                    last_observation = "SSH timed out at the clone's reported address"
+                else:
+                    last_observation = f"SSH guest identity command exited {error.returncode}"
+                return False
+            except subprocess.TimeoutExpired:
+                last_observation = "SSH guest identity check did not finish"
                 return False
             fields = probe.stdout.split()
             if len(fields) != 2 or fields[0] != "1" or not re.fullmatch(r"[a-fA-F0-9-]{36}", fields[1]):
@@ -147,19 +161,29 @@ class Guest:
             # Reuse the authenticated address only for the same verified boot.
             if previous_address is not None and expected_boot is not None and confirmed(previous_address):
                 return True
-            try:
-                result = subprocess.run([TART, "ip", self.name], text=True, capture_output=True, timeout=5,
-                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
-            except subprocess.TimeoutExpired:
-                return False
-            if result.returncode != 0:
-                return False
-            address = ipaddress.IPv4Address(result.stdout.strip())
-            if address.is_loopback or not address.is_private:
-                raise RuntimeError("Expected a private VM NAT address")
-            return confirmed(str(address))
+            seen = set()
+            for resolver in ("dhcp", "arp"):
+                try:
+                    result = subprocess.run([TART, "ip", self.name, "--resolver", resolver],
+                                            text=True, capture_output=True, timeout=5,
+                                            env=os.environ | {"TART_HOME": str(WORK / "store")})
+                except subprocess.TimeoutExpired:
+                    continue
+                if result.returncode != 0:
+                    continue
+                address = ipaddress.IPv4Address(result.stdout.strip())
+                if address.is_loopback or not address.is_private:
+                    raise RuntimeError("Expected a private VM NAT address")
+                if address not in seen and confirmed(str(address)):
+                    return True
+                seen.add(address)
+            return False
 
-        await_condition(150, "The VM did not accept the dedicated SSH key", ready)
+        try:
+            await_condition(150, "The virtual machine did not pass its SSH identity check", ready)
+        except RuntimeError as error:
+            error.add_note(last_observation)
+            raise
         reply = self.call("/bin/sh", "-c", '/bin/cat "$HOME/.alwaysconnect-test-guest"',
                           capture_output=True, timeout=10)
         if reply.stdout.strip() != "alwaysconnect-test-guest":
@@ -1975,7 +1999,17 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                 info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
                                           capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        if phase == "guest SSH and identity":
+            # Save only the disposable guest console. This is read-only and
+            # does not relax the authenticated SSH identity checks.
+            with suppress(OSError, ValueError, RuntimeError):
+                connection, secret = guest.console()
+                with connection:
+                    connection.settimeout(4)
+                    (output / "ssh-readiness.png").write_bytes(Console(connection, secret).screenshot())
         detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
+        if phase == "guest SSH and identity" and getattr(error, "__notes__", None):
+            detail = error.__notes__[-1]
         if isinstance(error, subprocess.CalledProcessError):
             detail = f"{detail} (exit {error.returncode})"
         info["failure"] = {"phase": phase, "detail": detail}
