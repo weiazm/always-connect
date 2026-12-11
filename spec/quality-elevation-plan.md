@@ -1,6 +1,12 @@
 # 质量水位全面提升方案（CI 快测防线、本机定期虚拟机巡检与 30 条盲区清零）
 
-**状态** · 待执行（拆分为 `QE-1`、`QE-2`、`QE-3`、`QE-4` 四个 Codex 工作包推进；严格遵守 `AGENTS.md` 硬规则，不安装或替换 `/Applications/AlwaysConnect.app`，零敏感信息）。
+**状态** · 四个工作包和夜巡收尾均已合入 `main`，随 `0.7.8` 发布。[待补用例清单](vm-tests/todo-allowlist.txt) 已清零。
+
+- `QE-1` 接入 CI 快测和本机巡检入口。[PR #157](https://github.com/weiazm/always-connect/pull/157)
+- `QE-2` 补齐 8 条升级、重启与救急恢复用例。[PR #161](https://github.com/weiazm/always-connect/pull/161)
+- `QE-3` 补齐 10 条安全边界、代理、DNS 与配置用例。[PR #164](https://github.com/weiazm/always-connect/pull/164)
+- `QE-4` 补齐 12 条界面一致性与资源开销等用例。[PR #165](https://github.com/weiazm/always-connect/pull/165)
+- 夜巡收尾修正面板识别，并补全断网救急的验证记录。`RCV-01` 在签名来宾通过，宿主机恢复检查另报退出码 6。`DROP-09` 的面板识别修复已过离线断言，完整用例待签名来宾复验。[PR #167](https://github.com/weiazm/always-connect/pull/167)
 
 ---
 
