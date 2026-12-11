@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from lifecycle_cases import (
     HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid,
-    _observe_detached_case, _panel_state, _require, _seed_hold_account,
+    _observe_detached_case, _open_panel, _panel_state, _require, _seed_hold_account,
 )
 from protection_cases import _panel_caption
 from service_cases import _status
@@ -125,27 +125,8 @@ class GuestUI:
             self.text(heading, read=lambda: self.rows(region=self.settings_bounds))
         return self.settings_bounds
 
-    def menu_point(self):
-        try:
-            x, y = self.bounds("menu-button")
-            if 0.45 <= x <= 0.95 and 0 <= y < 0.04:
-                return x, y
-        except (ValueError, subprocess.SubprocessError):
-            pass
-        return 0.767, 0.018
-
     def panel(self):
-        x, y = self.menu_point()
-
-        def visible(rows):
-            text = "".join(_normalize(row["text"]) for row in rows)
-            return all(term in text for term in ("分流代理", "出口保护", "断线保护")) and (
-                "诊断包" in text or "恢复网络" in text or "网络已拦截" in text or "退出" in text)
-
-        if not visible(self.rows()):
-            self.point(x, y)
-        self.expect("The guest menu panel did not open", visible)
-        return self.rows
+        return _open_panel(self.guest)
 
     def scroll_to(self, label):
         x, y, width, height = self.settings_bounds
