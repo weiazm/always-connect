@@ -32,16 +32,16 @@ mac_proof = "L74"
 [[feature]]
 id = "cisco"
 title = "Cisco 连接"
-design = ["21", "64.4"]
+design = ["21", "64.4", "106"]
 settings = "账号 / 连接"
 panel = "Cisco 开关、服务器、进度与错误"
-panel_status = ["state", "stateLine", "lastError"]
+panel_status = ["state", "stateLine", "lastError", "loginProtectionNotice"]
 checkup = ["connection.tunnel", "connection.gateway", "dns.cisco", "probe.ipv6"]
 diagnostics_bundle = ["connection", "drops"]
 share = "cisco / general.auto_connect_on_launch"
 uninstall = "停止本项目的 Cisco 会话并清除本项目的账号偏好和钥匙串"
 cli = ["connect", "connections", "disconnect", "server.select", "server.switch"]
-tests = ["scripts/cisco-engine-test.sh", "scripts/cisco-traffic-test.sh"]
+tests = ["scripts/cisco-engine-test.sh", "scripts/cisco-traffic-test.sh", "scripts/on-demand-test.sh", "scripts/session-test.sh", "core/src/protected_login.rs", "scripts/vm-tests/cisco_start_cases.py"]
 mac_proof = "H1"
 
 [[feature]]

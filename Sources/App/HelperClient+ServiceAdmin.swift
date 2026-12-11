@@ -155,6 +155,7 @@ extension HelperClient {
     /// connect again" — that turned the VPN back on right after the
     /// user asked for the network back (§30.4).
     func prepareForForcedRestore() {
+        cancelProtectedLoginRetry()
         watchLogin("stopped")
         protection.invalidate(.forcedRestore)
         dropTracker.noteUserStop()

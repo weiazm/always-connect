@@ -34,6 +34,7 @@ import regression_cli
 import regression_guest
 import scheduled
 from console import Console, endpoint
+import cisco_start_cases
 import lifecycle_cases
 import protection_cases
 import cli_extra_cases
@@ -289,12 +290,22 @@ class Guest:
     @staticmethod
     def unlock_screen(screen):
         rows = screen.text(str(OCR))
-        field = next((row for row in rows if row["text"] == "Enter Password"), None)
-        if field and any(row["text"] == "vmtest" for row in rows):
-            screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
-            screen.macro(password() + "<enter><wait3s>")
-            return True
-        return False
+        account = next((row for row in rows if row["text"].strip() == "vmtest"), None)
+        if account is None:
+            return False
+        field = next((row for row in rows
+                      if row["text"].strip().casefold().rstrip(":：") in {"enter password", "输入密码"}), None)
+        if field is None:
+            # macOS omits the placeholder when the password field already
+            # has text. Recognize the test login screen by its account and
+            # input-source menu before targeting the field below the name.
+            input_source = any(row["text"] == "ABC" and row["x"] > 0.75 and row["y"] < 0.08 for row in rows)
+            if not (input_source and 0.4 < account["x"] < 0.6 and 0.75 < account["y"] < 0.92):
+                return False
+            field = {"x": account["x"], "y": account["y"] + 0.047}
+        screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
+        screen.macro("<cmd-down>a<cmd-up>" + password() + "<enter><wait3s>")
+        return True
 
     def approve_app_authorization(self, *action):
         with subprocess.Popen(self.ssh_args(self.cli, "--json", *action), text=True,
@@ -2223,7 +2234,7 @@ def run_case(guest, output, case_id, dns_control=None):
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
-                      (protection_cases, lifecycle_cases, cli_extra_cases, service_cases,
+                      (protection_cases, lifecycle_cases, cisco_start_cases, cli_extra_cases, service_cases,
                        release_recovery_cases, sharing_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases)
                       if hasattr(module, method)), globals().get(method))
@@ -2265,7 +2276,7 @@ def run_case(guest, output, case_id, dns_control=None):
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
         except (subprocess.SubprocessError, OSError, ValueError) as error:
-            if case_id not in service_cases.ISOLATED and not quality_case:
+            if case_id not in service_cases.ISOLATED and not case_id.startswith("CSTART-") and not quality_case:
                 raise
             capture_quality_failure()
             if isinstance(error, subprocess.CalledProcessError):
@@ -2398,7 +2409,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                       "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
                       "RUN-15", "UPD-02"}
     isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | quality_system_cases.PERFORMANCE_CASES | {
-        row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection")
+        row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
         and row["isolation"] == "fresh-clone"
     }
     deferred = []

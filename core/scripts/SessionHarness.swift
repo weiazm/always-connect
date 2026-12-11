@@ -181,12 +181,24 @@ struct SessionHarness {
             }
             // The fake pfctl reads the anchor from this private file.
             try! Data().write(to: root.appendingPathComponent("current.rules"))
+            func expire(cisco: Bool) -> String? {
+                sync { reply in
+                    session.requestProtectedLogin(server, cisco: cisco, candidate: peer, rejected: false,
+                                                  allowPreparation: true, deadline: DispatchTime.now().uptimeNanoseconds) {
+                        _, _, _, notice in reply(notice)
+                    }
+                }
+            }
+            check(expire(cisco: true) == ProtectedLoginNotice.requestExpired && !firewall.isHolding
+                  && !firewall.hasPendingLoginDeadline, "expired XPC leaves a direct network untouched")
             for cisco in [false, true] {
                 let ticket = open(cisco: cisco)?.0 ?? 0
                 check(ticket != 0 && !firewall.isHolding && firewall.hasPendingLoginDeadline,
                       "empty cache grants a bounded lookup for the selected engine")
                 check(finish(ticket, peer) == true && firewall.held?.inputs.gatewayIps == [peer],
                       "only a current result can open the verified carrier")
+                check(expire(cisco: !cisco) == ProtectedLoginNotice.requestExpired
+                      && firewall.held?.inputs.gatewayIps == [peer], "expired XPC leaves the current hold untouched")
                 check(disconnect(session) && !firewall.isHolding, "explicit release clears the session")
             }
             let failed = open()?.0 ?? 0

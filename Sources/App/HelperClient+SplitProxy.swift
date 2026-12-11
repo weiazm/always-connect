@@ -402,6 +402,7 @@ extension HelperClient {
                 guard let self else { return }
                 ProxyHealth.shared.invalidate()
                 self.cisco?.networkChanged()
+                self.protectedLoginPathChanged()
                 self.onDemandPathReady = true
                 self.scheduleOnDemandEvaluation()
                 if let (ssid, done) = self.pendingOnDemandFacts {

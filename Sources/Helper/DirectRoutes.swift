@@ -96,34 +96,6 @@ func ac_routes_attached() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_routes_networks_to_route")
 func ac_routes_networks_to_route(_ networks: UnsafePointer<CChar>, _ attached: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
-/// The IPv4 network an interface sits on ("a.b.c.0/n"), from its own
-/// address and mask; nil when it has none.
-/// The Mac's physical network (§28.1): the router of a wired/Wi-Fi
-/// service, read from configd, so it is known also while our tunnel
-/// holds the default route. The given interface wins when it still has
-/// one; otherwise any other en* (Wi-Fi to Ethernet, a phone hotspot).
-enum PhysicalNetwork {
-    static func current(preferring interface: String) -> (gateway: String, interface: String)? {
-        guard let store = SCDynamicStoreCreate(nil, "AlwaysConnect" as CFString, nil, nil),
-              let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/IPv4" as CFString) as? [String]
-        else { return nil }
-        var found: [(gateway: String, interface: String)] = []
-        for key in keys {
-            guard let ipv4 = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
-                  let name = ipv4["InterfaceName"] as? String, name.hasPrefix("en"),
-                  let router = ipv4["Router"] as? String, isValidIPv4(router) else { continue }
-            found.append((router, name))
-        }
-        return found.first { $0.interface == interface } ?? found.sorted { $0.interface < $1.interface }.first
-    }
-}
-
-/// IPv4 dotted quad only.
-func isValidIPv4(_ value: String) -> Bool {
-    var v4 = in_addr()
-    return inet_pton(AF_INET, value, &v4) == 1
-}
-
 /// Respect manual DNS for the physical service before the addresses
 /// supplied by the network. The global resolver can contain our own
 /// forwarder or a tunnel, so it cannot supply this list.

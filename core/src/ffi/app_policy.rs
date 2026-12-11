@@ -97,10 +97,10 @@ pub extern "C" fn ac_on_demand_step(request: *const c_char) -> *mut c_char {
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// Protected-login retry state machine (DESIGN §69.10, §100.2).
+/// Protected-login retry state machine (DESIGN §106).
 #[no_mangle]
 pub extern "C" fn ac_protected_login_retry_new() -> *mut crate::protected_login::ProtectedLoginRetry {
-    Box::into_raw(Box::new(crate::protected_login::ProtectedLoginRetry::new()))
+    Box::into_raw(Box::new(crate::protected_login::ProtectedLoginRetry::default()))
 }
 
 #[no_mangle]
@@ -112,23 +112,36 @@ pub extern "C" fn ac_protected_login_retry_free(
     }
 }
 
-/// Returns retry delay in ms (1500) when another attempt should be scheduled, or 0 when exhausted.
+/// Delay in ms, or zero if this attempt should stop.
 #[no_mangle]
-pub extern "C" fn ac_protected_login_retry_no_answer(
+pub extern "C" fn ac_protected_login_retry_wait(
     state: *mut crate::protected_login::ProtectedLoginRetry,
+    waiting_for_network: u32,
+    automatic: u32,
 ) -> u32 {
+    use crate::protected_login::WaitFor;
+    let reason = if waiting_for_network != 0 {
+        WaitFor::PhysicalNetwork
+    } else {
+        WaitFor::Service
+    };
     unsafe { state.as_mut() }
-        .and_then(crate::protected_login::ProtectedLoginRetry::on_no_answer)
+        .and_then(|state| state.wait(reason, automatic != 0))
         .unwrap_or(0)
 }
 
-/// Returns 1 if a pending retry timer fired and was consumed, 0 otherwise.
+/// Zero ignores the timer, one starts a new attempt, and other values wait in ms.
 #[no_mangle]
 pub extern "C" fn ac_protected_login_retry_fire(
     state: *mut crate::protected_login::ProtectedLoginRetry,
+    physical_ready: u32,
 ) -> u32 {
-    unsafe { state.as_mut() }
-        .is_some_and(crate::protected_login::ProtectedLoginRetry::on_timer_fire) as u32
+    use crate::protected_login::TimerAction;
+    match unsafe { state.as_mut() }.map(|state| state.on_timer_fire(physical_ready != 0)) {
+        Some(TimerAction::Retry) => 1,
+        Some(TimerAction::Wait(delay)) => delay,
+        _ => 0,
+    }
 }
 
 #[no_mangle]
@@ -141,11 +154,11 @@ pub extern "C" fn ac_protected_login_retry_reset(
 }
 
 #[no_mangle]
-pub extern "C" fn ac_protected_login_retry_count(
+pub extern "C" fn ac_protected_login_retry_waiting_for_network(
     state: *const crate::protected_login::ProtectedLoginRetry,
 ) -> u32 {
     unsafe { state.as_ref() }
-        .map_or(0, crate::protected_login::ProtectedLoginRetry::retries)
+        .is_some_and(crate::protected_login::ProtectedLoginRetry::waiting_for_network) as u32
 }
 
 #[no_mangle]
