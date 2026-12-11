@@ -109,6 +109,8 @@ struct DNSCandidateTable: View {
         return Button { draft.select(item.address, primary: primary) } label: {
             Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                 .foregroundStyle(selected ? Color.accentColor : .secondary)
+                .frame(minWidth: 32, minHeight: 28)
+                .contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(!primary && draft.pair.first == item.address)
             .accessibilityLabel("\(primary ? "首选" : "备用") \(item.name) \(item.address)")
             .accessibilityValue(selected ? "已选" : "未选")
