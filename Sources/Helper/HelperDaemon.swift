@@ -1134,9 +1134,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         if let error = firewall.installLogin(holder: holder, physical: "", gateways: [], port: port, cisco: cisco, verify: false) {
             reject(error); return
         }
-        guard let target, let physical = loginPhysicalInterface() else {
-            reject("网关或物理网络不可用，登录已暂停"); return
-        }
+        guard let target else { reject("网关不可用，登录已暂停"); return }
+        guard let physical = loginPhysicalInterface() else { reject(ProtectedLoginNotice.physicalNetworkUnavailable); return }
         let addresses = blockOnly ? [] : loginAddresses(for: target, cisco: cisco, candidate: candidate)
         if let error = firewall.installLogin(holder: holder, physical: physical, gateways: addresses,
                                              port: port, cisco: cisco, verify: true) {
@@ -1161,6 +1160,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                                allowPreparation: Bool, deadline: UInt64,
                                withReply reply: @escaping (UInt64, Bool, [String], String) -> Void) {
         queue.async {
+            guard DispatchTime.now().uptimeNanoseconds < deadline else { reply(0, false, [], ProtectedLoginNotice.requestExpired); return }
             let firewall = NetworkGuard.shared
             let canPrepare = allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
                 && self.activeParameters == nil && !firewall.isHolding

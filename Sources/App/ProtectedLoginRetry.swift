@@ -1,22 +1,35 @@
 import Foundation
 
-/// Thin Swift shell over Rust `core/src/protected_login.rs` (DESIGN §69.10, §100.2).
+enum ProtectedLoginStart {
+    case manual, automatic
+}
+
+/// Thin Swift shell over Rust `core/src/protected_login.rs` (DESIGN §106).
 final class ProtectedLoginRetryMachine {
+    enum TimerAction {
+        case ignore, retry, wait(TimeInterval)
+    }
+
     private var handle: OpaquePointer?
 
     init() { handle = ac_protected_login_retry_new() }
     deinit { if let handle { ac_protected_login_retry_free(handle) } }
 
-    var retries: Int { Int(ac_protected_login_retry_count(handle)) }
     var pending: Bool { ac_protected_login_retry_pending(handle) != 0 }
+    var waitingForNetwork: Bool { ac_protected_login_retry_waiting_for_network(handle) != 0 }
 
-    func recordNoAnswer() -> TimeInterval? {
-        let milliseconds = ac_protected_login_retry_no_answer(handle)
-        return milliseconds > 0 ? Double(milliseconds) / 1000.0 : nil
+    func wait(forNetwork: Bool, start: ProtectedLoginStart) -> TimeInterval? {
+        let delay = ac_protected_login_retry_wait(handle, forNetwork ? 1 : 0, start == .manual ? 0 : 1)
+        return delay == 0 ? nil : TimeInterval(delay) / 1000
     }
 
-    func takePendingTimer() -> Bool {
-        ac_protected_login_retry_fire(handle) != 0
+    func timerFired(physicalReady: Bool) -> TimerAction {
+        let result = ac_protected_login_retry_fire(handle, physicalReady ? 1 : 0)
+        switch result {
+        case 0: return .ignore
+        case 1: return .retry
+        default: return .wait(TimeInterval(result) / 1000)
+        }
     }
 
     func reset() { ac_protected_login_retry_reset(handle) }
@@ -26,13 +39,13 @@ final class ProtectedLoginRetryMachine {
 private func ac_protected_login_retry_new() -> OpaquePointer?
 @_silgen_name("ac_protected_login_retry_free")
 private func ac_protected_login_retry_free(_ state: OpaquePointer?)
-@_silgen_name("ac_protected_login_retry_no_answer")
-private func ac_protected_login_retry_no_answer(_ state: OpaquePointer?) -> UInt32
+@_silgen_name("ac_protected_login_retry_wait")
+private func ac_protected_login_retry_wait(_ state: OpaquePointer?, _ forNetwork: UInt32, _ automatic: UInt32) -> UInt32
 @_silgen_name("ac_protected_login_retry_fire")
-private func ac_protected_login_retry_fire(_ state: OpaquePointer?) -> UInt32
+private func ac_protected_login_retry_fire(_ state: OpaquePointer?, _ physicalReady: UInt32) -> UInt32
 @_silgen_name("ac_protected_login_retry_reset")
 private func ac_protected_login_retry_reset(_ state: OpaquePointer?)
-@_silgen_name("ac_protected_login_retry_count")
-private func ac_protected_login_retry_count(_ state: OpaquePointer?) -> UInt32
+@_silgen_name("ac_protected_login_retry_waiting_for_network")
+private func ac_protected_login_retry_waiting_for_network(_ state: OpaquePointer?) -> UInt32
 @_silgen_name("ac_protected_login_retry_pending")
 private func ac_protected_login_retry_pending(_ state: OpaquePointer?) -> UInt32

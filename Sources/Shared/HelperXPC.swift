@@ -122,6 +122,7 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     func hasTrustedLoginGateway(_ server: String, cisco: Bool, withReply reply: @escaping (Bool) -> Void)
     /// 1 = usable peer, 0 = confirmed miss, -1 = unreadable or invalid.
     func getLoginGatewayReadiness(_ server: String, cisco: Bool, withReply reply: @escaping (Int) -> Void)
+    /// Deadline is monotonic and includes time spent waiting for the service.
     /// A nonzero ticket permits one bounded TLS preparation. A zero ticket returns the protection result.
     func requestProtectedLogin(_ server: String, cisco: Bool, candidate: String, rejected: Bool,
                                allowPreparation: Bool, deadline: UInt64,
@@ -229,7 +230,9 @@ enum ProtectedLoginNotice {
     static let preparationUnavailable = "网络已拦截。无法确认可用于查找网关的直连网络，请恢复直连后重试。"
     static let noTrustedAddress = "网络已拦截。暂无可信网关地址，请恢复直连后准备网关地址"
     static let preparingGateway = "首次连接正在查网关，当前仍直连"
-    /// The App's own (§69.10): the service did not answer in 3 s.
-    static let serviceSlowRetrying = "后台服务还在准备断线保护，稍后自动重试；网络照常直连"
-    static let serviceDidNotAnswer = "没有连接：后台服务没能及时设好断线保护，为免漏网先不登录。网络照常直连，打开开关可重试"
+    static let requestExpired = "连接请求已过期"
+    static let physicalNetworkUnavailable = "物理网络不可用，网络已拦截，登录已暂停"
+    static let waitingForPhysicalNetwork = "网络已拦截，等待物理网络就绪后自动连接"
+    static let serviceSlowRetrying = "等待后台服务确认断线保护，稍后自动重试"
+    static let serviceDidNotAnswer = "后台服务未能确认断线保护，已暂停登录。可在面板重试"
 }

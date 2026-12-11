@@ -31,6 +31,7 @@ def block(text, marker):
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
     'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func watchRestore(',
+    'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()', 'func setKillSwitch(', 'func setConnectionMode(',
     'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
@@ -77,6 +78,9 @@ final class Queue {
     var timers: [() -> Void] = []
     func async(execute: () -> Void) { execute() }
     func asyncAfter(deadline: DispatchTime, execute: @escaping () -> Void) { timers.append(execute) }
+    func asyncAfter(deadline: DispatchTime, execute work: DispatchWorkItem) {
+        timers.append { if !work.isCancelled { work.perform() } }
+    }
 }
 struct AppRole { static let isSettings = false }
 enum RelayLog { static var lines: [String] = []; static func write(_ line: String) { lines.append(line) } }
@@ -116,6 +120,10 @@ struct GatewayAddress: Equatable {
     init?(_ server: String) { self.server = server }
 }
 enum CiscoProfiles { static func resolve(_ name: String) -> String { name } }
+enum PhysicalNetwork {
+    static var available = true
+    static func current(preferring: String) -> String? { available ? "en0" : nil }
+}
 var directRoute = true
 func ac_login_direct_route() -> Bool { directRoute }
 final class LoginGatewayPreparation {
@@ -208,7 +216,11 @@ final class Proxy {
                                withReply reply: @escaping (UInt64, Bool, [String], String) -> Void) {
         opens += 1
         enqueue {
-            if rejected { reply(0, false, [], ProtectedLoginNotice.noTrustedAddress) }
+            if !PhysicalNetwork.available {
+                self.held = true
+                reply(0, false, [], ProtectedLoginNotice.physicalNetworkUnavailable)
+            }
+            else if rejected { reply(0, false, [], ProtectedLoginNotice.noTrustedAddress) }
             else if self.cachedGateway || !candidate.isEmpty { reply(0, true, ["192.0.2.7"], "") }
             else if allowPreparation && !self.held { reply(1, false, [], "") }
             else { reply(0, false, [], ProtectedLoginNotice.preparationUnavailable) }
@@ -257,7 +269,8 @@ final class Client {
     var protectsDrops: Bool { ProfileStore.loadAppSettings().isDropProtectionOn }
     var pendingProtectedStart: UInt64?
     let protectedLoginRetry = ProtectedLoginRetryMachine()
-    var protectedLoginRetries: Int { protectedLoginRetry.retries }
+    var protectedLoginRetryTimer: DispatchWorkItem?
+    var wakeProtectedLoginForNetwork: (() -> Void)?
     var preparingEngine = false
     var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
     let loginWatch = OnDemandMachine("login_watch")
@@ -333,8 +346,9 @@ final class Client {
     }
     var exerciseCommonLogin = false
     func startObservationAttempt(withHelper: Bool, gateway: String?) {}
-    func startStoredConnection(allowLookup: Bool = false) -> Bool {
-        if exerciseCommonLogin { return exerciseStoredConnection(allowLookup: allowLookup) }
+    func startStoredConnection(allowLookup: Bool = false, start: ProtectedLoginStart = .automatic,
+                               retry: Bool = false) -> Bool {
+        if exerciseCommonLogin { return exerciseStoredConnection(allowLookup: allowLookup, start: start, retry: retry) }
         protection.startSession(usesCisco: usesCisco)
         cisco?.isManaging = true
         starts += 1
@@ -390,7 +404,7 @@ final class ViewLifecycle {
 @main struct WiringTest {
     static var count = 0
     static func check(_ result: @autoclosure () -> Bool, _ name: String) {
-        precondition(result(), "FAIL " + name)
+        guard result() else { print("FAIL " + name); exit(1) }
         count += 1
         print("PASS " + name)
     }
@@ -442,6 +456,11 @@ final class ViewLifecycle {
         retrying.updateNetworkHeld(for: .connected)
         approvalHold(true)
         check(!retrying.networkHeld, "tunnel recovery clears the hold and invalidates the earlier reply")
+        retrying.state = .disconnected
+        retrying.networkHeld = true
+        retrying.updateNetworkHeld(for: .disconnected)
+        retrying.holdReplies.removeFirst()(nil)
+        check(retrying.networkHeld, "a missing hold read cannot report that confirmed protection was released")
 
         let stopDuringLogin = Client()
         ProfileStore.settings.onDemandEnabled = false
@@ -815,7 +834,7 @@ final class ViewLifecycle {
         silent.rpcSilent = true
         silent.onDemand.configure(enabled: false, rules: [])
         DispatchQueue.main.timers = []
-        _ = silent.connectWithStoredCredentials()
+        _ = silent.connectWithStoredCredentials(manual: true)
         check(silent.loginProtectionNotice == ProtectedLoginNotice.serviceSlowRetrying && silent.protectedLoginRetryPending
               && DispatchQueue.main.timers.count == 1 && silent.starts == 0 && !silent.networkHeld,
               "an unanswered protected login is retried, never logged in unprotected")
@@ -825,11 +844,77 @@ final class ViewLifecycle {
             due.forEach { $0() }
         }
         check(silent.loginProtectionNotice == ProtectedLoginNotice.serviceDidNotAnswer && !silent.protectedLoginRetryPending
-              && silent.protectedLoginRetries == 0 && silent.starts == 0 && !silent.networkHeld && DispatchQueue.main.timers.isEmpty,
+              && silent.starts == 0 && !silent.networkHeld && DispatchQueue.main.timers.isEmpty,
               "after two retries the login stops with a plain reason")
         silent.rpcSilent = false
         _ = silent.connectWithStoredCredentials(manual: true)
         check(silent.starts == 1 && silent.networkHeld, "turning it on again logs in once the service answers")
+        func tick() {
+            let due = DispatchQueue.main.timers
+            DispatchQueue.main.timers = []
+            due.forEach { $0() }
+        }
+        for (lateService, lateNetwork) in [(true, false), (false, true), (true, true)] {
+            let launch = Client()
+            launch.onDemand.configure(enabled: false, rules: [])
+            launch.exerciseCommonLogin = true
+            launch.cisco = Cisco()
+            launch.rpcSilent = lateService
+            PhysicalNetwork.available = !lateNetwork
+            DispatchQueue.main.timers = []
+            launch.onDemand.holdLaunch()
+            launch.onDemand.launchFinished(true)
+            if lateService {
+                for _ in 0..<4 { tick() }
+                check(launch.pendingProtectedStart == nil && launch.protectedLoginRetryPending
+                      && launch.starts == 0 && !launch.networkHeld, "launch outlasts the manual XPC retry budget")
+                launch.rpcSilent = false
+                tick()
+            }
+            if lateNetwork {
+                check(launch.networkHeld && launch.proxy.held && launch.starts == 0
+                      && launch.loginProtectionNotice == ProtectedLoginNotice.waitingForPhysicalNetwork,
+                      "App holds instead of starting the engine before DHCP")
+                for _ in 0..<3 { tick() }
+                check(launch.proxy.opens == 1 && launch.proxy.held, "offline timers leave the hold untouched")
+                // App sees a route, but configd loses it while the RPC is queued.
+                launch.proxy.blocked = true
+                PhysicalNetwork.available = true
+                launch.protectedLoginPathChanged()
+                PhysicalNetwork.available = false
+                launch.proxy.blocked = false
+                launch.proxy.drain()
+                check(launch.starts == 0 && launch.proxy.held, "route flapping cannot start the engine")
+                PhysicalNetwork.available = true
+                launch.protectedLoginPathChanged()
+                launch.protectedLoginPathChanged()
+            }
+            tick() // Any superseded retry callback must have been cancelled.
+            check(launch.networkHeld && launch.starts == 1 && !launch.protectedLoginRetryPending,
+                  "restoring prerequisites starts exactly one protected login (lateService=\(lateService), lateNetwork=\(lateNetwork), starts=\(launch.starts), pending=\(launch.protectedLoginRetryPending), held=\(launch.networkHeld), opens=\(launch.proxy.opens), notice=\(launch.loginProtectionNotice ?? "none"))")
+        }
+        let stoppedLaunch = Client()
+        stoppedLaunch.onDemand.configure(enabled: false, rules: [])
+        stoppedLaunch.exerciseCommonLogin = true
+        stoppedLaunch.cisco = Cisco()
+        PhysicalNetwork.available = false
+        DispatchQueue.main.timers = []
+        stoppedLaunch.onDemand.holdLaunch()
+        stoppedLaunch.onDemand.launchFinished(true)
+        stoppedLaunch.disconnectByUser()
+        PhysicalNetwork.available = true
+        stoppedLaunch.protectedLoginPathChanged()
+        tick()
+        check(stoppedLaunch.starts == 0 && !stoppedLaunch.proxy.held && !stoppedLaunch.protectedLoginRetryPending,
+              "disconnect cancels a waiting launch, including late network and timer callbacks")
+        let manualOffline = Client()
+        manualOffline.exerciseCommonLogin = true
+        manualOffline.cisco = Cisco()
+        PhysicalNetwork.available = false
+        _ = manualOffline.connectWithStoredCredentials(manual: true)
+        PhysicalNetwork.available = true
+        check(manualOffline.starts == 0 && manualOffline.networkHeld && !manualOffline.protectedLoginRetryPending,
+              "a manually started offline login stays protected and reports why it stopped")
         // §69.18: a login that holds the network but whose engine never
         // starts (after the 2026-11-26 update) is started again with the
         // hold kept; after two fresh starts it stops and says why.

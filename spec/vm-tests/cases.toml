@@ -73,6 +73,11 @@ order = 2
 method = "vm"
 cuts_network = true
 title = "重启与开机"
+[groups.cisco-startup]
+order = 2
+method = "vm"
+cuts_network = true
+title = "Cisco 自动连接启动时序"
 [groups.protection]
 order = 2
 method = "vm"
@@ -5908,3 +5913,99 @@ actions = ["diag.export", "connect", "disconnect"]
 steps = ["触发登录和代理失败，替换后台服务再重开 App"]
 expect = ["导出包含先前的三类事件，地址、域名和账号都没有进入文件"]
 refs = ["DESIGN §98.4"]
+
+[[case]]
+id = "CSTART-01"
+feature = "cisco"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "cisco-startup"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "graphical"]
+entry = "py:cisco_start_cases:case_cstart_01"
+timeout_sec = 250
+harness = "batch"
+title = "Cisco 开机自动连接等待 DHCP"
+steps = [
+  "在独立来宾准备已缓存的合成网关和签名 App，先撤掉物理地址，再启动 App",
+  "观察登录前防火墙与合成 Cisco CLI 调用，恢复 DHCP",
+]
+expect = [
+  "没有物理路由时持续拦截，Cisco 登录次数为零",
+  "DHCP 恢复后自动启动一次 Cisco 登录，手动断开后外网可达",
+]
+refs = ["DESIGN §106", "H9"]
+
+[[case]]
+id = "CSTART-02"
+feature = "cisco"
+type = "functional"
+priority = "P0"
+method = "vm"
+group = "cisco-startup"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "graphical"]
+entry = "py:cisco_start_cases:case_cstart_02"
+timeout_sec = 250
+harness = "batch"
+title = "Cisco 开机自动连接等待后台服务"
+steps = [
+  "暂停已注册的签名后台服务，再启动 App，等待超过旧版重试上限",
+  "恢复后台服务，读取防火墙和合成 Cisco CLI 的调用次数",
+]
+expect = [
+  "后台服务暂停期间防火墙未被改动，Cisco 登录次数为零",
+  "后台服务恢复后确认防火墙并自动启动一次登录，手动断开后外网可达",
+]
+refs = ["DESIGN §106", "H9"]
+
+[[case]]
+id = "CSTART-03"
+feature = "cisco"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "cisco-startup"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "graphical"]
+entry = "py:cisco_start_cases:case_cstart_03"
+timeout_sec = 250
+harness = "batch"
+title = "后台服务与 DHCP 都晚于 App"
+steps = [
+  "同时暂停后台服务和撤掉物理地址，再启动 App",
+  "先恢复后台服务，在仍没有物理路由时检查防火墙，再恢复 DHCP",
+]
+expect = [
+  "后台服务开始应答后装上拦截，此时 Cisco 登录次数仍为零",
+  "DHCP 恢复后只启动一次受保护登录，手动断开后外网可达",
+]
+refs = ["DESIGN §106", "H9"]
+
+[[case]]
+id = "CSTART-04"
+feature = "cisco"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "cisco-startup"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["console", "graphical"]
+entry = "py:cisco_start_cases:case_cstart_04"
+timeout_sec = 250
+harness = "batch"
+title = "Cisco 开机等待时物理网络抖动"
+steps = [
+  "在服务迟到期间让 DHCP 恢复一次，再次撤掉物理地址",
+  "恢复服务并观察断线保护，最后再恢复 DHCP",
+]
+expect = [
+  "短暂的物理路由就绪不触发登录，服务恢复且无路由时保持拦截",
+  "物理网络稳定恢复后只启动一次登录，手动断开后外网可达",
+]
+refs = ["DESIGN §106", "H9"]

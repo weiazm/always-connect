@@ -34,6 +34,7 @@ import regression_cli
 import regression_guest
 import scheduled
 from console import Console, endpoint
+import cisco_start_cases
 import lifecycle_cases
 import protection_cases
 import cli_extra_cases
@@ -2223,7 +2224,7 @@ def run_case(guest, output, case_id, dns_control=None):
     case_dir.mkdir()
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
-                      (protection_cases, lifecycle_cases, cli_extra_cases, service_cases,
+                      (protection_cases, lifecycle_cases, cisco_start_cases, cli_extra_cases, service_cases,
                        release_recovery_cases, sharing_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases)
                       if hasattr(module, method)), globals().get(method))
@@ -2265,7 +2266,7 @@ def run_case(guest, output, case_id, dns_control=None):
                         "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
             return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
         except (subprocess.SubprocessError, OSError, ValueError) as error:
-            if case_id not in service_cases.ISOLATED and not quality_case:
+            if case_id not in service_cases.ISOLATED and not case_id.startswith("CSTART-") and not quality_case:
                 raise
             capture_quality_failure()
             if isinstance(error, subprocess.CalledProcessError):

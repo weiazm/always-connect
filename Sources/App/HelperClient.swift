@@ -59,11 +59,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var preparingEngine = false
     var loginIntentActive = false
     var pendingProtectedStart: UInt64?
-    /// The background service did not answer the protected-login request
-    /// in time (it had just started, e.g. after an update): Rust decides
-    /// when to retry (twice, 1.5 s apart) before saying so (§69.10, §100.2).
+    /// Rust owns the retry policy. The App owns the scheduled system work (§106).
     let protectedLoginRetry = ProtectedLoginRetryMachine()
-    var protectedLoginRetries: Int { protectedLoginRetry.retries }
+    var protectedLoginRetryTimer: DispatchWorkItem?
+    var wakeProtectedLoginForNetwork: (() -> Void)?
     var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
     /// §69.18: a login that holds the network must reach the engine. Rust
     /// (LoginWatch) decides when it is stuck and when to start it again.
@@ -447,9 +446,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         let apply: (Bool?) -> Void = { [weak self] held in
             guard let self, self.holdReadVersion == version, self.state == phase, self.usesCisco == wasCisco else { return }
             if phase == .disconnected {
-                self.networkHeld = held ?? false
-                if held == true && self.loginGatewayReadiness != .idle { self.resetGatewayPreparation() }
-                if held == false && self.loginGatewayReadiness == .idle { self.prepareGatewayWhileDirect() }
+                guard let held else { return }
+                self.networkHeld = held
+                if held && self.loginGatewayReadiness != .idle { self.resetGatewayPreparation() }
+                if !held && self.loginGatewayReadiness == .idle { self.prepareGatewayWhileDirect() }
             } else if let held, self.networkHeld != held {
                 self.networkHeld = held
             }

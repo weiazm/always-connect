@@ -196,6 +196,25 @@ python3 scripts/vm-tests/host.py regress rerun-failed --slots 2 --background
 
 `regress resume` 在同一签名候选上执行尚未落盘的用例。`regress rerun-failed` 从上一次记录选择失败、波动、环境阻塞和注入失败的入口。修复后可以在新提交上重跑，报告按用例注明实际验证的提交。缺入口和真机项仍需另做验收，发版前仍核对完整用例与宿主机中断演练。
 
+### Cisco 启动时序复跑
+
+在维护者 Mac 上手动启动这个分组，适合改动启动、后台服务或断线保护后定期复跑。先保存当前工作，只在虚拟机空闲时运行。
+
+```bash
+python3 scripts/test-cases-check.py --group cisco-startup
+python3 scripts/vm-tests/host.py regress run --groups cisco-startup --tier full --plan-only --json
+python3 scripts/vm-tests/host.py regress run --groups cisco-startup --tier full --slots 1
+```
+
+| 用例 | 注入顺序 | 通过条件 |
+| --- | --- | --- |
+| CSTART-01 | App 启动 → DHCP | 拦截持续生效；DHCP 恢复后发起一次登录 |
+| CSTART-02 | App 启动 → 后台服务应答 | 等待超过旧版上限；应答后确认拦截并发起一次登录 |
+| CSTART-03 | App 启动 → 后台服务应答 → DHCP | 后台服务先装拦截；DHCP 恢复前登录次数为零 |
+| CSTART-04 | App 启动 → DHCP 恢复再掉线 → 后台服务应答 → DHCP 稳定 | 短暂就绪时无登录；稳定后发起一次 |
+
+每条用独立签名来宾，启动真正的菜单栏 App 和后台服务，以合成 Cisco CLI 计数。用例末尾核对手动断开、拦截清除和直连 HTTPS。整批校验宿主机网络恢复回执并回收来宾。真实操作系统登录项、Cisco 网关和手机确认按 [H9](../../docs/mac-proof-checklist.md) 做真机验收。
+
 ### 本机巡检
 
 ```bash
