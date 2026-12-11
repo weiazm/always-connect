@@ -253,7 +253,16 @@ def case_rcv_01(scratch)
     lifecycle_with_egress(scratch, target: PROBE_HOST, countries: ['AQ']) do |before, control|
       lifecycle_mark(id, 'ready', before)
       recovered = lifecycle_recover(id)
-      _, _, stale = proxy_curl(scratch, '--ipv4', '--resolve', "#{PROXY_HOST}:443:#{control}")
+      requests = File.join(scratch, 'proxy-requests.jsonl')
+      before_requests = File.file?(requests) ? File.foreach(requests).count : 0
+      body, stderr, stale = proxy_curl(scratch, '--show-error', '--ipv4', '--resolve', "#{PROXY_HOST}:443:#{control}")
+      after_requests = File.file?(requests) ? File.foreach(requests).count : 0
+      lifecycle_mark(id, 'route-observation.json',
+                     { curl_exit: stale.exitstatus, curl_signal: stale.termsig, curl_error: safe_error(stderr),
+                       origin_answered: body.strip == PROXY_ORIGIN,
+                       new_proxy_requests: after_requests - before_requests,
+                       via_proxy_tun: !vm_proxy_route_tun(control).nil?,
+                       proxy_tun_present: vm_proxy_tun_present? })
       check(LIFECYCLE_CURL_NETWORK_FAILURES.include?(stale.exitstatus), 'The old synthetic route did not lose its proxy transport')
       { before: before, recovered: recovered, old_proxy_https_exit: stale.exitstatus }
     end

@@ -427,11 +427,14 @@ def case_drop_12(guest, output):
 
 def _open_panel(guest):
     host = _host()
+    x, y = 0.767, 0.018  # Baseline menu bar position.
     try:
         menu = guest.graphical_call(f"{guest.inputs}/system-check", "menu-button").stdout.split()
-        x, y = map(float, menu)
+        menu_x, menu_y = map(float, menu)
+        if 0.45 <= menu_x <= 0.95 and 0 <= menu_y < 0.04:
+            x, y = menu_x, menu_y
     except (subprocess.CalledProcessError, ValueError):
-        x, y = 0.767, 0.018  # Same baseline menu bar position as host.ui_test.
+        pass
 
     def read(*, click=False):
         connection, secret = guest.console()
@@ -444,10 +447,10 @@ def _open_panel(guest):
             return screen.text(str(host.OCR))
 
     def visible(rows):
-        text = "".join(row["text"].replace(" ", "") for row in rows)
-        # The inactive-connection caption disappears during a protection
-        # hold. The toolbar is present in both states.
-        return "诊断包" in text and "恢复网络" in text
+        text = "".join(re.sub(r"\s+", "", row["text"]) for row in rows)
+        toolbar = "诊断包" in text and "恢复网络" in text
+        panel_rows = all(term in text for term in ("分流代理", "出口保护", "断线保护"))
+        return toolbar or (panel_rows and any(term in text for term in ("诊断包", "恢复网络", "网络已拦截", "退出")))
 
     if not visible(read()):
         read(click=True)
