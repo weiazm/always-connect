@@ -41,6 +41,10 @@ cleanup() {
     trap - EXIT
     if [ "$paused" = 1 ]; then /bin/launchctl kill SIGCONT "$helper" || status=1; fi
     if [ "$link_cut" = 1 ]; then /usr/sbin/ipconfig set "$iface" DHCP || status=1; fi
+    if [ "$status" -ne 0 ]; then
+        as_user "$cli" --json status || true
+        /usr/bin/grep -F 'protected login' '/Library/Logs/AlwaysConnect/helper.log' | /usr/bin/tail -12 || true
+    fi
     as_user "$cli" disconnect >/dev/null || status=1
     printf '%s\n' "$status" > "$finish"
     exit "$status"
@@ -200,7 +204,7 @@ esac
     return interface[1], attempts
 
 
-def _run(guest, mode):
+def _run(guest, mode, output):
     host = lifecycle._host()
     interface, attempts = _prepare(guest)
     private = guest.root("/usr/bin/mktemp", "-d", "/var/root/alwaysconnect-cisco.XXXXXXXX").stdout.strip()
@@ -223,7 +227,9 @@ def _run(guest, mode):
         return None
 
     (status,) = host.await_condition(195, "Guest startup job did not finish", result)
-    markers = guest.root("/bin/cat", log).stdout.splitlines()
+    worker_log = guest.root("/bin/cat", log).stdout
+    (output / "startup-worker.log").write_text(worker_log)
+    markers = worker_log.splitlines()
     expected = {"one_protected_login"}
     if mode != "network":
         expected.add("waited_for_service")
@@ -239,17 +245,17 @@ def _run(guest, mode):
     return {"observed": sorted(expected), "post_disconnect_https": True}
 
 
-def case_cstart_01(guest, _output):
-    return _run(guest, "network")
+def case_cstart_01(guest, output):
+    return _run(guest, "network", output)
 
 
-def case_cstart_02(guest, _output):
-    return _run(guest, "service")
+def case_cstart_02(guest, output):
+    return _run(guest, "service", output)
 
 
-def case_cstart_03(guest, _output):
-    return _run(guest, "both")
+def case_cstart_03(guest, output):
+    return _run(guest, "both", output)
 
 
-def case_cstart_04(guest, _output):
-    return _run(guest, "flap")
+def case_cstart_04(guest, output):
+    return _run(guest, "flap", output)
