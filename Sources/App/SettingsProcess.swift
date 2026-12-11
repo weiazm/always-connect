@@ -172,6 +172,9 @@ final class SettingsLink {
         case "diagnosticsSplitStatus":
             client.fetchSplitStatusForDiagnostics { [weak self] json in self?.reply(id, json) }
             return
+        case "dnsCandidate":
+            client.sampleDNSCandidate(argument) { [weak self] json in self?.reply(id, json) }
+            return
         case "observabilitySummary":
             client.fetchObservability("summary") { [weak self] text in
                 var result = text.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any] ?? [:]

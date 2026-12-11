@@ -30,13 +30,14 @@ login-gateway egress-peer-probe egress-proxy-bridge connectivity-sample private-
 cisco-traffic helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport update-check install-script
-install-policy dns-forwarder rust-notices app-notices"
+install-policy dns-forwarder dns-picker rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
 session helper-uid relay approval-wait control"
 
+check_dns-picker() { "$REPO/scripts/dns-picker-test.sh" && pass dns-picker || fail dns-picker; }
 check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
 check_arch-guard() {

@@ -153,7 +153,7 @@ fn host_valid(host: &str) -> bool {
 }
 
 impl Endpoint {
-    fn parse(value: &str, doh: bool) -> Option<Self> {
+    pub(crate) fn parse(value: &str, doh: bool) -> Option<Self> {
         if !doh {
             return value.parse().ok().filter(|ip| usable_address(*ip)).map(Self::Plain);
         }

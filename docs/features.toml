@@ -137,8 +137,8 @@ mac_proof = "L78"
 [[feature]]
 id = "route-dns"
 title = "按线路配置 DNS"
-design = ["83", "86", "87", "94.7", "94.11", "95.9"]
-settings = "分流代理与出口保护规则编辑框"
+design = ["83", "86", "87", "94.7", "94.11", "95.9", "107"]
+settings = "分流代理与出口保护规则编辑框中的 DNS 主备同表选择与当前线路测速"
 panel = "分流代理及出口保护的线路故障提示（L46）"
 panel_status = ["dnsNotice"]
 checkup = "dns.custom"
@@ -146,14 +146,14 @@ diagnostics_bundle = "dns"
 share = "proxy.dns / egress.rule.dns，导入预览显示各规则的 DNS"
 uninstall = "随所属规则和 DNS 转发状态清理"
 cli = "none: 使用 config.set 的 proxy.dns 和 egress.rule"
-tests = ["core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "core/src/config_share.rs", "scripts/config-share-test.sh", "scripts/vm-tests/cases_dns.rb"]
+tests = ["scripts/dns-picker-test.sh", "core/src/dns_forwarder/candidate.rs", "core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "core/src/config_share.rs", "scripts/config-share-test.sh", "scripts/vm-tests/cases_dns.rb"]
 mac_proof = "L43"
 
 [[feature]]
 id = "tunnel-dns"
 title = "自建连接 DNS 与内网域名规则"
-design = ["83", "86", "87", "91"]
-settings = "连接页自建连接的 DNS 与走公司 DNS 的网站规则框"
+design = ["83", "86", "87", "91", "107"]
+settings = "连接页自建连接 DNS 主备选择与测速、走公司 DNS 的网站规则框"
 panel = "自建连接的自定义 DNS 故障提示（L46）"
 panel_status = ["dnsNotice"]
 checkup = ["dns.custom", "dns.company"]
@@ -161,7 +161,7 @@ diagnostics_bundle = "dns"
 share = "tunnel_dns.dns / tunnel_dns.rules，导入预览、合并与撤销"
 uninstall = "随 App 偏好及隧道 DNS 状态清理"
 cli = "none: 使用 config.get/set 的 tunnel_dns 段，config import --replace-dns 可显式覆盖已有 DNS"
-tests = ["core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
+tests = ["scripts/dns-picker-test.sh", "core/src/dns_forwarder/candidate.rs", "core/src/rule_dns.rs", "core/src/dns_forwarder.rs", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh"]
 mac_proof = "L45"
 
 [[feature]]

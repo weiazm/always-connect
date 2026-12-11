@@ -246,33 +246,39 @@ fn every_settings_change_keeps_the_doh_pool_on_the_current_epoch() {
 
 #[test]
 fn checkup_queries_the_configured_proxy_without_allocating_a_site_address() {
-    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = proxy.local_addr().unwrap().port();
-    proxy.set_nonblocking(true).unwrap();
-    let worker = std::thread::spawn(move || {
-        let limit = Instant::now() + Duration::from_secs(2);
-        let mut stream = loop {
-            match proxy.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < limit =>
-                    std::thread::sleep(Duration::from_millis(1)),
-                Err(error) => panic!("missing proxy handshake: {error}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut hello = [0; 3];
-        stream.read_exact(&mut hello).unwrap();
-        assert_eq!(hello, [5, 1, 0]);
-        stream.write_all(&[5, 0]).unwrap();
-        let mut connect = [0; 10];
-        stream.read_exact(&mut connect).unwrap();
-        assert_eq!(connect, [5, 1, 0, 1, 203, 0, 113, 53, 0, 53]);
-        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
-        let query = read_framed(&mut stream).unwrap();
-        assert_eq!(question(&query).unwrap().name, "example.com");
-        write_framed(&mut stream, &answer(&query, [192, 0, 2, 62], false)).unwrap();
-    });
+    // Both the configured health check and an unsaved candidate must pass
+    // their query through this proxy. No application address is allocated.
+    fn serve(expected_tail: u8) -> (u16, std::thread::JoinHandle<()>) {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        proxy.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            let limit = Instant::now() + Duration::from_secs(2);
+            let mut stream = loop {
+                match proxy.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < limit =>
+                        std::thread::sleep(Duration::from_millis(1)),
+                    Err(error) => panic!("missing proxy handshake: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            let mut connect = [0; 10];
+            stream.read_exact(&mut connect).unwrap();
+            assert_eq!(connect, [5, 1, 0, 1, 203, 0, 113, expected_tail, 0, 53]);
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let query = read_framed(&mut stream).unwrap();
+            assert_eq!(question(&query).unwrap().name, "example.com");
+            write_framed(&mut stream, &answer(&query, [192, 0, 2, 62], false)).unwrap();
+        });
+        (port, worker)
+    }
+    let (port, worker) = serve(53);
     let rules = [
         format!("proxy:0 socks5 127.0.0.1 {port}"),
         r#"proxydns:0 {"primary":"203.0.113.53"}"#.into(),
@@ -287,6 +293,30 @@ fn checkup_queries_the_configured_proxy_without_allocating_a_site_address() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, "dns.custom");
     assert!(rows[0].passed);
+    assert!(!proxy.knows("example.com"));
+    let key = "12345678-1234-4234-8234-123456789abc";
+    let (port, worker) = serve(54);
+    // No DNS policy has been saved for this proxy yet.
+    proxy.set_table(crate::split_proxy::Table::parse(&[
+        format!("proxy:0 socks5 127.0.0.1 {port}"),
+        format!("proxyhealth:0 {key}"), "via:0:full:site.example".into()
+    ]));
+    let prepare = |identity: &str| {
+        let request = serde_json::from_value(serde_json::json!({
+            "address":"203.0.113.54", "doh":false, "proxy":identity
+        })).unwrap();
+        candidate::CandidateJob::prepare(forwarder.inner().clone(), false, request)
+    };
+    assert!(prepare("00000000-0000-4000-8000-000000000000").is_none());
+    let stale = prepare(key).unwrap();
+    forwarder.set_rules(&[]);
+    let stale: serde_json::Value = serde_json::from_str(&stale.run()).unwrap();
+    assert_eq!(stale["status"], "waiting");
+    let measured: serde_json::Value = serde_json::from_str(&prepare(key).unwrap().run()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(measured["status"], "ok");
+    assert_eq!(measured["epoch"], forwarder.epoch());
+    assert!(measured["millis"].is_u64());
     assert!(!proxy.knows("example.com"));
 }
 

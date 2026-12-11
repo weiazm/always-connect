@@ -510,6 +510,16 @@ impl Guard {
         error
     }
 
+    /// Whether the currently loaded tunnel DNS allowlist excludes a picker candidate.
+    pub(crate) fn excludes_tunnel_dns(&self, interface: &str, ip: std::net::Ipv4Addr) -> bool {
+        let state = self.state.lock().unwrap();
+        state.record.as_ref().is_some_and(|record| {
+            let inputs = &record.inputs;
+            inputs.tunnel_if == interface && (inputs.strict_dns || inputs.direct_table)
+                && !inputs.tunnel_dns_servers.iter().any(|server| server.parse::<std::net::Ipv4Addr>() == Ok(ip))
+        })
+    }
+
     pub(crate) fn held_record(&self) -> Option<Record> {
         self.state.lock().unwrap().record.clone()
     }

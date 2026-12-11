@@ -191,9 +191,9 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
 /// All mutable state lives on `queue`; XPC replies and engine
 /// callbacks arrive on arbitrary threads and hop onto it.
 final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
-    private let queue = DispatchQueue(label: "com.alwaysconnect.helper.session")
+    let queue = DispatchQueue(label: "com.alwaysconnect.helper.session")
     private var clients: [ObjectIdentifier: NSXPCConnection] = [:]
-    private var engine: CLIOrchestrator?
+    var engine: CLIOrchestrator?
     /// The parameters of the engine currently running (nil once it
     /// reaches a terminal state). A repeated connect with the same
     /// parameters — the App relaunching and auto-connecting — joins
@@ -236,7 +236,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     private var proxyOnlyWanted = false
     private var proxyOnlyState: ProxyOnlyState = .inactive
-    private var proxyOnly: ProxyOnlySession? {
+    var proxyOnly: ProxyOnlySession? {
         if case .running(let session) = proxyOnlyState { return session }
         return nil
     }

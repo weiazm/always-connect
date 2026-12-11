@@ -321,6 +321,10 @@ impl ProxyOnly {
 
     /// The proxied sites' table (the root check on CI marks its stand-in
     /// proxies, which live in the checking process, as apps).
+    pub(crate) fn candidate_dns_source(&self) -> std::sync::Arc<crate::dns_forwarder::Inner> {
+        self.forwarder.inner().clone()
+    }
+
     pub fn routing(&self) -> Option<std::sync::Arc<crate::split_proxy::Routing>> {
         self.session.as_ref().map(|s| s.routing.clone())
     }

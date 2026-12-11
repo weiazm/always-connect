@@ -505,6 +505,8 @@ jobs:
         # before the answer, IPv4 only; other names to the tunnel's DNS
         # with server switching and TCP fallback. Real DNS is Mac proof.
         run: scripts/dns-forwarder-test.sh
+      - name: DNS picker roles and measurements
+        run: scripts/dns-picker-test.sh
 
   # Script harnesses that build what they need themselves (cargo +
   # swiftc); split from `macos` so the slow ones run in parallel.

@@ -261,6 +261,8 @@ final class CLIOrchestrator {
     var gatewayAddresses: [String] { info?.gatewayIps ?? [] }
     var physicalInterface: String { info?.physicalIf ?? "en0" }
     var tunnelDnsServers: [String] { info?.tunnelDns ?? [] }
+    func dnsCandidateJob(_ request: String) -> OpaquePointer? { ac_dns_candidate_job(handle, nil, request) }
+
     func runNetworkCheck() -> String { NetworkGuard.take(ac_oc_network_check(handle)) ?? "[]" }
     var redactedLogTail: [String] { info?.tail ?? [] }
 

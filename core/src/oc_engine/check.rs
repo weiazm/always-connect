@@ -36,6 +36,12 @@ impl CheckSessionKey {
     }
 }
 impl Engine {
+    pub(crate) fn candidate_dns_source(&self) -> Option<Arc<dns_forwarder::Inner>> {
+        let core = self.shared.core.lock().unwrap();
+        if core.tunnel_retrying || core.recovery_suspended() || core.tunnel_if.is_none() { return None; }
+        core.forwarder.as_ref().map(|f| f.inner().clone())
+    }
+
     /// Site names from failed lookups belong only in the local status UI.
     pub fn split_status_json(&self) -> String {
         let info = self.info();

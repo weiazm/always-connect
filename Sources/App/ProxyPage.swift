@@ -372,7 +372,8 @@ struct ProxyEditor: View {
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        RouteDNSFields(draft: $dns, automatic: "代理端解析", allowsTunnelFallback: true)
+                        RouteDNSFields(draft: $dns, automatic: "代理端解析", allowsTunnelFallback: true,
+                                       probeRoute: matchesSaved ? original.healthKey.uuidString : "unsaved")
                         if let dnsNotice { Text(dnsNotice).font(.caption).foregroundStyle(.orange) }
                     }
 
