@@ -111,8 +111,15 @@ public def case_dns_23(scratch)
   end
   own_tun_gateway(directory) do |endpoint, _options, _probes|
     own_tun_configure(scratch, endpoint)
+    # The isolated CSTP fixture serves only its test origins. Its physical DNS
+    # already supplies the real HTTPS connectivity probe for the guest. Keep
+    # that single check reachable for the full observation window.
+    cli_case_set('split.direct.rules', ['full:www.apple.com'])
+    cli('split', 'direct', 'on')
     fallback = { target: 'routeDefault' }
     cli_case_set('tunnel_dns', { dns: VM_DNS_HTTPS.merge(fallback: fallback), rules: [] })
+    lifecycle_mark(id, 'picker-configured')
+    lifecycle_wait(id, 'picker-open', 70)
     cli('connect')
     own_tun_connected(directory)
     lifecycle_mark(id, 'tunnel-ready')
