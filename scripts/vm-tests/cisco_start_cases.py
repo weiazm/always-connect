@@ -6,6 +6,7 @@ import plistlib
 import re
 import shlex
 import subprocess
+import time
 from contextlib import suppress
 
 import lifecycle_cases as lifecycle
@@ -170,8 +171,10 @@ def _prepare(guest):
     ):
         guest.call(guest.cli, "config", "set", key, value, timeout=12)
     guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app", "username", "-string", ACCOUNT)
-    guest.graphical_call("/usr/bin/security", "add-generic-password", "-U", "-s", "com.alwaysconnect.app",
-                         "-a", f"{ACCOUNT}@account", "-w", "synthetic-vm-password", "-T", lifecycle.APP_EXEC)
+    credential = f"{ACCOUNT}@account"
+    guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
+                         "-a", "vault", "-G", json.dumps([credential]),
+                         "-w", json.dumps({credential: "synthetic-vm-password"}), "-T", lifecycle.APP_EXEC)
     guest.call(guest.cli, "config", "set", "general.auto_connect_on_launch", "on", timeout=12)
 
     # Fresh clone and a synthetic peer. Seed the cache to exercise the
@@ -220,7 +223,15 @@ def _run(guest, mode, output):
     _write_root(guest, plist, plistlib.dumps(job))
     guest.root("/bin/launchctl", "bootstrap", "system", plist)
 
+    approved = False
+    next_approval = 0.0
+
     def result():
+        nonlocal approved, next_approval
+        if not approved and time.monotonic() >= next_approval:
+            with suppress(OSError, RuntimeError, ValueError):
+                approved = guest.approve_fixture_vault()
+            next_approval = time.monotonic() + 2
         with suppress(*lifecycle.SSH_ERRORS):
             code = guest.root("/bin/cat", finish, timeout=8).stdout.strip()
             return (int(code),) if code else None
