@@ -176,9 +176,16 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(checksum(reply[:20]), 0)
 
     def test_tunnel_https_uses_the_requested_doh_peer(self):
+        self.check_doh_failover("vm-proxy.example")
+
+    def test_picker_query_is_answered_inside_the_fixture_tunnel(self):
+        (self.control / "picker-dns").touch()
+        self.check_doh_failover("example.com")
+
+    def check_doh_failover(self, name):
         (self.control / "serve-doh").touch()
         (self.control / "primary-doh-down").touch()
-        _, query = self.dns_request("vm-proxy.example")
+        _, query = self.dns_request(name)
         with self.connect_tls() as peer:
             self.assertEqual(self.tunnel(peer, self.login(peer))[0], 200)
             for port, target, expected in ((31338, "198.18.200.4", 503), (31339, "198.18.200.5", 200)):
@@ -247,7 +254,8 @@ class GatewayTest(unittest.TestCase):
                         break
                 else:
                     self.fail("HTTPS peer did not close a connection that requested EOF")
-        self.assertEqual([item["peer"] for item in self.events("doh")], ["primary", "backup"])
+        self.assertEqual([(item["peer"], item["name"]) for item in self.events("doh")],
+                         [("primary", name), ("backup", name)])
 
     def test_authentication_upgrade_and_client_certificate(self):
         for identity in (None, "server"):

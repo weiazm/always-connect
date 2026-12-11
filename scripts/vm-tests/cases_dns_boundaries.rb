@@ -97,3 +97,49 @@ rescue StandardError => error
   status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
   raise VMFaults::Error.new(status, safe_error(error.message), observed)
 end
+
+# The host operates Settings through the clone console; this side checks the
+# actual tunnel requests, persistence and the quiet interval after leaving.
+public def case_dns_23(scratch)
+  id = 'DNS-23'
+  lifecycle_require_host(id)
+  directory = own_tun_dir(id)
+  %w[serve-doh picker-dns primary-doh-down].each { |flag| FileUtils.touch(File.join(directory, flag)) }
+  counts = lambda do
+    own_tun_events(directory, 'doh').select { |row| row['name'] == 'example.com' }
+                                    .group_by { |row| row.fetch('peer') }.transform_values(&:size)
+  end
+  own_tun_gateway(directory) do |endpoint, _options, _probes|
+    own_tun_configure(scratch, endpoint)
+    fallback = { target: 'routeDefault' }
+    cli_case_set('tunnel_dns', { dns: VM_DNS_HTTPS.merge(fallback: fallback), rules: [] })
+    cli('connect')
+    own_tun_connected(directory)
+    lifecycle_mark(id, 'tunnel-ready')
+    lifecycle_wait(id, 'picker-hidden', 130)
+    # Drain the last in-flight two-second lookup. Keep the same tunnel up for
+    # longer than the ten-second polling period plus its one-second tolerance.
+    sleep 3
+    before = counts.call
+    check(%w[primary backup].all? { |peer| before.fetch(peer, 0) >= 2 },
+          'Both fixture endpoints must receive repeated picker queries on the active tunnel')
+    sleep 14
+    check(counts.call == before && own_tun_state == %w[own connected],
+          'Picker traffic continued while Settings showed another tab, or the tunnel went away')
+    lifecycle_mark(id, 'quiet-confirmed')
+    wait_until(45, 'Candidate probes did not resume on reopening the picker') do
+      now = counts.call
+      %w[primary backup].all? { |peer| now.fetch(peer, 0) > before.fetch(peer) }
+    end
+    lifecycle_mark(id, 'resumed')
+    lifecycle_wait(id, 'pair-applied', 90)
+    expected = ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query', true, { 'target' => 'routeDefault' }]
+    wait_until(12, 'The saved DNS pair or fallback differed from the UI selections') do
+      cli_case_result('config', 'get', 'tunnel_dns.dns').fetch('value').values_at('primary', 'backup', 'doh', 'fallback') == expected
+    end
+    { repeated_tunnel_probes: before, hidden_seconds: 14, resumed: true, mixed_pair_saved: true, fallback_preserved: true }
+  ensure
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '20')
+  end
+end

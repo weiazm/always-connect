@@ -26,6 +26,7 @@ class ScopeTests(unittest.TestCase):
             "core/src/dns_forwarder/cache.rs": {"dns", "proxy"},
             "core/src/rule_dns.rs": {"dns", "proxy"},
             "Sources/App/RouteDNSFields.swift": {"dns", "proxy"},
+            "Sources/App/DNSCandidateTable.swift": {"dns", "proxy"},
             "core/src/egress_gate/state.rs": {"egress"},
             "Sources/App/EgressViews.swift": {"egress"},
             "Sources/Helper/EgressProbe.swift": {"egress"},

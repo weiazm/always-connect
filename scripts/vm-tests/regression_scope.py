@@ -10,7 +10,9 @@ import subprocess
 GROUPS_BY_PREFIX = (
     (("core/src/split_proxy", "core/src/tun", "Sources/App/Proxy"),
      ("utun", "hysteria", "proxy", "reroute")),
-    (("core/src/dns_forwarder", "core/src/rule_dns", "Sources/App/RouteDNS"),
+    (("core/src/dns_forwarder", "core/src/rule_dns", "Sources/App/RouteDNS",
+      "Sources/App/DNSCandidateTable", "Sources/App/DNSPickerHistory", "core/src/ffi/dns_picker",
+      "Sources/Helper/HelperSession+DNSCandidate"),
      ("dns", "proxy")),
     (("core/src/egress_", "Sources/App/Egress", "Sources/Helper/Egress"),
      ("egress",)),
