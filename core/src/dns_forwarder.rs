@@ -28,6 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget, QueryError, RouteHealth};
 
+pub(crate) mod candidate;
 mod packet;
 mod rules;
 mod upstream;
@@ -912,19 +913,7 @@ impl Forwarder {
                 dns_job(format!("分流代理 {}", index + 1), policy, epoch, move |endpoint, query, deadline| {
                     if !inner.current(epoch, None) { return None; }
                     proxy.query_dns_resolving(index, &live_policy, endpoint, query, deadline, |host| {
-                        let bootstrap = address_query(host)?;
-                        let local = rules.is_direct_server(host)
-                            || (rules.direct_name(host).is_some() && !rules.protects_name(host) && !rules.has_ip_exceptions());
-                        let (servers, binding) = if local {
-                            (&upstreams.local, physical.as_ref()?)
-                        } else {
-                            (&upstreams.tunnel, tunnel.as_ref()?)
-                        };
-                        let answer = check_bound_dns(&bootstrap, servers, binding, port, deadline)?;
-                        let table = proxy.table();
-                        answer_addresses(&answer, &bootstrap)?.into_iter()
-                            .find(|ip| crate::direct_routes::ordinary_unicast(*ip) && !crate::split_proxy::is_fake(*ip)
-                                && table.route_ip(*ip).is_none()).map(|ip| ip.to_string())
+                        candidate::resolve_probe_host(host, &upstreams, &rules, &physical, &tunnel, port, deadline, &proxy)
                     }).ok()
                 })
             }));

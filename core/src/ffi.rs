@@ -9,6 +9,7 @@ mod app_policy;
 mod cisco;
 mod diagnostics;
 mod dns;
+mod dns_picker;
 mod engine;
 mod network;
 mod oc;
@@ -16,7 +17,7 @@ mod proxy;
 mod relay;
 
 pub use self::{
-    app_policy::*, cisco::*, diagnostics::*, dns::*, engine::*, network::*, oc::*, proxy::*,
+    app_policy::*, cisco::*, diagnostics::*, dns::*, dns_picker::*, engine::*, network::*, oc::*, proxy::*,
     relay::*,
 };
 

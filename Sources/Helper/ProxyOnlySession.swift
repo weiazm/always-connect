@@ -46,6 +46,10 @@ final class ProxyOnlySession {
     func networkChanged() { if let handle { ac_proxy_only_update_network(handle, Self.network()) } }
     var statusJSON: String { handle.flatMap { NetworkGuard.take(ac_proxy_only_status($0)) } ?? "{}" }
     func egressStatus() -> String { handle.flatMap { NetworkGuard.take(ac_proxy_only_egress_status($0)) } ?? "{}" }
+    func dnsCandidateJob(_ request: String) -> OpaquePointer? {
+        handle.flatMap { ac_dns_candidate_job(nil, $0, request) }
+    }
+
     func networkCheckJob() -> OpaquePointer? {
         handle.flatMap { ac_proxy_only_network_check_job($0) }
     }

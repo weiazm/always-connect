@@ -150,6 +150,7 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// Additive structured split status, including visible capacity warnings.
     /// The client asks only an exactly matching service, with a 3-second limit.
     func getSplitStatus(withReply reply: @escaping (String) -> Void)
+    func sampleDNSCandidate(_ request: String, withReply reply: @escaping (String) -> Void)
     func readObservability(_ action: String, args: String, withReply reply: @escaping (String) -> Void)
     func noteObservability(_ event: UInt32, detail: UInt32, attempt: UInt32, gateway: String,
                            withReply reply: @escaping () -> Void)

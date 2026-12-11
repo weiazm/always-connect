@@ -5579,6 +5579,25 @@ expect = ["先显示通过，再显示备用应答的留意，最后报告失败
 refs = ["DESIGN §95.9"]
 
 [[case]]
+id = "DNS-23"
+feature = "route-dns"
+type = "regression"
+priority = "P1"
+method = "vm"
+group = "dns"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["console", "own_cstp", "tls_cert", "guarded_run"]
+entry = "py:dns_picker_cases:case_dns_23"
+timeout_sec = 360
+harness = "batch"
+title = "同表选择主备，显示实测结果并在离开后停止查询"
+actions = ["config.set", "config.get"]
+steps = ["在签名来宾连接受控隧道，打开连接页；观察两个上游的成功数和延迟，离开再重开；用表格选定跨服务商主备并应用。"]
+expect = ["网关看到两个候选的查询；失败行和成功行与夹具吻合。离开超过一轮后网关无新增查询，重开后两端恢复。读回首选、备用和原回落设置。"]
+refs = ["DESIGN §一百零七", "L79"]
+
+[[case]]
 id = "CFG-12"
 feature = "config-share"
 type = "complex"

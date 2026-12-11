@@ -793,10 +793,26 @@ impl Routing {
     pub(crate) fn query_dns_resolving(&self, index: usize, policy: &Arc<crate::rule_dns::Policy>,
         endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant,
         resolve: impl FnOnce(&str) -> Option<String>) -> Result<Vec<u8>, crate::rule_dns::QueryError> {
-        use crate::rule_dns::{https_query, tcp_query, Endpoint, QueryError};
+        use crate::rule_dns::QueryError;
         let table = self.table();
         if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return Err(QueryError::ServerFailure); }
-        let mut server = self.resolve_server(index).map_err(|_| QueryError::ServerFailure)?;
+        let server = self.resolve_server(index).map_err(|_| QueryError::ServerFailure)?;
+        Self::query_dns_server(server, endpoint, query, deadline, resolve)
+    }
+
+    /// A settings probe follows the saved proxy identity, including when indices change.
+    pub(crate) fn dns_candidate_server(&self, key: &str) -> Option<Server> {
+        let key = parse_health_key(key)?;
+        let table = self.table();
+        let index = table.health_keys.iter().find_map(|(index, value)| (*value == key).then_some(*index))?;
+        let server = self.resolve_server(index).ok()?;
+        Arc::ptr_eq(&table, &self.table()).then_some(server)
+    }
+
+    pub(crate) fn query_dns_server(mut server: Server, endpoint: &crate::rule_dns::Endpoint,
+        query: &[u8], deadline: Instant, resolve: impl FnOnce(&str) -> Option<String>)
+        -> Result<Vec<u8>, crate::rule_dns::QueryError> {
+        use crate::rule_dns::{https_query, tcp_query, Endpoint, QueryError};
         if server.host.parse::<std::net::IpAddr>().is_err() {
             // The proxy's own address uses the existing unproxied lookup.
             // Resolving it via the OS can re-enter this very DNS rule.

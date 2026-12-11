@@ -283,7 +283,8 @@ class Gateway(http.server.ThreadingHTTPServer):
                 text = parse_qs(url.query)["dns"][0]
                 body = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
             peer = "primary" if address == PRIMARY_IP else "backup"
-            answer = dns_answer(body, lambda name: self.record("doh", peer=peer, name=name), extra=NAMES)
+            records = {**NAMES, "example.com": HOST_IP} if self.flag("picker-dns") else NAMES
+            answer = dns_answer(body, lambda name: self.record("doh", peer=peer, name=name), extra=records)
             if answer and not (address == PRIMARY_IP and self.flag("primary-doh-down")):
                 return "200 OK", "application/dns-message", answer
             return "503 Service Unavailable", "text/plain", b"fixture endpoint unavailable\n"

@@ -100,7 +100,7 @@ struct EgressRuleDetail: View {
                 Section {
                     RouteDNSFields(draft: $dns, automatic: "隧道 DNS")
                 } footer: {
-                    if dns.provider != .automatic {
+                    if !dns.automatic {
                         Text("通过自建连接查询。网站走代理时使用对应代理的 DNS。").font(.caption)
                     }
                 }

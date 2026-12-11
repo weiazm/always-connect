@@ -40,6 +40,7 @@ import protection_cases
 import cli_extra_cases
 import service_cases
 import release_recovery_cases
+import dns_picker_cases
 import sharing_cases
 import security_cases
 import proxy_input_cases
@@ -65,14 +66,14 @@ GUEST_PROBE_HOST = "example.org"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
-CSTP_KEY_CASES = OWN_TUN_CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21"}
+CSTP_KEY_CASES = OWN_TUN_CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
 CSTP_FIXTURE_PASSWORD = "synthetic-cstp-fixture"
 CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "UNI-03", "DIAG-11", "PRX-19",
-                  "SEC-06", "CFG-12", "DNS-21"}
+                  "SEC-06", "CFG-12", "DNS-21", "DNS-23"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
@@ -2235,11 +2236,13 @@ def run_case(guest, output, case_id, dns_control=None):
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
                       (protection_cases, lifecycle_cases, cisco_start_cases, cli_extra_cases, service_cases,
-                       release_recovery_cases, sharing_cases, security_cases, proxy_input_cases,
+                       release_recovery_cases, sharing_cases, dns_picker_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
+        if case_id == "DNS-23":
+            attachments = ("dns-picker.png", "dns-picker-failure.png")
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
         quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases))
@@ -2437,7 +2440,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             elif selected == ["PRX-19"]:
                 cleanup.enter_context(test_dns(guest))
                 trust_fixture_certificate(guest)
-            elif selected in (["SEC-06"], ["CFG-12"], ["DNS-21"]):
+            elif selected in (["SEC-06"], ["CFG-12"], ["DNS-21"], ["DNS-23"]):
                 # The isolated CSTP cases install their own controlled DNS.
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
             elif group in ("smoke", "cli-run", "proxy", "egress", "reroute", "dns", "hysteria", "residue", "sharing-diag"):

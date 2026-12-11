@@ -23,6 +23,7 @@ struct SettingsView: View {
             Divider()
             SettingsPageContainer(selection: current, pages: SettingsPages.all.map { page in
                 AnyView(content(for: page.tag)
+                    .environment(\.dnsPickerVisible, SettingsPages.resolve(tab) == page.tag && splitPreview == nil && connectionPreview == nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .toggleStyle(.always)
                     // The tab row above already keeps the title bar clear.

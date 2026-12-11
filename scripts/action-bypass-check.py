@@ -23,7 +23,7 @@ HELPER_READS = set("""
     certificateDER ciscoTimelineForDiagnostics evaluateRule fetchConnections fetchEgressJSON
     fetchNetworkHeld fetchObservability fetchSessionInfo fetchSplitStatusForDiagnostics fetchStats fetchTrustedLoginGateway
     probeHysteriaProxy refreshEgress refreshSplitActivity refreshStatus remoteSnapshot runLeakCheck
-    storedPassword waitUntilServiceAnswers
+    sampleDNSCandidate storedPassword waitUntilServiceAnswers
 """.split())
 STORE_READS = set("""
     loadAppSettings loadDropHistory loadProfile loadRules loadServers loadUsername

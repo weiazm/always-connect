@@ -75,6 +75,12 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
 /// The proxy-only session behind an opaque handle.
 pub struct ProxyOnlyHandle(std::sync::Mutex<crate::proxy_only::ProxyOnly>);
 
+impl ProxyOnlyHandle {
+    pub(super) fn candidate_dns_source(&self) -> std::sync::Arc<crate::dns_forwarder::Inner> {
+        self.0.lock().unwrap().candidate_dns_source()
+    }
+}
+
 pub struct ProxyConnectionsJob {
     routing: std::sync::Arc<crate::split_proxy::Routing>,
     gateways: Vec<String>,
