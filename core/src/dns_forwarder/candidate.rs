@@ -63,6 +63,7 @@ impl CandidateJob {
         serde_json::to_string(&(self.0)()).unwrap_or_default()
     }
 
+    #[cold]
     pub(crate) fn prepare(inner: Arc<Inner>, own: bool, request: Request) -> Option<Self> {
         let endpoint = Endpoint::parse(&request.address, request.doh)?;
         let settings = inner.settings.read().unwrap();

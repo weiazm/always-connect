@@ -75,6 +75,12 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
 /// The proxy-only session behind an opaque handle.
 pub struct ProxyOnlyHandle(std::sync::Mutex<crate::proxy_only::ProxyOnly>);
 
+impl ProxyOnlyHandle {
+    pub(super) fn candidate_dns_source(&self) -> std::sync::Arc<crate::dns_forwarder::Inner> {
+        self.0.lock().unwrap().candidate_dns_source()
+    }
+}
+
 pub struct ProxyConnectionsJob {
     routing: std::sync::Arc<crate::split_proxy::Routing>,
     gateways: Vec<String>,
@@ -378,27 +384,4 @@ pub extern "C" fn ac_proxy_only_should_run(wanted: u32, engine_active: u32, cisc
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_remove_leftover() {
     crate::proxy_only::remove_leftover();
-}
-
-/// Capture a picker probe on the session queue. Running it consumes the job.
-#[no_mangle]
-pub extern "C" fn ac_dns_candidate_job(engine: *const crate::oc_engine::Engine,
-    standalone: *const ProxyOnlyHandle, request: *const c_char) -> *mut crate::dns_forwarder::candidate::CandidateJob {
-    use crate::dns_forwarder::candidate::CandidateJob;
-    let job = (|| {
-        let request = serde_json::from_str(&c_str(request).filter(|s| s.len() <= 2048)?).ok()?;
-        let source = if let Some(engine) = unsafe { engine.as_ref() } {
-            engine.candidate_dns_source()?
-        } else {
-            unsafe { standalone.as_ref() }?.0.lock().unwrap().candidate_dns_source()
-        };
-        CandidateJob::prepare(source, !engine.is_null(), request)
-    })();
-    job.map_or(std::ptr::null_mut(), |job| Box::into_raw(Box::new(job)))
-}
-
-#[no_mangle]
-pub extern "C" fn ac_dns_candidate_run(job: *mut crate::dns_forwarder::candidate::CandidateJob) -> *mut c_char {
-    if job.is_null() { return std::ptr::null_mut(); }
-    owned(unsafe { Box::from_raw(job) }.run())
 }
