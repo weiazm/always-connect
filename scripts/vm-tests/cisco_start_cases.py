@@ -150,7 +150,6 @@ def _write_root(guest, path, payload):
 
 def _prepare(guest):
     lifecycle._open_app(guest)
-    lifecycle._https(guest)
     guest.root("/bin/test", "!", "-e", VPN)
     route = guest.call("/sbin/route", "-n", "get", "-inet", "default", capture_output=True, timeout=8).stdout
     interface = re.search(r"^\s*interface: (en[0-9]+)$", route, re.M)
@@ -236,7 +235,8 @@ def _run(guest, mode):
                        f"{mode}: startup assertions failed (exit {status}, observations {sorted(expected & set(markers))})")
     guest.root("/bin/launchctl", "bootout", f"system/{LABEL}")
     host.await_condition(8, "Protection anchor remained after disconnect", lambda: lifecycle._anchor_count(guest) == 0)
-    return {"observed": sorted(expected), "post_disconnect_https": lifecycle._https(guest)}
+    host.probe_guest_https(guest, host.GUEST_PROBE_HOST, use_system_dns=True)
+    return {"observed": sorted(expected), "post_disconnect_https": True}
 
 
 def case_cstart_01(guest, _output):
