@@ -304,7 +304,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 - **并发单位是组。** 一个组从一台新克隆开始，组内按登记顺序串行。需要退出当前克隆时，后续用例在新克隆继续。不同组之间互不影响，可以并行。
 - **生命周期。** 有用例才启动来宾。每组结束或失败后停止来宾并删除该克隆及其磁盘，中断后的外层收尾核对并删除已停机的测试克隆。只有脚本被强制终止、无机会收尾时才交给下一批预检回收。也可在闲置时运行 `python3 scripts/vm-tests/host.py cleanup`，基线与验收证据保留。
 - **同时最多 2 台来宾。** Apple 的虚拟化框架限制同一台 Mac 最多同时运行 2 台 macOS 虚拟机。`host-mock` 组在宿主机上跑，不起虚拟机，可以与来宾同时进行。`real-mac` 组不由 Codex 执行。
-- **整批只用一个宿主机 run（HOST-02）。** 同一用户的 run 互斥，所以不能每个组各包一层。
+- **来宾只用用户态网络（HOST-02、DESIGN §108）。** 每台来宾由自己的 gvproxy 经 `tart run --net-fd` 提供网卡，宿主机不建网桥、不开 IP 转发、不改防火墙。批次不调用宿主机 App 的 `run`，前后只读对照宿主机网络（HOST-03），有变化即以退出码 6 停止。
 - **波次：**
   1. 先做 HOST-01，同时按 `--group host-mock` 跑无提权的命令。Dante 和真实 pf 的检查回读 CI；`split-test.sh` 随真实自建隧道的实测执行。
   2. `smoke` 组单独跑，全部通过才继续。
@@ -313,10 +313,10 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
   5. 最后做 HOST-03 到 HOST-08。
 - **执行入口：**
   1. 把 `host.py` 的单个 `automation.lock` 改成 2 个槽位锁。stage 仍然独占，每组用自己的克隆和输出目录（现有的 `runs/<克隆名>/output` 已满足）。
-  2. 增加批次入口，例如 `host.py batch --groups <组…> --slots 2`。由批次入口自己在外层调用 `scripts/alwaysconnect run --require-host-network-restore`，不靠环境变量判断是否已在 run 里。
+  2. 批次入口 `host.py batch --groups <组…> --slots 2` 在自己的进程组里起执行进程，带截止时间；中断或超时先发 SIGINT 让来宾收尾，180 秒后强制结束。执行进程只接受批次入口作父进程。
   3. 按 `--todo` 补齐各组入口和夹具。注入命令统一放进一个来宾脚本（建议 `scripts/vm-tests/faults.rb`），照第五节实现。
   可以用 `--slots 1` 串行。指定 `--groups` 时仍先跑冒烟组，随后只执行选中的组。
-  `--case <编号>` 复测一条已有入口的来宾用例，仍核对宿主机基线和网络恢复回执，复测报告单独保存。仅空闲体检 `DIAG-01` 按单台来宾已分配的基线镜像大小预留空间。不到 60 GiB 时，`HOST-01` 仍记为阻塞。
+  `--case <编号>` 复测一条已有入口的来宾用例，仍核对宿主机基线和前后网络对照，复测报告单独保存。仅空闲体检 `DIAG-01` 按单台来宾已分配的基线镜像大小预留空间。不到 60 GiB 时，`HOST-01` 仍记为阻塞。
 - **Codex 分工建议：**
   - 调度 agent：唯一能启动虚拟机的 agent，负责 HOST 组、批次入口和槽位。
   - mock agent：跑 `host-mock` 组。

@@ -35,5 +35,5 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 ## 工作入口
 
-- 开工、验证和恢复网络按 [AGENTS.md](AGENTS.md) 执行。可能影响本机网络的测试用 `scripts/alwaysconnect run -- <命令>`。共享网络虚拟机整段加 `--require-host-network-restore`。
+- 开工、验证和恢复网络按 [AGENTS.md](AGENTS.md) 执行。可能影响本机网络的测试用 `scripts/alwaysconnect run -- <命令>`。虚拟机只经 `scripts/vm-tests/host.py` 的批次入口起，用用户态网络，不包 `run`（DESIGN §108）。
 - 已落地的契约与历史验证见 [DESIGN.md](DESIGN.md)，界面见 [UI-DESIGN.md](UI-DESIGN.md)，安装与用法见 [README.md](README.md)。

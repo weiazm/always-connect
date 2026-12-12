@@ -42,6 +42,7 @@ import service_cases
 import release_recovery_cases
 import dns_picker_cases
 import sharing_cases
+import usernet
 import security_cases
 import proxy_input_cases
 import quality_system_cases
@@ -79,7 +80,7 @@ GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
 
 class GuestNetworkUnavailable(RuntimeError):
-    """The NAT guest could not reach the HTTPS preflight."""
+    """The guest could not reach the HTTPS preflight through its userspace network."""
 
 
 def command(*args, **kwargs):
@@ -110,9 +111,15 @@ def password():
 
 
 class Guest:
-    def __init__(self, name, console_log):
+    def __init__(self, name, console_log, ssh_port):
         self.name = name
         self.console_log = console_log
+        # gvproxy forwards this host loopback port to the guest's SSH
+        # (usernet.py); the guest has no address on any host interface.
+        self.ssh_port = ssh_port
+        # Each clone trusts its own first key: forwarded ports change every
+        # run, and a rebuilt baseline must not trip over an older key.
+        self.known_hosts = Path(console_log).with_name("known-hosts")
         self.address = None
         self.boot_session = None
         self.dns_fixture = None
@@ -126,9 +133,8 @@ class Guest:
 
     def connect(self, *, same_boot=False):
         self.close_shared_ssh()
-        previous_address = self.address if same_boot else None
         expected_boot = self.boot_session if same_boot else None
-        last_observation = "No address reported for this clone"
+        last_observation = "SSH has not answered on the forwarded loopback port"
         console_submitted = False
         next_console_check = time.monotonic() + 12
 
@@ -145,7 +151,7 @@ class Guest:
                 elif "permission denied" in stderr:
                     last_observation = "SSH did not accept the dedicated guest key"
                 elif "timed out" in stderr:
-                    last_observation = "SSH timed out at the clone's reported address"
+                    last_observation = "SSH timed out on the forwarded loopback port"
                 else:
                     last_observation = f"SSH guest identity command exited {error.returncode}"
                 return False
@@ -162,26 +168,8 @@ class Guest:
 
         def ready():
             nonlocal console_submitted, next_console_check
-            # DHCP after a fault can make Tart prefer a different interface.
-            # Reuse the authenticated address only for the same verified boot.
-            if previous_address is not None and expected_boot is not None and confirmed(previous_address):
+            if confirmed("127.0.0.1"):
                 return True
-            seen = set()
-            for resolver in ("dhcp", "arp"):
-                try:
-                    result = subprocess.run([TART, "ip", self.name, "--resolver", resolver],
-                                            text=True, capture_output=True, timeout=5,
-                                            env=os.environ | {"TART_HOME": str(WORK / "store")})
-                except subprocess.TimeoutExpired:
-                    continue
-                if result.returncode != 0:
-                    continue
-                address = ipaddress.IPv4Address(result.stdout.strip())
-                if address.is_loopback or not address.is_private:
-                    raise RuntimeError("Expected a private VM NAT address")
-                if address not in seen and confirmed(str(address)):
-                    return True
-                seen.add(address)
             if not console_submitted and time.monotonic() >= next_console_check:
                 next_console_check = time.monotonic() + 12
                 # A stopped base can boot to its login screen before SSH
@@ -207,7 +195,8 @@ class Guest:
         control = ("-o", "ControlMaster=auto", "-o", "ControlPersist=10s", "-S", self.ssh_control) if self.ssh_control else ()
         return ("/usr/bin/ssh", *control, "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", "-o",
-                f"UserKnownHostsFile={WORK / 'known-hosts'}", f"vmtest@{self.address}",
+                f"UserKnownHostsFile={self.known_hosts}", "-o", "HostKeyAlias=alwaysconnect-test-guest",
+                "-p", str(self.ssh_port), f"vmtest@{self.address}",
                 shlex.join(args))
 
     @contextmanager
@@ -784,7 +773,7 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
     service = re.search(r"^\(\d+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: en0\)$", order, re.M)
     if service is None:
-        raise RuntimeError("Could not identify the guest's NAT network service")
+        raise RuntimeError("Could not identify the guest's primary network service")
     service = service[1]
     original = guest.root("/usr/sbin/networksetup", "-getdnsservers", service).stdout.split()
     original = [item for item in original if re.fullmatch(r"[0-9a-fA-F:.]+", item) and ("." in item or ":" in item)]
@@ -892,26 +881,20 @@ def stage_cstp_identities(directory, address):
 
 
 def cstp_host_address(guest, router):
-    interfaces = command("/sbin/ifconfig", "-a", capture_output=True, timeout=8).stdout
-    for device in re.split(r"(?=^\S+: flags=)", interfaces, flags=re.M):
-        if not re.match(r"en[0-9]+:", device) or "status: active" not in device:
-            continue
-        for value in re.findall(r"^\s*inet\s+(\S+)", device, re.M):
-            address = ipaddress.IPv4Address(value)
-            if not address.is_private or address.is_loopback or address.is_link_local or value == router:
-                continue
-            route = guest.call("/sbin/route", "-n", "get", "-inet", value,
-                               capture_output=True, timeout=8).stdout
-            if re.search(r"^\s*interface:\s+en0\s*$", route, re.M) and re.search(
-                    rf"^\s*gateway:\s+{re.escape(router)}\s*$", route, re.M):
-                return value
-    raise GuestNetworkUnavailable("No distinct host IPv4 endpoint is routed through the guest NAT router")
+    # gvproxy maps this address in the guest network to host loopback
+    # (usernet.py), so the fixture never listens on a host LAN interface.
+    value = usernet.HOST_ADDRESS
+    route = guest.call("/sbin/route", "-n", "get", "-inet", value, capture_output=True, timeout=8).stdout
+    if router != usernet.GATEWAY_ADDRESS or not re.search(r"^\s*interface:\s+en0\s*$", route, re.M):
+        raise GuestNetworkUnavailable("The guest does not reach the host through its userspace network")
+    return value
 
 
 @contextmanager
 def cstp_nat_relay(guest, address):
-    # Only the designated guest can reach this relay. SSH remains bound to
-    # host loopback; the TLS handshake itself stays between App and fixture.
+    # The guest reaches this loopback relay through gvproxy's host address;
+    # nothing listens on a host LAN interface. SSH is also bound to host
+    # loopback; the TLS handshake itself stays between App and fixture.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve:
         reserve.bind(("127.0.0.1", 0))
         forward_port = reserve.getsockname()[1]
@@ -920,7 +903,7 @@ def cstp_nat_relay(guest, address):
         daemon_threads = True
 
         def verify_request(self, request, client_address):
-            return client_address[0] == guest.address
+            return client_address[0] == "127.0.0.1"
 
     class RelayConnection(socketserver.BaseRequestHandler):
         def handle(self):
@@ -935,7 +918,7 @@ def cstp_nat_relay(guest, address):
                             return
                         peers[peer].sendall(data)
 
-    with Relay((address, 0), RelayConnection) as relay:
+    with Relay(("127.0.0.1", 0), RelayConnection) as relay:
         port = relay.server_address[1]
         with cstp_ssh_forward(guest, port, forward_port) as remote:
             thread = Thread(target=relay.serve_forever, daemon=True)
@@ -1103,10 +1086,10 @@ def own_tunnel_fixture(guest, output, case_id):
     interface = re.search(r"^\s*interface:\s+en0\s*$", route, re.M)
     gateway = re.search(r"^\s*gateway:\s+(\S+)\s*$", route, re.M)
     if not interface or not gateway:
-        raise RuntimeError("Expected a guest IPv4 route through the Tart NAT interface")
+        raise RuntimeError("Expected a guest IPv4 route through the userspace network interface")
     router = ipaddress.IPv4Address(gateway[1])
     if not router.is_private or router.is_loopback:
-        raise RuntimeError("Expected the private Tart NAT router")
+        raise RuntimeError("Expected the private userspace network router")
     address = cstp_host_address(guest, str(router))
     local = output / "cstp"
     local.mkdir(mode=0o700)
@@ -1962,9 +1945,17 @@ def case_diag_11(guest, output):
     return ui_test(guest, output, diagnostics_only=True)
 
 
+def clone_mac(name):
+    config = json.loads((WORK / "store" / "vms" / name / "config.json").read_text())
+    mac = config["macAddress"].lower()
+    if not re.fullmatch(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac):
+        raise RuntimeError(f"The clone has no usable MAC address: {mac!r}")
+    return mac
+
+
 @contextmanager
 def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_boot=None, install_app=True):
-    batch.require_guard_parent()
+    batch.require_batch_parent()
     if not (WORK / "current-candidate").read_text().strip().startswith(source_sha() + "-"):
         raise RuntimeError("Stage a signed candidate from the current HEAD first")
     run = WORK / "runs" / name
@@ -1975,6 +1966,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
     created = False
     kept = False
     process = None
+    network = None
     phase = "clone the source image"
     try:
         tart("clone", source, name, timeout=120)
@@ -1983,19 +1975,32 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
+        phase = "give the clone its own MAC address"
+        tart("set", name, "--random-mac", timeout=30)
+        mac = clone_mac(name)
+        phase = "start the VM's userspace network"
+        network = usernet.UserNetwork(WORK, run / "gvproxy.log", mac)
+        network.__enter__()
         phase = "launch the clone"
         with log.open("w") as stream:
             boot_started = time.monotonic()
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
                                         "--no-audio", "--no-clipboard", "--no-usb-accessories",
+                                        *network.tart_arguments(),
                                         f"--dir=input:{WORK / 'input'}:ro", f"--dir=output:{output}"],
-                                       stdout=stream, stderr=subprocess.STDOUT,
+                                       stdout=stream, stderr=subprocess.STDOUT, pass_fds=(network.fd,),
                                        env=os.environ | {"TART_HOME": str(WORK / "store")})
         if record_boot is not None:
             record_boot(name, None)
-        guest = Guest(name, log)
+        guest = Guest(name, log, network.ssh_port)
         phase = "guest SSH and identity"
-        guest.connect()
+        try:
+            guest.connect()
+        except RuntimeError:
+            if clone_mac(name) != mac:
+                raise RuntimeError("Tart changed the clone's MAC address at launch; "
+                                   "the userspace network leased its address to the old one") from None
+            raise
         if record_boot is not None:
             record_boot(name, time.monotonic() - boot_started)
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
@@ -2060,9 +2065,13 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                         with suppress(ProcessLookupError):
                             process.kill()
                         process.wait(timeout=10)
+            if network is not None:
+                network.close()
             if created and not kept:
                 tart("delete", name, timeout=60)
         finally:
+            if network is not None:
+                network.close()
             if log.is_file():
                 log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
             (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
@@ -2122,7 +2131,7 @@ CLONE_CASES = {
 
 
 def dispatch_legacy(action):
-    batch.require_guard_parent()
+    batch.require_batch_parent()
     with batch.lock(WORK / "automation.slot-1.lock", wait=True):
         if action == "clone-acceptance":
             acceptance()
@@ -2521,12 +2530,10 @@ def main():
         os.umask(0o077)
         return scheduled.main(sys.modules[__name__], sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("stage", "enroll", "smoke", "batch", "regress", "schedule", "cleanup", "_guarded-batch", "_guarded-legacy",
-                                           "_guarded-interrupt",
+    parser.add_argument("action", choices=("stage", "batch", "regress", "schedule", "cleanup", "_batch-worker", "_legacy-worker",
+                                           "_interrupt-worker",
                                            "clone-acceptance", *CLONE_CASES))
     regression_cli.options(parser)
-    parser.add_argument("--name", default=BASE)
-    parser.add_argument("--console-log", type=Path, default=WORK / "base-console.log")
     parser.add_argument("--groups", nargs="+")
     parser.add_argument("--slots", choices=(1, 2), type=int, default=2)
     parser.add_argument("--case", help="batch or regress run: select one registered guest case")
@@ -2547,10 +2554,10 @@ def main():
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
     regression_cli.validate(parser, args)
-    if args.regression_worker and (args.action != "_guarded-batch" or args.case):
-        parser.error("Expected a guarded regression worker")
+    if args.regression_worker and (args.action != "_batch-worker" or args.case):
+        parser.error("Expected a regression batch worker")
     if args.case and args.action != "regress":
-        if args.action not in ("batch", "_guarded-batch") or (args.action == "batch" and args.groups):
+        if args.action not in ("batch", "_batch-worker") or (args.action == "batch" and args.groups):
             parser.error("--case selects a single guest case without --groups")
         try:
             batch.diagnostic_group(batch.catalogue(REPO), args.case)
@@ -2573,16 +2580,16 @@ def main():
         except (RuntimeError, subprocess.SubprocessError, OSError) as error:
             print(error, file=sys.stderr)
             return 3
-    if args.action == "_guarded-batch":
+    if args.action == "_batch-worker":
         if args.report is None or args.report.parent != WORK:
             parser.error("A private worker report inside the VM test directory is required")
         return batch.worker(host, args.groups, args.slots, args.report, run_group, case_id=args.case,
                             unattended=args.regression_worker)
-    if args.action == "_guarded-legacy":
+    if args.action == "_legacy-worker":
         dispatch_legacy(args.legacy)
         return 0
-    if args.action == "_guarded-interrupt":
-        batch.require_guard_parent()
+    if args.action == "_interrupt-worker":
+        batch.require_batch_parent()
         with batch.lock(WORK / "automation.slot-1.lock", wait=True):
             clone_test(lambda _guest, _output: time.sleep(120))
         return 1  # the supervisor should interrupt while the clone is live
@@ -2598,21 +2605,9 @@ def main():
             return 0
         if args.action == "batch":
             return batch.launch(host, args.groups, args.slots, case_id=args.case)
-        if args.action.startswith("clone-"):
-            return batch.launch(host, ["smoke"], 1, legacy=args.action)
-        # These legacy commands connect to a dedicated guest without starting it.
-        if not args.name.startswith("alwaysconnect-"):
-            raise RuntimeError("Choose a VM in the AlwaysConnect test store")
-        guest = Guest(args.name, args.console_log)
-        guest.connect()
-        if args.action == "enroll":
-            install(guest)
-        else:
-            output = WORK / "output"
-            if (output / "exit-code").exists():
-                raise RuntimeError("The guest output directory already contains a completed run")
-            smoke(guest, output)
-    return 0
+        # VMs start only inside a batch, on their own userspace network
+        # (spec/vm-host-isolation.md 4.1); nothing connects to a VM started elsewhere.
+        return batch.launch(host, ["smoke"], 1, legacy=args.action)
 
 
 if __name__ == "__main__":

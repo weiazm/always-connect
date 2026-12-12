@@ -1,7 +1,7 @@
 """Host-only scheduling and evidence for the checked-in VM case catalogue."""
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
@@ -21,11 +21,19 @@ import uuid
 import regression
 import regression_plan
 import regression_retention
+import usernet
 
 
+# The App inside a guest; the host's own App is never driven by a batch.
 APP_EXECUTABLE = "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"
-RUN_OPTION = "--require-host-network-restore"
-MIN_GUARD_TIMEOUT = 900
+MIN_WORKER_TIMEOUT = 900
+# A VM run that changed the host network fails with this code (spec/vm-host-isolation.md 4.2).
+HOST_NETWORK_CHANGED = 6
+# The worker ran past its time limit.
+WORKER_TIMED_OUT = 5
+WORKER_ACTIONS = ("_batch-worker", "_legacy-worker", "_interrupt-worker")
+# Host processes that only run while macOS Internet Sharing serves a VM network.
+SHARING_PROCESSES = ("InternetSharing", "bootpd")
 BATCH_TIMEOUT = "21600"
 MIN_DISK_GIB = 60
 DIAGNOSTIC_CASE = "DIAG-01"
@@ -104,7 +112,7 @@ def disk_snapshot(host, store=None):
 
 
 def reclaim_stopped_clones(host):
-    """Delete stopped test clones in this store. Running guests need the guard."""
+    """Delete stopped test clones in this store. Running guests belong to a live batch worker."""
     from candidate_pool import cleanup_stopped_candidates
 
     removed = []
@@ -122,6 +130,49 @@ def reclaim_stopped_clones(host):
             **disk_snapshot(host)}
 
 
+def running(name):
+    result = subprocess.run(("/usr/bin/pgrep", "-x", name), text=True, capture_output=True, timeout=8)
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.returncode == 0
+
+
+def host_network_state(host):
+    """What a VM network could change on the host, read without root.
+
+    Test VMs use userspace networking (usernet.py) and must leave all of this
+    exactly as it was. Routes, DNS and tunnel interfaces are left out: they
+    change on their own with Wi-Fi, sleep and the VPN, and a userspace VM
+    cannot touch them. Only interfaces a VM network would add are compared.
+    """
+    def read(*args):
+        return host.command(*args, capture_output=True, timeout=15).stdout.strip()
+
+    interfaces = read("/sbin/ifconfig", "-l").split()
+    return {
+        "forwarding": read("/usr/sbin/sysctl", "-n", "net.inet.ip.forwarding"),
+        "check_interface": read("/usr/sbin/sysctl", "-n", "net.inet.ip.check_interface"),
+        "vm_interfaces": [name for name in interfaces if vm_interface(name)],
+        "sharing_processes": [name for name in SHARING_PROCESSES if running(name)],
+        "gvproxy": usernet.running_processes(),
+    }
+
+
+def vm_interface(name):
+    """Interfaces macOS adds for a shared (NAT) or bridged VM network."""
+    bridge = re.fullmatch(r"bridge([0-9]+)", name)
+    return bool(bridge and int(bridge[1]) >= 100 or re.fullmatch(r"(vmenet|feth)[0-9]+", name))
+
+
+def host_network_changes(before, after):
+    changes = [f"{key}: {before[key]} -> {after[key]}"
+               for key in ("forwarding", "check_interface", "vm_interfaces", "sharing_processes")
+               if before.get(key) != after.get(key)]
+    if after["gvproxy"]:
+        changes.append(f"gvproxy still running: {after['gvproxy']}")
+    return changes
+
+
 def host_snapshot(host):
     def read(*args):
         return host.command(*args, capture_output=True, timeout=15).stdout.strip()
@@ -133,15 +184,11 @@ def host_snapshot(host):
     if cdhash is None:
         raise RuntimeError("The installed App has no readable code signature")
     store = store_inventory(host)
-    interfaces = read("/sbin/ifconfig", "-l").split()
     return {
         "matches_bundle": status["helper"]["matches_bundle"],
         "connection": status["connection"]["state"],
         "proxy_running": status["split"]["proxy_running"],
-        "forwarding": read("/usr/sbin/sysctl", "-n", "net.inet.ip.forwarding"),
-        "interfaces": interfaces,
-        "shared_bridges": [name for name in interfaces
-                           if re.fullmatch(r"bridge[0-9]+", name) and int(name[6:]) >= 100],
+        **host_network_state(host),
         "available_gib": int(read("/bin/df", "-g", host.REPO).splitlines()[-1].split()[3]),
         "running_vms": tart_processes(),
         "store": [{"name": item["Name"], "running": item["Running"]} for item in store],
@@ -158,10 +205,10 @@ def preflight(host, report, case_id=None, *, min_free_gib=None):
     report["host_baseline"] = baseline
     if baseline["matches_bundle"] is not True:
         raise RuntimeError("The installed background service does not match the App")
-    if baseline["shared_bridges"] or baseline["running_vms"] or any(
+    if baseline["vm_interfaces"] or baseline["running_vms"] or baseline["gvproxy"] or any(
         vm["running"] for vm in baseline["store"]
     ):
-        raise RuntimeError("A shared bridge or a running VM is already present")
+        raise RuntimeError("A VM network interface, a running VM or its userspace network is already present")
     if not any(vm["name"] == host.BASE for vm in baseline["store"]):
         raise RuntimeError("The dedicated VM baseline is missing")
     cleaned = reclaim_stopped_clones(host)
@@ -189,72 +236,78 @@ def record(report, case_id, status, **evidence):
     report["cases"][case_id].update(status=status, **evidence)
 
 
-def run_guarded(host, worker_args, log, *, interrupt_test=False, timeout=BATCH_TIMEOUT):
-    script = host.REPO / "scripts/alwaysconnect"
-    args = (script, "run", RUN_OPTION, "--timeout", str(timeout), "--",
-            sys.executable, "-B", host.__file__, *worker_args)
+def _signal_group(child, signum):
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(child.pid, signum)
+
+
+def _exit_code(returncode):
+    # A worker that dies from SIGINT reports -2; keep the shell's 128+N form.
+    return 128 - returncode if returncode < 0 else returncode
+
+
+def _stop_worker(child):
+    _signal_group(child, signal.SIGINT)
+    try:
+        return child.wait(timeout=180)
+    except subprocess.TimeoutExpired:
+        _signal_group(child, signal.SIGKILL)
+        return child.wait(timeout=30)
+
+
+def run_worker(host, worker_args, log, *, interrupt_test=False, timeout=BATCH_TIMEOUT):
+    """Run the VM worker in its own process group with a hard time limit.
+
+    The worker never talks to the host App: VMs use userspace networking and
+    the caller compares host_network_state before and after.
+    """
+    args = (sys.executable, "-B", host.__file__, *worker_args)
+    deadline = time.monotonic() + int(timeout)
     with log.open("w") as stream, subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT,
                                                   start_new_session=True) as child:
         previous = {}
         try:
             for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 previous[signum] = signal.signal(
-                    signum, lambda received, _frame: child.send_signal(received)
+                    signum, lambda received, _frame: _signal_group(child, received)
                     if child.poll() is None else None
                 )
             if not interrupt_test:
-                return child.wait()
+                while True:
+                    try:
+                        return _exit_code(child.wait(timeout=max(1.0, min(60.0, deadline - time.monotonic()))))
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            _stop_worker(child)
+                            return WORKER_TIMED_OUT
             deadline = time.monotonic() + 150
             while child.poll() is None:
                 try:
                     store = json.loads(host.tart("list", "--format", "json", capture_output=True, timeout=10).stdout)
                 except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-                    child.send_signal(signal.SIGINT)
-                    return child.wait(), False
-                running = any(item["Name"].startswith("alwaysconnect-test-") and item["Running"] for item in store)
-                if running or time.monotonic() >= deadline:
-                    child.send_signal(signal.SIGINT)
-                    return child.wait(), running
+                    return _exit_code(_stop_worker(child)), False
+                live = any(item["Name"].startswith("alwaysconnect-test-") and item["Running"] for item in store)
+                if live or time.monotonic() >= deadline:
+                    return _exit_code(_stop_worker(child)), live
                 try:
                     child.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     continue
-            return child.returncode, False
+            return _exit_code(child.returncode), False
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
 
 
-def require_guard_parent():
+def require_batch_parent():
+    """VMs start only from the batch entry, which checks the host network around them."""
     invocation = subprocess.run(("/bin/ps", "-ww", "-p", str(os.getppid()), "-o", "command="),
                                 check=True, capture_output=True, text=True, timeout=8).stdout.strip()
-    prefix = f"{APP_EXECUTABLE} ctl run {RUN_OPTION} --timeout "
-    timeout, separator, worker = invocation.removeprefix(prefix).partition(" -- ")
-    if (not invocation.startswith(prefix) or not separator or not worker or
-            not re.fullmatch(r"[1-9][0-9]{2,4}", timeout) or
-            not MIN_GUARD_TIMEOUT <= int(timeout) <= int(BATCH_TIMEOUT) or
-            os.getpgrp() != os.getpid()):
-        raise RuntimeError("Start VMs with the guarded host.py batch entry")
-
-
-def receipts(log):
-    result = {}
-    for line in log.read_text(errors="replace").splitlines():
-        if "仍有残留" in line:
-            result["residue_warning"] = True
-        match = re.match(r"^host-network: (armed|verified) (\{.*\})$", line)
-        if match:
-            result[match[1]] = json.loads(match[2])
-    return result
-
-
-def valid_receipts(result):
-    armed = result.get("armed", {})
-    verified = result.get("verified", {})
-    fingerprint = armed.get("fingerprint") or ""
-    return (armed.get("captured") is True and verified.get("verified") is True
-            and re.fullmatch(r"[0-9a-f]{16}", fingerprint) is not None
-            and verified.get("fingerprint") == fingerprint and verified.get("remaining") == [])
+    tokens = invocation.split()
+    entry = any(re.search(r"(^|/)scripts/vm-tests/host\.py$", token) for token in tokens)
+    nested = any(token in WORKER_ACTIONS for token in tokens)
+    if not entry or nested or os.getpgrp() != os.getpid():
+        raise RuntimeError("Start VMs with the host.py batch entry")
 
 
 def ordered_groups(data, requested):
@@ -319,7 +372,7 @@ def regression_groups(data, case_ids):
 
 def regression_timeout(data, case_ids, slots, group_count):
     work = sum(case.get("timeout_sec", 90) for case in data["case"] if case["id"] in case_ids)
-    return min(int(BATCH_TIMEOUT), max(MIN_GUARD_TIMEOUT, (work + slots - 1) // slots + 360 + 120 * group_count))
+    return min(int(BATCH_TIMEOUT), max(MIN_WORKER_TIMEOUT, (work + slots - 1) // slots + 360 + 120 * group_count))
 
 
 def launch(host, requested, slots, legacy=None, case_id=None, regression_state=None, *, min_free_gib=None):
@@ -372,15 +425,15 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         if not refused:
             raise RuntimeError("The guest entry did not reject the host")
         if legacy:
-            args = ("_guarded-legacy", "--legacy", legacy)
+            args = ("_legacy-worker", "--legacy", legacy)
         else:
-            args = ("_guarded-batch", "--slots", str(slots), "--report", str(worker_report), "--groups", *groups)
+            args = ("_batch-worker", "--slots", str(slots), "--report", str(worker_report), "--groups", *groups)
             if case_id:
                 args += ("--case", case_id)
             if unattended:
                 args += ("--regression-worker",)
         timeout = regression_timeout(data, case_ids, slots, len(groups)) if unattended else BATCH_TIMEOUT
-        result = run_guarded(host, args, log, timeout=timeout)
+        result = run_worker(host, args, log, timeout=timeout)
         worker_completed = False
         if worker_report.exists():
             worker = json.loads(worker_report.read_text())
@@ -389,16 +442,6 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             for field in ("guest_macos", "vm_counts", "sample_error", "queued", "run_completed"):
                 if field in worker:
                     report[field] = worker[field]
-        evidence = receipts(log)
-        report["host_receipts"] = evidence
-        if result == 6 or evidence.get("residue_warning") or evidence.get("verified", {}).get("remaining"):
-            record(report, "HOST-02", "fail", evidence=[log.name], notes="Host network residue remains")
-            result = 6
-            return result
-        if result == 7 or not valid_receipts(evidence):
-            record(report, "HOST-02", "fail", evidence=[log.name], notes="No matching host network receipts")
-            result = 7
-            return result
         ran_normally = result == 0 or (unattended and worker_completed and result in (1, 3))
         record(report, "HOST-02", "pass" if ran_normally else "fail", evidence=[log.name],
                observed={"exit": result})
@@ -406,11 +449,15 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         report["disk_cleanup"]["after_batch"] = reclaimed
         after = host_snapshot(host)
         report["host_after"] = after
-        network_ok = (after["forwarding"] == before["forwarding"]
-                      and not after["shared_bridges"] and not after["running_vms"]
+        changes = host_network_changes(before, after)
+        report["host_network"] = {"unchanged": not changes, "changes": changes}
+        network_ok = (not changes and not after["running_vms"]
                       and not reclaimed["test_clones"] and not reclaimed["candidate_images"])
         record(report, "HOST-03", "pass" if network_ok else "fail",
-               evidence=["host_after", "host_receipts", "disk_cleanup"])
+               evidence=["host_after", "host_network", "disk_cleanup"],
+               notes="; ".join(changes) or None)
+        if changes:
+            return HOST_NETWORK_CHANGED
         app_ok = (after["matches_bundle"] and after["connection"] == before["connection"]
                   and after["cdhash"] == before["cdhash"])
         if not app_ok or after["proxy_running"] != before["proxy_running"]:
@@ -435,30 +482,25 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
                        observed={"peak_vms": peak, "queued_groups": report.get("queued", [])},
                        evidence=["vm_counts"])
         if not legacy and not unattended and result == 0 and len(groups) > 1 and network_ok:
-            # HOST-07 has its own guarded batch because its expected result is
+            # HOST-07 has its own worker run because its expected result is
             # an interrupted outer run, while HOST-02 requires a normal exit.
             interrupt_log = report_path.with_suffix(".interrupt.log")
-            code, live = run_guarded(host, ("_guarded-interrupt",), interrupt_log, interrupt_test=True)
-            interrupt_receipts = receipts(interrupt_log)
-            report["interrupt_receipts"] = interrupt_receipts
-            if code == 6 or interrupt_receipts.get("residue_warning") or interrupt_receipts.get(
-                "verified", {}
-            ).get("remaining"):
-                record(report, "HOST-07", "fail", evidence=[interrupt_log.name], notes="Host network residue remains")
-                return 6
-            if code == 7 or not valid_receipts(interrupt_receipts):
-                record(report, "HOST-07", "fail", evidence=[interrupt_log.name], notes="No matching host network receipts")
-                return 7
+            code, live = run_worker(host, ("_interrupt-worker",), interrupt_log, interrupt_test=True)
             interrupt_cleanup = reclaim_stopped_clones(host)
             report["disk_cleanup"]["after_interrupt"] = interrupt_cleanup
             interrupt_after = host_snapshot(host)
             report["host_after_interrupt"] = interrupt_after
-            interrupted = live and code == 130 and interrupt_after["forwarding"] == before["forwarding"]
-            interrupted = interrupted and not interrupt_after["running_vms"] and not interrupt_after["shared_bridges"]
+            interrupt_changes = host_network_changes(before, interrupt_after)
+            report["host_network"]["changes"] += interrupt_changes
+            report["host_network"]["unchanged"] = not report["host_network"]["changes"]
+            interrupted = live and code == 130 and not interrupt_changes and not interrupt_after["running_vms"]
             left = interrupt_cleanup["test_clones"]
             interrupted = interrupted and not left
             record(report, "HOST-07", "pass" if interrupted else "fail", evidence=[interrupt_log.name, "host_after_interrupt"],
-                   observed={"exit": code, "interrupted_live_vm": live, "leftover_clones": left})
+                   observed={"exit": code, "interrupted_live_vm": live, "leftover_clones": left},
+                   notes="; ".join(interrupt_changes) or None)
+            if interrupt_changes:
+                return HOST_NETWORK_CHANGED
         clean = not host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True,
                                  timeout=8).stdout.strip()
         local_only = getpass.getuser() not in json.dumps(report, ensure_ascii=False)
@@ -478,15 +520,15 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         return result
     except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as error:
         report["error"] = str(error).replace(str(Path.home()), "~").replace(getpass.getuser(), "[host user]")
-        if "host_receipts" not in report and report["cases"]["HOST-01"]["status"] == "not-run":
+        if "host_network" not in report and report["cases"]["HOST-01"]["status"] == "not-run":
             record(report, "HOST-01", "blocked", notes=report["error"])
             if unattended:
                 result = 3
         result = result or 1
         return result
     finally:
-        # Even a failed preflight or missing receipt may leave stopped
-        # metadata. Reclaim it without stopping a live VM outside the guard.
+        # Even a failed preflight or a worker error may leave stopped
+        # metadata. Reclaim it without stopping a live VM of another batch.
         try:
             cleanup = reclaim_stopped_clones(host)
             report.setdefault("disk_cleanup", {})["final"] = cleanup
@@ -502,7 +544,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             report["batch_report"] = report_path.name
             regression.finish(host.WORK, regression_state, report, result)
             final = report["disk_cleanup"]["final"]
-            if (result in (0, 1) and valid_receipts(report.get("host_receipts", {}))
+            if (result in (0, 1) and report.get("host_network", {}).get("unchanged") is True
                     and final.get("test_clones") == [] and final.get("candidate_images") == []):
                 cleanup = regression_retention.prune(host.WORK)
                 volume = os.statvfs(host.WORK)
@@ -514,7 +556,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
 
 
 def worker(host, requested, slots, path, run_group, case_id=None, unattended=False):
-    require_guard_parent()
+    require_batch_parent()
     data = catalogue(host.REPO)
     groups = [diagnostic_group(data, case_id)] if case_id else ordered_groups(data, requested)
     regression_state = regression.load(host.WORK) if unattended else None
@@ -522,7 +564,7 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     if unattended:
         staged = (host.WORK / "current-candidate").read_text().strip()
         if (regression_state["sha"], regression_state["candidate"]) != (host.source_sha(), staged):
-            raise RuntimeError("The guarded worker does not match the selected regression candidate")
+            raise RuntimeError("The batch worker does not match the selected regression candidate")
         groups = regression_groups(data, case_ids)
     rows = {name: [case for case in data["case"] if case["group"] == name
                    and (case_id is None or case["id"] == case_id)

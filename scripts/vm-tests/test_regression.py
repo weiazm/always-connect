@@ -64,7 +64,7 @@ class RegressionTests(unittest.TestCase):
                            "SMK-02": {"status": "flaky", "attempts": [{"status": "fail"}, {"status": "pass"}]},
                            "SMK-03": {"status": "not-run"},
                            "HOST-03": {"group": "host-batch", "status": "pass"}},
-                 "host_receipts": {"armed": {"fingerprint": "fixture"}, "verified": {"remaining": []}},
+                 "host_network": {"unchanged": True, "changes": []},
                  "disk_cleanup": {"final": {"test_clones": [], "available_bytes": 100}},
                  "guest_boots": {"after-resume": 20.0}}
         self.assertIs(regression.finish(self.work, restarted, batch, 1), restarted)
@@ -76,7 +76,7 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(restarted["summary"]["boots"], {
             "started": 3, "ssh_ready": 2, "average_ssh_ready_seconds": 16.0,
         })
-        self.assertEqual(restarted["last_batch"]["host_receipts"], batch["host_receipts"])
+        self.assertEqual(restarted["last_batch"]["host_network"], batch["host_network"])
         self.assertEqual(restarted["last_batch"]["disk_cleanup"], batch["disk_cleanup"])
         self.assertEqual(restarted["last_batch"]["host_cases"], {"HOST-03": batch["cases"]["HOST-03"]})
         markdown = (self.work / "regression.md").read_text()
@@ -136,7 +136,7 @@ class RegressionTests(unittest.TestCase):
                                                          "vm_counts": [{"at": "now", "count": 1}]})
         self.assertEqual(parent_state["cases"]["SMK-01"]["status"], "not-run")
         regression.finish(self.work, parent_state, {"cases": {"SMK-01": {"status": "not-run"}},
-                                                      "host_receipts": {"verified": {"remaining": []}}}, 130)
+                                                      "host_network": {"unchanged": True, "changes": []}}, 130)
         self.assertEqual(parent_state["cases"]["SMK-01"]["status"], "pass")
         self.assertEqual(parent_state["summary"]["slots"]["peak_vm_count"], 1)
         self.assertEqual(parent_state["summary"]["pending_case_ids"], ["SMK-02"])

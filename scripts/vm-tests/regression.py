@@ -131,8 +131,7 @@ def finish(work, state, batch_report, exit_code):
     state["last_batch"] = {
         "sha": state["sha"], "candidate": state["candidate"], "exit_code": exit_code,
         "finished_at": _now(),
-        "host_receipts": deepcopy(batch_report.get("host_receipts", {})),
-        "interrupt_receipts": deepcopy(batch_report.get("interrupt_receipts", {})),
+        "host_network": deepcopy(batch_report.get("host_network", {})),
         "disk_cleanup": deepcopy(batch_report.get("disk_cleanup", {})),
         "host_cases": {case_id: deepcopy(row) for case_id, row in batch_report.get("cases", {}).items()
                        if row.get("group") == "host-batch" or case_id.startswith("HOST-")},
@@ -227,10 +226,8 @@ def machine_summary(state):
     summary = state["summary"]
     host = state["last_batch"] or {}
     current_host = host if state["phase"] != "running" and host.get("candidate") == state["candidate"] else {}
-    receipts = current_host.get("host_receipts", {})
-    armed, checked = receipts.get("armed", {}), receipts.get("verified", {})
-    matched = (armed.get("captured") is True and checked.get("verified") is True
-               and armed.get("fingerprint") == checked.get("fingerprint") and checked.get("remaining") == [])
+    network = current_host.get("host_network", {})
+    matched = network.get("unchanged") is True
     disk = current_host.get("disk_cleanup", {}).get("final", {})
     outcomes = Counter(row["status"] for row in state.get("host_mock", {}).values())
     failures = summary["remaining_failure_ids"]
@@ -254,8 +251,9 @@ def machine_summary(state):
         ],
         "boot": summary.get("boots", {"started": 0, "ssh_ready": 0, "average_ssh_ready_seconds": None}),
         "slots": summary["slots"]["capacity"],
-        "peak_vms": summary["slots"]["peak_vm_count"], "host_network_receipt": (
-            "verified_clean" if matched else "unverified" if current_host else "pending"),
+        "peak_vms": summary["slots"]["peak_vm_count"], "host_network": (
+            "unchanged" if matched else "changed" if network.get("changes") else
+            "unverified" if current_host else "pending"),
         "disk_after": {key: disk[key] for key in ("available_bytes", "base_disk_allocated_bytes",
                                                  "test_disks_allocated_bytes", "candidate_disks_allocated_bytes") if key in disk} |
                       ({"leftover_clones": len(disk["test_clones"])} if "test_clones" in disk else {}),
@@ -322,11 +320,9 @@ def _markdown(state):
     if host is None:
         lines.append("等待宿主机收尾。")
     else:
-        armed = host["host_receipts"].get("armed", {})
-        verified = host["host_receipts"].get("verified", {})
-        matched = (armed.get("captured") is True and verified.get("verified") is True
-                   and armed.get("fingerprint") == verified.get("fingerprint") and verified.get("remaining") == [])
-        lines.append(f"候选 `{host['sha'][:12]}` · 退出码 `{host['exit_code']}` · 网络回执{'匹配' if matched else '待核对'}。")
+        network = host.get("host_network", {})
+        state = "未变" if network.get("unchanged") is True else "有变化" if network.get("changes") else "待核对"
+        lines.append(f"候选 `{host['sha'][:12]}` · 退出码 `{host['exit_code']}` · 宿主机网络{state}。")
         disk = host["disk_cleanup"].get("final", {})
         if "test_disks_allocated_bytes" in disk:
             lines.append(f"残留克隆 {len(disk['test_clones'])} 台，测试盘 {disk['test_disks_allocated_bytes']} 字节，"

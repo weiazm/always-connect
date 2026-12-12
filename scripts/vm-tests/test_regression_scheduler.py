@@ -34,7 +34,7 @@ class RegressionSchedulerTests(unittest.TestCase):
     def run_worker(self, case_ids, runner, *, keep_going=False):
         checkpoints = []
         with (
-            patch.object(batch, "require_guard_parent"),
+            patch.object(batch, "require_batch_parent"),
             patch.object(batch, "tart_processes", return_value=[]),
             patch.object(batch, "catalogue", return_value=self.data),
             patch.object(batch.regression, "load",
@@ -88,31 +88,45 @@ class RegressionSchedulerTests(unittest.TestCase):
 
         self.assertEqual(self.run_worker(["SMOKE", "DNS"], runner), (1, [{"SMOKE"}]))
 
-    def test_guard_accepts_only_signed_runner_with_supported_timeout_and_process_group(self):
-        prefix = f"{batch.APP_EXECUTABLE} ctl run {batch.RUN_OPTION} --timeout "
-        worker = " -- python3 -B scripts/vm-tests/host.py _guarded-batch"
-        for timeout in ("900", "1234", batch.BATCH_TIMEOUT, "899", "21601", "900 --max-offline 900"):
+    def test_vms_start_only_under_the_batch_entry_in_their_own_process_group(self):
+        entry = "python3 -B scripts/vm-tests/host.py regress run --tier full"
+        absolute = "/usr/bin/python3 /work/repo/scripts/vm-tests/host.py batch --groups smoke"
+        for command, group, allowed in (
+            (entry, 42, True),
+            (absolute, 42, True),
+            (entry, 41, False),
+            ("python3 -B scripts/vm-tests/host.py _batch-worker --slots 2", 42, False),
+            ("/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect ctl run -- python3 worker.py", 42, False),
+            ("python3 other/host.py batch", 42, False),
+        ):
             with (
-                self.subTest(timeout=timeout),
-                patch.object(batch.subprocess, "run", return_value=SimpleNamespace(stdout=prefix + timeout + worker)),
-                patch.object(batch.os, "getpgrp", return_value=42),
-                patch.object(batch.os, "getpid", return_value=42),
-            ):
-                if timeout in ("900", "1234", batch.BATCH_TIMEOUT):
-                    batch.require_guard_parent()
-                else:
-                    with self.assertRaises(RuntimeError):
-                        batch.require_guard_parent()
-
-        for command, group in ((prefix + "900" + worker, 41), ("/tmp/AlwaysConnect ctl run" + worker, 42)):
-            with (
+                self.subTest(command=command, group=group),
                 patch.object(batch.subprocess, "run", return_value=SimpleNamespace(stdout=command)),
                 patch.object(batch.os, "getpgrp", return_value=group),
                 patch.object(batch.os, "getpid", return_value=42),
-                self.assertRaises(RuntimeError),
             ):
-                batch.require_guard_parent()
+                if allowed:
+                    batch.require_batch_parent()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        batch.require_batch_parent()
 
+    def test_host_network_changes_name_what_a_vm_network_would_alter(self):
+        interfaces = ["lo0", "en0", "bridge0", "utun3", "bridge100", "vmenet0", "feth2"]
+        self.assertEqual([name for name in interfaces if batch.vm_interface(name)],
+                         ["bridge100", "vmenet0", "feth2"])
+        before = {"forwarding": "0", "check_interface": "1", "vm_interfaces": [],
+                  "sharing_processes": [], "gvproxy": []}
+        self.assertEqual(batch.host_network_changes(before, dict(before)), [])
+        after = dict(before, forwarding="1", vm_interfaces=["bridge100", "vmenet0"],
+                     sharing_processes=["InternetSharing"], gvproxy=["123"])
+        changes = batch.host_network_changes(before, after)
+        self.assertEqual(len(changes), 4)
+        self.assertTrue(any("forwarding" in item for item in changes))
+        self.assertTrue(any("bridge100" in item for item in changes))
+        self.assertTrue(any("gvproxy" in item for item in changes))
+        # Routes and DNS are not compared: Wi-Fi, sleep and the VPN change them.
+        self.assertNotIn("route", " ".join(changes))
 
 if __name__ == "__main__":
     unittest.main()

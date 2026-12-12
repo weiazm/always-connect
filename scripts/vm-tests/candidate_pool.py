@@ -1,4 +1,4 @@
-"""Prepare one disposable signed candidate under the VM batch network guard."""
+"""Prepare one disposable signed candidate inside a VM batch worker."""
 
 import argparse
 import hashlib
@@ -72,7 +72,7 @@ def _hex_field(entry, key, length):
 
 def candidate_for_clone(host, name):
     """Read the ready, stopped candidate for the currently staged build."""
-    batch.require_guard_parent()
+    batch.require_batch_parent()
     if not isinstance(name, str) or not CANDIDATE_NAME.fullmatch(name):
         raise ValueError("Expected an owned candidate VM name")
     entry = _manifest(_journal_dir(host) / f"{name}.json")
@@ -158,11 +158,11 @@ def _quit_and_shutdown(host, guest, process):
 
 
 def prepare_candidate(host, *, record_boot=None):
-    """Bake one candidate inside the network guard and return its stopped VM name.
+    """Bake one candidate inside the batch worker and return its stopped VM name.
 
     Call under the supervisor's automation lock, before either worker slot starts.
     """
-    batch.require_guard_parent()
+    batch.require_batch_parent()
     with batch.lock(host.WORK / "automation.slot-1.lock"), batch.lock(host.WORK / "automation.slot-2.lock"):
         stage = _stage_identity(host)
         directory = host.WORK / "input" / stage["staged"]
@@ -213,7 +213,7 @@ def prepare_candidate(host, *, record_boot=None):
 def cleanup_stopped_candidates(host):
     """Reclaim journal-owned stopped images while the automation lock is held.
 
-    The parent can call this after the guarded worker exited, including after
+    The parent can call this after the batch worker exited, including after
     interruption. It never starts or stops a guest and never deletes by prefix.
     """
     return _cleanup(host, sorted(_journal_dir(host).glob("*.json")))
@@ -252,8 +252,8 @@ def main():
     parser.parse_args()
     import host
 
-    # Reject an unguarded CLI before touching the disk or the Tart store.
-    batch.require_guard_parent()
+    # Reject a CLI outside the batch entry before touching the disk or the Tart store.
+    batch.require_batch_parent()
     os.umask(0o077)
     with batch.lock(host.WORK / "automation.lock"):
         print(prepare_candidate(host), flush=True)

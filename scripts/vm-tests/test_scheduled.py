@@ -52,7 +52,9 @@ class ScheduledTests(unittest.TestCase):
         self.assertEqual(set(nightly["groups"]), set(scheduled.NIGHTLY) & set(full["groups"]))
         self.assertGreater(len(full["case_ids"]), len(nightly["case_ids"]))
         self.assertFalse(nightly["disk"]["sufficient"])
-        self.assertIn("--require-host-network-restore", nightly["network_guard"])
+        # VMs use userspace networking; no plan wraps them in the host App's run.
+        self.assertNotIn("network_guard", nightly)
+        self.assertNotIn("alwaysconnect", " ".join(nightly["command"]))
         with patch.object(scheduled, "latest_release", return_value="v1.2.3") as tag, patch.object(
                 scheduled.regression_scope, "changed_files", side_effect=[["core/src/rule_dns.rs"], ["README.md"], None]):
             _, changed = self.json_call("--profile", "changed", "--plan-only")
@@ -112,36 +114,30 @@ class ScheduledTests(unittest.TestCase):
         self.executor.assert_not_called()
         self.assertTrue((self.host.WORK / "history" / (report["run"] + ".json")).is_file())
 
-    def test_required_network_failures_are_never_retried(self):
-        for exit_code in (6, 7):
-            with self.subTest(exit_code=exit_code):
-                self.executor.reset_mock()
-                self.executor.return_value = exit_code
-                code, report = self.json_call("--min-free-gib", "45")
-                self.assertEqual((code, report["host_network"]), (exit_code, "unverified"))
-                self.assertTrue(report["error"])
-                self.executor.assert_called_once()
-                self.assertEqual(self.executor.call_args.kwargs["min_free_gib"], 45)
+    def test_a_changed_host_network_is_never_retried(self):
+        self.executor.return_value = 6
+        code, report = self.json_call("--min-free-gib", "45")
+        self.assertEqual((code, report["host_network"]), (6, "changed"))
+        self.assertTrue(report["error"])
+        self.executor.assert_called_once()
+        self.assertEqual(self.executor.call_args.kwargs["min_free_gib"], 45)
 
-    def test_success_requires_new_receipts_cleanup_and_current_case_results(self):
+    def test_success_requires_an_unchanged_host_network_cleanup_and_current_case_results(self):
         plan = self.json_call("--plan-only")[1]
         cases = {case: {"status": "pass"} for case in plan["case_ids"]}
         stamp = "2026-12-09T03:00:00+00:00"
-        fingerprint = "0123456789abcdef"
         state = {"last_request": {"started_at": stamp}, "completed_case_ids": list(cases), "cases": cases,
                  "last_batch": {"finished_at": stamp, "disk_cleanup": {"final": self.snapshot},
-                                "host_receipts": {"armed": {"captured": True, "fingerprint": fingerprint},
-                                                  "verified": {"verified": True, "fingerprint": fingerprint,
-                                                               "remaining": []}},
+                                "host_network": {"unchanged": True, "changes": []},
                                 "batch_report": "acceptance-fixture.json"}}
         self.executor.return_value = 0
-        for before, expected in ((None, 0), (state, 7)):
+        for before, expected in ((None, 0), (state, 3)):
             with self.subTest(previous=before is not None), patch.object(
                     scheduled.regression, "load", side_effect=[before, state]):
                 code, report = self.json_call()
                 self.assertEqual(code, expected)
                 if expected == 0:
-                    self.assertEqual(report["host_network"], "verified")
+                    self.assertEqual(report["host_network"], "unchanged")
                     self.assertEqual(report["cases"], {case: "pass" for case in cases})
                     self.assertEqual(report["disk_after"]["leftover_clones"], 0)
                 else:
@@ -159,7 +155,7 @@ class ScheduledTests(unittest.TestCase):
             name = f"202612{day:02d}T030000000000Z-{profile}"
             report = {"run": name, "profile": profile, "cases": cases, "groups": ["smoke"], "exit_code": 1,
                       "counts": {status: list(cases.values()).count(status) for status in ("pass", "fail", "blocked")},
-                      "host_network": "verified", "disk_after": scheduled.disk_totals(self.snapshot)}
+                      "host_network": "unchanged", "disk_after": scheduled.disk_totals(self.snapshot)}
             (directory / f"{name}.log").touch()
             scheduled.save_report(directory, report, keep=2)
             return report

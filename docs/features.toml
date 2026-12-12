@@ -529,7 +529,7 @@ server = "proxy.dns.fallback.server / egress.rule.dns.fallback.server / tunnel_d
 [[feature]]
 id = "cli-control"
 title = "命令行操作入口"
-design = ["89", "89.1", "89.3", "89.4", "89.5", "94.9", "94.10", "94.12", "96.2"]
+design = ["89", "89.1", "89.3", "89.4", "89.5", "94.9", "94.10", "94.12", "96.2", "108"]
 settings = "none: 默认开启，不设开关（维护者 2026-12-03 选定）"
 panel = "none: 命令行的改动经同一套动作直接反映在面板上，不另加提示"
 panel_status = "none: 命令行改动经同一套动作反映在各功能自己的状态上"

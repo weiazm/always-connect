@@ -237,19 +237,19 @@ title = "批次前置：记录宿主机基线"
 actions = ["status"]
 steps = [
   "scripts/alwaysconnect --json status，记录 helper.matches_bundle 与 connection.state",
-  "sysctl -n net.inet.ip.forwarding；ifconfig -l；df -g .",
+  "sysctl -n net.inet.ip.forwarding net.inet.ip.check_interface；ifconfig -l；pgrep -x InternetSharing bootpd gvproxy；df -g .",
   "TART_HOME=.local-build/virtualization/store tart list；pgrep -fl 'tart run'",
   "curl -sS -o /dev/null -w '%{http_code}' https://www.apple.com/",
   "codesign -dvvv /Applications/AlwaysConnect.app 2>&1 | grep CDHash",
 ]
 expect = [
-  "helper.matches_bundle 为 true；否则停止整批（run 会以 7 失败）",
-  "没有 bridge100 及以上的网桥，没有运行中的 tart run",
+  "helper.matches_bundle 为 true；否则停止整批",
+  "没有虚拟机网卡（bridge100 及以上、vmenet、feth），没有运行中的 tart run 或残留的 gvproxy",
   "除基线外没有 alwaysconnect-test-* 克隆；有就先删，并在报告里记下",
   "可用磁盘不少于 60 GiB，HTTPS 返回 2xx 或 3xx",
   "以上数值全部写进批次报告的 host_baseline",
 ]
-refs = ["AGENTS.md 虚拟机规则", "DESIGN §94.9"]
+refs = ["AGENTS.md 虚拟机规则", "DESIGN §108"]
 
 [[case]]
 id = "HOST-02"
@@ -264,17 +264,16 @@ requires = []
 entry = "py:batch:launch"
 timeout_sec = 21600
 harness = "batch"
-title = "整批只包在一个 run 里"
-actions = ["run"]
+title = "整批用户态网络，不借宿主机的 App"
 steps = [
-  "scripts/alwaysconnect run --require-host-network-restore --timeout <批次秒数> -- python3 scripts/vm-tests/host.py <批次入口>",
+  "python3 scripts/vm-tests/host.py batch --groups <组…>（批次入口自己在新进程组里起执行进程，带截止时间）",
 ]
 expect = [
-  "开头输出 host-network: armed {…}，结尾输出 host-network: verified {…}",
-  "退出码 0；为 6 时停止，按报告里的残留项处理，不许继续下一批；为 7 时停止",
-  "批次里不再单独在宿主机起 run（同一用户的 run 互斥，第二个会被拒）",
+  "每台来宾的 tart run 带 --net-fd，由各自的 gvproxy 提供网络；宿主机不出现虚拟机网卡",
+  "批次不调用宿主机 App 的 run、config export/import 或恢复网络，宿主机的设置与连接不被改动",
+  "执行进程正常结束，退出码 0",
 ]
-refs = ["DESIGN §89.5", "DESIGN §94.9", "DESIGN §94.10"]
+refs = ["DESIGN §108", "spec/vm-host-isolation.md"]
 
 [[case]]
 id = "HOST-03"
@@ -291,15 +290,16 @@ timeout_sec = 120
 harness = "batch"
 title = "批次后宿主机没有虚拟机残留"
 steps = [
-  "批次结束后重复 HOST-01 的只读命令",
-  "对照 HOST-02 输出的 verified 指纹",
+  "批次结束后重复 HOST-01 的只读命令，与批次前逐项对照",
 ]
 expect = [
-  "net.inet.ip.forwarding 等于批次前的值",
-  "ifconfig -l 没有 bridge100 及以上的网桥",
-  "verified 指纹里没有新增的回环跳过；维护者在场时可再用 sudo pfctl -s Interfaces -v 只读核对，不显示 lo0 (skip)",
+  "net.inet.ip.forwarding、net.inet.ip.check_interface 与批次前相同",
+  "没有新增的虚拟机网卡，系统互联网共享（InternetSharing、bootpd）的运行状态与批次前相同",
+  "没有残留的 gvproxy 和测试克隆",
+  "任一项不同即记失败，批次以退出码 6 停止，不自动重跑；批次只读不还原，由维护者按报告处理",
+  "路由、DNS 与隧道网卡不参与对照：它们随 Wi-Fi、睡眠和 VPN 自行变化，用户态网络碰不到",
 ]
-refs = ["DESIGN §94.8", "DESIGN §94.9", "L60", "L64", "L65"]
+refs = ["DESIGN §94.8", "DESIGN §108", "L60", "L64"]
 
 [[case]]
 id = "HOST-04"
@@ -388,17 +388,16 @@ entry = "py:batch:launch"
 timeout_sec = 900
 harness = "batch"
 title = "中途中断整批"
-actions = ["run"]
 steps = [
-  "批次运行中向外层 run 发送 SIGINT",
+  "来宾运行中向批次执行进程组发送 SIGINT",
   "之后执行 HOST-01 的只读命令",
 ]
 expect = [
-  "run 退出码 130，并仍输出宿主机网络的核对结果",
-  "没有运行中的 tart run，已停机的测试克隆及其磁盘在当轮删除并有报告",
-  "net.inet.ip.forwarding 等于批次前的值",
+  "执行进程退出码 130",
+  "没有运行中的 tart run 和 gvproxy，已停机的测试克隆及其磁盘在当轮删除并有报告",
+  "与批次前对照，HOST-03 的各项都没有变化",
 ]
-refs = ["DESIGN §89.5"]
+refs = ["DESIGN §108"]
 
 [[case]]
 id = "HOST-08"
