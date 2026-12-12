@@ -20,8 +20,8 @@
 本方案不放宽 `AGENTS.md`、DESIGN §94.9–94.10 与 `spec/local-automation-test.md` 的任何安全边界：
 
 - **宿主机零网络副作用**：绝不在宿主机执行 `sudo`、不触碰宿主机 `/Applications/AlwaysConnect.app`、不改宿主机网络配置。
-- **单次外层网络护栏**：宿主机上一切涉及虚拟机的操作必须整段包在单次 `scripts/alwaysconnect run --require-host-network-restore` 中；退出码 `6`（宿主机存在网络残留）或 `7`（缺回执或指纹不匹配）必须立即中止并上报告警，**绝不静默忽略或自动重跑**。
-- **资源配额硬上限**：Apple Silicon 上最多并行 **2 台** ARM macOS 来宾，单台维持 **2 核 CPU / 4 GiB 内存 / 60 GB 磁盘上限**，使用 Tart 默认 NAT，宿主机保留唯一一份干净基线 `alwaysconnect-base`。
+- **宿主机网络只读对照**（2026-12-12 起取代原先的外层 `run` 护栏，见 `spec/vm-host-isolation.md`、DESIGN §108）：来宾只用用户态网络，批次不调用宿主机 App；批次前后只读对照宿主机网络，有变化即以退出码 `6` 立即中止并上报，**绝不静默忽略或自动重跑**。
+- **资源配额硬上限**：Apple Silicon 上最多并行 **2 台** ARM macOS 来宾，单台维持 **2 核 CPU / 4 GiB 内存 / 60 GB 磁盘上限**，使用用户态网络（gvproxy 经 `tart run --net-fd`，2026-12-12 起不再用 Tart 默认 NAT），宿主机保留唯一一份干净基线 `alwaysconnect-base`。
 - **能力边界诚实透明**：真实公司 Cisco 登录、手机上确认登录、真实 `utun`/DTLS 隧道、物理换网、合盖睡眠、公网 IPv6、严格常驻开销基线及 Intel 真机仍归 `real-mac` 真机清单，不在来宾里伪造结果。
 - **公开仓库零敏感信息**：全套用例、夹具、脚本与报告仅使用合成域名（`.example`/`.test`）、文档网段（RFC 5737：`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）及示例名称（`VPN-A`、`VPN-B`、`Staff`），报告与日志仅留本地 `.local-build/`。
 
@@ -38,7 +38,7 @@
   - `vm` + `vm-approx`（180 条，69 P0 / 83 P1 / 28 P2）：**139 条已接入 `batch`（含全部 69 条 P0）**，41 条为 `todo`（32 P1 + 9 P2）。
   - `mock`（26 条，20 P0 / 6 P1）：宿主机无副作用单测与模拟脚本。
   - `real`（26 条，7 P0 / 16 P1 / 3 P2）：真机清单项。
-- **核心护栏完备**：`batch.py` 已实现两槽锁（`automation.slot-1/2.lock`）、外层 `run --require-host-network-restore` 包装与回执校验、`HOST-01..08` 自动记录、`stage --reuse-app` 复用未变更的签名 App，以及每台克隆结束/中断后的 `tart delete` 回收。
+- **核心护栏完备**：`batch.py` 已实现两槽锁（`automation.slot-1/2.lock`）、宿主机网络的前后只读对照（2026-12-12 起取代外层 `run` 包装）、`HOST-01..08` 自动记录、`stage --reuse-app` 复用未变更的签名 App，以及每台克隆结束/中断后的 `tart delete` 回收。
 - **无人值守雏形已落地**：PR #91 已在 `host.py` / `regression.py` 中增加了 `regress --all|--resume|--rerun-failed --slots 2 --background` 与 `regression.json`/`regression.md` 输出。
 
 ### 2.2 六大真实瓶颈与短板
@@ -67,7 +67,7 @@ flowchart TD
     Trigger["触发方：Agent / 维护者按需触发 — 单条命令 regress run --tier full"] --> Guard["Stage 0a：前置预检（单实例锁/工作区干净/磁盘>=60GiB/清理停机残留）"]
     Guard --> StageBuild["Stage 0b：签名候选准备（stage --reuse-app + 验签与内置组件检查）"]
     StageBuild --> HostMock["Stage 0c：宿主机无副作用模拟 host-mock（cargo test + local-checks）"]
-    StageBuild --> WrapRun["进入唯一外层护栏：alwaysconnect run --require-host-network-restore"]
+    StageBuild --> WrapRun["记录宿主机网络基线（只读，批次结束后对照）"]
     HostMock --> Gate0{"host-mock 是否通过？"}
     Gate0 -->|失败且开启熔断| Abort0["直接出报告，零开机退出"]
     Gate0 -->|通过| Prep["Stage 1：候选预烘培（1 台来宾，装 App + 审后台服务 + 装 faults.rb -> 关机定格 cand）"]
@@ -81,7 +81,7 @@ flowchart TD
     Teardown --> Report["产出 summary.json / regression.json / regression.md 并滚动清理过期历史产物"]
 ```
 
-> **并行优化细节**：`Stage 0c`（`host-mock`）完全不碰宿主机网络也不启动虚拟机，可以与 `Stage 0b` 复用构建产物并在进入 `alwaysconnect run` 之前跑完（或在 `--skip-mock` 时跳过）。这样如果 Rust 单测或本机模拟已经挂了，连 1 台虚拟机都不用开，2–3 分钟内直接失败返回。
+> **并行优化细节**：`Stage 0c`（`host-mock`）完全不碰宿主机网络也不启动虚拟机，可以与 `Stage 0b` 复用构建产物并在启动任何来宾之前跑完（或在 `--skip-mock` 时跳过）。这样如果 Rust 单测或本机模拟已经挂了，连 1 台虚拟机都不用开，2–3 分钟内直接失败返回。
 
 ### 3.2 提速核心一：每轮临时候选预烘培镜像（Ephemeral Prepared Candidate Image）
 
@@ -183,7 +183,7 @@ flowchart TD
      - `regress resume`（绑定同一 `sha + candidate`，精准跳过已落盘 `pass` 用例，从中断的那一条继续）；
      - `regress rerun-failed`（只重跑 `fail`/`flaky`/`inject-failed`/`blocked` 项；支持修复 bug 切到新 `sha` 后直接复测，并在报告中逐条记录实际验证通过的 `sha`）。
 3. **动态超时与早停保护**：
-   - 外层 `alwaysconnect run --timeout <T>` 不再硬编码 `21600`，而是由调度器根据本次入选用例的 `sum(timeout_sec) / slots + 克隆预热裕量` 自动计算（封顶 `21600`，下限 `900`）。
+   - 批次执行进程的截止时间 `<T>` 不再硬编码 `21600`，而是由调度器根据本次入选用例的 `sum(timeout_sec) / slots + 克隆预热裕量` 自动计算（封顶 `21600`，下限 `900`）。
    - **环境阻塞早停**：若连续 2 个独立克隆在公网 HTTPS 预检阶段均报 `blocked`，自动中止队列并记 `env_blocked`，不反复开机重试。
    - **失败复跑口径**：仅产品断言 `fail` 自动在全新克隆里复跑 **1 次**；若复跑通过记为 `flaky`（保留两次完整证据），**P0 项为 `flaky` 时放行判定仍为不通过**；`inject-failed` 与 `blocked` 单独归类，不冒充产品缺陷也不冒充通过。
 
@@ -194,7 +194,7 @@ flowchart TD
      - `alwaysconnect-cand-<sha8>-<nonce>`（临时候选预烘培镜像）
      - `alwaysconnect-test-<slot>-<nonce>`（一次性执行克隆）
    - **第一层（单机退出）**：每个 `clone_test` 的 `finally` 立即 `tart stop`（超时则 `SIGTERM`→`SIGKILL`）并 `tart delete`。
-   - **第二层（批次/信号收尾）**：外层监管捕获 `SIGINT`/`SIGTERM`/`SIGHUP`，按进程组优雅中止来宾，回收全部 `alwaysconnect-test-*` 与 `alwaysconnect-cand-*`，退出 `alwaysconnect run` 完成宿主机网络回执核对。
+   - **第二层（批次/信号收尾）**：外层监管捕获 `SIGINT`/`SIGTERM`/`SIGHUP`，按进程组优雅中止来宾，回收全部 `alwaysconnect-test-*` 与 `alwaysconnect-cand-*`，随后只读对照宿主机网络。
    - **第三层（预检与手动兜底）**：下次启动前预检以及独立命令 `regress cleanup` 统一扫描并清理任何已停机的临时克隆/临时候选镜像，始终保护 `alwaysconnect-base` 与验收证据不被误删。
 2. **`.local-build/virtualization/` 历史产物滚动回收（补齐现网缺口）**：
    - 现有 `host.py` 每次都会在 `input/` 与 `runs/` 新增子目录但从不清理。新方案在每次成功收尾和 `cleanup` 时按策略自动裁剪（可配环境变量/参数）：
@@ -202,8 +202,8 @@ flowchart TD
      - `runs/`：保留最近 **10** 轮的证据目录（失败/阻塞轮次优先保留，纯通过的历史详细日志与截图按轮次滚动清理）；
      - 报告 JSON/MD：保留最近 **30** 份摘要。
    - 收尾报告继续强制输出：`可用空间`、`基线分配块占用`、`测试盘与 cand 占用（应为 0）`、`残留克隆数（应为 0）`、`本轮清理的过期历史目录体积`。
-3. **宿主机网络异常硬中止（退出码 6/7）**：
-   - 若外层 `alwaysconnect run --require-host-network-restore` 返回 `6`（宿主机存在网络残留）或 `7`（回执缺失或指纹不一致），脚本必须立即中止并以对应退出码退出，同时在 `summary.json` 与 `regression.md` 中高亮列出残留项，交由维护者或排查流程处理，**绝不忽略或自动重试**。
+3. **宿主机网络异常硬中止（退出码 6）**：
+   - 若批次前后的宿主机网络对照有变化（IP 转发、虚拟机网卡、系统互联网共享或残留的 gvproxy），脚本必须立即中止并以退出码 6 退出，同时在 `summary.json` 与 `regression.md` 中高亮列出残留项，交由维护者或排查流程处理，**绝不忽略或自动重试**。
 
 ### 3.8 `host.py` 模块化拆分规划
 
@@ -215,7 +215,7 @@ scripts/vm-tests/
   runner/
     cli.py                 # 参数解析、regress run/resume/rerun-failed/status/stop/cleanup
     catalogue.py           # 读取 cases.toml（schema v2）、校验、按 tier/group/feature 过滤
-    guard.py               # 前置门控、单实例锁与僵尸锁检测、alwaysconnect run 包装与回执校验
+    guard.py               # 前置门控、单实例锁与僵尸锁检测、宿主机网络只读对照
     pool.py                # cand 预烘培、APFS 克隆生命周期、taint & retire、磁盘滚动清理
     scheduler.py           # 波次门控、夹具分桶、LPT 两槽并发调度、失败复跑
     guest_session.py       # SSH ControlMaster、VNC Console/OCR、detached 启动与 events.jsonl 消费
@@ -304,7 +304,7 @@ scripts/vm-tests/
 按照维护者要求（2026-12-05），本方案**仅做按需触发，不在宿主机配置 `launchd` 定时任务、电量门控、SHA 去重或常驻后台轮询**，避免过度设计与意外打扰主力机：
 
 - **什么时候跑**：由维护者或 agent 在需要验收/回归时按需触发（例如发版前跑 `--tier full`，大改后跑 `--tier p0`，快速验证跑 `--tier smoke` 或 `--groups`）；
-- **启动前只做四项必要预检**：工作区干净、可用磁盘 ≥ 60 GiB、无运行中的 `tart run` / `bridge100+` / 并发 `alwaysconnect run`、以及公网 HTTPS 基线可达；
+- **启动前只做四项必要预检**：工作区干净、可用磁盘 ≥ 60 GiB、无运行中的 `tart run` / 虚拟机网卡 / 残留的 gvproxy、以及公网 HTTPS 基线可达；
 - **以后如确需接入定时触发**：因为总入口本身已经是无交互单命令 + 标准退出码 + `summary.json`，未来由外部调度直接调用同一条命令即可，无需在脚本内堆砌定时调度状态机。
 
 ---

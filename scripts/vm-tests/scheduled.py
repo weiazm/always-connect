@@ -103,8 +103,7 @@ def make_plan(host, data, args):
             "groups": batch.regression_groups(data, runnable), "case_ids": runnable,
             "disk": {"available_bytes": available, "minimum_gib": args.min_free_gib,
                      "sufficient": available >= args.min_free_gib * GIB},
-            "command": command,
-            "network_guard": ["scripts/alwaysconnect", "run", batch.RUN_OPTION]}, selected
+            "command": command}, selected
 
 
 def history_paths(directory):
@@ -184,7 +183,7 @@ def run(host, data, plan, selected, args):
     directory.mkdir(mode=0o700, exist_ok=True)
     name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + f'-{plan["profile"]}'
     report = {"schema": 1, "run": name, "profile": plan["profile"], "base_ref": plan["base_ref"],
-              "groups": plan["groups"], "case_ids": plan["case_ids"], "host_receipts": {},
+              "groups": plan["groups"], "case_ids": plan["case_ids"],
               "host_network": "not run", "disk_after": None, "batch_report": None, "disk_preflight": plan["disk"]}
     cases = {}
     with (directory / f"{name}.log").open("x", encoding="utf-8") as log, redirect_stdout(log):
@@ -214,16 +213,17 @@ def run(host, data, plan, selected, args):
                 cases = {case: after["cases"][case]["status"] for case in after["completed_case_ids"]}
                 last_batch = after.get("last_batch") or {}
                 if last_batch.get("finished_at", "") >= after["last_request"]["started_at"]:
-                    evidence = last_batch.get("host_receipts", {})
+                    network = last_batch.get("host_network", {})
                     final_disk = disk_totals(last_batch.get("disk_cleanup", {}).get("final", {}))
-                    report.update(host_receipts=evidence, host_network="verified" if batch.valid_receipts(evidence) else "unverified",
+                    report.update(host_network="unchanged" if network.get("unchanged") is True else
+                                  "changed" if network.get("changes") else "unverified",
+                                  host_network_changes=network.get("changes", []),
                                   batch_report=last_batch.get("batch_report"), disk_after=final_disk)
-            if code in (6, 7):
-                report.update(error="Host network residue remains" if code == 6 else "Host network receipts do not match",
-                              host_network="unverified")
-            elif code == 0 and (report["host_network"] != "verified" or not report["disk_after"]
+            if code == batch.HOST_NETWORK_CHANGED:
+                report.update(error="The VM run changed the host network", host_network="changed")
+            elif code == 0 and (report["host_network"] != "unchanged" or not report["disk_after"]
                                 or report["disk_after"]["leftover_clones"] or report["disk_after"]["leftover_candidates"]):
-                code = 7 if report["host_network"] != "verified" else 3
+                code = batch.HOST_NETWORK_CHANGED if report["host_network"] == "changed" else 3
                 report["error"] = "Unable to confirm host cleanup"
             elif code == 0 and (len(cases) != len(plan["case_ids"]) or set(cases.values()) != {"pass"}):
                 code = 1
@@ -279,7 +279,6 @@ def main(host, argv):
                 print(f'VM profile {args.profile} will run {", ".join(plan["groups"])} ({len(plan["case_ids"])} cases).')
                 print(f'Free now: {disk["available_bytes"] / GIB:.1f} GiB. Required after cleanup: {args.min_free_gib} GiB.')
                 print(f'Command: {shlex.join(plan["command"])}')
-                print(f'Worker guard: {shlex.join(plan["network_guard"])}')
             return 0
         host.WORK.mkdir(parents=True, exist_ok=True)
         with batch.lock(host.WORK / "scheduled.lock"), batch.lock(host.WORK / "automation.lock"):
