@@ -302,6 +302,14 @@ pub extern "C" fn ac_event_history_relay_failure(id: u32, detail: u32) -> u32 {
     u32::from(RELAY_FAILURES.fetch_add(1, Ordering::Relaxed) == 2)
 }
 
+/// Only the menu-bar App writes the user's `app.log` (DESIGN §98.5): it
+/// starts the history at launch. Test programs that link this code never
+/// start it, so their synthetic events stay out of the user's log, and the
+/// background service runs as root with a log of its own.
+fn writes_user_log(started: bool, euid: libc::uid_t) -> bool {
+    started && euid != 0
+}
+
 #[no_mangle]
 pub extern "C" fn ac_event_history_record(code: u32, detail: u32) {
     let Some((_, code)) = APP_CODES.iter().find(|(value, _)| *value == code) else { return };
@@ -313,7 +321,7 @@ pub extern "C" fn ac_event_history_record(code: u32, detail: u32) {
         13 => Some(Detail::ServiceUnavailable), _ => None,
     };
     record(*code, detail, None);
-    if unsafe { libc::geteuid() } != 0 {
+    if writes_user_log(WRITER.get().is_some(), unsafe { libc::geteuid() }) {
         let entry = Entry { at: now(), code: *code, detail, index: None, attempt: None, count: 1 };
         let text = format_entry(&entry);
         crate::relay_log::write_app(text.split_once(' ').map_or(text.as_str(), |(_, message)| message));
@@ -333,6 +341,14 @@ pub extern "C" fn ac_event_history_flush() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_started_user_process_writes_the_user_log() {
+        assert!(writes_user_log(true, 501));
+        assert!(!writes_user_log(false, 501), "a test program never started the history");
+        assert!(!writes_user_log(true, 0), "the background service has its own log");
+        assert!(!writes_user_log(false, 0));
+    }
 
     #[test]
     fn only_pending_events_start_the_writer() {

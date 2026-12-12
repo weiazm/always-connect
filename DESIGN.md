@@ -5996,6 +5996,14 @@ OBS-01 至 OBS-06 验证路由器 ARP 故障、登录时网关路径、服务替
 
 宿主机网络指纹核对通过，共享网络造成的回环跳过已还原。收尾可用空间约 112 GiB，基线分配约 25.93 GiB，测试盘占用及残留克隆数均为零。本机隔离进程以相同的空闲计时器比较监听和历史写入启用前后，物理内存 1,504 → 1,792 KiB，采样 CPU 均为 0.0%，每秒空闲唤醒均为 0。该数据的测量对象为隔离进程。
 
+### 98.5 测试程序不写用户的 app.log（2026-12-12）
+
+2026-12-12 排查合盖后直连时发现，用户 `~/Library/Logs/AlwaysConnect/app.log` 里有成串的假事件：同一秒 8 条 `disconnected role=on-demand`、一条 `login-preparation-failed role=service-unavailable`，随后是 `split-proxy-disabled role=cli`、`drop-protection-enabled role=cli` 和 12 条 `gateway-connected`。出现时间与本机检查开始的时间吻合（例如 03:58 开始 `cargo test` 和 `local-checks.sh`，04:00 出现这一串）。原因是 `ac_event_history_record` 只看是否为 root，非 root 进程记一条事件就写一行用户日志，没有改向。本机检查里编进 `Observability.swift` 的测试程序（如 `on-demand-test.sh` 的接线测试）因此把合成事件写进了用户真实的日志，这会误导排查。
+
+现在只有启动过事件历史的进程才写 `app.log`。事件历史只在菜单栏 App 启动时由 `Observability.start(at:)` 初始化。后台服务也会初始化，但它以 root 运行，本来就不写这个文件。设置窗口子进程不初始化，它的动作经父子通道交给菜单栏 App 执行并记录（§32.15），所以面板事件照常进日志。测试程序都不初始化事件历史，也就都不再写。这是宿主机隔离改造的第一批，见 `spec/vm-host-isolation.md`。
+
+验证级别：Rust 单测覆盖四种组合（已启动或未启动、root 或非 root），只有"已启动且非 root"会写。本机跑 `scripts/on-demand-test.sh`（接线测试全部通过），前后对比用户 `app.log`，行数和内容都没有变化（1121 → 1121）。同一测试在旧代码下写入的那一串事件，是由时间吻合和代码路径推断的，没有在旧版本上重跑复现。菜单栏 App 自身的事件照常写入，需要随下一版安装后确认（无新增常驻路径，开销不变）。
+
 ## 九十九、一键体检重读与防火墙判定
 
 ### 99.1 系统读回短暂失败
