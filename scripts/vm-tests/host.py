@@ -2489,7 +2489,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             report["cases"][case["id"]]["notes"] = "No individual batch entry"
     if not pending:
         return report
-    fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
+    fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14", "PUB-06",
                       "UPD-02"}
     # A fresh-base case may consume the guest (uninstall, recovery), so it
     # never shares its clone with the cases after it. Smoke deliberately

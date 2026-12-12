@@ -409,6 +409,29 @@ fn socks5_carries_the_name_and_both_directions() {
 }
 
 #[test]
+fn custom_proxy_doh_answer_reaches_socks5_as_the_answered_address() {
+    // VM PUB-05 (2026-12-12): with a custom proxy DNS (here DoH) the relay
+    // asks the proxy for the answered address, never the name (DESIGN §八十三).
+    let site = origin();
+    let proxy = socks_proxy(site.address, Behaviour::default());
+    let server = format!("proxy:0 socks5 127.0.0.1 {}", proxy.port);
+    let r = rig(&list(&[
+        &server,
+        r#"proxydns:0 {"primary":"https://dns.example/dns-query","doh":true}"#,
+        "via:0:full:site.example",
+    ]));
+    let (_, policy) = r.routing.dns_for_name("site.example").expect("the custom DoH policy");
+    let fake = r.routing.answer_with_dns("site.example", &policy, Some(Ipv4Addr::new(203, 0, 113, 7)), 30).unwrap();
+    assert!(is_fake(fake));
+    round_trip(&mut r.open_address(SocketAddrV4::new(fake, 443)), "");
+    assert_eq!(proxy.asked.recv_timeout(Duration::from_secs(5)).unwrap(), "203.0.113.7:443");
+    // Without the DNS policy the pinned answer is stale: refused, no proxy request.
+    r.routing.set_table(Table::parse(&list(&[&server, "via:0:full:site.example"])));
+    refused(r.open_address(SocketAddrV4::new(fake, 443)));
+    assert!(proxy.asked.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
 fn passwords_reach_socks5_and_http_proxies() {
     let site = origin();
     let socks = socks_proxy(site.address, Behaviour { password: Some(("alice", "s3cret:pw")), ..Default::default() });
