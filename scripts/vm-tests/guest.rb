@@ -444,7 +444,12 @@ GUARDED_FIXTURE_CASES = %w[
   DNS-01 DNS-02 DNS-03 DNS-04 DNS-05 DNS-06 DNS-10 DNS-11 DNS-12 DNS-13 DNS-14 DNS-15 DNS-16 DNS-17 DNS-18 DNS-21 DNS-22 DNS-23
   TUN-01 TUN-02 TUN-06 TUN-08 TUN-09 TUN-10
   OWN-02 OWN-TUN-01 OWN-TUN-02 SEC-06
+  PUB-01 PUB-02 PUB-03 PUB-04 PUB-05 PUB-06
 ].freeze
+
+# These reach the real internet (cases_public_net.rb). They check it before
+# the guarded run, so an offline guest reports blocked instead of a failed run.
+PUBLIC_NET_CASES = %w[PUB-01 PUB-02 PUB-03 PUB-04 PUB-05 PUB-06].freeze
 
 def run_registered_case(output, id, system_dns_dir = nil, batch: false)
   dns_key = 'ALWAYSCONNECT_VM_SYSTEM_DNS_DIR'
@@ -458,6 +463,7 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
   if respond_to?(entry, true)
     begin
       Dir.mktmpdir("alwaysconnect-#{id}-") do |scratch|
+        public_net_preflight if PUBLIC_NET_CASES.include?(id)
         if GUARDED_FIXTURE_CASES.include?(id)
           evidence = File.join(scratch, 'observed.json')
           begin

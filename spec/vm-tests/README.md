@@ -98,6 +98,7 @@ python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-o
 | 第二个用户 | 来宾真实触发 | `sysadminctl -addUser` | 控制通道与后台服务的用户隔离 | 快速用户切换的界面见 I30 |
 | 宿主机虚拟机残留（跳过回环、IP 转发、共享锚点、共享网桥） | 来宾真实触发 | `lo0-skip`、`forwarding`、`top-anchor`、`bridge` | 这些系统状态对产品的影响（§94.8；宿主机指纹已退役，§108.5） | 宿主机上真实的 Tart 残留：HOST-03 与真机 L60、L64 |
 | 代理、上游、证书指纹故障 | 来宾真实触发 | 夹具开关 | 失败原因、不改走直连、恢复 | 无 |
+| 真实公网网站、真实证书与真实出口国家 | 来宾真实触发（只用固定的通用测试地址） | `public-net` 组：来宾经用户态网络直连公网，SOCKS5 夹具把规则命中的名字转发到真实网站 | 真实 DNS 与路由、系统证书校验、代理收到域名、未命中的网站走物理网卡、出口保护读真实 `/cdn-cgi/trace` 后放行与拦截 | 真实代理服务器、Hysteria2 与 QUIC 丢弃：真机 L1、L18、L27 |
 | 公网 IPv6 | 不在来宾做 | Tart 的 NAT 没有公网 IPv6 | 无 | 真机 I37、I39、L35 |
 | 公司网关登录、手机批准、Cisco | 不在来宾做 | 无 | 无 | mock：`cisco-engine-test`、`approval-wait-test`、`login-gateway-test`、CI 的 ocserv；真机 H、A 节 |
 | 真实隧道（utun、DTLS、隧道里掉线重连） | 不在来宾做 | 无 | 无 | mock：`session-test`、`relay-test`、CI rust-linux 的 ocserv 与 gate-harness；真机 I 节 |
@@ -105,6 +106,21 @@ python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-o
 | 通知送达、全局热键 | 不在来宾做 | 需要辅助功能权限和真实通知中心 | 无 | 真机 D4 |
 | 严格开销基线 | 来宾只看趋势 | 同一来宾改前改后各采样 4 次取中位数 | 有没有明显变差 | 真机按 DESIGN §三十二 的基线 |
 | Intel | 不在来宾做 | Apple Silicon 上只能跑 ARM macOS | 无 | CI 的 macos-intel 与 Intel 真机 N 节 |
+
+### 真实公网组
+
+其余各组的网站、DNS 和 trace 都是来宾里的夹具。`public-net` 组的三条用例改为访问真实公网，代理仍用来宾里的 SOCKS5 夹具（DESIGN §109）。维护者的要求："你目标测试的地址不要用我们实际工作时使用的，最好是固定一些测试专用的通用地址，比如你别用openai的接口，或者claude的接口做事情"。所以只访问 `scripts/vm-tests/fixtures.rb` 里 `PUBLIC_TEST_ENDPOINTS` 列出的三个地址：IANA 保留的 `example.com`、`example.org`，以及 Cloudflare 公共解析器的站点 `one.one.one.one`（提供 `/cdn-cgi/trace`）。增加地址要先经维护者同意。
+
+- PUB-01：`example.com` 命中代理规则，解析到合成地址并走代理网卡；夹具收到域名后转发到真实网站，系统证书校验通过并返回 200。
+- PUB-02：代理开着时，未命中的 `example.org` 解析到真实地址，经物理网卡直连，返回 200，夹具没有收到这个名字。
+- PUB-03：先直连读一次真实 trace，记下出口国家。规则只允许这个国家时放行。改成只允许另一个国家后，新连接 7 秒内被断开。改回后恢复放行。
+- PUB-04：本机 DNS 来自 DHCP（不是 `networksetup` 写死的），代理开着时，未命中的 `example.org` 经转发器的 A、TXT、NS、MX 与直接问 DHCP 的 DNS 一致，AAAA 为空，HTTPS 记录去掉地址提示，不存在的名字仍是 NXDOMAIN。
+- PUB-05：代理 DNS 设为 DoH `https://one.one.one.one/dns-query`，命中的 `example.com` 经真实 DoH 解析到合成地址，诊断和体检都报首选正常，经代理访问返回 200。代理收到的是 DoH 应答里的地址而不是域名，夹具只转发加规则前直接向这台 DoH 读到的地址（DESIGN §109.6）。
+- PUB-06：同 PUB-04 的前提，网卡断开 10 秒再恢复，20 秒内转发器重新用上 DHCP 给的 DNS，命中和未命中的网站都能打开。这条要断网，单独克隆。
+
+其余 DNS 用例都用写死的夹具 DNS，后台服务读的是 Setup 键；真实网络的 DNS 来自 DHCP，走 State 键和 DHCP 第 6 项，只有 PUB-04、PUB-06 覆盖。还没做的真实程度改进按性价比排在 [spec/vm-realism.md](../vm-realism.md)。
+
+每条用例在来宾自己的 `run` 之外先做公网预检：三个地址都要经真实 DNS 解析到公网地址，并返回证书校验通过的 200。预检不通，或用例中途断了公网，都记 `blocked`，不记 `fail`。这一组不装来宾 DNS 夹具。夹具只转发到用例在加规则前解析出的公网地址，不自己解析。出口国家只写进本次的本地证据，trace 里的 `ip=` 一律不记，任何提交的文件都不写观察到的国家或地址。来宾出网经宿主机，所以出口国家就是宿主机当时的公网出口。用例只拿同一次运行里直连读到的国家作比较，宿主机 VPN 连没连不影响判定。
 
 ### 真机 P0 的隔离网关与 DNS 前置条件
 
@@ -290,6 +306,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 沿用 `scripts/vm-tests/fixtures.rb` 的名字，新夹具也按这些约定：
 
 - 域名只用 `.example` 或 `.test`，例如代理目标 `vm-proxy.example`，DoH 为 `vm-dns-primary.example` 与 `vm-dns-backup.example`。
+  唯一例外是 `public-net` 组访问的真实公网地址，只能取自 `PUBLIC_TEST_ENDPOINTS`（见第四节「真实公网组」）。
 - 地址只用文档网段：`192.0.2.0/24`（首选 DNS `192.0.2.53`）、`198.51.100.0/24`（备用 DNS `198.51.100.53`）、`203.0.113.0/24`（目标 `203.0.113.31`）。被代理或受保护的目标不能用回环地址或来宾所在网段（spec/local-automation-test.md 三.4）。
 - 服务器名用 VPN-A、VPN-B，Group 用 Staff。账号和密码每个克隆随机生成。
 - 空闲体检用例给当次来宾放入合成网站清单，并设为不使用登录证书。首次体检若弹出 macOS 本地网络授权，在来宾控制台许可后由产品实测局域网应答。

@@ -47,6 +47,7 @@ graphical = "在来宾的图形登录会话中启动脚本"
 proxy_startup = "PRX-09 的来宾代理启动协调入口"
 guarded_run = "使用 guest.rb 已有的来宾 alwaysconnect run 包装"
 own_cstp = "独立自建隧道网关、证书和带查询记录的来宾物理 DNS"
+public_net = "来宾经用户态网络直连真实公网与真实 DNS，只访问 fixtures.rb 的 PUBLIC_TEST_ENDPOINTS；不能与 dns 夹具同用"
 
 # entry 按 scripts/vm-tests 下的文件定位。mock 的完整命令顺序仍取 run。
 # HOST-* 由 batch.launch 记录。manual 的 timeout_sec = 0 表示无自动化超时。
@@ -151,6 +152,10 @@ title = "App 更新检查与网站清单"
 order = 2
 method = "vm"
 title = "时钟、磁盘、日志上限与开销趋势"
+[groups.public-net]
+order = 2
+method = "vm"
+title = "真实公网（只用固定的通用测试地址）"
 [groups.service-security]
 order = 3
 method = "vm"
@@ -5857,3 +5862,183 @@ expect = [
   "物理网络稳定恢复后只启动一次登录，手动断开后外网可达",
 ]
 refs = ["DESIGN §106", "H9"]
+
+# ───────────────────────── 真实公网 public-net ─────────────────────────
+# 只访问 fixtures.rb 的 PUBLIC_TEST_ENDPOINTS（DESIGN §109）。公网预检不通记 blocked，不记 fail。
+
+[[case]]
+id = "PUB-01"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "public-net"
+isolation = "shared"
+cuts_network = false
+requires = ["guarded_run", "public_net"]
+entry = "ruby:cases_public_net:case_pub_01"
+timeout_sec = 180
+harness = "batch"
+title = "经代理打开真实公网网站"
+actions = ["split.proxy.set", "split.status"]
+steps = [
+  "公网预检：example.com、example.org、one.one.one.one 都能经真实 DNS 解析到公网地址并返回证书校验通过的 200，否则记 blocked",
+  "先用真实 DNS 记下 example.com 的公网地址交给 SOCKS5 夹具转发，再加规则 full:example.com，split proxy on",
+  "解析 example.com，route -n get 该地址；不带 --cacert 用系统信任 curl https://example.com/",
+  "读夹具的代理请求与转发记录",
+]
+expect = [
+  "解析到 198.19.128.0/17，路由走代理网卡（198.19.255.249 的 utun）",
+  "HTTPS 200，ssl_verify_result 为 0，内容不是夹具源站",
+  "夹具收到的是域名 example.com（不是地址），并真实连上了公网网站",
+]
+refs = ["DESIGN §109", "DESIGN §69.20", "DESIGN §95", "L1", "L18"]
+notes = "真实网站、真实证书和真实 DNS，但代理仍是来宾里的 SOCKS5 夹具。真实代理服务器与 Hysteria2 见真机 L1、L18。"
+
+[[case]]
+id = "PUB-02"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "public-net"
+isolation = "shared"
+cuts_network = false
+requires = ["guarded_run", "public_net"]
+entry = "ruby:cases_public_net:case_pub_02"
+timeout_sec = 180
+harness = "batch"
+title = "代理开着时未命中的真实网站走直连"
+actions = ["split.proxy.set"]
+steps = [
+  "公网预检同 PUB-01",
+  "规则只加 full:example.com，split proxy on，确认 example.com 解析到合成地址",
+  "解析 example.org，route -n get 其地址与默认路由；系统信任 curl https://example.org/",
+]
+expect = [
+  "example.org 解析到真实公网地址（不在 198.19.128.0/17），路由走默认路由的物理网卡（en 开头）",
+  "HTTPS 200 且证书校验通过，连上的地址同样走物理网卡；SOCKS5 夹具没有收到 example.org",
+]
+refs = ["DESIGN §109", "DESIGN §69.20", "L18"]
+notes = "只证明未命中的网站不进代理网卡。真机上的家庭路由器与公司网络见 L18。"
+
+[[case]]
+id = "PUB-03"
+feature = "egress"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "public-net"
+isolation = "shared"
+cuts_network = false
+requires = ["guarded_run", "public_net"]
+entry = "ruby:cases_public_net:case_pub_03"
+timeout_sec = 240
+harness = "batch"
+title = "按真实 trace 的出口保护放行与拦截"
+actions = ["egress.set", "egress.status"]
+steps = [
+  "公网预检同 PUB-01；直连读一次 https://one.one.one.one/cdn-cgi/trace 记下 loc（只进本地证据，ip= 不记）",
+  "经 SOCKS5 夹具代理 one.one.one.one，出口规则只允许该国家，drop-protection on、egress set on；系统信任访问 /cdn-cgi/trace，读 egress status --json",
+  "规则改为只允许另一个国家（AQ），再访问并计时，读状态",
+  "规则改回该国家，再访问，读状态",
+]
+expect = [
+  "允许时访问成功，状态正常且国家等于直连读到的 loc；夹具至少转发了产品的 trace 与这次请求",
+  "改规则后新连接 7 秒内失败（连上代理网卡后被断开，没有 HTTP 应答），状态为拦截并写同一国家",
+  "改回后立即放行，状态回到正常；期间公网出口国家若变化记 blocked",
+]
+refs = ["DESIGN §109", "DESIGN §66.4", "DESIGN §七十一", "L27"]
+notes = "trace 和出口国家是真实的，代理仍是来宾夹具，出口国家就是宿主机当时的公网出口。不验证 QUIC 丢弃和通知，见真机 L27。"
+
+# 第二批（DESIGN §109.5）：本机 DNS 改由 DHCP 下发，名字经真实 DNS 与真实 DoH 解析。仍只访问 PUBLIC_TEST_ENDPOINTS。
+
+[[case]]
+id = "PUB-04"
+feature = "route-dns"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "public-net"
+isolation = "shared"
+cuts_network = false
+requires = ["guarded_run", "public_net"]
+entry = "ruby:cases_public_net:case_pub_04"
+timeout_sec = 180
+harness = "batch"
+title = "DHCP 下发的本机 DNS 经转发器处理真实应答"
+actions = ["split.proxy.set"]
+steps = [
+  "公网预检同 PUB-01；确认默认网卡的服务没有手动 DNS，用 ipconfig getoption 读出 DHCP 下发的 DNS",
+  "规则 full:example.com，split proxy on；scutil --dns 里有 127.0.0.1",
+  "对未命中的 example.org 分别直接问 DHCP 的 DNS 和问 127.0.0.1：A、A（+tcp）、A（+dnssec）、AAAA、HTTPS（TYPE65）、TXT、NS、MX；再问 vm-missing.example.org",
+  "dscacheutil 解析 example.org",
+]
+expect = [
+  "A、TXT、NS、MX 与 DHCP 的 DNS 逐条一致（不比 TTL），A 全是公网地址，TCP 也能答",
+  "+dnssec 时记录类型一致（真实应答带 RRSIG 时转发后也带）",
+  "AAAA 为空 NOERROR（§28.3）；HTTPS 记录条数一致且地址提示全部去掉（§42）",
+  "不存在的名字两边都是 NXDOMAIN；系统解析得到公网地址",
+]
+refs = ["DESIGN §109", "DESIGN §28.3", "DESIGN §42", "DESIGN §69.20", "DESIGN §八十三"]
+notes = "其余 DNS 用例都用 networksetup 写死夹具 DNS（Setup 键），这里走真实网络的 DHCP（State 键与 DHCP 第 6 项）。DHCP 的 DNS 是 gvproxy，再经宿主机解析器出去，只比同一次运行里两边的结果。"
+
+[[case]]
+id = "PUB-05"
+feature = "route-dns"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "public-net"
+isolation = "shared"
+cuts_network = false
+requires = ["guarded_run", "public_net"]
+entry = "ruby:cases_public_net:case_pub_05"
+timeout_sec = 180
+harness = "batch"
+title = "代理线路经真实 DoH 解析"
+actions = ["split.proxy.set", "checkup", "diag.export"]
+steps = [
+  "公网预检同 PUB-01；加规则前直接向 https://one.one.one.one/dns-query 读 example.com 的 HTTPS 记录，数出地址提示，再读 A 记录",
+  "SOCKS5 夹具按名字转发 one.one.one.one，按地址只转发刚读到的 example.com 的 A 记录；代理 DNS 设为 DoH 首选 https://one.one.one.one/dns-query、没有备用，规则 full:example.com，split proxy on",
+  "经 127.0.0.1 查 example.com 的 A（首次要建 TLS，10 秒内可重试并记次数）、AAAA、HTTPS；读夹具记录、诊断包的代理 DNS 行和体检 dns.custom",
+  "不带 --cacert 访问 https://example.com/",
+]
+expect = [
+  "A 是合成地址并走代理网卡；DoH 以域名经 SOCKS5 夹具真实连到 one.one.one.one",
+  "诊断为自定义 DoH、当前首选、首选成功数大于 0、没有回落；体检 dns.custom 通过",
+  "AAAA 为空，HTTPS 没有任何地址提示（真实记录带提示）",
+  "HTTPS 200，系统证书校验通过，连的是合成地址",
+  "代理收到的是 DoH 应答里的地址（§八十三）：按应答地址的请求至少一条，按域名和清单外地址的请求为 0",
+]
+refs = ["DESIGN §109", "DESIGN §109.6", "DESIGN §八十三", "DESIGN §107", "DESIGN §42", "L79"]
+notes = "DoH 服务器和证书是真实的（产品自己的 HTTP/1.1 客户端加系统 TLS），代理仍是来宾夹具。产品预设的 IP 字面量地址（https://1.1.1.1/dns-query）不在 PUBLIC_TEST_ENDPOINTS 里，没有测，见 spec/vm-realism.md。"
+
+[[case]]
+id = "PUB-06"
+feature = "route-dns"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "public-net"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["guarded_run", "public_net", "fault_worker"]
+entry = "ruby:cases_public_net:case_pub_06"
+timeout_sec = 240
+harness = "batch"
+title = "网卡断开再恢复后 DHCP 下发的 DNS 照常转发"
+actions = ["split.proxy.set"]
+steps = [
+  "公网预检同 PUB-01；本机 DNS 来自 DHCP（同 PUB-04）；夹具转发 example.com，规则 full:example.com，split proxy on，对照一次 example.org 的 A",
+  "注入 link-down 10 秒，等到期自动恢复",
+  "恢复后每次 2 秒超时查 127.0.0.1 的 example.org，最多 20 秒；再读 DHCP 的 DNS、scutil --dns 和代理状态",
+  "系统解析 example.com；访问 https://example.com/ 与 https://example.org/",
+]
+expect = [
+  "网卡回来后 DHCP 重新给出 DNS 且仍没有手动 DNS；20 秒内未命中的名字由转发器答出公网地址，并与 DHCP 的 DNS 一致",
+  "127.0.0.1 仍在系统解析器里，只开代理仍在运行",
+  "example.com 仍是合成地址，经代理 HTTPS 200 且夹具多了一次真实转发；example.org 经物理网卡 HTTPS 200",
+]
+refs = ["DESIGN §109", "DESIGN §28.1", "DESIGN §72.1", "L33"]
+notes = "同一网关断开再回来，DHCP 的 DNS 消失后再出现。换到另一个网关的网络仍需真机 L22、L33。"

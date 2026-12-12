@@ -29,6 +29,32 @@ DOH_BACKUP = 'vm-dns-backup.example'.freeze
 STAGED_CERTIFICATE = File.expand_path('../../fixture-cert.pem', __dir__).freeze
 STAGED_KEY = File.expand_path('../../fixture-key.pem', __dir__).freeze
 
+# The only real internet sites the public-net guest cases may reach (DESIGN §109).
+# Maintainer rule (2026-12-12): use fixed, generic addresses meant for testing,
+# never a service used for daily work (no AI service APIs, no company or work
+# systems). example.com and example.org are reserved by IANA for documentation;
+# one.one.one.one is Cloudflare's public resolver site and serves /cdn-cgi/trace.
+# Add an endpoint only with the maintainer's agreement.
+PUBLIC_TEST_ENDPOINTS = {
+  proxied: 'example.com',
+  direct: 'example.org',
+  trace: 'one.one.one.one'
+}.freeze
+# The case writes {host => IPv4} here, resolved before any proxy rule exists.
+PUBLIC_FORWARD = 'public-forward.json'.freeze
+# With a custom proxy DNS the relay connects to the answered address, not the
+# name (DESIGN §八十三). A case using one writes {host => [IPv4, ...]} here: the
+# A records the same DNS server returned before any proxy rule existed.
+PUBLIC_FORWARD_ADDRESSES = 'public-forward-addresses.json'.freeze
+PUBLIC_FORWARD_EVENTS = 'public-forward.jsonl'.freeze
+# A public forward must leave the guest: never loopback, private, link-local,
+# shared, benchmark (includes the proxy's synthetic range), documentation or
+# multicast addresses.
+NON_PUBLIC_IPV4 = %w[
+  0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24
+  192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3
+].map { |network| IPAddr.new(network) }.freeze
+
 def dns_question(packet)
   return nil if packet.nil? || packet.bytesize < 17 || packet.bytesize > 4096 || packet.byteslice(4, 2).unpack1('n') != 1
 
@@ -409,6 +435,12 @@ def socks_request(peer, tls_port, directory, auth: nil, egress_udp_origin: nil)
   return unless operation == 1 && port == 443
 
   record_proxy_request(directory, 'socks5', host, port)
+  public_address = public_forward_address(directory, host)
+  return relay_public(peer, directory, host, public_address) if public_address
+
+  answered_name = public_forward_name(directory, host)
+  return relay_public(peer, directory, answered_name, host) if answered_name
+
   if [DOH_PRIMARY, DOH_BACKUP].include?(host)
     label = host == DOH_PRIMARY ? 'primary' : 'backup'
     File.open(File.join(directory, 'dns-events'), 'a') { |log| log.puts(label) }
@@ -468,6 +500,74 @@ def http_connect(peer, tls_port, directory, auth: nil)
       name, value = header.split(':', 2)
       authorization = value.strip if value && name.casecmp('Proxy-Authorization').zero?
     end
+  end
+end
+
+def public_ipv4?(address)
+  ip = IPAddr.new(address.to_s)
+  ip.ipv4? && NON_PUBLIC_IPV4.none? { |network| network.include?(ip) }
+rescue IPAddr::InvalidAddressError
+  false
+end
+
+# Forward only listed public names, and only when the case opted in. The
+# fixture never resolves the name itself: with the rule active, the system
+# resolver would answer with the proxy's synthetic address and loop back here.
+def public_forward_address(directory, host)
+  return nil unless PUBLIC_TEST_ENDPOINTS.value?(host)
+
+  path = File.join(directory, PUBLIC_FORWARD)
+  return nil unless File.file?(path)
+
+  targets = JSON.parse(File.read(path))
+  address = targets[host] if targets.is_a?(Hash)
+  public_ipv4?(address) ? address : nil
+end
+
+# A CONNECT by address is forwarded only to a public address the case listed
+# for a public test name. Returns that name so the evidence stays by name.
+def public_forward_name(directory, address)
+  return nil unless public_ipv4?(address)
+
+  path = File.join(directory, PUBLIC_FORWARD_ADDRESSES)
+  return nil unless File.file?(path)
+
+  targets = JSON.parse(File.read(path))
+  return nil unless targets.is_a?(Hash)
+
+  targets.find do |name, addresses|
+    PUBLIC_TEST_ENDPOINTS.value?(name) && addresses.is_a?(Array) && addresses.include?(address)
+  end&.first
+end
+
+def record_public_forward(directory, host, event)
+  # Names only. The forwarded address stays out of the evidence.
+  File.open(File.join(directory, PUBLIC_FORWARD_EVENTS), 'a') do |events|
+    events.write(JSON.generate(host: host, event: event) + "\n")
+  end
+end
+
+def relay_public(peer, directory, host, address)
+  origin = begin
+    Socket.tcp(address, 443, connect_timeout: 6)
+  rescue SystemCallError, SocketError
+    record_public_forward(directory, host, 'unreachable')
+    # SOCKS5 reply 4: host unreachable.
+    peer.write([5, 4, 0, 1, 0, 0, 0, 0, 0].pack('C8n'))
+    return
+  end
+  begin
+    record_public_forward(directory, host, 'connected')
+    socks_reply(peer, 0)
+    outgoing = Thread.new { IO.copy_stream(peer, origin) }
+    begin
+      IO.copy_stream(origin, peer)
+    ensure
+      outgoing.kill
+      outgoing.join
+    end
+  ensure
+    origin.close
   end
 end
 
