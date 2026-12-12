@@ -11,7 +11,7 @@
 
 ## 执行波次与宿主机虚拟机互斥约定
 
-- **所有工作包均严格遵守 `AGENTS.md` 硬规则**：零敏感信息、不改宿主机网络与 `/Applications`、宿主机启动任何共享网络虚拟机必须经 `host.py` 外层 `alwaysconnect run --require-host-network-restore` 包裹、每轮结束回收全部测试克隆并汇报可用空间与残留克隆数（须为 0）。
+- **所有工作包均严格遵守 `AGENTS.md` 硬规则**：零敏感信息、不改宿主机网络与 `/Applications`、宿主机启动任何共享网络虚拟机必须经 `host.py` 外层 `alwaysconnect run --require-host-network-restore` 包裹、每轮结束回收全部测试克隆并汇报可用空间与残留克隆数（须为 0）。（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
 - **并发与虚拟机排期**：
   - **`VMA-1`**：纯离线 Python 开发与单测，**不启动虚拟机**，可立即并行开发、CI 绿后直接合入 `main`。
   - **`VMA-2`**：编码并在本机签名来宾验收 10 条新增 P1 用例，**优先独占宿主机 Tart 虚拟机槽位**，验收通过、回收克隆、CI 绿后合入 `main`。
@@ -93,7 +93,7 @@
    - 更新 `spec/vm-tests/cases.toml` 中上述 10 条用例的 `entry`、`harness = "batch"`、`requires`、`isolation`、`cuts_network`、`timeout_sec`。
    - 从 `spec/vm-tests/todo-allowlist.txt` 移除这 10 个编号。
 3. **本机签名来宾实测验收（独占宿主机 Tart 槽位）**：
-   - 在通过离线语法/登记表校验后，使用 `python3 scripts/vm-tests/host.py stage` 与 `python3 scripts/vm-tests/host.py batch --groups protection network-faults fallback --slots 2`（外层已自动包 `alwaysconnect run --require-host-network-restore`）在签名 macOS 来宾上实跑这 10 条新增用例验收，核对全部通过且宿主机网络恢复回执一致、所有测试克隆回收清零。
+   - 在通过离线语法/登记表校验后，使用 `python3 scripts/vm-tests/host.py stage` 与 `python3 scripts/vm-tests/host.py batch --groups protection network-faults fallback --slots 2`（外层已自动包 `alwaysconnect run --require-host-network-restore`）在签名 macOS 来宾上实跑这 10 条新增用例验收，核对全部通过且宿主机网络恢复回执一致、所有测试克隆回收清零。（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
 
 ### 文件边界与禁区
 - 允许修改：`scripts/vm-tests/cases_protection_extra.rb`（新增）、`scripts/vm-tests/cases_network_faults.rb`（新增）、`scripts/vm-tests/cases_protection.rb`、`scripts/vm-tests/protection_cases.py`、`scripts/vm-tests/guest.rb`、`scripts/vm-tests/host.py`（仅登记新用例与 `FB-06` 入口）、`scripts/vm-tests/faults.rb`（如观察器需补充只读查询）、`spec/vm-tests/cases.toml`、`spec/vm-tests/todo-allowlist.txt`、`DESIGN.md`（如需记录验收结论可记入 §97.1 末尾，不新增未登记小节号）。

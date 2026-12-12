@@ -199,11 +199,10 @@ enum ControlStatus {
             // `run` verifies HTTPS within its own deadline after privileged cleanup.
             return await ActionDispatcher.perform("recover", args: ["cleanup_only": true], source: .cli)
         }
-        // Wait for the XPC operation's own deadline and forward its host network receipt (§94.9).
+        // Wait for the XPC operation's own deadline.
         return await withCheckedContinuation { continuation in
             let reply: (Bool, String) -> Void = { ok, message in
-                continuation.resume(returning: ok ? .success(message.isEmpty ? [:] : ["host_network": message])
-                                                  : .failure(code: "failed", message: message))
+                continuation.resume(returning: ok ? .success([:]) : .failure(code: "failed", message: message))
             }
             switch args["operation"] as? String {
             case "arm":

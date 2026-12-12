@@ -371,8 +371,8 @@ fn append_firewall([rules, interfaces, info, anchors]: [crate::network_check::Ou
         }) { "block" } else { "connected" };
     let _ = writeln!(output, "pf status={status} kind={kind} rules={} digest={} skip={} anchors={}",
         rules.text.lines().filter(|line| !line.trim().is_empty()).count(), crate::network_log::digest(&rules.text),
-        if interfaces.ok { crate::host_network::skipped_interfaces(&interfaces.text).into_iter().collect::<Vec<_>>().join(",") } else { "?".into() },
-        if anchors.ok { crate::host_network::top_level_anchors(&anchors.text).into_iter().take(64).collect::<Vec<_>>().join(",") } else { "?".into() });
+        if interfaces.ok { crate::pf_listing::skipped_interfaces(&interfaces.text).into_iter().collect::<Vec<_>>().join(",") } else { "?".into() },
+        if anchors.ok { crate::pf_listing::top_level_anchors(&anchors.text).into_iter().take(64).collect::<Vec<_>>().join(",") } else { "?".into() });
     let gateways: BTreeSet<_> = rules.text.lines().filter(|line| line.trim_start().starts_with("pass "))
         .flat_map(|line| line.split(|ch: char| ch.is_whitespace() || ch == ',' || ch == '{' || ch == '}'))
         .filter(|word| inputs.is_some_and(|inputs| inputs.gateway_ips.iter().any(|ip| ip == word)))

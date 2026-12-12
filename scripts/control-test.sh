@@ -249,9 +249,10 @@ try:
     error = ctl("run", "--", "/usr/bin/touch", str(marker), want=1)["error"]
     assert "更新后台服务" in error["message"] and not marker.exists()
     assert ctl("status")["fixture_run_events"] == ["config.export", "arm"]
-    error = ctl("run", "--require-host-network-restore", "--", "/usr/bin/touch", str(marker), want=7)["error"]
-    assert "宿主机网络指纹" in error["message"] and not marker.exists()
-    assert ctl("status")["fixture_run_events"] == ["config.export", "arm", "config.export", "arm"]
+    # The retired host network receipt flag (§108.5) is a usage error.
+    ctl("run", "--require-host-network-restore", "--", "/usr/bin/touch", str(marker), want=2)
+    assert not marker.exists()
+    assert ctl("status")["fixture_run_events"] == ["config.export", "arm"]
     assert not list(sock.parent.glob("alwaysconnect-run-*"))
 finally:
     stop(server)

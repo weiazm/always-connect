@@ -20,46 +20,6 @@ pub extern "C" fn ac_network_fallback_disarm(boot: *const c_char, uid: u32) -> c
     network_fallback_reply(boot, |boot| crate::network_fallback::macos::disarm(boot, uid))
 }
 
-/// Arm and return `{"code":N,"receipt":{...}|null}` (§94.9); code as in
-/// `network_fallback_reply`.
-#[cfg(target_os = "macos")]
-#[no_mangle]
-pub extern "C" fn ac_network_fallback_arm_receipt(boot: *const c_char, uid: u32, deadline: i64) -> *mut c_char {
-    use std::io::ErrorKind;
-    let Some(boot) = c_str(boot).filter(|boot| !boot.is_empty()) else {
-        return owned(serde_json::json!({"code": 3, "receipt": null}).to_string());
-    };
-    let (code, receipt) = match crate::network_fallback::macos::arm_with_receipt(&boot, uid, deadline) {
-        Ok(receipt) => (0, Some(receipt)),
-        Err(error) => (match error.kind() {
-            ErrorKind::InvalidInput => 1,
-            ErrorKind::AlreadyExists | ErrorKind::WouldBlock => 2,
-            _ => 3,
-        }, None),
-    };
-    owned(serde_json::json!({"code": code, "receipt": receipt}).to_string())
-}
-
-/// Disarm and return `{"code":N,"report":{...}|null}` (§94.9); code as in
-/// `network_fallback_reply`.
-#[cfg(target_os = "macos")]
-#[no_mangle]
-pub extern "C" fn ac_network_fallback_disarm_report(boot: *const c_char, uid: u32) -> *mut c_char {
-    use std::io::ErrorKind;
-    let Some(boot) = c_str(boot).filter(|boot| !boot.is_empty()) else {
-        return owned(serde_json::json!({"code": 3, "report": null}).to_string());
-    };
-    let (code, report) = match crate::network_fallback::macos::disarm_with_report(&boot, uid) {
-        Ok(report) => (0, Some(report)),
-        Err(error) => (match error.kind() {
-            ErrorKind::InvalidInput => 1,
-            ErrorKind::AlreadyExists | ErrorKind::WouldBlock => 2,
-            _ => 3,
-        }, None),
-    };
-    owned(serde_json::json!({"code": code, "report": report}).to_string())
-}
-
 #[cfg(target_os = "macos")]
 fn network_fallback_reply(boot: *const c_char, call: impl FnOnce(&str) -> std::io::Result<()>) -> c_int {
     use std::io::ErrorKind;

@@ -2419,8 +2419,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     if not pending:
         return report
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
-                      "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
-                      "RUN-15", "UPD-02"}
+                      "UPD-02"}
     isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | quality_system_cases.PERFORMANCE_CASES | {
         row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
         and row["isolation"] == "fresh-clone"

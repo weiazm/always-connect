@@ -28,7 +28,7 @@ logs	read	none	network-incidents	logs [--since <since>] [--source <helper|relay|
 mode.set	write	phone	own-connection	mode set <cisco|own>
 recover	write	admin	network-recovery	recover
 retry-login	write	phone	phone-approval	retry-login
-run	write	none	cli-control	run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] [--require-host-network-restore] -- <命令…>
+run	write	none	cli-control	run [--max-offline 150] [--probe https://www.apple.com] [--timeout 300] -- <命令…>
 server.select	write	none	cisco	server select <name>
 server.switch	write	phone	cisco	server switch <name>
 server.sync	write	none	cisco-import	server sync

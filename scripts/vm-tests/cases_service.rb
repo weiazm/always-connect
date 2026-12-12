@@ -4,7 +4,7 @@
 public def case_uni_02(scratch)
   id = 'UNI-02'
   lifecycle_require_host(id)
-  vm_fault_run(scratch, seconds: 300, offline: 35, require_receipt: true) do
+  vm_fault_run(scratch, seconds: 300, offline: 35) do
     port = UDPSocket.open do |socket|
       socket.bind('127.0.0.1', 0)
       socket.addr[1]

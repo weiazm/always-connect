@@ -144,7 +144,7 @@
 | 3 | 第 4 节命令行、XPC、诊断包摘要、体检项；第 5 节关联编号与 App 侧日志；第 6 节事件历史与诊断包 `[events]` | `scripts/control-test.sh`、`scripts/diagnostics-redaction-test.sh`、`scripts/feature-coverage-check-test.sh`、事件历史的 Rust 单测 |
 | 4 | 虚拟机用例与真机清单 | 见下 |
 
-**虚拟机用例**（登记到 `spec/vm-tests/cases.toml`，分组 `diagnostics`，整批包在 `alwaysconnect run --require-host-network-restore` 里）：
+**虚拟机用例**（登记到 `spec/vm-tests/cases.toml`，分组 `diagnostics`，整批包在 `alwaysconnect run --require-host-network-restore` 里）：（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
 
 - `OBS-01` 路由器不可达：来宾里在自动撤销保护下把默认路由改到同网段一个不存在的地址，30 秒内出现 `[net] router-arp-failure` 与一份 `reason=router-arp-failure` 的现场；`diag incidents` 能列出，诊断包 `network.incidents` 只有角色不含地址；撤销后体检"路由器可达"恢复通过。
 - `OBS-02` 登录时网关不通：自建连接指向不可达的文档地址网关并处于登录拦截，现场里有登录集合类型、放行网关条数和端口、网关路径。

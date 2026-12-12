@@ -33,7 +33,7 @@ VMA-1/VMA-2/VMA-3 落地过程中，真实签名 macOS 虚拟机连续挖出了 
 
 - **与 `v0.7.7` 发版不冲突**：`VMA-3`（`PR #154`）合入后先切出并发布 `v0.7.7`（build 47），把已有 7 个产品缺陷修复与 VMA-1/2/3 落袋。
 - **宿主机 Tart 虚拟机严格互斥（同一时间最多 1 个线程起机）**：
-  - 所有启动共享网络虚拟机的步骤必须由 `host.py` 经 `scripts/alwaysconnect run --require-host-network-restore` 包裹，不得在 `run` 之外起机，不得忽略退出码 6 或 7。
+  - 所有启动共享网络虚拟机的步骤必须由 `host.py` 经 `scripts/alwaysconnect run --require-host-network-restore` 包裹，不得在 `run` 之外起机，不得忽略退出码 6 或 7。（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
   - 每轮结束、失败或中断后立即回收测试克隆，汇报可用磁盘空间、基线占用、测试盘占用与残留克隆数（须为 0）。
 - **四包推进顺序**：
   1. **`QE-1`（离线开发 + CI 验证，不占虚拟机槽）**：立即启动，与 `v0.7.7` 收尾并行。完成后直接过 CI 合入 `main`。
@@ -74,7 +74,7 @@ VMA-1/VMA-2/VMA-3 落地过程中，真实签名 macOS 虚拟机连续挖出了 
 2. **宿主机安全硬门槛**：
    - **单实例文件锁**：放在 `.local-build/virtualization/scheduled.lock`，若已有虚拟机批次在运行则以明确提示退出，不争抢来宾槽；
    - **起机前先清理残留并检查可用磁盘**：可用空间低于 `35 GiB`（可通过 `--min-free-gib` 调整）时拒绝启动；
-   - **强制经 `alwaysconnect run --require-host-network-restore` 外层保护**：遇到退出码 6 或 7 立即中止并记录告警，绝不继续启动下一组；
+   - **强制经 `alwaysconnect run --require-host-network-restore` 外层保护**：遇到退出码 6 或 7 立即中止并记录告警，绝不继续启动下一组；（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
    - **只读输出历史趋势报告**：每次执行在 `.local-build/virtualization/history/<timestamp>-<profile>.{json,md}` 落盘结构化摘要，自动对比上一次同档位报告，输出：通过/失败/不稳定/阻塞统计、新增失败项、新修复项、宿主机恢复回执、残留克隆数（须为 0）、基线与可用磁盘空间。
 3. **可选的本机 `launchd` 定时模板（严禁自动安装）**：
    - 提供 `python3 scripts/vm-tests/host.py schedule --print-launchd [--hour 3 --minute 30]`，仅在标准输出打印一份适用于 `~/Library/LaunchAgents/` 的定时配置模板与手动启停/卸载命令（须经维护者本人决定是否安装，不得自动写入 `~/Library/LaunchAgents/`，也不得在卸载脚本之外静默落盘）。
@@ -96,7 +96,7 @@ VMA-1/VMA-2/VMA-3 落地过程中，真实签名 macOS 虚拟机连续挖出了 
 5. `ROUTE-01`（`lifecycle`）：连接/启用分流与保护再彻底断开收尾后，核对系统路由表无 AlwaysConnect 残留路由。
 6. `RCV-02`（`lifecycle`）：在来宾内人为制造残留 pf/路由/DNS 故障后运行 `scripts/reset-network.sh`，验证救急脚本不依赖 App 即恢复直连网络。
 7. `RUN-09`（`cli-run`）：`alwaysconnect run` 包裹的子命令在断网状态尚未恢复时异常退出，验证 `run` 在退出前自动恢复网络与设置。
-8. `RUN-16`（`residue`）：模拟旧后台服务无法返回宿主机网络恢复回执时，`alwaysconnect run --require-host-network-restore` 明确拒绝并以退出码 7 失败。
+8. `RUN-16`（`residue`）：模拟旧后台服务无法返回宿主机网络恢复回执时，`alwaysconnect run --require-host-network-restore` 明确拒绝并以退出码 7 失败。（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
 
 **验收标准**：8 条用例签名来宾全部 `pass`、宿主机恢复回执一致、残留克隆 0、离线校验与所选 CI 全绿、敏感词扫描通过。
 

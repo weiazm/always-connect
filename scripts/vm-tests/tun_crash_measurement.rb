@@ -36,7 +36,7 @@ def tun_crash_measurement
         raise VMFaults::Error.new('blocked', 'The guest must start without configured proxies')
       end
       output, errors, run = Open3.capture3(env, APP_EXECUTABLE, 'ctl', 'run', '--probe', origin,
-                                          '--timeout', '90', '--max-offline', '25', '--require-host-network-restore',
+                                          '--timeout', '90', '--max-offline', '25',
                                           '--', RUBY, File.join(__dir__, 'guest.rb'), 'measure-tun-crash-child', scratch)
       report[:guard_exit] = run.exitstatus
       begin
