@@ -562,7 +562,15 @@ def install(guest, *, app_already_open=False):
             guest.call(*guest.runner, "install", guest.inputs, timeout=50)
 
     def state():
-        reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
+        try:
+            reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
+        except subprocess.CalledProcessError as error:
+            # Right after the install SSH can drop once (exit 255); the
+            # status read is side-effect free, so read it again.
+            if error.returncode != 255:
+                raise
+            time.sleep(2)
+            reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
         return json.loads(reply.stdout)
 
     initial = state()
