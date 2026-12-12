@@ -65,6 +65,8 @@ DNS_SWITCH_JOB = "com.alwaysconnect.vm-tests.dns-switch"
 DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
+FIXTURE_CERTIFICATE_NAME = "AlwaysConnect VM fixture"
+SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
@@ -126,6 +128,8 @@ class Guest:
         self.dns_fixture = None
         self.ssh_control = None
         self.mark_phase = lambda _phase: None
+        # SHA-256 of the staged test certificate when a prepared image already trusts it.
+        self.fixture_trusted = None
         candidate = (WORK / "current-candidate").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
             raise RuntimeError("Stage a valid guest candidate first")
@@ -524,7 +528,7 @@ def stage_inputs(reuse_app=False, *, output=None):
     tls_config = inputs / "fixture-tls.cnf"
     tls_config.write_text(
         "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
-        "[dn]\nCN = AlwaysConnect VM fixture\n"
+        f"[dn]\nCN = {FIXTURE_CERTIFICATE_NAME}\n"
         "[tls]\nbasicConstraints = critical,CA:TRUE\n"
         "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
         "extendedKeyUsage = serverAuth\n"
@@ -777,7 +781,9 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
         return
     address = "127.0.0.1" if loopback else str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
-    baseline = {name: probe_guest_https(guest, name) for name in hosts}
+    with ThreadPoolExecutor(max_workers=len(hosts)) as probes:
+        # Independent HTTPS preflights; each keeps its own time limit.
+        baseline = dict(zip(hosts, probes.map(lambda name: probe_guest_https(guest, name), hosts)))
     if cstp_gateway is not None:
         baseline[CSTP_GATEWAY_NAME] = str(ipaddress.IPv4Address(cstp_gateway))
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
@@ -815,17 +821,41 @@ def smoke(guest, output):
         smoke_with_dns(guest, output)
 
 
-def trust_fixture_certificate(guest, certificate=None):
-    # This is called only after cloning. Deleting the clone discards the
-    # test keychain and any authorization state together with the guest.
-    certificate = certificate or f"{guest.inputs}/fixture-cert.pem"
-    keychain = "/Library/Keychains/System.keychain"
+def fixture_fingerprint(guest, certificate):
     fingerprint = guest.call("/usr/bin/openssl", "x509", "-noout", "-fingerprint", "-sha256",
                              "-in", certificate, capture_output=True, timeout=8).stdout.strip()
     prefix, _, value = fingerprint.partition("=")
     value = value.replace(":", "")
     if "SHA256" not in prefix.upper() or not re.fullmatch(r"[A-Fa-f0-9]{64}", value):
         raise RuntimeError("Could not identify the guest-only test certificate")
+    return value.lower()
+
+
+def fixture_trusted(guest):
+    """Return the staged test certificate's SHA-256 if the System keychain holds and trusts it."""
+    certificate = f"{guest.inputs}/fixture-cert.pem"
+    try:
+        value = fixture_fingerprint(guest, certificate)
+        listed = guest.call("/usr/bin/security", "find-certificate", "-a", "-Z", "-c", FIXTURE_CERTIFICATE_NAME,
+                            SYSTEM_KEYCHAIN, capture_output=True, timeout=8).stdout
+        guest.call("/usr/bin/security", "verify-cert", "-q", "-L", "-p", "ssl", "-c", certificate,
+                   capture_output=True, timeout=12)
+    except (RuntimeError, subprocess.SubprocessError):
+        return None
+    hashes = {item.lower() for item in re.findall(r"^SHA-256 hash: ([0-9A-Fa-f]{64})$", listed, re.M)}
+    return value if value in hashes else None
+
+
+def trust_fixture_certificate(guest, certificate=None):
+    # Clones and the batch's candidate image are disposable. Deleting them
+    # discards the test keychain and any authorization state with the guest.
+    if certificate is None and guest.fixture_trusted:
+        # The prepared image trusts this staged certificate; the clone
+        # checked its hash and an SSL trust evaluation before any case.
+        return
+    certificate = certificate or f"{guest.inputs}/fixture-cert.pem"
+    keychain = SYSTEM_KEYCHAIN
+    fixture_fingerprint(guest, certificate)
     security = ("/bin/launchctl", "asuser", guest.graphical_uid(), "/usr/bin/security")
 
     def set_trust(*args):
@@ -2028,23 +2058,30 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
         step("guest graphical login")
-        guest.login()
-        step("signed app and background service")
-        try:
-            if not install_app:
-                info["verified_app_version"] = None
-            elif prepared is None:
-                info["verified_app_version"] = install(guest)
-            else:
-                info["verified_app_version"] = candidate_pool.verify_prepared_guest(sys.modules[__name__], guest, prepared)
-            guest.installed_version = info["verified_app_version"]
-            guest.prepared_candidate = source if prepared is not None else None
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            with suppress(OSError, ValueError):
-                connection, secret = guest.console()
-                with connection:
-                    (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
-            raise
+        with ThreadPoolExecutor(max_workers=1) as checks:
+            # The prepared App's signature and the worker digest need only
+            # SSH, so they are read while the console login proceeds.
+            image_checks = (checks.submit(candidate_pool.verify_prepared_image, guest, prepared)
+                            if install_app and prepared is not None else None)
+            guest.login()
+            step("signed app and background service")
+            try:
+                if not install_app:
+                    info["verified_app_version"] = None
+                elif prepared is None:
+                    info["verified_app_version"] = install(guest)
+                else:
+                    info["verified_app_version"] = candidate_pool.verify_prepared_guest(
+                        sys.modules[__name__], guest, prepared, image_checks)
+                    info["fixture_certificate_preinstalled"] = guest.fixture_trusted is not None
+                guest.installed_version = info["verified_app_version"]
+                guest.prepared_candidate = source if prepared is not None else None
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                with suppress(OSError, ValueError):
+                    connection, secret = guest.console()
+                    with connection:
+                        (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
+                raise
         step("group fixtures")
         yield guest, output, process
         if keep_stopped:
