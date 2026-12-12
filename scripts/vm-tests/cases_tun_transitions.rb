@@ -87,7 +87,7 @@ end
 
 def case_tun_07(scratch)
   evidence = nil
-  run = vm_fault_run(scratch, require_receipt: true, seconds: 145) do |finish|
+  run = vm_fault_run(scratch, seconds: 145) do |finish|
     vm_case_proxy_fixture(scratch) do
       vm_proxy_on
       address = address_after_rule_change(PROXY_HOST, synthetic: true)

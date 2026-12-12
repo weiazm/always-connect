@@ -23,7 +23,7 @@ real = "只能真机：由维护者按实测清单执行，Codex 不执行"
 host = "宿主机侧只读核对：包在整批虚拟机测试外层，不提权、不改宿主机网络"
 
 [extra_features]
-host-safety = "宿主机与测试环境安全（AGENTS.md 虚拟机规则，DESIGN §94.9–94.10）"
+host-safety = "宿主机与测试环境安全（AGENTS.md 虚拟机规则，DESIGN §一百零八）"
 process-boundary = "提权与进程边界（DESIGN §36.3、§三十九）"
 
 # harness 保留给现有批次读取，调度元数据按用例登记。
@@ -124,7 +124,7 @@ title = "断网、弱网、换 DNS 等网络注入"
 [groups.residue]
 order = 2
 method = "vm"
-title = "宿主机残留在来宾里复现（跳过回环、IP 转发、锚点、网桥）"
+title = "宿主机残留在来宾里复现（跳过回环、IP 转发、锚点、网桥）对产品的影响"
 [groups.lifecycle]
 order = 2
 method = "vm"
@@ -933,176 +933,6 @@ expect = [
   "不批准的对照：截止时间到后由兜底恢复直连",
 ]
 refs = ["DESIGN §89.5", "spec/local-automation-test.md 三.2"]
-
-[[case]]
-id = "RUN-10"
-feature = "cli-control"
-type = "functional"
-priority = "P0"
-method = "vm"
-group = "residue"
-isolation = "shared"
-cuts_network = false
-requires = ["dns", "product_probe", "fault_worker"]
-entry = "ruby:faults:case_run_10"
-timeout_sec = 180
-harness = "batch"
-title = "宿主机网络回执：没有变化"
-actions = ["run"]
-steps = [
-  "alwaysconnect run --require-host-network-restore -- /usr/bin/true",
-]
-expect = [
-  "输出 host-network: armed {…} 和 host-network: verified {…}，两次指纹的 digest 相同",
-  "退出码 0",
-]
-refs = ["DESIGN §94.10"]
-
-[[case]]
-id = "RUN-11"
-feature = "cli-control"
-type = "regression"
-priority = "P0"
-method = "vm"
-group = "residue"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe", "fault_worker"]
-entry = "ruby:faults:case_run_11"
-timeout_sec = 180
-harness = "batch"
-title = "残留的跳过回环和 IP 转发被还原"
-actions = ["run"]
-steps = [
-  "run --require-host-network-restore -- <注入 lo0-skip 与 forwarding>",
-  "结束后 pfctl -s Interfaces -v；sysctl -n net.inet.ip.forwarding",
-]
-expect = [
-  "标准错误里两项都写为已还原；退出码 0（已还原的项只是警告）",
-  "不再显示 lo0 (skip)，net.inet.ip.forwarding 回到 0",
-]
-refs = ["DESIGN §94.9", "L65"]
-
-[[case]]
-id = "RUN-12"
-feature = "cli-control"
-type = "regression"
-priority = "P0"
-method = "vm"
-group = "residue"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe", "fault_worker"]
-entry = "ruby:faults:case_run_12"
-timeout_sec = 180
-harness = "batch"
-title = "残留的顶层锚点只报告并让测试失败"
-actions = ["run"]
-steps = [
-  "run --require-host-network-restore -- <注入 top-anchor>",
-  "收尾：pfctl -f /etc/pf.conf",
-]
-expect = [
-  "标准错误写明仍有残留（顶层锚点），退出码 6",
-  "后台服务没有重载主规则集（注入的锚点在收尾前仍在）",
-]
-refs = ["DESIGN §94.9"]
-
-[[case]]
-id = "RUN-13"
-feature = "cli-control"
-type = "edge"
-priority = "P1"
-method = "vm"
-group = "residue"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe", "fault_worker"]
-entry = "ruby:faults:case_run_13"
-timeout_sec = 180
-harness = "batch"
-title = "测试本身失败时保留原退出码"
-actions = ["run"]
-steps = [
-  "run --require-host-network-restore -- sh -c '<注入 top-anchor>; exit 3'",
-  "收尾：pfctl -f /etc/pf.conf",
-]
-expect = [
-  "退出码 3，不被改成 6；残留仍写进标准错误",
-]
-refs = ["DESIGN §94.9"]
-
-[[case]]
-id = "RUN-14"
-feature = "cli-control"
-type = "edge"
-priority = "P1"
-method = "vm"
-group = "residue"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe", "fault_worker"]
-entry = "ruby:faults:case_run_14"
-timeout_sec = 180
-harness = "batch"
-title = "共享网桥还在时只报告不改"
-actions = ["run"]
-steps = [
-  "run --require-host-network-restore -- <注入 bridge，再注入 lo0-skip>",
-  "收尾：ifconfig bridge100 destroy；pfctl -O -f /etc/pf.conf",
-]
-expect = [
-  "跳过回环没有被还原（收尾前 pfctl -s Interfaces -v 仍显示 lo0 (skip)）",
-  "标准错误写明网桥在用、只报告；退出码 6",
-]
-refs = ["DESIGN §94.9"]
-
-[[case]]
-id = "RUN-15"
-feature = "cli-control"
-type = "edge"
-priority = "P1"
-method = "vm"
-group = "residue"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "product_probe", "fault_worker"]
-entry = "ruby:faults:case_run_15"
-timeout_sec = 180
-harness = "batch"
-title = "测试前就存在的跳过不处理"
-actions = ["run"]
-steps = [
-  "先注入 lo0-skip，再 run --require-host-network-restore -- /usr/bin/true",
-  "收尾：pfctl -O -f /etc/pf.conf",
-]
-expect = [
-  "没有还原或残留的警告，退出码 0；跳过仍在",
-]
-refs = ["DESIGN §94.9"]
-
-[[case]]
-id = "RUN-16"
-feature = "cli-control"
-type = "edge"
-priority = "P2"
-method = "vm"
-group = "residue"
-isolation = "fresh-base"
-cuts_network = false
-requires = ["console", "dns", "product_probe"]
-entry = "py:service_cases:case_run_16"
-timeout_sec = 180
-harness = "batch"
-title = "旧后台服务拿不出回执"
-actions = ["run"]
-steps = [
-  "在来宾装上 0.6.x 正式版的后台服务（需要该版归档），再 run --require-host-network-restore -- <写标记文件>",
-]
-expect = [
-  "退出码 7，标记文件不存在：子命令没有执行",
-]
-refs = ["DESIGN §94.10"]
 
 [[case]]
 id = "FB-01"

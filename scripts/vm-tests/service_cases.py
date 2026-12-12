@@ -15,12 +15,11 @@ from lifecycle_cases import (
 )
 
 
-ISOLATED = frozenset(("UPD-03", "SVC-02", "SVC-07", "RUN-16", "RUN-09", "PRX-20", "ROUTE-01", "RCV-02"))
+ISOLATED = frozenset(("UPD-03", "SVC-02", "SVC-07", "RUN-09", "PRX-20", "ROUTE-01", "RCV-02"))
 SERVICE_BINARY = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
 EMBEDDED_HELPER = "Contents/Library/LaunchDaemons/AlwaysConnectHelper"
 SWAP_LOG = "/Library/Logs/AlwaysConnect/service-update.log"
 BUNDLE_INFO = "Contents/Info.plist"
-LEGACY_TAG = "v0.6.12"
 
 
 def _status(guest):
@@ -250,57 +249,3 @@ def case_svc_07(guest, output):
         (output / "updated").touch()
         _host().wait_for_guest_case(guest, "SVC-07", output / "exit-code", timeout=100)
         return {**update, **_guest_result(output, 5), "public_https_status": _https(guest)}
-
-
-def case_run_16(guest, output):
-    host = _host()
-    source = _release(guest, LEGACY_TAG)
-    # The outdated helper lacks the fallback RPC entirely. Use the released
-    # executable, verified inside root-private storage before launchd uses it.
-    def installed_digest():
-        return guest.root("/usr/bin/shasum", "-a", "256", SERVICE_BINARY).stdout.split()[0]
-
-    candidate_digest = installed_digest()
-    command = r"""
-        set -eu
-        directory=$(/usr/bin/mktemp -d /private/var/root/alwaysconnect-legacy.XXXXXXXX)
-        trap '/bin/rm -rf "$directory"' EXIT
-        /usr/bin/ditto -x -k "$1/AlwaysConnect.zip" "$directory"
-        app="$directory/AlwaysConnect.app"
-        /usr/bin/codesign --verify --deep --strict -R="$2" "$app"
-        test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/$3")" = "$4"
-        /usr/bin/codesign --verify --strict -R="$2" "$app/$5"
-        # Use the real legacy installer so its launchd plist, receipt and
-        # binary describe the same release, including an absent CDHash receipt.
-        /bin/bash "$app/Contents/Resources/dev-helper.sh" install "$app/$5"
-        /usr/bin/codesign --verify --strict -R="$2" "$6"
-        """
-    guest.root("/bin/bash", "-c", command, "bash", source, f'certificate leaf = H"{_pin(guest)}"',
-               BUNDLE_INFO, LEGACY_TAG[1:], EMBEDDED_HELPER, SERVICE_BINARY, timeout=60)
-    # Leave the already-open App in place so its launch-time updater does
-    # not replace the legacy fixture before exercising the strict command.
-    legacy_digest = installed_digest()
-    _require(legacy_digest != candidate_digest, "The released older service did not replace the staged one")
-    launch = subprocess.run(guest.root_args("/bin/launchctl", "kickstart", HELPER), text=True,
-                            input=host.password() + "\n", capture_output=True, timeout=12)
-
-    def legacy_state():
-        state = _status(guest)
-        probe = {"old_release": LEGACY_TAG[1:], "installed": state["helper"]["installed"],
-                 "matches_bundle": state["helper"]["matches_bundle"], "waiting": state["waiting"],
-                 "kickstart_exit": launch.returncode, "old_binary_on_disk": installed_digest() == legacy_digest,
-                 "service_running": _job_pid(guest, HELPER) is not None}
-        host.batch.write_report(output / "service-observation.json", probe)
-        return probe["old_binary_on_disk"] and probe["service_running"] and probe["installed"] and not probe["matches_bundle"]
-
-    host.await_condition(12, "The actual legacy service did not become visible to the current App", legacy_state)
-    marker = f"{host.OUTPUT}/RUN-16/ran-child"
-    result = subprocess.run(guest.ssh_args(guest.cli, "run", "--require-host-network-restore", "--",
-                                           "/usr/bin/touch", marker), capture_output=True, text=True, timeout=28)
-    observed = {"old_release": LEGACY_TAG[1:], "old_service_still_installed": installed_digest() == legacy_digest,
-                "run_exit": result.returncode, "child_ran": (output / "ran-child").exists(),
-                "guard_armed": not _file_absent(guest, host.FALLBACK_FILE), "public_https_status": _https(guest)}
-    if result.returncode != 7 or observed["child_ran"] or observed["guard_armed"] or not observed["old_service_still_installed"]:
-        raise GuestCaseFailure("RUN-16", {"status": "fail", "stop_clone": True, "observed": observed,
-                                          "notes": "The strict run did not refuse the old service with exit 7 before launching its child"})
-    return observed

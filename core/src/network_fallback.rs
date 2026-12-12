@@ -1,7 +1,7 @@
 //! A one-shot recovery lease held by an independent launchd job (§89.2).
 //! Only the signed App can request a lease through the privileged service.
 
-use crate::{host_network, MAX_NETWORK_FALLBACK_LEASE_SECONDS};
+use crate::MAX_NETWORK_FALLBACK_LEASE_SECONDS;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -55,7 +55,8 @@ impl Store<'_> {
     }
 
     fn fingerprint_path(&self) -> PathBuf {
-        // Outside the watched queue, so it never starts the recovery job.
+        // Left by versions that fingerprinted the host network (§94.9, retired
+        // in §108.5). Outside the watched queue; arm and disarm remove it.
         self.directory.join("host-network.json")
     }
 
@@ -169,46 +170,6 @@ impl Store<'_> {
         Ok(Some(report))
     }
 
-    fn capture_host_network(&self, host: &mut impl host_network::HostNetwork) -> host_network::ArmReceipt {
-        let fingerprint = match host_network::capture(host) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => return host_network::ArmReceipt { error: Some(error), ..Default::default() },
-        };
-        let written = (|| -> io::Result<()> {
-            let bytes = serde_json::to_vec(&fingerprint)?;
-            let mut random = [0u8; 8];
-            File::open("/dev/urandom")?.read_exact(&mut random)?;
-            let temporary = self.directory.join(format!(
-                ".host-network.{:016x}", u64::from_ne_bytes(random)
-            ));
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
-                .open(&temporary)?;
-            let result = file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .and_then(|()| fs::rename(&temporary, self.fingerprint_path()));
-            if result.is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
-            result
-        })();
-        match written {
-            Ok(()) => host_network::ArmReceipt {
-                captured: true, fingerprint: Some(fingerprint.digest()), error: None,
-            },
-            Err(_) => host_network::ArmReceipt { error: Some("宿主机网络指纹未能保存".into()), ..Default::default() },
-        }
-    }
-
-    fn verify_host_network(&self, host: &mut impl host_network::HostNetwork) -> host_network::Report {
-        let Ok(bytes) = fs::read(self.fingerprint_path()) else {
-            return host_network::Report::unverified("没有本次测试开始时的宿主机网络指纹");
-        };
-        let Ok(before) = serde_json::from_slice::<host_network::Fingerprint>(&bytes) else {
-            return host_network::Report::unverified("宿主机网络指纹无法解析");
-        };
-        host_network::restore(&before, host)
-    }
-
     fn run(
         &self,
         now: impl Fn() -> i64,
@@ -263,7 +224,6 @@ pub(crate) mod macos {
     use super::*;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     const DIRECTORY: &str = "/Library/Application Support/AlwaysConnect/network-fallback";
     const JOB: &str = "system/com.alwaysconnect.app.network-fallback";
@@ -293,13 +253,6 @@ pub(crate) mod macos {
     }
 
     pub fn arm(boot: &str, uid: u32, deadline: i64) -> io::Result<()> {
-        arm_with_receipt(boot, uid, deadline).map(|_| ())
-    }
-
-    /// Arm, then take the host network fingerprint (§94.9). Only a lease
-    /// that was really granted gets a fingerprint: a refused second arm
-    /// never replaces the first run's.
-    pub fn arm_with_receipt(boot: &str, uid: u32, deadline: i64) -> io::Result<host_network::ArmReceipt> {
         let store = store(boot)?;
         let reset = fs::symlink_metadata(store.directory.join("reset-network.sh"))?;
         if !reset.is_file() || reset.uid() != 0 || reset.mode() & 0o077 != 0 {
@@ -310,31 +263,11 @@ pub(crate) mod macos {
         {
             return Err(io::ErrorKind::NotFound.into());
         }
-        store.arm(uid, deadline, now(), || {
-            store.capture_host_network(&mut host_network::system::System::new(Duration::from_secs(2)))
-        })
+        store.arm(uid, deadline, now(), || ())
     }
 
     pub fn disarm(boot: &str, uid: u32) -> io::Result<()> {
         store(boot)?.disarm(uid, || ()).map(|_| ())
-    }
-
-    /// Restore and read back the host network before removing the lease (§94.9).
-    pub fn disarm_with_report(boot: &str, uid: u32) -> io::Result<host_network::Report> {
-        let store = store(boot)?;
-        let report = store.disarm(uid, || {
-            store.verify_host_network(&mut host_network::system::System::new(Duration::from_secs(20)))
-        })?.unwrap_or_else(|| host_network::Report::unverified("没有本次测试的断网兜底登记"));
-        if !report.is_clean() || report.error.is_some() {
-            let message = report.restored.iter().chain(&report.remaining).chain(&report.error)
-                .map(String::as_str).collect::<Vec<_>>().join("；");
-            let _ = crate::network_check::read_bounded_command(
-                system_command("/usr/bin/logger").args(["-t", "AlwaysConnect-network-fallback", &message]),
-                Duration::from_secs(1),
-                1024,
-            );
-        }
-        Ok(report)
     }
 
     fn log(message: &str) {
@@ -586,47 +519,21 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_lease_and_fingerprint_until_the_host_report_is_ready() {
-        struct Host<'a> {
-            forwarding: u32,
-            check_lease: &'a dyn Fn(),
-        }
-        impl host_network::HostNetwork for Host<'_> {
-            fn pfctl(&mut self, _: &[&str]) -> Option<String> { Some(String::new()) }
-            fn sysctl(&mut self, name: &str) -> Option<u32> {
-                (self.check_lease)();
-                Some(if name.ends_with("forwarding") { self.forwarding } else { 1 })
-            }
-            fn set_sysctl(&mut self, _: &str, value: u32) -> bool {
-                (self.check_lease)();
-                self.forwarding = value;
-                true
-            }
-            fn interfaces(&mut self) -> Option<Vec<String>> { Some(vec!["lo0".into()]) }
-        }
-
+    fn keeps_the_lease_until_disarm_finishes_and_clears_an_old_fingerprint() {
         let temp = fixture();
         let store = Store { directory: temp.path(), boot: "test-boot" };
-        let mut host = Host { forwarding: 0, check_lease: &|| assert!(store.path().exists()) };
-        let receipt = store.arm(UID, 20, 10, || store.capture_host_network(&mut host)).unwrap();
-        assert!(receipt.captured);
-        let original = fs::read(store.fingerprint_path()).unwrap();
+        fs::write(store.fingerprint_path(), b"{}").unwrap();
+        store.arm(UID, 20, 10, || ()).unwrap();
+        assert!(!store.fingerprint_path().exists(), "arm removes a fingerprint left by an older version");
         assert_eq!(store.disarm(UID + 1, || unreachable!()).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(fs::read(store.fingerprint_path()).unwrap(), original);
         assert!(store.path().exists());
+        fs::write(store.fingerprint_path(), b"{}").unwrap();
         let blocked = || {
             assert!(store.path().exists());
-            assert_eq!(fs::read(store.fingerprint_path()).unwrap(), original);
             assert_eq!(store.arm(UID, 30, 20, || ()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
             assert_eq!(store.disarm(UID, || ()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         };
-        let mut host = Host { forwarding: 1, check_lease: &blocked };
-        let report = store.disarm(UID, || store.verify_host_network(&mut host)).unwrap().unwrap();
-        assert!(report.verified);
-        assert_eq!(report.fingerprint, receipt.fingerprint);
-        assert_eq!(report.restored.len(), 1);
-        assert!(report.remaining.is_empty());
-        assert_eq!(host.forwarding, 0);
+        store.disarm(UID, blocked).unwrap().unwrap();
         assert!(!store.path().exists());
         assert!(!store.fingerprint_path().exists());
     }

@@ -538,5 +538,5 @@ diagnostics_bundle = "control.diagnostics"
 share = "none: 命令行入口没有可分享的设置；回滚快照仅用于本机恢复"
 uninstall = "scripts/uninstall.sh 删除用户支持目录（含 control、测试锁和快照）；兜底任务见 network-recovery"
 cli = ["actions", "app.quit", "run", "status", "version", "wait", "watch"]
-tests = ["scripts/control-test.sh", "core/src/control/run.rs", "core/src/host_network.rs", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
+tests = ["scripts/control-test.sh", "core/src/control/run.rs", "scripts/feature-coverage-check-test.sh", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "O2"

@@ -1319,21 +1319,17 @@ end
 
 # The cut-capable cases are launched detached by the guest runner. These
 # methods own their run envelope, so the runner must call them directly.
-def vm_fault_run(scratch, expected: 0, require_receipt: false, seconds: 125, offline: 30)
+def vm_fault_run(scratch, expected: 0, seconds: 125, offline: 30)
   VMFaults.guest_account
   unless online?
     raise VMFaults::Error.new('blocked', 'Guest HTTPS preflight is unavailable')
   end
   ready = File.join(scratch, "guarded-#{SecureRandom.hex(6)}")
   args = [CLI, 'run', '--probe', PROBE, '--timeout', seconds.to_s, '--max-offline', offline.to_s]
-  args << '--require-host-network-restore' if require_receipt
   if block_given?
     # The signed CLI registers cleanup before its child can open the barrier.
-    # For the residue cases, the case exits the child before undoing the fault
-    # so the CLI sees the residue while it verifies the registration.
-    child_exit = expected == 6 ? 0 : expected
     script = 'File.write(ARGV.fetch(0), "armed\n"); exit(STDIN.read(1) == "C" ? Integer(ARGV.fetch(1)) : 1)'
-    args.concat(['--', RUBY, '-e', script, ready, child_exit.to_s])
+    args.concat(['--', RUBY, '-e', script, ready, expected.to_s])
   else
     args.concat(['--', '/usr/bin/true'])
   end
@@ -1346,13 +1342,13 @@ def vm_fault_run(scratch, expected: 0, require_receipt: false, seconds: 125, off
         finish = lambda do
           input.write('C')
           input.close
-          vm_fault_run_report(process.value.exitstatus, stderr.value, expected, require_receipt)
+          vm_fault_run_report(process.value.exitstatus, stderr.value, expected)
         end
         yield finish
       else
         input.close
         output.read
-        vm_fault_run_report(process.value.exitstatus, stderr.value, expected, require_receipt)
+        vm_fault_run_report(process.value.exitstatus, stderr.value, expected)
       end
     ensure
       input.close unless input.closed?
@@ -1361,7 +1357,7 @@ def vm_fault_run(scratch, expected: 0, require_receipt: false, seconds: 125, off
   end
 end
 
-def vm_fault_run_report(code, stderr, expected, require_receipt)
+def vm_fault_run_report(code, stderr, expected)
   check(code == expected, "Guarded run exited #{code.inspect}; expected #{expected}")
   cleanup = {
     settings: stderr.include?('设置回滚失败'),
@@ -1371,119 +1367,11 @@ def vm_fault_run_report(code, stderr, expected, require_receipt)
   if cleanup.values.any?
     raise VMFaults::Error.new('fail', 'Guarded run reported incomplete cleanup', cleanup_errors: cleanup)
   end
-  evidence = { exit: code }
-  return evidence unless require_receipt
-
-  armed = stderr.lines.grep(/^host-network: armed /)
-  verified = stderr.lines.grep(/^host-network: verified /)
-  check(armed.one? && verified.one?, 'Guarded run did not emit exactly two network receipts')
-  before = JSON.parse(armed.first.delete_prefix('host-network: armed '))
-  after = JSON.parse(verified.first.delete_prefix('host-network: verified '))
-  digest = before.fetch('fingerprint')
-  check(before['captured'] == true && after['verified'] == true &&
-        digest.match?(/\A[0-9a-f]{16}\z/) && after['fingerprint'] == digest,
-        'Guarded run did not verify the originally registered network fingerprint')
-  evidence.merge(fingerprint: digest, restored: after.fetch('restored'), remaining: after.fetch('remaining'))
+  { exit: code }
 end
 
 def vm_fault_residue
   VMFaults.inspect_guest('residue')
-end
-
-def vm_fault_clean_residue
-  state = vm_fault_residue
-  status = cli_json('status')
-  check(status.dig('connection', 'state') == 'disconnected' && status.dig('split', 'proxy_running') == false,
-        'Network residue cases require a disconnected guest with the proxy stopped')
-  check(state.fetch('skipped').empty? && state.fetch('bridges').empty? &&
-        state.fetch('forwarding') == 0 && !state.fetch('anchors').include?(VMFaults::TOP_ANCHOR),
-        'Guest network residue baseline was not clean')
-  state
-end
-
-def case_run_10(scratch)
-  baseline = vm_fault_clean_residue
-  receipt = vm_fault_run(scratch, require_receipt: true)
-  check(receipt.fetch(:restored).empty? && receipt.fetch(:remaining).empty? && vm_fault_residue == baseline,
-        'An empty test command changed the network')
-  receipt.merge(network_unchanged: true)
-end
-
-def case_run_11(scratch)
-  baseline = vm_fault_clean_residue
-  vm_fault_run(scratch, require_receipt: true) do |finish|
-    VMFaults.with_fault('lo0-skip', seconds: 80) do |loopback|
-      VMFaults.with_fault('forwarding', seconds: 75) do |forwarding|
-        receipt = finish.call
-        restored = receipt.fetch(:restored)
-        check(restored.size == 2 && restored.any? { |item| item.include?('lo0') } &&
-              restored.any? { |item| item.include?('IP 转发') } && receipt.fetch(:remaining).empty? &&
-              vm_fault_residue == baseline, 'Guarded run did not restore both guest changes')
-        receipt.merge(fault_ids: [loopback.applied.fetch('fault_id'), forwarding.applied.fetch('fault_id')],
-                      lo0_skipped_after_run: false, forwarding_after_run: 0)
-      end
-    end
-  end
-end
-
-def vm_fault_top_anchor_case(scratch, expected)
-  baseline = vm_fault_clean_residue
-  result = vm_fault_run(scratch, expected: expected, require_receipt: true) do |finish|
-    VMFaults.with_fault('top-anchor', seconds: 75) do |anchor|
-      receipt = finish.call
-      actual = vm_fault_residue
-      check(receipt.fetch(:restored).empty? && receipt.fetch(:remaining).one? &&
-            receipt.fetch(:remaining).first.include?(VMFaults::TOP_ANCHOR) &&
-            actual.fetch('anchors') == (baseline.fetch('anchors') + [VMFaults::TOP_ANCHOR]).sort,
-            'Guarded run did not report and retain the injected top-level anchor')
-      receipt.merge(fault: anchor.applied, top_anchor_present_after_run: true)
-    end
-  end
-  check(vm_fault_residue == baseline, 'The guest network did not recover after clearing the test anchor')
-  result.merge(baseline_restored: true)
-end
-
-def case_run_12(scratch)
-  vm_fault_top_anchor_case(scratch, 6)
-end
-
-def case_run_13(scratch)
-  vm_fault_top_anchor_case(scratch, 3)
-end
-
-def case_run_14(scratch)
-  baseline = vm_fault_clean_residue
-  result = vm_fault_run(scratch, expected: 6, require_receipt: true) do |finish|
-    VMFaults.with_fault('bridge', seconds: 80) do |bridge|
-      VMFaults.with_fault('lo0-skip', seconds: 75) do |loopback|
-        receipt = finish.call
-        state = vm_fault_residue
-        remaining = receipt.fetch(:remaining)
-        check(receipt.fetch(:restored).empty? && remaining.one? &&
-              remaining.first.include?('lo0') && remaining.first.include?('虚拟机共享网络还在运行') &&
-              state.fetch('bridges') == ['bridge100'] && state.fetch('skipped') == ['lo0'],
-              'Guarded run did not retain and report the skip while the sharing bridge existed')
-        receipt.merge(fault_ids: [bridge.applied.fetch('fault_id'), loopback.applied.fetch('fault_id')],
-                      bridge_present_after_run: true, lo0_skipped_after_run: true)
-      end
-    end
-  end
-  check(vm_fault_residue == baseline, 'The guest retained the test bridge or skip after cleanup')
-  result.merge(baseline_restored: true)
-end
-
-def case_run_15(scratch)
-  baseline = vm_fault_clean_residue
-  result = VMFaults.with_fault('lo0-skip', seconds: 75) do |loopback|
-    receipt = vm_fault_run(scratch, require_receipt: true)
-    state = vm_fault_residue
-    check(receipt.fetch(:restored).empty? && receipt.fetch(:remaining).empty? &&
-          state == baseline.merge('skipped' => ['lo0']),
-          'Guarded run changed or reported the skip that was already present at registration')
-    receipt.merge(fault_id: loopback.applied.fetch('fault_id'), lo0_skipped_after_run: true)
-  end
-  check(vm_fault_residue == baseline, 'The guest retained the test skip after cleanup')
-  result.merge(baseline_restored: true)
 end
 
 def vm_fault_app_pid

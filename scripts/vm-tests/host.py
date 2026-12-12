@@ -546,7 +546,15 @@ def stage_inputs(reuse_app=False, *, output=None):
 def install(guest, *, app_already_open=False):
     guest.keep_awake()
     if not app_already_open:
-        guest.call(*guest.runner, "install", guest.inputs, timeout=50)
+        try:
+            guest.call(*guest.runner, "install", guest.inputs, timeout=50)
+        except subprocess.CalledProcessError as error:
+            # Exit 255 is SSH losing its connection, not the installer
+            # failing. Installing again is idempotent: it replaces the App.
+            if error.returncode != 255:
+                raise
+            print("Retrying the guest App install after the SSH connection dropped", flush=True)
+            guest.call(*guest.runner, "install", guest.inputs, timeout=50)
 
     def state():
         reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
@@ -2419,10 +2427,14 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     if not pending:
         return report
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
-                      "RUN-10", "RUN-11", "RUN-12", "RUN-13", "RUN-14",
-                      "RUN-15", "UPD-02"}
+                      "UPD-02"}
+    # A fresh-base case may consume the guest (uninstall, recovery), so it
+    # never shares its clone with the cases after it. Smoke deliberately
+    # runs on one clone and orders such cases last.
     isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | quality_system_cases.PERFORMANCE_CASES | {
-        row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
+        row["id"] for row in rows
+        if row["isolation"] == "fresh-base" and group != "smoke"
+        or group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
         and row["isolation"] == "fresh-clone"
     }
     deferred = []
@@ -2474,6 +2486,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                    # The worker log keeps why the case gave no evidence.
+                    traceback.print_exc()
                     evidence = {"status": "blocked", "notes": "Guest runner could not return reliable evidence"}
                 item = report["cases"][case_id]
                 if evidence["status"] == "not-run":

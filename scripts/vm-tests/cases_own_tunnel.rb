@@ -98,14 +98,17 @@ def own_tun_preflight(directory, options, observed)
     certificate_trusted: trust.success?,
     gateway_dns_matches: system_ipv4(hostname).map(&:to_s) == [address],
     gateway_interface: interface,
-    gateway_uses_default_router: address != router && gateway == router,
+    # The userspace network puts the host fixture on the guest's own subnet,
+    # so the route is on-link (no gateway line) rather than via the router.
+    gateway_on_physical_path: address != router && (gateway.nil? || gateway == router),
     drop_protection_on: status.dig('drop_protection', 'on'),
     firewall_holding: status.dig('drop_protection', 'holding'),
   }
   unless observed[:preflight].values_at(:certificate_trusted, :gateway_dns_matches, :gateway_interface,
-                                        :gateway_uses_default_router, :drop_protection_on,
+                                        :gateway_on_physical_path, :drop_protection_on,
                                         :firewall_holding) == [true, true, 'en0', true, false, false]
-    raise VMFaults::Error.new('blocked', 'Guest SSL trust, DNS, route or drop protection did not match the handshake preflight')
+    raise VMFaults::Error.new('blocked', 'Guest SSL trust, DNS, route or drop protection did not match the handshake preflight',
+                              preflight: observed[:preflight])
   end
 end
 

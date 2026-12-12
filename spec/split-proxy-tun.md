@@ -141,7 +141,7 @@
 
 - `scripts/reset-network.sh`、`scripts/uninstall.sh` 中清空旧代理锚点、释放旧 `proxy-pf-token` 的步骤：用户机器上可能还留着旧版本写下的状态，过渡一个大版本后再删。
 - 后台服务启动时对旧状态的一次性清理（现在的 `clear_proxy_at_start`：清空 `com.apple/301.AlwaysConnectProxy`、释放遗留的 `proxy-pf-token`；`proxy-routes` 台账里网关为 `127.0.0.1` 的旧条目按台账撤销）：从旧版升级上来的第一次启动必须把旧通路的残留清干净，否则旧 rdr 和新路由并存。改名为"清理旧版代理状态"保留到过渡期结束，与上一条同时删。
-- `host_network.rs` 与 `alwaysconnect run --require-host-network-restore`（§94.9、§94.10）：这一套核对 IP 转发、顶层锚点和接口跳过，防的是虚拟机残留影响宿主机网络，不只服务分流代理。
+- `host_network.rs` 与 `alwaysconnect run --require-host-network-restore`（§94.9、§94.10）：这一套核对 IP 转发、顶层锚点和接口跳过，防的是虚拟机残留影响宿主机网络，不只服务分流代理。（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
 - 断线保护、出口保护使用的 pf 锚点：这些是另外的功能，不在这次范围内。
 
 PR #95（§94.15，给旧通路补齐防火墙开关、规则被清空等检查）不再合入，已关闭；那些检查会随旧通路一起删除。已合入的 #92（§94.14）作为过渡保留到第 6 步。

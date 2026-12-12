@@ -36,7 +36,7 @@ def tun_crash_measurement
         raise VMFaults::Error.new('blocked', 'The guest must start without configured proxies')
       end
       output, errors, run = Open3.capture3(env, APP_EXECUTABLE, 'ctl', 'run', '--probe', origin,
-                                          '--timeout', '90', '--max-offline', '25', '--require-host-network-restore',
+                                          '--timeout', '90', '--max-offline', '25',
                                           '--', RUBY, File.join(__dir__, 'guest.rb'), 'measure-tun-crash-child', scratch)
       report[:guard_exit] = run.exitstatus
       begin
@@ -45,9 +45,8 @@ def tun_crash_measurement
         report[:notes] = 'No structured observation from the guarded child'
       end
       begin
-        receipt = vm_fault_run_report(run.exitstatus, errors, 0, true)
+        vm_fault_run_report(run.exitstatus, errors, 0)
         VMFaults.require_tun_crash_isolation!
-        check(receipt.fetch(:remaining).empty?, 'The guest network receipt reported residue')
         wait_until(10, 'The guest route or proxy state did not return to baseline') do
           report[:rolled_back_route] = VMFaults.tun_crash_route
           report[:rolled_back_route] == before && tun_crash_idle?

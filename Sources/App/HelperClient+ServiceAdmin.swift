@@ -246,7 +246,7 @@ extension HelperClient {
     }
 
     func disarmNetworkFallback(completion: @escaping (Bool, String) -> Void) {
-        // Allow time for the service's host network restore and readback (§94.9).
+        // Disarming waits for launchd to remove the fallback job.
         networkFallbackRPC(timeout: 25, { $0.disarmNetworkFallback(withReply: $1) }, completion: completion)
     }
 

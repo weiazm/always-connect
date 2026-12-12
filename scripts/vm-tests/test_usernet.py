@@ -31,7 +31,10 @@ class UserNetworkTests(unittest.TestCase):
             self.assertEqual(peer.recv(64), usernet.HANDSHAKE)
             frames.send(b"frame")
             self.assertEqual(peer.recv(64), b"frame")
-            self.assertGreaterEqual(frames.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF), usernet.RECEIVE_BUFFER)
+            if sys.platform == "darwin":
+                # Linux caps the buffer at net.core.rmem_max; the gvproxy
+                # socket only runs on macOS.
+                self.assertGreaterEqual(frames.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF), usernet.RECEIVE_BUFFER)
 
     def test_a_slow_gvproxy_exit_is_left_to_the_host_check(self):
         network = usernet.UserNetwork("/w", "/w/log", "86:95:e7:17:c6:8c")

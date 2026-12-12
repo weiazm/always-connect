@@ -11,7 +11,7 @@
   - 实现秒级静态门禁 `scripts/arch-guard-check.py` 与自测 `scripts/arch-guard-check-test.py`，接入 `.github/workflows/ci.yml`（`checks` job）和 `scripts/local-checks.sh`，长期防止大文件膨胀、死 FFI 导出、缺容差计时器、已登记未跑测试和 `/tmp` 泄露。
 
 **共用硬约束（AGENTS.md）**：
-- 所有涉及宿主机的虚拟机操作必须包在 `scripts/alwaysconnect run --require-host-network-restore` 内，单组结束/失败/中断立刻停机并回收测试克隆，汇报收尾可用空间、基线/测试盘占用、残留克隆数。
+- 所有涉及宿主机的虚拟机操作必须包在 `scripts/alwaysconnect run --require-host-network-restore` 内，单组结束/失败/中断立刻停机并回收测试克隆，汇报收尾可用空间、基线/测试盘占用、残留克隆数。（2026-12-12 起作废：来宾改用用户态网络，宿主机网络指纹与该参数已删除，见 DESIGN §108.3、§108.5）
 - 严禁往 `/Applications` 安装或替换本机 App（须等维护者明确说「装」）。
 - 零敏感信息；合并前过敏感词扫描与 CI 全绿。
 - DESIGN 预分配节号：Track 1（如有代码修复或新增验收契约）用 **§97.1**，Track 2（架构防腐门禁）用 **§97.2**。

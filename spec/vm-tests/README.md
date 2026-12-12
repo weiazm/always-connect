@@ -96,7 +96,7 @@ python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-o
 | 时钟跳变 | 来宾真实触发 | `clock-jump` | 兜底与计时不受改时钟影响 | 无 |
 | 磁盘写满 | 来宾真实触发 | `disk-fill` | 保存失败时旧设置完整 | 无 |
 | 第二个用户 | 来宾真实触发 | `sysadminctl -addUser` | 控制通道与后台服务的用户隔离 | 快速用户切换的界面见 I30 |
-| 宿主机虚拟机残留（跳过回环、IP 转发、共享锚点、共享网桥） | 来宾真实触发 | `lo0-skip`、`forwarding`、`top-anchor`、`bridge` | 这些系统状态对产品的影响，以及 run 的核对与还原（§94.8–94.10） | 宿主机上真实的 Tart 残留：HOST-03 与真机 L60、L64、L65 |
+| 宿主机虚拟机残留（跳过回环、IP 转发、共享锚点、共享网桥） | 来宾真实触发 | `lo0-skip`、`forwarding`、`top-anchor`、`bridge` | 这些系统状态对产品的影响（§94.8；宿主机指纹已退役，§108.5） | 宿主机上真实的 Tart 残留：HOST-03 与真机 L60、L64 |
 | 代理、上游、证书指纹故障 | 来宾真实触发 | 夹具开关 | 失败原因、不改走直连、恢复 | 无 |
 | 公网 IPv6 | 不在来宾做 | Tart 的 NAT 没有公网 IPv6 | 无 | 真机 I37、I39、L35 |
 | 公司网关登录、手机批准、Cisco | 不在来宾做 | 无 | 无 | mock：`cisco-engine-test`、`approval-wait-test`、`login-gateway-test`、CI 的 ocserv；真机 H、A 节 |
@@ -238,7 +238,7 @@ python3 scripts/vm-tests/host.py schedule --print-launchd --hour 3 --minute 30
 
 - UPD-03 从上一正式版升到候选版，核对设置、合成钥匙串凭据、后台服务换版和拒绝默认降级。SVC-02、SVC-07 用版本号加一的同签名包，后者还核对换版前后的实际 Hysteria2 流量、出口拦截和进程数。
 - PRX-20 重启前后使用同一代理端点，登录后核对自启动、代理 HTTPS 与出口拦截。ROUTE-01 分别核对退出、恢复网络、封网后主动断开的路由清理。RCV-02 暂停 App 后调用独立救急脚本，再核对真实防火墙、路由、DNS 和 HTTPS。
-- RUN-09 实际断开来宾网卡 40 秒。探测 DNS 固定在来宾回环接口，公网 TLS 仍经来宾上联。批准后核对设置、HTTPS 和子命令退出码。保留授权窗的对照在登记截止后读取系统兜底日志，并确认公网恢复。RUN-16 用正式旧版后台服务核对严格模式拒绝启动子命令并返回 7。
+- RUN-09 实际断开来宾网卡 40 秒。探测 DNS 固定在来宾回环接口，公网 TLS 仍经来宾上联。批准后核对设置、HTTPS 和子命令退出码。保留授权窗的对照在登记截止后读取系统兜底日志，并确认公网恢复。
 
 ### 界面、开销与日志验收
 
