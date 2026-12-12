@@ -5,25 +5,38 @@
 #
 #   scripts/install-openconnect.sh
 #
-# Bottles only, on both architectures. Homebrew no longer builds Intel
-# bottles (Tier 3 since September 2026): the current gnutls, p11-kit and
-# libunistring have none, and building them from source on Intel first
-# needs Python, CMake and more built from source too, which Homebrew
-# refuses. A source build would also be tuned to the build machine's CPU.
-# So on Intel this keeps Homebrew's formula data as the runner image has
-# it (no update): those formula versions still have Intel bottles. If
-# any runtime library would need a source build, this fails instead of
-# building one; the way forward then is our own pinned source build.
+# Intel CI and releases use the same pinned Homebrew core snapshot. A
+# runner may have older formulas installed, but disabling auto-update
+# alone leaves the rolling Homebrew API in use (DESIGN §79.2).
 set -euo pipefail
 export HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
-ARCH=$(uname -m)
-[ "$ARCH" = x86_64 ] && export HOMEBREW_NO_AUTO_UPDATE=1
+INSTALL_OPTIONS=(--formula)
+if [ "$(uname -m)" = x86_64 ]; then
+    export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
+    export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+    CORE_URL=https://github.com/Homebrew/homebrew-core.git
+    # These Intel bottle versions are the ones used in v0.7.7.
+    CORE_REVISION=2881ed801408e20236ebd2d883ac7eaca3769485
+    CORE_TAP=$(brew --repository homebrew/core)
+    if [ ! -e "$CORE_TAP/.git" ]; then
+        git init --quiet "$CORE_TAP"
+        git -C "$CORE_TAP" remote add origin "$CORE_URL"
+    fi
+    if [ -n "$(git -C "$CORE_TAP" status --porcelain)" ]; then
+        echo 'Homebrew core has local changes; refusing to switch formulas' >&2
+        exit 1
+    fi
+    git -C "$CORE_TAP" fetch --quiet --depth=1 "$CORE_URL" "$CORE_REVISION"
+    git -C "$CORE_TAP" checkout --quiet --detach "$CORE_REVISION"
+    echo "Intel Homebrew core snapshot: $CORE_REVISION"
+    INSTALL_OPTIONS+=(--force-bottle)
+fi
 
 RUNTIME=$(brew deps --topological openconnect | tr '\n' ' ')
 echo "openconnect runtime formulas: $RUNTIME"
 
 # shellcheck disable=SC2086
-brew install --formula $RUNTIME openconnect
+brew install "${INSTALL_OPTIONS[@]}" $RUNTIME openconnect
 
 # Every shipped formula must have been poured from a bottle and be the
 # version this Homebrew considers current.

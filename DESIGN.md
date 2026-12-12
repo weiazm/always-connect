@@ -5159,13 +5159,14 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 ### 79.2 Intel 版 openconnect（scripts/install-openconnect.sh）
 - 自包含不变（§27.3）：仍由 bundle-openconnect.sh 从构建机的 Homebrew openconnect 打包，root 只运行安装到 PrivilegedHelperTools 的那份。
 - Homebrew 对 Intel 已降为最低支持级（Tier 3，2026 年 9 月起不再出 Intel bottle）。2026-12-01 CI 实测（macos-15-intel runner）：runner 镜像里的配方数据把 gnutls 3.8.13_2、p11-kit 0.26.5、libunistring 1.4.2 当作当前版本，都有 Intel bottle（sonoma），一分钟装完；同时 arm64 是 gnutls 3.8.14、p11-kit 0.26.6、libunistring 1.5。先 `brew update` 再装则拿到新版本，它们没有 Intel bottle，源码编又要先从源码编 Python、CMake 等编译工具，Homebrew 直接拒绝（同日实测）。
-- 所以 scripts/install-openconnect.sh 在 Intel 上不更新配方数据（`HOMEBREW_NO_AUTO_UPDATE=1`），只装 bottle；装完核对每个运行库都是从 bottle 倒出来的、且是这份配方数据的当前版本，否则构建失败，不悄悄从源码编（源码编还会按构建机 CPU 优化，较老的 Intel Mac 可能因不认识的指令崩溃）。代价：Intel 包的 gnutls 等可能比 arm64 包旧一些，发版时源码包同时覆盖两边的版本（79.3）。
-- 风险：Intel 版本冻结在 runner 镜像里的 Homebrew 快照，镜像哪天不再预装这些库或换了快照，这一步会失败。届时（或要跟上 gnutls 安全更新时）改为我们自己固定版本、从源码构建 openconnect 及依赖（源码与哈希已在每次发布的第三方源码包里），或停发 Intel 包。
+- 0.7.8 的 Intel 打包两次在安装依赖时超时。`HOMEBREW_NO_AUTO_UPDATE=1` 仍会使用滚动的 Homebrew API 数据。配方把 gnutls、p11-kit 和 libunistring 升级到缺少 Intel bottle 的版本，并引入一批源码构建依赖。主线 CI 成功使用了此前构建的 OpenConnect 缓存，当时没有走发布的依赖安装路径。附注标签保留，双架构发布顺延到 0.7.9。[发布记录](https://github.com/weiazm/always-connect/actions/runs/48925501585)
+- 0.7.9 起，Intel CI 和发布固定使用 Homebrew core 的同一提交 `2881ed801408e20236ebd2d883ac7eaca3769485`，关闭 API 配方和自动更新。该提交的 Intel 预编译依赖版本与 0.7.7 一致。安装要求预编译包，随后核对所有运行依赖的已装版本和 bottle 来源。生成 `SOURCES` 时沿用同一份配方数据，源码包覆盖两种架构。
+- Intel 的 gnutls 等组件仍可能比 Apple Silicon 版本旧。更新 Intel 依赖时应同时核对可用的 Intel bottle、签名包运行情况和源码清单。如果 Homebrew 停止提供这些 bottle，后续需从固定版本源码构建 Intel 组件。
 - 最低系统：openconnect 与动态库的 minos 不高于 15.0（Intel bottle 为 14.0、源码编为 15.0），与"自建连接 macOS 15+"一致；App、后台服务、闸门和 Hysteria2（官方 amd64 版，哈希固定，§七十）不高于 13.0，Cisco 模式仍是 macOS 13+。scripts/check-app-bundle.sh 逐个 Mach-O 核对架构与 minos，并在能运行该架构时确认 openconnect 仍是 GnuTLS 且带 DTLS。
 - 已知期限：Homebrew 已不再出 Intel bottle（见上）；GitHub 最后一种 Intel runner（macos-15-intel）预计 2027 年下线。之后 Intel 包要在 Apple Silicon runner 上交叉编译、Rosetta 下测试。
 
 ### 79.3 CI 与发布
-- ci.yml 新增 `macos-intel`（macos-15-intel runner，发布闸门必需）：x86_64 原生 `cargo test`（含 §66 闸门读套接字表的偏移测试），build-local.sh --tests 整套本机断言，check-app-bundle.sh，打包的 openconnect 经证书转接对模拟网关登录（relay-test），真实 pf（DNS UID 屏障、回环连接保持）与经打包的 x86_64 Hysteria2 的代理重定向。openconnect 包按配方版本和两个脚本的哈希缓存，避免每个 PR 都源码编；package-release.sh 拒绝缓存变量，发版一律重新打包。
+- ci.yml 新增 `macos-intel`（macos-15-intel runner，发布闸门必需）：x86_64 原生 `cargo test`（含 §66 闸门读套接字表的偏移测试），build-local.sh --tests 整套本机断言，check-app-bundle.sh，打包的 openconnect 经证书转接对模拟网关登录（relay-test），真实 pf（DNS UID 屏障、回环连接保持）与经打包的 x86_64 Hysteria2 的代理重定向。0.7.9 起，CI 安装与发布相同版本的预编译依赖并重新打包。package-release.sh 拒绝使用已打包的 CI 缓存。
 - release.yml：`package-intel` job 在 Intel runner 上用同一发布身份（scripts/release-keychain.sh，两边同一套命令）构建签名 x86_64 包、verify-release.sh 核对后作为 artifact 交给 publish；publish 先取回 Intel 包，构建 arm64 包时把两份 openconnect SOURCES 合并（scripts/fetch-third-party-sources.sh 接受多份清单），只出一份第三方源码包（§34.2）；然后对两份包一起核对：固定证书、版本、架构、独立库，并要求每份包 SOURCES 的每一行都在源码包的清单里，有一行没覆盖就停止发布。release-ci.py 要求五个附件齐全才上传，缺任一架构即停止（release-ci-test.py 覆盖）。
 - 2026-12-02 首次实跑：v0.6.5 标签的 Release 在 package-intel 的"导入发布身份"一步失败，`scripts/release-keychain.sh` 提交时没有执行权限（Permission denied），这一步只在打标签时运行，PR 的 CI 碰不到。没有任何包发出，v0.6.5 标签按 §47 不改不删、不再发布，修正后发 0.6.6。补上：macos job 新增 `scripts/release-keychain-test.sh`，用一次性身份在 CI 里实跑导入、签名、删除（不用发布秘密）；release-ci-test.py 检查 scripts/ 与 core/scripts/ 下带 shebang 的 .sh 都可执行。
 - 2026-12-02 v0.6.6：Intel 包已签名打包，但 package-intel 下载第三方源码时，Intel runner 两次都解析不了 openconnect 源码站点的域名（`Could not resolve host`，同时本机与 arm64 runner 可访问），没有包发出。Intel job 本来不必生成源码包：改为 `ALWAYSCONNECT_SOURCES_ELSEWHERE=1` 时 package-release.sh 不生成、verify-release.sh 不核对源码包，只核对程序本身；唯一的源码包由 publish job 按两份 SOURCES 合并生成并核对覆盖。v0.6.6 标签同样不再发布，发 0.6.7。
@@ -5357,7 +5358,7 @@ Rust 隔离回归覆盖零退出码错误回执、换网部分失败和读回、
 
 ### 82.5 Intel CI 的 OpenConnect 测试依赖
 
-Intel CI 优先按 Homebrew 版本和打包脚本精确查缓存。当前版本缺少 Intel bottle 时，缓存未精确命中可复用先前的 x86_64 组件包，并保留其原缓存键。App 构建使用本次构建的身份重新签名，并写入当前的组件替换说明。Intel job 仍编译 App、检查产物架构并运行原有本机检查和模拟网关测试。发布流程仍从构建机重新打包。
+0.7.8 及以前，Intel CI 可复用先前的 x86_64 组件包。0.7.9 起，`macos-intel` 和 `package-intel` 都用 `install-openconnect.sh` 安装固定版本的 Intel bottle。CI 在发版前实际验证依赖安装、源码清单生成、x86_64 打包和模拟网关连接。正式发布仍在 Intel runner 上用发布身份签名。[§79.2](#792-intel-版-openconnectscriptsinstall-openconnectsh)
 
 ## 八十三、DNS 随线路设置（0.6.11，2026-12-02）
 

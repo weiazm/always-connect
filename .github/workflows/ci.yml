@@ -722,54 +722,23 @@ jobs:
   # Intel Macs (DESIGN.md §七十九): the x86_64 App built natively on an
   # Intel runner with the openconnect the Intel package ships, then the
   # whole local check suite, real pf, and the bundle's architecture.
-  # openconnect comes from the Intel bottles the runner image's Homebrew
-  # still has (DESIGN.md §79.2); the bundle is cached by formula versions
-  # and the scripts that make it. CI can also test with a previous Intel
-  # bundle when Homebrew removes bottles (releases always bundle afresh).
+  # Install the same pinned Intel bottles as the release job, before the
+  # version tag is pushed (DESIGN.md §79.2).
   macos-intel:
     needs: [reuse, changes]
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
     runs-on: macos-15-intel
     timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_FROM_API: '1'
     steps:
       - uses: actions/checkout@v7
-      - name: Require Intel
-        run: test "$(uname -m)" = x86_64
-      - name: Key the openconnect bundle by formula versions
-        id: oc
-        run: |
-          FORMULAS=$(brew deps --topological openconnect | tr '\n' ' ')
-          # shellcheck disable=SC2086
-          VERSIONS=$(brew info --json=v2 --formula $FORMULAS openconnect | python3 -I -c '
-          import json, sys
-          for f in json.load(sys.stdin)["formulae"]:
-              print(f["name"], f["versions"]["stable"], f.get("revision", 0))')
-          echo "$VERSIONS"
-          HASH=$( { echo "$VERSIONS"; sw_vers -productVersion; cat scripts/install-openconnect.sh scripts/bundle-openconnect.sh; } | shasum -a 256 | cut -c1-16)
-          echo "key=openconnect-bundle-x86_64-$HASH" >> "$GITHUB_OUTPUT"
-      - name: Restore the openconnect bundle
-        id: restore
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/oc-bundle
-          key: ${{ steps.oc.outputs.key }}
-          restore-keys: openconnect-bundle-x86_64-
-      - name: Install openconnect (Intel bottles only, no source builds)
-        if: steps.restore.outputs.cache-matched-key == ''
+      - name: Require Intel and install build dependencies
         timeout-minutes: 20
         run: |
+          test "$(uname -m)" = x86_64
           scripts/install-openconnect.sh
-          scripts/bundle-openconnect.sh ~/oc-bundle -
-      - name: Save the openconnect bundle
-        if: steps.restore.outputs.cache-matched-key == ''
-        uses: actions/cache/save@v6
-        with:
-          path: ~/oc-bundle
-          key: ${{ steps.oc.outputs.key }}
-      - name: Use the bundle for the build and for openconnect on PATH
-        run: |
-          echo "ALWAYSCONNECT_OPENCONNECT_BUNDLE=$HOME/oc-bundle" >> "$GITHUB_ENV"
-          echo "$HOME/oc-bundle/bin" >> "$GITHUB_PATH"
       - name: Rust tests (x86_64; socket table layout, gate, relay)
         working-directory: core
         run: cargo test
