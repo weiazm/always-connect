@@ -38,6 +38,8 @@ RECEIVE_BUFFER = 4 << 20
 # Older gvproxy builds expect this greeting before the first frame; newer
 # ones consume it if present (pkg/transport/unixgram_unix.go).
 HANDSHAKE = b"VFKT"
+# With two VMs running, gvproxy has taken over 15 s to exit after SIGTERM.
+STOP_GRACE = 30
 
 
 def binary(work):
@@ -150,11 +152,15 @@ class UserNetwork:
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
             try:
-                self.process.wait(timeout=5)
+                self.process.wait(timeout=STOP_GRACE)
             except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
                     self.process.kill()
-                self.process.wait(timeout=5)
+                # A slow exit must not turn passed cases into blocked ones.
+                # A gvproxy that is still running is reported by the batch's
+                # host network check, which fails the batch with exit 6.
+                with suppress(subprocess.TimeoutExpired):
+                    self.process.wait(timeout=STOP_GRACE)
         if self.directory is not None:
             shutil.rmtree(self.directory, ignore_errors=True)
             self.directory = None

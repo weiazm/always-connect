@@ -1,7 +1,10 @@
 import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,6 +32,18 @@ class UserNetworkTests(unittest.TestCase):
             frames.send(b"frame")
             self.assertEqual(peer.recv(64), b"frame")
             self.assertGreaterEqual(frames.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF), usernet.RECEIVE_BUFFER)
+
+    def test_a_slow_gvproxy_exit_is_left_to_the_host_check(self):
+        network = usernet.UserNetwork("/w", "/w/log", "86:95:e7:17:c6:8c")
+        network.process = subprocess.Popen((sys.executable, "-c",
+                                            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"))
+        self.addCleanup(network.process.kill)
+        time.sleep(0.3)  # let the child install its handler
+        with patch.object(usernet, "STOP_GRACE", 0.2), \
+             patch.object(network.process, "kill") as kill:  # stands in for a process that will not exit
+            network.close()
+        kill.assert_called_once()
+        self.assertIsNone(network.process.poll())
 
     def test_the_pinned_tool_lives_in_the_test_directory(self):
         self.assertEqual(usernet.binary("/w"), Path("/w") / f"tool-gvproxy-{usernet.VERSION}" / "gvproxy")
