@@ -269,23 +269,6 @@ class Guest:
             return False
 
         await_condition(35, "Could not start the guest graphical login session", ready)
-        self.settle_ssh()
-
-    def settle_ssh(self, seconds=30):
-        # Right after the console login SSH can drop or stall for a few
-        # seconds (exit 255 or a timeout on the next call). Wait until two
-        # trivial calls in a row succeed before the clone setup goes on.
-        deadline = time.monotonic() + seconds
-        streak = 0
-        while streak < 2:
-            try:
-                self.call("/usr/bin/true", timeout=6)
-                streak += 1
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                streak = 0
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(1)
 
     def console(self):
         host, port, secret = endpoint(self.console_log)
