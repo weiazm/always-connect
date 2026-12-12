@@ -24,6 +24,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
+import traceback
 import uuid
 
 sys.dont_write_bytecode = True
@@ -2504,6 +2505,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                         quality_system_cases.PERFORMANCE_CASES | {"UPD-03"}))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
+            # The worker log keeps where clone setup or teardown failed.
+            traceback.print_exc()
             for case_id in selected:
                 item = report["cases"][case_id]
                 if item["status"] in ("not-run", "pass"):
