@@ -2473,6 +2473,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                    # The worker log keeps why the case gave no evidence.
+                    traceback.print_exc()
                     evidence = {"status": "blocked", "notes": "Guest runner could not return reliable evidence"}
                 item = report["cases"][case_id]
                 if evidence["status"] == "not-run":
