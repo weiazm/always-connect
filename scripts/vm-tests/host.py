@@ -2420,8 +2420,12 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         return report
     fault_case_ids = {"CFG-09", "DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "IMM-05", "PRX-14",
                       "UPD-02"}
+    # A fresh-base case may consume the guest (uninstall, recovery), so it
+    # never shares its clone with the cases after it.
     isolated = ISOLATED_CASES | OWN_TUN_CASES | service_cases.ISOLATED | quality_system_cases.PERFORMANCE_CASES | {
-        row["id"] for row in rows if group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
+        row["id"] for row in rows
+        if row["isolation"] == "fresh-base"
+        or group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
         and row["isolation"] == "fresh-clone"
     }
     deferred = []
