@@ -12,6 +12,7 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
   - 后台服务以管理员权限启动内置 OpenConnect 前核对签名。组件校验失败时，面板提示重新安装后台服务。[PR #162](https://github.com/weiazm/always-connect/pull/162) · [PR #163](https://github.com/weiazm/always-connect/pull/163)
   - 撤销配置导入会等待分流规则确认。流量页、命令行和出口保护状态显示具体代理名。按需连接优先使用物理服务的静态 DNS 搜索域。[PR #163](https://github.com/weiazm/always-connect/pull/163)
   - `QE-1`–`QE-4` 接入 CI 快测、本机定期巡检和 30 条虚拟机回归用例，待补用例清单清零。夜巡收尾改进菜单栏面板定位与救急记录，复验进度见 [质量提升方案](spec/quality-elevation-plan.md)。
+  - 测试进程的合成事件与菜单栏 App 的日志隔离。[PR #170](https://github.com/weiazm/always-connect/pull/170)
   - Intel CI 和发布共用固定版本的 Homebrew 配方，CI 重新安装并核对 Intel 预编译依赖。[DESIGN §79.2](DESIGN.md#792-intel-版-openconnectscriptsinstall-openconnectsh)
 - **0.7.8（构建 48）** 保留附注标签。Intel 打包在安装依赖时两次超时，未生成公开 Release。[发布记录](https://github.com/weiazm/always-connect/actions/runs/48925501585)
 - **0.7.7（构建 47）** 修复签名虚拟机端到端验证暴露的 7 项产品缺陷：自建连接首连封网期间新增放行网段即时生效、无引擎封网时一键体检核验真实防火墙、预建连断开快速收敛并暴露首次连接失败原因、手动断开后禁止误接回正在停止的会话、物理离网期间禁止误拉起 OpenConnect、撤防超时等待与宿主机恢复回执保护，以及自建连接重连封网期间状态与体检如实反映封网（[DESIGN §一百零二](DESIGN.md#一百零二自建连接首连保护与断开)、[§一百零三](DESIGN.md#一百零三自建连接重连期间显示实际断线保护)、[§94.9](DESIGN.md#949-测试结束时核对并还原宿主机网络防虚拟机残留)）；同步落地虚拟机变更选组、10 条 P1 保护/故障用例与模拟 OpenConnect CSTP 隧道网关用例（[VMA 升级规范](spec/vm-automation-upgrade.md)）。
