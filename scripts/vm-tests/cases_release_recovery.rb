@@ -156,7 +156,7 @@ def run09_trial(scratch, phase)
                        failed_recovery: diagnostics.include?('恢复网络失败'),
                        rollback_warning: diagnostics.include?('设置回滚失败'),
                        no_https_confirmation: diagnostics.include?('未能确认外网恢复') })
-        vm_fault_run_report(status.exitstatus, diagnostics, 23, false)
+        vm_fault_run_report(status.exitstatus, diagnostics, 23)
         check(online? && setting('general.approval_card') == original, 'run returned before settings and HTTPS recovered')
         observed = { run_exit: status.exitstatus, settings_restored: true, public_https_restored: true }
       else

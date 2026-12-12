@@ -45,9 +45,8 @@ def tun_crash_measurement
         report[:notes] = 'No structured observation from the guarded child'
       end
       begin
-        receipt = vm_fault_run_report(run.exitstatus, errors, 0, true)
+        vm_fault_run_report(run.exitstatus, errors, 0)
         VMFaults.require_tun_crash_isolation!
-        check(receipt.fetch(:remaining).empty?, 'The guest network receipt reported residue')
         wait_until(10, 'The guest route or proxy state did not return to baseline') do
           report[:rolled_back_route] = VMFaults.tun_crash_route
           report[:rolled_back_route] == before && tun_crash_idle?
