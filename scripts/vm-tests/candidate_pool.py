@@ -1,6 +1,7 @@
 """Prepare one disposable signed candidate inside a VM batch worker."""
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -172,13 +173,25 @@ def _quit_and_shutdown(host, guest, process):
         raise RuntimeError("The candidate VM did not shut down cleanly")
 
 
-def prepare_candidate(host, *, record_boot=None):
+def _slot_locks(host, beside_smoke):
+    if beside_smoke:
+        # Slot 1 runs smoke from the base image; it never clones the candidate.
+        return batch.lock(host.WORK / "automation.slot-2.lock", wait=True), nullcontext()
+    return batch.lock(host.WORK / "automation.slot-1.lock"), batch.lock(host.WORK / "automation.slot-2.lock")
+
+
+def prepare_candidate(host, *, record_boot=None, beside_smoke=False):
     """Bake one candidate inside the batch worker and return its stopped VM name.
 
-    Call under the supervisor's automation lock, before either worker slot starts.
+    Call under the supervisor's automation lock, before either worker slot
+    starts. With beside_smoke, call on slot 2 while slot 1 runs the smoke
+    group from the base image: only slot 2 is held, and the one running VM
+    allowed is a test clone. No caller may clone the candidate until this
+    returns (the batch worker waits for it).
     """
     batch.require_batch_parent()
-    with batch.lock(host.WORK / "automation.slot-1.lock"), batch.lock(host.WORK / "automation.slot-2.lock"):
+    first, second = _slot_locks(host, beside_smoke)
+    with first, second:
         stage = _stage_identity(host)
         directory = host.WORK / "input" / stage["staged"]
         with (directory / "AlwaysConnect.zip").open("rb") as archive:
@@ -187,7 +200,10 @@ def prepare_candidate(host, *, record_boot=None):
         worker_sha = hashlib.sha256((directory / "scripts/vm-tests/faults.rb").read_bytes()).hexdigest()
         name = f"alwaysconnect-cand-{stage['staged'][:8]}-{uuid.uuid4().hex[:10]}"
         images = _local_images(host)
-        if name in images or any(vm["Running"] for vm in images.values()):
+        running = [vm for vm in images.values() if vm["Running"]]
+        allowed = 1 if beside_smoke else 0
+        if (name in images or len(running) > allowed
+                or any(not batch.TEST_CLONE.fullmatch(vm["Name"]) for vm in running)):
             raise RuntimeError("Candidate preparation requires an unused name and an idle local VM store")
         if images.get(host.BASE, {}).get("Running") is not False:
             raise RuntimeError("The stopped base image is unavailable")
