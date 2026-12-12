@@ -30,7 +30,7 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 - [签名来宾验收回归](DESIGN.md#一百零五签名来宾验收发现的界面与配置恢复问题)需核对组件维修提示、流量和出口保护的代理名称、物理服务搜索域，以及撤销配置后经原代理的 HTTPS（I24、I35、L77、L78）。
 
-- 虚拟机回归提速（[DESIGN §108.6](DESIGN.md#1086-虚拟机回归提速)、[方案](spec/vm-speedup.md)）：每台克隆的分段耗时、候选镜像预置测试证书、冒烟同时先跑最长一组和按实测耗时排序已做到脚本级。下一批真实批次要看 `clone_timing`、`fixture_certificate_preinstalled` 和整批墙钟；`batch` 改用候选镜像和测试账户自动登录待维护者决定。
+- 虚拟机回归提速（[DESIGN §108.6](DESIGN.md#1086-虚拟机回归提速)、[§108.7](DESIGN.md#1087-batch-用候选镜像)、[方案](spec/vm-speedup.md)）：每台克隆的分段耗时、冒烟同时先跑最长一组、按实测耗时排序已实测（同三组 19 分钟降到 17 分钟）；`batch` 冒烟之后从候选镜像克隆，每台准备从 55 秒降到 41–44 秒。相邻 `fresh-clone` 用例共用克隆试过、因夹具准备不能重复而撤回。`regress` 入口的证书预置仍需实测；测试账户自动登录待维护者决定。
 
 - 现场回归统一看 [Mac 实测清单](docs/mac-proof-checklist.md)。当前重点是分流代理网卡、旧版升级、长连接、后台服务开销与实际工作网络留证（L68–L74），Hysteria2 停服与恢复（L19、HY-02），以及 Intel 安装和运行（N1–N6）。
 - [功能登记](docs/features.toml) 29 项功能均已补齐（0 pending entries），[架构门禁](scripts/arch-guard-check.py) 历史大文件与旧 FFI 豁免均已清零。

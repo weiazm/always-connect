@@ -86,6 +86,43 @@ class PreparedCloneTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         candidate_pool.candidate_for_clone(fake_host, ENTRY["name"])
 
+    def test_bake_beside_smoke_allows_only_the_one_running_test_clone(self):
+        import hashlib
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        work = Path(directory.name)
+        staged = work / "input" / ENTRY["staged"]
+        (staged / "scripts/vm-tests").mkdir(parents=True)
+        (staged / "AlwaysConnect.zip").write_bytes(b"archive")
+        (staged / "scripts/vm-tests/faults.rb").write_bytes(b"worker")
+        stage = {"staged": ENTRY["staged"], "version": "1.0",
+                 "archive_sha256": hashlib.sha256(b"archive").hexdigest()}
+        fake_host = SimpleNamespace(WORK=work, BASE="base")
+        smoke = {"Name": "alwaysconnect-test-0123456789", "Running": True}
+        other = {"Name": "alwaysconnect-cand-00000000-0000000002", "Running": True}
+        for beside, running, allowed in (
+            (True, [smoke], True), (True, [], True), (True, [other], False),
+            (True, [smoke, dict(smoke, Name="alwaysconnect-test-9876543210")], False),
+            (False, [smoke], False), (False, [], True),
+        ):
+            # Without the base image the bake stops right after the idle-store check.
+            images = {vm["Name"]: vm for vm in running}
+            with (
+                self.subTest(beside=beside, running=[vm["Name"] for vm in running]),
+                patch.object(candidate_pool.batch, "require_batch_parent"),
+                patch.object(candidate_pool.batch, "lock") as lock,
+                patch.object(candidate_pool, "_stage_identity", return_value=stage),
+                patch.object(candidate_pool, "_local_images", return_value=images),
+            ):
+                expected = "stopped base image" if allowed else "idle local VM store"
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    candidate_pool.prepare_candidate(fake_host, beside_smoke=beside)
+                held = [call.args[0].name for call in lock.call_args_list]
+                self.assertEqual(held, ["automation.slot-2.lock"] if beside
+                                 else ["automation.slot-1.lock", "automation.slot-2.lock"])
+
 
 class FixtureTrustTests(unittest.TestCase):
     def guest(self, *, listed, verified=True):

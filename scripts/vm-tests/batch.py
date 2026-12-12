@@ -535,7 +535,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             worker = json.loads(worker_report.read_text())
             worker_completed = worker.get("run_completed") is True
             report["cases"].update(worker["cases"])
-            for field in ("guest_macos", "vm_counts", "sample_error", "queued", "run_completed"):
+            for field in ("guest_macos", "vm_counts", "sample_error", "queued", "run_completed", "candidate_image"):
                 if field in worker:
                     report[field] = worker[field]
         ran_normally = result == 0 or (unattended and worker_completed and result in (1, 3))
@@ -706,6 +706,34 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                           key=lambda group: -regression_plan.estimated_seconds(rows[group], history))
         tail = [group for group in groups if group == "service-security"]
     candidate = None
+    # An attended batch clones the groups after smoke from one prepared
+    # candidate image (candidate_pool, as regress does). Smoke and fresh-base
+    # cases keep a full install on a clone of the base image, because they
+    # test that install (DESIGN §108.7). The parent's cleanup deletes the image.
+    image_groups = [] if use_pool or unattended or case_id else [
+        group for group in (*parallel, *tail)
+        if any(row.get("harness") == "batch" and row.get("isolation", "shared") != "fresh-base" for row in rows[group])
+    ]
+    image = {"ready": Event(), "name": None}
+
+    def prepare_image(beside_smoke):
+        from candidate_pool import prepare_candidate
+
+        try:
+            name = prepare_candidate(host, beside_smoke=beside_smoke)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            # Fall back to installing the App on every clone, as before.
+            # Notes carry the failed phase and any pending image cleanup.
+            outcome = {"status": "failed", "error": type(error).__name__,
+                       "notes": list(getattr(error, "__notes__", [])),
+                       "fallback": "Clones install the App from the base image"}
+        else:
+            image["name"] = name
+            outcome = {"status": "ready", "name": name}
+        finally:
+            image["ready"].set()
+        with report_lock:
+            report["candidate_image"] = {**outcome, "groups": image_groups}
 
     def task_rows(task):
         return task.rows if use_pool else rows[task]
@@ -713,6 +741,10 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     def with_slot(slot, task, *, sink=None, cancelled=None):
         # Only the group that starts beside smoke gets a sink and a cancel check.
         extra = {} if cancelled is None else {"cancelled": cancelled}
+        if task in image_groups:
+            image["ready"].wait()
+            if image["name"] is not None:
+                extra["candidate"] = image["name"]
         try:
             with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
                 if use_pool:
@@ -763,6 +795,10 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 return 3
         queued = list(parallel)
         report["queued"] = [task.name for task in queued[slots:]] if use_pool else queued[slots:]
+        # Beside smoke, slot 2 bakes the image first, then starts its group.
+        bake_beside = bool(image_groups and smoke and slots > 1 and queued)
+        if image_groups and not bake_beside:
+            prepare_image(beside_smoke=False)
         smoke_ids = {row["id"] for task in smoke for row in task_rows(task)}
         # While smoke runs on slot 1, slot 2 starts the longest group. Its
         # results are held until smoke passes; if smoke fails, the group stops
@@ -789,12 +825,17 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
         def smoke_failed():
             return verdict["smoke_passed"] is False
 
+        def early_start(task):
+            if bake_beside:
+                prepare_image(beside_smoke=True)
+            return with_slot(2, task, sink=early_sink, cancelled=smoke_failed)
+
         with ThreadPoolExecutor(max_workers=slots) as pool:
             pending = {}
             early = None
             if smoke and slots > 1 and queued:
                 early = queued.pop(0)
-                pending[pool.submit(with_slot, 2, early, sink=early_sink, cancelled=smoke_failed)] = 2
+                pending[pool.submit(early_start, early)] = 2
             try:
                 for task in smoke:
                     collect(with_slot(1, task))

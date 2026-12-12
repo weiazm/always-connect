@@ -269,6 +269,23 @@ class Guest:
             return False
 
         await_condition(35, "Could not start the guest graphical login session", ready)
+        self.settle_ssh()
+
+    def settle_ssh(self, seconds=30):
+        # Right after the console login SSH can drop or stall for a few
+        # seconds (exit 255 or a timeout on the next call). Wait until two
+        # trivial calls in a row succeed before the clone setup goes on.
+        deadline = time.monotonic() + seconds
+        streak = 0
+        while streak < 2:
+            try:
+                self.call("/usr/bin/true", timeout=6)
+                streak += 1
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                streak = 0
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(1)
 
     def console(self):
         host, port, secret = endpoint(self.console_log)
@@ -276,7 +293,16 @@ class Guest:
         return connection, secret
 
     def keep_awake(self):
-        self.call("/bin/sh", "-c", "/usr/bin/nohup /usr/bin/caffeinate -diu -t 1800 >/dev/null 2>&1 &", timeout=10)
+        awake = ("/bin/sh", "-c", "/usr/bin/nohup /usr/bin/caffeinate -diu -t 1800 >/dev/null 2>&1 &")
+        try:
+            self.call(*awake, timeout=10)
+        except subprocess.CalledProcessError as error:
+            # SSH can drop once right after the console login (exit 255).
+            # A second caffeinate is harmless, so start it again.
+            if error.returncode != 255:
+                raise
+            time.sleep(2)
+            self.call(*awake, timeout=10)
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
@@ -2084,6 +2110,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                     info["fixture_certificate_preinstalled"] = guest.fixture_trusted is not None
                 guest.installed_version = info["verified_app_version"]
                 guest.prepared_candidate = source if prepared is not None else None
+                info["clone_source"] = "candidate image" if prepared is not None else "base image"
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 with suppress(OSError, ValueError):
                     connection, secret = guest.console()
@@ -2476,6 +2503,24 @@ def run_case(guest, output, case_id, dns_control=None):
     return evidence
 
 
+def next_clone_cases(pending, rows, isolated, *, split_base=False):
+    """The pending cases the next clone runs, in order.
+
+    An isolated case runs alone. With split_base (the batch clones from a
+    prepared candidate image), fresh-base cases never share a clone with
+    cases that use the image: they keep a clone of the base image with a full
+    install, because the install path is what they test.
+    """
+    if pending[0] in isolated:
+        return pending[:1]
+    boundary = next((i for i, case_id in enumerate(pending) if case_id in isolated), len(pending))
+    if split_base:
+        base = rows[pending[0]].get("isolation") == "fresh-base"
+        boundary = next((i for i, case_id in enumerate(pending[:boundary])
+                         if (rows[case_id].get("isolation") == "fresh-base") != base), boundary)
+    return pending[:max(1, boundary)]
+
+
 def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None, cancelled=None):
     """Run a group's cases; cancelled() stops it before the next case or clone (results discarded by the caller)."""
     cancelled = cancelled or (lambda: False)
@@ -2500,6 +2545,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         or group in ("utun", "diagnostics", "fallback", "network-faults", "protection", "cisco-startup")
         and row["isolation"] == "fresh-clone"
     }
+    by_id = {row["id"]: row for row in rows}
     deferred = []
 
     def on_clone(guest, output, selected):
@@ -2576,11 +2622,13 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     for _ in range(2 if group == "smoke" else 2 * len(pending)):
         if not pending or cancelled():
             break
-        boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in isolated), len(pending)))
-        selected, queued = pending[:boundary], pending[boundary:]
+        selected = next_clone_cases(pending, by_id, isolated, split_base=candidate is not None and not fresh_base)
+        queued = pending[len(selected):]
         try:
             clone_test(lambda guest, output: on_clone(guest, output, selected), candidate=candidate,
-                       fresh_base=fresh_base, record_boot=record_boot,
+                       fresh_base=fresh_base or any(by_id[case_id].get("isolation") == "fresh-base"
+                                                    for case_id in selected),
+                       record_boot=record_boot,
                        install_app=not (len(selected) == 1 and selected[0] in
                                         quality_system_cases.PERFORMANCE_CASES | {"UPD-03"}))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
