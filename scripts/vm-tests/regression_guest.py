@@ -183,6 +183,7 @@ def run(host, unit, *, candidate, record_boot, checkpoint):
         with guest.reuse_ssh(), prepare_fixtures(host, guest, queue) as dns_dir:
             baseline = reuse_gate.snapshot(host, guest)
             capable = _batch_capabilities(guest, queue)
+            guest.mark_phase("cases")
 
             def finish(row, evidence, can_reset):
                 # The queue is consumed only after its result reached the

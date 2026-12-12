@@ -39,6 +39,10 @@ MIN_DISK_GIB = 60
 DIAGNOSTIC_CASE = "DIAG-01"
 LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "protection")
 TEST_CLONE = re.compile(r"alwaysconnect-test-[0-9a-f]{10}")
+# Clone lifecycle phases that end before group fixtures and cases (host.py _clone_lifecycle).
+CLONE_SETUP_PHASES = ("clone the source image", "read clone resources", "give the clone its own MAC address",
+                      "start the VM's userspace network", "launch the clone", "guest SSH and identity",
+                      "guest graphical login", "signed app and background service")
 
 
 class StoreBusy(RuntimeError):
@@ -230,6 +234,53 @@ def preflight(host, report, case_id=None, *, min_free_gib=None):
     if baseline["available_gib"] < minimum or not 200 <= baseline["https_status"] < 400:
         raise RuntimeError(f"Preflight needs {minimum} GiB free and HTTP 2xx/3xx; "
                            f"found {baseline['available_gib']} GiB free and HTTP {baseline['https_status']}")
+
+
+def _median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else round((ordered[middle - 1] + ordered[middle]) / 2, 1)
+
+
+def _timing_summary(clones):
+    phases = {}
+    for item in clones:
+        for phase, seconds in item["phase_seconds"].items():
+            phases.setdefault(phase, []).append(seconds)
+    setup = [round(sum(item["phase_seconds"].get(phase, 0) for phase in CLONE_SETUP_PHASES), 1)
+             for item in clones if "failure" not in item]
+    return {
+        "clones": len(clones),
+        "failed": sum("failure" in item for item in clones),
+        "setup_seconds": {"median": _median(setup), "total": round(sum(setup), 1)} if setup else None,
+        "phases": {phase: {"median": _median(values), "total": round(sum(values), 1)}
+                   for phase, values in phases.items()},
+    }
+
+
+def clone_timing(work, started_at, ended_at=None):
+    """Summarise phase seconds of the clones a batch created (runs/*/environment.json).
+
+    Only one batch holds the store at a time, so the batch's time window
+    selects its own clones. Setup is every phase before group fixtures.
+    """
+    begin = datetime.fromisoformat(started_at)
+    end = datetime.fromisoformat(ended_at) if ended_at else None
+    clones, candidates = [], []
+    for path in sorted((work / "runs").glob("*/environment.json")):
+        try:
+            info = json.loads(path.read_text())
+            started = datetime.fromisoformat(info["started_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        timings = info.get("phase_seconds")
+        if started < begin or (end is not None and started > end) or not isinstance(timings, dict):
+            continue
+        if not all(isinstance(value, (int, float)) for value in timings.values()):
+            continue
+        item = {"phase_seconds": timings, **({"failure": True} if info.get("failure") else {})}
+        (candidates if path.parent.name.startswith("alwaysconnect-cand-") else clones).append(item)
+    return {**_timing_summary(clones), "candidate_images": _timing_summary(candidates)}
 
 
 def record(report, case_id, status, **evidence):
@@ -535,6 +586,10 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             report.setdefault("disk_cleanup", {})["final"] = {"error": type(error).__name__}
         report["ended_at"] = now()
+        try:
+            report["clone_timing"] = clone_timing(host.WORK, report["started_at"], report["ended_at"])
+        except (OSError, ValueError) as error:
+            report["clone_timing"] = {"error": type(error).__name__}
         if unattended:
             boot_report = worker_report.with_suffix(".boots.json")
             if boot_report.is_file():

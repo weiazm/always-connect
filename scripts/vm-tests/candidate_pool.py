@@ -190,6 +190,7 @@ def prepare_candidate(host, *, record_boot=None):
             with host._clone_lifecycle(host.BASE, name, keep_stopped=True, record_boot=record_boot) as (guest, _, process):
                 if Path(guest.inputs).name != stage["staged"] or guest.installed_version != stage["version"]:
                     raise RuntimeError("The candidate guest installed a different staged build")
+                guest.mark_phase("bake the candidate image")
                 host.provision_fault_worker(guest)
                 _verify_worker(guest, worker_sha)
                 cdhash = _app_cdhash(guest)

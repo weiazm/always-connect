@@ -32,7 +32,7 @@ class RegressionGuestTests(unittest.TestCase):
             self.boots.append(name)
             output = self.work / name
             output.mkdir()
-            guest = SimpleNamespace(name=name, reuse_ssh=nullcontext,
+            guest = SimpleNamespace(name=name, reuse_ssh=nullcontext, mark_phase=lambda _phase: None,
                                     call=lambda *args, **kwargs: SimpleNamespace(stdout="26.6"))
             run(guest, output)
 

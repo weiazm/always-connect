@@ -1,5 +1,6 @@
 """Regression scheduling assertions without starting guests."""
 
+import json
 from pathlib import Path
 import tempfile
 from threading import Barrier
@@ -127,6 +128,46 @@ class RegressionSchedulerTests(unittest.TestCase):
         self.assertTrue(any("gvproxy" in item for item in changes))
         # Routes and DNS are not compared: Wi-Fi, sleep and the VPN change them.
         self.assertNotIn("route", " ".join(changes))
+
+    def test_clone_timing_summarises_only_this_batch(self):
+        def clone(name, started_at, **timings):
+            directory = self.work / "runs" / name
+            directory.mkdir(parents=True)
+            info = {"sha": "sha", "started_at": started_at, "phase_seconds": timings}
+            if timings.pop("failed", False):
+                info["failure"] = {"phase": "guest graphical login", "detail": "RuntimeError"}
+                info["phase_seconds"] = timings
+            (directory / "environment.json").write_text(json.dumps(info))
+
+        setup = {"clone the source image": 2.0, "guest SSH and identity": 11.0,
+                 "guest graphical login": 9.0, "signed app and background service": 14.0}
+        clone("alwaysconnect-test-0000000001", "2026-12-12T09:00:00+00:00",
+              **setup, **{"group fixtures": 12.0, "cases": 30.0, "stop and delete the clone": 1.5})
+        clone("alwaysconnect-test-0000000002", "2026-12-12T09:05:00+00:00",
+              **dict(setup, **{"guest graphical login": 19.0}),
+              **{"group fixtures": 4.0, "cases": 20.0, "stop and delete the clone": 2.5})
+        clone("alwaysconnect-test-0000000003", "2026-12-12T09:06:00+00:00",
+              **{"guest graphical login": 35.0, "stop and delete the clone": 1.0, "failed": True})
+        clone("alwaysconnect-cand-00000000-0000000004", "2026-12-12T08:59:00+00:00",
+              **setup, **{"bake the candidate image": 25.0})
+        # An earlier batch and a run without timings stay out of the summary.
+        clone("alwaysconnect-test-0000000005", "2026-12-12T07:00:00+00:00", cases=99.0)
+        (self.work / "runs" / "alwaysconnect-test-0000000006").mkdir()
+        (self.work / "runs" / "alwaysconnect-test-0000000006" / "environment.json").write_text(
+            json.dumps({"started_at": "2026-12-12T09:07:00+00:00"}))
+
+        summary = batch.clone_timing(self.work, "2026-12-12T08:58:00+00:00", "2026-12-12T10:00:00+00:00")
+        self.assertEqual((summary["clones"], summary["failed"]), (3, 1))
+        self.assertEqual(summary["setup_seconds"], {"median": 41.0, "total": 82.0})
+        self.assertEqual(summary["phases"]["guest graphical login"], {"median": 19.0, "total": 63.0})
+        self.assertEqual(summary["phases"]["cases"], {"median": 25.0, "total": 50.0})
+        self.assertNotIn("bake the candidate image", summary["phases"])
+        candidate = summary["candidate_images"]
+        self.assertEqual((candidate["clones"], candidate["setup_seconds"]["total"]), (1, 36.0))
+        self.assertEqual(candidate["phases"]["bake the candidate image"]["total"], 25.0)
+        empty = batch.clone_timing(self.work, "2026-12-12T11:00:00+00:00")
+        self.assertEqual((empty["clones"], empty["setup_seconds"], empty["phases"]), (0, None, {}))
+
 
 if __name__ == "__main__":
     unittest.main()

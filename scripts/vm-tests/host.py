@@ -125,6 +125,7 @@ class Guest:
         self.boot_session = None
         self.dns_fixture = None
         self.ssh_control = None
+        self.mark_phase = lambda _phase: None
         candidate = (WORK / "current-candidate").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
             raise RuntimeError("Stage a valid guest candidate first")
@@ -1977,20 +1978,30 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
     process = None
     network = None
     phase = "clone the source image"
+    # Seconds per lifecycle phase, so batches can show where clone time goes.
+    timings = {}
+    phase_started = time.monotonic()
+
+    def step(next_phase):
+        nonlocal phase, phase_started
+        now = time.monotonic()
+        timings[phase] = round(timings.get(phase, 0) + now - phase_started, 1)
+        phase, phase_started = next_phase, now
+
     try:
         tart("clone", source, name, timeout=120)
         created = True
-        phase = "read clone resources"
+        step("read clone resources")
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
-        phase = "give the clone its own MAC address"
+        step("give the clone its own MAC address")
         tart("set", name, "--random-mac", timeout=30)
         mac = clone_mac(name)
-        phase = "start the VM's userspace network"
+        step("start the VM's userspace network")
         network = usernet.UserNetwork(WORK, run / "gvproxy.log", mac)
         network.__enter__()
-        phase = "launch the clone"
+        step("launch the clone")
         with log.open("w") as stream:
             boot_started = time.monotonic()
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
@@ -2002,7 +2013,9 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         if record_boot is not None:
             record_boot(name, None)
         guest = Guest(name, log, network.ssh_port)
-        phase = "guest SSH and identity"
+        # Group runners mark where fixtures end and cases begin.
+        guest.mark_phase = step
+        step("guest SSH and identity")
         try:
             guest.connect()
         except RuntimeError:
@@ -2014,9 +2027,9 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
             record_boot(name, time.monotonic() - boot_started)
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
-        phase = "guest graphical login"
+        step("guest graphical login")
         guest.login()
-        phase = "signed app and background service"
+        step("signed app and background service")
         try:
             if not install_app:
                 info["verified_app_version"] = None
@@ -2032,7 +2045,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                 with connection:
                     (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
             raise
-        phase = "group setup or cases"
+        step("group fixtures")
         yield guest, output, process
         if keep_stopped:
             if process.poll() != 0:
@@ -2060,6 +2073,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
     finally:
+        step("stop and delete the clone")
         try:
             if process is not None and process.poll() is None:
                 try:
@@ -2083,6 +2097,8 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                 network.close()
             if log.is_file():
                 log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
+            step("done")
+            info["phase_seconds"] = timings
             (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
 
 
@@ -2481,6 +2497,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                 cleanup.enter_context(test_dns(guest))
             else:
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
+            guest.mark_phase("cases")
             for index, case_id in enumerate(selected):
                 started = batch.now()
                 try:
