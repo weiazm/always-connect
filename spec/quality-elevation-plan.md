@@ -1,6 +1,6 @@
 # 质量水位全面提升方案（CI 快测防线、本机定期虚拟机巡检与 30 条盲区清零）
 
-**状态** · 四个工作包和夜巡收尾均已合入 `main`，随 `0.7.8` 发布。[待补用例清单](vm-tests/todo-allowlist.txt) 已清零。
+**状态** · 四个工作包和夜巡收尾均已合入 `main`，随 `0.7.9` 发布。[待补用例清单](vm-tests/todo-allowlist.txt) 已清零。
 
 - `QE-1` 接入 CI 快测和本机巡检入口。[PR #157](https://github.com/weiazm/always-connect/pull/157)
 - `QE-2` 补齐 8 条升级、重启与救急恢复用例。[PR #161](https://github.com/weiazm/always-connect/pull/161)

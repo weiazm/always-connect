@@ -4,7 +4,7 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 ## 当前状态
 
-- **0.7.8（构建 48）**
+- **0.7.9（构建 49）**
   - 开机自动连接会等待后台服务和物理网络就绪。后台服务在处理队列拒绝过期登录请求。[PR #166](https://github.com/weiazm/always-connect/pull/166)
   - 自建连接、出口保护和分流代理可在同一张表选择首选及备用 DNS，查看当前线路的应答耗时和最近十次结果。自建连接的点选保存、隧道测速及切页停测已通过签名来宾验收。[PR #168](https://github.com/weiazm/always-connect/pull/168)
   - 独立救急会等后台服务退出，再停止 App。重启后，代理和出口保护会从已保存的配置恢复。[PR #158](https://github.com/weiazm/always-connect/pull/158) · [PR #159](https://github.com/weiazm/always-connect/pull/159)
@@ -12,6 +12,8 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
   - 后台服务以管理员权限启动内置 OpenConnect 前核对签名。组件校验失败时，面板提示重新安装后台服务。[PR #162](https://github.com/weiazm/always-connect/pull/162) · [PR #163](https://github.com/weiazm/always-connect/pull/163)
   - 撤销配置导入会等待分流规则确认。流量页、命令行和出口保护状态显示具体代理名。按需连接优先使用物理服务的静态 DNS 搜索域。[PR #163](https://github.com/weiazm/always-connect/pull/163)
   - `QE-1`–`QE-4` 接入 CI 快测、本机定期巡检和 30 条虚拟机回归用例，待补用例清单清零。夜巡收尾改进菜单栏面板定位与救急记录，复验进度见 [质量提升方案](spec/quality-elevation-plan.md)。
+  - Intel CI 和发布共用固定版本的 Homebrew 配方，CI 重新安装并核对 Intel 预编译依赖。[DESIGN §79.2](DESIGN.md#792-intel-版-openconnectscriptsinstall-openconnectsh)
+- **0.7.8（构建 48）** 保留附注标签。Intel 打包在安装依赖时两次超时，未生成公开 Release。[发布记录](https://github.com/weiazm/always-connect/actions/runs/48925501585)
 - **0.7.7（构建 47）** 修复签名虚拟机端到端验证暴露的 7 项产品缺陷：自建连接首连封网期间新增放行网段即时生效、无引擎封网时一键体检核验真实防火墙、预建连断开快速收敛并暴露首次连接失败原因、手动断开后禁止误接回正在停止的会话、物理离网期间禁止误拉起 OpenConnect、撤防超时等待与宿主机恢复回执保护，以及自建连接重连封网期间状态与体检如实反映封网（[DESIGN §一百零二](DESIGN.md#一百零二自建连接首连保护与断开)、[§一百零三](DESIGN.md#一百零三自建连接重连期间显示实际断线保护)、[§94.9](DESIGN.md#949-测试结束时核对并还原宿主机网络防虚拟机残留)）；同步落地虚拟机变更选组、10 条 P1 保护/故障用例与模拟 OpenConnect CSTP 隧道网关用例（[VMA 升级规范](spec/vm-automation-upgrade.md)）。
 - **0.7.6（构建 46）** 为后台服务版本匹配增加文件指纹缓存消除出口保护 4 秒主线程重复验签，修复设置窗口只读 XPC 正常关闭误记 `xpc-disconnected`，过滤流量页与命令行 `traffic` 中的代理网卡内部转发连接，并收口自建连接诊断包未启动 Cisco 时间线与跨源重复事件（[DESIGN §一百零一](DESIGN.md#一百零一075-本机复检与遗留问题收口)）。
 - **0.7.5（构建 45）** 补齐网络可观测性与 14 天脱敏事件历史（[DESIGN §九十八](DESIGN.md#九十八网络现场留证)）、一键体检系统读回短暂失败自动重读（[DESIGN §九十九](DESIGN.md#九十九一键体检重读与防火墙判定)），并清零 CI 架构门禁历史豁免与功能登记全部 `todo:`（[DESIGN §97.2](DESIGN.md#972-ci-与本机架构门禁)、[DESIGN §一百](DESIGN.md#一百历史豁免清零与功能覆盖收口)）。
