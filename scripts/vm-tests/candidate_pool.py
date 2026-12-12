@@ -78,7 +78,8 @@ def candidate_for_clone(host, name):
     entry = _manifest(_journal_dir(host) / f"{name}.json")
     stage = _stage_identity(host)
     if (not entry["ready"] or any(entry.get(key) != value for key, value in stage.items())
-            or not _hex_field(entry, "app_cdhash", 40) or not _hex_field(entry, "worker_sha256", 64)):
+            or not _hex_field(entry, "app_cdhash", 40) or not _hex_field(entry, "worker_sha256", 64)
+            or not (entry.get("fixture_cert_sha256") is None or _hex_field(entry, "fixture_cert_sha256", 64))):
         raise RuntimeError("The prepared VM does not match the current staged candidate")
     if _local_images(host).get(name, {}).get("Running") is not False:
         raise RuntimeError("The prepared candidate VM must be stopped")
@@ -100,11 +101,25 @@ def _verify_worker(guest, expected):
         raise RuntimeError("The prepared guest's privileged fault worker differs from the staged script")
 
 
-def verify_prepared_guest(host, guest, entry):
-    """Start the preinstalled App and verify its signed connection to the service."""
+def verify_prepared_image(guest, entry):
+    """Read-only checks of a prepared clone that need SSH but not the console login."""
     if Path(guest.inputs).name != entry["staged"] or _app_cdhash(guest) != entry["app_cdhash"]:
         raise RuntimeError("The prepared guest has a different signed App")
     _verify_worker(guest, entry["worker_sha256"])
+
+
+def verify_prepared_guest(host, guest, entry, image_checks=None):
+    """Start the preinstalled App and verify its signed connection to the service.
+
+    image_checks is the already started verify_prepared_image of this clone.
+    """
+    if image_checks is None:
+        verify_prepared_image(guest, entry)
+    else:
+        image_checks.result()
+    expected = entry.get("fixture_cert_sha256")
+    # Without a match the clone trusts the certificate itself, as before.
+    guest.fixture_trusted = expected if expected and host.fixture_trusted(guest) == expected else None
     guest.keep_awake()
     guest.graphical_call("/usr/bin/open", "-g", APP)
 
@@ -190,15 +205,20 @@ def prepare_candidate(host, *, record_boot=None):
             with host._clone_lifecycle(host.BASE, name, keep_stopped=True, record_boot=record_boot) as (guest, _, process):
                 if Path(guest.inputs).name != stage["staged"] or guest.installed_version != stage["version"]:
                     raise RuntimeError("The candidate guest installed a different staged build")
+                guest.mark_phase("bake the candidate image")
                 host.provision_fault_worker(guest)
                 _verify_worker(guest, worker_sha)
+                # Every clone of this image starts with the staged test certificate trusted.
+                host.trust_fixture_certificate(guest)
+                fixture_sha = host.fixture_trusted(guest)
                 cdhash = _app_cdhash(guest)
                 _quit_and_shutdown(host, guest, process)
                 if _local_images(host).get(name, {}).get("Running") is not False:
                     raise RuntimeError("The candidate image was not confirmed stopped")
                 if _stage_identity(host) != stage:
                     raise RuntimeError("The staged build changed during candidate preparation")
-                batch.write_report(path, {**entry, "ready": True, "app_cdhash": cdhash, "worker_sha256": worker_sha})
+                batch.write_report(path, {**entry, "ready": True, "app_cdhash": cdhash, "worker_sha256": worker_sha,
+                                          "fixture_cert_sha256": fixture_sha})
         except BaseException as error:
             try:
                 cleanup = _cleanup(host, [path])

@@ -153,11 +153,13 @@ def _terminal_event(read_event):
     return None
 
 
-def run(host, unit, *, candidate, record_boot, checkpoint):
+def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
+    """Run one unit; cancelled() stops it before the next case or clone."""
+    cancelled = cancelled or (lambda: False)
     if not unit.reusable:
         return host.run_group(unit.rows[0]["group"], unit.rows, candidate=candidate,
                               fresh_base=unit.isolation == "fresh-base", record_boot=record_boot,
-                              checkpoint=checkpoint)
+                              checkpoint=checkpoint, cancelled=cancelled)
 
     report = {"guest_macos": None, "cases": {row["id"]: _case_row(row) for row in unit.rows}}
     pending = list(unit.rows)
@@ -183,6 +185,7 @@ def run(host, unit, *, candidate, record_boot, checkpoint):
         with guest.reuse_ssh(), prepare_fixtures(host, guest, queue) as dns_dir:
             baseline = reuse_gate.snapshot(host, guest)
             capable = _batch_capabilities(guest, queue)
+            guest.mark_phase("cases")
 
             def finish(row, evidence, can_reset):
                 # The queue is consumed only after its result reached the
@@ -191,9 +194,13 @@ def run(host, unit, *, candidate, record_boot, checkpoint):
                 gate = reuse_gate.verify(host, guest, baseline) if reusable else {"ok": False, "errors": []}
                 record(guest, row, evidence, gate)
                 queue.pop(0)
+                if cancelled():
+                    return "cancelled"
                 return "continue" if gate["ok"] else "taint"
 
             while queue:
+                if cancelled():
+                    return
                 row = queue[0]
                 case_id = row["id"]
                 if case_id in capable:
@@ -240,8 +247,10 @@ def run(host, unit, *, candidate, record_boot, checkpoint):
                     checkpoint({"cases": {case_id: item}})
                 queue.clear()
 
-    while pending:
+    while pending and not cancelled():
         execute(pending)
     for row in retry:
+        if cancelled():
+            break
         execute([row])
     return report

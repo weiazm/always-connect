@@ -65,6 +65,8 @@ DNS_SWITCH_JOB = "com.alwaysconnect.vm-tests.dns-switch"
 DNS_SWITCH_ADDRESS = "192.0.2.54"
 DIRECT_ORIGIN_IP = "203.0.113.31"
 GUEST_PROBE_HOST = "example.org"
+FIXTURE_CERTIFICATE_NAME = "AlwaysConnect VM fixture"
+SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-01", "HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
@@ -125,6 +127,9 @@ class Guest:
         self.boot_session = None
         self.dns_fixture = None
         self.ssh_control = None
+        self.mark_phase = lambda _phase: None
+        # SHA-256 of the staged test certificate when a prepared image already trusts it.
+        self.fixture_trusted = None
         candidate = (WORK / "current-candidate").read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{10}", candidate):
             raise RuntimeError("Stage a valid guest candidate first")
@@ -523,7 +528,7 @@ def stage_inputs(reuse_app=False, *, output=None):
     tls_config = inputs / "fixture-tls.cnf"
     tls_config.write_text(
         "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
-        "[dn]\nCN = AlwaysConnect VM fixture\n"
+        f"[dn]\nCN = {FIXTURE_CERTIFICATE_NAME}\n"
         "[tls]\nbasicConstraints = critical,CA:TRUE\n"
         "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
         "extendedKeyUsage = serverAuth\n"
@@ -557,7 +562,15 @@ def install(guest, *, app_already_open=False):
             guest.call(*guest.runner, "install", guest.inputs, timeout=50)
 
     def state():
-        reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
+        try:
+            reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
+        except subprocess.CalledProcessError as error:
+            # Right after the install SSH can drop once (exit 255); the
+            # status read is side-effect free, so read it again.
+            if error.returncode != 255:
+                raise
+            time.sleep(2)
+            reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
         return json.loads(reply.stdout)
 
     initial = state()
@@ -776,7 +789,9 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
         return
     address = "127.0.0.1" if loopback else str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
-    baseline = {name: probe_guest_https(guest, name) for name in hosts}
+    with ThreadPoolExecutor(max_workers=len(hosts)) as probes:
+        # Independent HTTPS preflights; each keeps its own time limit.
+        baseline = dict(zip(hosts, probes.map(lambda name: probe_guest_https(guest, name), hosts)))
     if cstp_gateway is not None:
         baseline[CSTP_GATEWAY_NAME] = str(ipaddress.IPv4Address(cstp_gateway))
     order = guest.root("/usr/sbin/networksetup", "-listnetworkserviceorder").stdout
@@ -814,17 +829,41 @@ def smoke(guest, output):
         smoke_with_dns(guest, output)
 
 
-def trust_fixture_certificate(guest, certificate=None):
-    # This is called only after cloning. Deleting the clone discards the
-    # test keychain and any authorization state together with the guest.
-    certificate = certificate or f"{guest.inputs}/fixture-cert.pem"
-    keychain = "/Library/Keychains/System.keychain"
+def fixture_fingerprint(guest, certificate):
     fingerprint = guest.call("/usr/bin/openssl", "x509", "-noout", "-fingerprint", "-sha256",
                              "-in", certificate, capture_output=True, timeout=8).stdout.strip()
     prefix, _, value = fingerprint.partition("=")
     value = value.replace(":", "")
     if "SHA256" not in prefix.upper() or not re.fullmatch(r"[A-Fa-f0-9]{64}", value):
         raise RuntimeError("Could not identify the guest-only test certificate")
+    return value.lower()
+
+
+def fixture_trusted(guest):
+    """Return the staged test certificate's SHA-256 if the System keychain holds and trusts it."""
+    certificate = f"{guest.inputs}/fixture-cert.pem"
+    try:
+        value = fixture_fingerprint(guest, certificate)
+        listed = guest.call("/usr/bin/security", "find-certificate", "-a", "-Z", "-c", FIXTURE_CERTIFICATE_NAME,
+                            SYSTEM_KEYCHAIN, capture_output=True, timeout=8).stdout
+        guest.call("/usr/bin/security", "verify-cert", "-q", "-L", "-p", "ssl", "-c", certificate,
+                   capture_output=True, timeout=12)
+    except (RuntimeError, subprocess.SubprocessError):
+        return None
+    hashes = {item.lower() for item in re.findall(r"^SHA-256 hash: ([0-9A-Fa-f]{64})$", listed, re.M)}
+    return value if value in hashes else None
+
+
+def trust_fixture_certificate(guest, certificate=None):
+    # Clones and the batch's candidate image are disposable. Deleting them
+    # discards the test keychain and any authorization state with the guest.
+    if certificate is None and guest.fixture_trusted:
+        # The prepared image trusts this staged certificate; the clone
+        # checked its hash and an SSL trust evaluation before any case.
+        return
+    certificate = certificate or f"{guest.inputs}/fixture-cert.pem"
+    keychain = SYSTEM_KEYCHAIN
+    fixture_fingerprint(guest, certificate)
     security = ("/bin/launchctl", "asuser", guest.graphical_uid(), "/usr/bin/security")
 
     def set_trust(*args):
@@ -1977,20 +2016,30 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
     process = None
     network = None
     phase = "clone the source image"
+    # Seconds per lifecycle phase, so batches can show where clone time goes.
+    timings = {}
+    phase_started = time.monotonic()
+
+    def step(next_phase):
+        nonlocal phase, phase_started
+        now = time.monotonic()
+        timings[phase] = round(timings.get(phase, 0) + now - phase_started, 1)
+        phase, phase_started = next_phase, now
+
     try:
         tart("clone", source, name, timeout=120)
         created = True
-        phase = "read clone resources"
+        step("read clone resources")
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
         info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
-        phase = "give the clone its own MAC address"
+        step("give the clone its own MAC address")
         tart("set", name, "--random-mac", timeout=30)
         mac = clone_mac(name)
-        phase = "start the VM's userspace network"
+        step("start the VM's userspace network")
         network = usernet.UserNetwork(WORK, run / "gvproxy.log", mac)
         network.__enter__()
-        phase = "launch the clone"
+        step("launch the clone")
         with log.open("w") as stream:
             boot_started = time.monotonic()
             process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
@@ -2002,7 +2051,9 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         if record_boot is not None:
             record_boot(name, None)
         guest = Guest(name, log, network.ssh_port)
-        phase = "guest SSH and identity"
+        # Group runners mark where fixtures end and cases begin.
+        guest.mark_phase = step
+        step("guest SSH and identity")
         try:
             guest.connect()
         except RuntimeError:
@@ -2014,25 +2065,32 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
             record_boot(name, time.monotonic() - boot_started)
         info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
                                   timeout=8).stdout.strip()
-        phase = "guest graphical login"
-        guest.login()
-        phase = "signed app and background service"
-        try:
-            if not install_app:
-                info["verified_app_version"] = None
-            elif prepared is None:
-                info["verified_app_version"] = install(guest)
-            else:
-                info["verified_app_version"] = candidate_pool.verify_prepared_guest(sys.modules[__name__], guest, prepared)
-            guest.installed_version = info["verified_app_version"]
-            guest.prepared_candidate = source if prepared is not None else None
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            with suppress(OSError, ValueError):
-                connection, secret = guest.console()
-                with connection:
-                    (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
-            raise
-        phase = "group setup or cases"
+        step("guest graphical login")
+        with ThreadPoolExecutor(max_workers=1) as checks:
+            # The prepared App's signature and the worker digest need only
+            # SSH, so they are read while the console login proceeds.
+            image_checks = (checks.submit(candidate_pool.verify_prepared_image, guest, prepared)
+                            if install_app and prepared is not None else None)
+            guest.login()
+            step("signed app and background service")
+            try:
+                if not install_app:
+                    info["verified_app_version"] = None
+                elif prepared is None:
+                    info["verified_app_version"] = install(guest)
+                else:
+                    info["verified_app_version"] = candidate_pool.verify_prepared_guest(
+                        sys.modules[__name__], guest, prepared, image_checks)
+                    info["fixture_certificate_preinstalled"] = guest.fixture_trusted is not None
+                guest.installed_version = info["verified_app_version"]
+                guest.prepared_candidate = source if prepared is not None else None
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                with suppress(OSError, ValueError):
+                    connection, secret = guest.console()
+                    with connection:
+                        (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
+                raise
+        step("group fixtures")
         yield guest, output, process
         if keep_stopped:
             if process.poll() != 0:
@@ -2060,6 +2118,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
     finally:
+        step("stop and delete the clone")
         try:
             if process is not None and process.poll() is None:
                 try:
@@ -2083,6 +2142,8 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                 network.close()
             if log.is_file():
                 log.write_text(re.sub(r"vnc://[^\s]+", "[console address]", log.read_text()))
+            step("done")
+            info["phase_seconds"] = timings
             (run / "environment.json").write_text(json.dumps(info, indent=2) + "\n")
 
 
@@ -2415,7 +2476,9 @@ def run_case(guest, output, case_id, dns_control=None):
     return evidence
 
 
-def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None):
+def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None, cancelled=None):
+    """Run a group's cases; cancelled() stops it before the next case or clone (results discarded by the caller)."""
+    cancelled = cancelled or (lambda: False)
     report = {"guest_macos": None, "cases": {
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
@@ -2481,7 +2544,10 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                 cleanup.enter_context(test_dns(guest))
             else:
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
+            guest.mark_phase("cases")
             for index, case_id in enumerate(selected):
+                if cancelled():
+                    break
                 started = batch.now()
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
@@ -2508,7 +2574,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     # A retired clone may have run a single case. Start the unattempted
     # cases on a fresh clone, with at most two attempts per individual case.
     for _ in range(2 if group == "smoke" else 2 * len(pending)):
-        if not pending:
+        if not pending or cancelled():
             break
         boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in isolated), len(pending)))
         selected, queued = pending[:boundary], pending[boundary:]
@@ -2537,9 +2603,9 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     return report
 
 
-def run_regression_unit(unit, *, candidate, record_boot, checkpoint):
+def run_regression_unit(unit, *, candidate, record_boot, checkpoint, cancelled=None):
     return regression_guest.run(sys.modules[__name__], unit, candidate=candidate,
-                                record_boot=record_boot, checkpoint=checkpoint)
+                                record_boot=record_boot, checkpoint=checkpoint, cancelled=cancelled)
 
 
 def main():

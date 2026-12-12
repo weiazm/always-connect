@@ -39,6 +39,10 @@ MIN_DISK_GIB = 60
 DIAGNOSTIC_CASE = "DIAG-01"
 LONG_GROUPS = ("ui", "lifecycle", "fallback", "reboot", "network-faults", "protection")
 TEST_CLONE = re.compile(r"alwaysconnect-test-[0-9a-f]{10}")
+# Clone lifecycle phases that end before group fixtures and cases (host.py _clone_lifecycle).
+CLONE_SETUP_PHASES = ("clone the source image", "read clone resources", "give the clone its own MAC address",
+                      "start the VM's userspace network", "launch the clone", "guest SSH and identity",
+                      "guest graphical login", "signed app and background service")
 
 
 class StoreBusy(RuntimeError):
@@ -230,6 +234,98 @@ def preflight(host, report, case_id=None, *, min_free_gib=None):
     if baseline["available_gib"] < minimum or not 200 <= baseline["https_status"] < 400:
         raise RuntimeError(f"Preflight needs {minimum} GiB free and HTTP 2xx/3xx; "
                            f"found {baseline['available_gib']} GiB free and HTTP {baseline['https_status']}")
+
+
+def _median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else round((ordered[middle - 1] + ordered[middle]) / 2, 1)
+
+
+def _timing_summary(clones):
+    phases = {}
+    for item in clones:
+        for phase, seconds in item["phase_seconds"].items():
+            phases.setdefault(phase, []).append(seconds)
+    setup = [round(sum(item["phase_seconds"].get(phase, 0) for phase in CLONE_SETUP_PHASES), 1)
+             for item in clones if "failure" not in item]
+    return {
+        "clones": len(clones),
+        "failed": sum("failure" in item for item in clones),
+        "setup_seconds": {"median": _median(setup), "total": round(sum(setup), 1)} if setup else None,
+        "phases": {phase: {"median": _median(values), "total": round(sum(values), 1)}
+                   for phase, values in phases.items()},
+    }
+
+
+def clone_timing(work, started_at, ended_at=None):
+    """Summarise phase seconds of the clones a batch created (runs/*/environment.json).
+
+    Only one batch holds the store at a time, so the batch's time window
+    selects its own clones. Setup is every phase before group fixtures.
+    """
+    begin = datetime.fromisoformat(started_at)
+    end = datetime.fromisoformat(ended_at) if ended_at else None
+    clones, candidates = [], []
+    for path in sorted((work / "runs").glob("*/environment.json")):
+        try:
+            info = json.loads(path.read_text())
+            started = datetime.fromisoformat(info["started_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        timings = info.get("phase_seconds")
+        if started < begin or (end is not None and started > end) or not isinstance(timings, dict):
+            continue
+        if not all(isinstance(value, (int, float)) for value in timings.values()):
+            continue
+        item = {"phase_seconds": timings, **({"failure": True} if info.get("failure") else {})}
+        (candidates if path.parent.name.startswith("alwaysconnect-cand-") else clones).append(item)
+    return {**_timing_summary(clones), "candidate_images": _timing_summary(candidates)}
+
+
+DURATION_HISTORY = "duration-history.json"
+
+
+def duration_history(work):
+    """Last measured seconds per case and the clone setup median, written after each batch."""
+    try:
+        data = json.loads((work / DURATION_HISTORY).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("cases"), dict):
+        return {}
+    history = {"cases": {case_id: float(seconds) for case_id, seconds in data["cases"].items()
+                         if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > 0}}
+    setup = data.get("clone_setup_seconds")
+    if isinstance(setup, (int, float)) and not isinstance(setup, bool) and setup > 0:
+        history["clone_setup_seconds"] = float(setup)
+    return history
+
+
+def attempt_seconds(attempt):
+    try:
+        seconds = (datetime.fromisoformat(attempt["ended_at"])
+                   - datetime.fromisoformat(attempt["started_at"])).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return None
+    return round(seconds, 1) if seconds > 0 else None
+
+
+def update_duration_history(work, report):
+    """Keep the last pass or fail duration of each case for the next batch's ordering."""
+    history = duration_history(work)
+    cases = history.setdefault("cases", {})
+    for case_id, row in report.get("cases", {}).items():
+        for attempt in reversed(row.get("attempts") or []):
+            seconds = attempt_seconds(attempt) if attempt.get("status") in ("pass", "fail") else None
+            if seconds is not None:
+                cases[case_id] = seconds
+                break
+    setup = (report.get("clone_timing") or {}).get("setup_seconds")
+    if setup:
+        history["clone_setup_seconds"] = setup["median"]
+    history["updated_at"] = now()
+    write_report(work / DURATION_HISTORY, history)
 
 
 def record(report, case_id, status, **evidence):
@@ -535,6 +631,12 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             report.setdefault("disk_cleanup", {})["final"] = {"error": type(error).__name__}
         report["ended_at"] = now()
+        try:
+            report["clone_timing"] = clone_timing(host.WORK, report["started_at"], report["ended_at"])
+        except (OSError, ValueError) as error:
+            report["clone_timing"] = {"error": type(error).__name__}
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            update_duration_history(host.WORK, report)
         if unattended:
             boot_report = worker_report.with_suffix(".boots.json")
             if boot_report.is_file():
@@ -594,30 +696,38 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             stop.wait(10)
 
     use_pool = unattended and data.get("schema") == 2
+    # Longest work first, by measured durations where a past batch has them.
+    history = duration_history(host.WORK)
     if use_pool:
-        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids])
+        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids], history)
     else:
         smoke = [group for group in groups if group == "smoke"]
-        parallel = [group for group in groups if group not in ("smoke", "service-security")]
+        parallel = sorted((group for group in groups if group not in ("smoke", "service-security")),
+                          key=lambda group: -regression_plan.estimated_seconds(rows[group], history))
         tail = [group for group in groups if group == "service-security"]
     candidate = None
 
-    def with_slot(slot, task):
+    def task_rows(task):
+        return task.rows if use_pool else rows[task]
+
+    def with_slot(slot, task, *, sink=None, cancelled=None):
+        # Only the group that starts beside smoke gets a sink and a cancel check.
+        extra = {} if cancelled is None else {"cancelled": cancelled}
         try:
             with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
                 if use_pool:
-                    return host.run_regression_unit(task, candidate=candidate, record_boot=record_boot, checkpoint=collect)
+                    return host.run_regression_unit(task, candidate=candidate, record_boot=record_boot,
+                                                    checkpoint=sink or collect, **extra)
                 if unattended:
-                    return run_group(task, rows[task], record_boot=record_boot)
-                return run_group(task, rows[task])
+                    return run_group(task, rows[task], record_boot=record_boot, **extra)
+                return run_group(task, rows[task], **extra)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             if not unattended:
                 raise
-            task_rows = task.rows if use_pool else rows[task]
             return {"guest_macos": None, "cases": {
                 row["id"]: {"group": row["group"], "priority": row["priority"], "status": "blocked",
                             "notes": f"Guest group could not finish ({type(error).__name__})", "attempts": []}
-                for row in task_rows
+                for row in task_rows(task)
             }}
 
     def collect(group_report):
@@ -651,20 +761,68 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 }})
                 report["run_completed"] = True
                 return 3
-        for task in smoke:
-            collect(with_slot(1, task))
-        if not unattended and any(case["status"] != "pass" for case in report["cases"].values()):
-            return 1
-        if unattended and not regression_state.get("options", {}).get("continue_on_smoke_fail"):
-            if any(case["priority"] == "P0" and case["status"] != "pass" for case in report["cases"].values()):
-                report["run_completed"] = True
-                return 1
-        queued = parallel
+        queued = list(parallel)
         report["queued"] = [task.name for task in queued[slots:]] if use_pool else queued[slots:]
+        smoke_ids = {row["id"] for task in smoke for row in task_rows(task)}
+        # While smoke runs on slot 1, slot 2 starts the longest group. Its
+        # results are held until smoke passes; if smoke fails, the group stops
+        # before its next case or clone and its cases stay not-run.
+        verdict = {"smoke_passed": None}
+        held = []
+        verdict_lock = Lock()
+
+        def early_sink(group_report):
+            with verdict_lock:
+                if verdict["smoke_passed"] is None:
+                    held.append(group_report)
+                elif verdict["smoke_passed"]:
+                    collect(group_report)
+
+        def settle(passed):
+            with verdict_lock:
+                verdict["smoke_passed"] = passed
+                if passed:
+                    for group_report in held:
+                        collect(group_report)
+                held.clear()
+
+        def smoke_failed():
+            return verdict["smoke_passed"] is False
+
         with ThreadPoolExecutor(max_workers=slots) as pool:
             pending = {}
+            early = None
+            if smoke and slots > 1 and queued:
+                early = queued.pop(0)
+                pending[pool.submit(with_slot, 2, early, sink=early_sink, cancelled=smoke_failed)] = 2
+            try:
+                for task in smoke:
+                    collect(with_slot(1, task))
+            except BaseException:
+                settle(False)
+                raise
+            smoke_cases = [case for case_id, case in report["cases"].items() if case_id in smoke_ids]
+            if unattended:
+                gate = bool(regression_state.get("options", {}).get("continue_on_smoke_fail")) or not any(
+                    case["priority"] == "P0" and case["status"] != "pass" for case in smoke_cases)
+            else:
+                gate = all(case["status"] == "pass" for case in smoke_cases)
+            settle(gate)
+            if not gate:
+                for task in pending:
+                    with suppress(Exception):
+                        task.result()
+                if early is not None:
+                    collect({"cases": {
+                        row["id"]: {"group": row["group"], "priority": row["priority"], "status": "not-run",
+                                    "notes": "Started beside smoke; discarded because smoke failed", "attempts": []}
+                        for row in task_rows(early)
+                    }})
+                if unattended:
+                    report["run_completed"] = True
+                return 1
             for slot in range(1, slots + 1):
-                if queued:
+                if queued and slot not in pending.values():
                     pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
             while pending:
                 completed, _ = wait(pending, return_when=FIRST_COMPLETED)
