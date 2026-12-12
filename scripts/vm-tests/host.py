@@ -546,7 +546,15 @@ def stage_inputs(reuse_app=False, *, output=None):
 def install(guest, *, app_already_open=False):
     guest.keep_awake()
     if not app_already_open:
-        guest.call(*guest.runner, "install", guest.inputs, timeout=50)
+        try:
+            guest.call(*guest.runner, "install", guest.inputs, timeout=50)
+        except subprocess.CalledProcessError as error:
+            # Exit 255 is SSH losing its connection, not the installer
+            # failing. Installing again is idempotent: it replaces the App.
+            if error.returncode != 255:
+                raise
+            print("Retrying the guest App install after the SSH connection dropped", flush=True)
+            guest.call(*guest.runner, "install", guest.inputs, timeout=50)
 
     def state():
         reply = guest.call(guest.cli, "status", "--json", timeout=10, capture_output=True)
