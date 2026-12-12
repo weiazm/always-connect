@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import regression_guest
+import regression_plan
 from regression_plan import Unit, waves
 
 
@@ -25,7 +26,7 @@ class RegressionGuestTests(unittest.TestCase):
         self.boots = []
         self.checkpoints = []
 
-    def _shared_run(self, gates, results):
+    def _shared_run(self, gates, results, cancelled=None):
         def clone(run, *, candidate, record_boot):
             self.assertEqual(candidate, "prepared")
             name = f"guest-{len(self.boots) + 1}"
@@ -46,7 +47,8 @@ class RegressionGuestTests(unittest.TestCase):
             patch.object(regression_guest.reuse_gate, "verify", side_effect=gates),
         ):
             return regression_guest.run(host, unit, candidate="prepared", record_boot=lambda *_: None,
-                                        checkpoint=lambda report: self.checkpoints.append(tuple(report["cases"])))
+                                        checkpoint=lambda report: self.checkpoints.append(tuple(report["cases"])),
+                                        cancelled=cancelled)
 
     def test_different_feature_groups_share_one_guest(self):
         report = self._shared_run([{"ok": True}, {"ok": True}],
@@ -61,6 +63,20 @@ class RegressionGuestTests(unittest.TestCase):
         self.assertEqual(self.boots, ["guest-1", "guest-2", "guest-3"])
         self.assertEqual(self.checkpoints, [("DNS-01",), ("PRX-01",)])
         self.assertEqual(report["cases"]["PRX-01"]["status"], "flaky")
+
+    def test_cancelled_unit_stops_before_the_next_case_and_clone(self):
+        ran = []
+
+        def first(status):
+            ran.append(status)
+            yield status
+
+        # A product failure would normally retry on a fresh clone.
+        report = self._shared_run([{"ok": True}], {"PRX-01": first("fail"), "DNS-01": iter(["pass"])},
+                                  cancelled=lambda: bool(ran))
+        self.assertEqual(self.boots, ["guest-1"])
+        self.assertEqual(len(report["cases"]["PRX-01"]["attempts"]), 1)
+        self.assertEqual(report["cases"]["DNS-01"]["status"], "not-run")
 
     def test_batch_events_are_acknowledged_and_preserve_evidence(self):
         def launch(_guest, action, plan, output):
@@ -116,6 +132,21 @@ class RegressionGuestTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in parallel[0].rows], ["DROP-05"])
         self.assertEqual([item["id"] for item in parallel[1].rows], ["PRX-01", "DNS-01"])
         self.assertEqual([item.isolation for item in tail], ["fresh-base", "fresh-base"])
+
+
+    def test_measured_durations_and_clone_setup_order_parallel_work(self):
+        rows = [row("PRX-01", required=["tls_cert"]), row("PRX-02", required=["tls_cert"]),
+                row("DROP-05", group="network-faults", isolation="fresh-clone", seconds=240)]
+        # Declared timeouts: one fresh clone of 240 s outweighs the shared 180 s.
+        self.assertEqual(regression_plan.estimated_seconds(rows[:2]), 180 + 48)
+        self.assertEqual(regression_plan.estimated_seconds(rows[2:]), 240 + 48)
+        _, parallel, _ = waves(rows)
+        self.assertEqual([item["id"] for item in parallel[0].rows], ["DROP-05"])
+        # Measured: the fresh-clone case is short and the proxy cases are long.
+        history = {"cases": {"DROP-05": 30.0, "PRX-01": 70.0}, "clone_setup_seconds": 20.0}
+        self.assertEqual(regression_plan.estimated_seconds(rows[:2], history), 70 + 90 + 20)
+        _, parallel, _ = waves(rows, history)
+        self.assertEqual([item["id"] for item in parallel[0].rows], ["PRX-01", "PRX-02"])
 
 
 if __name__ == "__main__":

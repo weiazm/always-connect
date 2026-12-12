@@ -3,7 +3,8 @@
 import json
 from pathlib import Path
 import tempfile
-from threading import Barrier
+from threading import Barrier, Event
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -47,16 +48,26 @@ class RegressionSchedulerTests(unittest.TestCase):
             code = batch.worker(self.host, None, 2, self.work / "worker.json", runner, unattended=True)
         return code, checkpoints
 
-    def test_smoke_failure_leaves_two_slots_available_and_uninstall_waits(self):
+    def test_longest_group_runs_beside_smoke_and_uninstall_waits(self):
         group_ends = set()
+        beside_smoke = Barrier(2, timeout=8)
         two_slots = Barrier(2, timeout=8)
+        (self.work / "duration-history.json").write_text(json.dumps({"cases": {"DNS": 300, "PROXY": 20}}))
 
-        def runner(group, rows, *, record_boot):
+        def runner(group, rows, *, record_boot, cancelled=None):
             record_boot(group, None)
             if group != "smoke":
                 record_boot(group, 11.0)
-            if group in ("proxy", "dns"):
+            if group in ("smoke", "dns"):
+                # The measured longest group starts on slot 2 while smoke runs.
+                self.assertEqual(cancelled is None, group == "smoke")
+                beside_smoke.wait()
+            if group == "dns":
+                self.assertFalse(cancelled())
+                two_slots.wait()
+            if group == "proxy":
                 self.assertIn("smoke", group_ends)
+                self.assertIsNone(cancelled)
                 two_slots.wait()
             if group == "service-security":
                 self.assertTrue({"proxy", "dns"} <= group_ends)
@@ -69,6 +80,7 @@ class RegressionSchedulerTests(unittest.TestCase):
         selected = ["SMOKE", "PROXY", "DNS", "UNINSTALL"]
         code, checkpoints = self.run_worker(selected, runner, keep_going=True)
         self.assertEqual(code, 1)
+        # Results of the early group are kept back until smoke has its result.
         self.assertEqual(checkpoints[0], {"SMOKE"})
         self.assertEqual(checkpoints[-1], set(selected))
         self.assertIn('"smoke": null', (self.work / "worker.boots.json").read_text())
@@ -82,12 +94,74 @@ class RegressionSchedulerTests(unittest.TestCase):
 
         self.assertEqual(self.run_worker(["DNS"], runner), (0, [{"DNS"}]))
 
-    def test_default_stops_after_a_failed_p0_smoke(self):
-        def runner(group, rows, *, record_boot):
-            self.assertEqual(group, "smoke")
-            return {"guest_macos": None, "cases": {"SMOKE": {"priority": "P0", "status": "fail"}}}
+    def test_failed_p0_smoke_stops_and_discards_the_group_beside_it(self):
+        started = Event()
+        (self.work / "duration-history.json").write_text(json.dumps({"cases": {"DNS": 300}}))
 
-        self.assertEqual(self.run_worker(["SMOKE", "DNS"], runner), (1, [{"SMOKE"}]))
+        def runner(group, rows, *, record_boot, cancelled=None):
+            if group == "smoke":
+                started.wait(timeout=8)
+                return {"guest_macos": None, "cases": {"SMOKE": {"priority": "P0", "status": "fail"}}}
+            self.assertEqual(group, "dns")
+            started.set()
+            # The group ends at its next case boundary once smoke failed.
+            for _ in range(80):
+                if cancelled():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(cancelled())
+            return {"guest_macos": None, "cases": {"DNS": {"priority": "P1", "status": "pass"}}}
+
+        self.assertEqual(self.run_worker(["SMOKE", "DNS", "PROXY"], runner), (1, [{"SMOKE"}, {"SMOKE", "DNS"}]))
+        cases = json.loads((self.work / "worker.json").read_text())["cases"]
+        self.assertEqual(cases["DNS"]["status"], "not-run")
+        self.assertIn("smoke failed", cases["DNS"]["notes"])
+        self.assertNotIn("PROXY", cases)
+
+    def test_pool_holds_early_checkpoints_until_smoke_passes(self):
+        self.data["schema"] = 2
+        for case in self.data["case"]:
+            case.update(isolation="shared", requires=[], timeout_sec=90)
+        early_checkpointed = Event()
+        order = []
+
+        def unit_runner(unit, *, candidate, record_boot, checkpoint, cancelled=None):
+            self.assertEqual(candidate, "candidate")
+            ids = [row["id"] for row in unit.rows]
+            if ids == ["SMOKE"]:
+                early_checkpointed.wait(timeout=8)
+            checkpoint({"cases": {case_id: {"status": "pass"} for case_id in ids}})
+            order.append(ids)
+            if cancelled is not None:
+                early_checkpointed.set()
+            return {"guest_macos": None, "cases": {case_id: {"priority": "P0", "status": "pass"} for case_id in ids}}
+
+        self.host.run_regression_unit = unit_runner
+        with patch("candidate_pool.prepare_candidate", return_value="candidate"):
+            code, checkpoints = self.run_worker(["SMOKE", "PROXY", "DNS", "UNINSTALL"], None)
+        self.assertEqual(code, 0)
+        # The early unit finished first, but its checkpoint waited for smoke.
+        self.assertEqual(order[0], ["PROXY", "DNS"])
+        self.assertEqual(checkpoints[0], {"SMOKE"})
+        self.assertEqual(checkpoints[-1], {"SMOKE", "PROXY", "DNS", "UNINSTALL"})
+
+    def test_duration_history_keeps_the_last_measured_attempt(self):
+        report = {"cases": {
+            "A": {"attempts": [{"status": "fail", "started_at": "2026-12-12T09:00:00+00:00",
+                                "ended_at": "2026-12-12T09:01:00+00:00"},
+                               {"status": "pass", "started_at": "2026-12-12T09:02:00.500000Z",
+                                "ended_at": "2026-12-12T09:02:30.500000Z"}]},
+            "B": {"attempts": [{"status": "blocked", "started_at": "2026-12-12T09:00:00+00:00",
+                                "ended_at": "2026-12-12T09:00:02+00:00"}]},
+            "C": {"attempts": [{"status": "pass", "started_at": "bad", "ended_at": "bad"}]},
+            "HOST-01": {"status": "pass"},
+        }, "clone_timing": {"setup_seconds": {"median": 41.0, "total": 82.0}}}
+        (self.work / "duration-history.json").write_text(json.dumps({"cases": {"B": 12, "D": True}}))
+        batch.update_duration_history(self.work, report)
+        history = batch.duration_history(self.work)
+        self.assertEqual(history, {"cases": {"A": 30.0, "B": 12.0}, "clone_setup_seconds": 41.0})
+        (self.work / "duration-history.json").write_text("not json")
+        self.assertEqual(batch.duration_history(self.work), {})
 
     def test_vms_start_only_under_the_batch_entry_in_their_own_process_group(self):
         entry = "python3 -B scripts/vm-tests/host.py regress run --tier full"

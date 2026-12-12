@@ -283,6 +283,51 @@ def clone_timing(work, started_at, ended_at=None):
     return {**_timing_summary(clones), "candidate_images": _timing_summary(candidates)}
 
 
+DURATION_HISTORY = "duration-history.json"
+
+
+def duration_history(work):
+    """Last measured seconds per case and the clone setup median, written after each batch."""
+    try:
+        data = json.loads((work / DURATION_HISTORY).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("cases"), dict):
+        return {}
+    history = {"cases": {case_id: float(seconds) for case_id, seconds in data["cases"].items()
+                         if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > 0}}
+    setup = data.get("clone_setup_seconds")
+    if isinstance(setup, (int, float)) and not isinstance(setup, bool) and setup > 0:
+        history["clone_setup_seconds"] = float(setup)
+    return history
+
+
+def attempt_seconds(attempt):
+    try:
+        seconds = (datetime.fromisoformat(attempt["ended_at"])
+                   - datetime.fromisoformat(attempt["started_at"])).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return None
+    return round(seconds, 1) if seconds > 0 else None
+
+
+def update_duration_history(work, report):
+    """Keep the last pass or fail duration of each case for the next batch's ordering."""
+    history = duration_history(work)
+    cases = history.setdefault("cases", {})
+    for case_id, row in report.get("cases", {}).items():
+        for attempt in reversed(row.get("attempts") or []):
+            seconds = attempt_seconds(attempt) if attempt.get("status") in ("pass", "fail") else None
+            if seconds is not None:
+                cases[case_id] = seconds
+                break
+    setup = (report.get("clone_timing") or {}).get("setup_seconds")
+    if setup:
+        history["clone_setup_seconds"] = setup["median"]
+    history["updated_at"] = now()
+    write_report(work / DURATION_HISTORY, history)
+
+
 def record(report, case_id, status, **evidence):
     report["cases"][case_id].update(status=status, **evidence)
 
@@ -590,6 +635,8 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             report["clone_timing"] = clone_timing(host.WORK, report["started_at"], report["ended_at"])
         except (OSError, ValueError) as error:
             report["clone_timing"] = {"error": type(error).__name__}
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            update_duration_history(host.WORK, report)
         if unattended:
             boot_report = worker_report.with_suffix(".boots.json")
             if boot_report.is_file():
@@ -649,30 +696,38 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             stop.wait(10)
 
     use_pool = unattended and data.get("schema") == 2
+    # Longest work first, by measured durations where a past batch has them.
+    history = duration_history(host.WORK)
     if use_pool:
-        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids])
+        smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids], history)
     else:
         smoke = [group for group in groups if group == "smoke"]
-        parallel = [group for group in groups if group not in ("smoke", "service-security")]
+        parallel = sorted((group for group in groups if group not in ("smoke", "service-security")),
+                          key=lambda group: -regression_plan.estimated_seconds(rows[group], history))
         tail = [group for group in groups if group == "service-security"]
     candidate = None
 
-    def with_slot(slot, task):
+    def task_rows(task):
+        return task.rows if use_pool else rows[task]
+
+    def with_slot(slot, task, *, sink=None, cancelled=None):
+        # Only the group that starts beside smoke gets a sink and a cancel check.
+        extra = {} if cancelled is None else {"cancelled": cancelled}
         try:
             with lock(host.WORK / f"automation.slot-{slot}.lock", wait=True):
                 if use_pool:
-                    return host.run_regression_unit(task, candidate=candidate, record_boot=record_boot, checkpoint=collect)
+                    return host.run_regression_unit(task, candidate=candidate, record_boot=record_boot,
+                                                    checkpoint=sink or collect, **extra)
                 if unattended:
-                    return run_group(task, rows[task], record_boot=record_boot)
-                return run_group(task, rows[task])
+                    return run_group(task, rows[task], record_boot=record_boot, **extra)
+                return run_group(task, rows[task], **extra)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             if not unattended:
                 raise
-            task_rows = task.rows if use_pool else rows[task]
             return {"guest_macos": None, "cases": {
                 row["id"]: {"group": row["group"], "priority": row["priority"], "status": "blocked",
                             "notes": f"Guest group could not finish ({type(error).__name__})", "attempts": []}
-                for row in task_rows
+                for row in task_rows(task)
             }}
 
     def collect(group_report):
@@ -706,20 +761,68 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 }})
                 report["run_completed"] = True
                 return 3
-        for task in smoke:
-            collect(with_slot(1, task))
-        if not unattended and any(case["status"] != "pass" for case in report["cases"].values()):
-            return 1
-        if unattended and not regression_state.get("options", {}).get("continue_on_smoke_fail"):
-            if any(case["priority"] == "P0" and case["status"] != "pass" for case in report["cases"].values()):
-                report["run_completed"] = True
-                return 1
-        queued = parallel
+        queued = list(parallel)
         report["queued"] = [task.name for task in queued[slots:]] if use_pool else queued[slots:]
+        smoke_ids = {row["id"] for task in smoke for row in task_rows(task)}
+        # While smoke runs on slot 1, slot 2 starts the longest group. Its
+        # results are held until smoke passes; if smoke fails, the group stops
+        # before its next case or clone and its cases stay not-run.
+        verdict = {"smoke_passed": None}
+        held = []
+        verdict_lock = Lock()
+
+        def early_sink(group_report):
+            with verdict_lock:
+                if verdict["smoke_passed"] is None:
+                    held.append(group_report)
+                elif verdict["smoke_passed"]:
+                    collect(group_report)
+
+        def settle(passed):
+            with verdict_lock:
+                verdict["smoke_passed"] = passed
+                if passed:
+                    for group_report in held:
+                        collect(group_report)
+                held.clear()
+
+        def smoke_failed():
+            return verdict["smoke_passed"] is False
+
         with ThreadPoolExecutor(max_workers=slots) as pool:
             pending = {}
+            early = None
+            if smoke and slots > 1 and queued:
+                early = queued.pop(0)
+                pending[pool.submit(with_slot, 2, early, sink=early_sink, cancelled=smoke_failed)] = 2
+            try:
+                for task in smoke:
+                    collect(with_slot(1, task))
+            except BaseException:
+                settle(False)
+                raise
+            smoke_cases = [case for case_id, case in report["cases"].items() if case_id in smoke_ids]
+            if unattended:
+                gate = bool(regression_state.get("options", {}).get("continue_on_smoke_fail")) or not any(
+                    case["priority"] == "P0" and case["status"] != "pass" for case in smoke_cases)
+            else:
+                gate = all(case["status"] == "pass" for case in smoke_cases)
+            settle(gate)
+            if not gate:
+                for task in pending:
+                    with suppress(Exception):
+                        task.result()
+                if early is not None:
+                    collect({"cases": {
+                        row["id"]: {"group": row["group"], "priority": row["priority"], "status": "not-run",
+                                    "notes": "Started beside smoke; discarded because smoke failed", "attempts": []}
+                        for row in task_rows(early)
+                    }})
+                if unattended:
+                    report["run_completed"] = True
+                return 1
             for slot in range(1, slots + 1):
-                if queued:
+                if queued and slot not in pending.values():
                     pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
             while pending:
                 completed, _ = wait(pending, return_when=FIRST_COMPLETED)

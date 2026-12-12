@@ -4,6 +4,27 @@ from dataclasses import dataclass
 
 
 ISOLATED = {"fresh-clone", "fresh-base"}
+# Clone creation to first case, measured on 2026-12-12 (spec/vm-speedup.md).
+DEFAULT_CLONE_SETUP_SECONDS = 48
+DEFAULT_CASE_SECONDS = 90
+
+
+def clone_count(rows):
+    isolated = sum(row.get("isolation", "shared") in ISOLATED for row in rows)
+    return isolated + (len(rows) > isolated)
+
+
+def estimated_seconds(rows, history=None):
+    """Expected wall time of a work unit or group for longest-first ordering.
+
+    Uses the last measured duration of each case, else its declared
+    timeout, plus one clone setup for the shared part and per isolated case.
+    """
+    history = history or {}
+    measured = history.get("cases", {})
+    setup = history.get("clone_setup_seconds") or DEFAULT_CLONE_SETUP_SECONDS
+    cases = sum(measured.get(row["id"], row.get("timeout_sec", DEFAULT_CASE_SECONDS)) for row in rows)
+    return cases + setup * clone_count(rows)
 
 
 @dataclass(frozen=True)
@@ -49,7 +70,7 @@ def _units(rows, wave):
             for (name, isolation), members in buckets.items()]
 
 
-def waves(rows):
+def waves(rows, history=None):
     smoke, parallel, tail = [], [], []
     for row in rows:
         if row["group"] == "smoke":
@@ -59,5 +80,5 @@ def waves(rows):
         else:
             parallel.append(row)
     return (_units(smoke, "smoke"),
-            sorted(_units(parallel, "guest"), key=lambda unit: (-unit.seconds, unit.name)),
+            sorted(_units(parallel, "guest"), key=lambda unit: (-estimated_seconds(unit.rows, history), unit.name)),
             _units(tail, "service"))

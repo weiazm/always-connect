@@ -2468,7 +2468,9 @@ def run_case(guest, output, case_id, dns_control=None):
     return evidence
 
 
-def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None):
+def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None, cancelled=None):
+    """Run a group's cases; cancelled() stops it before the next case or clone (results discarded by the caller)."""
+    cancelled = cancelled or (lambda: False)
     report = {"guest_macos": None, "cases": {
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
@@ -2536,6 +2538,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                 probe_guest_https(guest, GUEST_PROBE_HOST, use_system_dns=True)
             guest.mark_phase("cases")
             for index, case_id in enumerate(selected):
+                if cancelled():
+                    break
                 started = batch.now()
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
@@ -2562,7 +2566,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     # A retired clone may have run a single case. Start the unattempted
     # cases on a fresh clone, with at most two attempts per individual case.
     for _ in range(2 if group == "smoke" else 2 * len(pending)):
-        if not pending:
+        if not pending or cancelled():
             break
         boundary = max(1, next((i for i, case_id in enumerate(pending) if case_id in isolated), len(pending)))
         selected, queued = pending[:boundary], pending[boundary:]
@@ -2591,9 +2595,9 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     return report
 
 
-def run_regression_unit(unit, *, candidate, record_boot, checkpoint):
+def run_regression_unit(unit, *, candidate, record_boot, checkpoint, cancelled=None):
     return regression_guest.run(sys.modules[__name__], unit, candidate=candidate,
-                                record_boot=record_boot, checkpoint=checkpoint)
+                                record_boot=record_boot, checkpoint=checkpoint, cancelled=cancelled)
 
 
 def main():

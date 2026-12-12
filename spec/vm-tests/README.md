@@ -25,7 +25,7 @@ python3 scripts/test-cases-check.py --group dns  # 某个组按顺序的步骤�
 python3 scripts/test-cases-check.py --todo       # 还没有自动化入口的用例，按组列出
 python3 scripts/vm-tests/host.py stage           # 生成本次提交的签名归档
 python3 scripts/vm-tests/host.py stage --reuse-app # 只改来宾测试时复用已经验签的 App
-python3 scripts/vm-tests/host.py batch --slots 2   # 冒烟先跑，最多两台来宾
+python3 scripts/vm-tests/host.py batch --slots 2   # 冒烟先跑（另一台同时先跑最长的一组），最多两台来宾
 python3 scripts/vm-tests/host.py batch --case DIAG-01 # 单台来宾复测空闲体检
 python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-only # 预览本次改动的来宾回归
 ```
@@ -36,7 +36,7 @@ python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-o
 
 - **功能（feature）**：`docs/features.toml` 的 28 项功能，加上"宿主机与测试环境安全"和"提权与进程边界"两项。检查器要求每项功能至少有一条冒烟或主流程用例。
 - **覆盖类型（type）**：
-  - 冒烟 smoke：最短路径，证明能装、能用、能恢复。冒烟没全过，其余组不跑。
+  - 冒烟 smoke：最短路径，证明能装、能用、能恢复。冒烟没全过，其余组不跑；与冒烟同时提前开跑的那一组停在下一条用例前，结果作废、记为未执行。
   - 主流程 functional：功能的正常用法。
   - 复杂情况 complex：多个功能组合、先后顺序、状态迁移、并发操作。
   - 边界 edge：非法输入、极限值、超时、竞态。
@@ -307,8 +307,8 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 - **来宾只用用户态网络（HOST-02、DESIGN §108）。** 每台来宾由自己的 gvproxy 经 `tart run --net-fd` 提供网卡，宿主机不建网桥、不开 IP 转发、不改防火墙。批次不调用宿主机 App 的 `run`，前后只读对照宿主机网络（HOST-03），有变化即以退出码 6 停止。
 - **波次：**
   1. 先做 HOST-01，同时按 `--group host-mock` 跑无提权的命令。Dante 和真实 pf 的检查回读 CI；`split-test.sh` 随真实自建隧道的实测执行。
-  2. `smoke` 组单独跑，全部通过才继续。
-  3. 其余 order 为 2 的组走 2 个槽位，耗时长的先排：ui、lifecycle、fallback、reboot、network-faults、protection。
+  2. `smoke` 组在槽位 1 跑；同时槽位 2 先跑预计最长的一组，它的结果先扣住，冒烟通过才记入，冒烟没过就停在下一条用例或克隆前并记为未执行（DESIGN §108.6）。
+  3. 冒烟通过后，其余 order 为 2 的组走 2 个槽位，预计耗时长的先排：按上一批实测的每条用例耗时（`duration-history.json`，没有的用登记的超时）加上要开的克隆数乘以实测的克隆准备中位数（没有时按 48 秒）。
   4. `service-security` 组含卸载，放到最后。
   5. 最后做 HOST-03 到 HOST-08。
 - **执行入口：**
