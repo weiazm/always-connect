@@ -4,6 +4,10 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 ## 当前状态
 
+- **0.7.22（构建 62）**
+  - **统一精简版 sing-box 托管代理引擎**：仅 SOCKS5、HTTP 保留在 Rust，Trojan、Hysteria2、VLESS-Reality、AnyTLS、SS2022、TUIC v5、VMess-WS/WSS 七种协议统一接入单个精简版 `sing-box`（`v1.14.10`，GPL-3.0-or-later，仅注册 `socks` 入站与 7 种出站，`run -c stdin` 零落盘）进程 `alwaysconnect-proxy`，并彻底移除旧 Rust Trojan 与旧独立 Hysteria2 客户端实现及打包脚本。维护五项最小兼容补丁（叶证书 DER 指纹、Trojan 预连接、SOCKS5 分类错误码与 UDP 锁定、精简白名单入口含 `GOMAXPROCS=1` / `GOGC=50` 调优、WebSocket 查询参数保留），支持按需启动与 35 秒零活跃流 0 Hz 安全空闲释放（长连接 TCP/UDP 保活不中断）、0 Hz `kqueue` 崩溃自启、节点重排零重启、Keychain 原子提交与回滚、版本化安全降级编码及 `dev-helper.sh` 失败回滚与旧 Hysteria2 升级清理；沉淀跨语言端到端回归 `SGP-02`–`SGP-06` 与修订的 `TRJ-02`。[PR #211](https://github.com/weiazm/always-connect/pull/211) · [DESIGN §一百二十一](DESIGN.md#一百二十一七种分流代理统一接入精简版-sing-box2026-12-19) · [方案](spec/sing-box-proxy.md)
+  - **无需手机确认的 VPN 提示与登录修复**：仅在引擎真正进入手机确认等待时显示确认气泡并避让已打开的菜单栏面板；支持旧版 AnyConnect CLI 及交互式 `Group:` / `accept? [y/n]:` 提示；显露自建连接隧道前认证失败原因，切换服务器先停旧引擎再手动发起连接；新增 `OWN-08`。[PR #210](https://github.com/weiazm/always-connect/pull/210) · [DESIGN §一百二十](DESIGN.md#一百二十无需手机确认的-vpn-不弹确认窗并显露认证失败2026-12-19)
+  - **三步直达安装引导与低版本 macOS 界面修复**：安装引导重构为三步直达并加入配置导入与下一步自动保存；修复 macOS 13–14 面板长服务器名溢出裁切、grouped Form 尾注对齐与 `NSHostingController` 尺寸问题（新增 `UI-01`）。[PR #212](https://github.com/weiazm/always-connect/pull/212) · [PR #209](https://github.com/weiazm/always-connect/pull/209)
 - **虚拟机回归隔离** 预检和收尾只读系统网络与专用 Tart 存储。宿主机 App 状态记为未执行，批次可在宿主机没有启动 App 时执行。中断时保留已落盘用例并核对网络和克隆残留。[DESIGN §108.8](DESIGN.md#1088-批次不读取宿主机-app)
 - **0.7.21（构建 61）** 分流代理加第四种类型 Trojan（TLS over TCP，客户端写在 Rust，不新打包程序），每个代理可选「连不上时改用」的备用代理：起因是维护者在一个挡 UDP 的 Wi-Fi 上 Hysteria2 一直「UDP 出不去」。Trojan 可选直连不通时经 Cisco 连服务器（默认关）。用过后预备一条连接，经代理打开网站约 128 ms，与 Hysteria2 持平。重复的代理失败日志合并，不再挤掉别的记录。新增 TRJ-01–03。[PR #207](https://github.com/weiazm/always-connect/pull/207) · [DESIGN §一百一十七](DESIGN.md#一百一十七分流代理支持-trojan代理连不上时改用备用代理2026-12-19) · [方案](spec/trojan-proxy.md)
 - **0.7.20（构建 60）** 连公司 VPN 一直没弹手机确认：路由器不回 ARP 时登录根本发不出去，面板却写「登录中…（手机收到批准请求时请点批准）」让人等手机。现在网关探测失败且路由器地址解析不到时直接写「这台 Mac 找不到路由器……」，网络恢复后自动接着登录；密码真正发到网关前，面板和气泡都不再提手机。新增端到端回归用例 OBS-07（虚拟机环境恢复后补跑）。[PR #205](https://github.com/weiazm/always-connect/pull/205) · [DESIGN §一百一十六](DESIGN.md#一百一十六找不到路由器时直接说出来没发出密码前不提手机2026-12-18)
@@ -45,7 +49,7 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 - 虚拟机回归提速（[DESIGN §108.6](DESIGN.md#1086-虚拟机回归提速)、[§108.7](DESIGN.md#1087-batch-用候选镜像)、[方案](spec/vm-speedup.md)）：每台克隆的分段耗时、冒烟同时先跑最长一组、按实测耗时排序已实测（同三组 19 分钟降到 17 分钟）；`batch` 冒烟之后从候选镜像克隆，每台准备从 55 秒降到 41–44 秒。相邻 `fresh-clone` 用例共用克隆试过、因夹具准备不能重复而撤回。`regress` 入口的证书预置仍需实测；测试账户自动登录待维护者决定。
 
-- 现场回归统一看 [Mac 实测清单](docs/mac-proof-checklist.md)。当前重点是分流代理网卡、旧版升级、长连接、后台服务开销与实际工作网络留证（L68–L74），Hysteria2 停服与恢复（L19、HY-02），挡 UDP 网络上改用 Trojan 备用与 Trojan 经 Cisco（L90），以及 Intel 安装和运行（N1–N6）。
+- 现场回归统一看 [Mac 实测清单](docs/mac-proof-checklist.md)。当前重点是分流代理网卡、旧版升级、长连接、后台服务开销与实际工作网络留证（L68–L74），Hysteria2 停服与恢复（L19、HY-02），挡 UDP 网络上改用 Trojan 备用与 Trojan 经 Cisco（L90），七种托管代理真机连通、升级清理与真实 `root -> nobody` 降权验收（L92），以及 Intel 安装和运行（N1–N6）。
 - [功能登记](docs/features.toml) 29 项功能均已补齐（0 pending entries），[架构门禁](scripts/arch-guard-check.py) 历史大文件与旧 FFI 豁免均已清零。
 
 ## 工作入口

@@ -28,6 +28,7 @@ NOT_DOCS = ("docs/cli-actions.txt",)
 INTEL_PREFIXES = (
     "core/src/ffi", "core/src/reroute", "core/build.rs", "core/Cargo.",
     "core/src/split_proxy/tun_packet", "core/src/tun",
+    "third_party/sing-box/",
     ".github/", "project.yml",
     "scripts/build-local.sh", "scripts/local-checks.sh", "scripts/bundle-",
     "scripts/install-openconnect.sh", "scripts/check-app-bundle.sh",

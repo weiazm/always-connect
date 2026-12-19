@@ -6866,3 +6866,75 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - `scripts/cisco-engine-test.sh`（新增 `fast-no-approval` 场景：模拟多组 `Group:` 提示 + 横幅 `accept? [y/n]:` + 立即通过的网关，断言选中 `Normal`、接受横幅、成功连上且全程无 `awaitingApproval`；原需手机批准的 `good` 与超时场景照常通过）。
   - `scripts/approval-wait-test.sh`（真实 `openconnect 9.21` + `AlwaysConnectHelper` + `mock-anyconnect.py` 新增 `badgroup` 与 `otp` 场景：断言立即以 `auth-failure` 停下、报出准确原因、无 `awaiting-approval`、无二次重试）。
 - 需实测（I48）：在真实无需手机确认的企业 VPN（含旧版 AnyConnect CLI、多登录组或登录横幅）及连接中切到新服务器时核对全程无确认弹窗且能直接连上。
+
+## 一百二十一、七种分流代理统一接入精简版 sing-box（2026-12-19）
+
+### 121.1 架构与清理（取代 §七十独立 Hysteria2 客户端与 §117.2 Rust 内置 Trojan 客户端）
+
+维护者确认：「统一到sing-box吧」「SOCKS5、HTTP 保留在runst」「把代码搞干净一些，别有什么一堆老逻辑残留」。方案详见 [spec/sing-box-proxy.md](spec/sing-box-proxy.md)。
+
+- **协议归属（零双引擎）**：
+  - 仅 **SOCKS5、HTTP** 保留为 `core/src/split_proxy/` 的 Rust 原生上游实现（启用原生代理时进程数为 0）。
+  - **Trojan、Hysteria2、VLESS-Reality、AnyTLS、Shadowsocks 2022、TUIC v5、VMess-WS / WSS** 全部统一接入后台服务监管的**单个精简版 sing-box 独立子进程** `alwaysconnect-proxy`；删除旧 Rust Trojan 客户端（`split_proxy/trojan/*`）、旧独立 Hysteria2 客户端（`split_proxy/hysteria/*`、`scripts/bundle-hysteria.sh`、`scripts/hysteria-interop-test.sh`、`ac_hysteria_*` FFI 与 `third_party/licenses/hysteria-MIT.txt`）。
+- **Rust 仍是唯一架构中枢**：代理网卡、DNS 转发、分流匹配、主备代理与 60 秒粘滞、出口保护、自定义代理 DNS、Trojan 经自建 VPN 隧道重试判定、流量统计与进程监管仍在 Rust（`core/src/split_proxy/managed/`）。
+
+### 121.2 精简版 sing-box 构建、五项兼容补丁与 GPL-3.0 交付
+
+- 上游源码固定在 `third_party/sing-box/VERSION`（`SagerNet/sing-box v1.14.10`，SHA-256 校验，固定 Go `1.27.4`，构建标签 `with_quic,with_utls,http2legacy`），由 `scripts/bundle-proxy-engine.sh` 从源码离线可重建编译并打包为 `AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy`，安装后台服务时由 `scripts/dev-helper.sh` 先校验全部组件与 CDHash 齐备、暂存并经 root 私有固定槽位回滚目录（`/Library/Application Support/AlwaysConnect/install-rollback`，`0700 root:wheel`，带 `active` 标记、拒 symlink 与非 root 属主、校验五槽位无冲突，只还原 5 个固定安装目标、绝不从磁盘读任意路径）原子切换至 `/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy`（`root:wheel`、`go-w`、同叶证书签名校验）。无论是管理员密码直装（`from_service=0`）还是后台自更新经独立 `service-swap` 任务延迟移交（`from_service=1`），均须确认 `start_service` 与 `kickstart_service` 两者成功才清理回滚目录与旧版 Hysteria2 三个目录；任一步失败即卸载坏新版、自动还原完整旧版并重新拉起旧服务。若上一轮异步更新或中断仍留有校验通过的有效回滚目录，新安装先取消上一轮挂起的 `service-swap` 任务并保留原槽位旧版备份（绝不用磁盘上未验证版本覆写待回滚旧版），而无有效标记的非 symlink 半截遗留目录会被安全重建以免永久阻塞后续安装。
+- 五个最小兼容补丁（`third_party/sing-box/patches/`，均带 Go 单测）：
+  1. `0001-tls-certificate-sha256.patch`：实现严格叶证书 DER SHA-256 指纹校验（`certificate_sha256` 校验 `rawCerts[0]`，不降级为 SPKI，拒绝同公钥重签叶证书与非叶 CA 证书，TLS 与 QUIC 均生效）。
+  2. `0002-trojan-spare-tls.patch`：为 plain TLS-over-TCP Trojan 恢复单条 30 秒空闲回收预连接，切网或关闭空闲连接时立即回收。
+  3. `0003-socks-classified-errors-and-udp-lock.patch`：为本地 SOCKS5 入站输出固定私有错误码（`0x81` 证书/Reality、`0x82` 认证、`0x83` 建连超时/不可达、`0x84` 瞬时 TLS 中断、`0x85` `bind_interface` 失败、`0x01` 保守未知），并在回环 UDP ASSOCIATE 锁定首包来源端口。
+  4. `0004-minimal-proxy-engine-entry.patch`：精简入口 `cmd/alwaysconnect-proxy/main.go`，仅注册 `socks` 入站与 `block` + 7 种托管出站，不编译 `direct`、`tun`、`clash_api`、`v2ray_api`、`wireguard`、`ssh`、`tor`，启动时强校验全 `127.0.0.1` 认证入站并经 `run -c stdin` 私有管道读入白名单 JSON 配置（零落盘）。
+  5. `0005-websocket-request-query.patch`：修复 `transport/v2raywebsocket/client.go` 将含 `?` 的 WebSocket 路径整段传给 `URLSetPath` 导致 `?` 被编码为 `%3F` 的问题；仅按字面 `?` 拆分 `RawQuery` 与 `ForceQuery`，完整保留路径转义字节、重复查询键与签名。
+- **GPL-3.0-or-later 对应源码**：`scripts/package-sources.sh` 与 `scripts/verify-release.sh` 将上游源码包、五项补丁、构建脚本、许可证与精确编译期 Go 模块缓存（`sing-box-1.14.10-gomod-proxy.tar.gz`，离线 `GOPROXY=file://` 重建验证通过）随 Release 的 `third-party-sources.tar.gz` 一并分发，`README-GPL.txt` 指导重编重签后经 App 自身授权入口（`PrivilegedBundle`）安装，不在用户可写 `.app` 包内直接 `sudo` 执行脚本；打包前检查无构建机路径泄露与无旧 `Resources/hysteria` 残留。
+
+### 121.3 单进程共享、降权与故障恢复
+
+- 所有启用的托管节点共享 1 个 `alwaysconnect-proxy` 子进程，每个节点分配独立 `127.0.0.1` 随机端口与 128 位随机凭据（开启「直连不通时经 Cisco」的 Trojan 在自建连接在线时额外分配绑定 VPN `utun` 的 `bind_interface` 第二入口）。
+- **降权与安全边界**：在 `pre_exec` 中严格按 `setgroups(0, NULL)` → `setgid(nobody)` → `setuid(nobody)` → 核验 `geteuid/getegid` 非 root 顺序降权；root 下查不到有效 `nobody` 时常驻与探测均故障关闭拒绝启动；启动验活先经内核套接字归属检查确认子进程 PID 真正占有监听端口后再发送随机凭据，防止被抢占端口窃取凭据。
+- **零重启重排、热切换保活与 0 Hz 崩溃监控**：节点仅调整顺序或同网交接时按 `(spec, tunnel_if)` 复用在跑进程不重启；配置变更切换新代次时，未变节点的在途连接持有旧代 `Arc<GenerationLease>` 直到自然结束，`stop_all` / 物理离网立即清理所有在跑与排空中的旧代进程；macOS 崩溃监控用 `kqueue EVFILT_PROC(NOTE_EXIT) + EVFILT_USER` 实现 0 Hz 空闲唤醒，且 `GenerationLease` 缓存退出状态、动态读取当前 `Routing` 与 `desired_rev`，跨交接后意外退出也能自动退避拉起。
+- **Trojan 分类经隧道重试**：仅 `0x83`（建连不通/超时）与 `0x84`（瞬时 TLS 中断）在自建连接在线且开启开关时改经隧道重试并粘滞 60 秒；`0x81`（证书/Reality）、`0x82`（认证）、`0x01`（未知）严禁绕隧道重试。
+
+### 121.4 配置兼容与降级安全
+
+- 0.7.21 已存的 `socks5`、`http`、`hysteria2`、`trojan` 保持原样编码解码；5 种新增协议（`vless`、`anytls`、`ss2022`、`tuic`、`vmess`）在 plist 中写入版本化键 `managedKind`/`managedHost`/`managedPort`/`managedPasswordStamp`，同时将旧顶层 `kind`/`host`/`port` 置为惰性占位（`"unsupported"` / `""` / `0`），防止降级到 0.7.21 时被误当成 SOCKS5 向真实服务器发明文握手。未知未来协议解码时保留条目与规则并故障关闭。
+- 钥匙串凭据按节点与用途隔离（`proxy`、`proxy-obfs`、`proxy-uuid`、`proxy-wspath`），仅同条目同协议允许沿用，切换协议清除旧凭据与无关字段。配置分享支持全部 9 种协议，默认以 `{…}` 占位脱敏（含 VMess 带 `?` 令牌的路径）。
+
+### 121.5 验证级别
+
+- **Go 补丁单测**（`PROXY_ENGINE_RUN_TESTS=1`，`common/tls`、`protocol/trojan`、`protocol/socks`、`cmd/alwaysconnect-proxy`、`transport/v2raywebsocket`）：叶证书 DER 指纹（含同公钥重签与非叶拒绝）、Trojan 预连接复用与 30 秒超时、SOCKS5 分类错误码与 UDP 首包锁定、精简入口白名单与 `box.New` 启动、WebSocket 路径与查询参数原样保留均通过。
+- **Rust 单测与跨语言整环联调**（`cd core && cargo test` + `scripts/proxy-engine-interop-test.sh`，含 §121.6 的 `SGP-02`–`SGP-04` 与 `TRJ-02`）：全部 7 种托管协议（9 入口，含 Hysteria2 salamander 与带查询参数的 VMess-WSS）通过真实环回 `sing-box` 服务端握手、TCP 双向及适用 UDP 转发；叶证书错指纹 / 同公钥重签 / CA 非叶、错密码、错 Reality 公钥、重复键/别名与不支持非空参数均故障关闭；9 入口共享 1 个进程、节点重排 PID 不变、真实 relay 热切换保活、跨交接 `SIGKILL` 并发轮询下自动恢复、主备切换与双故障 0 直连且原生 SOCKS5 不中断、root 无 `nobody` 拒绝、端口抢占零凭据发送、Trojan 分类重试均通过。
+- **双架构离线构建与包检查**：`darwin/arm64`（19.36 MiB / gzip 7.31 MiB，`minos 13.0`）与 `darwin/amd64`（21.09 MiB / gzip 8.22 MiB，`minos 13.0`，Rosetta 可运行）均完成编译与无构建机路径扫描，精确 Go 模块缓存离线双架构重建与五组 Go 单测通过；`scripts/build-local.sh --tests`（含 `proxy-engine` 与 `service-swap`）、架构门禁、FFI ABI、功能六面登记、卸载/恢复脚本单测与 0.7.21 兼容/降级单测均通过。
+- **需实测（L92、N5）**：真实 Mac 与真实多协议公网服务端连通、隔离虚拟机/真机下以 `root -> nobody` 实际降权后核对 UID/GID/附属组、真实旧版升级清理及长期运行常驻开销、Intel 真机实测。
+
+### 121.6 跨语言端到端回归（SGP-02–04、TRJ-02）与沉淀出的真实缺陷
+
+针对本次大改动，在 `scripts/proxy-engine-interop-test.sh`（macOS 与 Linux CI、`scripts/local-checks.sh` 的 `proxy-engine` 项）中接入真实 App 持久化与跨语言端到端回路（[core/scripts/ManagedProxyRoutes.swift](core/scripts/ManagedProxyRoutes.swift) + [core/src/split_proxy/tests/managed_e2e.rs](core/src/split_proxy/tests/managed_e2e.rs)），并实际复现并修复了两项跨层缺陷：
+
+- **缺陷 1（VLESS `shortID` 跨语言丢失）**：`core/src/split_proxy/link.rs` 的 `Link` 使用 `#[serde(rename_all = "camelCase")]` 将 `short_id` 编为 `"shortId"`，与 Swift `ProxyLink.shortID` 字段名不一致，导致 App 解析 VLESS-Reality 链接时静默丢掉 `sid`、回环服务端拒绝握手。修复为在 `short_id` 上显式标注 `#[serde(rename = "shortID")]`，并在 `SGP-02` 端到端链路断言非空 `sid` 经 Swift → plist → Rust → `alwaysconnect-proxy` → Reality 服务端原样保留并回显成功。
+- **缺陷 2（带查询参数的 VMess-WSS 路径把 `?` 编进路径）**：上游 `sing-box` `transport/v2raywebsocket/client.go` 将含 `?` 的完整 `options.Path` 传给 `URLSetPath`，把 `?` 百分号编码进路径导致服务端报 `bad path`。修复为新增第 5 项最小补丁 `0005-websocket-request-query.patch`（含 `TestRequestTargetWithQuery`），仅按字面 `?` 拆分 `RawQuery` 与 `ForceQuery`，保留路径转义与查询参数原值。
+- **四条沉淀的端到端回归用例（均登记于 `spec/vm-tests/cases.toml` 并接入 `local-checks.sh` 与 CI）**：
+  - **SGP-02**：9 条链接（7 种托管协议共 9 个入口）经 Swift `ProxyLink.parse`、内存钥匙串单次原子写入（`SecretVault.commit`）、XML plist 编码校验无凭据落盘与解码往返后生成真实 `proxyLines`，由单共享 `alwaysconnect-proxy` 进程逐一命中服务端各自独立放行该域名的 9 个入站并完成双向回显。
+  - **SGP-03**：严格拒绝 VMess 重复键/畸形 `tls` 与各协议不支持的非空参数；模拟批量导入及跨协议编辑（HY2 → TUIC）钥匙串写入失败，核验原凭据与原路由零损失；模拟读取不到 VMess `wsPathStamp` 对应密路径，核验规则保留但发 `wspath=%00` 故障关闭（0 字节到达源站）、普通 WS 不受影响、分享不回落 `/`；恢复密路径后含查询参数与转义（`?ticket=fixture-only&sig=a%2Fb%3Dc`）的 WSS 双向回显成功。
+  - **TRJ-02（修订）**：修正原测试误写的 `proxybackup:0 1` 为真实 `fallback:0:2` 语法；构造 HY2 上游认证失败，核验同一条请求经唯一放行 `switch.interop.example` 的 Trojan 入口完成回显，下一条请求沿用 60 秒粘滞窗口且不重探主代理；主备同时不可用时新连接拒绝（源站计数不增）且已有在途流与其他节点保持可用。
+  - **SGP-04**：在 `scripts/service-swap-test.sh` 验证 `dev-helper.sh` 缺失 `alwaysconnect-proxy`/`alwaysconnect-gate` 时先拒绝切换、不动旧安装与旧目录；覆盖 `from_service=0` 与 `from_service=1`（独立 `/bin/bash` 子进程执行 `service-swap.sh swap`，零父进程回滚变量）两条入口，核验 `bootstrap` 失败或 `kickstart` 失败时均卸载坏新版、经 root 私有固定槽位 `$SUPPORT/install-rollback` 还原旧版五项（含首次升级时移除新 `ENGDIR`/`installed-version`）并重拉旧服务、保留旧 Hysteria2 目录；仅在两者均成功后清理回滚目录与旧目录；进一步覆盖上一轮异步移交未完成或半截中断时再来重叠安装（`from_service=1` / `from_service=0`）先撤旧 `swap` 任务并保留原确认可用旧版备份、失败时回退到最初可用旧版而非未验证中间版、以及无有效标记的非 symlink 残留目录自动重建不永久阻塞；验证重复 `swap` 幂等不误删与拒绝 symlink / 权限放宽 / 篡改标记；同时断言 `README-GPL.txt` 不含对可写 `.app` 包执行 `sudo` 的指引。
+  - **SGP-05（虚拟机测试服务端暂存、执行器接线与无 VM 回环校验）**：`scripts/vm-tests/host.py` 的 `stage_inputs` 按 `third_party/sing-box/VERSION` 构建、缓存复用、校验架构/版本并向来宾 `inputs/sing-box-test-server`（`0755`）投放测试服务端（禁止打进 `AlwaysConnect.app`，由 `verify_staged_app`、`check-app-bundle.sh`、`local-checks.sh` 三重拦截）；同步修正 `cases_proxy.rb`/`cases_hysteria*.rb`/`cases_service.rb`/`host.py` 适配 `alwaysconnect-proxy` 惰性建连与规范报错文案。新增无 VM 可运行的 `scripts/vm-tests/test_proxy_server_staging.py`（零读取宿主 App、后台服务或控制套接字，直接运行时若存在任何 skipped 用例必非零失败），接入 `regression_cli._mock_arguments` 白名单（仅允许 `scripts/vm-tests/test_*.py` 单层受控文件并校验实路径不越界，非 macOS 委托 `ci` 避免跳过误报）、`local-checks.sh` `vm-regression` 与 CI `macos-harness-2`；`test_regression_cli.py` 自动核对 `cases.toml` 中所有非委托 `mock` 命令均可被 `_mock_arguments` 识别、拒绝任意 Python/shell/越界/symlink 逃逸，并通过真实 `_run_mock` 跑通 `SGP-05`。
+- **防漏跑守卫**：`scripts/proxy-engine-interop-test.sh` 除强制 `--exact` 与断言 `1 passed; 0 failed` 外，显式核对日志中出现 `PASS SGP-02`、`PASS SGP-06A`、`PASS SGP-06B`、`PASS SGP-06`、`PASS TRJ-02` 与 macOS 的 `PASS SGP-03`；`scripts/local-checks.sh` 的 `app-notices` 强校验包内存在签名有效的 `alwaysconnect-proxy` 与全部五项补丁文件。
+
+### 121.7 常驻开销优化：按需启动、0 Hz 安全空闲释放与 Go 运行时调优
+
+针对统一单引擎初版在隔离回环对照中暴露的常驻与负载开销（单 Trojan 冷启/空闲 `11.7–14.7 MiB`、传输 `15.97 MiB`，单 HY2 空闲 `14.66 MiB`，双协议 `paced` CPU 偏高），在不恢复旧引擎、不削弱安全校验、不牺牲主备与长连接的前提下，落地三项优化：
+
+- **Go 精简引擎运行时调优（`0004-minimal-proxy-engine-entry.patch`）**：入口 `configureRuntime()` 设定 `runtime.GOMAXPROCS(1)` 与 `runtimeDebug.SetGCPercent(50)`（附 `TestConfigureRuntime` 单测）。多核 Mac 上 Go 默认按物理核数调度导致 `quic-go` 连接锁与 `sync.Pool` 分片跨核争抢与空转；单 P 调度与收紧 GC 目标使活跃期内存直降 `3–5 MiB`，单 HY2 总 CPU 降约 `29%`（较基线官方客户端）/`31%`（较优化前）、HY2+Trojan 总 CPU 降约 `48%` 且吞吐反升。实验验证过低 `GOMEMLIMIT`（`8–10 MiB`）会引发 GC 抖动使 CPU 上涨约 `25%`，因此不设低内存硬上限。
+- **未引用节点过滤与按需启动（`core/src/split_proxy.rs`、`managed.rs`、`relay.rs`）**：`Table::active_managed_specs()` 仅保留有规则或被活跃规则指定为备用的托管节点；`sync_on_path` 在当前无在跑子进程时将节点置入零子进程 `Standby`（冷启动 `0` 子进程、`0.0 idlew/s`），`Routing::target` 保持完全非阻塞不卡 TUN 主循环；首个 TCP/UDP 连接、出口保护探测、代理 DNS 查询或手动连通性测试在工作线程经单飞 `ensure_ready_for` 拉起唯一 `alwaysconnect-proxy` 并原子获取 `ActiveStreamGuard`；`verify_entrances_ready` 改为 `5→10→…→25 ms` 渐进验活缩短冷启延迟。
+- **0 Hz 安全空闲释放与并发收敛（`managed.rs`、`managed/process.rs`、`split_proxy.rs`、`relay.rs`）**：
+  - 每条在途 TCP 流、活跃 UDP 关联与探测均持有 `ActiveStreamGuard` 引用计数；有活跃流时 `ac-proxy-idle` 阻塞于 `Condvar::wait`（`0 Hz` 唤醒，绝不误关长连接与 UDP 会话）；全部活跃流归零满 35 秒（超过 Trojan 30 秒预连接寿命，不提前浪费预连接）后以单次 `wait_timeout` 到期并在锁内二次核对零活跃流后平滑退回 `Standby`、锁外终止子进程。
+  - **并发窗口与路由身份收口**：`GenerationLease` 将 `active_streams`、`retired` 封口标志与 `last_idle_at` 统一置于同一把 `LeaseActivity` 互斥锁下，退役前由 `try_retire_if_idle` 原子置 `retired = true`，快路径 `try_acquire_stream` 遇已封口代次立即拒绝并回落 `ensure_ready_for_spec` 透明拉起新代次（杜绝退役与获取之间的竞态窗口）；`ActiveStreamGuard::drop` 在释放 `LeaseActivity` 后按严格单向锁序（`ManagerInner → Lease.activity`，绝不反向嵌套）经 `ManagerInner` 串行递增 `idle_notify_epoch` 并调用 `idle_cv.notify_all()`，彻底消除 1→0 归零与 `idle_cv.wait` 之间的丢通知窗口且保持 0 Hz 零轮询。`RouteVia::Proxy` / `RouteVia::ManagedStandby` 携带精确 `ManagedSpec` 身份，同 `index` 换节点或改凭据时 `RouteVia::same_route` 判否、`reroute` 立即切断旧流、未变节点不受影响，并在 `Routing::set_table` 中同步清除发生配置变更的代理索引上的旧 `down` 退避记录；`relay.rs` 在按需拉起完成后更新 `open.streams` / `Flow` 为具体 `RouteVia::Proxy` 并核验流未被中途切断。
+- **三方 3 轮交替隔离回环实测（`git archive` 临时目录、非 root、排除外部测试服务端/源站/压测端；`burst` 为 4 并发 × 64 连接 × 256 KiB = 32 MiB 双向回显，`proc_pid_rusage` 纳秒级总 CPU 时间交叉核验 `top` 与 `footprint`）**：
+  - **不启用 / 仅原生 SOCKS5**：三方完全持平（`1.47–1.78 MiB`，`0` 子进程，`0.0 idlew/s`）。
+  - **单 HY2**：冷启动 `10.19 → 11.66 → 1.50 MiB`，真正空闲 `10.38 → 14.66 → 1.66 MiB`（恢复中位数 `33.94 ms`），持续传输 `16.80 → 17.00 → 13.06 MiB`（`top 35.6% → 36.5% → 24.5%` / `rusage 29.6% → 30.5% → 21.8%`），`burst` 总 CPU `1574.0 → 1626.3 → 1119.4 ms`（吞吐 `24.69 → 25.14 → 27.18 MiB/s`），停用 `1.81 → 1.97 → 2.02 MiB`。
+  - **单 Trojan**：冷启动 `1.52 → 11.72 → 1.50 MiB`，真正空闲 `3.09 → 14.72 → 1.66 MiB`（恢复中位数 `35.16 ms`），`burst` 总 CPU `223.4 → 238.8 → 215.4 ms`（吞吐 `103.03 → 100.22 → 102.97 MiB/s`），停用 `7.20 → 1.94 → 1.95 MiB`。**固有架构差值（如实记录）**：持续传输 `7.23 → 15.97 → 13.00 MiB`（较基线仍高 `+5.77 MiB`）、热态预热 35 秒窗口 `3.12 → 11.72 → 11.11 MiB`（`+7.99 MiB`），系独立 Go 进程（dyld 共享库脏页约 `4.1 MiB` + Go 运行堆约 `4.3 MiB` + 工作集）相较旧进程内 Rust+Security.framework 实现的固有底噪，空闲 35 秒后自动归还至 `1.66 MiB`（低于基线）。
+  - **HY2 + Trojan**：冷启动 `9.97 → 12.72 → 1.50 MiB`，预热后 `11.77 → 13.73 → 10.75 MiB`，真正空闲 `11.74 → 14.73 → 1.69 MiB`（恢复中位数 `43.56 ms`），持续传输 `20.27 → 16.97 → 13.08 MiB`（`top 22.1% → 25.6% → 19.3%` / `rusage 19.1% → 21.2% → 15.2%`），`burst` 总 CPU `944.3 → 873.6 → 490.7 ms`（吞吐 `39.87 → 48.02 → 56.84 MiB/s`），停用 `6.20 → 1.94 → 2.02 MiB`。
+  - **长存服务端混合协议空闲后首包 HY2 专项复测**：早期 3 轮交替中 HY2 曾出现 2 次约 `3.0 s` 慢样本；随后在**同一长存 `sing-box-test-server`（`log.level=debug`，同时开启 `hy2-in` + `trojan-in`）**上针对混合负载专门采集 21 次首包走 HY2 恢复的分段耗时（`1` 次初始冷启 `99.4 ms`；`5` 轮真实 `35 s` 生产空闲退出后恢复，中位数 `64.4 ms`、范围 `55.5–68.9 ms`，其中 `acquire 54.9 ms` / `open_through 7.4 ms` / `echo 2.0 ms`；`15` 轮快速退回 `Standby` 后恢复，中位数 `65.1 ms`、范围 `39.6–73.7 ms`），`21/21` 均无 `>200 ms` 慢样本，服务端 `debug` 日志 `0` 条 HY2 告警或错误。结论：早期 2 次 `~3 s` 样本在专项复测中**未复现**（属偶发慢样本，未证实具体成因，不将重传推论作定论）。
+  - **退化与并发回归（`SGP-06` + `managed::tests`）**：已接入 `scripts/proxy-engine-interop-test.sh`、`cargo test` 与 `cases.toml`：`SGP-06A` 独立验证纯 TCP 从零进程冷启、跨两倍空闲窗口同 PID 保活、关闭归零自动退出与透明恢复；`SGP-06B` 经真实 `relay`/`Flow`（测试专用短 `UDP_IDLE`/`UDP_CHECK`，不改生产 120s/10s）独立验证纯 UDP 从零进程冷启、跨两倍引擎空闲窗口同 PID 保活、真实 `Flow` 到期自动退回 0 进程与透明恢复；`SGP-06C` 验证 8 并发 TCP+UDP 冷启单飞共享 1 进程、同 `index` 活跃换凭据时 `reroute` 切断旧流且未变节点不断流、冷态 `Standby` 下同 `index` 换节点按新配置执行；另在 `managed::tests` 沉淀可稳定复现的退役/获取互斥与 `1→0` 丢通知两条确定性并发交错单测及 `RouteVia::same_route` 反例。真机长期运行常驻开销仍随 `L92` 复核。

@@ -24,10 +24,6 @@ pub extern "C" fn ac_proxy_probe(server: *const c_char, rules: *const c_char) ->
     let (site, dns) = crate::split_proxy::site_and_dns(&rules);
     let result = match crate::split_proxy::Server::parse(&line) {
         Some(server) => crate::split_proxy::probe(&server, site.as_deref(), dns.as_ref()),
-        None if line.starts_with("trojan ") => match crate::split_proxy::TrojanSpec::parse_rule_line(&line) {
-            Some(spec) => crate::split_proxy::trojan::probe(&spec, site.as_deref(), dns.as_ref()),
-            None => crate::split_proxy::Probe { level: crate::split_proxy::Level::Fail, text: "代理地址无效".into(), millis: None },
-        },
         None => crate::split_proxy::Probe { level: crate::split_proxy::Level::Fail, text: "代理地址无效".into(), millis: None },
     };
     let json = serde_json::json!({"level": result.level.word(), "text": result.text, "millis": result.millis, "site": site});
@@ -279,7 +275,7 @@ pub extern "C" fn ac_proxy_only_check_egress_target(
     let Some(routing) = routing else { return -1 };
     let Some(server) = routing.table().server(proxy_index).cloned() else { return -1 };
     let target = crate::split_proxy::ResolvedTarget {
-        via: crate::split_proxy::RouteVia::Proxy { index: proxy_index, server, health_key: None },
+        via: crate::split_proxy::RouteVia::Proxy { index: proxy_index, server, health_key: None, managed_spec: None },
         target: crate::split_proxy::Target::Name(host),
         resolved_ips: Vec::new(),
         pin: None,
@@ -318,48 +314,47 @@ pub extern "C" fn ac_proxy_link_parse(bytes: *const c_char, count: usize) -> *mu
     CString::new(json.to_string()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
 }
 
-// MARK: - Hysteria2 managed proxy (§七十)
+// MARK: - Managed split-proxy engine (sing-box, spec/sing-box-proxy.md)
 
-/// The bundled Hysteria2 client's path and the platform shell's signature
-/// check (this service's leaf certificate), run before a client first runs
-/// and again whenever the file changes. `test_mode`: harnesses only.
+/// Configures the bundled minimal proxy engine path and signature verifier
+/// (same leaf certificate as the background service). `test_mode`: harnesses only.
 #[no_mangle]
-pub extern "C" fn ac_hysteria_set_binary(path: *const c_char,
-                                         verifier: Option<crate::split_proxy::hysteria::Verifier>,
-                                         test_mode: u32) {
-    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+pub extern "C" fn ac_managed_proxy_set_binary(
+    path: *const c_char,
+    verifier: Option<crate::split_proxy::managed::Verifier>,
+    test_mode: u32,
+) {
     let test_mode = test_mode != 0;
     if let Some(p) = c_str(path) {
-        crate::split_proxy::hysteria::configure_binary(std::path::PathBuf::from(p), verifier, test_mode);
+        crate::split_proxy::managed::configure_binary(std::path::PathBuf::from(p), verifier, test_mode);
     }
 }
 
-/// Immediately stops all managed Hysteria2 client processes.
+/// Immediately stops all managed proxy engine processes and releases handover state.
 #[no_mangle]
-pub extern "C" fn ac_hysteria_stop_all() {
+pub extern "C" fn ac_managed_proxy_stop_all() {
     crate::split_proxy::redirect::release_handover();
-    crate::split_proxy::hysteria::shared().stop_all();
-    crate::split_proxy::trojan::shared().stop_all();
+    crate::split_proxy::managed::shared().stop_all();
 }
 
-/// Removes stale per-run Hysteria2 config directories left by a crashed service.
+/// Removes legacy per-run Hysteria2 config dirs left by older versions (spec §7).
 #[no_mangle]
-pub extern "C" fn ac_hysteria_clean_runtime() {
-    crate::split_proxy::hysteria::clean_runtime_dir();
+pub extern "C" fn ac_managed_proxy_clean_legacy() {
+    crate::split_proxy::managed::clean_legacy_runtime_dir();
 }
 
-/// Probes one Hysteria2 candidate proxy in the background service (§七十):
-/// `server` is `"hysteria2 <host> <ports> auth=... ..."`, `rules` one per line.
-/// Returns the same JSON as `ac_proxy_probe`, with an additional pending level.
+/// Probes one saved or candidate managed proxy inside the background service:
+/// `server` is `"saved-managed <key>"` (or legacy `"saved-hysteria2 <key>"`) or
+/// a candidate managed rule line (`trojan ...`, `hysteria2 ...`, `vless ...`, etc.).
 #[no_mangle]
-pub extern "C" fn ac_hysteria_probe(server: *const c_char, rules: *const c_char) -> *mut c_char {
+pub extern "C" fn ac_managed_proxy_probe(server: *const c_char, rules: *const c_char) -> *mut c_char {
     let Some(line) = c_str(server) else { return std::ptr::null_mut() };
     let rules: Vec<String> = c_str(rules).unwrap_or_default().lines().map(str::to_owned).collect();
     let (site, dns) = crate::split_proxy::site_and_dns(&rules);
-    let result = if let Some(key) = line.strip_prefix("saved-hysteria2 ") {
-        crate::split_proxy::hysteria::probe_saved(key, site.as_deref(), dns.as_ref())
-    } else if let Some(spec) = crate::split_proxy::HysteriaSpec::parse_rule_line(&line) {
-        crate::split_proxy::hysteria::probe_hysteria(&spec, site.as_deref(), dns.as_ref(), None)
+    let result = if let Some(key) = line.strip_prefix("saved-managed ").or_else(|| line.strip_prefix("saved-hysteria2 ")) {
+        crate::split_proxy::managed::probe_saved(key, site.as_deref(), dns.as_ref())
+    } else if let Some(spec) = crate::split_proxy::ManagedSpec::parse_rule_line(&line) {
+        crate::split_proxy::managed::probe_spec(&spec, site.as_deref(), dns.as_ref(), None)
     } else {
         crate::split_proxy::Probe {
             level: crate::split_proxy::Level::Fail,

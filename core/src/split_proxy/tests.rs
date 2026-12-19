@@ -1229,69 +1229,26 @@ fn managed_hysteria_fails_closed_until_ready_and_attributes_leg_to_server_ip() {
     }
 }
 
-/// Real official Hysteria2 server + managed client interop (run by
-/// `scripts/hysteria-interop-test.sh` in CI and locally).
-/// Env: AC_HY2_BIN, AC_HY2_SERVER (127.0.0.1:<port>), AC_HY2_PIN (64-hex),
-///      AC_HY2_AUTH, optional AC_HY2_OBFS / AC_HY2_OBFS_PASS.
+mod managed_e2e;
+
+/// Real sing-box reference server + managed proxy engine interop (run by
+/// `scripts/proxy-engine-interop-test.sh` in CI and locally).
+/// Env:
+///   AC_PROXY_ENGINE_BIN: path to built `alwaysconnect-proxy`
+///   AC_INTEROP_MANIFEST: JSON file describing all 7 live loopback protocol endpoints
 #[test]
 #[ignore]
-fn interop_with_a_reference_hysteria2_server() {
-    let bin = std::env::var("AC_HY2_BIN").expect("AC_HY2_BIN");
-    let server = std::env::var("AC_HY2_SERVER").expect("AC_HY2_SERVER");
-    let pin = std::env::var("AC_HY2_PIN").expect("AC_HY2_PIN");
-    let auth = std::env::var("AC_HY2_AUTH").expect("AC_HY2_AUTH");
-    let obfs = std::env::var("AC_HY2_OBFS").ok().filter(|s| !s.is_empty());
-    let obfs_pw = std::env::var("AC_HY2_OBFS_PASS").ok().filter(|s| !s.is_empty());
-    let (host, ports) = server.split_once(':').expect("host:ports");
+fn interop_with_managed_proxy_engine() {
+    use super::managed::{self, ManagedSpec};
+    use super::uri::{anytls, hysteria2, ss2022, trojan, tuic, vless, vmess};
 
-    hysteria::configure_binary(std::path::PathBuf::from(&bin), None, true);
+    let bin = std::env::var("AC_PROXY_ENGINE_BIN").expect("AC_PROXY_ENGINE_BIN");
+    let manifest_path = std::env::var("AC_INTEROP_MANIFEST").expect("AC_INTEROP_MANIFEST");
+    let raw = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let m: serde_json::Value = serde_json::from_str(&raw).expect("parse manifest");
 
-    let spec = HysteriaSpec {
-        host: host.to_owned(),
-        ports: ports.to_owned(),
-        auth: auth.clone(),
-        sni: Some("localhost".into()),
-        pin_sha256: Some(pin.clone()),
-        obfs: obfs.clone(),
-        obfs_password: obfs_pw.clone(),
-        ech: None,
-        up_mbps: Some(20),
-        down_mbps: Some(50),
-        hop_secs: None,
-    };
+    managed::configure_binary(std::path::PathBuf::from(&bin), None, true);
 
-    // 1. Pre-save probe succeeds with valid config
-    let ok_probe = hysteria::probe_hysteria(&spec, None, None, None);
-    assert_eq!(ok_probe.level, Level::Ok, "probe ok failed: {ok_probe:?}");
-
-    // 2. Wrong password fails with "密码不对"
-    let mut bad_auth = spec.clone();
-    bad_auth.auth = "wrong-password-123".into();
-    let auth_probe = hysteria::probe_hysteria(&bad_auth, None, None, None);
-    assert_eq!(auth_probe.level, Level::Fail, "wrong auth should fail: {auth_probe:?}");
-    assert_eq!(auth_probe.text, "密码不对", "unexpected auth reason: {auth_probe:?}");
-
-    // 3. Wrong certificate pin fails with "证书对不上"
-    let mut bad_pin = spec.clone();
-    bad_pin.pin_sha256 = Some("0".repeat(64));
-    let pin_probe = hysteria::probe_hysteria(&bad_pin, None, None, None);
-    assert_eq!(pin_probe.level, Level::Fail, "wrong pin should fail: {pin_probe:?}");
-    assert_eq!(pin_probe.text, "证书对不上", "unexpected pin reason: {pin_probe:?}");
-
-    // 4. Unreachable port fails (UDP timeout or connection refused)
-    let dead_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let dead_port = dead_udp.local_addr().unwrap().port();
-    drop(dead_udp);
-    let mut dead_spec = spec.clone();
-    dead_spec.ports = dead_port.to_string();
-    let dead_probe = hysteria::probe_hysteria(&dead_spec, None, None, None);
-    assert_eq!(dead_probe.level, Level::Fail, "dead server should fail: {dead_probe:?}");
-    assert!(
-        dead_probe.text == "UDP 出不去" || dead_probe.text == "服务器没回应",
-        "unexpected dead reason: {dead_probe:?}"
-    );
-
-    // 5. Full managed client + existing SOCKS5 TCP & UDP relay round-trip
     let tcp_origin = origin();
     let udp_echo_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp_origin = udp_echo_sock.local_addr().unwrap();
@@ -1301,173 +1258,482 @@ fn interop_with_a_reference_hysteria2_server() {
             let _ = udp_echo_sock.send_to(&buf[..n], from);
         }
     });
-    let line = format!("proxy:0 {}", spec.to_rule_line());
-    let saved = "00000000-0000-0000-0000-000000000001";
-    let identity = format!("proxyhealth:0 {saved}");
-    let relay = rig(&list(&[&line, &identity, "via:0:full:hy2-tcp.example", "vianet:0:127.0.0.0/8"]));
+
+    let pin = m["pin"].as_str().unwrap().to_string();
+    let wrong_pin = "0".repeat(64);
+    let resigned_pin = m["resigned_pin"].as_str().unwrap().to_string();
+    let ca_pin = m["ca_pin"].as_str().unwrap().to_string();
+
+    let hy2_spec = ManagedSpec::Hysteria2(hysteria2::HysteriaSpec {
+        host: "127.0.0.1".into(),
+        ports: m["hy2_port"].as_u64().unwrap().to_string(),
+        auth: m["hy2_auth"].as_str().unwrap().into(),
+        sni: Some("localhost".into()),
+        pin_sha256: Some(pin.clone()),
+        obfs: None,
+        obfs_password: None,
+        ech: None,
+        up_mbps: Some(20),
+        down_mbps: Some(50),
+        hop_secs: None,
+    });
+    let hy2_salamander_spec = ManagedSpec::Hysteria2(hysteria2::HysteriaSpec {
+        host: "127.0.0.1".into(),
+        ports: m["hy2_obfs_port"].as_u64().unwrap().to_string(),
+        auth: m["hy2_obfs_auth"].as_str().unwrap().into(),
+        sni: Some("localhost".into()),
+        pin_sha256: Some(pin.clone()),
+        obfs: Some("salamander".into()),
+        obfs_password: Some(m["hy2_obfs_pass"].as_str().unwrap().into()),
+        ech: None,
+        up_mbps: None,
+        down_mbps: None,
+        hop_secs: None,
+    });
+    let trojan_spec = ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "127.0.0.1".into(),
+        port: m["trojan_port"].as_u64().unwrap() as u16,
+        password: m["trojan_auth"].as_str().unwrap().into(),
+        sni: Some("localhost".into()),
+        pin_sha256: Some(pin.clone()),
+        via_cisco: false,
+    });
+    let vless_spec = ManagedSpec::Vless(vless::VlessRealitySpec {
+        host: "127.0.0.1".into(),
+        port: m["vless_port"].as_u64().unwrap() as u16,
+        uuid: m["vless_uuid"].as_str().unwrap().into(),
+        sni: m["vless_sni"].as_str().unwrap().into(),
+        public_key: m["vless_pbk"].as_str().unwrap().into(),
+        short_id: Some(m["vless_sid"].as_str().unwrap().into()),
+        fingerprint: "chrome".into(),
+        flow: Some("xtls-rprx-vision".into()),
+    });
+    let anytls_spec = ManagedSpec::AnyTls(anytls::AnyTlsSpec {
+        host: "127.0.0.1".into(),
+        port: m["anytls_port"].as_u64().unwrap() as u16,
+        password: m["anytls_auth"].as_str().unwrap().into(),
+        sni: Some("localhost".into()),
+        pin_sha256: Some(pin.clone()),
+    });
+    let ss_spec = ManagedSpec::Ss2022(ss2022::Ss2022Spec {
+        host: "127.0.0.1".into(),
+        port: m["ss_port"].as_u64().unwrap() as u16,
+        method: m["ss_method"].as_str().unwrap().into(),
+        password: m["ss_auth"].as_str().unwrap().into(),
+    });
+    let tuic_spec = ManagedSpec::Tuic(tuic::TuicSpec {
+        host: "127.0.0.1".into(),
+        port: m["tuic_port"].as_u64().unwrap() as u16,
+        uuid: m["tuic_uuid"].as_str().unwrap().into(),
+        password: m["tuic_auth"].as_str().unwrap().into(),
+        sni: Some("localhost".into()),
+        congestion_control: Some("bbr".into()),
+        alpn: vec!["h3".into()],
+        udp_relay_mode: Some("native".into()),
+        pin_sha256: Some(pin.clone()),
+    });
+    let vmess_ws_spec = ManagedSpec::Vmess(vmess::VmessWsSpec {
+        host: "127.0.0.1".into(),
+        port: m["vmess_ws_port"].as_u64().unwrap() as u16,
+        uuid: m["vmess_uuid"].as_str().unwrap().into(),
+        security: "auto".into(),
+        ws_host: Some("ws.example.local".into()),
+        ws_path: m["vmess_path"].as_str().unwrap().into(),
+        tls: false,
+        sni: None,
+        pin_sha256: None,
+    });
+    let vmess_wss_spec = ManagedSpec::Vmess(vmess::VmessWsSpec {
+        host: "127.0.0.1".into(),
+        port: m["vmess_wss_port"].as_u64().unwrap() as u16,
+        uuid: m["vmess_uuid"].as_str().unwrap().into(),
+        security: "auto".into(),
+        ws_host: Some("localhost".into()),
+        ws_path: m["vmess_path"].as_str().unwrap().into(),
+        tls: true,
+        sni: Some("localhost".into()),
+        pin_sha256: Some(pin.clone()),
+    });
+
+    let probe_site = Some("probe.interop.local");
+
+    // 1. Pre-save probe: valid specs succeed, wrong auth / wrong pin / resigned leaf / CA pin / wrong Reality key all fail.
+    for (label, spec) in [
+        ("hy2", &hy2_spec),
+        ("hy2-salamander", &hy2_salamander_spec),
+        ("trojan", &trojan_spec),
+        ("vless-reality", &vless_spec),
+        ("anytls", &anytls_spec),
+        ("ss2022", &ss_spec),
+        ("tuic", &tuic_spec),
+        ("vmess-ws", &vmess_ws_spec),
+        ("vmess-wss", &vmess_wss_spec),
+    ] {
+        let p = managed::probe_spec(spec, probe_site, None, None);
+        assert_eq!(p.level, Level::Ok, "pre-save probe failed for {label}: {p:?}");
+    }
+
+    // Leaf cert pinning negative cases on Trojan & Hysteria2: wrong pin, same-key re-signed leaf, and CA (non-leaf) pin.
+    for (label, bad) in [("wrong-pin", &wrong_pin), ("same-key-resigned", &resigned_pin), ("ca-non-leaf", &ca_pin)] {
+        let mut tj = match &trojan_spec { ManagedSpec::Trojan(s) => s.clone(), _ => unreachable!() };
+        tj.pin_sha256 = Some(bad.clone());
+        let p = managed::probe_spec(&ManagedSpec::Trojan(tj), probe_site, None, None);
+        assert_eq!(p.level, Level::Fail, "trojan {label} must fail: {p:?}");
+        assert!(p.text.contains("证书"), "trojan {label} expected cert error, got: {p:?}");
+
+        let mut hy = match &hy2_spec { ManagedSpec::Hysteria2(s) => s.clone(), _ => unreachable!() };
+        hy.pin_sha256 = Some(bad.clone());
+        let p = managed::probe_spec(&ManagedSpec::Hysteria2(hy), probe_site, None, None);
+        assert_eq!(p.level, Level::Fail, "hy2 {label} must fail: {p:?}");
+        assert!(p.text.contains("证书"), "hy2 {label} expected cert error, got: {p:?}");
+    }
+
+    // Wrong password / wrong Reality public key fail closed.
+    let mut bad_hy_auth = match &hy2_spec { ManagedSpec::Hysteria2(s) => s.clone(), _ => unreachable!() };
+    bad_hy_auth.auth = "wrong-password-123".into();
+    let p = managed::probe_spec(&ManagedSpec::Hysteria2(bad_hy_auth), probe_site, None, None);
+    assert_eq!(p.level, Level::Fail, "hy2 bad auth must fail: {p:?}");
+
+    let mut bad_vless = match &vless_spec { ManagedSpec::Vless(s) => s.clone(), _ => unreachable!() };
+    bad_vless.public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    let p = managed::probe_spec(&ManagedSpec::Vless(bad_vless), probe_site, None, None);
+    assert_eq!(p.level, Level::Fail, "vless wrong pbk must fail: {p:?}");
+
+    // 2. Shared single sing-box process serving ALL 9 managed nodes simultaneously!
+    let all_specs = vec![
+        ("hy2", hy2_spec.clone(), true),
+        ("hy2-salamander", hy2_salamander_spec.clone(), true),
+        ("trojan", trojan_spec.clone(), true),
+        ("vless-reality", vless_spec.clone(), true),
+        ("anytls", anytls_spec.clone(), true),
+        ("ss2022", ss_spec.clone(), true),
+        ("tuic", tuic_spec.clone(), true),
+        ("vmess-ws", vmess_ws_spec.clone(), false),
+        ("vmess-wss", vmess_wss_spec.clone(), false),
+    ];
+    let mut rule_lines = Vec::new();
+    let mut spec_map = std::collections::BTreeMap::new();
+    for (idx, (_name, spec, _udp)) in all_specs.iter().enumerate() {
+        rule_lines.push(format!("proxy:{idx} {}", spec.to_rule_line()));
+        rule_lines.push(format!("proxyhealth:{idx} 00000000-0000-0000-0000-{idx:012}"));
+        rule_lines.push(format!("via:{idx}:full:node{idx}.interop.example"));
+        spec_map.insert(idx, spec.clone());
+    }
+    rule_lines.push("vianet:0:127.0.0.0/8".into());
+    let str_refs: Vec<&str> = rule_lines.iter().map(String::as_str).collect();
+    let relay = rig(&list(&str_refs));
     let routing = relay.routing.clone();
-    let mut specs = std::collections::BTreeMap::new();
-    specs.insert(0, spec.clone());
-    let manager = hysteria::shared();
-    manager.sync_on_path(specs.clone(), routing.clone(), None, None);
-    let waiting = hysteria::probe_saved(saved, None, None);
-    assert_eq!(waiting.text, "正在等本地网络就绪");
-    assert!(manager.running_socks_for(&spec).is_none());
+    let manager = managed::shared();
+
+    // Waiting for network path -> fail closed and reports waiting.
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, None, false);
+    let waiting = managed::probe_saved("00000000-0000-0000-0000-000000000000", probe_site, None);
+    assert!(waiting.text.contains("本地网络"), "unexpected waiting text: {waiting:?}");
+    assert!(manager.running_socks_for(&hy2_spec).is_none());
+
+    // Register specs on path -> starts in zero-child Standby until first use.
     let path = Some(("wifi", "router-a"));
-    manager.sync_on_path(specs.clone(), routing.clone(), None, path);
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, path, false);
+    assert_eq!(manager.running_process_count(), 0, "unused managed engine must stay in Standby");
+    let (_ent, _warm_guard) = manager
+        .ensure_ready_for(0, Duration::from_secs(12))
+        .expect("on-demand start must bring all healthy nodes ready");
+    drop(_warm_guard);
+    assert!(
+        all_specs.iter().all(|(_, s, _)| manager.running_socks_for(s).is_some()),
+        "managed proxy engine did not bring all nodes ready"
+    );
 
-    // Wait for managed client to become ready
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let local_socks = loop {
-        if let Some(s) = hysteria::shared().running_socks_for(&spec) {
-            break s;
+    // Verify all 9 entrances share ONE sing-box child process (PID count == 1).
+    assert_eq!(manager.running_process_count(), 1, "all managed nodes must share a single sing-box process");
+
+    // Verify TCP bidirectional (+ UDP where supported) through every single node!
+    for (idx, (label, spec, udp_supported)) in all_specs.iter().enumerate() {
+        let local_socks = manager.running_socks_for(spec).unwrap_or_else(|| panic!("missing entrance for {label}"));
+        let (mut tcp_stream, _) = open_through(&local_socks, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port())
+            .unwrap_or_else(|e| panic!("TCP via {label} failed: {e}"));
+        round_trip(&mut tcp_stream, "");
+
+        let saved_key = format!("00000000-0000-0000-0000-{idx:012}");
+        let saved_probe = managed::probe_saved(&saved_key, probe_site, None);
+        assert_eq!(saved_probe.level, Level::Ok, "saved probe failed for {label}: {saved_probe:?}");
+
+        if *udp_supported {
+            let (_ctrl, udp_sock) = udp_associate(&local_socks)
+                .unwrap_or_else(|e| panic!("UDP ASSOCIATE via {label} failed: {e}"));
+            udp_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let payload = format!("udp-{label}");
+            let wrapped = udp_wrap(&Target::Ip(Ipv4Addr::LOCALHOST), udp_origin.port(), payload.as_bytes()).unwrap();
+            udp_sock.send(&wrapped).unwrap_or_else(|e| panic!("udp send via {label}: {e}"));
+            let mut buf = [0u8; 2048];
+            let n = udp_sock.recv(&mut buf).unwrap_or_else(|e| panic!("udp recv via {label}: {e}"));
+            assert_eq!(udp_unwrap(&buf[..n]), Some(payload.as_bytes()), "udp echo mismatch for {label}");
         }
-        assert!(Instant::now() < deadline, "managed hysteria client did not become ready");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    }
 
-    assert_eq!(hysteria::probe_saved(saved, None, None).level, Level::Ok);
-    assert_eq!(hysteria::probe_saved("00000000-0000-0000-0000-000000000002", None, None).level, Level::Pending);
-    // TCP through managed Hysteria2 client's SOCKS5
-    let (mut tcp_stream, _) = open_through(&local_socks, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port())
-        .expect("TCP via managed hysteria2");
-    round_trip(&mut tcp_stream, "");
+    // Handover on same network reuses the same process & entrance; physical loss retires it.
+    let before_socks = manager.running_socks_for(&hy2_spec).unwrap();
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, None, false);
+    assert!(manager.running_socks_for(&hy2_spec).is_none());
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, path, false);
+    assert_eq!(manager.running_socks_for(&hy2_spec).unwrap(), before_socks);
 
-    // UDP ASSOCIATE through managed Hysteria2 client's SOCKS5
-    let (_ctrl, udp_sock) = udp_associate(&local_socks).expect("UDP ASSOCIATE via managed hysteria2");
-    udp_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let wrapped = udp_wrap(&Target::Ip(Ipv4Addr::LOCALHOST), udp_origin.port(), b"hy2-udp-ping").unwrap();
-    udp_sock.send(&wrapped).expect("udp send");
-    let mut buf = [0u8; 2048];
-    let n = udp_sock.recv(&mut buf).expect("udp recv");
-    assert_eq!(udp_unwrap(&buf[..n]), Some(&b"hy2-udp-ping"[..]));
-
-    // Normal handover on the same network reuses the socket. Physical loss
-    // retires it even when the next network has the same interface and router.
-    manager.sync_on_path(specs.clone(), routing.clone(), None, None);
-    assert!(manager.running_socks_for(&spec).is_none());
-    manager.sync_on_path(specs.clone(), routing.clone(), None, path);
-    assert_eq!(manager.running_socks_for(&spec).unwrap(), local_socks);
     manager.physical_network_lost(&routing);
-    assert!(manager.running_socks_for(&spec).is_none());
-    manager.sync_on_path(specs, routing.clone(), None, Some(("wifi", "router-b")));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(replacement) = manager.running_socks_for(&spec) {
-            assert_ne!(replacement, local_socks);
-            let (mut stream, _) = open_through(&replacement, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port()).unwrap();
-            round_trip(&mut stream, "");
-            break;
+    assert!(manager.running_socks_for(&hy2_spec).is_none());
+    assert_eq!(manager.running_process_count(), 0);
+    manager.sync_on_path(spec_map, routing.clone(), None, Some(("wifi", "router-b")), false);
+    assert_eq!(manager.running_process_count(), 0, "post-loss sync starts in Standby");
+    let (rep_ent, _rep_guard) = manager
+        .ensure_ready_for(2, Duration::from_secs(10))
+        .expect("replacement engine did not become ready on demand");
+    let replacement = rep_ent.local;
+    assert_ne!(replacement.port, before_socks.port);
+    let (mut stream, _) = open_through(&replacement, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port()).unwrap();
+    round_trip(&mut stream, "");
+    drop(_rep_guard);
+
+    // 3. Trojan classified retry test:
+    //    - 0x81 (cert) / 0x82 (auth) / 0x01 (unknown) MUST NOT retry tunnel
+    //    - 0x83 (dial) / 0x84 (transient TLS) MUST retry tunnel and prefer tunnel 60s
+    verify_trojan_classified_tunnel_retry(&tcp_origin);
+
+    // 4. Shared process bad-node isolation, crash recovery, and in-flight stream survival across swap:
+    {
+        let mut isolated_map = std::collections::BTreeMap::new();
+        isolated_map.insert(0, trojan_spec.clone());
+        isolated_map.insert(1, ManagedSpec::AnyTls(anytls::AnyTlsSpec {
+            host: "nonexistent.invalid".into(),
+            port: 9443,
+            password: "pw".into(),
+            sni: Some("nonexistent.invalid".into()),
+            pin_sha256: None,
+        }));
+        let iso_lines = vec![
+            format!("proxy:0 {}", trojan_spec.to_rule_line()),
+            format!("proxy:1 {}", isolated_map[&1].to_rule_line()),
+            "via:0:full:good-node.interop.example".into(),
+            "via:1:full:bad-node.interop.example".into(),
+        ];
+        let iso_refs: Vec<&str> = iso_lines.iter().map(String::as_str).collect();
+        let iso_relay = rig(&list(&iso_refs));
+        manager.sync_on_path(isolated_map.clone(), iso_relay.routing.clone(), None, path, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.running_socks_for(&trojan_spec).is_none() {
+            let _ = manager.ensure_ready_for(0, Duration::from_secs(10));
+            if manager.running_socks_for(&trojan_spec).is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "healthy node blocked by bad sibling node");
+            std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(Instant::now() < deadline, "replacement did not become ready on the restored path");
-        std::thread::sleep(Duration::from_millis(30));
+        // Open an in-flight stream through the real relay (which holds Arc<GenerationLease>)
+        // BEFORE swapping config (adding another healthy node).
+        let opens_before = iso_relay.routing.connections();
+        let mut inflight = iso_relay.open("good-node.interop.example", tcp_origin.address.port());
+        let open_deadline = Instant::now() + Duration::from_secs(3);
+        while iso_relay.routing.connections() == opens_before {
+            assert!(Instant::now() < open_deadline, "relay did not open inflight stream");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        isolated_map.insert(2, ss_spec.clone());
+        manager.sync_on_path(isolated_map, iso_relay.routing.clone(), None, path, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.running_socks_for(&ss_spec).is_none() {
+            assert!(Instant::now() < deadline, "new generation did not add ss2022 node");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // In-flight stream opened on old generation MUST survive config swap!
+        round_trip(&mut inflight, "");
+        drop(inflight);
+
+        // Reordering two healthy nodes must keep the EXACT same PID (zero restart)!
+        let mut ordered_a = std::collections::BTreeMap::new();
+        ordered_a.insert(0, trojan_spec.clone());
+        ordered_a.insert(1, ss_spec.clone());
+        manager.sync_on_path(ordered_a, iso_relay.routing.clone(), None, path, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.running_socks_for(&trojan_spec).is_none() || manager.running_socks_for(&ss_spec).is_none() {
+            assert!(Instant::now() < deadline, "ordered_a did not become ready");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let pid_before_reorder = manager.running_pid().expect("running pid");
+        let mut ordered_b = std::collections::BTreeMap::new();
+        ordered_b.insert(0, ss_spec.clone());
+        ordered_b.insert(1, trojan_spec.clone());
+        manager.sync_on_path(ordered_b.clone(), iso_relay.routing.clone(), None, path, false);
+        assert_eq!(
+            manager.running_pid(),
+            Some(pid_before_reorder),
+            "reordering proxies must reuse the running sing-box process without restart"
+        );
+
+        // 5. Real SIGKILL crash recovery AFTER handover reuse into a NEW Routing,
+        //    while another thread concurrently polls engine_status() & running_process_count()!
+        let post_handover_lines = vec![
+            format!("proxy:0 {}", ss_spec.to_rule_line()),
+            format!("proxy:1 {}", trojan_spec.to_rule_line()),
+            "via:0:full:ss-post.interop.example".into(),
+            "via:1:full:tj-post.interop.example".into(),
+        ];
+        let post_refs: Vec<&str> = post_handover_lines.iter().map(String::as_str).collect();
+        let post_relay = rig(&list(&post_refs));
+        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, None, false);
+        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, path, false);
+        assert_eq!(
+            manager.running_pid(),
+            Some(pid_before_reorder),
+            "handover on same path into new Routing must reuse running PID"
+        );
+
+        let polling = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let polling_c = polling.clone();
+        let poller = std::thread::spawn(move || {
+            while polling_c.load(Ordering::Relaxed) {
+                let _ = managed::shared().engine_status();
+                let _ = managed::shared().running_process_count();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        // Kill the real sing-box child process abruptly!
+        assert_eq!(unsafe { libc::kill(pid_before_reorder, libc::SIGKILL) }, 0);
+        // Wait for the 0-Hz kqueue crash monitor to restart a replacement PID and
+        // republish entrances into post_relay.routing!
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let new_pid = loop {
+            if let Some(pid) = manager.running_pid() {
+                if pid != pid_before_reorder && manager.running_socks_for(&trojan_spec).is_some() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "crash monitor did not restart sing-box after SIGKILL + handover");
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        polling.store(false, Ordering::Relaxed);
+        let _ = poller.join();
+        assert_ne!(new_pid, pid_before_reorder);
+        let mut recovered = post_relay.open("tj-post.interop.example", tcp_origin.address.port());
+        round_trip(&mut recovered, "");
     }
 
-    if let Some(pid) = std::env::var("AC_HY2_FAULT_PID").ok().and_then(|v| v.parse::<i32>().ok()).filter(|pid| *pid > 1) {
-        let SocketAddr::V4(destination) = tcp_origin.address else { unreachable!() };
-        assert_hysteria_streams_fail_promptly(&relay, destination, &tcp_origin, pid, ports.parse().unwrap());
+    // 6. Primary + Backup managed proxies both unavailable -> fail closed (0 direct fallback),
+    //    while an independent native SOCKS5 proxy keeps working uninterrupted!
+    {
+        let native_socks = socks_proxy(tcp_origin.address, Behaviour::default());
+        let lines = list(&[
+            "proxy:0 trojan 203.0.113.10 443 auth=pw sni=primary.example.net",
+            "proxy:1 anytls 203.0.113.11 9443 auth=pw sni=backup.example.net",
+            "fallback:0:1",
+            &format!("proxy:2 socks5 127.0.0.1 {}", native_socks.port),
+            "via:0:full:both-down.interop.example",
+            "via:2:full:native-ok.interop.example",
+        ]);
+        let r = rig(&lines);
+        assert_eq!(r.routing.table().fallback(0), Some(1));
+        r.routing.set_managed_unavailable(0, "代理组件意外退出，正在重启".into());
+        r.routing.set_managed_unavailable(1, "代理组件意外退出，正在重启".into());
+        let before_origin = tcp_origin.accepted.load(Ordering::SeqCst);
+        refused(r.open("both-down.interop.example", tcp_origin.address.port()));
+        assert_eq!(
+            tcp_origin.accepted.load(Ordering::SeqCst),
+            before_origin,
+            "when primary & backup managed proxies are both unavailable, traffic MUST fail closed with 0 direct fallback"
+        );
+        // Meanwhile, native Rust SOCKS5 proxy keeps serving uninterrupted!
+        let mut native_stream = r.open("native-ok.interop.example", tcp_origin.address.port());
+        round_trip(&mut native_stream, "");
+        assert_eq!(
+            native_socks.asked.recv_timeout(Duration::from_secs(2)).unwrap(),
+            format!("native-ok.interop.example:{}", tcp_origin.address.port())
+        );
     }
 
-    // Stop cleanly
-    hysteria::shared().stop_all();
-    assert!(hysteria::shared().running_socks_for(&spec).is_none());
+    // Stop cleanly -> zero running processes.
+    manager.stop_all();
+    assert_eq!(manager.running_process_count(), 0);
+    assert!(manager.running_socks_for(&hy2_spec).is_none());
+
+    managed_e2e::check_routes(&manifest_path, rule_lines, &tcp_origin, udp_origin.port());
 }
 
-fn assert_hysteria_streams_fail_promptly(relay: &Rig, destination: SocketAddrV4, origin: &Origin,
-                                        server_pid: i32, server_port: u16) {
-    struct ResumeServer(i32);
-    impl Drop for ResumeServer {
-        fn drop(&mut self) { unsafe { libc::kill(self.0, libc::SIGCONT); } }
-    }
-    fn verify_closed(mut stream: TcpStream, phase: &str) {
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let started = Instant::now();
-        let result = stream.write_all(b"request").and_then(|_| stream.read(&mut [0u8; 1]));
-        let elapsed = started.elapsed();
-        eprintln!("Hysteria2 {phase}: {result:?} after {elapsed:.2?}");
-        assert!(matches!(result, Ok(0)) || result.is_err_and(|error| {
-            matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
-        }));
-        assert!(elapsed < Duration::from_secs(4), "{phase}: {elapsed:?}");
-    }
+fn verify_trojan_classified_tunnel_retry(origin: &Origin) {
+    use std::sync::atomic::AtomicUsize;
 
-    round_trip(&mut relay.open_address(destination), "");
-    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
-    let SocketAddr::V4(slow_destination) = slow.local_addr().unwrap() else { unreachable!() };
-    let slow_origin = std::thread::spawn(move || {
-        let (mut stream, _) = slow.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut request = [0u8; 4];
-        stream.read_exact(&mut request).unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
-        stream.write_all(&request).unwrap();
-    });
-    let mut slow_stream = relay.open_address(slow_destination);
-    slow_stream.write_all(b"slow").unwrap();
-    let mut response = [0u8; 4];
-    slow_stream.read_exact(&mut response).unwrap();
-    assert_eq!(&response, b"slow");
-    slow_origin.join().unwrap();
-
-    let opens = relay.routing.connections();
-    let idle = relay.open_address(destination);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while relay.routing.connections() == opens {
-        assert!(Instant::now() < deadline, "SOCKS5 did not open the idle stream");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // After the previous implementation's one-shot check has already expired.
-    std::thread::sleep(Duration::from_millis(1200));
-    let accepted = origin.accepted.load(Ordering::SeqCst);
-    assert_eq!(unsafe { libc::kill(server_pid, libc::SIGSTOP) }, 0);
-    let resume = ResumeServer(server_pid);
-    // Model a busy machine delaying authentication setup before the child
-    // is spawned. The proxy must still act on the completed failed check.
-    struct DelayAuthSetup;
-    impl Drop for DelayAuthSetup {
-        fn drop(&mut self) { hysteria::STALLED_AUTH_TEST_SETUP_DELAY_MS.store(0, Ordering::Relaxed); }
-    }
-    hysteria::STALLED_AUTH_TEST_SETUP_DELAY_MS.store(650, Ordering::Relaxed);
-    let _delay_auth = DelayAuthSetup;
-    verify_closed(idle, "idle stream sent after outage");
-    assert_eq!(relay.routing.health_json()[0]["reason"], protocol::PROXY_TIMEOUT);
-    assert_eq!(origin.accepted.load(Ordering::SeqCst), accepted, "outage must not fall back");
-    drop(resume);
-    // The short server idle timeout can expire the old QUIC session during
-    // SIGSTOP. A local SOCKS CONNECT may then succeed before the official
-    // client's new upstream session is ready. Require a complete exchange
-    // through the same proxy before using it for the next outage case.
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "Hysteria2 did not recover after SIGCONT");
-        let mut stream = relay.open_address(destination);
-        stream.set_read_timeout(Some(remaining)).unwrap();
-        match exchange(&mut stream, "") {
-            Ok(()) => break,
-            Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {
-                std::thread::sleep(Duration::from_millis(100));
+    fn reply_socks(reply_code: u8) -> (u16, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_c = count.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                count_c.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut h = [0u8; 2];
+                    if s.read_exact(&mut h).is_err() { return; }
+                    let mut m = vec![0u8; h[1] as usize];
+                    if s.read_exact(&mut m).is_err() { return; }
+                    let _ = s.write_all(&[5, 0]);
+                    let mut r = [0u8; 4];
+                    if s.read_exact(&mut r).is_err() { return; }
+                    let _ = read_socks_address(&mut s, r[3]);
+                    let _ = s.write_all(&[5, reply_code, 0, 1, 0, 0, 0, 0, 0, 0]);
+                });
             }
-            Err(error) => panic!("Hysteria2 recovery exchange failed: {error}"),
-        }
+        });
+        (port, count)
     }
 
-    assert_eq!(unsafe { libc::kill(server_pid, libc::SIGTERM) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let closed_port = loop {
-        if let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, server_port)) { break socket; }
-        assert!(Instant::now() < deadline, "reference server did not stop");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let accepted = origin.accepted.load(Ordering::SeqCst);
-    // Let the old QUIC session expire (the reference server advertises 4s).
-    // The next streams exercise the official client's reconnect from SOCKS5.
-    std::thread::sleep(Duration::from_millis(4500));
-    for _ in 0..3 {
-        verify_closed(relay.open_address(destination), "new request after server stop");
+    let tunnel_proxy = socks_proxy(origin.address, Behaviour::default());
+
+    // 1. Non-retryable classes (0x81 cert, 0x82 auth, 0x01 unknown) MUST NOT touch tunnel_proxy.
+    for (label, code) in [("cert-0x81", 0x81u8), ("auth-0x82", 0x82u8), ("unknown-0x01", 0x01u8)] {
+        let (local_port, local_hits) = reply_socks(code);
+        let lines = list(&[
+            "proxy:0 trojan 203.0.113.10 443 auth=pw sni=proxy.example.net cisco=1",
+            "via:0:full:tj-noretry.example",
+        ]);
+        let r = rig(&lines);
+        r.routing.set_managed_ready_entrance(0, super::managed::NodeEntrance {
+            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_port, auth: None },
+            tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: tunnel_proxy.port, auth: None }),
+            server_ip: Ipv4Addr::new(203, 0, 113, 10),
+            ports: "443".into(),
+            lease: super::managed::process::GenerationLease::dummy_for_test(),
+        });
+        refused(r.open("tj-noretry.example", 443));
+        assert!(local_hits.load(Ordering::SeqCst) >= 1, "{label} should hit local");
+        assert!(
+            tunnel_proxy.asked.recv_timeout(Duration::from_millis(120)).is_err(),
+            "{label} MUST NOT retry via tunnel!"
+        );
     }
-    assert_eq!(origin.accepted.load(Ordering::SeqCst), accepted, "outage must not fall back");
-    drop(closed_port);
+
+    // 2. Retryable classes (0x83 dial, 0x84 transient TLS) MUST retry via tunnel and prefer tunnel 60s.
+    for (label, code) in [("dial-0x83", 0x83u8), ("tls-0x84", 0x84u8)] {
+        super::managed::shared().clear_tunnel_preference(0);
+        let (local_port, local_hits) = reply_socks(code);
+        let lines = list(&[
+            "proxy:0 trojan 203.0.113.10 443 auth=pw sni=proxy.example.net cisco=1",
+            "via:0:full:tj-retry.example",
+        ]);
+        let r = rig(&lines);
+        r.routing.set_managed_ready_entrance(0, super::managed::NodeEntrance {
+            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_port, auth: None },
+            tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: tunnel_proxy.port, auth: None }),
+            server_ip: Ipv4Addr::new(203, 0, 113, 10),
+            ports: "443".into(),
+            lease: super::managed::process::GenerationLease::dummy_for_test(),
+        });
+        let mut s1 = r.open("tj-retry.example", 443);
+        round_trip(&mut s1, "");
+        assert_eq!(tunnel_proxy.asked.recv_timeout(Duration::from_secs(2)).unwrap(), "tj-retry.example:443", "{label} must retry via tunnel");
+        let hits_after_first = local_hits.load(Ordering::SeqCst);
+        // Second connection within 60s should go straight to tunnel (skipping local)!
+        let mut s2 = r.open("tj-retry.example", 443);
+        round_trip(&mut s2, "");
+        assert_eq!(tunnel_proxy.asked.recv_timeout(Duration::from_secs(2)).unwrap(), "tj-retry.example:443");
+        assert_eq!(local_hits.load(Ordering::SeqCst), hits_after_first, "{label} should prefer tunnel for 60s without re-hitting local");
+    }
+    super::managed::shared().clear_tunnel_preference(0);
 }
 
 // MARK: - Egress protection on proxy and local paths (§71)

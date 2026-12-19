@@ -1,5 +1,5 @@
 //! Diagnostic names only. Do not retain or expose process paths or arguments.
-use crate::split_proxy::hysteria::BUNDLED_BIN;
+use crate::split_proxy::managed::BUNDLED_BIN;
 use std::collections::BTreeSet;
 use std::path::Path;
 

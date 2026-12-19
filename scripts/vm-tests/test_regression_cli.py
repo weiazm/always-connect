@@ -202,6 +202,82 @@ class RegressionCliTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], ["cargo", "test", "--locked", "split_proxy"])
 
+    def test_every_non_delegated_mock_command_in_catalogue_is_accepted_and_unsafe_ones_rejected(self):
+        catalogue = regression_cli.batch.catalogue(host.REPO)
+        checked = 0
+        for row in catalogue["case"]:
+            if row["method"] != "mock":
+                continue
+            for entry in row["run"]:
+                if entry in regression_cli.DELEGATED_MOCKS:
+                    continue
+                cwd, argv = regression_cli._mock_arguments(host.REPO, entry)
+                self.assertTrue(cwd.resolve().is_relative_to(host.REPO.resolve()), f"{row['id']}: {entry}")
+                self.assertTrue(argv, f"{row['id']}: {entry}")
+                checked += 1
+        self.assertGreater(checked, 0)
+
+        # Reject arbitrary python, non-test vm-tests helpers, shell chaining, and path escapes.
+        for bad in (
+            "python3 -c 'print(1)'",
+            "python3 -m unittest scripts/vm-tests/test_proxy_server_staging.py",
+            "python3 scripts/vm-tests/host.py",
+            "python3 scripts/ci-scope.py",
+            "python3 ../outside.py",
+            "python3 /tmp/evil.py",
+            "scripts/vm-tests/../../etc/passwd",
+            "scripts/service-swap-test.sh && echo hi",
+            "scripts/service-swap-test.sh extra-arg",
+            "scripts/session-test.sh ../escape",
+            "scripts/session-test.sh --flag",
+            "cd core && cargo test split_proxy && id",
+            "sh -c true",
+        ):
+            with self.assertRaises(ValueError, msg=f"must reject {bad!r}"):
+                regression_cli._mock_arguments(host.REPO, bad)
+
+        # Reject symlink escape out of scripts/vm-tests.
+        with tempfile.TemporaryDirectory(prefix="ac-mock-esc-") as td:
+            fake_repo = Path(td) / "repo"
+            outside = Path(td) / "outside.py"
+            outside.write_text("print('nope')\n")
+            (fake_repo / "scripts/vm-tests").mkdir(parents=True)
+            (fake_repo / "scripts/vm-tests/test_escape.py").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                regression_cli._mock_arguments(fake_repo, "python3 scripts/vm-tests/test_escape.py")
+
+    def test_sgp05_executes_via_real_mock_runner_and_never_passes_on_skip(self):
+        catalogue = regression_cli.batch.catalogue(host.REPO)
+        sgp05 = [row for row in catalogue["case"] if row["id"] == "SGP-05"]
+        self.assertEqual(len(sgp05), 1)
+        isolated = SimpleNamespace(REPO=host.REPO, WORK=self.work)
+
+        # Non-darwin platform must defer SGP-05 to CI rather than reporting pass via skipped unittest.
+        with patch.object(regression_cli.sys, "platform", "linux"):
+            deferred = regression_cli._run_mock(isolated, sgp05)
+        self.assertEqual(deferred["SGP-05"]["status"], "deferred")
+        self.assertEqual(deferred["SGP-05"]["commands"][0]["deferred_to"], "ci")
+
+        # Direct execution of test_proxy_server_staging.py must exit non-zero if any test is skipped.
+        skip_probe = regression_cli.subprocess.run(
+            ["python3", "-B", "-c",
+             "import runpy, sys; sys.platform = 'linux'; sys.argv = ['scripts/vm-tests/test_proxy_server_staging.py']; "
+             "runpy.run_path('scripts/vm-tests/test_proxy_server_staging.py', run_name='__main__')"],
+            cwd=host.REPO, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(skip_probe.returncode, 0, "skipped test must fail direct execution")
+        self.assertIn("must not skip", skip_probe.stderr)
+
+        # On macOS, run SGP-05 end-to-end through the real _run_mock executor with zero VM startup.
+        if sys.platform == "darwin":
+            result = regression_cli._run_mock(isolated, sgp05)
+            self.assertEqual(result["SGP-05"]["status"], "pass")
+            self.assertEqual(result["SGP-05"]["commands"][0]["exit"], 0)
+            log_text = (self.work / "regression-host-mock.log").read_text(encoding="utf-8")
+            self.assertIn("[SGP-05] python3 scripts/vm-tests/test_proxy_server_staging.py", log_text)
+            self.assertIn("Ran 2 tests", log_text)
+            self.assertNotIn("skipped", log_text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

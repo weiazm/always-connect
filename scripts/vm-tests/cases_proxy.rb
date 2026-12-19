@@ -260,9 +260,9 @@ def vm_egress_status
 end
 
 def vm_hysteria_client_pids
-  binary = '/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria'
-  output, _, status = Open3.capture3('/usr/bin/pgrep', '-f', "^#{Regexp.escape(binary)} client( |$)")
-  check([0, 1].include?(status.exitstatus), 'Could not inspect managed Hysteria2 PIDs')
+  binary = '/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy'
+  output, _, status = Open3.capture3('/usr/bin/pgrep', '-f', "^#{Regexp.escape(binary)} run -c stdin( |$)")
+  check([0, 1].include?(status.exitstatus), 'Could not inspect managed proxy engine PIDs')
   output.split.map { |pid| Integer(pid, 10) }
 end
 
@@ -271,30 +271,38 @@ def vm_hysteria_server(scratch, port, fixture, udp_port: nil, setup_status: 'blo
   key = File.expand_path('../../fixture-key.pem', __dir__)
   check(File.file?(certificate) && File.file?(key), 'The staged guest fixture TLS files are missing')
   config = File.join(scratch, 'hysteria-case.json')
-  permitted = ["direct(suffix:#{HYSTERIA_TARGET}, tcp/#{fixture.fetch('tls')}, 127.0.0.1)"]
-  settings = { listen: "127.0.0.1:#{port}", tls: { cert: certificate, key: key },
-               auth: { type: 'password', password: 'vm-fixture-auth' },
-               resolver: { type: 'udp', udp: { addr: "127.0.0.1:#{fixture.fetch('dns')}", timeout: '2s' } } }
+  rules = [
+    { domain_suffix: [HYSTERIA_TARGET], port: [fixture.fetch('tls')], action: 'route',
+      outbound: 'direct', override_address: '127.0.0.1' }
+  ]
+  outbounds = [{ type: 'direct', tag: 'direct' }, { type: 'block', tag: 'block' }]
   if udp_port
-    # Hysteria 2.14's direct UDP write resolves the original name again
-    # through system DNS. Map this one target in the loopback SOCKS5 fixture.
-    permitted << "fixture_udp(suffix:#{HYSTERIA_TARGET}, udp/#{udp_port})"
-    settings[:outbounds] = [{ name: 'fixture_udp', type: 'socks5',
-                              socks5: { addr: "127.0.0.1:#{fixture.fetch('proxy')}" } }]
+    rules << { domain_suffix: [HYSTERIA_TARGET], port: [udp_port], action: 'route', outbound: 'fixture_udp' }
+    outbounds << { type: 'socks', tag: 'fixture_udp', server: '127.0.0.1', server_port: fixture.fetch('proxy') }
   end
-  settings[:acl] = { inline: permitted + ['reject(all)'] }
+  settings = {
+    log: { level: 'info', timestamp: true },
+    inbounds: [{
+      type: 'hysteria2', tag: 'hy2-in', listen: '127.0.0.1', listen_port: port,
+      users: [{ password: 'vm-fixture-auth' }],
+      tls: { enabled: true, certificate_path: certificate, key_path: key }
+    }],
+    outbounds: outbounds,
+    route: { rules: rules, final: 'block' }
+  }
   File.open(config, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.write(JSON.generate(settings)) }
   log = File.join(scratch, 'hysteria-case.log')
-  binary = File.join(APP, 'Contents/Resources/hysteria/bin/hysteria')
+  binary = ENV['ALWAYSCONNECT_VM_PROXY_TEST_SERVER']
+  binary = File.expand_path('../../sing-box-test-server', __dir__) if binary.nil? || binary.empty?
   begin
-    pid = Process.spawn(binary, 'server', '-c', config, '--disable-update-check', '--log-format', 'json',
-                        out: log, err: [:child, :out])
+    check(File.executable?(binary), 'The staged test-only sing-box server binary is missing')
+    pid = Process.spawn(binary, 'run', '-c', config, out: log, err: [:child, :out])
     wait_until(8, 'The local Hysteria2 server did not start') do
       if Process.waitpid(pid, Process::WNOHANG)
         pid = nil
         raise 'The local Hysteria2 server exited during startup'
       end
-      File.read(log).include?('server up and running')
+      File.read(log).include?('sing-box started')
     end
   rescue RuntimeError, SystemCallError => error
     raise VMFaults::Error.new(setup_status, safe_error(error.message))
@@ -335,9 +343,6 @@ def vm_with_hysteria_fixture(scratch, udp_port: nil)
     vm_hysteria_server(scratch, port, fixture, udp_port: udp_port) do |log|
       vm_proxy_on
       address = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-      wait_until(15, 'The managed Hysteria2 client did not connect to the fixture') do
-        File.read(log).include?('client connected')
-      end
       yield fixture, address, log
     end
   end
@@ -442,15 +447,14 @@ def case_hy_02(scratch)
 
     vm_hysteria_server(scratch, port, fixture) do |log, pid|
       vm_proxy_on
-      wait_until(15, 'The managed Hysteria2 client did not authenticate to the first server') do
-        File.read(log).include?('client connected')
-      end
       address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
       address = vm_hysteria_synthetic_address
+      https_exit = vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: origin_port)
       observed[:baseline] = { server_pid: pid, address: address.to_s,
-                              curl_exit: vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: origin_port),
+                              curl_exit: https_exit,
                               proxy: vm_hysteria_proxy_status, client_pids: vm_hysteria_client_pids }
-      check(observed[:baseline][:client_pids].size == 1, 'Expected one authenticated managed Hysteria2 client')
+      check(observed[:baseline][:client_pids].size == 1 && vm_hysteria_connection_times(log).any?,
+            'Expected one authenticated managed proxy engine connected to the first server')
     end
 
     # The first server has been reaped. Verify the exact UDP listener is gone.
@@ -492,7 +496,7 @@ def case_hy_02(scratch)
         sample = vm_hysteria_https_sample(scratch, origin_port, [5, remaining].min)
         recovery[:last_probe] = sample
         if sample[:curl_exit] == 0 && sample[:fixture_body] &&
-           File.read(log).include?('client connected') && vm_proxy_now <= deadline
+           vm_hysteria_connection_times(log).any? && vm_proxy_now <= deadline
           recovery[:authenticated_and_served] = true
           break
         end

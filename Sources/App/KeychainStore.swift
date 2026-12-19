@@ -66,6 +66,10 @@ enum KeychainStore {
         return vault && (status == errSecSuccess || status == errSecItemNotFound)
     }
 
+    static func deleteLegacy(server: String, username: String) {
+        _ = SecItemDelete(legacyQuery(server: server, username: username) as CFDictionary)
+    }
+
     /// Every item this App ever stored, the vault and older per-secret
     /// items alike (the uninstaller, DESIGN.md §31). Repeated because one
     /// call may remove only one item; stops at the first "nothing left"
@@ -193,6 +197,14 @@ enum SecretVault {
     /// that would lose the other secrets.
     @discardableResult
     static func set(_ name: String, _ value: String?) -> Bool {
+        commit([name: value])
+    }
+
+    /// Applies multiple additions/updates/removals in ONE atomic vault write.
+    /// Returns false without modifying the vault if reading or saving fails.
+    @discardableResult
+    static func commit(_ changes: [String: String?]) -> Bool {
+        guard !changes.isEmpty else { return true }
         lock.lock()
         defer { lock.unlock() }
         var all: [String: String]
@@ -202,8 +214,14 @@ enum SecretVault {
         case .missing: all = [:]; exists = false
         case .refused: return false
         }
-        if all[name] == value { return true }
-        all[name] = value
+        var dirty = false
+        for (name, value) in changes {
+            if all[name] != value {
+                all[name] = value
+                dirty = true
+            }
+        }
+        if !dirty { return true }
         return save(all, exists)
     }
 }

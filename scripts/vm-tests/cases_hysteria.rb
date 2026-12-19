@@ -34,10 +34,10 @@ def case_hy_04(scratch)
 
     vm_proxy_on
     restored = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-    wait_until(15, 'The reenabled Hysteria2 client did not authenticate before quit') do
+    observed[:before_quit] = vm_hysteria_running(scratch, restored, port)
+    wait_until(10, 'The reenabled managed proxy engine did not authenticate before quit') do
       vm_hysteria_connection_times(log).size > authenticated
     end
-    observed[:before_quit] = vm_hysteria_running(scratch, restored, port)
     begin
       quit_app
       observed[:after_app_quit] = vm_hysteria_stopped('Hysteria2 client or runtime entries survived app quit')
@@ -53,12 +53,23 @@ rescue StandardError => error
   raise VMFaults::Error.new('fail', safe_error(error.message), observed)
 end
 
+require 'time'
+
 def vm_hysteria_connection_times(log)
   File.foreach(log).each_with_object([]) do |line, times|
     next unless line.end_with?("\n")
 
-    event = JSON.parse(line)
-    times << event.fetch('time') if event['msg'] == 'client connected'
+    if line.start_with?('{')
+      event = JSON.parse(line)
+      times << event.fetch('time') if event['msg'] == 'client connected'
+    elsif line.include?('inbound/hysteria2[hy2-in]: inbound connection from ') ||
+          line.include?('inbound/hysteria2[hy2-in]: inbound packet connection from ')
+      if (match = line.match(/\A([+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\b/))
+        times << (Time.strptime(match[1], '%z %Y-%m-%d %H:%M:%S').to_f * 1000)
+      else
+        times << (File.mtime(log).to_f * 1000)
+      end
+    end
   end
 end
 

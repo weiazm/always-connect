@@ -1,46 +1,85 @@
 //! Proxy links accepted by the proxy editor and configuration import.
+//! Covers native Rust upstreams (SOCKS5, HTTP) and all seven managed sing-box
+//! protocols (Trojan, Hysteria2, VLESS-Reality, AnyTLS, SS2022, TUIC, VMess-WS).
 
 use serde::Serialize;
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Kind {
+pub(crate) enum Kind {
     #[default]
     Socks5,
     Http,
     Hysteria2,
     Trojan,
+    Vless,
+    Anytls,
+    Ss2022,
+    Tuic,
+    Vmess,
+}
+
+#[cfg(test)]
+impl Kind {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Kind::Socks5 => "socks5",
+            Kind::Http => "http",
+            Kind::Hysteria2 => "hysteria2",
+            Kind::Trojan => "trojan",
+            Kind::Vless => "vless",
+            Kind::Anytls => "anytls",
+            Kind::Ss2022 => "ss2022",
+            Kind::Tuic => "tuic",
+            Kind::Vmess => "vmess",
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Link {
-    kind: Kind,
-    host: String,
-    port: u16,
-    username: Option<String>,
-    password: Option<String>,
-    name: Option<String>,
-    assumed_kind: bool,
-    ports: Option<String>,
-    sni: Option<String>,
+    pub(crate) kind: Kind,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) assumed_kind: bool,
+    pub(crate) ports: Option<String>,
+    pub(crate) sni: Option<String>,
     #[serde(rename = "pinSHA256")]
-    pin_sha256: Option<String>,
-    obfs: Option<String>,
-    obfs_password: Option<String>,
-    ech: Option<String>,
-    up_mbps: Option<u32>,
-    down_mbps: Option<u32>,
-    hop_seconds: Option<u32>,
-    hysteria_summary: Option<String>,
+    pub(crate) pin_sha256: Option<String>,
+    pub(crate) obfs: Option<String>,
+    pub(crate) obfs_password: Option<String>,
+    pub(crate) ech: Option<String>,
+    pub(crate) up_mbps: Option<u32>,
+    pub(crate) down_mbps: Option<u32>,
+    pub(crate) hop_seconds: Option<u32>,
+    // New managed protocol fields (spec/sing-box-proxy.md §1, §4)
+    pub(crate) uuid: Option<String>,
+    pub(crate) public_key: Option<String>,
+    #[serde(rename = "shortID")]
+    pub(crate) short_id: Option<String>,
+    pub(crate) fingerprint: Option<String>,
+    pub(crate) flow: Option<String>,
+    pub(crate) method: Option<String>,
+    pub(crate) alpn: Option<Vec<String>>,
+    pub(crate) congestion_control: Option<String>,
+    pub(crate) udp_relay_mode: Option<String>,
+    pub(crate) security: Option<String>,
+    pub(crate) ws_host: Option<String>,
+    pub(crate) ws_path: Option<String>,
+    pub(crate) tls: Option<bool>,
+    pub(crate) hysteria_summary: Option<String>,
 }
 
 pub(crate) fn parse(input: &str) -> Result<Link, String> {
     // Foundation's whitespace set also contains ZERO WIDTH SPACE.
     let text = input.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{200b}');
     if text.is_empty() {
-        return Err("填一个代理地址，例如 socks5://1.2.3.4:1080、hy2://密码@主机:443 或 trojan://密码@主机:443".into());
+        return Err("填一个代理地址，例如 socks5://、http://、hy2://、trojan://、vless://、anytls://、ss://、tuic:// 或 vmess://".into());
     }
     let scheme = scheme_index(text);
     if let Some(index) = scheme {
@@ -52,8 +91,7 @@ pub(crate) fn parse(input: &str) -> Result<Link, String> {
             | "hysteria2+realm"
             | "hy2+realm+http"
             | "hysteria2+realm+http" => {
-                // This parser formerly received a null-terminated string from Swift.
-                let uri = super::hysteria::parse_uri(text.split('\0').next().unwrap_or(text))?;
+                let uri = super::uri::hysteria2::parse_uri(text)?;
                 return Ok(Link {
                     kind: Kind::Hysteria2,
                     host: uri.host,
@@ -74,7 +112,7 @@ pub(crate) fn parse(input: &str) -> Result<Link, String> {
                 });
             }
             "trojan" => {
-                let uri = super::trojan::parse_uri(text.split('\0').next().unwrap_or(text))?;
+                let uri = super::uri::trojan::parse_uri(text)?;
                 return Ok(Link {
                     kind: Kind::Trojan,
                     host: uri.host,
@@ -83,6 +121,86 @@ pub(crate) fn parse(input: &str) -> Result<Link, String> {
                     name: uri.name,
                     sni: uri.sni,
                     pin_sha256: uri.pin_sha256,
+                    hysteria_summary: Some(uri.summary),
+                    ..Link::default()
+                });
+            }
+            "vless" => {
+                let uri = super::uri::vless::parse_uri(text)?;
+                return Ok(Link {
+                    kind: Kind::Vless,
+                    host: uri.host,
+                    port: uri.port,
+                    uuid: uri.uuid,
+                    name: uri.name,
+                    sni: Some(uri.sni),
+                    public_key: Some(uri.public_key),
+                    short_id: uri.short_id,
+                    fingerprint: Some(uri.fingerprint),
+                    flow: uri.flow,
+                    hysteria_summary: Some(uri.summary),
+                    ..Link::default()
+                });
+            }
+            "anytls" => {
+                let uri = super::uri::anytls::parse_uri(text)?;
+                return Ok(Link {
+                    kind: Kind::Anytls,
+                    host: uri.host,
+                    port: uri.port,
+                    password: uri.password,
+                    name: uri.name,
+                    sni: uri.sni,
+                    pin_sha256: uri.pin_sha256,
+                    hysteria_summary: Some(uri.summary),
+                    ..Link::default()
+                });
+            }
+            "ss" => {
+                let uri = super::uri::ss2022::parse_uri(text)?;
+                return Ok(Link {
+                    kind: Kind::Ss2022,
+                    host: uri.host,
+                    port: uri.port,
+                    method: Some(uri.method),
+                    password: uri.password,
+                    name: uri.name,
+                    hysteria_summary: Some(uri.summary),
+                    ..Link::default()
+                });
+            }
+            "tuic" => {
+                let uri = super::uri::tuic::parse_uri(text)?;
+                return Ok(Link {
+                    kind: Kind::Tuic,
+                    host: uri.host,
+                    port: uri.port,
+                    uuid: uri.uuid,
+                    password: uri.password,
+                    name: uri.name,
+                    sni: uri.sni,
+                    pin_sha256: uri.pin_sha256,
+                    alpn: (!uri.alpn.is_empty()).then_some(uri.alpn),
+                    congestion_control: uri.congestion_control,
+                    udp_relay_mode: uri.udp_relay_mode,
+                    hysteria_summary: Some(uri.summary),
+                    ..Link::default()
+                });
+            }
+            "vmess" => {
+                let uri = super::uri::vmess::parse_uri(text)?;
+                return Ok(Link {
+                    kind: Kind::Vmess,
+                    host: uri.host,
+                    port: uri.port,
+                    uuid: uri.uuid,
+                    security: Some(uri.security),
+                    ws_host: uri.ws_host,
+                    ws_path: uri.ws_path,
+                    tls: Some(uri.tls),
+                    sni: uri.sni,
+                    pin_sha256: uri.pin_sha256,
+                    name: uri.name,
                     hysteria_summary: Some(uri.summary),
                     ..Link::default()
                 });
@@ -97,8 +215,6 @@ pub(crate) fn parse(input: &str) -> Result<Link, String> {
     }
 }
 
-// The editor split on Swift Characters. An ASCII separator with a combining
-// mark is part of the field, just like any other multi-scalar character.
 fn delimiters<'a>(text: &'a str, choices: &'a str) -> impl DoubleEndedIterator<Item = usize> + 'a {
     text.grapheme_indices(true)
         .filter_map(move |(index, grapheme)| choices.contains(grapheme).then_some(index))
@@ -121,7 +237,7 @@ fn parse_address(text: &str, scheme: Option<usize>) -> Result<Link, String> {
                 "socks4" | "socks4a" => return Err("不支持 SOCKS4，请用 SOCKS5".into()),
                 _ => {
                     return Err(
-                        "认不出代理类型，支持 socks5://、http:// 和 hysteria2://（hy2://）".into(),
+                        "认不出代理类型，支持 socks5://、http://、hysteria2://（hy2://）、trojan://、vless://、anytls://、ss://、tuic://、vmess://".into(),
                     )
                 }
             };
@@ -223,7 +339,6 @@ fn decode_field(text: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    // Foundation accepts exactly two hex digits in each escape.
     if !text.split('%').skip(1).all(|suffix| {
         suffix
             .as_bytes()

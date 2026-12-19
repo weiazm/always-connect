@@ -71,6 +71,11 @@ mod imp {
         pids
     }
 
+    pub fn owns_listener(pid: i32, port: u16) -> bool {
+        sockets(pid).iter().any(|s|
+            s.kind == SOCKINFO_TCP && s.state == TSI_S_LISTEN && s.local_port == port)
+    }
+
     pub fn listeners(port: u16) -> Vec<i32> {
         pids().into_iter().filter(|pid| sockets(*pid).iter().any(|s|
             s.kind == SOCKINFO_TCP && s.state == TSI_S_LISTEN && s.local_port == port)).collect()
@@ -112,7 +117,73 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::Proto;
-    pub fn listeners(_port: u16) -> Vec<i32> { Vec::new() }
+    pub fn listeners(port: u16) -> Vec<i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let target = format!("0100007F:{port:04X}");
+            let Ok(text) = std::fs::read_to_string("/proc/net/tcp") else { return Vec::new() };
+            let mut inodes = Vec::new();
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 10 && cols[1] == target && cols[3] == "0A" {
+                    inodes.push(format!("socket:[{}]", cols[9]));
+                }
+            }
+            if inodes.is_empty() { return Vec::new(); }
+            let mut out = Vec::new();
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
+                    if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
+                        for fd in fds.flatten() {
+                            if let Ok(link) = std::fs::read_link(fd.path()) {
+                                if inodes.iter().any(|i| link.to_string_lossy() == *i) {
+                                    out.push(pid);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = port;
+            Vec::new()
+        }
+    }
+    pub fn owns_listener(pid: i32, port: u16) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let target = format!("0100007F:{port:04X}");
+            let Ok(text) = std::fs::read_to_string("/proc/net/tcp") else { return false };
+            let mut inodes = Vec::new();
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 10 && cols[1] == target && cols[3] == "0A" {
+                    inodes.push(format!("socket:[{}]", cols[9]));
+                }
+            }
+            if inodes.is_empty() { return false; }
+            if let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(link) = std::fs::read_link(fd.path()) {
+                        if inodes.iter().any(|i| link.to_string_lossy() == *i) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, port);
+            false
+        }
+    }
     pub fn owns(_pid: i32, _proto: Proto, _local_port: u16) -> bool { false }
     pub fn owners(_wanted: &[(bool, u16)]) -> std::collections::HashMap<(bool, u16), (i32, String)> { Default::default() }
     pub fn pids_named(_wanted: &str) -> Vec<i32> { Vec::new() }
@@ -120,6 +191,9 @@ mod imp {
 
 /// Processes listening on TCP `port` (a proxy's own port).
 pub fn listeners(port: u16) -> Vec<i32> { imp::listeners(port) }
+
+/// Whether `pid` currently owns a listening TCP socket on `port`.
+pub fn owns_listener(pid: i32, port: u16) -> bool { imp::owns_listener(pid, port) }
 
 /// Whether `pid` has a (non-listening) socket of `proto` on `local_port`.
 pub fn owns(pid: i32, proto: Proto, local_port: u16) -> bool { imp::owns(pid, proto, local_port) }

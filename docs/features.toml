@@ -121,17 +121,17 @@ mac_proof = "I31"
 
 [[feature]]
 id = "split-proxy"
-title = "分流代理（SOCKS5 / HTTP / Hysteria2 / Trojan）"
-design = ["69", "69.22", "69.23", "70", "70.8", "70.9", "72", "74", "88", "89.1", "94.8", "94.14", "95.1", "95.2", "95.3", "95.4", "95.5", "95.6", "95.7", "95.8", "95.9", "95.10", "95.11", "95.12", "95.13", "96.1", "96.3", "96.5", "117"]
-settings = "分流 / 分流代理，区分代理连通与网站延迟（L80、L81），连不上时改用的备用代理、Trojan 直连不通时经 Cisco（L90）"
-panel = "代理开关、健康汇总、网站延迟（L80、L81）、只开代理的状态及告警（L47）、Hysteria2 停服时的认证失败原因（L19）和代理正改用备用时的提示（L90）"
+title = "分流代理（SOCKS5 / HTTP / 精简版 sing-box 七种托管协议）"
+design = ["69", "69.22", "69.23", "70", "70.8", "70.9", "72", "74", "88", "89.1", "94.8", "94.14", "95.1", "95.2", "95.3", "95.4", "95.5", "95.6", "95.7", "95.8", "95.9", "95.10", "95.11", "95.12", "95.13", "96.1", "96.3", "96.5", "117", "121", "121.6"]
+settings = "分流 / 分流代理（SOCKS5、HTTP 与精简版 sing-box 托管的 Trojan / Hysteria2 / VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS），区分代理连通与网站延迟（L80、L81），连不上时改用的备用代理、Trojan 直连不通时经 Cisco（L90）"
+panel = "代理开关、健康汇总、网站延迟（L80、L81）、只开代理的状态及告警（L47）、托管代理停服时的认证失败原因（L19）和代理正改用备用时的提示（L90）"
 panel_status = ["proxyOnlyRunning", "proxyOnlyStartupWarning"]
 checkup = ["proxy.tun", "proxy.health", "connection.local", "dns.forwarder"]
 diagnostics_bundle = "proxy"
 share = "proxy"
-uninstall = "停止受管代理与网卡，清除路由台账、DNS 接管状态及本项目的钥匙串项"
+uninstall = "停止受管代理引擎与网卡，清除安装目录、路由台账、DNS 接管状态、旧 Hysteria2 残留及本项目的钥匙串项"
 cli = ["split.proxy.set"]
-tests = ["core/src/route_owner/proxy.rs", "scripts/reset-network-test.sh", "core/src/split_proxy/relay.rs", "core/src/split_proxy/tun_packet/tests.rs", "core/src/tun/darwin.rs", "core/examples/proxy-tun-check.rs", "scripts/proxy-redirect-test.sh", "scripts/proxy-tun-pf-test.sh", "scripts/hysteria-interop-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb", "core/src/split_proxy/tun_routing_tests.rs", "scripts/vm-tests/cases_tun_data.rb", "scripts/vm-tests/cases_tun_transitions.rb", "scripts/tun-crash-measurement-test.rb", "scripts/tun-checkup-id-test.rb", "scripts/proxy-perf-samples-test.rb", "scripts/on-demand-test.sh", "core/src/split_proxy/trojan/tests.rs", "core/src/config_share/tests.rs"]
+tests = ["core/src/route_owner/proxy.rs", "scripts/reset-network-test.sh", "core/src/split_proxy/relay.rs", "core/src/split_proxy/tun_packet/tests.rs", "core/src/tun/darwin.rs", "core/examples/proxy-tun-check.rs", "scripts/proxy-redirect-test.sh", "scripts/proxy-tun-pf-test.sh", "scripts/proxy-engine-interop-test.sh", "core/scripts/ManagedProxyRoutes.swift", "core/src/split_proxy/tests/managed_e2e.rs", "scripts/service-swap-test.sh", "scripts/config-share-test.sh", "scripts/session-test.sh", "scripts/vm-tests/host.py", "scripts/vm-tests/test_proxy_server_staging.py", "scripts/vm-tests/cases_proxy.rb", "scripts/vm-tests/cases_hysteria_auth.rb", "core/src/split_proxy/tun_routing_tests.rs", "scripts/vm-tests/cases_tun_data.rb", "scripts/vm-tests/cases_tun_transitions.rb", "scripts/tun-crash-measurement-test.rb", "scripts/tun-checkup-id-test.rb", "scripts/proxy-perf-samples-test.rb", "scripts/on-demand-test.sh", "core/src/split_proxy/managed/tests.rs", "core/src/config_share/tests.rs"]
 mac_proof = "L68"
 
 [[feature]]
@@ -506,6 +506,7 @@ id = "none: 只用于选择要导出的代理，导入分配本机标识"
 healthRevision = "none: 本机代理健康缓存的代次"
 name = "proxy.name（隐去时可替换含地址或账号的名称）"
 kind = "proxy.kind / proxy.link 协议"
+unsupportedKind = "none: 解码自更新版本的不支持协议标记，保留规则并故障关闭，不随分享导出"
 host = "proxy.link（完整链接选项开启时）"
 port = "proxy.link"
 sites = "proxy.rules"
@@ -523,6 +524,20 @@ ech = "proxy.link ech（完整链接选项开启时）"
 upMbps = "proxy.link upmbps"
 downMbps = "proxy.link downmbps"
 hopSeconds = "proxy.link hop"
+uuidStamp = "none: 本机 UUID 钥匙串读取的缓存代次"
+publicKey = "proxy.link pbk（完整链接选项开启时）"
+shortID = "proxy.link sid（完整链接选项开启时）"
+fingerprint = "proxy.link fp"
+flow = "proxy.link flow"
+method = "proxy.link method"
+alpn = "proxy.link alpn"
+congestionControl = "proxy.link congestion_control"
+udpRelayMode = "proxy.link udp_relay_mode"
+vmessSecurity = "proxy.link scy"
+wsHost = "proxy.link host（完整链接选项开启时）"
+wsPath = "proxy.link path（无查询令牌时直接保留，含令牌时仅在完整链接选项开启时导出）"
+wsPathStamp = "none: 本机含令牌 WebSocket 路径钥匙串读取的缓存代次"
+vmessTLS = "proxy.link tls"
 fallbackID = "proxy.fallback（按名字指向同一文件里的代理）"
 viaCisco = "proxy.cisco"
 

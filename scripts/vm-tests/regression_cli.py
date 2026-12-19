@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -133,14 +134,45 @@ def _print_plan(data, args, rows, details):
         print(f"  {name}: cases={sum(len(unit['case_ids']) for unit in units)}, units={len(units)}")
 
 
+def _resolve_repo_file(repo, relative, allowed_prefix, *, filename_prefix="", suffix="", direct_child=False):
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts or not relative.startswith(allowed_prefix):
+        return None
+    if direct_child and path.parent != Path(allowed_prefix.rstrip("/")):
+        return None
+    if filename_prefix and not path.name.startswith(filename_prefix):
+        return None
+    if suffix and path.suffix != suffix:
+        return None
+    allowed_root = (repo / allowed_prefix.rstrip("/")).resolve()
+    candidate = (repo / path).resolve()
+    if not candidate.is_relative_to(allowed_root) or not candidate.is_file():
+        return None
+    return candidate
+
+
 def _mock_arguments(repo, entry):
     args = shlex.split(entry)
-    if args[:4] == ["cd", "core", "&&", "cargo"] and args[4:5] == ["test"]:
-        return repo / "core", ["cargo", "test", "--locked", *args[5:]]
-    if len(args) == 1 and args[0].startswith("scripts/") and ".." not in Path(args[0]).parts:
-        return repo, [str(repo / args[0])]
-    if len(args) == 2 and args[0] == "python3" and args[1].startswith("core/scripts/") and ".." not in Path(args[1]).parts:
-        return repo, args
+    if args[:4] == ["cd", "core", "&&", "cargo"] and args[4:5] == ["test"] and len(args) <= 6:
+        if len(args) == 5 or re.fullmatch(r"[A-Za-z0-9_:]+", args[5]):
+            return repo / "core", ["cargo", "test", "--locked", *args[5:]]
+    if len(args) == 1:
+        script = _resolve_repo_file(repo, args[0], "scripts/")
+        if script is not None:
+            return repo, [str(script)]
+    if (len(args) == 2 and args[0] == "scripts/session-test.sh"
+            and re.fullmatch(r"[a-z][a-z0-9-]*", args[1])):
+        script = _resolve_repo_file(repo, args[0], "scripts/")
+        if script is not None:
+            return repo, [str(script), args[1]]
+    if len(args) == 2 and args[0] == "python3":
+        script = (
+            _resolve_repo_file(repo, args[1], "core/scripts/", suffix=".py")
+            or _resolve_repo_file(repo, args[1], "scripts/vm-tests/",
+                                  filename_prefix="test_", suffix=".py", direct_child=True)
+        )
+        if script is not None:
+            return repo, ["python3", str(script)]
     raise ValueError("Unsupported command in the checked-in host-mock catalogue")
 
 
@@ -155,7 +187,9 @@ def _run_mock(host, rows):
             for entry in row["run"]:
                 if entry not in commands:
                     venue = DELEGATED_MOCKS.get(entry)
-                    if entry == "scripts/hysteria-interop-test.sh" and sys.platform != "darwin":
+                    if (entry in ("scripts/proxy-engine-interop-test.sh",
+                                  "python3 scripts/vm-tests/test_proxy_server_staging.py")
+                            and sys.platform != "darwin"):
                         venue = "ci"
                     if venue:
                         skipped = {"deferred_to": venue, "entry": entry}

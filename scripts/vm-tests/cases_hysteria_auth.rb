@@ -3,7 +3,7 @@
 
 VM_HY_03_PASSWORD_ROUTE = '358FC6D3-EA44-4465-97AA-B67FD65D7DFB'.freeze
 VM_HY_03_PIN_ROUTE = '4EE62777-A9F6-4E29-A893-D19EE7EB3333'.freeze
-VM_HY_03_REASONS = { wrong_password: '密码不对', wrong_pin: '证书对不上' }.freeze
+VM_HY_03_REASONS = { wrong_password: '认证失败（密码或凭据不对）', wrong_pin: '证书对不上（服务端证书校验失败）' }.freeze
 
 def vm_hy_03_health(observed, state, reason = nil)
   expected = { 'proxy_index' => 1, 'state' => state }
@@ -61,8 +61,8 @@ def case_hy_03(scratch)
         control_evidence = observed[:healthy] = {}
         vm_proxy_auth_route(scratch, HYSTERIA_TEST_ROUTE) do
           address = address_after_rule_change(HYSTERIA_TARGET, synthetic: true)
-          wait_until(15, 'The valid configuration did not authenticate') { vm_hysteria_connection_times(log).any? }
           control_evidence[:https_exit] = vm_proxy_https(scratch, HYSTERIA_TARGET, address, port: fixture.fetch('tls'))
+          wait_until(10, 'The valid configuration did not authenticate') { vm_hysteria_connection_times(log).any? }
           vm_hy_03_health(control_evidence, 'ok')
           check(File.readlines(connections).size.positive?, 'The control did not reach the fixture origin')
         end

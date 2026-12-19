@@ -406,10 +406,11 @@ done
 for p in $(pgrep -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)"); do
     say "stop our tunnel gate (pid $p)"; run kill -9 "$p"
 done
-for program in "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
+for program in "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy" \
+               "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
                "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"; do
     for p in $(pgrep -f "^$program( |$)"); do
-        say "stop our hysteria client (pid $p)"; run kill -9 "$p"
+        say "stop our managed proxy engine (pid $p)"; run kill -9 "$p"
     done
 done
 for p in $(pgrep -f "^[^ ]*mihomo .*AlwaysConnect/core"); do

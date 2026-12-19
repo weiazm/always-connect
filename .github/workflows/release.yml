@@ -49,6 +49,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Require Intel and install build dependencies
         # Same pinned Intel bottles as CI (DESIGN.md §79.2).
         timeout-minutes: 20
@@ -100,6 +104,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Require Apple Silicon and install build dependencies
         run: |
           test "$(uname -m)" = arm64
@@ -147,6 +155,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Receive both packages
         uses: actions/download-artifact@v8
         with:
@@ -176,15 +188,20 @@ jobs:
           fi
       - name: One third-party source archive for both packages
         # Homebrew's Intel formulas can lag behind arm64's (DESIGN.md §79.2):
-        # the archive covers both packages' lists.
+        # the archive covers both packages' openconnect and proxy-engine lists.
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           for ARCH in arm64 x86_64; do
             unzip -p ".local-build/AlwaysConnect-$VERSION-macos-$ARCH.zip" \
               AlwaysConnect.app/Contents/Resources/openconnect/SOURCES > "$RUNNER_TEMP/SOURCES-$ARCH"
             test -s "$RUNNER_TEMP/SOURCES-$ARCH"
+            unzip -p ".local-build/AlwaysConnect-$VERSION-macos-$ARCH.zip" \
+              AlwaysConnect.app/Contents/Resources/proxy-engine/SOURCES > "$RUNNER_TEMP/PROXY-SOURCES-$ARCH"
+            test -s "$RUNNER_TEMP/PROXY-SOURCES-$ARCH"
           done
-          scripts/package-sources.sh "$VERSION" "$RUNNER_TEMP/SOURCES-arm64" "$RUNNER_TEMP/SOURCES-x86_64"
+          scripts/package-sources.sh "$VERSION" \
+            "$RUNNER_TEMP/SOURCES-arm64" "$RUNNER_TEMP/SOURCES-x86_64" \
+            "$RUNNER_TEMP/PROXY-SOURCES-arm64" "$RUNNER_TEMP/PROXY-SOURCES-x86_64"
       - name: Verify both packages (signer, architectures, libraries, sources covered)
         run: scripts/verify-release.sh "$GITHUB_REF_NAME" arm64 x86_64
       - name: Upload, verify downloads and publish

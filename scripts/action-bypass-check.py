@@ -22,7 +22,7 @@ UI_FILENAME = re.compile(r"(?:Page|Panel|View|Window)s?$")
 HELPER_READS = set("""
     certificateDER ciscoTimelineForDiagnostics evaluateRule fetchConnections fetchEgressJSON
     fetchNetworkHeld fetchObservability fetchSessionInfo fetchSplitStatusForDiagnostics fetchStats fetchTrustedLoginGateway
-    probeHysteriaProxy refreshEgress refreshSplitActivity refreshStatus remoteSnapshot runLeakCheck
+    probeManagedProxy refreshEgress refreshSplitActivity refreshStatus remoteSnapshot runLeakCheck
     sampleDNSCandidate storedPassword waitUntilServiceAnswers
 """.split())
 STORE_READS = set("""

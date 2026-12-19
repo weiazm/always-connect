@@ -114,14 +114,16 @@ if ! "$ROOT/scripts/bundle-openconnect.sh" "$APP/Contents/Resources/openconnect"
     tail -20 "$WORK/bundle-openconnect.log" >&2
     echo "warning: openconnect not bundled" >&2
 fi
-# The App's own pinned official Hysteria2 client (DESIGN.md §七十).
-if ! "$ROOT/scripts/bundle-hysteria.sh" "$APP/Contents/Resources/hysteria" "$IDENTITY" >"$WORK/bundle-hysteria.log" 2>&1; then
-    tail -20 "$WORK/bundle-hysteria.log" >&2
+# The App's own pinned minimal sing-box proxy engine (spec/sing-box-proxy.md §6).
+STRICT_GO=0
+if [ "${1:-}" = "--release" ]; then STRICT_GO=1; fi
+if ! PROXY_ENGINE_STRICT_GO="$STRICT_GO" "$ROOT/scripts/bundle-proxy-engine.sh" "$APP/Contents/Resources/proxy-engine" "$IDENTITY" >"$WORK/bundle-proxy-engine.log" 2>&1; then
+    tail -20 "$WORK/bundle-proxy-engine.log" >&2
     if [ "${1:-}" = "--release" ]; then
-        echo "error: hysteria not bundled for release" >&2
+        echo "error: proxy-engine not bundled for release" >&2
         exit 1
     fi
-    echo "warning: hysteria not bundled" >&2
+    echo "warning: proxy-engine not bundled" >&2
 fi
 GATE="$APP/Contents/Resources/openconnect/bin/alwaysconnect-gate"
 mkdir -p "$(dirname "$GATE")"

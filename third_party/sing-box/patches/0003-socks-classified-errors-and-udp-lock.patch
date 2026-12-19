@@ -1,0 +1,423 @@
+diff --git a/protocol/socks/classified.go b/protocol/socks/classified.go
+new file mode 100644
+index 0000000..5fa3764
+--- /dev/null
++++ b/protocol/socks/classified.go
+@@ -0,0 +1,279 @@
++package socks
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"strings"
++	"sync"
++	"syscall"
++
++	R "github.com/sagernet/sing-box/route/rule"
++	"github.com/sagernet/sing/common"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/protocol/socks"
++	"github.com/sagernet/sing/protocol/socks/socks5"
++)
++
++// Private SOCKS5 reply codes (RFC 1928 unassigned range 0x81-0x85) returned on
++// the loopback control socket so the host relay can tell retryable transport
++// failures apart from certificate or authentication failures per request.
++const (
++	ReplyCodeCertError       byte = 0x81
++	ReplyCodeAuthError       byte = 0x82
++	ReplyCodeDialUnreachable byte = 0x83
++	ReplyCodeTLSTransient    byte = 0x84
++	ReplyCodeBindInterface   byte = 0x85
++)
++
++var (
++	_ N.ConnHandshakeSuccess = (*classifiedSocksConn)(nil)
++	_ N.HandshakeFailure     = (*classifiedSocksConn)(nil)
++)
++
++type classifiedSocksConn struct {
++	net.Conn
++	raw       net.Conn
++	responded bool
++}
++
++func wrapClassifiedSocksConn(conn net.Conn) net.Conn {
++	raw := unwrapRawSocksConn(conn)
++	if raw == nil {
++		return conn
++	}
++	return &classifiedSocksConn{Conn: conn, raw: raw}
++}
++
++func unwrapRawSocksConn(conn net.Conn) net.Conn {
++	cur := any(conn)
++	for i := 0; i < 8; i++ {
++		if lazy, ok := cur.(*socks.LazyConn); ok {
++			return lazy.Conn
++		}
++		if next, ok := cur.(common.WithUpstream); ok {
++			cur = next.Upstream()
++			continue
++		}
++		break
++	}
++	return nil
++}
++
++func (c *classifiedSocksConn) ConnHandshakeSuccess(remote net.Conn) error {
++	c.responded = true
++	return N.ReportConnHandshakeSuccess(c.Conn, remote)
++}
++
++func (c *classifiedSocksConn) HandshakeFailure(err error) error {
++	if c.responded {
++		return os.ErrInvalid
++	}
++	c.responded = true
++	return socks5.WriteResponse(c.raw, socks5.Response{
++		ReplyCode: classifySocksError(err),
++	})
++}
++
++func (c *classifiedSocksConn) Upstream() any {
++	return c.Conn
++}
++
++func (c *classifiedSocksConn) ReaderReplaceable() bool {
++	return c.responded
++}
++
++func (c *classifiedSocksConn) WriterReplaceable() bool {
++	return c.responded
++}
++
++// classifySocksError maps an upstream dial/handshake error to a fixed SOCKS5
++// reply code. Certificate and authentication errors take precedence and are
++// never downgraded to retryable network codes; unknown errors return 0x01.
++func classifySocksError(err error) byte {
++	if err == nil {
++		return socks5.ReplyCodeFailure
++	}
++	if R.IsRejected(err) || errors.Is(err, syscall.EPERM) {
++		return socks5.ReplyCodeNotAllowed
++	}
++
++	if isCertificateError(err) {
++		return ReplyCodeCertError
++	}
++	if isAuthError(err) {
++		return ReplyCodeAuthError
++	}
++	if isBindInterfaceError(err) {
++		return ReplyCodeBindInterface
++	}
++	if isDialUnreachableError(err) {
++		return ReplyCodeDialUnreachable
++	}
++	if isTLSTransientError(err) {
++		return ReplyCodeTLSTransient
++	}
++	return socks5.ReplyCodeFailure
++}
++
++func isCertificateError(err error) bool {
++	var (
++		unknownAuth   x509.UnknownAuthorityError
++		certInvalid   x509.CertificateInvalidError
++		hostErr       x509.HostnameError
++		sysRoots      x509.SystemRootsError
++		certVerifyErr *tls.CertificateVerificationError
++	)
++	if errors.As(err, &unknownAuth) ||
++		errors.As(err, &certInvalid) ||
++		errors.As(err, &hostErr) ||
++		errors.As(err, &sysRoots) ||
++		errors.As(err, &certVerifyErr) {
++		return true
++	}
++	msg := strings.ToLower(err.Error())
++	for _, needle := range []string{
++		"certificate sha256 mismatch",
++		"unrecognized remote public key",
++		"missing remote certificate",
++		"failed to parse leaf certificate",
++		"reality verification failed",
++		"bad certificate",
++		"unknown certificate authority",
++		"unknown ca",
++		"certificate expired",
++		"certificate is not trusted",
++		"certificate has expired",
++		"x509:",
++	} {
++		if strings.Contains(msg, needle) {
++			return true
++		}
++	}
++	return false
++}
++
++func isAuthError(err error) bool {
++	msg := strings.ToLower(err.Error())
++	for _, needle := range []string{
++		"authentication failed",
++		"auth failed",
++		"unexpected status: 403",
++		"unexpected status: 407",
++		"invalid password",
++		"wrong password",
++	} {
++		if strings.Contains(msg, needle) {
++			return true
++		}
++	}
++	return false
++}
++
++func isBindInterfaceError(err error) bool {
++	if errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EADDRNOTAVAIL) {
++		return true
++	}
++	msg := strings.ToLower(err.Error())
++	for _, needle := range []string{
++		"no such network interface",
++		"invalid network interface",
++		"bind_interface",
++		"interface not found",
++	} {
++		if strings.Contains(msg, needle) {
++			return true
++		}
++	}
++	return false
++}
++
++func isDialUnreachableError(err error) bool {
++	if errors.Is(err, syscall.ECONNREFUSED) ||
++		errors.Is(err, syscall.ENETUNREACH) ||
++		errors.Is(err, syscall.EHOSTUNREACH) ||
++		errors.Is(err, syscall.ETIMEDOUT) ||
++		errors.Is(err, context.DeadlineExceeded) {
++		return true
++	}
++	var opErr *net.OpError
++	if errors.As(err, &opErr) {
++		if opErr.Op == "dial" || opErr.Timeout() {
++			return true
++		}
++	}
++	return false
++}
++
++func isTLSTransientError(err error) bool {
++	if errors.Is(err, syscall.ECONNRESET) ||
++		errors.Is(err, io.EOF) ||
++		errors.Is(err, io.ErrUnexpectedEOF) {
++		return true
++	}
++	msg := strings.ToLower(err.Error())
++	if strings.Contains(msg, "tls:") && !strings.Contains(msg, "certificate") && !strings.Contains(msg, "unknown ca") {
++		return true
++	}
++	return false
++}
++
++// loopbackUDPListener wraps a PacketListener so loopback SOCKS5 UDP ASSOCIATE
++// sockets only accept datagrams from 127.0.0.1 and lock to the first valid
++// loopback sender port, preventing arbitrary local processes from hijacking
++// an active UDP relay port.
++type loopbackUDPListener struct {
++	inner socks.PacketListener
++}
++
++func (l loopbackUDPListener) ListenPacket(listenConfig net.ListenConfig, ctx context.Context, network string, address string) (net.PacketConn, error) {
++	conn, err := l.inner.ListenPacket(listenConfig, ctx, network, address)
++	if err != nil {
++		return nil, err
++	}
++	if udpAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && udpAddr.IP != nil && udpAddr.IP.IsLoopback() {
++		return &peerLockedPacketConn{PacketConn: conn}, nil
++	}
++	return conn, nil
++}
++
++type peerLockedPacketConn struct {
++	net.PacketConn
++	mu     sync.Mutex
++	locked netip.AddrPort
++	hasPin bool
++}
++
++func (c *peerLockedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	for {
++		n, addr, err := c.PacketConn.ReadFrom(p)
++		if err != nil {
++			return n, addr, err
++		}
++		udpAddr, ok := addr.(*net.UDPAddr)
++		if !ok {
++			continue
++		}
++		ap := udpAddr.AddrPort()
++		if !ap.IsValid() || !ap.Addr().IsLoopback() {
++			continue
++		}
++		c.mu.Lock()
++		if !c.hasPin {
++			c.locked = ap
++			c.hasPin = true
++			c.mu.Unlock()
++			return n, addr, nil
++		}
++		match := c.locked == ap
++		c.mu.Unlock()
++		if match {
++			return n, addr, nil
++		}
++	}
++}
+diff --git a/protocol/socks/classified_test.go b/protocol/socks/classified_test.go
+new file mode 100644
+index 0000000..b8d69d5
+--- /dev/null
++++ b/protocol/socks/classified_test.go
+@@ -0,0 +1,111 @@
++package socks
++
++import (
++	"context"
++	"crypto/x509"
++	"errors"
++	"io"
++	"net"
++	"syscall"
++	"testing"
++	"time"
++
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/protocol/socks"
++	"github.com/sagernet/sing/protocol/socks/socks5"
++)
++
++func TestClassifySocksError(t *testing.T) {
++	cases := []struct {
++		name string
++		err  error
++		want byte
++	}{
++		{"leaf-pin-mismatch", E.New("certificate sha256 mismatch: deadbeef"), ReplyCodeCertError},
++		{"x509-unknown-ca", x509.UnknownAuthorityError{}, ReplyCodeCertError},
++		{"reality-mismatch", E.New("reality verification failed"), ReplyCodeCertError},
++		{"auth-fail", E.New("authentication failed"), ReplyCodeAuthError},
++		{"hy2-403", E.New("unexpected status: 403"), ReplyCodeAuthError},
++		{"bind-if-missing", E.New("no such network interface: utun99"), ReplyCodeBindInterface},
++		{"dial-refused", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, ReplyCodeDialUnreachable},
++		{"dial-timeout", context.DeadlineExceeded, ReplyCodeDialUnreachable},
++		{"tls-eof", io.EOF, ReplyCodeTLSTransient},
++		{"tls-reset", syscall.ECONNRESET, ReplyCodeTLSTransient},
++		{"rejected", syscall.EPERM, socks5.ReplyCodeNotAllowed},
++		{"unknown-conservative", errors.New("unexpected internal state"), socks5.ReplyCodeFailure},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := classifySocksError(tc.err); got != tc.want {
++				t.Fatalf("classifySocksError(%v) = 0x%02x, want 0x%02x", tc.err, got, tc.want)
++			}
++		})
++	}
++}
++
++func TestClassifiedSocksConnWritesCodeOnFailure(t *testing.T) {
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++
++	lazy := socks.NewLazyConn(server, socks5.Version)
++	wrapped := wrapClassifiedSocksConn(lazy)
++
++	go func() {
++		_ = N.CloseOnHandshakeFailure(wrapped, nil, E.New("certificate sha256 mismatch: 0000"))
++	}()
++
++	buf := make([]byte, 10)
++	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
++	n, err := io.ReadFull(client, buf)
++	if err != nil {
++		t.Fatalf("read socks5 reply failed: %v (n=%d)", err, n)
++	}
++	if buf[0] != socks5.Version || buf[1] != ReplyCodeCertError {
++		t.Fatalf("got VER=0x%02x REP=0x%02x, want 0x05/0x%02x", buf[0], buf[1], ReplyCodeCertError)
++	}
++}
++
++func TestPeerLockedPacketConnRejectsOtherLocalSender(t *testing.T) {
++	raw, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer raw.Close()
++	locked := &peerLockedPacketConn{PacketConn: raw}
++
++	owner, err := net.DialUDP("udp4", nil, raw.LocalAddr().(*net.UDPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	intruder, err := net.DialUDP("udp4", nil, raw.LocalAddr().(*net.UDPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer intruder.Close()
++
++	if _, err := owner.Write([]byte("first")); err != nil {
++		t.Fatal(err)
++	}
++	buf := make([]byte, 32)
++	_ = raw.SetReadDeadline(time.Now().Add(time.Second))
++	n, _, err := locked.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != "first" {
++		t.Fatalf("expected first packet from owner, got %q err=%v", buf[:n], err)
++	}
++
++	// Intruder packet must be dropped; subsequent owner packet must arrive.
++	if _, err := intruder.Write([]byte("hijack")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := owner.Write([]byte("second")); err != nil {
++		t.Fatal(err)
++	}
++	_ = raw.SetReadDeadline(time.Now().Add(time.Second))
++	n, _, err = locked.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != "second" {
++		t.Fatalf("expected second packet from owner (intruder dropped), got %q err=%v", buf[:n], err)
++	}
++}
+diff --git a/protocol/socks/inbound.go b/protocol/socks/inbound.go
+index 5ef8c33..564ffa7 100644
+--- a/protocol/socks/inbound.go
++++ b/protocol/socks/inbound.go
+@@ -73,7 +73,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ }
+ 
+ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+-	err := socks.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), h.listener, h.udpTimeout, metadata.Source, onClose)
++	err := socks.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), loopbackUDPListener{inner: h.listener}, h.udpTimeout, metadata.Source, onClose)
+ 	N.CloseOnHandshakeFailure(conn, onClose, err)
+ 	if err != nil {
+ 		if E.IsClosedOrCanceled(err) {
+@@ -85,6 +85,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+ }
+ 
+ func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	conn = wrapClassifiedSocksConn(conn)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	user, loaded := auth.UserFromContext[string](ctx)

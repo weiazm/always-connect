@@ -33,22 +33,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-pub mod hysteria;
 pub(crate) mod link;
+pub mod managed;
 pub(crate) mod owner;
 mod probe;
 mod protocol;
 pub mod redirect;
 mod relay;
 mod tun_packet;
-pub mod trojan;
 pub(crate) mod tunnel;
-pub use hysteria::HysteriaSpec;
-pub use trojan::TrojanSpec;
+pub mod uri;
+pub use managed::{ManagedKind, ManagedSpec, NodeEntrance};
 pub use probe::{probe, site_and_dns, site_from_rules, Level, Probe};
+pub use protocol::{
+    http_connect, open_through, open_through_classified, socks5_connect, udp_associate, udp_unwrap,
+    udp_wrap, RetryClass,
+};
 pub use redirect::RedirectSession;
-pub use protocol::{http_connect, open_through, socks5_connect, udp_associate, udp_unwrap, udp_wrap};
 pub use relay::{Listener, Proto};
+pub use uri::hysteria2::HysteriaSpec;
+pub use uri::trojan::TrojanSpec;
 #[cfg(test)]
 use relay::FixtureDestination;
 
@@ -189,13 +193,12 @@ fn parse_health_key(text: &str) -> Option<u128> {
 /// rules match takes the site.
 #[derive(Default, Debug)]
 pub struct Table {
-    /// None: declared badly, not at all, or managed externally (Hysteria2).
+    /// None: declared badly, not at all, or managed by the shared proxy engine.
     /// Its sites are refused unless a managed local backend is registered.
     servers: Vec<Option<Server>>,
-    /// Managed Hysteria2 proxies, keyed by the App's proxy index (§七十).
-    hysteria: BTreeMap<usize, HysteriaSpec>,
-    /// Trojan proxies, run by this process (spec/trojan-proxy.md).
-    trojan: BTreeMap<usize, TrojanSpec>,
+    /// Managed sing-box proxies (Trojan, Hysteria2, VLESS-Reality, AnyTLS,
+    /// SS2022, TUIC, VMess-WS), keyed by the App's proxy index.
+    managed: BTreeMap<usize, Arc<ManagedSpec>>,
     /// Proxy n's backup when n cannot be reached (spec/trojan-proxy.md §4.2).
     fallbacks: BTreeMap<usize, usize>,
     health_keys: BTreeMap<usize, u128>,
@@ -208,8 +211,7 @@ pub struct Table {
 impl Table {
     pub fn parse<S: AsRef<str>>(list: &[S]) -> Table {
         let mut servers: BTreeMap<usize, Option<Server>> = BTreeMap::new();
-        let mut hysteria: BTreeMap<usize, HysteriaSpec> = BTreeMap::new();
-        let mut trojan: BTreeMap<usize, TrojanSpec> = BTreeMap::new();
+        let mut managed: BTreeMap<usize, Arc<ManagedSpec>> = BTreeMap::new();
         let mut fallbacks: BTreeMap<usize, usize> = BTreeMap::new();
         let mut rules: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         let mut networks = Vec::new();
@@ -220,14 +222,10 @@ impl Table {
             if let Some(rest) = line.strip_prefix("proxy:") {
                 let (index, server) = rest.split_once(' ').unwrap_or((rest, ""));
                 if let Some(n) = proxy_index(index) {
-                    hysteria.remove(&n);
-                    trojan.remove(&n);
-                    if let Some(hy) = HysteriaSpec::parse_rule_line(server) {
+                    managed.remove(&n);
+                    if let Some(spec) = ManagedSpec::parse_rule_line(server) {
                         servers.insert(n, None);
-                        hysteria.insert(n, hy);
-                    } else if let Some(spec) = TrojanSpec::parse_rule_line(server) {
-                        servers.insert(n, None);
-                        trojan.insert(n, spec);
+                        managed.insert(n, Arc::new(spec));
                     } else {
                         servers.insert(n, Server::parse(server));
                     }
@@ -276,17 +274,35 @@ impl Table {
         // and a pair pointing at each other keeps neither (no loops).
         let pairs = fallbacks.clone();
         fallbacks.retain(|n, m| pairs.get(m) != Some(n));
-        let mut table = Table { servers: vec![None; size], hysteria, trojan, fallbacks, health_keys, dns, groups, networks: routed };
+        let mut table = Table { servers: vec![None; size], managed, fallbacks, health_keys, dns, groups, networks: routed };
         for (n, server) in servers { table.servers[n] = server; }
         table
     }
 
-    pub fn hysteria_specs(&self) -> BTreeMap<usize, HysteriaSpec> {
-        self.hysteria.clone()
+    pub fn managed_specs(&self) -> BTreeMap<usize, ManagedSpec> {
+        self.managed.iter().map(|(&idx, spec)| (idx, (**spec).clone())).collect()
     }
 
-    pub fn trojan_specs(&self) -> BTreeMap<usize, TrojanSpec> {
-        self.trojan.clone()
+    /// Managed proxies actually referenced by at least one rule group or by an
+    /// active proxy's one-hop fallback (unreferenced declarations never spawn).
+    pub fn active_managed_specs(&self) -> BTreeMap<usize, ManagedSpec> {
+        let mut active = std::collections::HashSet::new();
+        for (idx, _) in &self.groups {
+            active.insert(*idx);
+            if let Some(backup) = self.fallback(*idx) {
+                active.insert(backup);
+            }
+        }
+        self.managed
+            .iter()
+            .filter(|(idx, _)| active.contains(idx))
+            .map(|(&idx, spec)| (idx, (**spec).clone()))
+            .collect()
+    }
+
+    pub(crate) fn index_for_health_key(&self, hex_lower: &str) -> Option<usize> {
+        let key = u128::from_str_radix(hex_lower, 16).ok()?;
+        self.health_keys.iter().find_map(|(&idx, &v)| (v == key).then_some(idx))
     }
 
     /// Proxy n's backup (§4.2), if it names a proxy that exists.
@@ -296,7 +312,7 @@ impl Table {
 
     /// Whether proxy n is declared (any kind), valid or not.
     fn declared(&self, n: usize) -> bool {
-        self.server(n).is_some() || self.hysteria.contains_key(&n) || self.trojan.contains_key(&n)
+        self.server(n).is_some() || self.managed.contains_key(&n)
     }
 
     pub fn is_empty(&self) -> bool { self.groups.is_empty() }
@@ -374,12 +390,11 @@ impl Table {
         out
     }
 
-    /// The proxies' own servers written as IPv4 addresses (SOCKS5, HTTP,
-    /// Hysteria2): never routed back here, even inside a written network.
+    /// The proxies' own servers written as IPv4 addresses (native and managed):
+    /// never routed back here, even inside a written network.
     pub fn server_addresses(&self) -> Vec<Ipv4Addr> {
         let mut out: Vec<Ipv4Addr> = self.servers.iter().flatten().map(|s| s.host.as_str())
-            .chain(self.hysteria.values().map(|h| h.host.as_str()))
-            .chain(self.trojan.values().map(|t| t.host.as_str()))
+            .chain(self.managed.values().map(|s| s.host()))
             .filter_map(|host| host.parse().ok())
             .collect();
         out.sort_unstable();
@@ -398,9 +413,9 @@ impl Table {
         out
     }
 
-    /// UDP is redirected only when some proxy can carry it (SOCKS5, Hysteria2, Trojan).
+    /// UDP is redirected only when some proxy can carry it (SOCKS5 or managed protocols).
     pub fn carries_udp(&self) -> bool {
-        self.servers.iter().flatten().any(|s| s.kind == Kind::Socks5) || !self.hysteria.is_empty() || !self.trojan.is_empty()
+        self.servers.iter().flatten().any(|s| s.kind == Kind::Socks5) || !self.managed.is_empty()
     }
 }
 
@@ -475,16 +490,59 @@ const LOCAL_PIDS_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 enum ManagedProxy {
-    Ready { server: Server, server_ip: Ipv4Addr, ports: String },
+    /// Configured and ready to start on demand when the first matching flow or
+    /// probe arrives (zero child processes while unused or idle).
+    Standby,
+    Ready {
+        server: Server,
+        tunnel_server: Option<Server>,
+        server_ip: Ipv4Addr,
+        ports: String,
+        lease: Option<Arc<managed::GenerationLease>>,
+    },
     Unavailable(String),
 }
 
 /// Where the relay sends one redirected connection (§69, §71).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RouteVia {
-    Proxy { server: Server, index: usize, health_key: Option<(u128, u64)> },
+    Proxy {
+        server: Server,
+        index: usize,
+        health_key: Option<(u128, u64)>,
+        /// Exact managed node identity (host, port, credentials, TLS/protocol)
+        /// so replacing a node or rotating credentials at the same index never
+        /// matches as the same route during reroute.
+        managed_spec: Option<Arc<ManagedSpec>>,
+    },
+    /// Managed proxy currently parked in zero-child Standby; started on demand
+    /// by worker threads so the TUN packet loop never blocks.
+    ManagedStandby {
+        index: usize,
+        health_key: Option<(u128, u64)>,
+        managed_spec: Option<Arc<ManagedSpec>>,
+    },
     /// Proxy-only mode: a protected site not matched by any proxy (§71 D2).
     Local,
+}
+
+impl RouteVia {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        match (self, other) {
+            (RouteVia::Local, RouteVia::Local) => true,
+            (
+                RouteVia::Proxy { server: s1, index: i1, managed_spec: None, .. },
+                RouteVia::Proxy { server: s2, index: i2, managed_spec: None, .. },
+            ) => i1 == i2 && s1 == s2,
+            (
+                RouteVia::Proxy { index: i1, managed_spec: Some(m1), .. }
+                | RouteVia::ManagedStandby { index: i1, managed_spec: Some(m1), .. },
+                RouteVia::Proxy { index: i2, managed_spec: Some(m2), .. }
+                | RouteVia::ManagedStandby { index: i2, managed_spec: Some(m2), .. },
+            ) => i1 == i2 && m1 == m2,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -599,16 +657,24 @@ impl Routing {
     }
 
     pub fn set_table(&self, mut table: Table) {
-        let active: std::collections::HashSet<usize> = table.hysteria.keys().chain(table.trojan.keys()).copied().collect();
+        let active: std::collections::HashSet<usize> = table.managed.keys().copied().collect();
         self.managed.lock().unwrap().retain(|k, _| active.contains(k));
+        let changed: Vec<usize>;
         {
             let mut current = self.table.write().unwrap();
+            let max_len = current.servers.len().max(table.servers.len());
+            changed = (0..max_len)
+                .filter(|&i| {
+                    current.servers.get(i) != table.servers.get(i)
+                        || current.managed.get(&i) != table.managed.get(&i)
+                        || current.health_keys.get(&i) != table.health_keys.get(&i)
+                })
+                .collect();
             for (index, policy) in &mut table.dns {
                 if let Some(previous) = current.dns.get(index).filter(|previous| previous.config == policy.config) {
                     if current.health_keys.get(index) == table.health_keys.get(index)
                         && current.servers.get(*index) == table.servers.get(*index)
-                        && current.hysteria.get(index) == table.hysteria.get(index)
-                        && current.trojan.get(index) == table.trojan.get(index)
+                        && current.managed.get(index) == table.managed.get(index)
                     {
                         *policy = previous.clone();
                     }
@@ -616,18 +682,54 @@ impl Routing {
             }
             *current = Arc::new(table);
         }
+        if !changed.is_empty() {
+            let mut down = self.down.lock().unwrap();
+            for i in changed {
+                down.remove(&i);
+            }
+        }
         if let Some(gate) = self.egress.read().unwrap().as_ref() {
             gate.invalidate_all();
         }
     }
 
-    /// Registers a running managed Hysteria2 backend for proxy `n`.
+    /// Registers a running managed backend for proxy `n` (tests & simple fixtures).
     pub fn set_managed_ready(&self, n: usize, server: Server, server_ip: Ipv4Addr, ports: String) {
         if !server_ip.is_unspecified() { crate::network_snapshot::managed_proxy_target(server_ip); }
-        self.managed.lock().unwrap().insert(n, ManagedProxy::Ready { server, server_ip, ports });
+        self.managed.lock().unwrap().insert(n, ManagedProxy::Ready {
+            server,
+            tunnel_server: None,
+            server_ip,
+            ports,
+            lease: None,
+        });
         if let Some(gate) = self.egress.read().unwrap().as_ref() {
             gate.invalidate_path(crate::egress_control::EgressPath::Proxy(n));
         }
+    }
+
+    /// Registers a managed entrance from the shared engine (with optional Trojan
+    /// VPN-tunnel entrance and generation lease for in-flight stream draining).
+    pub fn set_managed_ready_entrance(&self, n: usize, entrance: NodeEntrance) {
+        if !entrance.server_ip.is_unspecified() {
+            crate::network_snapshot::managed_proxy_target(entrance.server_ip);
+        }
+        self.managed.lock().unwrap().insert(n, ManagedProxy::Ready {
+            server: entrance.local,
+            tunnel_server: entrance.tunnel,
+            server_ip: entrance.server_ip,
+            ports: entrance.ports,
+            lease: Some(entrance.lease),
+        });
+        if let Some(gate) = self.egress.read().unwrap().as_ref() {
+            gate.invalidate_path(crate::egress_control::EgressPath::Proxy(n));
+        }
+    }
+
+    /// Marks managed proxy `n` as configured and parked in on-demand Standby
+    /// (zero child process until the first matching stream or probe arrives).
+    pub fn set_managed_standby(&self, n: usize) {
+        self.managed.lock().unwrap().insert(n, ManagedProxy::Standby);
     }
 
     /// Marks managed Hysteria2 proxy `n` unavailable with a plain-Chinese reason (fail closed).
@@ -671,7 +773,7 @@ impl Routing {
         use crate::egress_control::EgressPath;
         match path {
             EgressPath::Proxy(n) => {
-                let server = self.resolve_server(*n)?;
+                let (server, _, _guard) = self.acquire_stream_endpoint(*n)?;
                 let target = if let Some(std::net::IpAddr::V4(ip)) = peer_ip {
                     Target::Ip(ip)
                 } else if !host.is_empty() {
@@ -699,19 +801,88 @@ impl Routing {
         }
     }
 
-    fn resolve_server(&self, n: usize) -> Result<Server, String> {
+    /// Acquires the ready SOCKS5/HTTP endpoint for proxy `n`, starting the shared
+    /// managed engine on demand if `n` is parked in `Standby`, and returning an
+    /// `ActiveStreamGuard` that prevents idle retirement while this stream lives.
+    pub fn acquire_stream_endpoint(
+        &self,
+        n: usize,
+    ) -> Result<(Server, Option<Server>, Option<managed::ActiveStreamGuard>), String> {
+        self.acquire_stream_endpoint_checked(n, None)
+    }
+
+    /// Acquires the endpoint for proxy `n`, enforcing that `n` still matches
+    /// `expected_spec` (when supplied) and atomically rejecting retired leases.
+    pub fn acquire_stream_endpoint_checked(
+        &self,
+        n: usize,
+        expected_spec: Option<&ManagedSpec>,
+    ) -> Result<(Server, Option<Server>, Option<managed::ActiveStreamGuard>), String> {
+        if let Some(want) = expected_spec {
+            let table = self.table();
+            if table.managed.get(&n).map(Arc::as_ref) != Some(want) {
+                return Err("代理配置已更改，请重新连接".to_owned());
+            }
+        }
+        let state = self.managed.lock().unwrap().get(&n).cloned();
+        match state {
+            Some(ManagedProxy::Ready { server, tunnel_server, lease: Some(lease), .. })
+                if lease.is_alive() =>
+            {
+                if let Some(guard) = lease.try_acquire_stream() {
+                    return Ok((server, tunnel_server, Some(guard)));
+                }
+                // Lease was just sealed for idle retirement: fall through to
+                // on-demand startup so we never bind to a terminating child.
+                let (ent, guard) =
+                    managed::shared().ensure_ready_for_spec(n, expected_spec, Duration::from_secs(5))?;
+                Ok((ent.local, ent.tunnel, Some(guard)))
+            }
+            Some(ManagedProxy::Ready { server, tunnel_server, lease: None, .. }) => {
+                Ok((server, tunnel_server, None))
+            }
+            Some(ManagedProxy::Standby)
+            | Some(ManagedProxy::Ready { lease: Some(_), .. }) => {
+                let (ent, guard) =
+                    managed::shared().ensure_ready_for_spec(n, expected_spec, Duration::from_secs(5))?;
+                Ok((ent.local, ent.tunnel, Some(guard)))
+            }
+            Some(ManagedProxy::Unavailable(reason)) => Err(reason),
+            None => self
+                .table()
+                .server(n)
+                .cloned()
+                .map(|s| (s, None, None))
+                .ok_or_else(|| "规则指向的代理不存在或地址无效".to_owned()),
+        }
+    }
+
+    fn resolve_via_slot(&self, table: &Table, n: usize) -> Result<RouteVia, String> {
+        let health_key = self.health_tag(table, n);
+        let managed_spec = table.managed.get(&n).cloned();
         if let Some(entry) = self.managed.lock().unwrap().get(&n).cloned() {
             return match entry {
-                ManagedProxy::Ready { server, .. } => Ok(server),
+                ManagedProxy::Ready { lease: Some(lease), .. } if !lease.is_alive() => {
+                    Ok(RouteVia::ManagedStandby { index: n, health_key, managed_spec })
+                }
+                ManagedProxy::Ready { server, .. } => {
+                    Ok(RouteVia::Proxy { server, index: n, health_key, managed_spec })
+                }
+                ManagedProxy::Standby => {
+                    Ok(RouteVia::ManagedStandby { index: n, health_key, managed_spec })
+                }
                 ManagedProxy::Unavailable(reason) => Err(reason),
             };
         }
-        self.table().server(n).cloned()
+        table
+            .server(n)
+            .cloned()
+            .map(|server| RouteVia::Proxy { server, index: n, health_key, managed_spec: None })
             .ok_or_else(|| "规则指向的代理不存在或地址无效".to_owned())
     }
 
     /// Proxy n takes new connections now: not marked down after a failed
-    /// connection (§4.2), and a managed backend (Hysteria2, Trojan) is ready.
+    /// connection (§4.2), and a managed backend is ready or parked in Standby.
     fn usable(&self, n: usize) -> bool {
         if self.down.lock().unwrap().get(&n).is_some_and(|until| Instant::now() < *until) { return false; }
         !matches!(self.managed.lock().unwrap().get(&n), Some(ManagedProxy::Unavailable(_)))
@@ -719,15 +890,15 @@ impl Routing {
 
     /// The proxy that takes proxy n's sites now: n, or its backup while n
     /// cannot be reached (spec/trojan-proxy.md §4.2). Never direct, never
-    /// the VPN: with neither available the connection is refused.
-    fn resolve_route(&self, table: &Table, n: usize) -> Result<(usize, Server), String> {
-        let Some(m) = table.fallback(n) else { return self.resolve_server(n).map(|server| (n, server)) };
+    /// the VPN: with neither available the connection is refused. Non-blocking.
+    fn resolve_route_via(&self, table: &Table, n: usize) -> Result<RouteVia, String> {
+        let Some(m) = table.fallback(n) else { return self.resolve_via_slot(table, n) };
         if !self.usable(n) && self.usable(m) {
-            if let Ok(server) = self.resolve_server(m) { return Ok((m, server)); }
+            if let Ok(via) = self.resolve_via_slot(table, m) { return Ok(via); }
         }
-        match self.resolve_server(n) {
-            Ok(server) => Ok((n, server)),
-            Err(reason) => self.resolve_server(m).map(|server| (m, server)).map_err(|_| reason),
+        match self.resolve_via_slot(table, n) {
+            Ok(via) => Ok(via),
+            Err(reason) => self.resolve_via_slot(table, m).map_err(|_| reason),
         }
     }
 
@@ -735,25 +906,20 @@ impl Routing {
     /// connection through its backup, and the backup first for the next
     /// minute (§4.2). None without a backup.
     pub(crate) fn fail_over(&self, resolved: &ResolvedTarget) -> Option<ResolvedTarget> {
-        let RouteVia::Proxy { index, .. } = &resolved.via else { return None };
+        let index = match &resolved.via {
+            RouteVia::Proxy { index, .. } | RouteVia::ManagedStandby { index, .. } => *index,
+            RouteVia::Local => return None,
+        };
         let table = self.table();
-        let m = table.fallback(*index)?;
-        self.down.lock().unwrap().insert(*index, Instant::now() + FALLBACK_FOR);
-        let server = self.resolve_server(m).ok()?;
-        Some(ResolvedTarget {
-            via: RouteVia::Proxy { server, index: m, health_key: self.health_tag(&table, m) },
-            ..resolved.clone()
-        })
+        let m = table.fallback(index)?;
+        self.down.lock().unwrap().insert(index, Instant::now() + FALLBACK_FOR);
+        let via = self.resolve_via_slot(&table, m).ok()?;
+        Some(ResolvedTarget { via, ..resolved.clone() })
     }
 
     /// The backup now taking proxy n's sites, if any (panel, checkup).
     pub(crate) fn using_fallback(&self, table: &Table, n: usize) -> Option<usize> {
         table.fallback(n).filter(|_| !self.usable(n))
-    }
-
-    /// The detailed reason a managed proxy refused a connection just now.
-    pub(crate) fn managed_failure(&self, n: usize) -> Option<String> {
-        self.table().trojan.contains_key(&n).then(|| trojan::shared().recent_failure(n)).flatten()
     }
 
     /// Assigns a local fake address for a protected name routed locally in
@@ -789,7 +955,7 @@ impl Routing {
             (Target::Name(_), None) => resolved.resolved_ips.iter().copied().map(std::net::IpAddr::V4).collect(),
         };
         match &resolved.via {
-            RouteVia::Proxy { index, .. } => {
+            RouteVia::Proxy { index, .. } | RouteVia::ManagedStandby { index, .. } => {
                 if let Some(gate) = gate {
                     let peer_ip = resolved.pin.map(std::net::IpAddr::V4).or_else(|| match &resolved.target {
                         Target::Name(_) => None,
@@ -824,10 +990,14 @@ impl Routing {
     }
 
     /// The road for counting proxied bytes (§69.17, §七十): for a managed
-    /// Hysteria2 proxy (whose local SOCKS5 sits on 127.0.0.1), attribute traffic
-    /// to the road to the actual Hysteria2 server IP instead of `Leg::Local`.
+    /// proxy (whose local SOCKS5 sits on 127.0.0.1), attribute traffic
+    /// to the road to the actual remote server IP (or VPN when Trojan uses tunnel).
     pub(crate) fn leg_for(&self, n: usize, peer: std::net::IpAddr) -> Leg {
-        if self.table().trojan.contains_key(&n) && trojan::shared().through_tunnel(n) { return Leg::Vpn; }
+        if self.table().managed.get(&n).is_some_and(|s| s.allows_via_cisco())
+            && managed::shared().prefer_tunnel(n)
+        {
+            return Leg::Vpn;
+        }
         if let Some(ManagedProxy::Ready { server_ip, .. }) = self.managed.lock().unwrap().get(&n) {
             if !server_ip.is_unspecified() { return Leg::of(std::net::IpAddr::V4(*server_ip)); }
         }
@@ -910,7 +1080,12 @@ impl Routing {
         use crate::rule_dns::QueryError;
         let table = self.table();
         if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return Err(QueryError::ServerFailure); }
-        let (_, server) = self.resolve_route(&table, index).map_err(|_| QueryError::ServerFailure)?;
+        let via = self.resolve_route_via(&table, index).map_err(|_| QueryError::ServerFailure)?;
+        let target_idx = match via {
+            RouteVia::Proxy { index, .. } | RouteVia::ManagedStandby { index, .. } => index,
+            RouteVia::Local => return Err(QueryError::ServerFailure),
+        };
+        let (server, _, _guard) = self.acquire_stream_endpoint(target_idx).map_err(|_| QueryError::ServerFailure)?;
         Self::query_dns_server(server, endpoint, query, deadline, resolve)
     }
 
@@ -919,7 +1094,7 @@ impl Routing {
         let key = parse_health_key(key)?;
         let table = self.table();
         let index = table.health_keys.iter().find_map(|(index, value)| (*value == key).then_some(*index))?;
-        let server = self.resolve_server(index).ok()?;
+        let (server, _, _guard) = self.acquire_stream_endpoint(index).ok()?;
         Arc::ptr_eq(&table, &self.table()).then_some(server)
     }
 
@@ -1012,7 +1187,7 @@ impl Routing {
             let managed = self.managed.lock().unwrap();
             for (&n, entry) in managed.iter() {
                 if let ManagedProxy::Ready { server_ip, ports, .. } = entry {
-                    if *server_ip == ip && hysteria::port_in_spec(ports, port) {
+                    if *server_ip == ip && uri::port_in_spec(ports, port) {
                         return Some(n);
                     }
                 }
@@ -1043,10 +1218,10 @@ impl Routing {
                 _ => return Err((name, "代理的 DNS 设置刚改过，请重新打开网页".into())),
             };
             if let Some(n) = table.route_target(&name, &addresses, true) {
-                let (n, server) = self.resolve_route(&table, n).map_err(|reason| (name.clone(), reason))?;
+                let via = self.resolve_route_via(&table, n).map_err(|reason| (name.clone(), reason))?;
                 return Ok(ResolvedTarget {
                     target: Target::Name(name),
-                    via: RouteVia::Proxy { server, index: n, health_key: self.health_tag(&table, n) },
+                    via,
                     resolved_ips: addresses,
                     pin,
                 });
@@ -1065,10 +1240,10 @@ impl Routing {
             return Err((name, "代理规则已改，这条连接不再走代理，请重新打开网页".to_owned()));
         }
         let n = table.route_ip(ip).ok_or_else(|| (ip.to_string(), "这个地址已不在代理规则里".to_owned()))?;
-        let (n, server) = self.resolve_route(&table, n).map_err(|reason| (ip.to_string(), reason))?;
+        let via = self.resolve_route_via(&table, n).map_err(|reason| (ip.to_string(), reason))?;
         Ok(ResolvedTarget {
             target: Target::Ip(ip),
-            via: RouteVia::Proxy { server, index: n, health_key: self.health_tag(&table, n) },
+            via,
             resolved_ips: vec![ip],
             pin: None,
         })
@@ -1114,6 +1289,7 @@ impl Routing {
     }
 
     /// A connection through proxy `n` opened (None) or failed (Some(why)).
+    #[cfg(test)]
     pub(crate) fn record(&self, n: usize, failure: Option<&str>) {
         self.record_for(n, self.health_tag(&self.table(), n), failure);
     }
@@ -1168,7 +1344,7 @@ impl Routing {
         let mut rows: Vec<_> = health.iter().map(|(n, h)| serde_json::json!({
             "proxy": n,
             "fallback": self.using_fallback(&table, *n),
-            "tunnel": table.trojan.contains_key(n) && trojan::shared().through_tunnel(*n),
+            "tunnel": table.managed.get(n).is_some_and(|s| s.allows_via_cisco()) && managed::shared().prefer_tunnel(*n),
             "key": h.key.map(|key| format!("{key:032x}")),
             "okAt": h.ok,
             "failedAt": h.failed.as_ref().map(|(at, _)| at),

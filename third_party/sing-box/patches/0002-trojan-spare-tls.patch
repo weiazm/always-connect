@@ -1,0 +1,401 @@
+diff --git a/option/trojan.go b/option/trojan.go
+index 5d230b2..a921ad7 100644
+--- a/option/trojan.go
++++ b/option/trojan.go
+@@ -1,5 +1,7 @@
+ package option
+ 
++import "github.com/sagernet/sing/common/json/badoption"
++
+ type TrojanInboundOptions struct {
+ 	ListenOptions
+ 	Users []TrojanUser `json:"users,omitempty"`
+@@ -21,6 +23,7 @@ type TrojanOutboundOptions struct {
+ 	Password string      `json:"password"`
+ 	Network  NetworkList `json:"network,omitempty"`
+ 	OutboundTLSOptionsContainer
+-	Multiplex *OutboundMultiplexOptions `json:"multiplex,omitempty"`
+-	Transport *V2RayTransportOptions    `json:"transport,omitempty"`
++	Multiplex        *OutboundMultiplexOptions `json:"multiplex,omitempty"`
++	Transport        *V2RayTransportOptions    `json:"transport,omitempty"`
++	SpareIdleTimeout badoption.Duration        `json:"spare_idle_timeout,omitempty"`
+ }
+diff --git a/protocol/trojan/outbound.go b/protocol/trojan/outbound.go
+index 32af95c..20dabea 100644
+--- a/protocol/trojan/outbound.go
++++ b/protocol/trojan/outbound.go
+@@ -42,6 +42,7 @@ type Outbound struct {
+ 	tlsConfig       tls.Config
+ 	tlsDialer       tls.Dialer
+ 	transport       adapter.V2RayClientTransport
++	spare           *trojanSparePool
+ }
+ 
+ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanOutboundOptions) (adapter.Outbound, error) {
+@@ -83,6 +84,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if options.SpareIdleTimeout > 0 && outbound.transport == nil && outbound.tlsDialer != nil && outbound.multiplexDialer == nil {
++		outbound.spare = newTrojanSparePool(ctx, options.SpareIdleTimeout.Build(), func(dialCtx context.Context) (net.Conn, error) {
++			return outbound.tlsDialer.DialTLSContext(dialCtx, outbound.serverAddr)
++		})
++	}
+ 	return outbound, nil
+ }
+ 
+@@ -125,6 +131,9 @@ func (h *Outbound) MultiplexEnabled() bool {
+ }
+ 
+ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
++	if h.spare != nil {
++		h.spare.reset()
++	}
+ 	if h.transport != nil {
+ 		h.transport.Close()
+ 	}
+@@ -144,6 +153,9 @@ func (h *Outbound) SetKeepIdleConnections(keep bool) {
+ }
+ 
+ func (h *Outbound) CloseIdleConnections() {
++	if h.spare != nil {
++		h.spare.reset()
++	}
+ 	transportKeeper, isTransportKeeper := h.transport.(adapter.IdleConnectionKeeper)
+ 	if isTransportKeeper {
+ 		transportKeeper.CloseIdleConnections()
+@@ -157,6 +169,9 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	if stage != adapter.StartStateInitialize {
+ 		return nil
+ 	}
++	if h.spare != nil {
++		scope.Add(h.spare.close)
++	}
+ 	if h.transport != nil {
+ 		scope.Add(h.transport.Close)
+ 	}
+@@ -177,7 +192,15 @@ func (h *trojanDialer) DialContext(ctx context.Context, network string, destinat
+ 	if h.transport != nil {
+ 		conn, err = h.transport.DialContext(ctx)
+ 	} else if h.tlsDialer != nil {
+-		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
++		if h.spare != nil {
++			conn = h.spare.take()
++		}
++		if conn == nil {
++			conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
++		}
++		if err == nil && h.spare != nil {
++			h.spare.scheduleRefill()
++		}
+ 	} else {
+ 		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
+ 	}
+diff --git a/protocol/trojan/spare.go b/protocol/trojan/spare.go
+new file mode 100644
+index 0000000..11ca983
+--- /dev/null
++++ b/protocol/trojan/spare.go
+@@ -0,0 +1,192 @@
++package trojan
++
++import (
++	"context"
++	"net"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/sagernet/sing/common"
++)
++
++// trojanSparePool keeps at most one pre-warmed TLS connection after use so
++// subsequent requests skip TCP+TLS setup without requiring server-side mux.
++type trojanSparePool struct {
++	ctx         context.Context
++	cancel      context.CancelFunc
++	idleTimeout time.Duration
++	dial        func(context.Context) (net.Conn, error)
++
++	mu        sync.Mutex
++	conn      net.Conn
++	born      time.Time
++	gen       uint64
++	refilling bool
++	closed    bool
++	timer     *time.Timer
++}
++
++func newTrojanSparePool(parent context.Context, idleTimeout time.Duration, dial func(context.Context) (net.Conn, error)) *trojanSparePool {
++	ctx, cancel := context.WithCancel(parent)
++	return &trojanSparePool{
++		ctx:         ctx,
++		cancel:      cancel,
++		idleTimeout: idleTimeout,
++		dial:        dial,
++	}
++}
++
++func (p *trojanSparePool) take() net.Conn {
++	p.mu.Lock()
++	conn := p.conn
++	born := p.born
++	p.conn = nil
++	if p.timer != nil {
++		p.timer.Stop()
++		p.timer = nil
++	}
++	p.mu.Unlock()
++	if conn == nil {
++		return nil
++	}
++	if time.Since(born) >= p.idleTimeout || !spareConnAlive(conn) {
++		_ = conn.Close()
++		return nil
++	}
++	return conn
++}
++
++func (p *trojanSparePool) scheduleRefill() {
++	p.mu.Lock()
++	if p.closed || p.refilling || (p.conn != nil && time.Since(p.born) < p.idleTimeout/2) {
++		p.mu.Unlock()
++		return
++	}
++	p.refilling = true
++	gen := p.gen
++	p.mu.Unlock()
++
++	go func() {
++		timeout := p.idleTimeout
++		if timeout > 10*time.Second {
++			timeout = 10 * time.Second
++		}
++		dialCtx, cancel := context.WithTimeout(p.ctx, timeout)
++		conn, err := p.dial(dialCtx)
++		cancel()
++
++		var discard net.Conn
++		p.mu.Lock()
++		p.refilling = false
++		if err != nil || conn == nil {
++			p.mu.Unlock()
++			return
++		}
++		if p.closed || p.gen != gen {
++			discard = conn
++		} else {
++			if p.conn != nil {
++				discard = p.conn
++			}
++			if p.timer != nil {
++				p.timer.Stop()
++			}
++			p.conn = conn
++			p.born = time.Now()
++			myGen := p.gen
++			p.timer = time.AfterFunc(p.idleTimeout, func() {
++				p.expire(myGen, conn)
++			})
++		}
++		p.mu.Unlock()
++		if discard != nil {
++			_ = discard.Close()
++		}
++	}()
++}
++
++func (p *trojanSparePool) expire(gen uint64, target net.Conn) {
++	p.mu.Lock()
++	var toClose net.Conn
++	if p.gen == gen && p.conn == target {
++		toClose = p.conn
++		p.conn = nil
++		p.timer = nil
++	}
++	p.mu.Unlock()
++	if toClose != nil {
++		_ = toClose.Close()
++	}
++}
++
++func (p *trojanSparePool) reset() {
++	p.mu.Lock()
++	p.gen++
++	toClose := p.conn
++	p.conn = nil
++	if p.timer != nil {
++		p.timer.Stop()
++		p.timer = nil
++	}
++	p.mu.Unlock()
++	if toClose != nil {
++		_ = toClose.Close()
++	}
++}
++
++func (p *trojanSparePool) close() error {
++	p.mu.Lock()
++	p.closed = true
++	p.gen++
++	toClose := p.conn
++	p.conn = nil
++	if p.timer != nil {
++		p.timer.Stop()
++		p.timer = nil
++	}
++	p.mu.Unlock()
++	p.cancel()
++	if toClose != nil {
++		_ = toClose.Close()
++	}
++	return nil
++}
++
++// spareConnAlive checks whether the underlying TCP socket has been closed by the peer
++// without consuming any bytes (such as TLS NewSessionTicket).
++func spareConnAlive(conn net.Conn) bool {
++	type netConnUnwrapper interface {
++		NetConn() net.Conn
++	}
++	cur := any(conn)
++	for i := 0; i < 8; i++ {
++		if sc, ok := cur.(syscall.Conn); ok {
++			raw, err := sc.SyscallConn()
++			if err != nil {
++				return false
++			}
++			alive := true
++			controlErr := raw.Control(func(fd uintptr) {
++				var buf [1]byte
++				n, _, recvErr := syscall.Recvfrom(int(fd), buf[:], syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
++				if recvErr == syscall.EAGAIN || recvErr == syscall.EWOULDBLOCK {
++					alive = true
++				} else if recvErr != nil || n == 0 {
++					alive = false
++				}
++			})
++			return controlErr == nil && alive
++		}
++		if u, ok := cur.(netConnUnwrapper); ok {
++			cur = u.NetConn()
++			continue
++		}
++		if next, ok := cur.(common.WithUpstream); ok {
++			cur = next.Upstream()
++			continue
++		}
++		break
++	}
++	return true
++}
+diff --git a/protocol/trojan/spare_test.go b/protocol/trojan/spare_test.go
+new file mode 100644
+index 0000000..68b9bac
+--- /dev/null
++++ b/protocol/trojan/spare_test.go
+@@ -0,0 +1,104 @@
++package trojan
++
++import (
++	"context"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestTrojanSparePoolReuseAndExpiry(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	var accepted atomic.Int32
++	var serverConnsMu sync.Mutex
++	var serverConns []net.Conn
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			accepted.Add(1)
++			serverConnsMu.Lock()
++			serverConns = append(serverConns, c)
++			serverConnsMu.Unlock()
++		}
++	}()
++	defer func() {
++		serverConnsMu.Lock()
++		for _, c := range serverConns {
++			_ = c.Close()
++		}
++		serverConnsMu.Unlock()
++	}()
++
++	var dials atomic.Int32
++	pool := newTrojanSparePool(context.Background(), 200*time.Millisecond, func(ctx context.Context) (net.Conn, error) {
++		dials.Add(1)
++		var d net.Dialer
++		return d.DialContext(ctx, "tcp", ln.Addr().String())
++	})
++	defer pool.close()
++
++	// Cold: nothing cached yet.
++	if c := pool.take(); c != nil {
++		t.Fatal("expected nil on cold take")
++	}
++	pool.scheduleRefill()
++
++	// Wait for background spare to be ready.
++	deadline := time.Now().Add(time.Second)
++	var warm net.Conn
++	for time.Now().Before(deadline) {
++		if warm = pool.take(); warm != nil {
++			break
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if warm == nil {
++		t.Fatal("expected warm spare connection")
++	}
++	_ = warm.Close()
++	if dials.Load() != 1 {
++		t.Fatalf("expected 1 dial, got %d", dials.Load())
++	}
++
++	// Refill and let idle timeout expire it.
++	pool.scheduleRefill()
++	time.Sleep(350 * time.Millisecond)
++	if c := pool.take(); c != nil {
++		_ = c.Close()
++		t.Fatal("expected expired spare to be released")
++	}
++
++	// Refill, close peer side, verify dead spare is discarded.
++	pool.scheduleRefill()
++	time.Sleep(80 * time.Millisecond)
++	serverConnsMu.Lock()
++	for _, c := range serverConns {
++		_ = c.Close()
++	}
++	serverConns = nil
++	serverConnsMu.Unlock()
++	time.Sleep(50 * time.Millisecond)
++	if c := pool.take(); c != nil {
++		_ = c.Close()
++		t.Fatal("expected peer-closed spare to be discarded")
++	}
++
++	// Reset immediately drops any spare.
++	pool.scheduleRefill()
++	time.Sleep(80 * time.Millisecond)
++	pool.reset()
++	if c := pool.take(); c != nil {
++		_ = c.Close()
++		t.Fatal("expected nil after reset")
++	}
++}

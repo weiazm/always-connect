@@ -40,8 +40,13 @@ pub fn export(req: &ExportRequest) -> ExportResult {
     let includes_dns = tunnel.is_some() || proxies.iter().any(|p| p.dns.is_some()) || egress.iter().any(|g| g.dns.is_some());
     let to_fill = links.iter().filter(|l| l.contains('{')).count();
     let contains_secrets = req.full_links
-        && proxies.iter().any(|p| p.password.as_deref().is_some_and(|s| !s.is_empty())
-            || p.obfs_password.as_deref().is_some_and(|s| !s.is_empty()));
+        && proxies.iter().zip(&links).any(|(p, link)| {
+            !link.contains('{')
+                && (p.password.as_deref().is_some_and(|s| !s.is_empty())
+                    || p.obfs_password.as_deref().is_some_and(|s| !s.is_empty())
+                    || p.uuid.as_deref().is_some_and(|s| !s.is_empty())
+                    || p.ws_path.as_deref().is_some_and(|s| s.contains('?')))
+        });
 
     let mut t = String::new();
     t.push_str("# AlwaysConnect 分享配置。导入：设置 → 通用 → 导入…（先列出会加什么，确认后才写入）。\n");
@@ -240,6 +245,137 @@ pub fn proxy_link(p: &LocalProxy, full: bool) -> String {
         let query = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
         return format!("trojan://{auth}{host}:{port}{query}");
     }
+    if p.kind == "vless" {
+        let auth = if full {
+            some(&p.uuid).map(|u| format!("{}@", enc(&u))).unwrap_or_default()
+        } else {
+            "{uuid}@".to_string()
+        };
+        let host = if full { p.host.clone() } else { "{host}".into() };
+        let port = if p.port > 0 { p.port } else { 443 };
+        let mut params = vec!["security=reality".to_string()];
+        if let Some(pbk) = some(&p.public_key) {
+            params.push(format!("pbk={}", if full { enc(&pbk) } else { "{pbk}".into() }));
+        }
+        if let Some(sni) = some(&p.sni) {
+            params.push(format!("sni={}", if full { enc(&sni) } else { "{sni}".into() }));
+        }
+        if let Some(fp) = some(&p.fingerprint) {
+            params.push(format!("fp={}", enc(&fp)));
+        }
+        if let Some(sid) = some(&p.short_id) {
+            params.push(format!("sid={}", if full { enc(&sid) } else { "{sid}".into() }));
+        }
+        if let Some(flow) = some(&p.flow) {
+            params.push(format!("flow={}", enc(&flow)));
+        }
+        return format!("vless://{auth}{host}:{port}?{}", params.join("&"));
+    }
+    if p.kind == "anytls" {
+        let auth = if full {
+            some(&p.password).map(|a| format!("{}@", enc(&a))).unwrap_or_default()
+        } else {
+            "{password}@".to_string()
+        };
+        let host = if full { p.host.clone() } else { "{host}".into() };
+        let port = if p.port > 0 { p.port } else { 443 };
+        let mut params = Vec::new();
+        if let Some(sni) = some(&p.sni) {
+            params.push(format!("sni={}", if full { enc(&sni) } else { "{sni}".into() }));
+        }
+        if let Some(pin) = some(&p.pin_sha256) {
+            params.push(format!("pinSHA256={}", if full { enc(&pin) } else { "{pin}".into() }));
+        }
+        let query = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+        return format!("anytls://{auth}{host}:{port}{query}");
+    }
+    if p.kind == "ss2022" {
+        let method = some(&p.method).unwrap_or_else(|| "2022-blake3-aes-128-gcm".into());
+        let auth = if full {
+            match some(&p.password) {
+                Some(pw) => format!("{}:{}@", enc(&method), enc(&pw)),
+                None => format!("{}@", enc(&method)),
+            }
+        } else {
+            format!("{}:{{password}}@", enc(&method))
+        };
+        let host = if full { p.host.clone() } else { "{host}".into() };
+        let port = if p.port > 0 { p.port } else { 8388 };
+        return format!("ss://{auth}{host}:{port}");
+    }
+    if p.kind == "tuic" {
+        let auth = if full {
+            match (some(&p.uuid), some(&p.password)) {
+                (Some(u), Some(pw)) => format!("{}:{}@", enc(&u), enc(&pw)),
+                (Some(u), None) => format!("{}@", enc(&u)),
+                _ => String::new(),
+            }
+        } else {
+            "{uuid}:{password}@".to_string()
+        };
+        let host = if full { p.host.clone() } else { "{host}".into() };
+        let port = if p.port > 0 { p.port } else { 443 };
+        let mut params = Vec::new();
+        if let Some(sni) = some(&p.sni) {
+            params.push(format!("sni={}", if full { enc(&sni) } else { "{sni}".into() }));
+        }
+        if let Some(cc) = some(&p.congestion_control) {
+            params.push(format!("congestion_control={}", enc(&cc)));
+        }
+        if let Some(alpn) = some(&p.alpn) {
+            params.push(format!("alpn={}", enc(&alpn)));
+        }
+        if let Some(mode) = some(&p.udp_relay_mode) {
+            params.push(format!("udp_relay_mode={}", enc(&mode)));
+        }
+        if let Some(pin) = some(&p.pin_sha256) {
+            params.push(format!("pinSHA256={}", if full { enc(&pin) } else { "{pin}".into() }));
+        }
+        let query = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+        return format!("tuic://{auth}{host}:{port}{query}");
+    }
+    if p.kind == "vmess" {
+        let port = u16::try_from(p.port).ok().filter(|&n| n > 0).unwrap_or(2053);
+        let tls = p.vmess_tls.unwrap_or(false);
+        let scy = some(&p.vmess_security).unwrap_or_else(|| "auto".into());
+        let ws_host = some(&p.ws_host);
+        let raw_ws_path = some(&p.ws_path);
+        let missing_secret_path = p.ws_path_secret && raw_ws_path.is_none();
+        let ws_path = raw_ws_path.unwrap_or_else(|| "/".into());
+        let sni = some(&p.sni);
+        let pin = some(&p.pin_sha256);
+        if full && !missing_secret_path {
+            if let Some(uuid) = some(&p.uuid) {
+                return crate::split_proxy::uri::vmess::encode_full_uri(
+                    &p.name,
+                    &p.host,
+                    port,
+                    &uuid,
+                    &scy,
+                    ws_host.as_deref(),
+                    &ws_path,
+                    tls,
+                    sni.as_deref(),
+                    pin.as_deref(),
+                );
+            }
+        }
+        let mut params = vec!["net=ws".to_string(), format!("scy={}", enc(&scy))];
+        if ws_host.is_some() {
+            params.push("host={ws_host}".into());
+        }
+        if p.ws_path_secret || ws_path.contains('?') {
+            params.push("path={ws_path}".into());
+        } else if ws_path != "/" {
+            params.push(format!("path={}", enc(&ws_path)));
+        }
+        if tls {
+            params.push("tls=1".into());
+            if sni.is_some() { params.push("sni={sni}".into()); }
+            if pin.is_some() { params.push("pinSHA256={pin}".into()); }
+        }
+        return format!("vmess://{{uuid}}@{{host}}:{port}?{}", params.join("&"));
+    }
     let scheme = if p.kind == "http" { "http" } else { "socks5" };
     let login = match some(&p.username) {
         None => String::new(),
@@ -263,7 +399,10 @@ pub fn proxy_link(p: &LocalProxy, full: bool) -> String {
 fn name_reveals(name: &str, p: &LocalProxy) -> bool {
     let lower = name.to_lowercase();
     let hits = |v: &str| v.chars().count() >= 3 && lower.contains(&v.to_lowercase());
-    hits(&p.host) || p.username.as_deref().is_some_and(hits)
+    hits(&p.host)
+        || p.username.as_deref().is_some_and(hits)
+        || p.sni.as_deref().is_some_and(hits)
+        || p.ws_host.as_deref().is_some_and(hits)
 }
 
 /// RFC 3986 unreserved characters stay; everything else is %XX.

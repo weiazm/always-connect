@@ -212,7 +212,8 @@ remove "$R/Library/LaunchDaemons/$FALLBACK_LABEL.plist"
 remove "$R/Library/PrivilegedHelperTools/$LABEL"
 # Includes the signed tunnel gate and its root-private controller socket.
 remove "$R/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
-# Bundled Hysteria2 client and its per-run config directory (§七十).
+# Bundled minimal sing-box proxy engine and legacy Hysteria2 directories (spec/sing-box-proxy.md §6–§7).
+remove "$R/Library/Application Support/AlwaysConnect-proxy-engine"
 remove "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria"
 remove "$R/Library/Application Support/AlwaysConnect-hysteria-client"
 remove "$R/Library/Application Support/AlwaysConnect-hysteria"

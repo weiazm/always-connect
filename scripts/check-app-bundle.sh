@@ -4,13 +4,14 @@
 #   scripts/check-app-bundle.sh <AlwaysConnect.app> <arm64|x86_64>
 #
 # - every Mach-O file in the bundle is that one architecture, nothing else;
-# - lowest macOS: App, background service, gate and Hysteria2 load on
+# - lowest macOS: App, background service, gate and proxy-engine load on
 #   macOS 13 (Cisco mode); openconnect and its libraries on macOS 15
 #   (own connection, README system requirements);
 # - openconnect, its libraries and the gate load nothing from the build
 #   machine (Homebrew prefixes, @rpath);
 # - when this Mac can run that architecture: openconnect still uses
-#   GnuTLS with DTLS, and the bundled Hysteria2 starts.
+#   GnuTLS with DTLS, and the bundled proxy-engine starts;
+# - legacy standalone hysteria binary must not exist in the App bundle.
 # Reads files only; launches no App and changes nothing.
 set -euo pipefail
 APP=${1:?usage: check-app-bundle.sh <App> <arch>}
@@ -52,9 +53,11 @@ while IFS= read -r -d '' f; do
 done < <(find "$APP" -type f -print0)
 [ "$count" -ge 5 ] || bad "only $count Mach-O files found"
 
-for f in "$OC/bin/openconnect" "$OC/bin/alwaysconnect-gate" "$RES/hysteria/bin/hysteria"; do
+for f in "$OC/bin/openconnect" "$OC/bin/alwaysconnect-gate" "$RES/proxy-engine/bin/alwaysconnect-proxy"; do
     [ -x "$f" ] || bad "missing ${f#"$APP"/}"
 done
+[ ! -e "$RES/hysteria" ] || bad "legacy Resources/hysteria must not exist in bundle"
+[ -z "$(find "$APP" -name 'sing-box-test-server' -print -quit)" ] || bad "test-only sing-box-test-server must not be shipped inside AlwaysConnect.app"
 if otool -L "$OC/bin/openconnect" "$OC/bin/alwaysconnect-gate" "$OC"/lib/*.dylib | grep -E '/opt/homebrew|/usr/local|@rpath' >&2; then
     bad "openconnect or the gate loads build-machine libraries"
 fi
@@ -70,9 +73,9 @@ if [ $runnable = 1 ]; then
     echo "$v" | head -2
     echo "$v" | grep -q '^Using GnuTLS' || bad "openconnect does not use GnuTLS"
     echo "$v" | grep -q 'DTLS' || bad "openconnect has no DTLS"
-    arch "-$ARCH" "$RES/hysteria/bin/hysteria" version >/dev/null 2>&1 || bad "bundled hysteria does not start"
+    arch "-$ARCH" "$RES/proxy-engine/bin/alwaysconnect-proxy" version >/dev/null 2>&1 || bad "bundled proxy-engine does not start"
 else
-    echo "note: this Mac cannot run $ARCH; openconnect and hysteria not started"
+    echo "note: this Mac cannot run $ARCH; openconnect and proxy-engine not started"
 fi
 
 [ $fails -eq 0 ] || { echo "$fails problem(s) in $APP" >&2; exit 1; }

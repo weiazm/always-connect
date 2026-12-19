@@ -1,0 +1,344 @@
+diff --git a/cmd/alwaysconnect-proxy/main.go b/cmd/alwaysconnect-proxy/main.go
+new file mode 100644
+index 0000000..0ba302b
+--- /dev/null
++++ b/cmd/alwaysconnect-proxy/main.go
+@@ -0,0 +1,211 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/netip"
++	"os"
++	"os/signal"
++	"runtime"
++	runtimeDebug "runtime/debug"
++	"syscall"
++	"time"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/adapter/certificate"
++	"github.com/sagernet/sing-box/adapter/endpoint"
++	"github.com/sagernet/sing-box/adapter/inbound"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/adapter/service"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/dns/transport/local"
++	"github.com/sagernet/sing-box/experimental/deprecated"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/protocol/anytls"
++	"github.com/sagernet/sing-box/protocol/block"
++	"github.com/sagernet/sing-box/protocol/hysteria2"
++	"github.com/sagernet/sing-box/protocol/shadowsocks"
++	"github.com/sagernet/sing-box/protocol/socks"
++	"github.com/sagernet/sing-box/protocol/trojan"
++	"github.com/sagernet/sing-box/protocol/tuic"
++	"github.com/sagernet/sing-box/protocol/vless"
++	"github.com/sagernet/sing-box/protocol/vmess"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/json"
++	singService "github.com/sagernet/sing/service"
++)
++
++const maxConfigBytes = 1 << 20
++
++func minimalContext(ctx context.Context) context.Context {
++	inbounds := inbound.NewRegistry()
++	socks.RegisterInbound(inbounds)
++
++	outbounds := outbound.NewRegistry()
++	block.RegisterOutbound(outbounds)
++	trojan.RegisterOutbound(outbounds)
++	hysteria2.RegisterOutbound(outbounds)
++	vless.RegisterOutbound(outbounds)
++	anytls.RegisterOutbound(outbounds)
++	shadowsocks.RegisterOutbound(outbounds)
++	tuic.RegisterOutbound(outbounds)
++	vmess.RegisterOutbound(outbounds)
++
++	dnsTransports := dns.NewTransportRegistry()
++	local.RegisterTransport(dnsTransports)
++
++	return box.Context(
++		ctx,
++		inbounds,
++		outbounds,
++		endpoint.NewRegistry(),
++		dnsTransports,
++		service.NewRegistry(),
++		certificate.NewRegistry(),
++	)
++}
++
++func validateManagedOptions(options option.Options) error {
++	if options.Experimental != nil {
++		return E.New("experimental options are not allowed")
++	}
++	if len(options.Endpoints) > 0 || len(options.Services) > 0 || len(options.CertificateProviders) > 0 || options.NTP != nil {
++		return E.New("endpoints, services, certificate providers, and ntp are not allowed")
++	}
++	if options.DNS != nil && (len(options.DNS.Servers) > 0 || len(options.DNS.Rules) > 0) {
++		return E.New("dns servers and rules are not allowed")
++	}
++	if len(options.Inbounds) == 0 {
++		return E.New("at least one inbound is required")
++	}
++	loopback4 := netip.MustParseAddr("127.0.0.1")
++	for _, in := range options.Inbounds {
++		if in.Type != C.TypeSOCKS {
++			return E.New("only socks inbound is allowed, got: ", in.Type)
++		}
++		opts, ok := in.Options.(*option.SocksInboundOptions)
++		if !ok || opts == nil {
++			return E.New("invalid socks inbound options")
++		}
++		if opts.Listen == nil || opts.Listen.Build(netip.Addr{}) != loopback4 {
++			return E.New("socks inbound must listen on 127.0.0.1")
++		}
++		if len(opts.Users) == 0 {
++			return E.New("socks inbound requires authentication users")
++		}
++		for _, u := range opts.Users {
++			if u.Username == "" || u.Password == "" {
++				return E.New("socks inbound user requires non-empty username and password")
++			}
++		}
++	}
++	allowedOut := map[string]bool{
++		C.TypeBlock:       true,
++		C.TypeTrojan:      true,
++		C.TypeHysteria2:   true,
++		C.TypeVLESS:       true,
++		C.TypeAnyTLS:      true,
++		C.TypeShadowsocks: true,
++		C.TypeTUIC:        true,
++		C.TypeVMess:       true,
++	}
++	for _, out := range options.Outbounds {
++		if !allowedOut[out.Type] {
++			return E.New("disallowed outbound type: ", out.Type)
++		}
++	}
++	if options.Route != nil {
++		if len(options.Route.RuleSet) > 0 {
++			return E.New("rule sets are not allowed")
++		}
++		if options.Route.AutoDetectInterface || options.Route.DefaultInterface != "" {
++			return E.New("route interface takeover is not allowed")
++		}
++	}
++	return nil
++}
++
++func configureRuntime() {
++	// Keep scheduling single-P and tighten GC target for this loopback proxy
++	// helper: eliminates cross-core mutex/pool contention in quic-go and TLS
++	// while cutting resident heap and CPU time under mixed load.
++	runtime.GOMAXPROCS(1)
++	runtimeDebug.SetGCPercent(50)
++}
++
++func runStdin() error {
++	configureRuntime()
++	ctx := deprecated.ContextWithCollector(singService.ExtendContext(minimalContext(context.Background())))
++	limited := io.LimitReader(os.Stdin, maxConfigBytes+1)
++	raw, err := io.ReadAll(limited)
++	_ = os.Stdin.Close()
++	if err != nil {
++		return E.Cause(err, "read stdin config")
++	}
++	if len(raw) > maxConfigBytes {
++		return E.New("config exceeds size limit")
++	}
++	options, err := json.UnmarshalExtendedContext[option.Options](ctx, raw)
++	if err != nil {
++		return E.Cause(err, "decode config")
++	}
++	if err := validateManagedOptions(options); err != nil {
++		return E.Cause(err, "validate config")
++	}
++	if options.Log == nil {
++		options.Log = &option.LogOptions{}
++	}
++	options.Log.DisableColor = true
++
++	runCtx, cancel := context.WithCancel(ctx)
++	defer cancel()
++
++	instance, err := box.New(box.Options{
++		Context: runCtx,
++		Options: options,
++	})
++	if err != nil {
++		return E.Cause(err, "create service")
++	}
++
++	sigs := make(chan os.Signal, 2)
++	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
++	defer signal.Stop(sigs)
++
++	if err := instance.Start(); err != nil {
++		return E.Cause(err, "start service")
++	}
++	runtimeDebug.FreeOSMemory()
++
++	<-sigs
++	cancel()
++	done := make(chan struct{})
++	go func() {
++		select {
++		case <-done:
++		case <-time.After(3 * time.Second):
++			os.Exit(0)
++		}
++	}()
++	err = instance.Close()
++	close(done)
++	return err
++}
++
++func main() {
++	if len(os.Args) >= 2 && os.Args[1] == "version" {
++		fmt.Printf("alwaysconnect-proxy (sing-box %s)\n", C.Version)
++		return
++	}
++	if len(os.Args) == 4 && os.Args[1] == "run" && os.Args[2] == "-c" && os.Args[3] == "stdin" {
++		if err := runStdin(); err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			os.Exit(1)
++		}
++		return
++	}
++	fmt.Fprintln(os.Stderr, "usage: alwaysconnect-proxy run -c stdin | version")
++	os.Exit(2)
++}
+diff --git a/cmd/alwaysconnect-proxy/main_test.go b/cmd/alwaysconnect-proxy/main_test.go
+new file mode 100644
+index 0000000..e5df4a5
+--- /dev/null
++++ b/cmd/alwaysconnect-proxy/main_test.go
+@@ -0,0 +1,121 @@
++package main
++
++import (
++	"context"
++	"runtime"
++	runtimeDebug "runtime/debug"
++	"testing"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/experimental/deprecated"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json"
++	singService "github.com/sagernet/sing/service"
++)
++
++func parseMinimal(t *testing.T, raw string) (context.Context, option.Options, error) {
++	t.Helper()
++	ctx := deprecated.ContextWithCollector(singService.ExtendContext(minimalContext(context.Background())))
++	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
++	return ctx, opts, err
++}
++
++func TestValidateManagedOptions(t *testing.T) {
++	valid := `{
++		"inbounds": [{
++			"type": "socks",
++			"tag": "in-0",
++			"listen": "127.0.0.1",
++			"listen_port": 0,
++			"users": [{"username": "u", "password": "p"}]
++		}],
++		"outbounds": [
++			{"type": "block", "tag": "reject"},
++			{"type": "trojan", "tag": "out-0", "server": "127.0.0.1", "server_port": 443, "password": "pw", "tls": {"enabled": true, "server_name": "example.com"}}
++		],
++		"route": {
++			"rules": [{"inbound": ["in-0"], "outbound": "out-0"}],
++			"final": "reject"
++		}
++	}`
++	ctx, opts, err := parseMinimal(t, valid)
++	if err != nil {
++		t.Fatalf("expected valid config to parse, got %v", err)
++	}
++	if err := validateManagedOptions(opts); err != nil {
++		t.Fatalf("expected valid config to pass validation, got %v", err)
++	}
++	instance, err := box.New(box.Options{Context: ctx, Options: opts})
++	if err != nil {
++		t.Fatalf("expected box.New to succeed with minimal registries, got %v", err)
++	}
++	_ = instance.Close()
++
++	// Non-loopback listen must be rejected.
++	nonLoopback := `{
++		"inbounds": [{
++			"type": "socks",
++			"tag": "in-0",
++			"listen": "0.0.0.0",
++			"listen_port": 0,
++			"users": [{"username": "u", "password": "p"}]
++		}],
++		"outbounds": [{"type": "block", "tag": "reject"}]
++	}`
++	_, opts, err = parseMinimal(t, nonLoopback)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := validateManagedOptions(opts); err == nil {
++		t.Fatal("expected non-loopback inbound to be rejected")
++	}
++
++	// Unauthenticated socks inbound must be rejected.
++	noAuth := `{
++		"inbounds": [{
++			"type": "socks",
++			"tag": "in-0",
++			"listen": "127.0.0.1",
++			"listen_port": 0
++		}],
++		"outbounds": [{"type": "block", "tag": "reject"}]
++	}`
++	_, opts, err = parseMinimal(t, noAuth)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := validateManagedOptions(opts); err == nil {
++		t.Fatal("expected unauthenticated inbound to be rejected")
++	}
++
++	// Direct outbound is not even registered, so parsing must fail.
++	directOut := `{
++		"inbounds": [{
++			"type": "socks",
++			"tag": "in-0",
++			"listen": "127.0.0.1",
++			"listen_port": 0,
++			"users": [{"username": "u", "password": "p"}]
++		}],
++		"outbounds": [{"type": "direct", "tag": "d"}]
++	}`
++	if _, _, err := parseMinimal(t, directOut); err == nil {
++		t.Fatal("expected direct outbound to be rejected by minimal registry")
++	}
++}
++
++func TestConfigureRuntime(t *testing.T) {
++	prevProcs := runtime.GOMAXPROCS(0)
++	prevGC := runtimeDebug.SetGCPercent(100)
++	defer func() {
++		runtime.GOMAXPROCS(prevProcs)
++		runtimeDebug.SetGCPercent(prevGC)
++	}()
++	configureRuntime()
++	if got := runtime.GOMAXPROCS(0); got != 1 {
++		t.Fatalf("expected GOMAXPROCS=1, got %d", got)
++	}
++	if got := runtimeDebug.SetGCPercent(prevGC); got != 50 {
++		t.Fatalf("expected GOGC=50, got %d", got)
++	}
++}

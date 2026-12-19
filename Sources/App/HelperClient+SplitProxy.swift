@@ -92,14 +92,14 @@ extension HelperClient {
         updateEgressMonitoring()
     }
 
-    /// Hysteria2 pre-save / settings check (§七十): asks a matching background
-    /// service to start an async probe and polls its ticket until done. Every
-    /// XPC call carries a 3-second timeout and is sent only when
-    /// `installedHelperMatchesBundle` holds.
-    func probeHysteriaProxy(serverLine: String, rules: String, completion: @escaping (ProxyCheck) -> Void) {
+    /// Managed proxy pre-save / settings check (spec/sing-box-proxy.md §3):
+    /// asks a matching background service to start an async probe and polls
+    /// its ticket until done. Every XPC call carries a 3-second timeout and
+    /// is sent only when `installedHelperMatchesBundle` holds.
+    func probeManagedProxy(serverLine: String, rules: String, completion: @escaping (ProxyCheck) -> Void) {
         guard HelperInstaller.installedHelperMatchesBundle else {
             DispatchQueue.main.async {
-                completion(ProxyCheck(level: .fail, text: "需要先安装或更新后台服务才能检测 Hysteria2 代理", at: Date()))
+                completion(ProxyCheck(level: .fail, text: "需要先安装或更新后台服务才能检测这类代理", at: Date()))
             }
             return
         }

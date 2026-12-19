@@ -349,10 +349,10 @@ enum ControlStatus {
                 switch observation?.reason {
                 case "代理没有回应（超时）":
                     row["failure_reason"] = "代理没有回应（超时）"
-                case "密码不对" where routes[index].kind == .hysteria2:
-                    row["failure_reason"] = "密码不对"
-                case "证书对不上" where routes[index].kind.passwordOnly:
-                    row["failure_reason"] = "证书对不上"
+                case let reason? where routes[index].kind.isManaged && (reason.contains("密码") || reason.contains("认证失败")):
+                    row["failure_reason"] = reason
+                case let reason? where routes[index].kind.isManaged && reason.contains("证书对不上"):
+                    row["failure_reason"] = reason
                 default:
                     break
                 }

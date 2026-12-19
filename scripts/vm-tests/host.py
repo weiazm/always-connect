@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import re
 import select
@@ -446,11 +447,19 @@ def verify_staged_app(app):
         "Contents/Library/LaunchDaemons/AlwaysConnectHelper",
         "Contents/Resources/openconnect/bin/openconnect",
         "Contents/Resources/openconnect/bin/alwaysconnect-gate",
-        "Contents/Resources/hysteria/bin/hysteria",
+        "Contents/Resources/proxy-engine/bin/alwaysconnect-proxy",
     ):
         path = app / component
         if not path.is_file() or not os.access(path, os.X_OK):
             raise RuntimeError(f"The candidate is missing {component}")
+    for forbidden in (
+        "Contents/Resources/hysteria",
+        "Contents/Resources/proxy-engine/bin/sing-box-test-server",
+    ):
+        if (app / forbidden).exists():
+            raise RuntimeError(f"The candidate must not ship {forbidden}")
+    if any(p.name == "sing-box-test-server" for p in app.rglob("sing-box-test-server")):
+        raise RuntimeError("The candidate must not ship the test-only sing-box server")
     with tempfile.TemporaryDirectory(prefix="alwaysconnect-cert-") as directory:
         prefix = Path(directory) / "signer"
         command("/usr/bin/codesign", "-d", f"--extract-certificates={prefix}", app, capture_output=True)
@@ -484,6 +493,59 @@ def stage_guest_python(inputs):
             target, capture_output=True, timeout=10)
 
 
+def pinned_sing_box_version():
+    text = (REPO / "third_party/sing-box/VERSION").read_text(encoding="utf-8")
+    match = re.search(r'^UPSTREAM_VERSION=([0-9][0-9A-Za-z._-]*)$', text, re.MULTILINE)
+    if not match:
+        raise RuntimeError("Could not read UPSTREAM_VERSION from third_party/sing-box/VERSION")
+    return match.group(1)
+
+
+def stage_proxy_test_server(inputs, *, output=None, cache_dir=None):
+    """Build or reuse the pinned test-only sing-box server and stage it into guest inputs.
+
+    Never places the test server inside AlwaysConnect.app and leaves no host-path
+    dependency for the guest (guest resolves inputs/sing-box-test-server directly).
+    """
+    version = pinned_sing_box_version()
+    machine = platform.machine()
+    cache = Path(cache_dir) if cache_dir is not None else (REPO / ".local-build/sing-box-cache")
+    cache.mkdir(parents=True, exist_ok=True)
+    cached = cache / f"sing-box-test-server-{version}-darwin-{machine}"
+    if not cached.is_file() or not os.access(cached, os.X_OK):
+        env = os.environ.copy()
+        env["PROXY_ENGINE_CACHE_DIR"] = str(cache)
+        with tempfile.TemporaryDirectory(prefix="alwaysconnect-test-server-") as scratch:
+            built_tmp = Path(scratch) / "sing-box-test-server"
+            env["PROXY_ENGINE_BUILD_TEST_SERVER"] = str(built_tmp)
+            command("/bin/bash", REPO / "scripts/bundle-proxy-engine.sh",
+                    Path(scratch) / "engine-out", "-", cwd=REPO, env=env, stdout=output)
+            if not built_tmp.is_file() or not os.access(built_tmp, os.X_OK):
+                raise RuntimeError("Failed to build the pinned test-only sing-box server")
+            atomic_tmp = cache / f".{cached.name}.{os.getpid()}.tmp"
+            shutil.copy2(built_tmp, atomic_tmp)
+            os.chmod(atomic_tmp, 0o755)
+            os.replace(atomic_tmp, cached)
+    if not cached.is_file() or not os.access(cached, os.X_OK):
+        raise RuntimeError("Failed to build the pinned test-only sing-box server")
+    staged = Path(inputs) / "sing-box-test-server"
+    if staged.exists() or staged.is_symlink():
+        staged.unlink()
+    shutil.copy2(cached, staged)
+    os.chmod(staged, 0o755)
+    command("/usr/bin/codesign", "--force", "--sign", "-",
+            "--identifier", "com.alwaysconnect.test.sing-box-server",
+            staged, capture_output=True)
+    command("/usr/bin/codesign", "--verify", "--strict", staged, capture_output=True)
+    archs = command("/usr/bin/lipo", "-archs", staged, capture_output=True).stdout.split()
+    if machine not in archs:
+        raise RuntimeError(f"Staged sing-box-test-server arch mismatch: expected {machine}, got {archs}")
+    out = command(staged, "version", capture_output=True, timeout=10).stdout
+    if version not in out:
+        raise RuntimeError(f"Staged sing-box-test-server version mismatch: expected {version}, got {out!r}")
+    return staged
+
+
 def stage_inputs(reuse_app=False, *, output=None):
     sha = source_sha()
     paths = (*APP_BUILD_PATHS, "spec/vm-tests", "docs/cli-actions.txt")
@@ -508,6 +570,7 @@ def stage_inputs(reuse_app=False, *, output=None):
     for fixture in ("mock_cstp_gateway.py", "cstp_https.py"):
         shutil.copy2(REPO / "scripts/vm-tests" / fixture, scripts / "vm-tests" / fixture)
     stage_guest_python(inputs)
+    stage_proxy_test_server(inputs, output=output)
     (inputs / "docs").mkdir()
     shutil.copy2(REPO / "docs/cli-actions.txt", inputs / "docs/cli-actions.txt")
     archive = inputs / "AlwaysConnect.zip"
@@ -1273,7 +1336,7 @@ def smoke_with_dns(guest, output):
 @contextmanager
 def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
     guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
-               "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria")
+               "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy")
     # Match HYSTERIA_TEST_ROUTE and the fixture server's synthetic password.
     vault = {"proxy@proxy-0DD514B3-29AD-4E93-8311-C9AC50CAB3E7": "vm-fixture-auth"}
     if include_rejections:
@@ -1331,8 +1394,9 @@ def hysteria_recovery(guest, output):
 
 def hysteria_outage_reason(log, start, end):
     pattern = re.compile(
-        r"(?:hysteria2\[0\]: |split proxy: 经代理打开 vm-hysteria\.example 失败：)"
-        r"(UDP 出不去|服务器没回应)(?: \([^\r\n]*\))?"
+        r"(?:hysteria2\[0\]: |managed proxy\[0\]: |split proxy: 经代理打开 vm-hysteria\.example 失败：)"
+        r"(UDP 出不去|服务器没回应|连不上服务器（连接超时或不可达）|TLS 握手中断（服务器关闭或重置连接）)"
+        r"(?: \([^\r\n]*\))?"
     )
     for line in reversed(log.splitlines()):
         at, _, message = line.partition(" ")
@@ -1624,6 +1688,7 @@ def case_uni_01(guest, output, *, before_uninstall=None):
         "/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist",
         "/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist",
         "/Library/Application Support/AlwaysConnect/network-fallback",
+        "/Library/Application Support/AlwaysConnect-proxy-engine",
         "/Library/Application Support/AlwaysConnect-hysteria-client",
         f"{home}/Library/Application Support/AlwaysConnect/control",
     ):
@@ -1663,9 +1728,9 @@ def _verify_active_uninstall_start(guest):
         and egress["on"] is True and egress["active"] is True,
         "Proxy and exit protection were not active just before uninstall",
     )
-    binary = "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria"
-    pids = guest.root("/usr/bin/pgrep", "-f", f"^{re.escape(binary)} client( |$)").stdout.split()
-    lifecycle_cases._require(len(pids) == 1 and pids[0].isdecimal(), "Expected one running managed Hysteria2 client")
+    binary = "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy"
+    pids = guest.root("/usr/bin/pgrep", "-f", f"^{re.escape(binary)} run -c stdin( |$)").stdout.split()
+    lifecycle_cases._require(len(pids) == 1 and pids[0].isdecimal(), "Expected one running managed proxy engine")
 
 
 def _verify_active_uninstall_cleanup(guest):
@@ -1673,19 +1738,22 @@ def _verify_active_uninstall_cleanup(guest):
     paths = {
         "host_network_record_absent": f"{support}/network-fallback/host-network.json",
         "fallback_directory_absent": f"{support}/network-fallback",
+        "proxy_engine_bundle_absent": "/Library/Application Support/AlwaysConnect-proxy-engine",
         "hysteria_runtime_absent": "/Library/Application Support/AlwaysConnect-hysteria",
         "hysteria_bundle_absent": "/Library/Application Support/AlwaysConnect-hysteria-client",
         "legacy_hysteria_bundle_absent": "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria",
     }
     observed = {name: lifecycle_cases._file_absent(guest, path) for name, path in paths.items()}
-    try:
-        guest.root("/usr/bin/pgrep", "-x", "hysteria")
-    except subprocess.CalledProcessError as error:
-        if error.returncode != 1:
-            raise RuntimeError("Could not enumerate guest Hysteria2 processes") from error
-        observed["hysteria_processes_absent"] = True
-    else:
-        observed["hysteria_processes_absent"] = False
+    for key, proc in (("proxy_engine_processes_absent", "alwaysconnect-proxy"),
+                      ("hysteria_processes_absent", "hysteria")):
+        try:
+            guest.root("/usr/bin/pgrep", "-x", proc)
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 1:
+                raise RuntimeError(f"Could not enumerate guest {proc} processes") from error
+            observed[key] = True
+        else:
+            observed[key] = False
     proxy_anchor = "com.apple/301.AlwaysConnectProxy"
     observed.update(
         protection_anchor_empty=not guest.root("/sbin/pfctl", "-a", PROTECTION_ANCHOR, "-sr").stdout.strip(),

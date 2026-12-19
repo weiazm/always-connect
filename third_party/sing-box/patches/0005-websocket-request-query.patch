@@ -1,0 +1,35 @@
+--- a/transport/v2raywebsocket/client.go
++++ b/transport/v2raywebsocket/client.go
+@@ -48,2 +48,6 @@
+-	requestURL.Path = options.Path
+-	err := sHTTP.URLSetPath(&requestURL, options.Path)
++	// Treat only a literal '?' as the delimiter. Preserve escaped path bytes,
++	// repeated query keys and signatures without decoding or reordering them.
++	path, rawQuery, hasQuery := strings.Cut(options.Path, "?")
++	requestURL.RawQuery = rawQuery
++	requestURL.ForceQuery = hasQuery && rawQuery == ""
++	err := sHTTP.URLSetPath(&requestURL, path)
+--- /dev/null
++++ b/transport/v2raywebsocket/request_target_test.go
+@@ -0,0 +1,21 @@
++package v2raywebsocket
++
++import (
++	"context"
++	"testing"
++
++	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func TestRequestTargetWithQuery(t *testing.T) {
++	for _, target := range []string{"/ws", "/ws?", "/ws%3Fpart", "/ws%2Fpath?x=1&x=%2F%3D&sig=a+b?c"} {
++		client, err := NewClient(context.Background(), nil, M.Socksaddr{}, option.V2RayWebsocketOptions{Path: target}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := client.(*Client).requestURL.RequestURI(); got != target {
++			t.Errorf("request target = %q, want %q", got, target)
++		}
++	}
++}

@@ -49,12 +49,13 @@ fi
 SIGN_IDENTITY=$IDENTITY "$ROOT/scripts/build-local.sh" --release
 APP="$ROOT/.local-build/AlwaysConnect.app"
 GATE="$APP/Contents/Resources/openconnect/bin/alwaysconnect-gate"
-HYSTERIA="$APP/Contents/Resources/hysteria/bin/hysteria"
+PROXY_ENGINE="$APP/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"
 test -x "$APP/Contents/Resources/openconnect/bin/openconnect"
 test -x "$GATE"
-test -x "$HYSTERIA"
+test -x "$PROXY_ENGINE"
+[ ! -e "$APP/Contents/Resources/hysteria" ] || { echo "legacy hysteria directory must not be bundled" >&2; exit 1; }
 codesign --verify --strict "$GATE"
-codesign --verify --strict "$HYSTERIA"
+codesign --verify --strict "$PROXY_ENGINE"
 if [ "$IDENTITY" != - ]; then
     codesign -d -r- "$APP" 2>&1 | grep -q 'certificate leaf' \
         || { echo "built App is not signed with a fixed certificate" >&2; exit 1; }
@@ -71,7 +72,7 @@ if [ "$IDENTITY" != - ]; then
         exit 1
     }
     codesign --verify --strict -R="certificate leaf = H\"$LEAF\"" "$GATE"
-    codesign --verify --strict -R="certificate leaf = H\"$LEAF\"" "$HYSTERIA"
+    codesign --verify --strict -R="certificate leaf = H\"$LEAF\"" "$PROXY_ENGINE"
 fi
 # Scan raw bytes because macOS strings can miss Mach-O debug-map paths.
 # Report only the bundled filename so a blocked release cannot log the path.
@@ -110,8 +111,8 @@ if [ "${ALWAYSCONNECT_SOURCES_ELSEWHERE:-}" = 1 ]; then
     exit 0
 fi
 # ALWAYSCONNECT_EXTRA_SOURCES: the other architecture's openconnect/SOURCES,
-# so the one archive covers both.
-LISTS=("$APP/Contents/Resources/openconnect/SOURCES")
+# so the one archive covers both. Also include proxy-engine/SOURCES (GPL-3.0).
+LISTS=("$APP/Contents/Resources/openconnect/SOURCES" "$APP/Contents/Resources/proxy-engine/SOURCES")
 if [ -n "${ALWAYSCONNECT_EXTRA_SOURCES:-}" ]; then
     LISTS+=("$ALWAYSCONNECT_EXTRA_SOURCES")
 fi

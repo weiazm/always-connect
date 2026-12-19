@@ -139,9 +139,10 @@ impl Shared {
             .map(|gateway| (c.config.physical_if.as_str(), gateway));
         let mut direct = c.direct_networks();
         direct.extend(self.routes.addresses());
+        let allow_vpn_tunnel = c.tunnel_if.is_some() && !c.recovery_suspended();
         let redirected = crate::split_proxy::redirect::sync_with_egress(
             &mut c.proxy, table, forwarder, &self.proxy_routes, c.config.no_routes, gate, false, path,
-            change, &direct);
+            change, &direct, allow_vpn_tunnel);
         if !redirected {
             c.last_error = Some(PROXY_START_ERROR.into());
             self.report(c, PROXY_START_ERROR);
@@ -923,7 +924,7 @@ impl Shared {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
                 if let Some(proxy) = &c.proxy {
-                    crate::split_proxy::hysteria::shared().physical_network_lost(&proxy.routing); crate::split_proxy::trojan::shared().network_changed();
+                    crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
                 }
                 c.tunnel_if = None;
                 c.local_dns.clear();
@@ -988,7 +989,9 @@ impl Shared {
         // direct networks, §40.1) go via the new router.
         c.proxy_routes_ready = false;
         c.routes_need_repoint = true;
-        if let Some(proxy) = &c.proxy { crate::split_proxy::hysteria::shared().physical_network_lost(&proxy.routing); crate::split_proxy::trojan::shared().network_changed(); }
+        if let Some(proxy) = &c.proxy {
+            crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
+        }
         c.tunnel_if = None;
         if c.forwarder.is_some() || c.config.relay.is_some() {
             c.local_dns = if c.config.no_routes { Vec::new() } else { (self.hooks.local_dns)(interface) };

@@ -22,6 +22,7 @@ REPORT = re.compile(r"((?:acceptance|diagnostic)-[0-9a-f]{10})"
 STAGED_FILES = {
     "AlwaysConnect.zip", "AlwaysConnect.sha256", "app-version", "app-signer", "install.sh", "source-sha", "system-check",
     "uninstall-script", "uninstall-dry-run", "fixture-tls.cnf", "fixture-key.pem", "fixture-cert.pem",
+    "sing-box-test-server",
 }
 OPTIONAL_HOST_CASES = {"HOST-06", "HOST-07"}
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

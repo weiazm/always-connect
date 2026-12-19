@@ -33,11 +33,12 @@ for ARCH in "${ARCHS[@]}"; do
         "$APP/Contents/Library/LaunchDaemons/AlwaysConnectHelper" \
         "$APP/Contents/Resources/openconnect/bin/openconnect" \
         "$APP/Contents/Resources/openconnect/bin/alwaysconnect-gate" \
-        "$APP/Contents/Resources/hysteria/bin/hysteria"; do
+        "$APP/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"; do
         [ -x "$FILE" ]
     done
+    [ ! -e "$APP/Contents/Resources/hysteria" ] || { echo "legacy hysteria directory must not exist in $ARCH bundle" >&2; exit 1; }
     for FILE in "$APP/Contents/Resources/openconnect/bin/alwaysconnect-gate" \
-        "$APP/Contents/Resources/hysteria/bin/hysteria"; do
+        "$APP/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy"; do
         codesign --verify --strict -R="certificate leaf = H\"$PIN\"" "$FILE"
     done
     "$ROOT/scripts/check-app-bundle.sh" "$APP" "$ARCH"
@@ -57,12 +58,18 @@ TAR="$ROOT/.local-build/AlwaysConnect-$VERSION-third-party-sources.tar.gz"
 test -s "$TAR"
 tar -xzOf "$TAR" "third-party-sources-$VERSION/SOURCES" > "$WORK/archive-SOURCES"
 for ARCH in "${ARCHS[@]}"; do
-    LIST="$WORK/$ARCH/AlwaysConnect.app/Contents/Resources/openconnect/SOURCES"
-    if missing=$(grep -vxF -f "$WORK/archive-SOURCES" "$LIST"); then
-        echo "$missing" >&2
-        echo "the third-party source archive does not cover the $ARCH package (lines above)" >&2
-        exit 1
-    fi
-    echo "$ARCH: every bundled source is in the third-party archive"
+    for KIND in openconnect proxy-engine; do
+        LIST="$WORK/$ARCH/AlwaysConnect.app/Contents/Resources/$KIND/SOURCES"
+        BODY=$(tail -n +2 "$LIST" | awk 'NF')
+        [ -n "$BODY" ] || { echo "$ARCH $KIND SOURCES has no entries" >&2; exit 1; }
+        if missing=$(printf '%s\n' "$BODY" | grep -vxF -f "$WORK/archive-SOURCES"); then
+            echo "$missing" >&2
+            echo "the third-party source archive does not cover $ARCH $KIND (lines above)" >&2
+            exit 1
+        fi
+    done
+    echo "$ARCH: every bundled source (openconnect + proxy-engine) is in the third-party archive"
 done
+tar -tzf "$TAR" | grep -q "third-party-sources-$VERSION/proxy-engine/sing-box-.*-gomod-proxy\.tar\.gz$" \
+    || { echo "missing pinned Go module proxy cache in third-party source archive" >&2; exit 1; }
 echo "Packaged ${ARCHS[*]}: verified"

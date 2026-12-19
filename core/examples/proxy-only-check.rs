@@ -147,15 +147,15 @@ mod macos {
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("route still present".into()); }
         println!("stopped: DNS entry and proxy routes removed");
 
-        // Optional Hysteria2 end-to-end root check (§七十): when AC_HY2_BIN is set,
-        // start a local Hysteria2 server, run ProxyOnly with a managed Hysteria2 proxy,
-        // and connect as an app does: the system resolver gives our address,
-        // the proxy tunnel delivers the connection to the relay, the relay hands the name to the
-        // managed client (as nobody), the client to the server, and the server's
-        // ACL points the test name at the local echo site. Then stop, no leftovers.
-        if let Ok(hy_bin) = std::env::var("AC_HY2_BIN") {
-            if !hy_bin.is_empty() {
-                run_hysteria_check(&hy_bin, site)?;
+        // Optional managed proxy engine end-to-end root check (§七十): when AC_PROXY_ENGINE_BIN
+        // and AC_PROXY_TEST_SERVER are set, start a local Hysteria2 server, run ProxyOnly with a
+        // managed Hysteria2 proxy, and connect as an app does. Then stop, no leftovers.
+        if let (Ok(engine_bin), Ok(server_bin)) = (
+            std::env::var("AC_PROXY_ENGINE_BIN"),
+            std::env::var("AC_PROXY_TEST_SERVER"),
+        ) {
+            if !engine_bin.is_empty() && !server_bin.is_empty() {
+                run_hysteria_check(&engine_bin, &server_bin, site)?;
             }
         }
         run_egress_proxy_check(site)?;
@@ -335,7 +335,7 @@ mod macos {
         res
     }
 
-    fn run_hysteria_check(hy_bin: &str, site: SocketAddr) -> Result<(), String> {
+    fn run_hysteria_check(engine_bin: &str, server_bin: &str, site: SocketAddr) -> Result<(), String> {
         stage("hysteria2 proxy-only start");
         let work = std::env::temp_dir().join(format!("ac-proxy-only-hy2-{}", std::process::id()));
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -365,34 +365,64 @@ mod macos {
         let auth = "root-check-auth";
         let cfg = work.join("server.json");
         let log = work.join("server.log");
-        // The server sends the test name to the local echo site (ACL hijack,
-        // same port), lets the direct check reach loopback and refuses
-        // everything else: nothing leaves the runner.
+        // The test server sends the test name to loopback via static hosts and
+        // refuses everything else: nothing leaves the runner.
         std::fs::write(&cfg, serde_json::json!({
-            "listen": format!("127.0.0.1:{port}"),
-            "tls": { "cert": crt.to_str().unwrap(), "key": key.to_str().unwrap() },
-            "auth": { "type": "password", "password": auth },
-            "acl": { "inline": [format!("direct(suffix:{SITE}, *, 127.0.0.1)"), "direct(127.0.0.1)".to_string(), "reject(all)".to_string()] },
+            "log": { "level": "info" },
+            "dns": {
+                "servers": [{
+                    "type": "hosts",
+                    "tag": "hosts",
+                    "predefined": {
+                        format!("www.{SITE}"): "127.0.0.1",
+                        SITE: "127.0.0.1",
+                    }
+                }],
+                "final": "hosts"
+            },
+            "inbounds": [{
+                "type": "hysteria2",
+                "tag": "hy2-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "users": [{ "password": auth }],
+                "tls": {
+                    "enabled": true,
+                    "certificate_path": crt.to_str().unwrap(),
+                    "key_path": key.to_str().unwrap(),
+                }
+            }],
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "block", "tag": "block" }
+            ],
+            "route": {
+                "rules": [
+                    { "domain_suffix": [SITE], "outbound": "direct" },
+                    { "ip_cidr": ["127.0.0.1/32"], "outbound": "direct" }
+                ],
+                "final": "block"
+            }
         }).to_string()).map_err(|e| e.to_string())?;
         let log_file = std::fs::File::create(&log).map_err(|e| e.to_string())?;
-        let srv = std::process::Command::new(hy_bin)
-            .args(["server", "-c", cfg.to_str().unwrap(), "--disable-update-check", "--log-format", "json"])
+        let srv = std::process::Command::new(server_bin)
+            .args(["run", "-c", cfg.to_str().unwrap()])
             .stdout(std::process::Stdio::null()).stderr(log_file)
-            .spawn().map_err(|e| format!("spawn hysteria server: {e}"))?;
+            .spawn().map_err(|e| format!("spawn sing-box server: {e}"))?;
         struct KillOnDrop(std::process::Child);
         impl Drop for KillOnDrop { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
         let _srv_guard = KillOnDrop(srv);
         let ready = (0..40).any(|_| {
-            if std::fs::read_to_string(&log).unwrap_or_default().contains("server up and running") { return true; }
+            if std::fs::read_to_string(&log).unwrap_or_default().contains("sing-box started") { return true; }
             std::thread::sleep(Duration::from_millis(100));
             false
         });
         if !ready {
             let detail = std::fs::read_to_string(&log).unwrap_or_default();
-            return Err(format!("hysteria server did not start: {}", detail.trim()));
+            return Err(format!("sing-box test server did not start: {}", detail.trim()));
         }
 
-        split_proxy::hysteria::configure_binary(std::path::PathBuf::from(hy_bin), None, true);
+        split_proxy::managed::configure_binary(std::path::PathBuf::from(engine_bin), None, true);
         let net = network()?;
         let lines = vec![
             format!("proxy:0 hysteria2 127.0.0.1 {port} auth={auth} sni=localhost pin={pin}"),
@@ -401,7 +431,7 @@ mod macos {
         ];
         // Bind a temporary loopback echo on 443 when free so Hysteria2 egress
         // probes (which dial target:443 through the managed client) complete a
-        // full round-trip through the official server too (§71).
+        // full round-trip through the test server too (§71).
         let probe_443 = TcpListener::bind("127.0.0.1:443").ok().map(|l| {
             std::thread::spawn(move || for mut s in l.incoming().flatten() {
                 std::thread::spawn(move || { let mut w = s.try_clone().unwrap(); let _ = io::copy(&mut s, &mut w); });
@@ -424,19 +454,15 @@ mod macos {
         let mut session = ProxyOnly::start_with_egress(
             lines.clone(), net, &work, "check-hy2".into(), 53, false, None, Some(hy_hook),
         ).map_err(str::to_owned)?;
-        let spec = split_proxy::HysteriaSpec {
+        let spec = split_proxy::managed::ManagedSpec::Hysteria2(split_proxy::HysteriaSpec {
             host: "127.0.0.1".into(), ports: port.to_string(), auth: auth.into(),
             sni: Some("localhost".into()), pin_sha256: Some(pin), obfs: None, obfs_password: None,
             ech: None, up_mbps: None, down_mbps: None, hop_secs: None,
-        };
-        let wait_ready = std::time::Instant::now() + Duration::from_secs(10);
-        while split_proxy::hysteria::shared().running_socks_for(&spec).is_none() {
-            if std::time::Instant::now() >= wait_ready {
-                session.stop();
-                return Err("managed hysteria client did not become ready".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        });
+        let (_ent, _hy_guard) = split_proxy::managed::shared()
+            .ensure_ready_for(0, Duration::from_secs(10))
+            .map_err(|e| format!("managed proxy engine did not become ready: {e}"))?;
+        drop(_hy_guard);
         stage("hysteria2 proxy-only traffic");
         flush();
         let proxied = resolve(&format!("www.{SITE}"));
@@ -444,17 +470,14 @@ mod macos {
             if !(proxied.len() == 1 && split_proxy::is_fake(proxied[0])) {
                 return Err(format!("hysteria2: system resolver did not give fake ip: {proxied:?}"));
             }
-            // Also verify direct-to-echo through the managed Hysteria2 client's local SOCKS5
-            let local_socks = split_proxy::hysteria::shared().running_socks_for(&spec).ok_or("managed socks missing")?;
+            let local_socks = split_proxy::managed::shared().running_socks_for(&spec).ok_or("managed socks missing")?;
             let (mut s, _) = split_proxy::open_through(&local_socks, &split_proxy::Target::Ip(Ipv4Addr::LOCALHOST), site.port())?;
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             s.write_all(b"hy2-root-ok").map_err(|e| e.to_string())?;
             let mut got = [0u8; 11];
             s.read_exact(&mut got).map_err(|e| format!("read back: {e}"))?;
             if &got != b"hy2-root-ok" { return Err("wrong bytes back through hysteria2".into()); }
-            println!("hysteria2: the managed client's local SOCKS5 reaches the echo site");
-            // As an app: our address from the system resolver, proxy tunnel, relay,
-            // the managed client, the server, the echo site.
+            println!("hysteria2: the managed proxy engine's local SOCKS5 reaches the echo site");
             let mut app = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                 .map_err(|e| format!("hysteria2: app connect: {e}"))?;
             app.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
@@ -462,9 +485,8 @@ mod macos {
             let mut back = [0u8; 11];
             app.read_exact(&mut back).map_err(|e| format!("hysteria2: app read back: {e}"))?;
             if &back != b"hy2-app-ok!" { return Err("hysteria2: wrong bytes back on the app path".into()); }
-            println!("hysteria2: an app's connection by name went system resolver -> proxy tunnel -> relay -> managed client -> server");
+            println!("hysteria2: an app's connection by name went system resolver -> proxy tunnel -> relay -> managed engine -> server");
 
-            // Now enable exit protection on the live Hysteria2 fastOpen path (§71).
             use alwaysconnect_core::egress_control::{EgressConfig, Group, Unverified};
             let egress_cfg = EgressConfig {
                 enabled: true,
@@ -478,7 +500,6 @@ mod macos {
             };
             session.update_egress(Some(egress_cfg));
             if probe_443 {
-                // Allowed country ZZ through official Hysteria2 server -> app traffic passes.
                 let mut ok_app = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                     .map_err(|e| format!("hysteria2 egress allow connect: {e}"))?;
                 ok_app.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
@@ -487,7 +508,6 @@ mod macos {
                 ok_app.read_exact(&mut ok_back).map_err(|e| format!("hysteria2 egress allow read: {e}"))?;
                 if &ok_back != b"hy2-egress!" { return Err("hysteria2 egress allow wrong bytes".into()); }
             }
-            // Wrong country YY (or unverified if 443 busy) -> fastOpen Hysteria2 stream is NOT opened, 0 bytes forwarded.
             *hy_country.lock().unwrap() = "YY".into();
             session.update_rules(lines);
             let mut blocked = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
@@ -502,7 +522,7 @@ mod macos {
             if !st.contains("\"state\":\"blocked\"") || !st.contains("\"path\":\"proxy:0\"") {
                 return Err(format!("hysteria2 unexpected egress status: {st}"));
             }
-            println!("hysteria2 + egress: fastOpen path gated cleanly (probe_443={probe_443}, wrong country blocked on proxy:0)");
+            println!("hysteria2 + egress: path gated cleanly (probe_443={probe_443}, wrong country blocked on proxy:0)");
             Ok(())
         })();
         stage("hysteria2 proxy-only stop");
@@ -511,8 +531,8 @@ mod macos {
         let routes = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
         let _ = std::fs::remove_dir_all(&work);
         traffic_res?;
-        if split_proxy::hysteria::shared().running_socks_for(&spec).is_some() {
-            return Err("managed hysteria client still registered after stop".into());
+        if split_proxy::managed::shared().running_socks_for(&spec).is_some() {
+            return Err("managed proxy engine still registered after stop".into());
         }
         if entry_present() { return Err("hysteria2: DNS entry still there after stop".into()); }
         if routes.lines().any(|l| l.starts_with("198.19.128/17")) { return Err("hysteria2: route still present".into()); }

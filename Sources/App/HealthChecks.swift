@@ -49,10 +49,16 @@ struct ProxyCheck: Equatable, Codable {
         return ProxyCheck(level: Level(rawValue: out.level) ?? .fail, text: out.text, millis: out.millis, at: Date())
     }
 
-    /// Blocks up to ~20 s: never on the main thread. For SOCKS5/HTTP/Trojan
-    /// (Trojan's client is in the Rust core, spec/trojan-proxy.md §4.1).
-    static func run(_ route: ProxyRoute, password: String?, obfsPassword: String? = nil) -> ProxyCheck {
-        let line = route.serverLine(password: password, obfsPassword: obfsPassword)
+    /// Blocks up to ~20 s: never on the main thread. For native Rust SOCKS5/HTTP.
+    static func run(_ route: ProxyRoute, password: String?, obfsPassword: String? = nil,
+                    uuid: String? = nil, wsPath: String? = nil) -> ProxyCheck {
+        if route.unsupportedKind != nil {
+            return ProxyCheck(level: .fail, text: "不支持的代理类型，请更新 App", at: Date())
+        }
+        if route.kind == .vmess, route.wsPathStamp != nil, (wsPath ?? "").isEmpty {
+            return ProxyCheck(level: .fail, text: "读不到已保存的 WebSocket 路径凭据，请重新粘贴完整链接", at: Date())
+        }
+        let line = route.serverLine(password: password, obfsPassword: obfsPassword, uuid: uuid, wsPath: wsPath)
         let rules = route.probeRules
         guard let raw = ac_proxy_probe(line, rules) else {
             return ProxyCheck(level: .fail, text: "代理地址无效", at: Date())
@@ -61,18 +67,31 @@ struct ProxyCheck: Equatable, Codable {
         return decode(json: String(cString: raw))
     }
 
-    /// Async check for any proxy kind: SOCKS5/HTTP/Trojan run in-process (Rust);
-    /// Hysteria2 delegates to the background service over XPC (§七十).
+    /// Async check for any proxy kind: SOCKS5 and HTTP run in-process (Rust);
+    /// all seven managed protocols delegate to the background service over XPC.
     static func runAsync(_ route: ProxyRoute, password: String?, obfsPassword: String? = nil,
+                         uuid: String? = nil, wsPath: String? = nil,
                          completion: @escaping (ProxyCheck) -> Void) {
-        if route.kind == .hysteria2 {
-            let line = route.serverLine(password: password, obfsPassword: obfsPassword)
+        if route.unsupportedKind != nil {
+            DispatchQueue.main.async {
+                completion(ProxyCheck(level: .fail, text: "不支持的代理类型，请更新 App", at: Date()))
+            }
+            return
+        }
+        if route.kind == .vmess, route.wsPathStamp != nil, (wsPath ?? "").isEmpty {
+            DispatchQueue.main.async {
+                completion(ProxyCheck(level: .fail, text: "读不到已保存的 WebSocket 路径凭据，请重新粘贴完整链接", at: Date()))
+            }
+            return
+        }
+        if route.kind.isManaged {
+            let line = route.serverLine(password: password, obfsPassword: obfsPassword, uuid: uuid, wsPath: wsPath)
             let rules = route.probeRules
-            HelperClient.shared.probeHysteriaProxy(serverLine: line, rules: rules, completion: completion)
+            HelperClient.shared.probeManagedProxy(serverLine: line, rules: rules, completion: completion)
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = run(route, password: password, obfsPassword: obfsPassword)
+            let result = run(route, password: password, obfsPassword: obfsPassword, uuid: uuid, wsPath: wsPath)
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -165,7 +184,7 @@ final class ProxyHealth: ObservableObject {
         for route in routes where route.enabled && keys[route.id] == route.healthKey {
             let key = route.healthKey.uuidString
             let last = checks[route.id]?.level
-            let gap: Double = route.kind == .hysteria2 && last == .ok ? 30 : 2
+            let gap: Double = route.kind.isManaged && last == .ok ? 30 : 2
             let ticket = healthBegin(key, healthNow(), gap, force)
             guard ticket != 0 else { continue }
             checking.insert(route.id)
@@ -176,10 +195,11 @@ final class ProxyHealth: ObservableObject {
                 if decision & 1 != 0 { self.checks[route.id] = result }
                 if decision & 2 != 0 { self.check([route], force: true) }
             }
-            if route.kind == .hysteria2 {
-                // The service already has the saved credentials. Asking by
-                // revision also distinguishes two routes to the same server.
-                HelperClient.shared.probeHysteriaProxy(serverLine: "saved-hysteria2 " + key,
+            if route.unsupportedKind != nil {
+                finish(ProxyCheck(level: .fail, text: "不支持的代理类型，请更新 App", at: Date()))
+            } else if route.kind.isManaged {
+                // The service already holds the running entrance and secrets.
+                HelperClient.shared.probeManagedProxy(serverLine: "saved-managed " + key,
                     rules: route.probeRules, completion: finish)
             } else {
                 ProxyCheck.runAsync(route, password: ProxyPasswords.password(for: route), completion: finish)

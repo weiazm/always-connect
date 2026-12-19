@@ -590,6 +590,8 @@ extension ActionDispatcher {
             route.username = current?.username
             route.passwordStamp = current?.passwordStamp
             route.obfsPasswordStamp = current?.obfsPasswordStamp
+            route.uuidStamp = current?.uuidStamp
+            route.wsPathStamp = current?.wsPathStamp
             return route
         }
         let beforeMode = beforeSettings.usesOwnConnection
@@ -676,6 +678,8 @@ private struct ActionSnapshot: Codable {
             route.username = nil
             route.passwordStamp = nil
             route.obfsPasswordStamp = nil
+            route.uuidStamp = nil
+            route.wsPathStamp = nil
             return route
         }
     }

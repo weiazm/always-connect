@@ -1,0 +1,9 @@
+# Pinned upstream source for the managed split-proxy engine (spec/sing-box-proxy.md §6).
+# Build scripts verify the exact SHA-256 of the source tarball before patching and building.
+UPSTREAM_PROJECT=sing-box
+UPSTREAM_VERSION=1.14.10
+UPSTREAM_TAG=v1.14.10
+UPSTREAM_URL=https://github.com/SagerNet/sing-box/archive/refs/tags/v1.14.10.tar.gz
+UPSTREAM_SHA256=c7c296e8fd4dea034a05faf1e6b745bf7fb3575558fdf8c76924e9113a8b7056
+GO_VERSION=1.27.4
+GO_BUILD_TAGS=with_quic,with_utls,http2legacy

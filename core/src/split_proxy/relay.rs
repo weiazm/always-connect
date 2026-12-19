@@ -1,7 +1,7 @@
 //! Proxy receiver for the TUN packet path.
 
-use super::hysteria::{start_stalled_peer_check, STALLED_AUTH_WAIT};
-use super::protocol::{close_when_delivered, connect_proxy, finish_handshake, no_sigpipe, DELIVERY_WAIT, open_through, socks5_hello, socks5_request, udp_associate, udp_unwrap, udp_wrap};
+use super::managed::ActiveStreamGuard;
+use super::protocol::{close_when_delivered, no_sigpipe, open_through_classified, udp_associate, udp_unwrap, udp_wrap, RetryClass, DELIVERY_WAIT};
 use super::tun_packet::{self, Flow as PacketFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
@@ -22,9 +22,41 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 /// How often an open flow's thread looks at its idle time and the stop
 /// flag (only while a flow exists; none when UDP is unused).
 const UDP_CHECK: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+static TEST_UDP_IDLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_UDP_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn set_udp_timeouts_for_test(idle: Option<Duration>, check: Option<Duration>) {
+    TEST_UDP_IDLE_MS.store(idle.map_or(0, |d| d.as_millis() as u64), Ordering::Release);
+    TEST_UDP_CHECK_MS.store(check.map_or(0, |d| d.as_millis() as u64), Ordering::Release);
+}
+
+fn udp_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_UDP_IDLE_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    UDP_IDLE
+}
+
+fn udp_check_interval() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_UDP_CHECK_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    UDP_CHECK
+}
 /// A proxy that refused a flow is not asked again for this long.
 const UDP_RETRY: Duration = Duration::from_secs(15);
-const HYSTERIA_REPLY_GRACE: Duration = Duration::from_secs(1);
 /// After one end has half-closed, a Mac socket filter lets the FIN we send it
 /// overtake the last bytes it still holds (about 1 ms, at most 6 ms measured)
 /// and then drops them. Wait this long before passing the other end's EOF on
@@ -87,6 +119,9 @@ struct Flow {
     raw: bool,
     /// The road to the proxy's relay, for the panel's count (None: raw).
     leg: Option<Leg>,
+    /// Keeps the shared engine generation alive and prevents idle retirement
+    /// while this UDP flow is open.
+    _guard: Option<ActiveStreamGuard>,
 }
 
 type Flows = Arc<Mutex<HashMap<(SocketAddrV4, SocketAddrV4), Flow>>>;
@@ -315,7 +350,7 @@ impl Listener {
         let changed: Vec<_> = open.streams.iter().filter_map(|(id, stream)| {
             let ip = *stream.destination.ip();
             let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
-                target.dial_target() == stream.route.dial_target() && target.via == stream.route.via
+                target.dial_target() == stream.route.dial_target() && target.via.same_route(&stream.route.via)
                     && (!protection_changed || stream.local_proxy || (!stream.protected
                         && !routing.is_egress_protected(&target.target, &target.resolved_ips)))
             });
@@ -331,7 +366,7 @@ impl Listener {
         flows.retain(|(_, destination), flow| {
             let ip = *destination.ip();
             let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
-                target.via == flow.via && target.dial_target().as_ref() == &flow.target
+                target.via.same_route(&flow.via) && target.dial_target().as_ref() == &flow.target
                     && (flow.raw || !routing.is_egress_protected(&target.target, &target.resolved_ips))
             });
             if !keep {
@@ -449,12 +484,8 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         None
     };
 
-    let managed = match &resolved.via {
-        RouteVia::Proxy { server, index, .. } if !local_proxy && routing.table().hysteria.contains_key(index) => {
-            Some(ManagedPeer { routing, index: *index, backend: server })
-        }
-        _ => None,
-    };
+    let mut stream_guard: Option<ActiveStreamGuard> = None;
+    let mut resolved_via_update: Option<RouteVia> = None;
     let (opened, proxy_index) = if local_proxy {
         let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
             Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
@@ -465,12 +496,28 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         (res, None)
     } else {
         match &resolved.via {
-            RouteVia::Proxy { server, index, health_key } => {
+            RouteVia::Proxy { index, health_key, managed_spec, .. }
+            | RouteVia::ManagedStandby { index, health_key, managed_spec } => {
                 let target = resolved.dial_target();
                 let port = destination.port();
-                let opened = match &managed {
-                    Some(peer) => peer.open(&target, port).map(|stream| (stream, Vec::new())),
-                    None => open_through(server, &target, port),
+                let opened = match routing.acquire_stream_endpoint_checked(*index, managed_spec.as_deref()) {
+                    Ok((local_server, tunnel_server, guard)) => {
+                        stream_guard = guard;
+                        // Re-check that this stream was not evicted by a concurrent
+                        // reroute while waiting for cold/post-idle startup.
+                        if !open.lock().unwrap().streams.contains_key(&id) {
+                            Err("代理规则已更改，连接已取消".to_owned())
+                        } else {
+                            resolved_via_update = Some(RouteVia::Proxy {
+                                server: local_server.clone(),
+                                index: *index,
+                                health_key: *health_key,
+                                managed_spec: managed_spec.clone(),
+                            });
+                            open_managed_or_direct(*index, &local_server, tunnel_server.as_ref(), &target, port)
+                        }
+                    }
+                    Err(reason) => Err(reason),
                 };
                 (opened, Some((*index, *health_key)))
             }
@@ -486,17 +533,18 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         }
     };
     let mut proxy_index = proxy_index;
-    let mut managed = managed;
     let (upstream, early) = match opened {
         Ok(opened) => opened,
         Err(reason) => {
-            let reason = proxy_index.and_then(|(n, _)| routing.managed_failure(n)).unwrap_or(reason);
             if let Some((n, key)) = proxy_index { routing.record_for(n, key, Some(&reason)); }
+            // Release primary stream guard before failing over to backup.
+            drop(stream_guard.take());
+            resolved_via_update = None;
             // The proxy's backup, for this connection too (spec/trojan-proxy.md §4.2).
             match fail_over(routing, &resolved, destination.port()) {
-                Some((opened, retry, via)) => {
+                Some((opened, retry, via, backup_guard)) => {
                     proxy_index = Some(via);
-                    managed = None;
+                    stream_guard = backup_guard;
                     if let Some(entry) = open.lock().unwrap().streams.get_mut(&id) { entry.route = retry; }
                     opened
                 }
@@ -523,6 +571,9 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         let mut open = open.lock().unwrap();
         if let (Some(entry), Ok(copy)) = (open.streams.get_mut(&id), upstream.try_clone()) {
             entry.upstream = Some(copy);
+            if let Some(concrete_via) = resolved_via_update.take() {
+                entry.route.via = concrete_via;
+            }
         } else {
             open.streams.remove(&id);
             reset(&client);
@@ -538,110 +589,87 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     if !early.is_empty() {
         if let Some((n, key)) = awaiting_reply.take() { routing.record_for(n, key, None); }
     }
-    splice(&client, &upstream, routing, leg, awaiting_reply, managed);
+    splice(&client, &upstream, routing, leg, awaiting_reply);
+    drop(stream_guard);
     forget();
+}
+
+/// Opens a connection through `local` (or `tunnel` for Trojan with `via_cisco`
+/// when `local` fails with a classified retryable transport error, spec §5).
+/// Certificate, authentication, policy, and unknown failures never trigger a
+/// tunnel retry.
+fn open_managed_or_direct(
+    index: usize,
+    local: &Server,
+    tunnel: Option<&Server>,
+    target: &Target,
+    port: u16,
+) -> Result<(TcpStream, Vec<u8>), String> {
+    let Some(tunnel) = tunnel else {
+        return open_through_classified(local, target, port).map_err(|(_, msg)| msg);
+    };
+    let prefer_tunnel = super::managed::shared().prefer_tunnel(index);
+    if prefer_tunnel {
+        match open_through_classified(tunnel, target, port) {
+            Ok(opened) => {
+                super::managed::shared().mark_tunnel_succeeded(index);
+                return Ok(opened);
+            }
+            Err((RetryClass::Unreachable, _)) => {
+                super::managed::shared().clear_tunnel_preference(index);
+                return open_through_classified(local, target, port).map_err(|(_, msg)| msg);
+            }
+            Err((_, msg)) => return Err(msg),
+        }
+    }
+    match open_through_classified(local, target, port) {
+        Ok(opened) => Ok(opened),
+        Err((RetryClass::Unreachable, local_err)) => {
+            match open_through_classified(tunnel, target, port) {
+                Ok(opened) => {
+                    super::managed::shared().mark_tunnel_succeeded(index);
+                    Ok(opened)
+                }
+                Err((_, _)) => Err(local_err),
+            }
+        }
+        Err((_, msg)) => Err(msg),
+    }
 }
 
 /// Opens `resolved` through its proxy's backup after the proxy failed:
 /// exit protection is checked again for the backup's road.
 fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
-    -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>))>
+    -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>), Option<ActiveStreamGuard>)>
 {
-    let retry = routing.fail_over(resolved)?;
+    let mut retry = routing.fail_over(resolved)?;
     if routing.check_egress(&retry).is_err() { return None; }
-    let RouteVia::Proxy { server, index, health_key } = &retry.via else { return None };
-    let target = retry.dial_target();
-    let opened = if routing.table().hysteria.contains_key(index) {
-        ManagedPeer { routing, index: *index, backend: server }.open(&target, port).map(|stream| (stream, Vec::new()))
-    } else {
-        open_through(server, &target, port)
+    let (index, health_key, managed_spec) = match &retry.via {
+        RouteVia::Proxy { index, health_key, managed_spec, .. }
+        | RouteVia::ManagedStandby { index, health_key, managed_spec } => (*index, *health_key, managed_spec.clone()),
+        RouteVia::Local => return None,
     };
-    match opened {
-        Ok(opened) => Some((opened, retry.clone(), (*index, *health_key))),
+    let (local_server, tunnel_server, guard) = match routing.acquire_stream_endpoint_checked(index, managed_spec.as_deref()) {
+        Ok(acquired) => acquired,
         Err(reason) => {
-            let reason = routing.managed_failure(*index).unwrap_or(reason);
-            routing.record_for(*index, *health_key, Some(&reason));
+            routing.record_for(index, health_key, Some(&reason));
+            return None;
+        }
+    };
+    retry.via = RouteVia::Proxy {
+        server: local_server.clone(),
+        index,
+        health_key,
+        managed_spec,
+    };
+    let target = retry.dial_target();
+    match open_managed_or_direct(index, &local_server, tunnel_server.as_ref(), &target, port) {
+        Ok(opened) => Some((opened, retry, (index, health_key), guard)),
+        Err(reason) => {
+            routing.record_for(index, health_key, Some(&reason));
             None
         }
     }
-}
-
-struct ManagedPeer<'a> {
-    routing: &'a Arc<Routing>,
-    index: usize,
-    backend: &'a Server,
-}
-
-impl ManagedPeer<'_> {
-    fn open(&self, target: &Target, port: u16) -> Result<TcpStream, String> {
-        let mut stream = connect_proxy(self.backend)?;
-        socks5_hello(&mut stream, self.backend.auth.as_ref())?;
-        // A reconnect in the official client can hold the CONNECT response
-        // even with fastOpen enabled. Use the same check as for a stalled
-        // first response once the tunnel is open.
-        let mut request = ManagedConnect {
-            stream: &stream, peer: self, grace: Some(Instant::now() + HYSTERIA_REPLY_GRACE), failure: None,
-        };
-        if let Err(error) = socks5_request(&mut request, 1, target, port) {
-            return Err(request.failure.map(str::to_owned).unwrap_or(error));
-        }
-        finish_handshake(&stream);
-        Ok(stream)
-    }
-
-    fn check_reply(&self, upstream: &TcpStream, grace: &mut Option<Instant>) -> Option<&'static str> {
-        self.check_reply_with(grace, |other, deadline| {
-            socket_events(upstream, other, Some(deadline)).map(|(ready, _)| ready)
-        }).ok().flatten()
-    }
-
-    fn check_reply_with(
-        &self,
-        grace: &mut Option<Instant>,
-        mut wait: impl FnMut(Option<RawFd>, Instant) -> io::Result<bool>,
-    ) -> io::Result<Option<&'static str>> {
-        let Some(deadline) = *grace else { return Ok(None) };
-        if wait(None, deadline)? {
-            return Ok(None);
-        }
-        *grace = None;
-        let Some(check) = start_stalled_peer_check(self.routing, self.index, self.backend) else { return Ok(None) };
-        if let Some(completion) = check.completion() {
-            let deadline = Instant::now() + STALLED_AUTH_WAIT;
-            if wait(Some(completion.as_raw_fd()), deadline)? { return Ok(None); }
-        }
-        let Some(reason) = check.failure(self.routing, self.index, self.backend) else { return Ok(None) };
-        Ok((!wait(None, Instant::now())?).then_some(reason))
-    }
-}
-
-struct ManagedConnect<'a> {
-    stream: &'a TcpStream,
-    peer: &'a ManagedPeer<'a>,
-    grace: Option<Instant>,
-    failure: Option<&'static str>,
-}
-
-impl Read for ManagedConnect<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.failure = self.peer.check_reply(self.stream, &mut self.grace);
-        if self.failure.is_some() { return Err(io::ErrorKind::TimedOut.into()); }
-        self.stream.read(bytes)
-    }
-}
-
-impl Write for ManagedConnect<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { self.stream.write(bytes) }
-    fn flush(&mut self) -> io::Result<()> { self.stream.flush() }
-}
-
-fn socket_events(upstream: &TcpStream, other: Option<RawFd>, deadline: Option<Instant>) -> io::Result<(bool, bool)> {
-    let mut fds = [
-        libc::pollfd { fd: upstream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-        libc::pollfd { fd: other.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
-    ];
-    poll_sockets(&mut fds, deadline)?;
-    Ok((fds[0].revents != 0, fds[1].revents != 0))
 }
 
 fn poll_sockets(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {
@@ -655,20 +683,6 @@ fn poll_sockets(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Resu
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
-    }
-}
-
-#[inline(never)]
-fn first_upload(client: &TcpStream, upstream: &TcpStream) -> Option<usize> {
-    // This buffer is needed only once there is data to send.
-    let mut buffer = [0; 2048];
-    loop {
-        match (&*client).read(&mut buffer) {
-            Ok(0) => return None,
-            Ok(n) => return (&*upstream).write_all(&buffer[..n]).ok().map(|_| n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
     }
 }
 
@@ -738,93 +752,27 @@ impl SpliceDirection {
 }
 
 fn splice_pollfd(stream: &TcpStream, events: libc::c_short) -> libc::pollfd {
-    // Ignore a socket with no work in either direction, including any
-    // persistent HUP after its last byte was forwarded.
     let fd = if events == 0 { -1 } else { stream.as_raw_fd() };
     libc::pollfd { fd, events, revents: 0 }
 }
 
 fn splice_poll_error(fd: &libc::pollfd) -> bool {
-    // Darwin can report HUP for the read half even while the write half
-    // remains usable. Drain that read half before polling only for writes.
     fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0
         || (fd.revents & libc::POLLHUP != 0 && fd.events & libc::POLLIN == 0)
-}
-
-/// Advance uploads while waiting for the managed peer's first reply.
-/// Authentication and its deadlines are shared with the SOCKS handshake.
-fn wait_for_managed_reply(
-    client: &TcpStream,
-    upstream: &TcpStream,
-    upload: &mut SpliceDirection,
-    other: Option<RawFd>,
-    deadline: Instant,
-    mut counted: impl FnMut(usize),
-) -> io::Result<bool> {
-    loop {
-        let mut fds = [
-            splice_pollfd(client, upload.read_interest()),
-            splice_pollfd(upstream, libc::POLLIN | upload.write_interest()),
-            libc::pollfd { fd: other.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
-        ];
-        poll_sockets(&mut fds, Some(deadline))?;
-        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            return Ok(true);
-        }
-        if fds[2].revents != 0 || Instant::now() >= deadline {
-            return Ok(false);
-        }
-        if splice_poll_error(&fds[0]) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        let sent = upload.forward(client, upstream, fds[0].revents, fds[1].revents)?;
-        if sent != 0 { counted(sent); }
-    }
 }
 
 /// Both directions until both ends are done; one end finishing closes
 /// the other's sending side.
 fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg: Option<Leg>,
-          mut awaiting_reply: Option<(usize, Option<(u128, u64)>)>, managed: Option<ManagedPeer<'_>>) {
-    // Some applications pool idle TCP connections. Start the first-byte
-    // grace period at the first write, and allow server-first protocols.
-    let mut grace = None;
-    let mut upload_finished = false;
-    if managed.is_some() && socket_events(upstream, Some(client.as_raw_fd()), None).is_ok_and(|(u, c)| !u && c) {
-        match first_upload(client, upstream) {
-            Some(n) => {
-                if let Some(leg) = leg { routing.count(leg, false, n); }
-                grace = Some(Instant::now() + HYSTERIA_REPLY_GRACE);
-            }
-            None => {
-                let _ = upstream.shutdown(Shutdown::Write);
-                upload_finished = true;
-            }
-        }
-    }
+          mut awaiting_reply: Option<(usize, Option<(u128, u64)>)>) {
     let result = (|| -> io::Result<()> {
         client.set_nonblocking(true)?;
         upstream.set_nonblocking(true)?;
-        let mut upload = SpliceDirection {
-            read_eof: upload_finished,
-            write_closed: upload_finished,
-            ..Default::default()
-        };
+        let mut upload = SpliceDirection::default();
         let mut download = SpliceDirection::default();
         let count_upload = |sent| {
             if let Some(leg) = leg { routing.count(leg, false, sent); }
         };
-        if let (Some(peer), Some((index, key))) = (managed, awaiting_reply) {
-            let failure = peer.check_reply_with(&mut grace, |other, deadline| {
-                wait_for_managed_reply(client, upstream, &mut upload, other, deadline, count_upload)
-            })?;
-            if let Some(reason) = failure {
-                routing.record_for(index, key, Some(reason));
-                reset(client);
-                let _ = upstream.shutdown(Shutdown::Both);
-                return Ok(());
-            }
-        }
         while !upload.write_closed || !download.write_closed {
             let mut fds = [
                 splice_pollfd(client, upload.read_interest() | download.write_interest()),
@@ -845,9 +793,6 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
                 if let Some(leg) = leg { routing.count(leg, true, received); }
             }
         }
-        // Hold both sockets until each end has acknowledged its last bytes
-        // and FIN: closing earlier can drop them. The upstream is not
-        // loopback for local-network routes and remote proxies (§95.12–95.13).
         close_when_delivered(&[client, upstream], DELIVERY_WAIT);
         Ok(())
     })();
@@ -896,22 +841,31 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     }
     let pin = resolved.pin;
     let target = resolved.dial_target().into_owned();
-    let (server, n, health_key) = match &resolved.via {
-        RouteVia::Proxy { server, index, health_key } => (server.clone(), *index, *health_key),
+    let (n, health_key, managed_spec) = match &resolved.via {
+        RouteVia::Proxy { server, index, health_key, managed_spec } => {
+            if server.kind != Kind::Socks5 && !raw {
+                // HTTP CONNECT carries TCP only; the app falls back to TCP.
+                return false;
+            }
+            (*index, *health_key, managed_spec.clone())
+        }
+        RouteVia::ManagedStandby { index, health_key, managed_spec } => {
+            if !raw && routing.table().managed_specs().get(index).is_some_and(|s| !s.kind().carries_udp()) {
+                return false;
+            }
+            (*index, *health_key, managed_spec.clone())
+        }
         RouteVia::Local => return false,
     };
-    if server.kind != Kind::Socks5 && !raw {
-        // HTTP CONNECT carries TCP only; the app falls back to TCP.
-        return false;
-    }
+    let udp_idle = udp_idle_timeout();
     if table.len() >= MAX_FLOWS {
-        table.retain(|_, flow| flow.last.elapsed() < UDP_IDLE);
+        table.retain(|_, flow| flow.last.elapsed() < udp_idle);
         if table.len() >= MAX_FLOWS { routing.failed(&target.label(), "同时经代理的 UDP 太多"); return true; }
     }
     let generation = Arc::new(());
     table.insert(key, Flow {
         state: FlowState::Pending, target: target.clone(), port: destination.port(), last: now, control: None,
-        via: resolved.via, generation: generation.clone(), raw, leg: None,
+        via: resolved.via, generation: generation.clone(), raw, leg: None, _guard: None,
     });
     drop(table);
     let first = payload.to_vec();
@@ -919,6 +873,8 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     let thread_flows = flows.clone();
     let started = std::thread::Builder::new().name("ac-proxy-udp".into()).stack_size(STACK).spawn(move || {
         let flows = thread_flows;
+        let mut udp_guard: Option<ActiveStreamGuard> = None;
+        let mut concrete_via: Option<RouteVia> = None;
         let opened = if raw {
             pin.or_else(|| routing.passthrough(&target)).ok_or_else(|| "本机代理自己的 UDP 没有可用的真实地址".to_owned())
                 .and_then(|ip| crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -926,7 +882,16 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
                     .map_err(|e| format!("本机代理自己的 UDP 没能接通（{e}）")))
                 .map(|socket| (None, socket))
         } else {
-            udp_associate(&server).map(|(control, socket)| (Some(control), socket))
+            routing.acquire_stream_endpoint_checked(n, managed_spec.as_deref()).and_then(|(server, _, guard)| {
+                udp_guard = guard;
+                concrete_via = Some(RouteVia::Proxy {
+                    server: server.clone(),
+                    index: n,
+                    health_key,
+                    managed_spec: managed_spec.clone(),
+                });
+                udp_associate(&server).map(|(control, socket)| (Some(control), socket))
+            })
         };
         let (control, relay) = match opened {
             Ok(opened) => opened,
@@ -943,7 +908,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
             if let Some(peer) = control.as_ref().and_then(|c| c.peer_addr().ok()) { routing.connected_to(n, peer); }
         }
         let relay = Arc::new(relay);
-        let _ = relay.set_read_timeout(Some(UDP_CHECK));
+        let _ = relay.set_read_timeout(Some(udp_check_interval()));
         let leg = if raw { None } else { relay.peer_addr().ok().map(|peer| routing.leg_for(n, peer.ip())) };
         {
             let mut table = flows.lock().unwrap();
@@ -952,6 +917,10 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
             flow.state = FlowState::Ready(relay.clone());
             flow.control = control.as_ref().and_then(|c| c.try_clone().ok());
             flow.leg = leg;
+            if let Some(via) = concrete_via {
+                flow.via = via;
+            }
+            flow._guard = udp_guard;
             if raw { let _ = relay.send(&first); }
             else if let Some(packet) = udp_wrap(&target, destination.port(), &first) { let _ = relay.send(&packet); }
         }
@@ -981,7 +950,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
             }
             if stopped.load(Ordering::Acquire) { break; }
             let idle = flows.lock().unwrap().get(&key)
-                .is_none_or(|flow| !Arc::ptr_eq(&flow.generation, &generation) || flow.last.elapsed() >= UDP_IDLE);
+                .is_none_or(|flow| !Arc::ptr_eq(&flow.generation, &generation) || flow.last.elapsed() >= udp_idle_timeout());
             if idle { break; }
         }
         let mut table = flows.lock().unwrap();
@@ -1017,7 +986,6 @@ mod tests {
     fn start_splice(
         client: TcpStream,
         upstream: TcpStream,
-        managed: bool,
     ) -> (Arc<Routing>, Receiver<()>) {
         let backend = upstream.peer_addr().unwrap();
         let routing = Routing::new(super::super::Table::parse(&[
@@ -1027,9 +995,7 @@ mod tests {
         let route = routing.clone();
         std::thread::spawn(move || {
             let key = route.health_tag(&route.table(), 0);
-            let backend = Server { kind: Kind::Socks5, host: backend.ip().to_string(), port: backend.port(), auth: None };
-            let managed = managed.then_some(ManagedPeer { routing: &route, index: 0, backend: &backend });
-            splice(&client, &upstream, &route, Some(Leg::Local), Some((0, key)), managed);
+            splice(&client, &upstream, &route, Some(Leg::Local), Some((0, key)));
             drop((client, upstream));
             let _ = finished.send(());
         });
@@ -1054,7 +1020,7 @@ mod tests {
         for stream in [&client, &from_client, &upstream, &to_upstream] {
             socket2::SockRef::from(stream).set_send_buffer_size(8 * 1024).unwrap();
         }
-        let (routing, done) = start_splice(from_client, to_upstream, false);
+        let (routing, done) = start_splice(from_client, to_upstream);
         let upload: Vec<u8> = (0..305_119).map(|index| (index % 251) as u8).collect();
         let download: Vec<u8> = (0..342_019).map(|index| (index % 239) as u8).collect();
         std::thread::scope(|scope| {
@@ -1083,7 +1049,7 @@ mod tests {
     fn splice_preserves_the_reply_after_client_half_close() {
         let (client, from_client) = tcp_pair();
         let (upstream, to_upstream) = tcp_pair();
-        let (_, done) = start_splice(from_client, to_upstream, false);
+        let (_, done) = start_splice(from_client, to_upstream);
         assert_half_close(&client, &upstream);
         done.recv_timeout(Duration::from_secs(2)).unwrap();
     }
@@ -1092,7 +1058,7 @@ mod tests {
     fn splice_keeps_upload_open_after_upstream_half_close() {
         let (client, from_client) = tcp_pair();
         let (upstream, to_upstream) = tcp_pair();
-        let (_, done) = start_splice(from_client, to_upstream, false);
+        let (_, done) = start_splice(from_client, to_upstream);
         assert_half_close(&upstream, &client);
         done.recv_timeout(Duration::from_secs(2)).unwrap();
     }
@@ -1102,7 +1068,7 @@ mod tests {
         for reset_client in [true, false] {
             let (client, from_client) = tcp_pair();
             let (upstream, to_upstream) = tcp_pair();
-            let (_, done) = start_splice(from_client, to_upstream, false);
+            let (_, done) = start_splice(from_client, to_upstream);
             let (closed, mut other) = if reset_client { (client, upstream) } else { (upstream, client) };
             socket2::SockRef::from(&closed).set_linger(Some(Duration::ZERO)).unwrap();
             drop(closed);
@@ -1110,44 +1076,6 @@ mod tests {
             let read = other.read(&mut [0]);
             assert!(matches!(read, Ok(0)) || read.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset));
         }
-    }
-
-    #[test]
-    fn managed_large_first_request_progresses_during_reply_grace() {
-        let (client, from_client) = tcp_pair();
-        let (upstream, to_upstream) = tcp_pair();
-        let (routing, done) = start_splice(from_client, to_upstream, true);
-        let request = [42; 8192];
-        send_then_eof(&client, &request);
-        upstream.set_read_timeout(Some(HYSTERIA_REPLY_GRACE.mul_f32(0.75))).unwrap();
-        assert!(receive_to_eof(&upstream) == request);
-        send_then_eof(&upstream, b"reply");
-        assert_eq!(receive_to_eof(&client), b"reply");
-        done.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(routing.traffic_json()["local"], serde_json::json!([5, request.len()]));
-    }
-
-    #[test]
-    fn managed_first_upload_detects_a_closed_write_half() {
-        let (mut client, from_client) = tcp_pair();
-        let (_upstream, to_upstream) = tcp_pair();
-        to_upstream.shutdown(Shutdown::Write).unwrap();
-        client.write_all(b"first upload").unwrap();
-        assert_eq!(first_upload(&from_client, &to_upstream), None);
-    }
-
-    #[test]
-    fn managed_first_upload_eof_keeps_the_return_direction() {
-        let (client, from_client) = tcp_pair();
-        let (upstream, to_upstream) = tcp_pair();
-        client.shutdown(Shutdown::Write).unwrap();
-        let (routing, done) = start_splice(from_client, to_upstream, true);
-        assert!(receive_to_eof(&upstream).is_empty());
-        assert_eq!(routing.health_json(), serde_json::json!([]));
-        send_then_eof(&upstream, b"upstream reply");
-        assert_eq!(receive_to_eof(&client), b"upstream reply");
-        done.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(routing.traffic_json()["local"], serde_json::json!([14, 0]));
     }
 
     struct Queue { frames: usize, calls: Cell<usize>, nonblocking: bool }

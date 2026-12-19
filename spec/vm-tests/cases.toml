@@ -2299,7 +2299,7 @@ steps = [
   "分别经 split proxy off、app quit 结束后再查",
 ]
 expect = [
-  "未启用时无进程，启用后有一个",
+  "未启用时无进程，启用后有一个托管代理引擎进程（alwaysconnect-proxy）",
   "每次结束后无进程，/Library/Application Support/AlwaysConnect-hysteria 没有残留",
 ]
 refs = ["L24"]
@@ -2343,10 +2343,10 @@ harness = "batch"
 title = "改无关规则时 Hysteria2 不重启"
 actions = ["config.set"]
 steps = [
-  "记下 hysteria 进程号，修改另一个代理的规则",
+  "记下托管代理引擎进程号，修改另一个代理的规则",
 ]
 expect = [
-  "hysteria 进程号不变",
+  "托管代理引擎进程号不变",
 ]
 refs = ["L22"]
 
@@ -2360,12 +2360,16 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:scripts/hysteria-interop-test.sh"
+entry = "mock:scripts/proxy-engine-interop-test.sh"
 timeout_sec = 600
-title = "Hysteria2 等路由、同网交接、换网重连（模拟）"
-run = ["scripts/hysteria-interop-test.sh", "cd core && cargo test split_proxy"]
-expect = ["全绿"]
-refs = ["DESIGN §72.1"]
+title = "精简版 sing-box 七种托管协议联调、叶证书固定、单进程共享与跨交接崩溃恢复（模拟）"
+run = ["scripts/proxy-engine-interop-test.sh", "cd core && cargo test split_proxy"]
+expect = [
+  "Trojan / Hysteria2（含 salamander）/ VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS 与 WSS 全部通过真实环回服务端握手、TCP 双向及适用 UDP 转发",
+  "错指纹、同公钥重签叶证书、CA 非叶证书指纹、错密码、错 Reality 公钥均故障关闭",
+  "9 个托管入口共享 1 个 alwaysconnect-proxy 进程，节点重排零重启，交接后 SIGKILL 自动拉起恢复，主备全失效时 0 直连且原生 SOCKS5 不中断",
+]
+refs = ["DESIGN §72.1", "DESIGN §121"]
 
 [[case]]
 id = "TRJ-01"
@@ -2377,36 +2381,165 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:cd core && cargo test split_proxy::trojan"
+entry = "mock:cd core && cargo test split_proxy::managed"
 timeout_sec = 300
-title = "Trojan 经本地入口转发 TCP 与 UDP，错指纹、错密码、服务器不通都说清楚（整环模拟）"
-run = ["cd core && cargo test split_proxy::trojan"]
+title = "七种托管协议链接解析、白名单配置生成、降权门禁与端口归属核对（整环模拟）"
+run = ["cd core && cargo test split_proxy::managed"]
 expect = [
-  "测试内 Trojan 服务端替身走真套接字：TCP 往返、两个方向同时 4 MiB、UDP 关联往返",
-  "错指纹写「证书对不上」，服务器不通写「连不上服务器」，错密码的检测写「服务器没认这个密码」，都不改走别的路",
+  "七种托管协议链接与规则行往返一致，拒绝明文跳过校验/非 AEAD/弱加密/重复参数",
+  "生成配置仅含 127.0.0.1 认证入站且无 direct 出站；root 查不到 nobody 时拒绝启动；端口被抢占时不发凭据",
 ]
-refs = ["DESIGN §117.2", "L90"]
+refs = ["DESIGN §117.2", "DESIGN §121", "L90", "L92"]
 
 [[case]]
 id = "TRJ-02"
 feature = "split-proxy"
 type = "regression"
-priority = "P1"
+priority = "P0"
 method = "mock"
 group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:cd core && cargo test split_proxy::trojan::tests"
-timeout_sec = 300
-title = "代理连不上时网站改经备用代理，不改走直连或 Cisco；重复失败只记一行（模拟）"
-run = ["cd core && cargo test split_proxy::trojan::tests"]
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 600
+title = "HY2 上游失败时原请求经 Trojan 到达，主备双故障时拒绝新请求"
+run = ["scripts/proxy-engine-interop-test.sh", "cd core && cargo test split_proxy::managed::tests"]
 expect = [
-  "主代理一条连接失败后同一连接改经备用，之后 60 秒备用先走；没设备用时照旧拒绝；互相指向的一对都不生效",
+  "HY2 认证失败后同一请求经仅接受 Trojan 的服务端规则收到回显，下一个请求沿用 60 秒备用窗口且截止时间不变",
+  "主备都不可用时新流被拒绝，源站接收数不增加，已有流和其他节点仍能双向传输",
   "同一代理同一原因 10 分钟内只写第一次，过后注明折叠了几次",
 ]
-refs = ["DESIGN §117.3", "DESIGN §117.5", "L90"]
+refs = ["DESIGN §117.3", "DESIGN §117.5", "DESIGN §121.6", "L90"]
 notes = "2026-12-18 维护者在一个挡 UDP 的 Wi-Fi 上，Hysteria2 每 35 秒报「UDP 出不去」约 4 小时，网站一直打不开；重复报错挤掉了后台服务日志里同时段 SOCKS5 的记录"
+
+[[case]]
+id = "SGP-01"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "real"
+group = "real-mac"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "manual"
+timeout_sec = 0
+title = "真实 Mac 上七种托管代理接入精简版 sing-box、降权运行与开销验收"
+steps = [
+  "在真实 Mac（及可选 Intel Mac）上配置七种托管协议对接真实多协议代理服务端，测量常驻进程数、footprint、CPU、空闲唤醒并检查升级清理旧 Hysteria2 目录与 nobody 权限",
+]
+expect = [
+  "七种协议均可正常连通且出口 IP 为代理节点，多节点共享 1 个 nobody 无附属组进程，无旧 Hysteria2 残留",
+]
+refs = ["DESIGN §121", "L92"]
+
+[[case]]
+id = "SGP-02"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 600
+title = "九条链接经 App 保存重读后分别命中指定协议入口"
+run = ["scripts/proxy-engine-interop-test.sh"]
+expect = [
+  "macOS 上经 Swift、Rust 链接解析、内存钥匙串和偏好编解码生成规则，凭据不会落入偏好",
+  "同一进程的九个入口各自只接受指定域名，真实转发逐一双向回显，Reality 非空 short ID 保留",
+]
+refs = ["DESIGN §121.6", "L92"]
+notes = "直接构造 Rust 节点时互通通过，实际 App 链接中的 sid 却在跨语言解码时丢失。回环服务端拒绝了 VLESS-Reality 握手。"
+
+[[case]]
+id = "SGP-03"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 600
+title = "带查询参数的 VMess-WSS 路径和凭据失败隔离"
+run = ["scripts/proxy-engine-interop-test.sh", "scripts/list-rules-test.sh", "scripts/config-share-test.sh"]
+expect = [
+  "拒绝重复 TLS 字段和格式错误的 TLS 选项。批量写入失败不覆盖原凭据，旧配置仍能转发",
+  "读不到 WSS 路径时保留规则并拒绝连接，普通 WS 不受影响。恢复路径后查询参数和转义保持原值，WSS 回显成功",
+]
+refs = ["DESIGN §121.6", "L92"]
+notes = "实测带参数的链接把问号编码进路径，服务端报 bad path。之前读取失败还会将路径替换为根路径。"
+
+[[case]]
+id = "SGP-04"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/service-swap-test.sh"
+timeout_sec = 300
+title = "直装与后台自更新延迟移交失败时完整回滚旧版，成功后清理旧客户端（脚本替身）"
+run = ["scripts/service-swap-test.sh", "scripts/uninstall-test.sh"]
+expect = [
+  "组件缺失时拒绝切换；from_service=0 与独立进程 from_service=1 延迟移交在 bootstrap 或 kickstart 失败时均经 root 私有固定槽位恢复旧后台服务、旧引擎、版本与启动配置并重拉旧服务",
+  "异步移交未完成或半截中断时再来重叠安装（from_service=1/0）先撤旧 swap 任务并保留原确认可用旧版备份，失败回退最初旧版；无有效标记的非 symlink 遗留目录自动重建不永久阻塞",
+  "仅在 bootstrap 与 kickstart 均成功后删除回滚目录与旧客户端目录；重复 swap 安全不误删，symlink 或篡改标记被拒绝，卸载覆盖新旧路径与回滚目录",
+]
+refs = ["DESIGN §121.2", "DESIGN §121.6", "L92"]
+notes = "初版 from_service=1 提交独立 swap job 后立刻清理备份，异步 swap_service 失败已无回滚材料、kickstart 失败被 || true 忽略，且 prepare_rollback_dir 无条件清空会在重叠安装时破坏待回滚旧版。"
+
+[[case]]
+id = "SGP-05"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:python3 scripts/vm-tests/test_proxy_server_staging.py"
+timeout_sec = 300
+title = "虚拟机测试服务端按固定源码构建暂存、复用、禁止入包并经执行器完成 HY2 实测回环"
+run = ["python3 scripts/vm-tests/test_proxy_server_staging.py"]
+expect = [
+  "host.py stage_inputs 从固定 sing-box 版本暂存 inputs/sing-box-test-server（0755）、支持缓存复用、零读取宿主 App 或后台服务，且 verify_staged_app 拒绝包内携带测试服务端",
+  "同一份暂存产物可直接启动并由 alwaysconnect-proxy 经 Hysteria2 完成真实回环往返；regression_cli._run_mock 识别全部非委托 mock 命令，直接运行遇 skipped 必失败不误报通过",
+]
+refs = ["DESIGN §121.6", "L92"]
+notes = "切换统一引擎后 cases_proxy.rb 依赖 inputs/sing-box-test-server，但 host.py stage_inputs 未生成或投放该文件，且 regression_cli._mock_arguments 未放行 scripts/vm-tests/test_*.py 导致批量执行器报 Unsupported command。"
+
+[[case]]
+id = "SGP-06"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/proxy-engine-interop-test.sh"
+timeout_sec = 300
+title = "托管引擎按需加载、纯 TCP / 真实 Flow 纯 UDP 独立保活、空闲释放、并发冷启与同槽位换节点回归"
+run = ["scripts/proxy-engine-interop-test.sh"]
+expect = [
+  "规则表未引用且非备用的孤立托管节点被 active_managed_specs 跳过；sync_on_path 冷启动零流量时保持 0 子进程待机（Standby）",
+  "SGP-06A（纯 TCP）与 SGP-06B（真实 relay/Flow 纯 UDP，测试专用短超时）分别独立从 0 进程冷启并实收回显、各自跨越两倍引擎空闲窗口仍保持同一 PID 不断流、流量结束后真实流/Flow 到期归零并自动退出为 0 子进程、再透明恢复",
+  "SGP-06C 验证 8 并发 TCP+UDP 同时冷启单飞共享 1 个进程；活跃态与冷态 Standby 下同 index 更换节点或凭据时，RouteVia::same_route 判否、reroute 切断旧流且未变节点不断流、新请求严格按新配置执行；退役/获取互斥与 1->0 丢通知两条确定性并发交错单测通过",
+]
+refs = ["DESIGN §121.7", "L92"]
+notes = "统一单引擎初版在冷启动与空闲期常驻 11.7–14.7 MiB 且多核下存在 quic-go/TLS 锁争抢。引入按需启动与 0 Hz 空闲释放后，进一步拆分纯 TCP/纯 UDP 真实 Flow 验证并封堵退役-获取与 1->0 丢通知两个并发窗口及同 index 路由身份判等漏点。"
 
 [[case]]
 id = "TRJ-03"

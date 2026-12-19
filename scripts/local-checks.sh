@@ -35,8 +35,13 @@ install-policy dns-forwarder dns-picker rust-notices app-notices"
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session helper-uid relay approval-wait control"
+session helper-uid relay approval-wait control proxy-engine"
 
+check_proxy-engine() {
+  PROXY_ENGINE_RUN_TESTS=1 "$REPO/scripts/proxy-engine-interop-test.sh" > "$WORK/ac-proxy-engine.log" 2>&1 \
+    && pass proxy-engine \
+    || { fail proxy-engine; tail -40 "$WORK/ac-proxy-engine.log" || true; }
+}
 check_dns-picker() { "$REPO/scripts/dns-picker-test.sh" && pass dns-picker || fail dns-picker; }
 check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
@@ -199,11 +204,19 @@ check_app-notices() {
 RES=$REPO/.local-build/AlwaysConnect.app/Contents/Resources
 NOK=1
 for f in THIRD_PARTY_NOTICES.md RESPONSIBLE-USE.md LICENSE.txt third_party/rust-crates.txt third_party/licenses/LGPL-2.1.txt \
-         third_party/licenses/v2fly-domain-list-community.txt third_party/licenses/hysteria-MIT.txt; do [ -s "$RES/$f" ] || { echo "  missing $f"; NOK=0; }; done
-if [ -x "$RES/hysteria/bin/hysteria" ]; then
-  codesign --verify --strict "$RES/hysteria/bin/hysteria" || { echo "  hysteria codesign verify failed"; NOK=0; }
-  for f in VERSIONS licenses/hysteria/LICENSE.md; do
-    [ -s "$RES/hysteria/$f" ] || { echo "  missing hysteria/$f"; NOK=0; }; done
+         third_party/licenses/v2fly-domain-list-community.txt third_party/licenses/sing-box-GPL-3.0.txt; do [ -s "$RES/$f" ] || { echo "  missing $f"; NOK=0; }; done
+[ ! -e "$RES/hysteria" ] || { echo "  legacy hysteria directory must not exist in bundle"; NOK=0; }
+[ -z "$(find "$REPO/.local-build/AlwaysConnect.app" -name 'sing-box-test-server' -print -quit)" ] || { echo "  test-only sing-box-test-server must not exist in bundle"; NOK=0; }
+if [ -x "$RES/proxy-engine/bin/alwaysconnect-proxy" ]; then
+  codesign --verify --strict "$RES/proxy-engine/bin/alwaysconnect-proxy" || { echo "  proxy-engine codesign verify failed"; NOK=0; }
+  for f in VERSIONS SOURCES README-GPL.txt licenses/sing-box/LICENSE licenses/GPL-3.0.txt; do
+    [ -s "$RES/proxy-engine/$f" ] || { echo "  missing proxy-engine/$f"; NOK=0; }; done
+  for p in "$REPO"/third_party/sing-box/patches/*.patch; do
+    [ -s "$RES/proxy-engine/patches/$(basename "$p")" ] || { echo "  missing proxy-engine/patches/$(basename "$p")"; NOK=0; }; done
+  grep -q "^sing-box .* https://" "$RES/proxy-engine/SOURCES" || { echo "  no sing-box source line"; NOK=0; }
+  ! grep -q "sudo /bin/bash.*dev-helper.sh" "$RES/proxy-engine/README-GPL.txt" || { echo "  unsafe sudo guidance in README-GPL.txt"; NOK=0; }
+else
+  echo "  missing proxy-engine/bin/alwaysconnect-proxy"; NOK=0
 fi
 [ -x "$RES/openconnect/bin/alwaysconnect-gate" ] &&
   codesign --verify --strict "$RES/openconnect/bin/alwaysconnect-gate" &&

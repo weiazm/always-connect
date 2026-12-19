@@ -334,6 +334,62 @@ struct ConfigShareTest {
               dropped.dropProtection == false && dropped.egressProtection?.enabled == false
               && HelperClient.shared.calls.contains("dropProtectionChanged"))
 
+        // MARK: VMess missing wsPathStamp secret fails closed on full-link export (never emits path="/")
+        wipe()
+        vault = [:]
+        ProxyPasswords.clearCache()
+        let vmMissing = ProxyRoute(name: "VM密路径", kind: .vmess, host: "proxy.example.net", port: 2053,
+                                   sites: ["vmess.example"], sni: "ws.example.net", uuidStamp: "u1",
+                                   vmessSecurity: "auto", wsHost: "ws.example.net", wsPath: nil,
+                                   wsPathStamp: "wp-missing", vmessTLS: true)
+        vault["proxy-uuid@proxy-\(vmMissing.id.uuidString)"] = "33333333-4444-5555-6666-777777777777"
+        // Intentionally omit proxy-wspath from vault to simulate unreadable/missing Keychain secret.
+        var vmSettings = AppSettings()
+        vmSettings.proxyRoutes = [vmMissing]
+        ProfileStore.saveAppSettings(vmSettings)
+        let vmFullExport = ConfigShare.export(ConfigShare.ExportRequest(
+            local: ConfigShare.local(secrets: true), direct: false, proxies: [vmMissing.id.uuidString],
+            egress: [], cisco: false, general: false, tunnel_dns: false, full_links: true,
+            app_version: "0.7.22", date: "2026-12-19"))!
+        check("vmess missing wsPathStamp secret falls back to {ws_path} placeholder instead of exporting /",
+              vmFullExport.to_fill == 1 && !vmFullExport.contains_secrets
+              && vmFullExport.text.contains("path={ws_path}")
+              && !vmFullExport.text.contains("33333333-4444"))
+
+        // MARK: In-memory vault write failure during ConfigShare.importNow rolls back atomically
+        wipe()
+        vault = ["existing@account": "keep-me"]
+        let beforeFailSettings = ProfileStore.loadAppSettings()
+        let beforeFailProfile = ProfileStore.loadProfile()
+        let shareWithTuicAndVmess = """
+        [file]
+        kind = "alwaysconnect-share"
+        format = 2
+
+        [[proxy]]
+        name = "导入 TUIC"
+        link = "tuic://{uuid}:{password}@{host}:8443?sni={sni}&congestion_control=bbr&alpn=h3"
+        rules = ["tuic.example"]
+
+        [[proxy]]
+        name = "导入 VMess"
+        link = "vmess://{uuid}@{host}:2053?net=ws&scy=auto&path={ws_path}&tls=1&sni={sni}"
+        rules = ["vmess.example"]
+        """
+        let vmImportJson = #"{"v":"2","ps":"VM","add":"proxy.example.net","port":"2053","id":"33333333-4444-5555-6666-777777777777","aid":"0","scy":"auto","net":"ws","type":"none","host":"ws.example.net","path":"/ws?token=tok1","tls":"tls","sni":"ws.example.net"}"#
+        let vmImportLink = "vmess://" + Data(vmImportJson.utf8).base64EncodedString()
+        let tuicImportLink = "tuic://22222222-3333-4444-5555-666666666666:tuicpw@proxy.example.net:8443?sni=tuic.example.net&congestion_control=bbr&alpn=h3"
+        var importChoices = ConfigShare.Choices(direct: false, proxies: true, egress: false, cisco: false)
+        importChoices.links = [0: tuicImportLink, 1: vmImportLink]
+        SecretVault.save = { _, _ in false }
+        let failedImport = wait { done in ConfigShare.importNow(shareWithTuicAndVmess, choices: importChoices, completion: done) }
+        check("ConfigShare import vault write failure leaves vault and settings untouched",
+              failedImport.undo == nil && failedImport.line.contains("没有导入")
+              && vault == ["existing@account": "keep-me"]
+              && ProfileStore.loadAppSettings() == beforeFailSettings
+              && ProfileStore.loadProfile() == beforeFailProfile)
+        SecretVault.save = { all, _ in vault = all; return true }
+
         // MARK: The old exit protection backup
         let backup = String(decoding: try! JSONEncoder().encode(egress), as: UTF8.self)
         let old = ConfigShare.preview(backup)

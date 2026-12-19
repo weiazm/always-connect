@@ -19,6 +19,28 @@ SRC_TAR="$ROOT/.local-build/AlwaysConnect-$VERSION-third-party-sources.tar.gz"
 mkdir -p "$ROOT/.local-build"
 rm -rf "$SRC_DIR" "$SRC_TAR"
 if "$ROOT/scripts/fetch-third-party-sources.sh" "$SRC_DIR" "$@"; then
+    # GPL-3.0-or-later corresponding source for alwaysconnect-proxy:
+    # pinned upstream sing-box source tarball, our minimal patches,
+    # build script, and exact Go module cache for offline rebuilds.
+    if [ -f "$ROOT/third_party/sing-box/VERSION" ]; then
+        # shellcheck source=../third_party/sing-box/VERSION
+        . "$ROOT/third_party/sing-box/VERSION"
+        PE_DIR="$SRC_DIR/proxy-engine"
+        mkdir -p "$PE_DIR/patches"
+        cp "$ROOT/third_party/sing-box/VERSION" "$PE_DIR/"
+        cp "$ROOT/third_party/sing-box/patches/"*.patch "$PE_DIR/patches/"
+        cp "$ROOT/scripts/bundle-proxy-engine.sh" "$PE_DIR/"
+        cp "$ROOT/third_party/licenses/sing-box-GPL-3.0.txt" "$PE_DIR/LICENSE"
+        cp "$ROOT/third_party/licenses/GPL-3.0.txt" "$PE_DIR/GPL-3.0.txt"
+        MOD_TAR="$PE_DIR/sing-box-${UPSTREAM_VERSION}-gomod-proxy.tar.gz"
+        UPSTREAM_TAR="$PE_DIR/sing-box-${UPSTREAM_VERSION}.tar.gz"
+        TMP_PE=$(mktemp -d)
+        PROXY_ENGINE_EXPORT_SOURCE="$UPSTREAM_TAR" \
+        PROXY_ENGINE_EXPORT_MODCACHE="$MOD_TAR" \
+            "$ROOT/scripts/bundle-proxy-engine.sh" "$TMP_PE" - >/dev/null
+        cp "$TMP_PE/README-GPL.txt" "$TMP_PE/SOURCES" "$TMP_PE/VERSIONS" "$PE_DIR/"
+        rm -rf "$TMP_PE"
+    fi
     # Do not record the builder account or its macOS file metadata.
     /usr/bin/tar --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata \
         --no-xattrs --no-acls --no-fflags \

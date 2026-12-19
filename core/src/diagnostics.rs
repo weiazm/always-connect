@@ -291,14 +291,34 @@ fn proxy(data: &Value, out: &mut String) {
         .as_bool()
         .or_else(|| data["proxyOnly"].as_bool())
         .map_or(UNKNOWN, |active| if active { "是" } else { "否" });
+    let kind_counts = [
+        ("socks5", "SOCKS5"),
+        ("http", "HTTP"),
+        ("hysteria2", "Hysteria2"),
+        ("trojan", "Trojan"),
+        ("vless", "VLESS-Reality"),
+        ("anytls", "AnyTLS"),
+        ("ss2022", "SS2022"),
+        ("tuic", "TUIC"),
+        ("vmess", "VMess-WS"),
+    ];
+    let mut breakdown = vec![
+        format!("SOCKS5 {}", count_kind("socks5")),
+        format!("HTTP {}", count_kind("http")),
+        format!("Hysteria2 {}", count_kind("hysteria2")),
+        format!("Trojan {}", count_kind("trojan")),
+    ];
+    for (raw, label) in &kind_counts[4..] {
+        let n = count_kind(raw);
+        if n > 0 {
+            breakdown.push(format!("{label} {n}"));
+        }
+    }
     writeln!(
         out,
-        "代理：{} 个（SOCKS5 {}，HTTP {}，Hysteria2 {}，Trojan {}），启用 {enabled} 个",
+        "代理：{} 个（{}），启用 {enabled} 个",
         rows.len(),
-        count_kind("socks5"),
-        count_kind("http"),
-        count_kind("hysteria2"),
-        count_kind("trojan")
+        breakdown.join("，")
     )
     .unwrap();
     writeln!(
@@ -307,6 +327,11 @@ fn proxy(data: &Value, out: &mut String) {
         yes_no(&data["proxiesPaused"])
     )
     .unwrap();
+    if let Some(engine) = status.get("proxyEngine").filter(|v| v.is_object()) {
+        let running = yes_no(&engine["running"]);
+        let nodes = engine["nodes"].as_u64().unwrap_or(0);
+        writeln!(out, "托管代理引擎：运行中={running}，节点={nodes}").unwrap();
+    }
     if tunnel.is_object() {
         let interface = tunnel["interface"].as_str().filter(|name| crate::route_owner::is_tunnel(name)).unwrap_or(UNKNOWN);
         let probe = tunnel["probeOk"].as_bool().map_or("尚未核对", |ok| if ok { "通过" } else { "失败" });
@@ -319,6 +344,11 @@ fn proxy(data: &Value, out: &mut String) {
             Some("http") => "HTTP",
             Some("hysteria2") => "Hysteria2",
             Some("trojan") => "Trojan",
+            Some("vless") => "VLESS-Reality",
+            Some("anytls") => "AnyTLS",
+            Some("ss2022") => "SS2022",
+            Some("tuic") => "TUIC",
+            Some("vmess") => "VMess-WS",
             _ => UNKNOWN,
         };
         let observed = row["key"]

@@ -35,13 +35,25 @@ AlwaysConnect 本身按 [LICENSE](LICENSE)（MIT）发布。App 安装包里还�
   `@loader_path` 加载旁边 `lib/` 里的库。用户可以用自己编译的同名文件替换其中任意一个，做法见同目录的
   `README-LGPL.txt`。从源码构建后，用同一张自有证书签名 App、后台服务与组件。
 
-## 2. Hysteria2 客户端（MIT）
+## 2. 托管代理引擎（精简版 sing-box，GPL-3.0-or-later）
 
-位置：`AlwaysConnect.app/Contents/Resources/hysteria/`（安装后台服务时复制到
-`/Library/Application Support/AlwaysConnect-hysteria-client/`）。由 `scripts/bundle-hysteria.sh`
-下载官方 [HyNetworks/hysteria](https://github.com/HyNetworks/hysteria) 固定发布版本（`app/v2.14.0`）并校验
-SHA-256，使用与 App 同一证书签名，仅在启用 Hysteria2 分流代理时由后台服务以普通权限（`nobody`）运行。
-许可证：MIT License（`third_party/licenses/hysteria-MIT.txt`、`hysteria/licenses/hysteria/LICENSE.md`）。
+位置：`AlwaysConnect.app/Contents/Resources/proxy-engine/`（安装后台服务时复制到
+`/Library/Application Support/AlwaysConnect-proxy-engine/`）。由 `scripts/bundle-proxy-engine.sh`
+从固定上游源码版本 [SagerNet/sing-box](https://github.com/SagerNet/sing-box)（`v1.14.10`，见
+`third_party/sing-box/VERSION`）校验 SHA-256、应用 `third_party/sing-box/patches/` 补丁后从源码编译为精简入口
+`alwaysconnect-proxy`，使用与 App 同一证书签名，仅在启用托管协议（Trojan、Hysteria2、VLESS-Reality、
+AnyTLS、SS2022、TUIC、VMess-WS）分流代理时由后台服务以普通权限（`nobody`）作为独立子进程运行；
+SOCKS5 与 HTTP 仍由主程序内置 Rust 实现。
+
+- **许可证正文**：GNU General Public License v3.0 or later，含上游名称使用条款；正文见
+  `third_party/licenses/sing-box-GPL-3.0.txt`、`third_party/licenses/GPL-3.0.txt` 与
+  `proxy-engine/licenses/sing-box/LICENSE`。
+- **确切版本、补丁与对应源码**：`proxy-engine/VERSIONS` 写明上游版本、Go 工具链版本与构建标签，
+  `proxy-engine/SOURCES` 列出上游源码包地址与 SHA-256，`proxy-engine/patches/` 随包附带全部修改补丁，
+  每个 Release 的 `AlwaysConnect-<版本>-third-party-sources.tar.gz` 同批提供上游源码、补丁、构建脚本与
+  精确编译期 Go 模块缓存以支持离线重建，详见 `proxy-engine/README-GPL.txt`。
+- **独立进程边界**：AlwaysConnect 不链接 sing-box 代码，仅通过本机回环认证 SOCKS5 与精简独立进程通信；
+  用户可按 `proxy-engine/README-GPL.txt` 自行重编并用自有证书签名整套组件。
 
 ## 3. 链接进 App 与后台服务的 Rust 库
 

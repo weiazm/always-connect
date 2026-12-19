@@ -60,6 +60,25 @@ pub struct LocalProxy {
     pub up_mbps: Option<i64>,
     pub down_mbps: Option<i64>,
     pub hop_seconds: Option<i64>,
+    /// Only present when the user asked for full links (VLESS, TUIC, VMess).
+    pub uuid: Option<String>,
+    pub public_key: Option<String>,
+    pub short_id: Option<String>,
+    pub fingerprint: Option<String>,
+    pub flow: Option<String>,
+    pub method: Option<String>,
+    pub alpn: Option<String>,
+    pub congestion_control: Option<String>,
+    pub udp_relay_mode: Option<String>,
+    pub vmess_security: Option<String>,
+    pub ws_host: Option<String>,
+    /// Only present when full_links is true or path contains no `?` token.
+    pub ws_path: Option<String>,
+    /// True when this VMess node has a secret (tokenized) WebSocket path stored
+    /// in Keychain (`wsPathStamp != nil`). If `ws_path` is absent when exporting
+    /// full links, export must fail closed to `{ws_path}` rather than `/`.
+    pub ws_path_secret: bool,
+    pub vmess_tls: Option<bool>,
     /// The id of the proxy that takes this one's sites when it cannot be reached.
     pub fallback_id: Option<String>,
     /// Trojan: reach the server through the own connection's tunnel when needed.

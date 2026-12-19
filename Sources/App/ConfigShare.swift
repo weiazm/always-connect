@@ -32,6 +32,20 @@ enum ConfigShare {
         var up_mbps: Int?
         var down_mbps: Int?
         var hop_seconds: Int?
+        var uuid: String?
+        var public_key: String?
+        var short_id: String?
+        var fingerprint: String?
+        var flow: String?
+        var method: String?
+        var alpn: String?
+        var congestion_control: String?
+        var udp_relay_mode: String?
+        var vmess_security: String?
+        var ws_host: String?
+        var ws_path: String?
+        var ws_path_secret: Bool
+        var vmess_tls: Bool?
         var fallback_id: String?
         var via_cisco: Bool?
         var sites: [String]
@@ -76,14 +90,23 @@ enum ConfigShare {
     static func local(secrets: Bool = false) -> Local {
         let settings = ProfileStore.loadAppSettings()
         let profile = ProfileStore.loadProfile()
-        let proxies = (settings.proxyRoutes ?? []).map { r in
-            WireProxy(id: r.id.uuidString, name: r.name, kind: r.kind.rawValue, host: r.host, port: r.port,
-                      username: r.username, password: secrets ? ProxyPasswords.password(for: r) : nil,
-                      ports: r.hysteriaPorts, sni: r.sni, pin_sha256: r.pinSHA256, obfs: r.obfs,
-                      obfs_password: secrets ? ProxyPasswords.obfsPassword(for: r) : nil, ech: r.ech,
-                      up_mbps: r.upMbps, down_mbps: r.downMbps, hop_seconds: r.hopSeconds,
-                      fallback_id: r.fallbackID?.uuidString, via_cisco: r.viaCisco,
-                      sites: r.sites, exceptions: r.exceptions ?? [], dns: r.dns)
+        let proxies = (settings.proxyRoutes ?? []).filter { $0.unsupportedKind == nil }.map { r -> WireProxy in
+            let resolvedPath = secrets ? ProxyPasswords.wsPath(for: r) : (r.wsPathStamp != nil ? nil : r.wsPath)
+            return WireProxy(
+                id: r.id.uuidString, name: r.name, kind: r.kind.rawValue, host: r.host, port: r.port,
+                username: r.username, password: secrets ? ProxyPasswords.password(for: r) : nil,
+                ports: r.hysteriaPorts, sni: r.sni, pin_sha256: r.pinSHA256, obfs: r.obfs,
+                obfs_password: secrets ? ProxyPasswords.obfsPassword(for: r) : nil, ech: r.ech,
+                up_mbps: r.upMbps, down_mbps: r.downMbps, hop_seconds: r.hopSeconds,
+                uuid: secrets ? ProxyPasswords.uuid(for: r) : nil,
+                public_key: r.publicKey, short_id: r.shortID, fingerprint: r.fingerprint, flow: r.flow,
+                method: r.method, alpn: r.alpn?.joined(separator: ","),
+                congestion_control: r.congestionControl, udp_relay_mode: r.udpRelayMode,
+                vmess_security: r.vmessSecurity, ws_host: r.wsHost, ws_path: resolvedPath,
+                ws_path_secret: r.wsPathStamp != nil,
+                vmess_tls: r.vmessTLS,
+                fallback_id: r.fallbackID?.uuidString, via_cisco: r.viaCisco,
+                sites: r.sites, exceptions: r.exceptions ?? [], dns: r.dns)
         }
         let egress = (settings.egressProtection ?? EgressProtection()).withoutExpandedMatches.groups
         return Local(
@@ -338,8 +361,9 @@ enum ConfigShare {
         let oldSettings = settings
         let oldEgress = settings.egressProtection ?? EgressProtection()
 
-        // Proxies: a pasted link makes a working proxy, as the editor saves one.
-        var newRoutes: [ProxyRoute] = []
+        // Proxies: build all routes and commit every proxy credential in ONE
+        // atomic vault write before mutating settings (spec/sing-box-proxy.md §4).
+        var importItems: [(route: ProxyRoute, link: ProxyLink?)] = []
         var linked = 0
         for np in applied.proxies {
             var route = ProxyRoute(name: np.name, kind: ProxyRoute.Kind(rawValue: np.kind) ?? .socks5,
@@ -347,36 +371,21 @@ enum ConfigShare {
             route.exceptions = np.exceptions.isEmpty ? nil : np.exceptions
             route.dns = np.dns
             route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
+            var parsedLink: ProxyLink? = nil
             if let parsed = choices.links[np.index].flatMap(parseLink), let l = parsed.link {
-                route.kind = l.kind
-                route.host = l.host
-                route.port = l.port
-                route.username = l.username
-                if l.kind == .hysteria2 {
-                    route.hysteriaPorts = l.ports
-                    route.sni = l.sni
-                    route.pinSHA256 = l.pinSHA256
-                    route.obfs = l.obfs
-                    route.ech = l.ech
-                    route.upMbps = l.upMbps
-                    route.downMbps = l.downMbps
-                    route.hopSeconds = l.hopSeconds
-                    if let obfsPassword = l.obfsPassword, l.obfs != nil {
-                        route.obfsPasswordStamp = ProxyPasswords.saveObfs(obfsPassword, for: route) ? UUID().uuidString : nil
-                    }
-                }
-                if l.kind == .trojan {
-                    route.sni = l.sni
-                    route.pinSHA256 = l.pinSHA256
-                }
-                if let password = l.password, l.kind.passwordOnly || l.username != nil {
-                    route.passwordStamp = ProxyPasswords.save(password, for: route) ? UUID().uuidString : nil
-                }
+                route.applyProtocolFields(from: l)
+                route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
                 route.enabled = true
+                parsedLink = l
                 linked += 1
             }
-            newRoutes.append(route)
+            importItems.append((route: route, link: parsedLink))
         }
+        guard ProxyPasswords.commitImportBatch(&importItems) else {
+            completion(Outcome(line: "没有导入：保存代理凭据到钥匙串失败，原有设置未改动。", undo: nil))
+            return
+        }
+        var newRoutes = importItems.map(\.route)
         // Backups name proxies of the same file, by file index.
         let idByIndex = Dictionary(uniqueKeysWithValues: zip(applied.proxies.map(\.index), newRoutes.map(\.id)))
         for (i, np) in applied.proxies.enumerated() {
@@ -478,7 +487,7 @@ enum ConfigShare {
         let needsRuleReply = client.state != .disconnected || client.proxyOnlyRunning
         ProfileStore.saveAppSettings(undo.settings)
         ProfileStore.saveProfile(undo.profile)
-        for route in undo.newProxies { ProxyPasswords.delete(for: route) }
+        ProxyPasswords.delete(for: undo.newProxies)
 
         // Keep the imported protection in force until the service has taken
         // the restored split rules. Never report a live rollback on a timeout.

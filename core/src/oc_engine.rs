@@ -243,7 +243,7 @@ pub fn redact(line: &str) -> String {
         out.replace_range(open_end..open_end + j, "***");
         from = open_end + 3;
     }
-    crate::split_proxy::hysteria::redact_uris(&out)
+    crate::split_proxy::uri::redact_uris(&out)
 }
 
 /// The CSTP CONNECT's `Cookie: webvpn=<value>`; never "<elided>".

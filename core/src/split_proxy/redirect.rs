@@ -49,6 +49,7 @@ pub fn sync_with_egress(
     physical_path: Option<(&str, &str)>,
     change: Option<&'static str>,
     direct: &[String],
+    allow_vpn_tunnel: bool,
 ) -> bool {
     if table.is_empty() && !local_egress {
         stop(session, Some(forwarder), no_routes);
@@ -70,8 +71,7 @@ pub fn sync_with_egress(
         endpoints.extend(direct_routes::assigned_ipv4().into_iter().flatten());
         Plan::new(&proxied, direct, &attached, &endpoints)
     };
-    let hysteria_specs = table.hysteria_specs();
-    let trojan_specs = table.trojan_specs();
+    let managed_specs = table.active_managed_specs();
     if let Some(current) = session.as_mut() {
         current.routing.set_table(table);
     } else {
@@ -122,12 +122,12 @@ pub fn sync_with_egress(
             }
         }
     };
-    super::trojan::shared().sync(trojan_specs, &state.routing, Some(resolver.clone()));
-    super::hysteria::shared().sync_on_path(
-        hysteria_specs,
+    super::managed::shared().sync_on_path(
+        managed_specs,
         state.routing.clone(),
         Some(resolver),
         physical_path,
+        allow_vpn_tunnel,
     );
     ready
 }
@@ -150,15 +150,14 @@ pub fn stop_with_handover(
         f.set_proxy(None);
     }
     if handover && !no_routes {
-        super::hysteria::shared().begin_handover();
+        super::managed::shared().begin_handover();
         if let Some(state) = session.take() {
             let previous = HANDOVER.lock().unwrap().replace(state);
             drop(previous);
         }
         return;
     }
-    super::hysteria::shared().stop_all();
-    super::trojan::shared().stop_all();
+    super::managed::shared().stop_all();
     if let Some(state) = session.take() {
         retire(state, no_routes);
     }

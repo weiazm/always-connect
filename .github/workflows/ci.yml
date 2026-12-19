@@ -123,6 +123,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Restore the Cargo cache (linux)
         # Main's last run warms it; pull requests only read it (§82.4).
         uses: actions/cache/restore@v6
@@ -186,9 +190,12 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends dante-server
           sudo systemctl stop danted 2>/dev/null || true
           scripts/socks5-interop-test.sh
-      - name: Hysteria2 interop with official server (pinSHA256, TCP/UDP, salamander, port hopping; DESIGN §七十)
-        timeout-minutes: 5
-        run: scripts/hysteria-interop-test.sh
+      - name: Managed proxy engine 7-protocol interop and patch tests (spec/sing-box-proxy.md)
+        timeout-minutes: 8
+        env:
+          PROXY_ENGINE_STRICT_GO: '1'
+          PROXY_ENGINE_RUN_TESTS: '1'
+        run: scripts/proxy-engine-interop-test.sh
       - name: Stop test gateway
         if: always()
         run: sudo core/scripts/ocserv-test.sh stop
@@ -209,6 +216,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Restore the Cargo cache (macos-release)
         # Main's last run warms it; pull requests only read it (§82.4).
         uses: actions/cache/restore@v6
@@ -516,6 +527,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Restore the Cargo cache (macos-debug)
         # Main's last run warms it; pull requests only read it (§82.4).
         uses: actions/cache/restore@v6
@@ -554,12 +569,16 @@ jobs:
       - name: Proxy tunnel works when PF is changed (DESIGN §95)
         timeout-minutes: 3
         run: sudo env GITHUB_ACTIONS=true scripts/proxy-tun-pf-test.sh core/target/debug/examples/proxy-tun-check
-      - name: Proxy-only lifecycle, Hysteria2 and exit protection through real utun (DESIGN §95)
-        timeout-minutes: 5
+      - name: Proxy-only lifecycle, managed proxy engine and exit protection through real utun (DESIGN §95)
+        timeout-minutes: 6
         run: |
-          scripts/bundle-hysteria.sh /tmp/hy2-bundle
+          PROXY_ENGINE_STRICT_GO=1 PROXY_ENGINE_BUILD_TEST_SERVER=/tmp/proxy-engine-server \
+            scripts/bundle-proxy-engine.sh /tmp/proxy-engine-bundle
           (cd core && cargo build --example proxy-only-check)
-          sudo GITHUB_ACTIONS=true AC_HY2_BIN=/tmp/hy2-bundle/bin/hysteria scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check
+          sudo GITHUB_ACTIONS=true \
+            AC_PROXY_ENGINE_BIN=/tmp/proxy-engine-bundle/bin/alwaysconnect-proxy \
+            AC_PROXY_TEST_SERVER=/tmp/proxy-engine-server \
+            scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check
       - name: Cisco engine harness (fake Cisco CLI)
         # Sources/App/CiscoEngine.swift against core/scripts/
         # fake-cisco-vpn.sh (DESIGN.md §21.4): connect, drop + re-login,
@@ -591,6 +610,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Restore the Cargo cache (macos-release)
         # Main's last run warms it; pull requests only read it (§82.4).
         uses: actions/cache/restore@v6
@@ -630,6 +653,17 @@ jobs:
       - name: Split list rules (domains, geosite, geoip, networks; bundled data)
         # Sources/App/ListRules.swift with Sources/App/GeoData (DESIGN.md §26.13).
         run: scripts/list-rules-test.sh
+      - name: Saved App settings through nine managed proxy entrances (loopback)
+        timeout-minutes: 10
+        env:
+          PROXY_ENGINE_STRICT_GO: '1'
+          PROXY_ENGINE_RUN_TESTS: '1'
+        run: scripts/proxy-engine-interop-test.sh
+      - name: Guest test-only sing-box server staging and HY2 loopback (no VM)
+        timeout-minutes: 5
+        run: python3 -B scripts/vm-tests/test_proxy_server_staging.py -v
+      - name: Proxy engine install rollback and legacy cleanup (stub launchctl)
+        run: scripts/service-swap-test.sh
       - name: Configuration sharing (export, import, undo; stand-in service and keychain)
         # Sources/App/ConfigShare.swift with the Rust core (DESIGN.md §七十五), in a
         # settings suite of its own. Two Macs sharing a real file are Mac proof (L36).
@@ -734,6 +768,10 @@ jobs:
       HOMEBREW_NO_INSTALL_FROM_API: '1'
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Require Intel and install build dependencies
         timeout-minutes: 20
         run: |
@@ -765,9 +803,13 @@ jobs:
         run: |
           scripts/pf-dns-uid-test.sh --ci "$PWD/.local-build/AlwaysConnectHelper"
           sudo scripts/pf-loopback-test.sh "$PWD/.local-build/AlwaysConnectHelper"
-      - name: Proxy-only through real utun with bundled x86_64 Hysteria2 (DESIGN §95)
-        timeout-minutes: 6
+      - name: Proxy-only through real utun with bundled x86_64 managed proxy engine (DESIGN §95)
+        timeout-minutes: 8
         run: |
+          PROXY_ENGINE_STRICT_GO=1 PROXY_ENGINE_BUILD_TEST_SERVER=/tmp/proxy-engine-server-x86_64 \
+            scripts/bundle-proxy-engine.sh /tmp/proxy-engine-check-x86_64
           (cd core && cargo build --example proxy-only-check)
-          sudo GITHUB_ACTIONS=true AC_HY2_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/hysteria/bin/hysteria" \
+          sudo GITHUB_ACTIONS=true \
+            AC_PROXY_ENGINE_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy" \
+            AC_PROXY_TEST_SERVER=/tmp/proxy-engine-server-x86_64 \
             scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check

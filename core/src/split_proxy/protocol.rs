@@ -14,14 +14,29 @@ pub(super) const PROXY_CLOSED: &str = "代理关闭了连接";
 pub(super) const PROXY_TIMEOUT: &str = "代理没有回应（超时）";
 pub(super) const HTTP_NOT_A_PROXY: &str = "对方不是 HTTP 代理";
 
+/// Failure class returned by a managed local SOCKS5 entrance (spec/sing-box-proxy.md §5).
+/// Only `Unreachable` allows Trojan's optional retry through the VPN tunnel;
+/// certificate, authentication, policy, and unknown failures conservatively refuse retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryClass {
+    Unreachable,
+    Refused,
+    Unknown,
+}
+
 struct ProxyError {
     category: QueryError,
     message: String,
+    retry_class: RetryClass,
 }
 
 impl ProxyError {
     fn new(category: QueryError, message: impl Into<String>) -> Self {
-        Self { category, message: message.into() }
+        Self { category, message: message.into(), retry_class: RetryClass::Unknown }
+    }
+
+    fn classified(category: QueryError, retry_class: RetryClass, message: impl Into<String>) -> Self {
+        Self { category, message: message.into(), retry_class }
     }
 }
 
@@ -154,17 +169,22 @@ fn socks5_command(stream: &mut (impl Read + Write), command: u8, target: &Target
     read_exact(stream, &mut head)?;
     if head[0] != 5 { return Err("对方不是 SOCKS5 代理".into()); }
     if head[1] != 0 {
-        let (category, message) = match head[1] {
-            2 => (QueryError::ConnectionRefused, "代理的规则不允许这个连接"),
-            3 => (QueryError::ServerFailure, "代理那边网络不可达"),
-            4 => (QueryError::ServerFailure, "代理那边找不到这个网站"),
-            5 => (QueryError::ConnectionRefused, "网站拒绝了代理的连接"),
-            6 => (QueryError::Timeout, "代理那边连接超时"),
-            7 if command == 3 => (QueryError::ConnectionRefused, "代理不支持 UDP 转发"),
-            7 | 8 => (QueryError::ConnectionRefused, "代理不支持这种请求"),
-            _ => (QueryError::ServerFailure, "代理报告连接失败"),
+        let (category, retry_class, message) = match head[1] {
+            0x81 => (QueryError::ConnectionRefused, RetryClass::Refused, "证书对不上（服务端证书校验失败）"),
+            0x82 => (QueryError::ConnectionRefused, RetryClass::Refused, "认证失败（密码或凭据不对）"),
+            0x83 => (QueryError::Timeout, RetryClass::Unreachable, "连不上服务器（连接超时或不可达）"),
+            0x84 => (QueryError::ServerFailure, RetryClass::Unreachable, "TLS 握手中断（服务器关闭或重置连接）"),
+            0x85 => (QueryError::ConnectionRefused, RetryClass::Refused, "指定的网络接口不可用"),
+            2 => (QueryError::ConnectionRefused, RetryClass::Refused, "代理的规则不允许这个连接"),
+            3 => (QueryError::ServerFailure, RetryClass::Unreachable, "代理那边网络不可达"),
+            4 => (QueryError::ServerFailure, RetryClass::Unreachable, "代理那边找不到这个网站"),
+            5 => (QueryError::ConnectionRefused, RetryClass::Unreachable, "网站拒绝了代理的连接"),
+            6 => (QueryError::Timeout, RetryClass::Unreachable, "代理那边连接超时"),
+            7 if command == 3 => (QueryError::ConnectionRefused, RetryClass::Refused, "代理不支持 UDP 转发"),
+            7 | 8 => (QueryError::ConnectionRefused, RetryClass::Refused, "代理不支持这种请求"),
+            _ => (QueryError::ServerFailure, RetryClass::Unknown, "代理报告连接失败"),
         };
-        return Err(ProxyError::new(category, message));
+        return Err(ProxyError::classified(category, retry_class, message));
     }
     Ok(match head[3] {
         1 => {
@@ -289,8 +309,18 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
 /// Open `target:port` through `server`. Bytes already read past the
 /// proxy's answer come back with the stream.
 pub fn open_through(server: &Server, target: &Target, port: u16) -> Result<(TcpStream, Vec<u8>), String> {
-    let mut stream = connect_proxy(server)?;
-    let early = handshake(&mut stream, server, target, port).map_err(|error| error.message)?;
+    open_through_classified(server, target, port).map_err(|(_, msg)| msg)
+}
+
+/// Like `open_through`, also returning the retry classification for managed
+/// local entrances (Trojan optional VPN tunnel retry).
+pub fn open_through_classified(
+    server: &Server,
+    target: &Target,
+    port: u16,
+) -> Result<(TcpStream, Vec<u8>), (RetryClass, String)> {
+    let mut stream = connect_proxy_until(server, None).map_err(|e| (e.retry_class, e.message))?;
+    let early = handshake(&mut stream, server, target, port).map_err(|e| (e.retry_class, e.message))?;
     finish_handshake(&stream);
     Ok((stream, early))
 }

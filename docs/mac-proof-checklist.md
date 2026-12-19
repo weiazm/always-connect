@@ -625,6 +625,7 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
 - [ ] L89（DESIGN §112.7、§112.8）开着分流代理正常使用 2 小时以上：`alwaysconnect logs --source helper` 里不再出现「经代理打开 198.19.255.x 失败」和组播地址；不再出现「应答已过期，请重新打开网页」；面板没有因为单个网站失败而变色。
 - [ ] L90（DESIGN §一百一十七）在一个挡 UDP 的网络（或在网关上只放行 TCP 的手机热点）上，给 Hysteria2 代理设一个 Trojan 备用：命中规则的网站自动改经 Trojan 打开，面板该行写「改用「备用名」」，网络恢复约一分钟后切回 Hysteria2。另测 Trojan 打开「直连不通时经 Cisco 连接」、自建连接连着且本地网络连不上服务器时：网站照常打开，面板写正经 Cisco 连接；关掉开关后同样情况打不开、不改走别的路。记录 Trojan、Hysteria2、SOCKS5 经同一服务器打开同一网站的检测延迟和常驻开销（`footprint`、CPU、每秒唤醒）。
 - [ ] L91（DESIGN §一百一十八）在 macOS 13 / 14（如 Sonoma 14.2）真机上核对界面：选用 22 字符以上的域名作为服务器名时打开菜单栏面板，服务器名截断且保留下拉箭头，总控卡两行图标与开关左右对齐，下方拦截提示、红按钮、选项卡与底部工具栏无左缘裁切和右侧留白；依次打开设置 7 页与分享/规则弹窗，单行分组表单脚注均左对齐，切换标签页不改变窗口尺寸。
+- [ ] L92（DESIGN §一百二十一、§121.6）在真实 Mac 上（含从旧版升级与全新安装，以及可选 Intel Mac）对接真实多协议服务端，逐一实测 Trojan、Hysteria2、VLESS-Reality（含非空 `sid`）、AnyTLS、SS2022、TUIC、VMess-WS/WSS（含带查询参数路径）七种托管协议的连通与出口 IP（跨语言 9 入口回环、凭据故障隔离、主备切换、安装回滚与测试服务端暂存已由 `SGP-02`–`SGP-05` 与 `TRJ-02` 覆盖）；确认多节点共享 1 个以 `nobody` 且无附属组运行的 `alwaysconnect-proxy` 进程、升级后旧 `/Library/Application Support/AlwaysConnect-hysteria-client` / `/Library/PrivilegedHelperTools/AlwaysConnect-hysteria` / `/Library/Application Support/AlwaysConnect-hysteria` 已清除，并记录未启用、仅原生 SOCKS5、单托管节点、多托管节点共享及关闭后的 `footprint`、CPU、每秒唤醒。
 
 ## N. Intel Mac（DESIGN §七十九，全部需 Intel 真机实测）
 
@@ -635,7 +636,7 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
 - [ ] N2 后台服务：App 里安装后台服务（管理员密码一次），面板不再提示安装；`/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect --version` 显示 GnuTLS 且有 DTLS（仅 macOS 15+）。
 - [ ] N3 经 Cisco（macOS 13+）：自动登录、手机确认、连上；断开 Wi-Fi 10 秒再连回，期间网页打不开（断线保护），恢复后自动重连；面板「断开」后立即恢复直连。
 - [ ] N4 自建连接（macOS 15+）：设置 → 分流打开自建连接，连上后分流直连的网站走本地网络、其余走 VPN；睡眠唤醒、换 Wi-Fi 后自动恢复。
-- [ ] N5 代理与出口闸门：加一个 SOCKS5 或 Hysteria2 代理规则，命中的网站经代理打开；开出口保护时受保护 App 的连接照常放行或拦截。
+- [ ] N5 代理与出口闸门：加一个 SOCKS5 与托管代理（如 Trojan / Hysteria2 / VLESS-Reality）规则，命中的网站经代理打开且 `alwaysconnect-proxy` 为 `x86_64` 单进程运行；开出口保护时受保护 App 的连接照常放行或拦截。
 - [ ] N6 更新与退出：之后有新版本时点「更新」装上 x86_64 新版并自动重连；退出 App 后网络直连、没有残留封网；开销与 Apple Silicon 同口径采样（`footprint`、`top -stats cpu,idlew`）无异常。
 
 ## O. 命令行控制（DESIGN §八十九）

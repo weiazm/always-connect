@@ -29,7 +29,7 @@ extension HelperDaemon {
             if forced.contains(pid) {
                 let name = names[pid] ?? ""
                 let detail: Observability.Detail = name.contains("openconnect") ? .openconnect
-                    : name.contains("hysteria") ? .hysteria : .other
+                    : (name.contains("alwaysconnect-proxy") || name.contains("hysteria")) ? .hysteria : .other
                 Observability.record(.forcedProcess, detail)
             }
         }
@@ -44,13 +44,15 @@ extension HelperDaemon {
         let dir = CLIOrchestrator.defaultSupportDir
         let script = dir.appendingPathComponent("alwaysconnect-vpnc.sh").path
         let gate = ClientRequirement.egressGatePath
-        let hysteria = ClientRequirement.hysteriaPath
+        let engine = ClientRequirement.proxyEnginePath
+        let legacyHy = ClientRequirement.legacyHysteriaClientPath
         let quotedScript = CLIOrchestrator.shellQuoted(script)
         return [
             ("openconnect", "--script=" + quotedScript),
             ("openconnect", "--script=" + CLIOrchestrator.shellQuoted(gate) + " " + quotedScript),
             (gate, gate + " " + script),
-            (hysteria, hysteria + " client"),
+            (engine, engine + " run -c stdin"),
+            (legacyHy, legacyHy + " client"),
             (ClientRequirement.legacyHysteriaPath, ClientRequirement.legacyHysteriaPath + " client"),
         ]
     }

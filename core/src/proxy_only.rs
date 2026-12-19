@@ -174,8 +174,8 @@ impl ProxyOnly {
             ctl.invalidate();
         }
         if let Some(s) = &self.session {
-            crate::split_proxy::trojan::shared().network_changed();
-            if network.interface.is_none() { crate::split_proxy::hysteria::shared().physical_network_lost(&s.routing); }
+            crate::split_proxy::managed::shared().network_changed();
+            if network.interface.is_none() { crate::split_proxy::managed::shared().physical_network_lost(&s.routing); }
             else { s.routing.reset_health(); }
         }
         self.network = network;
@@ -216,7 +216,7 @@ impl ProxyOnly {
         let ok = redirect::sync_with_egress(
             &mut self.session, table, &self.forwarder, &self.routes, self.no_routes, gate, local_egress,
             self.network.interface.as_deref().map(|interface| (interface, self.network.gateway.as_deref().unwrap_or(""))),
-            change, &[]);
+            change, &[], false);
         self.error = (!ok).then_some(REDIRECT_FAILED);
         if !ok { network_guard::log(REDIRECT_FAILED); }
     }

@@ -86,7 +86,7 @@ struct ProxySections: View {
                         .buttonStyle(.borderless)
                 }
             } footer: {
-                Footnote("命中规则的网站经你的 SOCKS5 / HTTP / Hysteria2 / Trojan 代理访问；代理不通时改经它的备用代理，没设备用就打不开，不会改走直连或 Cisco。"
+                Footnote("命中规则的网站经你配置的代理（SOCKS5 / HTTP / Trojan / Hysteria2 / VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS）访问；代理不通时改经它的备用代理，没设备用就打不开，不会改走直连或 Cisco。"
                          + (routes.count > 1 ? "几个代理都命中同一个网站时，用排在前面的。" : ""))
             }
         }
@@ -133,7 +133,7 @@ struct ProxySections: View {
             ForEach([
                 "域名、网站清单规则：查 DNS 之前就交给代理，域名由代理解析，排在「不走 Cisco 的网站」之前；如果同时受出口保护，会先经此代理核实出口。",
                 "geoip、网段规则：按 DNS 答复的地址判断（连着 Cisco 时问 Cisco 的 DNS，否则问本地网络的）；直接写的网段，连 IP 也走代理。",
-                "TCP 全部代理都转发；UDP（如 QUIC / HTTP/3）经 SOCKS5、Hysteria2 和 Trojan 转发，HTTP 代理的网站浏览器会自动改用 TCP。",
+                "TCP 全部代理都转发；UDP（如 QUIC / HTTP/3）经 SOCKS5 及支持 UDP 的托管协议转发，HTTP 与 VMess-WS 代理的网站浏览器会自动改用 TCP。",
                 "代理服务器本身走本地网络，不经 Cisco（Hysteria2 也只能这样：Cisco 隧道的包太小，QUIC 过不去）。Trojan 可以设成本地网络连不上时经 Cisco 连服务器。",
                 "有的网络会挡 UDP，Hysteria2 就连不上：给它设一个 Trojan（走 TCP）做「连不上时改用」的备用代理，会自动切过去，恢复后切回。",
                 "Cisco 没连时代理照样生效（只开代理）：命中规则的网站走代理，其余走本地网络。",
@@ -153,6 +153,11 @@ struct ProxySections: View {
         case .http: return "globe"
         case .hysteria2: return "bolt.fill"
         case .trojan: return "lock.shield"
+        case .vless: return "sparkles"
+        case .anytls: return "lock.rectangle.stack"
+        case .ss2022: return "key.fill"
+        case .tuic: return "wind"
+        case .vmess: return "arrow.left.arrow.right.circle"
         }
     }
 
@@ -241,6 +246,7 @@ struct ProxyEditor: View {
     @State private var exceptions: String
     @State private var dns: RouteDNSDraft
     @State private var dnsNotice: String?
+    @State private var commitError: String?
     /// The check made on 完成, for the address and rules it was made with.
     @State private var result: (key: String, check: ProxyCheck)?
     @State private var checkingNow = false
@@ -304,10 +310,11 @@ struct ProxyEditor: View {
             return domainMatchers.contains { m in host == m || host.hasSuffix("." + m) }
         }
     }
-    /// A saved password is kept when editing without retyping it.
+    /// A saved password is kept only for the same entry & same protocol.
     private var keepsPassword: Bool {
-        guard let l = parsed.link, l.password == nil, original.passwordStamp != nil else { return false }
-        if l.kind.passwordOnly { return original.kind == l.kind }
+        guard let l = parsed.link, l.kind.usesPassword, l.password == nil,
+              original.unsupportedKind == nil, original.kind == l.kind, original.passwordStamp != nil else { return false }
+        if l.kind.isManaged { return true }
         guard let user = l.username else { return false }
         return original.username == user
     }
@@ -316,10 +323,24 @@ struct ProxyEditor: View {
         guard let l = parsed.link, l.kind == .hysteria2, let obfs = l.obfs, l.obfsPassword == nil else { return false }
         return original.kind == .hysteria2 && original.obfs == obfs && original.obfsPasswordStamp != nil
     }
+    /// A saved UUID (VLESS / TUIC / VMess) is kept only for the same protocol.
+    private var keepsUUID: Bool {
+        guard let l = parsed.link, l.kind.usesUUID, l.uuid == nil else { return false }
+        return original.unsupportedKind == nil && original.kind == l.kind && original.uuidStamp != nil
+    }
+    /// A saved tokenized VMess WebSocket path is kept when editing non-secret fields.
+    private var keepsWsPath: Bool {
+        guard let l = parsed.link, l.kind == .vmess, l.wsPath == nil else { return false }
+        return original.kind == .vmess && original.wsPathStamp != nil
+    }
     private var missingPassword: Bool {
-        guard let l = parsed.link else { return false }
-        if l.kind.passwordOnly { return l.password == nil && !keepsPassword }
+        guard let l = parsed.link, l.kind.usesPassword else { return false }
+        if l.kind.isManaged { return l.password == nil && !keepsPassword }
         return l.username != nil && l.password == nil && !keepsPassword
+    }
+    private var missingUUID: Bool {
+        guard let l = parsed.link, l.kind.usesUUID else { return false }
+        return l.uuid == nil && !keepsUUID
     }
     private var missingObfsPassword: Bool {
         guard let l = parsed.link, l.kind == .hysteria2, l.obfs != nil else { return false }
@@ -344,7 +365,7 @@ struct ProxyEditor: View {
         // No sites: the proxy is only another one's backup (§4.2).
         guard parsed.link != nil, rulesParsed.issues.isEmpty,
               exceptionsParsed.issues.isEmpty, dns.valid else { return false }
-        return !missingPassword && !missingObfsPassword
+        return !missingPassword && !missingUUID && !missingObfsPassword
     }
 
     var body: some View {
@@ -355,14 +376,14 @@ struct ProxyEditor: View {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("代理地址").font(.callout.weight(.medium))
-                        AlwaysTextField("socks5://、http://、hysteria2:// 或 trojan:// 链接", text: $link, monospaced: true)
+                        AlwaysTextField("socks5://、http://、hy2://、trojan://、vless://、anytls://、ss://、tuic:// 或 vmess:// 链接", text: $link, monospaced: true)
                         status
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("名称").font(.callout.weight(.medium))
                         AlwaysTextField(parsed.link.map { l in
-                            l.name ?? (l.kind.passwordOnly ? l.host : "\(l.host):\(l.port)")
+                            l.name ?? (l.kind.isManaged ? l.host : "\(l.host):\(l.port)")
                         } ?? "可不填", text: $name)
                     }
 
@@ -409,6 +430,15 @@ struct ProxyEditor: View {
             }
             .frame(height: 430)
 
+            if let commitError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(commitError).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+
             HStack {
                 Spacer()
                 Button("取消", action: cancel).keyboardShortcut(.cancelAction)
@@ -426,9 +456,16 @@ struct ProxyEditor: View {
     @ViewBuilder private var status: some View {
         switch parsed {
         case .link(let l):
-            let warn = missingPassword || missingObfsPassword
+            let warn = missingPassword || missingUUID || missingObfsPassword
             let text: String = {
+                if missingUUID {
+                    return l.kind == .vmess
+                        ? "\(l.summary)，请粘贴完整的 vmess:// 链接（含 UUID）"
+                        : "\(l.summary)，还缺 UUID：粘贴含 UUID 的完整链接"
+                }
                 if missingPassword {
+                    if l.kind == .ss2022 { return "\(l.summary)，还缺密钥：粘贴含方法与密钥的完整 ss:// 链接" }
+                    if l.kind == .tuic { return "\(l.summary)，还缺密码：写成 uuid:密码@地址" }
                     return l.kind.passwordOnly
                         ? "\(l.summary)，还缺密码：写成 密码@地址"
                         : "\(l.summary)，还缺密码：写成 用户名:密码@地址"
@@ -437,19 +474,33 @@ struct ProxyEditor: View {
                     return "\(l.summary)，还缺混淆密码：加上 obfs-password=密码"
                 }
                 var note = ""
-                if keepsPassword { note += "，沿用已存的密码" }
+                if keepsUUID { note += "，沿用已存的 UUID" }
+                if keepsPassword { note += l.kind == .ss2022 ? "，沿用已存的密钥" : "，沿用已存的密码" }
                 if keepsObfsPassword { note += "，沿用已存的混淆密码" }
+                if keepsWsPath { note += "，沿用已存的路径" }
                 return l.summary + note
             }()
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Image(systemName: warn ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                Text(text).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Image(systemName: warn ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    Text(text).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption)
+                .foregroundStyle(warn ? Color.orange : Color.green)
+                if !warn && l.kind == .vmess && l.tls != true {
+                    let scy = (l.security ?? "auto").lowercased()
+                    let noInnerCipher = (scy == "none" || scy == "zero")
+                    Text(noInnerCipher
+                         ? "提示：该链接为明文 WebSocket（无外层 TLS 且 scy=\(scy)），流量全程无加密，建议改用 WSS 或开启内层加密。"
+                         : "提示：该链接为明文 WebSocket（无外层 TLS），仅依靠 VMess 内层加密（\(scy)），如服务端支持建议优先用 WSS。")
+                        .font(.caption)
+                        .foregroundStyle(noInnerCipher ? Color.orange : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .font(.caption)
-            .foregroundStyle(warn ? Color.orange : Color.green)
         case .problem(let problem):
             if link.trimmingCharacters(in: .whitespaces).isEmpty {
-                Text("支持 socks5://、http://、hysteria2://（hy2://）、trojan://、主机:端口，也可粘贴逗号写法")
+                Text("支持 socks5://、http://、hy2://（hysteria2://）、trojan://、vless://、anytls://、ss://、tuic://、vmess://、主机:端口，也可粘贴逗号写法")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -501,8 +552,8 @@ struct ProxyEditor: View {
         } else if checkingNow {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(parsed.link?.kind.passwordOnly == true
-                     ? "正在检测：连上服务器、核对密码与证书、试着经它打开规则里的网站…"
+                Text(parsed.link?.kind.isManaged == true
+                     ? "正在检测：连上服务器、核对凭据与证书、试着经它打开规则里的网站…"
                      : "正在检测：连代理、核对密码、试着经它打开规则里的网站…")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -529,49 +580,20 @@ struct ProxyEditor: View {
 
     private func candidate(_ l: ProxyLink) -> ProxyRoute {
         var saved = original
-        saved.kind = l.kind
-        saved.host = l.host
-        saved.port = l.port
+        saved.applyProtocolFields(from: l)
         saved.sites = rulesParsed.sites
         let excluded = exceptionsParsed.sites
         saved.exceptions = excluded.isEmpty ? nil : excluded
         saved.dns = dns.value
         let typedName = name.trimmingCharacters(in: .whitespaces)
-        let defaultName = l.kind.passwordOnly ? l.host : "\(l.host):\(l.port)"
+        let defaultName = l.kind.isManaged ? l.host : "\(l.host):\(l.port)"
         saved.name = !typedName.isEmpty ? typedName : (l.name ?? defaultName)
-        saved.username = l.username
         saved.fallbackID = fallbackID == original.id ? nil : fallbackID
         saved.viaCisco = l.kind == .trojan && viaCisco ? true : nil
-        if l.kind == .trojan {
-            saved.sni = l.sni
-            saved.pinSHA256 = l.pinSHA256
-            saved.hysteriaPorts = nil
-            saved.obfs = nil
-            saved.obfsPasswordStamp = nil
-            saved.ech = nil
-            saved.upMbps = nil
-            saved.downMbps = nil
-            saved.hopSeconds = nil
-        } else if l.kind == .hysteria2 {
-            saved.hysteriaPorts = l.ports
-            saved.sni = l.sni
-            saved.pinSHA256 = l.pinSHA256
-            saved.obfs = l.obfs
-            saved.ech = l.ech
-            saved.upMbps = l.upMbps
-            saved.downMbps = l.downMbps
-            saved.hopSeconds = l.hopSeconds
-        } else {
-            saved.hysteriaPorts = nil
-            saved.sni = nil
-            saved.pinSHA256 = nil
-            saved.obfs = nil
-            saved.obfsPasswordStamp = nil
-            saved.ech = nil
-            saved.upMbps = nil
-            saved.downMbps = nil
-            saved.hopSeconds = nil
-        }
+        if !keepsPassword && l.password == nil { saved.passwordStamp = nil }
+        if !keepsObfsPassword && l.obfsPassword == nil { saved.obfsPasswordStamp = nil }
+        if !keepsUUID && l.uuid == nil { saved.uuidStamp = nil }
+        if !keepsWsPath && !(l.wsPath?.contains("?") ?? false) { saved.wsPathStamp = nil }
         return saved
     }
 
@@ -583,14 +605,17 @@ struct ProxyEditor: View {
             dnsNotice = RouteDNSDraft.updateMessage
             return
         }
+        commitError = nil
         if matchesSaved { commit(l); return }
         if overriding || savesBeforeChecking { commit(l); return }
         let route = candidate(l)
         let password = l.password ?? (keepsPassword ? ProxyPasswords.password(for: original) : nil)
         let obfsPassword = l.obfsPassword ?? (keepsObfsPassword ? ProxyPasswords.obfsPassword(for: original) : nil)
+        let uuid = l.uuid ?? (keepsUUID ? ProxyPasswords.uuid(for: original) : nil)
+        let wsPath = l.wsPath ?? (keepsWsPath ? ProxyPasswords.wsPath(for: original) : route.wsPath)
         let key = checkKey
         checkingNow = true
-        ProxyCheck.runAsync(route, password: password, obfsPassword: obfsPassword) { check in
+        ProxyCheck.runAsync(route, password: password, obfsPassword: obfsPassword, uuid: uuid, wsPath: wsPath) { check in
             checkingNow = false
             result = (key, check)
             if check.level == .ok, key == checkKey { commit(l) }
@@ -599,32 +624,18 @@ struct ProxyEditor: View {
 
     private func commit(_ l: ProxyLink) {
         var saved = candidate(l)
-        if l.kind == .trojan {
-            ProxyPasswords.deleteObfs(for: saved)
-            if let password = l.password {
-                saved.passwordStamp = ProxyPasswords.save(password, for: saved) ? UUID().uuidString : nil
-            }
-        } else if l.kind == .hysteria2 {
-            if let password = l.password {
-                saved.passwordStamp = ProxyPasswords.save(password, for: saved) ? UUID().uuidString : nil
-            }
-            if l.obfs == nil {
-                ProxyPasswords.deleteObfs(for: saved)
-                saved.obfsPasswordStamp = nil
-            } else if let obfsPassword = l.obfsPassword {
-                saved.obfsPasswordStamp = ProxyPasswords.saveObfs(obfsPassword, for: saved) ? UUID().uuidString : nil
-            }
-        } else {
-            ProxyPasswords.deleteObfs(for: saved)
-            saved.obfsPasswordStamp = nil
-            if l.username == nil {
-                ProxyPasswords.delete(for: saved)
-                saved.passwordStamp = nil
-            } else if let password = l.password {
-                // Only a stamp goes into the settings; the password into the keychain.
-                saved.passwordStamp = ProxyPasswords.save(password, for: saved) ? UUID().uuidString : nil
-            }
+        guard ProxyPasswords.commitSecrets(
+            for: &saved,
+            link: l,
+            keepsPassword: keepsPassword,
+            keepsObfsPassword: keepsObfsPassword,
+            keepsUUID: keepsUUID,
+            keepsWsPath: keepsWsPath
+        ) else {
+            commitError = "保存凭据到钥匙串失败，已保留原有设置。请重试或检查钥匙串权限。"
+            return
         }
+        commitError = nil
         if !matchesSaved || original.dns != saved.dns { saved.healthRevision = UUID() }
         done(saved)
     }

@@ -23,7 +23,8 @@ import Security
 enum ClientRequirement {
     static let appIdentifier = "com.alwaysconnect.app"
     static let egressGatePath = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate"
-    static let hysteriaPath = "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria"
+    static let proxyEnginePath = "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy"
+    static let legacyHysteriaClientPath = "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria"
     static let legacyHysteriaPath = "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"
 
     /// The control channel pins the leaf even for a team certificate.
@@ -89,10 +90,10 @@ enum ClientRequirement {
         verifiesBundledBinary(atPath: egressGatePath)
     }
 
-    /// The bundled official Hysteria2 client must carry our exact leaf
-    /// certificate (§七十). Called by the core before a client first runs.
-    static func verifiesHysteria(atPath path: String) -> Bool {
-        path == hysteriaPath && verifiesBundledBinary(atPath: path)
+    /// The bundled minimal sing-box proxy engine must carry our exact leaf
+    /// certificate (spec/sing-box-proxy.md §6). Called by the core before launch.
+    static func verifiesProxyEngine(atPath path: String) -> Bool {
+        path == proxyEnginePath && verifiesBundledBinary(atPath: path)
     }
 
     /// The installed components have the same leaf as this running service,

@@ -1,0 +1,315 @@
+diff --git a/common/tls/certificate_sha256_test.go b/common/tls/certificate_sha256_test.go
+new file mode 100644
+index 0000000..7b4768a
+--- /dev/null
++++ b/common/tls/certificate_sha256_test.go
+@@ -0,0 +1,175 @@
++package tls
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
++	"math/big"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++)
++
++func makeSelfSignedCert(t *testing.T, key *ecdsa.PrivateKey, serial int64, dnsName string) (tls.Certificate, []byte) {
++	t.Helper()
++	tmpl := &x509.Certificate{
++		SerialNumber:          big.NewInt(serial),
++		Subject:               pkix.Name{CommonName: dnsName},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(24 * time.Hour),
++		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		BasicConstraintsValid: true,
++		DNSNames:              []string{dnsName},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tls.Certificate{
++		Certificate: [][]byte{der},
++		PrivateKey:  key,
++	}, der
++}
++
++func handshakeWithServer(t *testing.T, serverCert tls.Certificate, opts option.OutboundTLSOptions) error {
++	t.Helper()
++	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{serverCert}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		_ = conn.(*tls.Conn).Handshake()
++	}()
++	cfg, err := NewSTDClient(context.Background(), log.NewNOPFactory().Logger(), "", opts)
++	if err != nil {
++		return err
++	}
++	raw, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer raw.Close()
++	clientConn, err := cfg.Client(raw)
++	if err != nil {
++		return err
++	}
++	return clientConn.HandshakeContext(context.Background())
++}
++
++func TestCertificateSHA256Pinning(t *testing.T) {
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	certA, derA := makeSelfSignedCert(t, key, 1, "proxy.example.test")
++	// Re-signed with the SAME key but different serial -> same SPKI public key, different leaf DER.
++	certResigned, _ := makeSelfSignedCert(t, key, 2, "proxy.example.test")
++	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	certOther, derOther := makeSelfSignedCert(t, otherKey, 3, "other.example.test")
++
++	pinA := sha256.Sum256(derA)
++	wrongPin := sha256.Sum256(derOther)
++
++	// 1. Matching leaf DER fingerprint succeeds (even without system trust or SNI).
++	if err := handshakeWithServer(t, certA, option.OutboundTLSOptions{
++		Enabled:           true,
++		DisableSNI:        true,
++		CertificateSHA256: badoption.Listable[[]byte]{pinA[:]},
++	}); err != nil {
++		t.Fatalf("expected matching pin to succeed, got: %v", err)
++	}
++
++	// 2. Wrong fingerprint is rejected.
++	if err := handshakeWithServer(t, certA, option.OutboundTLSOptions{
++		Enabled:           true,
++		ServerName:        "proxy.example.test",
++		CertificateSHA256: badoption.Listable[[]byte]{wrongPin[:]},
++	}); err == nil {
++		t.Fatal("expected wrong pin to fail")
++	}
++
++	// 3. Re-signed cert with the same key has a different DER and MUST be rejected.
++	if err := handshakeWithServer(t, certResigned, option.OutboundTLSOptions{
++		Enabled:           true,
++		ServerName:        "proxy.example.test",
++		CertificateSHA256: badoption.Listable[[]byte]{pinA[:]},
++	}); err == nil {
++		t.Fatal("expected same-key re-signed cert to fail leaf DER pin")
++	}
++
++	// 4. Pinned cert placed as non-leaf (second in chain) MUST be rejected.
++	nonLeafChain := tls.Certificate{
++		Certificate: [][]byte{derOther, derA},
++		PrivateKey:  otherKey,
++	}
++	if err := handshakeWithServer(t, nonLeafChain, option.OutboundTLSOptions{
++		Enabled:           true,
++		ServerName:        "other.example.test",
++		CertificateSHA256: badoption.Listable[[]byte]{pinA[:]},
++	}); err == nil {
++		t.Fatal("expected pinned cert at non-leaf position to fail")
++	}
++
++	// 5. Without pin, wrong server name is rejected even when CA is trusted.
++	pemA := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derA}))
++	if err := handshakeWithServer(t, certA, option.OutboundTLSOptions{
++		Enabled:     true,
++		ServerName:  "wrong.example.test",
++		Certificate: badoption.Listable[string]{pemA},
++	}); err == nil {
++		t.Fatal("expected wrong server name to fail")
++	}
++
++	// 6. Without pin, matching server name and trusted CA succeeds.
++	if err := handshakeWithServer(t, certA, option.OutboundTLSOptions{
++		Enabled:     true,
++		ServerName:  "proxy.example.test",
++		Certificate: badoption.Listable[string]{pemA},
++	}); err != nil {
++		t.Fatalf("expected trusted cert with matching server name to succeed, got: %v", err)
++	}
++
++	// 7. Verify STDConfig (used by QUIC / Hysteria2 / TUIC) preserves VerifyPeerCertificate.
++	cfg, err := NewSTDClient(context.Background(), log.NewNOPFactory().Logger(), "", option.OutboundTLSOptions{
++		Enabled:           true,
++		DisableSNI:        true,
++		CertificateSHA256: badoption.Listable[[]byte]{pinA[:]},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	stdCfg, err := cfg.STDConfig()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if stdCfg.VerifyPeerCertificate == nil {
++		t.Fatal("expected STDConfig.VerifyPeerCertificate to be set")
++	}
++	if err := stdCfg.VerifyPeerCertificate([][]byte{derA}, nil); err != nil {
++		t.Fatalf("expected STDConfig pin check to pass, got: %v", err)
++	}
++	if err := stdCfg.VerifyPeerCertificate([][]byte{derOther, derA}, nil); err == nil {
++		t.Fatal("expected STDConfig non-leaf pin check to fail")
++	}
++	_ = certOther
++}
+diff --git a/common/tls/std_client.go b/common/tls/std_client.go
+index 64a6e30..df763f6 100644
+--- a/common/tls/std_client.go
++++ b/common/tls/std_client.go
+@@ -7,6 +7,7 @@ import (
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"encoding/base64"
++	"encoding/hex"
+ 	"net"
+ 	"strings"
+ 	"time"
+@@ -122,7 +123,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
+ 	} else if serverAddress != "" {
+ 		serverName = serverAddress
+ 	}
+-	if serverName == "" && !options.Insecure && !allowEmptyServerName {
++	if serverName == "" && !options.Insecure && !allowEmptyServerName && len(options.CertificateSHA256) == 0 {
+ 		return nil, errMissingServerName
+ 	}
+ 
+@@ -134,6 +135,20 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
+ 	} else if options.DisableSNI {
+ 		tlsConfig.InsecureSkipVerify = true
+ 	}
++	if len(options.CertificateSHA256) > 0 {
++		if len(options.Certificate) > 0 || options.CertificatePath != "" || len(options.CertificatePublicKeySHA256) > 0 {
++			return nil, E.New("certificate_sha256 is conflict with certificate, certificate_path, or certificate_public_key_sha256")
++		}
++		for _, digest := range options.CertificateSHA256 {
++			if len(digest) != sha256.Size {
++				return nil, E.New("invalid certificate_sha256 length: ", len(digest))
++			}
++		}
++		tlsConfig.InsecureSkipVerify = true
++		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
++			return VerifyCertificateSHA256(options.CertificateSHA256, rawCerts)
++		}
++	}
+ 	if len(options.CertificatePublicKeySHA256) > 0 {
+ 		if len(options.Certificate) > 0 || options.CertificatePath != "" {
+ 			return nil, E.New("certificate_public_key_sha256 is conflict with certificate or certificate_path")
+@@ -236,7 +251,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
+ 		config:                &tlsConfig,
+ 		serverName:            serverName,
+ 		disableSNI:            options.DisableSNI,
+-		verifyServerName:      options.DisableSNI && !options.Insecure,
++		verifyServerName:      options.DisableSNI && !options.Insecure && len(options.CertificateSHA256) == 0 && len(options.CertificatePublicKeySHA256) == 0,
+ 		handshakeTimeout:      handshakeTimeout,
+ 		fragment:              options.Fragment,
+ 		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),
+@@ -296,3 +311,19 @@ func VerifyPublicKeySHA256(knownHashValues [][]byte, rawCerts [][]byte) error {
+ 	}
+ 	return E.New("unrecognized remote public key: ", base64.StdEncoding.EncodeToString(hashValue[:]))
+ }
++
++func VerifyCertificateSHA256(knownHashValues [][]byte, rawCerts [][]byte) error {
++	if len(rawCerts) == 0 {
++		return E.New("missing remote certificate")
++	}
++	if _, err := x509.ParseCertificate(rawCerts[0]); err != nil {
++		return E.Cause(err, "failed to parse leaf certificate")
++	}
++	hashValue := sha256.Sum256(rawCerts[0])
++	for _, value := range knownHashValues {
++		if bytes.Equal(value, hashValue[:]) {
++			return nil
++		}
++	}
++	return E.New("certificate sha256 mismatch: ", hex.EncodeToString(hashValue[:]))
++}
+diff --git a/common/tls/utls_client.go b/common/tls/utls_client.go
+index 69819b1..5d652f1 100644
+--- a/common/tls/utls_client.go
++++ b/common/tls/utls_client.go
+@@ -4,6 +4,7 @@ package tls
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"errors"
+@@ -216,7 +217,7 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
+ 	} else if serverAddress != "" {
+ 		serverName = serverAddress
+ 	}
+-	if serverName == "" && !options.Insecure && !allowEmptyServerName {
++	if serverName == "" && !options.Insecure && !allowEmptyServerName && len(options.CertificateSHA256) == 0 {
+ 		return nil, errMissingServerName
+ 	}
+ 
+@@ -230,6 +231,20 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
+ 			return nil, E.New("disable_sni is unsupported in reality")
+ 		}
+ 	}
++	if len(options.CertificateSHA256) > 0 {
++		if len(options.Certificate) > 0 || options.CertificatePath != "" || len(options.CertificatePublicKeySHA256) > 0 {
++			return nil, E.New("certificate_sha256 is conflict with certificate, certificate_path, or certificate_public_key_sha256")
++		}
++		for _, digest := range options.CertificateSHA256 {
++			if len(digest) != sha256.Size {
++				return nil, E.New("invalid certificate_sha256 length: ", len(digest))
++			}
++		}
++		tlsConfig.InsecureSkipVerify = true
++		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
++			return VerifyCertificateSHA256(options.CertificateSHA256, rawCerts)
++		}
++	}
+ 	if len(options.CertificatePublicKeySHA256) > 0 {
+ 		if len(options.Certificate) > 0 || options.CertificatePath != "" {
+ 			return nil, E.New("certificate_public_key_sha256 is conflict with certificate or certificate_path")
+@@ -333,7 +348,7 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
+ 		config:                &tlsConfig,
+ 		serverName:            serverName,
+ 		disableSNI:            options.DisableSNI,
+-		verifyServerName:      options.DisableSNI && !options.Insecure,
++		verifyServerName:      options.DisableSNI && !options.Insecure && len(options.CertificateSHA256) == 0 && len(options.CertificatePublicKeySHA256) == 0,
+ 		handshakeTimeout:      handshakeTimeout,
+ 		id:                    id,
+ 		fragment:              options.Fragment,
+diff --git a/option/tls.go b/option/tls.go
+index 5c807d6..9834c9d 100644
+--- a/option/tls.go
++++ b/option/tls.go
+@@ -118,6 +118,7 @@ type OutboundTLSOptions struct {
+ 	Certificate                badoption.Listable[string]          `json:"certificate,omitempty"`
+ 	CertificatePath            string                              `json:"certificate_path,omitempty"`
+ 	CertificatePublicKeySHA256 badoption.Listable[[]byte]          `json:"certificate_public_key_sha256,omitempty"`
++	CertificateSHA256          badoption.Listable[[]byte]          `json:"certificate_sha256,omitempty"`
+ 	ClientCertificate          badoption.Listable[string]          `json:"client_certificate,omitempty"`
+ 	ClientCertificatePath      string                              `json:"client_certificate_path,omitempty"`
+ 	ClientKey                  badoption.Listable[string]          `json:"client_key,omitempty"`
