@@ -55,6 +55,51 @@ struct Harness {
             while !observed() && Date() < deadline { wait(0.05) }
             precondition(observed(), "expected fake CLI event was not observed")
         }
+        if CommandLine.arguments.last == "5" {
+            var connected = false
+            var rejected = false
+            var retried = false
+            var earlyApproval = false
+            engine.onStatus = { state, detail, certificateRejected in
+                log("EVENT state=\(state) \(detail) certificateRejected=\(certificateRejected)")
+                connected = state == .connected
+                if detail.contains("秒后重试") { retried = true }
+                if state == .awaitingApproval,
+                   !FileManager.default.fileExists(atPath: dir + "/password-requested") {
+                    earlyApproval = true
+                }
+            }
+            engine.onTerminal = { reason in
+                log("EVENT terminal=\(reason)")
+                if reason == 2 { rejected = true }
+            }
+            log("STEP password-prompt")
+            setMode("password-prompt")
+            engine.connect()
+            until { connected || rejected }
+            let order = (try? String(contentsOfFile: dir + "/password-order", encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "missing"
+            log("password-order=\(order) early-approval=\(earlyApproval)")
+            if !connected { log("DONE"); return }
+            for mode in ["repeat-username", "repeat-password", "password-before-username", "repeat-password-certfail"] {
+                var stopped = false
+                engine.disconnect { stopped = true }
+                until { stopped }
+                log("STEP \(mode)")
+                rejected = false
+                retried = false
+                setMode(mode)
+                engine.connect()
+                until { rejected || retried }
+                log("repeated-input=\(FileManager.default.fileExists(atPath: dir + "/repeated-input"))")
+                try? FileManager.default.removeItem(atPath: dir + "/repeated-input")
+            }
+            var stopped = false
+            engine.disconnect { stopped = true }
+            until { stopped }
+            log("DONE")
+            return
+        }
         if CommandLine.arguments.last == "4" {
             var connected = false
             var feedbackBeforeExit = false

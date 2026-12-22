@@ -1637,6 +1637,27 @@ expect = [
 refs = ["DESIGN §123", "I49"]
 notes = "2026-12-20 外部贡献回归：多组网关的 Connection Banner 含 >> Username: 导致 cisco.rs 提前提交凭据并报登录失败；302 负载均衡入口与登录前刷空 DNS 缓存在预登录封网下阻塞 Cisco 与自建连接。"
 
+[[case]]
+id = "OWN-10"
+feature = "cisco"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/cisco-engine-test.sh"
+timeout_sec = 300
+title = "Cisco 按真实密码提示提交，不提前提密或重复提交凭据（整环模拟）"
+run = ["scripts/cisco-engine-test.sh"]
+expect = [
+  "用户名之后、真实 Password: 提示之前不提交密码，含 Password: 的横幅或说明行不触发输入，最终连接成功",
+  "真实密码提示出现前不上报 awaitingApproval；重复用户名、重复密码和密码先于用户名均关闭输入并停止自动重试，证书错误尾行也不重新安排重试",
+]
+refs = ["DESIGN §124", "I50"]
+notes = "2026-12-22 外部贡献回归：原版自动登录立即报 Login error，但同一 Cisco CLI 经管道逐提示提交相同凭据可成功。旧实现一次写入用户名和密码，新整环用例在旧代码上以 premature 失败。"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]

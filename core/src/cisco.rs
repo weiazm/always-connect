@@ -976,6 +976,8 @@ impl Shared {
         let mut failed_at: Option<Instant> = None;
         let mut rejected_this_login = false;
         let mut group_answered = false;
+        let mut username_answered = false;
+        let mut unexpected_auth_prompt = false;
         let mut banner_answered = false;
         let mut saw_connect_echo = false;
         let mut auth_answered = false;
@@ -1019,7 +1021,7 @@ impl Shared {
                     }
                     return StdinAction::Close;
                 }
-                if rejected_this_login {
+                if rejected_this_login || unexpected_auth_prompt {
                     return StdinAction::Close;
                 }
                 if line.contains("Login failed") || line.contains("Login error") {
@@ -1035,22 +1037,33 @@ impl Shared {
                 if line.contains(">> ") && !line.contains("Username") {
                     (self.hooks.log)(&format!("cisco: {}", line.trim()));
                 }
-                if pushed.is_none() && !group_answered && is_cli_prompt(line, is_prompt, "Group:") {
+                if !username_answered && !group_answered && is_cli_prompt(line, is_prompt, "Group:") {
                     group_answered = true;
                     return StdinAction::Write(format!("{}\n", group_value.trim()));
                 }
                 if is_cli_prompt(line, is_prompt, "Username:") {
-                    if pushed.is_some() {
-                        // A second Username prompt after submitting credentials:
+                    if username_answered {
+                        // A second Username prompt, even before the password:
                         // close stdin so we never loop or lock the account.
                         auth_answered = true;
+                        unexpected_auth_prompt = true;
                         return StdinAction::Close;
                     }
-                    // The password goes in right after; wait out the quiet
-                    // window before reporting AWAITING_APPROVAL so gateways
+                    username_answered = true;
+                    return StdinAction::Write(format!("{}\n", user_value));
+                }
+                if is_cli_prompt(line, is_prompt, "Password:") {
+                    if !username_answered || pushed.is_some() {
+                        auth_answered = true;
+                        unexpected_auth_prompt = true;
+                        return StdinAction::Close;
+                    }
+                    // Wait for the password prompt before writing it (§124).
+                    // Only then start the quiet window before reporting
+                    // AWAITING_APPROVAL so gateways
                     // that need no phone confirmation never pop up the card (§120).
                     pushed = Some(Instant::now());
-                    return StdinAction::Write(format!("{}\n{}\n", user_value, pass_value));
+                    return StdinAction::Write(format!("{}\n", pass_value));
                 }
                 if is_prompt
                     && pushed.is_some()
@@ -1090,12 +1103,20 @@ impl Shared {
         let output = result.output;
         // A refusal wins over any success or generic Login error in the same
         // invocation, including details found only in the final partial line.
-        if rejected_this_login || output.lines().any(is_certificate_rejection) {
+        let certificate_failure = rejected_this_login || output.lines().any(is_certificate_rejection);
+        if certificate_failure {
             st.certificate_rejected = true;
-            self.schedule_retry(st, CERTIFICATE_FAILURE_DETAIL, pushed.is_some(), false);
-            return;
+            // Preserve certificate feedback, but a repeated auth prompt must
+            // still stop automatic credential submissions (§124).
+            if !unexpected_auth_prompt {
+                self.schedule_retry(st, CERTIFICATE_FAILURE_DETAIL, pushed.is_some(), false);
+                return;
+            }
         }
-        if result.status == 0 && parse_state(&output).as_deref() == Some("Connected") {
+        if !unexpected_auth_prompt
+            && result.status == 0
+            && parse_state(&output).as_deref() == Some("Connected")
+        {
             if st.certificate_rejected && !output.contains(">> notice: Establishing VPN") {
                 self.schedule_retry(st, CERTIFICATE_FAILURE_DETAIL, pushed.is_some(), false);
                 return;
@@ -1109,7 +1130,7 @@ impl Shared {
             failed_at,
             self.config.approval_timeout_minimum,
         );
-        if approval_expired {
+        if approval_expired && !unexpected_auth_prompt {
             // Nobody tapped approve in time: ask again later, more and
             // more slowly.
             if st.unanswered_since.is_none() {
@@ -1118,13 +1139,18 @@ impl Shared {
             self.schedule_retry(st, "手机上的批准已超时", true, true);
             return;
         }
-        if output.contains("Login error") || output.contains("Login failed") {
+        if unexpected_auth_prompt || output.contains("Login error") || output.contains("Login failed") {
             // Anti-lockout: never retry a rejected login on our own. The
             // session is no longer ours (§25.4).
             self.set_owned(false);
             st.wanted = false;
             st.monitor_at = None;
-            self.report(st, DISCONNECTED, "账号或密码被拒绝，请检查凭据");
+            let detail = if certificate_failure {
+                CERTIFICATE_FAILURE_DETAIL
+            } else {
+                "账号或密码被拒绝，请检查凭据"
+            };
+            self.report(st, DISCONNECTED, detail);
             (self.hooks.terminal)(2);
             return;
         }

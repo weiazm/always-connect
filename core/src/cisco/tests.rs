@@ -132,3 +132,11 @@ fn banner_lines_with_username_never_trigger_prompt_submission() {
     assert!(is_cli_prompt("Username: [default] ", true, "Username:"));
     assert!(is_cli_prompt("\rUsername: ", true, "Username:"));
 }
+
+#[test]
+fn password_submission_requires_a_real_prompt() {
+    assert!(!is_cli_prompt("  >> Password: ", true, "Password:"));
+    assert!(!is_cli_prompt("Password:Enter your password", false, "Password:"));
+    assert!(is_cli_prompt("Password: ", true, "Password:"));
+    assert!(is_cli_prompt("\rPassword: ", true, "Password:"));
+}

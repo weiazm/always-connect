@@ -48,6 +48,11 @@ disconnect) echo cancel >> "$DIR/cancellations"; banner; echo Disconnected > "$D
         read -r _rest || true
         exit 0 ;;
     esac
+    if [ "$MODE" = password-before-username ]; then
+        printf '\nPassword: '
+        if read -r repeated; then echo extra > "$DIR/repeated-input"; fi
+        exit 0
+    fi
     if [ "$MODE" = group-banner ] || [ "$MODE" = banner-username ]; then
         if [ "$MODE" = banner-username ]; then
             printf '\n  >> Connection Banner\n  >> Username:Enter your account\nPassword:Enter your password\n'
@@ -65,7 +70,33 @@ disconnect) echo cancel >> "$DIR/cancellations"; banner; echo Disconnected > "$D
         printf '\n  >> Please enter your username and password.\nGroup: Staff\n\nUsername: [default] '
     fi
     read -r user || exit 1
+    if [ "$MODE" = password-prompt ]; then
+        # A CLI may change input readers between username and password.
+        # Reject queued password data until its real password prompt exists.
+        printf '\n  >> Password: \nPassword:Enter your password\n'
+        if read -r -t 1 premature; then
+            echo premature > "$DIR/password-order"
+            printf '\n  >> Login error.\n'
+            exit 0
+        fi
+        touch "$DIR/password-requested"
+    fi
+    if [ "$MODE" = repeat-username ]; then
+        printf '\nUsername: [default] '
+        if read -r repeated; then echo extra > "$DIR/repeated-input"; fi
+        exit 0
+    fi
+    printf '\nPassword: '
     read -r pass || exit 1
+    if [ "$MODE" = password-prompt ]; then echo prompted > "$DIR/password-order"; fi
+    if [ "$MODE" = repeat-password ] || [ "$MODE" = repeat-password-certfail ]; then
+        printf '\nPassword: '
+        if read -r repeated; then echo extra > "$DIR/repeated-input"; fi
+        if [ "$MODE" = repeat-password-certfail ]; then
+            printf '\n  >> error: Certificate validation failure.'
+        fi
+        exit 0
+    fi
     if [ "$MODE" = banner-username ] && [ "$user" != "u" ]; then
         printf '\n  >> Login failed.\nVPN> '
         read -r _rest || true
