@@ -675,7 +675,7 @@ SMAppService 只为正式签名的 App 注册守护进程，ad-hoc 构建用不�
 ### 21.1 一手事实（2026-11-03 本机实测，不猜）
 - CLI：/opt/cisco/secureclient/bin/vpn（5.0.03072），子命令 state / stats / connect / disconnect / hosts，`-s` 从 stdin 读应答。
 - 同一时刻只能有一个 Cisco 客户端持有"连接能力"：GUI 程序开着时 CLI 报 "Connect capability is unavailable. Another Cisco Secure Client application acquired it."。GUI 随登录自启。
-- 连接提示序列：`connect VPN-A` → "Please enter your username and password." → `Group: Staff` → `Username: [<预填账号>]` → 密码（`-s` 下从 stdin 取；CLI 同时向终端打印 "Password:"，那一行不用回答）→ 手机推送等待（无输出）→ `>> state: Connecting` 与若干 "Establishing VPN" 通知 → `>> state: Connected`。错密码：`>> Login error.`。证书由 Cisco 自动出示，CLI 路径无需任何证书配置。
+- 连接提示序列：`connect VPN-A` → "Please enter your username and password." → `Group: Staff` → `Username: [<预填账号>]` → `Password:` 提示后从 stdin 单独提交密码（§124）→ 手机推送等待（无输出）→ `>> state: Connecting` 与若干 "Establishing VPN" 通知 → `>> state: Connected`。错密码：`>> Login error.`。证书由 Cisco 自动出示，CLI 路径无需任何证书配置。
 - 连接后：默认路由经 utunN；`vpn stats` 给 Server Address、隧道模式（IPv4 Split Exclude，IPv6 Drop All Traffic）、Non-Secured Routes（本次 75 条，含 192.168.0.0/16——家里局域网本就由 Cisco 放行直连）；网关有经物理口的主机路由；协议 DTLS 1.2。
 - `vpn disconnect` 由普通用户执行即可断开。
 
@@ -6852,8 +6852,8 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - `ownLoginSignal` 将所有登录前失败与退出文案映射为 `.other`，立即收起任何旧卡片；`ApprovalPrompt.isPanelOpen` 接入 `PanelController.isShown`，面板打开期间气泡不压到面板上方。
 - **Cisco 引擎安静等待窗口、旧版 CLI 与交互式提示**（`core/src/cisco/cli.rs`、`core/src/cisco.rs`、`core/src/ffi/cisco.rs`、`Sources/App/CiscoEngine.swift`、`Sources/App/HelperClient.swift`）：
   - `CiscoEngine` 依次查找 `/opt/cisco/secureclient/bin/vpn` 与 `/opt/cisco/anyconnect/bin/vpn`。
-  - 看到 `Username:` 后按 `min(3 秒, approval_timeout_minimum)` 安静等待（复用 `cli.rs` 现有 200 ms `poll` 循环，不新增线程或计时器）；窗口内收到 `Establishing VPN` / `Connected` / 失败即不再报 `AWAITING_APPROVAL`，不需要手机确认的 VPN 全程零确认弹窗。
-  - `vpn -s` 保持 stdin 打开按实际提示逐项应答：`Group:` 提示写配置的 `group`（空则回车用网关默认），`Username:` 写用户名与密码，`accept? [y/n]:` 写 `y` 并关闭 stdin；遇到错误、重弹 `Username:`、开始建隧道或返回 `VPN> ` 立即关闭 stdin，并清零内存中的临时口令缓冲。
+  - 看到 `Password:` 并提交密码后按 `min(3 秒, approval_timeout_minimum)` 安静等待（提交时机见 §124）（复用 `cli.rs` 现有 200 ms `poll` 循环，不新增线程或计时器）；窗口内收到 `Establishing VPN` / `Connected` / 失败即不再报 `AWAITING_APPROVAL`，不需要手机确认的 VPN 全程零确认弹窗。
+  - `vpn -s` 保持 stdin 打开按实际提示逐项应答：`Group:` 提示写配置的 `group`（空则回车用网关默认），`Username:` 只写用户名，`Password:` 再写密码，`accept? [y/n]:` 写 `y` 并关闭 stdin；遇到错误、重弹 `Username:` / `Password:`、开始建隧道或返回 `VPN> ` 立即关闭 stdin，并清零内存中的临时口令缓冲。
 - **OpenConnect 隧道前明确报错停重试**（`core/src/oc_engine.rs`、`core/src/oc_engine/lifecycle.rs`、`core/src/oc_engine/lifecycle/process.rs`）：
   - 识别 `Auth choice "..." not available`（报错「网关没有这个登录组（Group）…」并停重试）、无中转时的 TLS fatal alert / `certificate required`（报错「VPN 网关需要客户端证书…」）、`fgets (stdin):`（密码未发出前报「网关要求额外验证输入…」，密码发出后立刻重问报「登录未通过…」并停重试防锁号），全部加入 `login_failure_detail` 白名单供面板与诊断展示。
 - **切换服务器等停稳后允许准备新网关**（`Sources/App/HelperClient+Connection.swift`）：
@@ -6996,3 +6996,26 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - `scripts/login-gateway-test.sh` 新增真实回环 TLS 302 跳转服务器（`RedirectTLS` 与 `BadCertRedirectTLS`）与 `LoginGatewayCache.parsePreparedCandidate` 用例：验证合法 HTTPS 302 跳转返回经证书校验的落地主机与 IP，且跳转目标证书不可信时故障关闭报 `certificateRejected`，端口不一致的候选被拒绝。
 - 常驻开销：不新增常驻进程、线程或计时器；`LoginGatewayPreparation` 仅在一次直连准备的短暂 TLS 连接内复用现有串行队列做至多 2 跳 HTTPS 跳转探测，连接完成后立即释放。
 - 需实测（I49）：在采用 302 负载均衡跳转、多登录组且登录横幅含 `Username:` 的真实企业 VPN 上，分别验证经 Cisco 与自建连接首次连接及断线重连均能正常通过且登录前不泄露 DNS。
+
+
+## 一百二十四、Cisco 按密码提示提交，避免提前写入口令被拒绝（2026-12-22）
+
+### 124.1 现象与证据（外部贡献）
+
+AlwaysConnect 0.7.23 经 Cisco Secure Client 5.0.03072 自动登录立即报 `Login error`，原生 Cisco 使用相同凭据可以成功。使用同一 Cisco CLI、stdin/stdout 管道且没有控制终端，先提交用户名、等到 `Password:` 再提交密码也能成功。原实现却在 `Username:` 一次写入用户名和密码。以上证据指向提前提交密码的兼容性问题；不据此推断 Cisco 内部读缓冲的具体实现，也不将 CLI 对照实验当作修复后 App 的实测。
+
+### 124.2 做法
+
+- Rust `cisco.rs` 在真正的 `Username:` 提示只写用户名，在后续真正的 `Password:` 提示只写一次密码；沿用 `is_cli_prompt` 排除 `>>` 横幅与完整说明行。登录组只在提交用户名之前回答。
+- `pushed` 从实际提交密码开始计时；密码提示尚未出现时不会进入手机批准等待，也不把此阶段耗时算进批准超时或已提交密码后的重试退避。
+- 重复用户名、重复密码或用户名之前出现密码提示时关闭 stdin，并以登录被拒绝结束本次连接、停止自动重试；即便 CLI 只退出而未打印 `Login error`，也不重新提交凭据。收尾再报证书错误时保留证书失败状态，但不覆盖停止重试的决定。
+- 不新增设置、持久化数据、进程、线程、计时器或后台轮询；每次登录仅增加两个局部布尔值，继续使用原来的 CLI 管道、取消路径和临时凭据清零。
+
+### 124.3 回归与验证边界
+
+- 整环模拟 `OWN-10`：真 Swift 外壳、Rust 引擎和子进程管道，外部 Cisco CLI 为替身。用户名后先打印含 `Password:` 的假横幅与说明行，再延迟一秒给出真实密码提示；提前输入立即拒绝。未修改生产代码时用例记录 `password-order=premature` 并失败；修复后记录 `password-order=prompted early-approval=false`，连接成功。还覆盖重复用户名、重复密码、密码先于用户名和重复密码后证书错误尾行，均无额外输入、无自动重试；后者在补上停止重试约束之前也已复现错误重试。
+- `scripts/cisco-engine-test.sh` 全部通过（`FAILS=0`），既有登录、掉线重连、手机批准超时、快速无批准登录、组选择与横幅、证书拒绝和取消场景继续通过。新增分组与既有场景并行，不增加整套测试的串行等待链。
+- `cargo test --manifest-path core/Cargo.toml cisco`：43 项通过，含真实密码提示与横幅识别；release Rust 静态库与 Swift Cisco harness 编译链接通过。功能登记、用例注册表、架构与 FFI ABI 检查均通过。
+- 完整 App / 后台服务编译受本机 Swift 5.8.1、macOS 13.3 SDK 限制，分别在基线文件 `CertificateRelay.swift` 的 `kSecImportToMemoryOnly` 与 `AppRelauncher.swift` 的 `proc_pidpath` 报未定义；App、Helper、Shared 的 Swift 源码与上游基线逐字节相同。完整构建待上游 CI，不安装或启动候选 App，不改宿主机网络。
+- 开销抽样：同一 Mac、同一 fake CLI 已连接空闲态、release Rust + Swift 薄壳，基线与候选各 3 次；`footprint -p` 分别为 2560 / 2640 KB（中位数 / 最大值）和 2576 / 2640 KB，二者范围均为 2560–2640 KB。`top -pid … -l 2 -s 1 -stats pid,cpu,idlew` 的进程样本均为 CPU 0.0%、IDLEW 0；中位数差一页（16 KB），样本范围重叠。这是隔离引擎的短时抽样，不能代替完整 App 长期测量，后者仍随 I50 复核。
+- 需实测（I50）：正式签名候选 App 在真实网关的首次登录、手机批准、断线重连，以及真机常驻开销。当前已确认的是原版故障、逐提示 CLI 对照成功及修复后的整环模拟。

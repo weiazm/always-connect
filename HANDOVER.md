@@ -4,6 +4,8 @@ AlwaysConnect 是 macOS 菜单栏 VPN 助手。经 Cisco 时负责登录、自�
 
 ## 当前状态
 
+- **未发布（外部贡献）** Cisco 自动登录按 `Username:` / `Password:` 分别提交，避免密码提示出现前就写入口令；手机批准计时从提交密码开始。整环回归 `OWN-10` 已复现旧故障并验证修复，正式签名 App 的真实网关验收待 I50。见 [DESIGN §124](DESIGN.md#1242-做法)。
+
 - **0.7.23（构建 63）** 分流代理按顺序自动降级：一个网站先走规则取到它的代理，连不上时先改经它的备用，再依次改走排在后面、规则也命中这个网站的代理（例外规则排除的不算），失败的代理一分钟内先被跳过，都不通才打不开、不改走直连或 Cisco；面板对被跳过的代理写「改用「后面的代理」」。设置里代理列表可拖动调整顺序。[PR #213](https://github.com/weiazm/always-connect/pull/213) · [DESIGN §一百二十二](DESIGN.md#一百二十二分流代理按顺序自动降级拖动调整顺序2026-12-20)
 - **0.7.22（构建 62）**
   - **统一精简版 sing-box 托管代理引擎**：仅 SOCKS5、HTTP 保留在 Rust，Trojan、Hysteria2、VLESS-Reality、AnyTLS、SS2022、TUIC v5、VMess-WS/WSS 七种协议统一接入单个精简版 `sing-box`（`v1.14.10`，GPL-3.0-or-later，仅注册 `socks` 入站与 7 种出站，`run -c stdin` 零落盘）进程 `alwaysconnect-proxy`，并彻底移除旧 Rust Trojan 与旧独立 Hysteria2 客户端实现及打包脚本。维护五项最小兼容补丁（叶证书 DER 指纹、Trojan 预连接、SOCKS5 分类错误码与 UDP 锁定、精简白名单入口含 `GOMAXPROCS=1` / `GOGC=50` 调优、WebSocket 查询参数保留），支持按需启动与 35 秒零活跃流 0 Hz 安全空闲释放（长连接 TCP/UDP 保活不中断）、0 Hz `kqueue` 崩溃自启、节点重排零重启、Keychain 原子提交与回滚、版本化安全降级编码及 `dev-helper.sh` 失败回滚与旧 Hysteria2 升级清理；沉淀跨语言端到端回归 `SGP-02`–`SGP-06` 与修订的 `TRJ-02`。[PR #211](https://github.com/weiazm/always-connect/pull/211) · [DESIGN §一百二十一](DESIGN.md#一百二十一七种分流代理统一接入精简版-sing-box2026-12-19) · [方案](spec/sing-box-proxy.md)
