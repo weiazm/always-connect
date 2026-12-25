@@ -8,8 +8,8 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 pub(super) const PROXY_CLOSED: &str = "代理关闭了连接";
 pub(super) const PROXY_TIMEOUT: &str = "代理没有回应（超时）";
 pub(super) const HTTP_NOT_A_PROXY: &str = "对方不是 HTTP 代理";
@@ -304,22 +304,34 @@ fn connect_proxy_until(server: &Server, deadline: Option<std::time::Instant>) ->
     if addresses.iter().any(|a| matches!(a, SocketAddr::V4(v4) if is_fake(*v4.ip()) || super::tunnel::routes_address(*v4.ip()) == Some(true))) {
         return Err("代理地址本身命中了代理规则，请把它从规则里去掉".into());
     }
-    let mut last = ProxyError::new(QueryError::ServerFailure, format!("连不上代理 {}", server.label())).unreachable();
+    let mut last = ProxyError::classified(
+        QueryError::ServerFailure,
+        RetryClass::Unreachable,
+        format!("连不上代理 {}", server.label()),
+    ).unreachable();
     for address in addresses {
         let timeout = deadline.map_or(CONNECT_TIMEOUT, |end| CONNECT_TIMEOUT.min(end.saturating_duration_since(std::time::Instant::now())));
-        if timeout.is_zero() { return Err(ProxyError::new(QueryError::Timeout, last.message)); }
-        match crate::child_io::tcp_connect(&address, timeout) {
+        if timeout.is_zero() {
+            return Err(ProxyError::classified(QueryError::Timeout, RetryClass::Unreachable, last.message).unreachable());
+        }
+        match crate::child_io::tcp_connect_bound(&address, timeout, server.bind_interface.as_deref()) {
             Ok(stream) => {
                 no_sigpipe(&stream);
-                let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+                let rw_timeout = deadline
+                    .map(|end| HANDSHAKE_TIMEOUT.min(end.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(200))))
+                    .unwrap_or(HANDSHAKE_TIMEOUT);
+                let _ = stream.set_read_timeout(Some(rw_timeout));
+                let _ = stream.set_write_timeout(Some(rw_timeout));
                 return Ok(stream);
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                last = ProxyError::new(QueryError::Timeout, format!("连接代理 {} 超时", server.label())).unreachable();
+                last = ProxyError::classified(QueryError::Timeout, RetryClass::Unreachable, format!("连接代理 {} 超时", server.label())).unreachable();
             }
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                last = ProxyError::new(QueryError::ConnectionRefused, format!("代理 {} 拒绝连接（没有在运行？）", server.label())).unreachable();
+                last = ProxyError::classified(QueryError::ConnectionRefused, RetryClass::Unreachable, format!("代理 {} 拒绝连接（没有在运行？）", server.label())).unreachable();
+            }
+            Err(e) if server.bind_interface.is_some() && e.kind() == io::ErrorKind::NotFound => {
+                return Err(ProxyError::classified(QueryError::ConnectionRefused, RetryClass::Refused, "指定的网络接口不可用"));
             }
             Err(_) => {}
         }
@@ -334,13 +346,23 @@ pub fn open_through(server: &Server, target: &Target, port: u16) -> Result<(TcpS
 }
 
 /// Like `open_through`, also returning the retry classification for managed
-/// local entrances (Trojan optional VPN tunnel retry).
+/// local entrances and native TCP proxies with optional VPN tunnel retry.
 pub fn open_through_classified(
     server: &Server,
     target: &Target,
     port: u16,
 ) -> Result<(TcpStream, Vec<u8>), (RetryClass, Failure)> {
-    let mut stream = connect_proxy_until(server, None).map_err(|e| (e.retry_class, e.failure()))?;
+    open_through_classified_deadline(server, target, port, None)
+}
+
+/// Like `open_through_classified`, honoring an optional overall request deadline.
+pub fn open_through_classified_deadline(
+    server: &Server,
+    target: &Target,
+    port: u16,
+    deadline: Option<std::time::Instant>,
+) -> Result<(TcpStream, Vec<u8>), (RetryClass, Failure)> {
+    let mut stream = connect_proxy_until(server, deadline).map_err(|e| (e.retry_class, e.failure()))?;
     let early = handshake(&mut stream, server, target, port).map_err(|e| (e.retry_class, e.failure()))?;
     finish_handshake(&stream);
     Ok((stream, early))
@@ -389,8 +411,23 @@ pub fn udp_associate(server: &Server) -> Result<(TcpStream, UdpSocket), Failure>
         return Err("代理的 UDP 中继地址命中了代理规则".into());
     }
     let local: SocketAddr = if relay.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let socket = crate::child_io::creation(|| UdpSocket::bind(local)).and_then(|s| s.connect(relay).map(|_| s))
-        .map_err(|e| format!("连不上代理的 UDP 中继（{e}）"))?;
+    let socket = crate::child_io::socket(
+        socket2::Domain::for_address(local),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .and_then(|s| {
+        if let Some(iface) = server.bind_interface.as_deref() {
+            if relay.is_ipv4() {
+                crate::child_io::bind_socket_interface(&s, iface)?;
+            }
+        }
+        s.bind(&local.into())?;
+        let udp: UdpSocket = s.into();
+        udp.connect(relay)?;
+        Ok(udp)
+    })
+    .map_err(|e| format!("连不上代理的 UDP 中继（{e}）"))?;
     let _ = control.set_read_timeout(None);
     let _ = control.set_write_timeout(None);
     Ok((control, socket))

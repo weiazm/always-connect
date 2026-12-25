@@ -20,6 +20,8 @@ pub struct VmessWsSpec {
     pub tls: bool,
     pub sni: Option<String>,
     pub pin_sha256: Option<String>,
+    /// Reach the server through the own connection's tunnel when local network cannot.
+    pub via_cisco: bool,
 }
 
 impl fmt::Debug for VmessWsSpec {
@@ -454,8 +456,8 @@ impl VmessWsSpec {
         let host = percent_decode(parts.next()?)?;
         if !is_valid_host(&host) { return None; }
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
-        let (mut uuid, mut security, mut ws_host, mut ws_path, mut tls, mut sni, mut pin) =
-            (None, "auto".to_owned(), None, "/".to_owned(), false, None, None);
+        let (mut uuid, mut security, mut ws_host, mut ws_path, mut tls, mut sni, mut pin, mut via_cisco) =
+            (None, "auto".to_owned(), None, "/".to_owned(), false, None, None, false);
         let fields = parse_rule_fields(parts, |k| match k {
             "uuid" => Some("uuid"),
             "scy" => Some("scy"),
@@ -464,6 +466,7 @@ impl VmessWsSpec {
             "tls" => Some("tls"),
             "sni" => Some("sni"),
             "pin" => Some("pin"),
+            "cisco" => Some("cisco"),
             _ => None,
         })?;
         for (k, v) in fields {
@@ -479,6 +482,7 @@ impl VmessWsSpec {
                 },
                 "sni" if is_valid_sni(&v) => sni = Some(v),
                 "pin" => pin = Some(normalize_pin_sha256(&v).ok()?),
+                "cisco" if v == "1" => via_cisco = true,
                 _ => return None,
             }
         }
@@ -494,6 +498,7 @@ impl VmessWsSpec {
             tls,
             sni,
             pin_sha256: pin,
+            via_cisco,
         })
     }
 
@@ -510,6 +515,7 @@ impl VmessWsSpec {
         if self.tls { fields.push("tls=1".to_owned()); }
         if let Some(sni) = &self.sni { fields.push(format!("sni={}", percent_encode(sni))); }
         if let Some(pin) = &self.pin_sha256 { fields.push(format!("pin={pin}")); }
+        if self.via_cisco { fields.push("cisco=1".to_owned()); }
         fields.join(" ")
     }
 

@@ -44,11 +44,49 @@ pub(crate) fn output(command: &mut Command) -> io::Result<std::process::Output> 
 /// A TCP connection whose descriptor is created inside the window. The
 /// connect is network IO and runs outside it.
 pub(crate) fn tcp_connect(address: &SocketAddr, timeout: std::time::Duration) -> io::Result<TcpStream> {
+    tcp_connect_bound(address, timeout, None)
+}
+
+/// Like `tcp_connect`, optionally binding the IPv4 socket to `bind_if`
+/// (macOS `IP_BOUND_IF`, used when a native TCP proxy routes via the VPN tunnel).
+pub(crate) fn tcp_connect_bound(
+    address: &SocketAddr,
+    timeout: std::time::Duration,
+    bind_if: Option<&str>,
+) -> io::Result<TcpStream> {
     let socket = socket(Domain::for_address(*address), Type::STREAM, Some(Protocol::TCP))?;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     socket.set_nosigpipe(true)?;
+    if let Some(name) = bind_if {
+        bind_socket_interface(&socket, name)?;
+    }
     socket.connect_timeout(&(*address).into(), timeout)?;
     Ok(socket.into())
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn bind_socket_interface(socket: &Socket, name: &str) -> io::Result<()> {
+    let c = std::ffi::CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    let index = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("interface {name} not found")));
+    }
+    let idx = index as libc::c_uint;
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            (&idx as *const libc::c_uint).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn bind_socket_interface(_socket: &Socket, _name: &str) -> io::Result<()> {
+    Ok(())
 }
 /// Wait only for in-progress exec handoffs after closing a private descriptor.
 /// CLOEXEC removes transient fork copies at exec, not at the parent's close.

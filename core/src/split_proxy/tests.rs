@@ -52,7 +52,7 @@ fn table_reads_proxies_and_rules_in_order() {
         "proxy:2 gopher host 1", "via:2:c.example",
         "via:3:d.example",
     ]));
-    assert_eq!(table.server(0), Some(&Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 1080, auth: None }));
+    assert_eq!(table.server(0), Some(&Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 1080, auth: None, via_cisco: false, bind_interface: None }));
     assert_eq!(table.server(1).unwrap().auth, Some(("us er".into(), "p:ss".into())), "credentials are percent-decoded");
     assert!(!format!("{:?}", table.server(1).unwrap()).contains("p:ss"), "never printed");
     assert_eq!(table.route_name("www.a.example"), Some(0));
@@ -852,7 +852,7 @@ fn interop_with_a_reference_socks5_server() {
     let (host, port) = address.rsplit_once(':').unwrap();
     let (user, password) = std::env::var("AC_SOCKS5_INTEROP_AUTH").expect("AC_SOCKS5_INTEROP_AUTH=user:password")
         .split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned())).unwrap();
-    let server = |auth: Option<(String, String)>| Server { kind: Kind::Socks5, host: host.into(), port: port.parse().unwrap(), auth };
+    let server = |auth: Option<(String, String)>| Server { kind: Kind::Socks5, host: host.into(), port: port.parse().unwrap(), auth, via_cisco: false, bind_interface: None };
     let site = origin();
     let site_port = site.address.port();
     // TCP by address and by name (the server resolves "127.0.0.1" itself).
@@ -1205,7 +1205,7 @@ fn managed_hysteria_fails_closed_until_ready_and_attributes_leg_to_server_ip() {
     let local_socks = socks_proxy(site.address, Behaviour::default());
     r.routing.set_managed_ready(
         0,
-        Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_socks.port, auth: None },
+        Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_socks.port, auth: None, via_cisco: false, bind_interface: None },
         Ipv4Addr::new(203, 0, 113, 10),
         "20000-20010".into(),
     );
@@ -1308,6 +1308,7 @@ fn interop_with_managed_proxy_engine() {
         short_id: Some(m["vless_sid"].as_str().unwrap().into()),
         fingerprint: "chrome".into(),
         flow: Some("xtls-rprx-vision".into()),
+        via_cisco: false,
     });
     let anytls_spec = ManagedSpec::AnyTls(anytls::AnyTlsSpec {
         host: "127.0.0.1".into(),
@@ -1315,12 +1316,14 @@ fn interop_with_managed_proxy_engine() {
         password: m["anytls_auth"].as_str().unwrap().into(),
         sni: Some("localhost".into()),
         pin_sha256: Some(pin.clone()),
+        via_cisco: false,
     });
     let ss_spec = ManagedSpec::Ss2022(ss2022::Ss2022Spec {
         host: "127.0.0.1".into(),
         port: m["ss_port"].as_u64().unwrap() as u16,
         method: m["ss_method"].as_str().unwrap().into(),
         password: m["ss_auth"].as_str().unwrap().into(),
+        via_cisco: false,
     });
     let tuic_spec = ManagedSpec::Tuic(tuic::TuicSpec {
         host: "127.0.0.1".into(),
@@ -1343,6 +1346,7 @@ fn interop_with_managed_proxy_engine() {
         tls: false,
         sni: None,
         pin_sha256: None,
+        via_cisco: false,
     });
     let vmess_wss_spec = ManagedSpec::Vmess(vmess::VmessWsSpec {
         host: "127.0.0.1".into(),
@@ -1354,6 +1358,7 @@ fn interop_with_managed_proxy_engine() {
         tls: true,
         sni: Some("localhost".into()),
         pin_sha256: Some(pin.clone()),
+        via_cisco: false,
     });
 
     let probe_site = Some("probe.interop.local");
@@ -1508,6 +1513,7 @@ fn interop_with_managed_proxy_engine() {
             password: "pw".into(),
             sni: Some("nonexistent.invalid".into()),
             pin_sha256: None,
+            via_cisco: false,
         }));
         let iso_lines = vec![
             format!("proxy:0 {}", trojan_spec.to_rule_line()),
@@ -1694,8 +1700,8 @@ fn verify_trojan_classified_tunnel_retry(origin: &Origin) {
         ]);
         let r = rig(&lines);
         r.routing.set_managed_ready_entrance(0, super::managed::NodeEntrance {
-            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_port, auth: None },
-            tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: tunnel_proxy.port, auth: None }),
+            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_port, auth: None, via_cisco: false, bind_interface: None },
+            tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: tunnel_proxy.port, auth: None, via_cisco: false, bind_interface: None }),
             server_ip: Ipv4Addr::new(203, 0, 113, 10),
             ports: "443".into(),
             lease: super::managed::process::GenerationLease::dummy_for_test(),
@@ -1718,8 +1724,8 @@ fn verify_trojan_classified_tunnel_retry(origin: &Origin) {
         ]);
         let r = rig(&lines);
         r.routing.set_managed_ready_entrance(0, super::managed::NodeEntrance {
-            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_port, auth: None },
-            tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: tunnel_proxy.port, auth: None }),
+            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: local_port, auth: None, via_cisco: false, bind_interface: None },
+            tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: tunnel_proxy.port, auth: None, via_cisco: false, bind_interface: None }),
             server_ip: Ipv4Addr::new(203, 0, 113, 10),
             ports: "443".into(),
             lease: super::managed::process::GenerationLease::dummy_for_test(),

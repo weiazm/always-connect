@@ -17,6 +17,8 @@ pub struct AnyTlsSpec {
     pub password: String,
     pub sni: Option<String>,
     pub pin_sha256: Option<String>,
+    /// Reach the server through the own connection's tunnel when local network cannot.
+    pub via_cisco: bool,
 }
 
 impl fmt::Debug for AnyTlsSpec {
@@ -140,11 +142,12 @@ impl AnyTlsSpec {
         let host = percent_decode(parts.next()?)?;
         if !is_valid_host(&host) { return None; }
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
-        let (mut password, mut sni, mut pin) = (None, None, None);
+        let (mut password, mut sni, mut pin, mut via_cisco) = (None, None, None, false);
         let fields = parse_rule_fields(parts, |k| match k {
             "auth" => Some("auth"),
             "sni" => Some("sni"),
             "pin" => Some("pin"),
+            "cisco" => Some("cisco"),
             _ => None,
         })?;
         for (k, v) in fields {
@@ -152,11 +155,12 @@ impl AnyTlsSpec {
                 "auth" if is_valid_secret(&v) => password = Some(v),
                 "sni" if is_valid_sni(&v) => sni = Some(v),
                 "pin" => pin = Some(normalize_pin_sha256(&v).ok()?),
+                "cisco" if v == "1" => via_cisco = true,
                 _ => return None,
             }
         }
         if host.parse::<Ipv4Addr>().is_ok() && sni.is_none() && pin.is_none() { return None; }
-        Some(AnyTlsSpec { host, port, password: password?, sni, pin_sha256: pin })
+        Some(AnyTlsSpec { host, port, password: password?, sni, pin_sha256: pin, via_cisco })
     }
 
     pub fn to_rule_line(&self) -> String {
@@ -168,6 +172,7 @@ impl AnyTlsSpec {
         ];
         if let Some(sni) = &self.sni { fields.push(format!("sni={}", percent_encode(sni))); }
         if let Some(pin) = &self.pin_sha256 { fields.push(format!("pin={pin}")); }
+        if self.via_cisco { fields.push("cisco=1".to_owned()); }
         fields.join(" ")
     }
 

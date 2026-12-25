@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+pub(crate) mod failover;
 pub(crate) mod link;
 pub mod managed;
 pub(crate) mod owner;
@@ -48,8 +49,8 @@ pub use table::Table;
 use table::parse_health_key;
 pub use probe::{probe, site_and_dns, site_from_rules, Level, Probe};
 pub use protocol::{
-    http_connect, open_through, open_through_classified, socks5_connect, udp_associate, udp_unwrap,
-    udp_wrap, Failure, RetryClass,
+    http_connect, open_through, open_through_classified, open_through_classified_deadline,
+    socks5_connect, udp_associate, udp_unwrap, udp_wrap, Failure, RetryClass,
 };
 pub use redirect::RedirectSession;
 pub use relay::{Listener, Proto};
@@ -80,8 +81,6 @@ const NOTICE_FOR: Duration = Duration::from_secs(60);
 const STALE_PIN_FOR: Duration = Duration::from_secs(30 * 60);
 /// How long a proxy's last success or failure is reported (§69.8).
 const HEALTH_FOR: Duration = Duration::from_secs(600);
-/// After a failed connection, how long a proxy's backup goes first (§4.2).
-const FALLBACK_FOR: Duration = Duration::from_secs(60);
 
 pub fn is_fake(ip: Ipv4Addr) -> bool {
     u32::from(ip) & !(FAKE_SIZE - 1) == FAKE_BASE
@@ -123,6 +122,10 @@ pub struct Server {
     pub port: u16,
     /// Username and password (SOCKS5 RFC 1929, HTTP Basic).
     pub auth: Option<(String, String)>,
+    /// Native SOCKS5/HTTP: retry via own-connection VPN tunnel when local network cannot reach server.
+    pub via_cisco: bool,
+    /// Runtime-only socket interface binding (never serialized in rules).
+    pub bind_interface: Option<String>,
 }
 
 /// Never print the password (logs, panics).
@@ -150,10 +153,12 @@ fn percent_decode(text: &str) -> Option<String> {
 }
 
 impl Server {
-    /// "socks5|http <host> <port> [<user> <password>]", percent-encoded
+    /// "socks5|http <host> <port> [<user> <password>] [cisco=1]", percent-encoded
     /// as in the split list (the App's checks use the same line).
     pub fn parse(text: &str) -> Option<Server> {
-        let fields: Vec<&str> = text.split_whitespace().collect();
+        let mut fields: Vec<&str> = text.split_whitespace().collect();
+        let via_cisco = fields.last().is_some_and(|f| *f == "cisco=1");
+        if via_cisco { fields.pop(); }
         let kind = match *fields.first()? { "socks5" => Kind::Socks5, "http" => Kind::Http, _ => return None };
         let host = fields.get(1)?.trim_matches(|c| c == '[' || c == ']').to_owned();
         let port: u16 = fields.get(2)?.parse().ok().filter(|p| *p > 0)?;
@@ -169,7 +174,7 @@ impl Server {
             }
             _ => return None,
         };
-        valid.then_some(Server { kind, host, port, auth })
+        valid.then_some(Server { kind, host, port, auth, via_cisco, bind_interface: None })
     }
 
     pub fn label(&self) -> String {
@@ -361,9 +366,9 @@ pub struct Routing {
     notice: Mutex<Option<(Instant, String)>>,
     logged: Mutex<HashMap<String, Instant>>,
     connections: AtomicU64,
-    /// Proxies with a backup that failed a connection, until when their
-    /// backup takes their sites first (§4.2).
-    down: Mutex<HashMap<usize, Instant>>,
+    /// Per-hop exponential backoff, hysteresis, DoH timeout escalation, and
+    /// single-flight reprobe state.
+    failover: Mutex<failover::FailoverState>,
     /// Per proxy (the App's index): the last connection that opened
     /// through it, and the last that did not, with why.
     health: Mutex<HashMap<usize, Health>>,
@@ -454,9 +459,9 @@ impl Routing {
             *current = Arc::new(table);
         }
         if !changed.is_empty() {
-            let mut down = self.down.lock().unwrap();
+            let mut fo = self.failover.lock().unwrap();
             for i in changed {
-                down.remove(&i);
+                fo.clear_proxy(i);
             }
         }
         if let Some(gate) = self.egress.read().unwrap().as_ref() {
@@ -544,7 +549,7 @@ impl Routing {
         use crate::egress_control::EgressPath;
         match path {
             EgressPath::Proxy(n) => {
-                let (server, _, _guard) = self.acquire_stream_endpoint(*n)?;
+                let (local, tunnel, _guard) = self.acquire_stream_endpoint(*n)?;
                 let target = if let Some(std::net::IpAddr::V4(ip)) = peer_ip {
                     Target::Ip(ip)
                 } else if !host.is_empty() {
@@ -552,7 +557,17 @@ impl Routing {
                 } else {
                     return Err("看不到网站名".into());
                 };
-                let (stream, early) = open_through(&server, &target, 443)?;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let ((stream, early), _) = relay::open_on_proxy(
+                    self,
+                    *n,
+                    &local,
+                    tunnel.as_ref(),
+                    &target,
+                    443,
+                    Some(deadline),
+                )
+                .map_err(|f| f.reason)?;
                 Ok((stream, early, peer_ip))
             }
             EgressPath::Local => {
@@ -623,9 +638,96 @@ impl Routing {
                 .table()
                 .server(n)
                 .cloned()
-                .map(|s| (s, None, None))
+                .map(|s| {
+                    let tun = self.tunnel_server_for_native(&s);
+                    (s, tun, None)
+                })
                 .ok_or_else(|| "规则指向的代理不存在或地址无效".to_owned()),
         }
+    }
+
+    fn tunnel_server_for_native(&self, server: &Server) -> Option<Server> {
+        if !server.via_cisco {
+            return None;
+        }
+        let iface = managed::shared().active_tunnel_interface()?;
+        let mut tun = server.clone();
+        tun.bind_interface = Some(iface);
+        Some(tun)
+    }
+
+    pub(crate) fn clear_failover(&self) {
+        self.failover.lock().unwrap().clear_all();
+    }
+
+    pub(crate) fn clear_tunnel_failover(&self) {
+        self.failover.lock().unwrap().clear_tunnel_hops();
+    }
+
+    pub(crate) fn mark_hop_failed(&self, n: usize, road: failover::Road) {
+        self.failover.lock().unwrap().mark_failed(n, road, Instant::now());
+    }
+
+    pub(crate) fn mark_hop_succeeded(&self, n: usize, road: failover::Road) {
+        self.failover.lock().unwrap().mark_succeeded(n, road, Instant::now());
+    }
+
+    pub(crate) fn claim_reprobe(&self, n: usize, road: failover::Road) -> bool {
+        self.failover.lock().unwrap().try_claim_reprobe(n, road, Instant::now())
+    }
+
+    pub(crate) fn finish_reprobe(&self, n: usize, road: failover::Road, succeeded: bool) {
+        self.failover.lock().unwrap().finish_reprobe(n, road, succeeded, Instant::now());
+    }
+
+    pub(crate) fn proxy_has_tunnel(&self, n: usize) -> bool {
+        if let Some(ManagedProxy::Ready { tunnel_server: Some(_), .. }) = self.managed.lock().unwrap().get(&n) {
+            return true;
+        }
+        let table = self.table();
+        if table.managed.get(&n).is_some_and(|s| s.allows_via_cisco()) {
+            return managed::shared().active_tunnel_interface().is_some();
+        }
+        table.server(n).is_some_and(|s| s.via_cisco) && managed::shared().active_tunnel_interface().is_some()
+    }
+
+    pub(crate) fn should_prefer_tunnel(&self, n: usize) -> bool {
+        let has_tunnel = self.proxy_has_tunnel(n);
+        if !has_tunnel {
+            return false;
+        }
+        self.failover.lock().unwrap().should_prefer_tunnel(n, true, Instant::now())
+            || managed::shared().prefer_tunnel(n)
+    }
+
+    pub(crate) fn using_tunnel(&self, n: usize) -> bool {
+        let has_tunnel = self.proxy_has_tunnel(n);
+        if !has_tunnel {
+            return false;
+        }
+        self.failover.lock().unwrap().using_tunnel(n, true, Instant::now())
+            || managed::shared().prefer_tunnel(n)
+    }
+
+    /// Returns any higher-priority expired hops ahead of `selected` in `chain`,
+    /// claiming their single-flight reprobe slots so callers can probe them
+    /// asynchronously without delaying the current connection.
+    pub(crate) fn claim_higher_priority_reprobes(&self, chain: &[usize], selected: usize) -> Vec<failover::Hop> {
+        let Some(pos) = chain.iter().position(|&p| p == selected) else {
+            return Vec::new();
+        };
+        if pos == 0 {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut fo = self.failover.lock().unwrap();
+        let mut out = Vec::new();
+        for &p in &chain[..pos] {
+            if fo.try_claim_reprobe(p, failover::Road::Direct, now) {
+                out.push(failover::Hop::new(p, failover::Road::Direct));
+            }
+        }
+        out
     }
 
     fn resolve_via_slot(&self, table: &Table, n: usize) -> Result<RouteVia, String> {
@@ -652,10 +754,13 @@ impl Routing {
             .ok_or_else(|| "规则指向的代理不存在或地址无效".to_owned())
     }
 
-    /// Proxy n takes new connections now: not marked down after a failed
-    /// connection (§4.2), and a managed backend is ready or parked in Standby.
+    /// Proxy n takes new connections now: not fully demoted (direct or tunnel
+    /// still usable), and a managed backend is ready or parked in Standby.
     fn usable(&self, n: usize) -> bool {
-        if self.down.lock().unwrap().get(&n).is_some_and(|until| Instant::now() < *until) { return false; }
+        let has_tunnel = self.proxy_has_tunnel(n);
+        if self.failover.lock().unwrap().is_proxy_skipped(n, has_tunnel, Instant::now()) {
+            return false;
+        }
         !matches!(self.managed.lock().unwrap().get(&n), Some(ManagedProxy::Unavailable(_)))
     }
 
@@ -706,7 +811,15 @@ impl Routing {
         let rest = &resolved.chain[position + 1..];
         if rest.is_empty() { return None; }
         if mark_down {
-            self.down.lock().unwrap().insert(index, Instant::now() + FALLBACK_FOR);
+            let now = Instant::now();
+            let has_tunnel = self.proxy_has_tunnel(index);
+            let mut fo = self.failover.lock().unwrap();
+            if !fo.is_demoted_at(index, failover::Road::Direct, now) {
+                fo.mark_failed(index, failover::Road::Direct, now);
+            }
+            if has_tunnel && !fo.is_demoted_at(index, failover::Road::Tunnel, now) {
+                fo.mark_failed(index, failover::Road::Tunnel, now);
+            }
         }
         let table = self.table();
         let via = rest.iter().filter(|m| self.usable(**m)).chain(rest.iter())
@@ -794,13 +907,20 @@ impl Routing {
         }
     }
 
+    /// The road for counting proxied bytes (§69.17, §七十): uses the actual
+    /// road taken (`Road::Tunnel` always maps to `Leg::Vpn`).
+    pub(crate) fn leg_for_road(&self, n: usize, peer: std::net::IpAddr, road: failover::Road) -> Leg {
+        if road == failover::Road::Tunnel {
+            return Leg::Vpn;
+        }
+        self.leg_for(n, peer)
+    }
+
     /// The road for counting proxied bytes (§69.17, §七十): for a managed
     /// proxy (whose local SOCKS5 sits on 127.0.0.1), attribute traffic
-    /// to the road to the actual remote server IP (or VPN when Trojan uses tunnel).
+    /// to the road to the actual remote server IP (or VPN when using tunnel).
     pub(crate) fn leg_for(&self, n: usize, peer: std::net::IpAddr) -> Leg {
-        if self.table().managed.get(&n).is_some_and(|s| s.allows_via_cisco())
-            && managed::shared().prefer_tunnel(n)
-        {
+        if self.using_tunnel(n) {
             return Leg::Vpn;
         }
         if let Some(ManagedProxy::Ready { server_ip, .. }) = self.managed.lock().unwrap().get(&n) {
@@ -881,7 +1001,7 @@ impl Routing {
 
     pub(crate) fn query_dns_resolving(&self, index: usize, policy: &Arc<crate::rule_dns::Policy>,
         endpoint: &crate::rule_dns::Endpoint, query: &[u8], deadline: Instant,
-        resolve: impl FnOnce(&str) -> Option<String>) -> Result<Vec<u8>, crate::rule_dns::QueryError> {
+        resolve: impl Fn(&str) -> Option<String>) -> Result<Vec<u8>, crate::rule_dns::QueryError> {
         use crate::rule_dns::QueryError;
         let table = self.table();
         if !table.dns.get(&index).is_some_and(|current| Arc::ptr_eq(current, policy)) { return Err(QueryError::ServerFailure); }
@@ -890,8 +1010,45 @@ impl Routing {
             RouteVia::Proxy { index, .. } | RouteVia::ManagedStandby { index, .. } => index,
             RouteVia::Local => return Err(QueryError::ServerFailure),
         };
-        let (server, _, _guard) = self.acquire_stream_endpoint(target_idx).map_err(|_| QueryError::ServerFailure)?;
-        Self::query_dns_server(server, endpoint, query, deadline, resolve)
+        let (local, tunnel, _guard) = self.acquire_stream_endpoint(target_idx).map_err(|_| QueryError::ServerFailure)?;
+        let prefer_tunnel = tunnel.is_some() && self.should_prefer_tunnel(target_idx);
+        let first_road = if prefer_tunnel { failover::Road::Tunnel } else { failover::Road::Direct };
+        let first_srv = if prefer_tunnel { tunnel.clone().unwrap() } else { local.clone() };
+        match Self::query_dns_server(first_srv, endpoint, query, deadline, &resolve) {
+            Ok(reply) => {
+                self.failover.lock().unwrap().note_doh_outcome(target_idx, first_road, false, Instant::now());
+                Ok(reply)
+            }
+            Err(err) => {
+                let is_timeout = err == QueryError::Timeout;
+                let demoted = self.failover.lock().unwrap().note_doh_outcome(target_idx, first_road, is_timeout, Instant::now());
+                if demoted {
+                    let tag = self.health_tag(&table, target_idx);
+                    self.record_failure(target_idx, tag, &Failure { reason: "经代理的 DNS 连续超时".into(), server_unreachable: true });
+                }
+                let alt = if prefer_tunnel { Some((local, failover::Road::Direct)) } else { tunnel.map(|t| (t, failover::Road::Tunnel)) };
+                if let Some((alt_srv, alt_road)) = alt {
+                    if Instant::now() < deadline && matches!(err, QueryError::Timeout | QueryError::ServerFailure) {
+                        match Self::query_dns_server(alt_srv, endpoint, query, deadline, &resolve) {
+                            Ok(reply) => {
+                                let now = Instant::now();
+                                let mut fo = self.failover.lock().unwrap();
+                                fo.mark_failed(target_idx, first_road, now);
+                                fo.mark_succeeded(target_idx, alt_road, now);
+                                if alt_road == failover::Road::Tunnel {
+                                    managed::shared().mark_tunnel_succeeded(target_idx);
+                                }
+                                return Ok(reply);
+                            }
+                            Err(alt_err) => {
+                                self.failover.lock().unwrap().note_doh_outcome(target_idx, alt_road, alt_err == QueryError::Timeout, Instant::now());
+                            }
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// A settings probe follows the saved proxy identity, including when indices change.
@@ -1106,6 +1263,8 @@ impl Routing {
         let mut health = self.health.lock().unwrap();
         self.health_generation.fetch_add(1, Ordering::AcqRel);
         health.clear();
+        drop(health);
+        self.clear_failover();
     }
 
     fn health_tag(&self, table: &Table, n: usize) -> Option<(u128, u64)> {
@@ -1167,7 +1326,7 @@ impl Routing {
             "proxy": n,
             "fallback": self.using_fallback(&table, *n),
             "skipped": self.handing_over(&table, *n),
-            "tunnel": table.managed.get(n).is_some_and(|s| s.allows_via_cisco()) && managed::shared().prefer_tunnel(*n),
+            "tunnel": self.using_tunnel(*n),
             "key": h.key.map(|key| format!("{key:032x}")),
             "okAt": h.ok,
             "failedAt": h.failed.as_ref().map(|(at, _)| at),

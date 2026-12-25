@@ -123,7 +123,15 @@ impl ManagedSpec {
     }
 
     pub fn allows_via_cisco(&self) -> bool {
-        matches!(self, ManagedSpec::Trojan(s) if s.via_cisco)
+        match self {
+            ManagedSpec::Trojan(s) => s.via_cisco,
+            ManagedSpec::Vless(s) => s.via_cisco,
+            ManagedSpec::AnyTls(s) => s.via_cisco,
+            ManagedSpec::Ss2022(s) => s.via_cisco,
+            ManagedSpec::Vmess(s) => s.via_cisco,
+            // QUIC/UDP protocols exceed the VPN tunnel MTU (1230 B, DESIGN §70.6).
+            ManagedSpec::Hysteria2(_) | ManagedSpec::Tuic(_) => false,
+        }
     }
 
     pub fn parse_rule_line(line: &str) -> Option<Self> {
@@ -176,10 +184,11 @@ fn build_standard_tls(
     pin_sha256: Option<&str>,
     alpn: &[String],
     ech: Option<&str>,
+    handshake_timeout: &str,
 ) -> Value {
     let mut tls = Map::new();
     tls.insert("enabled".into(), Value::Bool(true));
-    tls.insert("handshake_timeout".into(), Value::String("8s".into()));
+    tls.insert("handshake_timeout".into(), Value::String(handshake_timeout.into()));
     if let Some(sni) = server_name {
         tls.insert("server_name".into(), Value::String(sni.to_owned()));
     } else {
@@ -237,7 +246,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             out.insert("spare_idle_timeout".into(), Value::String("30s".into()));
             out.insert(
                 "tls".into(),
-                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], None),
+                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], None, "5s"),
             );
         }
         ManagedSpec::Hysteria2(s) => {
@@ -263,7 +272,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             }
             out.insert(
                 "tls".into(),
-                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], s.ech.as_deref()),
+                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], s.ech.as_deref(), "4s"),
             );
         }
         ManagedSpec::Vless(s) => {
@@ -271,7 +280,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             out.insert("server_port".into(), json!(s.port));
             out.insert("uuid".into(), Value::String(s.uuid.clone()));
             out.insert("packet_encoding".into(), Value::String("xudp".into()));
-            out.insert("connect_timeout".into(), Value::String("5s".into()));
+            out.insert("connect_timeout".into(), Value::String("4s".into()));
             if let Some(flow) = &s.flow {
                 out.insert("flow".into(), Value::String(flow.clone()));
             }
@@ -285,7 +294,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
                 "tls".into(),
                 json!({
                     "enabled": true,
-                    "handshake_timeout": "8s",
+                    "handshake_timeout": "5s",
                     "server_name": s.sni,
                     "utls": { "enabled": true, "fingerprint": s.fingerprint },
                     "reality": Value::Object(reality),
@@ -296,13 +305,13 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             out.insert("type".into(), Value::String("anytls".into()));
             out.insert("server_port".into(), json!(s.port));
             out.insert("password".into(), Value::String(s.password.clone()));
-            out.insert("connect_timeout".into(), Value::String("5s".into()));
+            out.insert("connect_timeout".into(), Value::String("4s".into()));
             out.insert("idle_session_check_interval".into(), Value::String("30s".into()));
             out.insert("idle_session_timeout".into(), Value::String("30s".into()));
             out.insert("min_idle_session".into(), json!(0));
             out.insert(
                 "tls".into(),
-                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], None),
+                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], None, "5s"),
             );
         }
         ManagedSpec::Ss2022(s) => {
@@ -310,7 +319,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             out.insert("server_port".into(), json!(s.port));
             out.insert("method".into(), Value::String(s.method.clone()));
             out.insert("password".into(), Value::String(s.password.clone()));
-            out.insert("connect_timeout".into(), Value::String("5s".into()));
+            out.insert("connect_timeout".into(), Value::String("4s".into()));
         }
         ManagedSpec::Tuic(s) => {
             out.insert("type".into(), Value::String("tuic".into()));
@@ -330,7 +339,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             };
             out.insert(
                 "tls".into(),
-                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &alpn, None),
+                build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &alpn, None, "4s"),
             );
         }
         ManagedSpec::Vmess(s) => {
@@ -339,7 +348,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             out.insert("uuid".into(), Value::String(s.uuid.clone()));
             out.insert("security".into(), Value::String(s.security.clone()));
             out.insert("alter_id".into(), json!(0));
-            out.insert("connect_timeout".into(), Value::String("5s".into()));
+            out.insert("connect_timeout".into(), Value::String("4s".into()));
             let mut ws = Map::new();
             ws.insert("type".into(), Value::String("ws".into()));
             ws.insert("path".into(), Value::String(s.ws_path.clone()));
@@ -350,7 +359,7 @@ fn build_outbound(e: &BuiltEntrance) -> Value {
             if s.tls {
                 out.insert(
                     "tls".into(),
-                    build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], None),
+                    build_standard_tls(s.server_name(), s.pin_sha256.as_deref(), &[], None, "5s"),
                 );
             }
         }

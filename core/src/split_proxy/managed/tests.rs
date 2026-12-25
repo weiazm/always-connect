@@ -65,6 +65,7 @@ fn all_seven_protocol_uris_and_rule_lines_round_trip() {
         short_id: vl.short_id,
         fingerprint: vl.fingerprint.unwrap(),
         flow: vl.flow,
+        via_cisco: true,
     });
     assert_eq!(ManagedSpec::parse_rule_line(&vl_spec.to_rule_line()), Some(vl_spec));
 
@@ -78,6 +79,7 @@ fn all_seven_protocol_uris_and_rule_lines_round_trip() {
         password: at.password.unwrap(),
         sni: at.sni,
         pin_sha256: at.pin_sha256,
+        via_cisco: true,
     });
     assert_eq!(ManagedSpec::parse_rule_line(&at_spec.to_rule_line()), Some(at_spec));
 
@@ -92,6 +94,7 @@ fn all_seven_protocol_uris_and_rule_lines_round_trip() {
         port: ss.port,
         method: ss.method.unwrap(),
         password: ss.password.unwrap(),
+        via_cisco: true,
     });
     assert_eq!(ManagedSpec::parse_rule_line(&ss_spec.to_rule_line()), Some(ss_spec));
 
@@ -140,6 +143,7 @@ fn all_seven_protocol_uris_and_rule_lines_round_trip() {
         tls: vm.tls.unwrap(),
         sni: vm.sni,
         pin_sha256: vm.pin_sha256,
+        via_cisco: true,
     });
     assert_eq!(ManagedSpec::parse_rule_line(&vm_spec.to_rule_line()), Some(vm_spec));
 }
@@ -640,8 +644,8 @@ fn route_via_same_route_rejects_same_index_node_or_credential_change() {
         pin_sha256: None,
         via_cisco: false,
     }));
-    let srv1 = Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 10001, auth: None };
-    let srv2 = Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 10002, auth: None };
+    let srv1 = Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 10001, auth: None, via_cisco: false, bind_interface: None };
+    let srv2 = Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 10002, auth: None, via_cisco: false, bind_interface: None };
 
     let standby_a = RouteVia::ManagedStandby { index: 0, health_key: None, managed_spec: Some(spec_a.clone()) };
     let proxy_a = RouteVia::Proxy { server: srv1.clone(), index: 0, health_key: None, managed_spec: Some(spec_a.clone()) };
