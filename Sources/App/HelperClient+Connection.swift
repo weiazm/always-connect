@@ -382,6 +382,7 @@ extension HelperClient {
             return true
         }
         if protectedLoginRetryPending { return true }
+        if !protectsDrops && loginPreparationForConnection != nil && preparingEngine { return true }
         if let pending = pendingProtectedStart, loginIntentActive, sessions.isCurrent(pending) {
             return true
         }
@@ -399,6 +400,13 @@ extension HelperClient {
         guard protectsDrops else {
             resetGatewayPreparation()
             loginProtectionNotice = nil
+            if let target, state == .disconnected, !networkHeld,
+               ProfileStore.loadAppSettings().clientCertificate != "none",
+               let url = URLComponents(string: server.contains("://") ? server : "https://" + server),
+               ["", "/"].contains(url.percentEncodedPath), url.query == nil, url.fragment == nil {
+                prepareDirectLogin(profile, username: username, server: server, target: target, session: session)
+                return true
+            }
             return continueStoredConnection(profile, username: username, server: server,
                                             addresses: nil, session: session)
         }
@@ -527,6 +535,56 @@ extension HelperClient {
                                              joinOnly: status == .preparing, completion: finish)
         }
         return true
+    }
+
+    /// §128. The certificate relay binds a single host. Discover a cluster node
+    /// before reading credentials, even when no pre-login firewall is requested.
+    private func prepareDirectLogin(_ profile: Profile, username: String, server: String,
+                                    target: GatewayAddress, session: UInt64) {
+        let request = loginPreparationRequest
+        loginPreparationForConnection = request
+        preparingEngine = true
+        let current = { [weak self] () -> Bool in
+            guard let self, self.loginPreparationForConnection == request else { return false }
+            guard self.loginIntentActive, self.sessions.isCurrent(session), !self.protectsDrops,
+                  !self.endingApp, !self.resettingNetwork, self.state == .disconnected, !self.networkHeld,
+                  self.onDemand.permitsConnection(), ProfileStore.loadProfile().server == profile.server,
+                  ProfileStore.loadUsername() == username else {
+                self.resetGatewayPreparation()
+                return false
+            }
+            return true
+        }
+        fetchNetworkHeld { [weak self] held in
+            guard let self, current() else { return }
+            guard held == false else {
+                self.resetGatewayPreparation()
+                if held == true { self.networkHeld = true }
+                self.lastError = "未确认网络已恢复直连，请检查后台服务后重试。"
+                return
+            }
+            let finish = { [weak self] in
+                guard let self, current() else { return }
+                let result = self.loginPreparation.takeLandingForIntent(target)
+                self.loginPreparationForConnection = nil
+                if result.certificateRejected || (result.redirected && (result.address == nil || result.server == nil)) {
+                    let reason = result.certificateRejected ? "登录网关证书校验失败" : "无法验证跳转后的登录网关，请重试"
+                    self.lastError = reason
+                    self.loginStepFailed(reason, kind: .relayUnavailable)
+                    return
+                }
+                // A gateway requiring a client certificate may not answer anonymous GET.
+                // Preserve the original resolver and profile unless a redirect was verified.
+                let peers = result.server == nil ? nil : result.address.map { [$0] }
+                if peers != nil { RelayLog.write("login: verified direct gateway redirect") }
+                _ = self.continueStoredConnection(profile, username: username, server: result.server ?? server,
+                                                  addresses: peers, session: session)
+            }
+            self.loginPreparation.confirmDirect()
+            let status = self.loginPreparation.prepareWhileDirect(target,
+                deadline: .now() + LoginGatewayPreparation.directLoginBudget, directLogin: true, completion: finish)
+            if status != .preparing { finish() }
+        }
     }
 
     func cancelProtectedLoginRetry() {
@@ -906,6 +964,7 @@ extension HelperClient {
     }
 
     func resetGatewayPreparation(cancelTransport: Bool = true) {
+        if loginPreparationForConnection != nil && pendingProtectedStart == nil { preparingEngine = false }
         loginPreparationRequest &+= 1
         loginPreparationForConnection = nil
         if cancelTransport { loginPreparation.cancel() }

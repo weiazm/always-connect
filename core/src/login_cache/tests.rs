@@ -294,6 +294,22 @@ fn parse_https_redirect_accepts_same_port_https_and_rejects_unsafe_locations() {
 }
 
 #[test]
+fn direct_login_can_finish_a_slow_redirect_without_extending_the_held_login_window() {
+    let now = Instant::now();
+    let entry = Gateway::new(HOST, 443).unwrap();
+    let mut prep = Preparation::default();
+    prep.confirm_direct();
+    prep.begin(entry.clone(), now).unwrap();
+    let later = now + Duration::from_secs(3);
+    assert_eq!(prep.status(&entry, later), PreparationStatus::TimedOut);
+    let token = prep.begin_with_budget(entry.clone(), later, DIRECT_LOGIN_BUDGET).unwrap();
+    assert_eq!(prep.status(&entry, later + PROBE_BUDGET), PreparationStatus::Preparing);
+    assert_eq!(prep.status(&entry, later + DIRECT_LOGIN_BUDGET), PreparationStatus::TimedOut);
+    prep.finish(token, Some(PreparedGateway::Address(parse_address(FIRST).unwrap())), later + DIRECT_LOGIN_BUDGET);
+    assert_eq!(prep.take_for_intent(Some(&entry), later + DIRECT_LOGIN_BUDGET), None);
+}
+
+#[test]
 fn preparation_preserves_verified_redirect_landing_until_consumed() {
     let now = Instant::now();
     let entry = Gateway::new(HOST, 443).unwrap();

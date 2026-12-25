@@ -82,6 +82,7 @@ extern "C" fn ac_login_preparation_begin(
     preparation: *mut Preparation,
     host: *const c_char,
     port: u32,
+    direct_login: u32,
 ) -> u64 {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let port = port as u16;
@@ -89,7 +90,13 @@ extern "C" fn ac_login_preparation_begin(
     else {
         return 0;
     };
-    preparation.begin(gateway, Instant::now()).unwrap_or(0)
+    let now = Instant::now();
+    if direct_login == 1 {
+        preparation.begin_with_budget(gateway, now, DIRECT_LOGIN_BUDGET)
+    } else {
+        preparation.begin(gateway, now)
+    }
+    .unwrap_or(0)
 }
 
 #[no_mangle]

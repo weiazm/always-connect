@@ -2162,6 +2162,27 @@ expect = [
 refs = ["DESIGN §126", "I52"]
 notes = "2026-12-24 外部贡献 PR #224：有的网关密码通过后再要一次动态口令，原来直接报「登录未通过」。评审时又发现回复没有外层标签会一直卡住、提示里的 > 会把原话截断、同一张表单要验证码不支持。用例放回 PR 原来的引擎上有 15 项失败"
 
+[[case]]
+id = "OWN-14"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/login-gateway-test.sh"
+timeout_sec = 600
+title = "关闭断线保护时先验证跳转节点再准备证书转接"
+run = ["scripts/login-gateway-test.sh", "scripts/on-demand-test.sh", "cd core && cargo test login_cache"]
+expect = [
+  "延迟的 HTTPS 302 返回同证书节点与地址，普通网关保留原解析，取消或验证失败不启动登录",
+  "后台未确认直连时不发探测，开启保护时的探测期限不延长",
+]
+refs = ["DESIGN §128", "I53"]
+notes = "0.7.27 关闭断线保护后跳过网关准备，证书转接向入口反复发送登录 POST，持续收到 302，收不到手机确认。"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]

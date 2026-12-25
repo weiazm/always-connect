@@ -138,6 +138,23 @@ enum LoginGatewayHarness {
         prepared(badRedirectEntry, anchor: anchor, expected: (nil, true),
                  label: "HTTPS 302 redirect to a host with an untrusted certificate fails closed")
 
+        for port in [args[9], args[10], args[8]] {
+            let entry = GatewayAddress("localhost:\(port)")!
+            redirectPrep.confirmDirect()
+            check(redirectPrep.prepareWhileDirect(entry, deadline: .now() + LoginGatewayPreparation.directLoginBudget,
+                                                  directLogin: true, completion: nil) == .preparing,
+                  "unprotected login starts a fresh probe")
+            check(redirectDone.wait(timeout: .now() + 11) == .success, "unprotected probe finishes")
+            let result = redirectPrep.takeLandingForIntent(entry)
+            if port == args[9] {
+                check(result.redirected && result.address == "127.0.0.1" && result.server == "127.0.0.1:\(port)",
+                      "unprotected login follows a slow 302 beyond both protected time limits")
+            } else {
+                check(result.redirected && result.certificateRejected && result.server == nil && result.address == nil,
+                      "different leaf or wrong hostname cannot become a login destination")
+            }
+        }
+
         let defaultTarget = GatewayAddress("https://entry.example.test:\(redirectPort)")!
         let plainCandidate = LoginGatewayCache.parsePreparedCandidate("198.51.100.9", defaultTarget: defaultTarget) { $0 == "198.51.100.9" }
         check(plainCandidate?.peer == "198.51.100.9" && plainCandidate?.target == defaultTarget,

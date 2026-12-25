@@ -49,7 +49,7 @@ mac_proof = "L74"
 [[feature]]
 id = "own-connection"
 title = "Cisco 连接（自建连接与证书转接）"
-design = ["21", "23", "26", "45", "64.4", "91", "102.3", "102.4", "104", "105.1", "106", "114", "115", "116", "120", "123", "124", "125.7", "125.8", "125.9", "125.19", "126"]
+design = ["21", "23", "26", "45", "64.4", "91", "102.3", "102.4", "104", "105.1", "106", "114", "115", "116", "120", "123", "124", "125.7", "125.8", "125.9", "125.19", "126", "128"]
 settings = "账号页的服务器、用户名、密码与登录证书，通用页的自动连接"
 panel = "Cisco 开关、服务器、转接阶段、按需二次验证码输入、进度与错误、组件重装提示、从旧连接方式升级后的一次说明"
 panel_status = ["state", "stateLine", "gatewayTrustFailed", "loginProtectionNotice", "loginChallengePending", "lastError"]
@@ -58,7 +58,7 @@ diagnostics_bundle = ["connection", "drops", "certificate"]
 share = "cisco / general.auto_connect_on_launch（登录证书绑定本机钥匙串，不分享）"
 uninstall = "停止引擎与转接，清除本项目的账号偏好、钥匙串、证书选择和会话状态，保留系统登录证书"
 cli = ["connect", "connections", "disconnect", "server.select", "server.switch"]
-tests = ["core/src/protected_login.rs", "core/src/cisco_client.rs", "core/src/oc_engine/challenge_tests.rs", "scripts/vm-tests/connected_cases.py", "scripts/config-share-test.sh", "scripts/install-test.sh", "scripts/vm-tests/startup_cases.py", "scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh", "scripts/connections-ui-test.sh"]
+tests = ["core/src/protected_login.rs", "core/src/cisco_client.rs", "core/src/oc_engine/challenge_tests.rs", "scripts/vm-tests/connected_cases.py", "scripts/config-share-test.sh", "scripts/install-test.sh", "scripts/vm-tests/startup_cases.py", "scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh", "scripts/connections-ui-test.sh", "scripts/login-gateway-test.sh", "core/src/login_cache/tests.rs"]
 mac_proof = "I1"
 
 [[feature]]

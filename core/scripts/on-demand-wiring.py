@@ -34,7 +34,7 @@ methods = [
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
     'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
-    'func prepareGatewayForConnection(',
+    'func prepareGatewayForConnection(', 'private func prepareDirectLogin(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
     'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
@@ -109,6 +109,9 @@ enum PhysicalNetwork {
 var directRoute = true
 func ac_login_direct_route() -> Bool { directRoute }
 final class LoginGatewayPreparation {
+    static let directLoginBudget: DispatchTimeInterval = .seconds(10)
+    var landing: String?
+    var directLogin = false
     enum Status { case idle, preparing, ready, unavailable, certificateRejected, timedOut, dnsFailed }
     var phase: Status = .idle
     var checks = 0
@@ -119,7 +122,8 @@ final class LoginGatewayPreparation {
         prepareWhileDirect(target, deadline: .now() + 2, completion: completion)
     }
     func prepareWhileDirect(_ target: GatewayAddress, deadline: DispatchTime,
-                            joinOnly: Bool = false, completion: @escaping () -> Void) -> Status {
+                            joinOnly: Bool = false, directLogin: Bool = false, completion: @escaping () -> Void) -> Status {
+        self.directLogin = directLogin
         if joinOnly && phase != .preparing { return phase }
         guard DispatchTime.now() < deadline else { return .unavailable }
         if phase == .ready { return .ready }
@@ -133,9 +137,9 @@ final class LoginGatewayPreparation {
         cancel()
         return result
     }
-    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool) {
+    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool, redirected: Bool) {
         let result = takeResultForIntent(target)
-        return (result.address, nil, result.certificateRejected)
+        return (result.address, landing, result.certificateRejected, landing != nil)
     }
     func cancel() { phase = .idle; done = nil }
 }
@@ -305,7 +309,11 @@ final class Client {
     func showGatewayRejection() { gatewayTrustFailed = true }
     func syncProxyOnly() {}
     func pushDirectDomains() {}
+    var startedServer: String?
+    var startedPeers: [String]?
     func continueStoredConnection(_ profile: Profile, username: String, server: String, addresses: [String]?, session: UInt64) -> Bool {
+        startedServer = server
+        startedPeers = addresses
         starts += 1
         proxy.code = 1
         return true
@@ -633,6 +641,38 @@ final class ViewLifecycle {
             first.loginPreparation.done?()
             check(first.proxy.finishPeers == ["192.0.2.7"] && first.starts == 1 && first.networkHeld,
                   "verified peer is consumed only after protection confirms")
+        }
+        for outcome in ["redirect", "ordinary", "cancel", "reject", "timeout", "held", "unknown"] {
+            let direct = Client()
+            direct.exerciseCommonLogin = true
+            direct.onDemand.configure(enabled: false, rules: [])
+            ProfileStore.settings.isDropProtectionOn = false
+            _ = direct.connectWithStoredCredentials(manual: true)
+            check(direct.starts == 0 && direct.holdReplies.count == 1 && direct.proxy.opens == 0,
+                  "unprotected login checks the hold before starting the relay")
+            direct.holdReplies.removeFirst()(outcome == "unknown" ? nil : outcome == "held")
+            if outcome == "held" || outcome == "unknown" {
+                check(direct.starts == 0 && direct.loginPreparation.checks == 0 && !direct.preparingEngine,
+                      "no direct probe while network held or unknown")
+                continue
+            }
+            let probe = direct.loginPreparation
+            check(probe.directLogin && probe.checks == 1, "unprotected login probes once")
+            let finish = probe.done
+            if outcome == "cancel" { direct.resetGatewayPreparation() }
+            probe.landing = outcome == "ordinary" ? nil : "node.example:8443"
+            probe.phase = outcome == "reject" ? .certificateRejected : outcome == "timeout" ? .timedOut : .ready
+            finish?()
+            finish?()
+            if outcome == "redirect" {
+                check(direct.starts == 1 && direct.startedServer == probe.landing && direct.startedPeers == ["192.0.2.7"],
+                      "verified node and peer reach the relay together once")
+            } else if outcome == "ordinary" {
+                check(direct.starts == 1 && direct.startedServer == ProfileStore.profile.server && direct.startedPeers == nil,
+                      "ordinary server keeps its original resolver")
+            } else {
+                check(direct.starts == 0 && !direct.preparingEngine, "no login after cancellation or failed redirect")
+            }
         }
         let wake = Client()
         wake.exerciseCommonLogin = true

@@ -17,9 +17,13 @@ final class LoginGatewayPreparation {
     private var transportDeadline: DispatchTime?
     private var request: UInt64?
     private var certificateVerified = false
+    private var directLogin = false
+    private var entryLeaf: Data?
+    private var followedRedirect = false
     private var completion: (() -> Void)?
     private static let maxRedirectHops = 2
     private static let redirectPeekBudget: DispatchTimeInterval = .milliseconds(400)
+    static let directLoginBudget: DispatchTimeInterval = .seconds(10)
 
     #if LOGIN_GATEWAY_PREPARATION_TEST
     var testAnchor: SecCertificate?
@@ -50,14 +54,16 @@ final class LoginGatewayPreparation {
     /// its completion and shorten its deadline without starting new I/O.
     @discardableResult
     func prepareWhileDirect(_ target: GatewayAddress, deadline: DispatchTime,
-                            joinOnly: Bool = false, completion: (() -> Void)?) -> Status {
+                            joinOnly: Bool = false, directLogin: Bool = false,
+                            completion: (() -> Void)?) -> Status {
         queue.sync {
             let now = DispatchTime.now()
             guard now < deadline else { return .unavailable }
-            let deadline = min(deadline, now + .seconds(2))
+            let deadline = min(deadline, now + (directLogin ? Self.directLoginBudget : .seconds(2)))
             // A probe already running at click time may have failed during the service round trip.
             // Read that result under the transport queue without issuing a second lookup.
-            let token = joinOnly ? 0 : ac_login_preparation_begin(preparation, target.host, target.port)
+            let token = joinOnly ? 0 : ac_login_preparation_begin(preparation, target.host, UInt32(target.port),
+                                                                  directLogin ? 1 : 0)
             guard token != 0 else {
                 let current = statusLocked(for: target)
                 if current == .preparing, let request {
@@ -68,6 +74,8 @@ final class LoginGatewayPreparation {
             }
             stopTransport()
             request = token
+            self.directLogin = directLogin
+            followedRedirect = false
             self.completion = completion
             startTransport(target, token: token, deadline: deadline)
             return statusLocked(for: target)
@@ -95,23 +103,24 @@ final class LoginGatewayPreparation {
 
     /// Consume the matching ready result, including any TLS-verified HTTPS
     /// redirect landing server (`host` or `host:port`) when redirected.
-    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool) {
+    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool, redirected: Bool) {
         queue.sync {
             stopTransport()
+            defer { followedRedirect = false }
             var rejected = false
             var rawServer: UnsafeMutablePointer<CChar>?
             guard let raw = ac_login_preparation_take_result_for_intent(
                 preparation, target?.host, target?.port ?? 0, &rejected, &rawServer
             ) else {
                 if let rawServer { ac_login_preparation_freeString(rawServer) }
-                return (nil, nil, rejected)
+                return (nil, nil, rejected, followedRedirect)
             }
             defer { ac_login_preparation_freeString(raw) }
             let server = rawServer.map { pointer -> String in
                 defer { ac_login_preparation_freeString(pointer) }
                 return String(cString: pointer)
             }
-            return (String(cString: raw), server, rejected)
+            return (String(cString: raw), server, rejected, followedRedirect)
         }
     }
 
@@ -155,6 +164,19 @@ final class LoginGatewayPreparation {
             #endif
             let status = SecTrustEvaluateAsyncWithError(object, self.queue) { [weak self] trust, accepted, _ in
                 guard let self, self.request == token else { complete(false); return }
+                // A valid public certificate alone does not authorize a new login destination.
+                // Keep this comparison local to this attempt, never pin across renewals.
+                if accepted && self.directLogin {
+                    guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                          let leaf = chain.first else { complete(false); self.finish(token); return }
+                    let der = SecCertificateCopyData(leaf) as Data
+                    if hop == 0 { self.entryLeaf = der }
+                    guard self.entryLeaf == der else {
+                        complete(false)
+                        self.finish(token, certificateRejected: true)
+                        return
+                    }
+                }
                 self.certificateVerified = accepted
                 let rejected = !accepted && Self.isTrustRejection(trust)
                 complete(accepted)
@@ -214,7 +236,7 @@ final class LoginGatewayPreparation {
             self.peekTimeout = nil
             self.finish(token, address: peer, landing: redirected ? current : nil)
         }
-        let peekDeadline = min(deadline, DispatchTime.now() + Self.redirectPeekBudget)
+        let peekDeadline = min(deadline, DispatchTime.now() + (directLogin ? .milliseconds(1500) : Self.redirectPeekBudget))
         let peekTimer = DispatchWorkItem(block: keepCurrent)
         peekTimeout?.cancel()
         peekTimeout = peekTimer
@@ -240,8 +262,9 @@ final class LoginGatewayPreparation {
                 settled = true
                 self.peekTimeout?.cancel()
                 self.peekTimeout = nil
-                if let next = Self.parseRedirect(response, current: current),
-                   DispatchTime.now() < deadline {
+                if let next = Self.parseRedirect(response, current: current) {
+                    self.followedRedirect = true
+                    guard DispatchTime.now() < deadline else { self.finish(token); return }
                     self.connection?.forceCancel()
                     self.connection = nil
                     self.startTransport(next, token: token,
@@ -320,6 +343,8 @@ final class LoginGatewayPreparation {
 
     private func stopTransport() {
         request = nil
+        directLogin = false
+        entryLeaf = nil
         certificateVerified = false
         completion = nil
         timeout?.cancel()
@@ -385,9 +410,8 @@ private func ac_login_preparation_free(_ preparation: OpaquePointer)
 @_silgen_name("ac_login_preparation_confirm_direct")
 private func ac_login_preparation_confirm_direct(_ preparation: OpaquePointer)
 @_silgen_name("ac_login_preparation_begin")
-private func ac_login_preparation_begin_c32(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt32) -> UInt64
-/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-private func ac_login_preparation_begin(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt16) -> UInt64 { ac_login_preparation_begin_c32(preparation, host, UInt32(port)) }
+private func ac_login_preparation_begin(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>,
+                                        _ port: UInt32, _ directLogin: UInt32) -> UInt64
 @_silgen_name("ac_login_preparation_status")
 private func ac_login_preparation_status_c32(_ preparation: OpaquePointer, _ host: UnsafePointer<CChar>, _ port: UInt32) -> Int32
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).

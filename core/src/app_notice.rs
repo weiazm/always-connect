@@ -26,6 +26,9 @@ const FIXED: &[&str] = &[
     "未能读取钥匙串中的登录密码",
     "后台服务没有接受连接请求",
     "后台服务没有及时接受出口保护设置",
+    "未确认网络已恢复直连，请检查后台服务后重试。",
+    "登录网关证书校验失败",
+    "无法验证跳转后的登录网关，请重试",
     // The certificate relay.
     "钥匙串里没有可用的公司证书，请在设置里选择证书",
     "解析不到网关地址，请检查网络",
@@ -128,6 +131,10 @@ mod tests {
                 let text: String = literal.captures_iter(&found[1]).map(|part| part[1].to_owned()).collect();
                 if found[2].is_empty() { texts.insert(text); }
                 else { assert!(AROUND.iter().any(|(before, _)| *before == text), "unknown sentence around a reason: {text}"); }
+            }
+            // The direct login assigns either fixed reason to lastError via a local.
+            for line in source.lines().filter(|line| line.contains("let reason = result.certificateRejected ?")) {
+                texts.extend(all(line, r#""([^"]+)""#));
             }
             texts.extend(all(source, r#"(?:loginStepFailed|finish)\("([^"]+)"|\?\? "：([^"]+)""#));
         }

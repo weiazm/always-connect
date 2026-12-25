@@ -20,6 +20,8 @@ const MAX_ADDRESSES: usize = 8;
 const MAX_FILE_BYTES: usize = 256 * 1024;
 const ADDRESS_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
+// Only for an explicit login without a pending pre-login firewall deadline.
+const DIRECT_LOGIN_BUDGET: Duration = Duration::from_secs(10);
 const PREPARATION_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -442,6 +444,10 @@ impl Preparation {
     }
 
     fn begin(&mut self, gateway: Gateway, now: Instant) -> Option<u64> {
+        self.begin_with_budget(gateway, now, PROBE_BUDGET)
+    }
+
+    fn begin_with_budget(&mut self, gateway: Gateway, now: Instant, budget: Duration) -> Option<u64> {
         match &self.state {
             PreparationState::Suspended => return None,
             PreparationState::Checking {
@@ -463,7 +469,7 @@ impl Preparation {
         self.state = PreparationState::Checking {
             request: self.sequence,
             gateway,
-            deadline: now + PROBE_BUDGET,
+            deadline: now + budget,
         };
         Some(self.sequence)
     }
