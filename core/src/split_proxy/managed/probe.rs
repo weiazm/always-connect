@@ -27,11 +27,14 @@ pub fn probe_saved(key: &str, site: Option<&str>, dns: Option<&DnsConfig>) -> Pr
                 &local
             };
             let mut result = probe_through_entrance(primary, site, dns);
-            if result.level != Level::Ok {
+            if result.level == Level::Ok && prefer_tunnel && tunnel.is_some() {
+                result.text = format!("直连不通，正经 Cisco 连接（{}）", result.text);
+            } else if result.level != Level::Ok {
                 if let Some(alt) = tunnel.as_ref().filter(|_| !prefer_tunnel) {
                     if is_transport_failure(&result.text) {
-                        let retry = probe_through_entrance(alt, site, dns);
+                        let mut retry = probe_through_entrance(alt, site, dns);
                         if retry.level == Level::Ok {
+                            retry.text = format!("直连不通，正经 Cisco 连接（{}）", retry.text);
                             result = retry;
                         }
                     }
@@ -72,15 +75,21 @@ pub fn probe_spec(
         };
     };
 
+    let tunnel_if = spec
+        .allows_via_cisco()
+        .then(|| shared().active_tunnel_interface())
+        .flatten();
+    let needed_ports = if tunnel_if.is_some() { 2 } else { 1 };
+
     for _attempt in 0..3 {
-        let Ok(ports) = free_loopback_ports(1) else {
+        let Ok(ports) = free_loopback_ports(needed_ports) else {
             return Probe { level: Level::Fail, text: "无法分配本机临时端口".into(), millis: None };
         };
         let port = ports[0];
         let (Ok(user), Ok(pass)) = (random_hex(8), random_hex(16)) else {
             return Probe { level: Level::Fail, text: "无法生成随机凭据".into(), millis: None };
         };
-        let entrance = BuiltEntrance {
+        let mut entrances = vec![BuiltEntrance {
             inbound_tag: "in-probe".into(),
             outbound_tag: "out-probe".into(),
             listen_port: port,
@@ -89,12 +98,39 @@ pub fn probe_spec(
             resolved_ip: ip,
             bind_interface: None,
             spec: spec.clone(),
-        };
+        }];
+        let mut ready_checks = vec![(port, user.clone(), pass.clone())];
+        let mut tunnel_server = None;
+        if let Some(iface) = tunnel_if.as_ref() {
+            let (Ok(t_user), Ok(t_pass)) = (random_hex(8), random_hex(16)) else {
+                return Probe { level: Level::Fail, text: "无法生成随机凭据".into(), millis: None };
+            };
+            let t_port = ports[1];
+            entrances.push(BuiltEntrance {
+                inbound_tag: "in-probe-tunnel".into(),
+                outbound_tag: "out-probe-tunnel".into(),
+                listen_port: t_port,
+                username: t_user.clone(),
+                password: t_pass.clone(),
+                resolved_ip: ip,
+                bind_interface: Some(iface.clone()),
+                spec: spec.clone(),
+            });
+            ready_checks.push((t_port, t_user.clone(), t_pass.clone()));
+            tunnel_server = Some(Server {
+                kind: Kind::Socks5,
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                port: t_port,
+                auth: Some((t_user, t_pass)),
+                via_cisco: false,
+                bind_interface: None,
+            });
+        }
         let ids = match nobody_ids() {
             Ok(ids) => ids,
             Err(reason) => return Probe { level: Level::Fail, text: reason.into(), millis: None },
         };
-        let config = build_engine_config(&[entrance]);
+        let config = build_engine_config(&entrances);
         let mut child = match spawn_engine(&bin, &config, ids) {
             Ok(c) => c,
             Err(e) => {
@@ -110,15 +146,40 @@ pub fn probe_spec(
             drain_stderr(stderr, last_err.clone());
         }
         let lease = GenerationLease::new(0, child);
-        match verify_entrances_ready(&lease, &[(port, user.clone(), pass.clone())], &last_err, Duration::from_secs(4)) {
+        match verify_entrances_ready(&lease, &ready_checks, &last_err, Duration::from_secs(4)) {
             Ok(()) => {
                 let server = Server {
                     kind: Kind::Socks5,
                     host: Ipv4Addr::LOCALHOST.to_string(),
                     port,
                     auth: Some((user, pass)),
+                    via_cisco: false,
+                    bind_interface: None,
                 };
-                let result = probe_through_entrance(&server, Some(site), dns);
+                let mut result = probe_through_entrance(&server, Some(site), dns);
+                if let Some(t_srv) = tunnel_server.as_ref() {
+                    if result.level == Level::Ok {
+                        let t_res = probe_through_entrance(t_srv, Some(site), dns);
+                        if t_res.level != Level::Ok {
+                            let hint = if t_res.text.contains("TLS 握手中断") {
+                                "可能受公司出口策略拦截，建议改用 VLESS-Reality 或 SS2022"
+                            } else {
+                                "直连不通时可能无法经 Cisco 兜底"
+                            };
+                            result.level = Level::Warn;
+                            result.text = format!(
+                                "直连可用，但经 Cisco 隧道检测失败（{}；{}）",
+                                t_res.text, hint
+                            );
+                        }
+                    } else if is_transport_failure(&result.text) {
+                        let mut t_res = probe_through_entrance(t_srv, Some(site), dns);
+                        if t_res.level == Level::Ok {
+                            t_res.text = format!("直连不通，已确认经 Cisco 隧道可用（{}）", t_res.text);
+                            result = t_res;
+                        }
+                    }
+                }
                 lease.terminate_now();
                 return result;
             }

@@ -81,9 +81,9 @@ struct ProxySections: View {
                         .buttonStyle(.borderless)
                 }
             } footer: {
-                Footnote("命中规则的网站经你配置的代理（SOCKS5 / HTTP / Trojan / Hysteria2 / VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS）访问；代理不通时改经它的备用代理"
-                         + (routes.count > 1 ? "，再依次改走排在后面、规则也命中这个网站的代理。几个代理都命中同一个网站时先用排在前面的，拖动左边的把手调整顺序" : "")
-                         + "；都不通就打不开，不会改走直连或 Cisco。")
+                Footnote("命中规则的网站按列表顺序优先走代理（SOCKS5 / HTTP / Trojan / Hysteria2 / VLESS-Reality / AnyTLS / SS2022 / TUIC / VMess-WS）：先本地直连，连不上且开启「经 Cisco」的 TCP 代理会改经公司 VPN 连服务器"
+                         + (routes.count > 1 ? "，仍不通再依次切到排在后面、规则也命中该网站的代理（拖动左侧把手调整顺序）" : "")
+                         + "；都不通就打不开，不会改走直连或 Cisco 裸出口。")
             }
         }
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
@@ -130,11 +130,9 @@ struct ProxySections: View {
                 "域名、网站清单规则：查 DNS 之前就交给代理，域名由代理解析，排在「不走 Cisco 的网站」之前；如果同时受出口保护，会先经此代理核实出口。",
                 "geoip、网段规则：按 DNS 答复的地址判断（连着 Cisco 时问 Cisco 的 DNS，否则问本地网络的）；直接写的网段，连 IP 也走代理。",
                 "TCP 全部代理都转发；UDP（如 QUIC / HTTP/3）经 SOCKS5 及支持 UDP 的托管协议转发，HTTP 与 VMess-WS 代理的网站浏览器会自动改用 TCP。",
-                "代理服务器本身走本地网络，不经 Cisco（Hysteria2 也只能这样：Cisco 隧道的包太小，QUIC 过不去）。Trojan 可以设成本地网络连不上时经 Cisco 连服务器。",
-                "有的网络会挡 UDP，Hysteria2 就连不上：在它后面放一个规则相同的 Trojan（走 TCP），或把 Trojan 设成它「连不上时改用」的备用代理，会自动切过去，恢复后切回。",
-                "Cisco 没连时代理照样生效（只开代理）：命中规则的网站走代理，其余走本地网络。",
-                "按顺序降级：一个网站先走排在最前、规则命中它的代理；连不上、拒绝或密码不对时，先改经它的备用代理，再依次改走排在后面、规则也命中这个网站的代理（例外规则排除了这个网站的代理不算）。连不上的代理之后一分钟内先被跳过，过后再试。",
-                "所有命中的代理都不通时这些网站打不开，不会改走直连或 Cisco；规则没命中这个网站的代理不会被借用。",
+                "代理服务器默认走本地网络，不经 Cisco。TCP 类代理（VLESS-Reality / SS2022 / Trojan / AnyTLS / VMess-WS / SOCKS5 / HTTP）可单独开启「直连不通时经 Cisco 连接」；Hysteria2 和 TUIC 基于 QUIC，受公司 VPN 隧道数据包大小限制无法经 Cisco 连接。",
+                "按顺序自动切换：代理 1 直连 → 代理 1 经公司 VPN（若开启）→ 代理 2 直连 → 代理 2 经公司 VPN → … 失败的路线按 1 → 2 → 5 → 10 分钟递增冷却，换网立即重探；到期后后台静默复测成功才切回高优先级，不打断正在用的连接。",
+                "Cisco 没连时代理照样生效（只开代理）：跳过经 Cisco 的步骤，依次尝试各代理直连；所有命中的代理都不通时网站打不开，不会改走直连或 Cisco 裸出口。",
             ], id: \.self) { line in
                 Text("• " + line).fixedSize(horizontal: false, vertical: true)
             }
@@ -161,10 +159,16 @@ struct ProxySections: View {
     private func row(_ route: ProxyRoute, index: Int) -> some View {
         HStack(spacing: 12) {
             if routes.count > 1 {
-                Image(systemName: "line.3.horizontal")
-                    .foregroundStyle(.tertiary)
-                    .help("拖动调整顺序：排在前面的先用，连不上时依次改走后面的")
-                    .accessibilityHidden(true)
+                HStack(spacing: 4) {
+                    Image(systemName: "line.3.horizontal")
+                        .foregroundStyle(.tertiary)
+                    Text("\(index + 1)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 14, alignment: .center)
+                }
+                .help("拖动调整优先级：排在前面的先用，直连不通先试经 Cisco（若开启），再切下一个")
+                .accessibilityHidden(true)
             }
             IconTile(symbol: iconSymbol(for: route.kind),
                      color: route.enabled ? SettingsTone.proxy : SettingsTone.neutral)
@@ -174,7 +178,12 @@ struct ProxySections: View {
                     .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                 ProxyStatusLine(route: route, check: health.checks[route.id], checking: health.checking.contains(route.id))
                 if let backup = route.fallbackID.flatMap({ id in routes.first { $0.id == id } }) {
-                    Text("连不上时改用「\(backup.name)」").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if !backup.enabled {
+                        Text("连不上时改用「\(backup.name)」（已关闭，不会生效）")
+                            .font(.caption).foregroundStyle(.orange).lineLimit(1)
+                    } else {
+                        Text("连不上时改用「\(backup.name)」").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
             }
             Spacer(minLength: 8)
@@ -564,10 +573,21 @@ struct ProxyEditor: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        if parsed.link?.kind == .trojan {
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("直连不通时经 Cisco 连接", isOn: $viaCisco)
-                Text("本地网络连不上这台服务器时，改经公司 VPN 连它，恢复后改回本地网络。公司能看到你在连这台服务器，看不到内容。只在 Cisco 连着时生效。")
+        if let l = parsed.link {
+            if l.kind.supportsViaCisco {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("直连不通时经 Cisco 连接", isOn: $viaCisco)
+                    Text("本地网络连不上这台服务器时，改经公司 VPN 连它，恢复后自动改回本地网络。公司能看到你在连这台服务器，看不到网站内容。只在 Cisco 连着时生效；优先推荐 VLESS-Reality 或 SS2022。")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if viaCisco && l.kind.isPlaintextOverTunnel(vmessTLS: l.tls) {
+                        Text("提示：该协议未加密，经 Cisco 连接时公司网络能看到你访问的网站名，建议改用 VLESS-Reality 或 SS2022。")
+                            .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                Text("\(l.kind.label) 基于 QUIC，受公司 VPN 隧道数据包大小限制无法经 Cisco 连接；可把支持 TCP 的代理（如 VLESS-Reality、SS2022）排在它后面作兜底。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -618,7 +638,7 @@ struct ProxyEditor: View {
         let defaultName = l.kind.isManaged ? l.host : "\(l.host):\(l.port)"
         saved.name = !typedName.isEmpty ? typedName : (l.name ?? defaultName)
         saved.fallbackID = fallbackID == original.id ? nil : fallbackID
-        saved.viaCisco = l.kind == .trojan && viaCisco ? true : nil
+        saved.viaCisco = l.kind.supportsViaCisco && viaCisco ? true : nil
         if !keepsPassword && l.password == nil { saved.passwordStamp = nil }
         if !keepsObfsPassword && l.obfsPassword == nil { saved.obfsPasswordStamp = nil }
         if !keepsUUID && l.uuid == nil { saved.uuidStamp = nil }

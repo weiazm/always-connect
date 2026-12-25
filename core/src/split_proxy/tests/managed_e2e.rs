@@ -298,10 +298,14 @@ pub(super) fn check_routes(_manifest: &str, _wire: Vec<String>, origin: &Origin,
     let mut first = relay.open("switch.interop.example", port);
     round_trip(&mut first, "");
     assert_eq!(relay.routing.using_fallback(&table, 0), Some(2));
-    let until = relay.routing.down.lock().unwrap()[&0];
-    assert_eq!(FALLBACK_FOR, Duration::from_secs(60));
+    let until = relay.routing.failover.lock().unwrap().cooldown_until(0, super::super::failover::Road::Direct).unwrap();
+    assert_eq!(super::super::failover::COOLDOWN_STEPS[0], Duration::from_secs(60));
     round_trip(&mut relay.open("switch.interop.example", port), "");
-    assert_eq!(relay.routing.down.lock().unwrap()[&0], until, "second request retried the failed primary");
+    assert_eq!(
+        relay.routing.failover.lock().unwrap().cooldown_until(0, super::super::failover::Road::Direct),
+        Some(until),
+        "second request retried the failed primary"
+    );
     // A new request must fail when both are down, without killing other
     // nodes or an already established stream on the backup.
     relay.routing.set_managed_unavailable(0, "fixture offline".into());

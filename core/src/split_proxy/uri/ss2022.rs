@@ -13,6 +13,8 @@ pub struct Ss2022Spec {
     pub port: u16,
     pub method: String,
     pub password: String,
+    /// Reach the server through the own connection's tunnel when local network cannot.
+    pub via_cisco: bool,
 }
 
 impl fmt::Debug for Ss2022Spec {
@@ -170,10 +172,11 @@ impl Ss2022Spec {
         let host = percent_decode(parts.next()?)?;
         if !is_valid_host(&host) { return None; }
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
-        let (mut method, mut password) = (None, None);
+        let (mut method, mut password, mut via_cisco) = (None, None, false);
         let fields = parse_rule_fields(parts, |k| match k {
             "method" => Some("method"),
             "auth" => Some("auth"),
+            "cisco" => Some("cisco"),
             _ => None,
         })?;
         for (k, v) in fields {
@@ -184,23 +187,25 @@ impl Ss2022Spec {
                     method = Some(m);
                 }
                 "auth" => password = Some(v),
+                "cisco" if v == "1" => via_cisco = true,
                 _ => return None,
             }
         }
         let method = method?;
         let password = password?;
         validate_ss2022_password(&method, &password).ok()?;
-        Some(Ss2022Spec { host, port, method, password })
+        Some(Ss2022Spec { host, port, method, password, via_cisco })
     }
 
     pub fn to_rule_line(&self) -> String {
-        [
+        let mut fields = vec![
             "ss2022".to_owned(),
             percent_encode(&self.host),
             self.port.to_string(),
             format!("method={}", percent_encode(&self.method)),
             format!("auth={}", percent_encode(&self.password)),
-        ]
-        .join(" ")
+        ];
+        if self.via_cisco { fields.push("cisco=1".to_owned()); }
+        fields.join(" ")
     }
 }

@@ -19,18 +19,45 @@ struct ProxyCheck: Equatable, Codable {
     var fromTraffic = false
     /// The backup proxy now taking this one's sites (spec/trojan-proxy.md §4.2).
     var backup: String? = nil
+    /// Currently reaching this proxy server through the own-connection Cisco VPN tunnel.
+    var viaTunnel: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case level, text, millis, at, fromTraffic, backup, viaTunnel
+    }
+
+    init(level: Level, text: String, millis: Int? = nil, at: Date, fromTraffic: Bool = false, backup: String? = nil, viaTunnel: Bool = false) {
+        self.level = level; self.text = text; self.millis = millis; self.at = at
+        self.fromTraffic = fromTraffic; self.backup = backup; self.viaTunnel = viaTunnel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        level = try c.decode(Level.self, forKey: .level)
+        text = try c.decode(String.self, forKey: .text)
+        millis = try c.decodeIfPresent(Int.self, forKey: .millis)
+        at = try c.decode(Date.self, forKey: .at)
+        fromTraffic = try c.decodeIfPresent(Bool.self, forKey: .fromTraffic) ?? false
+        backup = try c.decodeIfPresent(String.self, forKey: .backup)
+        viaTunnel = try c.decodeIfPresent(Bool.self, forKey: .viaTunnel) ?? false
+    }
 
     /// The short form for a row or a tile: what it means, not how it
     /// failed (user 2026-11-25: "代理连不上就说连不上"). The reason is
     /// `text`, shown on hover and in the editor.
     var short: String {
+        if level == .ok, viaTunnel {
+            return millis.map { "经 Cisco · \($0) ms" } ?? "经 Cisco"
+        }
         if level == .ok, let millis { return "正常 · \(millis) ms" }
         return statusLabel
     }
 
     var statusLabel: String {
         switch level {
-        case .ok: return millis != nil || fromTraffic ? "正常" : Self.reachedOnly
+        case .ok:
+            if viaTunnel { return "经 Cisco" }
+            return millis != nil || fromTraffic ? "正常" : Self.reachedOnly
         case .pending: return text
         case .warn: return backup.map { "改用「\($0)」" } ?? "部分网站打不开"
         case .fail: return "连不上"
@@ -233,9 +260,9 @@ final class ProxyHealth: ObservableObject {
                 checks[route.id] = ProxyCheck(level: .warn, text: "最近一次经它失败：" + (row.reason ?? "原因不明"),
                                               at: at, fromTraffic: true)
             } else if row.tunnel == true {
-                checks[route.id] = ProxyCheck(level: .ok, text: "本地网络连不上服务器，正经 Cisco 连接", at: at, fromTraffic: true)
-            } else if checks[route.id]?.level != .ok {
-                checks[route.id] = ProxyCheck(level: .ok, text: "最近经它的连接正常", at: at, fromTraffic: true)
+                checks[route.id] = ProxyCheck(level: .ok, text: "本地网络连不上服务器，正经 Cisco 连接", at: at, fromTraffic: true, viaTunnel: true)
+            } else if checks[route.id]?.level != .ok || checks[route.id]?.viaTunnel == true {
+                checks[route.id] = ProxyCheck(level: .ok, text: "最近经它的连接正常", at: at, fromTraffic: true, viaTunnel: false)
             }
         }
     }
@@ -250,7 +277,7 @@ final class ProxyHealth: ObservableObject {
             let labels = results.map { check in
                 check?.backup != nil ? "改用备用" : check?.level == .pending ? "等待连接" : check?.statusLabel ?? "检测中"
             }
-            let groups = ["正常", ProxyCheck.reachedOnly, "连不上", "改用备用", "部分网站打不开", "等待连接", "检测中"].compactMap { label -> String? in
+            let groups = ["正常", "经 Cisco", ProxyCheck.reachedOnly, "连不上", "改用备用", "部分网站打不开", "等待连接", "检测中"].compactMap { label -> String? in
                 let count = labels.filter { $0 == label }.count
                 return count > 0 ? "\(count) 个\(label)" : nil
             }
@@ -263,6 +290,10 @@ final class ProxyHealth: ObservableObject {
         if let warn = results.compactMap({ $0 }).first(where: { $0.level == .warn }) { return (warn.statusLabel, .warn) }
         if let waiting = results.compactMap({ $0 }).first(where: { $0.level == .pending }) { return (waiting.short, .pending) }
         if allOK {
+            if results.contains(where: { $0?.viaTunnel == true }) {
+                let fastest = results.compactMap { $0?.millis }.min()
+                return ((millis ? fastest : nil).map { "经 Cisco · \($0) ms" } ?? "经 Cisco", .ok)
+            }
             let fastest = results.compactMap { $0?.millis }.min()
             return ((millis ? fastest : nil).map { "正常 · \($0) ms" } ?? results[0]?.statusLabel ?? "正常", .ok)
         }

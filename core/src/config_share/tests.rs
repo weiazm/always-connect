@@ -516,6 +516,7 @@ fn five_new_protocols_redact_by_default_and_round_trip_full() {
             public_key: Some("c3ByaW5nLXB1YmxpYy1rZXktMzItYnl0ZXMtZXhhbXA".into()),
             short_id: Some("a1b2c3d4".into()), fingerprint: Some("chrome".into()),
             sni: Some("cdn.example.com".into()), flow: Some("xtls-rprx-vision".into()),
+            via_cisco: Some(true),
             sites: vec!["vless.example".into()], ..Default::default()
         },
         LocalProxy {
@@ -664,4 +665,54 @@ fn vmess_missing_secret_ws_path_fails_closed_on_full_export() {
     assert!(!full.contains_secrets);
     assert!(full.text.contains("path={ws_path}"), "{}", full.text);
     assert!(!full.text.contains("11111111-2222"), "must not leak uuid when falling back to redacted template");
+}
+
+#[test]
+fn cisco_flag_round_trips_for_all_tcp_proxies_and_is_ignored_on_quic() {
+    let mut local = Local::default();
+    let mut s = socks();
+    s.via_cisco = Some(true);
+    let mut hy = hysteria();
+    hy.via_cisco = Some(true);
+    let vless = LocalProxy {
+        id: "p3".into(),
+        name: "示例 VLESS".into(),
+        kind: "vless".into(),
+        host: "vless.example.net".into(),
+        port: 8443,
+        uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+        sni: Some("www.example.com".into()),
+        public_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
+        fingerprint: Some("chrome".into()),
+        via_cisco: Some(true),
+        sites: vec!["vless.example".into()],
+        ..Default::default()
+    };
+    let ss = LocalProxy {
+        id: "p4".into(),
+        name: "示例 SS2022".into(),
+        kind: "ss2022".into(),
+        host: "ss.example.net".into(),
+        port: 8388,
+        method: Some("2022-blake3-aes-128-gcm".into()),
+        password: Some("AAAAAAAAAAAAAAAAAAAAAA==".into()),
+        via_cisco: Some(true),
+        sites: vec!["ss.example".into()],
+        ..Default::default()
+    };
+    local.proxies = vec![s, hy, vless, ss];
+    let exported = export(&ExportRequest {
+        local,
+        proxies: vec!["p1".into(), "p2".into(), "p3".into(), "p4".into()],
+        full_links: false,
+        app_version: "0.7.29".into(),
+        date: "2026-12-26".into(),
+        ..Default::default()
+    });
+    let parsed = parse(&exported.text).unwrap();
+    assert_eq!(parsed.proxies.len(), 4);
+    assert!(parsed.proxies[0].via_cisco, "socks5 keeps via_cisco");
+    assert!(!parsed.proxies[1].via_cisco, "hysteria2 ignores via_cisco");
+    assert!(parsed.proxies[2].via_cisco, "vless keeps via_cisco");
+    assert!(parsed.proxies[3].via_cisco, "ss2022 keeps via_cisco");
 }

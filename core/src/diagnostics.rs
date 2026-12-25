@@ -368,9 +368,20 @@ fn proxy(data: &Value, out: &mut String) {
             (_, _, Some("fail")) => "不可用",
             _ => UNKNOWN,
         };
+        let mut notes = Vec::new();
+        if observed["tunnel"].as_bool() == Some(true) {
+            notes.push("经 Cisco");
+        } else if observed["fallback"].is_u64() || observed["skipped"].as_bool() == Some(true) {
+            notes.push("已改用备用");
+        }
+        let suffix = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", notes.join(" · "))
+        };
         writeln!(
             out,
-            "- 代理 {} · {kind} · {} · {health}",
+            "- 代理 {} · {kind} · {} · {health}{suffix}",
             i + 1,
             on_off(&row["enabled"])
         )

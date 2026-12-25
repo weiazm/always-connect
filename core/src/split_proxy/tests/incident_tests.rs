@@ -32,7 +32,7 @@ fn peer(replies: Option<&'static [&'static [u8]]>) -> u16 {
 }
 
 fn server(kind: Kind, port: u16) -> Server {
-    Server { kind, host: "127.0.0.1".into(), port, auth: Some(("user".into(), "password".into())) }
+    Server { kind, host: "127.0.0.1".into(), port, auth: Some(("user".into(), "password".into())), via_cisco: false, bind_interface: None }
 }
 
 fn one_proxy() -> Arc<Routing> {

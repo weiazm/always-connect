@@ -229,6 +229,11 @@ impl ManagedManager {
         state.path_ready = next_path.is_some();
 
         if specs.is_empty() {
+            if path_changed {
+                routing.clear_failover();
+            } else if !allow_vpn_tunnel {
+                routing.clear_tunnel_failover();
+            }
             state.specs.clear();
             state.desired_rev = state.desired_rev.wrapping_add(1);
             state.reconciling_rev = None;
@@ -302,6 +307,7 @@ impl ManagedManager {
         if path_changed {
             state.tunnel_until.clear();
             state.backoff_step = 0;
+            routing.clear_failover();
         }
 
         // Match reusable live entrances by (spec, tunnel_if) regardless of list
@@ -309,6 +315,10 @@ impl ManagedManager {
         // running process without restarting. Any removed/changed node is
         // revoked immediately so a failed restart can never serve old credentials.
         let tunnel_if = allow_vpn_tunnel.then(|| active_vpn_tunnel_if(&state)).flatten();
+        if tunnel_if.is_none() {
+            state.tunnel_until.clear();
+            routing.clear_tunnel_failover();
+        }
         let has_live_process = state
             .current
             .as_ref()
@@ -491,6 +501,7 @@ impl ManagedManager {
     }
 
     pub fn physical_network_lost(&self, routing: &Arc<Routing>) {
+        routing.clear_failover();
         let (old_lease, draining) = {
             let mut state = self.inner.lock().unwrap();
             state.path_ready = false;
@@ -526,8 +537,14 @@ impl ManagedManager {
     }
 
     pub fn network_changed(&self) {
-        let mut state = self.inner.lock().unwrap();
-        state.tunnel_until.clear();
+        let routing = {
+            let mut state = self.inner.lock().unwrap();
+            state.tunnel_until.clear();
+            state.routing.clone()
+        };
+        if let Some(routing) = routing {
+            routing.clear_failover();
+        }
     }
 
     pub fn begin_handover(&self) {
@@ -620,6 +637,16 @@ impl ManagedManager {
 
     pub fn active_resolver(&self) -> Option<HostResolver> {
         self.inner.lock().unwrap().resolver.clone()
+    }
+
+    /// Returns the active own-connection VPN tunnel interface when tunnel
+    /// fallback is permitted (never in proxy-only mode or when disconnected).
+    pub fn active_tunnel_interface(&self) -> Option<String> {
+        let state = self.inner.lock().unwrap();
+        if !state.allow_vpn_tunnel {
+            return None;
+        }
+        active_vpn_tunnel_if(&state)
     }
 
     pub(super) fn acquire_entrances_for_probe(
@@ -763,7 +790,7 @@ impl ManagedManager {
         fps.insert(idx, NodeFingerprint { spec, resolved_ip: Ipv4Addr::LOCALHOST, tunnel_if: None });
         let mut ents = HashMap::new();
         ents.insert(idx, NodeEntrance {
-            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 1, auth: None },
+            local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: 1, auth: None, via_cisco: false, bind_interface: None },
             tunnel: None,
             server_ip: Ipv4Addr::LOCALHOST,
             ports: "1".into(),
@@ -1044,6 +1071,8 @@ fn reconcile_worker(
                 host: Ipv4Addr::LOCALHOST.to_string(),
                 port: local_port,
                 auth: Some((u1, p1)),
+                via_cisco: false,
+                bind_interface: None,
             };
 
             let tunnel_server = if let Some(iface) = &fp.tunnel_if {
@@ -1068,6 +1097,8 @@ fn reconcile_worker(
                     host: Ipv4Addr::LOCALHOST.to_string(),
                     port: tun_port,
                     auth: Some((u2, p2)),
+                    via_cisco: false,
+                    bind_interface: None,
                 })
             } else {
                 None

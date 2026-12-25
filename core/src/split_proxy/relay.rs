@@ -1,7 +1,11 @@
 //! Proxy receiver for the TUN packet path.
 
+use super::failover::{Hop, Road, CHAIN_BUDGET};
 use super::managed::ActiveStreamGuard;
-use super::protocol::{close_when_delivered, no_sigpipe, open_through_classified, udp_associate, udp_unwrap, udp_wrap, Failure, RetryClass, DELIVERY_WAIT};
+use super::protocol::{
+    close_when_delivered, no_sigpipe, open_through_classified_deadline, udp_associate, udp_unwrap,
+    udp_wrap, Failure, RetryClass, DELIVERY_WAIT,
+};
 use super::tun_packet::{self, Flow as PacketFlow, Packet, TcpRewrite};
 use super::{Kind, Leg, ResolvedTarget, RouteVia, Routing, Server, Target};
 use std::collections::HashMap;
@@ -486,10 +490,11 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
 
     let mut stream_guard: Option<ActiveStreamGuard> = None;
     let mut resolved_via_update: Option<RouteVia> = None;
+    let chain_deadline = Instant::now() + CHAIN_BUDGET;
     let (opened, proxy_index) = if local_proxy {
         let res = match resolved.pin.or_else(|| routing.passthrough(&resolved.target)) {
             Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
-                .map(|stream| { no_sigpipe(&stream); (stream, Vec::new()) })
+                .map(|stream| { no_sigpipe(&stream); ((stream, Vec::new()), Road::Direct) })
                 .map_err(|e| Failure::from(format!("本机代理自己的连接没能接通（{e}）"))),
             None => Err("本机代理自己的连接没有可用的真实地址".into()),
         };
@@ -500,6 +505,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
             | RouteVia::ManagedStandby { index, health_key, managed_spec } => {
                 let target = resolved.dial_target();
                 let port = destination.port();
+                spawn_expired_reprobes(routing, &resolved.chain, *index, &target, port);
                 let opened = match routing.acquire_stream_endpoint_checked(*index, managed_spec.as_deref()) {
                     Ok((local_server, tunnel_server, guard)) => {
                         stream_guard = guard;
@@ -514,7 +520,15 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
                                 health_key: *health_key,
                                 managed_spec: managed_spec.clone(),
                             });
-                            open_managed_or_direct(*index, &local_server, tunnel_server.as_ref(), &target, port)
+                            open_on_proxy(
+                                routing,
+                                *index,
+                                &local_server,
+                                tunnel_server.as_ref(),
+                                &target,
+                                port,
+                                Some(chain_deadline),
+                            )
                         }
                     }
                     Err(reason) => Err(reason.into()),
@@ -524,7 +538,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
             RouteVia::Local => {
                 let res = match local_ip {
                     Some(ip) => crate::child_io::tcp_connect(&SocketAddr::from((ip, destination.port())), Duration::from_secs(8))
-                        .map(|stream| { no_sigpipe(&stream); let _ = stream.set_nodelay(true); (stream, Vec::new()) })
+                        .map(|stream| { no_sigpipe(&stream); let _ = stream.set_nodelay(true); ((stream, Vec::new()), Road::Direct) })
                         .map_err(|e| Failure::from(format!("经本地网络直连失败（{e}）"))),
                     None => Err("本地网络没有可用的真实地址".into()),
                 };
@@ -533,7 +547,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         }
     };
     let mut proxy_index = proxy_index;
-    let (upstream, early) = match opened {
+    let ((upstream, early), used_road) = match opened {
         Ok(opened) => opened,
         Err(failure) => {
             if let Some((n, key)) = proxy_index { routing.record_failure(n, key, &failure); }
@@ -541,12 +555,12 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
             drop(stream_guard.take());
             resolved_via_update = None;
             // The proxy's backup, for this connection too (spec/trojan-proxy.md §4.2).
-            match fail_over(routing, &resolved, destination.port()) {
-                Some((opened, retry, via, backup_guard)) => {
+            match fail_over(routing, &resolved, destination.port(), chain_deadline) {
+                Some((opened, road, retry, via, backup_guard)) => {
                     proxy_index = Some(via);
                     stream_guard = backup_guard;
                     if let Some(entry) = open.lock().unwrap().streams.get_mut(&id) { entry.route = retry; }
-                    opened
+                    (opened, road)
                 }
                 None => {
                     routing.failed(&resolved.target.label(), &failure.reason);
@@ -563,7 +577,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     if let Some((n, _)) = proxy_index {
         if let Ok(peer) = upstream.peer_addr() {
             routing.connected_to(n, peer);
-            leg = Some(routing.leg_for(n, peer.ip()));
+            leg = Some(routing.leg_for_road(n, peer.ip(), used_road));
         }
     }
     routing.opened();
@@ -594,43 +608,114 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     forget();
 }
 
-/// Opens a connection through `local` (or `tunnel` for Trojan with `via_cisco`
-/// when `local` fails with a classified retryable transport error, spec §5).
+/// Spawns a single-flight asynchronous reprobe for one expired hop so the
+/// current user connection proceeds immediately without stalling.
+fn spawn_hop_reprobe(routing: &Arc<Routing>, hop: Hop, target: Target, port: u16) {
+    let routing = routing.clone();
+    let _ = std::thread::Builder::new()
+        .name("ac-proxy-reprobe".into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let ok = match routing.acquire_stream_endpoint(hop.proxy) {
+                Ok((local, tunnel, _guard)) => {
+                    let srv = match hop.road {
+                        Road::Direct => Some(&local),
+                        Road::Tunnel => tunnel.as_ref(),
+                    };
+                    srv.is_some_and(|s| open_through_classified_deadline(s, &target, port, Some(deadline)).is_ok())
+                }
+                Err(_) => false,
+            };
+            routing.finish_reprobe(hop.proxy, hop.road, ok);
+            if ok && hop.road == Road::Direct {
+                super::managed::shared().clear_tunnel_preference(hop.proxy);
+            }
+        });
+}
+
+fn spawn_expired_reprobes(routing: &Arc<Routing>, chain: &[usize], selected: usize, target: &Target, port: u16) {
+    for hop in routing.claim_higher_priority_reprobes(chain, selected) {
+        spawn_hop_reprobe(routing, hop, target.clone(), port);
+    }
+    if routing.should_prefer_tunnel(selected) && routing.claim_reprobe(selected, Road::Direct) {
+        spawn_hop_reprobe(routing, Hop::new(selected, Road::Direct), target.clone(), port);
+    }
+}
+
+/// Opens a connection through `local` (or `tunnel` for any TCP proxy with
+/// `via_cisco` when `local` fails with a classified retryable transport error).
 /// Certificate, authentication, policy, and unknown failures never trigger a
 /// tunnel retry.
-fn open_managed_or_direct(
+pub(crate) fn open_on_proxy(
+    routing: &Routing,
     index: usize,
     local: &Server,
     tunnel: Option<&Server>,
     target: &Target,
     port: u16,
-) -> Result<(TcpStream, Vec<u8>), Failure> {
+    deadline: Option<Instant>,
+) -> Result<((TcpStream, Vec<u8>), Road), Failure> {
     let Some(tunnel) = tunnel else {
-        return open_through_classified(local, target, port).map_err(|(_, failure)| failure);
-    };
-    let prefer_tunnel = super::managed::shared().prefer_tunnel(index);
-    if prefer_tunnel {
-        match open_through_classified(tunnel, target, port) {
+        return match open_through_classified_deadline(local, target, port, deadline) {
             Ok(opened) => {
-                super::managed::shared().mark_tunnel_succeeded(index);
-                return Ok(opened);
+                routing.mark_hop_succeeded(index, Road::Direct);
+                Ok((opened, Road::Direct))
             }
-            Err((RetryClass::Unreachable, _)) => {
+            Err((_, failure)) => {
+                routing.mark_hop_failed(index, Road::Direct);
+                Err(failure)
+            }
+        };
+    };
+    let prefer_tunnel = routing.should_prefer_tunnel(index);
+    if prefer_tunnel {
+        match open_through_classified_deadline(tunnel, target, port, deadline) {
+            Ok(opened) => {
+                routing.mark_hop_succeeded(index, Road::Tunnel);
+                super::managed::shared().mark_tunnel_succeeded(index);
+                return Ok((opened, Road::Tunnel));
+            }
+            Err((RetryClass::Unreachable, tun_err)) => {
+                routing.mark_hop_failed(index, Road::Tunnel);
                 super::managed::shared().clear_tunnel_preference(index);
-                return open_through_classified(local, target, port).map_err(|(_, failure)| failure);
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(tun_err);
+                }
+                return match open_through_classified_deadline(local, target, port, deadline) {
+                    Ok(opened) => {
+                        routing.mark_hop_succeeded(index, Road::Direct);
+                        Ok((opened, Road::Direct))
+                    }
+                    Err((_, failure)) => {
+                        routing.mark_hop_failed(index, Road::Direct);
+                        Err(failure)
+                    }
+                };
             }
             Err((_, failure)) => return Err(failure),
         }
     }
-    match open_through_classified(local, target, port) {
-        Ok(opened) => Ok(opened),
+    match open_through_classified_deadline(local, target, port, deadline) {
+        Ok(opened) => {
+            routing.mark_hop_succeeded(index, Road::Direct);
+            Ok((opened, Road::Direct))
+        }
         Err((RetryClass::Unreachable, local_err)) => {
-            match open_through_classified(tunnel, target, port) {
+            routing.mark_hop_failed(index, Road::Direct);
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(local_err);
+            }
+            match open_through_classified_deadline(tunnel, target, port, deadline) {
                 Ok(opened) => {
+                    routing.mark_hop_succeeded(index, Road::Tunnel);
                     super::managed::shared().mark_tunnel_succeeded(index);
-                    Ok(opened)
+                    Ok((opened, Road::Tunnel))
                 }
-                Err((_, _)) => Err(local_err),
+                Err((_, _)) => {
+                    routing.mark_hop_failed(index, Road::Tunnel);
+                    Err(local_err)
+                }
             }
         }
         Err((_, failure)) => Err(failure),
@@ -641,13 +726,14 @@ fn open_managed_or_direct(
 /// failed (its backup, then the later proxies whose rules match the site,
 /// §一百二十二): exit protection is checked again for each one's road, and
 /// one that is refused there is passed over without marking it down.
-fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
-    -> Option<((TcpStream, Vec<u8>), ResolvedTarget, (usize, Option<(u128, u64)>), Option<ActiveStreamGuard>)>
+fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16, deadline: Instant)
+    -> Option<((TcpStream, Vec<u8>), Road, ResolvedTarget, (usize, Option<(u128, u64)>), Option<ActiveStreamGuard>)>
 {
     let mut current = resolved.clone();
     let mut mark_down = true;
     // Each step moves forward in the chain, so this ends.
-    while let Some(mut retry) = routing.advance_chain(&current, mark_down) {
+    while Instant::now() < deadline {
+        let Some(mut retry) = routing.advance_chain(&current, mark_down) else { break };
         current = retry.clone();
         if routing.check_egress(&retry).is_err() {
             mark_down = false;
@@ -673,8 +759,8 @@ fn fail_over(routing: &Arc<Routing>, resolved: &ResolvedTarget, port: u16)
             managed_spec,
         };
         let target = retry.dial_target();
-        match open_managed_or_direct(index, &local_server, tunnel_server.as_ref(), &target, port) {
-            Ok(opened) => return Some((opened, retry, (index, health_key), guard)),
+        match open_on_proxy(routing, index, &local_server, tunnel_server.as_ref(), &target, port, Some(deadline)) {
+            Ok((opened, road)) => return Some((opened, road, retry, (index, health_key), guard)),
             Err(failure) => routing.record_failure(index, health_key, &failure),
         }
     }
@@ -884,6 +970,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
         let flows = thread_flows;
         let mut udp_guard: Option<ActiveStreamGuard> = None;
         let mut concrete_via: Option<RouteVia> = None;
+        let mut udp_road = Road::Direct;
         let opened = if raw {
             pin.or_else(|| routing.passthrough(&target)).ok_or_else(|| "本机代理自己的 UDP 没有可用的真实地址".to_owned())
                 .and_then(|ip| crate::child_io::udp_bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -892,7 +979,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
                 .map_err(Failure::from)
                 .map(|socket| (None, socket))
         } else {
-            routing.acquire_stream_endpoint_checked(n, managed_spec.as_deref()).map_err(Failure::from).and_then(|(server, _, guard)| {
+            routing.acquire_stream_endpoint_checked(n, managed_spec.as_deref()).map_err(Failure::from).and_then(|(server, tunnel, guard)| {
                 udp_guard = guard;
                 concrete_via = Some(RouteVia::Proxy {
                     server: server.clone(),
@@ -900,7 +987,40 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
                     health_key,
                     managed_spec: managed_spec.clone(),
                 });
-                udp_associate(&server).map(|(control, socket)| (Some(control), socket))
+                let prefer_tunnel = tunnel.is_some() && routing.should_prefer_tunnel(n);
+                let first_road = if prefer_tunnel { Road::Tunnel } else { Road::Direct };
+                let first_srv = if prefer_tunnel { tunnel.as_ref().unwrap() } else { &server };
+                match udp_associate(first_srv) {
+                    Ok((control, socket)) => {
+                        udp_road = first_road;
+                        routing.mark_hop_succeeded(n, first_road);
+                        if first_road == Road::Tunnel {
+                            super::managed::shared().mark_tunnel_succeeded(n);
+                        }
+                        Ok((Some(control), socket))
+                    }
+                    Err(err) => {
+                        let alt = if prefer_tunnel { Some((&server, Road::Direct)) } else { tunnel.as_ref().map(|t| (t, Road::Tunnel)) };
+                        if err.server_unreachable {
+                            routing.mark_hop_failed(n, first_road);
+                            if first_road == Road::Tunnel {
+                                super::managed::shared().clear_tunnel_preference(n);
+                            }
+                            if let Some((alt_srv, alt_road)) = alt {
+                                if let Ok((control, socket)) = udp_associate(alt_srv) {
+                                    udp_road = alt_road;
+                                    routing.mark_hop_succeeded(n, alt_road);
+                                    if alt_road == Road::Tunnel {
+                                        super::managed::shared().mark_tunnel_succeeded(n);
+                                    }
+                                    return Ok((Some(control), socket));
+                                }
+                                routing.mark_hop_failed(n, alt_road);
+                            }
+                        }
+                        Err(err)
+                    }
+                }
             })
         };
         let (control, relay) = match opened {
@@ -919,7 +1039,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
         }
         let relay = Arc::new(relay);
         let _ = relay.set_read_timeout(Some(udp_check_interval()));
-        let leg = if raw { None } else { relay.peer_addr().ok().map(|peer| routing.leg_for(n, peer.ip())) };
+        let leg = if raw { None } else { relay.peer_addr().ok().map(|peer| routing.leg_for_road(n, peer.ip(), udp_road)) };
         {
             let mut table = flows.lock().unwrap();
             let Some(flow) = table.get_mut(&key).filter(|flow| Arc::ptr_eq(&flow.generation, &generation)) else { return };

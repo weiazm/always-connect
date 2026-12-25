@@ -599,11 +599,12 @@ pub(crate) fn proxy_health(routing: Option<&crate::split_proxy::Routing>, active
     active.iter().map(|index| {
         let sample = health.as_array().into_iter().flatten().find(|row| row["proxy"].as_u64() == Some(*index as u64));
         let name = format!("分流代理 {}", index + 1);
-        let result = sample.map(|row| (row["okAt"].as_f64(), row["failedAt"].as_f64()));
+        let result = sample.map(|row| (row["okAt"].as_f64(), row["failedAt"].as_f64(), row["tunnel"].as_bool() == Some(true)));
         let mut item = match result {
-            Some((Some(ok), Some(fail))) if fail >= ok => Item::new("proxy.health", &name, false, "近期部分连接失败").warn(),
-            Some((Some(_), _)) => Item::new("proxy.health", &name, true, "最近一次连接成功"),
-            Some((None, Some(_))) => Item::new("proxy.health", &name, false, "近期记录到失败"),
+            Some((Some(ok), Some(fail), _)) if fail >= ok => Item::new("proxy.health", &name, false, "近期部分连接失败").warn(),
+            Some((Some(_), _, true)) => Item::new("proxy.health", &name, true, "直连不通，最近一次经 Cisco 连接成功"),
+            Some((Some(_), _, false)) => Item::new("proxy.health", &name, true, "最近一次连接成功"),
+            Some((None, Some(_), _)) => Item::new("proxy.health", &name, false, "近期记录到失败"),
             _ if routing.is_none() => Item::new("proxy.health", &name, false, "分流代理未就绪"),
             _ => Item::new("proxy.health", &name, false, "近期尚无连接记录").info(),
         };

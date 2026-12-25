@@ -118,7 +118,7 @@ pub fn export(req: &ExportRequest) -> ExportResult {
 
     let mut renamed = Vec::new();
     if !proxies.is_empty() {
-        t.push_str("\n# 分流代理：按先后顺序匹配；exceptions 命中的跳过这个代理，继续往后匹配；\n# fallback 是这个代理连不上时改用的代理（按名字），cisco = true 表示 Trojan 直连不通时经 Cisco 连服务器\n");
+        t.push_str("\n# 分流代理：按先后顺序匹配；exceptions 命中的跳过这个代理，继续往后匹配；\n# fallback 是这个代理连不上时改用的代理（按名字），cisco = true 表示该 TCP 代理直连不通时经 Cisco 连服务器\n");
         let names: Vec<String> = proxies.iter().enumerate().map(|(i, p)| {
             let name = p.name.trim().to_string();
             if name.is_empty() || (!req.full_links && name_reveals(&name, p)) { format!("代理 {}", i + 1) } else { name }
@@ -141,7 +141,7 @@ pub fn export(req: &ExportRequest) -> ExportResult {
             if let Some(j) = backup {
                 t.push_str(&format!("fallback = {}\n", q(&names[j])));
             }
-            if p.kind == "trojan" && p.via_cisco == Some(true) {
+            if !matches!(p.kind.as_str(), "hysteria2" | "tuic") && p.via_cisco == Some(true) {
                 t.push_str("cisco = true\n");
             }
             write_dns(&mut t, p.dns.as_ref());

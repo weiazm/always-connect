@@ -364,6 +364,29 @@ struct ListRulesTest {
         backupSettings.proxyRoutes![2].enabled = false
         check("a disabled backup sends no fallback line",
               !backupSettings.proxyLines.contains(where: { $0.hasPrefix("fallback:") }))
+        // All TCP-based proxies support viaCisco; QUIC-based (HY2, TUIC) do not.
+        check("TCP proxy kinds support viaCisco, QUIC kinds do not",
+              ProxyRoute.Kind.vless.supportsViaCisco && ProxyRoute.Kind.ss2022.supportsViaCisco
+              && ProxyRoute.Kind.trojan.supportsViaCisco && ProxyRoute.Kind.anytls.supportsViaCisco
+              && ProxyRoute.Kind.vmess.supportsViaCisco && ProxyRoute.Kind.socks5.supportsViaCisco
+              && ProxyRoute.Kind.http.supportsViaCisco
+              && !ProxyRoute.Kind.hysteria2.supportsViaCisco && !ProxyRoute.Kind.tuic.supportsViaCisco)
+        var vlCisco = ProxyRoute(name: "VL", kind: .vless, host: "203.0.113.10", port: 8443, sites: ["example.org"],
+                                 sni: "www.example.com", uuidStamp: "u1",
+                                 publicKey: "c3ByaW5nLXB1YmxpYy1rZXktMzItYnl0ZXMtZXhhbXA", fingerprint: "chrome")
+        vlCisco.viaCisco = true
+        check("vless serverLine encodes cisco=1 and rowSubtitle shows Cisco note",
+              vlCisco.serverLine(password: nil, uuid: "11111111-2222-3333-4444-555555555555").hasSuffix(" cisco=1")
+              && vlCisco.rowSubtitle.contains("直连不通时经 Cisco"))
+        var ssCisco = ProxyRoute(name: "SS", kind: .ss2022, host: "203.0.113.10", port: 8388, sites: ["example.org"],
+                                 passwordStamp: "p1", method: "2022-blake3-aes-128-gcm")
+        ssCisco.viaCisco = true
+        check("ss2022 serverLine encodes cisco=1",
+              ssCisco.serverLine(password: "AAAAAAAAAAAAAAAAAAAAAA==").hasSuffix(" cisco=1"))
+        var s5Cisco = ProxyRoute(name: "S5", kind: .socks5, host: "203.0.113.10", port: 1080, sites: ["example.org"])
+        s5Cisco.viaCisco = true
+        check("socks5 serverLine encodes trailing cisco=1",
+              s5Cisco.serverLine(password: nil) == "socks5 203.0.113.10 1080 cisco=1")
         ProxyPasswords.delete(for: tjRoute)
 
         // Five new managed protocols + safe downgrade / 0.7.21 compatibility (spec/sing-box-proxy.md §4).

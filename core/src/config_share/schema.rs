@@ -318,7 +318,7 @@ pub(super) fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Resu
             continue;
         }
         let fallback = string(p.get("fallback")).filter(|backup| !backup.is_empty() && *backup != name);
-        let via_cisco = kind == "trojan" && p.get("cisco").and_then(|v| v.as_bool()) == Some(true);
+        let via_cisco = !matches!(kind, "hysteria2" | "tuic") && p.get("cisco").and_then(|v| v.as_bool()) == Some(true);
         f.proxies.push(FileProxy { name, link, kind: kind.into(), rules, exceptions, dns, fallback, via_cisco });
     }
 

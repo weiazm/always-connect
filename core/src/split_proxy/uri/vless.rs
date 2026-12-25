@@ -33,6 +33,8 @@ pub struct VlessRealitySpec {
     pub short_id: Option<String>,
     pub fingerprint: String,
     pub flow: Option<String>,
+    /// Reach the server through the own connection's tunnel when local network cannot.
+    pub via_cisco: bool,
 }
 
 impl fmt::Debug for VlessRealitySpec {
@@ -230,8 +232,8 @@ impl VlessRealitySpec {
         let host = percent_decode(parts.next()?)?;
         if !is_valid_host(&host) { return None; }
         let port = parts.next()?.parse::<u16>().ok().filter(|p| *p > 0)?;
-        let (mut uuid, mut sni, mut pbk, mut sid, mut fp, mut flow) =
-            (None, None, None, None, DEFAULT_FP.to_owned(), None);
+        let (mut uuid, mut sni, mut pbk, mut sid, mut fp, mut flow, mut via_cisco) =
+            (None, None, None, None, DEFAULT_FP.to_owned(), None, false);
         let fields = parse_rule_fields(parts, |k| match k {
             "uuid" => Some("uuid"),
             "sni" => Some("sni"),
@@ -239,6 +241,7 @@ impl VlessRealitySpec {
             "sid" => Some("sid"),
             "fp" => Some("fp"),
             "flow" => Some("flow"),
+            "cisco" => Some("cisco"),
             _ => None,
         })?;
         for (k, v) in fields {
@@ -252,6 +255,7 @@ impl VlessRealitySpec {
                 }
                 "fp" => fp = valid_fp(&v).ok()?,
                 "flow" => flow = valid_flow(&v).ok()?,
+                "cisco" if v == "1" => via_cisco = true,
                 _ => return None,
             }
         }
@@ -264,6 +268,7 @@ impl VlessRealitySpec {
             short_id: sid,
             fingerprint: fp,
             flow,
+            via_cisco,
         })
     }
 
@@ -279,6 +284,7 @@ impl VlessRealitySpec {
         ];
         if let Some(sid) = &self.short_id { fields.push(format!("sid={}", percent_encode(sid))); }
         if let Some(flow) = &self.flow { fields.push(format!("flow={}", percent_encode(flow))); }
+        if self.via_cisco { fields.push("cisco=1".to_owned()); }
         fields.join(" ")
     }
 }
