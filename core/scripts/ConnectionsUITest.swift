@@ -151,6 +151,14 @@ struct ConnectionsUITest {
         check(health.summary([first, second]).text == "1 个正常 · 1 个已连上，未测网站", "panel distinguishes checks with and without a site reply")
         let traffic = ProxyCheck(level: .ok, text: "最近经它的连接正常", at: Date(), fromTraffic: true)
         check(traffic.short == "正常", "successful real traffic gives status without a latency sample")
+        let viaTunnelTraffic = ProxyCheck(level: .ok, text: "经 Cisco 隧道正常", at: Date(), fromTraffic: true, viaTunnel: true)
+        check(viaTunnelTraffic.short == "经 Cisco", "tunnel traffic displays 经 Cisco")
+        let viaTunnelMeasured = ProxyCheck(level: .ok, text: "经 Cisco 测通", millis: 135, at: Date(), viaTunnel: true)
+        check(viaTunnelMeasured.short == "经 Cisco · 135 ms", "tunnel measured check displays 经 Cisco with latency")
+        health.preview([second.id: viaTunnelTraffic])
+        check(health.summary([second]).text == "经 Cisco", "single proxy via tunnel summary shows 经 Cisco")
+        let legacyDecoded = try? JSONDecoder().decode(ProxyCheck.self, from: Data(#"{"level":"ok","text":"OK","at":0}"#.utf8))
+        check(legacyDecoded?.viaTunnel == false, "ProxyCheck decodes old payloads missing viaTunnel")
         var withDNS = first
         withDNS.sites = ["keyword:x", "s.example"]
         withDNS.dns = DNSOverride(primary: "198.51.100.53", backup: nil, doh: false, fallback: nil)
@@ -773,6 +781,21 @@ struct ConnectionsUITest {
         render("split-direct", 760, 730, AnyView(SplitPage(preview: SplitPagePreview(
             sites: [DirectSite(name: "example.test", domains: ["example.test"])],
             directExceptions: ["full:login.example.test"]), section: .constant("direct"))))
+        var vlessRoute = ProxyRoute(name: "示例 VLESS", kind: .vless, host: "203.0.113.10", port: 8443,
+                                    sites: ["example.test", "example.org"])
+        vlessRoute.viaCisco = true
+        var disabledBackup = ProxyRoute(name: "示例 SS2022", kind: .ss2022, host: "203.0.113.10", port: 8388,
+                                        sites: ["example.test"], enabled: false)
+        disabledBackup.method = "2022-blake3-aes-128-gcm"
+        disabledBackup.viaCisco = true
+        var hyRoute = proxyRoutes[0]
+        hyRoute.fallbackID = disabledBackup.id
+        ProxyHealth.shared.preview([
+            hyRoute.id: ProxyCheck(level: .warn, text: "本地直连丢包", at: Date(), fromTraffic: true, backup: "后面的代理"),
+            vlessRoute.id: ProxyCheck(level: .ok, text: "经 Cisco 隧道正常", millis: 148, at: Date(), viaTunnel: true),
+        ])
+        render("proxy-page", 760, 560, AnyView(ProxyPage(previewRoutes: [hyRoute, vlessRoute, disabledBackup])
+            .environment(\.colorScheme, .dark)))
         render("rule-exceptions-expanded", 520, 240, AnyView(Form {
             Section {
                 EgressRuleExceptions(input: .constant("full:login.example.test"),

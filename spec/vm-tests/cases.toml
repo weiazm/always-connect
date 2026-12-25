@@ -3078,6 +3078,28 @@ timeout_sec = 0
 title = "真实挡 UDP 的网络上 Hysteria2 自动改用 Trojan；Trojan 直连不通时经 Cisco"
 refs = ["L90"]
 
+[[case]]
+id = "TRJ-04"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tests::order_tests"
+timeout_sec = 300
+title = "全 TCP 代理按「代理直连 → 经 Cisco → 下一代理」顺序降级、DoH 连续超时切跳与非阻塞回探（整环模拟）"
+run = ["cd core && cargo test split_proxy::tests::order_tests", "cd core && cargo test split_proxy::failover"]
+expect = [
+  "HY2（直连失败）→ VLESS-Reality（直连失败 → 经 Cisco 成功）→ SS2022（直连失败 → 经 Cisco 成功）严格按跳顺序降级，冷却期内直接命中健康跳",
+  "认证/配置错误（0x82）不重试本代理经 Cisco，直接切往下一条代理；代理自定义 DoH 连续超时 2 次自动降级直连并改经 Cisco",
+  "每跳独立指数退避（60s→120s→300s→600s）、恢复后 30 秒内防抖升档与单飞非阻塞回探均通过断言",
+]
+refs = ["DESIGN §129", "L94"]
+notes = "2026-12-26 真机：本地直连到代理节点约 20% 丢包、DoH 反复超时，且备用代理关闭导致完全不通；同时实测仅 TCP 协议可经 MTU 1230 的企业 VPN 隧道稳定通行"
+
 # ───────────────────────── 按线路配置 DNS route-dns ─────────────────────────
 
 [[case]]

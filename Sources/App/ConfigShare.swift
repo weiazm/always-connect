@@ -370,11 +370,11 @@ enum ConfigShare {
                                    host: "", port: 0, sites: np.sites, enabled: false)
             route.exceptions = np.exceptions.isEmpty ? nil : np.exceptions
             route.dns = np.dns
-            route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
+            route.viaCisco = np.via_cisco == true && route.kind.supportsViaCisco ? true : nil
             var parsedLink: ProxyLink? = nil
             if let parsed = choices.links[np.index].flatMap(parseLink), let l = parsed.link {
                 route.applyProtocolFields(from: l)
-                route.viaCisco = np.via_cisco == true && route.kind == .trojan ? true : nil
+                route.viaCisco = np.via_cisco == true && route.kind.supportsViaCisco ? true : nil
                 route.enabled = true
                 parsedLink = l
                 linked += 1

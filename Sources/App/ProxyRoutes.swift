@@ -52,6 +52,17 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
             case .vless, .vmess: return false
             }
         }
+        /// TCP-based protocols can reach the proxy server through the own-connection
+        /// Cisco VPN tunnel when the local network cannot. QUIC/UDP protocols
+        /// (Hysteria2, TUIC) exceed the VPN tunnel MTU (1230 B, DESIGN §70.6).
+        var supportsViaCisco: Bool {
+            self != .hysteria2 && self != .tuic
+        }
+        /// True when traffic to the proxy server is unencrypted so the company
+        /// network would see destination hostnames if routed via Cisco.
+        func isPlaintextOverTunnel(vmessTLS: Bool?) -> Bool {
+            self == .socks5 || self == .http || (self == .vmess && vmessTLS != true)
+        }
     }
 
     var id = UUID()
@@ -115,8 +126,8 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
     /// Another proxy that takes this one's sites while it cannot be reached
     /// (spec/trojan-proxy.md §4.2). Never direct, never Cisco.
     var fallbackID: UUID?
-    /// Trojan: when the local network cannot reach the server, reach it
-    /// through the own connection's tunnel (§4.3). Off unless turned on.
+    /// TCP-based proxies: when the local network cannot reach the server, reach it
+    /// through the own connection's tunnel. Off unless turned on.
     var viaCisco: Bool?
 
     var effectivePorts: String {
@@ -131,18 +142,19 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
     var rowSubtitle: String {
         if let raw = unsupportedKind { return "不支持的代理类型（\(raw)）· 请更新 App" }
         if host.isEmpty { return "\(kind.label) · 还没填链接（导入的代理）" }
+        let ciscoSuffix = (kind.supportsViaCisco && viaCisco == true) ? " · 直连不通时经 Cisco" : ""
         switch kind {
         case .hysteria2:
             return "Hysteria2 · \(host):\(effectivePorts)"
         case .trojan:
-            return "Trojan · \(address)\(viaCisco == true ? " · 直连不通时经 Cisco" : "")"
+            return "Trojan · \(address)\(ciscoSuffix)"
         case .vless:
-            return "VLESS-Reality · \(address)"
+            return "VLESS-Reality · \(address)\(ciscoSuffix)"
         case .anytls:
-            return "AnyTLS · \(address)"
+            return "AnyTLS · \(address)\(ciscoSuffix)"
         case .ss2022:
             let cipher = (method ?? "").isEmpty ? "" : " · \(method!)"
-            return "SS2022 · \(address)\(cipher)"
+            return "SS2022 · \(address)\(cipher)\(ciscoSuffix)"
         case .tuic:
             return "TUIC · \(address)"
         case .vmess:
@@ -155,9 +167,9 @@ struct ProxyRoute: Codable, Equatable, Identifiable {
             } else {
                 proto = "VMess-WS（无外层 TLS）"
             }
-            return "\(proto) · \(address)"
+            return "\(proto) · \(address)\(ciscoSuffix)"
         case .socks5, .http:
-            return ProxyLink.display(self).replacingOccurrences(of: "://", with: " · ")
+            return ProxyLink.display(self).replacingOccurrences(of: "://", with: " · ") + ciscoSuffix
         }
     }
     var summary: String {
@@ -693,17 +705,21 @@ extension ProxyRoute {
             var parts = ["vless", safeHost, "\(safePort)", "uuid=\(uid)", "sni=\(sniVal)", "pbk=\(pbk)", "fp=\(fp)"]
             if let shortID, !shortID.isEmpty { parts.append("sid=\(proxyFieldEncode(shortID))") }
             if let flow, !flow.isEmpty { parts.append("flow=\(proxyFieldEncode(flow))") }
+            if viaCisco == true { parts.append("cisco=1") }
             return parts.joined(separator: " ")
         case .anytls:
             let auth = (password ?? "").isEmpty ? "%00" : proxyFieldEncode(password!)
             var parts = ["anytls", safeHost, "\(safePort)", "auth=\(auth)"]
             if let sni, !sni.isEmpty { parts.append("sni=\(proxyFieldEncode(sni))") }
             if let pinSHA256, !pinSHA256.isEmpty { parts.append("pin=\(proxyFieldEncode(pinSHA256))") }
+            if viaCisco == true { parts.append("cisco=1") }
             return parts.joined(separator: " ")
         case .ss2022:
             let m = (method ?? "").isEmpty ? "invalid" : proxyFieldEncode(method!)
             let auth = (password ?? "").isEmpty ? "%00" : proxyFieldEncode(password!)
-            return ["ss2022", safeHost, "\(safePort)", "method=\(m)", "auth=\(auth)"].joined(separator: " ")
+            var parts = ["ss2022", safeHost, "\(safePort)", "method=\(m)", "auth=\(auth)"]
+            if viaCisco == true { parts.append("cisco=1") }
+            return parts.joined(separator: " ")
         case .tuic:
             let uid = (uuid ?? "").isEmpty ? "%00" : proxyFieldEncode(uuid!)
             let auth = (password ?? "").isEmpty ? "%00" : proxyFieldEncode(password!)
@@ -732,6 +748,7 @@ extension ProxyRoute {
                 if let sni, !sni.isEmpty { parts.append("sni=\(proxyFieldEncode(sni))") }
                 if let pinSHA256, !pinSHA256.isEmpty { parts.append("pin=\(proxyFieldEncode(pinSHA256))") }
             }
+            if viaCisco == true { parts.append("cisco=1") }
             return parts.joined(separator: " ")
         case .socks5, .http:
             let h = Self.validHost(host) ? host : "invalid"
@@ -740,6 +757,7 @@ extension ProxyRoute {
                 let password = password ?? ""
                 line += " \(proxyFieldEncode(user)) \(password.isEmpty ? "%00" : proxyFieldEncode(password))"
             }
+            if viaCisco == true { line += " cisco=1" }
             return line
         }
     }
