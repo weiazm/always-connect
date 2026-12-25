@@ -48,24 +48,37 @@ def vm_failover_request(scratch, address, path, host: PROXY_HOST, denied: false)
   times
 end
 
-# The first proxy runs again. The product skips it until its minute is over
-# and then goes back to it. Both are read from the times in the fixtures' logs.
+# The first proxy runs again. The product skips it until its minute is over,
+# then triggers a single-flight non-blocking reprobe while serving the live
+# request on the backup, and returns subsequent requests to the first proxy
+# once the reprobe succeeds (DESIGN §129.2).
 def vm_failover_window(scratch, address, refused_at)
   back = "first served #{PROXY_HOST}"
+  backup = "second served #{PROXY_HOST}"
   skipped = []
+  reprobed_at = nil
   loop do
     sleep 3
     before = vm_failover_log(scratch).size
     vm_proxy_https(scratch, PROXY_HOST, address)
+    # Give a just-spawned local background reprobe a moment to log.
+    sleep 0.2 if reprobed_at.nil? && (vm_proxy_now - refused_at) >= VM_FAILOVER_SKIP - 1
     events = vm_failover_log(scratch).drop(before)
-    check(events.size == 1, "The request went through #{events.size} proxies")
+    seen = events.map(&:last)
     seconds = (events.first.first - refused_at).round(2)
-    if events.first.last == back
+    if seen == [back]
       check(seconds >= VM_FAILOVER_SKIP - 0.5, "The first proxy was asked again after #{seconds} s")
-      return { requests_at_backup: skipped.size, last_at_backup_s: skipped.last, first_back_s: seconds }
+      return { requests_at_backup: skipped.size, last_at_backup_s: skipped.last,
+               reprobed_s: reprobed_at, first_back_s: seconds }
     end
-    check(events.first.last == "second served #{PROXY_HOST}" && seconds <= VM_FAILOVER_SKIP + 1,
-          "#{seconds} s after its refusal the request was #{events.first.last}, not the first proxy's")
+    if seen.sort == [back, backup].sort
+      check(seconds >= VM_FAILOVER_SKIP - 0.5, "Non-blocking reprobe ran early at #{seconds} s")
+      check(reprobed_at.nil?, 'Expected at most one non-blocking reprobe transition')
+      reprobed_at = seconds
+      next
+    end
+    check(seen == [backup] && seconds <= VM_FAILOVER_SKIP + 6,
+          "#{seconds} s after its refusal the request saw [#{seen.join(', ')}], not the expected failover")
     skipped << seconds
   end
 end
@@ -142,4 +155,212 @@ def case_prx_23(scratch)
   end
 end
 
-public :case_prx_22, :case_prx_23
+# DESIGN §129: disabled backup is skipped, failed non-blocking reprobe escalates
+# cooldown without stalling live requests, and config share preserves cisco=true
+# only on TCP-based protocols.
+def case_prx_24(scratch)
+  second_served = "second served #{PROXY_HOST}"
+  vm_failover_case(scratch, 'PRX-24') do |fixture, (first_stop, _second_stop), observed|
+    disabled_backup = vm_failover_proxy('VM disabled backup', fixture.fetch('http_proxy'), [],
+                                        kind: 'http', enabled: false, viaCisco: true)
+    first = vm_failover_proxy(PROXY_NAME, fixture.fetch('proxy'), [PROXY_RULE], fallbackID: disabled_backup.fetch(:id))
+    second = vm_failover_proxy('VM second SOCKS5', fixture.fetch('second_proxy'), [PROXY_RULE], viaCisco: true)
+    address = vm_failover_start(scratch, first, disabled_backup, second)
+    vm_failover_request(scratch, address, ["first served #{PROXY_HOST}"])
+
+    # Stop proxy 1: disabled backup must be skipped; same request lands on proxy 3.
+    File.write(first_stop, '')
+    refused_at, = vm_failover_request(scratch, address, ['first refused', second_served])
+    vm_failover_request(scratch, address, [second_served])
+    observed[:disabled_backup_skipped] = true
+
+    # Keep proxy 1 down across its 60s cooldown expiry: live request must still
+    # succeed immediately on proxy 3 while triggering one async reprobe to proxy 1.
+    reprobe_seen_at = nil
+    loop do
+      sleep 3
+      before = vm_failover_log(scratch).size
+      vm_proxy_https(scratch, PROXY_HOST, address)
+      sleep 0.3 if (vm_proxy_now - refused_at) >= VM_FAILOVER_SKIP - 1
+      events = vm_failover_log(scratch).drop(before)
+      seen = events.map(&:last)
+      elapsed = (events.first.first - refused_at).round(2)
+      if seen.include?('first refused')
+        check(seen.include?(second_served), "Expected live request on second during failed reprobe: #{seen}")
+        check(elapsed >= VM_FAILOVER_SKIP - 0.5, "Reprobe fired early at #{elapsed} s")
+        reprobe_seen_at = elapsed
+        break
+      end
+      check(seen == [second_served] && elapsed <= VM_FAILOVER_SKIP + 10,
+            "Unexpected events before reprobe at #{elapsed} s: #{seen}")
+    end
+    observed[:failed_reprobe_at_s] = reprobe_seen_at
+
+    # After the failed reprobe, backoff escalated (120s): further requests must
+    # stay on proxy 3 without hammering proxy 1 again.
+    3.times do
+      sleep 2
+      vm_failover_request(scratch, address, [second_served])
+    end
+    observed[:escalated_backoff_quiet] = true
+
+    # Verify real App config export writes cisco = true for TCP protocols
+    # (SOCKS5, HTTP, VLESS-Reality, SS2022) and omits it for QUIC (Hysteria2).
+    vm_proxy_settings(scratch) do |settings|
+      settings['proxyRoutes'] += [
+        { id: SecureRandom.uuid, name: 'Export VLESS Cisco', kind: 'socks5', host: '', port: 0,
+          managedKind: 'vless', managedHost: '203.0.113.10', managedPort: 8443,
+          sni: 'www.example.com', publicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          fingerprint: 'chrome', viaCisco: true, sites: ['full:share-vless.example'], enabled: false },
+        { id: SecureRandom.uuid, name: 'Export SS2022 Cisco', kind: 'socks5', host: '', port: 0,
+          managedKind: 'ss2022', managedHost: '203.0.113.10', managedPort: 8388,
+          method: '2022-blake3-aes-128-gcm', viaCisco: true, sites: ['full:share-ss.example'], enabled: false },
+        { id: SecureRandom.uuid, name: 'Export HY2 NoCisco', kind: 'hysteria2',
+          host: 'hy2.example', port: 443, sni: 'hy2.example',
+          viaCisco: true, sites: ['full:share-hy2.example'], enabled: false },
+      ]
+    end
+    exported = File.join(scratch, 'via-cisco-export.toml')
+    cli('config', 'export', exported)
+    blocks = File.read(exported).split('[[proxy]]').drop(1)
+    by_name = blocks.each_with_object({}) do |block, h|
+      name = block[/^name = "([^"]+)"/, 1]
+      h[name] = block if name
+    end
+    check(by_name['VM second SOCKS5']&.include?('cisco = true'), 'SOCKS5 export did not write cisco = true')
+    check(by_name['VM disabled backup']&.include?('cisco = true'), 'HTTP export did not write cisco = true')
+    check(by_name['Export VLESS Cisco']&.include?('cisco = true'), 'VLESS export did not write cisco = true')
+    check(by_name['Export SS2022 Cisco']&.include?('cisco = true'), 'SS2022 export did not write cisco = true')
+    check(by_name['Export HY2 NoCisco'] && !by_name['Export HY2 NoCisco'].include?('cisco = true'),
+          'Hysteria2 export must not write cisco = true')
+    observed[:share_via_cisco_verified] = true
+  end
+end
+
+# Managed TCP proxy (AnyTLS with viaCisco: true) takes over when primary proxy fails,
+# running through the real signed alwaysconnect-proxy (nobody) and proxy utun.
+def vm_anytls_server(scratch, port, fixture)
+  certificate = File.expand_path('../../fixture-cert.pem', __dir__)
+  key = File.expand_path('../../fixture-key.pem', __dir__)
+  check(File.file?(certificate) && File.file?(key), 'The staged guest fixture TLS files are missing')
+  config = File.join(scratch, 'anytls-server.json')
+  settings = {
+    log: { level: 'info', timestamp: true },
+    inbounds: [{
+      type: 'anytls', tag: 'anytls-in', listen: '127.0.0.1', listen_port: port,
+      users: [{ password: 'vm-fixture-auth' }],
+      tls: { enabled: true, certificate_path: certificate, key_path: key }
+    }],
+    outbounds: [{ type: 'direct', tag: 'direct' }, { type: 'block', tag: 'block' }],
+    route: {
+      rules: [{
+        domain_suffix: [PROXY_HOST], port: [fixture.fetch('tls')], action: 'route',
+        outbound: 'direct', override_address: '127.0.0.1'
+      }],
+      final: 'block'
+    }
+  }
+  File.open(config, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |f| f.write(JSON.generate(settings)) }
+  log = File.join(scratch, 'anytls-server.log')
+  binary = ENV['ALWAYSCONNECT_VM_PROXY_TEST_SERVER']
+  binary = File.expand_path('../../sing-box-test-server', __dir__) if binary.nil? || binary.empty?
+  check(File.executable?(binary), 'The staged test-only sing-box server binary is missing')
+  pid = Process.spawn(binary, 'run', '-c', config, out: log, err: [:child, :out])
+  wait_until(8, 'The local AnyTLS server did not start') do
+    if Process.waitpid(pid, Process::WNOHANG)
+      pid = nil
+      raise "The local AnyTLS server exited during startup: #{safe_error(File.read(log))}"
+    end
+    File.read(log).include?('sing-box started')
+  end
+  yield log, pid
+ensure
+  if pid
+    begin
+      Process.kill('TERM', pid)
+      Timeout.timeout(2) { Process.wait(pid) }
+    rescue Timeout::Error, Errno::ESRCH
+      Process.kill('KILL', pid) rescue nil
+      Process.wait(pid) rescue nil
+    end
+  end
+  File.unlink(config) if config && File.exist?(config)
+end
+
+def case_prx_25(scratch)
+  vm_failover_case(scratch, 'PRX-25') do |fixture, (first_stop, _second_stop), obs|
+    obs[:stage] = 'seed'
+    anytls_port = TCPServer.open('127.0.0.1', 0) { |s| s.addr[1] }
+    cert_path = File.expand_path('../../fixture-cert.pem', __dir__)
+    cert = OpenSSL::X509::Certificate.new(File.read(cert_path))
+    pin = Digest::SHA256.hexdigest(cert.to_der)
+    tls_port = fixture.fetch('tls')
+    primary = vm_failover_proxy(PROXY_NAME, fixture.fetch('proxy'), [PROXY_RULE])
+    managed_tcp = {
+      id: HYSTERIA_TEST_ROUTE, name: 'VM AnyTLS TCP', kind: 'socks5', host: '', port: 0,
+      managedKind: 'anytls', managedHost: '127.0.0.1', managedPort: anytls_port,
+      managedPasswordStamp: 'vm-fixture', sni: PROXY_HOST, pinSHA256: pin,
+      viaCisco: true, sites: [PROXY_RULE], enabled: false
+    }
+    snap_path = File.join(scratch, 'prx-25-seed.json')
+    cli('config', 'export', snap_path, '--snapshot')
+    seeded = JSON.parse(File.read(snap_path)).fetch('settings')
+    seeded['proxyRoutes'] = [primary, managed_tcp]
+    seeded['proxiesPaused'] = true
+
+    obs[:stage] = 'start-server'
+    vm_anytls_server(scratch, anytls_port, fixture) do |log, srv_pid|
+      obs[:stage] = 'seed-preferences'
+      cli_case_with_preferences(seeded) do
+        begin
+          obs[:stage] = 'enable-proxies'
+          vm_proxy_settings(scratch) do |settings|
+            settings.fetch('proxyRoutes').each { |r| r['enabled'] = true }
+            settings['proxiesPaused'] = false
+          end
+          wait_until(12, 'Only-proxy mode did not start') { proxy_running? }
+          address = address_after_rule_change(PROXY_HOST, synthetic: true)
+
+          obs[:stage] = 'primary-healthy'
+          vm_failover_request(scratch, address, ["first served #{PROXY_HOST}"])
+
+          # Stop primary SOCKS5: same HTTPS request must fail over to managed AnyTLS (viaCisco=true).
+          obs[:stage] = 'failover-to-anytls'
+          File.write(first_stop, '')
+          before_refusals = vm_failover_log(scratch).size
+          vm_proxy_https(scratch, PROXY_HOST, address, port: tls_port)
+          seen = vm_failover_log(scratch).drop(before_refusals).map(&:last)
+          check(seen == ['first refused'], "Expected primary refusal before AnyTLS failover: #{seen}")
+          check(vm_hysteria_client_pids.size == 1, 'Expected one shared alwaysconnect-proxy process')
+          wait_until(6, 'AnyTLS server log did not record inbound connection') do
+            File.read(log).include?('anytls-in')
+          end
+          status = cli_case_result('split', 'status')
+          rows = Array(status['proxy_health'])
+          check(status['proxy_count'] == 2 && rows.any? { |r| r['proxy_index'] == 2 && r['state'] == 'ok' },
+                "Split status did not show managed AnyTLS healthy: #{rows}")
+          obs.merge!(failover_to_managed_anytls: true, engine_pids: vm_hysteria_client_pids.size)
+
+          # Stop AnyTLS server too: both down -> must fail closed with zero direct leak.
+          obs[:stage] = 'both-down'
+          Process.kill('TERM', srv_pid) rescue nil
+          wait_until(5, 'AnyTLS server did not stop') do
+            Process.waitpid(srv_pid, Process::WNOHANG)
+          rescue Errno::ECHILD
+            true
+          end
+          _, _, denied = proxy_curl(scratch, '--ipv4', '--resolve', "#{PROXY_HOST}:#{tls_port}:#{address}",
+                                    host: PROXY_HOST, port: tls_port)
+          check([7, 35, 52, 55, 56].include?(denied.exitstatus),
+                "Expected fail-closed refusal when both proxies are down (curl #{denied.exitstatus})")
+          obs[:both_down] = 'refused'
+          obs[:stage] = 'done'
+        ensure
+          vm_proxy_off
+        end
+      end
+    end
+  end
+end
+
+public :case_prx_22, :case_prx_23, :case_prx_24, :case_prx_25

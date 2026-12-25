@@ -7388,5 +7388,6 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 
 - **Rust 单元与端到端模拟**：`cargo test`（733 + 5 通过），含 `split_proxy::failover`（指数退避、30 秒防抖、单飞回探、DoH 超时）、`split_proxy::tests::order_tests`（HY2 → VLESS 直连/经 Cisco → SS2022 直连/经 Cisco 多跳降级、0x82 认证失败不走本代理隧道、DoH 连续 2 次超时切隧道、原生 SOCKS5/HTTP `cisco=1` 解析）与 `config_share::tests`。
 - **本地全套 CI 对应检查**：`scripts/build-local.sh --tests` 全绿（含 `list-rules`、`config-share`、`connections-ui`、`proxy-engine` 7 协议实测互操作、`arch-guard`、`feature-coverage`、`test-cases`）。
-- **回归用例**：`TRJ-04`（整环模拟）。
+- **回归用例**：`TRJ-04`（整环模拟）、`PRX-24` 与 `PRX-25`（签名来宾实测），并更新 `PRX-22` 覆盖非阻塞回探切回。
+- **签名来宾实测（2026-12-26，macOS 27.3.1 虚拟机）**：`PRX-22`、`PRX-23`、`PRX-24`、`PRX-25` 与 `OWN-TUN-02` 全部一次通过（宿主机网络零改动、0 残留克隆）：验证禁用备用跳过、60 秒后非阻塞单飞回探与失败升档退避、真实签名 App `config export` 仅对 TCP 协议写出 `cisco = true`、主代理停机后透明冷启单进程 `alwaysconnect-proxy`（AnyTLS + `viaCisco`）接管、双停故障关闭 0 直连，以及真 CSTP 隧道下代理与断线保护重连。
 - **真机待测**：在真实丢包/挡直连网络上实测全 TCP 经 Cisco 降级、DoH 超时切换、非阻塞回探切回及常驻开销（见 L94）。
