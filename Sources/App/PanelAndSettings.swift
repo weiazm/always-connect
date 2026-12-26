@@ -167,16 +167,9 @@ struct PanelView: View {
     /// Everything between the switches and the toolbar.
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if manager.loginChallengePending, preview == nil {
-                PanelChallengeCard(
-                    question: manager.loginChallengeQuestion,
-                    since: manager.loginChallengeSince ?? Date(),
-                    submitting: manager.loginChallengeSubmitting,
-                    error: manager.loginChallengeError,
-                    onSubmit: { ActionDispatcher.ui("login.answer", ["code": $0]) }
-                )
-            }
-            if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
+            if manager.loginPausesNetwork {
+                loginPause
+            } else if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
                 Label(notice, systemImage: "lock.shield").font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -238,7 +231,7 @@ struct PanelView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let error = manager.lastError {
+            if let error = manager.lastError, manager.stoppedLogin == nil {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -409,9 +402,48 @@ struct PanelView: View {
     /// network (never trapped, §24.6), missing credentials, and cancelling
     /// a protected login.
     private var primaryButtonNeeded: Bool {
-        manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
+        // Those two carry their own way back to the direct network (§132).
+        guard !manager.loginPausesNetwork, manager.stoppedLogin == nil else { return false }
+        return manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
             || !manager.hasCredentials
             || (manager.state == .disconnected && manager.loginProtectionNotice != nil)
+    }
+
+    /// The network is paused only for the login: one quiet line, with the way
+    /// back to the direct network one click away and no confirm (§24.6, §132).
+    private var loginPause: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "lock.shield").foregroundStyle(.secondary)
+            Text("登录期间暂停上网").foregroundStyle(.secondary)
+            Spacer(minLength: 6)
+            Button {
+                showConfirmDisconnect = false
+                onStop()
+            } label: {
+                Text("取消并恢复直连").fontWeight(.medium).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 4)
+    }
+
+    /// What the login needs from the user, under the row it belongs to (§132).
+    @ViewBuilder private var loginAction: some View {
+        if manager.loginChallengePending {
+            let since = manager.loginChallengeSince ?? Date()
+            ChallengeForm(question: manager.loginChallengeQuestion, since: since,
+                          submitting: manager.loginChallengeSubmitting, error: manager.loginChallengeError,
+                          held: manager.networkHeld, ink: .primary, width: 340 - 2 * 16 - 2 * 14,
+                          autoFocus: preview == nil, alwaysShowsQuestion: true,
+                          onSubmit: { ActionDispatcher.ui("login.answer", ["code": $0]) })
+                .id(since)
+                .padding([.horizontal, .bottom], 14)
+        } else if manager.stoppedLogin != nil {
+            StoppedLoginButtons(held: manager.networkHeld, onLogin: onStart, onRestore: onStop)
+                .padding(.leading, 57)
+                .padding(.bottom, 12)
+        }
     }
 
     /// Options list under the control card (panel A chosen 2026-11-27, DESIGN §71):
@@ -442,6 +474,7 @@ struct PanelView: View {
     private var controlCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             ciscoRow
+            loginAction
             Divider().padding(.leading, 57)
             proxyRow
         }
@@ -467,6 +500,7 @@ struct PanelView: View {
                 // when the tunnel itself is the part that is down.
                 return quality.verdict?.tunnelDown == true ? ("Cisco 已连接 · 隧道不通", .red) : ("Cisco 已连接", .green)
             }
+            if let stopped = manager.stoppedLogin { return (stopped + (manager.networkHeld ? " · 网络仍暂停" : ""), .red) }
             if manager.loginStopped { return (header.subtitle, .orange) }
             let tint: Color = red && manager.panelConnectionState != .connecting ? .red : (manager.panelConnectionState == .disconnected ? .secondary : .orange)
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
@@ -506,11 +540,20 @@ struct PanelView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize(horizontal: false, vertical: true)
                 .help("\(serverName) · 切换服务器")
-                stateLine(caption, tint, lines: manager.gatewayTrustFailed ? 4 : 2)
+                Group {
+                    if manager.yourTurn == .phone, let asked = manager.approvalSince {
+                        TimelineView(.periodic(from: asked, by: 1)) { context in
+                            stateLine(caption + " · " + ApprovalPromptTracker.Card.clock(context.date.timeIntervalSince(asked)),
+                                      tint, lines: 1).monospacedDigit()
+                        }
+                    } else {
+                        stateLine(caption, tint, lines: manager.gatewayTrustFailed ? 4 : 2)
+                    }
+                }
                     .help(manager.showsConnected ? (since ?? "") + "\n上网检测：面板开着时每 2 秒试着打开几个常用网址，取最快的应答" : "")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            AlwaysSwitchTrack(isOn: Binding(get: { manager.switchIsOn && !manager.loginStopped }, set: { on in
+            AlwaysSwitchTrack(isOn: Binding(get: { manager.switchIsOn && !manager.loginStopped && manager.stoppedLogin == nil }, set: { on in
                 if on {
                     showConfirmDisconnect = false
                     if manager.hasCredentials { onStart() } else { onOpenSettings("credentials") }
@@ -782,7 +825,9 @@ struct PanelView: View {
             return "\(server) · 已连接 \(Self.duration(Date().timeIntervalSince(since)))"
         }
         if let progress = manager.ownLoginProgressText { return progress }
-        return manager.detail.isEmpty ? manager.stateLine : manager.detail
+        // The engine's own notes ("spawning openconnect …") are for the logs.
+        let forUser = manager.detail.unicodeScalars.contains { $0.value >= 0x2E80 }
+        return forUser ? manager.detail : manager.stateLine
     }
 
     /// "不到 1 分钟", "12 分钟", "2 小时 13 分", "3 天 4 小时".
@@ -895,6 +940,10 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var panel: MenuPanel?
     private weak var anchor: NSStatusBarButton?
     private var outsideClicks: Any?
+    /// When a click elsewhere last closed the panel. A click on the icon counts
+    /// as elsewhere and closes it first; the icon's own action follows within
+    /// a moment and opened it again (§132).
+    private var clickedAwayAt = -TimeInterval.infinity
     private let manager: HelperClient
 
     init(manager: HelperClient) {
@@ -908,6 +957,10 @@ final class PanelController: NSObject, NSWindowDelegate {
             panel?.close()
             return
         }
+        let clickedAway = ProcessInfo.processInfo.systemUptime - clickedAwayAt
+        clickedAwayAt = -.infinity
+        if clickedAway < 0.3 { return }
+        ApprovalPrompt.shared.panelOpened()
         // Fresh profile on every open: Settings may have changed it
         // since launch, and the panel must not show stale values.
         // Re-attach too: re-registers for pushes after a Helper
@@ -960,8 +1013,14 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.makeKeyAndOrderFront(nil)
         // A click anywhere else closes it, as a popover's would.
         outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.panel?.close()
+            self?.closeForClickElsewhere()
         }
+    }
+
+    private func closeForClickElsewhere() {
+        guard isShown else { return }
+        clickedAwayAt = ProcessInfo.processInfo.systemUptime
+        panel?.close()
     }
 
     private func place(_ panel: NSPanel, size: NSSize) {
@@ -990,7 +1049,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, let panel = self.panel, panel.isVisible, !panel.isKeyWindow else { return }
             if NSApp.keyWindow == nil || NSApp.keyWindow?.parent === panel { return }
-            panel.close()
+            self.closeForClickElsewhere()
         }
     }
 
@@ -1097,52 +1156,6 @@ struct ProxyMark: View {
                 .foregroundStyle(Color.primary.opacity(on ? 0.9 : 0.45))
         }
         .frame(width: 28, height: 28)
-    }
-}
-
-/// Inline challenge card shown inside the menu-bar panel strictly on demand
-/// when the gateway asks for a one-time code besides the password (§126).
-private struct PanelChallengeCard: View {
-    var question: String?
-    var since: Date
-    var submitting: Bool
-    var error: String?
-    var onSubmit: (String) -> Void
-
-    /// The panel less its padding and the card's.
-    private static let questionWidth: CGFloat = 340 - 2 * 16 - 2 * 11
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                ApprovalCardIcon(stage: .code, tint: .orange)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("需要输入验证码")
-                        .font(.system(size: 13, weight: .semibold))
-                    TimelineView(.periodic(from: since, by: 1)) { context in
-                        Text(ApprovalPromptTracker.Card.codeSubtitle(waited: context.date.timeIntervalSince(since)))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                    }
-                }
-            }
-            ChallengeForm(
-                question: question,
-                submitting: submitting,
-                error: error,
-                ink: .primary,
-                width: Self.questionWidth,
-                autoFocus: true,
-                onSubmit: onSubmit
-            )
-            .id(since)
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.orange.opacity(0.32), lineWidth: 1))
     }
 }
 

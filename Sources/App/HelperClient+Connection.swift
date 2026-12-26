@@ -1,5 +1,28 @@
 import Foundation
 
+/// Where the last protected login went, kept in memory for ten minutes once
+/// the gateway got as far as the second step (§132).
+struct ReachedGateway {
+    typealias Place = (server: String, address: String, landing: String?)
+    private static let lifetime: TimeInterval = 600
+    private var offered: Place?
+    private var confirmed: (place: Place, at: Date)?
+
+    mutating func offer(_ address: String?, server: String, landing: String?) {
+        offered = address.map { (server, $0, landing) }
+    }
+
+    mutating func confirm(now: Date = Date()) {
+        if let offered { confirmed = (offered, now) }
+    }
+
+    func recent(for server: String, now: Date = Date()) -> Place? {
+        guard let confirmed, confirmed.place.server == server,
+              (0..<Self.lifetime).contains(now.timeIntervalSince(confirmed.at)) else { return nil }
+        return confirmed.place
+    }
+}
+
 extension HelperClient {
     /// Panel / Settings server switch (DESIGN.md §21.13, §120): select it,
     /// and when a session is up or being set up, finish disconnecting first
@@ -72,6 +95,11 @@ extension HelperClient {
             default: break
             }
         }
+    }
+
+    /// The gateway asked for the second step, so its certificate was right.
+    func noteLoginReachedGateway(_ state: State, detail: String) {
+        if state == .awaitingApproval || detail == ApprovalPromptTracker.challengeDetail { reachedGateway.confirm() }
     }
 
     /// A login with the network closed for it, still waiting for the engine.
@@ -430,7 +458,14 @@ extension HelperClient {
             landingServer = result.server
             rejected = result.certificateRejected
         }
-        if rejected { showGatewayRejection() }
+        if rejected { reachedGateway = ReachedGateway(); showGatewayRejection() }
+        // Held after a second step that failed (§132): nothing can be looked
+        // up now, and a gateway that never connected is not in the service's
+        // list yet. Its last login got past the certificate check there.
+        if candidate.isEmpty, !rejected, networkHeld, let last = reachedGateway.recent(for: profile.server) {
+            candidate = last.address
+            landingServer = last.landing
+        }
 
         func current() -> Bool {
             pendingProtectedStart == session && loginIntentActive && !endingApp && !resettingNetwork
@@ -484,6 +519,7 @@ extension HelperClient {
             }
             networkHeld = true
             loginProtectionNotice = "网络已拦截，正在连接 Cisco"
+            reachedGateway.offer(peers.first, server: profile.server, landing: landingServer)
             if !loginWatchRetrying { loginStepFailure = nil }
             RelayLog.write("login: network held, preparing the relay")
             watchLogin("held", ["retry": loginWatchRetrying])

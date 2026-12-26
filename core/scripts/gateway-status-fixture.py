@@ -17,7 +17,7 @@ def declaration(prefix):
     return source[start:end]
 
 members = [
-    'enum State: Int', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'var showsConnected: Bool',
+    'enum State: Int', 'var awaitsCode: Bool', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'var showsConnected: Bool',
     'var certificateProtectionText: String', 'func showGatewayRejection()',
     'func observeRelayTrust(', 'func confirmRelayRecovery()',
     'func updateNetworkHeld(',
@@ -55,6 +55,7 @@ final class HelperClient {
     let service = Service()
     var state = State.connected
     var detail = ""
+    var loginChallengePending = false
     var hasCredentials = true
     var onDemandPaused = false
     var onDemandRuleName: String?

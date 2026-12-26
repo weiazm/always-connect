@@ -10,3 +10,8 @@ trap 'rm -rf "$WORK"' EXIT
 swiftc -O -parse-as-library "$ROOT/Sources/App/ApprovalPromptTracker.swift" \
     "$ROOT/core/scripts/ApprovalPromptTest.swift" -o "$WORK/test"
 "$WORK/test"
+# The card counts down the engine's own limit.
+engine=$(sed -n 's/.*const CHALLENGE_WAIT_SECS: f64 = \([0-9]*\)\.0;/\1/p' "$ROOT/core/src/oc_engine/challenge.rs")
+card=$(sed -n 's/.*static let codeLimit: TimeInterval = \([0-9]*\)$/\1/p' "$ROOT/Sources/App/ApprovalPromptTracker.swift")
+[ -n "$engine" ] && [ "$engine" = "$card" ] || { echo "FAIL the card counts $card s, the engine waits $engine s"; exit 1; }
+echo "PASS the card and the engine agree on the time to answer"

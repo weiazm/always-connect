@@ -56,6 +56,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var loginChallengeSubmitting = false
     @Published var loginChallengeError: String?
     @Published var loginChallengeSince: Date?
+    /// Since when this login waits for the phone (the panel's clock).
+    var approvalSince: Date?
+    /// The address of the last login that reached the gateway (§132).
+    var reachedGateway = ReachedGateway()
     var loginChallengeGeneration: UInt64 = 0
     @Published var loginGatewayReadiness: LoginGatewayReadiness = .idle
     let loginPreparation = LoginGatewayPreparation()
@@ -146,9 +150,16 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The README picture: credentials "stored" without asking the keychain.
     static var previewCredentials: Bool?
 
+    /// The gateway still waits for the answer. The service can say something
+    /// else in between ("网络已更新…"), which does not answer it (§132).
+    var awaitsCode: Bool {
+        loginChallengePending || ApprovalPromptTracker.ownLoginSignal(detail) == .challenge
+    }
+
     /// Localized details shared by the panel and the menu tooltip.
     var ownLoginProgressText: String? {
         guard [.authenticating, .awaitingApproval, .reconnecting].contains(state) else { return nil }
+        if awaitsCode { return "网关要求输入验证码" }
         switch ApprovalPromptTracker.ownLoginSignal(detail) {
         case .challenge: return "网关要求输入验证码"
         case .gatewayReply: return detail == ApprovalPromptTracker.challengeAnswered
@@ -305,6 +316,21 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var loginStopped: Bool {
         state == .disconnected && !preparingEngine && !networkHeld && !gatewayTrustFailed && pendingProtectedStart == nil && !protectedLoginRetryPending
             && loginProtectionNotice != nil && loginProtectionNotice != ProtectedLoginNotice.preparingGateway
+    }
+
+    /// The login stopped at its second step and nothing newer has happened:
+    /// the short reason, for the panel's 「重新登录」 (§132).
+    var stoppedLogin: String? {
+        guard panelConnectionState == .disconnected, !gatewayTrustFailed,
+              loginProtectionNotice == nil || loginProtectionNotice == "网络已拦截，正在连接 Cisco" else { return nil }
+        return ApprovalPromptTracker.stoppedLogin(detail)
+    }
+
+    /// The network is closed for a login that is under way: planned, brief,
+    /// and nothing to be alarmed about (§132).
+    var loginPausesNetwork: Bool {
+        networkHeld && !gatewayTrustFailed && state != .reconnecting
+            && [.connecting, .authenticating, .awaitingApproval].contains(panelConnectionState)
     }
 
     /// §69.18: one event for the login watch, and what its decisions do.
@@ -492,6 +518,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         updateOwnLoginError(state: parsed, detail: detail)
         if parsed != .disconnected && preparingEngine { preparingEngine = false }
+        // The detail first: "disconnected" next to the previous detail read
+        // as a manual end and took the card down before it could say why (§132).
+        self.detail = detail
+        if parsed == .awaitingApproval, state != .awaitingApproval { approvalSince = Date() }
+        noteLoginReachedGateway(parsed, detail: detail)
         state = parsed
         if parsed != .disconnected && old == .disconnected { watchLogin("started") }
         // Cisco on or off: the proxies run by themselves or not (§69.20).
@@ -508,7 +539,6 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             // (launch while connecting) runs again (§66.30).
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { GeoUpdater.shared.checkIfDue(networkReady: true) }
         }
-        self.detail = detail
         syncLoginChallenge(state: parsed, detail: detail)
         if parsed != .connected { splitWarning = nil }
         if parsed != old || !canReadSplitActivity, dnsNotice != nil { dnsNotice = nil }

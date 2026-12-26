@@ -48,6 +48,7 @@ assert 'manager.state != .disconnected' in (root / 'Sources/App/DiagnosticChecku
 body = body.replace('func startStoredConnection(allowLookup:', 'func exerciseStoredConnection(allowLookup:', 1)
 body = body.replace('private func updateOwnLoginError(', 'func updateOwnLoginError(', 1)
 readiness = block((root / 'Sources/App/LoginGatewayPreparation.swift').read_text(), 'enum LoginGatewayReadiness')
+readiness += '\n' + block(source, 'struct ReachedGateway')
 panel_action = block((root / 'Sources/App/PanelAndSettings.swift').read_text(), 'private var primaryButton:')
 assert 'manager.loginGatewayReadiness' not in panel_action
 assert 'onStart()' in panel_action and 'ProtectedLoginNotice.preparingGateway' in panel_action
@@ -245,6 +246,7 @@ final class Client {
     var cachedReplies: [(Bool?) -> Void] = []
     var holdReplies: [(Bool?) -> Void] = []
     var loginProtectionNotice: String?
+    var reachedGateway = ReachedGateway()
     func clearLoginChallenge() {}
     let onDemand = OnDemandController()
     let onDemandDisconnect = OnDemandDisconnect()
@@ -806,6 +808,25 @@ final class ViewLifecycle {
         check(stuck.starts == 3 && stuck.networkHeld && stuck.loginProtectionNotice?.hasPrefix("没能开始登录") == true
               && DispatchQueue.main.timers.isEmpty,
               "after two fresh starts the login stops, still held, and says why")
+        // §132: a second step failed on the very first login. The service has
+        // no saved address and the held network allows no lookup; the address
+        // that login just used gets the next one through, the hold kept.
+        for (asked, starts) in [(true, 2), (false, 1)] {
+            let again = Client()
+            again.exerciseCommonLogin = true
+            again.onDemand.configure(enabled: false, rules: [])
+            DispatchQueue.main.timers = []
+            _ = again.connectWithStoredCredentials(manual: true)
+            check(again.starts == 1 && again.networkHeld, "the first login holds the network")
+            if asked { again.reachedGateway.confirm() }
+            again.loginIntentActive = false
+            again.proxy.cachedGateway = false
+            again.proxy.held = true
+            _ = again.connectWithStoredCredentials(manual: true)
+            check(again.starts == starts && again.networkHeld,
+                  "signing in again with the network held (gateway asked for the second step: \(asked), starts=\(again.starts))")
+            again.disconnect()
+        }
         let failing = Client()
         failing.exerciseCommonLogin = true
         failing.onDemand.configure(enabled: false, rules: [])

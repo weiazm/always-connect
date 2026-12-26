@@ -17,9 +17,13 @@ import Foundation
 ///   (a one-time code, §126). Opens the input card whatever the setting:
 ///   the login cannot go on without the answer. Never shown otherwise.
 ///
+/// - failed: a login the user was taking part in stopped for good. The same
+///   card says so and offers the next login (§132), instead of vanishing.
+///
 /// Every new wait counts as one request in the series that runs until
-/// connected or disconnected; a hidden card stays hidden for that wait
-/// only, the next request shows it again.
+/// connected or disconnected; a card closed with × stays hidden for that
+/// wait only, the next request shows it again. A card that only made room
+/// for the menu-bar panel comes back when the panel closes (§132).
 struct ApprovalPromptTracker {
     enum Signal: Equatable {
         case approval, ownLogin, newAttempt, gatewayReply, configuring, establishing, connected, ended, other
@@ -29,11 +33,13 @@ struct ApprovalPromptTracker {
         /// Nobody approved in time; the engine asks again in this many
         /// seconds (-1: not stated).
         case expired(Int)
+        /// The second step failed and the login stopped; the title to show.
+        case failed(String)
     }
 
     enum Kind: Equatable { case approval, ownLogin, challenge }
     /// `code`: the card asks for the answer to the gateway's question.
-    enum Stage: Equatable { case waiting, gatewayReply, configuring, establishing, connected, expired, code }
+    enum Stage: Equatable { case waiting, gatewayReply, configuring, establishing, connected, expired, code, failed }
 
     struct Card: Equatable {
         var kind: Kind
@@ -43,7 +49,14 @@ struct ApprovalPromptTracker {
         var stage: Stage = .waiting
         /// When the engine sends the next request (expired stage).
         var retryAt: Date? = nil
+        /// What went wrong (failed stage).
+        var failure: String? = nil
+
+        /// The user has something to do; the other stages only report.
+        var needsUser: Bool { [.waiting, .code, .expired, .failed].contains(stage) }
     }
+
+    private enum Hidden { case no, byUser, forPanel }
 
     enum Effect: Equatable {
         case none
@@ -65,6 +78,17 @@ struct ApprovalPromptTracker {
         ["二次验证没有通过", "密码或验证码没有通过", "没有及时输入验证码"].contains { detail.hasPrefix($0) }
     }
 
+    /// The login stopped at the second step: only the user can start the next
+    /// one, and it may well go through. A refused password is not among these
+    /// (trying it again locks the account).
+    static func stoppedLogin(_ detail: String) -> String? {
+        if detail.hasPrefix("二次验证没有通过") { return "验证码没通过" }
+        if detail.hasPrefix("密码或验证码没有通过") { return "密码或验证码没通过" }
+        if detail.hasPrefix("没有及时输入验证码") { return "没有及时输入验证码" }
+        if detail.hasPrefix("手机上的登录确认没有通过，已停止") { return "手机确认没通过" }
+        return nil
+    }
+
     /// The login cannot go on as the account is set up, or not at all (§126.4).
     static func loginUnsupported(_ detail: String) -> Bool {
         detail != challengeDetail && ["网关要求", "网关有多个登录组", "网关没有这个登录组", "VPN 网关需要客户端证书"]
@@ -75,6 +99,7 @@ struct ApprovalPromptTracker {
     static func ownLoginSignal(_ detail: String) -> Signal {
         if detail.hasPrefix("spawning openconnect (attempt ") { return .newAttempt }
         if detail.hasPrefix(expiredPrefix) { return .expired(retryDelay(detail) ?? -1) }
+        if let failure = stoppedLogin(detail) { return .failed(failure) }
         switch detail {
         case challengeDetail: return .challenge
         case "approval answered", challengeAnswered: return .gatewayReply
@@ -89,8 +114,7 @@ struct ApprovalPromptTracker {
         default:
             if detail.hasPrefix("这台 Mac 找不到路由器")
                 || loginUnsupported(detail)
-                || detail.hasPrefix("登录未通过")
-                || challengeFailed(detail) {
+                || detail.hasPrefix("登录未通过") {
                 return .other
             }
             return .ownLogin
@@ -111,9 +135,10 @@ struct ApprovalPromptTracker {
     }
 
     private(set) var card: Card?
-    private(set) var hidden = false
+    private var hiding = Hidden.no
     private var requests = 0
 
+    var hidden: Bool { hiding != .no }
     var isVisible: Bool { card != nil && !hidden }
 
     mutating func handle(_ signal: Signal, now: Date = Date()) -> Effect {
@@ -129,7 +154,7 @@ struct ApprovalPromptTracker {
             // up and the state left awaitingApproval without a reply, close it.
             guard let current = card else { return .none }
             if current.stage == .gatewayReply || current.stage == .configuring || current.stage == .expired
-                || current.stage == .code {
+                || current.stage == .code || current.stage == .failed {
                 return .none
             }
             return close(success: false)
@@ -139,7 +164,7 @@ struct ApprovalPromptTracker {
             if card?.stage == .code { return .none }
             let next = Card(kind: .challenge, request: 1, since: now, stage: .code)
             card = next
-            hidden = false
+            hiding = .no
             return .show(next)
         case .approval:
             if let card, card.kind == .approval, card.stage == .waiting {
@@ -148,7 +173,7 @@ struct ApprovalPromptTracker {
             requests += 1
             let next = Card(kind: .approval, request: max(requests, 1), since: now)
             card = next
-            hidden = false
+            hiding = .no
             return .show(next)
         case .gatewayReply, .configuring:
             // Only update an existing phone-approval wait; a quick login that
@@ -169,8 +194,17 @@ struct ApprovalPromptTracker {
                             stage: .expired, retryAt: seconds >= 0 ? now.addingTimeInterval(TimeInterval(seconds)) : nil)
             card = next
             let wasHidden = hidden
-            hidden = false
+            hiding = .no
             return previous == nil || wasHidden ? .show(next) : .update(next)
+        case .failed(let reason):
+            // Only where the user was already asked for something; any other
+            // refusal is the notification's and the panel's to tell.
+            guard let previous = card, previous.stage != .failed else { return .none }
+            let next = Card(kind: previous.kind, request: previous.request, since: now, stage: .failed, failure: reason)
+            card = next
+            let wasHidden = hidden
+            hiding = .no
+            return wasHidden ? .show(next) : .update(next)
         case .establishing:
             guard var current = card, current.stage == .waiting || current.stage == .gatewayReply else { return .none }
             current.stage = .establishing
@@ -189,19 +223,24 @@ struct ApprovalPromptTracker {
 
     /// The user hid the card: it stays away for this wait only.
     mutating func hide() {
-        hidden = true
+        hiding = .byUser
     }
 
-    /// Bring back a still-pending card that stepped aside while the menu-bar
-    /// panel was open (§126).
+    /// The menu-bar panel says the same and is open.
+    mutating func stepAside() {
+        if !hidden { hiding = .forPanel }
+    }
+
+    /// The panel closed: bring back a card that stepped aside for it and
+    /// still waits for the user (§126, §132).
     mutating func reopen() -> Card? {
-        guard let current = card, hidden else { return nil }
-        hidden = false
+        guard let current = card, hiding == .forPanel, current.needsUser else { return nil }
+        hiding = .no
         return current
     }
 
     private mutating func close(success: Bool) -> Effect {
-        defer { card = nil; hidden = false }
+        defer { card = nil; hiding = .no }
         guard var current = card else { return .none }
         if hidden { return .hide }
         if success {
@@ -215,29 +254,45 @@ struct ApprovalPromptTracker {
 extension ApprovalPromptTracker.Card {
     var title: String {
         switch (stage, kind) {
-        case (.code, _): return "需要输入验证码"
-        case (.expired, _): return "手机批准已超时"
+        case (.code, _): return "输入验证码"
+        case (.expired, _): return "手机确认已超时"
+        case (.failed, _): return failure ?? "登录没有完成"
         case (.gatewayReply, .challenge): return "已提交，等网关确认"
         case (.gatewayReply, _): return "网关已回应"
         case (.configuring, _): return "正在配置 Cisco 网络"
         case (.connected, _): return "已连接"
-        case (.establishing, .approval): return "已批准，正在连接…"
+        case (.establishing, .approval): return "已确认，正在连接…"
         case (.establishing, .ownLogin), (.establishing, .challenge): return "正在建立连接…"
-        case (.waiting, .approval): return "请在手机上批准 Cisco 登录"
+        case (.waiting, .approval): return "在手机上点确认"
         case (.waiting, .ownLogin), (.waiting, .challenge): return "正在登录 Cisco"
         }
     }
 
-    /// The line under the title, with the time waited so far.
-    /// Not "the password was right": the code can be asked for beside it (§126).
-    static func codeSubtitle(waited: TimeInterval) -> String {
-        "网关要求二次验证 · " + clock(waited)
+    /// How long the engine waits for an answer (CHALLENGE_WAIT_SECS in
+    /// core/src/oc_engine/challenge.rs; scripts/approval-prompt-test.sh
+    /// compares the two).
+    static let codeLimit: TimeInterval = 300
+
+    /// Under the field: the time left, and that the Mac is offline until the
+    /// login is through, so a code sent to it by mail cannot arrive.
+    static func codeNote(waited: TimeInterval, held: Bool) -> String {
+        let left = codeLimit - max(0, waited)
+        return (left > 0 ? "还剩 " + clock(left) : "时间到了")
+            + (held ? " · 登录期间电脑暂停上网，请在手机上看" : " · 只用这一次，不会保存")
+    }
+
+    /// The gateway's words fit under the title when they are one short line.
+    static func codeSubtitle(_ question: String?) -> String? {
+        guard let question else { return "正在读取网关的提示…" }
+        let width = question.unicodeScalars.reduce(0) { $0 + ($1.value > 0x2E80 ? 2 : 1) }
+        return question.contains("\n") || width > 36 ? nil : question
     }
 
     func subtitle(now: Date) -> String {
         switch stage {
         case .connected: return "可以继续工作了"
-        case .code: return Self.codeSubtitle(waited: now.timeIntervalSince(since))
+        case .code: return "按网关的提示填"
+        case .failed: return "已停止登录"
         case .expired:
             // Short enough for the bubble's one line.
             let count = request > 1 ? "第 \(request) 次 · " : ""
@@ -248,11 +303,11 @@ extension ApprovalPromptTracker.Card {
         case .configuring: return "隧道协商完成 · " + Self.clock(now.timeIntervalSince(since))
         // A choice such as "1" can send a request to the phone (§126).
         case .gatewayReply where kind == .challenge:
-            return "手机有请求就批准 · " + Self.clock(now.timeIntervalSince(since))
+            return "手机有请求就点确认 · " + Self.clock(now.timeIntervalSince(since))
         case .gatewayReply: return "等待连接结果 · " + Self.clock(now.timeIntervalSince(since))
         case .establishing: return "马上就好"
         case .waiting:
-            let waited = "已等 " + Self.clock(now.timeIntervalSince(since))
+            let waited = Self.clock(now.timeIntervalSince(since))
             switch kind {
             case .approval:
                 return request > 1 ? "第 \(request) 次请求 · \(waited)" : "登录请求已发到手机 · \(waited)"

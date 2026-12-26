@@ -65,15 +65,16 @@ end
 # and always leaves the guest on its direct network. The gateway serves one of
 # the sites the App tries after connecting; without it the App would end the
 # VPN after 30 seconds (OWN-TUN-06). connect: replaces the command that starts
-# the connection.
-def connected_case(scratch, id, protection: true, before_connect: nil, during_login: nil, connect: nil)
+# the connection. protect_first: drop protection is on before the first login,
+# as it is for users, so the network is closed while the login waits.
+def connected_case(scratch, id, protection: true, before_connect: nil, during_login: nil, connect: nil, protect_first: false)
   lifecycle_require_host(id)
   protection_message(id, 'observer')
   directory = own_tun_dir(id)
   baseline = nil
   observed = {}
   own_tun_gateway(directory) do |endpoint, options, probe_handshakes|
-    own_tun_configure(scratch, endpoint)
+    own_tun_configure(scratch, endpoint, placeholder: protect_first)
     own_tun_preflight(directory, options, observed)
     session = ConnectedSession.new(id: id, directory: directory, options: options, endpoint: endpoint,
                                    address: IPAddr.new(options.fetch('public_probe')))
@@ -82,6 +83,7 @@ def connected_case(scratch, id, protection: true, before_connect: nil, during_lo
     session.router = baseline.first.first
     begin
       FileUtils.touch(File.join(directory, 'serve-web'))
+      own_tun_protect_and_wait_for_lookup(directory) if protect_first
       connect ? connect.call(session) : cli('connect')
       during_login&.call(session)
       session.tunnel = own_tun_connected(directory)
@@ -733,6 +735,64 @@ def case_own_tun_21(scratch)
     check(counts.fetch('login-complete') == 3, 'Three connections took another number of logins')
     connected_no_trace(scratch, ['Choose how to verify', 'text message'])
     { logins: counts.fetch('login-complete'), second_answers: own_tun_events(session.directory, 'second-answer').size }
+  end
+end
+
+def connected_login_paused(message)
+  wait_until(10, message) { cli_json('status').dig('drop_protection', 'holding') == true }
+end
+
+# The user clicks 连接 in the panel, reads it while the phone is asked and
+# closes it: the bubble has to take over (DESIGN §132). The first login only
+# gets the system's keychain prompts out of the way: one closes the panel.
+def case_own_tun_22(scratch)
+  id = 'OWN-TUN-22'
+  connected_case(scratch, id, protect_first: true) do |session|
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '20')
+    hold = File.join(session.directory, 'hold-approval')
+    FileUtils.touch(hold)
+    lifecycle_mark(id, 'ready-to-connect')
+    lifecycle_wait(id, 'panel-open', 40)
+    cli('connect')
+    wait_until(40, 'The gateway never received the password') do
+      own_tun_events(session.directory, 'approval-pending').any?
+    end
+    wait_until(12, 'The App did not say it was waiting for the phone') { cli_json('status')['waiting'] == 'phone' }
+    connected_login_paused('The network was not closed while the login waited')
+    lifecycle_mark(id, 'waiting-for-phone')
+    lifecycle_wait(id, 'card-checked', 80)
+    File.unlink(hold)
+    own_tun_connected(session.directory, connects: 2)
+    logins = connected_counts(session.directory).fetch('login-complete')
+    check(logins == 2, "Reading the panel and the bubble took #{logins - 1} logins")
+    { logins: logins }
+  end
+end
+
+# A wrong code on the very first login, with the network closed for it: the
+# card's 重新登录 has to reach the gateway without opening the network.
+def case_own_tun_23(scratch)
+  id = 'OWN-TUN-23'
+  answer = lambda do |session|
+    connected_question(session, 1, asked: 1)
+    wait_until(20, 'A refused code did not end the login') do
+      status = cli_json('status')
+      status.dig('connection', 'state') == 'disconnected' && status['last_error'].to_s.include?('二次验证没有通过')
+    end
+    connected_login_paused('The network opened after a refused code')
+    lifecycle_mark(id, 'refused')
+    lifecycle_wait(id, 'login-again', 60)
+    connected_question(session, 2, asked: 2)
+    connected_login_paused('The second login opened the network')
+  end
+  connected_case(scratch, id, protect_first: true, before_connect: ->(session) { connected_second_step(session, 'code') },
+                 during_login: answer) do |session|
+    answers = own_tun_events(session.directory, 'second-answer').map { |event| event.fetch('matches') }
+    check(answers == [false, true], "The gateway got other answers than the two that were typed: #{answers}")
+    lifecycle_mark(id, 'connected')
+    lifecycle_wait(id, 'question-gone', 40)
+    { answers: answers }
   end
 end
 

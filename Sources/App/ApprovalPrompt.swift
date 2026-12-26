@@ -9,8 +9,9 @@ import SwiftUI
 /// (user, 2026-11-06): small, no sound, nothing to click away first.
 /// When a gateway asks for a one-time code besides the password (§126), the
 /// same bubble expands on demand with the gateway's prompt and an input
-/// field (even if the phone-approval reminder setting is off), stepping aside
-/// whenever the menu-bar panel is open.
+/// field (even if the phone-approval reminder setting is off). Whenever the
+/// menu-bar panel is open the bubble steps aside, and it comes back when the
+/// panel closes while the user still has something to do (§132).
 ///
 /// - Never takes keyboard focus (non-activating panel): typing in
 ///   another app goes on undisturbed. Only the code card may become key,
@@ -18,6 +19,7 @@ import SwiftUI
 /// - On every Space and over full-screen apps; when the icon is not on
 ///   screen (full-screen menu bar hidden, crowded notch) it sits at the
 ///   top centre of the screen instead, without the arrow.
+/// - A second step that failed stays on the card with 「重新登录」 (§132).
 /// - Click it to open the panel; × hides it for this wait, it comes
 ///   back on the next request.
 /// - Off in Settings (通用 → 等手机批准时在菜单栏下提醒): only the
@@ -41,11 +43,6 @@ final class ApprovalPrompt {
     private var panel: ApprovalCardPanel?
     private var cancellables: Set<AnyCancellable> = []
     private var lingerItem: DispatchWorkItem?
-    /// True when a still-pending code card stepped aside only because the
-    /// menu-bar panel was open (so switching to an authenticator app brings
-    /// the bubble back right away, §126).
-    private var hiddenForPanel = false
-
     private init() {}
 
     /// The reminder is on (Settings) and will be put on screen. The
@@ -55,23 +52,23 @@ final class ApprovalPrompt {
         ProfileStore.loadAppSettings().isApprovalCardOn && !Self.screenIsLocked
     }
 
+    /// The card on screen already says that the login stopped.
+    var showsFailure: Bool {
+        (tracker.isVisible || isPanelOpen()) && tracker.card?.stage == .failed && !Self.screenIsLocked
+    }
+
     /// The panel opened from the icon: it says the same (and hosts the inline
-    /// challenge box), so the bubble steps aside for this wait.
+    /// challenge box), so the bubble steps aside until the panel closes.
     func panelOpened() {
         guard tracker.isVisible else { return }
-        hiddenForPanel = (tracker.card?.stage == .code)
-        tracker.hide()
+        tracker.stepAside()
         dismiss(animated: true)
     }
 
-    /// The menu-bar panel closed (for instance when the user clicked an
-    /// authenticator app to copy the code): bring the code bubble back if the
-    /// gateway is still waiting for the answer (§126).
+    /// The menu-bar panel closed (often within seconds of clicking 连接):
+    /// bring the bubble back if the login still waits for the user (§132).
     func panelClosed() {
-        guard hiddenForPanel, HelperClient.shared.loginChallengePending,
-              tracker.card?.stage == .code, !Self.screenIsLocked, !isPanelOpen(),
-              let card = tracker.reopen() else { return }
-        hiddenForPanel = false
+        guard !isPanelOpen(), let card = tracker.reopen() else { return }
         lingerItem?.cancel()
         model.card = card
         present()
@@ -89,6 +86,10 @@ final class ApprovalPrompt {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.stateChanged($0) }
+            .store(in: &cancellables)
+        client.$networkHeld
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.model.held = $0 }
             .store(in: &cancellables)
         client.$loginChallengeQuestion
             .receive(on: DispatchQueue.main)
@@ -114,7 +115,6 @@ final class ApprovalPrompt {
         if AppRole.isSettings { SettingsLink.shared.send("approvalCard"); return }
         if !ProfileStore.loadAppSettings().isApprovalCardOn {
             guard tracker.card?.kind != .challenge else { return }
-            hiddenForPanel = false
             tracker = ApprovalPromptTracker()
             dismiss(animated: true)
         } else {
@@ -129,6 +129,8 @@ final class ApprovalPrompt {
                                failed: Bool) -> ApprovalPromptTracker.Signal {
         if failed { return .ended }
         if progress == .challenge && state != .connected && state != .disconnected { return .challenge }
+        // Kept after the login ended: the card offers the next one.
+        if case .failed = progress, state != .connected { return progress }
         // Between an expired request and the next one.
         if case .expired = progress, state != .connected, state != .disconnected { return progress }
         switch state {
@@ -154,33 +156,28 @@ final class ApprovalPrompt {
             break
         case .show(let card):
             if isPanelOpen() {
-                hiddenForPanel = (card.stage == .code)
-                tracker.hide()
+                tracker.stepAside()
                 return
             }
-            hiddenForPanel = false
             lingerItem?.cancel()
             model.card = card
             present()
         case .update(let card):
-            hiddenForPanel = false
+            if card.stage == .failed { lingerItem?.cancel() }
             model.card = card
             syncPanelLayout(for: card.stage)
         case .finish(let card):
-            hiddenForPanel = false
             model.card = card
             syncPanelLayout(for: card.stage)
             let item = DispatchWorkItem { [weak self] in self?.dismiss(animated: true) }
             lingerItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.successLinger, execute: item)
         case .hide:
-            hiddenForPanel = false
             dismiss(animated: true)
         }
     }
 
     private func userHid() {
-        hiddenForPanel = false
         tracker.hide()
         dismiss(animated: true)
     }
@@ -293,11 +290,16 @@ final class ApprovalPrompt {
         let view = ApprovalCardView(
             model: model,
             onHide: { [weak self] in self?.userHid() },
-            onOpen: { [weak self] in
-                self?.userHid()
-                self?.openPanel()
-            },
+            onOpen: { [weak self] in self?.openPanel() },
             onRetry: { ActionDispatcher.ui("retry-login") },
+            onLogin: { [weak self] in
+                self?.userHid()
+                ActionDispatcher.ui("connect")
+            },
+            onRestore: { [weak self] in
+                self?.userHid()
+                ActionDispatcher.ui("disconnect")
+            },
             onSubmit: { ActionDispatcher.ui("login.answer", ["code": $0]) })
         let host = FirstClickHostingView(rootView: view)
         host.frame.size = NSSize(width: ApprovalBubbleMetrics.windowWidth,

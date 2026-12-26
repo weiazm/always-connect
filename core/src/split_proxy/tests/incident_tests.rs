@@ -116,8 +116,8 @@ fn the_relay_reports_servers_out_of_reach() {
         format!("proxy:2 socks5 127.0.0.1 {}", dead[2]), "via:2:full:socks.example.test".into(),
         format!("proxy:3 socks5 127.0.0.1 {}", dead[3]), "via:3:full:udp.example.test".into(),
     ]);
-    refused(rig.open("socks.example.test", 443));
-    refused(rig.open("http.example.test", 443));
+    refused(rig.try_open("socks.example.test", 443));
+    refused(rig.try_open("http.example.test", 443));
     let address = rig.routing.answer("udp.example.test").unwrap();
     let _ = udp_tries(&rig.udp(SocketAddrV4::new(address, 443)), b"hello", 2);
     let deadline = Instant::now() + Duration::from_secs(5);

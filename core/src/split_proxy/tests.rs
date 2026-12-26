@@ -351,6 +351,11 @@ impl Rig {
         self.open_address(SocketAddrV4::new(ip, port))
     }
 
+    fn try_open(&self, name: &str, port: u16) -> io::Result<TcpStream> {
+        let ip = self.routing.answer(name).expect("a proxied name");
+        self.connect_address(SocketAddrV4::new(ip, port))
+    }
+
     fn open_address(&self, meant: SocketAddrV4) -> TcpStream {
         self.connect_address(meant).unwrap()
     }
@@ -389,7 +394,13 @@ fn round_trip(stream: &mut TcpStream, expect_prefix: &str) {
 }
 
 /// The app sees the connection end (reset or closed) without data.
-fn refused(mut stream: TcpStream) {
+/// A fast reset can reach the client before connect() returns.
+fn refused(result: io::Result<TcpStream>) {
+    let mut stream = match result {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return,
+        Err(error) => panic!("failed to reach the proxy listener: {error}"),
+    };
     let _ = stream.write_all(b"hello");
     let mut buf = [0u8; 16];
     match stream.read(&mut buf) {
@@ -547,7 +558,7 @@ fn custom_proxy_doh_answer_reaches_socks5_as_the_answered_address() {
     assert_eq!(proxy.asked.recv_timeout(Duration::from_secs(5)).unwrap(), "203.0.113.7:443");
     // Without the DNS policy the pinned answer is stale: refused, no proxy request.
     r.routing.set_table(Table::parse(&list(&[&server, "via:0:full:site.example"])));
-    refused(r.open_address(SocketAddrV4::new(fake, 443)));
+    refused(r.connect_address(SocketAddrV4::new(fake, 443)));
     assert!(proxy.asked.recv_timeout(Duration::from_millis(300)).is_err());
 }
 
@@ -594,12 +605,12 @@ fn the_tunnels_own_addresses_and_multicast_are_not_reported_as_sites() {
     assert!(!not_a_site(Ipv4Addr::new(203, 0, 113, 7)));
 
     let r = rig(&list(&["proxy:0 socks5 127.0.0.1 9", "via:0:full:site.example"]));
-    refused(r.open_address(SocketAddrV4::new(LOCAL, 443)));
+    refused(r.connect_address(SocketAddrV4::new(LOCAL, 443)));
     assert!(r.routing.recent_notice().is_none());
     // A record the service no longer has (it restarted) is logged, not shown:
     // the application asks again within a minute.
     let forgotten = Ipv4Addr::new(198, 19, 128, 200);
-    refused(r.open_address(SocketAddrV4::new(forgotten, 443)));
+    refused(r.connect_address(SocketAddrV4::new(forgotten, 443)));
     assert!(r.routing.recent_notice().is_none());
     // A real site the person waits for still is.
     r.routing.refused(Ipv4Addr::new(203, 0, 113, 7), "site.example", "代理拒绝了用户名或密码");
@@ -625,7 +636,7 @@ fn passwords_reach_socks5_and_http_proxies() {
         (format!("proxy:0 http 127.0.0.1 {}", http.port), "要求用户名密码"),
     ] {
         r.routing.set_table(Table::parse(&list(&[&line, "via:0:full:x.example"])));
-        refused(r.open("x.example", 443));
+        refused(r.try_open("x.example", 443));
         let notice = r.routing.recent_notice().unwrap();
         assert!(notice.contains(expect), "{line}: {notice}");
     }
@@ -707,7 +718,7 @@ fn sites_matched_by_address_and_networks_go_through_the_proxy() {
     round_trip(&mut r.open_address(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 8), 22)), "");
     assert_eq!(proxy.asked.recv_timeout(Duration::from_secs(5)).unwrap(), "203.0.113.8:22");
     // An address outside every network is refused, never passed on.
-    refused(r.open_address(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 22)));
+    refused(r.connect_address(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 22)));
     assert!(r.routing.recent_notice().unwrap().contains("不在代理规则里"));
 }
 
@@ -769,7 +780,7 @@ fn a_proxy_that_is_down_refuses_and_never_goes_direct() {
     let port = unused.local_addr().unwrap().port();
     drop(unused);
     let r = rig(&list(&[&format!("proxy:0 socks5 127.0.0.1 {port}"), "via:0:site.example"]));
-    refused(r.open("site.example", 80));
+    refused(r.try_open("site.example", 80));
     assert_eq!(site.accepted.load(Ordering::SeqCst), 0);
     assert!(r.routing.recent_notice().unwrap().contains("拒绝连接"));
 }
@@ -783,7 +794,7 @@ fn proxies_that_say_no_are_refusals() {
         (http_proxy(site.address, refuse.clone()), "http", "403"),
     ] {
         let r = rig(&list(&[&format!("proxy:0 {kind} 127.0.0.1 {}", proxy.port), "via:0:site.example"]));
-        refused(r.open("site.example", 443));
+        refused(r.try_open("site.example", 443));
         let notice = r.routing.recent_notice().unwrap();
         assert!(notice.contains(expect), "{kind}: {notice}");
     }
@@ -796,13 +807,7 @@ fn changed_rules_missing_proxies_and_unknown_addresses_are_refused() {
     let proxy = socks_proxy(site.address, Behaviour::default());
     let server = format!("proxy:0 socks5 127.0.0.1 {}", proxy.port);
     let r = rig(&list(&[&server, "via:0:a.example", "via:1:b.example"]));
-    // A fast reset can reach the client before connect() returns.
-    let expect_refused = |result: io::Result<TcpStream>| match result {
-        Ok(stream) => refused(stream),
-        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-        Err(error) => panic!("failed to reach the proxy listener: {error}"),
-    };
-    let probe = |ip| expect_refused(r.connect_address(SocketAddrV4::new(ip, 443)));
+    let probe = |ip| refused(r.connect_address(SocketAddrV4::new(ip, 443)));
     // The rule pointed at a proxy that is not declared.
     probe(r.routing.answer("b.example").unwrap());
     assert!(r.routing.recent_notice().unwrap().contains("代理不存在"));
@@ -818,7 +823,7 @@ fn changed_rules_missing_proxies_and_unknown_addresses_are_refused() {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream
     });
-    expect_refused(stray);
+    refused(stray);
     assert_eq!(site.accepted.load(Ordering::SeqCst), 0);
     assert!(proxy.asked.try_recv().is_err());
 }
@@ -826,7 +831,7 @@ fn changed_rules_missing_proxies_and_unknown_addresses_are_refused() {
 #[test]
 fn a_proxy_address_inside_the_proxied_range_is_refused() {
     let r = rig(&list(&["proxy:0 socks5 198.19.128.9 1080", "via:0:site.example"]));
-    refused(r.open("site.example", 443));
+    refused(r.try_open("site.example", 443));
     assert!(r.routing.recent_notice().unwrap().contains("命中了代理规则"));
 }
 
@@ -936,7 +941,7 @@ print(c.recv(16).decode() or 'closed', flush=True)\n";
     let _ = child.wait();
     // This process is not the proxy: its connection still goes to the proxy
     // (which does not speak SOCKS here, so it is refused, never passed through).
-    refused(r.open("site.example", site.address.port()));
+    refused(r.try_open("site.example", site.address.port()));
     assert_eq!(site.accepted.load(Ordering::SeqCst), 1);
 }
 
@@ -1168,7 +1173,7 @@ fn each_proxy_reports_its_last_success_and_failure() {
     // confirms the relay completed that accounting before we read the snapshot.
     stream.shutdown(Shutdown::Write).unwrap();
     assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
-    refused(r.open("down.example", 443));
+    refused(r.try_open("down.example", 443));
     let health = r.routing.health_json();
     let rows = health.as_array().unwrap();
     assert_eq!(rows.len(), 2, "{health}");
@@ -1194,9 +1199,9 @@ fn managed_hysteria_fails_closed_until_ready_and_attributes_leg_to_server_ip() {
         format!("proxy:0 hysteria2 203.0.113.10 20000-20010 auth=pw pin={pin}"),
         "via:0:full:hy2.example".into(),
     ]);
-    refused(r.open("hy2.example", 443));
+    refused(r.try_open("hy2.example", 443));
     r.routing.set_managed_unavailable(0, "UDP 出不去".into());
-    refused(r.open("hy2.example", 443));
+    refused(r.try_open("hy2.example", 443));
     assert!(r.routing.recent_notice().unwrap_or_default().contains("UDP 出不去"));
 
     // Once managed backend is ready on 127.0.0.1, traffic succeeds and counts
@@ -1639,7 +1644,7 @@ fn interop_with_managed_proxy_engine() {
         r.routing.set_managed_unavailable(0, "代理组件意外退出，正在重启".into());
         r.routing.set_managed_unavailable(1, "代理组件意外退出，正在重启".into());
         let before_origin = tcp_origin.accepted.load(Ordering::SeqCst);
-        refused(r.open("both-down.interop.example", tcp_origin.address.port()));
+        refused(r.try_open("both-down.interop.example", tcp_origin.address.port()));
         assert_eq!(
             tcp_origin.accepted.load(Ordering::SeqCst),
             before_origin,
@@ -1706,7 +1711,7 @@ fn verify_trojan_classified_tunnel_retry(origin: &Origin) {
             ports: "443".into(),
             lease: super::managed::process::GenerationLease::dummy_for_test(),
         });
-        refused(r.open("tj-noretry.example", 443));
+        refused(r.try_open("tj-noretry.example", 443));
         assert!(local_hits.load(Ordering::SeqCst) >= 1, "{label} should hit local");
         assert!(
             tunnel_proxy.asked.recv_timeout(Duration::from_millis(120)).is_err(),
@@ -1802,7 +1807,7 @@ fn relay_egress_gate_allows_right_country_blocks_wrong_and_drops_protected_udp()
 
     // 2. Protected site on Proxy 1 (YY) -> probe runs, business connection is reset before open_through!
     let before = site.accepted.load(Ordering::SeqCst);
-    refused(rig.open("api.bad.example", 443));
+    refused(rig.try_open("api.bad.example", 443));
     // Exactly ONE connection reached proxy_wrong (the probe), ZERO business connections!
     assert_eq!(proxy_wrong.asked.recv_timeout(Duration::from_secs(2)).unwrap(), "api.bad.example:443");
     assert!(proxy_wrong.asked.recv_timeout(Duration::from_millis(150)).is_err(), "blocked site never opened a business connection");
@@ -1893,7 +1898,7 @@ fn relay_egress_blocks_fast_open_silent_proxy_and_guards_local_path() {
     rig.routing.set_egress(Some(ctl.relay_gate()), true);
 
     // 1. Fast-open proxy returns no trace -> treated as unreadable -> Unverified::Block refuses.
-    refused(rig.open("www.fastopen.example", 443));
+    refused(rig.try_open("www.fastopen.example", 443));
 
     // For RouteVia::Local in a unit test (no port 443 listener on localhost),
     // install an opener pointing Local probes at the local echo server while
@@ -1911,7 +1916,7 @@ fn relay_egress_blocks_fast_open_silent_proxy_and_guards_local_path() {
     // 2. Local protected path (proxy-only D2-A): wrong country (YY) is refused with 0 business bytes.
     let fake_local = rig.routing.answer_local_protected("www.local.example", &[]).unwrap();
     let before = local_site.accepted.load(Ordering::SeqCst);
-    refused(rig.open_address(SocketAddrV4::new(fake_local, local_port)));
+    refused(rig.connect_address(SocketAddrV4::new(fake_local, local_port)));
     assert_eq!(local_site.accepted.load(Ordering::SeqCst), before + 1, "only probe hit local site, 0 business connections");
 
     // 3. Local exit becomes ZZ -> invalidated -> connects directly and echoes!
