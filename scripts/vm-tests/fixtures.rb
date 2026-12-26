@@ -21,7 +21,7 @@ DIRECT_EGRESS_DIR = '/Volumes/My Shared Files/output/EGR-04'.freeze
 EGRESS_PAUSE_DIR = '/Volumes/My Shared Files/output/EGR-06'.freeze
 EGRESS_UDP_DIR = '/Volumes/My Shared Files/output/EGR-08'.freeze
 # Cases that count every connection to the site's real address, one line each.
-DIRECT_COUNTERS = %w[EGR-22 PRX-22 PRX-23 PRX-24 PRX-25].map do |id|
+DIRECT_COUNTERS = %w[EGR-22 PRX-22 PRX-23 PRX-24 PRX-25 CFG-13].map do |id|
   "/Volumes/My Shared Files/output/#{id}/direct-connections"
 end.freeze
 TRACE_CONTROL = 'smoke-trace-country'.freeze

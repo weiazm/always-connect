@@ -7391,3 +7391,14 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 - **回归用例**：`TRJ-04`（整环模拟）、`PRX-24` 与 `PRX-25`（签名来宾实测），并更新 `PRX-22` 覆盖非阻塞回探切回。
 - **签名来宾实测（2026-12-26，macOS 27.3.1 虚拟机）**：`PRX-22`、`PRX-23`、`PRX-24`、`PRX-25` 与 `OWN-TUN-02` 全部一次通过（宿主机网络零改动、0 残留克隆）：验证禁用备用跳过、60 秒后非阻塞单飞回探与失败升档退避、真实签名 App `config export` 仅对 TCP 协议写出 `cisco = true`、主代理停机后透明冷启单进程 `alwaysconnect-proxy`（AnyTLS + `viaCisco`）接管、双停故障关闭 0 直连，以及真 CSTP 隧道下代理与断线保护重连。
 - **真机待测**：在真实丢包/挡直连网络上实测全 TCP 经 Cisco 降级、DoH 超时切换、非阻塞回探切回及常驻开销（见 L94）。
+
+## 一百三十、命令行支持导入含完整代理链接的分享配置并补齐代理配置键（2026-12-26）
+
+维护者决定（2026-12-26：「放开cli这个限制，允许操作」「让cli跟正常使用能达到同样的效果」）：此前 `alwaysconnect config import` 拒绝含完整代理链接（`contains_secrets = true`）的分享文件且不向 `ConfigShare.importNow` 传链接映射，导致命令行无法像设置窗口一样完成代理导入与凭据保存。
+
+- **完整代理链接导入与私有权限核验**：`alwaysconnect config import <share.toml>` 不再拒绝含完整代理链接的文件，改为按设置窗口相同逻辑由 `preview.proxies` 填充 `links` 映射并校验完整链接合法性后交由签名菜单栏 App 本身经 `ConfigShare.importNow` 原子写入钥匙串并立即生效；占位符链接沿用设置窗口语义（停用导入规则与 DNS）。凡文件声明 `contains_secrets = true` 或任一代理链接包含密码、混淆密码、UUID 或带 `?` 参数的 WebSocket 路径，一律要求文件为当前用户私有普通文件（非符号链接、`chmod 600`），否则失败拒绝。
+- **补齐 `proxy.cisco` 与 `proxy.fallback` 配置键**：`config set` / `config get` 新增 `proxy.cisco`（仅 TCP 协议允许设 `true`，QUIC 拒绝）与 `proxy.fallback`（按唯一代理名指定或 `null` 清除，拒绝自指），与 `local.proxy_order`、`local.proxy_enabled`、`proxy.rules`、`proxy.exceptions`、`proxy.dns` 配合实现命令行与设置界面一致的完整代理管理能力。
+- **验证级别**：
+  - Swift 单元：`ConnectionsUITest` 覆盖 `0644` 拒绝、`0600` 完整 VLESS-Reality/SS2022 链接导入并原子写入内存钥匙串、设置 `viaCisco`/`fallbackID`，以及 `proxy.cisco`/`proxy.fallback` 合法与非法写入。
+  - 签名来宾实测：`CFG-01`（全 37 个可写配置键往返，含 `proxy.cisco`/`proxy.fallback`）与 `CFG-13`（`0644` 拒绝、`0600` 完整 AnyTLS 链接经命令行导入写钥匙串、配置 `proxy.fallback` 与 `local.proxy_order` 并经真实 `alwaysconnect-proxy` 与代理虚拟网卡完成 HTTPS、0 直连）。
+  - 真机待测：见 `O4`。

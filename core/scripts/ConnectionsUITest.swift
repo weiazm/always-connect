@@ -115,6 +115,65 @@ struct ConnectionsUITest {
             check(imported.ok && imported.result["tunnel_dns_preserved"] as? Bool == true
                   && ProfileStore.loadAppSettings().tunnelDNS == localDNS,
                   "ordinary CLI import preserves different local DNS and identifies the skipped section")
+
+            // CLI full-link proxy import (DESIGN §130): 0644 refused, 0600 imports
+            // credentials into vault, sets viaCisco/fallback, and proxy.cisco/fallback setters work.
+            var memVault: [String: String] = [:]
+            let oldLoad = SecretVault.load, oldSave = SecretVault.save, oldNames = SecretVault.names
+            let oldLegacy = SecretVault.readLegacy, oldHasLegacy = SecretVault.hasLegacy
+            SecretVault.load = { memVault.isEmpty ? .missing : .found(memVault) }
+            SecretVault.save = { all, _ in memVault = all; return true }
+            SecretVault.names = { Array(memVault.keys) }
+            SecretVault.readLegacy = { _, _ in nil }
+            SecretVault.hasLegacy = { _, _ in false }
+            defer {
+                SecretVault.load = oldLoad; SecretVault.save = oldSave; SecretVault.names = oldNames
+                SecretVault.readLegacy = oldLegacy; SecretVault.hasLegacy = oldHasLegacy
+                ProxyPasswords.clearCache()
+            }
+            let fullShare = directory.appendingPathComponent("full-proxy.toml")
+            let fullText = """
+            [file]
+            kind = "alwaysconnect-share"
+            format = 2
+            contains_secrets = true
+
+            [[proxy]]
+            name = "CLI VLESS"
+            link = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:8443?security=reality&sni=www.example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&fp=chrome"
+            cisco = true
+            fallback = "CLI SS"
+            rules = ["full:cli-vless.example"]
+
+            [[proxy]]
+            name = "CLI SS"
+            link = "ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==@203.0.113.10:8388"
+            cisco = true
+            rules = ["full:cli-vless.example"]
+            """
+            try Data(fullText.utf8).write(to: fullShare)
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fullShare.path)
+            check(run("config.import", ["path": fullShare.path]).code == "failed",
+                  "full-link CLI import rejects world-readable file permissions")
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fullShare.path)
+            let fullImported = run("config.import", ["path": fullShare.path])
+            let afterRoutes = ProfileStore.loadAppSettings().proxyRoutes ?? []
+            let importedVless = afterRoutes.first { $0.name == "CLI VLESS" }
+            let importedSS = afterRoutes.first { $0.name == "CLI SS" }
+            check(fullImported.ok && importedVless?.enabled == true && importedVless?.viaCisco == true
+                  && importedVless?.fallbackID == importedSS?.id
+                  && importedSS?.enabled == true && importedSS?.viaCisco == true
+                  && memVault.values.contains("11111111-2222-3333-4444-555555555555")
+                  && memVault.values.contains("AAAAAAAAAAAAAAAAAAAAAA=="),
+                  "0600 full-link CLI import writes credentials to vault and configures viaCisco + fallback")
+            check(run("config.set", ["key": "proxy.cisco", "value": #"{"name":"CLI VLESS","value":false}"#]).ok
+                  && ProfileStore.loadAppSettings().proxyRoutes?.first(where: { $0.name == "CLI VLESS" })?.viaCisco == nil,
+                  "config.set proxy.cisco toggles viaCisco off")
+            check(run("config.set", ["key": "proxy.fallback", "value": #"{"name":"CLI VLESS","value":null}"#]).ok
+                  && ProfileStore.loadAppSettings().proxyRoutes?.first(where: { $0.name == "CLI VLESS" })?.fallbackID == nil,
+                  "config.set proxy.fallback clears fallback with null")
+            check(run("config.set", ["key": "proxy.fallback", "value": #"{"name":"CLI VLESS","value":"CLI VLESS"}"#]).code == "usage",
+                  "config.set proxy.fallback rejects self-reference")
         } catch {
             check(false, "scratch snapshot fixture")
         }
