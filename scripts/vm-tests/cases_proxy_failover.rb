@@ -363,4 +363,72 @@ def case_prx_25(scratch)
   end
 end
 
-public :case_prx_22, :case_prx_23, :case_prx_24, :case_prx_25
+# DESIGN §130: CLI config import accepts 0600 full-link proxy share files (refuses 0644),
+# writes credentials into Keychain, configures viaCisco/fallback/order via CLI, and serves
+# real HTTPS traffic through the CLI-imported managed AnyTLS proxy with zero direct leak.
+def case_cfg_13(scratch)
+  vm_failover_case(scratch, 'CFG-13') do |fixture, (_first_stop, _second_stop), obs|
+    obs[:stage] = 'start-server'
+    anytls_port = TCPServer.open('127.0.0.1', 0) { |s| s.addr[1] }
+    cert_path = File.expand_path('../../fixture-cert.pem', __dir__)
+    cert = OpenSSL::X509::Certificate.new(File.read(cert_path))
+    pin = Digest::SHA256.hexdigest(cert.to_der)
+    tls_port = fixture.fetch('tls')
+
+    vm_anytls_server(scratch, anytls_port, fixture) do |log, _srv_pid|
+      share = File.join(scratch, 'cli-full-anytls.toml')
+      link = "anytls://vm-fixture-auth@127.0.0.1:#{anytls_port}?sni=#{PROXY_HOST}&pinSHA256=#{pin}"
+      File.write(share, <<~TOML)
+        [file]
+        kind = "alwaysconnect-share"
+        format = 2
+        contains_secrets = true
+
+        [[proxy]]
+        name = "CLI Imported AnyTLS"
+        link = "#{link}"
+        cisco = true
+        rules = ["#{PROXY_RULE}"]
+      TOML
+
+      obs[:stage] = 'reject-0644'
+      File.chmod(0o644, share)
+      rejected = cli_json('config', 'import', share, expect: 1)
+      check(rejected.dig('error', 'code') == 'failed', "Expected 0644 full-link import to fail: #{rejected}")
+      obs[:rejected_0644] = true
+
+      obs[:stage] = 'import-0600'
+      File.chmod(0o600, share)
+      imported = cli_case_result('config', 'import', share)
+      check(imported['message'].to_s.include?('代理'), "Unexpected import summary: #{imported}")
+
+      obs[:stage] = 'cli-configure'
+      # Verify config get/set on the newly imported proxy (cisco, fallback, order).
+      check(cli_case_result('config', 'get', 'proxy.1.cisco').fetch('value') == true,
+            'CLI-imported AnyTLS did not retain viaCisco = true')
+      cli_case_set('proxy.fallback', { 'name' => PROXY_NAME, 'value' => 'CLI Imported AnyTLS' })
+      check(cli_case_result('config', 'get', 'proxy.0.fallback').fetch('value') == 'CLI Imported AnyTLS',
+            'config set proxy.fallback did not stick')
+      cli_case_set('local.proxy_order', ['CLI Imported AnyTLS', PROXY_NAME])
+      check(cli_case_result('config', 'get', 'proxy.0.name').fetch('value') == 'CLI Imported AnyTLS',
+            'config set local.proxy_order did not move imported proxy first')
+
+      obs[:stage] = 'traffic'
+      begin
+        vm_proxy_on
+        address = address_after_rule_change(PROXY_HOST, synthetic: true)
+        vm_proxy_https(scratch, PROXY_HOST, address, port: tls_port)
+        check(vm_hysteria_client_pids.size == 1, 'Expected one shared alwaysconnect-proxy process')
+        wait_until(6, 'AnyTLS server log did not record inbound connection from CLI-imported proxy') do
+          File.read(log).include?('anytls-in')
+        end
+        obs.merge!(cli_imported_https: true, engine_pids: 1)
+      ensure
+        vm_proxy_off
+      end
+      obs[:stage] = 'done'
+    end
+  end
+end
+
+public :case_prx_22, :case_prx_23, :case_prx_24, :case_prx_25, :case_cfg_13

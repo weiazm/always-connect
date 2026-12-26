@@ -480,11 +480,31 @@ enum ControlStatus {
         }
         if action == "config.export" { return .success(["text": file.text]) }
         if let key {
+            if let direct = proxyField(key, routes: settings.proxyRoutes ?? []) {
+                return direct
+            }
             guard let json = ControlWire.owned(ac_control_config_value(file.text, key)).flatMap(ControlWire.object),
                   let value = json["value"] else { return .failure(code: "usage", message: "不认识这个设置键") }
             return .success(["key": key, "value": value])
         }
         return .success(["toml": file.text, "keys": ActionDispatcher.configKeys])
+    }
+
+    /// Reads optional per-proxy fields (`proxy.<N>.cisco`, `proxy.<N>.fallback`)
+    /// directly so unset values still return `false` / `null` rather than failing.
+    private static func proxyField(_ key: String, routes: [ProxyRoute]) -> ControlResult? {
+        let parts = key.split(separator: ".")
+        guard parts.count == 3, parts[0] == "proxy", let index = Int(parts[1]),
+              parts[2] == "cisco" || parts[2] == "fallback" else { return nil }
+        guard routes.indices.contains(index) else { return .failure(code: "usage", message: "不认识这个代理下标") }
+        let route = routes[index]
+        if parts[2] == "cisco" {
+            let value = route.kind.supportsViaCisco && route.viaCisco == true
+            return .success(["key": key, "value": value])
+        }
+        let fallbackName: Any = route.fallbackID
+            .flatMap { id in routes.first(where: { $0.id == id })?.name } ?? NSNull()
+        return .success(["key": key, "value": fallbackName])
     }
 
     private static func checkup(_ manager: HelperClient) async -> ControlResult {

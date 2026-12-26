@@ -14,7 +14,7 @@ extension ActionDispatcher {
         "local.login_item", "local.notification_aggregation", "local.on_demand", "local.on_demand_enabled",
         "local.on_demand_rules", "local.proxies_paused", "local.proxy_enabled", "local.proxy_order",
         "local.split_direct", "local.split_proxy",
-        "proxy.dns", "proxy.exceptions", "proxy.rules",
+        "proxy.cisco", "proxy.dns", "proxy.exceptions", "proxy.fallback", "proxy.rules",
         "split.direct.exceptions", "split.direct.group", "split.direct.rules",
         "tunnel_dns", "tunnel_dns.dns", "tunnel_dns.rules",
     ]
@@ -174,7 +174,7 @@ extension ActionDispatcher {
         case "local.proxy_routes" where source == .ui:
             guard let routes = decode([ProxyRoute].self, value) else { finish(invalid); return }
             settings.proxyRoutes = routes
-        case "proxy.rules", "proxy.exceptions", "proxy.dns", "local.proxy_enabled", "local.proxy_order":
+        case "proxy.cisco", "proxy.rules", "proxy.exceptions", "proxy.fallback", "proxy.dns", "local.proxy_enabled", "local.proxy_order":
             guard editProxies(key, value: value, settings: &settings) else { finish(invalid); return }
         case "tunnel_dns", "tunnel_dns.dns", "tunnel_dns.rules":
             setTunnelDNS(key, value: value, finish: finish)
@@ -281,6 +281,18 @@ extension ActionDispatcher {
             return matches.count == 1 ? matches.first : nil
         }
         switch key {
+        case "proxy.cisco":
+            guard let edit = decode(ProxyEdit<Bool>.self, value), let i = index(edit.name),
+                  !edit.value || routes[i].kind.supportsViaCisco else { return false }
+            routes[i].viaCisco = edit.value ? true : nil
+        case "proxy.fallback":
+            guard let edit = decode(ProxyEdit<String?>.self, value), let i = index(edit.name) else { return false }
+            if let target = edit.value, !target.isEmpty {
+                guard let j = index(target), j != i else { return false }
+                routes[i].fallbackID = routes[j].id
+            } else {
+                routes[i].fallbackID = nil
+            }
         case "proxy.rules", "proxy.exceptions":
             guard let edit = decode(ProxyEdit<[String]>.self, value), let i = index(edit.name),
                   let rules = normalizedRules(edit.value) else { return false }
@@ -461,7 +473,7 @@ extension ActionDispatcher {
     static func importFromUI(_ text: String, choices: ConfigShare.Choices,
                              completion: @escaping (ConfigShare.Outcome) -> Void) {
         // The sheet can receive a proxy password from the user. Keep it in
-        // this process for the existing Keychain write; CLI never supplies links.
+        // this process for the existing Keychain write.
         ConfigShare.importNow(text, choices: choices) { outcome in
             NSLog("AlwaysConnect: action=config.import source=ui result=%@", outcome.undo == nil ? "failed" : "ok")
             notifyPreferencesChanged()
@@ -535,15 +547,28 @@ extension ActionDispatcher {
             finish(.failure("failed", preview.error ?? "读不到有效的分享配置。"))
             return
         }
-        guard !preview.contains_secrets else {
-            finish(.failure("usage", "含完整代理链接的配置请在设置窗口里导入。"))
+        let links = Dictionary(uniqueKeysWithValues: preview.proxies.map { ($0.index, $0.complete ? $0.link : "") })
+        var hasSecretLink = false
+        for rawLink in links.values where !rawLink.isEmpty {
+            guard let parsed = ConfigShare.parseLink(rawLink) else { continue }
+            if let problem = parsed.problem {
+                finish(.failure("usage", problem))
+                return
+            }
+            if let l = parsed.link,
+               l.password != nil || l.obfsPassword != nil || l.uuid != nil || (l.wsPath?.contains("?") == true) {
+                hasSecretLink = true
+            }
+        }
+        if preview.contains_secrets || hasSecretLink, ActionConfigFile.read(path, privateOnly: true) == nil {
+            finish(.failure("failed", "含完整代理链接的配置文件必须是本人私有权限（chmod 600）。"))
             return
         }
         let tunnel = preview.tunnel_dns
         let importDNS = tunnel?.shouldImport(allowReplacement: replaceDNS) ?? false
         let preserveDNS = tunnel?.replaces == true && !replaceDNS
         let choices = ConfigShare.Choices(direct: true, proxies: true, egress: true, cisco: true,
-                                          general: true, tunnelDNS: importDNS, links: [:])
+                                          general: true, tunnelDNS: importDNS, links: links)
         ConfigShare.importNow(text, choices: choices) { outcome in
             notifyPreferencesChanged()
             if outcome.undo == nil || outcome.partial {

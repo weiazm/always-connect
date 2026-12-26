@@ -6372,6 +6372,33 @@ refs = ["DESIGN §129", "L94"]
 notes = "验证扩展至全部 TCP 托管协议并启用 viaCisco 后，在真实签名来宾中经密钥链凭据、单进程托管引擎与代理虚拟网卡端到端降级接管正常"
 
 [[case]]
+id = "CFG-13"
+feature = "config-share"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "hysteria"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "direct_origin", "tls_cert", "hysteria_vault", "console", "guarded_run"]
+entry = "ruby:cases_proxy_failover:case_cfg_13"
+timeout_sec = 180
+harness = "batch"
+title = "命令行导入 0600 含完整代理链接的分享文件（拒绝 0644）并经 proxy.cisco/fallback/order 配置接管流量"
+actions = ["config.import", "config.get", "config.set", "split.proxy.set"]
+steps = [
+  "启动本地 AnyTLS 测试服务端并生成含完整 anytls:// 链接、cisco = true 与规则的分享文件",
+  "权限设为 0644 时运行 alwaysconnect config import，确认拒绝；改为 0600 后再次导入",
+  "通过 config get/set 核对 proxy.cisco、设置 proxy.fallback 与 local.proxy_order，开启分流代理发起真实 HTTPS 请求",
+]
+expect = [
+  "0644 含凭据文件被拒绝，0600 文件导入成功并原子写入钥匙串，proxy.cisco 为 true",
+  "proxy.fallback 与 local.proxy_order 生效，HTTPS 经命令行导入的 AnyTLS 节点与单进程 alwaysconnect-proxy 成功返回且真实源站 0 直连",
+]
+refs = ["DESIGN §130", "O4"]
+notes = "2026-12-26 维护者决定放开命令行导入含完整代理链接的限制，使 CLI 与设置窗口达到同样效果"
+
+[[case]]
 id = "IMM-09"
 feature = "immediate-routing"
 type = "complex"
