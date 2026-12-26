@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub(crate) mod failover;
+mod first_flight;
 pub(crate) mod link;
 pub mod managed;
 pub(crate) mod owner;
@@ -670,6 +671,10 @@ impl Routing {
 
     pub(crate) fn mark_hop_succeeded(&self, n: usize, road: failover::Road) {
         self.failover.lock().unwrap().mark_succeeded(n, road, Instant::now());
+    }
+
+    pub(crate) fn note_hop_zero_reply(&self, n: usize, road: failover::Road) -> bool {
+        self.failover.lock().unwrap().note_zero_reply(n, road, Instant::now())
     }
 
     pub(crate) fn claim_reprobe(&self, n: usize, road: failover::Road) -> bool {

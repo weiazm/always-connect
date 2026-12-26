@@ -151,9 +151,13 @@ fn open(server: &Server, site: Option<(&str, Target)>) -> Probe {
 /// first byte of a TLS handshake or alert. `early` is data read with the
 /// proxy's reply, before the hello reached the site.
 fn site_answers(stream: &mut TcpStream, early: &[u8], site: &str) -> Result<(), String> {
+    site_answers_within(stream, early, site, SITE_ANSWER)
+}
+
+pub(crate) fn site_answers_within(stream: &mut TcpStream, early: &[u8], site: &str, timeout: Duration) -> Result<(), String> {
     if !early.is_empty() { return Err("收到非预期的网站回应".into()); }
-    let _ = stream.set_write_timeout(Some(SITE_ANSWER));
-    let _ = stream.set_read_timeout(Some(SITE_ANSWER));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
     stream.write_all(&client_hello(site)).map_err(|e| format!("网站没有回应（{e}）"))?;
     let mut first = [0u8; 1];
     match stream.read(&mut first) {

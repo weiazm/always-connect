@@ -29,14 +29,19 @@ pub fn probe_saved(key: &str, site: Option<&str>, dns: Option<&DnsConfig>) -> Pr
             let mut result = probe_through_entrance(primary, site, dns);
             if result.level == Level::Ok && prefer_tunnel && tunnel.is_some() {
                 result.text = format!("直连不通，正经 Cisco 连接（{}）", result.text);
-            } else if result.level != Level::Ok {
-                if let Some(alt) = tunnel.as_ref().filter(|_| !prefer_tunnel) {
-                    if is_transport_failure(&result.text) {
+            } else if result.level != Level::Ok && should_try_alternate_road(&result.text) {
+                if !prefer_tunnel {
+                    if let Some(alt) = tunnel.as_ref() {
                         let mut retry = probe_through_entrance(alt, site, dns);
                         if retry.level == Level::Ok {
                             retry.text = format!("直连不通，正经 Cisco 连接（{}）", retry.text);
                             result = retry;
                         }
+                    }
+                } else if tunnel.is_some() {
+                    let retry = probe_through_entrance(&local, site, dns);
+                    if retry.level == Level::Ok {
+                        result = retry;
                     }
                 }
             }
@@ -172,7 +177,7 @@ pub fn probe_spec(
                                 t_res.text, hint
                             );
                         }
-                    } else if is_transport_failure(&result.text) {
+                    } else if should_try_alternate_road(&result.text) {
                         let mut t_res = probe_through_entrance(t_srv, Some(site), dns);
                         if t_res.level == Level::Ok {
                             t_res.text = format!("直连不通，已确认经 Cisco 隧道可用（{}）", t_res.text);
@@ -230,6 +235,26 @@ fn probe_through_entrance(server: &Server, site: Option<&str>, dns: Option<&DnsC
     result
 }
 
-fn is_transport_failure(text: &str) -> bool {
-    text.contains("连不上服务器") || text.contains("TLS 握手中断")
+/// True when a probe failure on one road may be caused by network blocking,
+/// RST, or post-connect packet drop on 0-RTT protocols (e.g. Shadowsocks 2022)
+/// and should be retried via the alternate road (DESIGN §131).
+pub(crate) fn should_try_alternate_road(text: &str) -> bool {
+    if text.contains("证书对不上")
+        || text.contains("认证失败")
+        || text.contains("自定义 DNS 设置无效")
+        || text.contains("网站名无效")
+        || text.contains("域名不存在")
+        || text.contains("代理拒绝")
+    {
+        return false;
+    }
+    text.contains("连不上服务器")
+        || text.contains("TLS 握手中断")
+        || text.contains("代理报告连接失败")
+        || text.contains("DNS 没有回应")
+        || text.contains("DNS 查询失败")
+        || text.contains("DNS 没有给出可用的地址")
+        || text.contains("网站没有回应")
+        || text.contains("收到非预期的网站回应")
+        || text.contains("服务器没认这个密码或凭据")
 }
