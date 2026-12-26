@@ -483,7 +483,7 @@ steps = [
   "断开后重新连接，这次网关直接应答，期间一直看屏幕",
 ]
 expect = [
-  "网关收到密码后 12 秒内 status 为 awaiting_approval、waiting 为 phone，屏幕出现「请在手机上批准」；这时 wait 到时返回 needs_human，不是普通的超时",
+  "网关收到密码后 12 秒内 status 为 awaiting_approval、waiting 为 phone，屏幕出现「在手机上点确认」；这时 wait 到时返回 needs_human，不是普通的超时",
   "放行后连上且只登录一次，气泡消失；不用手机的那次全程不出现 awaiting_approval，也不弹气泡",
 ]
 refs = ["DESIGN §29.1", "DESIGN §30.9", "DESIGN §120", "I16", "I48"]
@@ -589,7 +589,7 @@ steps = [
 ]
 expect = [
   "status 的 waiting 为 code，从不报成 awaiting_approval；wait 到时返回 needs_human；气泡和面板写着网关原话，提示里 -> 后面的字也在",
-  "输错后 20 秒内停下，面板写「二次验证没有通过」，8 秒内网关没有收到新的登录；输对后连上，那次只登录一次，气泡和面板上的输入框消失",
+  "输错后 20 秒内停下，面板写「验证码没通过」，8 秒内网关没有收到新的登录；输对后连上，那次只登录一次，气泡和面板上的输入框消失",
   "后台服务、转接和 App 日志以及诊断包里没有验证码，也没有网关原话",
 ]
 refs = ["DESIGN §126", "I52"]
@@ -617,10 +617,62 @@ steps = [
 ]
 expect = [
   "每一步都换成新的一问，输入框是空的，三次都连上且各登录一次",
-  "填 1 之后气泡写「已提交，等网关确认」和「手机有请求就批准」，status 仍是连接中，不报成等手机批准，也不再等用户输入",
+  "填 1 之后气泡写「已提交，等网关确认」和「手机有请求就点确认」，status 仍是连接中，不报成等手机批准，也不再等用户输入",
   "日志和诊断包里没有验证码，也没有网关原话",
 ]
 refs = ["DESIGN §126", "I52"]
+
+[[case]]
+id = "OWN-TUN-22"
+feature = "phone-approval"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_22"
+timeout_sec = 420
+harness = "batch"
+title = "等手机确认时面板开着：关掉面板后小弹窗补弹，点图标能关上面板"
+actions = ["connect"]
+steps = [
+  "断线保护开着，打开面板后发起连接，模拟网关收到密码后扣住应答",
+  "看过面板再点菜单栏图标关掉它，看小弹窗；点 × 关掉小弹窗，再开、再关一次面板",
+]
+expect = [
+  "面板写「在手机上点确认」和「登录期间暂停上网」，没有 awaiting approval，没有「断开 Cisco，恢复直连网络」大按钮，小弹窗不盖在面板上",
+  "点图标后面板关上，1.5 秒内不再自己打开；小弹窗随即出现",
+  "点 × 之后，同一次等待里再关面板也不补弹；放行后连上，只登录一次",
+]
+refs = ["DESIGN §131", "I54"]
+notes = "2026-12-26 真机 0.7.30：点「连接」后面板开着时进入等手机确认，之后关掉面板，小弹窗和通知都没有，约 20 秒没有任何提醒（0.7.22 引入）；同一段系统日志里，点图标关面板后 25 到 118 毫秒面板又打开了两次"
+
+[[case]]
+id = "OWN-TUN-23"
+feature = "own-connection"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_23"
+timeout_sec = 420
+harness = "batch"
+title = "第一次登录就输错验证码：小弹窗留在原处，点「重新登录」不放开网络就能再来"
+actions = ["connect"]
+steps = [
+  "断线保护开着、从没连上过这个网关，在小弹窗里输错的验证码",
+  "点小弹窗里的「重新登录」，打开面板输对的码",
+]
+expect = [
+  "小弹窗变成「验证码没通过 / 已停止登录，网络仍暂停」，有「重新登录」和「恢复直连」",
+  "点「重新登录」后网关再次来要验证码，全程断线保护都在拦截；输对后连上",
+]
+refs = ["DESIGN §131", "I54"]
 
 [[case]]
 id = "OWN-TUN-03"

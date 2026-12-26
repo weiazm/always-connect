@@ -1,16 +1,17 @@
 """Host side of the cases where the VPN is already up when something goes wrong."""
 
+from contextlib import contextmanager
 import time
 
 import service_cases
-from console import Console
+from console import Console, menu_button
 from lifecycle_cases import HELPER, _file_absent, _guest_result, _host, _job_pid, _launch, _open_panel, _require
 from protection_cases import root_observer
 from quality_ui_cases import _normalize
 from ui_flow_cases import FlowUI
 
 
-CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 22)) | {"DNS-07", "DNS-08", "DNS-09"}
+CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 24)) | {"DNS-07", "DNS-08", "DNS-09"}
 FAULT_WORKER = "/private/var/root/alwaysconnect-vm-tests/faults.rb"
 
 
@@ -128,7 +129,7 @@ def case_own_tun_16(guest, output):
         connection, secret = guest.console()
         with connection:
             rows = Console(connection, secret).text(str(host.OCR))
-        return "手机上批准" in "".join("".join(row["text"].split()) for row in rows)
+        return "手机上点确认" in "".join("".join(row["text"].split()) for row in rows)
 
     def reached(name, timeout):
         marker = output / name
@@ -190,6 +191,15 @@ class Questions:
         self.ui = FlowUI(guest, output)
         self.guest, self.output, self.case_id = guest, output, case_id
 
+    @contextmanager
+    def evidence(self):
+        """What was on the screen when a step failed."""
+        try:
+            yield
+        except Exception:
+            self.ui.shot("failed")
+            raise
+
     def reached(self, name, timeout=140):
         marker = self.output / name
         _host().wait_for_guest_case(self.guest, self.case_id, self.output / "exit-code", ready=marker, timeout=timeout)
@@ -201,13 +211,13 @@ class Questions:
 
     def bubble_gone(self):
         self.ui.expect("The question stayed on the screen", lambda rows: not any(
-            "需要输入验证码" in _normalize(row["text"]) for row in rows), seconds=20)
+            "输入验证码" in _normalize(row["text"]) for row in rows), seconds=20)
 
     def answer(self, number, words, text, *, panel=False, button=False):
         self.reached(f"question-{number}")
         if panel:
             self.ui.panel()
-        self.says("需要输入验证码", *words)
+        self.says("输入验证码", *words)
         self.ui.shot(f"question-{number}")
         field = self.ui.expect("The field for the code was not visible", lambda rows: next(
             (row for row in rows if "验证码或选项" in _normalize(row["text"])), None))
@@ -221,8 +231,8 @@ class Questions:
             time.sleep(0.5)
             self.ui.shot(f"typed-{number}")
             # Vision misses the white label on the button. It ends the field's
-            # row: 218 points right of the placeholder's middle, on a 2x screen.
-            self.ui.point(field["x"] + 436 / 2048, field["y"])
+            # row: 224 points right of the placeholder's middle, on a 2x screen.
+            self.ui.point(field["x"] + 448 / 2048, field["y"])
         (self.output / f"answered-{number}").touch()
 
 
@@ -234,7 +244,7 @@ def case_own_tun_20(guest, output):
         screen.reached("refused", 60)
         screen.bubble_gone()
         screen.ui.panel()
-        screen.says("二次验证没有通过")
+        screen.says("验证码没通过")
         screen.ui.shot("refused")
         (output / "refusal-seen").touch()
         screen.answer(2, ("动态口令", "六位验证码"), "246810", panel=True)
@@ -254,9 +264,77 @@ def case_own_tun_21(guest, output):
         screen.answer(2, ("code from the text message",), "246810")
         screen.answer(3, ("Push to phone", "Text message"), "1")
         screen.reached("phone-chosen", 60)
-        screen.says("已提交，等网关确认", "手机有请求就批准")
+        screen.says("已提交，等网关确认", "手机有请求就点确认")
         screen.ui.shot("phone-chosen")
         (output / "phone-bubble").touch()
         screen.answer(4, ("Second Password",), "246810")
 
     return _run(guest, output, "OWN-TUN-21", during=watch)
+
+
+def case_own_tun_22(guest, output):
+    host = _host()
+    screen = Questions(guest, output, "OWN-TUN-22")
+    ui = screen.ui
+    asked = "登录请求已发到手机"
+
+    def words(rows):
+        return "".join(_normalize(row["text"]) for row in rows)
+
+    def close_by_icon():
+        """As a user does: the same icon that opened the panel."""
+        ui.point(*menu_button(guest))
+        host.await_condition(6, "A click on the icon did not close the panel", lambda: ui.window("menu-panel") is None)
+        time.sleep(1.5)
+        _require(ui.window("menu-panel") is None, "The panel opened again after the icon had closed it")
+
+    def watch(guest, output):
+        screen.reached("ready-to-connect")
+        ui.panel()
+        (output / "panel-open").touch()
+        screen.reached("waiting-for-phone")
+        rows = ui.expect("The panel did not say what to do on the phone", lambda rows: rows if all(
+            word in words(rows) for word in ("在手机上点确认", "登录期间暂停上网", "取消并恢复直连")) else None,
+            read=ui.panel_rows)
+        ui.shot("panel-waiting")
+        _require("awaiting" not in words(rows).casefold(), "The panel showed the engine's own words")
+        _require("恢复直连网络" not in words(rows), "The panel showed the red way out for a login that goes well")
+        _require(asked not in words(ui.rows()), "The bubble covered the open panel")
+
+        close_by_icon()
+        bubble = ui.expect("The bubble did not come back when the panel closed", lambda rows: next(
+            (row for row in rows if asked in _normalize(row["text"])), None))
+        ui.shot("bubble-back")
+
+        # Closed with its own ×, it stays away for this wait. The bubble hangs
+        # centred under the icon; × is 139 points right of the middle.
+        ui.point(menu_button(guest)[0] + 278 / 2048, bubble["y"] - 0.008)
+        ui.expect("× did not close the bubble", lambda rows: asked not in words(rows))
+        ui.panel()
+        close_by_icon()
+        _require(asked not in words(ui.rows()), "A bubble closed with × came back")
+        (output / "card-checked").touch()
+
+    return _run(guest, output, "OWN-TUN-22", during=screen.evidence()(watch))
+
+
+def case_own_tun_23(guest, output):
+    screen = Questions(guest, output, "OWN-TUN-23")
+
+    def watch(guest, output):
+        screen.answer(1, ("动态口令", "六位验证码", "登录期间电脑暂停上网"), "135790")
+        screen.reached("refused", 60)
+        screen.says("验证码没通过", "已停止登录，网络仍暂停")
+        screen.ui.shot("refused")
+        restore = screen.ui.expect("The card did not offer the direct network", lambda rows: next(
+            (row for row in rows if _normalize(row["text"]).endswith("恢复直连")), None))
+        # Vision misses white on blue: 「重新登录」 is the button to the left.
+        screen.ui.point(restore["x"] - 156 / 2048, restore["y"])
+        (output / "login-again").touch()
+        screen.answer(2, ("动态口令", "六位验证码"), "246810", panel=True)
+        screen.reached("connected", 60)
+        screen.bubble_gone()
+        screen.ui.shot("connected")
+        (output / "question-gone").touch()
+
+    return _run(guest, output, "OWN-TUN-23", during=screen.evidence()(watch))
