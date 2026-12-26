@@ -252,6 +252,25 @@ struct ConnectionsUITest {
         let progressing = PanelStatusHeader(client: manager, subtitle: "重试")
         check(progressing.look.headline == "正在连接…" && progressing.subtitle.contains("隧道协商完成"),
               "negotiated reconnect shows setup progress before confirmed connection")
+        // §132: a pause for the login is not an alarm; a stopped second step
+        // offers the next login until something newer happens.
+        manager.applyRemoteSnapshot(#"{"state":3,"detail":"awaiting approval","networkHeld":true}"#)
+        check(manager.loginPausesNetwork && manager.yourTurn == .phone && manager.stoppedLogin == nil, "waiting for the phone pauses the network quietly")
+        manager.applyRemoteSnapshot(#"{"state":5,"detail":"awaiting approval","networkHeld":true}"#)
+        check(!manager.loginPausesNetwork, "a dropped connection keeps the red way out")
+        let refused = "二次验证没有通过，已停止登录。请重新连接再验证一次"
+        for (notice, stopped) in [("网络已拦截，正在连接 Cisco", true), ("网络已拦截。暂无可信网关地址，请恢复直连后准备网关地址", false)] {
+            manager.applyRemoteSnapshot(#"{"state":0,"detail":"\#(refused)","networkHeld":true,"loginProtectionNotice":"\#(notice)"}"#)
+            check((manager.stoppedLogin == "验证码没通过") == stopped && !manager.loginPausesNetwork, "refused code next to: \(notice)")
+        }
+        var reached = ReachedGateway()
+        let asked = Date()
+        reached.offer("192.0.2.10", server: "vpn-a.example.com", landing: nil)
+        check(reached.recent(for: "vpn-a.example.com", now: asked) == nil, "an address alone proves nothing")
+        reached.confirm(now: asked)
+        check(reached.recent(for: "vpn-a.example.com", now: asked + 599)?.address == "192.0.2.10"
+              && reached.recent(for: "vpn-a.example.com", now: asked + 600) == nil
+              && reached.recent(for: "vpn-b.example.com", now: asked) == nil, "the gateway that asked is remembered for ten minutes")
         manager.applyRemoteSnapshot(#"{"state":4,"gatewayTrustFailed":true,"rejectedLoginHeld":true}"#)
         let failed = PanelStatusHeader(client: manager, subtitle: "已连接")
         let menu = NSButton()

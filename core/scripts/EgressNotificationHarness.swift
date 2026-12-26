@@ -83,6 +83,7 @@ enum ProfileStore {
 final class ApprovalPrompt {
     static let shared = ApprovalPrompt()
     let takesOverApprovalNotice = false
+    let showsFailure = false
 }
 
 final class HelperClient {

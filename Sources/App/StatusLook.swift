@@ -26,7 +26,7 @@ struct StatusLook {
             return StatusLook(symbol: "shield.lefthalf.fill", color: .systemYellow, headline: "正在连接…")
         case .awaitingApproval:
             return StatusLook(symbol: "iphone.radiowaves.left.and.right", color: .systemYellow,
-                              headline: "请在手机上确认登录")
+                              headline: "在手机上点确认")
         case .reconnecting:
             return StatusLook(symbol: "exclamationmark.shield.fill", color: .systemRed,
                               headline: "Cisco 断了，正在重连")
@@ -48,7 +48,7 @@ struct StatusLook {
     }
 
     static func updateMenuButton(_ button: NSButton, client: HelperClient) {
-        var badge = GlobeIcon.badge(for: client.panelConnectionState, held: client.networkHeld, certificateRejected: client.gatewayTrustFailed)
+        var badge = client.statusBadge
         if badge == .none, client.proxyOnlyRunning { badge = .proxy }
         button.image = GlobeIcon.image(badge)
         button.contentTintColor = nil
@@ -63,6 +63,26 @@ struct StatusLook {
 }
 
 
+/// What the login waits for the user to do. Everything else on the way to a
+/// connection is the machine's turn (§132).
+enum YourTurn { case phone, code }
+
+extension HelperClient {
+    var yourTurn: YourTurn? {
+        guard !gatewayTrustFailed, state != .connected, state != .disconnected else { return nil }
+        if awaitsCode { return .code }
+        return state == .awaitingApproval && ownLoginProgressText == nil ? .phone : nil
+    }
+
+    var statusBadge: GlobeIcon.Badge {
+        switch yourTurn {
+        case .phone: return .phone
+        case .code: return .code
+        case nil: return GlobeIcon.badge(for: panelConnectionState, held: networkHeld, certificateRejected: gatewayTrustFailed)
+        }
+    }
+}
+
 /// Shared by the real menu panel and the offscreen status regression.
 struct PanelStatusHeader: View {
     let look: StatusLook
@@ -74,11 +94,13 @@ struct PanelStatusHeader: View {
         certificateRejected = client.gatewayTrustFailed
         let progress = client.ownLoginProgressText
         let displayState = client.panelConnectionState
-        look = StatusLook.of(displayState, held: client.networkHeld, hasCredentials: displayState != .disconnected || client.hasCredentials,
+        let turn = client.yourTurn
+        look = turn == .code ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "输入验证码")
+            : StatusLook.of(displayState, held: client.networkHeld, hasCredentials: displayState != .disconnected || client.hasCredentials,
                              onDemand: client.onDemandPaused, certificateRejected: certificateRejected,
                              pendingLogin: client.loginProtectionNotice != nil)
-        badge = GlobeIcon.badge(for: displayState, held: client.networkHeld, certificateRejected: certificateRejected)
-        self.subtitle = certificateRejected ? client.certificateProtectionText : (progress ??
+        badge = client.statusBadge
+        self.subtitle = certificateRejected ? client.certificateProtectionText : turn != nil ? "" : (progress ??
             (client.state == .disconnected && displayState == .connecting ? client.stateLine : subtitle()))
     }
 

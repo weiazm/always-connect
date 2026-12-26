@@ -98,6 +98,29 @@ struct GatewayStatusHarness {
             check(header.subtitle == expected && header.look.headline == "正在连接…", "panel shows the real login phase")
             check(login.stateLine == expected && !login.showsConnected, "progress does not announce a live VPN")
         }
+        // §132: the icon says whose turn it is, and the panel never shows the
+        // engine's English.
+        for (state, detail, badge, headline) in [(HelperClient.State.awaitingApproval, "awaiting approval", GlobeIcon.Badge.phone, "在手机上点确认"),
+                                                 (.authenticating, "网关要求输入验证码", .code, "输入验证码"),
+                                                 (.authenticating, "spawning openconnect (attempt 1, credential password)", .busy, "正在连接…"),
+                                                 (.awaitingApproval, "tunnel negotiation accepted", .busy, "正在连接…")] {
+            login.state = state
+            login.detail = detail
+            let header = PanelStatusHeader(client: login, subtitle: "")
+            let button = NSButton()
+            StatusLook.updateMenuButton(button, client: login)
+            check(header.badge == badge && header.look.headline == headline, "\(detail): \(header.badge) \(header.look.headline)")
+            check(button.image?.tiffRepresentation == GlobeIcon.image(badge).tiffRepresentation, "\(detail): menu image")
+        }
+        login.state = .authenticating
+        login.detail = "网络已更新，等待确认 VPN 接口；断线保护保持"
+        login.loginChallengePending = true
+        let still = PanelStatusHeader(client: login, subtitle: login.detail)
+        check(still.badge == .code && still.look.headline == "输入验证码" && still.subtitle.isEmpty,
+              "a word from the service does not take the question away")
+        login.loginChallengePending = false
+        check(GlobeIcon.image(.phone).tiffRepresentation != GlobeIcon.image(.busy).tiffRepresentation, "the user's turn looks different")
+        login.state = .awaitingApproval
         login.gatewayTrustFailed = true
         let rejected = PanelStatusHeader(client: login, subtitle: login.detail)
         check(rejected.look.headline == StatusLook.certificateHeadline && rejected.subtitle == login.certificateProtectionText,

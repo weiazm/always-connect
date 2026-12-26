@@ -25,12 +25,12 @@ struct ApprovalPromptTest {
         }
         check(c1.kind == .approval && c1.request == 1 && c1.stage == .waiting, "first request, waiting")
         check(t.handle(.approval, now: at(2)) == .none, "the same state pushed again changes nothing")
-        check(c1.title == "请在手机上批准 Cisco 登录", "title: \(c1.title)")
-        check(c1.subtitle(now: at(24)) == "登录请求已发到手机 · 已等 0:23", "subtitle: \(c1.subtitle(now: at(24)))")
+        check(c1.title == "在手机上点确认", "title: \(c1.title)")
+        check(c1.subtitle(now: at(24)) == "登录请求已发到手机 · 0:23", "subtitle: \(c1.subtitle(now: at(24)))")
         guard case .update(let c2) = t.handle(.establishing, now: at(30)) else {
             check(false, "approved -> establishing updates"); exit(1)
         }
-        check(c2.stage == .establishing && c2.title == "已批准，正在连接…", "establishing: \(c2.title)")
+        check(c2.stage == .establishing && c2.title == "已确认，正在连接…", "establishing: \(c2.title)")
         guard case .finish(let c3) = t.handle(.connected, now: at(33)) else {
             check(false, "connected finishes"); exit(1)
         }
@@ -43,7 +43,7 @@ struct ApprovalPromptTest {
         guard case .show(let c4) = t.handle(.approval, now: at(280)) else {
             check(false, "new push shows again"); exit(1)
         }
-        check(c4.request == 2 && c4.subtitle(now: at(345)) == "第 2 次请求 · 已等 1:05",
+        check(c4.request == 2 && c4.subtitle(now: at(345)) == "第 2 次请求 · 1:05",
               "second request: \(c4.subtitle(now: at(345)))")
         _ = t.handle(.connected, now: at(300))
         guard case .show(let c5) = t.handle(.approval, now: at(900)) else {
@@ -167,7 +167,7 @@ struct ApprovalPromptTest {
         _ = expiry.handle(.approval, now: at(0))
         _ = expiry.handle(.gatewayReply, now: at(100))
         if case .update(let late) = expiry.handle(.expired(120), now: at(101)) {
-            check(late.title == "手机批准已超时" && late.subtitle(now: at(101)) == "2:00 后自动重发"
+            check(late.title == "手机确认已超时" && late.subtitle(now: at(101)) == "2:00 后自动重发"
                   && late.subtitle(now: at(220)) == "0:01 后自动重发"
                   && late.subtitle(now: at(222)) == "正在重新发起…", "expiry replaces the gateway reply and counts down")
         } else { check(false, "expiry updates the card") }
@@ -187,28 +187,61 @@ struct ApprovalPromptTest {
         // 7 gateway extra challenge after password (§126): shown strictly on demand
         check(T.ownLoginSignal("网关要求输入验证码") == .challenge, "challenge detail maps to .challenge")
         check(T.ownLoginSignal("challenge answered") == .gatewayReply, "challenge answered maps to .gatewayReply")
-        check(T.ownLoginSignal("二次验证没有通过，已停止登录。请重新连接再验证一次") == .other, "rejected code closes wait")
-        check(T.ownLoginSignal("密码或验证码没有通过，已停止登录。请核对密码后重新连接") == .other, "refused password or code closes wait")
-        check(T.ownLoginSignal("没有及时输入验证码，已停止登录。请重新连接") == .other, "timed-out code closes wait")
+        // 8 a second step that failed stays on the card (§132)
+        for (detail, title) in [
+            ("二次验证没有通过，已停止登录。请重新连接再验证一次", "验证码没通过"),
+            ("密码或验证码没有通过，已停止登录。请核对密码后重新连接", "密码或验证码没通过"),
+            ("没有及时输入验证码，已停止登录。请重新连接", "没有及时输入验证码"),
+            ("手机上的登录确认没有通过，已停止重连。确认手机能上网后点「重新连接」", "手机确认没通过"),
+        ] {
+            check(T.ownLoginSignal(detail) == .failed(title), "stopped at the second step: \(title)")
+        }
+        check(T.stoppedLogin("手机上的登录确认没有通过，30 秒后重新发起") == nil, "a login that goes on by itself has not stopped")
+        check(T.stoppedLogin("账号或密码被拒绝，请检查凭据") == nil, "a refused password offers no quick retry")
+        var silent = T()
+        check(silent.handle(.failed("验证码没通过"), now: at(0)) == .none && !silent.isVisible, "a failure alone opens no card")
+        // Clicking 连接 leaves the panel open while the phone is asked: the
+        // card steps aside and comes back when the panel closes (0.7.22 lost it).
+        var aside = T()
+        guard case .show(let asked) = aside.handle(.approval, now: at(0)) else { check(false, "phone wait"); exit(1) }
+        aside.stepAside()
+        check(!aside.isVisible && aside.handle(.approval, now: at(2)) == .none, "the open panel keeps the phone card away")
+        check(aside.reopen() == asked && aside.isVisible, "the phone card is back when the panel closes, same clock")
+        check(aside.reopen() == nil, "a card on screen is not opened twice")
+        aside.hide()
+        aside.stepAside()
+        check(aside.reopen() == nil && !aside.isVisible, "closed with ×, it stays away for this wait")
+        guard case .show = aside.handle(.expired(30), now: at(100)) else { check(false, "expiry shows again"); exit(1) }
+        aside.stepAside()
+        check(aside.reopen()?.stage == .expired, "an expired request comes back too")
+        _ = aside.handle(.newAttempt, now: at(130))
+        _ = aside.handle(.approval, now: at(131))
+        aside.stepAside()
+        _ = aside.handle(.gatewayReply, now: at(140))
+        check(aside.reopen() == nil, "nothing to do any more: the card does not come back")
+        check(aside.handle(.failed("手机确认没通过"), now: at(141)) == .show(aside.card!), "a failure shows even after stepping aside")
         var ch = T()
         check(ch.handle(.ownLogin, now: at(0)) == .none, "normal login before challenge shows nothing")
         guard case .show(let codeCard) = ch.handle(.challenge, now: at(5)) else {
             check(false, "challenge opens the code card"); exit(1)
         }
-        check(codeCard.kind == .challenge && codeCard.stage == .code && codeCard.title == "需要输入验证码",
+        check(codeCard.kind == .challenge && codeCard.stage == .code && codeCard.title == "输入验证码",
               "code card fields: \(codeCard.title)")
-        check(codeCard.subtitle(now: at(17)) == "网关要求二次验证 · 0:12",
-              "code card subtitle: \(codeCard.subtitle(now: at(17)))")
+        check(T.Card.codeSubtitle("短信已发到尾号 00 的手机") == "短信已发到尾号 00 的手机"
+              && T.Card.codeSubtitle("选一种：\n1. 推送\n2. 短信") == nil
+              && T.Card.codeSubtitle(String(repeating: "长", count: 19)) == nil, "only one short line stands under the title")
+        check(T.Card.codeNote(waited: 48, held: true) == "还剩 4:12 · 登录期间电脑暂停上网，请在手机上看"
+              && T.Card.codeNote(waited: 300, held: false).hasPrefix("时间到了"), "the note counts down and says the Mac is offline")
         check(ch.handle(.challenge, now: at(10)) == .none, "duplicate challenge keeps clock")
         check(ch.handle(.ownLogin, now: at(11)) == .none, "unrelated status keeps code card")
-        ch.hide()
+        ch.stepAside()
         check(!ch.isVisible, "code card hidden while menu-bar panel is open")
         if let restored = ch.reopen() {
             check(restored == codeCard && ch.isVisible, "reopen restores the same pending code card")
         } else { check(false, "reopen returns pending code card") }
         if case .update(let sent) = ch.handle(.gatewayReply, now: at(20)) {
             check(sent.kind == .challenge && sent.stage == .gatewayReply && sent.title == "已提交，等网关确认"
-                  && sent.subtitle(now: at(32)) == "手机有请求就批准 · 0:27",
+                  && sent.subtitle(now: at(32)) == "手机有请求就点确认 · 0:27",
                   "submitted code updates title: \(sent.title)")
         } else { check(false, "challenge answered updates code card") }
         if case .update(let conf) = ch.handle(.configuring, now: at(22)) {
@@ -230,8 +263,11 @@ struct ApprovalPromptTest {
         var chFail = T()
         _ = chFail.handle(.challenge, now: at(30))
         _ = chFail.handle(.gatewayReply, now: at(35))
-        check(chFail.handle(T.ownLoginSignal("二次验证没有通过，已停止登录。请重新连接再验证一次"), now: at(37)) == .hide
-              && !chFail.isVisible, "rejected code hides card")
+        check(chFail.handle(T.ownLoginSignal("二次验证没有通过，已停止登录。请重新连接再验证一次"), now: at(37))
+              == .update(chFail.card!) && chFail.card?.stage == .failed && chFail.card?.title == "验证码没通过"
+              && chFail.card?.subtitle(now: at(38)) == "已停止登录", "a rejected code stays on the card and says so")
+        check(chFail.handle(.ownLogin, now: at(38)) == .none && chFail.isVisible, "a status readback keeps the failure")
+        check(chFail.handle(.newAttempt, now: at(39)) == .hide, "the next login takes the failure away")
         _ = chFail.handle(.challenge, now: at(40))
         check(chFail.handle(.ended, now: at(45)) == .hide && !chFail.isVisible, "disconnect hides pending code card")
 

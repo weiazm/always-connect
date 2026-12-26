@@ -182,7 +182,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePanel(_ sender: Any?) {
         guard let button = statusItem?.button else { return }
-        ApprovalPrompt.shared.panelOpened()
         panelController?.toggle(relativeTo: button)
     }
 

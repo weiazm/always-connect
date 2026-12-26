@@ -743,7 +743,7 @@ def connected_login_paused(message)
 end
 
 # The user clicks 连接 in the panel, reads it while the phone is asked and
-# closes it: the bubble has to take over (DESIGN §131). The first login only
+# closes it: the bubble has to take over (DESIGN §132). The first login only
 # gets the system's keychain prompts out of the way: one closes the panel.
 def case_own_tun_22(scratch)
   id = 'OWN-TUN-22'

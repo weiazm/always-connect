@@ -61,6 +61,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// aggregation. Manual stops (1) and ongoing sessions (0) never
     /// notify; an old Helper (timeout) never reaches this method.
     func notifyTerminal(reasonCode: Int, detail: String? = nil) {
+        // The bubble or the open panel says it, with the way on (§132).
+        if ApprovalPrompt.shared.showsFailure { return }
         switch reasonCode {
         case 2:
             if let detail, ApprovalPromptTracker.challengeFailed(detail) {
@@ -138,7 +140,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// The gateway asked for an extra verification code while the screen is
     /// locked (nobody can see the menu-bar bubble or panel there, §126).
     func notifyChallengeRequired() {
-        post(title: "AlwaysConnect：需要输入验证码",
+        post(title: "AlwaysConnect：输入验证码",
              body: "请解锁后在菜单栏输入网关要求的验证码。")
     }
 

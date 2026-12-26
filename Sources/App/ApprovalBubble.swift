@@ -8,10 +8,19 @@ import SwiftUI
 enum ApprovalBubbleMetrics {
     static let width: CGFloat = 320
     static let bodyHeight: CGFloat = 50
-    /// The card that asks for the gateway's extra answer (§126), around the
-    /// question: header, field, note and the space between them.
+    /// The card that asks for the gateway's extra answer (§126): header,
+    /// question, field, note and the space between them.
     static func codeBodyHeight(_ question: String?) -> CGFloat {
-        118 + ChallengeForm.questionHeight(question, width: width - 22)
+        120 + ChallengeForm.questionHeight(question, width: width - 22)
+    }
+    /// Header and the two buttons of a login that stopped (§132).
+    static let failedBodyHeight: CGFloat = 86
+    static func bodyHeight(for stage: ApprovalPromptTracker.Stage?, question: String?) -> CGFloat {
+        switch stage {
+        case .code: return codeBodyHeight(question)
+        case .failed: return failedBodyHeight
+        default: return bodyHeight
+        }
     }
     static let arrowHeight: CGFloat = 7
     /// Room for the shadow inside the borderless window.
@@ -23,7 +32,7 @@ enum ApprovalBubbleMetrics {
     static var windowWidth: CGFloat { width + sidePad * 2 }
     static var windowHeight: CGFloat { windowHeight(for: nil, question: nil) }
     static func windowHeight(for stage: ApprovalPromptTracker.Stage?, question: String?) -> CGFloat {
-        topPad + arrowHeight + (stage == .code ? codeBodyHeight(question) : bodyHeight) + bottomPad
+        topPad + arrowHeight + bodyHeight(for: stage, question: question) + bottomPad
     }
 }
 
@@ -69,6 +78,8 @@ final class ApprovalCardModel: ObservableObject {
     @Published var question: String?
     @Published var submitting = false
     @Published var codeError: String?
+    /// The network is paused for this login.
+    @Published var held = false
 }
 
 struct ApprovalCardView: View {
@@ -76,12 +87,15 @@ struct ApprovalCardView: View {
     var onHide: () -> Void
     var onOpen: () -> Void
     var onRetry: () -> Void = {}
+    var onLogin: () -> Void = {}
+    var onRestore: () -> Void = {}
     var onSubmit: (String) -> Void = { _ in }
 
     var body: some View {
         Group {
             if let card = model.card {
                 ApprovalBubble(card: card, arrowX: model.arrowX, onHide: onHide, onOpen: onOpen, onRetry: onRetry,
+                               onLogin: onLogin, onRestore: onRestore, held: model.held,
                                question: model.question, submitting: model.submitting, codeError: model.codeError,
                                onSubmit: onSubmit)
             } else {
@@ -107,6 +121,10 @@ struct ApprovalBubble: View {
     var onOpen: () -> Void = {}
     /// 「现在重发」 on an expired request (2026-11-24).
     var onRetry: () -> Void = {}
+    /// 「重新登录」 and 「恢复直连」 on a login that stopped (§132).
+    var onLogin: () -> Void = {}
+    var onRestore: () -> Void = {}
+    var held = false
     /// The code card (§126): the gateway's question, sending state, error.
     var question: String? = nil
     var submitting = false
@@ -123,6 +141,7 @@ struct ApprovalBubble: View {
     static func iconColor(_ stage: ApprovalPromptTracker.Stage) -> Color {
         switch stage {
         case .waiting, .expired, .code: return .orange
+        case .failed: return .red
         case .gatewayReply, .configuring, .establishing: return .blue
         case .connected: return .green
         }
@@ -131,34 +150,36 @@ struct ApprovalBubble: View {
     var body: some View {
         let shape = CalloutShape(arrowX: arrowX, arrowHeight: ApprovalBubbleMetrics.arrowHeight)
         let ink: Color = scheme == .dark ? .white : .black
-        if card.stage == .code {
-            // No tap-to-open here: clicks belong to the field and the button.
-            VStack(alignment: .leading, spacing: 8) {
-                header(ink: ink)
-                ChallengeForm(question: question, submitting: submitting, error: codeError, ink: ink,
-                              width: ApprovalBubbleMetrics.width - 22, onSubmit: onSubmit)
-                    .id(card.since)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .frame(width: ApprovalBubbleMetrics.width, height: ApprovalBubbleMetrics.codeBodyHeight(question), alignment: .top)
-            .padding(.top, ApprovalBubbleMetrics.arrowHeight)
-            .background(shape.fill(.regularMaterial))
-            .background(ApprovalBubbleEdge(shape: shape, ink: ink, strength: scheme == .dark ? 1 : 0.55,
-                                           breathing: true, frozen: glowFrozen))
-            .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
-        } else {
+        let opensPanel = card.stage != .code && card.stage != .failed
+        VStack(alignment: .leading, spacing: 8) {
             header(ink: ink)
-                .padding(.horizontal, 11)
-                .frame(width: ApprovalBubbleMetrics.width, height: ApprovalBubbleMetrics.bodyHeight)
-                .padding(.top, ApprovalBubbleMetrics.arrowHeight)
-                .background(shape.fill(.regularMaterial))
-                .background(ApprovalBubbleEdge(shape: shape, ink: ink, strength: scheme == .dark ? 1 : 0.55,
-                                               breathing: card.stage == .waiting, frozen: glowFrozen))
-                .contentShape(shape)
-                .onTapGesture(perform: onOpen)
-                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+            if card.stage == .code {
+                ChallengeForm(question: question, since: card.since, submitting: submitting, error: codeError,
+                              held: held, ink: ink, width: ApprovalBubbleMetrics.width - 22, now: now, onSubmit: onSubmit)
+                    .id(card.since)
+            } else if card.stage == .failed {
+                StoppedLoginButtons(held: held, onLogin: onLogin, onRestore: onRestore)
+            }
         }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(width: ApprovalBubbleMetrics.width,
+               height: ApprovalBubbleMetrics.bodyHeight(for: card.stage, question: question), alignment: .top)
+        .padding(.top, ApprovalBubbleMetrics.arrowHeight)
+        .background(shape.fill(.regularMaterial))
+        .background(ApprovalBubbleEdge(shape: shape, ink: ink, strength: scheme == .dark ? 1 : 0.55,
+                                       breathing: card.stage == .waiting || card.stage == .code, frozen: glowFrozen))
+        .contentShape(shape)
+        // Clicks on a card with a field or buttons belong to those.
+        .gesture(TapGesture().onEnded(onOpen), including: opensPanel ? .all : .subviews)
+        .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+    }
+
+    /// The gateway's own words take the second line when they fit there, and
+    /// a stopped login says whether the network is still paused.
+    private func subtitle(_ date: Date) -> String {
+        if card.stage == .code, let question = ApprovalPromptTracker.Card.codeSubtitle(question) { return question }
+        return card.subtitle(now: date) + (card.stage == .failed && held ? "，网络仍暂停" : "")
     }
 
     private func header(ink: Color) -> some View {
@@ -171,10 +192,10 @@ struct ApprovalBubble: View {
                     .lineLimit(1)
                 Group {
                     if let now {
-                        Text(card.subtitle(now: now))
+                        Text(subtitle(now))
                     } else {
                         TimelineView(.periodic(from: card.since, by: 1)) { context in
-                            Text(card.subtitle(now: context.date))
+                            Text(subtitle(context.date))
                         }
                     }
                 }
@@ -213,78 +234,169 @@ struct ApprovalBubble: View {
     }
 }
 
-/// The gateway's question, a field for the answer and 「提交」 (§126). The
-/// answer lives only in this view until it is sent; nothing is saved.
-/// Shared by the floating bubble (autoFocus = false, never steals focus from
-/// another app) and the menu-bar panel (autoFocus = true).
+/// What to do about a login that stopped at its second step (§132). Shared
+/// by the bubble and the menu-bar panel.
+struct StoppedLoginButtons: View {
+    var held: Bool
+    var onLogin: () -> Void
+    var onRestore: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            button("重新登录", fill: Color(nsColor: .systemBlue), ink: .white, action: onLogin)
+            if held { button("恢复直连", fill: Color.primary.opacity(0.13), ink: .primary, action: onRestore) }
+        }
+    }
+
+    private func button(_ title: String, fill: Color, ink: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ink)
+                .padding(.horizontal, 11)
+                .frame(height: 26)
+                .background(Capsule().fill(fill))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// The gateway's question, a field for the answer and the time left (§126,
+/// §132). The answer lives only in this view until it is sent; nothing is
+/// saved. Shared by the floating bubble (autoFocus = false, never steals focus
+/// from another app) and the menu-bar panel (autoFocus = true).
 struct ChallengeForm: View {
     var question: String?
+    var since: Date
     var submitting: Bool
     var error: String?
+    /// The network is paused for this login.
+    var held: Bool
     var ink: Color
     /// How wide the question is laid out.
     var width: CGFloat
     var autoFocus = false
+    /// The panel has no second line for a short question: show it here.
+    var alwaysShowsQuestion = false
+    /// Fixed clock for offscreen renders; nil = live.
+    var now: Date?
     var onSubmit: (String) -> Void
     @State private var code = ""
     @FocusState private var fieldFocused: Bool
+    @Environment(\.controlActiveState) private var windowState
 
     private static let fontSize: CGFloat = 11.5
-    private static let loading = "正在读取网关的提示…"
 
-    /// As tall as the text, so that a list of choices is seen whole; past
-    /// seven lines it scrolls.
+    /// As tall as the text and the space under it, so that a list of choices
+    /// is seen whole; past seven lines it scrolls. Nothing for a question
+    /// short enough to stand under the title.
     static func questionHeight(_ question: String?, width: CGFloat) -> CGFloat {
-        let bounds = ((question ?? loading) as NSString).boundingRect(
+        let height = textHeight(question, width: width)
+        return height > 0 ? height + 7 : 0
+    }
+
+    private static func textHeight(_ question: String?, width: CGFloat, always: Bool = false) -> CGFloat {
+        guard let question, always || ApprovalPromptTracker.Card.codeSubtitle(question) == nil else { return 0 }
+        let bounds = (question as NSString).boundingRect(
             with: NSSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
         return min(ceil(bounds.height * 1.08) + 2, 110)  // SwiftUI sets the lines a little wider apart.
     }
 
     private var answer: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var ready: Bool { !submitting && !answer.isEmpty }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ScrollView(.vertical) {
-                Text(question ?? Self.loading)
-                    .font(.system(size: Self.fontSize))
-                    .foregroundStyle(ink.opacity(0.8))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-            .frame(height: Self.questionHeight(question, width: width))
-            HStack(spacing: 6) {
-                TextField("验证码或选项", text: $code)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 13, design: .monospaced))
-                    .focused($fieldFocused)
-                    .disabled(submitting)
-                    .onSubmit(send)
-                    .onChange(of: code) { _, value in
-                        if value.count > 64 { code = String(value.prefix(64)) }
-                    }
-                Button(action: send) {
-                    Text(submitting ? "提交中…" : "提交")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(minWidth: 44)
+        VStack(alignment: .leading, spacing: 7) {
+            let height = Self.textHeight(question, width: width, always: alwaysShowsQuestion)
+            if let question, height > 0 {
+                ScrollView(.vertical) {
+                    Text(question)
+                        .font(.system(size: Self.fontSize))
+                        .foregroundStyle(ink.opacity(0.8))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
-                .disabled(submitting || answer.isEmpty)
-                .keyboardShortcut(.defaultAction)
+                .frame(height: height)
             }
-            Text(error ?? "按网关的提示填，回车提交。只用这一次，不会保存。")
-                .font(.system(size: 10.5))
-                .foregroundStyle(error == nil ? ink.opacity(0.55) : Color.red)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+            field
+            Group {
+                if let error {
+                    Text(error).foregroundStyle(Color.red)
+                } else if let now {
+                    note(now)
+                } else {
+                    TimelineView(.periodic(from: since, by: 1)) { note($0.date) }
+                }
+            }
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.leading, 2)
         }
         .onAppear {
             if autoFocus { fieldFocused = true }
         }
     }
 
+    private func note(_ date: Date) -> some View {
+        Text(ApprovalPromptTracker.Card.codeNote(waited: date.timeIntervalSince(since), held: held))
+            .foregroundStyle(ink.opacity(0.55))
+    }
+
+    private var field: some View {
+        // SwiftUI focuses the bubble's field although its window has not got
+        // the keyboard: only draw it as active when typing goes there.
+        let active = fieldFocused && windowState == .key
+        return HStack(spacing: 6) {
+            // The system draws a prompt in the field's own large type.
+            TextField("", text: $code)
+                .textFieldStyle(.plain)
+                .font(.system(size: 18, weight: .medium, design: .monospaced))
+                .focused($fieldFocused)
+                .disabled(submitting)
+                .onSubmit(send)
+                .onChange(of: code) { _, value in
+                    if value.count > 64 { code = String(value.prefix(64)) }
+                }
+                .accessibilityLabel("验证码或选项")
+                .overlay(alignment: .leading) {
+                    if code.isEmpty {
+                        Text("验证码或选项").font(.system(size: 13)).foregroundStyle(ink.opacity(0.4)).allowsHitTesting(false)
+                    }
+                }
+            Button(action: send) {
+                Group {
+                    if submitting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "return").font(.system(size: 12, weight: .bold))
+                    }
+                }
+                .foregroundStyle(ready ? Color.white : ink.opacity(0.35))
+                .frame(width: 32, height: 26)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(ready ? Color(nsColor: .systemBlue) : ink.opacity(0.1)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!ready)
+            .help("提交（回车）")
+            .accessibilityLabel("提交")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 7)
+        .frame(height: 40)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .textBackgroundColor).opacity(0.6)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .stroke(active ? Color(nsColor: .systemBlue).opacity(0.8) : ink.opacity(0.18), lineWidth: active ? 1.5 : 1))
+    }
+
     private func send() {
-        guard !submitting, !answer.isEmpty else { return }
+        guard ready else { return }
         onSubmit(answer)
     }
 }
@@ -390,6 +502,9 @@ struct ApprovalCardIcon: View {
             case .code:
                 Image(systemName: "key.fill")
                     .font(.system(size: 14, weight: .semibold))
+            case .failed:
+                Image(systemName: "exclamationmark")
+                    .font(.system(size: 14, weight: .heavy))
             }
         }
         .foregroundStyle(tint)
