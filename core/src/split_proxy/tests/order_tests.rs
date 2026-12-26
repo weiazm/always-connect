@@ -341,3 +341,234 @@ fn doh_two_consecutive_timeouts_demote_direct_and_fail_over_to_tunnel() {
     assert_eq!(p0_tunnel.asked.recv_timeout(Duration::from_secs(3)).unwrap(), "a.doh.example:443");
     assert!(r.routing.using_tunnel(0));
 }
+
+#[test]
+fn zero_rtt_direct_eof_replays_tls_client_hello_via_tunnel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // DESIGN §131: simulates a 0-RTT proxy (e.g. SS2022) whose direct path
+    // completes TCP + SOCKS5 0x00 and immediately drops after receiving the
+    // client's TLS ClientHello, while the Cisco tunnel entrance delivers the
+    // TLS ServerHello cleanly.
+    let tls_origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tls_addr = tls_origin.local_addr().unwrap();
+    let tls_reply = b"\x16\x03\x03\x00\x05hello";
+    let reply_bytes = tls_reply.to_vec();
+    thread::spawn(move || {
+        for mut s in tls_origin.incoming().flatten() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n >= 6 && buf[0] == 0x16 && buf[5] == 0x01 {
+                let _ = s.write_all(&reply_bytes);
+            }
+        }
+    });
+
+    // Local entrance: succeeds SOCKS5 CONNECT (0x00), reads ClientHello, closes with 0 bytes.
+    let drop_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let drop_port = drop_listener.local_addr().unwrap().port();
+    let local_hits = Arc::new(AtomicUsize::new(0));
+    let local_hits_bg = local_hits.clone();
+    thread::spawn(move || {
+        for mut s in drop_listener.incoming().flatten() {
+            local_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            if s.read(&mut buf).unwrap_or(0) < 2 { continue; }
+            let _ = s.write_all(&[5, 0]);
+            if s.read(&mut buf).unwrap_or(0) < 4 { continue; }
+            let _ = s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+            // Read the forwarded TLS ClientHello then immediately close (EOF, 0 reply bytes).
+            let _ = s.read(&mut buf);
+        }
+    });
+
+    let p0_tunnel = socks_proxy(tls_addr, Behaviour::default());
+    let lines = list(&[
+        "proxy:0 ss2022 203.0.113.10 8388 method=2022-blake3-aes-128-gcm auth=AAAAAAAAAAAAAAAAAAAAAA%3D%3D cisco=1",
+        "via:0:domain:ssdrop.example",
+    ]);
+    let r = rig(&lines);
+    super::super::managed::shared().clear_tunnel_preference(0);
+    r.routing.set_managed_ready_entrance(0, super::super::managed::NodeEntrance {
+        local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: drop_port, auth: None, via_cisco: false, bind_interface: None },
+        tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: p0_tunnel.port, auth: None, via_cisco: false, bind_interface: None }),
+        server_ip: Ipv4Addr::new(203, 0, 113, 10),
+        ports: "8388".into(),
+        lease: super::super::managed::process::GenerationLease::dummy_for_test(),
+    });
+
+    // Connection 1: sends TLS ClientHello; direct drops after 0x00 -> replayed transparently via tunnel!
+    let hello = super::super::probe::client_hello("a.ssdrop.example");
+    let mut c1 = r.open("a.ssdrop.example", 443);
+    c1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c1.write_all(&hello).unwrap();
+    let mut got = vec![0u8; tls_reply.len()];
+    c1.read_exact(&mut got).unwrap();
+    assert_eq!(got, tls_reply);
+    assert_eq!(p0_tunnel.asked.recv_timeout(Duration::from_secs(3)).unwrap(), "a.ssdrop.example:443");
+    assert_eq!(local_hits.load(Ordering::SeqCst), 1, "direct tried once then demoted");
+    assert!(r.routing.using_tunnel(0), "proxy 0 must switch to using_tunnel immediately");
+
+    // Connection 2 within cooldown: goes straight to tunnel without hitting broken direct again.
+    let mut c2 = r.open("b.ssdrop.example", 443);
+    c2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c2.write_all(&hello).unwrap();
+    let mut got2 = vec![0u8; tls_reply.len()];
+    c2.read_exact(&mut got2).unwrap();
+    assert_eq!(got2, tls_reply);
+    assert_eq!(p0_tunnel.asked.recv_timeout(Duration::from_secs(3)).unwrap(), "b.ssdrop.example:443");
+    assert_eq!(local_hits.load(Ordering::SeqCst), 1, "broken direct must stay skipped during cooldown");
+}
+
+#[test]
+fn zero_rtt_dead_site_on_all_hops_requires_two_streaks_before_demotion() {
+    // When both Direct and Tunnel close after TLS ClientHello (e.g. target website is dead),
+    // a single failure must not demote the proxy; two consecutive streaks demote it.
+    let drop_socks = || -> u16 {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                if s.read(&mut buf).unwrap_or(0) < 2 { continue; }
+                let _ = s.write_all(&[5, 0]);
+                if s.read(&mut buf).unwrap_or(0) < 4 { continue; }
+                let _ = s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let _ = s.read(&mut buf);
+            }
+        });
+        port
+    };
+    let p0_local = drop_socks();
+    let p0_tunnel = drop_socks();
+    let lines = list(&[
+        "proxy:0 ss2022 203.0.113.10 8388 method=2022-blake3-aes-128-gcm auth=AAAAAAAAAAAAAAAAAAAAAA%3D%3D cisco=1",
+        "via:0:domain:deadsite.example",
+    ]);
+    let r = rig(&lines);
+    super::super::managed::shared().clear_tunnel_preference(0);
+    r.routing.set_managed_ready_entrance(0, super::super::managed::NodeEntrance {
+        local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: p0_local, auth: None, via_cisco: false, bind_interface: None },
+        tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: p0_tunnel, auth: None, via_cisco: false, bind_interface: None }),
+        server_ip: Ipv4Addr::new(203, 0, 113, 10),
+        ports: "8388".into(),
+        lease: super::super::managed::process::GenerationLease::dummy_for_test(),
+    });
+    let hello = super::super::probe::client_hello("a.deadsite.example");
+    // 1st failure: client gets reset/EOF, but proxy hops are NOT yet demoted.
+    let mut c1 = r.open("a.deadsite.example", 443);
+    c1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let _ = c1.write_all(&hello);
+    let mut b = [0u8; 8];
+    assert!(matches!(c1.read(&mut b), Ok(0) | Err(_)));
+    thread::sleep(Duration::from_millis(80));
+    assert!(!r.routing.skipped(0), "single dead-site failure must not demote proxy");
+
+    // 2nd consecutive zero-reply failure reaches ZERO_REPLY_THRESHOLD -> demoted.
+    let mut c2 = r.open("b.deadsite.example", 443);
+    c2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let _ = c2.write_all(&hello);
+    assert!(matches!(c2.read(&mut b), Ok(0) | Err(_)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !r.routing.skipped(0) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(r.routing.skipped(0), "two consecutive zero-reply failures should demote");
+}
+
+#[test]
+fn zero_rtt_reprobe_on_443_does_not_falsely_recover_post_connect_drop() {
+    use super::super::failover::Road;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Direct entrance accepts SOCKS5 0x00 and drops after ClientHello; background
+    // reprobe on port 443 must verify TLS answer and keep Direct demoted!
+    let drop_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let drop_port = drop_listener.local_addr().unwrap().port();
+    let reprobe_hits = Arc::new(AtomicUsize::new(0));
+    let reprobe_hits_bg = reprobe_hits.clone();
+    thread::spawn(move || {
+        for mut s in drop_listener.incoming().flatten() {
+            reprobe_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            if s.read(&mut buf).unwrap_or(0) < 2 { continue; }
+            let _ = s.write_all(&[5, 0]);
+            if s.read(&mut buf).unwrap_or(0) < 4 { continue; }
+            let _ = s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let _ = s.read(&mut buf);
+        }
+    });
+
+    let tls_origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tls_addr = tls_origin.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut s in tls_origin.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            if s.read(&mut buf).unwrap_or(0) > 0 {
+                let _ = s.write_all(b"\x16\x03\x03\x00\x02ok");
+            }
+        }
+    });
+    let p0_tunnel = socks_proxy(tls_addr, Behaviour::default());
+
+    let lines = list(&[
+        "proxy:0 ss2022 203.0.113.10 8388 method=2022-blake3-aes-128-gcm auth=AAAAAAAAAAAAAAAAAAAAAA%3D%3D cisco=1",
+        "via:0:domain:reprobe443.example",
+    ]);
+    let r = rig(&lines);
+    super::super::managed::shared().clear_tunnel_preference(0);
+    r.routing.set_managed_ready_entrance(0, super::super::managed::NodeEntrance {
+        local: Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: drop_port, auth: None, via_cisco: false, bind_interface: None },
+        tunnel: Some(Server { kind: Kind::Socks5, host: "127.0.0.1".into(), port: p0_tunnel.port, auth: None, via_cisco: false, bind_interface: None }),
+        server_ip: Ipv4Addr::new(203, 0, 113, 10),
+        ports: "8388".into(),
+        lease: super::super::managed::process::GenerationLease::dummy_for_test(),
+    });
+    // Simulate Direct already expired (failed 61s ago) while Tunnel is healthy.
+    let past = Instant::now() - Duration::from_secs(61);
+    {
+        let mut fo = r.routing.failover.lock().unwrap();
+        fo.mark_failed(0, Road::Direct, past);
+        fo.mark_succeeded(0, Road::Tunnel, past);
+    }
+    assert!(r.routing.should_prefer_tunnel(0));
+
+    // Traffic goes through Tunnel and spawns async reprobe on Direct (port 443).
+    let hello = super::super::probe::client_hello("a.reprobe443.example");
+    let mut c = r.open("a.reprobe443.example", 443);
+    c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    c.write_all(&hello).unwrap();
+    let mut got = [0u8; 7];
+    c.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"\x16\x03\x03\x00\x02ok");
+
+    // Wait for async reprobe to hit drop_port and finish: Direct must stay demoted!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while reprobe_hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reprobe_hits.load(Ordering::SeqCst) >= 1, "expired direct hop must be reprobed");
+    thread::sleep(Duration::from_millis(120));
+    assert!(r.routing.should_prefer_tunnel(0), "0-RTT direct that drops after ClientHello must stay demoted");
+    let next_cooldown = r.routing.failover.lock().unwrap().cooldown_until(0, Road::Direct).unwrap();
+    assert!(next_cooldown > Instant::now() + Duration::from_secs(100), "failed reprobe should escalate to 120s backoff");
+}
+
+#[test]
+fn managed_probe_alternate_road_classification_covers_0rtt_post_connect_errors() {
+    use super::super::managed::probe::should_try_alternate_road;
+    // Post-connect 0-RTT failures MUST try alternate Cisco tunnel road.
+    assert!(should_try_alternate_road("连不上服务器（超时）"));
+    assert!(should_try_alternate_road("TLS 握手中断（服务器关闭或重置连接）"));
+    assert!(should_try_alternate_road("代理可用，但经它的自定义 DNS 查不到 site.example：DNS 没有回应"));
+    assert!(should_try_alternate_road("代理可用，但它打不开 site.example：网站没有回应（连接被关闭）"));
+    assert!(should_try_alternate_road("服务器没认这个密码或凭据（返回了非预期回应）"));
+    // Definite cert, auth, policy, and NXDOMAIN failures MUST NOT retry tunnel.
+    assert!(!should_try_alternate_road("证书对不上"));
+    assert!(!should_try_alternate_road("认证失败"));
+    assert!(!should_try_alternate_road("代理可用，但经它的自定义 DNS 查不到 site.example：域名不存在"));
+    assert!(!should_try_alternate_road("代理拒绝了这个目标"));
+    assert!(!should_try_alternate_road("自定义 DNS 设置无效"));
+}

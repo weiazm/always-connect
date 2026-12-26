@@ -505,7 +505,11 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
             | RouteVia::ManagedStandby { index, health_key, managed_spec } => {
                 let target = resolved.dial_target();
                 let port = destination.port();
-                spawn_expired_reprobes(routing, &resolved.chain, *index, &target, port);
+                let sni = match &resolved.target {
+                    Target::Name(name) => Some(name.clone()),
+                    Target::Ip(_) => None,
+                };
+                spawn_expired_reprobes(routing, &resolved.chain, *index, &target, sni, port);
                 let opened = match routing.acquire_stream_endpoint_checked(*index, managed_spec.as_deref()) {
                     Ok((local_server, tunnel_server, guard)) => {
                         stream_guard = guard;
@@ -547,7 +551,8 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         }
     };
     let mut proxy_index = proxy_index;
-    let ((upstream, early), used_road) = match opened {
+    let mut active_resolved = resolved.clone();
+    let ((mut upstream, early), mut used_road) = match opened {
         Ok(opened) => opened,
         Err(failure) => {
             if let Some((n, key)) = proxy_index { routing.record_failure(n, key, &failure); }
@@ -559,6 +564,7 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
                 Some((opened, road, retry, via, backup_guard)) => {
                     proxy_index = Some(via);
                     stream_guard = backup_guard;
+                    active_resolved = retry.clone();
                     if let Some(entry) = open.lock().unwrap().streams.get_mut(&id) { entry.route = retry; }
                     (opened, road)
                 }
@@ -599,18 +605,110 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
     let mut to_app = &client;
     if !early.is_empty() && to_app.write_all(&early).is_err() { reset(&client); forget(); return; }
     if let Some(leg) = leg { routing.count(leg, true, early.len()); }
-    let mut awaiting_reply = proxy_index;
+    let mut awaiting_reply = proxy_index.map(|(n, key)| (n, key, used_road));
+    let mut uploaded_any = false;
     if !early.is_empty() {
-        if let Some((n, key)) = awaiting_reply.take() { routing.record_for(n, key, None); }
+        if let Some((n, key, road)) = awaiting_reply.take() {
+            confirm_hop_succeeded(routing, n, key, road);
+        }
+    } else if let Some((n, key)) = proxy_index {
+        use super::first_flight::{await_initial_reply, InitialReply, FIRST_TLS_REPLY_TIMEOUT};
+        let tls_wait = chain_deadline
+            .saturating_duration_since(Instant::now())
+            .min(FIRST_TLS_REPLY_TIMEOUT);
+        match await_initial_reply(&client, &upstream, tls_wait) {
+            InitialReply::Received { uploaded, reply } => {
+                if let Some(leg) = leg {
+                    if uploaded != 0 { routing.count(leg, false, uploaded); }
+                    routing.count(leg, true, reply.len());
+                }
+                if to_app.write_all(&reply).is_err() { reset(&client); forget(); return; }
+                if let Some((n, key, road)) = awaiting_reply.take() {
+                    confirm_hop_succeeded(routing, n, key, road);
+                }
+            }
+            InitialReply::TlsRetryable { client_hello, reason } => {
+                reset(&upstream);
+                drop(stream_guard.take());
+                match super::first_flight::retry_tls_after_zero_reply(
+                    routing,
+                    &active_resolved,
+                    (n, key),
+                    used_road,
+                    destination.port(),
+                    &client_hello,
+                    chain_deadline,
+                ) {
+                    Some((new_up, reply, new_road, new_route, new_via, new_guard)) => {
+                        upstream = new_up;
+                        used_road = new_road;
+                        stream_guard = new_guard;
+                        let (wn, wkey) = new_via;
+                        leg = upstream.peer_addr().ok().map(|peer| {
+                            routing.connected_to(wn, peer);
+                            routing.leg_for_road(wn, peer.ip(), used_road)
+                        });
+                        {
+                            let mut open_g = open.lock().unwrap();
+                            if let (Some(entry), Ok(copy)) = (open_g.streams.get_mut(&id), upstream.try_clone()) {
+                                entry.route = new_route;
+                                entry.upstream = Some(copy);
+                            } else {
+                                open_g.streams.remove(&id);
+                                reset(&client);
+                                reset(&upstream);
+                                return;
+                            }
+                        }
+                        if let Some(leg) = leg {
+                            routing.count(leg, false, client_hello.len());
+                            routing.count(leg, true, reply.len());
+                        }
+                        if to_app.write_all(&reply).is_err() { reset(&client); forget(); return; }
+                        awaiting_reply = None;
+                        confirm_hop_succeeded(routing, wn, wkey, used_road);
+                    }
+                    None => {
+                        routing.failed(&resolved.target.label(), reason);
+                        reset(&client);
+                        forget();
+                        return;
+                    }
+                }
+            }
+            InitialReply::HandOff { uploaded } => {
+                uploaded_any = uploaded != 0;
+                if let Some(leg) = leg {
+                    if uploaded != 0 { routing.count(leg, false, uploaded); }
+                }
+            }
+            InitialReply::ClientClosed { uploaded } => {
+                if let Some(leg) = leg {
+                    if uploaded != 0 { routing.count(leg, false, uploaded); }
+                }
+                reset(&upstream);
+                drop(stream_guard);
+                forget();
+                return;
+            }
+        }
     }
-    splice(&client, &upstream, routing, leg, awaiting_reply);
+    splice(&client, &upstream, routing, leg, awaiting_reply, uploaded_any);
     drop(stream_guard);
     forget();
 }
 
+fn confirm_hop_succeeded(routing: &Routing, index: usize, health_key: Option<(u128, u64)>, road: Road) {
+    routing.mark_hop_succeeded(index, road);
+    if road == Road::Tunnel {
+        super::managed::shared().mark_tunnel_succeeded(index);
+    }
+    routing.record_for(index, health_key, None);
+}
+
 /// Spawns a single-flight asynchronous reprobe for one expired hop so the
 /// current user connection proceeds immediately without stalling.
-fn spawn_hop_reprobe(routing: &Arc<Routing>, hop: Hop, target: Target, port: u16) {
+fn spawn_hop_reprobe(routing: &Arc<Routing>, hop: Hop, target: Target, sni: Option<String>, port: u16) {
     let routing = routing.clone();
     let _ = std::thread::Builder::new()
         .name("ac-proxy-reprobe".into())
@@ -623,7 +721,21 @@ fn spawn_hop_reprobe(routing: &Arc<Routing>, hop: Hop, target: Target, port: u16
                         Road::Direct => Some(&local),
                         Road::Tunnel => tunnel.as_ref(),
                     };
-                    srv.is_some_and(|s| open_through_classified_deadline(s, &target, port, Some(deadline)).is_ok())
+                    srv.is_some_and(|s| {
+                        match open_through_classified_deadline(s, &target, port, Some(deadline)) {
+                            Ok((mut stream, early)) => {
+                                if port == 443 {
+                                    if let Some(host) = sni.as_deref() {
+                                        let left = deadline.saturating_duration_since(Instant::now());
+                                        return !left.is_zero()
+                                            && super::probe::site_answers_within(&mut stream, &early, host, left).is_ok();
+                                    }
+                                }
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    })
                 }
                 Err(_) => false,
             };
@@ -634,19 +746,20 @@ fn spawn_hop_reprobe(routing: &Arc<Routing>, hop: Hop, target: Target, port: u16
         });
 }
 
-fn spawn_expired_reprobes(routing: &Arc<Routing>, chain: &[usize], selected: usize, target: &Target, port: u16) {
+fn spawn_expired_reprobes(routing: &Arc<Routing>, chain: &[usize], selected: usize,
+                          target: &Target, sni: Option<String>, port: u16) {
     for hop in routing.claim_higher_priority_reprobes(chain, selected) {
-        spawn_hop_reprobe(routing, hop, target.clone(), port);
+        spawn_hop_reprobe(routing, hop, target.clone(), sni.clone(), port);
     }
     if routing.should_prefer_tunnel(selected) && routing.claim_reprobe(selected, Road::Direct) {
-        spawn_hop_reprobe(routing, Hop::new(selected, Road::Direct), target.clone(), port);
+        spawn_hop_reprobe(routing, Hop::new(selected, Road::Direct), target.clone(), sni, port);
     }
 }
 
 /// Opens a connection through `local` (or `tunnel` for any TCP proxy with
 /// `via_cisco` when `local` fails with a classified retryable transport error).
 /// Certificate, authentication, policy, and unknown failures never trigger a
-/// tunnel retry.
+/// tunnel retry. Hop success is confirmed only after the first reply byte arrives.
 pub(crate) fn open_on_proxy(
     routing: &Routing,
     index: usize,
@@ -658,10 +771,7 @@ pub(crate) fn open_on_proxy(
 ) -> Result<((TcpStream, Vec<u8>), Road), Failure> {
     let Some(tunnel) = tunnel else {
         return match open_through_classified_deadline(local, target, port, deadline) {
-            Ok(opened) => {
-                routing.mark_hop_succeeded(index, Road::Direct);
-                Ok((opened, Road::Direct))
-            }
+            Ok(opened) => Ok((opened, Road::Direct)),
             Err((_, failure)) => {
                 routing.mark_hop_failed(index, Road::Direct);
                 Err(failure)
@@ -671,11 +781,7 @@ pub(crate) fn open_on_proxy(
     let prefer_tunnel = routing.should_prefer_tunnel(index);
     if prefer_tunnel {
         match open_through_classified_deadline(tunnel, target, port, deadline) {
-            Ok(opened) => {
-                routing.mark_hop_succeeded(index, Road::Tunnel);
-                super::managed::shared().mark_tunnel_succeeded(index);
-                return Ok((opened, Road::Tunnel));
-            }
+            Ok(opened) => return Ok((opened, Road::Tunnel)),
             Err((RetryClass::Unreachable, tun_err)) => {
                 routing.mark_hop_failed(index, Road::Tunnel);
                 super::managed::shared().clear_tunnel_preference(index);
@@ -683,10 +789,7 @@ pub(crate) fn open_on_proxy(
                     return Err(tun_err);
                 }
                 return match open_through_classified_deadline(local, target, port, deadline) {
-                    Ok(opened) => {
-                        routing.mark_hop_succeeded(index, Road::Direct);
-                        Ok((opened, Road::Direct))
-                    }
+                    Ok(opened) => Ok((opened, Road::Direct)),
                     Err((_, failure)) => {
                         routing.mark_hop_failed(index, Road::Direct);
                         Err(failure)
@@ -697,21 +800,14 @@ pub(crate) fn open_on_proxy(
         }
     }
     match open_through_classified_deadline(local, target, port, deadline) {
-        Ok(opened) => {
-            routing.mark_hop_succeeded(index, Road::Direct);
-            Ok((opened, Road::Direct))
-        }
+        Ok(opened) => Ok((opened, Road::Direct)),
         Err((RetryClass::Unreachable, local_err)) => {
             routing.mark_hop_failed(index, Road::Direct);
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(local_err);
             }
             match open_through_classified_deadline(tunnel, target, port, deadline) {
-                Ok(opened) => {
-                    routing.mark_hop_succeeded(index, Road::Tunnel);
-                    super::managed::shared().mark_tunnel_succeeded(index);
-                    Ok((opened, Road::Tunnel))
-                }
+                Ok(opened) => Ok((opened, Road::Tunnel)),
                 Err((_, _)) => {
                     routing.mark_hop_failed(index, Road::Tunnel);
                     Err(local_err)
@@ -859,7 +955,9 @@ fn splice_poll_error(fd: &libc::pollfd) -> bool {
 /// Both directions until both ends are done; one end finishing closes
 /// the other's sending side.
 fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg: Option<Leg>,
-          mut awaiting_reply: Option<(usize, Option<(u128, u64)>)>) {
+          mut awaiting_reply: Option<(usize, Option<(u128, u64)>, Road)>,
+          mut uploaded_any: bool) {
+    let mut download_eof = false;
     let result = (|| -> io::Result<()> {
         client.set_nonblocking(true)?;
         upstream.set_nonblocking(true)?;
@@ -880,17 +978,30 @@ fn splice(client: &TcpStream, upstream: &TcpStream, routing: &Arc<Routing>, leg:
             let [client_events, upstream_events] = fds.map(|fd| fd.revents);
             upload.fin_grace = download.read_eof;
             let sent = upload.forward(client, upstream, client_events, upstream_events)?;
-            if sent != 0 { count_upload(sent); }
+            if sent != 0 {
+                uploaded_any = true;
+                count_upload(sent);
+            }
             download.fin_grace = upload.read_eof;
             let received = download.forward(upstream, client, upstream_events, client_events)?;
+            download_eof = download.read_eof;
             if received != 0 {
-                if let Some((index, key)) = awaiting_reply.take() { routing.record_for(index, key, None); }
+                if let Some((index, key, road)) = awaiting_reply.take() {
+                    confirm_hop_succeeded(routing, index, key, road);
+                }
                 if let Some(leg) = leg { routing.count(leg, true, received); }
             }
         }
         close_when_delivered(&[client, upstream], DELIVERY_WAIT);
         Ok(())
     })();
+    if let Some((index, _, road)) = awaiting_reply {
+        if uploaded_any && (download_eof || result.is_err()) {
+            if routing.note_hop_zero_reply(index, road) && road == Road::Tunnel {
+                super::managed::shared().clear_tunnel_preference(index);
+            }
+        }
+    }
     if result.is_err() {
         let _ = client.shutdown(Shutdown::Both);
         let _ = upstream.shutdown(Shutdown::Both);
@@ -1125,7 +1236,7 @@ mod tests {
         let route = routing.clone();
         std::thread::spawn(move || {
             let key = route.health_tag(&route.table(), 0);
-            splice(&client, &upstream, &route, Some(Leg::Local), Some((0, key)));
+            splice(&client, &upstream, &route, Some(Leg::Local), Some((0, key, Road::Direct)), false);
             drop((client, upstream));
             let _ = finished.send(());
         });

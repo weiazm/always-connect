@@ -24,6 +24,10 @@ pub(crate) const HYSTERESIS_WINDOW: Duration = Duration::from_secs(30);
 /// connections/queries fail over instead of stalling on a blackholed path.
 pub(crate) const DOH_TIMEOUT_THRESHOLD: u32 = 2;
 
+/// Consecutive post-connect zero-byte-reply failures on one hop (0-RTT streams
+/// killed after TCP connect without an alternate hop confirming) that demote it.
+pub(crate) const ZERO_REPLY_THRESHOLD: u32 = 2;
+
 /// Maximum end-to-end dial budget across all hops in one request's chain.
 pub(crate) const CHAIN_BUDGET: Duration = Duration::from_secs(12);
 
@@ -59,6 +63,8 @@ struct HopRecord {
     last_ok_at: Option<Instant>,
     /// Consecutive DoH timeouts observed on this hop.
     doh_timeouts: u32,
+    /// Consecutive post-connect zero-byte-reply stream failures on this hop.
+    zero_replies: u32,
 }
 
 impl HopRecord {
@@ -89,6 +95,7 @@ impl FailoverState {
         let hop = Hop::new(proxy, road);
         let rec = self.hops.entry(hop).or_default();
         rec.doh_timeouts = 0;
+        rec.zero_replies = 0;
         let escalate = rec.is_demoted()
             || rec
                 .recovered_at
@@ -108,6 +115,7 @@ impl FailoverState {
         let hop = Hop::new(proxy, road);
         let rec = self.hops.entry(hop).or_default();
         rec.doh_timeouts = 0;
+        rec.zero_replies = 0;
         if rec.is_demoted() {
             rec.cooldown_until = None;
             rec.recovered_at = Some(now);
@@ -141,6 +149,20 @@ impl FailoverState {
         let rec = self.hops.entry(hop).or_default();
         rec.doh_timeouts = rec.doh_timeouts.saturating_add(1);
         if rec.doh_timeouts >= DOH_TIMEOUT_THRESHOLD {
+            self.mark_failed(proxy, road, now);
+            return true;
+        }
+        false
+    }
+
+    /// Records a post-connect zero-byte-reply failure on `(proxy, road)` when
+    /// no alternate hop could confirm the site is alive. Demotes the hop after
+    /// `ZERO_REPLY_THRESHOLD` consecutive occurrences (DESIGN §131).
+    pub(crate) fn note_zero_reply(&mut self, proxy: usize, road: Road, now: Instant) -> bool {
+        let hop = Hop::new(proxy, road);
+        let rec = self.hops.entry(hop).or_default();
+        rec.zero_replies = rec.zero_replies.saturating_add(1);
+        if rec.zero_replies >= ZERO_REPLY_THRESHOLD {
             self.mark_failed(proxy, road, now);
             return true;
         }

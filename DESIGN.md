@@ -7402,3 +7402,17 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
   - Swift 单元：`ConnectionsUITest` 覆盖 `0644` 拒绝、`0600` 完整 VLESS-Reality/SS2022 链接导入并原子写入内存钥匙串、设置 `viaCisco`/`fallbackID`，以及 `proxy.cisco`/`proxy.fallback` 合法与非法写入。
   - 签名来宾实测：`CFG-01`（全 37 个可写配置键往返，含 `proxy.cisco`/`proxy.fallback`）与 `CFG-13`（`0644` 拒绝、`0600` 完整 AnyTLS 链接经命令行导入写钥匙串、配置 `proxy.fallback` 与 `local.proxy_order` 并经真实 `alwaysconnect-proxy` 与代理虚拟网卡完成 HTTPS、0 直连）。
   - 真机待测：见 `O4`。
+
+## 一百三十一、0-RTT 代理建连后被掐断时的首包重放切跳、探活与 443 回探验证（2026-12-26）
+
+起因：维护者实测新建的 SS2022 代理在开启「直连不通时经 Cisco 连接」且隧道实测可通（约 292 ms）的情况下，设置页测试和直连仍报错未切隧道。根因是本地出口允许 TCP 建连（约 76 ms），但随后掐断或丢弃 0-RTT 流首包；精简版 `alwaysconnect-proxy` 在 TCP 连通时即返回本地 `SOCKS5 0x00`，导致三处盲区：
+
+- **探活切路过窄**（`core/src/split_proxy/managed/probe.rs`）：旧 `is_transport_failure` 仅认「连不上服务器」「TLS 握手中断」，对 0-RTT 建连后 DoH 超时（`DNS 没有回应`）或网站 TLS 握手被关闭/超时（`网站没有回应`）不试测经 Cisco 隧道入口。改为 `should_try_alternate_road`：在排除明确的证书、认证、策略拒绝、域名不存在及配置错误后，允许在主路与备用路（直连 ↔ 经 Cisco）之间互试；仅当备用路返回 `Ok` 时采用备用路结果，否则保留原失败原因。
+- **运行期首包 TLS `ClientHello` 重放与零回应计数**（`core/src/split_proxy/first_flight.rs`、`relay.rs`、`failover.rs`）：
+  - `open_on_proxy` 不再仅凭 `SOCKS5 0x00` 提前标记跳成功，改为收到上游首个有效字节后再确认跳健康并清除失败计数；服务器先发字节的协议（如 SSH）通过双向 `poll` 零延迟透传，非 TLS 明文协议立即移交 `splice` 不重放。
+  - 若客户端首包为幂等 TLS `ClientHello`（`0x16 0x03 ... 0x01`，上限 16 KiB）且上游在首字节前 EOF、重置或 4 秒内零回应，保留该 `ClientHello` 在剩余预算内沿「本代理备用路（直连 ↔ 经 Cisco）→ 后续代理」顺序重放：任一备用跳返回首字节即证实网站可达并立即把失败跳打入退避，首条连接无感成功；若所有跳均零回应（如目标网站自身故障），仅累计连续零回应计数，达到 `ZERO_REPLY_THRESHOLD = 2` 才降级，避免单次坏站误伤健康代理。
+- **443 端口非阻塞回探核验 TLS 应答**（`core/src/split_proxy/relay.rs`、`probe.rs`）：冷却到期触发的异步单飞回探对 443 端口且有域名目标的跳，在 `SOCKS5 0x00` 后额外调用 `site_answers_within` 确认收到 TLS 应答（`0x15`/`0x16`），防止 0-RTT 直连仍被掐断时每 60 秒误判已恢复而反复切回。
+- **验证级别**：
+  - Rust 单元与整环模拟：`first_flight::tests`（TLS 识别、首包后 EOF/黑洞超时可重放、服务器先发、明文 HTTP 立即移交）、`order_tests`（0-RTT 直连建连后 EOF 透明重放经 Cisco 成功且次连接跳过坏直连、双路均失败单次不误降级二次才降级、443 端口回探拒绝伪恢复并升档退避、`should_try_alternate_road` 正反分类）；登记回归用例 `TRJ-05`（已验证去掉修复代码时用例失败）。
+  - 签名来宾回归：复跑 `PRX-24`、`PRX-25` 确认全链路与开销无回归；真机长测归入 `L94`。
+
