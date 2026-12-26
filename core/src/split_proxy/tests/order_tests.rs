@@ -131,7 +131,7 @@ fn a_site_only_one_proxy_takes_is_still_refused_when_it_is_down() {
         &format!("proxy:0 socks5 127.0.0.1 {}", closed_port()), "via:0:domain:only.example",
         &format!("proxy:1 socks5 127.0.0.1 {}", other.port), "via:1:domain:else.example",
     ]));
-    refused(r.open("www.only.example", 443));
+    refused(r.try_open("www.only.example", 443));
     assert!(other.asked.try_recv().is_err(), "a proxy whose rules do not take the site is never used");
     assert_eq!(site.accepted.load(Ordering::SeqCst), 0);
 }

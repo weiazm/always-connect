@@ -512,7 +512,11 @@ fn a_sibling_name_is_steered_before_its_first_connection_without_other_traffic()
     let right: std::net::Ipv4Addr = "104.16.0.1".parse().unwrap();
     let wrong: std::net::Ipv4Addr = "104.16.0.2".parse().unwrap();
     assert_eq!(gate.check(1, "x.a.example", "104.16.0.2", 1)["result"], "block");
-    assert_eq!(ctl.steer("www.a.example", &[right]), None, "unknown exit: the answer stays");
+    // steer() never waits: right after the check the controller can still be
+    // busy, and an answer it skipped is not remembered.
+    while !ctl.shared.state.lock().unwrap().ledger.candidates(&rule(1, &["a.example"], &["ZZ"]), "y.a.example", std::time::Instant::now()).contains(&right) {
+        assert_eq!(ctl.steer("www.a.example", &[right]), None, "unknown exit: the answer stays");
+    }
     ctl.invalidate();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
