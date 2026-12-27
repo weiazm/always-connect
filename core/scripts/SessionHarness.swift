@@ -351,6 +351,36 @@ struct SessionHarness {
             check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "exit protection saved")
             check(status(session) == 1, "the login starts over before the save is confirmed")
             check(disconnect(session), "disconnect replied")
+        case "egress-after-late-protection":
+            // §133.3: drop protection came on after the login, so there is no
+            // prepared gateway address left. Exit protection must still start
+            // the login over, with and without a certificate relay, instead of
+            // leaving a closed network that nobody reconnects.
+            let server = "vpn.example.test"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            check(LoginGatewayCache.rememberConnected(in: support, target: GatewayAddress(server)!, peer: "198.51.100.7"),
+                  "the gateway was remembered when a tunnel came up")
+            let group = EgressProtection.Group(id: 1, name: "Late", enabled: true, sites: ["site.example"], expect: ["ZZ"])
+            func save(_ on: Bool) -> Bool? {
+                let json = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: on, groups: [group])), as: UTF8.self)
+                return sync { reply in session.setEgressProtection(json, withReply: reply) }
+            }
+            for login in ["certificate", "direct"] {
+                let ready: Bool? = sync { reply in session.beginProtectedLogin(server, candidate: "") { ok, _, _ in reply(ok) } }
+                check(ready == true, "\(login): login prepared")
+                if login == "certificate" { check(prepareRelay(session, gateway: "198.51.100.7"), "relay prepared") }
+                check(connect(session) == true && waitFor(12) { status(session) == 4 }, "\(login): tunnel up")
+                for on in [false, true] {
+                    check(sync { reply in session.setDropProtection(on, withReply: reply) } == true, "\(login): drop protection \(on)")
+                }
+                check(save(true) == true, "\(login): exit protection saved")
+                // The stand-in has no gate: the new login ends on that.
+                check(waitFor(12) { (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 4 },
+                      "\(login): the login started over through the gate")
+                check(save(false) == true && disconnect(session), "\(login): disconnect replied")
+            }
         case "direct-login-split-and-egress":
             // Own connection with clientCertificate = "none" (no certificate
             // relay): split DNS, split proxy and exit protection must work the
@@ -373,8 +403,12 @@ struct SessionHarness {
             let json = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
             check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "exit protection saved on direct login")
             check(status(session) == 1, "direct login restarts to engage exit protection gate")
+            // The stand-in has no gate. Ending on the missing component shows
+            // that the new login was started through one.
+            let reason = { () -> Int in sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0 }
+            check(waitFor(15) { reason() == 4 }, "the new login goes through the exit protection gate")
             check(disconnect(session), "disconnect replied")
-            _ = waitFor(15) { (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1 }
+            check(waitFor(15) { reason() == 1 }, "the manual disconnect is the final reason")
             assertReleased("direct-login-split-and-egress")
         case "proxy-only-egress-lifecycle":
             // §71: proxy-only session carries exit protection while Cisco is off,

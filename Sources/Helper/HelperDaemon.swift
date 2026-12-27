@@ -808,6 +808,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     @discardableResult
     private func restartForEgressChange() -> Bool {
         guard engine != nil, let parameters = activeParameters else { return false }
+        prepareRestart(server: parameters[0])
         startEngine(server: parameters[0], group: parameters[1], username: parameters[2],
                     password: parameters[3], parameters: parameters) { _ in }
         // Told before the App hears that its change is saved: with the old
@@ -817,6 +818,17 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         lastDetail = "starting"
         push(state: lastStateCode, detail: lastDetail)
         return true
+    }
+
+    /// Drop protection may have come on after this login, which then never
+    /// prepared a gateway address. A protected start without one is refused
+    /// and nobody tries again (§133.3). The running tunnel has verified its
+    /// gateway: the relay's, or the one remembered when it came up.
+    private func prepareRestart(server: String) {
+        guard dropProtection, let target = GatewayAddress(server), preparedLogin?.target != target,
+              let physical = loginPhysicalInterface() else { return }
+        let gateways = relay.map { [$0.gatewayIp] } ?? loginAddresses(for: target)
+        if !gateways.isEmpty { preparedLogin = (target, gateways, physical) }
     }
 
     func setEgressProtection(_ json: String, withReply reply: @escaping (Bool) -> Void) {
