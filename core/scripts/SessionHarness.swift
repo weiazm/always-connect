@@ -351,6 +351,31 @@ struct SessionHarness {
             check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "exit protection saved")
             check(status(session) == 1, "the login starts over before the save is confirmed")
             check(disconnect(session), "disconnect replied")
+        case "direct-login-split-and-egress":
+            // Own connection with clientCertificate = "none" (no certificate
+            // relay): split DNS, split proxy and exit protection must work the
+            // same as a relayed login.
+            let cleared: String? = sync { reply in session.prepareRelay(gatewayIp: "", serverPin: "", withReply: reply) }
+            check(cleared == "", "certificate relay explicitly cleared for direct login")
+            let rules = "full:direct.example\nproxy:0 socks5 127.0.0.1 1080\nvia:0:proxy.example"
+            check(sync { session.setDirectRuleText(rules, withReply: $0) } == true, "split direct + proxy rules stored")
+            check(connect(session) == true && waitFor(10) { status(session) == 4 }, "direct own tunnel up")
+            let splitJSON = { () -> String in sync { reply in session.getSplitStatus(withReply: reply) } ?? "" }
+            check(waitFor(5) {
+                let s = splitJSON()
+                return s.contains("\"splitRunning\":true") && s.contains("\"proxyBytes\":{") && s.contains("\"proxyHealth\":[")
+            }, "split DNS forwarder and split proxy run without a certificate relay (\(splitJSON()))")
+            check(lastRules().contains("table <ac_direct> persist")
+                  && lastRules().contains("pass out quick to <ac_direct> no state"),
+                  "direct table is armed in pf without a certificate relay")
+            let group = EgressProtection.Group(id: 1, name: "DirectEgress", enabled: true,
+                sites: ["site.example"], expect: ["ZZ"])
+            let json = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "exit protection saved on direct login")
+            check(status(session) == 1, "direct login restarts to engage exit protection gate")
+            check(disconnect(session), "disconnect replied")
+            _ = waitFor(15) { (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1 }
+            assertReleased("direct-login-split-and-egress")
         case "proxy-only-egress-lifecycle":
             // §71: proxy-only session carries exit protection while Cisco is off,
             // disables it when drop protection turns off, and stops immediately
