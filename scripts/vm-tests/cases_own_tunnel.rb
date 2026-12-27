@@ -18,6 +18,11 @@ def own_tun_events(directory, event)
       .map { |line| JSON.parse(line) }.select { |item| item.fetch('event') == event }
 end
 
+# Whether this case's gateway asks for the client certificate (host.py decides).
+def own_tun_certificate?(directory)
+  !File.exist?(File.join(directory, 'no-client-certificate'))
+end
+
 def own_tun_gateway(directory)
   options = JSON.parse(File.read(File.join(directory, 'options.json')))
   staged = File.expand_path('../../guest-python/bin/python3.12', __dir__)
@@ -28,13 +33,14 @@ def own_tun_gateway(directory)
   end
   ready = File.join(directory, 'ready.json')
   File.unlink(ready) if File.exist?(ready)
+  identity = own_tun_certificate?(directory) ? ['--require-client-cert', File.join(directory, 'ca.pem')] : []
   child = Process.spawn(python, '-I', '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
                         '--port', options.fetch('gateway_port').to_s,
                         '--cert', File.join(directory, 'server.pem'), '--key', File.join(directory, 'server.key'),
                         '--expected-server-name', options.fetch('hostname'),
-                        '--require-client-cert', File.join(directory, 'ca.pem'), '--control-dir', directory,
+                        *identity, '--control-dir', directory,
                         out: File::NULL, err: File::NULL)
-  wait_until(8, 'The client-certificate gateway did not start') { File.file?(ready) }
+  wait_until(8, 'The test gateway did not start') { File.file?(ready) }
   guest_tcp(options.fetch('address'), options.fetch('port'), 3, &:close)
   probe_handshakes = wait_until(5, 'The NAT TCP relay did not reach the guest gateway') do
     count = own_tun_events(directory, 'tls-handshake-failed').size
@@ -159,9 +165,9 @@ end
 def own_tun_connected(directory, connects: 1)
   cli('wait', '--until', 'connected', '--timeout', '75')
   check(own_tun_state == %w[own connected], 'The connected engine was not OpenConnect')
-  wait_until(12, 'The gateway did not see a verified client identity and a CSTP upgrade') do
+  wait_until(12, 'The gateway did not see a CSTP upgrade with the expected client identity') do
     events = own_tun_events(directory, 'connected')
-    events.size >= connects && events.all? { |item| item.fetch('client_certificate') == true }
+    events.size >= connects && events.all? { |item| item.fetch('client_certificate') == own_tun_certificate?(directory) }
   end
   tunnel = own_tun_interface
   check(tunnel && own_tun_route(OWN_TUN_ANSWER).last == tunnel, 'The test VPN address did not have a real utun route')

@@ -460,7 +460,7 @@ GUARDED_FIXTURE_CASES = %w[
   TUN-02 TUN-06 TUN-08 TUN-09 TUN-10
   OWN-02 OWN-TUN-01 OWN-TUN-02 OWN-TUN-03 OWN-TUN-04 OWN-TUN-05 OWN-TUN-06 OWN-TUN-07 OWN-TUN-08
   OWN-TUN-09 OWN-TUN-10 OWN-TUN-11 OWN-TUN-12 OWN-TUN-13 OWN-TUN-14 OWN-TUN-15 OWN-TUN-16 OWN-TUN-17 OWN-TUN-19 OWN-TUN-20 OWN-TUN-21
-  OWN-TUN-22 OWN-TUN-23 SEC-06
+  OWN-TUN-22 OWN-TUN-23 OWN-TUN-24 SEC-06
   PUB-01 PUB-02 PUB-03 PUB-04 PUB-05 PUB-06 PUB-07 PUB-08
   UI-02 UI-03 UI-04 UI-05 UI-07 NQ-03
 ].freeze
@@ -599,7 +599,7 @@ when 'reopen'
   reopen_app
 when 'cstp-select-identity'
   fingerprint = ARGV.fetch(0)
-  check(ARGV.size == 1 && fingerprint.match?(/\A[0-9a-f]{64}\z/), 'Expected a fixture certificate fingerprint')
+  check(ARGV.size == 1 && fingerprint.match?(/\A(?:[0-9a-f]{64}|none)\z/), 'Expected a fixture certificate fingerprint or none')
   Dir.mktmpdir('cstp-settings-') do |directory|
     path = File.join(directory, 'settings.json')
     cli('config', 'export', path, '--snapshot')

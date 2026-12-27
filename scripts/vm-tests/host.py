@@ -1006,6 +1006,19 @@ def fixture_trusted(guest):
     return value if value in hashes else None
 
 
+def trust_fixture_gateway_in_service(guest, certificate):
+    """Let the guest's background service trust the fixture gateway without a relay.
+
+    openconnect then checks the gateway against the system roots the service
+    keeps for a day, and a fixture CA is never one of those.
+    """
+    roots = f"{protection_cases.SUPPORT}/system-roots.pem"
+    script = ('set -e; umask 077; /bin/mkdir -p "${2%/*}"; '
+              '/usr/bin/security find-certificate -a -p '
+              '/System/Library/Keychains/SystemRootCertificates.keychain > "$2"; /bin/cat "$1" >> "$2"')
+    guest.root("/bin/sh", "-c", script, "sh", certificate, roots, timeout=20)
+
+
 def trust_fixture_certificate(guest, certificate=None):
     # Clones and the batch's candidate image are disposable. Deleting them
     # discards the test keychain and any authorization state with the guest.
@@ -1324,11 +1337,16 @@ def own_tunnel_fixture(guest, output, case_id):
         suite = "group.com.alwaysconnect.app"
         guest.graphical_call(*defaults, "write", suite, "username", "-string", "vm-cstp-fixture")
         cleanup.callback(guest.graphical_call, *defaults, "delete", suite, "username")
-        certificate_der = subprocess.run(
-            ("/usr/bin/openssl", "x509", "-in", local / "client.pem", "-outform", "DER"),
-            capture_output=True, check=True, timeout=10).stdout
-        guest.graphical_call(*guest.runner, "cstp-select-identity",
-                             hashlib.sha256(certificate_der).hexdigest(), timeout=60)
+        if case_id in connected_cases.NO_CERTIFICATE_CASES:
+            (local / "no-client-certificate").touch()
+            trust_fixture_gateway_in_service(guest, f"{remote}/ca.pem")
+            identity = "none"
+        else:
+            certificate_der = subprocess.run(
+                ("/usr/bin/openssl", "x509", "-in", local / "client.pem", "-outform", "DER"),
+                capture_output=True, check=True, timeout=10).stdout
+            identity = hashlib.sha256(certificate_der).hexdigest()
+        guest.graphical_call(*guest.runner, "cstp-select-identity", identity, timeout=60)
         port, gateway_port = cleanup.enter_context(cstp_nat_relay(guest, address))
         batch.write_report(local / "options.json", {"address": address, "hostname": CSTP_GATEWAY_NAME,
                                                    "second_hostname": CSTP_SECOND_NAME,

@@ -927,3 +927,82 @@ def case_own_tun_17(scratch)
     { switch_while_connected: connected, switch_while_blocked: blocked, excluded_after: excluded }
   end
 end
+
+# The protected site inside the tunnel, by the address its rule's DNS gave.
+def connected_protected_site(session)
+  before = own_tun_events(session.directory, 'exit-business').size
+  _, _, https = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--fail',
+                               '--max-time', '7', '--cacert', File.join(session.directory, 'ca.pem'),
+                               '--resolve', "#{PROXY_HOST}:443:#{DNS_TUNNEL_ANSWER}", "https://#{PROXY_HOST}/")
+  [https.success?, own_tun_events(session.directory, 'exit-business').size - before]
+end
+
+# What the background service holds, for a before and after comparison.
+def connected_service_cost
+  rows = command('/bin/ps', '-axo', 'rss=,time=,comm=').lines.map(&:split)
+  row = rows.find { |_, _, name| name&.end_with?('/com.alwaysconnect.app.helper') }
+  row && { resident_kb: row[0].to_i, cpu_time: row[1] }
+end
+
+# A gateway that asks for no client certificate: openconnect goes there itself,
+# without the App's relay. The direct list, the proxies and exit protection
+# were all left out of such a login, and exit protection still said active
+# (DESIGN §133).
+def case_own_tun_24(scratch)
+  with_proxy_fixture(scratch) do
+    connected_case(scratch, 'OWN-TUN-24') do |session|
+      seen = { service: connected_service_cost }
+      check(own_tun_route(session.address.to_s).last == session.tunnel && protection_https(session.address) != 0,
+            'The public site did not use the VPN before it was listed')
+      vm_proxy_on
+      seen[:proxy_interface] = own_tun_proxy(scratch, session.tunnel)
+      vm_proxy_off
+      connected_with_router_dns(session) do
+        cli('config', 'set', 'split.direct.rules', JSON.generate(["full:#{PROBE_HOST}"]))
+        cli('split', 'direct', 'on')
+        seen[:listed_after] = connected_listed_site(session, 'first use').fetch(:seconds)
+        own_tun_dns(session.directory, session.options)
+
+        # Drop protection came on after this login. Exit protection starts the
+        # login over behind it and must keep the session: no second approval.
+        FileUtils.touch(File.join(session.directory, 'serve-doh'))
+        rule = vm_egress_fixture_rule('VM direct login', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
+        vm_egress_set_rules(rule)
+        before = connected_counts(session.directory)
+        cli('egress', 'set', 'on')
+        seen[:protected_after] = connected_again(session, before)
+        wait_until(15, 'Exit protection did not become active') { vm_egress_status['active'] == true }
+        seen[:answered_after] = dns_tunnel_answered(session.directory, 'turning exit protection on')
+        wait_until(15, 'The protected site did not open from an allowed country') do
+          connected_protected_site(session) == [true, 1] && vm_egress_status.fetch('level') == 'ok'
+        end
+        vm_egress_set_rules(rule.merge(countries: [VM_EGRESS_WRONG_COUNTRY]))
+        wait_until(15, 'The protected site stayed open from a country that is not allowed') do
+          connected_protected_site(session) == [false, 0]
+        end
+        vm_egress_set_rules(rule)
+
+        before = connected_counts(session.directory)
+        drop = File.join(session.directory, 'drop-tunnel')
+        FileUtils.touch(drop)
+        wait_until(12, 'The gateway did not drop the tunnel') do
+          own_tun_events(session.directory, 'tunnel-dropped').any?
+        end
+        FileUtils.rm_f(drop)
+        seen[:back_after] = connected_again(session, before)
+        connected_listed_site(session, 'after the reconnect')
+        dns_tunnel_answered(session.directory, 'the reconnect')
+        check(vm_egress_status['active'] == true, 'Exit protection was gone after the reconnect')
+
+        # Left on, it would go on protecting without the VPN (DESIGN §71).
+        before = connected_counts(session.directory)
+        cli('egress', 'set', 'off')
+        seen[:unprotected_after] = connected_again(session, before)
+      end
+      seen
+    rescue StandardError => error
+      status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
+      raise VMFaults::Error.new(status, safe_error(error.message), seen || {})
+    end
+  end
+end
