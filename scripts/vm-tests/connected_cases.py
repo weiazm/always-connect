@@ -11,7 +11,10 @@ from quality_ui_cases import _normalize
 from ui_flow_cases import FlowUI
 
 
-CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 24)) | {"DNS-07", "DNS-08", "DNS-09"}
+CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 25)) | {"DNS-07", "DNS-08", "DNS-09"}
+# These log in to a gateway that asks for no client certificate: openconnect
+# goes there itself, without the App's certificate relay.
+NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24"})
 FAULT_WORKER = "/private/var/root/alwaysconnect-vm-tests/faults.rb"
 
 
@@ -338,3 +341,7 @@ def case_own_tun_23(guest, output):
         (output / "question-gone").touch()
 
     return _run(guest, output, "OWN-TUN-23", during=screen.evidence()(watch))
+
+
+def case_own_tun_24(guest, output):
+    return _run(guest, output, "OWN-TUN-24", link_fault=True)

@@ -766,3 +766,101 @@ exit 0
         assert_eq!(engine.shared.core.lock().unwrap().direct_retries.capacity(),0,"recovered retry state must release its allocation");
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
     }
+
+    #[test]
+    fn direct_login_without_relay_runs_split_dns_and_proxy_and_disabled_split_ignores_rule_updates() {
+        let (support, guard, _) = recovery_guard("direct-login-split");
+        let engine = Engine::new(
+            Config {
+                no_routes: true,
+                test_active: true,
+                support_dir: support.to_string_lossy().into(),
+                boot_session: "B1".into(),
+                script_path: "/usr/bin/true".into(),
+                physical_if: "en0".into(),
+                drop_protection: true,
+                relay: None,
+                direct_domains: Some(vec!["direct.example".into()]),
+                ..Config::default()
+            },
+            Hooks {
+                state: Box::new(|_, _| {}),
+                terminal: Box::new(|_| {}),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| Some(("192.168.1.1".into(), "en0".into()))),
+                local_dns: Box::new(|_| vec!["192.168.1.1".into()]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
+                stopped: Box::new(|| {}),
+            },
+            guard.clone(),
+        );
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            assert!(c.config.relay.is_none() && c.manages_split_dns());
+            engine.shared.start_forwarder(&mut c);
+            assert!(c.forwarder.is_some(), "forwarder starts without a certificate relay");
+            c.physical_gateway = Some("192.168.1.1".into());
+            c.tunnel_if = Some("utun5".into());
+            c.tunnel_dns = vec!["10.1.1.1".into()];
+            engine.shared.load_pf(&mut c, Some("utun5".into()), vec!["198.51.100.1".into()], false);
+            let rules = guard.expected_rules().unwrap();
+            assert!(rules.contains("table <ac_direct> persist"), "direct table declared without relay");
+            assert!(rules.contains("pass out quick to <ac_direct> no state"), "direct table armed without relay");
+            engine.shared.refresh_network(&mut c);
+            assert_eq!(c.local_dns, vec!["192.168.1.1"], "local DNS collected without relay");
+        }
+        engine.update_direct_domains(vec![
+            "direct.example".into(),
+            "proxy:0 socks5 127.0.0.1 1080".into(),
+            "via:0:proxy.example".into(),
+        ]);
+        assert!(!dns_event(&engine, 0, "barrier.example", false));
+        {
+            let c = engine.shared.core.lock().unwrap();
+            assert!(c.proxy.is_some(), "split proxy stays active without a certificate relay");
+        }
+        engine.stop(false, false);
+        assert!(!dns_event(&engine, 0, "barrier.example", false));
+        drop(engine);
+
+        // An engine explicitly constructed without split DNS must not flip
+        // manages_split_dns() on late rule updates while forwarder is None.
+        let (disabled_support, disabled_guard, _) = recovery_guard("direct-login-split-disabled");
+        let disabled = Engine::new(
+            Config {
+                no_routes: true,
+                test_active: true,
+                support_dir: disabled_support.to_string_lossy().into(),
+                boot_session: "B1".into(),
+                script_path: "/usr/bin/true".into(),
+                physical_if: "en0".into(),
+                drop_protection: true,
+                relay: None,
+                direct_domains: None,
+                ..Config::default()
+            },
+            Hooks {
+                state: Box::new(|_, _| {}),
+                terminal: Box::new(|_| {}),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| None),
+                local_dns: Box::new(|_| vec![]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
+                stopped: Box::new(|| {}),
+            },
+            disabled_guard,
+        );
+        disabled.update_direct_domains(vec!["direct.example".into()]);
+        assert!(!dns_event(&disabled, 0, "barrier.example", false));
+        {
+            let c = disabled.shared.core.lock().unwrap();
+            assert!(!c.manages_split_dns() && c.config.direct_domains.is_none() && c.forwarder.is_none());
+        }
+        disabled.stop(false, false);
+        assert!(!dns_event(&disabled, 0, "barrier.example", false));
+        drop(disabled);
+        std::fs::remove_dir_all(support).unwrap();
+        std::fs::remove_dir_all(disabled_support).unwrap();
+    }

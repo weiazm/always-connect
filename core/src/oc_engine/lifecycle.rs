@@ -131,6 +131,7 @@ impl Shared {
                     }
                 }
                 Event::DirectDomains(d) => {
+                    if !c.manages_split_dns() { continue; }
                     let change = (c.config.direct_domains.as_ref() != Some(&d)).then_some(crate::reroute::RULES);
                     c.config.direct_domains = Some(d);
                     c.reset_direct_retries();

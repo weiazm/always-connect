@@ -675,6 +675,33 @@ expect = [
 refs = ["DESIGN §132", "I54"]
 
 [[case]]
+id = "OWN-TUN-24"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_24"
+timeout_sec = 420
+harness = "batch"
+title = "网关不要客户端证书时，直连名单、分流代理和出口保护同样生效"
+steps = [
+  "证书选「不使用证书」，连接不要求客户端证书的模拟网关，连上后再开断线保护",
+  "依次开分流代理、直连名单和出口保护，把允许的国家改成别的再改回来",
+  "让网关断开隧道，等它自己连回来，再关掉出口保护",
+]
+expect = [
+  "网关没有收到客户端证书；代理请求到达 SOCKS5 夹具的源站，名单里的网站走物理网卡，名单外仍走 VPN",
+  "打开和关掉出口保护都沿用原来的登录重连，不多登录一次；允许的国家能打开，换成别的国家后打不开",
+  "掉线重连后直连名单和出口保护都还在；断开后路由和 DNS 恢复，没有防火墙规则残留",
+]
+refs = ["DESIGN §133", "I55"]
+notes = "外部贡献 PR #234：后台服务只在有证书转接时才把分流规则和出口保护交给引擎，不用证书的登录三样都不生效，出口保护还显示生效中。引擎级的同一故障见 OWN-15"
+
+[[case]]
 id = "OWN-TUN-03"
 feature = "drop-protection"
 type = "fault"
@@ -2234,6 +2261,47 @@ expect = [
 ]
 refs = ["DESIGN §128", "I53"]
 notes = "0.7.27 关闭断线保护后跳过网关准备，证书转接向入口反复发送登录 POST，持续收到 302，收不到手机确认。"
+
+[[case]]
+id = "OWN-15"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh direct-login-split-and-egress"
+timeout_sec = 600
+title = "不用证书登录时，后台服务照样把分流和出口保护交给引擎（模拟引擎）"
+run = ["scripts/session-test.sh direct-login-split-and-egress", "cd core && cargo test oc_engine"]
+expect = [
+  "没有证书转接时 DNS 转发器和分流代理都在跑，pf 里有直连表",
+  "打开出口保护后用原来的登录重连，新登录经出口保护的闸门启动",
+]
+refs = ["DESIGN §133"]
+notes = "外部贡献 PR #234。换回修复前的产品代码，分流没有启动、直连表没有装上、出口保护没有重连，三处失败。真实路由、防火墙和 DNS 见 OWN-TUN-24"
+
+[[case]]
+id = "OWN-16"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh egress-after-late-protection"
+timeout_sec = 300
+title = "连上之后才开断线保护，再开出口保护也能自己重连（模拟引擎）"
+run = ["scripts/session-test.sh egress-after-late-protection"]
+expect = [
+  "证书登录和不用证书的登录各走一遍：连上后把断线保护关掉再打开，然后打开出口保护，新登录都经出口保护的闸门启动",
+]
+refs = ["DESIGN §133.3"]
+notes = "2026-12-27 OWN-TUN-24 第一次真跑时发现：后台服务停在「正在连接」，网络一直封着，60 秒内没有再登录。0.7.31 的代码上两种登录都失败"
 
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 

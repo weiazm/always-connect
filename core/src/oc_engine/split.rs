@@ -64,6 +64,12 @@ impl Core {
             .with_protection(self.protected_sites.clone())
     }
 
+    /// Whether this session owns split DNS forwarding (independent of whether
+    /// a client-certificate relay is used).
+    pub(super) fn manages_split_dns(&self) -> bool {
+        self.forwarder.is_some() || self.config.direct_domains.is_some()
+    }
+
     pub(super) fn install_dns_rules(&mut self, rules: &dns_forwarder::SplitRules) {
         let Some(forwarder) = &self.forwarder else { return };
         if self.config.drop_protection && self.last_pf.is_some()
@@ -84,7 +90,7 @@ impl Shared {
         #[cfg(test)]
         let test_port = c.config.test_dns_port;
         #[cfg(not(test))]
-        let test_port = 15353;
+        let test_port = 0;
         let port = if c.config.test_active { test_port } else { 53 };
         let weak = Arc::downgrade(self);
         let hook: dns_forwarder::AnswerHook = Box::new(move |answer| {
@@ -716,7 +722,7 @@ impl Shared {
                     c.tunnel_dns = servers.to_vec();
                 }
                 c.tunnel_retrying = false;
-                if c.forwarder.is_some() || c.config.relay.is_some() {
+                if c.manages_split_dns() {
                     c.local_dns = if c.config.no_routes { Vec::new() } else { (self.hooks.local_dns)(&c.config.physical_if) };
                 }
                 c.tunnel_if = tun.clone();
@@ -831,7 +837,7 @@ impl Shared {
         let Some((tun,gateway_ips))=c.last_pf.clone() else {return false;};
         c.pf_needs_load=true;
         let split=c.forwarder.is_some();
-        let own_dns=c.config.direct_domains.is_some()||c.config.relay.is_some()||split;
+        let own_dns=c.manages_split_dns();
         let connected=c.last_allow_direct_egress&&!own_dns&&!c.recovery_suspended();
         let mut tunnel_dns_servers = c.tunnel_dns.clone();
         if let Some(forwarder) = &c.forwarder { tunnel_dns_servers.extend(forwarder.plain_tunnel_dns()); }
@@ -969,7 +975,7 @@ impl Shared {
             (!c.proxy_routes_ready && c.hook_fired && !c.tunnel_retrying && !c.pf_needs_load && !c.recovery_suspended()) {
             self.route_networks_direct(c);
         }
-        if c.forwarder.is_some() || c.config.relay.is_some() {
+        if c.manages_split_dns() {
             let dns = (self.hooks.local_dns)(&interface);
             if dns != c.local_dns {
                 c.local_dns = dns;
@@ -1006,7 +1012,7 @@ impl Shared {
             crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
         }
         c.tunnel_if = None;
-        if c.forwarder.is_some() || c.config.relay.is_some() {
+        if c.manages_split_dns() {
             c.local_dns = if c.config.no_routes { Vec::new() } else { (self.hooks.local_dns)(interface) };
         }
         self.reconfirm_tunnel(c);

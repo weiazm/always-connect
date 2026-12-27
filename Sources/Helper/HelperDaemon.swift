@@ -614,9 +614,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             supportDir: nil
         )
         config.relay = relay
-        // Own connection: the domain split's forwarder runs (§26.5).
-        if relay != nil { config.directDomainsText = directRuleText }
-        if relay != nil { config.egress = egress }
+        // Own connection: the domain split's forwarder and exit protection run
+        // regardless of whether a client-certificate relay is used (§26.5).
+        config.directDomainsText = directRuleText
+        config.egress = egress
         config.dropProtection = dropProtection
         if !TestSeam.isActive || login != nil {
             config.loginTarget = GatewayAddress(server)
@@ -806,7 +807,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// Use the normal same-login handover so the cookie and network hold survive.
     @discardableResult
     private func restartForEgressChange() -> Bool {
-        guard relay != nil, let parameters = activeParameters else { return false }
+        guard engine != nil, let parameters = activeParameters else { return false }
+        prepareRestart(server: parameters[0])
         startEngine(server: parameters[0], group: parameters[1], username: parameters[2],
                     password: parameters[3], parameters: parameters) { _ in }
         // Told before the App hears that its change is saved: with the old
@@ -816,6 +818,17 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         lastDetail = "starting"
         push(state: lastStateCode, detail: lastDetail)
         return true
+    }
+
+    /// Drop protection may have come on after this login, which then never
+    /// prepared a gateway address. A protected start without one is refused
+    /// and nobody tries again (§133.3). The running tunnel has verified its
+    /// gateway: the relay's, or the one remembered when it came up.
+    private func prepareRestart(server: String) {
+        guard dropProtection, let target = GatewayAddress(server), preparedLogin?.target != target,
+              let physical = loginPhysicalInterface() else { return }
+        let gateways = relay.map { [$0.gatewayIp] } ?? loginAddresses(for: target)
+        if !gateways.isEmpty { preparedLogin = (target, gateways, physical) }
     }
 
     func setEgressProtection(_ json: String, withReply reply: @escaping (Bool) -> Void) {
@@ -833,11 +846,12 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         egress = config
         egressJSON = json
         egressConfigured = true
-        if relay != nil && modeChanged {
+        let hasActiveEngine = engine != nil
+        if hasActiveEngine && modeChanged {
             // Only switching the gate on or off changes how OpenConnect is started.
             HelperSession.log("egress: protection turned \(config.isActive ? "on" : "off"); reconnecting with the same login")
         }
-        if relay != nil && !(modeChanged && restartForEgressChange()) { engine?.updateEgress(json) }
+        if hasActiveEngine && !(modeChanged && restartForEgressChange()) { engine?.updateEgress(json) }
         proxyOnly?.updateEgress(config.isActive ? json : nil)
         reconcileProxyOnly()
     }
