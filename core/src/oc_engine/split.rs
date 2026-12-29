@@ -833,7 +833,8 @@ impl Shared {
                 c.declined_approvals = 0;
                 c.episode_retries = 0;
                 c.in_drop_episode = false;
-                c.driver.on_auth_outcome(AuthOutcome::Success);
+                c.tunnel_connected_at_ms = Some(self.now_ms());
+                c.driver.on_connected_keeping_backoff();
                 let allow = c.config.allow_direct_egress_when_connected;
                 let guard_start = Instant::now();
                 self.load_pf(c, tun, gateway.into_iter().collect(), allow);
@@ -852,6 +853,7 @@ impl Shared {
             }
             "attempt-reconnect" => {
                 // openconnect is retrying inside the same process (§28.1).
+                let _ = self.settle_tunnel_stability(c);
                 c.proxy_routes_ready = false;
                 let repeated = std::mem::replace(&mut c.tunnel_retrying, true);
                 self.tunnel_broke(c, repeated);
@@ -901,6 +903,9 @@ impl Shared {
                     c.direct_certificate_error = None;
                 }
                 self.route_networks_direct(c);
+                c.tunnel_connected_at_ms = Some(self.now_ms());
+                c.server_disconnected = false;
+                c.server_disconnect_reason = None;
                 self.report(c, "tunnel up");
                 c.request_reroute(crate::reroute::CONNECTION);
             }

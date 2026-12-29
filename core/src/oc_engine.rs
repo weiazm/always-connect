@@ -118,6 +118,9 @@ pub struct Config {
     /// One-shot limit between CSTP tunnel negotiation and AC_HOOK connect
     /// before retrying on the saved session (DESIGN §136.2). Default 30 s.
     pub connect_hook_timeout_secs: Option<f64>,
+    /// Minimum tunnel uptime before reconnect backoff and consecutive
+    /// server-disconnect counters reset (DESIGN §136.4). Default 60 s.
+    pub stable_tunnel_secs: Option<f64>,
     pub push_backoff: Vec<f64>,
     /// Egress protection (DESIGN §66): when on (and drop protection is on),
     /// openconnect runs in --script-tun mode through the gate program.
@@ -137,6 +140,12 @@ pub const APPROVAL_UNANSWERED_SECS: f64 = 180.0;
 /// back (`AC_HOOK connect`), after which the attempt retries on the saved
 /// session via SIGHUP (DESIGN §136.2).
 pub const CONNECT_HOOK_TIMEOUT_SECS: f64 = 30.0;
+/// Minimum time a tunnel must stay up before backoff and consecutive
+/// server-disconnect counts reset (DESIGN §136.4).
+pub const STABLE_TUNNEL_SECS: f64 = 60.0;
+/// Consecutive server-initiated disconnects without reaching `STABLE_TUNNEL_SECS`
+/// before stopping instead of fighting another session (DESIGN §136.4).
+pub const SERVER_DISCONNECT_LIMIT: u32 = 3;
 /// After a quick failed phone confirmation, ask once more after this
 /// (±20%; the first push backoff when configured) before giving up (§43).
 pub const DECLINED_RETRY: f64 = 30.0;
@@ -183,6 +192,9 @@ pub enum Terminal {
     /// confirmation failed quickly twice in a row (§43): declined on the
     /// phone, or the phone could not reach its service.
     ApprovalDeclined = 4,
+    /// The gateway actively ended the tunnel repeatedly without it staying up
+    /// (e.g. second device on the same account or admin disconnect, §136.4).
+    ServerDisconnected = 5,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -629,6 +641,13 @@ struct Core {
     connect_hook_deadline_ms: Option<u64>,
     connect_hook_timed_out: bool,
     connect_hook_timeouts: u32,
+    /// When the current tunnel entered Connected (sleep-inclusive ms, §136.4).
+    tunnel_connected_at_ms: Option<u64>,
+    /// OpenConnect printed a server-initiated disconnect line in this attempt.
+    server_disconnected: bool,
+    server_disconnect_reason: Option<String>,
+    /// Short-lived tunnels ended by the gateway in a row (§136.4).
+    consecutive_server_disconnects: u32,
     last_credential_wait: f64,
     unanswered_since_ms: Option<u64>,
     expired_approvals: usize,
@@ -786,6 +805,10 @@ impl Engine {
                 connect_hook_deadline_ms: None,
                 connect_hook_timed_out: false,
                 connect_hook_timeouts: 0,
+                tunnel_connected_at_ms: None,
+                server_disconnected: false,
+                server_disconnect_reason: None,
+                consecutive_server_disconnects: 0,
                 last_credential_wait: 0.0,
                 unanswered_since_ms: None,
                 expired_approvals: 0,

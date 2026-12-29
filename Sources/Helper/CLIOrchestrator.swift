@@ -44,7 +44,7 @@ final class CLIOrchestrator {
     }
 
     enum FedCredential { case password, cookie }
-    enum TerminalReason { case stoppedManual, authFailure, attemptsExhausted, componentMissing, approvalDeclined }
+    enum TerminalReason { case stoppedManual, authFailure, attemptsExhausted, componentMissing, approvalDeclined, serverDisconnected }
 
     /// The Rust engine's Terminal codes (core/src/oc_engine.rs).
     static func terminalReason(_ code: Int32) -> TerminalReason {
@@ -53,6 +53,7 @@ final class CLIOrchestrator {
         case 1: return .authFailure
         case 3: return .componentMissing
         case 4: return .approvalDeclined
+        case 5: return .serverDisconnected
         default: return .attemptsExhausted
         }
     }

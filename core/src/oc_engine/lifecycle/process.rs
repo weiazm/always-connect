@@ -171,6 +171,9 @@ impl Shared {
         c.approval_unanswered_expired = false;
         c.connect_hook_deadline_ms = None;
         c.connect_hook_timed_out = false;
+        c.tunnel_connected_at_ms = None;
+        c.server_disconnected = false;
+        c.server_disconnect_reason = None;
         Self::cancel(c, Timer::ConnectHook);
         self.close_login_input(c);
         c.challenge = Default::default();
@@ -451,6 +454,12 @@ impl Shared {
             if cstp_dns::log_transport_event(&c.transport_logged, &redacted, now) {
                 crate::network_guard::log(&format!("[engine] openconnect: {redacted}"));
                 c.transport_logged = Some((redacted.clone(), now));
+            }
+        }
+        if let Some(reason) = cstp_dns::server_disconnect(line) {
+            c.server_disconnected = true;
+            if let Some(reason) = reason {
+                c.server_disconnect_reason = Some(redact(&reason));
             }
         }
         if c.config.debug_child_output {

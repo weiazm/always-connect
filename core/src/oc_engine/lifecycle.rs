@@ -35,6 +35,10 @@ impl Core {
     pub(super) fn connect_hook_timeout_secs(&self) -> f64 {
         self.config.connect_hook_timeout_secs.filter(|v| *v > 0.0).unwrap_or(CONNECT_HOOK_TIMEOUT_SECS)
     }
+
+    pub(super) fn stable_tunnel_secs(&self) -> f64 {
+        self.config.stable_tunnel_secs.filter(|v| *v > 0.0).unwrap_or(STABLE_TUNNEL_SECS)
+    }
 }
 
 impl Shared {
@@ -941,9 +945,52 @@ impl Shared {
         c.tunnel_if = None;
         self.update_forwarder(c);
         if c.hook_fired {
+            let _lived_long = self.settle_tunnel_stability(c);
+            let server_kicked = std::mem::take(&mut c.server_disconnected);
+            let kick_reason = c.server_disconnect_reason.take();
+            if server_kicked {
+                c.consecutive_server_disconnects = c.consecutive_server_disconnects.saturating_add(1);
+                network_guard::log(&format!(
+                    "[engine] server disconnected tunnel (consecutive={}/{}): {}",
+                    c.consecutive_server_disconnects,
+                    SERVER_DISCONNECT_LIMIT,
+                    kick_reason.as_deref().unwrap_or("no reason stated")
+                ));
+                if c.consecutive_server_disconnects >= SERVER_DISCONNECT_LIMIT {
+                    if !c.config.drop_protection {
+                        self.give_back_local_network(c);
+                    } else if let Some((tun, gws)) = c.last_pf.clone() {
+                        self.load_pf(c, Some(tun), gws, false);
+                    }
+                    c.request_reroute(crate::reroute::CONNECTION);
+                    let _ = c.driver.on_drop(false);
+                    c.driver.on_auth_outcome(AuthOutcome::Rejected);
+                    let msg = match kick_reason {
+                        Some(reason) => format!(
+                            "VPN 网关连续断开连接（原因：{reason}），已停止重连。可能是账号已在其他设备登录或被管理员下线，确认后点「重新连接」"
+                        ),
+                        None => "VPN 网关连续断开连接，已停止重连。可能是账号已在其他设备登录或被管理员下线，确认后点「重新连接」".to_string(),
+                    };
+                    c.last_error = Some(msg.clone());
+                    self.finish_terminal(c, Terminal::ServerDisconnected, &msg);
+                    return;
+                }
+            } else {
+                c.consecutive_server_disconnects = 0;
+            }
             if let DriverAction::Reauthenticate { delay } = c.driver.on_drop(false) {
                 c.in_drop_episode = true;
-                self.report(c, "dropped, retrying");
+                let detail = if server_kicked {
+                    let msg = match kick_reason {
+                        Some(reason) => format!("VPN 网关主动断开连接（原因：{reason}），正在重连"),
+                        None => "VPN 网关主动断开连接，正在重连".to_string(),
+                    };
+                    c.last_error = Some(msg.clone());
+                    msg
+                } else {
+                    "dropped, retrying".to_string()
+                };
+                self.report(c, &detail);
                 if !c.config.drop_protection {
                     self.give_back_local_network(c);
                 } else if let Some((tun, gws)) = c.last_pf.clone() {
@@ -970,6 +1017,20 @@ impl Shared {
         // router should say so while the user is still watching.
         self.probe_gateway_path(c);
         self.handle_post_auth_failure(c, detail);
+    }
+
+    pub(super) fn settle_tunnel_stability(&self, c: &mut Core) -> bool {
+        let Some(connected_at) = c.tunnel_connected_at_ms.take() else {
+            return false;
+        };
+        let lived_secs = self.now_ms().saturating_sub(connected_at) as f64 / 1000.0;
+        if lived_secs >= c.stable_tunnel_secs() {
+            c.driver.reset_backoff();
+            c.consecutive_server_disconnects = 0;
+            true
+        } else {
+            false
+        }
     }
 
     fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {

@@ -357,4 +357,133 @@ exit 1
     assert!(h.saw_detail("手机上的登录确认没有通过，"), "must report declined confirmation");
 }
 
+/// F-13: Repeated server-initiated disconnects on short-lived tunnels must
+/// log and report the gateway's reason, keep growing backoff (not reset on
+/// brief tunnels), and stop after SERVER_DISCONNECT_LIMIT kicks in a row.
+#[test]
+fn server_disconnect_records_reason_backs_off_and_stops_after_consecutive_kicks() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r cred
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+printf "Received server disconnect: b0 'User disconnected'\n" >&2
+printf 'Session terminated by server; exiting.\n' >&2
+exit 1
+"#;
+    let h = Harness::new("f13-kicked", script, |c| {
+        c.stable_tunnel_secs = Some(60.0);
+        c.max_attempts = Some(10);
+    });
+    h.use_test_clock();
+    h.engine.start();
+    // Advance the test clock only 5 s on each kick (< 60 s stability window),
+    // and let system_woke skip the real-time backoff sleep so the test is fast
+    // while verifying that the second backoff deadline is strictly longer than the first.
+    let mut delays = Vec::new();
+    for attempt in 1..SERVER_DISCONNECT_LIMIT {
+        assert!(wait_for(Duration::from_secs(5), || {
+            let c = h.engine.shared.core.lock().unwrap();
+            c.attempts == attempt && c.respawn_waiting
+        }), "attempt {attempt} should enter respawn backoff");
+        let (now, deadline) = {
+            let c = h.engine.shared.core.lock().unwrap();
+            (h.engine.shared.now_ms(), c.respawn_deadline_ms.expect("respawn deadline"))
+        };
+        delays.push(deadline.saturating_sub(now));
+        h.advance_ms(deadline.saturating_sub(now) + 100);
+        h.engine.system_woke();
+    }
+    assert_eq!(
+        h.terminal.recv_timeout(Duration::from_secs(5)).ok(),
+        Some(Terminal::ServerDisconnected as i32),
+        "must stop with Terminal::ServerDisconnected after {} consecutive kicks",
+        SERVER_DISCONNECT_LIMIT
+    );
+    assert_eq!(h.attempts(), SERVER_DISCONNECT_LIMIT);
+    assert!(
+        delays[1] > delays[0],
+        "backoff must grow when tunnel lived < 60 s: first={}ms second={}ms",
+        delays[0], delays[1]
+    );
+    assert!(h.saw_detail("VPN 网关主动断开连接（原因：User disconnected）"),
+        "intermediate kicks must report the gateway's reason");
+    let last_error = h.engine.shared.core.lock().unwrap().last_error.clone().unwrap_or_default();
+    assert!(last_error.contains("VPN 网关连续断开连接（原因：User disconnected）"),
+        "terminal message must name the gateway disconnect reason: {last_error}");
+    assert_eq!(
+        crate::diagnostics::detail(&serde_json::Value::from(last_error)),
+        "VPN 网关连续断开连接，已停止重连",
+        "exported diagnostics must classify without leaking raw gateway text"
+    );
+}
+
+/// F-13: A tunnel that survives >= 60 s resets both backoff and the
+/// consecutive server-disconnect counter, so an occasional session limit
+/// after hours of normal use reconnects cleanly.
+#[test]
+fn long_lived_tunnel_resets_backoff_and_server_disconnect_counter() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r cred
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+touch "$root/up-$count"
+while [ ! -f "$root/kick-$count" ]; do sleep 0.01; done
+if [ "$count" -le 3 ]; then
+    printf "Received server disconnect: b3 'Session timeout'\n" >&2
+    printf 'Session terminated by server; exiting.\n' >&2
+    exit 1
+fi
+sleep 30
+"#;
+    let h = Harness::new("f13-stable-reset", script, |c| {
+        c.stable_tunnel_secs = Some(60.0);
+        c.max_attempts = Some(6);
+    });
+    h.use_test_clock();
+    h.engine.start();
+
+    // Attempts 1 and 2: short-lived (5 s < 60 s) kicks -> consecutive = 1, 2.
+    for n in 1..=2 {
+        assert!(wait_for(Duration::from_secs(5), || h.dir.join(format!("up-{n}")).exists()));
+        h.barrier();
+        h.advance_ms(5_000);
+        std::fs::write(h.dir.join(format!("kick-{n}")), "1").unwrap();
+        assert!(wait_for(Duration::from_secs(5), || h.engine.shared.core.lock().unwrap().respawn_waiting));
+        let left = {
+            let c = h.engine.shared.core.lock().unwrap();
+            c.respawn_deadline_ms.unwrap().saturating_sub(h.engine.shared.now_ms())
+        };
+        h.advance_ms(left + 100);
+        h.engine.system_woke();
+    }
+
+    // Attempt 3: lives 90 s (>= 60 s!) before being kicked -> resets counter and backoff.
+    assert!(wait_for(Duration::from_secs(5), || h.dir.join("up-3").exists()));
+    h.barrier();
+    h.advance_ms(90_000);
+    std::fs::write(h.dir.join("kick-3"), "1").unwrap();
+    assert!(wait_for(Duration::from_secs(5), || h.engine.shared.core.lock().unwrap().respawn_waiting),
+        "a tunnel that lived 90 s must reset consecutive kicks and retry instead of stopping");
+    let (consecutive, delay_ms) = {
+        let c = h.engine.shared.core.lock().unwrap();
+        (c.consecutive_server_disconnects, c.respawn_deadline_ms.unwrap().saturating_sub(h.engine.shared.now_ms()))
+    };
+    assert_eq!(consecutive, 1, "counter reset before counting the post-stable kick as #1");
+    assert!(delay_ms <= 2_000, "backoff reset after 90 s uptime, got {delay_ms} ms");
+
+    // Advance past ~1 s backoff and verify attempt 4 comes up.
+    h.advance_ms(delay_ms + 100);
+    h.engine.system_woke();
+    assert!(wait_for(Duration::from_secs(5), || h.dir.join("up-4").exists()),
+        "attempt 4 must come up after stable reset");
+    assert!(h.terminal.try_recv().is_err(), "must not have terminated");
+}
+
+
 

@@ -824,9 +824,15 @@ pub(crate) fn detail(value: &Value) -> Cow<'static, str> {
         }
         other => {
             let text = other.unwrap_or("");
-            crate::oc_engine::login_failure_detail(text).map(Cow::Borrowed)
-                .or_else(|| crate::app_notice::known(text))
-                .unwrap_or_else(|| other_detail(text).into())
+            if text.starts_with("VPN 网关连续断开连接") {
+                "VPN 网关连续断开连接，已停止重连".into()
+            } else if text.starts_with("VPN 网关主动断开连接") {
+                "VPN 网关主动断开连接".into()
+            } else {
+                crate::oc_engine::login_failure_detail(text).map(Cow::Borrowed)
+                    .or_else(|| crate::app_notice::known(text))
+                    .unwrap_or_else(|| other_detail(text).into())
+            }
         }
     }
 }
