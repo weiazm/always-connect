@@ -314,6 +314,8 @@ end
         self.assertIn("capture('/usr/sbin/arp', '-d', target_router", faults_text)
         self.assertIn("https_probe('--interface', bridge, *probe_resolve)", faults_text)
         self.assertIn("unless tunnel_default", faults_text)
+        self.assertIn("bridge_dns = en_dns.reject { |ip| ip == @address }", faults_text)
+        self.assertIn("VMFaults.poll(8, 'The original interface lost its address or configured router')", faults_text)
 
     def test_chaos_verify_proxy_site_waits_briefly_and_fails_when_broken(self):
         harness = f"""

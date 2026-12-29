@@ -1016,11 +1016,11 @@ module VMFaults
                'second-interface DNS must be a canonical fixture, guest or router IPv4')
         bridge_dns = [custom_dns]
       else
-        # In other-router mode bridge1 sits on 192.168.127.128/25; putting en0's
-        # own IP (@address) as bridge1's DNS causes IP_BOUND_IF=bridge1 queries
-        # to emit traffic for @address from bridge1's MAC, triggering DHCP DECLINE
-        # on en0 and breaking host SSH forwarding.
-        bridge_dns = mode == 'other-router' ? en_dns.reject { |ip| ip == @address } : en_dns
+        # Putting en0's own IP (@address) as bridge1's DNS breaks IP_BOUND_IF=bridge1
+        # upstream queries (macOS scoped routing will not deliver to en0's local
+        # address, and in other-router mode triggers DHCP DECLINE on en0). Fall back
+        # to target_router, which serves upstream DNS on the gvproxy userspace net.
+        bridge_dns = en_dns.reject { |ip| ip == @address }
         bridge_dns = [target_router] if bridge_dns.empty?
       end
       # If custom_dns is a /32 alias on @interface (e.g. PRX-26's 192.0.2.54),
@@ -1144,10 +1144,13 @@ module VMFaults
             default_route == [bridge, target_router]
           end
         end
-        en_after_ip = interface_address
-        en_after_scutil = capture(scutil, input: "show #{en_key}\n").first[/Router : (\S+)/, 1]
-        verify(en_after_ip == @address && en_after_scutil == @gateway,
-               'The original interface lost its address or configured router')
+        en_after_ip = nil
+        en_after_scutil = nil
+        VMFaults.poll(8, 'The original interface lost its address or configured router') do
+          en_after_ip = interface_address
+          en_after_scutil = capture(scutil, input: "show #{en_key}\n").first[/Router : (\S+)/, 1]
+          en_after_ip == @address && en_after_scutil == @gateway
+        end
 
         pf_active = !capture(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').first.strip.empty?
         tunnel_default = default_route.first&.start_with?('utun')
