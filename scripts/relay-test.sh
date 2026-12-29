@@ -77,10 +77,11 @@ done
 cp "$W/support/relay/client.key" relay-client.key
 [ -s relay-client.pem ] && [ -s relay-client.key ] || { echo "FAIL relay client identity"; exit 1; }
 
-start_relay() { # listen upstream [identity.p12 [renewal.p12 [mode]]] -> sets RELAY_IP RELAY_PIN
+start_relay() { # listen upstream [identity.p12 [renewal.p12 [mode]]] -> sets RELAY_IP RELAY_PIN RELAY_PID
     "$W/RelayHarness" relay "${3:-company.p12}" test ca.der "$1" "$2" relay-client.pem ${4:+"$4"} ${5:+"$5"} \
         > "$W/relay-$1.out" 2>&1 &
-    PIDS+=($!)
+    RELAY_PID=$!
+    PIDS+=($RELAY_PID)
     for _ in $(seq 1 40); do grep -q "^READY\|^SKIP" "$W/relay-$1.out" && break; sleep 0.25; done
     if grep -q "^SKIP" "$W/relay-$1.out"; then echo "SKIP relay: $(cat "$W/relay-$1.out")"; exit 0; fi
     read -r _ RELAY_IP RELAY_PIN < <(grep "^READY" "$W/relay-$1.out")
@@ -169,6 +170,20 @@ grep -q "^KEY_PERMISSION waiting$" "$W/relay-4481.out" &&
     grep -q "^KEY_PERMISSION done$" "$W/relay-4481.out" &&
     pass "dismissed SecurityAgent dialog clears notice and restores normal timeout" ||
     { fail "dismissed SecurityAgent dialog behavior"; cat "$W/relay-4481.out"; }
+
+# 3f (§137.8 / OWN-TUN-28): pre-tunnel login keeps a still-viable connection open
+# when a better path appears, closes promptly if it actually becomes unviable,
+# and keeps the existing better-path close behavior once the tunnel is established.
+start_relay 4483 4484 company.p12 company.p12 path-events
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" path_events 4483 4484 "$D" "$RELAY_PID" login-better-viable || FAILS=$((FAILS + 1))
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" path_events 4483 4484 "$D" "$RELAY_PID" login-better-unviable || FAILS=$((FAILS + 1))
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" path_events 4483 4484 "$D" "$RELAY_PID" tunnel-better || FAILS=$((FAILS + 1))
+sleep 0.2
+grep -q "keeping viable login connection" "$W/relay.log" &&
+    grep -q "gateway path gone while another network is available" "$W/relay.log" &&
+    grep -q "another network took over" "$W/relay.log" &&
+    pass "relay log records pre-tunnel keep, unviable fast close, and in-tunnel takeover" ||
+    { fail "relay log missing expected path-event records"; grep -E "better path|viable|took over|path gone" "$W/relay.log" || true; }
 
 # 4
 python3 -I "$ROOT/core/scripts/mock-anyconnect.py" 4464 gateway.pem gateway.key ca.pem \

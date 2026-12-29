@@ -29,6 +29,8 @@ a RelayHarness relay already listening on <relay-port> and forwarding to
 <dir> holds ca.pem, gateway.pem/.key (fixture identity) and
 relay-client.pem/.key (what the Helper hands openconnect).
 """
+import os
+import signal
 import socket
 import ssl
 import sys
@@ -411,6 +413,204 @@ def stall_cert(relay_port, fixture_port, d, attempts):
     return all(x < 3.0 for x in elapsed)
 
 
+def path_events(relay_port, fixture_port, d, relay_pid, case):
+    """Exercise NWConnection betterPath / viability updates on real loopback sockets (§137.8)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(d / "gateway.pem", d / "gateway.key")
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(d / "ca.pem")
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", fixture_port))
+    listener.listen()
+    listener.settimeout(10)
+
+    def read_until(conn, marker):
+        buf = b""
+        while marker not in buf:
+            part = conn.recv(4096)
+            if not part:
+                break
+            buf += part
+        return buf
+
+    try:
+        if case == "login-better-viable":
+            errors = []
+            def serve():
+                try:
+                    conn, _ = listener.accept()
+                    with ctx.wrap_socket(conn, server_side=True) as conn:
+                        conn.settimeout(5)
+                        req = read_until(conn, b"</password>")
+                        if b"<password>" not in req:
+                            raise AssertionError("missing login POST body")
+                        # Better path arrives while original path stays viable.
+                        os.kill(relay_pid, signal.SIGUSR1)
+                        # Wait well past betterPathDelay (0.4 s) before answering.
+                        time.sleep(1.0)
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n"
+                            b'<config-auth><auth id="success"/></config-auth>'
+                        )
+                        time.sleep(0.2)
+                except Exception as error:
+                    errors.append(repr(error))
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            reply = b""
+            try:
+                with client_context(d, "relay-client").wrap_socket(
+                        socket.create_connection(("127.0.0.1", relay_port), timeout=5),
+                        server_hostname="localhost") as conn:
+                    conn.settimeout(5)
+                    body = b"<password>secret</password>"
+                    conn.sendall(
+                        b"POST /auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+                        + str(len(body)).encode() + b"\r\n\r\n" + body
+                    )
+                    reply = read_until(conn, b"</config-auth>")
+            except Exception as error:
+                errors.append(repr(error))
+            thread.join(timeout=5)
+            ok = not errors and b"HTTP/1.1 200 OK" in reply and b'auth id="success"' in reply
+            print(("PASS " if ok else "FAIL ") + "pre-tunnel better path with viable link keeps login open and delivers answer")
+            if errors or not ok:
+                print(f"  errors={errors} reply={reply!r}")
+            return ok
+
+        if case == "login-better-unviable":
+            all_ok = True
+            for order in ("better-then-unviable", "unviable-then-better"):
+                errors = []
+                trigger_at = [0.0]
+                premature = [False]
+                def serve(order=order):
+                    try:
+                        conn, _ = listener.accept()
+                        with ctx.wrap_socket(conn, server_side=True) as conn:
+                            conn.settimeout(5)
+                            req = read_until(conn, b"</password>")
+                            if b"<password>" not in req:
+                                raise AssertionError("missing login POST body")
+                            if order == "better-then-unviable":
+                                os.kill(relay_pid, signal.SIGUSR1)
+                                # Must remain open past betterPathDelay (0.4 s) while still viable.
+                                time.sleep(0.6)
+                                trigger_at[0] = time.monotonic()
+                                os.kill(relay_pid, signal.SIGUSR2)
+                            else:
+                                os.kill(relay_pid, signal.SIGUSR2)
+                                time.sleep(0.1)
+                                trigger_at[0] = time.monotonic()
+                                os.kill(relay_pid, signal.SIGUSR1)
+                            # Keep server open until relay closes the pair.
+                            try:
+                                while conn.recv(4096):
+                                    pass
+                            except OSError:
+                                pass
+                    except Exception as error:
+                        errors.append(repr(error))
+
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                closed_at = 0.0
+                try:
+                    with client_context(d, "relay-client").wrap_socket(
+                            socket.create_connection(("127.0.0.1", relay_port), timeout=5),
+                            server_hostname="localhost") as conn:
+                        conn.settimeout(5)
+                        body = b"<password>secret</password>"
+                        conn.sendall(
+                            b"POST /auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+                            + str(len(body)).encode() + b"\r\n\r\n" + body
+                        )
+                        try:
+                            data = conn.recv(4096)
+                            if data:
+                                errors.append(f"unexpected data: {data!r}")
+                        except (ssl.SSLError, ConnectionError, OSError):
+                            pass
+                        closed_at = time.monotonic()
+                        if trigger_at[0] == 0.0:
+                            premature[0] = True
+                except Exception as error:
+                    errors.append(repr(error))
+                thread.join(timeout=5)
+                elapsed = (closed_at - trigger_at[0]) if trigger_at[0] > 0 else -1.0
+                # Must close far faster than pathGoneDelay (3.0 s) and never before unviable.
+                ok = not errors and not premature[0] and 0.05 <= elapsed < 1.2
+                print(("PASS " if ok else "FAIL ")
+                      + f"pre-tunnel better path + unviable ({order}) closes promptly ({elapsed:.2f}s)")
+                if not ok:
+                    print(f"  errors={errors} premature={premature[0]} elapsed={elapsed:.2f}")
+                all_ok = all_ok and ok
+                time.sleep(0.15)
+            return all_ok
+
+        if case == "tunnel-better":
+            errors = []
+            trigger_at = [0.0]
+            def serve():
+                try:
+                    conn, _ = listener.accept()
+                    with ctx.wrap_socket(conn, server_side=True) as conn:
+                        conn.settimeout(5)
+                        read_until(conn, b"\r\n\r\n")
+                        conn.sendall(b"HTTP/1.1 200 Connected\r\n\r\n")
+                        got = b""
+                        while len(got) < len(FRAMES[0]):
+                            part = conn.recv(4096)
+                            if not part:
+                                raise EOFError("closed before first CSTP frame")
+                            got += part
+                        trigger_at[0] = time.monotonic()
+                        os.kill(relay_pid, signal.SIGUSR1)
+                        try:
+                            while conn.recv(4096):
+                                pass
+                        except OSError:
+                            pass
+                except Exception as error:
+                    errors.append(repr(error))
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            closed_at = 0.0
+            try:
+                with client_context(d, "relay-client").wrap_socket(
+                        socket.create_connection(("127.0.0.1", relay_port), timeout=5),
+                        server_hostname="localhost") as conn:
+                    conn.settimeout(5)
+                    conn.sendall(b"CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    header = read_until(conn, b"\r\n\r\n")
+                    if b"200 Connected" not in header:
+                        raise AssertionError(f"unexpected CONNECT header: {header!r}")
+                    conn.sendall(FRAMES[0])
+                    try:
+                        while conn.recv(4096):
+                            pass
+                    except (ssl.SSLError, ConnectionError, OSError):
+                        pass
+                    closed_at = time.monotonic()
+            except Exception as error:
+                errors.append(repr(error))
+            thread.join(timeout=5)
+            elapsed = (closed_at - trigger_at[0]) if trigger_at[0] > 0 else -1.0
+            ok = not errors and trigger_at[0] > 0 and 0.15 <= elapsed < 1.5
+            print(("PASS " if ok else "FAIL ")
+                  + f"in-tunnel better path still closes on betterPathDelay ({elapsed:.2f}s)")
+            if not ok:
+                print(f"  errors={errors} elapsed={elapsed:.2f}")
+            return ok
+
+        raise ValueError(f"unknown path_events case: {case}")
+    finally:
+        listener.close()
+
+
 def main():
     mode = sys.argv[1]
     if mode == "frames":
@@ -429,6 +629,8 @@ def main():
         ok = unreachable(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
     elif mode == "stall_cert":
         ok = stall_cert(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
+    elif mode == "path_events":
+        ok = path_events(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]), sys.argv[6])
     else:
         sys.exit(2)
     sys.exit(0 if ok else 1)
