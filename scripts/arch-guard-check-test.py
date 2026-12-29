@@ -109,6 +109,20 @@ ls -d /tmp/alwaysconnect-product-output.*
 ''')
         self.assertEqual(guard.check(self.root), [])
 
+    def test_what_made_the_outage_cannot_come_back(self):
+        self.put("core/src/oc_engine/lifecycle.rs", "fn run() { let c = self.core.lock().unwrap(); }\n")
+        self.put("core/src/oc_engine/storm_tests.rs", "fn t() { shared.core.lock(); }\n")
+        self.put("Sources/App/HelperClient.swift", "func ask() { ensureConnection { proxy in } }\n")
+        self.put("core/src/path.rs", '// "en0"\n#[cfg(test)]\nmod tests { const A: &str = "en0"; }\n')
+        self.assertEqual(guard.check(self.root), [])
+        self.put("core/src/oc_engine/lifecycle.rs", "fn run() { self.core.lock(); }\nfn status() { self.core.try_lock(); }\n")
+        self.put("core/src/oc_engine/check.rs", "fn status() {\n shared.core\n  .lock(); }\n")
+        self.put("core/src/path.rs", 'fn path() -> &str { "en0" }\n')
+        self.put("Sources/App/Panel.swift", "func stop() {\n    client.ensureConnection { $0.disconnect {} }\n}\n")
+        errors = guard.check(self.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "core/src/oc_engine/check.rs:2", "core/src/oc_engine/lifecycle.rs:2", "core/src/path.rs:1", "Sources/App/Panel.swift:2"])
+
     def test_general_limit_accepts_1400_and_rejects_1401(self):
         self.put("Sources/App/Large.swift", "//\n" * 1400)
         self.put("core/src/large.rs", "//\n" * 1401)

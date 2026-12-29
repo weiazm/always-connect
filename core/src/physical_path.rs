@@ -168,4 +168,60 @@ mod tests {
         assert_eq!(ac_physical_choose(std::ptr::null(), c"".as_ptr()), -1);
         assert_eq!((ac_physical_interface(c"en0".as_ptr()), ac_physical_interface(c"utun0".as_ptr())), (1, 0));
     }
+
+    /// The real kernel, two cards, one router (§134.2): whichever card it
+    /// puts the routes on is the one we name, so they stay where they are;
+    /// and when that card goes, one move later all of them are on the other.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates two bridge cards on a disposable runner or guest"]
+    fn runner_two_cards_behind_one_router() {
+        use std::process::Command;
+        const ROUTER: &str = "198.18.77.1";
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        fn ifconfig(args: &[&str]) { assert!(crate::child_io::status(Command::new("/sbin/ifconfig").args(args)).unwrap().success(), "{args:?}"); }
+        struct Card(&'static str);
+        impl Card {
+            fn new(name: &'static str, address: &str) -> Self {
+                ifconfig(&[name, "create"]);
+                let card = Card(name);
+                ifconfig(&[name, "inet", address, "netmask", "255.255.255.0", "up"]);
+                card
+            }
+        }
+        impl Drop for Card {
+            fn drop(&mut self) { let _ = crate::child_io::status(Command::new("/sbin/ifconfig").args([self.0, "destroy"])); }
+        }
+        let mut cards = vec![Card::new("bridge71", "198.18.77.2"), Card::new("bridge72", "198.18.77.3")];
+        let dir = std::env::temp_dir().join(format!("ac-two-cards-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let routes = crate::direct_routes::DirectRoutes::new(dir.join("routes"), "runner".into(), false);
+        let targets: Vec<String> = (1..=40).map(|host| format!("203.0.113.{host}")).collect();
+        let named = |cards: &[Card]| {
+            let service = |card: &Card| Service { router: ROUTER.into(), interface: card.0.into() };
+            // The system's order must not matter.
+            let there: Vec<_> = cards.iter().map(service).collect();
+            let back: Vec<_> = cards.iter().rev().map(service).collect();
+            let name = there[current(&there, ROUTER).unwrap()].interface.clone();
+            assert_eq!(back[current(&back, ROUTER).unwrap()].interface, name);
+            name
+        };
+        let first = named(&cards);
+        assert!(routes.add_via(&targets, ROUTER, Some(&first)));
+        assert_eq!(routes.drift(ROUTER, &first), Some(vec![]), "the kernel's own choice needs no correction");
+        let other = cards.iter().find(|card| card.0 != first).unwrap().0;
+        assert_eq!(routes.drift(ROUTER, other).unwrap().len(), targets.len(), "naming the other card is what never ended");
+
+        cards.retain(|card| card.0 != first);
+        let second = named(&cards);
+        assert_eq!(second, other);
+        routes.repoint_via(ROUTER, Some(&second));
+        let missing: Vec<_> = targets.iter().filter(|ip| !routes.contains_address(ip)).cloned().collect();
+        if !missing.is_empty() { assert!(routes.add_via(&missing, ROUTER, Some(&second))); }
+        assert_eq!(routes.drift(ROUTER, &second), Some(vec![]));
+        assert!(targets.iter().all(|ip| crate::connections::route_interface(ip).as_deref() == Some(&*second)));
+        assert!(routes.remove_all());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
