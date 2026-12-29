@@ -49,7 +49,10 @@ final class SettingsLink {
             return
         }
         if let tab { UserDefaults.standard.set(tab, forKey: "settingsTab") }
-        guard let executable = Bundle.main.executableURL else { return }
+        guard HelperInstaller.isAppBundlePresent, let executable = Bundle.main.executableURL else {
+            Self.showAppMovedAlert()
+            return
+        }
         let p = Process()
         p.executableURL = executable
         p.arguments = ["--settings"] + (egressRule.map { ["--egress-rule", String($0)] } ?? [])
@@ -85,7 +88,18 @@ final class SettingsLink {
             try? child.close()
             Darwin.close(pair[0])
             NSLog("AlwaysConnect: settings process failed to start")
+            if !HelperInstaller.isAppBundlePresent { Self.showAppMovedAlert() }
         }
+    }
+
+    private static func showAppMovedAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "AlwaysConnect 已被移动或改名"
+        alert.informativeText = "请先退出，再从新位置重新打开 AlwaysConnect。如果现在上不了网，可以直接点菜单栏里的「恢复网络」。"
+        alert.addButton(withTitle: "好")
+        alert.runModal()
     }
 
     /// The App answers the settings process: state on request and on

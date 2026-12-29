@@ -69,6 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             other.activate(options: [])
             exit(0)
         }
+        // Cache signing pin and bundled helper digest before the App could be
+        // moved or renamed while running (DESIGN §140.5).
+        HelperInstaller.warmLaunchCaches()
         if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             Observability.start(at: support.appendingPathComponent("AlwaysConnect", isDirectory: true))
         }

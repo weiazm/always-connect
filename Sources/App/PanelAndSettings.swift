@@ -46,6 +46,7 @@ struct PanelView: View {
     @State private var resetMessage: String?
     /// Read once per panel open (it compares two binaries).
     @State private var helperOutdated = HelperInstaller.installedHelperOutdated
+    @State private var appMoved = !HelperInstaller.isAppBundlePresent
     @State private var installMessage: String?
     /// The 网速 card's reader, only while the panel is open (§45.4).
     @StateObject private var speed = PanelSpeed()
@@ -131,6 +132,7 @@ struct PanelView: View {
                 return
             }
             settings = ProfileStore.loadAppSettings()
+            appMoved = !HelperInstaller.isAppBundlePresent
             proxyHealth.configure(settings.activeProxyRoutes)
             manager.prepareGatewayWhileDirect()
             // Also refreshes the split status (正在直连, proxied totals).
@@ -152,6 +154,7 @@ struct PanelView: View {
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
             guard preview == nil else { return }
             settings = ProfileStore.loadAppSettings()
+            appMoved = !HelperInstaller.isAppBundlePresent
             protectionOn = settings.isDropProtectionOn
             siteCount = DirectSites.sites(settings).count
             let profile = ProfileStore.loadProfile()
@@ -167,6 +170,13 @@ struct PanelView: View {
     /// Everything between the switches and the toolbar.
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if appMoved, preview == nil {
+                Label("AlwaysConnect 已被移动或改名，请退出后从新位置重新打开（仍可直接点「恢复网络」回到直连）",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if manager.loginPausesNetwork {
                 loginPause
             } else if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {

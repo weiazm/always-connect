@@ -27,6 +27,7 @@ enum HelperInstaller {
         case approvalRequired
         case disabledInLoginItems
         case usedByAnotherAccount
+        case appMoved
         case notEnabled
         case cancelled
         case scriptFailed(String)
@@ -39,6 +40,8 @@ enum HelperInstaller {
                 return "后台服务已在系统设置的「登录项与扩展」中被关闭，请先在那里重新打开"
             case .usedByAnotherAccount:
                 return "另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect"
+            case .appMoved:
+                return "AlwaysConnect 已被移动或改名，请退出后从新位置重新打开"
             case .notEnabled:
                 return "后台服务未能启用，请检查系统设置中的登录项"
             case .cancelled:
@@ -262,6 +265,22 @@ enum HelperInstaller {
     private static let bundledHelperPath = Bundle.main.bundleURL
         .appendingPathComponent("Contents/Library/LaunchDaemons/AlwaysConnectHelper").path
 
+    /// Cached at first read so moving the running App (DESIGN §140.5) does not
+    /// flip `installedHelperMatchesBundle` to false and misreport an outdated service.
+    private static let cachedBundledHelperHash: Data? = codeHash(atPath: bundledHelperPath)
+
+    static var isAppBundlePresent: Bool {
+        HelperAvailability.isBundlePresent(
+            bundlePath: Bundle.main.bundlePath,
+            executablePath: Bundle.main.executableURL?.path
+        )
+    }
+
+    static func warmLaunchCaches() {
+        _ = AppIdentity.leafRequirement
+        _ = cachedBundledHelperHash
+    }
+
     /// Dev install only: the installed daemon's code differs from the
     /// one in this App (the App was rebuilt), so the panel offers an
     /// update. Compares the code-directory hashes, not the files: every
@@ -302,8 +321,9 @@ enum HelperInstaller {
     }
 
     private static func computeInstalledHelperMatch() -> Bool? {
-        guard FileManager.default.isExecutableFile(atPath: bundledHelperPath),
-              let current = codeHash(atPath: bundledHelperPath) else { return nil }
+        let current = (FileManager.default.isExecutableFile(atPath: bundledHelperPath)
+            ? codeHash(atPath: bundledHelperPath) : nil) ?? cachedBundledHelperHash
+        guard let current else { return nil }
         if let installed = codeHash(atPath: installedHelperPath) { return installed == current }
         guard let recorded = installedHelperReceipt() else { return nil }
         return recorded == current.map { String(format: "%02x", $0) }.joined()
@@ -342,6 +362,10 @@ enum HelperInstaller {
 
     static func install(prompt: String = installPrompt,
                         completion: @escaping (Result<Void, Error>) -> Void) {
+        guard isAppBundlePresent else {
+            completion(.failure(InstallError.appMoved))
+            return
+        }
         guard isTeamSigned else {
             if isInstalled && isDisabledBySystem() {
                 openLoginItemsSettings()

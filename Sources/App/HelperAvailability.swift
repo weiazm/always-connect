@@ -73,4 +73,12 @@ enum HelperAvailability {
         }
         return .notRunning
     }
+
+    /// True while the App bundle and its executable still exist at the path
+    /// it was launched from (DESIGN §140.5).
+    static func isBundlePresent(bundlePath: String, executablePath: String?) -> Bool {
+        guard !bundlePath.isEmpty, let executablePath, !executablePath.isEmpty else { return false }
+        let fm = FileManager.default
+        return fm.fileExists(atPath: bundlePath) && fm.isExecutableFile(atPath: executablePath)
+    }
 }

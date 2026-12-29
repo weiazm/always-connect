@@ -15,12 +15,19 @@ client = (app / "HelperClient.swift").read_text()
 connection = (app / "HelperClient+Connection.swift").read_text()
 service_admin = (app / "HelperClient+ServiceAdmin.swift").read_text()
 panel = (app / "PanelAndSettings.swift").read_text()
+settings_proc = (app / "SettingsProcess.swift").read_text()
+entry = (app / "AlwaysConnectApp.swift").read_text()
 
 # F-34: another logged-in account owning the matching service must not be offered install.
 another_branch = panel.split("manager.helperUnavailableReason == .usedByAnotherAccount", 1)[1].split("} else {", 1)[0]
 assert "另一个账号正在使用" in another_branch and "安装后台服务" not in another_branch
 install_body = service_admin.split("func installHelper", 1)[1].split("\n    }", 1)[0]
 assert ".usedByAnotherAccount" in install_body
+
+# F-35: launch warms signing/hash caches; Settings and Panel detect moved/renamed App.
+assert "HelperInstaller.warmLaunchCaches()" in entry
+assert "HelperInstaller.isAppBundlePresent" in settings_proc and "showAppMovedAlert()" in settings_proc
+assert "AlwaysConnect 已被移动或改名" in panel
 
 assert "static let isTeamSigned: Bool = {" in installer
 assert "compute: computeInstalledHelperMatch" in installer
@@ -211,11 +218,25 @@ struct AvailabilityTest {
             isInstalled: false, matchesBundle: false, signedApp: true,
             disabledBySystem: true, serviceRunning: false
         ) == .notRunning, "uninstalled service is classified as notRunning")
-        print("PASS helper availability (disabled in Login Items, launchctl errors, another account)")
+        // F-35: bundle presence detects when the running App is moved or renamed.
+        let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let bundle = root.appendingPathComponent("Moving.app", isDirectory: true)
+        let macos = bundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let exe = macos.appendingPathComponent("AlwaysConnect")
+        try! FileManager.default.createDirectory(at: macos, withIntermediateDirectories: true)
+        try! Data("#!/bin/sh\n".utf8).write(to: exe)
+        try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        expect(HelperAvailability.isBundlePresent(bundlePath: bundle.path, executablePath: exe.path),
+               "present App bundle must be detected")
+        let moved = root.appendingPathComponent("Renamed.app", isDirectory: true)
+        try! FileManager.default.moveItem(at: bundle, to: moved)
+        expect(!HelperAvailability.isBundlePresent(bundlePath: bundle.path, executablePath: exe.path),
+               "moved or renamed App bundle must be reported missing")
+        print("PASS helper availability (disabled in Login Items, launchctl errors, another account, moved App)")
     }
 }
 SWIFT
 
 swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
     "$ROOT/Sources/App/HelperAvailability.swift" "$WORK/AvailabilityTest.swift" -o "$WORK/avail-test"
-"$WORK/avail-test"
+"$WORK/avail-test" "$WORK"
