@@ -192,10 +192,12 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
 /// callbacks arrive on arbitrary threads and hop onto it.
 final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     let queue = DispatchQueue(label: "com.alwaysconnect.helper.session")
+    let readLock = NSLock()
+    var readSnapshot = ReadSnapshot()
     private(set) var clients: [ObjectIdentifier: NSXPCConnection] = [:]
     /// Apps that want to hear of unanswered names (HelperDaemon+Names).
     var nameWatchers: Set<ObjectIdentifier> = []
-    var engine: CLIOrchestrator?
+    var engine: CLIOrchestrator? { didSet { publishReadSnapshot() } }
     /// The parameters of the engine currently running (nil once it
     /// reaches a terminal state). A repeated connect with the same
     /// parameters — the App relaunching and auto-connecting — joins
@@ -219,15 +221,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     private var egress = EgressProtection()
     private var egressJSON = ""
     private var egressConfigured = false
-    private var lastStateCode = 0
+    var lastStateCode = 0 { didSet { publishReadSnapshot() } }
     private var terminalDetail: String?
-    private var lastDetail = ""
+    var lastDetail = "" { didSet { publishReadSnapshot() } }
     /// Last terminal reason code + drop-episode retries, for
     /// getSessionInfo (DESIGN.md §十九): 0 = none/ongoing,
     /// 1 = manual stop, 2 = credentials rejected, 3 = attempts
     /// exhausted. Reset on every new connect.
-    private var lastReasonCode = 0
-    private var lastRetryCount = 0
+    var lastReasonCode = 0 { didSet { publishReadSnapshot() } }
+    var lastRetryCount = 0 { didSet { publishReadSnapshot() } }
     /// Proxies with Cisco off (DESIGN.md §69.20): what the App asked for,
     /// the current standalone state, its network watch, and the clock that ends it
     /// when the App went away without saying so and never came back.
@@ -238,7 +240,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     var proxyOnlyWanted = false
-    private var proxyOnlyState: ProxyOnlyState = .inactive
+    private var proxyOnlyState: ProxyOnlyState = .inactive { didSet { publishReadSnapshot() } }
     var proxyOnly: ProxyOnlySession? {
         if case .running(let session) = proxyOnlyState { return session }
         return nil
@@ -576,10 +578,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             }
             stopping.stop(keepSession: sameLogin, completion: begin)
             // Fallback only: the old engine's own restore must not land
-            // on top of the new session's routes (§30.3). It stays below the
-            // App's login watch (15 s, LOGIN_STEP_SECONDS): a watch that ran
-            // out first restarted the login and cancelled this start (§80).
-            queue.asyncAfter(deadline: .now() + 12) { begin() }
+            // on top of the new session's routes (§30.3). Bounded to 5 s
+            // matching the 3 s child stop grace (§141).
+            queue.asyncAfter(deadline: .now() + 5) { begin() }
             return
         }
         startEngineNow(server: server, group: group, username: username,
@@ -748,11 +749,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         loginTracker.forgetUnreachableCachedPeer(in: CLIOrchestrator.defaultSupportDir)
         relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
-        NetworkGuard.shared.release(holder: nil, reason: reason)
+        // Supersede before releasing so an engine mid-network-change cannot
+        // re-install PF rules after disconnect flushed them (§141).
         if let engine, activeParameters != nil {
-            // A running own connection restores routes itself once
-            // openconnect has logged out.
             engine.stop()
+        }
+        NetworkGuard.shared.supersedeOwnHolders()
+        NetworkGuard.shared.release(holder: nil, reason: reason)
+        if engine != nil && activeParameters != nil {
+            // Stop already signaled above; openconnect's exit restores routes.
         } else if let stoppingEngine {
             let generation = startGeneration
             stoppingEngine.stop { [weak self] in
@@ -813,9 +818,18 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.egress.enabled = false
                 self.proxyOnly?.updateEgress(nil)
                 self.reconcileProxyOnly()
-                if wasGated && self.restartForEgressChange() { reply(true); return }
+                if wasGated {
+                    // Flush PF before restartForEgressChange pushes .connecting
+                    // so status never reports drop_protection.on=false + holding=true (§141).
+                    NetworkGuard.shared.supersedeOwnHolders()
+                    NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+                    if self.restartForEgressChange() { reply(true); return }
+                }
             }
             if let engine = self.engine {
+                if !on {
+                    NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+                }
                 engine.updateDropProtection(on)
             } else if !on, NetworkGuard.shared.isHolding {
                 // Switched off with no engine to ask: a set a restarted
@@ -880,10 +894,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         if hasActiveEngine && !(modeChanged && restartForEgressChange()) { engine?.updateEgress(json) }
         proxyOnly?.updateEgress(config.isActive ? json : nil)
         reconcileProxyOnly()
-    }
-
-    func getEgressStatus(withReply reply: @escaping (String) -> Void) {
-        queue.async { reply(self.engine?.egressStatus() ?? self.proxyOnly?.egressStatus() ?? "{}") }
     }
 
     func retryLoginNow(withReply reply: @escaping (Bool) -> Void) {
@@ -971,39 +981,13 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
-    func getSplitActivity(withReply reply: @escaping ([String], Int, Bool) -> Void) {
-        queue.async {
-            guard let engine = self.engine else { reply([], 0, false); return }
-            let (entries, addresses) = engine.splitActivity()
-            reply(entries, addresses, true)
-        }
-    }
-
     // The installer replaces this root-private version together with the
     // daemon. Cache the field so visible panel refreshes do no extra file IO.
-    private lazy var diagnosticsVersionField: String? = {
+    lazy var diagnosticsVersionField: String? = {
         guard let value = ServiceUpdate.installedVersion, value.utf8.count <= 20,
               value.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }) else { return nil }
         return "\"helperVersion\":\"\(value)\""
     }()
-
-    func getSplitStatus(withReply reply: @escaping (String) -> Void) {
-        queue.async {
-            let engine = self.engine, version = self.diagnosticsVersionField
-            let standalone = engine == nil ? self.proxyOnly?.statusJSON : nil
-            // Off the session's queue: a disconnect must not wait for it (§134.3).
-            DispatchQueue.global(qos: .userInitiated).async {
-                var status = engine?.splitStatusJSON() ?? standalone ?? NetworkGuard.take(ac_reroute_status()) ?? "{}"
-                // Old connections the pre-login cleanup left (§94.2), in every mode.
-                if let notice = NetworkGuard.shared.oldStateNoticeJSON, status.last == "}" {
-                    status = status == "{}" ? "{\"oldStateNotice\":\(notice)}" : "\(status.dropLast()),\"oldStateNotice\":\(notice)}"
-                }
-                guard let version, status.last == "}" else { reply(status); return }
-                // Rust supplies a JSON object, including {} when no engine is running.
-                reply(status == "{}" ? "{\(version)}" : "\(status.dropLast()),\(version)}")
-            }
-        }
-    }
 
     func getConnections(withReply reply: @escaping (String) -> Void) {
         queue.async {
@@ -1034,22 +1018,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             engine.updateAllowNetworks(networks)
             reply(true)
         }
-    }
-
-    func getSessionInfo(withReply reply: @escaping (Int, Int) -> Void) {
-        queue.async { reply(self.lastReasonCode, self.lastRetryCount) }
-    }
-
-    func getStatus(withReply reply: @escaping (Int, String) -> Void) {
-        queue.async { reply(self.lastStateCode, self.lastDetail) }
-    }
-
-    func getNetworkHeld(withReply reply: @escaping (Bool) -> Void) {
-        queue.async { reply(CLIOrchestrator.localNetworkHeld()) }
-    }
-
-    func getOwnProtectionHeld(withReply reply: @escaping (Bool) -> Void) {
-        queue.async { reply(NetworkGuard.shared.isBlockingOwn) }
     }
 
     func armNetworkFallback(_ deadline: Int64, withReply reply: @escaping (Bool, String) -> Void) {
@@ -1285,17 +1253,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
-    func getStats(withReply reply: @escaping (Int64, Int64, String) -> Void) {
-        queue.async {
-            guard let tunnelIf = self.engine?.tunnelInterface else {
-                reply(0, 0, "")
-                return
-            }
-            let (bytesIn, bytesOut) = SystemChecks.interfaceBytes(tunnelIf)
-            reply(bytesIn, bytesOut, tunnelIf)
-        }
-    }
-
     func runLeakCheck(withReply reply: @escaping (String) -> Void) {
         queue.async {
             let engine = self.engine
@@ -1364,6 +1321,6 @@ private func ac_proxy_only_connections_run(_ job: OpaquePointer) -> UnsafeMutabl
 @_silgen_name("ac_reroute_enable")
 private func ac_reroute_enable(_ uid: UInt32)
 @_silgen_name("ac_reroute_status")
-private func ac_reroute_status() -> UnsafeMutablePointer<CChar>?
+func ac_reroute_status() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_reroute_drop_protection_changed")
 private func ac_reroute_drop_protection_changed()

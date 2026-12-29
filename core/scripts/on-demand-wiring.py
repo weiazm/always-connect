@@ -38,7 +38,7 @@ methods = [
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
     'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
-    'func refreshStatus()', 'func resumeOwnSessionIfOrphaned(',
+    'func refreshStatus()', 'func refreshHeld()', 'func resumeOwnSessionIfOrphaned(',
     'func updateNetworkHeld(for', 'func applyCredentialsToRunningSession(',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
@@ -337,7 +337,6 @@ final class Client {
     }
     func ensureConnection(_ body: (Proxy) -> Void) { body(proxy) }
     func takeRelay() -> Relay? { let current = relay; relay = nil; return current }
-    func refreshHeld() {}
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { holdReplies.append(completion) }
     func fetchTrustedLoginGateway(_ server: String, completion: @escaping (Bool?) -> Void) {
         cachedReplies.append(completion)
@@ -1039,6 +1038,21 @@ final class ViewLifecycle {
         Relay.selectedDigest = "cert-a"
         ProfileStore.settings.clientCertificate = nil
         ProfileStore.profile.group = ""
+
+        // §141: turning drop protection off while connecting/reconnecting must
+        // refresh networkHeld immediately instead of leaving it stuck true.
+        for activeState in [Client.State.connecting, Client.State.reconnecting] {
+            let holdClient = Client()
+            holdClient.state = activeState
+            holdClient.networkHeld = true
+            holdClient.proxy.ownHoldReplies = []
+            holdClient.refreshHeld()
+            check(holdClient.proxy.ownHoldReplies.count == 1,
+                  "refreshHeld queries own protection hold while \(activeState)")
+            holdClient.proxy.ownHoldReplies.removeFirst()(false)
+            check(!holdClient.networkHeld,
+                  "refreshHeld clears networkHeld while \(activeState) once helper releases PF")
+        }
         print("\(count) production I/O wiring assertions passed")
     }
 }

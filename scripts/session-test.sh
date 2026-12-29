@@ -27,6 +27,7 @@ SCENARIOS=("$@")
     grace-expiry grace-cancelled quit-no-relaunch restart-same-boot restart-other-boot legacy-pf-state
     own-lan-direct own-replace update-after-disconnect sigterm-releases-network sigterm-update-keeps-hold orphan-sweep journal-at-start direct-routes-journal
     takeover-adopted takeover-replace old-cisco-hold-takeover protection-off-adopted held-allow-update
+    status-reads-never-wait-for-slow-pfctl drop-protection-off-flushes-before-egress-restart
     direct-table direct-before-hold direct-adopt old-record)
 # Each scenario has its own scratch root, stubs and harness process, so
 # they run in parallel (SESSION_JOBS at a time); reports print in order.

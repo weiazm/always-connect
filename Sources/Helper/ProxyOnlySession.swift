@@ -5,6 +5,7 @@ import Foundation
 /// (HelperDaemon.reconcileProxyOnly, the rule is the core's); this only
 /// starts, feeds and stops it, and tells it about network changes.
 final class ProxyOnlySession {
+    private let handleLock = NSLock()
     private var handle: OpaquePointer?
 
     /// The local network the session asks for every name it does not proxy:
@@ -61,14 +62,22 @@ final class ProxyOnlySession {
     func update(rules: String) { if let handle { ac_proxy_only_update_rules(handle, rules) } }
     func updateEgress(_ json: String?) { if let handle { ac_proxy_only_update_egress(handle, json) } }
     func networkChanged() { if let handle { ac_proxy_only_update_network(handle, network()) } }
-    var statusJSON: String { handle.flatMap { NetworkGuard.take(ac_proxy_only_status($0)) } ?? "{}" }
+    var statusJSON: String {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        return handle.flatMap { NetworkGuard.take(ac_proxy_only_status($0)) } ?? "{}"
+    }
     var pausedReason: String? {
         guard let data = statusJSON.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let reason = json["proxyOnlyPaused"] as? String, !reason.isEmpty else { return nil }
         return reason
     }
-    func egressStatus() -> String { handle.flatMap { NetworkGuard.take(ac_proxy_only_egress_status($0)) } ?? "{}" }
+    func egressStatus() -> String {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        return handle.flatMap { NetworkGuard.take(ac_proxy_only_egress_status($0)) } ?? "{}"
+    }
     func dnsCandidateJob(_ request: String) -> OpaquePointer? {
         handle.flatMap { ac_dns_candidate_job(nil, $0, request) }
     }
@@ -93,9 +102,12 @@ final class ProxyOnlySession {
     }
 
     func stop(handover: Bool = false) {
-        guard let handle else { return }
-        self.handle = nil
-        ac_proxy_only_stop_handover(handle, handover)
+        handleLock.lock()
+        let taken = handle
+        handle = nil
+        handleLock.unlock()
+        guard let taken else { return }
+        ac_proxy_only_stop_handover(taken, handover)
     }
 
     deinit { stop(handover: false) }

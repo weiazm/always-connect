@@ -1105,8 +1105,7 @@ extension HelperClient {
     }
 
     func refreshHeld() {
-        guard state == .disconnected else { return }
-        updateNetworkHeld(for: .disconnected)
+        updateNetworkHeld(for: state)
     }
 
     private var mayPrepareLoginGateway: Bool {

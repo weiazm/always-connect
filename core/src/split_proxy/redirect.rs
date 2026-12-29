@@ -18,10 +18,6 @@ pub struct RedirectSession {
 }
 
 impl RedirectSession {
-    pub(crate) fn snapshot(&self) -> Option<tunnel::Status> {
-        self.tunnel.as_ref().map(tunnel::Supervisor::snapshot)
-    }
-
     pub(crate) fn check_status(&self) -> Option<tunnel::Status> {
         self.tunnel.as_ref().map(tunnel::Supervisor::check_status)
     }

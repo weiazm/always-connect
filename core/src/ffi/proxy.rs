@@ -73,12 +73,16 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
     owned(serde_json::to_string(&(job.0)()).unwrap_or_else(|_| "[]".into()))
 }
 
-/// The proxy-only session behind an opaque handle.
-pub struct ProxyOnlyHandle(std::sync::Mutex<crate::proxy_only::ProxyOnly>);
+/// The proxy-only session behind an opaque handle. `StatusView` serves status
+/// and egress reads without taking the session mutex (§141).
+pub struct ProxyOnlyHandle(
+    std::sync::Mutex<crate::proxy_only::ProxyOnly>,
+    crate::proxy_only::StatusView,
+);
 
 impl ProxyOnlyHandle {
     pub(super) fn candidate_dns_source(&self) -> std::sync::Arc<crate::dns_forwarder::Inner> {
-        self.0.lock().unwrap().candidate_dns_source()
+        self.1.candidate_dns_source()
     }
 }
 
@@ -88,7 +92,7 @@ pub struct ProxyConnectionsJob {
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_connections_job(handle: *const ProxyOnlyHandle) -> *mut ProxyConnectionsJob {
-    let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.0.lock().unwrap().routing());
+    let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.1.routing());
     routing.map_or(std::ptr::null_mut(), |routing| Box::into_raw(Box::new(ProxyConnectionsJob { routing })))
 }
 
@@ -194,7 +198,10 @@ pub extern "C" fn ac_proxy_only_start_with_egress(
         hook,
     );
     match result {
-        Ok(session) => Box::into_raw(Box::new(ProxyOnlyHandle(std::sync::Mutex::new(session)))),
+        Ok(session) => {
+            let view = session.status_view();
+            Box::into_raw(Box::new(ProxyOnlyHandle(std::sync::Mutex::new(session), view)))
+        }
         Err(reason) => {
             if !error.is_null() { unsafe { *error = owned(reason.to_owned()) }; }
             std::ptr::null_mut()
@@ -230,13 +237,13 @@ pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, net
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_status(handle: *mut ProxyOnlyHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return owned("{}".into()) };
-    owned(handle.0.lock().unwrap().status_json())
+    owned(handle.1.status_json())
 }
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_egress_status(handle: *mut ProxyOnlyHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return owned("{}".into()) };
-    owned(handle.0.lock().unwrap().egress_status())
+    owned(handle.1.egress_status())
 }
 
 #[no_mangle]

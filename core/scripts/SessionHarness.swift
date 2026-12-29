@@ -1177,6 +1177,63 @@ struct SessionHarness {
             check(NetworkGuard.shared.isHolding, "still held")
             check(disconnect(session), "disconnect replied")
             assertReleased("held-allow-update", adoptedReferences: 1)
+        case "status-reads-never-wait-for-slow-pfctl":
+            // §141: read-only XPC status queries must return from the published
+            // read snapshot without waiting behind HelperSession.queue or a 4s pfctl.
+            writeOwnRecord(connected: false)
+            NetworkGuard.shared.adoptAtStart()
+            check(NetworkGuard.shared.isHolding, "adopted hold before slow pfctl")
+            setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "4", 1)
+            defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
+            let updateDone = DispatchSemaphore(value: 0)
+            let updateStarted = Date()
+            var updateElapsed: TimeInterval = 0
+            session.updateAllowNetworks(["172.31.0.0/16"]) { _ in
+                updateElapsed = Date().timeIntervalSince(updateStarted)
+                updateDone.signal()
+            }
+            // Wait until HelperSession.queue is inside the 4s pfctl call.
+            usleep(300_000)
+            let readStarted = Date()
+            let st: Int? = sync { reply in session.getStatus { code, _ in reply(code) } }
+            let info: Int? = sync { reply in session.getSessionInfo { reason, _ in reply(reason) } }
+            let held: Bool? = sync { session.getNetworkHeld(withReply: $0) }
+            let ownHeld: Bool? = sync { session.getOwnProtectionHeld(withReply: $0) }
+            let egress: String? = sync { session.getEgressStatus(withReply: $0) }
+            let split: String? = sync { session.getSplitStatus(withReply: $0) }
+            let activity: Int? = sync { reply in session.getSplitActivity { _, count, _ in reply(count) } }
+            let stats: String? = sync { reply in session.getStats { a, _, _ in reply("\(a)") } }
+            let readElapsed = Date().timeIntervalSince(readStarted)
+            check(st != nil && info != nil && held == true && ownHeld == true
+                  && egress != nil && split != nil && activity != nil && stats != nil,
+                  "all eight read-only XPC queries replied while pfctl was blocked")
+            check(readElapsed < 0.8,
+                  "all eight read-only XPC queries returned within 0.8s (took \(String(format: "%.3f", readElapsed))s)")
+            check(updateDone.wait(timeout: .now() + 8) == .success && updateElapsed >= 3.0,
+                  "slow pfctl update actually held the writer queue for >=3s (\(String(format: "%.2f", updateElapsed))s)")
+            unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+            check(disconnect(session), "disconnect replied after slow pfctl")
+            assertReleased("status-reads-never-wait-for-slow-pfctl", adoptedReferences: 1)
+        case "drop-protection-off-flushes-before-egress-restart":
+            // §141: turning drop protection off while egress protection is active
+            // must flush PF and clear own-protection hold BEFORE replying/restarting
+            // so status never shows drop_protection.on=false + holding=true.
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true,
+                sites: ["site.example"], expect: ["ZZ"])
+            check(prepareRelay(session, gateway: "198.51.100.7"), "relay prepared")
+            check(connect(session) == true && waitFor(10) { status(session) == 4 }, "own tunnel up")
+            let json = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "egress enabled while connected")
+            check(NetworkGuard.shared.isBlockingOwn, "PF holds while restarting for egress")
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop protection turned off")
+            let ownHeldAfter: Bool? = sync { session.getOwnProtectionHeld(withReply: $0) }
+            let loadedAfter = (try? String(contentsOf: root.appendingPathComponent("current.rules"), encoding: .utf8)) ?? ""
+            check(ownHeldAfter == false && !NetworkGuard.shared.isBlockingOwn && !NetworkGuard.shared.isHolding,
+                  "PF hold cleared immediately when setDropProtection(false) replied (ownHeld=\(String(describing: ownHeldAfter)))")
+            check(!loadedAfter.contains("block drop out quick all"),
+                  "blocking rule flushed before setDropProtection(false) replied")
+            check(disconnect(session), "disconnect replied")
+            assertReleased("drop-protection-off-flushes-before-egress-restart")
         default:
             print("unknown scenario \(scenario)")
             failures += 1

@@ -39,6 +39,9 @@ use login_networks::{lan_left_out, own_lan_addresses, LoginNetworks};
 pub const ANCHOR: &str = "com.apple/300.AlwaysConnect";
 /// Budget for the whole-table fallback of the pre-login cleanup (§94.2).
 const OLD_STATE_FLUSH_LIMIT: Duration = Duration::from_secs(3);
+/// Wall-clock ceiling for normal `pfctl` mutations and fast `disconnect` flushes (§141).
+const PFCTL_LIMIT: Duration = Duration::from_secs(5);
+const PFCTL_UNLOAD_LIMIT: Duration = Duration::from_secs(2);
 pub const DIRECT_TABLE: &str = "ac_direct";
 
 pub mod reason {
@@ -228,29 +231,20 @@ impl Pfctl {
         self.run_input(args, None)
     }
 
+    fn run_timeout(&self, args: &[&str], limit: Duration) -> Result<String, String> {
+        self.run_output_timeout(args, None, limit).map(|(_, stderr)| stderr)
+    }
+
     fn run_output(&self, args: &[&str], input: Option<&str>) -> Result<(String, String), String> {
+        self.run_output_timeout(args, input, PFCTL_LIMIT)
+    }
+
+    fn run_output_timeout(&self, args: &[&str], input: Option<&str>, limit: Duration) -> Result<(String, String), String> {
         let Some(path) = &self.path else { return Err("pfctl not available on this host".into()) };
-        let mut command=Command::new(path);
-        let mut child = crate::child_io::spawn(command.args(args)
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped()).stderr(Stdio::piped()))
+        let mut command = Command::new(path);
+        command.args(args);
+        let out = crate::child_io::run_bounded(&mut command, input.map(str::as_bytes), limit)
             .map_err(|e| e.to_string())?;
-        // Drain output while feeding rules, even if pfctl rejects early or
-        // produces more diagnostics than a pipe can hold. Always reap it.
-        let stdin = child.stdin.take();
-        let out = std::thread::scope(|scope| {
-            let writer = scope.spawn(move || -> std::io::Result<()> {
-                if let (Some(mut stdin), Some(input)) = (stdin, input) {
-                    stdin.write_all(input.as_bytes())?;
-                }
-                Ok(())
-            });
-            let out = child.wait_with_output().map_err(|e| e.to_string());
-            let written = writer.join().map_err(|_| "pfctl input writer failed".to_string())?;
-            let out = out?;
-            if out.status.success() { written.map_err(|e| e.to_string())?; }
-            Ok::<_, String>(out)
-        })?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         if out.status.success() { Ok((stdout, stderr)) } else { Err(stderr.trim().to_string()) }
@@ -306,9 +300,9 @@ impl Pfctl {
         Ok(())
     }
 
-    fn release_enable(&mut self) {
+    fn release_enable_timeout(&mut self, limit: Duration) {
         if let Some(token) = self.token.take() {
-            let _ = self.run(&["-X", &token]);
+            let _ = self.run_timeout(&["-X", &token], limit);
         }
     }
 
@@ -355,12 +349,12 @@ impl Pfctl {
     }
 
     fn unload(&mut self, why: &str) -> Result<(), String> {
-        let result = self.run(&["-a", ANCHOR, "-F", "rules"]);
+        let result = self.run_timeout(&["-a", ANCHOR, "-F", "rules"], PFCTL_UNLOAD_LIMIT);
         log(&format!("[guard] flush reason={why} result={}", if result.is_ok() { "ok" } else { "failed" }));
         result?;
         // The anchor's tables too, scoped to our anchor; never `-F all`.
-        let _ = self.run(&["-a", ANCHOR, "-F", "Tables"]);
-        self.release_enable();
+        let _ = self.run_timeout(&["-a", ANCHOR, "-F", "Tables"], PFCTL_UNLOAD_LIMIT);
+        self.release_enable_timeout(PFCTL_UNLOAD_LIMIT);
         Ok(())
     }
 
@@ -388,9 +382,32 @@ struct State {
     pf: Pfctl,
 }
 
+/// Read-only view published after every state mutation (never locked during
+/// `pfctl` or disk I/O), so status queries never wait behind slow firewall
+/// commands (§141).
+#[derive(Clone, Default)]
+struct Snapshot {
+    record: Option<Record>,
+    direct: BTreeSet<String>,
+    own_generation: u64,
+    active_own: Option<String>,
+    lan_closed: bool,
+    has_pending_login_deadline: bool,
+}
+
+impl Snapshot {
+    fn is_stale(&self, holder: &str) -> bool {
+        match holder.strip_prefix("own:").and_then(|g| g.parse::<u64>().ok()) {
+            Some(gen) => gen != self.own_generation,
+            None => false,
+        }
+    }
+}
+
 pub struct Guard {
     settings: Settings,
     state: Mutex<State>,
+    snapshot: Mutex<Snapshot>,
     grace_wake: Condvar,
     login_wake: Condvar,
     on_grace_expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -439,6 +456,7 @@ impl Guard {
                 direct: BTreeSet::new(),
                 pf,
             }),
+            snapshot: Mutex::new(Snapshot::default()),
             grace_wake: Condvar::new(),
             login_wake: Condvar::new(),
             old_state_notice: Mutex::new(None),
@@ -477,12 +495,23 @@ impl Guard {
         self.settings.support_dir.join("last-release.json")
     }
 
+    fn publish_snapshot(&self, s: &State) {
+        let mut snap = self.snapshot.lock().unwrap();
+        snap.record = s.record.clone();
+        snap.direct = s.direct.clone();
+        snap.own_generation = s.own_generation;
+        snap.active_own = s.active_own.clone();
+        snap.lan_closed = s.login.lan_closed;
+        snap.has_pending_login_deadline = self.has_pending_deadline_locked(s);
+    }
+
     /// A new own-connection engine: every earlier one becomes stale.
     pub fn new_own_holder(&self) -> String {
         let mut s = self.state.lock().unwrap();
         self.clear_login_deadline(&mut s);
         s.own_generation += 1;
         s.login.gateway.clear();
+        self.publish_snapshot(&s);
         format!("own:{}", s.own_generation)
     }
 
@@ -494,7 +523,7 @@ impl Guard {
     }
 
     pub(crate) fn was_superseded(&self, holder: &str) -> bool {
-        Self::is_stale(&self.state.lock().unwrap(), holder)
+        self.snapshot.lock().unwrap().is_stale(holder)
     }
 
     pub fn install_login(self: &Arc<Self>, holder: &str, inputs: &Inputs) -> Result<(), String> {
@@ -526,11 +555,12 @@ impl Guard {
     fn close_lan(self: &Arc<Self>, closed: bool) -> Option<String> {
         let mut state = self.state.lock().unwrap();
         if std::mem::replace(&mut state.login.lan_closed, closed) == closed { return None; }
+        self.publish_snapshot(&state);
         self.login_networks_changed(state)
     }
 
     pub(crate) fn is_lan_closed(&self) -> bool {
-        self.state.lock().unwrap().login.lan_closed
+        self.snapshot.lock().unwrap().lan_closed
     }
 
     /// What the gateway left out of the VPN, for the login set of a later
@@ -573,8 +603,8 @@ impl Guard {
 
     /// Whether the currently loaded tunnel DNS allowlist excludes a picker candidate.
     pub(crate) fn excludes_tunnel_dns(&self, interface: &str, ip: std::net::Ipv4Addr) -> bool {
-        let state = self.state.lock().unwrap();
-        state.record.as_ref().is_some_and(|record| {
+        let snap = self.snapshot.lock().unwrap();
+        snap.record.as_ref().is_some_and(|record| {
             let inputs = &record.inputs;
             inputs.tunnel_if == interface && (inputs.strict_dns || inputs.direct_table)
                 && !inputs.tunnel_dns_servers.iter().any(|server| server.parse::<std::net::Ipv4Addr>() == Ok(ip))
@@ -582,7 +612,7 @@ impl Guard {
     }
 
     pub(crate) fn held_record(&self) -> Option<Record> {
-        self.state.lock().unwrap().record.clone()
+        self.snapshot.lock().unwrap().record.clone()
     }
 
     /// Only amend the narrow login policy of this exact engine. Returning to
@@ -762,6 +792,7 @@ impl Guard {
 
     fn record_applied(self: &Arc<Self>, s: &mut State, holder: &str, connected: bool, inputs: &Inputs) {
         s.record=Some(Record {boot_session:self.settings.boot.clone().unwrap_or_default(),token:s.pf.token.clone(),holder:holder.into(),connected,inputs:inputs.clone(),direct:Some(s.direct.iter().cloned().collect())});
+        self.publish_snapshot(s);
         self.persist(s);
         if !s.owner_present {self.start_grace(s);}
     }
@@ -786,23 +817,23 @@ impl Guard {
     }
 
     pub fn is_holding(&self) -> bool {
-        self.state.lock().unwrap().record.is_some()
+        self.snapshot.lock().unwrap().record.is_some()
     }
 
     pub(crate) fn is_blocking_own(&self) -> bool {
-        self.state.lock().unwrap().record.as_ref().is_some_and(Record::blocks_own)
+        self.snapshot.lock().unwrap().record.as_ref().is_some_and(Record::blocks_own)
     }
 
     pub fn held(&self) -> Option<(String, Inputs)> {
-        self.state.lock().unwrap().record.as_ref().map(|r| (r.holder.clone(), r.inputs.clone()))
+        self.snapshot.lock().unwrap().record.as_ref().map(|r| (r.holder.clone(), r.inputs.clone()))
     }
 
     pub fn expected_rules(&self) -> Option<String> {
-        self.state.lock().unwrap().record.as_ref().and_then(|r| text(r.connected, &r.inputs))
+        self.snapshot.lock().unwrap().record.as_ref().and_then(|r| text(r.connected, &r.inputs))
     }
 
     pub fn holder(&self) -> Option<String> {
-        self.state.lock().unwrap().record.as_ref().map(|r| r.holder.clone())
+        self.snapshot.lock().unwrap().record.as_ref().map(|r| r.holder.clone())
     }
 
     /// An engine is being replaced while a set is held (§30.1): every own
@@ -811,6 +842,7 @@ impl Guard {
         let mut state = self.state.lock().unwrap();
         self.clear_login_deadline(&mut state);
         state.own_generation += 1;
+        self.publish_snapshot(&state);
     }
 
     pub fn own_engine_started(&self,holder:&str) {
@@ -818,15 +850,19 @@ impl Guard {
         if !Self::is_stale(&s,holder) {
             self.clear_login_deadline(&mut s);
             s.active_own=Some(holder.into());
+            self.publish_snapshot(&s);
         }
     }
     pub fn own_engine_finished(&self,holder:&str) {
         let mut s=self.state.lock().unwrap();
-        if s.active_own.as_deref()==Some(holder) {s.active_own=None;}
+        if s.active_own.as_deref()==Some(holder) {
+            s.active_own=None;
+            self.publish_snapshot(&s);
+        }
     }
     pub fn bootstrap_context(&self)->Option<Inputs> {
-        let s=self.state.lock().unwrap();let current=s.record.as_ref()?;
-        (s.active_own.as_deref()==Some(current.holder.as_str())&&!Self::is_stale(&s,&current.holder))
+        let s=self.snapshot.lock().unwrap();let current=s.record.as_ref()?;
+        (s.active_own.as_deref()==Some(current.holder.as_str())&&!s.is_stale(&current.holder))
             .then(||current.inputs.clone())
     }
 
@@ -876,6 +912,7 @@ impl Guard {
         if let Some(r) = s.record.as_mut() {
             r.direct = Some(all);
         }
+        self.publish_snapshot(&s);
         self.persist(&s);
         true
     }
@@ -895,6 +932,7 @@ impl Guard {
         if let Some(r) = s.record.as_mut() {
             r.direct = Some(all);
         }
+        self.publish_snapshot(&s);
         self.persist(&s);
         true
     }
@@ -908,16 +946,17 @@ impl Guard {
         if let Some(r) = s.record.as_mut() {
             r.direct = Some(Vec::new());
         }
+        self.publish_snapshot(&s);
         self.persist(&s);
     }
 
     pub fn direct_addresses(&self) -> Vec<String> {
-        self.state.lock().unwrap().direct.iter().cloned().collect()
+        self.snapshot.lock().unwrap().direct.iter().cloned().collect()
     }
 
-    pub fn direct_contains(&self,address:&str)->bool {self.state.lock().unwrap().direct.contains(address)}
+    pub fn direct_contains(&self,address:&str)->bool {self.snapshot.lock().unwrap().direct.contains(address)}
     pub fn dynamic_direct_enabled(&self,holder:&str)->bool {
-        self.state.lock().unwrap().record.as_ref().is_some_and(|r|r.holder==holder&&r.inputs.direct_table&&!r.inputs.block_direct)
+        self.snapshot.lock().unwrap().record.as_ref().is_some_and(|r|r.holder==holder&&r.inputs.direct_table&&!r.inputs.block_direct)
     }
 
     fn reload_direct(s: &State) {
@@ -1023,6 +1062,7 @@ impl Guard {
         saved.token = s.pf.token.clone();
         let holder = saved.holder.clone();
         s.record = Some(saved);
+        self.publish_snapshot(&s);
         self.persist(&s);
         self.start_grace(&mut s);
         log(&format!("guard: adopted {holder} hold after a restart; {} s for an App", self.settings.grace.as_secs()));
@@ -1052,6 +1092,7 @@ impl Guard {
         s.record = None;
         s.login_deadline_needs_recovery = false;
         s.direct.clear();
+        self.publish_snapshot(s);
         let _ = std::fs::remove_file(self.record_path());
         if why != reason::USER {
             self.write_release(why);

@@ -360,3 +360,77 @@ esac
     let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
     assert!(!calls.contains("-F all") && !calls.contains("-f /etc/pf.conf"));
 }
+
+#[test]
+fn status_reads_do_not_wait_for_slow_pfctl() {
+    // Regression (§141): while a 4 s pfctl load holds Guard::state, every
+    // read-only status query (is_holding, is_blocking_own, held, direct_addresses,
+    // has_pending_login_deadline) must return immediately without blocking.
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("pf-started");
+    let release = dir.path().join("pf-release");
+    let extra = format!(
+        r#"case "$*" in
+    *" -f -")
+        if [ -f "$d/slow-once" ]; then
+            rm -f "$d/slow-once"
+            : > "{}"
+            i=0
+            while [ ! -f "{}" ] && [ "$i" -lt 200 ]; do
+                sleep 0.02
+                i=$((i + 1))
+            done
+        fi ;;
+esac"#,
+        started.display(),
+        release.display(),
+    );
+    let tool = write_pfctl_stub(dir.path(), &extra);
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["192.0.2.1".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.1.0/24".into()],
+        direct_table: true,
+        strict_dns: true,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+
+    // Arm the 4-second pfctl stall and start a concurrent apply on a worker thread.
+    std::fs::write(dir.path().join("slow-once"), "").unwrap();
+    let worker_guard = Arc::clone(&guard);
+    let worker_holder = holder.clone();
+    let worker_inputs = inputs.clone();
+    let worker = std::thread::spawn(move || worker_guard.apply(&worker_holder, false, &worker_inputs));
+
+    let wait_start = Instant::now();
+    while !started.exists() {
+        assert!(wait_start.elapsed() < Duration::from_secs(3), "pfctl stub did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // While pfctl holds Guard::state, status reads must finish well under 0.5 s.
+    let read_start = Instant::now();
+    assert!(guard.is_holding());
+    assert!(guard.is_blocking_own());
+    assert!(guard.held().is_some());
+    assert!(!guard.has_pending_login_deadline());
+    let _ = guard.direct_addresses();
+    let elapsed = read_start.elapsed();
+    let _ = std::fs::write(&release, "");
+    assert_eq!(worker.join().unwrap(), None);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "status reads waited {:?} behind slow pfctl",
+        elapsed
+    );
+}

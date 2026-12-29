@@ -14,6 +14,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -135,6 +136,8 @@ struct State {
     probe_ok: Option<bool>,
     /// The last route sync failure, logged once until it changes.
     sync_error: Option<String>,
+    /// Published snapshot read by status callers without touching `state` (§141).
+    published: Arc<Mutex<Status>>,
 }
 
 impl State {
@@ -149,8 +152,12 @@ impl State {
         }
     }
 
-    fn probe(&self) -> bool {
-        self.live.as_ref().is_some_and(|live| answers(|| probe(&live.name)))
+    fn publish(&self) {
+        *self.published.lock().unwrap() = self.snapshot();
+    }
+
+    fn probe(&self, cancel: &AtomicBool) -> bool {
+        self.live.as_ref().is_some_and(|live| answers(|| probe(&live.name, cancel)))
     }
 
     fn apply(&mut self) -> bool {
@@ -164,6 +171,7 @@ impl State {
                     }
                     self.probe_ok = Some(false);
                     self.installed_routes = None;
+                    self.publish();
                     return false;
                 }
             };
@@ -189,6 +197,7 @@ impl State {
         if started || self.installed_routes.is_none() {
             self.probe_ok = None;
         }
+        self.publish();
         self.installed_routes.is_some()
     }
 
@@ -201,18 +210,27 @@ impl State {
             }
         }
         self.installed_routes = None;
+        self.publish();
     }
 
-    fn check(&mut self) {
+    fn check(&mut self, cancel: &AtomicBool) {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let was_ready = self.installed_routes.is_some() && self.probe_ok != Some(false);
-        match repair(self.probe(), self.installed_routes.is_some()) {
+        match repair(self.probe(cancel), self.installed_routes.is_some()) {
             Repair::None => {
                 self.probe_ok = Some(true);
+                self.publish();
                 return;
             }
             Repair::Routes => {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
                 let resynced = self.apply();
                 self.probe_ok = Some(true);
+                self.publish();
                 if resynced {
                     reroute::request(reroute::NETWORK);
                 }
@@ -220,8 +238,11 @@ impl State {
             }
             Repair::Interface => (),
         }
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         self.close();
-        let recovered = self.apply() && self.probe();
+        let recovered = self.apply() && self.probe(cancel);
         if recovered {
             crate::event_history::record(crate::event_history::Code::ProxyRebuilt, None, None);
         }
@@ -232,6 +253,7 @@ impl State {
             network_guard::log("proxy TUN: self-check failed");
         }
         self.probe_ok = Some(recovered);
+        self.publish();
     }
 }
 
@@ -262,23 +284,28 @@ fn repair(interface_answers: bool, routes_confirmed: bool) -> Repair {
 
 pub(crate) struct Supervisor {
     state: Arc<Mutex<State>>,
+    published: Arc<Mutex<Status>>,
+    cancel: Arc<AtomicBool>,
     stop: UnixStream,
     worker: Option<JoinHandle<()>>,
 }
 
 /// A checkup can observe the netif without becoming another owner of it.
 #[derive(Clone, Default)]
-pub(crate) struct StatusChecker(Weak<Mutex<State>>);
+pub(crate) struct StatusChecker {
+    state: Weak<Mutex<State>>,
+    published: Weak<Mutex<Status>>,
+}
 
 impl StatusChecker {
     pub(crate) fn snapshot(&self) -> Option<Status> {
-        let state = self.0.upgrade()?;
-        let status = state.lock().unwrap().snapshot();
+        let published = self.published.upgrade()?;
+        let status = published.lock().unwrap().clone();
         Some(status)
     }
 
     pub(crate) fn check(&self) -> Option<Status> {
-        let state = self.0.upgrade()?;
+        let state = self.state.upgrade()?;
         let (mut status, plan) = {
             let state = state.lock().unwrap();
             (state.snapshot(), Arc::clone(&state.plan))
@@ -311,6 +338,8 @@ impl Supervisor {
                 *parked = None;
             }
         }
+        let published = Arc::new(Mutex::new(Status::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(State {
             journal: journal.into(),
             boot: boot.into(),
@@ -320,18 +349,22 @@ impl Supervisor {
             installed_routes: None,
             probe_ok: None,
             sync_error: None,
+            published: Arc::clone(&published),
         }));
         {
             let mut inner = state.lock().unwrap();
             inner.apply();
         }
         let watched = Arc::clone(&state);
+        let worker_cancel = Arc::clone(&cancel);
         let worker = std::thread::Builder::new()
             .name("ac-proxy-check".into())
             .stack_size(128 * 1024)
-            .spawn(move || supervise(watched, wait));
+            .spawn(move || supervise(watched, worker_cancel, wait));
         let mut supervisor = Self {
             state,
+            published,
+            cancel,
             stop,
             worker: None,
         };
@@ -367,11 +400,14 @@ impl Supervisor {
     }
 
     pub(crate) fn snapshot(&self) -> Status {
-        self.state.lock().unwrap().snapshot()
+        self.published.lock().unwrap().clone()
     }
 
     pub(crate) fn status_checker(&self) -> StatusChecker {
-        StatusChecker(Arc::downgrade(&self.state))
+        StatusChecker {
+            state: Arc::downgrade(&self.state),
+            published: Arc::downgrade(&self.published),
+        }
     }
 
     pub(crate) fn check_status(&self) -> Status {
@@ -395,6 +431,7 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
         let _ = self.stop.shutdown(Shutdown::Both);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -408,10 +445,13 @@ impl Drop for Supervisor {
     }
 }
 
-fn supervise(state: Arc<Mutex<State>>, stop: UnixStream) {
+fn supervise(state: Arc<Mutex<State>>, cancel: Arc<AtomicBool>, stop: UnixStream) {
     let route_watch = RouteWatch::new();
     let mut periodic = Instant::now();
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let remaining = periodic.saturating_duration_since(Instant::now());
         let event = route_watch.as_ref().map_or_else(
             || {
@@ -434,7 +474,7 @@ fn supervise(state: Arc<Mutex<State>>, stop: UnixStream) {
                 )
             },
         );
-        if matches!(event, Wake::Stopped) {
+        if matches!(event, Wake::Stopped) || cancel.load(Ordering::SeqCst) {
             return;
         }
         let mut state = state.lock().unwrap();
@@ -445,12 +485,15 @@ fn supervise(state: Arc<Mutex<State>>, stop: UnixStream) {
         {
             continue;
         }
-        state.check();
+        state.check(&cancel);
         periodic = Instant::now() + CHECK_INTERVAL;
     }
 }
 
-fn probe(name: &str) -> bool {
+fn probe(name: &str, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::SeqCst) {
+        return false;
+    }
     let Some(index) = route_owner::interface_index(name).and_then(std::num::NonZeroU32::new) else {
         return false;
     };
@@ -462,15 +505,51 @@ fn probe(name: &str) -> bool {
         return false;
     };
     if socket.bind_device_by_index_v4(Some(index)).is_err()
-        || socket
-            .connect_timeout(&SocketAddr::from((PROBE, PROBE_PORT)).into(), CHECK_TIMEOUT)
-            .is_err()
+        || socket.set_nonblocking(true).is_err()
     {
+        return false;
+    }
+    let deadline = Instant::now() + CHECK_TIMEOUT;
+    match socket.connect(&SocketAddr::from((PROBE, PROBE_PORT)).into()) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                let slice = left.min(Duration::from_millis(100)).as_millis().max(1) as i32;
+                let mut fd = libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut fd, 1, slice) };
+                if ready > 0 {
+                    if socket.take_error().ok().flatten().is_some() {
+                        return false;
+                    }
+                    break;
+                }
+                if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return false;
+                }
+            }
+        }
+        Err(_) => return false,
+    }
+    if socket.set_nonblocking(false).is_err() {
         return false;
     }
     let mut stream: TcpStream = socket.into();
     let mut reply = [0];
-    stream.set_read_timeout(Some(CHECK_TIMEOUT)).is_ok()
+    let left = deadline.saturating_duration_since(Instant::now());
+    !left.is_zero()
+        && !cancel.load(Ordering::SeqCst)
+        && stream.set_read_timeout(Some(left)).is_ok()
         && stream.read_exact(&mut reply).is_ok()
         && reply == [PROBE_REPLY]
 }
@@ -523,5 +602,45 @@ mod tests {
             assert_eq!(answers(|| { made += 1; replies.next().unwrap() }), answered);
             assert_eq!(made, tries);
         }
+    }
+
+    #[test]
+    fn snapshot_does_not_wait_while_supervisor_state_is_busy() {
+        let published = Arc::new(Mutex::new(Status {
+            interface: Some("utun9".into()),
+            route_count: 2,
+            unparked_hosts: 0,
+            ready: true,
+            probe_ok: Some(true),
+            routes_confirmed: false,
+        }));
+        let state = Arc::new(Mutex::new(State {
+            journal: PathBuf::from("/tmp/unused-proxy-journal"),
+            boot: "B1".into(),
+            routing: Routing::new(super::super::Table::default()),
+            live: None,
+            plan: Arc::new(Plan::default()),
+            installed_routes: Some(2),
+            probe_ok: Some(true),
+            sync_error: None,
+            published: Arc::clone(&published),
+        }));
+        let checker = StatusChecker {
+            state: Arc::downgrade(&state),
+            published: Arc::downgrade(&published),
+        };
+        // Hold `state` (simulating a slow route sync / probe / PF refresh).
+        let _busy = state.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(checker.snapshot());
+        });
+        let snap = rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("StatusChecker::snapshot blocked on busy supervisor state")
+            .expect("published status present");
+        assert!(snap.ready);
+        assert_eq!(snap.interface.as_deref(), Some("utun9"));
+        reader.join().unwrap();
     }
 }
