@@ -177,6 +177,7 @@ const LOGIN_COMPONENT_UNTRUSTED: &str = "内置连接组件缺失或不可信，
 const LOGIN_NO_ROUTER: &str = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi";
 const LOGIN_BAD_GROUP: &str = "网关没有这个登录组（Group），请在账号设置里清空或修改 Group";
 const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请在设置的「账号」页选择证书";
+const LOGIN_CLIENT_CERT_FAILED: &str = "网关拒绝了客户端证书，请检查证书是否已过期或联系管理员更新";
 const LOGIN_NEED_GROUP: &str = "网关有多个登录组，请在设置的「账号」页填写 Group";
 const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入，AlwaysConnect 暂不支持";
 /// Ways to sign in that need more than the user's answers (§126.4). Each
@@ -217,6 +218,7 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_NO_ROUTER,
         LOGIN_BAD_GROUP,
         LOGIN_CLIENT_CERT_REQUIRED,
+        LOGIN_CLIENT_CERT_FAILED,
         LOGIN_NEED_GROUP,
         LOGIN_EXTRA_INPUT,
         LOGIN_SSO,

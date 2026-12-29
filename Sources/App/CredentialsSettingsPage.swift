@@ -323,13 +323,14 @@ struct LoginCertificateSection: View {
     var preview = false
     @State private var settings = ProfileStore.loadAppSettings()
     @State private var certificates: [CertificateRelay.ClientIdentity] = []
+    @State private var expiredCertificate: CertificateRelay.ClientIdentity?
 
     var body: some View {
         Section {
             LabeledContent {
                 HStack(spacing: 8) {
                     Text(preview ? "自动：示例证书（到期 2027-06-30）"
-                         : LoginCertificate.summary(settings.clientCertificate, certificates))
+                         : LoginCertificate.summary(settings.clientCertificate, certificates, expired: expiredCertificate))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Menu("更改") {
@@ -350,7 +351,7 @@ struct LoginCertificateSection: View {
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Footnote("登录时出示这张证书；私钥不离开钥匙串。")
-                if !preview, let problem = LoginCertificate.problem(settings.clientCertificate, certificates) {
+                if !preview, let problem = LoginCertificate.problem(settings.clientCertificate, certificates, expired: expiredCertificate) {
                     Text(problem).font(.caption).foregroundStyle(.red)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -363,6 +364,7 @@ struct LoginCertificateSection: View {
             guard !preview else { return }
             settings = ProfileStore.loadAppSettings()
             certificates = CertificateRelay.loginCandidates()
+            expiredCertificate = certificates.isEmpty ? CertificateRelay.expiredLoginCandidates().first : nil
         }
     }
 
@@ -377,10 +379,19 @@ struct LoginCertificateSection: View {
 /// What the account and 分流 pages say about the login certificate.
 enum LoginCertificate {
     /// The automatic pick, the manual one, or that none is used.
-    static func summary(_ choice: String?, _ certificates: [CertificateRelay.ClientIdentity]) -> String {
+    static func summary(_ choice: String?, _ certificates: [CertificateRelay.ClientIdentity],
+                        expired: CertificateRelay.ClientIdentity? = nil) -> String {
         switch choice {
         case nil:
-            guard let pick = certificates.first else { return "自动（未找到）" }
+            guard let pick = certificates.first else {
+                if let expired, let date = expired.expires {
+                    let formatter = DateFormatter()
+                    formatter.locale = Locale(identifier: "en_US_POSIX")
+                    formatter.dateFormat = "yyyy-MM-dd"
+                    return "已过期（\(formatter.string(from: date))）"
+                }
+                return "自动（未找到）"
+            }
             return "自动：" + label(pick, short: true)
         case "none":
             return "不使用"
@@ -404,7 +415,8 @@ enum LoginCertificate {
 
     /// What connecting still needs on this Mac, if anything.
     static func problem(_ choice: String?, _ certificates: [CertificateRelay.ClientIdentity],
-                        serviceInstalled: Bool = HelperInstaller.isInstalled) -> String? {
+                        serviceInstalled: Bool = HelperInstaller.isInstalled,
+                        expired: CertificateRelay.ClientIdentity? = nil) -> String? {
         // One install puts in the service and its openconnect, in a folder
         // only root can read: looking for the file here reported it missing
         // forever (§124.7). The service itself checks it when connecting.
@@ -412,6 +424,9 @@ enum LoginCertificate {
             return "后台服务还没安装：点面板上的「安装后台服务」。"
         }
         if choice == nil, certificates.isEmpty {
+            if let expired, let date = expired.expires {
+                return CertificateRelay.expiredMessage(expires: date, manual: false)
+            }
             return "钥匙串里没有找到公司发的证书。用 Cisco 能连上的话，证书一般就在钥匙串里；也可以在「账号」页手动选择。"
         }
         if let digest = choice, digest != "none", !certificates.contains(where: { $0.digest == digest }) {

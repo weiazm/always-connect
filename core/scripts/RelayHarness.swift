@@ -50,6 +50,28 @@ struct RelayHarness {
               == GatewayAddress("gw.example:8443/other") && GatewayAddress("gw.example:8443")?.port == 8443)
         check("gateway address defaults to 443", GatewayAddress("gw.example")?.port == 443)
         check("non-https address is refused", GatewayAddress("http://gw.example") == nil)
+
+        // F-11: expired company certificate with no valid renewal stops with the date instead of going direct.
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expiredAt = Date(timeIntervalSince1970: 1_790_000_000)
+        let validUntil = Date(timeIntervalSince1970: 1_830_000_000)
+        let expiredCorp = CertificateRelay.IdentityRecord(digest: "expired-corp", expires: expiredAt, issued: Date(timeIntervalSince1970: 1_760_000_000), selfSigned: false)
+        let validCorp = CertificateRelay.IdentityRecord(digest: "valid-corp", expires: validUntil, issued: Date(timeIntervalSince1970: 1_795_000_000), selfSigned: false)
+        let selfSignedValid = CertificateRelay.IdentityRecord(digest: "self-signed", expires: validUntil, issued: Date(timeIntervalSince1970: 1_795_000_000), selfSigned: true)
+        let expiredDecision = CertificateRelay.decideLoginIdentity(choice: nil, valid: [selfSignedValid], all: [selfSignedValid, expiredCorp], now: now)
+        check("expired company certificate without renewal stops instead of going direct",
+              expiredDecision == .expired(expiredAt, manual: false))
+        let expiredText = CertificateRelay.expiredMessage(expires: expiredAt, manual: false)
+        check("expired certificate message gives the expiry date",
+              expiredText.contains("过期") && expiredText.range(of: #"\d{4}-\d{2}-\d{2}"#, options: .regularExpression) != nil)
+        check("valid renewal overrides expired certificate",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [validCorp], all: [validCorp, expiredCorp], now: now) == .use("valid-corp"))
+        check("no company certificates at all allows direct login",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [selfSignedValid], all: [selfSignedValid], now: now) == .noCertificate)
+        check("explicit none skips expired company certificate",
+              CertificateRelay.decideLoginIdentity(choice: "none", valid: [], all: [expiredCorp], now: now) == .noneExplicit)
+        check("manual choice pointing at expired certificate reports expired with date",
+              CertificateRelay.decideLoginIdentity(choice: "expired-corp", valid: [], all: [expiredCorp], now: now) == .expired(expiredAt, manual: true))
         print("framing FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }

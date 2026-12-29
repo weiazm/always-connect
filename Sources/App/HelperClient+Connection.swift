@@ -729,6 +729,17 @@ extension HelperClient {
             if let error {
                 self.lastError = error
                 self.detail = error
+                if error.contains("过期") || error.contains("找不到设置里选的证书") {
+                    self.preparingEngine = false
+                    self.loginStepFailure = error
+                    RelayLog.write("login: stopped before engine: certificate unavailable")
+                    Observability.record(.loginPreparationFailed, .relayUnavailable)
+                    self.watchLogin("stopped")
+                    if self.networkHeld {
+                        self.loginProtectionNotice = error + "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」"
+                    }
+                    return
+                }
                 self.loginStepFailed(error, kind: .relayUnavailable)
                 return
             }
@@ -820,17 +831,23 @@ extension HelperClient {
             // One VPN at a time: the filter of a Cisco Secure Client session
             // started elsewhere would block this tunnel (§124).
             if ac_cisco_release_session() != 0 { RelayLog.write("login: ended the Cisco Secure Client session") }
-            let identity = choice == "none" ? nil : CertificateRelay.selectedIdentity(digest: choice)
-            guard let identity else {
-                if choice != nil, choice != "none" {
-                    finish("找不到设置里选的证书，请重新选择")
-                    return
-                }
+            let resolution = CertificateRelay.resolveLoginIdentity(choice: choice)
+            let identity: CertificateRelay.ClientIdentity
+            switch resolution {
+            case .use(let chosen):
+                identity = chosen
+            case .noneExplicit, .noCertificate:
                 DispatchQueue.main.async {
                     guard self.relayGeneration == generation else { return }
                     if self.gatewayTrustFailed { self.revalidatedRelayPin = "" }
                     self.sendPrepareRelay(gatewayIp: "", serverPin: "") { _ in finish(nil) }
                 }
+                return
+            case .expired(let date, let manual):
+                finish(CertificateRelay.expiredMessage(expires: date, manual: manual))
+                return
+            case .missingManual:
+                finish("找不到设置里选的证书，请重新选择")
                 return
             }
             guard let address = GatewayAddress(server) else { finish("服务器地址无效"); return }

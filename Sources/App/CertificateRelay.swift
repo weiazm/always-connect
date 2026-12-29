@@ -148,16 +148,22 @@ final class CertificateRelay {
     /// Client-authentication identities in the keychain, without
     /// touching their private keys (no prompt).
     static func clientIdentities() -> [ClientIdentity] {
+        allClientIdentities(validOnly: true)
+    }
+
+    static func allClientIdentities(validOnly: Bool) -> [ClientIdentity] {
         let context = LAContext()
         context.interactionNotAllowed = true
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecMatchLimit as String: kSecMatchLimitAll,
             kSecReturnRef as String: true,
             kSecMatchPolicy as String: SecPolicyCreateSSL(false, nil),
-            kSecMatchValidOnDate as String: Date(),
             kSecUseAuthenticationContext as String: context,
         ]
+        if validOnly {
+            query[kSecMatchValidOnDate as String] = Date()
+        }
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let entries = result as? [SecIdentity] else { return [] }
@@ -203,6 +209,108 @@ final class CertificateRelay {
             ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
                 > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
         }
+    }
+
+    /// Expired CA-issued client certificates in the keychain, most recently
+    /// expired first (DESIGN.md §137, F-11).
+    static func expiredLoginCandidates(now: Date = Date()) -> [ClientIdentity] {
+        allClientIdentities(validOnly: false)
+            .filter { !$0.selfSigned && ($0.expires ?? .distantFuture) <= now }
+            .sorted {
+                ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
+                    > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
+            }
+    }
+
+    /// Pure metadata for certificate selection and expiry decisions (testable
+    /// without touching the login keychain).
+    struct IdentityRecord: Equatable {
+        let digest: String
+        let expires: Date?
+        let issued: Date?
+        let selfSigned: Bool
+    }
+
+    enum LoginIdentityDecision: Equatable {
+        case use(String)
+        case noneExplicit
+        case noCertificate
+        case expired(Date, manual: Bool)
+        case missingManual
+    }
+
+    enum LoginIdentityResolution {
+        case use(ClientIdentity)
+        case noneExplicit
+        case noCertificate
+        case expired(Date, manual: Bool)
+        case missingManual
+    }
+
+    static func decideLoginIdentity(choice: String?, valid: [IdentityRecord], all: [IdentityRecord],
+                                    now: Date = Date()) -> LoginIdentityDecision {
+        if choice == "none" { return .noneExplicit }
+        if let digest = choice {
+            if let match = valid.first(where: { $0.digest == digest }) {
+                return .use(match.digest)
+            }
+            if let expired = all.first(where: { $0.digest == digest }),
+               let date = expired.expires, date <= now {
+                return .expired(date, manual: true)
+            }
+            return .missingManual
+        }
+        let validCandidates = valid.filter { !$0.selfSigned }.sorted {
+            ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
+                > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
+        }
+        if let best = validCandidates.first {
+            return .use(best.digest)
+        }
+        let expiredCandidates = all
+            .filter { !$0.selfSigned && ($0.expires ?? .distantFuture) <= now }
+            .sorted {
+                ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
+                    > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
+            }
+        if let latestExpired = expiredCandidates.first, let date = latestExpired.expires {
+            return .expired(date, manual: false)
+        }
+        return .noCertificate
+    }
+
+    static func resolveLoginIdentity(choice: String?, now: Date = Date()) -> LoginIdentityResolution {
+        if choice == "none" { return .noneExplicit }
+        let valid = clientIdentities()
+        let validRecords = valid.map { IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued, selfSigned: $0.selfSigned) }
+        // Fast path: if valid identities already give a usable pick, avoid reading expired ones.
+        if let digest = choice, let match = valid.first(where: { $0.digest == digest }) {
+            return .use(match)
+        }
+        if choice == nil, let best = loginCandidates().first {
+            return .use(best)
+        }
+        let all = allClientIdentities(validOnly: false)
+        let allRecords = all.map { IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued, selfSigned: $0.selfSigned) }
+        switch decideLoginIdentity(choice: choice, valid: validRecords, all: allRecords, now: now) {
+        case .use(let digest):
+            if let match = valid.first(where: { $0.digest == digest }) { return .use(match) }
+            return .noCertificate
+        case .noneExplicit: return .noneExplicit
+        case .noCertificate: return .noCertificate
+        case .expired(let date, let manual): return .expired(date, manual: manual)
+        case .missingManual: return .missingManual
+        }
+    }
+
+    static func expiredMessage(expires: Date, manual: Bool) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let date = formatter.string(from: expires)
+        return manual
+            ? "设置里选的登录证书已于 \(date) 过期，请在账号设置里更换证书或联系管理员更新"
+            : "公司登录证书已于 \(date) 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"
     }
 
     /// The user's manual choice when there is one, else the automatic
