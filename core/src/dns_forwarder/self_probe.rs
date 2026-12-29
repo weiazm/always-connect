@@ -132,7 +132,9 @@ pub(super) fn spawn_probe(
                     let deadline = Instant::now() + delay;
                     let mut state = gate.state.lock().unwrap();
                     loop {
-                        if state.epoch != epoch || !inner.current(epoch, None) {
+                        // Never acquire `inner.settings` while holding `gate.state`:
+                        // epoch changes update `state.epoch` and wake this condvar (§141).
+                        if state.epoch != epoch {
                             break;
                         }
                         if state.seen || state.ordinary_seen {
@@ -316,5 +318,40 @@ mod tests {
         forwarder.stop();
         stop_upstream.store(true, Ordering::Relaxed);
         let _ = upstream_thread.join();
+    }
+
+    #[test]
+    fn probe_and_upstream_updates_never_deadlock() {
+        // Regression (§141): previously `advance_epoch` locked `settings.write()`
+        // then `self_probe.state`, while `ac-dns-self-probe` locked `gate.state`
+        // then `inner.current()` (`settings.read()`), permanently deadlocking
+        // ac-engine, DNS forwarding, status queries and disconnect on network switches.
+        let forwarder = Arc::new(Forwarder::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 53, Duration::from_millis(50),
+            vec![],
+            Upstreams { tunnel: vec![], local: vec![], physical_if: None, tunnel_if: None },
+            None,
+        ));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_f = Arc::clone(&forwarder);
+        std::thread::spawn(move || {
+            for i in 0..400u32 {
+                worker_f.verify_system_routing_with(
+                    vec![Duration::from_micros(50), Duration::from_micros(50)],
+                    Box::new(|_| {}),
+                );
+                worker_f.set_upstreams(Upstreams {
+                    tunnel: vec![format!("192.0.2.{}", (i % 200) + 1)],
+                    local: vec![],
+                    physical_if: None,
+                    tunnel_if: None,
+                });
+                let _ = worker_f.inner().system_dns_bypassed();
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("deadlock between self_probe and forwarder epoch updates");
     }
 }

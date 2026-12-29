@@ -377,8 +377,11 @@ impl Inner {
     }
 
     pub(crate) fn system_dns_bypassed(&self) -> bool {
-        let settings = self.settings.read().unwrap();
-        settings.enabled && self.self_probe.is_bypassed(settings.epoch)
+        let (enabled, epoch) = {
+            let settings = self.settings.read().unwrap();
+            (settings.enabled, settings.epoch)
+        };
+        enabled && self.self_probe.is_bypassed(epoch)
     }
 
     pub(crate) fn dns_bypass_notice(&self) -> Option<&'static str> {
@@ -872,10 +875,15 @@ impl Forwarder {
     /// they started under; the DoH pool must move with it, or every custom
     /// DNS query fails before connecting (2026-12-04: turning exit
     /// protection on while connected left protected names unresolvable).
-    fn advance_epoch(&self, settings: &mut Settings) {
-        settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-        self.inner.tunnel_https.reset(settings.epoch);
-        self.inner.self_probe.reset(settings.epoch);
+    fn advance_epoch(&self, settings: &mut Settings) -> u64 {
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        settings.epoch = epoch;
+        epoch
+    }
+
+    fn reset_epoch_dependents(&self, epoch: u64) {
+        self.inner.tunnel_https.reset(epoch);
+        self.inner.self_probe.reset(epoch);
     }
 
     /// Ask the system resolver for a random `example.com` name across ~10 s
@@ -909,9 +917,12 @@ impl Forwarder {
     }
 
     pub fn set_proxy(&self, routing: Option<Arc<crate::split_proxy::Routing>>) {
-        let mut settings = self.inner.settings.write().unwrap();
-        *self.inner.proxy.write().unwrap() = routing;
-        self.advance_epoch(&mut settings);
+        let epoch = {
+            let mut settings = self.inner.settings.write().unwrap();
+            *self.inner.proxy.write().unwrap() = routing;
+            self.advance_epoch(&mut settings)
+        };
+        self.reset_epoch_dependents(epoch);
     }
 
     pub fn set_rules(&self, direct: &[String]) {
@@ -919,9 +930,12 @@ impl Forwarder {
     }
 
     pub(crate) fn set_parsed_rules(&self, parsed: SplitRules) {
-        let mut settings = self.inner.settings.write().unwrap();
-        settings.rules = Arc::new(parsed);
-        self.advance_epoch(&mut settings);
+        let epoch = {
+            let mut settings = self.inner.settings.write().unwrap();
+            settings.rules = Arc::new(parsed);
+            self.advance_epoch(&mut settings)
+        };
+        self.reset_epoch_dependents(epoch);
     }
 
     pub fn set_upstreams(&self, upstreams: Upstreams) {
@@ -931,18 +945,21 @@ impl Forwarder {
         self.update_upstreams(upstreams, index, true, domains);
     }
     fn update_upstreams(&self, upstreams: Upstreams, pinned: Option<u32>, require_pin: bool, domains: &[String]) {
-        let mut settings=self.inner.settings.write().unwrap();
-        settings.physical_binding=upstreams.physical_if.as_deref().and_then(InterfaceBinding::new);
-        settings.tunnel_binding=upstreams.tunnel_if.as_deref().and_then(|name| {
-            if require_pin {pinned.and_then(|index|InterfaceBinding::pinned(name,index))}
-            else {InterfaceBinding::new(name)}
-        });
-        if settings.tunnel_domains.as_slice() != domains {
-            settings.tunnel_domains = Arc::new(domains.to_vec());
-        }
-        settings.attached_lans = Arc::new(crate::direct_routes::attached_networks());
-        settings.upstreams=upstreams;
-        self.advance_epoch(&mut settings);
+        let epoch = {
+            let mut settings=self.inner.settings.write().unwrap();
+            settings.physical_binding=upstreams.physical_if.as_deref().and_then(InterfaceBinding::new);
+            settings.tunnel_binding=upstreams.tunnel_if.as_deref().and_then(|name| {
+                if require_pin {pinned.and_then(|index|InterfaceBinding::pinned(name,index))}
+                else {InterfaceBinding::new(name)}
+            });
+            if settings.tunnel_domains.as_slice() != domains {
+                settings.tunnel_domains = Arc::new(domains.to_vec());
+            }
+            settings.attached_lans = Arc::new(crate::direct_routes::attached_networks());
+            settings.upstreams=upstreams;
+            self.advance_epoch(&mut settings)
+        };
+        self.reset_epoch_dependents(epoch);
     }
 
     #[cfg(test)]
@@ -1171,11 +1188,13 @@ impl Forwarder {
     fn stop_locked(&self, listening: &mut Option<Listening>) {
         use std::os::fd::AsRawFd;
         if let Some(listening) = listening.as_ref() { listening.replies.close(); }
-        {
+        let epoch = {
             let mut settings = self.inner.settings.write().unwrap();
-            self.advance_epoch(&mut settings);
+            let epoch = self.advance_epoch(&mut settings);
             settings.enabled = false;
-        }
+            epoch
+        };
+        self.reset_epoch_dependents(epoch);
         *self.inner.names.lock().unwrap() = HashMap::new();
         let Some(listening) = listening.take() else { return };
         unsafe { libc::write(listening.wake.as_raw_fd(), [1u8].as_ptr() as *const libc::c_void, 1) };
