@@ -329,6 +329,57 @@ struct SessionHarness {
             check(saved.contains("198.51.100.7") && saved.contains("198.51.100.11") && !saved.contains(deadPeer),
                   "established session saves all verified peers and keeps dead peer out (\(saved))")
             check(disconnect(session), "final disconnect replied")
+        case "credential-update-while-connected":
+            // F-09: saving a new password or Group while connected hands over
+            // the running engine without dropping protection or forcing phone
+            // approval when the login identity (server/group/user) is unchanged.
+            let signalLog = root.appendingPathComponent("signals.log")
+            let credLog = root.appendingPathComponent("creds.log")
+            let rejectCookie = root.appendingPathComponent("reject-cookie")
+            setenv("FAKE_SIGNAL_LOG", signalLog.path, 1)
+            setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
+            setenv("FAKE_REJECT_COOKIE_FILE", rejectCookie.path, 1)
+            setenv("FAKE_UP_SECONDS", "2", 1)
+            let server = "vpn.example.test"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "start unprotected")
+            check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "initial session connected")
+            // Enable drop protection after connecting (no preparedLogin cached yet)
+            // so a credential save must reuse the verified active gateway instead of failing closed.
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop protection enabled while connected")
+            let savedPass: Bool? = sync { reply in
+                session.connect(server: server, group: "", username: "u", password: "new-password", withReply: reply)
+            }
+            check(savedPass == true, "saving a new password while connected is accepted without losing protection")
+            check(waitFor(10) {
+                ((try? String(contentsOf: signalLog, encoding: .utf8)) ?? "").contains("HUP")
+            }, "password change keeps session with SIGHUP (no phone approval needed)")
+            check(waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "session stays connected after password save")
+            // Simulate the session cookie expiring later: the running engine must re-login with the new password.
+            try! Data("1\n".utf8).write(to: rejectCookie)
+            check(waitFor(15) {
+                let lines = ((try? String(contentsOf: credLog, encoding: .utf8)) ?? "").split(separator: "\n")
+                return lines.contains { $0 == "0||new-password" }
+            }, "after cookie expiry, engine logs in with the newly saved password")
+            try? FileManager.default.removeItem(at: rejectCookie)
+            check(waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "re-authenticated session connected with new password")
+            let savedGroup: Bool? = sync { reply in
+                session.connect(server: server, group: "staff", username: "u", password: "new-password", withReply: reply)
+            }
+            check(savedGroup == true, "saving a new Group while connected is accepted")
+            check(waitFor(12) {
+                let lines = ((try? String(contentsOf: credLog, encoding: .utf8)) ?? "").split(separator: "\n")
+                return lines.contains { $0 == "0|staff|new-password" }
+            }, "Group change reconnects with the updated authgroup")
+            check(waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "session connected on new Group")
+            check(disconnect(session), "disconnect replied")
+            assertReleased("credential-update-while-connected")
         case "own-split-rules-keep-allowlist":
             // New split rules while a protected own connection is up (a
             // site-list update) must leave the tunnel set's allowlist alone:

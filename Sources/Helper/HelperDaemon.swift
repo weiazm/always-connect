@@ -537,11 +537,19 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         // then start the new one (§25.7). Starting at once left the old
         // blocking set and missing default route in the new one's way.
         var sameLogin = false
+        var sameServer = false
         if let previous = engine, let running = activeParameters {
             stoppingEngine = previous
-            // Same server, group and user: only the App's relay changed
-            // (the App was reopened, or picked another gateway address).
+            // Same server, group and user: only the password or App's relay changed
+            // (e.g. password/certificate update, reopened App, or another gateway IP).
             sameLogin = Array(running.prefix(3)) == Array(parameters.prefix(3))
+            sameServer = running.first == parameters.first
+        }
+        if stoppingEngine != nil && sameServer {
+            prepareRestart(server: server)
+        }
+        if stoppingEngine != nil && !sameLogin {
+            CookieStore(fileURL: CookieStore.defaultFileURL).clear()
         }
         engine = nil
         activeParameters = nil

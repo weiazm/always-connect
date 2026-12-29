@@ -249,12 +249,22 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
     }
 
-    func credentialsChanged() {
-        if AppRole.isSettings { SettingsLink.shared.send("credentialsChanged"); return }
+    func credentialsChanged(certificateChanged: Bool = false) {
+        if AppRole.isSettings {
+            SettingsLink.shared.send(certificateChanged ? "loginCertificateChanged" : "credentialsChanged")
+            return
+        }
         passwordLock.lock()
         cachedPassword = nil
         passwordLock.unlock()
+        applyCredentialsToRunningSession(certificateChanged: certificateChanged)
     }
+
+    /// The resolved server string (including any redirect landing) and profile
+    /// entry name of the currently active own connection, so in-session
+    /// credential updates keep the exact same server for `sameLogin` handover.
+    var activeConnectionServer: String?
+    var activeConnectionProfileServer: String?
 
     /// The certificate relay (DESIGN.md §二十三): from connect until
     /// the next connect, a disconnect or quit (idle after a rejected

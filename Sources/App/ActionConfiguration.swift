@@ -99,8 +99,10 @@ extension ActionDispatcher {
             settings.onDemandRules = config.rules
         case "cisco.group":
             guard value.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
+            let changed = profile.group != value
             profile.group = value
             ProfileStore.saveProfile(profile)
+            if changed { HelperClient.shared.credentialsChanged() }
         case "cisco.server":
             guard let servers = decode([ShareServer].self, value),
                   Set(servers.map(\.name)).count == servers.count,
@@ -453,6 +455,9 @@ extension ActionDispatcher {
         }
         if before.onDemandEnabled != after.onDemandEnabled || before.onDemandRules != after.onDemandRules {
             client.onDemandSettingsChanged()
+        }
+        if before.clientCertificate != after.clientCertificate {
+            client.credentialsChanged(certificateChanged: true)
         }
         if before.directSites != after.directSites || before.directExceptions != after.directExceptions
             || before.directPaused != after.directPaused || before.proxiesPaused != after.proxiesPaused

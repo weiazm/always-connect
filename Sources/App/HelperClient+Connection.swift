@@ -128,6 +128,66 @@ extension HelperClient {
         watchLogin("failed")
     }
 
+    /// F-09: apply saved password, Group, username or certificate changes to
+    /// an active connection without disconnecting the user. Password and
+    /// certificate updates reuse `sameLogin` (SIGHUP) so the session survives
+    /// without another phone approval.
+    func applyCredentialsToRunningSession(certificateChanged: Bool) {
+        guard !AppRole.isSettings, !endingApp, !resettingNetwork,
+              state != .disconnected, onDemand.permitsConnection() else { return }
+        let profile = ProfileStore.loadProfile()
+        guard hasCredentials, let username = ProfileStore.loadUsername() else { return }
+        let resolvedServer = CiscoProfiles.resolve(profile.server)
+        let effectiveServer = (activeConnectionProfileServer == profile.server ? activeConnectionServer : nil) ?? resolvedServer
+        let targetProfileServer = profile.server
+        let session = sessions.start()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let choice = ProfileStore.loadAppSettings().clientCertificate
+            if certificateChanged, choice != "none" {
+                let candidate = CertificateRelay.selectedIdentity(digest: choice)
+                if candidate == nil {
+                    DispatchQueue.main.async {
+                        if choice != nil {
+                            self.lastError = "找不到设置里选的证书，保留当前连接"
+                        }
+                    }
+                    return
+                }
+            }
+            let password = self.storedPassword(server: targetProfileServer, username: username)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sessions.isCurrent(session), !self.endingApp, !self.resettingNetwork,
+                      self.state != .disconnected, self.onDemand.permitsConnection(),
+                      ProfileStore.loadProfile().server == targetProfileServer else { return }
+                guard let password else {
+                    self.lastError = "未能读取钥匙串中的登录密码，保留当前连接"
+                    return
+                }
+                let needsNewRelay = certificateChanged
+                    || (choice != "none" && self.relay == nil && CertificateRelay.selectedIdentity(digest: choice) != nil)
+                    || (choice == "none" && self.relay != nil)
+                if needsNewRelay {
+                    var peers: [String]?
+                    if let endpoint = self.relay?.gatewayEndpoint, let ip = endpoint.split(separator: ":").first {
+                        peers = [String(ip)]
+                    } else if let host = GatewayAddress(effectiveServer)?.host {
+                        let remembered = GatewayMemory.load(host).addresses
+                        if !remembered.isEmpty { peers = remembered }
+                    }
+                    self.startOwnConnection(profile, username: username, password: password,
+                                            server: effectiveServer, addresses: peers, session: session)
+                } else {
+                    self.activeConnectionServer = effectiveServer
+                    self.activeConnectionProfileServer = targetProfileServer
+                    RelayLog.write("login: applying updated credentials to running session")
+                    self.connect(server: effectiveServer, group: profile.group,
+                                 username: username, password: password, session: session)
+                }
+            }
+        }
+    }
+
     private func connect(server: String, group: String, username: String, password: String, session: UInt64,
                          onAccepted: (() -> Void)? = nil, onRefused: (() -> Void)? = nil) {
         guard onDemand.permitsConnection() else { return }
@@ -215,6 +275,8 @@ extension HelperClient {
             awaitingRestartRecovery = false
             stopUnconfirmed = true
         }
+        activeConnectionServer = nil
+        activeConnectionProfileServer = nil
         if keepRelayForLogout {
             // Ours to end from here on, whatever becomes of the request.
             retire(relay, within: managed ? Self.logoutGrace : Self.servicePatience + Self.logoutGrace)
@@ -658,6 +720,8 @@ extension HelperClient {
 
     private func startOwnConnection(_ profile: Profile, username: String, password: String,
                                     server: String, addresses: [String]?, session: UInt64) {
+        activeConnectionServer = server
+        activeConnectionProfileServer = profile.server
         // Keychain stays keyed by the entry name the user typed; only
         // the Helper gets the resolved address (DESIGN.md §20.6).
         prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] error in
