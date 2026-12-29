@@ -2384,6 +2384,106 @@ expect = [
 refs = ["DESIGN §133.3"]
 notes = "2026-12-27 OWN-TUN-24 第一次真跑时发现：后台服务停在「正在连接」，网络一直封着，60 秒内没有再登录。0.7.31 的代码上两种登录都失败"
 
+[[case]]
+id = "OWN-20"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/approval-wait-test.sh"
+timeout_sec = 300
+title = "登录等手机确认或退避时合盖睡眠，唤醒后按真实时间超时并重算（F-07）"
+run = [
+  "scripts/approval-wait-test.sh",
+  "cd core && cargo test oc_engine::login_resilience_tests",
+]
+expect = [
+  "密码发出后一直无应答，到真实时间上限按批准超时结束卡住的子进程并重新发起，不一直停在等确认",
+  "合盖睡眠后唤醒立即核对截止时间：已过期的无应答等待和退避马上执行，不从头等",
+  "睡眠后才到达的 Login failed. 按含睡眠时钟判为批准超时，不误判为密码错或手机拒绝",
+]
+refs = ["DESIGN §136.1", "I57"]
+notes = "2026-12-29 提前排查 F-07：macOS 睡眠暂停 Instant 和 thread::sleep，密码发出后也无等待上限。去掉修复后四条单测全部失败"
+
+[[case]]
+id = "OWN-21"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::login_resilience_tests"
+timeout_sec = 300
+title = "隧道协商后连接脚本未回报，限时发 SIGHUP 保留会话重试并提示连续失败（F-10）"
+run = [
+  "cd core && cargo test oc_engine::login_resilience_tests",
+  "scripts/approval-prompt-test.sh",
+]
+expect = [
+  "CSTP 协商完成但连接脚本未回报 AC_HOOK connect 时，到时限发 SIGHUP 结束子进程并保留 cookie，下次直接用会话重试不重发密码",
+  "连续配置超时报出明确原因且保留会话，不一直停在「正在配置 Cisco 网络」",
+]
+refs = ["DESIGN §136.2"]
+notes = "2026-12-29 提前排查 F-10：OpenConnect 9.21 忽略 connect 脚本失败退出并继续运行，界面永远停在「正在配置」。去掉修复后两条单测均超时失败"
+
+[[case]]
+id = "OWN-22"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/approval-wait-test.sh"
+timeout_sec = 300
+title = "换措辞重复密码表单按拒绝停下，被拒后按需与自动连接不再重发旧凭据（F-12）"
+run = [
+  "scripts/approval-wait-test.sh",
+  "scripts/on-demand-test.sh",
+  "cd core && cargo test oc_engine::login_resilience_tests",
+  "cd core && cargo test on_demand::runtime",
+]
+expect = [
+  "真实 openconnect 经过 3 秒静默后收到不含 Login failed. 的重复密码表单，按 §43 只再试一次即以 approval-declined 停止，不再无限重试",
+  "凭据被拒且用户点「恢复直连」后，切网、按需连接和启动自动连接都不再触发登录，直到改凭据或手动连接",
+]
+refs = ["DESIGN §136.3", "I57"]
+notes = "2026-12-29 提前排查 F-12：3 秒后仅认字面 Login failed.，且 on-demand 不记拒绝状态。去掉修复后两条单测均失败"
+
+[[case]]
+id = "OWN-23"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::login_resilience_tests"
+timeout_sec = 300
+title = "识别网关主动断开原因，隧道活满一分钟才清退避，连踢三次停下（F-13）"
+run = [
+  "cd core && cargo test oc_engine::login_resilience_tests",
+  "cd core && cargo test oc_engine::cstp_dns",
+]
+expect = [
+  "解析 OpenConnect 9.21 的 Received server disconnect 与 Session terminated by server 输出并记录原因，导出诊断仅保留固定分类不泄原文",
+  "短命隧道被踢不重置退避，连续 3 次由网关主动断开后以 server-disconnected 停止并说明原因",
+  "隧道稳定存活满 60 秒后清零退避与连踢计数，偶发时长上限掉线可正常重连",
+]
+refs = ["DESIGN §136.4", "I57"]
+notes = "2026-12-29 提前排查 F-13：旧代码不识 Received server disconnect 且建连立刻清退避。去掉修复后两条引擎单测均失败"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]

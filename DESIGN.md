@@ -7604,3 +7604,46 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 真实代理程序，本机回环：`scripts/proxy-engine-interop-test.sh` 加了直接换网卡、域名先解析不到、服务器换地址三步。
 - 脚本级：`scripts/neighbors-test.sh`、`scripts/connection-check-test.sh`。
 - 签名来宾用例与真实双网卡：待跑，见 `spec/foresight.md`。
+
+## 一百三十六、提前排查第二批：登录等待、配置卡住、重复拒绝与网关踢下线（2026-12-29）
+
+承接 `spec/foresight.md`，本节处理登录引擎的四条问题（F-07、F-10、F-12、F-13）。
+
+### 136.1 登录等待与退避改用含睡眠时钟，唤醒立即重算（F-07）
+
+- **现象与原因**：等手机确认或重试退避期间合盖睡眠，macOS 上 `Instant` 和 `thread::sleep` 会随睡眠暂停，密码发出后又没有上限时限。唤醒后可能一直停在「在手机上点确认」、把睡眠后才到达的 `Login failed.` 当成密码错或手机上点了拒绝，或继续苦等剩下的退避时间。
+- **做法**：
+  - 密码等待计时、批准超时门槛（`approval_expiry_minimum`）、退避截止、静默期（`QUIET_AFTER`）和验证码输入时限统一改用包含睡眠时间的单调时钟（`evidence_clock_ms`，macOS `CLOCK_MONOTONIC` / Linux `CLOCK_BOOTTIME`）。
+  - 密码发出后约 180 秒真实时间仍无任何网关回应（`APPROVAL_UNANSWERED_SECS`），结束卡住的 OpenConnect 进程并按「手机上的批准已超时」走现有重新发起流程，不当成密码错或手机拒绝。
+  - 后台服务通过 IOKit（`IORegisterForSystemPower`，`Sources/Helper/SystemWake.swift`）接收系统唤醒事件（含暗唤醒，无轮询、无常驻计时器），经 `ac_oc_woke` 通知引擎立即重算所有截止时间：已过期的马上处理，未过期的按剩余真实时间重设。
+
+### 136.2 隧道协商完成后限时等连接脚本，超时保留会话重试（F-10）
+
+- **现象与原因**：登录成功并完成 CSTP 隧道协商后，若 `vpnc-script` 在 `connect` 阶段失败退出（如路由被其他 VPN 占用或系统网络波动），OpenConnect 9.21 会忽略脚本退出码继续运行而不回报 `AC_HOOK connect`，界面一直停在「正在配置 Cisco 网络」且断线保护持续封网。
+- **做法**：从收到 `CSTP connected. DPD …` 到收到 `AC_HOOK connect` 之间加一次性 30 秒时限（`CONNECT_HOOK_TIMEOUT_SECS`，唤醒时同步复核）。到时发送 `SIGHUP` 结束子进程并保留已保存的会话 cookie，直接用会话重试、不再要手机确认；单次与连续多次失败都向面板说明原因，不再被「连接在隧道建立前中断」覆盖。
+
+### 136.3 重复密码表单等同拒绝，被拒后阻止自动与按需重连（F-12）
+
+- **现象与原因**：
+  1. 密码发出 3 秒静默后（`approval_waited`），只有字面 `"Login failed."` 会进入 §43 的「再试一次」拒绝规则；网关换一种说法拒绝并重发密码表单时，只关闭 stdin，退出后落进无限瞬时重试。
+  2. 凭据被拒（`AuthFailure` / `ApprovalDeclined`）并点击「恢复直连」后，按需连接状态机只看当前是否活跃、不记拒绝原因，换网或重新打开 App（开机自动连接）仍会反复发送同一份被拒凭据，有锁账号风险。
+- **做法**：
+  - 提交密码后再次收到密码表单（`Form::Password`）记为 `saw_password_reprompt`，与 `"Login failed."` 同等走 §43（3 秒后拒则再试一次后停在 `ApprovalDeclined`，20 秒以上算批准过期，立即拒则停在 `AuthFailure`）。
+  - 在 Rust `on_demand::runtime::Controller` 增加 `auth_refused` 门控（跨重启记在 `ProfileStore` 的本机偏好键中，随卸载清除）：收到认证拒绝或手机拒绝停止后，阻止按需连接、换网自动重连与启动自动连接（点击「恢复直连」不解除），直到修改凭据或用户手动连接。
+
+### 136.4 识别网关主动断开，长活清零退避、连踢停下（F-13）
+
+- **现象与原因**：OpenConnect 9.21 收到网关主动断开包时输出 `Received server disconnect: %02x '%s'`（或 `Received server disconnect`、`Session terminated by server; exiting.`），但旧日志过滤只看 `Server terminated connection`，原因完全丢失；且每次建连立刻清零退避，两台设备共用账号或被管理员下线时会每 1–2 秒互相顶掉线。
+- **做法**：
+  - 按 OpenConnect 9.21 公开源码与实机二进制确认的格式解析并记录网关断开原因（本地界面展示原因，导出诊断包归类为固定文案不泄露自由文本）。
+  - 建连时保留当前退避，仅当隧道稳定存活满 60 秒（`STABLE_TUNNEL_SECS`）才清零退避和连续被踢计数（无需额外常驻计时器，在掉线或重连时按含睡眠时钟结算）。
+  - 连续 3 次短命隧道均由网关主动断开时停止重连（`Terminal::ServerDisconnected` / reason code 6），保持断线保护并向用户说明原因与下一步。真实网关的断开措辞与多设备策略待真机核对，见 `docs/mac-proof-checklist.md`（I57）。
+
+### 136.5 验证级别
+
+- 核心单测与进程级模拟（`core/src/oc_engine/login_resilience_tests.rs`、`core/src/oc_engine/cstp_dns.rs`、`core/src/on_demand/runtime.rs`）：9 条登录引擎用例 + 1 条解析单测 + 1 条按需门控单测全部通过；去掉每条修复后对应测试均确认失败。
+- 真实 OpenConnect 9.21 + 模拟网关（本机回环 TLS）：`scripts/approval-wait-test.sh` 新增 `unanswered`（无应答 5 秒超时重发）和 `slow-bare-refusal`（4 秒后换措辞重复密码表单按 §43 试一次即停）。
+- Swift + Rust 集成：`scripts/on-demand-test.sh`、`scripts/approval-prompt-test.sh`、`scripts/drop-history-test.sh`、`scripts/session-test.sh`、架构门禁与 FFI ABI 检查全部通过。
+- 真机待测：真实 Mac 合盖睡眠唤醒、真实网关换措辞拒绝与真实网关踢下线措辞，见 I57。
+- 开销：没有新增常驻计时器或轮询线程；`SystemWakeMonitor` 仅在连接运行期间注册 IOKit 系统电源事件并在停止时同步注销，隧道稳定期在掉线时按时钟差计算。
+
