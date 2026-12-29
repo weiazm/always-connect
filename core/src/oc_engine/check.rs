@@ -53,6 +53,7 @@ impl Engine {
             .then(|| crate::proxy_only::REDIRECT_FAILED.to_owned())
             .or_else(|| dns.as_ref().and_then(|source| source.dns_bypass_notice()).map(str::to_owned))
             .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
+            .or_else(|| dns.as_ref().and_then(|source| source.lan_overlap_notice()))
             .or_else(|| dns.as_ref().and_then(|source| source.recent_dns_notice()));
         let names_unanswered = dns.as_ref().is_some_and(|source| source.names_unanswered());
         let dns_health = dns.map(|source| source.dns_health(proxy.as_deref(), true)).unwrap_or_default();
@@ -127,8 +128,13 @@ impl Engine {
                 let mut statuses = network_check::proxy_health(routing.as_deref(), &active);
                 if c.forwarder.is_none() {
                     statuses.push(Item::new("dns.custom", "自定义 DNS", false, "本机 DNS 转发器尚未运行").info());
-                } else if let Some(reason) = c.forwarder.as_ref().and_then(|f| f.inner().dns_bypass_notice()) {
-                    statuses.push(Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason));
+                } else {
+                    if let Some(reason) = c.forwarder.as_ref().and_then(|f| f.inner().dns_bypass_notice()) {
+                        statuses.push(Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason));
+                    }
+                    if let Some(reason) = c.forwarder.as_ref().and_then(|f| f.inner().lan_overlap_notice()) {
+                        statuses.push(Item::new("dns.lan_overlap", "局域网与公司内网网段检查", false, reason));
+                    }
                 }
                 (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone(),
                     c.proxy.as_ref().map(|proxy| proxy.status_checker()))

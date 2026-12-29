@@ -590,6 +590,50 @@ fn vpn_dns_notice_distinguishes_missing_upstream_and_negative_answer() {
     assert!(forwarder.inner().recent_dns_notice().is_none());
 }
 
+#[test]
+fn vpn_name_resolving_into_attached_lan_reports_overlap_notice_without_routing() {
+    let (vpn_port, _) = fake_udp([10, 20, 30, 42], false);
+    let (local_port, _) = fake_udp([10, 20, 30, 99], false);
+    let direct_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = direct_calls.clone();
+    let forwarder = Forwarder::new(
+        "127.0.0.1:0".parse().unwrap(),
+        53,
+        Duration::from_secs(1),
+        vec!["direct.example".into()],
+        Upstreams {
+            tunnel: vec![format!("127.0.0.1:{vpn_port}")],
+            local: vec![format!("127.0.0.1:{local_port}")],
+            physical_if: None,
+            tunnel_if: Some(loopback_interface().into()),
+        },
+        Some(Box::new(move |_, _| { called.fetch_add(1, Ordering::SeqCst); })),
+    );
+    let lan = cidr_range("10.20.30.0/24").unwrap();
+    forwarder.set_attached_lans(vec![lan]);
+
+    // Direct name in the local LAN must not trigger the VPN overlap warning.
+    assert!(forwarder.inner().resolve(&query("direct.example", TYPE_A, 31)).is_some());
+    assert_eq!(forwarder.inner().lan_overlap_notice(), None);
+    let before_direct = direct_calls.load(Ordering::SeqCst);
+
+    // VPN name resolves into the Mac's own attached subnet: report overlap, do not alter routes.
+    let reply = forwarder.inner().resolve(&query("intranet.example", TYPE_A, 32)).unwrap();
+    assert_eq!(ipv4_answers(&reply), vec![Ipv4Addr::new(10, 20, 30, 42)]);
+    assert_eq!(direct_calls.load(Ordering::SeqCst), before_direct, "must not add direct routes");
+    let notice = forwarder.inner().lan_overlap_notice().expect("overlap notice expected");
+    assert!(notice.contains("网段重合") && notice.contains("intranet.example"), "{notice}");
+
+    // Network/epoch change clears the old overlap notice.
+    forwarder.set_upstreams(Upstreams {
+        tunnel: vec![format!("127.0.0.1:{vpn_port}")],
+        local: vec![format!("127.0.0.1:{local_port}")],
+        physical_if: None,
+        tunnel_if: Some(loopback_interface().into()),
+    });
+    assert_eq!(forwarder.inner().lan_overlap_notice(), None);
+}
+
 fn query(name: &str, qtype: u16, id: u16) -> Vec<u8> {
     let mut m = vec![(id >> 8) as u8, id as u8, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
