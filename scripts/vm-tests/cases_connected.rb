@@ -1242,3 +1242,95 @@ def case_own_tun_25(scratch)
     observed
   end
 end
+
+# Seconds until status gives this verdict on whether sites answer (§134.5).
+def connected_network(verdict, seconds, message)
+  started = lifecycle_now
+  wait_until(seconds, message) { cli_json('status')['network'] == verdict }
+  (lifecycle_now - started).round(2)
+end
+
+# Cisco stays logged in and nothing answers any more, as on 2026-12-29: status,
+# the panel and one bubble under the icon have to say so, without a check
+# running while all is well. A session that has worked is never ended by the App
+# (DESIGN §134.5). Then the bubble's own button connects again.
+def case_own_tun_26(scratch)
+  connected_case(scratch, 'OWN-TUN-26') do |session|
+    mute = File.join(session.directory, 'dns-down')
+    observed = { online_after: connected_network('ok', 25, 'status did not say that sites answer') }
+    # Back from a drop it is a session that has worked before.
+    before = connected_counts(session.directory)
+    protection_request(session.id, 'kill-openconnect-1')
+    connected_again(session, before)
+    connected_network('ok', 25, 'status did not say that sites answer after the drop')
+
+    asked = own_tun_events(session.directory, 'web-request').size
+    sleep 25
+    check(own_tun_events(session.directory, 'web-request').size == asked, 'The App kept probing a network that works')
+
+    # What programs do: ask for names. Nothing else tells the App.
+    cut_off = lambda do |label|
+      FileUtils.touch(mute)
+      lookups = 4.times.map { |n| Thread.new { VMFaults.capture('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', "#{label}#{n}.example.net", limit: 20) rescue nil } }
+      connected_network('down', 45, 'status did not say that no site answers')
+    ensure
+      lookups&.each(&:join)
+    end
+    started = lifecycle_now
+    observed[:noticed_after] = cut_off.call('quiet')
+    lifecycle_mark(session.id, 'cut-off')
+    lifecycle_wait(session.id, 'bubble-seen', 45)
+    sleep [35 - (lifecycle_now - started), 0].max
+    check(connected_state == 'connected', 'The App ended a session that had worked before')
+    FileUtils.rm(mute)
+    observed[:recovered_after] = connected_network('ok', 45, 'status did not say that sites answer again')
+    lifecycle_mark(session.id, 'online-again')
+    lifecycle_wait(session.id, 'bubble-gone', 30)
+
+    before = connected_counts(session.directory)
+    cut_off.call('again')
+    lifecycle_mark(session.id, 'cut-off-again')
+    wait_until(45, '「重新连接」 did not end the tunnel that carried nothing') { connected_state != 'connected' }
+    FileUtils.rm(mute)
+    own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
+    observed[:online_after_reconnect] = connected_network('ok', 25, 'status did not say that sites answer after reconnecting')
+    observed
+  end
+end
+
+# The ports the App listens on: the certificate relay's while a session needs it.
+def connected_app_ports
+  out, _, code = VMFaults.capture('/usr/sbin/lsof', '-nP', '-a', '-p', protection_app_pid.to_s, '-iTCP', '-sTCP:LISTEN', '-Fn')
+  code.zero? ? out.scan(/^n\S*:(\d+)$/).flatten.uniq.sort : []
+end
+
+# The background service stops answering (DESIGN §134.4). Disconnecting used to
+# leave the relay's port taken until the App was closed, so the next login died
+# with "port in use". The App has to let go on its own, and once the service is
+# replaced the next login has to work.
+def case_own_tun_27(scratch)
+  connected_case(scratch, 'OWN-TUN-27') do |session|
+    ports = connected_app_ports
+    check(ports.any?, 'The App did not listen for OpenConnect while connected')
+    before = connected_counts(session.directory)
+    protection_request(session.id, 'freeze-helper')
+    started = lifecycle_now
+    cli('disconnect')
+    slowest = 0
+    wait_until(20, "The relay's port stayed taken after a disconnect nobody answered") do
+      asked = lifecycle_now
+      cli_json('status')
+      slowest = [slowest, lifecycle_now - asked].max
+      (connected_app_ports & ports).empty?
+    end
+    freed = (lifecycle_now - started).round(2)
+    check(slowest < 4, "status took #{slowest.round(1)} seconds with a silent background service")
+    protection_request(session.id, 'restart-helper', seconds: 34)
+    cli('disconnect')
+    cli('wait', '--until', 'direct', '--timeout', '40')
+    cli('connect')
+    own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
+    own_tun_dns(session.directory, session.options)
+    { relay_ports: ports.size, freed_after: freed, slowest_status: slowest.round(2), connected_again: true }
+  end
+end

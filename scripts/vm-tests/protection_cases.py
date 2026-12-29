@@ -44,7 +44,7 @@ SUPPORT = '/Library/Application Support/AlwaysConnect'
 APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-5])|DNS-0[7-9]|UI-0[2457])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-7])|DNS-0[7-9]|UI-0[2457])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -463,6 +463,15 @@ wait_for(280, 'The guest observer exceeded its deadline') do
       when 'restart-helper'
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
+      when 'freeze-helper'
+        raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
+        guard!(account, 60)
+        frozen = helper_pid
+        raise 'No live background service to freeze' unless frozen > 1
+        # Stopped, not killed: the connection stays up and nothing answers.
+        read_command('/bin/kill', '-STOP', frozen.to_s)
+        at_exit { system('/bin/kill', '-CONT', frozen.to_s, err: File::NULL) }
+        answer(directory, name, account, { frozen: true })
       when 'take-app-away', 'put-app-back'
         raise 'Unexpected App bundle request' unless case_id == 'DROP-08'
         answer(directory, name, account, name == 'take-app-away' ? take_app_away(account) : put_app_back)

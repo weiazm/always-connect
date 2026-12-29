@@ -730,6 +730,59 @@ refs = ["DESIGN §134"]
 notes = "2026-12-29 真实故障：Wi-Fi 先连上，几秒后网线接入同一路由器。系统改走网线后新加的直连主机路由落在网线上，产品仍认定 Wi-Fi，约 60 秒一次的例行核对永远对不上，导致每秒约 4 次持续改路由停不下来；直连网站和代理全部不可用，域名解析越来越慢直至全无应答，面板状态与断开无反应，强制结束后台服务后本机转接端口未释放导致重新登录失败"
 
 [[case]]
+id = "OWN-TUN-26"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_26"
+timeout_sec = 400
+harness = "batch"
+title = "Cisco 连着但网站都没应答：图标、状态和小弹窗说出来，恢复后自己收起"
+steps = [
+  "连上模拟网关，掉线重连一次，网站有应答时静置 25 秒",
+  "隧道里的 DNS 停止应答，像平时一样查四个不同的域名，看 status 和菜单栏图标下的小弹窗",
+  "35 秒后恢复应答，再停一次，点小弹窗里的「重新连接」",
+]
+expect = [
+  "正常时 status 的 network 为 ok，静置期间 App 不发任何探测",
+  "停止应答后 45 秒内 network 变成 down，小弹窗写明「上不了网了」并带「重新连接」；用过的会话不会被 App 自动断开",
+  "恢复后 network 回到 ok，小弹窗自己收起；点「重新连接」后重新登录并恢复上网",
+]
+refs = ["DESIGN §134", "DESIGN §26.11", "DESIGN §29"]
+notes = "2026-12-29 维护者：「连不连得上，状态栏的icon没变化，没啥其他的反应，不点开页面根本看不出来呢」。当时图标只看登录状态，全部网站打不开时仍是绿锁"
+
+[[case]]
+id = "OWN-TUN-27"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+entry = "py:connected_cases:case_own_tun_27"
+timeout_sec = 360
+harness = "batch"
+title = "后台服务没有回应时断开：本机端口按时释放，换掉后台服务后能重新登录"
+steps = [
+  "连上模拟网关并开启断线保护，记下 App 正在监听的端口",
+  "让后台服务停住不回应（SIGSTOP），执行断开，期间反复读 status",
+  "结束这个后台服务，由 launchd 重新拉起，断开后重新连接",
+]
+expect = [
+  "20 秒内 App 自己释放原来的端口，status 每次 4 秒内返回",
+  "后台服务换新后能恢复直连，随即重新登录成功，隧道 DNS 可用",
+]
+refs = ["DESIGN §134", "DESIGN §23.7"]
+notes = "2026-12-29 真实故障的后半段：后台服务堵死，强制结束后 App 的证书转接端口没人释放，之后每次登录都报端口被占用，只能退出 App"
+
+[[case]]
 id = "OWN-TUN-03"
 feature = "drop-protection"
 type = "fault"
