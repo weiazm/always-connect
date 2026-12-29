@@ -1,18 +1,21 @@
 # Guest-only randomized combination drill (CHAOS-01, DESIGN §141).
 # Reuses VMFaults, connected_case, proxy/egress fixtures and existing checks.
 # The planner (`chaos_plan`) is pure and deterministic given `seed`, so any
-# failure can be reproduced identically or replayed for only its first N steps.
+# failure can be reproduced identically, replayed for only its first N steps,
+# or minimized by skipping selected 1-based steps (`--chaos-skip`).
 
 CHAOS_DEFAULT_SEED = 20_261_229
 CHAOS_DEFAULT_STEPS = 14
 CHAOS_TIME_BUDGET_SECONDS = 420
 CHAOS_STATUS_LIMIT_SECONDS = 1.0
+CHAOS_CONVERGE_LIMIT_SECONDS = 45.0
 CHAOS_DISCONNECT_LIMIT_SECONDS = 5.0
 CHAOS_STEP_ROUTE_CHANGE_LIMIT = 15
 CHAOS_TOTAL_ROUTE_CHANGE_LIMIT = 60
 
 CHAOS_ALL_ACTIONS = %w[
   attach_second_net detach_second_net switch_preferred
+  first_router_dead link_down
   switch_router restore_router
   dns_silent dns_restore
   restart_helper freeze_helper
@@ -20,15 +23,13 @@ CHAOS_ALL_ACTIONS = %w[
   disconnect connect
 ].freeze
 
-# Pure, deterministic step generator. Replaying with `max_steps = N` always
-# executes the exact first N steps of the full sequence for the same `seed`.
-def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil)
-  rng = Random.new(Integer(seed))
-  state = {
+def chaos_initial_state
+  {
     connected: true,
     second_net: false,
     second_mode: 'other-router',
     second_rank: 'primary',
+    first_router_dead: false,
     router_switched: false,
     dns_down: false,
     dns_down_age: 0,
@@ -36,31 +37,86 @@ def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil)
     drop_protection: true,
     egress_on: false
   }
+end
+
+def chaos_precondition_met?(state, action)
+  case action
+  when 'attach_second_net' then !state[:second_net] && !state[:router_switched]
+  when 'detach_second_net' then state[:second_net]
+  when 'switch_preferred' then state[:second_net]
+  when 'first_router_dead'
+    state[:connected] && state[:second_net] && state[:second_mode] == 'other-router' &&
+      !state[:first_router_dead] && !state[:dns_down]
+  when 'link_down' then !state[:second_net] && !state[:router_switched] && !state[:first_router_dead]
+  when 'switch_router' then !state[:second_net] && !state[:router_switched] && !state[:first_router_dead]
+  when 'restore_router' then state[:router_switched]
+  when 'dns_silent' then !state[:dns_down] && state[:connected]
+  when 'dns_restore' then state[:dns_down]
+  when 'disconnect' then state[:connected]
+  when 'connect' then !state[:connected]
+  when 'toggle_egress' then state[:proxy_on] || state[:connected]
+  else true
+  end
+end
+
+def chaos_apply_state!(state, action, params)
+  case action
+  when 'attach_second_net'
+    state[:second_net] = true
+    state[:second_mode] = params.fetch(:mode)
+    state[:second_rank] = params.fetch(:rank)
+  when 'detach_second_net'
+    state[:second_net] = false
+    state[:first_router_dead] = false
+  when 'switch_preferred'
+    state[:second_rank] = params.fetch(:rank)
+  when 'first_router_dead'
+    state[:first_router_dead] = true
+  when 'switch_router'
+    state[:router_switched] = true
+  when 'restore_router'
+    state[:router_switched] = false
+  when 'dns_silent'
+    state[:dns_down] = true
+    state[:dns_down_age] = 0
+  when 'dns_restore'
+    state[:dns_down] = false
+    state[:dns_down_age] = 0
+  when 'toggle_proxy'
+    state[:proxy_on] = params.fetch(:enabled)
+  when 'toggle_drop_protection'
+    state[:drop_protection] = params.fetch(:enabled)
+  when 'toggle_egress'
+    state[:egress_on] = params.fetch(:enabled)
+  when 'disconnect'
+    state[:connected] = false
+    state[:dns_down] = false
+    state[:dns_down_age] = 0
+  when 'connect'
+    state[:connected] = true
+  end
+  state[:dns_down_age] += 1 if state[:dns_down] && action != 'dns_silent'
+end
+
+# Pure, deterministic step generator.
+# - `max_steps = N` keeps the exact prefix 1..N of the seed's sequence.
+# - `skip_steps = [3, 5]` drops those original 1-based step numbers and
+#   recomputes expected state along the remaining steps, marking any step whose
+#   precondition became unmet as `skipped_precondition: true`.
+def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil, skip_steps: [])
+  rng = Random.new(Integer(seed))
+  state = chaos_initial_state
   used = Hash.new(0)
-  steps = []
+  raw_steps = []
 
   count.times do |idx|
     step_num = idx + 1
-    candidates = []
-    if state[:dns_down] && state[:dns_down_age] >= 1
-      candidates = ['dns_restore']
-    else
-      candidates << 'attach_second_net' if !state[:second_net] && !state[:router_switched]
-      candidates << 'detach_second_net' if state[:second_net]
-      candidates << 'switch_preferred' if state[:second_net]
-      candidates << 'switch_router' if !state[:second_net] && !state[:router_switched]
-      candidates << 'restore_router' if state[:router_switched]
-      candidates << 'dns_silent' if !state[:dns_down] && state[:connected]
-      candidates << 'dns_restore' if state[:dns_down]
-      candidates << 'restart_helper'
-      candidates << 'freeze_helper'
-      candidates << 'toggle_proxy'
-      candidates << 'toggle_drop_protection'
-      candidates << 'toggle_egress' if state[:proxy_on] || state[:connected]
-      candidates << (state[:connected] ? 'disconnect' : 'connect')
-    end
+    candidates = if state[:dns_down] && state[:dns_down_age] >= 1
+                   ['dns_restore']
+                 else
+                   CHAOS_ALL_ACTIONS.select { |name| chaos_precondition_met?(state, name) }
+                 end
 
-    # Favor actions not yet exercised in this seed so short drills stay diverse.
     unseen = candidates.select { |name| used[name].zero? }
     pool = !unseen.empty? && rng.rand < 0.75 ? unseen : candidates
     action = pool[rng.rand(pool.length)]
@@ -72,46 +128,23 @@ def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil)
       mode = rng.rand(2).zero? ? 'same' : 'other-router'
       rank = rng.rand(2).zero? ? 'primary' : 'secondary'
       params = { mode: mode, rank: rank }
-      state[:second_net] = true
-      state[:second_mode] = mode
-      state[:second_rank] = rank
-    when 'detach_second_net'
-      state[:second_net] = false
     when 'switch_preferred'
       next_rank = state[:second_rank] == 'primary' ? 'secondary' : 'primary'
       params = { mode: state[:second_mode], rank: next_rank }
-      state[:second_rank] = next_rank
-    when 'switch_router'
-      state[:router_switched] = true
-    when 'restore_router'
-      state[:router_switched] = false
-    when 'dns_silent'
-      state[:dns_down] = true
-      state[:dns_down_age] = 0
-    when 'dns_restore'
-      state[:dns_down] = false
-      state[:dns_down_age] = 0
+    when 'link_down'
+      params = { down_seconds: 8 }
     when 'freeze_helper'
       params = { seconds: 3 }
     when 'toggle_proxy'
-      state[:proxy_on] = !state[:proxy_on]
-      params = { enabled: state[:proxy_on] }
+      params = { enabled: !state[:proxy_on] }
     when 'toggle_drop_protection'
-      state[:drop_protection] = !state[:drop_protection]
-      params = { enabled: state[:drop_protection] }
+      params = { enabled: !state[:drop_protection] }
     when 'toggle_egress'
-      state[:egress_on] = !state[:egress_on]
-      params = { enabled: state[:egress_on] }
-    when 'disconnect'
-      state[:connected] = false
-      state[:dns_down] = false
-      state[:dns_down_age] = 0
-    when 'connect'
-      state[:connected] = true
+      params = { enabled: !state[:egress_on] }
     end
-    state[:dns_down_age] += 1 if state[:dns_down] && action != 'dns_silent'
 
-    steps << {
+    chaos_apply_state!(state, action, params)
+    raw_steps << {
       step: step_num,
       action: action,
       params: params,
@@ -119,7 +152,34 @@ def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil)
     }
   end
 
-  max_steps ? steps.take(Integer(max_steps)) : steps
+  prefix = max_steps ? raw_steps.take(Integer(max_steps)) : raw_steps
+  skip_set = Array(skip_steps).map { |n| Integer(n) }.uniq
+  return prefix if skip_set.empty?
+
+  # Recompute expected state cleanly after skipping requested step numbers.
+  replayed = chaos_initial_state
+  prefix.each_with_object([]) do |item, kept|
+    next if skip_set.include?(item[:step])
+
+    action = item[:action]
+    params = item[:params].dup
+    if !chaos_precondition_met?(replayed, action)
+      kept << item.merge(skipped_precondition: true, expected: replayed.reject { |k, _| k == :dns_down_age }.dup)
+      next
+    end
+    case action
+    when 'switch_preferred'
+      params = { mode: replayed[:second_mode], rank: replayed[:second_rank] == 'primary' ? 'secondary' : 'primary' }
+    when 'toggle_proxy'
+      params = { enabled: !replayed[:proxy_on] }
+    when 'toggle_drop_protection'
+      params = { enabled: !replayed[:drop_protection] }
+    when 'toggle_egress'
+      params = { enabled: !replayed[:egress_on] }
+    end
+    chaos_apply_state!(replayed, action, params)
+    kept << item.merge(params: params, expected: replayed.reject { |k, _| k == :dns_down_age }.dup)
+  end
 end
 
 def chaos_load_config(id)
@@ -128,7 +188,15 @@ def chaos_load_config(id)
   seed = raw['seed'] ? Integer(raw['seed']) : CHAOS_DEFAULT_SEED
   max_steps = raw['max_steps'] ? Integer(raw['max_steps']) : nil
   total_steps = raw['total_steps'] ? Integer(raw['total_steps']) : CHAOS_DEFAULT_STEPS
-  [seed, total_steps, max_steps]
+  skip_steps = Array(raw['skip_steps']).map { |n| Integer(n) }.uniq.sort
+  [seed, total_steps, max_steps, skip_steps]
+end
+
+def chaos_replay_command(seed, steps:, skip_steps: [])
+  parts = ["python3 scripts/vm-tests/host.py batch --case CHAOS-01 --slots 1 --chaos-seed #{seed}"]
+  parts << "--chaos-steps #{steps}" if steps
+  parts << "--chaos-skip #{skip_steps.join(',')}" unless skip_steps.empty?
+  parts.join(' ')
 end
 
 def chaos_count_route_changes(baseline, started_utc)
@@ -145,6 +213,42 @@ def chaos_count_route_changes(baseline, started_utc)
     end
   end
   [delta_lines.count { |line| line.include?('[route] change') }, lines]
+end
+
+def chaos_failure_diagnostics
+  log_tail = begin
+    res = connected_timed_capture(CLI, '--json', 'logs', '--source', 'helper', '--since', '300s', limit: 8)
+    if res[:ok]
+      JSON.parse(res[:out]).fetch('result').fetch('lines').last(40).map { |line| line.scrub[0, 240] }
+    else
+      ["<helper log unavailable: timed_out=#{res[:timed_out]} exit=#{res[:exit]}>"]
+    end
+  rescue StandardError => err
+    ["<helper log error: #{safe_error(err.message)}>"]
+  end
+  routes = begin
+    command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.drop(4).map { |line| line.split.first(4).join(' ') }.first(60)
+  rescue StandardError => err
+    ["<route table error: #{safe_error(err.message)}>"]
+  end
+  status = begin
+    st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
+    st[:ok] ? JSON.parse(st[:out]) : { ok: false, timed_out: st[:timed_out], seconds: st[:seconds] }
+  rescue StandardError => err
+    { error: safe_error(err.message) }
+  end
+  { helper_log_tail: log_tail, route_table: routes, status_snapshot: status }
+end
+
+def chaos_tunnel_web_ok?(session)
+  res = connected_timed_capture(
+    '/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--fail',
+    '--max-time', '4', '--cacert', File.join(session.directory, 'ca.pem'),
+    '--resolve', "www.gstatic.com:443:#{OWN_TUN_ANSWER}",
+    'https://www.gstatic.com/',
+    limit: 6
+  )
+  res[:ok] && res[:out].include?('alwaysconnect-cstp-origin')
 end
 
 def chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
@@ -216,43 +320,91 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
     }
   end
 
-  # 4. What should pass passes; what should be blocked is blocked.
+  # 4. Converges to the expected state + traffic policy (what should pass passes;
+  #    what should be blocked is blocked). Never accept staying stuck in
+  #    reconnecting/holding (whether drop protection is on or off).
   conn_state = parsed.dig('connection', 'state')
   holding = parsed.dig('drop_protection', 'holding') == true
-  if holding
-    anchor = protection_anchor(id, "sample-#{sample_seq.call}")
-    probe_exit = protection_https(session.address, seconds: 3)
-    unless anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit)
-      return {
-        ok: false,
-        invariant: 'traffic_policy',
-        reason: "Drop protection held without blocking public traffic (block_rules=#{anchor['block_rules']}, probe_exit=#{probe_exit})",
-        detail: { state: conn_state, holding: holding, anchor: anchor, probe_exit: probe_exit }
-      }
-    end
-  elsif expected[:connected] && conn_state == 'connected'
-    tunnel = own_tun_interface
-    unlisted_if = own_tun_route(CONNECTED_UNLISTED).last
-    unless tunnel && unlisted_if == tunnel
-      return {
-        ok: false,
-        invariant: 'traffic_policy',
-        reason: "Connected traffic left the VPN tunnel (tunnel=#{tunnel.inspect}, unlisted_if=#{unlisted_if.inspect})",
-        detail: { state: conn_state, tunnel: tunnel, unlisted_if: unlisted_if }
-      }
-    end
-    unless expected[:dns_down]
-      dns_res = connected_timed_capture('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', OWN_TUN_NAME, limit: 5)
-      answers = dns_res[:out].scan(/^ip_address: (\S+)/).flatten
-      unless dns_res[:ok] && answers.include?(OWN_TUN_ANSWER)
-        return {
-          ok: false,
-          invariant: 'traffic_policy',
-          reason: "Tunnel DNS failed while connected (seconds=#{dns_res[:seconds]}, answers=#{answers.inspect})",
-          detail: { dns_seconds: dns_res[:seconds], answers: answers }
-        }
+  converge_seconds = 0.0
+
+  if expected[:connected]
+    converge_started = lifecycle_now
+    converge_deadline = converge_started + CHAOS_CONVERGE_LIMIT_SECONDS
+    last_state = conn_state
+    last_error = parsed['last_error']
+    last_waiting = parsed['waiting']
+    last_holding = holding
+    last_tunnel = nil
+    last_unlisted_if = nil
+    dns_ok = false
+    site_ok = false
+    converged = false
+
+    loop do
+      if last_holding
+        anchor = protection_anchor(id, "sample-#{sample_seq.call}")
+        probe_exit = protection_https(session.address, seconds: 3)
+        unless anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit)
+          return {
+            ok: false,
+            invariant: 'traffic_policy',
+            reason: "Drop protection held without blocking public traffic (block_rules=#{anchor['block_rules']}, probe_exit=#{probe_exit})",
+            detail: { state: last_state, holding: last_holding, anchor: anchor, probe_exit: probe_exit }
+          }
+        end
       end
+
+      if last_state == 'connected'
+        last_tunnel = own_tun_interface
+        last_unlisted_if = own_tun_route(CONNECTED_UNLISTED).last
+        if last_tunnel && last_unlisted_if == last_tunnel
+          if expected[:dns_down]
+            converged = true
+            break
+          else
+            dns_res = connected_timed_capture('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', OWN_TUN_NAME, limit: 5)
+            answers = dns_res[:out].scan(/^ip_address: (\S+)/).flatten
+            dns_ok = dns_res[:ok] && answers.include?(OWN_TUN_ANSWER)
+            site_ok = dns_ok && chaos_tunnel_web_ok?(session)
+            if dns_ok && site_ok
+              converged = true
+              break
+            end
+          end
+        end
+      end
+
+      break if lifecycle_now >= converge_deadline
+
+      sleep 1.0
+      poll_st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
+      next unless poll_st[:ok]
+
+      poll_parsed = JSON.parse(poll_st[:out]) rescue nil
+      next unless poll_parsed
+
+      last_state = poll_parsed.dig('connection', 'state')
+      last_error = poll_parsed['last_error']
+      last_waiting = poll_parsed['waiting']
+      last_holding = poll_parsed.dig('drop_protection', 'holding') == true
     end
+
+    converge_seconds = (lifecycle_now - converge_started).round(2)
+    unless converged
+      return {
+        ok: false,
+        invariant: 'converges',
+        reason: "Did not converge to connected within #{CHAOS_CONVERGE_LIMIT_SECONDS.to_i}s (state=#{last_state.inspect}, last_error=#{last_error.inspect}, waiting=#{last_waiting.inspect}, holding=#{last_holding}, tunnel=#{last_tunnel.inspect}, dns_ok=#{dns_ok}, site_ok=#{site_ok})",
+        detail: {
+          state: last_state, last_error: last_error, waiting: last_waiting,
+          holding: last_holding, tunnel: last_tunnel, unlisted_if: last_unlisted_if,
+          dns_ok: dns_ok, site_ok: site_ok, waited_s: converge_seconds
+        }
+      }
+    end
+    conn_state = last_state
+    holding = last_holding
+
     if expected[:proxy_on] && !expected[:egress_on] && !expected[:dns_down]
       proxy_ip = system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
       proxy_ok = proxy_ip && begin
@@ -270,7 +422,18 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
         }
       end
     end
-  elsif !expected[:connected] && conn_state == 'disconnected'
+  else
+    unless conn_state == 'disconnected' && !holding
+      return {
+        ok: false,
+        invariant: 'converges',
+        reason: "Expected disconnected state, got state=#{conn_state.inspect}, holding=#{holding}, last_error=#{parsed['last_error'].inspect}, waiting=#{parsed['waiting'].inspect}",
+        detail: {
+          state: conn_state, holding: holding,
+          last_error: parsed['last_error'], waiting: parsed['waiting']
+        }
+      }
+    end
     anchor = protection_anchor(id, "sample-#{sample_seq.call}")
     direct_ok = expected[:dns_down] ? protection_https(session.address, seconds: 4).zero? : online?
     unless anchor.fetch('block_rules').zero? && direct_ok
@@ -303,6 +466,7 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
   {
     ok: true,
     status_seconds: st[:seconds],
+    converge_seconds: converge_seconds,
     connection_state: conn_state,
     holding: holding,
     step_route_changes: step_route_changes,
@@ -310,20 +474,46 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
   }
 end
 
+def chaos_build_failure(seed:, max_steps:, skip_steps:, failed_step:, invariant_name:, reason:, detail:, sequence:)
+  diagnostics = chaos_failure_diagnostics
+  replay_cmd = chaos_replay_command(seed, steps: failed_step, skip_steps: skip_steps)
+  minimize_example = failed_step > 1 ? chaos_replay_command(seed, steps: failed_step, skip_steps: (skip_steps + [1]).uniq.sort) : nil
+  {
+    seed: seed,
+    max_steps: max_steps,
+    skip_steps: skip_steps,
+    failed_step: failed_step,
+    first_broken_invariant: {
+      name: invariant_name,
+      reason: reason,
+      detail: detail
+    },
+    replay_command: replay_cmd,
+    minimize_command_example: minimize_example,
+    sequence: sequence,
+    helper_log_tail: diagnostics.fetch(:helper_log_tail),
+    route_table: diagnostics.fetch(:route_table),
+    status_snapshot: diagnostics.fetch(:status_snapshot)
+  }
+end
+
 def case_chaos_01(scratch)
   id = 'CHAOS-01'
-  seed, total_steps, max_steps = chaos_load_config(id)
-  plan = chaos_plan(seed, count: total_steps, max_steps: max_steps)
+  seed, total_steps, max_steps, skip_steps = chaos_load_config(id)
+  plan = chaos_plan(seed, count: total_steps, max_steps: max_steps, skip_steps: skip_steps)
 
   with_proxy_fixture(scratch) do
     connected_case(scratch, id) do |session|
       drill_started = lifecycle_now
       deadline = drill_started + CHAOS_TIME_BUDGET_SECONDS
+      gw_ip = session.options.fetch('address')
+      drop_flag = File.join(session.directory, 'drop-tunnel')
       FileUtils.touch(File.join(session.directory, 'serve-doh'))
       egress_rule = vm_egress_fixture_rule('VM chaos rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
       vm_egress_set_rules(egress_rule)
 
       second_lease = nil
+      first_dead_lease = nil
       router_lease = nil
       dns_mute = File.join(session.directory, 'dns-down')
       restart_seq = 0
@@ -342,87 +532,121 @@ def case_chaos_01(scratch)
             stopped_for_budget = true
             break
           end
-          step_started = lifecycle_now
-          step_utc = Time.now.utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+          step_num = item.fetch(:step)
           action = item.fetch(:action)
           params = item.fetch(:params)
           expected = item.fetch(:expected)
+
+          if item[:skipped_precondition]
+            executed << { step: step_num, action: action, params: params, skipped: true,
+                          skip_reason: 'precondition_unmet_after_chaos_skip' }
+            next
+          end
+
+          step_started = lifecycle_now
+          step_utc = Time.now.utc.strftime('%Y-%m-%dT%H:%M:%SZ')
           disconnect_result = nil
 
-          case action
-          when 'attach_second_net'
-            second_lease = VMFaults.start_fault(
-              'second-interface', seconds: 300,
-              parameters: [params.fetch(:mode), 'auto', params.fetch(:rank)]
-            )
-            sleep 2
-          when 'detach_second_net'
-            second_lease&.close
-            second_lease = nil
-            sleep 2
-          when 'switch_preferred'
-            second_lease&.close
-            second_lease = VMFaults.start_fault(
-              'second-interface', seconds: 300,
-              parameters: [params.fetch(:mode), 'auto', params.fetch(:rank)]
-            )
-            sleep 2
-          when 'switch_router'
-            router_lease = VMFaults.start_fault('router-switch', seconds: 180)
-            connected_settled(session, seconds: 45) if expected[:connected] && !expected[:dns_down]
-          when 'restore_router'
-            router_lease&.close
-            router_lease = nil
-            connected_settled(session, seconds: 45) if expected[:connected] && !expected[:dns_down]
-          when 'dns_silent'
-            FileUtils.touch(dns_mute)
-            sleep 2
-          when 'dns_restore'
-            FileUtils.rm_f(dns_mute)
-            sleep 2
-          when 'restart_helper'
-            restart_seq += 1
-            before_c = connected_counts(session.directory)
-            protection_request(id, "restart-helper-#{restart_seq}", seconds: 34)
-            if expected[:connected]
-              wait_until(45, 'VPN did not recover after helper restart during chaos drill') do
-                connected_state == 'connected' && own_tun_interface &&
-                  own_tun_events(session.directory, 'connected').size >= before_c.fetch('connected')
+          begin
+            case action
+            when 'attach_second_net'
+              second_lease = VMFaults.start_fault(
+                'second-interface', seconds: 300,
+                parameters: [params.fetch(:mode), 'auto', params.fetch(:rank)]
+              )
+              sleep 2
+            when 'detach_second_net'
+              first_dead_lease&.close
+              first_dead_lease = nil
+              second_lease&.close
+              second_lease = nil
+              sleep 2
+            when 'switch_preferred'
+              second_lease&.close
+              second_lease = VMFaults.start_fault(
+                'second-interface', seconds: 300,
+                parameters: [params.fetch(:mode), 'auto', params.fetch(:rank)]
+              )
+              sleep 2
+            when 'first_router_dead'
+              first_dead_lease = VMFaults.start_fault('first-router-dead', seconds: 180, parameters: [gw_ip])
+              before_drops = own_tun_events(session.directory, 'tunnel-dropped').size
+              FileUtils.touch(drop_flag)
+              wait_until(12, 'The staged gateway did not drop the tunnel for first_router_dead') do
+                own_tun_events(session.directory, 'tunnel-dropped').size > before_drops
               end
-            else
-              wait_until(20, 'App did not reconnect to restarted helper') { connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok] }
-            end
-          when 'freeze_helper'
-            freeze_seq += 1
-            protection_request(id, "freeze-helper-brief-#{freeze_seq}", seconds: 20)
-            sleep 1
-          when 'toggle_proxy'
-            params.fetch(:enabled) ? vm_proxy_on : vm_proxy_off
-          when 'toggle_drop_protection'
-            target_on = params.fetch(:enabled)
-            cli('drop-protection', target_on ? 'on' : 'off')
-            wait_until(8, "Drop protection did not switch to #{target_on}") do
-              cli_json('status').dig('drop_protection', 'on') == target_on
-            end
-          when 'toggle_egress'
-            target_on = params.fetch(:enabled)
-            before_c = connected_counts(session.directory)
-            cli('egress', 'set', target_on ? 'on' : 'off')
-            if expected[:connected]
-              wait_until(45, "VPN did not settle after toggling egress to #{target_on}") do
-                connected_state == 'connected' && own_tun_interface &&
-                  own_tun_events(session.directory, 'connected').size >= before_c.fetch('connected')
+              FileUtils.rm_f(drop_flag)
+            when 'link_down'
+              seconds = params.fetch(:down_seconds, 8)
+              VMFaults.with_fault('link-down', seconds: seconds) do |fault|
+                check(fault.applied.values_at('interface_up', 'physical_default_present') == [false, false],
+                      'The guest link did not go down during chaos link_down')
+                restored = fault.wait
+                check(restored.values_at('same_default_route', 'ipv4_present') == [true, true],
+                      'The guest link did not come back up after chaos link_down')
               end
-            else
+            when 'switch_router'
+              router_lease = VMFaults.start_fault('router-switch', seconds: 180)
+              connected_settled(session, seconds: 45) if expected[:connected] && !expected[:dns_down]
+            when 'restore_router'
+              router_lease&.close
+              router_lease = nil
+              connected_settled(session, seconds: 45) if expected[:connected] && !expected[:dns_down]
+            when 'dns_silent'
+              FileUtils.touch(dns_mute)
+              sleep 2
+            when 'dns_restore'
+              FileUtils.rm_f(dns_mute)
+              sleep 2
+            when 'restart_helper'
+              restart_seq += 1
+              protection_request(id, "restart-helper-#{restart_seq}", seconds: 34)
+              wait_until(20, 'App did not reconnect to restarted helper') do
+                connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok]
+              end
+            when 'freeze_helper'
+              freeze_seq += 1
+              protection_request(id, "freeze-helper-brief-#{freeze_seq}", seconds: 20)
               sleep 1
+            when 'toggle_proxy'
+              params.fetch(:enabled) ? vm_proxy_on : vm_proxy_off
+            when 'toggle_drop_protection'
+              target_on = params.fetch(:enabled)
+              cli('drop-protection', target_on ? 'on' : 'off')
+              wait_until(8, "Drop protection did not switch to #{target_on}") do
+                cli_json('status').dig('drop_protection', 'on') == target_on
+              end
+            when 'toggle_egress'
+              target_on = params.fetch(:enabled)
+              cli('egress', 'set', target_on ? 'on' : 'off')
+              sleep 1
+            when 'disconnect'
+              FileUtils.rm_f(dns_mute)
+              disconnect_result = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
+            when 'connect'
+              before_c = connected_counts(session.directory)
+              cli('connect')
+              own_tun_connected(session.directory, connects: before_c.fetch('connected') + 1)
             end
-          when 'disconnect'
-            FileUtils.rm_f(dns_mute)
-            disconnect_result = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
-          when 'connect'
-            before_c = connected_counts(session.directory)
-            cli('connect')
-            own_tun_connected(session.directory, connects: before_c.fetch('connected') + 1)
+          rescue StandardError => err
+            FileUtils.rm_f(drop_flag)
+            verdict = {
+              ok: false,
+              invariant: 'step_completes',
+              reason: safe_error(err.message),
+              detail: { error_class: err.class.name }
+            }
+            executed << {
+              step: step_num, action: action, params: params,
+              duration_s: (lifecycle_now - step_started).round(2),
+              invariants: verdict
+            }
+            failure = chaos_build_failure(
+              seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
+              invariant_name: 'step_completes', reason: verdict[:reason], detail: verdict[:detail],
+              sequence: executed
+            )
+            break
           end
 
           step_rc, log_baseline = chaos_count_route_changes(log_baseline, step_utc)
@@ -431,28 +655,20 @@ def case_chaos_01(scratch)
             scratch, session, id, expected, step_rc, total_route_changes, sample_seq,
             disconnect_result: disconnect_result
           )
-          record = {
-            step: item.fetch(:step),
+          executed << {
+            step: step_num,
             action: action,
             params: params,
             duration_s: (lifecycle_now - step_started).round(2),
             invariants: verdict
           }
-          executed << record
           next if verdict[:ok]
 
-          failure = {
-            seed: seed,
-            max_steps: max_steps,
-            failed_step: item.fetch(:step),
-            first_broken_invariant: {
-              name: verdict.fetch(:invariant),
-              reason: verdict.fetch(:reason),
-              detail: verdict.fetch(:detail)
-            },
-            replay_command: "python3 scripts/vm-tests/host.py batch --case CHAOS-01 --slots 1 --chaos-seed #{seed} --chaos-steps #{item.fetch(:step)}",
-            sequence: executed
-          }
+          failure = chaos_build_failure(
+            seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
+            invariant_name: verdict.fetch(:invariant), reason: verdict.fetch(:reason),
+            detail: verdict.fetch(:detail), sequence: executed
+          )
           break
         end
 
@@ -461,21 +677,18 @@ def case_chaos_01(scratch)
           FileUtils.rm_f(dns_mute)
           final_disc = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
           unless final_disc[:ok]
-            failure = {
-              seed: seed,
-              max_steps: max_steps,
-              failed_step: executed.size + 1,
-              first_broken_invariant: {
-                name: 'disconnect_restores_direct',
-                reason: "Final disconnect took #{final_disc[:seconds]}s (limit #{CHAOS_DISCONNECT_LIMIT_SECONDS}s)",
-                detail: final_disc
-              },
-              replay_command: "python3 scripts/vm-tests/host.py batch --case CHAOS-01 --slots 1 --chaos-seed #{seed}",
+            failure = chaos_build_failure(
+              seed: seed, max_steps: max_steps, skip_steps: skip_steps,
+              failed_step: (executed.last&.fetch(:step) || 0) + 1,
+              invariant_name: 'disconnect_restores_direct',
+              reason: "Final disconnect took #{final_disc[:seconds]}s (limit #{CHAOS_DISCONNECT_LIMIT_SECONDS}s)",
+              detail: final_disc,
               sequence: executed
-            }
+            )
           end
         end
       ensure
+        FileUtils.rm_f(drop_flag)
         FileUtils.rm_f(dns_mute)
         begin
           cli('egress', 'set', 'off') if cli_json('egress', 'status').dig('result', 'on') == true
@@ -487,6 +700,7 @@ def case_chaos_01(scratch)
         rescue StandardError
           nil
         end
+        first_dead_lease&.close rescue nil
         second_lease&.close rescue nil
         router_lease&.close rescue nil
       end
@@ -494,6 +708,7 @@ def case_chaos_01(scratch)
       observed = {
         seed: seed,
         max_steps: max_steps,
+        skip_steps: skip_steps,
         planned_steps: plan.size,
         executed_steps: executed.size,
         stopped_for_time_budget: stopped_for_budget,

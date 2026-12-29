@@ -1,4 +1,4 @@
-"""Unit tests for CHAOS-01 deterministic planner, CLI params, and OWN-TUN-25 login-card parsing."""
+"""Unit tests for CHAOS-01 deterministic planner, invariants, skip minimization, and OWN-TUN-25 login-card parsing."""
 
 import json
 from pathlib import Path
@@ -15,10 +15,11 @@ import chaos_cases  # noqa: E402
 import protection_cases  # noqa: E402
 
 
-def _ruby_plan(seed, *, count=14, max_steps=None):
+def _ruby_plan(seed, *, count=14, max_steps=None, skip_steps=()):
+    skip_ruby = "[" + ", ".join(str(n) for n in skip_steps) + "]"
     code = (
         f"require 'json'; load {(RUNNER / 'cases_chaos.rb').as_posix()!r}; "
-        f"puts JSON.generate(chaos_plan({seed}, count: {count}, max_steps: {max_steps or 'nil'}))"
+        f"puts JSON.generate(chaos_plan({seed}, count: {count}, max_steps: {max_steps or 'nil'}, skip_steps: {skip_ruby}))"
     )
     out = subprocess.run(["/usr/bin/ruby", "-e", code], check=True, capture_output=True, text=True).stdout
     return json.loads(out)
@@ -39,11 +40,31 @@ class ChaosDrillTest(unittest.TestCase):
             replayed = _ruby_plan(42, count=14, max_steps=prefix)
             self.assertEqual(replayed, full[:prefix])
 
+    def test_skip_steps_removes_selected_and_guards_unsatisfied_preconditions(self):
+        full = _ruby_plan(42, count=14)
+        attach_step = next(item["step"] for item in full if item["action"] == "attach_second_net")
+        filtered = _ruby_plan(42, count=14, skip_steps=(attach_step,))
+        self.assertNotIn(attach_step, [item["step"] for item in filtered])
+        # Any later detach/switch_preferred/first_router_dead before another attach must be marked skipped_precondition.
+        second_net = False
+        for item in filtered:
+            if item.get("skipped_precondition"):
+                self.assertIn(item["action"], {"detach_second_net", "switch_preferred", "first_router_dead"})
+                self.assertFalse(second_net)
+                continue
+            if item["action"] == "attach_second_net":
+                second_net = True
+            elif item["action"] == "detach_second_net":
+                self.assertTrue(second_net)
+                second_net = False
+
     def test_plan_respects_resource_locks_and_covers_all_actions(self):
         seen_actions = set()
-        for seed in range(1, 25):
+        for seed in range(1, 50):
             steps = _ruby_plan(seed, count=14)
             second_net = False
+            second_mode = None
+            first_dead = False
             router_switched = False
             dns_down = False
             connected = True
@@ -54,14 +75,29 @@ class ChaosDrillTest(unittest.TestCase):
                     self.assertFalse(second_net)
                     self.assertFalse(router_switched)
                     second_net = True
+                    second_mode = step["params"]["mode"]
                 elif action == "detach_second_net":
                     self.assertTrue(second_net)
                     second_net = False
+                    first_dead = False
                 elif action == "switch_preferred":
                     self.assertTrue(second_net)
+                elif action == "first_router_dead":
+                    self.assertTrue(connected)
+                    self.assertTrue(second_net)
+                    self.assertEqual(second_mode, "other-router")
+                    self.assertFalse(first_dead)
+                    self.assertFalse(dns_down)
+                    first_dead = True
+                elif action == "link_down":
+                    self.assertFalse(second_net)
+                    self.assertFalse(router_switched)
+                    self.assertFalse(first_dead)
+                    self.assertEqual(step["params"].get("down_seconds"), 8)
                 elif action == "switch_router":
                     self.assertFalse(second_net)
                     self.assertFalse(router_switched)
+                    self.assertFalse(first_dead)
                     router_switched = True
                 elif action == "restore_router":
                     self.assertTrue(router_switched)
@@ -82,6 +118,7 @@ class ChaosDrillTest(unittest.TestCase):
                     connected = True
         expected = {
             "attach_second_net", "detach_second_net", "switch_preferred",
+            "first_router_dead", "link_down",
             "switch_router", "restore_router",
             "dns_silent", "dns_restore",
             "restart_helper", "freeze_helper",
@@ -90,20 +127,85 @@ class ChaosDrillTest(unittest.TestCase):
         }
         self.assertEqual(seen_actions, expected)
 
-    def test_chaos_parameters_parsing(self):
+    def test_converges_invariant_rejects_stuck_reconnecting_with_or_without_hold(self):
+        harness = f"""
+require 'json'
+CLI = 'alwaysconnect'
+CONNECTED_UNLISTED = '203.0.113.77'
+OWN_TUN_NAME = 'corp-tunnel.example'
+OWN_TUN_ANSWER = '198.18.200.20'
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+Object.send(:remove_const, :CHAOS_CONVERGE_LIMIT_SECONDS)
+CHAOS_CONVERGE_LIMIT_SECONDS = 0.05
+
+def lifecycle_now; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+def protection_anchor(_id, _name); {{ 'block_rules' => 2 }}; end
+def protection_https(_addr, seconds: 3); 28; end
+def protection_curl_is_blocked(code); code == 28; end
+def own_tun_interface; nil; end
+def own_tun_route(_ip); []; end
+def online?; true; end
+
+SessionStub = Struct.new(:address, :directory)
+session = SessionStub.new('203.0.113.1', '/tmp')
+seq = -> {{ 1 }}
+
+# Case 1: expected connected, stuck in reconnecting + holding=true
+define_method(:connected_timed_capture) do |*_args, **_kw|
+  {{ ok: true, seconds: 0.02, timed_out: false, out: JSON.generate(
+    connection: {{ state: 'reconnecting' }}, drop_protection: {{ holding: true }},
+    last_error: 'gateway unreachable', waiting: 'phone'
+  ) }}
+end
+r1 = chaos_check_invariants('/tmp', session, 'CHAOS-01', {{ connected: true, dns_down: false }}, 0, 0, seq)
+
+# Case 2: expected connected, stuck in reconnecting + holding=false (drop protection off)
+define_method(:connected_timed_capture) do |*_args, **_kw|
+  {{ ok: true, seconds: 0.02, timed_out: false, out: JSON.generate(
+    connection: {{ state: 'reconnecting' }}, drop_protection: {{ holding: false }},
+    last_error: 'tunnel dropped', waiting: nil
+  ) }}
+end
+r2 = chaos_check_invariants('/tmp', session, 'CHAOS-01', {{ connected: true, dns_down: false }}, 0, 0, seq)
+
+# Case 3: expected disconnected, stuck in reconnecting + holding=false
+r3 = chaos_check_invariants('/tmp', session, 'CHAOS-01', {{ connected: false, dns_down: false }}, 0, 0, seq)
+
+puts JSON.generate([r1, r2, r3])
+"""
+        out = subprocess.run(["/usr/bin/ruby", "-e", harness], check=True, capture_output=True, text=True).stdout
+        r1, r2, r3 = json.loads(out)
+        for result, expected_state in ((r1, "reconnecting"), (r2, "reconnecting"), (r3, "reconnecting")):
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["invariant"], "converges")
+            self.assertEqual(result["detail"]["state"], expected_state)
+        self.assertIn("gateway unreachable", r1["reason"])
+        self.assertIn("phone", r1["reason"])
+        self.assertIn("tunnel dropped", r2["reason"])
+
+    def test_chaos_parameters_and_skip_parsing(self):
         self.assertEqual(chaos_cases.chaos_parameters({}), {
             "seed": chaos_cases.DEFAULT_SEED,
             "total_steps": chaos_cases.DEFAULT_TOTAL_STEPS,
             "max_steps": None,
+            "skip_steps": [],
         })
         self.assertEqual(
-            chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_SEED": "77", "ALWAYSCONNECT_CHAOS_STEPS": "5"}),
-            {"seed": 77, "total_steps": chaos_cases.DEFAULT_TOTAL_STEPS, "max_steps": 5},
+            chaos_cases.chaos_parameters({
+                "ALWAYSCONNECT_CHAOS_SEED": "77",
+                "ALWAYSCONNECT_CHAOS_STEPS": "5",
+                "ALWAYSCONNECT_CHAOS_SKIP": "5, 3, 3",
+            }),
+            {"seed": 77, "total_steps": chaos_cases.DEFAULT_TOTAL_STEPS, "max_steps": 5, "skip_steps": [3, 5]},
         )
         with self.assertRaises(ValueError):
             chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_SEED": "not-an-int"})
         with self.assertRaises(ValueError):
             chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_STEPS": "0"})
+        with self.assertRaises(ValueError):
+            chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_SKIP": "0,2"})
+        with self.assertRaises(ValueError):
+            chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_SKIP": "3,abc"})
 
     def test_login_card_regex_accepts_unbound_and_bound_rules(self):
         match = re.search(r"rules\.scan\(\s*/(.*?)/\s*\)", protection_cases._OBSERVER, re.S)

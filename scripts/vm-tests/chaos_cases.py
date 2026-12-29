@@ -13,8 +13,28 @@ DEFAULT_SEED = 20261229
 DEFAULT_TOTAL_STEPS = 14
 
 
+def parse_skip_steps(raw):
+    """Parse a comma-separated list of 1-based step numbers to skip (e.g. '3,5')."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    values = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError(f"Empty step number in ALWAYSCONNECT_CHAOS_SKIP: {raw!r}")
+        try:
+            number = int(token, 10)
+        except ValueError as error:
+            raise ValueError(f"Invalid step number in ALWAYSCONNECT_CHAOS_SKIP: {token!r}") from error
+        if number < 1:
+            raise ValueError("ALWAYSCONNECT_CHAOS_SKIP step numbers must be positive integers")
+        values.append(number)
+    return sorted(set(values))
+
+
 def chaos_parameters(env=None):
-    """Parse seed and optional replay step limit from environment variables."""
+    """Parse seed, optional replay step limit, and optional skip list from env."""
     source = os.environ if env is None else env
     raw_seed = source.get("ALWAYSCONNECT_CHAOS_SEED", "").strip()
     if raw_seed:
@@ -36,7 +56,13 @@ def chaos_parameters(env=None):
     else:
         max_steps = None
 
-    return {"seed": seed, "total_steps": DEFAULT_TOTAL_STEPS, "max_steps": max_steps}
+    skip_steps = parse_skip_steps(source.get("ALWAYSCONNECT_CHAOS_SKIP", ""))
+    return {
+        "seed": seed,
+        "total_steps": DEFAULT_TOTAL_STEPS,
+        "max_steps": max_steps,
+        "skip_steps": skip_steps,
+    }
 
 
 def case_chaos_01(guest, output):

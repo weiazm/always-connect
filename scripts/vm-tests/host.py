@@ -2940,10 +2940,18 @@ def main():
                         help="CHAOS-01: deterministic integer seed for randomized action sequence")
     parser.add_argument("--chaos-steps", type=int, default=None,
                         help="CHAOS-01: replay only the first N steps of the given seed")
+    parser.add_argument("--chaos-skip", default=None,
+                        help="CHAOS-01: comma-separated 1-based step numbers to skip (e.g. 3,5)")
     parser.add_argument("--legacy", choices=("clone-acceptance", *CLONE_CASES))
     args = parser.parse_args()
     if args.chaos_steps is not None and args.chaos_steps < 1:
         parser.error("--chaos-steps must be a positive integer")
+    if args.chaos_skip is not None:
+        try:
+            skip_list = chaos_cases.parse_skip_steps(args.chaos_skip)
+        except ValueError as error:
+            parser.error(str(error))
+        os.environ["ALWAYSCONNECT_CHAOS_SKIP"] = ",".join(str(n) for n in skip_list)
     if args.chaos_seed is not None:
         os.environ["ALWAYSCONNECT_CHAOS_SEED"] = str(args.chaos_seed)
     if args.chaos_steps is not None:

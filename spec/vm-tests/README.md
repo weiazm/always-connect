@@ -28,7 +28,7 @@ python3 scripts/vm-tests/host.py stage --reuse-app # 只改来宾测试时复用
 python3 scripts/vm-tests/host.py batch --slots 2   # 冒烟先跑（另一台同时先跑最长的一组），最多两台来宾
 python3 scripts/vm-tests/host.py batch --case DIAG-01 # 单台来宾复测空闲体检
 python3 scripts/vm-tests/host.py batch --case CHAOS-01 --slots 1 --chaos-seed 42 # 按种子跑一轮随机组合演练（≤8 分钟）
-python3 scripts/vm-tests/host.py batch --case CHAOS-01 --slots 1 --chaos-seed 42 --chaos-steps 5 # 仅重放该种子的前 5 步
+python3 scripts/vm-tests/host.py batch --case CHAOS-01 --slots 1 --chaos-seed 42 --chaos-steps 5 --chaos-skip 3 # 仅重放前 5 步并跳过第 3 步以缩小失败序列
 python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-only # 预览本次改动的来宾回归
 ```
 
