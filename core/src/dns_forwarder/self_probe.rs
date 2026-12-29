@@ -52,6 +52,9 @@ pub(super) struct ProbeGate {
 impl ProbeGate {
     pub(super) fn reset(&self, epoch: u64) {
         let mut state = self.state.lock().unwrap();
+        if epoch < state.epoch {
+            return;
+        }
         state.epoch = epoch;
         state.expected = None;
         state.seen = false;
