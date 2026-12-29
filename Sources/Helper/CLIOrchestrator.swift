@@ -383,33 +383,6 @@ func ac_oc_undo_journal_at_start(_ support: UnsafePointer<CChar>, _ boot: Unsafe
 private func ac_oc_restore_without_engine(_ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32, _ proxyOnlyActive: UInt32)
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 
-/// macOS's root certificates as a PEM file for openconnect's --cafile
-/// (§27.3), refreshed once a day from the system keychain.
-enum SystemRoots {
-    static func ensure(supportDir: URL) -> String? {
-        let file = supportDir.appendingPathComponent("system-roots.pem")
-        let fm = FileManager.default
-        if let date = (try? fm.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
-           Date().timeIntervalSince(date) < 86_400 {
-            return file.path
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain"]
-        guard let pipe = PrivatePipe() else { return fm.fileExists(atPath: file.path) ? file.path : nil }
-        p.standardOutput = pipe.fileHandleForWriting
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return fm.fileExists(atPath: file.path) ? file.path : nil }
-        try? pipe.fileHandleForWriting.close()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0, data.count > 1000 else { return fm.fileExists(atPath: file.path) ? file.path : nil }
-        try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
-        guard (try? data.write(to: file, options: .atomic)) != nil else { return nil }
-        return file.path
-    }
-}
-
 @_silgen_name("ac_oc_network_changed")
 func ac_oc_network_changed(_ engine: OpaquePointer)
 

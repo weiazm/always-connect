@@ -26,7 +26,7 @@ pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
 PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
-login-gateway egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
+login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport update-check install-script
 install-policy dns-forwarder dns-picker rust-notices app-notices"
@@ -139,6 +139,7 @@ check_reset-network() { "$REPO/scripts/reset-network-test.sh" && pass reset-netw
 check_recovery-shortcut() { "$REPO/scripts/recovery-shortcut-test.sh" && pass recovery-shortcut || fail recovery-shortcut; }
 check_gateway-resolution() { "$REPO/scripts/gateway-resolution-test.sh" && pass gateway-resolution || fail gateway-resolution; }
 check_login-gateway() { "$REPO/scripts/login-gateway-test.sh" && pass login-gateway || fail login-gateway; }
+check_system-roots() { "$REPO/scripts/system-roots-test.sh" "$HELPER" && pass system-roots || fail system-roots; }
 check_egress-peer-probe() { "$REPO/scripts/egress-peer-probe-test.sh" && pass egress-peer-probe || fail egress-peer-probe; }
 check_egress-proxy-bridge() { "$REPO/scripts/egress-proxy-bridge-test.sh" && pass egress-proxy-bridge || fail egress-proxy-bridge; }
 check_connectivity-sample() { python3 "$REPO/core/scripts/connectivity-sample-test.py" && pass connectivity-sample || fail connectivity-sample; }
