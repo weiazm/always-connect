@@ -613,7 +613,7 @@ exit 1
         let cli = dir.join("openconnect");
         let pfctl = dir.join("pfctl");
         std::fs::write(&cli, script).unwrap();
-        std::fs::write(&pfctl, "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n").unwrap();
+        std::fs::write(&pfctl, "#!/bin/sh\ncase \"$*\" in\n  *\"-s info\"*) echo 'Status: Enabled' ;;\n  *\"-s rules\"*) echo 'block drop out quick all' ;;\n  *) cat >/dev/null; echo 'Token : 123' >&2 ;;\nesac\n").unwrap();
         for f in [&cli, &pfctl] {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
