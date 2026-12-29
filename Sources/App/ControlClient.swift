@@ -165,8 +165,10 @@ enum ControlClient {
         if let timeoutMS {
             var limit = timeval(tv_sec: Int(timeoutMS / 1000), tv_usec: Int32(timeoutMS % 1000) * 1000)
             let size = socklen_t(MemoryLayout.size(ofValue: limit))
-            guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, size) == 0,
-                  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, size) == 0 else {
+            // EINVAL: the App has already hung up. Nothing can wait any more,
+            // and what it said last is still there to read.
+            guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, size) == 0 || errno == EINVAL,
+                  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, size) == 0 || errno == EINVAL else {
                 return failed("unavailable", "无法设置控制通道时限")
             }
         }
