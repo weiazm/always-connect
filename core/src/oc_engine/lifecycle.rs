@@ -245,7 +245,9 @@ impl Shared {
             #[cfg(test)]
             Event::Barrier(_) => unreachable!("answered by the loop"),
             Event::Release => c.released = true,
-            Event::PathProbe { token, reachable, router_lost } => self.path_probed(c, token, reachable, router_lost),
+            Event::PathProbe { token, reachable, router_lost, captive_portal } => {
+                self.path_probed(c, token, reachable, router_lost, captive_portal);
+            }
         }
     }
 
@@ -346,7 +348,7 @@ impl Shared {
         self.report(c, "等待网络恢复");
     }
 
-    pub(super) fn reject_certificate(&self, c: &mut Core, incident: u64, direct: bool) -> bool {
+    pub(super) fn reject_certificate(self: &Arc<Self>, c: &mut Core, incident: u64, direct: bool) -> bool {
         c.cstp_dns = Default::default();
         self.retire_datagram(c);
         if c.stop_requested || self.guard.was_superseded(&self.holder) { return false; }
@@ -362,6 +364,7 @@ impl Shared {
         let held = c.config.drop_protection && c.config.login_port.is_some() && self.require_login_hold(c);
         if direct { c.direct_certificate_error = Some(held); }
         self.report(c, "Cisco 网关证书校验失败");
+        self.probe_captive_on_rejection(c);
         held
     }
 
@@ -767,7 +770,7 @@ impl Shared {
         c.unhooked_attempts = c.unhooked_attempts.saturating_add(1);
         let mut detail = "child exited without connect hook";
         if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
-            detail = login_exit_detail(c.router_lost, c.transport_error);
+            detail = login_exit_detail(c.router_lost, c.captive_portal, c.transport_error);
             c.last_error = Some(detail.to_owned());
             crate::event_history::record(crate::event_history::Code::LoginTransportFailed,
                 Some(crate::event_history::Detail::VpnGateway), None);

@@ -44,6 +44,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var pendingRecovery: UInt64?
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
     var certificateProtectionText: String {
+        if detail.contains("这个 Wi-Fi 要先在网页上登录") { return detail }
         if !protectsDrops { return "断线保护已关闭。请联系 IT 管理员。" }
         if rejectedLoginHeld { return "网络已拦截。可点「恢复网络」回到直连。" }
         return "网络拦截尚未确认，其他应用仍可能走直连。请联系 IT 管理员。"

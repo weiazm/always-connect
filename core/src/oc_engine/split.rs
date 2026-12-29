@@ -433,6 +433,10 @@ impl Shared {
         let Some((target, is_gateway)) = path_probe_target(gateway, router) else { return; };
         let port = c.config.login_port.unwrap_or(443);
         let interface = c.config.physical_if.clone();
+        #[cfg(test)]
+        let override_target = c.config.captive_probe;
+        #[cfg(not(test))]
+        let override_target = None;
         let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
         c.path_probe = Some(token);
         let weak = Arc::downgrade(self);
@@ -441,6 +445,8 @@ impl Shared {
             // The probe just asked the kernel for the router: an entry still
             // unresolved means the login cannot leave this Mac (§116).
             let router_lost = !reachable && router.is_some_and(|r| crate::network_snapshot::router_unresolved(&interface, r));
+            let captive_portal = !reachable && !router_lost && is_gateway
+                && crate::route_health::detect_captive_portal(gateway, port, router, &interface, override_target, false);
             if !reachable && is_gateway {
                 use crate::event_history::{record, Code, Detail};
                 record(Code::GatewayUnreachable, Some(Detail::VpnGateway), None);
@@ -448,7 +454,35 @@ impl Shared {
             }
             // A router that refuses the connection is there all the same.
             let reachable = is_gateway.then_some(reachable);
-            if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable, router_lost }); }
+            if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable, router_lost, captive_portal }); }
+        });
+    }
+
+    /// When TLS certificate verification fails while the router is reachable,
+    /// run one card-bound probe to tell a hotel/airport portal from a real
+    /// certificate error (DESIGN §138, F-22). Never opens pf automatically.
+    pub(super) fn probe_captive_on_rejection(self: &Arc<Self>, c: &mut Core) {
+        if c.path_probe.is_some() || c.physical_gateway.is_none() || c.router_lost { return; }
+        #[cfg(test)]
+        let override_target = c.config.captive_probe;
+        #[cfg(not(test))]
+        let override_target = None;
+        if !self.routes.kernel_live() && override_target.is_none() { return; }
+        let gateway = c.critical_paths().into_iter().find(|(role, _)| *role == crate::route_health::Role::Gateway).map(|(_, ip)| ip);
+        let router = c.physical_gateway.as_deref().and_then(|r| r.parse::<std::net::Ipv4Addr>().ok());
+        let port = c.config.login_port.unwrap_or(443);
+        let interface = c.config.physical_if.clone();
+        let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        c.path_probe = Some(token);
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ac-portal-probe".into()).stack_size(64 * 1024).spawn(move || {
+            let router_lost = override_target.is_none()
+                && router.is_some_and(|r| crate::network_snapshot::router_unresolved(&interface, r));
+            let captive_portal = !router_lost
+                && crate::route_health::detect_captive_portal(gateway, port, router, &interface, override_target, true);
+            if let Some(me) = weak.upgrade() {
+                me.send(Event::PathProbe { token, reachable: None, router_lost, captive_portal });
+            }
         });
     }
 
@@ -481,17 +515,19 @@ impl Shared {
         true
     }
 
-    pub(super) fn path_probed(self: &Arc<Self>, c: &mut Core, token: u64, reachable: Option<bool>, router_lost: bool) {
+    pub(super) fn path_probed(self: &Arc<Self>, c: &mut Core, token: u64, reachable: Option<bool>, router_lost: bool, captive_portal: bool) {
         if c.path_probe != Some(token) { return; }
         c.path_probe = None;
         if reachable == Some(true) {
             c.dead_probes = 0;
             c.dead_router = None;
+            c.captive_portal = false;
         } else if reachable == Some(false) || router_lost {
             c.dead_probes = c.dead_probes.saturating_add(1);
             if self.leave_dead_network(c) { return; }
         }
         let was_lost = std::mem::replace(&mut c.router_lost, router_lost && !c.hook_fired);
+        let was_portal = std::mem::replace(&mut c.captive_portal, captive_portal && !router_lost && !c.hook_fired);
         if c.router_lost != was_lost {
             network_guard::log(if c.router_lost {
                 "path check (网关探测): 路由器地址解析不到，这台 Mac 找不到路由器，登录发不出去"
@@ -499,11 +535,17 @@ impl Shared {
                 "path check (网关探测): 路由器地址已能解析"
             });
         }
+        if c.captive_portal != was_portal && c.captive_portal {
+            network_guard::log("path check (门户探测): 检测到网页登录门户，等待用户点恢复直连登录后再连接");
+        }
         if c.router_lost && !c.stop_requested && !c.finished {
             // Say it now rather than at the next exit: the phone will not
             // ring until the router answers again.
             c.last_error = Some(LOGIN_NO_ROUTER.to_owned());
             self.report(c, LOGIN_NO_ROUTER);
+        } else if c.captive_portal && !c.stop_requested && !c.finished {
+            c.last_error = Some(CAPTIVE_PORTAL_NOTICE.to_owned());
+            self.report(c, CAPTIVE_PORTAL_NOTICE);
         }
         let Some(reachable) = reachable else { return; };
         let changed = c.last_probe_reachable.replace(reachable) != Some(reachable);
