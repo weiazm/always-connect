@@ -33,6 +33,7 @@ sys.dont_write_bytecode = True
 
 import batch
 import candidate_pool
+import host_connectivity
 import regression_cli
 import regression_guest
 import scheduled
@@ -77,6 +78,8 @@ DIRECT_ORIGIN_IP = "203.0.113.31"
 # The direct origin counts connections for these (DIRECT_COUNTERS in fixtures.rb).
 DIRECT_COUNTER_CASES = ("EGR-22", "PRX-22", "PRX-23", "PRX-24", "PRX-25", "CFG-13")
 GUEST_PROBE_HOST = "example.org"
+HOST_CONNECTIVITY_PROBE_URL = f"https://{GUEST_PROBE_HOST}/"
+host_connectivity_probe = host_connectivity.default_probe
 FIXTURE_CERTIFICATE_NAME = "AlwaysConnect VM fixture"
 SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
@@ -2771,6 +2774,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     }
     by_id = {row["id"]: row for row in rows}
     deferred = []
+    retry_needed = {}
 
     def on_clone(guest, output, selected):
         report["guest_macos"] = guest.call("/usr/bin/sw_vers", "-productVersion",
@@ -2826,25 +2830,46 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                 if evidence["status"] == "not-run":
                     item["notes"] = evidence.get("notes", "No exact automation entry")
                 else:
-                    item["attempts"].append({
-                        "clone": guest.name, "started_at": started, "ended_at": batch.now(), **evidence,
-                    })
-                    item["status"] = ("flaky" if evidence["status"] == "pass" and len(item["attempts"]) > 1
-                                      else evidence["status"])
-                    if checkpoint is not None and (item["status"] != "fail" or len(item["attempts"]) > 1):
-                        checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
+                    ended = batch.now()
+                    attempt = {"clone": guest.name, "started_at": started, "ended_at": ended, **evidence}
+                    if evidence["status"] in host_connectivity.FAILURE_STATUSES:
+                        conn = host_connectivity.active()
+                        outage = conn.classify_failure(started, ended) if conn is not None else None
+                        if outage is not None:
+                            attempt = host_connectivity.annotate_host_offline(attempt, outage)
+                    item["attempts"].append(attempt)
+                    action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
+                    if action in ("retry_host_offline", "retry_product"):
+                        retry_needed[case_id] = (action == "retry_host_offline")
+                        item["status"] = "blocked" if action == "retry_host_offline" else evidence["status"]
+                        if notes is not None:
+                            item["notes"] = notes
+                    else:
+                        retry_needed.pop(case_id, None)
+                        item["status"] = final_status
+                        if notes is not None:
+                            item["notes"] = notes
+                        if env_reason is not None:
+                            item["env_reason"] = env_reason
+                        else:
+                            item.pop("env_reason", None)
+                        if checkpoint is not None:
+                            checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
                 if case_id in service_cases.ISOLATED or evidence.get("stop_clone") or evidence["status"] in ("blocked", "inject-failed"):
                     if group != "smoke":
                         deferred.extend(selected[index + 1:])
                     break
 
     # A retired clone may have run a single case. Start the unattempted
-    # cases on a fresh clone, with at most two attempts per individual case.
-    for _ in range(2 if group == "smoke" else 2 * len(pending)):
+    # cases on a fresh clone, with at most two product attempts plus bounded
+    # automatic re-runs when the host itself went offline.
+    max_rounds = (2 + host_connectivity.MAX_HOST_OFFLINE_RETRIES) * (1 if group == "smoke" else len(pending))
+    for _ in range(max_rounds):
         if not pending or cancelled():
             break
         selected = next_clone_cases(pending, by_id, isolated, split_base=candidate is not None and not fresh_base)
         queued = pending[len(selected):]
+        clone_started = batch.now()
         try:
             clone_test(lambda guest, output: on_clone(guest, output, selected), candidate=candidate,
                        fresh_base=fresh_base or any(by_id[case_id].get("isolation") == "fresh-base"
@@ -2856,18 +2881,42 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             notes = getattr(error, "__notes__", [])
             # The worker log keeps where clone setup or teardown failed.
             traceback.print_exc()
+            clone_ended = batch.now()
+            conn = host_connectivity.active()
+            outage = conn.classify_failure(clone_started, clone_ended) if conn is not None else None
+            requeue_offline = []
             for case_id in selected:
                 item = report["cases"][case_id]
                 if item["status"] in ("not-run", "pass"):
-                    item.update(status="blocked", notes=notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})")
+                    blocked = notes[-1] if notes else f"Clone setup or cleanup failed ({type(error).__name__})"
+                    if outage is not None:
+                        attempt = host_connectivity.annotate_host_offline(
+                            {"clone": None, "status": "blocked", "started_at": clone_started,
+                             "ended_at": clone_ended, "notes": blocked},
+                            outage,
+                        )
+                        item["attempts"].append(attempt)
+                        action, final_status, env_notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
+                        if action == "retry_host_offline":
+                            requeue_offline.append(case_id)
+                            continue
+                        item.update(status=final_status, notes=env_notes, env_reason=env_reason)
+                    else:
+                        item.update(status="blocked", notes=blocked)
                 if checkpoint is not None:
                     checkpoint({"cases": {case_id: item}})
-            pending = queued
+            if requeue_offline and conn is not None:
+                conn.wait_until_online(cancelled=cancelled)
+            pending = queued + requeue_offline
             deferred.clear()
             continue
-        pending = queued + [case_id for case_id in selected if case_id not in deferred
-                   and report["cases"][case_id]["status"] == "fail"
-                   and len(report["cases"][case_id]["attempts"]) < 2] + deferred
+        retrying = [case_id for case_id in selected if case_id not in deferred and case_id in retry_needed]
+        need_online_wait = any(retry_needed.pop(case_id, False) for case_id in retrying)
+        if need_online_wait:
+            conn = host_connectivity.active()
+            if conn is not None:
+                conn.wait_until_online(cancelled=cancelled)
+        pending = queued + retrying + deferred
         deferred.clear()
     return report
 

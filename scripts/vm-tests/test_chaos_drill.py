@@ -680,6 +680,99 @@ end
         ran = json.loads(proc.stdout)
         self.assertEqual(ran, ["CHAOS-01", "OWN-TUN-28", "OWN-TUN-29", "OWN-TUN-30", "PRX-26", "PRX-27", "PRX-28"])
 
+    def test_slow_status_captures_true_timing_and_samples(self):
+        harness = f"""
+require 'json'
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+CLI = '/fake/alwaysconnect'
+$sample_calls = []
+def connected_timed_capture(*args, limit:)
+  case args.first
+  when CLI
+    {{ ok: true, exit: 0, seconds: 2.34, timed_out: false, out: JSON.generate('connection' => {{ 'state' => 'connected' }}) }}
+  when '/usr/bin/true'
+    {{ ok: true, exit: 0, seconds: 0.008, timed_out: false, out: '' }}
+  else
+    {{ ok: true, exit: 0, seconds: 0.01, timed_out: false, out: '' }}
+  end
+end
+def protection_request(_id, name, seconds: 10)
+  $sample_calls << name
+  {{
+    'helper_pid' => 111, 'app_pid' => 222,
+    'helper_sample' => 'Call graph: helper thread',
+    'app_sample' => 'Call graph: app main thread',
+    'child_processes' => ['111 ppid=1 S 00:10 AlwaysConnectHelper']
+  }}
+end
+def safe_error(msg); msg.to_s; end
+seq = 0
+verdict = chaos_check_invariants(nil, nil, 'CHAOS-01', {{ connected: true }}, 0, 0, -> {{ seq += 1 }})
+puts JSON.generate({{ verdict: verdict, sample_calls: $sample_calls }})
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        verdict = out["verdict"]
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["invariant"], "status_responsive")
+        self.assertIn("/usr/bin/true took 0.008s", verdict["reason"])
+        detail = verdict["detail"]
+        self.assertEqual(detail["true_seconds"], 0.008)
+        self.assertEqual(detail["helper_pid"], 111)
+        self.assertEqual(detail["app_pid"], 222)
+        self.assertIn("helper thread", detail["helper_sample"])
+        self.assertIn("app main thread", detail["app_sample"])
+        self.assertEqual(detail["child_processes"], ["111 ppid=1 S 00:10 AlwaysConnectHelper"])
+        self.assertEqual(out["sample_calls"], ["sample-slow-status-1"])
+
+    def test_transient_holding_lag_tolerated_when_cleared_on_recheck(self):
+        harness = f"""
+require 'json'
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+CLI = '/fake/alwaysconnect'
+CONNECTED_UNLISTED = '203.0.113.77'
+OWN_TUN_NAME = 'vm-tun.example'
+OWN_TUN_ANSWER = '203.0.113.10'
+$status_calls = 0
+$sleeps = []
+def sleep(sec); $sleeps << sec; end
+def lifecycle_now; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+def connected_timed_capture(*args, limit:)
+  case args.first
+  when CLI
+    $status_calls += 1
+    holding = ($status_calls == 1)
+    {{ ok: true, exit: 0, seconds: 0.05, timed_out: false,
+       out: JSON.generate('connection' => {{ 'state' => 'connected' }},
+                          'drop_protection' => {{ 'on' => false, 'holding' => holding }}) }}
+  when '/usr/bin/dscacheutil'
+    {{ ok: true, exit: 0, seconds: 0.01, timed_out: false, out: "ip_address: #{{OWN_TUN_ANSWER}}\\n" }}
+  when '/usr/bin/curl'
+    {{ ok: true, exit: 0, seconds: 0.02, timed_out: false, out: 'alwaysconnect-cstp-origin' }}
+  else
+    {{ ok: true, exit: 0, seconds: 0.01, timed_out: false, out: '' }}
+  end
+end
+def protection_anchor(_id, _name); {{ 'block_rules' => 0 }}; end
+def protection_https(_addr, seconds: 3); 0; end
+def protection_curl_is_blocked(code); code == 28; end
+def own_tun_interface; 'utun4'; end
+def own_tun_route(_t); [nil, 'utun4']; end
+Session = Struct.new(:directory, :address, keyword_init: true)
+seq = 0
+verdict = chaos_check_invariants(nil, Session.new(directory: '/tmp', address: '203.0.113.1'),
+                                 'CHAOS-01', {{ connected: true, dns_down: false, proxy_on: false, egress_on: false }},
+                                 0, 0, -> {{ seq += 1 }})
+puts JSON.generate({{ verdict: verdict, sleeps: $sleeps, status_calls: $status_calls }})
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["verdict"]["ok"], out)
+        self.assertIn(1.5, out["sleeps"])
+        self.assertEqual(out["status_calls"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

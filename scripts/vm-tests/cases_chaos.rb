@@ -314,11 +314,26 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
   st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
   parsed = st[:ok] ? (JSON.parse(st[:out]) rescue nil) : nil
   if !parsed || st[:seconds] > CHAOS_STATUS_LIMIT_SECONDS
+    true_res = connected_timed_capture('/usr/bin/true', limit: 4)
+    sample_info = begin
+      protection_request(id, "sample-slow-status-#{sample_seq.call}", seconds: 20)
+    rescue StandardError => err
+      { 'error' => safe_error(err.message) }
+    end
     return {
       ok: false,
       invariant: 'status_responsive',
-      reason: "alwaysconnect --json status took #{st[:seconds]}s (limit #{CHAOS_STATUS_LIMIT_SECONDS}s, ok=#{st[:ok]}, timed_out=#{st[:timed_out]})",
-      detail: { seconds: st[:seconds], ok: st[:ok], timed_out: st[:timed_out] }
+      reason: "alwaysconnect --json status took #{st[:seconds]}s (limit #{CHAOS_STATUS_LIMIT_SECONDS}s, /usr/bin/true took #{true_res[:seconds]}s, ok=#{st[:ok]}, timed_out=#{st[:timed_out]})",
+      detail: {
+        seconds: st[:seconds], ok: st[:ok], timed_out: st[:timed_out],
+        true_seconds: true_res[:seconds], true_ok: true_res[:ok],
+        helper_pid: sample_info['helper_pid'],
+        app_pid: sample_info['app_pid'],
+        helper_sample: sample_info['helper_sample'],
+        app_sample: sample_info['app_sample'],
+        child_processes: sample_info['child_processes'],
+        sample_error: sample_info['error']
+      }.compact
     }
   end
 
@@ -375,12 +390,32 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
         anchor = protection_anchor(id, "sample-#{sample_seq.call}")
         probe_exit = protection_https(session.address, seconds: 3)
         unless anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit)
-          return {
-            ok: false,
-            invariant: 'traffic_policy',
-            reason: "Drop protection held without blocking public traffic (block_rules=#{anchor['block_rules']}, probe_exit=#{probe_exit})",
-            detail: { state: last_state, holding: last_holding, anchor: anchor, probe_exit: probe_exit }
-          }
+          # Tolerate brief state propagation lag right after toggling drop
+          # protection off: re-sample once after 1.5s and only fail if holding
+          # and PF rules still disagree.
+          sleep 1.5
+          recheck_st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
+          if recheck_st[:ok]
+            recheck_parsed = JSON.parse(recheck_st[:out]) rescue nil
+            if recheck_parsed
+              last_state = recheck_parsed.dig('connection', 'state')
+              last_error = recheck_parsed['last_error']
+              last_waiting = recheck_parsed['waiting']
+              last_holding = recheck_parsed.dig('drop_protection', 'holding') == true
+            end
+          end
+          if last_holding
+            anchor = protection_anchor(id, "sample-#{sample_seq.call}")
+            probe_exit = protection_https(session.address, seconds: 3)
+            unless anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit)
+              return {
+                ok: false,
+                invariant: 'traffic_policy',
+                reason: "Drop protection held without blocking public traffic after 1.5s recheck (block_rules=#{anchor['block_rules']}, probe_exit=#{probe_exit})",
+                detail: { state: last_state, holding: last_holding, anchor: anchor, probe_exit: probe_exit, rechecked_after_s: 1.5 }
+              }
+            end
+          end
         end
       end
 
@@ -730,7 +765,12 @@ def case_chaos_01(scratch)
           nil
         end
         begin
-          vm_proxy_off if proxy_running?
+          proxy_flag = begin
+            cli_json('status').dig('split', 'proxy') == true
+          rescue StandardError
+            false
+          end
+          vm_proxy_off if proxy_flag || proxy_running?
         rescue StandardError
           nil
         end

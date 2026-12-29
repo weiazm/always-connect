@@ -8,6 +8,7 @@ import time
 import uuid
 
 import batch
+import host_connectivity
 import reuse_gate
 
 
@@ -172,11 +173,29 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
         if status == "not-run":
             status = "blocked"
             evidence = {**evidence, "status": status, "notes": "Registered guest case did not execute"}
-        item["attempts"].append({"clone": guest.name, **evidence, "reuse_gate": gate})
-        if status == "fail" and len(item["attempts"]) == 1:
-            retry.append(row)
+        attempt = {"clone": guest.name, **evidence, "reuse_gate": gate}
+        if status in host_connectivity.FAILURE_STATUSES:
+            conn = host_connectivity.active()
+            outage = (
+                conn.classify_failure(evidence.get("started_at"), evidence.get("ended_at"))
+                if conn is not None else None
+            )
+            if outage is not None:
+                attempt = host_connectivity.annotate_host_offline(attempt, outage)
+        item["attempts"].append(attempt)
+        action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
+        if action == "retry_host_offline":
+            retry.append((row, True))
+        elif action == "retry_product":
+            retry.append((row, False))
         else:
-            item["status"] = "flaky" if status == "pass" and len(item["attempts"]) > 1 else status
+            item["status"] = final_status
+            if notes is not None:
+                item["notes"] = notes
+            if env_reason is not None:
+                item["env_reason"] = env_reason
+            else:
+                item.pop("env_reason", None)
             checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
 
     def on_clone(guest, output, queue):
@@ -228,6 +247,7 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
 
     def execute(queue):
         count = len(queue)
+        clone_started = batch.now()
         try:
             host.clone_test(lambda guest, output: on_clone(guest, output, queue),
                             candidate=candidate, record_boot=record_boot)
@@ -235,11 +255,28 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
             # Setup failures with no observable case result block this unit
             # rather than launching a new VM for every unresolved case.
             if len(queue) == count:
+                clone_ended = batch.now()
+                conn = host_connectivity.active()
+                outage = conn.classify_failure(clone_started, clone_ended) if conn is not None else None
                 for row in queue:
                     case_id = row["id"]
                     item = report["cases"][case_id]
                     reason = str(error) if isinstance(error, reuse_gate.ReuseGateError) else type(error).__name__
                     blocked = f"Could not reuse the guest ({reason})"
+                    if outage is not None:
+                        attempt = host_connectivity.annotate_host_offline(
+                            {"clone": None, "status": "blocked", "started_at": clone_started,
+                             "ended_at": clone_ended, "notes": blocked},
+                            outage,
+                        )
+                        item["attempts"].append(attempt)
+                        action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
+                        if action == "retry_host_offline":
+                            retry.append((row, True))
+                            continue
+                        item.update(status=final_status, notes=notes, env_reason=env_reason)
+                        checkpoint({"cases": {case_id: item}})
+                        continue
                     if item["attempts"] and item["attempts"][0]["status"] == "fail":
                         item.update(status="fail", notes=f"Retry unavailable. {blocked}")
                     else:
@@ -249,7 +286,12 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
 
     while pending and not cancelled():
         execute(pending)
-    for row in retry:
+    while retry and not cancelled():
+        row, wait_online = retry.pop(0)
+        if wait_online:
+            conn = host_connectivity.active()
+            if conn is not None:
+                conn.wait_until_online(cancelled=cancelled)
         if cancelled():
             break
         execute([row])

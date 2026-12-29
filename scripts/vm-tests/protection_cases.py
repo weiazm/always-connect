@@ -165,6 +165,58 @@ def helper_pid
   Integer(text[/^\s+pid = ([1-9]\d*)$/, 1] || '0', 10)
 end
 
+def app_pid
+  out = read_command('/bin/ps', '-axo', 'pid=,comm=')
+  line = out.lines.find { |row| row.strip.end_with?('/AlwaysConnect.app/Contents/MacOS/AlwaysConnect') }
+  line ? Integer(line.strip.split(/\s+/, 2).first, 10) : 0
+rescue StandardError
+  0
+end
+
+def sample_process(pid)
+  return 'not running' unless pid && pid > 1
+
+  out, status = Timeout.timeout(10) do
+    Open3.capture2e({'LC_ALL' => 'C'}, '/usr/bin/sample', pid.to_s, '1', '-mayDie')
+  end
+  lines = out.scrub.lines.map(&:rstrip)
+  idx = lines.index { |line| line.start_with?('Call graph:') }
+  kept = idx ? lines[idx, 120] : lines.first(80)
+  text = kept.join("\n")
+  text = text[0, 14_000] if text.bytesize > 14_000
+  status.success? ? text : "sample exit=#{status.exitstatus}\n#{text}"
+rescue StandardError => err
+  "sample error: #{err.class}: #{err.message}"
+end
+
+def running_child_processes(hpid, apid)
+  rows = read_command('/bin/ps', '-axo', 'pid=,ppid=,stat=,etime=,comm=,args=').lines.map do |line|
+    parts = line.strip.split(/\s+/, 6)
+    next if parts.size < 5
+
+    { pid: parts[0].to_i, ppid: parts[1].to_i, stat: parts[2], etime: parts[3],
+      comm: parts[4], args: parts[5] || parts[4] }
+  end.compact
+  roots = [hpid, apid].select { |pid| pid && pid > 1 }
+  watched = roots.dup
+  changed = true
+  while changed
+    changed = false
+    rows.each do |row|
+      if watched.include?(row[:ppid]) && !watched.include?(row[:pid])
+        watched << row[:pid]
+        changed = true
+      end
+    end
+  end
+  interesting = /\b(?:pfctl|route|scutil|netstat|openconnect|sing-box|dscacheutil|networksetup|alwaysconnect|AlwaysConnect)\b/i
+  rows.select { |row| watched.include?(row[:pid]) || interesting.match?(row[:comm]) || interesting.match?(row[:args]) }
+      .first(60)
+      .map { |row| "#{row[:pid]} ppid=#{row[:ppid]} #{row[:stat]} #{row[:etime]} #{row[:args][0, 180]}" }
+rescue StandardError => err
+  ["ps error: #{err.class}: #{err.message}"]
+end
+
 def restart_helper(account)
   guard!(account, 40)
   raise 'The guard no longer had block rules before SIGKILL' unless anchor.fetch(:block_rules).positive?
@@ -513,6 +565,25 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
         unexpected = passes.reject(&allowed)
         answer(directory, name, account, { safe: has_block_all && unexpected.empty?, has_block_all: has_block_all,
                                            pass_rules: passes.size, unexpected: unexpected })
+      when /\Asample-slow-status(?:-[0-9]{1,3})?\z/
+        raise 'Unexpected slow status sample request' unless case_id == 'CHAOS-01'
+        guard!(account, 15)
+        hpid = begin
+          helper_pid
+        rescue StandardError
+          0
+        end
+        apid = app_pid
+        children = running_child_processes(hpid, apid)
+        helper_thread = Thread.new { sample_process(hpid) }
+        app_thread = Thread.new { sample_process(apid) }
+        answer(directory, name, account, {
+          helper_pid: hpid,
+          app_pid: apid,
+          helper_sample: helper_thread.value,
+          app_sample: app_thread.value,
+          child_processes: children
+        })
       when /\Afreeze-helper-brief-[0-9]{1,2}\z/
         raise 'Unexpected brief freeze request' unless case_id == 'CHAOS-01'
         guard!(account, 20)
