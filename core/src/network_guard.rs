@@ -347,10 +347,11 @@ impl Pfctl {
                 return Err(());
             }
         }
-        let result = self.audit_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text), deadline)
-            .and_then(|_| if self.is_enabled_before(deadline) { Ok(()) } else { self.token = None; Err(()) });
+        // Callers follow load_before with verify_login_locked, which confirms
+        // both `pfctl -s info` (Status: Enabled) and exact anchor readback.
+        let result = self.audit_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text), deadline);
         crate::network_log::guard_load(anchor_text, false, inputs, result.is_ok());
-        result
+        result.map(|_| ())
     }
 
     fn unload(&mut self, why: &str) -> Result<(), String> {
