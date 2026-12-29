@@ -88,6 +88,12 @@ pub extern "C" fn ac_relay_stream_batch(s: *const Stream, from_client: u32, data
     bytes.len()
 }
 
+/// True once the gateway has answered 200 to `CONNECT /CSCOSSLC/tunnel`.
+#[no_mangle]
+pub extern "C" fn ac_relay_stream_in_tunnel(s: *const Stream) -> bool {
+    unsafe { s.as_ref() }.is_some_and(Stream::in_tunnel)
+}
+
 /// Stops the DTLS channel; the counters for the close line (free with
 /// ac_string_free).
 #[no_mangle]

@@ -7581,7 +7581,7 @@ UPD-03（从上一正式版升级到候选版，`fresh-base`）从未跑出结�
 §134.2 的「会话守住原来的路由器」是为了省一次手机确认，却也用在了没有会话可守的地方：
 
 - **登录的放行规则不再绑网卡**：到网关的那一条只认地址和端口，与连上之后的规则一致（§25.3）。原来登录走系统默认路由，规则却只放行登录开始时那块网卡，这时插上另一台路由器的网线，登录就再也出不去。放行的目的地没有增加；局域网那几条仍各认自己的网卡。
-- **有会话才守**：第一条隧道建立之前，跟着系统的默认路由走。只开代理没有会话，始终用系统正在用的网络，域名也问那边的 DNS。
+- **有会话才守**：第一条隧道建立之前，新的登录跟着系统的默认路由走，已经发出的登录留在原来的网络上等回答（§137.8）。只开代理没有会话，始终用系统正在用的网络，域名也问那边的 DNS。
 - **守着的网络不通就换**：隧道断着、这台 Mac 另有一个网络时，经原网络探测网关；连续两次没有回应就换到另一个，并守住新的。只有一个网络时不换。可能要在手机上再确认一次，但留在原处只会一直断着。
 
 ### 135.2 托管代理自己恢复（F-04）
@@ -7692,11 +7692,19 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与原因**：直连 openconnect 的 `--cafile` 原先只导出 `/System/Library/Keychains/SystemRootCertificates.keychain`，MDM 或管理员安装到 `/Library/Keychains/System.keychain` 的公司私有 CA 无法通过校验。
 - **做法**：`Sources/Helper/SystemRoots.swift` 在 Apple 内置根证书之外，额外合并同时满足「位于 `/Library/Keychains/System.keychain`、是 CA 证书、在 `SecTrustSettingsDomain.admin` 中对无域名限制的 SSL 设为 `trustRoot`（或空设置数组）」的根证书，并遵循管理员 `deny`（含对内置根的拒绝）。绝不读取 `.user` 信任域，绝不关闭证书校验，并在 `System.keychain` 或 `Admin.plist` 变更时刷新缓存。
 
-### 137.8 验证级别
+### 137.8 登录等回答时保留仍通的原连接，不因出现更好网络重发确认（OWN-TUN-28）
 
-- Rust 单测：`login_cache::tests::forget_drops_only_unreachable_peer_and_remember_all_keeps_all_verified_peers`、`login_cache::tests::prepared_gateway_carries_all_verified_peers`、`oc_engine::challenge::tests::what_openconnect_will_ask_is_told_from_the_password_asked_again`、`oc_engine::hand_back::tests::key_permission_wait_preserves_session_and_resets_silent_clock`。
-- 整环模拟与脚本级（真套接字、测试证书）：`scripts/login-gateway-test.sh`（F-14、F-08 多地址校验）、`scripts/session-test.sh`（`stale-gateway-cache-drops-dead-peer`、`credential-update-while-connected`）、`scripts/on-demand-test.sh`（F-09 App 侧热更新）、`scripts/relay-test.sh`（F-08 拒连/重置切址、F-11 过期停下、F-15 签发者与主体记忆及删证重选、F-16 放宽握手时限与界面提示）、`scripts/system-roots-test.sh`（F-17 策略筛选与真 openconnect 对私有 CA 网关正反对照）。已登记为 `OWN-25`～`OWN-29`。
-- 需虚拟机或真机实测：真实钥匙串私钥授权弹窗下的 F-16、真实 `/Library/Keychains/System.keychain` 管理员信任导入后的 F-17、`OWN-03` 与 `OFF-01` 在来宾中复跑，以及真实网关换址与续证（I34、I43）。
+- **现象与原因**：来宾实测 `OWN-TUN-28` 发现，等手机确认期间插上另一台路由器的网线后，网关收到了两次确认请求（用户得在手机上点两次）。原因是 `CertificateRelay` 的 `betterPathUpdateHandler` 不分阶段、也不看原连接是否仍通，只要系统报告出现更好路径就在 3 秒后以 `another network took over` 断开连接，白白丢掉正在等网关回答的登录请求。
+- **做法**：
+  - 由 Rust 侧 `ac_relay_stream_in_tunnel`（`core/src/relay.rs` `Stream::in_tunnel`，以 `CONNECT /CSCOSSLC/tunnel` 收到 200 为界）判断该对连接是否已建好隧道。
+  - **隧道建立之前**（包括等手机确认、等验证码）：收到 `betterPath == true` 时只要原连接仍 `viable`，就保留原连接继续等网关回答；只有原连接真的不通（`viable == false`）才断开，且此时已有更好路径可用时把等待时限从 8 秒缩短为 2 秒（无论 `betterPath` 与 `viable == false` 谁先到达），期间若恢复 `viable == true` 则取消断开。
+  - **隧道建立之后**：保持原有行为不变（收到 `betterPath == true` 后 3 秒断开重连，由已固定路由和重连流程接管，§28.1、§134.2）。
+
+### 137.9 验证级别
+
+- Rust 单测：`login_cache::tests::forget_drops_only_unreachable_peer_and_remember_all_keeps_all_verified_peers`、`login_cache::tests::prepared_gateway_carries_all_verified_peers`、`relay::tests::stream_connect_opens_dtls_and_forwards_datagrams`（校验登录 `POST` 阶段 `in_tunnel()` 为 `false`、`CONNECT` 200 后为 `true`）、`oc_engine::challenge::tests::what_openconnect_will_ask_is_told_from_the_password_asked_again`、`oc_engine::hand_back::tests::key_permission_wait_preserves_session_and_resets_silent_clock`。
+- 整环模拟与脚本级（真套接字、测试证书）：`scripts/login-gateway-test.sh`（F-14、F-08 多地址校验）、`scripts/session-test.sh`（`stale-gateway-cache-drops-dead-peer`、`credential-update-while-connected`）、`scripts/on-demand-test.sh`（F-09 App 侧热更新）、`scripts/relay-test.sh`（F-08 拒连/重置切址、F-11 过期停下、F-15 签发者与主体记忆及删证重选、F-16 放宽握手时限与界面提示，以及 §137.8 经可注入路径事件验证的三种情形：登录等回答时出现更好路径且原连接仍通不断开并送达回答、出现更好路径且原连接不通在两种事件顺序下均尽快断开、隧道已建立时出现更好路径保持 3 秒断开；去掉修复后第一条必败）、`scripts/system-roots-test.sh`（F-17 策略筛选与真 openconnect 对私有 CA 网关正反对照）。已登记为 `OWN-25`～`OWN-29`。
+- 需虚拟机或真机实测：真实钥匙串私钥授权弹窗下的 F-16、真实 `/Library/Keychains/System.keychain` 管理员信任导入后的 F-17、`OWN-TUN-28`、`OWN-03` 与 `OFF-01` 在来宾中复跑，以及真实网关换址与续证（I34、I43）。
 
 ## 一百三十八、提前排查：DNS、防火墙与局域网共存（2026-12-29）
 

@@ -96,6 +96,17 @@ final class CertificateRelay {
     /// dialog on screen (CGWindowListCopyWindowInfo owner == "SecurityAgent",
     /// which requires no screen-recording permission). Overridable in tests.
     var isKeyPromptVisible: () -> Bool = CertificateRelay.hasSecurityAgentPromptOnScreen
+    /// Path-loss and better-path close delays (overridable in the relay harness).
+    var pathGoneDelay: TimeInterval = 8
+    var betterPathDelay: TimeInterval = 3
+    var unviableBetterPathDelay: TimeInterval = 2
+    /// Test seam: inject synthetic NWConnection path events onto the relay queue.
+    struct PathEventSink {
+        let number: Int
+        let setViable: (Bool) -> Void
+        let setBetterPath: (Bool) -> Void
+    }
+    var onPairStarted: ((PathEventSink) -> Void)?
     private var gatewayTrusted: Bool?
     private var silentHandshakes = 0
     private var keyPermissionPairs = 0
@@ -668,7 +679,10 @@ final class CertificateRelay {
                         keyPermissionTimeout: keyPermissionTimeout,
                         keyPromptRevealDelay: keyPromptRevealDelay,
                         keyPromptWatchInterval: keyPromptWatchInterval,
-                        isKeyPromptVisible: isKeyPromptVisible)
+                        isKeyPromptVisible: isKeyPromptVisible,
+                        pathGoneDelay: pathGoneDelay,
+                        betterPathDelay: betterPathDelay,
+                        unviableBetterPathDelay: unviableBetterPathDelay)
         pairBox.pair = pair
         let key = ObjectIdentifier(pair)
         pair.onDatagramFlow = onDatagramFlow
@@ -695,6 +709,15 @@ final class CertificateRelay {
         }
         pairs[key] = pair
         pair.start()
+        onPairStarted?(PathEventSink(
+            number: pair.number,
+            setViable: { [weak pair, queue] viable in
+                queue.async { pair?.handleViabilityUpdate(viable) }
+            },
+            setBetterPath: { [weak pair, queue] better in
+                queue.async { pair?.handleBetterPathUpdate(better) }
+            }
+        ))
     }
 
     // MARK: - Helpers
@@ -843,6 +866,9 @@ private final class Pair {
     private let keyPromptRevealDelay: TimeInterval
     private let keyPromptWatchInterval: TimeInterval
     private let isKeyPromptVisible: () -> Bool
+    private let pathGoneDelay: TimeInterval
+    private let betterPathDelay: TimeInterval
+    private let unviableBetterPathDelay: TimeInterval
     private var lastGatewayError = "none"
     private var gatewayHandshakeFailed = false
     private var gatewayCertificateRejected = false
@@ -851,6 +877,8 @@ private final class Pair {
     private var shortTimeoutWork: DispatchWorkItem?
     private var longTimeoutWork: DispatchWorkItem?
     private var keyPromptWork: DispatchWorkItem?
+    private var pathCloseWork: DispatchWorkItem?
+    private var betterPathCloseWork: DispatchWorkItem?
     /// The plaintext side — request and answer headers, CSTP packets,
     /// the login trace, the DTLS channel — is Rust (core/src/relay.rs,
     /// §32.7); this class keeps the two TLS connections.
@@ -860,6 +888,7 @@ private final class Pair {
     private var started = false
     private var closed = false
     private var viable = true
+    private var betterPath = false
     private let opened = Date()
 
     init(incoming: NWConnection, outgoing: NWConnection, queue: DispatchQueue, number: Int,
@@ -869,7 +898,10 @@ private final class Pair {
          keyPermissionTimeout: TimeInterval = 300,
          keyPromptRevealDelay: TimeInterval = 1.5,
          keyPromptWatchInterval: TimeInterval = 1.0,
-         isKeyPromptVisible: @escaping () -> Bool = CertificateRelay.hasSecurityAgentPromptOnScreen) {
+         isKeyPromptVisible: @escaping () -> Bool = CertificateRelay.hasSecurityAgentPromptOnScreen,
+         pathGoneDelay: TimeInterval = 8,
+         betterPathDelay: TimeInterval = 3,
+         unviableBetterPathDelay: TimeInterval = 2) {
         self.incoming = incoming
         self.outgoing = outgoing
         self.queue = queue
@@ -881,6 +913,9 @@ private final class Pair {
         self.keyPromptRevealDelay = keyPromptRevealDelay
         self.keyPromptWatchInterval = keyPromptWatchInterval
         self.isKeyPromptVisible = isKeyPromptVisible
+        self.pathGoneDelay = pathGoneDelay
+        self.betterPathDelay = betterPathDelay
+        self.unviableBetterPathDelay = unviableBetterPathDelay
         // gatewayIp is always a resolved IPv4 address.
         stream = ac_relay_stream_new(UInt32(number), gatewayIp, nil)
             ?? ac_relay_stream_new(UInt32(number), "0.0.0.0", nil)!
@@ -892,33 +927,75 @@ private final class Pair {
         RelayLog.write("pair \(number) opened")
         // A network change or sleep leaves the gateway connection dead
         // while openconnect's link to us stays healthy, so openconnect
-        // kept waiting on it (half an hour once, §28.1). When the path
-        // goes away for a few seconds, or a different network takes
-        // over, end the pair: openconnect reconnects at once, and its
-        // attempt-reconnect moves the gateway route first.
+        // kept waiting on it (half an hour once, §28.1). Once a tunnel
+        // is established, a better path closes the pair after 3 s so
+        // openconnect reconnects. Before the tunnel is established
+        // (e.g. waiting for phone approval or OTP, §137.8), a still-viable
+        // login connection stays open to receive the gateway's answer, and
+        // only closes once the old path actually loses viability (faster
+        // when a better path is already up).
         outgoing.viabilityUpdateHandler = { [weak self] viable in
-            guard let self else { return }
-            RelayLog.write("pair \(self.number) gateway connection viable=\(viable)")
-            self.viable = viable
-            guard !viable else { return }
-            self.queue.asyncAfter(deadline: .now() + 8) { [weak self] in
-                guard let self, !self.closed, !self.viable else { return }
-                self.close("gateway path gone (network changed or asleep)")
-            }
+            self?.handleViabilityUpdate(viable)
         }
         outgoing.betterPathUpdateHandler = { [weak self] better in
-            guard let self, better else { return }
-            RelayLog.write("pair \(self.number) gateway connection: better path available")
-            self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in
-                guard let self, !self.closed else { return }
-                self.close("another network took over")
-            }
+            self?.handleBetterPathUpdate(better)
         }
         incoming.stateUpdateHandler = { [weak self] state in self?.state(state, incoming: true) }
         outgoing.stateUpdateHandler = { [weak self] state in self?.state(state, incoming: false) }
         incoming.start(queue: queue)
         outgoing.start(queue: queue)
         scheduleNormalHandshakeTimeouts()
+    }
+
+    private var inTunnel: Bool { ac_relay_stream_in_tunnel(stream) }
+
+    func handleViabilityUpdate(_ viable: Bool) {
+        guard !closed else { return }
+        RelayLog.write("pair \(number) gateway connection viable=\(viable)")
+        self.viable = viable
+        pathCloseWork?.cancel()
+        pathCloseWork = nil
+        guard !viable else { return }
+        let faster = !inTunnel && betterPath
+        let delay = faster ? unviableBetterPathDelay : pathGoneDelay
+        let reason = faster
+            ? "gateway path gone while another network is available"
+            : "gateway path gone (network changed or asleep)"
+        schedulePathClose(after: delay, reason: reason)
+    }
+
+    func handleBetterPathUpdate(_ better: Bool) {
+        guard !closed else { return }
+        betterPath = better
+        guard better else { return }
+        if inTunnel {
+            RelayLog.write("pair \(number) gateway connection: better path available")
+            guard betterPathCloseWork == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.closed else { return }
+                self.close("another network took over")
+            }
+            betterPathCloseWork = work
+            queue.asyncAfter(deadline: .now() + betterPathDelay, execute: work)
+            return
+        }
+        if viable {
+            RelayLog.write("pair \(number) gateway connection: better path available (keeping viable login connection)")
+            return
+        }
+        RelayLog.write("pair \(number) gateway connection: better path available while path is unviable")
+        schedulePathClose(after: unviableBetterPathDelay,
+                          reason: "gateway path gone while another network is available")
+    }
+
+    private func schedulePathClose(after delay: TimeInterval, reason: String) {
+        pathCloseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, !self.viable else { return }
+            self.close(reason)
+        }
+        pathCloseWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func scheduleNormalHandshakeTimeouts() {
@@ -1182,6 +1259,10 @@ private final class Pair {
         shortTimeoutWork = nil
         longTimeoutWork?.cancel()
         longTimeoutWork = nil
+        pathCloseWork?.cancel()
+        pathCloseWork = nil
+        betterPathCloseWork?.cancel()
+        betterPathCloseWork = nil
         clearKeyPermissionWait()
         let age = Int(Date().timeIntervalSince(opened))
         var counters = ""
@@ -1229,6 +1310,8 @@ private func ac_relay_stream_batch(_ s: OpaquePointer, _ fromClient: UInt32, _ d
 private func ac_relay_stream_chunk(_ s: OpaquePointer, _ fromClient: UInt32, _ index: Int,
                                    _ data: UnsafeMutablePointer<UnsafePointer<UInt8>?>) -> Int
 @_silgen_name("ac_relay_datagram_flow") private func ac_relay_datagram_flow(_ s: OpaquePointer) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_relay_stream_in_tunnel")
+func ac_relay_stream_in_tunnel(_ s: OpaquePointer) -> Bool
 @_silgen_name("ac_relay_stream_close")
 func ac_relay_stream_close(_ s: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_relay_stream_free")

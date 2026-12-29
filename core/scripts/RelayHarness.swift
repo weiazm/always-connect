@@ -14,6 +14,8 @@
 import Foundation
 import Security
 
+private var retainedSignalSources: [DispatchSourceSignal] = []
+
 @main
 struct RelayHarness {
     static func main() {
@@ -137,7 +139,7 @@ struct RelayHarness {
         var renewal: (() -> CertificateRelay.ClientIdentity?)?
         let removedMode = a.count >= 8 && a[7] == "removed"
         let mode = a.count >= 8 ? a[7] : ""
-        let keyModes = ["key-prompt", "slow-no-prompt", "dead-after-cert", "prompt-dismissed-dead"]
+        let keyModes = ["key-prompt", "slow-no-prompt", "dead-after-cert", "prompt-dismissed-dead", "path-events"]
         let isKeyMode = keyModes.contains(mode)
         if a.count >= 7 && !isKeyMode {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
@@ -195,6 +197,39 @@ struct RelayHarness {
                 let start = firstCheck ?? { let now = Date(); firstCheck = now; return now }()
                 return Date().timeIntervalSince(start) < 0.5
             }
+        case "path-events":
+            // Test seam for §137.8 (OWN-TUN-28): inject betterPath (SIGUSR1)
+            // and viability=false (SIGUSR2) on the latest relayed pair.
+            relay.pathGoneDelay = 3.0
+            relay.betterPathDelay = 0.4
+            relay.unviableBetterPathDelay = 0.25
+            let sinkLock = NSLock()
+            var latestSink: CertificateRelay.PathEventSink?
+            relay.onPairStarted = { sink in
+                sinkLock.lock()
+                latestSink = sink
+                sinkLock.unlock()
+            }
+            let sigQueue = DispatchQueue(label: "relay.harness.signals")
+            signal(SIGUSR1, SIG_IGN)
+            signal(SIGUSR2, SIG_IGN)
+            let betterSource = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: sigQueue)
+            betterSource.setEventHandler {
+                sinkLock.lock()
+                let sink = latestSink
+                sinkLock.unlock()
+                sink?.setBetterPath(true)
+            }
+            betterSource.resume()
+            let unviableSource = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: sigQueue)
+            unviableSource.setEventHandler {
+                sinkLock.lock()
+                let sink = latestSink
+                sinkLock.unlock()
+                sink?.setViable(false)
+            }
+            unviableSource.resume()
+            retainedSignalSources.append(contentsOf: [betterSource, unviableSource])
         default:
             break
         }
