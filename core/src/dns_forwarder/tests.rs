@@ -509,6 +509,54 @@ fn complete_negative_answer_does_not_switch_dns_views_or_servers() {
 }
 
 #[test]
+fn servfail_or_refused_primary_falls_through_and_keeps_first_error_when_all_fail() {
+    fn error_udp(rcode: u8) -> (String, std::thread::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0; 512];
+            if let Ok((len, peer)) = socket.recv_from(&mut buf) {
+                if let Some(mut reply) = empty_answer(&buf[..len]) {
+                    reply[3] = (reply[3] & 0xf0) | (rcode & 0x0f);
+                    let _ = socket.send_to(&reply, peer);
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    // Primary returns SERVFAIL (2), backup returns a real answer.
+    let (primary, h1) = error_udp(2);
+    let (backup, seen) = fake_udp([192, 0, 2, 11], false);
+    let servers = vec![primary, format!("127.0.0.1:{backup}")];
+    let reply = exchange(&query("servfail.example", TYPE_A, 15), &servers, 53,
+        Some(loopback_interface()), Duration::from_secs(1)).unwrap();
+    assert_eq!(reply[3] & 15, 0);
+    assert_eq!(ipv4_answers(&reply), vec![Ipv4Addr::new(192, 0, 2, 11)]);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    h1.join().unwrap();
+
+    // Primary returns REFUSED (5), backup returns NXDOMAIN (3) which is final.
+    let (primary, h2) = error_udp(5);
+    let (backup, h3) = error_udp(3);
+    let reply = exchange(&query("refused.example", TYPE_A, 16), &[primary, backup], 53,
+        Some(loopback_interface()), Duration::from_secs(1)).unwrap();
+    assert_eq!(reply[3] & 15, 3);
+    h2.join().unwrap();
+    h3.join().unwrap();
+
+    // Primary returns SERVFAIL (2), backup returns REFUSED (5): return the first error (SERVFAIL).
+    let (primary, h4) = error_udp(2);
+    let (backup, h5) = error_udp(5);
+    let reply = exchange(&query("both-bad.example", TYPE_A, 17), &[primary, backup], 53,
+        Some(loopback_interface()), Duration::from_secs(1)).unwrap();
+    assert_eq!(reply[3] & 15, 2, "must return the initial error reply when all servers fail");
+    h4.join().unwrap();
+    h5.join().unwrap();
+}
+
+#[test]
 fn vpn_dns_notice_distinguishes_missing_upstream_and_negative_answer() {
     let query = query("intranet.example", TYPE_A, 901);
     let up = Upstreams { tunnel: vec![], local: vec![], physical_if: None, tunnel_if: None };
