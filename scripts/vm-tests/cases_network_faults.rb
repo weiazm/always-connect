@@ -130,9 +130,15 @@ def case_off_01(scratch)
       own_set_gateway(target)
       baseline = own_helper_log
       cli('connect')
-      attempts_before_fault = wait_until(16, 'The unreachable endpoint did not start retrying') do
-        attempts = own_new_log(baseline).grep(/spawning openconnect \(attempt /)
-        attempts if attempts.size >= 2
+      attempts_before_fault = begin
+        wait_until(16, 'The unreachable endpoint did not start retrying') do
+          attempts = own_new_log(baseline).grep(/spawning openconnect \(attempt /)
+          attempts if attempts.size >= 2
+        end
+      rescue StandardError => error
+        relay = File.readlines(File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')).last(25)
+        raise VMFaults::Error.new('fail', safe_error(error.message),
+                                  { service_log: own_new_log(baseline).last(60), relay_log: relay, status: cli_json('status') })
       end
       initial_pid, cpu_before = offline_app_cpu_seconds
       resumed = nil
