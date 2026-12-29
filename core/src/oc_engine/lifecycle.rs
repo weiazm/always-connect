@@ -162,6 +162,7 @@ impl Shared {
             Event::NetworkChanged => {
                 c.route_audit_pending = true;
                 self.egress_invalidate();
+                if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
                 if c.watching && !c.stop_requested { self.refresh_network(c); self.question_network(c); }
             }
             Event::Datagram(flow) => {

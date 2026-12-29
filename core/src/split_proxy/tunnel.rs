@@ -356,6 +356,9 @@ impl Supervisor {
                 live.listener
                     .reroute(&state.routing, change == Some(reroute::PROTECTION)),
             );
+            if change == Some(reroute::NETWORK) {
+                reroute::note_relay_cut(live.listener.reset_dead_upstreams());
+            }
         }
         if routes_changed {
             reroute::request(reroute::RULES);
@@ -379,6 +382,13 @@ impl Supervisor {
         let state = self.state.lock().unwrap();
         if let Some(live) = &state.live {
             reroute::note_relay_cut(live.listener.reroute(&state.routing, protection));
+        }
+    }
+
+    pub(crate) fn reset_dead_upstreams(&self) {
+        let state = self.state.lock().unwrap();
+        if let Some(live) = &state.live {
+            reroute::note_relay_cut(live.listener.reset_dead_upstreams());
         }
     }
 }

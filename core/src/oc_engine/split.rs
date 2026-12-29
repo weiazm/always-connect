@@ -1058,6 +1058,7 @@ impl Shared {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
                 if let Some(proxy) = &c.proxy {
+                    proxy.reset_dead_upstreams();
                     crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
                 }
                 c.tunnel_if = None;
@@ -1073,6 +1074,7 @@ impl Shared {
         };
         if c.physical_gateway.as_ref() != Some(&gateway) || c.config.physical_if != interface {
             self.follow_network(c, &gateway, &interface, true);
+            if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
             c.request_reroute(crate::reroute::NETWORK);
             return;
         }

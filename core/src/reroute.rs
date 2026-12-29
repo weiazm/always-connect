@@ -235,6 +235,7 @@ impl Pending {
 }
 
 impl State {
+    #[cfg(test)]
     fn queue(&mut self, now: Instant, reason: &'static str) {
         let scope = if reason == PROTECTION { ProtectionScope::All } else { ProtectionScope::None };
         self.queue_with_protection(now, reason, scope);

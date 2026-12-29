@@ -221,3 +221,50 @@ fn rig_empty_after_failure() {
     let st: serde_json::Value = serde_json::from_str(&ctl.status_json()).unwrap();
     assert_eq!(st["groups"][0]["state"], "ok", "disabling the last proxy must clear its stale failure");
 }
+
+#[test]
+fn f30_upstream_proxy_connections_enable_tcp_keepalive() {
+    let site = origin();
+    let socks = socks_proxy(site.address, Behaviour::default());
+    let http = http_proxy(site.address, Behaviour::default());
+    for (kind, port) in [(Kind::Socks5, socks.port), (Kind::Http, http.port)] {
+        let server = Server { kind, host: "127.0.0.1".into(), port, auth: None, via_cisco: false, bind_interface: None };
+        let (stream, _) = open_through(&server, &Target::Name("idle.example".into()), 443).unwrap();
+        let enabled = socket2::SockRef::from(&stream).keepalive().unwrap();
+        assert!(enabled, "{kind:?} upstream socket must enable SO_KEEPALIVE");
+    }
+}
+
+#[test]
+fn f30_dead_local_address_resets_idle_proxied_streams_immediately() {
+    let site = origin();
+    let proxy = socks_proxy(site.address, Behaviour::default());
+    let server = format!("proxy:0 socks5 127.0.0.1 {}", proxy.port);
+    let rig = rig(&list(&[&server, "via:0:full:idle.example"]));
+    let mut s1 = rig.open("idle.example", 443);
+    let mut s2 = rig.open("idle.example", 443);
+    s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    round_trip(&mut s1, "");
+    round_trip(&mut s2, "");
+
+    // Live local address stays open.
+    assert_eq!(rig.listener.reset_dead_upstreams_with(|_| true), 0);
+    round_trip(&mut s1, "");
+    round_trip(&mut s2, "");
+
+    // Once the upstream's local address vanishes (network changed), both idle
+    // streams are immediately reset so the apps reconnect instead of hanging.
+    assert_eq!(rig.listener.reset_dead_upstreams_with(|_| false), 2);
+    for mut s in [s1, s2] {
+        match s.read(&mut [0; 1]) {
+            Ok(0) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+            other => panic!("idle stream survived vanished upstream local address: {other:?}"),
+        }
+    }
+
+    // Real interface check: loopback exists, documentation IP does not.
+    assert!(super::super::reroute_eval::local_address_exists(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(!super::super::reroute_eval::local_address_exists(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254))));
+}

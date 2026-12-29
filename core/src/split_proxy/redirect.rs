@@ -35,6 +35,12 @@ impl RedirectSession {
             tunnel.reroute(true);
         }
     }
+
+    pub(crate) fn reset_dead_upstreams(&self) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.reset_dead_upstreams();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

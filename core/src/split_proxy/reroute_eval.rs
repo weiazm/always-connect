@@ -108,3 +108,45 @@ impl Routing {
         })
     }
 }
+
+/// Whether `addr` is currently assigned to any local interface on this host
+/// (§139, F-30). Used after a network change to reset upstream sockets bound to
+/// an address that disappeared.
+#[cfg(unix)]
+pub(super) fn local_address_exists(addr: IpAddr) -> bool {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return true;
+    }
+    let mut found = false;
+    let mut at = list;
+    while !at.is_null() {
+        let entry = unsafe { &*at };
+        if !entry.ifa_addr.is_null() {
+            let family = unsafe { (*entry.ifa_addr).sa_family } as i32;
+            let matches = match (addr, family) {
+                (IpAddr::V4(v4), libc::AF_INET) => {
+                    let sin = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
+                    Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)) == v4
+                }
+                (IpAddr::V6(v6), libc::AF_INET6) => {
+                    let sin6 = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in6) };
+                    std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr) == v6
+                }
+                _ => false,
+            };
+            if matches {
+                found = true;
+                break;
+            }
+        }
+        at = entry.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+#[cfg(not(unix))]
+pub(super) fn local_address_exists(_addr: IpAddr) -> bool {
+    true
+}
