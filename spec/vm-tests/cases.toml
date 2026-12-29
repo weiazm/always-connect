@@ -5151,6 +5151,122 @@ timeout_sec = 0
 title = "桌面恢复工具双击"
 refs = ["O3", "L61"]
 
+[[case]]
+id = "SVC-20"
+feature = "background-service"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh sigterm-releases-network sigterm-update-keeps-hold"
+timeout_sec = 600
+title = "关闭后台项时 SIGTERM 释放网络、识别系统禁用与退出兜底（模拟）"
+run = [
+  "scripts/session-test.sh sigterm-releases-network sigterm-update-keeps-hold",
+  "scripts/service-swap-test.sh",
+  "scripts/helper-installer-test.sh",
+  "cd core && cargo test network_snapshot",
+]
+expect = [
+  "无新鲜 service-update.pending 时 SIGTERM 释放 pf 与路由；更新期间保留封网",
+  "服务被 launchd 禁用时安装立即失败并给出登录项提示，不重复 bootstrap",
+]
+refs = ["DESIGN §140.1"]
+notes = "真实系统设置里关闭「登录项与扩展」开关的 launchctl 行为仍需签名来宾或真机验证。"
+
+[[case]]
+id = "SVC-21"
+feature = "background-service"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/helper-installer-test.sh"
+timeout_sec = 300
+title = "第二个用户被后台服务拒绝时提示另一账号占用并隐藏安装按钮（模拟）"
+run = [
+  "scripts/helper-installer-test.sh",
+  "scripts/helper-uid-test.sh",
+]
+expect = [
+  "版本匹配且正在运行的服务拒绝当前用户时归类为另一账号正在使用，面板不展示安装按钮，安装调用被拒",
+]
+refs = ["DESIGN §140.4"]
+notes = "真实双用户快速切换体验仍需签名来宾或真机复核。"
+
+[[case]]
+id = "SVC-22"
+feature = "background-service"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/helper-installer-test.sh"
+timeout_sec = 300
+title = "运行中移动或改名 App 后提示重新打开并保留恢复能力（模拟）"
+run = [
+  "scripts/helper-installer-test.sh",
+  "scripts/privileged-bundle-test.sh",
+]
+expect = [
+  "原 App 路径消失后检出移动/改名并提示重新打开；启动缓存的叶证书要求配合 root 私有恢复脚本可继续恢复网络",
+]
+refs = ["DESIGN §140.5"]
+notes = "访达移动运行中 App 的实际交互仍需签名来宾或真机复核。"
+
+[[case]]
+id = "RUN-20"
+feature = "cli-control"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_fallback"
+timeout_sec = 300
+title = "alwaysconnect run 期间合盖不误杀且醒后先等物理网恢复，时钟前跳保持 FB-07（单测）"
+run = [
+  "cd core && cargo test network_fallback",
+]
+expect = [
+  "睡眠时长不计入兜底租约；醒后到期先等物理网络稳定再判定；未睡眠的时钟前跳仍即时在线核验并清记录",
+]
+refs = ["DESIGN §140.2"]
+notes = "真实合盖暗唤醒场景仍需真机验证。"
+
+[[case]]
+id = "RCV-10"
+feature = "network-recovery"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/privileged-bundle-test.sh"
+timeout_sec = 300
+title = "磁盘满时复用未变连接脚本、零拷贝走 root 私有恢复并明示磁盘满登录错误（模拟）"
+run = [
+  "scripts/privileged-bundle-test.sh",
+]
+expect = [
+  "只读目录下未变 vpnc-script 零写入复用，篡改或权限过宽拒绝复用；恢复入口优先校验后直跑 root 私有脚本；磁盘满登录错误明示原因",
+]
+refs = ["DESIGN §140.3"]
+notes = "卷真实占满后的全流程仍需签名来宾验证。"
+
 # ───────────────────────── 体检与诊断 diagnostics / 配置分享 config-share ─────────────────────────
 
 [[case]]

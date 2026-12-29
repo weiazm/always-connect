@@ -28,6 +28,7 @@ struct Clock {
 }
 
 impl Clock {
+    #[cfg(test)]
     fn wall_only(now: i64) -> Self {
         Self { wall: now, continuous: now, uptime: now }
     }
