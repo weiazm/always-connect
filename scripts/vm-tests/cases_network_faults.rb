@@ -129,9 +129,12 @@ def case_off_01(scratch)
     own_unreachable_gateway do |target|
       own_set_gateway(target)
       baseline = own_helper_log
+      asked_at = Time.now.utc
       cli('connect')
+      # With drop protection off the App first looks for a redirect at the
+      # gateway, for up to ten seconds (DESIGN §128); then come the attempts.
       attempts_before_fault = begin
-        wait_until(16, 'The unreachable endpoint did not start retrying') do
+        wait_until(26, 'The unreachable endpoint did not start retrying') do
           attempts = own_new_log(baseline).grep(/spawning openconnect \(attempt /)
           attempts if attempts.size >= 2
         end
@@ -140,6 +143,7 @@ def case_off_01(scratch)
         raise VMFaults::Error.new('fail', safe_error(error.message),
                                   { service_log: own_new_log(baseline).last(60), relay_log: relay, status: cli_json('status') })
       end
+      started_after = attempts_before_fault.first(2).map { |line| (Time.iso8601(line[/\A\S+/]) - asked_at).round(1) }
       initial_pid, cpu_before = offline_app_cpu_seconds
       resumed = nil
       fault_evidence = VMFaults.with_fault('link-down', seconds: 60) do |fault|
@@ -184,7 +188,7 @@ def case_off_01(scratch)
           app_cpu_percent: cpu_percent.round(3), resumed_after_seconds: [resumed - recovered_at, 0].max.round(3) }
       end
       protection_disconnect(id, 15)
-      fault_evidence
+      fault_evidence.merge(attempts_started_after: started_after)
     end
   end
 end

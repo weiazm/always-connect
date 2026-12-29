@@ -156,7 +156,9 @@ def case_own_03(scratch)
       own_set_gateway("127.0.0.1:#{server.addr[1]}")
       baseline = own_helper_log
       cli('connect')
-      client = own_fixture_accept(server, 12)
+      # The App itself comes first, looking for a redirect (DESIGN §128).
+      own_fixture_accept(server, 12).close
+      client = own_fixture_accept(server, 15)
       first_attempt = lifecycle_now
       backoffs = []
       killed_pids = []
