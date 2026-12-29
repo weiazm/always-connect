@@ -7630,7 +7630,8 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   1. 密码发出 3 秒静默后（`approval_waited`），只有字面 `"Login failed."` 会进入 §43 的「再试一次」拒绝规则；网关换一种说法拒绝并重发密码表单时，只关闭 stdin，退出后落进无限瞬时重试。
   2. 凭据被拒（`AuthFailure` / `ApprovalDeclined`）并点击「恢复直连」后，按需连接状态机只看当前是否活跃、不记拒绝原因，换网或重新打开 App（开机自动连接）仍会反复发送同一份被拒凭据，有锁账号风险。
 - **做法**：
-  - 提交密码后再次收到密码表单（`Form::Password`）记为 `saw_password_reprompt`，与 `"Login failed."` 同等走 §43（3 秒后拒则再试一次后停在 `ApprovalDeclined`，20 秒以上算批准过期，立即拒则停在 `AuthFailure`）。
+  - 提交密码后再次收到密码表单（`Form::Password`）记为 `saw_password_reprompt`，与 `"Login failed."` 同等走 §43（3 秒后拒则再试一次后停在 `ApprovalDeclined`，20 秒以上算批准过期，立即拒则停在 `CredentialsRejected`）。
+  - 防忙时误判：`ac-engine-pipe` 读出子进程输出时即记录含睡眠与清醒时间戳并随 `Event::Output` 传递；`credential_answered` 与 `child_exited` 在清理静默计时器前额外复核「应答读取时间 ≥ 密码发送读取时间 + 静默期（3 秒）」。即使后台服务主循环正忙导致多批输出排队到达，或 `Timer::ApprovalProbe` 线程晚到一步，手机确认被拒后满 3 秒才回话的拒绝仍会归为 `ApprovalDeclined` 而不会误判成密码错停掉自动连接；而 50 毫秒立即返回的真错密码在主循环忙时仍准确归为 `CredentialsRejected`。
   - 在 Rust 登录引擎拆出独立的 `Terminal::CredentialsRejected`（XPC 原因码 7），仅当网关明确拒绝账号密码（立即 `"Login failed."` 或立即重发密码表单）时发出；其余终止原因（`AuthFailure` 下的验证码超时/失败、Group 不对、不支持的登录方式，以及 `ApprovalDeclined` 手机未确认）只停这一次，不影响之后的自动连接，Swift 侧按原因码判断、不做文案匹配。
   - 在 Rust `on_demand::runtime::Controller` 增加 `auth_refused` 门控（跨重启记在 `ProfileStore` 的本机偏好键中，随卸载清除）：仅收到 `CredentialsRejected`（原因码 7）后阻止按需连接、换网自动重连与启动自动连接（点击「恢复直连」不解除），直到修改凭据或用户手动连接；被拦时面板和状态行明确提示「上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复」。
 
@@ -7644,8 +7645,8 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 136.5 验证级别
 
-- 核心单测与进程级模拟（`core/src/oc_engine/login_resilience_tests.rs`、`core/src/oc_engine/cstp_dns.rs`、`core/src/on_demand/runtime.rs`）：13 条登录引擎用例（覆盖睡眠 180 秒 / 持续清醒 10 分钟、连接脚本超时、慢重复密码表单、仅明确密码被拒触发 `CredentialsRejected`、网关连踢与断线保护开/关两种收尾）+ 1 条解析单测 + 1 条按需门控单测全部通过；去掉每条修复后对应测试均确认失败。
-- 真实 OpenConnect 9.21 + 模拟网关（本机回环 TLS）：`scripts/approval-wait-test.sh` 新增 `unanswered`（无应答 5 秒超时重发）和 `slow-bare-refusal`（4 秒后换措辞重复密码表单按 §43 试一次即停）。
+- 核心单测与进程级模拟（`core/src/oc_engine/login_resilience_tests.rs`、`core/src/oc_engine/cstp_dns.rs`、`core/src/on_demand/runtime.rs`）：15 条登录引擎用例（全部采用显式状态握手与可注入时钟，覆盖睡眠 180 秒 / 持续清醒 10 分钟、连接脚本超时、慢重复密码表单、计时器晚到与主循环阻塞时凭读取时间戳防误判、仅明确密码被拒触发 `CredentialsRejected`、网关连踢与断线保护开/关两种收尾）+ 1 条解析单测 + 1 条按需门控单测全部通过；去掉每条修复后对应测试均确认失败。
+- 真实 OpenConnect 9.21 + 模拟网关（本机回环 TLS）：`scripts/approval-wait-test.sh` 新增 `unanswered`（无应答 7 秒超时重发）和 `slow-bare-refusal`（6 秒后换措辞重复密码表单按 §43 试一次即停）。
 - Swift + Rust 集成：`scripts/on-demand-test.sh`、`scripts/approval-prompt-test.sh`、`scripts/drop-history-test.sh`、`scripts/session-test.sh`、架构门禁与 FFI ABI 检查全部通过。
 - 真机待测：真实 Mac 合盖睡眠唤醒、真实网关换措辞拒绝与真实网关踢下线措辞，见 I57。
 - 开销：没有新增常驻计时器或轮询线程；`SystemWakeMonitor` 仅在连接运行期间注册 IOKit 系统电源事件并在停止时同步注销，隧道稳定期在掉线时按时钟差计算。
