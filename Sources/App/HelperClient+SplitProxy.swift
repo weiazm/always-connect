@@ -320,7 +320,7 @@ extension HelperClient {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 guard let self else { return }
                 if self.state == .disconnected && self.proxyOnlyWanted {
-                    self.refreshSplitStatus()
+                    self.refreshSplitActivity()
                 }
                 let now = LocalNetwork.current()
                 guard now != self.lastLocalNetworks else { return }
