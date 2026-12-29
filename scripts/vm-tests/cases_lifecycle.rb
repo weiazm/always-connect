@@ -262,14 +262,16 @@ def case_rcv_01(scratch)
       before_requests = File.file?(requests) ? File.foreach(requests).count : 0
       body, stderr, stale = proxy_curl(scratch, '--show-error', '--ipv4', '--resolve', "#{PROXY_HOST}:443:#{control}")
       after_requests = File.file?(requests) ? File.foreach(requests).count : 0
+      # What the App owns. How curl then fails is up to the network behind the
+      # host: another proxy there may answer for the same reserved range.
+      left = { origin_answered: body.strip == PROXY_ORIGIN,
+               new_proxy_requests: after_requests - before_requests,
+               via_proxy_tun: !vm_proxy_route_tun(control).nil?,
+               proxy_tun_present: vm_proxy_tun_present? }
       lifecycle_mark(id, 'route-observation.json',
-                     { curl_exit: stale.exitstatus, curl_signal: stale.termsig, curl_error: safe_error(stderr),
-                       origin_answered: body.strip == PROXY_ORIGIN,
-                       new_proxy_requests: after_requests - before_requests,
-                       via_proxy_tun: !vm_proxy_route_tun(control).nil?,
-                       proxy_tun_present: vm_proxy_tun_present? })
-      check(LIFECYCLE_CURL_NETWORK_FAILURES.include?(stale.exitstatus), 'The old synthetic route did not lose its proxy transport')
-      { before: before, recovered: recovered, old_proxy_https_exit: stale.exitstatus }
+                     left.merge(curl_exit: stale.exitstatus, curl_signal: stale.termsig, curl_error: safe_error(stderr)))
+      check(left.values.all? { |value| [false, 0].include?(value) }, 'The old synthetic address still used the proxy')
+      { before: before, recovered: recovered, old_proxy_https_exit: stale.exitstatus }.merge(left)
     end
   end
 end

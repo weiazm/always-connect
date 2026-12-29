@@ -274,6 +274,16 @@ try:
 finally:
     stop(server)
 
+# Turned away: the client says why, however soon the App hangs up.
+server = start("hangs-up")
+try:
+    answers = [json.loads(subprocess.run([fixture, "client", sock, "--json", "status"], capture_output=True,
+                                         text=True, timeout=15).stdout)["error"]["message"] for _ in range(60)]
+    assert set(answers) == {"fixture turned the client away"}, answers
+finally:
+    stop(server)
+sock.unlink()
+
 server = start("server-offline")
 try:
     offline = ctl("status")

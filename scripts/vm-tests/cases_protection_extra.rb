@@ -144,9 +144,15 @@ def case_drop_11(scratch)
   end
 end
 
-def own_fixture_accept(server, seconds)
-  check(IO.select([server], nil, nil, seconds), 'OpenConnect did not reach the guest endpoint')
-  server.accept
+def own_fixture_accept(server, seconds, who = 'OpenConnect')
+  return server.accept if IO.select([server], nil, nil, seconds)
+
+  status = cli_json('status')
+  relay = File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')
+  raise VMFaults::Error.new('fail', "#{who} did not reach the guest endpoint within #{seconds} seconds",
+                            connection: status['connection'], last_error: status['last_error'], waiting: status['waiting'],
+                            relay_log: File.readlines(relay, encoding: 'UTF-8').last(15).map { |line| line.scrub.strip[0, 200] },
+                            service_log: own_helper_log.last(25).map { |line| line[0, 200] })
 end
 
 def case_own_03(scratch)
@@ -156,7 +162,11 @@ def case_own_03(scratch)
       own_set_gateway("127.0.0.1:#{server.addr[1]}")
       baseline = own_helper_log
       cli('connect')
-      client = own_fixture_accept(server, 12)
+      # The App itself comes first, looking for a redirect (DESIGN §128). A
+      # gateway that hangs up on it may still answer: it waits ten seconds.
+      own_fixture_accept(server, 12, 'The App').close
+      looked = lifecycle_now
+      client = own_fixture_accept(server, 26)
       first_attempt = lifecycle_now
       backoffs = []
       killed_pids = []
@@ -181,6 +191,7 @@ def case_own_03(scratch)
       check(attempts == (1..attempts.size).to_a && attempts.size.between?(4, 6),
             'The one-minute log lacked the retries or exceeded the jittered backoff limit')
       own_disconnect_cleanly(id).merge(kills: killed_pids.size, backoff_seconds: backoffs,
+                                       engine_after_look: (first_attempt - looked).round(1),
                                        attempts_in_sixty_seconds: attempts.size)
     ensure
       client.close if client && !client.closed?

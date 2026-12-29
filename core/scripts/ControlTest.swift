@@ -38,6 +38,28 @@ enum ControlTest {
             var input = ControlLines()
             if case .line(let reply) = input.read(fd, nonblocking: false) { print(reply); exit(0) }
             exit(1)
+        case "hangs-up":
+            // An App that turns every client away and closes at once, a little
+            // later each time: somewhere within the client's preparations.
+            signal(SIGPIPE, SIG_IGN)
+            var error: Int32 = 0
+            guard let listener = ac_control_listen(path, &error) else { exit(3) }
+            let source = DispatchSource.makeReadSource(fileDescriptor: ac_control_listener_fd(listener), queue: .main)
+            var turned: useconds_t = 0
+            source.setEventHandler {
+                let fd = ac_control_accept(listener)
+                guard fd >= 0 else { return }
+                usleep(500 + 250 * (turned % 20))
+                turned += 1
+                let refusal = ControlResult.failure(code: "busy", message: "fixture turned the client away").json
+                let data = Data(((ControlWire.text(refusal) ?? "") + "\n").utf8)
+                data.withUnsafeBytes { _ = Darwin.write(fd, $0.baseAddress, $0.count) }
+                Darwin.close(fd)
+            }
+            source.resume()
+            print("ready")
+            fflush(stdout)
+            withExtendedLifetime(source) { dispatchMain() }
         default: break
         }
 
@@ -140,3 +162,10 @@ enum ControlTest {
         withExtendedLifetime((stop, update)) { dispatchMain() }
     }
 }
+
+@_silgen_name("ac_control_listen")
+private func ac_control_listen(_ path: UnsafePointer<CChar>, _ error: UnsafeMutablePointer<Int32>) -> OpaquePointer?
+@_silgen_name("ac_control_listener_fd")
+private func ac_control_listener_fd(_ listener: OpaquePointer) -> Int32
+@_silgen_name("ac_control_accept")
+private func ac_control_accept(_ listener: OpaquePointer) -> Int32

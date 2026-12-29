@@ -251,8 +251,10 @@ public def case_sec_01(scratch)
   # the client then once reported a dead channel instead of the refusal.
   attempts = 20
   attempts.times do |n|
-    reply = JSON.parse(command(client, 'ctl', '--json', 'status', expect: 4))
-    check(reply['ok'] == false && reply.dig('error', 'code') == 'rejected', "Attempt #{n + 1} did not receive a peer rejection")
+    output, _, status = Open3.capture3(client, 'ctl', '--json', 'status')
+    reply = JSON.parse(output)
+    check(status.exitstatus == 4 && reply['ok'] == false && reply.dig('error', 'code') == 'rejected',
+          "Attempt #{n + 1} did not receive a peer rejection but #{reply['error']}")
   end
   { exit: 4, error: 'rejected', attempts: attempts }
 end

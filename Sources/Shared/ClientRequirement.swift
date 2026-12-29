@@ -40,14 +40,15 @@ enum ClientRequirement {
 
     /// From the kernel's socket audit token, never a caller-supplied PID.
     static func verifiesControlPeer(_ fd: Int32) -> Bool {
-        guard let controlRequirement else { return false }
+        // The identity first: it is gone once the other end hangs up, and
+        // working out the requirement takes a moment the first time.
         var uid: uid_t = 0
         var gid: gid_t = 0
         guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid() else { return false }
         var token = audit_token_t()
         var length = socklen_t(MemoryLayout.size(ofValue: token))
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
-              length == MemoryLayout.size(ofValue: token) else { return false }
+              length == MemoryLayout.size(ofValue: token), let controlRequirement else { return false }
         let audit = withUnsafeBytes(of: token) { Data($0) }
         let attributes = [kSecGuestAttributeAudit: audit] as CFDictionary
         var code: SecCode?

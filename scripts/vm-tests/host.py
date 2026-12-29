@@ -47,6 +47,7 @@ import dns_picker_cases
 import sharing_cases
 import connected_cases
 import cisco_import_cases
+import display
 import usernet
 import security_cases
 import proxy_input_cases
@@ -296,7 +297,8 @@ class Guest:
             connection, secret = self.console()
             with connection:
                 screen = Console(connection, secret)
-                rows = screen.text(str(OCR))
+                # The login window draws unscaled: read its lower middle, enlarged.
+                rows = screen.text(str(OCR), region=(0.3, 0.7, 0.4, 0.29))
                 account = next((row for row in rows if row["text"] == "vmtest"), None)
                 if account and console_user == "root":
                     screen.click(round(account["x"] * screen.width), round(account["y"] * screen.height))
@@ -305,6 +307,28 @@ class Guest:
             return False
 
         await_condition(35, "Could not start the guest graphical login session", ready)
+        self.sharpen_display()
+
+    def sharpen_display(self):
+        """The same sharp screen in every session, whatever monitor the host has."""
+        def sharp():
+            # The window server is still settling right after the login and
+            # may leave one call hanging; the next one is answered at once.
+            try:
+                reply = self.graphical_call(f"{self.inputs}/guest-display", *map(str, display.POINTS), timeout=6)
+                self.display = json.loads(reply.stdout)
+            except subprocess.CalledProcessError as error:
+                self.display = {"exit": error.returncode, "output": (error.stdout or "")[-1500:], "error": (error.stderr or "")[-400:]}
+            except (subprocess.TimeoutExpired, ValueError) as error:
+                self.display = {"error": type(error).__name__}
+            return self.display.get("now") == display.MODE
+
+        self.display = None
+        try:
+            await_condition(45, "The guest did not take the sharp display mode", sharp)
+        except RuntimeError as error:
+            error.add_note(f"display: {json.dumps(self.display)}")
+            raise
 
     def console(self):
         host, port, secret = endpoint(self.console_log)
@@ -629,6 +653,7 @@ def stage_inputs(reuse_app=False, *, output=None):
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
+    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/guest-display.swift", "-o", inputs / "guest-display")
     system_check = inputs / "system-check"
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "Sources/Shared/RootBootstrap.swift",
             REPO / "scripts/vm-tests/system-check.swift", "-o", system_check)
@@ -2235,9 +2260,12 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         step("read clone resources")
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
-        info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
+        # Starting up keeps a guest's processors busy; two guests may take up
+        # to two thirds of the host's.
+        processors = max(configured["CPU"], min(4, (os.cpu_count() or 0) // 3))
+        info.update(cpu_count=processors, memory_mib=configured["Memory"])
         step("give the clone its own MAC address")
-        tart("set", name, "--random-mac", timeout=30)
+        tart("set", name, "--random-mac", "--cpu", str(processors), "--display", f"{display.PIXELS[0]}x{display.PIXELS[1]}px", timeout=30)
         mac = clone_mac(name)
         step("start the VM's userspace network")
         network = usernet.UserNetwork(WORK, run / "gvproxy.log", mac)
@@ -2245,12 +2273,13 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         step("launch the clone")
         with log.open("w") as stream:
             boot_started = time.monotonic()
-            process = subprocess.Popen([TART, "run", name, "--no-graphics", "--vnc-experimental",
+            boot, extra = display.runner(TART, WORK)
+            process = subprocess.Popen([boot, "run", name, "--no-graphics", "--vnc-experimental",
                                         "--no-audio", "--no-clipboard", "--no-usb-accessories",
                                         *network.tart_arguments(),
                                         f"--dir=input:{WORK / 'input'}:ro", f"--dir=output:{output}"],
                                        stdout=stream, stderr=subprocess.STDOUT, pass_fds=(network.fd,),
-                                       env=os.environ | {"TART_HOME": str(WORK / "store")})
+                                       env=os.environ | extra | {"TART_HOME": str(WORK / "store")})
         if record_boot is not None:
             record_boot(name, None)
         guest = Guest(name, log, network.ssh_port)
@@ -2275,6 +2304,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
             image_checks = (checks.submit(candidate_pool.verify_prepared_image, guest, prepared)
                             if install_app and prepared is not None else None)
             guest.login()
+            info["display"] = guest.display
             step("signed app and background service")
             try:
                 if not install_app:
@@ -2305,16 +2335,17 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
                 info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
                                           capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
-        if phase == "guest SSH and identity":
+        info["display"] = getattr(guest, "display", None)
+        if phase in ("guest SSH and identity", "guest graphical login"):
             # Save only the disposable guest console. This is read-only and
             # does not relax the authenticated SSH identity checks.
             with suppress(OSError, ValueError, RuntimeError):
                 connection, secret = guest.console()
                 with connection:
                     connection.settimeout(4)
-                    (output / "ssh-readiness.png").write_bytes(Console(connection, secret).screenshot())
+                    (output / ("ssh-readiness.png" if phase == "guest SSH and identity" else "graphical-login.png")).write_bytes(Console(connection, secret).screenshot())
         detail = str(error) if isinstance(error, GuestNetworkUnavailable) else type(error).__name__
-        if phase == "guest SSH and identity" and getattr(error, "__notes__", None):
+        if phase in ("guest SSH and identity", "guest graphical login") and getattr(error, "__notes__", None):
             detail = error.__notes__[-1]
         if isinstance(error, subprocess.CalledProcessError):
             detail = f"{detail} (exit {error.returncode})"
