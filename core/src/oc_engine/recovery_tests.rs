@@ -458,8 +458,8 @@ fn cancelled_child_cannot_rearm_bypasses_or_ack_current_epoch_dns() {
             shared.guard.held().unwrap().1.block_direct,
         )
     };
-    let (reply, answer) = mpsc::channel();
-    shared.send(Event::DnsAnswer(
+    f.barrier();
+    let acknowledged = shared.gate.commit(
         dns_forwarder::Observation {
             epoch,
             name: "direct.example".into(),
@@ -467,11 +467,11 @@ fn cancelled_child_cannot_rearm_bypasses_or_ack_current_epoch_dns() {
             addresses: vec![Ipv4Addr::new(203, 0, 113, 9)],
             direct: vec![Ipv4Addr::new(203, 0, 113, 9)],
         },
-        reply,
-    ));
-    let acknowledged = answer.recv_timeout(Duration::from_secs(5)).unwrap();
+        &|| true,
+        || shared.send(Event::Converge),
+    );
     f.barrier();
-    let claimed = shared.core.lock().unwrap().split_policy.direct();
+    let claimed = shared.gate.ledger().policy.direct();
     {
         let mut c = shared.core.lock().unwrap();
         c.finished = true;
@@ -527,12 +527,12 @@ fn suspended_rule_events_retire_routes_without_adding_optional_bypasses() {
             },
             None,
         ));
-        c.split_policy.observe(
+        shared.gate.ledger().policy.observe(
             "old.example".into(),
             &[old.parse().unwrap()],
             &[old.parse().unwrap()],
         );
-        c.split_policy.observe(
+        shared.gate.ledger().policy.observe(
             "new.example".into(),
             &[new.parse().unwrap()],
             &[new.parse().unwrap()],
@@ -576,6 +576,7 @@ fn new_attempt_reads_the_link_before_the_offline_deadline() {
         assert!(!f.engine.shared.core.lock().unwrap().network.paused);
         // A timer or an explicit retry can arrive during the debounce.
         if retry_now {
+            f.barrier();
             assert!(f.engine.retry_now());
         } else {
             f.engine.send(Event::Respawn(old_epoch));

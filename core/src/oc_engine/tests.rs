@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 fn split_engine(name: &str) -> (Engine, PathBuf) {
     split_engine_with_hooks(name, Hooks {
@@ -247,14 +248,25 @@ fn successful_split_recovery_replaces_a_stale_warning_without_repeated_pushes() 
     assert!(quiet,"healthy synchronizations must not add state pushes or wakeups");
     assert!(preserved,"successful host-route recovery cannot hide another pending network error");
 }
+/// Everything sent so far has been handled and published.
+fn barrier(engine: &Engine) {
+    let (done, rx) = mpsc::channel();
+    engine.send(Event::Barrier(done));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+/// A DNS worker with an answer of its own.
+fn commit(engine: &Engine, answer: dns_forwarder::Observation) -> bool {
+    barrier(engine);
+    let source = engine.info().dns_source.upgrade();
+    let epoch = answer.epoch;
+    engine.shared.gate.commit(answer, &|| source.as_ref().is_some_and(|inner| inner.current(epoch, None)), || engine.send(Event::Converge))
+}
 fn dns_event(engine: &Engine, epoch: u64, name: &str, direct: bool) -> bool {
-    let (tx, rx) = mpsc::channel();
     let ip = Ipv4Addr::new(203, 0, 113, 9);
-    engine.send(Event::DnsAnswer(dns_forwarder::Observation {
+    commit(engine, dns_forwarder::Observation {
         epoch, name: name.into(), entry: direct.then(|| name.into()),
         addresses: vec![ip], direct: if direct { vec![ip] } else { vec![] },
-    }, tx));
-    rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
 }
 #[test]
 fn queued_rule_removal_revokes_route_pf_and_rejects_late_reply() {
@@ -661,9 +673,9 @@ fn sinkhole_and_local_dns_answers_cannot_install_routes_or_poison_other_names() 
     engine.shared.routes.test_commands(Box::new(|_|panic!("special answer must not mutate routes")),crate::network_check::Output::default());
     let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
     for ip in ["0.0.0.0","127.0.0.1","127.0.0.2","169.254.1.2","224.0.0.1","255.255.255.255"] {
-        let (tx,rx)=mpsc::channel();let ip=ip.parse().unwrap();
-        engine.send(Event::DnsAnswer(dns_forwarder::Observation { epoch,name:"direct.example".into(),entry:Some("direct.example".into()),addresses:vec![ip],direct:vec![ip] },tx));
-        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        let ip=ip.parse().unwrap();
+        let answered=commit(&engine,dns_forwarder::Observation { epoch,name:"direct.example".into(),entry:Some("direct.example".into()),addresses:vec![ip],direct:vec![ip] });
+        assert!(answered);
         assert!(engine.shared.routes.addresses().is_empty()); assert!(engine.shared.guard.direct_addresses().is_empty());
         assert!(dns_event(&engine,epoch,"vpn.example",false));
     }
@@ -698,34 +710,53 @@ fn static_network_add_and_delete_failures_are_retried_without_changing_intent() 
     engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
 }
 
-#[test]
-fn gateway_repoint_failure_remains_pending_until_the_same_network_refresh_retries() {
-    let (engine,support)=split_engine("repoint-retry");
-    let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
-    assert!(dns_event(&engine,epoch,"direct.example",true));
-    let fail=Arc::new(AtomicBool::new(true));let failure=fail.clone();
-    let changed = Arc::new(AtomicBool::new(false));
-    let written = changed.clone();
-    let visible = changed.clone();
+/// Two cards behind one router (2026-12-29): a route's card is the kernel's
+/// choice. Rows are destination → (router, card).
+type Rows = Arc<Mutex<std::collections::BTreeMap<String, (String, String)>>>;
+fn two_card_kernel(engine: &Engine, lands_on: Arc<Mutex<&'static str>>, refuse: Arc<Mutex<&'static str>>) -> (Rows, Arc<AtomicUsize>) {
+    let rows: Rows = Arc::default();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (run, read, count) = (rows.clone(), rows.clone(), writes.clone());
+    let unreadable = refuse.clone();
     engine.shared.routes.test_route_table(Box::new(move |args| {
-        if args.contains(&"change") {
-            if failure.load(Ordering::SeqCst) { return 1; }
-            written.store(true, Ordering::SeqCst);
+        count.fetch_add(1, Ordering::SeqCst);
+        if args.contains(&*refuse.lock().unwrap()) { return 1; }
+        let mut rows = run.lock().unwrap();
+        match args {
+            ["-n", "add", _, dst, gw] if !rows.contains_key(*dst) => { rows.insert(dst.to_string(), (gw.to_string(), lands_on.lock().unwrap().to_string())); 0 }
+            ["-n", "change", _, dst, gw] if rows.contains_key(*dst) => { rows.insert(dst.to_string(), (gw.to_string(), lands_on.lock().unwrap().to_string())); 0 }
+            ["-n", "delete", _, dst] if rows.remove(*dst).is_some() => 0,
+            _ => 1,
         }
-        0
     }), Box::new(move || {
-        let gateway = if visible.load(Ordering::SeqCst) { "192.168.2.1" } else { "192.168.1.1" };
-        crate::network_check::Output { ok: true, text: format!("Destination Gateway Flags Netif Expire\n203.0.113.9 {gateway} UGHS en0\n") }
+        if *unreadable.lock().unwrap() == "table" { return crate::network_check::Output::default(); }
+        let mut text = "Destination Gateway Flags Netif Expire\n".to_string();
+        for (dst, (gw, card)) in read.lock().unwrap().iter() { text += &format!("{dst} {gw} UGHS {card}\n"); }
+        crate::network_check::Output { ok: true, text }
     }));
-    {
-        let mut c=engine.shared.core.lock().unwrap();c.config.physical_if="en0".into();c.physical_gateway=Some("192.168.2.1".into());c.routes_need_repoint=true;
-        assert!(!engine.shared.sync_split_routes(&mut c));assert!(c.routes_need_repoint);assert!(c.network_routes_error.is_some());
-        fail.store(false,Ordering::SeqCst);
-        assert!(engine.shared.sync_split_routes(&mut c));assert!(!c.routes_need_repoint);
-        engine.shared.route_networks_direct(&mut c);assert!(c.network_routes_error.is_none());
-        assert!(std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9 192.168.2.1"));
-    }
-    engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
+    (rows, writes)
+}
+
+#[test]
+fn a_route_that_will_not_move_is_replaced_and_only_an_unreadable_table_waits() {
+    let (engine,support)=split_engine("repoint-retry");
+    let refuse=Arc::new(Mutex::new("none"));
+    let (rows,_)=two_card_kernel(&engine,Arc::new(Mutex::new("en0")),refuse.clone());
+    let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+    engine.shared.core.lock().unwrap().config.physical_if="en0".into();
+    assert!(dns_event(&engine,epoch,"direct.example",true));
+    let mut c=engine.shared.core.lock().unwrap();
+    c.physical_gateway=Some("192.168.2.1".into());c.routes_need_repoint=true;
+    *refuse.lock().unwrap()="table";
+    assert!(!engine.shared.sync_split_routes(&mut c));assert!(c.routes_need_repoint&&c.network_routes_error.is_some(),"nothing is known without the table");
+    // The move itself is refused: that route goes and comes back on the new
+    // router, nothing else has to wait for it.
+    *refuse.lock().unwrap()="change";
+    assert!(engine.shared.sync_split_routes(&mut c));assert!(!c.routes_need_repoint);
+    engine.shared.route_networks_direct(&mut c);assert!(c.network_routes_error.is_none());
+    assert_eq!(rows.lock().unwrap()["203.0.113.9"].0,"192.168.2.1");
+    assert!(std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9 192.168.2.1"));
+    drop(c);engine.stop(false,false);barrier(&engine);drop(engine);std::fs::remove_dir_all(support).unwrap();
 }
 
 #[test]
@@ -763,7 +794,7 @@ fn watcher_withdraws_drifted_host_permission_and_reinstalls_only_after_conflict_
         assert!(!engine.shared.guard.direct_contains(ip));
         assert!(c.split_needs_sync);
     }
-    assert!(engine.check_expected().0.routes.contains(&ip.to_string()), "pending conflict stays visible in diagnostics");
+    assert!(engine.check_expected().unwrap().0.routes.contains(&ip.to_string()), "pending conflict stays visible in diagnostics");
     {
         *observed.lock().unwrap() = None;
         let mut c = engine.shared.core.lock().unwrap();
@@ -831,7 +862,7 @@ fn optional_route_failure_keeps_initial_and_reenabled_base_protection() {
         assert!(c.pf_error.is_none(),"a route failure is not a firewall failure (§80)");
         engine.shared.update_drop_protection(&mut c,false);assert!(!engine.shared.guard.is_holding());
         engine.shared.update_drop_protection(&mut c,true);assert!(engine.shared.guard.is_holding());
-        c.split_policy=crate::split_policy::SplitPolicy::default();
+        engine.shared.gate.forget();
         engine.shared.load_pf(&mut c,Some("lo0".into()),vec!["198.51.100.1".into()],false);
         assert!(engine.shared.guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
         assert!(engine.shared.guard.add_direct(&["203.0.113.9".into()]));

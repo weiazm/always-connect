@@ -9,7 +9,7 @@
 //! Runs only while the page is open (it asks every 5 s); nothing here
 //! stays in memory between calls.
 
-use crate::dns_forwarder::{cidr_range, Forwarder};
+use crate::dns_forwarder::cidr_range;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
@@ -17,7 +17,7 @@ pub struct Context<'a> {
     pub gateway_ips: Vec<String>,
     pub direct_addresses: Vec<String>,
     pub direct_networks: Vec<String>,
-    pub names: Option<&'a Forwarder>,
+    pub names: Option<&'a crate::dns_forwarder::Inner>,
     /// The split's proxies (§69.12): their sites, and their servers.
     pub proxy: Option<&'a crate::split_proxy::Routing>,
 }

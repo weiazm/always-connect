@@ -79,7 +79,8 @@ pub(crate) fn converge_direct(
     let gone: Vec<_> = current.difference(wanted).cloned().collect();
     let removed = routes.remove(&gone);
     let mut attempted = HashSet::new();
-    if let Some((gateway, interface)) = install.filter(|_| removed) {
+    // One route that will not go does not keep the others out (§134.2).
+    if let Some((gateway, interface)) = install {
         let new: Vec<_> = wanted
             .difference(current)
             .filter(|target| ready(target))

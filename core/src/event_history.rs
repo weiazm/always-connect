@@ -60,6 +60,8 @@ pub(crate) enum Code {
     RestoreStarted,
     LoginPreparationFailed,
     LoginTransportFailed,
+    /// The engine thread fell behind its events (§134.5).
+    EngineBehind,
 }
 
 const APP_CODES: &[(u32, Code)] = &[

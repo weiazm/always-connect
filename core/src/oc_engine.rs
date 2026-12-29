@@ -44,13 +44,15 @@ use std::collections::{HashMap,HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) mod challenge;
 mod check;
+mod direct_gate;
 mod hand_back;
+mod inbox;
 mod lifecycle;
 mod split;
 
@@ -252,23 +254,30 @@ enum Event {
     DirectDomains(Vec<String>),
     DropProtection(bool),
     AllowNetworks(Vec<String>),
-    DnsAnswer(dns_forwarder::Observation, Sender<bool>),
+    /// DNS answers changed what should be routed directly (direct_gate).
+    Converge,
+    /// Work for this thread on behalf of another one (Engine::ask).
+    Ask(Box<Errand>),
     /// A scheduled retry: spawn again unless a manual stop landed first
     /// or the user already asked for it (the epoch moved on).
     Respawn(u64),
     /// The user asked for the next attempt now (§30.9, 2026-11-24).
     RetryNow,
     #[cfg(test)]
-    Barrier(Sender<()>),
+    Barrier(mpsc::Sender<()>),
     Availability(bool),
     OfflineDeadline(u64),
     Release,
     Egress(crate::egress_control::EgressConfig),
+    /// The same, already in force in the controller (a country the user allowed).
+    EgressAllowed(crate::egress_control::EgressConfig),
     EgressGateLost(u64),
     /// The gateway probe over the physical interface (§81). `reachable` is
     /// None when no gateway address was known and only the router was asked.
     PathProbe { token: u64, reachable: Option<bool>, router_lost: bool },
 }
+
+type Errand = dyn FnOnce(&Arc<Shared>, &mut Core) + Send;
 
 // MARK: - Helpers (pure)
 
@@ -440,6 +449,18 @@ pub struct Info {
     dns_source: std::sync::Weak<dns_forwarder::Inner>,
     #[serde(skip)]
     proxy_source: std::sync::Weak<crate::split_proxy::Routing>,
+    #[serde(skip)]
+    proxy_tun: crate::split_proxy::tunnel::StatusChecker,
+    /// A tunnel that carries traffic now, and with it the openconnect process.
+    #[serde(skip)]
+    tunnel_ready: bool,
+    #[serde(skip)]
+    child_alive: bool,
+    /// The certificate incident this verified tunnel came up after.
+    #[serde(skip)]
+    verified_incident: Option<u64>,
+    #[serde(skip)]
+    retry_allowed: bool,
     pub direct_networks: Vec<String>,
     pub tail: Vec<String>,
     /// The gateway's extra question waiting for the user (§126).
@@ -464,6 +485,23 @@ const TUNNEL_RECONFIRM_ERROR: &str = "VPN 接口已变化，请重新连接；�
 const SPLIT_CAPACITY_ERROR: &str = "近一小时访问的网站过多，分流暂时停用，全部走 VPN；约一小时内自动恢复，无需重新连接";
 enum SplitSync { Complete, PendingAdditions, Blocked }
 struct DirectRetry { until:Instant, delay:Duration }
+
+/// What the network watcher looks at. Only a change of these, or a repair
+/// that has come due, makes the engine touch routes or the firewall: our own
+/// changes come back as events, and answering those with another try is how
+/// a route that would not settle was written four times a second (§134.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetworkFacts { path: Option<(String, String)>, dns: Vec<String>, tunnel_present: bool }
+
+/// The one place that says when unfinished work is tried again.
+#[derive(Default)]
+struct Repair { failures: u32, next: Option<Instant> }
+impl Repair {
+    /// 1, 2, 4 … 60 s after the n-th try in a row that left something open.
+    fn pause(failures: u32) -> Duration {
+        Duration::from_secs(1u64.checked_shl(failures.saturating_sub(1)).unwrap_or(60).clamp(1, 60))
+    }
+}
 
 /// The one backoff for direct routes, host addresses and networks alike
 /// (§80): a target that could not be installed waits 1 s, doubling to 30 s
@@ -567,8 +605,11 @@ struct Core {
     routes_need_repoint: bool,
     last_route_audit: Instant,
     route_audit_pending: bool,
-    split_hits: Vec<String>,
     split_addresses: HashSet<String>,
+    /// The gate's revision the last sync worked from.
+    split_revision: u64,
+    network_facts: Option<NetworkFacts>,
+    repair: Repair,
     last_pf: Option<(String, Vec<String>)>,
     last_allow_direct_egress: bool,
     tunnel_dns: Vec<String>,
@@ -578,7 +619,6 @@ struct Core {
     datagram_started: bool,
     tunnel_if: Option<String>,
     tunnel_lease: Option<TunnelLease>,
-    split_policy: crate::split_policy::SplitPolicy,
     split_needs_sync: bool,
     proxy_routes_ready: bool,
     direct_retries: RetryBook<Ipv4Addr>,
@@ -617,7 +657,9 @@ pub struct Shared {
     /// repointed with the physical network or reconciled with the list.
     proxy_routes: DirectRoutes,
     holder: String,
-    tx: Mutex<Sender<Event>>,
+    inbox: inbox::Inbox,
+    /// Where DNS answers meet the direct routes, without this thread.
+    gate: direct_gate::DirectGate,
     /// The running child, for kill_child from another thread.
     child_pid: Mutex<Option<(i32, Arc<AtomicBool>)>>,
     timer_seq: AtomicU64,
@@ -644,7 +686,6 @@ impl Engine {
         let proxy_routes = DirectRoutes::new(support.join(PROXY_ROUTES), config.boot_session.clone(), config.no_routes);
         let holder = guard.new_own_holder();
         guard.own_engine_started(&holder);
-        let (tx, rx) = mpsc::channel();
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
         let protected_sites = egress_active(&config)
             .then(|| Arc::new(config.egress.as_ref().expect("active").protected_sites()));
@@ -704,7 +745,9 @@ impl Engine {
                 routes_need_repoint: false,
                 last_route_audit: Instant::now(),
                 route_audit_pending: true,
-                split_hits: Vec::new(),
+                split_revision: 0,
+                network_facts: None,
+                repair: Repair::default(),
                 split_addresses: HashSet::new(),
                 last_pf: None,
                 last_allow_direct_egress: false,
@@ -715,7 +758,6 @@ impl Engine {
                 datagram_started: false,
                 tunnel_if: None,
                 tunnel_lease: None,
-                split_policy: crate::split_policy::SplitPolicy::default(),
                 split_needs_sync: false,
                 proxy_routes_ready: false,
                 direct_retries: RetryBook::default(),
@@ -742,7 +784,8 @@ impl Engine {
             routes,
             proxy_routes,
             holder,
-            tx: Mutex::new(tx),
+            inbox: inbox::Inbox::default(),
+            gate: direct_gate::DirectGate::default(),
             child_pid: Mutex::new(None),
             timer_seq: AtomicU64::new(0),
             last_report: Mutex::new(None),
@@ -754,7 +797,7 @@ impl Engine {
         std::thread::Builder::new()
             .name("ac-engine".into())
             .stack_size(512 * 1024)
-            .spawn(move || s.run(rx))
+            .spawn(move || s.run())
             .expect("engine thread");
         Engine { shared }
     }
@@ -772,7 +815,28 @@ impl Engine {
     /// `notify`: call the `stopped` hook once openconnect is gone and
     /// routes and pf are restored. `keep_session`: SIGHUP (no log-off).
     pub fn stop(&self, keep_session: bool, notify: bool) {
+        self.shared.gate.stop();
         self.send(Event::Stop { keep_session, notify });
+    }
+
+    /// Runs `work` on the engine thread, ahead of its own errands, and waits
+    /// for the result. None when the engine did not get to it in time; then
+    /// it never runs. Nothing else outside the engine thread sees its state:
+    /// reads are served from `info` (§134.3).
+    fn ask<T: Send + 'static>(&self, work: impl FnOnce(&Arc<Shared>, &mut Core) -> T + Send + 'static) -> Option<T> {
+        const PATIENCE: Duration = Duration::from_millis(2500);
+        let (reply, answer) = mpsc::channel();
+        let taken = Arc::new(AtomicBool::new(false));
+        let ours = taken.clone();
+        self.send(Event::Ask(Box::new(move |shared, core| {
+            if !ours.swap(true, Ordering::SeqCst) { let _ = reply.send(work(shared, core)); }
+        })));
+        match answer.recv_timeout(PATIENCE) {
+            Ok(result) => Some(result),
+            Err(_) if !taken.swap(true, Ordering::SeqCst) => None,
+            // It has begun: the caller hears what really came of it.
+            Err(_) => answer.recv().ok(),
+        }
     }
     pub fn network_changed(&self) { self.send(Event::NetworkChanged); }
 
@@ -788,7 +852,7 @@ impl Engine {
     /// e.g. after an expired phone approval. Only between attempts: never a
     /// second login next to a running one. True when it was taken.
     pub fn retry_now(&self) -> bool {
-        let allowed = self.shared.core.lock().expect("engine").retry_now_allowed();
+        let allowed = self.info().retry_allowed;
         if allowed {
             self.send(Event::RetryNow);
         }
@@ -796,12 +860,8 @@ impl Engine {
     }
 
     pub fn recheck_egress(&self, group: u32) -> bool {
-        {
-            let c = self.shared.core.lock().expect("engine");
-            if c.stop_requested || c.recovery_suspended() || c.tunnel_retrying || !c.child_alive() || c.tunnel_if.is_none() {
-                return false;
-            }
-        }
+        let info = self.info();
+        if !info.tunnel_ready || !info.child_alive { return false; }
         let job = self.shared.egress.lock().expect("egress").as_ref().and_then(|ctl| ctl.recheck_job(group));
         job.is_some_and(|run| run())
     }
@@ -810,16 +870,13 @@ impl Engine {
     /// rule's new countries.
     pub fn allow_egress_country(&self, expected: &crate::egress_control::EgressConfig, group: u32, started: f64,
                                 country: &str, evidence: &crate::egress_control::Observation) -> Option<Vec<String>> {
-        let mut c = self.shared.core.lock().ok()?;
-        if c.stop_requested || c.tunnel_retrying || !c.child_alive() || c.tunnel_if.is_none()
-            || c.recovery_suspended() || c.config.egress.as_ref() != Some(expected) { return None; }
-        let controller = self.shared.egress.lock().ok()?;
-        let cfg = controller.as_ref()?.allow_country(expected, group, started, country, evidence)?;
+        let info = self.info();
+        if !info.tunnel_ready || !info.child_alive { return None; }
+        // The controller checks `expected` against the rules in force; the
+        // engine follows with them like with any other change of rules.
+        let cfg = self.shared.egress.lock().ok()?.as_ref()?.allow_country(expected, group, started, country, evidence)?;
         let countries = cfg.group(group)?.expect.clone();
-        c.config.egress = Some(cfg);
-        drop(controller);
-        self.shared.sync_proxy_for_change(&mut c, Some(crate::reroute::PROTECTION));
-        c.request_reroute(crate::reroute::PROTECTION);
+        self.send(Event::EgressAllowed(cfg));
         Some(countries)
     }
 
@@ -864,17 +921,11 @@ impl Engine {
     }
 
     pub fn record_gateway_rejection(&self, incident: u64) -> bool {
-        let mut c = self.shared.core.lock().unwrap();
-        self.shared.reject_certificate(&mut c, incident, false)
+        self.ask(move |shared, c| shared.reject_certificate(c, incident, false)).unwrap_or(false)
     }
 
     pub fn verified_tunnel(&self, incident: u64) -> bool {
-        let c = self.shared.core.lock().unwrap();
-        c.certificate_incident == incident && c.direct_certificate_error.is_none() && c.driver.state == SessionStatus::Connected
-            && c.hook_fired && c.tunnel_if.is_some() && c.child_alive()
-            && !c.tunnel_retrying && !c.recovery_suspended() && !c.stop_requested && !c.finished
-            && !(c.config.drop_protection && c.pf_needs_load)
-            && !self.shared.guard.was_superseded(&self.shared.holder)
+        self.info().verified_incident == Some(incident) && !self.shared.guard.was_superseded(&self.shared.holder)
     }
 
     pub fn info(&self) -> Info {
@@ -884,10 +935,16 @@ impl Engine {
     /// The user's answer to the gateway's extra question (§126). True
     /// when it went to the waiting login.
     pub fn answer_challenge(&self, code: &str) -> bool {
-        let mut c = self.shared.core.lock().unwrap();
-        let sent = self.shared.answer_challenge(&mut c, code);
-        self.shared.publish(&c);
-        sent
+        let code = Secret(code.to_owned());
+        self.ask(move |shared, c| shared.answer_challenge(c, &code.0)).unwrap_or(false)
+    }
+}
+
+/// The user's answer on its way to the engine thread, wiped once used.
+struct Secret(String);
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for byte in unsafe { self.0.as_bytes_mut() } { unsafe { std::ptr::write_volatile(byte, 0) }; }
     }
 }
 
@@ -903,5 +960,7 @@ impl Drop for Engine {
 mod tests;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod storm_tests;
 #[cfg(test)]
 mod egress_tests;
