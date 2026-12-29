@@ -72,6 +72,8 @@ final class CLIOrchestrator {
     static var approvalExpiryMinimum: TimeInterval = TestKnobs.value("ALWAYSCONNECT_TEST_APPROVAL_MIN") ?? 20
     /// Real time (including sleep) before an unanswered password expires (DESIGN §136.1).
     static var approvalUnansweredSeconds: TimeInterval? = TestKnobs.value("ALWAYSCONNECT_TEST_APPROVAL_UNANSWERED")
+    /// Limit between CSTP tunnel negotiation and AC_HOOK connect (DESIGN §136.2).
+    static var connectHookTimeoutSeconds: TimeInterval? = TestKnobs.value("ALWAYSCONNECT_TEST_CONNECT_HOOK_TIMEOUT")
     static let pushBackoff: [TimeInterval] = TestKnobs.value("ALWAYSCONNECT_TEST_PUSH_BACKOFF").map { [$0] }
         ?? [30, 60, 120, 300]
 
@@ -111,6 +113,7 @@ final class CLIOrchestrator {
             "approvalExpiryMinimum": Self.approvalExpiryMinimum, "pushBackoff": Self.pushBackoff,
         ]
         if let unanswered = Self.approvalUnansweredSeconds { json["approvalUnansweredSecs"] = unanswered }
+        if let connectHook = Self.connectHookTimeoutSeconds { json["connectHookTimeoutSecs"] = connectHook }
         if let path = config.openconnectPath { json["openconnectPath"] = path }
         if let cafile = config.cafile { json["cafile"] = cafile }
         if let max = config.maxAttempts { json["maxAttempts"] = max }

@@ -115,6 +115,9 @@ pub struct Config {
     /// Real time (including sleep) before an unanswered password expires
     /// and re-initiates phone approval (DESIGN §136.1). Default 180 s.
     pub approval_unanswered_secs: Option<f64>,
+    /// One-shot limit between CSTP tunnel negotiation and AC_HOOK connect
+    /// before retrying on the saved session (DESIGN §136.2). Default 30 s.
+    pub connect_hook_timeout_secs: Option<f64>,
     pub push_backoff: Vec<f64>,
     /// Egress protection (DESIGN §66): when on (and drop protection is on),
     /// openconnect runs in --script-tun mode through the gate program.
@@ -130,6 +133,10 @@ pub const QUIET_INTERVAL: f64 = 900.0;
 /// Password sent, gateway silent for this much real time (including sleep):
 /// treat as an expired phone approval and re-initiate (DESIGN §136.1).
 pub const APPROVAL_UNANSWERED_SECS: f64 = 180.0;
+/// Limit between CSTP tunnel negotiation and the connect script reporting
+/// back (`AC_HOOK connect`), after which the attempt retries on the saved
+/// session via SIGHUP (DESIGN §136.2).
+pub const CONNECT_HOOK_TIMEOUT_SECS: f64 = 30.0;
 /// After a quick failed phone confirmation, ask once more after this
 /// (±20%; the first push backoff when configured) before giving up (§43).
 pub const DECLINED_RETRY: f64 = 30.0;
@@ -210,6 +217,8 @@ const LOGIN_CHALLENGE_REJECTED: &str = "二次验证没有通过，已停止登�
 /// which of the two it refused.
 const LOGIN_PASSWORD_OR_CODE_REJECTED: &str = "密码或验证码没有通过，已停止登录。请核对密码后重新连接";
 const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止登录。请重新连接";
+const LOGIN_CONFIG_TIMEOUT: &str = "登录已通过，但配置 Cisco 网络超时，正在保留会话重试";
+const LOGIN_CONFIG_REPEATED: &str = "登录已通过，但连续配置 Cisco 网络失败（可能有其他 VPN 占用路由或网络不稳定），正在重试";
 
 /// Whom to connect to after an attempt that never reached the tunnel, and
 /// whether that is the gateway. With no gateway address known, connecting to
@@ -244,6 +253,8 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_CHALLENGE_REJECTED,
         LOGIN_PASSWORD_OR_CODE_REJECTED,
         LOGIN_CHALLENGE_TIMEOUT,
+        LOGIN_CONFIG_TIMEOUT,
+        LOGIN_CONFIG_REPEATED,
     ]
         .into_iter().find(|label| *label == detail)
 }
@@ -255,13 +266,15 @@ enum Timer {
     ApprovalTimeout,
     /// Real-time limit for an unanswered password (§136.1).
     ApprovalUnanswered,
+    /// One-shot limit between CSTP negotiation and AC_HOOK connect (§136.2).
+    ConnectHook,
     HandBack,
     /// Bounds a password attempt's open stdin and a pending question (§126).
     Challenge,
 }
 
 impl Timer {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 }
 
 enum Event {
@@ -611,6 +624,9 @@ struct Core {
     approval_probe_deadline_ms: Option<u64>,
     approval_deadline_ms: Option<u64>,
     approval_unanswered_expired: bool,
+    connect_hook_deadline_ms: Option<u64>,
+    connect_hook_timed_out: bool,
+    connect_hook_timeouts: u32,
     last_credential_wait: f64,
     unanswered_since_ms: Option<u64>,
     expired_approvals: usize,
@@ -764,6 +780,9 @@ impl Engine {
                 approval_probe_deadline_ms: None,
                 approval_deadline_ms: None,
                 approval_unanswered_expired: false,
+                connect_hook_deadline_ms: None,
+                connect_hook_timed_out: false,
+                connect_hook_timeouts: 0,
                 last_credential_wait: 0.0,
                 unanswered_since_ms: None,
                 expired_approvals: 0,

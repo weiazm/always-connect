@@ -31,6 +31,10 @@ impl Core {
     pub(super) fn approval_unanswered_secs(&self) -> f64 {
         self.config.approval_unanswered_secs.filter(|v| *v > 0.0).unwrap_or(APPROVAL_UNANSWERED_SECS)
     }
+
+    pub(super) fn connect_hook_timeout_secs(&self) -> f64 {
+        self.config.connect_hook_timeout_secs.filter(|v| *v > 0.0).unwrap_or(CONNECT_HOOK_TIMEOUT_SECS)
+    }
 }
 
 impl Shared {
@@ -353,8 +357,10 @@ impl Shared {
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ApprovalProbe);
         Self::cancel(c, Timer::ApprovalUnanswered);
+        Self::cancel(c, Timer::ConnectHook);
         c.approval_probe_deadline_ms = None;
         c.approval_deadline_ms = None;
+        c.connect_hook_deadline_ms = None;
         // The login being cancelled can take no answer any more (§126).
         self.close_login_input(c);
         if let Some(child) = c.child.as_ref().filter(|_| c.child_alive()) {
@@ -510,9 +516,11 @@ impl Shared {
         c.respawn_deadline_ms = None;
         c.approval_probe_deadline_ms = None;
         c.approval_deadline_ms = None;
+        c.connect_hook_deadline_ms = None;
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ApprovalProbe);
         Self::cancel(c, Timer::ApprovalUnanswered);
+        Self::cancel(c, Timer::ConnectHook);
         Self::cancel(c, Timer::ForceKill);
         self.close_login_input(c);
         c.driver.on_manual_disconnect();
@@ -567,6 +575,7 @@ impl Shared {
                 }
             }
             Timer::ApprovalUnanswered => self.expire_unanswered_approval(c),
+            Timer::ConnectHook => self.connect_hook_timed_out(c),
             Timer::HandBack => self.hand_back(c),
             Timer::Challenge => {
                 c.challenge.deadline_ms = None;
@@ -607,6 +616,38 @@ impl Shared {
         }
     }
 
+    pub(super) fn arm_connect_hook_timer(self: &Arc<Self>, c: &mut Core) {
+        if c.connect_hook_deadline_ms.is_some() {
+            return;
+        }
+        let limit = c.connect_hook_timeout_secs();
+        c.connect_hook_deadline_ms = Some(self.now_ms().saturating_add(secs_to_ms(limit)));
+        self.timer(c, Timer::ConnectHook, limit);
+    }
+
+    fn connect_hook_timed_out(self: &Arc<Self>, c: &mut Core) {
+        if c.hook_fired || c.stop_requested || c.recovery_suspended() || !c.child_alive() || c.connect_hook_timed_out {
+            return;
+        }
+        c.connect_hook_timed_out = true;
+        c.connect_hook_deadline_ms = None;
+        Self::cancel(c, Timer::ConnectHook);
+        c.connect_hook_timeouts = c.connect_hook_timeouts.saturating_add(1);
+        let detail = if c.connect_hook_timeouts >= 2 { LOGIN_CONFIG_REPEATED } else { LOGIN_CONFIG_TIMEOUT };
+        c.last_error = Some(detail.to_owned());
+        network_guard::log(&format!(
+            "[engine] connect script did not report within {:.0} s (consecutive={}); retrying on saved session",
+            c.connect_hook_timeout_secs(), c.connect_hook_timeouts
+        ));
+        self.report(c, detail);
+        if let Some(child) = c.child.as_ref().filter(|_| c.child_alive()) {
+            let (pid, generation) = (child.pid, child.generation);
+            // SIGHUP preserves the gateway session so the saved cookie retries without phone approval (§136.2).
+            unsafe { libc::kill(pid, libc::SIGHUP) };
+            self.after(2.0, Event::StopKill { pid, generation });
+        }
+    }
+
     /// Re-check sleep-inclusive deadlines after wake (or network change):
     /// expired ones fire at once instead of waiting out paused sleep threads;
     /// remaining ones are re-armed for the time actually left (§136.1).
@@ -633,6 +674,14 @@ impl Shared {
             } else if woke {
                 let left = deadline.saturating_sub(now) as f64 / 1000.0;
                 self.timer(c, Timer::ApprovalProbe, left);
+            }
+        }
+        if let Some(deadline) = c.connect_hook_deadline_ms {
+            if now >= deadline {
+                self.connect_hook_timed_out(c);
+            } else if woke {
+                let left = deadline.saturating_sub(now) as f64 / 1000.0;
+                self.timer(c, Timer::ConnectHook, left);
             }
         }
         if let Some(deadline) = c.challenge.deadline_ms {
@@ -762,8 +811,11 @@ impl Shared {
         Self::cancel(c, Timer::ForceKill);
         Self::cancel(c, Timer::ApprovalProbe);
         Self::cancel(c, Timer::ApprovalUnanswered);
+        Self::cancel(c, Timer::ConnectHook);
         c.approval_probe_deadline_ms = None;
         c.approval_deadline_ms = None;
+        c.connect_hook_deadline_ms = None;
+        let connect_hook_timed_out = std::mem::take(&mut c.connect_hook_timed_out);
         let challenge_end = self.challenge_exit(c);
         if let Some(sent) = c.credential_sent_at_ms.take() {
             c.last_credential_wait = self.now_ms().saturating_sub(sent) as f64 / 1000.0;
@@ -867,7 +919,7 @@ impl Shared {
                 return;
             }
         }
-        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !c.session_may_live() {
+        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !connect_hook_timed_out && !c.session_may_live() {
             // Cookie refused before any tunnel: drop it, password once.
             let _ = std::fs::remove_file(&c.config.cookie_store_path);
             if !c.cookie_fallback_used {
@@ -895,7 +947,10 @@ impl Shared {
         }
         c.unhooked_attempts = c.unhooked_attempts.saturating_add(1);
         let mut detail = "child exited without connect hook";
-        if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
+        if connect_hook_timed_out {
+            detail = if c.connect_hook_timeouts >= 2 { LOGIN_CONFIG_REPEATED } else { LOGIN_CONFIG_TIMEOUT };
+            c.last_error = Some(detail.to_owned());
+        } else if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
             detail = login_exit_detail(c.router_lost, c.transport_error);
             c.last_error = Some(detail.to_owned());
             crate::event_history::record(crate::event_history::Code::LoginTransportFailed,

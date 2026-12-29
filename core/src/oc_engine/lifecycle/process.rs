@@ -168,6 +168,9 @@ impl Shared {
         c.approval_probe_deadline_ms = None;
         c.approval_deadline_ms = None;
         c.approval_unanswered_expired = false;
+        c.connect_hook_deadline_ms = None;
+        c.connect_hook_timed_out = false;
+        Self::cancel(c, Timer::ConnectHook);
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;
@@ -472,6 +475,7 @@ impl Shared {
         if negotiated && !c.hook_fired && !c.stop_requested && !c.recovery_suspended()
             && matches!(c.driver.state, SessionStatus::Authenticating | SessionStatus::AwaitingApproval) {
             self.report(c, TUNNEL_NEGOTIATED);
+            self.arm_connect_hook_timer(c);
         }
         if negotiated && c.hook_fired {
             // A script-tun gate survives an internal transport reconnect.

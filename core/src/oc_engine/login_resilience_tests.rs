@@ -249,3 +249,80 @@ sleep 30
     assert!(wait_for(Duration::from_secs(3), || h.dir.join("attempt2").exists()),
         "wake past backoff deadline must spawn attempt 2 immediately");
 }
+
+/// F-10: After CSTP negotiation completes, if the connect script fails and
+/// openconnect keeps running without emitting AC_HOOK connect, the engine
+/// sends SIGHUP after the one-shot limit and retries on the saved cookie
+/// without falling back to password/phone approval.
+#[test]
+fn missing_connect_hook_retries_with_saved_cookie_without_password() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r cred
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
+printf '%s %s\n' "$count" "$*" >> "$root/args"
+printf '%s %s\n' "$count" "$cred" >> "$root/creds"
+trap 'echo HUP > "$root/sig-$count"; exit 0' HUP
+trap 'echo TERM > "$root/sig-$count"; exit 0' TERM
+printf '> CONNECT /CSCOSSLC/tunnel HTTP/1.1\n'
+printf '> Cookie: webvpn=savedcookie99\n'
+printf 'Got CONNECT response: HTTP/1.1 200 OK\n'
+printf 'CSTP connected. DPD 30, Keepalive 20\n'
+if [ "$count" -eq 1 ]; then
+    # Simulate vpnc-script exiting 1 while openconnect keeps running.
+    sleep 30 &
+    wait $!
+    exit 0
+fi
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+while [ ! -f "$root/done" ]; do sleep 0.01; done
+"#;
+    let h = Harness::new("f10-connect-hook", script, |c| {
+        c.connect_hook_timeout_secs = Some(0.25);
+    });
+    h.engine.start();
+    assert!(wait_for(Duration::from_secs(5), || h.saw_state(4)),
+        "attempt 2 must recover and connect after attempt 1's missing connect hook");
+    assert_eq!(std::fs::read_to_string(h.dir.join("sig-1")).unwrap().trim(), "HUP",
+        "must send SIGHUP to preserve the gateway session");
+    let args = std::fs::read_to_string(h.dir.join("args")).unwrap();
+    assert!(args.lines().any(|l| l.starts_with("2 ") && l.contains("--cookie-on-stdin")),
+        "attempt 2 must reuse the saved cookie without phone approval: {args}");
+    let creds = std::fs::read_to_string(h.dir.join("creds")).unwrap();
+    assert!(creds.lines().any(|l| l == "2 savedcookie99"),
+        "attempt 2 must receive the saved cookie: {creds}");
+    std::fs::write(h.dir.join("done"), "1").unwrap();
+}
+
+/// F-10: Repeated missing connect hooks preserve the cookie and surface a clear
+/// reason naming repeated configuration failure.
+#[test]
+fn repeated_missing_connect_hook_reports_configuration_failure() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r cred
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
+trap 'exit 0' HUP TERM
+printf '> CONNECT /CSCOSSLC/tunnel HTTP/1.1\n'
+printf '> Cookie: webvpn=savedcookie99\n'
+printf 'Got CONNECT response: HTTP/1.1 200 OK\n'
+printf 'CSTP connected. DPD 30, Keepalive 20\n'
+sleep 30 &
+wait $!
+"#;
+    let h = Harness::new("f10-repeated", script, |c| {
+        c.connect_hook_timeout_secs = Some(0.2);
+    });
+    h.engine.start();
+    assert!(wait_for(Duration::from_secs(6), || h.saw_detail(LOGIN_CONFIG_REPEATED)),
+        "consecutive connect-hook timeouts must report the repeated failure reason");
+    assert!(login_failure_detail(LOGIN_CONFIG_REPEATED).is_some(),
+        "repeated config failure must pass through own_login_failure allowlist");
+    assert!(h.dir.join("cookie.json").exists(),
+        "saved cookie must not be deleted on connect-hook timeout");
+}
+

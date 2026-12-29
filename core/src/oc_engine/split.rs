@@ -751,6 +751,8 @@ impl Shared {
         let pairs: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
         match event {
             "connect" => {
+                Self::cancel(c, Timer::ConnectHook);
+                c.connect_hook_deadline_ms = None;
                 if self.lost_routes_in_login(c) { return; }
                 let hook_start = Instant::now();
                 c.unhooked_attempts = 0;
@@ -807,6 +809,7 @@ impl Shared {
                 }
                 self.log_path(c, "tunnel", tun.as_deref());
                 c.hook_fired = true;
+                c.connect_hook_timeouts = 0;
                 c.router_lost = false;
                 if c.last_error.as_deref().and_then(login_failure_detail).is_some() {
                     c.last_error = None;
