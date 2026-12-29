@@ -122,8 +122,10 @@ struct RelayHarness {
         guard let der, let first = identity(p12) else { fputs("identity import failed\n", stderr); exit(2) }
         var renewal: (() -> CertificateRelay.ClientIdentity?)?
         let removedMode = a.count >= 8 && a[7] == "removed"
-        let keyPromptMode = a.count >= 8 && a[7] == "key-prompt"
-        if a.count >= 7 && !keyPromptMode {
+        let mode = a.count >= 8 ? a[7] : ""
+        let keyModes = ["key-prompt", "slow-no-prompt", "dead-after-cert", "prompt-dismissed-dead"]
+        let isKeyMode = keyModes.contains(mode)
+        if a.count >= 7 && !isKeyMode {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
             else { fputs("renewal import failed\n", stderr); exit(2) }
             renewal = {
@@ -138,12 +140,49 @@ struct RelayHarness {
                                      renewal: renewal,
                                      isPresent: removedMode ? { $0 != "initial-digest" } : { _ in true },
                                      upstreamPort: upstream, anchor: ca)
-        if keyPromptMode {
+        switch mode {
+        case "key-prompt":
+            // Positive evidence: SecurityAgent dialog is visible on screen.
             relay.gatewaySilentTimeout = 0.8
             relay.handshakeMaxTimeout = 1.2
             relay.keyPermissionTimeout = 6
             relay.keyPromptRevealDelay = 0.2
+            relay.keyPromptWatchInterval = 0.2
             relay.challengeDelay = 1.6
+            relay.isKeyPromptVisible = { true }
+        case "slow-no-prompt":
+            // Slow gateway (0.6 s after CertificateRequest), no SecurityAgent dialog:
+            // must complete without showing the key-permission notice.
+            relay.gatewaySilentTimeout = 2.0
+            relay.handshakeMaxTimeout = 4.0
+            relay.keyPromptRevealDelay = 0.15
+            relay.challengeDelay = 0.6
+            relay.isKeyPromptVisible = { false }
+        case "dead-after-cert":
+            // Line stalls after CertificateRequest with no SecurityAgent dialog:
+            // must time out within the normal deadline and count as silent gateway.
+            relay.gatewaySilentTimeout = 0.6
+            relay.handshakeMaxTimeout = 1.2
+            relay.keyPermissionTimeout = 10
+            relay.keyPromptRevealDelay = 0.15
+            relay.challengeDelay = 3.0
+            relay.isKeyPromptVisible = { false }
+        case "prompt-dismissed-dead":
+            // SecurityAgent appears briefly then disappears while the line is dead:
+            // notice must clear and normal timeout must resume (never wait 10 s).
+            var firstCheck: Date?
+            relay.gatewaySilentTimeout = 0.6
+            relay.handshakeMaxTimeout = 1.2
+            relay.keyPermissionTimeout = 10
+            relay.keyPromptRevealDelay = 0.15
+            relay.keyPromptWatchInterval = 0.15
+            relay.challengeDelay = 5.0
+            relay.isKeyPromptVisible = {
+                let start = firstCheck ?? { let now = Date(); firstCheck = now; return now }()
+                return Date().timeIntervalSince(start) < 0.5
+            }
+        default:
+            break
         }
         relay.onKeyPermissionChanged = { waiting in
             print("KEY_PERMISSION \(waiting ? "waiting" : "done")")

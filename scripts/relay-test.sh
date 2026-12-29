@@ -133,18 +133,42 @@ grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4461.out" &&
     fail "rejected gateway certificate must not trigger failover" ||
     pass "rejected gateway certificate does not trigger failover"
 
-# 3e (F-16): when the gateway requests a client certificate and the keychain
-# prompt delays signing beyond the normal handshake limit, the relay relaxes
-# the deadline, announces the permission wait, completes the handshake and
-# never counts it as a silent gateway.
+# 3e (F-16): only relax the handshake deadline and show key-permission wait
+# when positive evidence confirms SecurityAgent is on screen.
 start_relay 4475 4476 company.p12 company.p12 key-prompt
 python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4475 4476 "$D" company || FAILS=$((FAILS + 1))
 sleep 0.2
 grep -q "^KEY_PERMISSION waiting$" "$W/relay-4475.out" &&
     grep -q "^KEY_PERMISSION done$" "$W/relay-4475.out" &&
     ! grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4475.out" &&
-    pass "key permission delay relaxes handshake deadline, reports wait and never counts as silent gateway" ||
-    { fail "key permission wait behavior"; cat "$W/relay-4475.out"; }
+    pass "visible SecurityAgent dialog relaxes handshake deadline, reports wait and never counts as silent gateway" ||
+    { fail "visible SecurityAgent key permission wait behavior"; cat "$W/relay-4475.out"; }
+
+# 3e-slow: slow gateway without SecurityAgent dialog must not claim key-permission wait.
+start_relay 4477 4478 company.p12 company.p12 slow-no-prompt
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4477 4478 "$D" company || FAILS=$((FAILS + 1))
+sleep 0.2
+! grep -q "^KEY_PERMISSION" "$W/relay-4477.out" &&
+    pass "slow gateway without SecurityAgent dialog never shows key-permission notice" ||
+    { fail "slow gateway falsely showed key-permission notice"; cat "$W/relay-4477.out"; }
+
+# 3e-dead: line stalling after CertificateRequest without SecurityAgent still times out on normal deadline and triggers failover.
+start_relay 4479 4480 company.p12 company.p12 dead-after-cert
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" stall_cert 4479 4480 "$D" 3 || FAILS=$((FAILS + 1))
+sleep 0.3
+! grep -q "^KEY_PERMISSION" "$W/relay-4479.out" &&
+    grep -q "^GATEWAY_UNREACHABLE 127.0.0.1$" "$W/relay-4479.out" &&
+    pass "stall after CertificateRequest without SecurityAgent times out normally and counts as silent gateway" ||
+    { fail "stall after CertificateRequest without SecurityAgent"; cat "$W/relay-4479.out"; }
+
+# 3e-dismissed: once SecurityAgent disappears while the line is still dead, notice clears and normal timeout resumes.
+start_relay 4481 4482 company.p12 company.p12 prompt-dismissed-dead
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" stall_cert 4481 4482 "$D" 1 || FAILS=$((FAILS + 1))
+sleep 0.2
+grep -q "^KEY_PERMISSION waiting$" "$W/relay-4481.out" &&
+    grep -q "^KEY_PERMISSION done$" "$W/relay-4481.out" &&
+    pass "dismissed SecurityAgent dialog clears notice and restores normal timeout" ||
+    { fail "dismissed SecurityAgent dialog behavior"; cat "$W/relay-4481.out"; }
 
 # 4
 python3 -I "$ROOT/core/scripts/mock-anyconnect.py" 4464 gateway.pem gateway.key ca.pem \

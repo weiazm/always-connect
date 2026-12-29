@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
@@ -89,10 +90,30 @@ final class CertificateRelay {
     var handshakeMaxTimeout: TimeInterval = 20
     var keyPermissionTimeout: TimeInterval = 300
     var keyPromptRevealDelay: TimeInterval = 1.5
+    var keyPromptWatchInterval: TimeInterval = 1.0
     var challengeDelay: TimeInterval = 0
+    /// Positive evidence that macOS is currently showing a keychain permission
+    /// dialog on screen (CGWindowListCopyWindowInfo owner == "SecurityAgent",
+    /// which requires no screen-recording permission). Overridable in tests.
+    var isKeyPromptVisible: () -> Bool = CertificateRelay.hasSecurityAgentPromptOnScreen
     private var gatewayTrusted: Bool?
     private var silentHandshakes = 0
     private var keyPermissionPairs = 0
+
+    static func hasSecurityAgentPromptOnScreen() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return false }
+        return list.contains { window in
+            guard let owner = window[kCGWindowOwnerName as String] as? String,
+                  owner == "SecurityAgent" else { return false }
+            if let bounds = window[kCGWindowBounds as String] as? [String: Any],
+               let width = bounds["Width"] as? Double, let height = bounds["Height"] as? Double {
+                return width > 0 && height > 0
+            }
+            return true
+        }
+    }
 
     enum RelayError: LocalizedError {
         case noIdentity
@@ -593,7 +614,9 @@ final class CertificateRelay {
                         gatewaySilentTimeout: gatewaySilentTimeout,
                         handshakeMaxTimeout: handshakeMaxTimeout,
                         keyPermissionTimeout: keyPermissionTimeout,
-                        keyPromptRevealDelay: keyPromptRevealDelay)
+                        keyPromptRevealDelay: keyPromptRevealDelay,
+                        keyPromptWatchInterval: keyPromptWatchInterval,
+                        isKeyPromptVisible: isKeyPromptVisible)
         pairBox.pair = pair
         let key = ObjectIdentifier(pair)
         pair.onDatagramFlow = onDatagramFlow
@@ -728,6 +751,8 @@ private final class Pair {
     private let handshakeMaxTimeout: TimeInterval
     private let keyPermissionTimeout: TimeInterval
     private let keyPromptRevealDelay: TimeInterval
+    private let keyPromptWatchInterval: TimeInterval
+    private let isKeyPromptVisible: () -> Bool
     private var lastGatewayError = "none"
     private var gatewayHandshakeFailed = false
     private var gatewayCertificateRejected = false
@@ -752,7 +777,9 @@ private final class Pair {
          gatewaySilentTimeout: TimeInterval = 10,
          handshakeMaxTimeout: TimeInterval = 20,
          keyPermissionTimeout: TimeInterval = 300,
-         keyPromptRevealDelay: TimeInterval = 1.5) {
+         keyPromptRevealDelay: TimeInterval = 1.5,
+         keyPromptWatchInterval: TimeInterval = 1.0,
+         isKeyPromptVisible: @escaping () -> Bool = CertificateRelay.hasSecurityAgentPromptOnScreen) {
         self.incoming = incoming
         self.outgoing = outgoing
         self.queue = queue
@@ -762,6 +789,8 @@ private final class Pair {
         self.handshakeMaxTimeout = handshakeMaxTimeout
         self.keyPermissionTimeout = keyPermissionTimeout
         self.keyPromptRevealDelay = keyPromptRevealDelay
+        self.keyPromptWatchInterval = keyPromptWatchInterval
+        self.isKeyPromptVisible = isKeyPromptVisible
         // gatewayIp is always a resolved IPv4 address.
         stream = ac_relay_stream_new(UInt32(number), gatewayIp, nil)
             ?? ac_relay_stream_new(UInt32(number), "0.0.0.0", nil)!
@@ -799,14 +828,29 @@ private final class Pair {
         outgoing.stateUpdateHandler = { [weak self] state in self?.state(state, incoming: false) }
         incoming.start(queue: queue)
         outgoing.start(queue: queue)
+        scheduleNormalHandshakeTimeouts()
+    }
+
+    private func scheduleNormalHandshakeTimeouts() {
+        shortTimeoutWork?.cancel()
+        longTimeoutWork?.cancel()
         // The gateway answers within a second or two (relay log); one that
-        // has not after 10 s while openconnect is there is not going to.
+        // has not after 10 s while openconnect is there is not going to —
+        // unless SecurityAgent is visibly prompting for the private key right now.
         let short = DispatchWorkItem { [weak self] in
-            guard let self, !self.started, self.incomingReady, !self.outgoingReady, !self.certificateRequested else { return }
+            guard let self, !self.started, !self.closed, self.incomingReady, !self.outgoingReady else { return }
+            if self.certificateRequested && self.isKeyPromptVisible() {
+                self.enterKeyPermissionWait()
+                return
+            }
             self.handshakeTimeout()
         }
         let long = DispatchWorkItem { [weak self] in
-            guard let self, !self.started, !self.certificateRequested else { return }
+            guard let self, !self.started, !self.closed else { return }
+            if self.certificateRequested && self.isKeyPromptVisible() {
+                self.enterKeyPermissionWait()
+                return
+            }
             self.handshakeTimeout()
         }
         shortTimeoutWork = short
@@ -820,13 +864,27 @@ private final class Pair {
 
     func markGatewayCertificateRejected() { gatewayCertificateRejected = true }
 
-    /// The gateway sent TLS CertificateRequest: the keychain may now prompt the
-    /// user to allow private-key signing (DESIGN.md §137, F-16). Relax the
-    /// handshake deadline, never count this wait as a silent gateway, and tell
-    /// the UI if signing does not finish within `keyPromptRevealDelay`.
+    /// The gateway sent TLS CertificateRequest (DESIGN.md §137, F-16). Keep the
+    /// normal 10 s / 20 s deadlines intact unless positive evidence shows a
+    /// SecurityAgent prompt on screen. Only check once after `keyPromptRevealDelay`
+    /// (and once more at timeout) while the handshake is still unfinished.
     func noteCertificateRequested() {
         guard !closed, !outgoingReady, !certificateRequested else { return }
         certificateRequested = true
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, !self.outgoingReady, !self.started else { return }
+            if self.isKeyPromptVisible() {
+                self.enterKeyPermissionWait()
+            }
+        }
+        keyPromptWork?.cancel()
+        keyPromptWork = check
+        queue.asyncAfter(deadline: .now() + keyPromptRevealDelay, execute: check)
+    }
+
+    private func enterKeyPermissionWait() {
+        guard !closed, !outgoingReady, !started, !showingKeyPermission else { return }
+        showingKeyPermission = true
         shortTimeoutWork?.cancel()
         shortTimeoutWork = nil
         longTimeoutWork?.cancel()
@@ -836,14 +894,28 @@ private final class Pair {
         }
         longTimeoutWork = extended
         queue.asyncAfter(deadline: .now() + keyPermissionTimeout, execute: extended)
-        let reveal = DispatchWorkItem { [weak self] in
-            guard let self, !self.closed, !self.outgoingReady, !self.showingKeyPermission else { return }
-            self.showingKeyPermission = true
-            RelayLog.write("pair \(self.number) waiting for user to allow client certificate key")
-            self.onKeyPermissionChanged?(true)
+        RelayLog.write("pair \(number) waiting for user to allow client certificate key (SecurityAgent visible)")
+        onKeyPermissionChanged?(true)
+        watchKeyPromptDismissal()
+    }
+
+    /// One-shot recheck while SecurityAgent is visible during an unfinished
+    /// handshake; stops as soon as the handshake finishes or the dialog closes.
+    private func watchKeyPromptDismissal() {
+        guard !closed, !outgoingReady, !started, showingKeyPermission else { return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, !self.outgoingReady, !self.started, self.showingKeyPermission else { return }
+            if self.isKeyPromptVisible() {
+                self.watchKeyPromptDismissal()
+            } else {
+                // Dialog dismissed: drop the notice and restore normal deadlines.
+                self.clearKeyPermissionWait()
+                self.scheduleNormalHandshakeTimeouts()
+            }
         }
-        keyPromptWork = reveal
-        queue.asyncAfter(deadline: .now() + keyPromptRevealDelay, execute: reveal)
+        keyPromptWork?.cancel()
+        keyPromptWork = check
+        queue.asyncAfter(deadline: .now() + keyPromptWatchInterval, execute: check)
     }
 
     private func clearKeyPermissionWait() {
@@ -1015,6 +1087,7 @@ private final class Pair {
     func close(_ reason: String) {
         guard !closed else { return }
         closed = true
+        let wasWaitingForKeyPrompt = showingKeyPermission
         shortTimeoutWork?.cancel()
         shortTimeoutWork = nil
         longTimeoutWork?.cancel()
@@ -1029,7 +1102,7 @@ private final class Pair {
         RelayLog.write("pair \(number) closed after \(age)s (\(counters)): \(reason)")
         incoming.cancel()
         outgoing.cancel()
-        let unreachable = !started && !outgoingReady && !gatewayCertificateRejected && !certificateRequested
+        let unreachable = !started && !outgoingReady && !gatewayCertificateRejected && !wasWaitingForKeyPrompt
             && ((incomingReady && reason.hasPrefix("handshake timeout")) || gatewayHandshakeFailed)
         let outcome: Outcome = started ? .carried : (unreachable ? .gatewaySilent : .other)
         onClose?(outcome)
