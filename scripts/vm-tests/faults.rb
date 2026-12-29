@@ -1058,6 +1058,10 @@ module VMFaults
         VMFaults.poll(15, 'The router route did not return to the original interface') do
           route_if.call(@gateway) == @interface
         end
+        # Refresh en0's ARP/link state with gvproxy after leaving the bridge so
+        # host-to-guest SSH forwarding does not stall on cases that send no
+        # further en0 traffic after rollback (e.g. PRX-27).
+        capture('/sbin/ping', '-n', '-c', '1', '-W', '1000', '-S', @address, @gateway, limit: 4)
         restored = physical_restored
         restored.merge(second_interface_removed: true, router_interface: @interface)
       end
