@@ -1037,9 +1037,13 @@ module VMFaults
       end
       verify(route_if.call(@gateway) == @interface, 'The router route did not start on the original interface')
       probe_host = PROBE.sub(%r{\Ahttps?://([^/:]+).*}, '\1')
-      probe_ip_out, _, probe_ip_code = https_probe
-      probe_resolve = (probe_ip_code == 0 && probe_ip_out.strip.match?(/\A\d+(?:\.\d+){3}\z/)) ?
-                        ['--resolve', "#{probe_host}:443:#{probe_ip_out.strip}"] : []
+      probe_resolve = if default_route.first&.start_with?('utun')
+                        []
+                      else
+                        probe_ip_out, _, probe_ip_code = https_probe
+                        (probe_ip_code == 0 && probe_ip_out.strip.match?(/\A\d+(?:\.\d+){3}\z/)) ?
+                          ['--resolve', "#{probe_host}:443:#{probe_ip_out.strip}"] : []
+                      end
 
       service_id = "alwaysconnect-vm-#{bridge}"
       ipv4_key = "State:/Network/Service/#{service_id}/IPv4"
@@ -1146,6 +1150,7 @@ module VMFaults
                'The original interface lost its address or configured router')
 
         pf_active = !capture(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').first.strip.empty?
+        tunnel_default = default_route.first&.start_with?('utun')
         # Clear any pre-bridge ARP entry on en0 so the probe below forces a
         # fresh ARP request from `peer` on `bridge` — this both proves ARP on
         # `bridge` and seeds gvproxy's neighbor table with `peer -> bridge_mac`
@@ -1164,18 +1169,23 @@ module VMFaults
             # IP traffic, but does not reply to ICMP echo (same as router-switch).
             verify(bridge_arp_resolved, 'The second router did not answer ARP over the second interface')
           end
-          # Allow a brief window for proxy-only DNS forwarder to follow the
-          # newly promoted second interface before failing self-check.
-          https_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12
-          loop do
-            _, err_text, code = https_probe('--interface', bridge, *probe_resolve)
-            bridge_https = code
-            bridge_https_err = err_text.strip[0, 160] unless code == 0
-            break if code == 0 || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= https_deadline
-            sleep 0.5
+          # When a VPN tunnel owns the default route (even with drop protection off),
+          # system DNS routes unmatched public names through the tunnel's mock DNS
+          # rather than bridge1; L2/L3 connectivity on bridge1 is already verified above.
+          unless tunnel_default
+            # Allow a brief window for proxy-only DNS forwarder to follow the
+            # newly promoted second interface before failing self-check.
+            https_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12
+            loop do
+              _, err_text, code = https_probe('--interface', bridge, *probe_resolve)
+              bridge_https = code
+              bridge_https_err = err_text.strip[0, 160] unless code == 0
+              break if code == 0 || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= https_deadline
+              sleep 0.5
+            end
+            verify(bridge_https == 0,
+                   "HTTPS did not succeed over the second interface (exit=#{bridge_https}, err=#{bridge_https_err})")
           end
-          verify(bridge_https == 0,
-                 "HTTPS did not succeed over the second interface (exit=#{bridge_https}, err=#{bridge_https_err})")
         end
         primary_if = capture(scutil, input: "show State:/Network/Global/IPv4\n").first[/PrimaryInterface : (\S+)/, 1]
         {

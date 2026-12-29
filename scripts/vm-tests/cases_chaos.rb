@@ -9,6 +9,7 @@ CHAOS_DEFAULT_STEPS = 14
 CHAOS_TIME_BUDGET_SECONDS = 420
 CHAOS_STATUS_LIMIT_SECONDS = 1.0
 CHAOS_CONVERGE_LIMIT_SECONDS = 45.0
+CHAOS_PROXY_CONVERGE_LIMIT_SECONDS = 15.0
 CHAOS_DISCONNECT_LIMIT_SECONDS = 5.0
 CHAOS_STEP_ROUTE_CHANGE_LIMIT = 15
 CHAOS_TOTAL_ROUTE_CHANGE_LIMIT = 60
@@ -308,6 +309,47 @@ def chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
     command_ok: cmd[:ok], restored: restored, seconds: elapsed }
 end
 
+def chaos_verify_proxy_site(scratch, conn_state, state_label)
+  # Bounded convergence wait for split proxy after rule toggle (DESIGN §93.1 1s
+  # reroute coalescing) or background service restart (App's 2s restart recovery
+  # + proxy-only startup). A genuinely broken proxy still fails after the bound.
+  started = lifecycle_now
+  deadline = started + CHAOS_PROXY_CONVERGE_LIMIT_SECONDS
+  last_ip = nil
+  last_err = nil
+  loop do
+    proxy_ip = begin
+      system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+    rescue StandardError => err
+      last_err = safe_error(err.message)
+      nil
+    end
+    last_ip = proxy_ip
+    if proxy_ip
+      begin
+        vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s)
+        return nil
+      rescue StandardError => err
+        last_err = safe_error(err.message)
+      end
+    end
+    break if lifecycle_now >= deadline
+
+    sleep 0.5
+  end
+  {
+    ok: false,
+    invariant: 'traffic_policy',
+    reason: "Proxied site #{PROXY_HOST} failed while split proxy was enabled (#{state_label})",
+    detail: {
+      state: conn_state,
+      proxy_ip: last_ip&.to_s,
+      last_error: last_err,
+      waited_s: (lifecycle_now - started).round(2)
+    }.compact
+  }
+end
+
 def chaos_check_invariants(scratch, session, id, expected, step_route_changes, total_route_changes,
                            sample_seq, disconnect_result: nil)
   # 1. Status must respond within 1 second.
@@ -471,21 +513,8 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
     holding = last_holding
 
     if expected[:proxy_on] && !expected[:egress_on] && !expected[:dns_down]
-      proxy_ip = system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      proxy_ok = proxy_ip && begin
-        vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s)
-        true
-      rescue StandardError
-        false
-      end
-      unless proxy_ok
-        return {
-          ok: false,
-          invariant: 'traffic_policy',
-          reason: "Proxied site #{PROXY_HOST} failed while split proxy was enabled (connected)",
-          detail: { state: conn_state, proxy_ip: proxy_ip&.to_s }
-        }
-      end
+      proxy_failure = chaos_verify_proxy_site(scratch, conn_state, 'connected')
+      return proxy_failure if proxy_failure
     end
   else
     unless conn_state == 'disconnected' && !holding
@@ -510,21 +539,8 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
       }
     end
     if expected[:proxy_on] && !expected[:egress_on] && !expected[:dns_down]
-      proxy_ip = system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      proxy_ok = proxy_ip && begin
-        vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s)
-        true
-      rescue StandardError
-        false
-      end
-      unless proxy_ok
-        return {
-          ok: false,
-          invariant: 'traffic_policy',
-          reason: "Proxied site #{PROXY_HOST} failed while split proxy was enabled (disconnected)",
-          detail: { state: conn_state, proxy_ip: proxy_ip&.to_s }
-        }
-      end
+      proxy_failure = chaos_verify_proxy_site(scratch, conn_state, 'disconnected')
+      return proxy_failure if proxy_failure
     end
   end
 

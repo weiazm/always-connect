@@ -313,6 +313,42 @@ end
         self.assertIn("undo:remove-dns-alias-from-bridge", faults_text)
         self.assertIn("capture('/usr/sbin/arp', '-d', target_router", faults_text)
         self.assertIn("https_probe('--interface', bridge, *probe_resolve)", faults_text)
+        self.assertIn("unless tunnel_default", faults_text)
+
+    def test_chaos_verify_proxy_site_waits_briefly_and_fails_when_broken(self):
+        harness = f"""
+require 'ipaddr'
+require 'json'
+PROXY_HOST = 'vm-proxy.example'
+SYNTHETIC = IPAddr.new('198.19.128.0/17')
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+Object.send(:remove_const, :CHAOS_PROXY_CONVERGE_LIMIT_SECONDS)
+CHAOS_PROXY_CONVERGE_LIMIT_SECONDS = 0.2
+$clock = 0.0
+def lifecycle_now; $clock; end
+def sleep(sec); $clock += 0.05; end
+def safe_error(msg); msg.to_s; end
+$calls = 0
+def system_ipv4(_host)
+  $calls += 1
+  $calls < 3 ? [] : [IPAddr.new('198.19.128.10')]
+end
+def vm_proxy_https(_scratch, _host, _ip); 0; end
+ok_res = chaos_verify_proxy_site('/tmp', 'disconnected', 'disconnected')
+
+# Now simulate persistently broken proxy: must still fail once bound expires.
+$clock = 0.0
+def system_ipv4(_host); []; end
+fail_res = chaos_verify_proxy_site('/tmp', 'disconnected', 'disconnected')
+puts JSON.generate({{ ok_res: ok_res, calls: $calls, fail_res: fail_res }})
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertIsNone(out["ok_res"])
+        self.assertEqual(out["calls"], 3)
+        self.assertFalse(out["fail_res"]["ok"])
+        self.assertEqual(out["fail_res"]["invariant"], "traffic_policy")
 
     def test_all_new_foresight_and_chaos_cases_dry_run_with_stubs(self):
         """Exercise every new Ruby case path (OWN-TUN-28/29/30, PRX-26/27/28, CHAOS-01)
