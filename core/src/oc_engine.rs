@@ -632,6 +632,10 @@ struct Core {
     unhooked_attempts: u32,
     path_probe: Option<u64>,
     last_probe_reachable: Option<bool>,
+    /// Probes in a row the gateway did not answer through this router, and
+    /// the router given up for it while a session looks for a way (§135.1).
+    dead_probes: u8,
+    dead_router: Option<String>,
     /// The last gateway probe failed with the router's ARP entry unresolved
     /// (§116); cleared by a reachable probe or the connect hook.
     router_lost: bool,
@@ -767,6 +771,8 @@ impl Engine {
                 unhooked_attempts: 0,
                 path_probe: None,
                 last_probe_reachable: None,
+                dead_probes: 0,
+                dead_router: None,
                 router_lost: false,
                 last_path_check: None,
                 last_path_sweep: None,

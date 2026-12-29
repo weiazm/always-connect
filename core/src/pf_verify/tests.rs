@@ -298,6 +298,20 @@ fn ambiguous_address_pair_or_hidden_translation_never_issues_a_kill() {
     );
 }
 
+/// Wi-Fi and a cable in use at once (§135.1): the login may be under way on
+/// either card; everything else on the second one goes.
+#[test]
+fn a_second_card_keeps_only_the_gateway() {
+    let on = |remote: &str| row(1, &format!("en7 tcp 192.0.2.9:54000 -> {remote} ESTABLISHED:ESTABLISHED"));
+    let gateway = on("203.0.113.1:443");
+    assert_eq!(run_steps([states(&gateway)], |run| check_states(&policy(), run)), Ok(()));
+    // Even the first card's own local network: the rules bind it to that card.
+    for remote in ["198.51.100.1:443", "192.0.2.4:22"] {
+        assert_eq!(run_steps([states(&on(remote))], |run| check_states(&policy(), run)),
+                   Err(StateError::BlockedStateRemains), "{remote}");
+    }
+}
+
 #[test]
 fn unrecognized_or_unconfirmed_rows_do_not_certify_protection() {
     let blocked = row(

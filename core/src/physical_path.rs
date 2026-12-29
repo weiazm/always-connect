@@ -24,12 +24,17 @@ pub(crate) fn is_physical(interface: &str) -> bool {
         .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Before a router: not this one.
+pub(crate) const LEAVE: char = '!';
+
 /// The service in use, out of `services` in the system's own order.
 ///
 /// - The network: `keep`'s while any card still reaches that router. Moving
 ///   to another one can change the address the VPN gateway knows us by, and
 ///   then the login has to be confirmed on the phone again. Otherwise the
 ///   default route's, otherwise the system's first.
+/// - `!router` asks for any network but that one, if there is another: the
+///   VPN gateway no longer answers through it (§135.1).
 /// - The card: the only one on that network, or the one the kernel uses.
 pub(crate) fn choose(
     services: &[Service],
@@ -38,7 +43,12 @@ pub(crate) fn choose(
     kernel: impl Fn(&str) -> Option<String>,
 ) -> Option<usize> {
     let usable = |index: &usize| is_physical(&services[*index].interface);
-    let all: Vec<_> = (0..services.len()).filter(usable).collect();
+    let mut all: Vec<_> = (0..services.len()).filter(usable).collect();
+    if let Some(dead) = keep.strip_prefix(LEAVE) {
+        if all.iter().any(|&index| services[index].router != dead) {
+            all.retain(|&index| services[index].router != dead);
+        }
+    }
     let preferred = all.iter().copied().find(|&index| services[index].router == keep).or_else(|| {
         let name = default()?;
         all.iter().copied().find(|&index| services[index].interface == name)
@@ -142,6 +152,18 @@ mod tests {
         assert_eq!(pick(&[(HOME, "en11")], HOME, None, None).as_deref(), Some("en11"));
         // Gone altogether: the system's choice.
         assert_eq!(pick(&services[..1], HOME, Some("utun5"), None).as_deref(), Some("en11"));
+    }
+
+    #[test]
+    fn a_dead_network_is_left_only_for_another_one() {
+        let services = [(HOME, "en0"), (OFFICE, "en11")];
+        // The Wi-Fi is first in the system's order and its internet is gone.
+        assert_eq!(pick(&services, "!192.0.2.1", Some("en0"), None).as_deref(), Some("en11"));
+        // Both cards of the dead network are left together.
+        let three = [(HOME, "en0"), (HOME, "en7"), (OFFICE, "en11")];
+        assert_eq!(pick(&three, "!192.0.2.1", Some("en7"), Some("en7")).as_deref(), Some("en11"));
+        // Nothing else to go to: it stays.
+        assert_eq!(pick(&services[..1], "!192.0.2.1", Some("en0"), None).as_deref(), Some("en0"));
     }
 
     #[test]

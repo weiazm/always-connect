@@ -66,13 +66,21 @@ impl BlockingPolicy {
         if state.interface == "all" {
             return Err(StateError::FloatingState);
         }
-        if self.physical != state.interface {
+        let other_card = self.physical != state.interface;
+        if other_card && !state.interface.starts_with("en") {
             return Err(StateError::UnknownInterface);
         }
         if state.translated {
             return Err(StateError::TranslatedState);
         }
-        Ok(self.allows(state))
+        // A second card in use (§135.1): the rules let the gateway through on
+        // any card, the local networks only on their own.
+        Ok(if other_card { self.is_carrier(state) } else { self.allows(state) })
+    }
+
+    fn is_carrier(&self, state: &State<'_>) -> bool {
+        state.protocol == Protocol::Tcp && state.remote.port == Some(self.carrier_port)
+            && self.gateways.contains(&state.remote.ip)
     }
 
     fn allows(&self, state: &State<'_>) -> bool {
@@ -81,7 +89,7 @@ impl BlockingPolicy {
         if tcp_or_udp && port == Some(53) {
             return false;
         }
-        if state.protocol == Protocol::Tcp && port == Some(self.carrier_port) && self.gateways.contains(&ip) {
+        if self.is_carrier(state) {
             return true;
         }
         if self.lan.iter().any(|network| network.contains(ip)) {

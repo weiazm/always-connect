@@ -1030,3 +1030,99 @@ fn startup_cleanup_reports_pending_when_script_exits_unsuccessfully() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 mod session_and_policy_tests;
+
+/// Two networks at once, each with its own router (§135.1). The hook answers
+/// as the service does: by the one rule, for whatever the engine asks.
+fn two_networks(name: &str) -> (Engine, std::path::PathBuf, Arc<Mutex<(Vec<crate::physical_path::Service>, String)>>) {
+    let service = |router: &str, interface: &str| crate::physical_path::Service { router: router.into(), interface: interface.into() };
+    let mac = Arc::new(Mutex::new((vec![service("192.168.1.1", "en0")], "en0".to_owned())));
+    let seen = mac.clone();
+    let (engine, support) = split_engine_with_hooks(name, Hooks {
+        state: Box::new(|_, _| {}), terminal: Box::new(|_| {}), network_available: Box::new(|| true),
+        physical_network: Box::new(move |wish| {
+            let (services, default) = seen.lock().unwrap().clone();
+            let index = crate::physical_path::choose(&services, wish, || Some(default.clone()), |_| None)?;
+            Some((services[index].router.clone(), services[index].interface.clone()))
+        }),
+        local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}),
+    });
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.physical_if = "en0".into();
+        engine.shared.refresh_network(&mut c);
+        assert_eq!(c.physical_gateway.as_deref(), Some("192.168.1.1"));
+    }
+    (engine, support, mac)
+}
+
+#[test]
+fn a_login_follows_the_mac_to_a_second_network_and_a_session_stays() {
+    let (engine, support, mac) = two_networks("second-network");
+    let plug = |default: &str| {
+        let cable = crate::physical_path::Service { router: "198.51.100.1".into(), interface: "en11".into() };
+        *mac.lock().unwrap() = (vec![cable, crate::physical_path::Service { router: "192.168.1.1".into(), interface: "en0".into() }], default.into());
+    };
+    {
+        // Signing in, perhaps waiting for the phone: the cable of another
+        // network becomes the default route, and the login goes out there.
+        let mut c = engine.shared.core.lock().unwrap();
+        plug("en11");
+        engine.shared.refresh_network(&mut c);
+        assert_eq!((c.physical_gateway.as_deref(), c.config.physical_if.as_str()), (Some("198.51.100.1"), "en11"));
+        // Connected there: the Wi-Fi taking over again costs a phone approval, so the session stays.
+        c.hook_fired = true;
+        plug("en0");
+        engine.shared.refresh_network(&mut c);
+        assert_eq!(c.config.physical_if, "en11");
+        // Dropped, the session is still worth keeping.
+        c.hook_fired = false; c.in_drop_episode = true;
+        engine.shared.refresh_network(&mut c);
+        assert_eq!(c.config.physical_if, "en11");
+    }
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn a_session_leaves_a_network_the_gateway_no_longer_answers_through() {
+    let (engine, support, mac) = two_networks("dead-network");
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        let unanswered = |c: &mut Core, token: u64| {
+            c.path_probe = Some(token);
+            engine.shared.path_probed(c, token, Some(false), false);
+        };
+        c.hook_fired = true;
+        // The tunnel works: a stray probe result moves nothing.
+        unanswered(&mut c, 1); unanswered(&mut c, 2);
+        assert_eq!(c.dead_router, None);
+        // Down, and nowhere else to go: it stays and keeps trying.
+        c.tunnel_retrying = true;
+        unanswered(&mut c, 3); unanswered(&mut c, 4);
+        assert_eq!(c.config.physical_if, "en0");
+        // The cable comes; the system still prefers the dead Wi-Fi.
+        mac.lock().unwrap().0.push(crate::physical_path::Service { router: "198.51.100.1".into(), interface: "en11".into() });
+        engine.shared.refresh_network(&mut c);
+        assert_eq!(c.config.physical_if, "en0", "one more look before a move that may cost a phone approval");
+        c.path_probe = Some(5);
+        engine.shared.path_probed(&mut c, 5, Some(true), false);
+        unanswered(&mut c, 6);
+        assert_eq!(c.config.physical_if, "en0", "a single lost probe is no verdict");
+        unanswered(&mut c, 7);
+        assert_eq!((c.physical_gateway.as_deref(), c.config.physical_if.as_str()), (Some("198.51.100.1"), "en11"));
+        // It holds on to the new one, whatever the system prefers.
+        engine.shared.refresh_network(&mut c);
+        assert_eq!(c.config.physical_if, "en11");
+        // That one dies too: back again, with the same patience.
+        unanswered(&mut c, 8);
+        assert_eq!(c.config.physical_if, "en11");
+        unanswered(&mut c, 9);
+        assert_eq!(c.config.physical_if, "en0");
+    }
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}

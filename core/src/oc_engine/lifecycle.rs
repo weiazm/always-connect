@@ -146,7 +146,7 @@ impl Shared {
             }
             Event::NetWatch { gateway_routes } => {
                 c.route_audit_pending |= gateway_routes;
-                if c.watching && !c.stop_requested { self.refresh_network(c); }
+                if c.watching && !c.stop_requested { self.refresh_network(c); self.question_network(c); }
             }
             Event::Fire { timer, token } => {
                 if c.tokens[timer as usize] == token {
@@ -162,7 +162,7 @@ impl Shared {
             Event::NetworkChanged => {
                 c.route_audit_pending = true;
                 self.egress_invalidate();
-                if c.watching && !c.stop_requested { self.refresh_network(c); }
+                if c.watching && !c.stop_requested { self.refresh_network(c); self.question_network(c); }
             }
             Event::Datagram(flow) => {
                 if !c.hook_fired && c.child_alive() && !c.stop_requested && !c.recovery_suspended() {

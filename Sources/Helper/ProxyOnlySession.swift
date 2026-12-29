@@ -7,13 +7,11 @@ import Foundation
 final class ProxyOnlySession {
     private var handle: OpaquePointer?
 
-    /// The router of the network the session is on.
-    private var router = ""
-
-    /// The local network the session asks for every name it does not proxy.
+    /// The local network the session asks for every name it does not proxy:
+    /// always the one the Mac itself uses. There is no login to keep here,
+    /// and the names have to come from where the traffic goes (§135.1).
     private func network() -> String {
-        let physical = PhysicalNetwork.current(keeping: router)
-        router = physical?.gateway ?? ""
+        let physical = PhysicalNetwork.current()
         let interface = physical?.interface
         let dns = interface.map { LocalDNS.servers(for: $0) } ?? []
         var wire: [String: Any] = ["dns": dns]

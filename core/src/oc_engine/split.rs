@@ -65,6 +65,24 @@ impl Core {
         self.repair = Repair::default();
     }
 
+    /// Which network to ask for (§134.2, §135.1). Only a session has an
+    /// address worth keeping: before the first tunnel, and once the gateway
+    /// no longer answers here, the Mac's other network may take over.
+    fn network_wish(&self) -> String {
+        match self.physical_gateway.as_deref() {
+            Some(router) if self.dead_router.as_deref() == Some(router) => format!("{}{router}", crate::physical_path::LEAVE),
+            Some(router) if self.holds_session() => router.to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    fn holds_session(&self) -> bool { self.hook_fired || self.in_drop_episode }
+
+    /// The session's tunnel is down and only this Mac's side can help.
+    fn looks_for_a_way(&self) -> bool {
+        self.holds_session() && (self.tunnel_retrying || !self.hook_fired) && !self.stop_requested && !self.finished
+    }
+
     /// Something is left undone and its next try is due (Shared::schedule_repair).
     fn take_repair_turn(&mut self, now: Instant) -> bool {
         let due = self.repair.next.is_none_or(|at| now >= at);
@@ -425,9 +443,45 @@ impl Shared {
         });
     }
 
-    pub(super) fn path_probed(&self, c: &mut Core, token: u64, reachable: Option<bool>, router_lost: bool) {
+    /// The tunnel is down and this Mac has another network: find out whether
+    /// the one the session holds on to still leads anywhere (§135.1).
+    pub(super) fn question_network(self: &Arc<Self>, c: &mut Core) {
+        if c.looks_for_a_way() && c.dead_router.is_none() && self.other_network(c) { self.probe_gateway_path(c); }
+    }
+
+    fn other_network(&self, c: &Core) -> bool {
+        c.physical_gateway.as_deref().is_some_and(|router| {
+            (self.hooks.physical_network)(&format!("{}{router}", crate::physical_path::LEAVE)).is_some_and(|(other, _)| other != router)
+        })
+    }
+
+    /// Two unanswered probes in a row and somewhere else to go. The other
+    /// network may cost a phone approval; staying costs the connection.
+    fn leave_dead_network(self: &Arc<Self>, c: &mut Core) -> bool {
+        if !c.looks_for_a_way() || !self.other_network(c) { return false; }
+        if c.dead_probes < 2 {
+            self.probe_gateway_path(c);
+            return false;
+        }
+        let left = c.physical_gateway.clone();
+        c.dead_router = left.clone();
+        self.refresh_network(c);
+        if c.physical_gateway == left { return false; }
+        network_guard::log("path check (网关探测): 这个网络连不上 VPN 网关，改用这台 Mac 的另一个网络");
+        if !c.child_alive() { self.respawn_after(c, 0.5); }
+        true
+    }
+
+    pub(super) fn path_probed(self: &Arc<Self>, c: &mut Core, token: u64, reachable: Option<bool>, router_lost: bool) {
         if c.path_probe != Some(token) { return; }
         c.path_probe = None;
+        if reachable == Some(true) {
+            c.dead_probes = 0;
+            c.dead_router = None;
+        } else if reachable == Some(false) || router_lost {
+            c.dead_probes = c.dead_probes.saturating_add(1);
+            if self.leave_dead_network(c) { return; }
+        }
         let was_lost = std::mem::replace(&mut c.router_lost, router_lost && !c.hook_fired);
         if c.router_lost != was_lost {
             network_guard::log(if c.router_lost {
@@ -808,6 +862,7 @@ impl Shared {
                     }
                 }
                 if !c.config.no_routes { self.refresh_network(c); }
+                self.question_network(c);
                 self.report(c, "隧道断了，正在重连…");
                 c.request_reroute(crate::reroute::CONNECTION);
             }
@@ -969,7 +1024,7 @@ impl Shared {
     /// All watchers feed this one reducer path. It reads the facts; only news,
     /// a repair whose turn has come or the minute's route audit goes further.
     pub(super) fn refresh_network(&self, c: &mut Core) {
-        let path = (self.hooks.physical_network)(c.physical_gateway.as_deref().unwrap_or_default());
+        let path = (self.hooks.physical_network)(&c.network_wish());
         let dns = path.as_ref().filter(|_| c.manages_split_dns()).map(|(_, interface)| (self.hooks.local_dns)(interface)).unwrap_or_default();
         let tunnel_present = c.tunnel_lease.as_ref().is_some_and(|lease| interface_index(&lease.name) == Some(lease.index));
         let facts = NetworkFacts { path: path.clone(), dns: dns.clone(), tunnel_present };
@@ -1052,6 +1107,8 @@ impl Shared {
         self.retire_datagram(c);
         c.reset_direct_retries();
         network_guard::log(&format!("network changed: now via {interface}"));
+        c.dead_probes = 0;
+        c.dead_router = None;
         c.physical_gateway = Some(gateway.to_string());
         c.config.physical_if = interface.to_string();
         if move_gateway_route && c.recovery_suspended() && !self.follow_gateway(c, gateway, interface) {
