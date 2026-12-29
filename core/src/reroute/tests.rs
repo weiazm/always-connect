@@ -308,11 +308,78 @@ fn nearby_connection_changes_share_one_dns_flush() {
     }
     let pending = state.pending.take().unwrap();
     assert_eq!(pending.due(), now + AT_MOST);
-    assert!(pending.protection);
+    assert!(matches!(pending.protection, ProtectionScope::All));
     let mac = FakeMac::default();
-    let outcome = settle(&pending.reasons, pending.protection, None, &mac);
+    let outcome = settle_with_scope(&pending.reasons, &pending.protection, None, &mac);
     assert_eq!(outcome.reasons.len(), 3);
     assert_eq!(*mac.flushed.borrow(), 1);
+}
+
+#[test]
+fn f26_per_rule_protection_diff_cuts_only_changed_or_newly_protected_tunnel_sockets() {
+    use crate::egress_control::{EgressConfig, Group, ProtectionDiff, Unverified};
+    let old = EgressConfig {
+        enabled: true,
+        groups: vec![
+            Group {
+                id: 1, name: "Rule1".into(), enabled: true,
+                sites: vec!["geosite:set1".into()],
+                matches: Some(Arc::new(vec!["a.example".into()])),
+                expect: vec!["ZZ".into()],
+                unverified: Unverified::WhenWrong,
+                ..Default::default()
+            },
+            Group {
+                id: 2, name: "Rule2".into(), enabled: true,
+                sites: vec!["b.example".into()],
+                expect: vec!["YY".into()],
+                unverified: Unverified::WhenWrong,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    // Geosite updates Rule 1 to add c.example; Rule 2's country changes to XX.
+    let mut new = old.clone();
+    new.groups[0].matches = Some(Arc::new(vec!["a.example".into(), "c.example".into()]));
+    new.groups[1].expect = vec!["XX".into()];
+    let diff = Arc::new(ProtectionDiff::between(Some(&old), Some(&new)));
+
+    let ip_a: Ipv4Addr = "198.51.100.1".parse().unwrap();
+    let ip_b: Ipv4Addr = "198.51.100.2".parse().unwrap();
+    let ip_c: Ipv4Addr = "198.51.100.3".parse().unwrap();
+    let names = HashMap::from([
+        (ip_a, "a.example"),
+        (ip_b, "b.example"),
+        (ip_c, "c.example"),
+    ]);
+
+    let mut mac = FakeMac::default();
+    mac.interfaces.insert("10.0.0.2".parse().unwrap(), "utun4".into());
+    for ip in [ip_a, ip_b, ip_c] {
+        mac.routes.insert(ip, "utun4".into());
+    }
+    *mac.sockets.borrow_mut() = vec![
+        sock(Proto::Tcp, "10.0.0.2:50001", "198.51.100.1:443", 501),
+        sock(Proto::Tcp, "10.0.0.2:50002", "198.51.100.2:443", 501),
+        sock(Proto::Tcp, "10.0.0.2:50003", "198.51.100.3:443", 501),
+    ];
+    let p = Policy {
+        intent: Box::new(|_| intent(false, false, true)),
+        tunnel_if: Box::new(|| Some("utun4".into())),
+        exempt_pids: Box::new(Vec::new),
+        relay_connections: Box::new(Default::default),
+    };
+    let scope = ProtectionScope::Selected(vec![Arc::new(move |ip| {
+        let host = names.get(&ip).copied().unwrap_or("");
+        diff.changed_for_tunnel(host, std::net::IpAddr::V4(ip))
+    })]);
+    let out = settle_with_scope(&BTreeSet::from([PROTECTION]), &scope, Some(&p), &mac);
+    assert_eq!(out.cut, 2, "only changed Rule 2 (b) and newly protected (c) should be cut");
+    let cut_ports: Vec<u16> = mac.cut.borrow().clone();
+    assert!(!cut_ports.contains(&50001), "unchanged Rule 1 socket must stay open");
+    assert!(cut_ports.contains(&50002), "changed Rule 2 socket must be cut");
+    assert!(cut_ports.contains(&50003), "newly protected socket must be cut");
 }
 
 #[cfg(target_os = "macos")]

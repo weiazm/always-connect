@@ -171,7 +171,37 @@ struct State {
     recent: std::collections::VecDeque<Outcome>,
 }
 
-struct Pending { first: Instant, last: Instant, reasons: BTreeSet<&'static str>, protection: bool }
+pub(crate) type ProtectionFilter = Arc<dyn Fn(Ipv4Addr) -> bool + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) enum ProtectionScope {
+    #[default]
+    None,
+    All,
+    Selected(Vec<ProtectionFilter>),
+}
+
+impl ProtectionScope {
+    fn merge(&mut self, next: Self) {
+        match (&mut *self, next) {
+            (_, Self::None) => {}
+            (Self::All, _) => {}
+            (_, Self::All) => *self = Self::All,
+            (Self::None, other) => *self = other,
+            (Self::Selected(filters), Self::Selected(more)) => filters.extend(more),
+        }
+    }
+
+    fn applies(&self, remote: Ipv4Addr) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Selected(filters) => filters.iter().any(|filter| filter(remote)),
+        }
+    }
+}
+
+struct Pending { first: Instant, last: Instant, reasons: BTreeSet<&'static str>, protection: ProtectionScope }
 
 impl Pending {
     fn due(&self) -> Instant {
@@ -181,12 +211,17 @@ impl Pending {
 
 impl State {
     fn queue(&mut self, now: Instant, reason: &'static str) {
+        let scope = if reason == PROTECTION { ProtectionScope::All } else { ProtectionScope::None };
+        self.queue_with_protection(now, reason, scope);
+    }
+
+    fn queue_with_protection(&mut self, now: Instant, reason: &'static str, scope: ProtectionScope) {
         let pending = self.pending.get_or_insert_with(|| Pending {
-            first: now, last: now, reasons: BTreeSet::new(), protection: false,
+            first: now, last: now, reasons: BTreeSet::new(), protection: ProtectionScope::None,
         });
         pending.last = now;
         pending.reasons.insert(reason);
-        pending.protection |= reason == PROTECTION;
+        pending.protection.merge(scope);
     }
 }
 
@@ -232,9 +267,20 @@ pub fn note_relay_cut(n: usize) {
 /// Something that decides roads changed: settle it shortly (coalesced).
 /// `protection`: exit protection itself changed.
 pub(crate) fn request(reason: &'static str) {
+    let scope = if reason == PROTECTION { ProtectionScope::All } else { ProtectionScope::None };
+    request_with_protection(reason, scope);
+}
+
+/// Exit protection changed for a subset of rules: cut only connections whose
+/// governing rule changed (§139, F-26).
+pub(crate) fn request_protection(filter: ProtectionFilter) {
+    request_with_protection(PROTECTION, ProtectionScope::Selected(vec![filter]));
+}
+
+fn request_with_protection(reason: &'static str, scope: ProtectionScope) {
     let mut s = state().lock().unwrap();
     if s.uid.is_none() { return; }
-    s.queue(Instant::now(), reason);
+    s.queue_with_protection(Instant::now(), reason, scope);
     if s.running { return; }
     s.running = true;
     drop(s);
@@ -260,7 +306,7 @@ fn worker() {
             (p, policy, s.uid.expect("enabled"), std::mem::take(&mut s.relay_cut))
         };
         let (pending, policy, uid, relay_cut) = job;
-        let mut outcome = settle(&pending.reasons, pending.protection, policy.as_deref(), &System { uid });
+        let mut outcome = settle_with_scope(&pending.reasons, &pending.protection, policy.as_deref(), &System { uid });
         outcome.cut += relay_cut;
         let skipped = &outcome.skipped;
         crate::network_guard::log(&format!("reroute: {} dns={} cut={} failed={} skipped={} no-local-address={} relayed={} exempt={} unchanged-or-local={} {:?}",
@@ -291,6 +337,16 @@ pub trait Mac {
 /// now wrong, checking afterwards that each one really ended (a reset whose
 /// sequence number fell behind is sent again, up to three times).
 pub fn settle(reasons: &BTreeSet<&'static str>, protection: bool, policy: Option<&Policy>, mac: &dyn Mac) -> Outcome {
+    let scope = if protection { ProtectionScope::All } else { ProtectionScope::None };
+    settle_with_scope(reasons, &scope, policy, mac)
+}
+
+pub(crate) fn settle_with_scope(
+    reasons: &BTreeSet<&'static str>,
+    protection: &ProtectionScope,
+    policy: Option<&Policy>,
+    mac: &dyn Mac,
+) -> Outcome {
     let dns_flushed = mac.flush_dns();
     let mut outcome = Outcome {
         at: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs()),
@@ -311,7 +367,8 @@ pub fn settle(reasons: &BTreeSet<&'static str>, protection: bool, policy: Option
         let local_if = interfaces.entry(*s.local.ip()).or_insert_with(|| mac.interface_of(*s.local.ip())).clone();
         let route_if = routes.entry(*s.remote.ip()).or_insert_with(|| mac.route_of(*s.remote.ip())).clone();
         let intent = policy.map(|p| (p.intent)(*s.remote.ip())).unwrap_or_default();
-        if let Some(cut) = decide(&s, local_if.as_deref(), route_if.as_deref(), intent, tunnel_if.as_deref(), protection) {
+        let protection_changed = protection.applies(*s.remote.ip());
+        if let Some(cut) = decide(&s, local_if.as_deref(), route_if.as_deref(), intent, tunnel_if.as_deref(), protection_changed) {
             wanted.push((s, cut));
         } else if local_if.is_none() && !s.local.ip().is_unspecified() && !s.local.ip().is_loopback() {
             outcome.skipped.no_local_address += 1;

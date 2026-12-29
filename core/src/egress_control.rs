@@ -31,7 +31,9 @@ mod probe;
 pub use probe::{parse_response, read_trace, trace_request, valid_host, Observation, ProbeHook, ProbeRequest, Response};
 use probe::probe;
 mod refresh;
+mod rule_diff;
 mod steer;
+pub use rule_diff::{EgressRuleStamp, ProtectionDiff};
 pub use refresh::{DEFAULT_HALF_LIFE_MIN, DEFAULT_PREFETCH, MAX_HALF_LIFE_MIN, MAX_PREFETCH};
 use refresh::{Bell, Cache};
 use steer::Ledger;
@@ -687,6 +689,16 @@ impl RelayGate {
         let state = self.shared.state.lock().ok()?;
         if !state.config.active() { return None; }
         state.sites.group_for_addresses(host, ips.iter().copied())
+    }
+
+    /// Governing protection rule stamp for a target, for per-rule reroute comparison (§139).
+    pub fn rule_stamp_for(&self, host: &str, ips: &[IpAddr], is_local: bool) -> Option<EgressRuleStamp> {
+        let state = self.shared.state.lock().ok()?;
+        if !state.config.active() { return None; }
+        let id = state.sites.group_for_addresses(host, ips.iter().copied())?;
+        let group = state.config.enabled_group(id)?;
+        let local_policy = is_local.then(|| state.config.local_policy());
+        Some(EgressRuleStamp::from_group(group, local_policy))
     }
 
     pub fn is_active(&self) -> bool {

@@ -10,6 +10,12 @@ impl Core {
         }
     }
 
+    pub(super) fn request_reroute_protection(&self, filter: crate::reroute::ProtectionFilter) {
+        if !self.config.no_routes && !self.config.test_active {
+            crate::reroute::request_protection(filter);
+        }
+    }
+
     pub(super) fn direct_retry_ready(&self,ip:&Ipv4Addr,now:Instant)->bool { self.direct_retries.ready(ip,now) }
     /// What the session depends on, by role (§81): the VPN gateway, the
     /// physical network's DNS servers, proxy servers given by address.

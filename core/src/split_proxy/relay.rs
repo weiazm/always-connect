@@ -96,7 +96,7 @@ struct OpenStream {
     app: SocketAddrV4,
     destination: SocketAddrV4,
     route: ResolvedTarget,
-    protected: bool,
+    egress_rule: Option<crate::egress_control::EgressRuleStamp>,
     local_proxy: bool,
 }
 
@@ -116,7 +116,7 @@ enum FlowState {
 }
 
 struct Flow {
-    state: FlowState, target: Target, port: u16, last: Instant, control: Option<TcpStream>,
+    state: FlowState, target: Target, route: ResolvedTarget, port: u16, last: Instant, control: Option<TcpStream>,
     via: RouteVia,
     generation: Arc<()>,
     /// A local proxy's own datagrams: sent as they are to the real address.
@@ -366,11 +366,14 @@ impl Listener {
         let mut open = self.open.lock().unwrap();
         let changed: Vec<_> = open.streams.iter().filter_map(|(id, stream)| {
             let ip = *stream.destination.ip();
-            let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
-                target.dial_target() == stream.route.dial_target() && target.via.same_route(&stream.route.via)
-                    && (!protection_changed || stream.local_proxy || (!stream.protected
-                        && !routing.is_egress_protected(&target.target, &target.resolved_ips)))
-            });
+            let keep = super::tunnel::routes_address(ip) != Some(false)
+                && routing.target_for_existing(ip, &stream.route).is_some_and(|target| {
+                    target.target == stream.route.target
+                        && target.via.same_route(&stream.route.via)
+                        && (!protection_changed || stream.local_proxy
+                            || routing.egress_rule_for(&target.target, &target.resolved_ips, matches!(target.via, RouteVia::Local))
+                                == stream.egress_rule)
+                });
             (!keep).then_some(*id)
         }).collect();
         let mut cut = changed.len();
@@ -382,10 +385,12 @@ impl Listener {
         let before = flows.len();
         flows.retain(|(_, destination), flow| {
             let ip = *destination.ip();
-            let keep = super::tunnel::routes_address(ip) != Some(false) && routing.target(ip).is_ok_and(|target| {
-                target.via.same_route(&flow.via) && target.dial_target().as_ref() == &flow.target
-                    && (flow.raw || !routing.is_egress_protected(&target.target, &target.resolved_ips))
-            });
+            let keep = super::tunnel::routes_address(ip) != Some(false)
+                && routing.target_for_existing(ip, &flow.route).is_some_and(|target| {
+                    target.via.same_route(&flow.via)
+                        && target.target == flow.route.target
+                        && (flow.raw || !routing.is_egress_protected(&target.target, &target.resolved_ips))
+                });
             if !keep {
                 if let Some(control) = &flow.control { reset(control); }
             }
@@ -472,10 +477,14 @@ fn serve(client: TcpStream, routing: &Arc<Routing>, flow: PacketFlow, open: &Mut
         let Ok(copy) = client.try_clone() else { reset(&client); return };
         open.next += 1;
         let id = open.next;
-        let protected = routing.is_egress_protected(&resolved.target, &resolved.resolved_ips);
+        let egress_rule = routing.egress_rule_for(
+            &resolved.target,
+            &resolved.resolved_ips,
+            matches!(resolved.via, RouteVia::Local),
+        );
         open.streams.insert(id, OpenStream {
             client: copy, upstream: None, app, destination,
-            route: resolved.clone(), protected, local_proxy,
+            route: resolved.clone(), egress_rule, local_proxy,
         });
         (id, resolved)
     };
@@ -1083,7 +1092,7 @@ fn datagram(payload: &[u8], addresses: PacketFlow, reply: &DatagramReply, routin
     }
     let generation = Arc::new(());
     table.insert(key, Flow {
-        state: FlowState::Pending, target: target.clone(), port: destination.port(), last: now, control: None,
+        state: FlowState::Pending, target: target.clone(), route: resolved.clone(), port: destination.port(), last: now, control: None,
         via: resolved.via, generation: generation.clone(), raw, leg: None, _guard: None,
     });
     drop(table);

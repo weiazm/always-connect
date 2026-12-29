@@ -41,6 +41,7 @@ mod probe;
 mod protocol;
 pub mod redirect;
 mod relay;
+mod reroute_eval;
 mod table;
 mod tun_packet;
 pub(crate) mod tunnel;
@@ -247,6 +248,12 @@ impl Pool {
         Some((entry.name.clone(), entry.addresses.clone(), entry.pin.clone()))
     }
 
+    fn entry_peek(&self, ip: Ipv4Addr) -> Option<(String, Vec<Ipv4Addr>)> {
+        if !is_fake(ip) { return None; }
+        let entry = self.by_offset.get(&(u32::from(ip) - FAKE_BASE))?;
+        Some((entry.name.clone(), entry.addresses.clone()))
+    }
+
     fn knows(&self, name: &str) -> bool { self.by_name.contains_key(name) }
 }
 
@@ -329,6 +336,7 @@ pub(crate) struct ResolvedTarget {
     pub target: Target,
     pub via: RouteVia,
     pub pin: Option<Ipv4Addr>,
+    pub dns_policy: Option<std::sync::Weak<crate::rule_dns::Policy>>,
     /// Real IPv4 addresses known from DNS (address rules or local protected).
     pub resolved_ips: Vec<Ipv4Addr>,
     /// The proxies to try for this site, best first (§一百二十二); empty
@@ -1194,10 +1202,12 @@ impl Routing {
             let now = Instant::now();
             let (name, addresses, pin) = self.pool.lock().unwrap().entry(ip, now)
                 .ok_or_else(|| (ip.to_string(), "这个地址的记录已过期，请重新打开网页".to_owned()))?;
-            let pin = match (table.dns_for_name(&name), pin) {
+            let (pin, dns_policy) = match (table.dns_for_name(&name), pin) {
                 (Some((_, policy)), Some(pin))
-                    if pin.policy.ptr_eq(&Arc::downgrade(policy)) && pin_usable(pin.expires, now) => pin.ip,
-                (None, None) => None,
+                    if pin.policy.ptr_eq(&Arc::downgrade(policy)) && pin_usable(pin.expires, now) => {
+                    (pin.ip, Some(Arc::downgrade(policy)))
+                }
+                (None, None) => (None, None),
                 _ => return Err((name, "代理的 DNS 设置刚改过，请重新打开网页".into())),
             };
             if let Some(chain) = table.name_chain(&name, &addresses, true) {
@@ -1207,6 +1217,7 @@ impl Routing {
                     via,
                     resolved_ips: addresses,
                     pin,
+                    dns_policy,
                     chain,
                 });
             }
@@ -1218,6 +1229,7 @@ impl Routing {
                         via: RouteVia::Local,
                         resolved_ips: addresses,
                         pin: None,
+                        dns_policy: None,
                         chain: Vec::new(),
                     });
                 }
@@ -1231,6 +1243,7 @@ impl Routing {
             via,
             resolved_ips: vec![ip],
             pin: None,
+            dns_policy: None,
             chain,
         })
     }
