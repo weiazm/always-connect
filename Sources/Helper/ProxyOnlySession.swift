@@ -12,6 +12,21 @@ final class ProxyOnlySession {
     /// and the names have to come from where the traffic goes (§135.1).
     private func network() -> String {
         let physical = PhysicalNetwork.current()
+        if TestSeam.isActive {
+            // SessionHarness runs non-root under ALWAYSCONNECT_TEST_ROOT with
+            // no_routes=true; keep it isolated from the host Mac's live VPN or
+            // loopback DNS so tests stay deterministic.
+            let iface = physical?.interface ?? "lo0"
+            let gateway = physical?.gateway ?? "192.0.2.1"
+            let wire: [String: Any] = [
+                "interface": iface,
+                "gateway": gateway,
+                "dns": ["192.0.2.53"],
+                "defaultInterface": iface,
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: wire)) ?? Data("{}".utf8)
+            return String(decoding: data, as: UTF8.self)
+        }
         let interface = physical?.interface
         let dns = interface.map { LocalDNS.servers(for: $0) } ?? []
         var wire: [String: Any] = ["dns": dns]
