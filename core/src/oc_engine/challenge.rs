@@ -67,6 +67,8 @@ pub(super) struct State {
     with_password: bool,
     /// Nobody answered in time; stdin was closed for it.
     timed_out: bool,
+    /// Sleep-inclusive deadline for the active Challenge timer (§136.1).
+    pub(super) deadline_ms: Option<u64>,
 }
 
 /// An input of a form that openconnect fills in or prompts for.
@@ -336,12 +338,17 @@ fn usable_answer(code: &str) -> Option<&str> {
 }
 
 impl Shared {
+    fn arm_challenge_timer(self: &Arc<Self>, c: &mut Core, secs: f64) {
+        c.challenge.deadline_ms = Some(self.now_ms().saturating_add(secs_to_ms(secs)));
+        self.timer(c, Timer::Challenge, secs);
+    }
+
     /// A password attempt keeps stdin until the gateway's reply shows
     /// whether a second answer is wanted.
     pub(super) fn begin_login_input(self: &Arc<Self>, c: &mut Core, stdin: ChildStdin) {
         c.challenge = State { stdin: Some(stdin), ..State::default() };
         let limit = c.input_limit(CONNECT_SECS);
-        self.timer(c, Timer::Challenge, limit);
+        self.arm_challenge_timer(c, limit);
     }
 
     /// No more input for this child: a later prompt reads EOF.
@@ -350,6 +357,7 @@ impl Shared {
         c.challenge.reply.clear();
         c.challenge.ahead.clear();
         c.challenge.pending = None;
+        c.challenge.deadline_ms = None;
         Self::cancel(c, Timer::Challenge);
     }
 
@@ -358,6 +366,7 @@ impl Shared {
     pub(super) fn login_input_sent(&self, c: &mut Core) {
         c.challenge.ahead.clear();
         c.challenge.prompt_check = false;
+        c.challenge.deadline_ms = None;
         Self::cancel(c, Timer::Challenge);
     }
 
@@ -374,7 +383,7 @@ impl Shared {
             self.report(c, "approval answered");
         }
         let limit = c.input_limit(if c.credential_sent_in_attempt { REPLY_SECS } else { FORM_SECS });
-        self.timer(c, Timer::Challenge, limit);
+        self.arm_challenge_timer(c, limit);
     }
 
     /// `< ` lines of `--dump-http-traffic` (the gateway's replies). Works
@@ -433,7 +442,7 @@ impl Shared {
         } else if !c.challenge.prompt_check {
             c.challenge.prompt_check = true;
             let limit = c.input_limit(PROMPT_SECS);
-            self.timer(c, Timer::Challenge, limit);
+            self.arm_challenge_timer(c, limit);
         }
     }
 
@@ -457,7 +466,7 @@ impl Shared {
         network_guard::log("[engine] the gateway asked for a verification code");
         self.report(c, CHALLENGE_DETAIL);
         let wait = c.challenge_wait_secs();
-        self.timer(c, Timer::Challenge, wait);
+        self.arm_challenge_timer(c, wait);
     }
 
     /// The user's answer, written once to the waiting openconnect. False
@@ -488,7 +497,7 @@ impl Shared {
         self.report(c, CHALLENGE_ANSWERED);
         // openconnect sends it, or prompts for the form's next input.
         let limit = c.input_limit(REPLY_SECS);
-        self.timer(c, Timer::Challenge, limit);
+        self.arm_challenge_timer(c, limit);
         true
     }
 
@@ -496,7 +505,7 @@ impl Shared {
         if std::mem::take(&mut c.challenge.prompt_check) && c.err_buffer.is_empty() {
             // Half a line that has its end now, not a prompt.
             let limit = c.input_limit(FORM_SECS);
-            self.timer(c, Timer::Challenge, limit);
+            self.arm_challenge_timer(c, limit);
             return;
         }
         if c.challenge.pending.is_some() {

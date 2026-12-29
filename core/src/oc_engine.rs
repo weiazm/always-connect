@@ -112,6 +112,9 @@ pub struct Config {
     pub boot_session: String,
     pub approval_quiet_secs: f64,
     pub approval_expiry_minimum: f64,
+    /// Real time (including sleep) before an unanswered password expires
+    /// and re-initiates phone approval (DESIGN §136.1). Default 180 s.
+    pub approval_unanswered_secs: Option<f64>,
     pub push_backoff: Vec<f64>,
     /// Egress protection (DESIGN §66): when on (and drop protection is on),
     /// openconnect runs in --script-tun mode through the gate program.
@@ -124,9 +127,23 @@ pub struct Config {
 
 pub const QUIET_AFTER: f64 = 3600.0;
 pub const QUIET_INTERVAL: f64 = 900.0;
+/// Password sent, gateway silent for this much real time (including sleep):
+/// treat as an expired phone approval and re-initiate (DESIGN §136.1).
+pub const APPROVAL_UNANSWERED_SECS: f64 = 180.0;
 /// After a quick failed phone confirmation, ask once more after this
 /// (±20%; the first push backoff when configured) before giving up (§43).
 pub const DECLINED_RETRY: f64 = 30.0;
+
+pub(super) fn sleep_clock_ms() -> u64 {
+    crate::egress_gate::evidence_clock_ms().unwrap_or_else(|| {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+    })
+}
+
+pub(super) fn secs_to_ms(secs: f64) -> u64 {
+    (secs.max(0.0) * 1000.0).round() as u64
+}
 
 type BundledCodeVerifier = dyn Fn(&Path) -> bool + Send + Sync;
 
@@ -236,9 +253,15 @@ enum Timer {
     ForceKill,
     ApprovalProbe,
     ApprovalTimeout,
+    /// Real-time limit for an unanswered password (§136.1).
+    ApprovalUnanswered,
     HandBack,
     /// Bounds a password attempt's open stdin and a pending question (§126).
     Challenge,
+}
+
+impl Timer {
+    const COUNT: usize = 6;
 }
 
 enum Event {
@@ -248,6 +271,8 @@ enum Event {
     Exited { generation: u64 },
     Fire { timer: Timer, token: u64 },
     StopKill { pid: i32, generation: u64 },
+    /// The Mac woke from sleep: re-check real-time deadlines (§136.1).
+    Woke,
     NetworkChanged,
     NetWatch { gateway_routes: bool },
     Datagram(crate::relay::DatagramFlow),
@@ -543,6 +568,8 @@ struct Core {
     reroute: Option<crate::reroute::Registration>,
     /// A retry is scheduled and no attempt is running.
     respawn_waiting: bool,
+    /// Sleep-inclusive deadline for the scheduled respawn (§136.1).
+    respawn_deadline_ms: Option<u64>,
     /// Bumped by RetryNow so the retired backoff timers do nothing.
     respawn_epoch: u64,
     config: Config,
@@ -571,7 +598,7 @@ struct Core {
     /// The local network was given back while this child was signing in.
     gave_back_in_login: bool,
     attempts: u32,
-    tokens: [u64; 5],
+    tokens: [u64; Timer::COUNT],
     /// The password attempt's stdin and the gateway's extra question (§126).
     challenge: challenge::State,
     manual_flag_installed: bool,
@@ -580,9 +607,12 @@ struct Core {
     tail: Vec<String>,
     /// The last transport event logged, to keep a retry loop quiet (§114).
     transport_logged: Option<(String, Instant)>,
-    credential_sent_at: Option<Instant>,
+    credential_sent_at_ms: Option<u64>,
+    approval_probe_deadline_ms: Option<u64>,
+    approval_deadline_ms: Option<u64>,
+    approval_unanswered_expired: bool,
     last_credential_wait: f64,
-    unanswered_since: Option<Instant>,
+    unanswered_since_ms: Option<u64>,
     expired_approvals: usize,
     /// This password attempt was held for the phone (the gateway took
     /// the password: it was right).
@@ -677,6 +707,8 @@ pub struct Shared {
     /// the core so status and set-up probes never wait for it.
     egress: Mutex<Option<crate::egress_control::Controller>>,
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
+    #[cfg(test)]
+    clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
 }
 
 pub struct Engine {
@@ -696,6 +728,7 @@ impl Engine {
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 respawn_waiting: false,
+                respawn_deadline_ms: None,
                 respawn_epoch: 0,
                 driver: SessionDriver::new(seed),
                 config,
@@ -720,16 +753,19 @@ impl Engine {
                 silent_since: None,
                 gave_back_in_login: false,
                 attempts: 0,
-                tokens: [0; 5],
+                tokens: [0; Timer::COUNT],
                 challenge: Default::default(),
                 manual_flag_installed: false,
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),
                 tail: Vec::new(),
                 transport_logged: None,
-                credential_sent_at: None,
+                credential_sent_at_ms: None,
+                approval_probe_deadline_ms: None,
+                approval_deadline_ms: None,
+                approval_unanswered_expired: false,
                 last_credential_wait: 0.0,
-                unanswered_since: None,
+                unanswered_since_ms: None,
                 expired_approvals: 0,
                 approval_waited: false,
                 declined_approvals: 0,
@@ -798,6 +834,8 @@ impl Engine {
             info: Mutex::new(Info::default()),
             egress: Mutex::new(None),
             egress_probe: Mutex::new(None),
+            #[cfg(test)]
+            clock: Mutex::new(None),
         });
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -845,6 +883,13 @@ impl Engine {
         }
     }
     pub fn network_changed(&self) { self.send(Event::NetworkChanged); }
+    /// The Mac woke from sleep: re-check login deadlines against real time (§136.1).
+    pub fn system_woke(&self) { self.send(Event::Woke); }
+
+    #[cfg(test)]
+    pub(super) fn set_test_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self.shared.clock.lock().unwrap() = Some(clock);
+    }
 
     /// The platform's HTTPS-through-the-tunnel probe (§66.4).
     pub fn set_egress_probe(&self, hook: crate::egress_control::ProbeHook) {
@@ -964,6 +1009,8 @@ impl Drop for Engine {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod login_resilience_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]

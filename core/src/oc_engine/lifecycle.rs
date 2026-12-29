@@ -27,9 +27,20 @@ impl Core {
     pub(super) fn child_alive(&self) -> bool {
         self.child.as_ref().is_some_and(|c| c.alive.load(Ordering::SeqCst))
     }
+
+    pub(super) fn approval_unanswered_secs(&self) -> f64 {
+        self.config.approval_unanswered_secs.filter(|v| *v > 0.0).unwrap_or(APPROVAL_UNANSWERED_SECS)
+    }
 }
 
 impl Shared {
+    pub(super) fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = self.clock.lock().unwrap().as_ref() {
+            return clock();
+        }
+        sleep_clock_ms()
+    }
     pub(super) fn stop_kill_grace(c: &Core) -> f64 {
         if c.hook_fired || c.tunnel_if.is_some() { 8.0 } else { 1.0 }
     }
@@ -159,9 +170,11 @@ impl Shared {
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
+            Event::Woke => self.recheck_deadlines(c, true),
             Event::NetworkChanged => {
                 c.route_audit_pending = true;
                 self.egress_invalidate();
+                self.recheck_deadlines(c, false);
                 if c.watching && !c.stop_requested { self.refresh_network(c); self.question_network(c); }
             }
             Event::Datagram(flow) => {
@@ -231,6 +244,7 @@ impl Shared {
             Event::Respawn(epoch) => {
                 if epoch == c.respawn_epoch && !c.stop_requested {
                     c.respawn_waiting = false;
+                    c.respawn_deadline_ms = None;
                     self.spawn_next(c);
                 }
             }
@@ -238,6 +252,7 @@ impl Shared {
                 if c.retry_now_allowed() {
                     c.respawn_epoch += 1;
                     c.respawn_waiting = false;
+                    c.respawn_deadline_ms = None;
                     self.report(c, "retry requested by the user");
                     self.spawn_next(c);
                 }
@@ -319,6 +334,7 @@ impl Shared {
     fn suspend_offline(self: &Arc<Self>, c: &mut Core) {
         c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
         c.respawn_waiting = false;
+        c.respawn_deadline_ms = None;
         c.cstp_dns.retire_listener();
         self.retire_datagram(c);
         // Preserve the guard and its owner. A normal (non-manual)
@@ -336,6 +352,9 @@ impl Shared {
         c.driver.on_drop(false);
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ApprovalProbe);
+        Self::cancel(c, Timer::ApprovalUnanswered);
+        c.approval_probe_deadline_ms = None;
+        c.approval_deadline_ms = None;
         // The login being cancelled can take no answer any more (§126).
         self.close_login_input(c);
         if let Some(child) = c.child.as_ref().filter(|_| c.child_alive()) {
@@ -487,7 +506,13 @@ impl Shared {
         }
         c.stop_requested = true;
         c.network.stop();
+        c.respawn_waiting = false;
+        c.respawn_deadline_ms = None;
+        c.approval_probe_deadline_ms = None;
+        c.approval_deadline_ms = None;
         Self::cancel(c, Timer::ApprovalTimeout);
+        Self::cancel(c, Timer::ApprovalProbe);
+        Self::cancel(c, Timer::ApprovalUnanswered);
         Self::cancel(c, Timer::ForceKill);
         self.close_login_input(c);
         c.driver.on_manual_disconnect();
@@ -536,16 +561,21 @@ impl Shared {
             Timer::ApprovalProbe => {
                 // Still no answer to the password: the gateway waits for
                 // the phone (§30.9).
-                if c.credential_sent_at.is_some() && !c.stop_requested && c.child_alive() {
+                c.approval_probe_deadline_ms = None;
+                if c.credential_sent_at_ms.is_some() && !c.stop_requested && c.child_alive() {
                     self.handle_approval_signal(c);
                 }
             }
+            Timer::ApprovalUnanswered => self.expire_unanswered_approval(c),
             Timer::HandBack => self.hand_back(c),
-            Timer::Challenge => self.challenge_timer(c),
+            Timer::Challenge => {
+                c.challenge.deadline_ms = None;
+                self.challenge_timer(c);
+            }
             Timer::ApprovalTimeout => {
                 crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
                 // openconnect still waits: the request is the gateway's to
-                // expire; re-initiating here started a second login.
+                // expire; ApprovalUnanswered bounds a truly silent peer (§136.1).
                 if c.child_alive() {
                     return;
                 }
@@ -557,9 +587,90 @@ impl Shared {
         }
     }
 
+    fn expire_unanswered_approval(self: &Arc<Self>, c: &mut Core) {
+        if c.credential_sent_at_ms.is_none() || c.stop_requested || !c.child_alive() || c.approval_unanswered_expired {
+            return;
+        }
+        c.approval_unanswered_expired = true;
+        c.approval_probe_deadline_ms = None;
+        c.approval_deadline_ms = None;
+        Self::cancel(c, Timer::ApprovalProbe);
+        Self::cancel(c, Timer::ApprovalTimeout);
+        Self::cancel(c, Timer::ApprovalUnanswered);
+        crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
+        network_guard::log("[engine] no gateway reply after password within limit; expiring approval");
+        self.close_login_input(c);
+        if let Some(child) = c.child.as_ref().filter(|_| c.child_alive()) {
+            let (pid, generation) = (child.pid, child.generation);
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
+        }
+    }
+
+    /// Re-check sleep-inclusive deadlines after wake (or network change):
+    /// expired ones fire at once instead of waiting out paused sleep threads;
+    /// remaining ones are re-armed for the time actually left (§136.1).
+    pub(super) fn recheck_deadlines(self: &Arc<Self>, c: &mut Core, woke: bool) {
+        if c.stop_requested || c.finished {
+            return;
+        }
+        let now = self.now_ms();
+        if let Some(deadline) = c.approval_deadline_ms {
+            if now >= deadline {
+                self.expire_unanswered_approval(c);
+            } else if woke {
+                let left = deadline.saturating_sub(now) as f64 / 1000.0;
+                self.timer(c, Timer::ApprovalUnanswered, left);
+            }
+        }
+        if let Some(deadline) = c.approval_probe_deadline_ms {
+            if now >= deadline {
+                c.approval_probe_deadline_ms = None;
+                Self::cancel(c, Timer::ApprovalProbe);
+                if c.credential_sent_at_ms.is_some() && c.child_alive() {
+                    self.handle_approval_signal(c);
+                }
+            } else if woke {
+                let left = deadline.saturating_sub(now) as f64 / 1000.0;
+                self.timer(c, Timer::ApprovalProbe, left);
+            }
+        }
+        if let Some(deadline) = c.challenge.deadline_ms {
+            if now >= deadline {
+                c.challenge.deadline_ms = None;
+                Self::cancel(c, Timer::Challenge);
+                self.challenge_timer(c);
+            } else if woke {
+                let left = deadline.saturating_sub(now) as f64 / 1000.0;
+                self.timer(c, Timer::Challenge, left);
+            }
+        }
+        if c.respawn_waiting && !c.network.paused && c.child.is_none() {
+            if let Some(deadline) = c.respawn_deadline_ms {
+                if now >= deadline {
+                    c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
+                    c.respawn_waiting = false;
+                    c.respawn_deadline_ms = None;
+                    self.spawn_next(c);
+                } else if woke {
+                    c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
+                    let left = deadline.saturating_sub(now) as f64 / 1000.0;
+                    self.respawn_at(c, deadline, left);
+                }
+            }
+        }
+    }
+
     /// A respawn that no-ops when a manual stop landed first.
     pub(super) fn respawn_after(self: &Arc<Self>, c: &mut Core, delay: f64) {
+        let delay = delay.max(0.0);
+        let deadline = self.now_ms().saturating_add(secs_to_ms(delay));
+        self.respawn_at(c, deadline, delay);
+    }
+
+    fn respawn_at(self: &Arc<Self>, c: &mut Core, deadline_ms: u64, delay: f64) {
         c.respawn_waiting = true;
+        c.respawn_deadline_ms = Some(deadline_ms);
         let epoch = c.respawn_epoch;
         let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
@@ -570,24 +681,33 @@ impl Shared {
         });
     }
 
-    // MARK: Approval wait (§30.9)
+    // MARK: Approval wait (§30.9, §136.1)
 
     pub(super) fn credential_sent(self: &Arc<Self>, c: &mut Core) {
-        c.credential_sent_at = Some(Instant::now());
+        let now = self.now_ms();
+        c.credential_sent_at_ms = Some(now);
         c.credential_sent_in_attempt = true;
         c.last_credential_wait = 0.0;
         c.approval_waited = false;
+        c.approval_unanswered_expired = false;
         if !c.code_answered() {
             let quiet = c.config.approval_quiet_secs;
+            c.approval_probe_deadline_ms = Some(now.saturating_add(secs_to_ms(quiet)));
             self.timer(c, Timer::ApprovalProbe, quiet);
+            let limit = c.approval_unanswered_secs();
+            c.approval_deadline_ms = Some(now.saturating_add(secs_to_ms(limit)));
+            self.timer(c, Timer::ApprovalUnanswered, limit);
         }
     }
 
     pub(super) fn credential_answered(self: &Arc<Self>, c: &mut Core) {
-        if let Some(sent) = c.credential_sent_at.take() {
-            c.last_credential_wait = sent.elapsed().as_secs_f64();
+        if let Some(sent) = c.credential_sent_at_ms.take() {
+            c.last_credential_wait = self.now_ms().saturating_sub(sent) as f64 / 1000.0;
         }
+        c.approval_probe_deadline_ms = None;
+        c.approval_deadline_ms = None;
         Self::cancel(c, Timer::ApprovalProbe);
+        Self::cancel(c, Timer::ApprovalUnanswered);
         let detail = if c.cstp_dns.accepted().is_some() { TUNNEL_NEGOTIATED } else { "approval answered" };
         self.leave_approval_wait(c, detail);
     }
@@ -641,9 +761,12 @@ impl Shared {
         c.child = None;
         Self::cancel(c, Timer::ForceKill);
         Self::cancel(c, Timer::ApprovalProbe);
+        Self::cancel(c, Timer::ApprovalUnanswered);
+        c.approval_probe_deadline_ms = None;
+        c.approval_deadline_ms = None;
         let challenge_end = self.challenge_exit(c);
-        if let Some(sent) = c.credential_sent_at.take() {
-            c.last_credential_wait = sent.elapsed().as_secs_f64();
+        if let Some(sent) = c.credential_sent_at_ms.take() {
+            c.last_credential_wait = self.now_ms().saturating_sub(sent) as f64 / 1000.0;
         }
         self.leave_approval_wait(c, "openconnect exited");
         if c.stop_requested {
@@ -676,6 +799,12 @@ impl Shared {
             c.last_error = Some(e.to_owned());
             self.report(c, e);
             self.finish_terminal(c, Terminal::AuthFailure, e);
+            return;
+        }
+        if std::mem::take(&mut c.approval_unanswered_expired) && !c.hook_fired {
+            // Password waited past the real-time limit without any gateway
+            // answer (e.g. lid closed during phone confirmation, §136.1).
+            self.reinitiate_expired_approval(c);
             return;
         }
         if c.saw_login_failed && c.last_credential_wait >= c.config.approval_expiry_minimum {
@@ -779,10 +908,11 @@ impl Shared {
     }
 
     fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {
-        let since = *c.unanswered_since.get_or_insert_with(Instant::now);
+        let now = self.now_ms();
+        let since = *c.unanswered_since_ms.get_or_insert(now);
         let backoff = if c.config.push_backoff.is_empty() { vec![30.0, 60.0, 120.0, 300.0] } else { c.config.push_backoff.clone() };
         let mut delay = backoff[c.expired_approvals.min(backoff.len() - 1)];
-        if since.elapsed().as_secs_f64() >= QUIET_AFTER {
+        if now.saturating_sub(since) as f64 / 1000.0 >= QUIET_AFTER {
             delay = QUIET_INTERVAL;
         }
         c.expired_approvals += 1;

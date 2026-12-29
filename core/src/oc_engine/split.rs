@@ -822,7 +822,10 @@ impl Shared {
                 self.remember_tunnel(c);
                 self.update_forwarder(c);
                 Self::cancel(c, Timer::ApprovalTimeout);
-                c.unanswered_since = None;
+                Self::cancel(c, Timer::ApprovalUnanswered);
+                c.approval_probe_deadline_ms = None;
+                c.approval_deadline_ms = None;
+                c.unanswered_since_ms = None;
                 c.expired_approvals = 0;
                 c.declined_approvals = 0;
                 c.episode_retries = 0;

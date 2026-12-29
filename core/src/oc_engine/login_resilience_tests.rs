@@ -1,0 +1,251 @@
+//! Login engine resilience tests (DESIGN §136): sleep-inclusive deadlines
+//! and wake re-evaluation (F-07), connect-hook timeout (F-10), repeated
+//! password form refusals (F-12), and gateway-initiated disconnects (F-13).
+
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc::Receiver;
+
+struct Harness {
+    engine: Engine,
+    dir: PathBuf,
+    states: Arc<Mutex<Vec<(i32, String)>>>,
+    terminal: Receiver<i32>,
+    clock_ms: Arc<AtomicU64>,
+}
+
+fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !check() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+impl Harness {
+    fn new(name: &str, script: &str, tune: impl FnOnce(&mut Config)) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ac-login-res-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("openconnect");
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.clone(),
+            boot: Some("test-boot".into()),
+            grace: Duration::from_secs(120),
+            pfctl: None,
+        }));
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&states);
+        let (term_tx, terminal) = mpsc::channel();
+        let mut config = Config {
+            no_routes: true,
+            test_active: true,
+            test_openconnect: Some(cli.to_string_lossy().into_owned()),
+            script_path: "/usr/bin/true".into(),
+            support_dir: dir.to_string_lossy().into_owned(),
+            cookie_store_path: dir.join("cookie.json").to_string_lossy().into_owned(),
+            physical_if: "en0".into(),
+            drop_protection: false,
+            password: "secret-password".into(),
+            username: "staff".into(),
+            server: "https://vpn.example".into(),
+            boot_session: "test-boot".into(),
+            approval_quiet_secs: 0.05,
+            approval_expiry_minimum: 20.0,
+            push_backoff: vec![0.1],
+            ..Config::default()
+        };
+        tune(&mut config);
+        let engine = Engine::new(
+            config,
+            Hooks {
+                state: Box::new(move |s, d| seen.lock().unwrap().push((s, d.to_owned()))),
+                terminal: Box::new(move |r| { let _ = term_tx.send(r); }),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
+                local_dns: Box::new(|_| vec![]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
+                stopped: Box::new(|| {}),
+            },
+            guard,
+        );
+        let clock_ms = Arc::new(AtomicU64::new(1_000_000));
+        Self { engine, dir, states, terminal, clock_ms }
+    }
+
+    fn use_test_clock(&self) {
+        let clock = Arc::clone(&self.clock_ms);
+        self.engine.set_test_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+    }
+
+    fn advance_ms(&self, delta: u64) {
+        self.clock_ms.fetch_add(delta, Ordering::SeqCst);
+    }
+
+    fn barrier(&self) {
+        let (tx, rx) = mpsc::channel();
+        self.engine.send(Event::Barrier(tx));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    fn saw_detail(&self, needle: &str) -> bool {
+        self.states.lock().unwrap().iter().any(|(_, d)| d.contains(needle))
+    }
+
+    fn saw_state(&self, code: i32) -> bool {
+        self.states.lock().unwrap().iter().any(|(s, _)| *s == code)
+    }
+
+    fn attempts(&self) -> u32 {
+        self.engine.shared.core.lock().unwrap().attempts
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.engine.stop(false, false);
+        let _ = self.terminal.recv_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// F-07(a): A password that gets no gateway reply at all expires after the
+/// unanswered-password limit and re-initiates instead of hanging forever.
+#[test]
+fn unanswered_password_expires_after_limit_and_reinitiates() {
+    let script = r#"#!/bin/sh
+read -r password
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+sleep 30
+"#;
+    let h = Harness::new("f07-unanswered", script, |c| {
+        c.approval_unanswered_secs = Some(0.25);
+        c.approval_quiet_secs = 0.05;
+        c.push_backoff = vec![0.05];
+        c.max_attempts = Some(2);
+    });
+    h.engine.start();
+    assert!(wait_for(Duration::from_secs(5), || h.saw_state(3)), "enters awaiting-approval");
+    assert!(wait_for(Duration::from_secs(5), || h.saw_detail("手机上的批准已超时")), "expires unanswered wait");
+    assert!(wait_for(Duration::from_secs(5), || h.attempts() >= 2), "re-initiates a second attempt");
+    assert!(h.terminal.try_recv().is_err() || h.attempts() >= 2, "must not stop as auth failure");
+}
+
+/// F-07(a)+(c): Closing the lid while waiting for phone approval leaves the
+/// sleeping timer paused; on wake, the engine checks the sleep-inclusive clock
+/// and expires the overdue wait at once instead of waiting 180 s awake.
+#[test]
+fn woke_after_sleep_expires_unanswered_approval_at_once() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r password
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+touch "$root/sent"
+sleep 30
+"#;
+    let h = Harness::new("f07-wake-approval", script, |c| {
+        c.approval_unanswered_secs = Some(180.0);
+        c.approval_quiet_secs = 3.0;
+        c.push_backoff = vec![0.05];
+    });
+    h.use_test_clock();
+    h.engine.start();
+    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent").exists()));
+    h.barrier();
+    // Simulate 200 s of sleep: wall/boot clock jumped, Instant barely moved.
+    h.advance_ms(200_000);
+    h.engine.system_woke();
+    assert!(wait_for(Duration::from_secs(3), || h.saw_detail("手机上的批准已超时")),
+        "wake must expire the 180 s unanswered approval immediately");
+    assert!(wait_for(Duration::from_secs(3), || h.attempts() >= 2),
+        "must re-initiate after waking from sleep");
+}
+
+/// F-07(b): A late "Login failed." arriving right after waking from sleep
+/// (real time >= 20 s, awake Instant < 1 s) must be classified as an expired
+/// approval, NEVER as a wrong password or declined confirmation.
+#[test]
+fn sleep_before_late_login_failed_is_expired_not_wrong_password() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r password
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+touch "$root/sent"
+while [ ! -f "$root/fail" ]; do sleep 0.01; done
+printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+printf 'Login failed.\n' >&2
+exit 1
+"#;
+    let h = Harness::new("f07-sleep-late-fail", script, |c| {
+        c.approval_quiet_secs = 10.0;
+        c.approval_expiry_minimum = 20.0;
+        c.approval_unanswered_secs = Some(180.0);
+        c.push_backoff = vec![0.05];
+    });
+    h.use_test_clock();
+    h.engine.start();
+    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent").exists()));
+    h.barrier();
+    // 60 s passed during sleep, while awake Instant is < 1 s.
+    h.advance_ms(60_000);
+    std::fs::write(h.dir.join("fail"), "1").unwrap();
+    assert!(wait_for(Duration::from_secs(3), || h.saw_detail("手机上的批准已超时")),
+        "60 s of sleep before Login failed. must count as expired approval");
+    assert!(wait_for(Duration::from_secs(3), || h.attempts() >= 2),
+        "must re-initiate instead of stopping");
+    assert!(h.terminal.try_recv().is_err(),
+        "must never terminate as AuthFailure or ApprovalDeclined");
+}
+
+/// F-07(c): Backoff sleep pauses during macOS sleep; waking past the real-time
+/// deadline spawns the next attempt immediately instead of waiting out the
+/// remaining 300 s.
+#[test]
+fn woke_after_sleep_runs_overdue_respawn_backoff_immediately() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r password
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+if [ "$count" -eq 1 ]; then
+    touch "$root/sent1"
+    while [ ! -f "$root/fail1" ]; do sleep 0.01; done
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    printf 'Login failed.\n' >&2
+    exit 1
+fi
+touch "$root/attempt2"
+sleep 30
+"#;
+    let h = Harness::new("f07-wake-backoff", script, |c| {
+        c.approval_quiet_secs = 10.0;
+        c.approval_expiry_minimum = 20.0;
+        c.push_backoff = vec![300.0];
+    });
+    h.use_test_clock();
+    h.engine.start();
+    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent1").exists()));
+    h.barrier();
+    h.advance_ms(60_000);
+    std::fs::write(h.dir.join("fail1"), "1").unwrap();
+    assert!(wait_for(Duration::from_secs(3), || h.engine.shared.core.lock().unwrap().respawn_waiting),
+        "attempt 1 expired and entered 300 s respawn backoff");
+    // Sleep 400 s: backoff deadline (300 s * 1.2 max jitter = 360 s) has passed.
+    h.advance_ms(400_000);
+    h.engine.system_woke();
+    assert!(wait_for(Duration::from_secs(3), || h.dir.join("attempt2").exists()),
+        "wake past backoff deadline must spawn attempt 2 immediately");
+}

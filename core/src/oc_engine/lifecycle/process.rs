@@ -164,6 +164,10 @@ impl Shared {
         c.saw_stdin_eof = false;
         c.auth_error = None;
         c.credential_sent_in_attempt = false;
+        c.credential_sent_at_ms = None;
+        c.approval_probe_deadline_ms = None;
+        c.approval_deadline_ms = None;
+        c.approval_unanswered_expired = false;
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;
@@ -499,7 +503,7 @@ impl Shared {
             self.credential_sent(c);
         } else if line.starts_with("Got HTTP response:") {
             self.gateway_reply_began(c);
-            if c.credential_sent_at.is_some() {
+            if c.credential_sent_at_ms.is_some() {
                 self.credential_answered(c);
             }
         }

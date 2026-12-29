@@ -70,6 +70,8 @@ final class CLIOrchestrator {
     /// A "Login failed" this soon after the password is a rejection,
     /// never an expired approval (§21.19).
     static var approvalExpiryMinimum: TimeInterval = TestKnobs.value("ALWAYSCONNECT_TEST_APPROVAL_MIN") ?? 20
+    /// Real time (including sleep) before an unanswered password expires (DESIGN §136.1).
+    static var approvalUnansweredSeconds: TimeInterval? = TestKnobs.value("ALWAYSCONNECT_TEST_APPROVAL_UNANSWERED")
     static let pushBackoff: [TimeInterval] = TestKnobs.value("ALWAYSCONNECT_TEST_PUSH_BACKOFF").map { [$0] }
         ?? [30, 60, 120, 300]
 
@@ -90,6 +92,7 @@ final class CLIOrchestrator {
 
     private let box = Box()
     private var networkChanges: PhysicalNetworkChanges?
+    private var systemWake: SystemWakeMonitor?
     private let handle: OpaquePointer
 
     init(config: Config) {
@@ -107,6 +110,7 @@ final class CLIOrchestrator {
             "approvalQuietSecs": Self.approvalQuietSeconds,
             "approvalExpiryMinimum": Self.approvalExpiryMinimum, "pushBackoff": Self.pushBackoff,
         ]
+        if let unanswered = Self.approvalUnansweredSeconds { json["approvalUnansweredSecs"] = unanswered }
         if let path = config.openconnectPath { json["openconnectPath"] = path }
         if let cafile = config.cafile { json["cafile"] = cafile }
         if let max = config.maxAttempts { json["maxAttempts"] = max }
@@ -175,7 +179,11 @@ final class CLIOrchestrator {
         text = String(repeating: " ", count: text.count)
     }
 
-    deinit { networkChanges?.cancel(); ac_oc_free(handle) }
+    deinit {
+        networkChanges?.cancel()
+        systemWake?.cancel()
+        ac_oc_free(handle)
+    }
 
     // MARK: - Lifecycle
 
@@ -184,6 +192,10 @@ final class CLIOrchestrator {
             networkChanges = PhysicalNetworkChanges { [weak self] in
                 guard let self else { return }
                 ac_oc_network_changed(self.handle)
+            }
+            systemWake = SystemWakeMonitor { [weak self] in
+                guard let self else { return }
+                ac_oc_woke(self.handle)
             }
         }
         ac_oc_start(handle)
@@ -197,6 +209,8 @@ final class CLIOrchestrator {
     func stop(keepSession: Bool = false, completion: (() -> Void)? = nil) {
         networkChanges?.cancel()
         networkChanges = nil
+        systemWake?.cancel()
+        systemWake = nil
         box.lock.lock()
         box.stopRequested = true
         if let completion { box.completions.append(completion) }
@@ -411,6 +425,9 @@ enum SystemRoots {
 
 @_silgen_name("ac_oc_network_changed")
 func ac_oc_network_changed(_ engine: OpaquePointer)
+
+@_silgen_name("ac_oc_woke")
+func ac_oc_woke(_ engine: OpaquePointer)
 
 @_silgen_name("ac_oc_network_check")
 func ac_oc_network_check(_ engine: OpaquePointer) -> UnsafeMutablePointer<CChar>?

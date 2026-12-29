@@ -65,6 +65,7 @@ run() {
     [ -n "${GROUP:-}" ] && extra+=(--group "$GROUP")
     local started=$SECONDS
     ( printf 'testpass\n%s' "${ANSWERS:-}" | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
+        ${APPROVAL_UNANSWERED:+ALWAYSCONNECT_TEST_APPROVAL_UNANSWERED="$APPROVAL_UNANSWERED"} \
         "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser "${extra[@]+"${extra[@]}"}" --cafile "$W/ca.pem" \
         --max-attempts "$attempts" --no-routes --debug-child-output --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
         > "$W/$name.out" 2>&1 ) &
@@ -81,6 +82,7 @@ run() {
 run approved 1 --approval-hold 6 & approval_pids=("$!")
 run quick 1 & approval_pids+=("$!")
 run expired 2 --approval-expire 4 & approval_pids+=("$!")
+APPROVAL_UNANSWERED=5 APPROVAL_MIN=60 run unanswered 2 --approval-hold 60 & approval_pids+=("$!")
 run rejected 3 --reject-password & approval_pids+=("$!")
 APPROVAL_MIN=60 run declined 3 --approval-expire 4 & approval_pids+=("$!")
 GROUP=WrongGroup run badgroup 3 --groups & approval_pids+=("$!")
@@ -115,6 +117,11 @@ check "expired: shown as waiting first" "$(has '^STATE awaiting-approval' expire
 check "expired: the approval is asked for again" "$(has '手机上的批准已超时' expired)"
 check "expired: a second login follows" "$(has 'spawning openconnect (attempt 2' expired)"
 check "expired: never stopped as a rejected password" "$(hasnt 'TERMINAL auth-failure' expired)"
+
+check "unanswered: shown as waiting first" "$(has '^STATE awaiting-approval' unanswered)"
+check "unanswered: silent gateway expires and asks again" "$(has '手机上的批准已超时' unanswered)"
+check "unanswered: a second login follows" "$(has 'spawning openconnect (attempt 2' unanswered)"
+check "unanswered: never stopped as wrong password or declined" "$(grep -qE 'TERMINAL (auth-failure|approval-declined)' "$W/unanswered.out" && echo no || echo yes)"
 
 check "rejected: a wrong password still stops at once" "$(has 'TERMINAL auth-failure' rejected)"
 check "rejected: never shown as an approval wait" "$(hasnt 'awaiting-approval' rejected)"
