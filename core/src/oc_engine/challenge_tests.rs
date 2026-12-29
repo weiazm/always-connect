@@ -168,7 +168,7 @@ impl Fixture {
         std::fs::write(&cli, SCRIPT).unwrap();
         std::fs::write(dir.join("mode"), mode).unwrap();
         let pfctl = dir.join("pfctl");
-        std::fs::write(&pfctl, "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n").unwrap();
+        std::fs::write(&pfctl, "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') cat >/dev/null ;;\nesac\n").unwrap();
         for file in [&cli, &pfctl] {
             std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
         }

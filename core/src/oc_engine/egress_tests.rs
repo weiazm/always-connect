@@ -66,7 +66,7 @@ while [ ! -f "$root/exit" ]; do sleep 0.01; done
     )
     .unwrap();
     let pfctl = dir.join("pfctl");
-    std::fs::write(&pfctl, "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n").unwrap();
+    std::fs::write(&pfctl, "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') cat >/dev/null ;;\nesac\n").unwrap();
     for f in [&cli, &pfctl] {
         std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o700)).unwrap();
     }

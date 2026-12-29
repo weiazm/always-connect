@@ -228,7 +228,7 @@ impl Pfctl {
         self.run_input(args, None)
     }
 
-    fn run_input(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
+    fn run_output(&self, args: &[&str], input: Option<&str>) -> Result<(String, String), String> {
         let Some(path) = &self.path else { return Err("pfctl not available on this host".into()) };
         let mut command=Command::new(path);
         let mut child = crate::child_io::spawn(command.args(args)
@@ -251,8 +251,36 @@ impl Pfctl {
             if out.status.success() { written.map_err(|e| e.to_string())?; }
             Ok::<_, String>(out)
         })?;
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        if out.status.success() { Ok(err) } else { Err(err.trim().to_string()) }
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() { Ok((stdout, stderr)) } else { Err(stderr.trim().to_string()) }
+    }
+
+    fn run_input(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
+        self.run_output(args, input).map(|(_, stderr)| stderr)
+    }
+
+    fn status_enabled(stdout: &str, stderr: &str) -> bool {
+        stdout.contains("Status: Enabled") || stderr.contains("Status: Enabled")
+    }
+
+    fn has_active_rules(text: &str) -> bool {
+        text.lines().map(str::trim).any(|line| !line.is_empty() && !line.starts_with('#'))
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.run_output(&["-s", "info"], None)
+            .is_ok_and(|(stdout, stderr)| Self::status_enabled(&stdout, &stderr))
+    }
+
+    fn is_enabled_before(&self, deadline: Instant) -> bool {
+        self.audit(&["-s", "info"], deadline)
+            .is_ok_and(|out| Self::status_enabled(&out.stdout, &out.stderr))
+    }
+
+    fn anchor_loaded(&self) -> bool {
+        self.run_output(&["-a", ANCHOR, "-s", "rules"], None)
+            .is_ok_and(|(stdout, _)| Self::has_active_rules(&stdout))
     }
 
     fn parse_token(text: &str) -> Option<String> {
@@ -264,7 +292,11 @@ impl Pfctl {
 
     fn acquire_enable(&mut self) -> Result<(), String> {
         if self.token.is_some() {
-            return Ok(());
+            if self.is_enabled() {
+                return Ok(());
+            }
+            log("guard: pf was disabled outside AlwaysConnect; dropping stale token and re-enabling");
+            self.token = None;
         }
         let out = self.run(&["-E"])?;
         self.token = Self::parse_token(&out);
@@ -281,16 +313,31 @@ impl Pfctl {
     }
 
     fn load(&mut self, anchor_text: &str, connected: bool, inputs: &Inputs) -> Result<(), String> {
-        self.acquire_enable()?;
-        let result = self.run_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text));
+        let result = self.acquire_enable()
+            .and_then(|()| self.run_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text)));
         crate::network_log::guard_load(anchor_text, connected, inputs, result.is_ok());
         result.map(|_| ())
+    }
+
+    fn confirm_active(&mut self, anchor_text: &str) -> Result<(), &'static str> {
+        if !self.is_enabled() {
+            self.token = None;
+            return Err("pf is not enabled after load");
+        }
+        if Self::has_active_rules(anchor_text) && !self.anchor_loaded() {
+            return Err("pf anchor rules not active after load");
+        }
+        Ok(())
     }
 
     fn load_before(&mut self, anchor_text: &str, inputs: &Inputs, deadline: Instant) -> Result<(), ()> {
         #[cfg(test)]
         {
             self.bounded_load_attempts += 1;
+        }
+        if self.token.is_some() && !self.is_enabled_before(deadline) {
+            log("guard: pf was disabled outside AlwaysConnect; dropping stale token and re-enabling");
+            self.token = None;
         }
         if self.token.is_none() {
             let out = self.audit(&["-E"], deadline)?;
@@ -300,9 +347,10 @@ impl Pfctl {
                 return Err(());
             }
         }
-        let result = self.audit_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text), deadline);
+        let result = self.audit_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text), deadline)
+            .and_then(|_| if self.is_enabled_before(deadline) { Ok(()) } else { self.token = None; Err(()) });
         crate::network_log::guard_load(anchor_text, false, inputs, result.is_ok());
-        result.map(|_| ())
+        result
     }
 
     fn unload(&mut self, why: &str) -> Result<(), String> {
@@ -625,6 +673,30 @@ impl Guard {
         *self.old_state_notice.lock().unwrap() = None;
     }
 
+    /// Minute-level check: if another program disabled pf (`pfctl -d`) or
+    /// cleared our anchor, re-enable pf and reload only our own anchor
+    /// (DESIGN §138, F-18). Never touches foreign rules.
+    pub fn audit_pf(self: &Arc<Self>, holder: &str) -> Option<String> {
+        let mut state = self.state.lock().unwrap();
+        if Self::is_stale(&state, holder) { return None; }
+        let Some(record) = state.record.clone() else { return None; };
+        if record.holder != holder { return None; }
+        let enabled = state.pf.is_enabled();
+        let expected_active = text(record.connected, &record.inputs)
+            .is_some_and(|rules| Pfctl::has_active_rules(&rules));
+        let loaded = !expected_active || state.pf.anchor_loaded();
+        if enabled && loaded {
+            return None;
+        }
+        log(&format!(
+            "guard: periodic pf check found enabled={enabled} anchor_loaded={loaded}; restoring our anchor"
+        ));
+        if !enabled {
+            state.pf.token = None;
+        }
+        self.apply_locked(&mut state, &record.holder, record.connected, &record.inputs)
+    }
+
     /// Load the connected or blocking set for `holder`. None on success
     /// (or when the holder is stale), else the panel's red pf line.
     pub fn apply(self: &Arc<Self>, holder: &str, connected: bool, inputs: &Inputs) -> Option<String> {
@@ -659,6 +731,14 @@ impl Guard {
         }
         if s.pf.load(&anchor,connected,inputs).is_err(){return Some("pf 兜底未生效，断线时无法封网".into());}
         self.record_applied(s,holder,connected,inputs);
+        if let Err(reason) = s.pf.confirm_active(&anchor) {
+            log(&format!("guard: {reason}"));
+            if s.pf.token.is_none() {
+                if let Some(record) = s.record.as_mut() { record.token = None; }
+                self.persist(s);
+            }
+            return Some("pf 兜底未生效，断线时无法封网".into());
+        }
         // A persist declaration normally retains its table. Re-establish the
         // exact contents after load too, so either kernel behaviour is safe.
         if inputs.direct_table && !inputs.block_direct {
@@ -1049,306 +1129,4 @@ impl Guard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn new_split_rules_keep_the_tunnel_set_allowlist() {
-        // A split connection keeps its tunnel set in the blocking form and
-        // carries the login port for later drops. New split rules arriving
-        // then (a site-list update) must not swap in the login allowlist:
-        // that dropped the proxy server and the written networks (§115).
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let tool = dir.path().join("pfctl-stub");
-        std::fs::write(&tool, r#"#!/bin/sh
-d=$(dirname "$0")
-case "$*" in
-    -E) echo "Token: 42" >&2 ;;
-    *" -f -") echo load >> "$d/loads"; cat > "$d/rules" ;;
-esac
-"#).unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = Arc::new(Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
-            grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) }));
-        guard.owner_attached();
-        let count = || std::fs::read_to_string(dir.path().join("loads")).unwrap().lines().count();
-        let rules = || std::fs::read_to_string(dir.path().join("rules")).unwrap();
-        let holder = guard.new_own_holder();
-        let tunnel = Inputs { tunnel_if: "utun5".into(), gateway_ips: vec!["192.0.2.1".into()], physical_if: "en0".into(),
-            allow_networks: vec!["198.51.100.7/32".into(), "192.168.0.0/16".into()], direct_table: true,
-            strict_dns: true, login_port: Some(443), ..Inputs::default() };
-        assert_eq!(guard.apply(&holder, false, &tunnel), None);
-        let loaded = count();
-        let original = guard.held_record().unwrap();
-        assert!(rules().contains("to 198.51.100.7/32 no state"));
-        assert_eq!(guard.update_login_networks("directnet:203.0.113.0/24"), None);
-        assert_eq!(guard.held_record(), Some(original));
-        assert_eq!(count(), loaded);
-        assert!(rules().contains("to 198.51.100.7/32 no state"));
-        assert!(rules().contains("to 192.168.0.0/16 no state"));
-    }
-
-    #[test]
-    fn held_login_networks_load_once_per_change_and_preserve_the_login() {
-        let dir = tempfile::tempdir().unwrap();
-        let tool = dir.path().join("pfctl-stub");
-        std::fs::write(&tool, r#"#!/bin/sh
-d=$(dirname "$0")
-case "$*" in
-    -E) echo "Token: 42" >&2 ;;
-    *" -f -") echo load >> "$d/loads"; cat > "$d/rules" ;;
-esac
-"#).unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = Arc::new(Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
-            grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) }));
-        guard.owner_attached();
-        let count = || std::fs::read_to_string(dir.path().join("loads")).unwrap().lines().count();
-        let rules = || std::fs::read_to_string(dir.path().join("rules")).unwrap();
-        assert_eq!(guard.update_login_networks("directnet:198.51.100.0/24"), None);
-        let holder = guard.new_own_holder();
-        let inputs = Inputs::login("en0", vec!["192.0.2.1".into()], 443);
-        guard.install_login(&holder, &inputs).unwrap();
-        let original = guard.held_record().unwrap();
-        assert!(rules().contains("to 198.51.100.0/24 no state"));
-        let updated = "directnet:203.0.113.0/24\nexcept:ipcidr:203.0.113.128/25\n\
-                       directnet:1.2.3.4/33\ndirectnet:::1/128\nipcidr:192.0.2.0/24";
-        assert_eq!(guard.update_login_networks(updated), None);
-        let after = guard.held_record().unwrap();
-        assert_eq!(after, Record {
-            inputs: Inputs { allow_networks: LoginNetworks { rules: vec!["203.0.113.0/25".into()], ..Default::default() }.on("en0"), ..original.inputs.clone() },
-            ..original
-        });
-        assert!(rules().contains("to 203.0.113.0/25 no state"));
-        for forbidden in ["203.0.113.128", "198.51.100.", "1.2.3.4", "::1/128", "192.0.2.0/24"] {
-            assert!(!rules().contains(forbidden), "{forbidden}");
-        }
-        assert_eq!(guard.update_login_networks(updated), None);
-        assert_eq!(count(), 2);
-        assert_eq!(guard.update_login_networks(""), None);
-        assert!(!rules().contains("to 203.0.113."));
-        assert_eq!(count(), 3);
-
-        // 本地局域网直连 off: only the rules' own networks stay open.
-        assert_eq!(guard.update_login_networks("directnet:198.51.100.0/24"), None);
-        let open = guard.held_record().unwrap().inputs.allow_networks;
-        guard.close_lan(true);
-        assert_eq!(guard.held_record().unwrap().inputs.allow_networks, ["198.51.100.0/24"]);
-        guard.install_login(&holder, &inputs).unwrap();
-        assert_eq!(guard.held_record().unwrap().inputs.allow_networks, ["198.51.100.0/24"], "the next login opened it again");
-        guard.close_lan(false);
-        assert_eq!(guard.held_record().unwrap().inputs.allow_networks, open);
-
-        // What the gateway left out follows the same switch, in this connection only.
-        let modem = "to 172.31.240.0/20 no state";
-        guard.note_gateway_networks(&holder, &["172.31.240.0/20".into()]);
-        guard.install_login(&holder, &inputs).unwrap();
-        assert!(rules().contains(modem));
-        guard.close_lan(true);
-        assert!(!rules().contains(modem));
-        guard.close_lan(false);
-        assert!(rules().contains(modem));
-        let next = guard.new_own_holder();
-        guard.note_gateway_networks(&holder, &["172.31.240.0/20".into()]);
-        guard.install_login(&next, &inputs).unwrap();
-        assert!(!rules().contains(modem), "another connection has not heard from its gateway yet");
-    }
-
-    #[test]
-    fn the_lan_switch_shows_in_whether_the_list_covers_the_macs_own_address() {
-        let own = [u32::from(std::net::Ipv4Addr::new(192, 168, 127, 2))];
-        let list = |networks: &[&str]| networks.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        assert_eq!(lan_left_out(&list(&["192.168.127.0/24", "203.0.113.0/24"]), &own), Some(false));
-        assert_eq!(lan_left_out(&list(&["192.168.0.0/16"]), &own), Some(false));
-        assert_eq!(lan_left_out(&list(&["203.0.113.0/24"]), &own), Some(true));
-        assert_eq!(lan_left_out(&[], &own), Some(true));
-        assert_eq!(lan_left_out(&[], &[]), None, "no network: nothing to tell by");
-    }
-
-    #[test]
-    fn startup_removes_the_legacy_proxy_anchor_and_reference_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let tool = dir.path().join("pfctl-stub");
-        std::fs::write(&tool, r#"#!/bin/sh
-d=$(dirname "$0")
-printf '%s\n' "$*" >> "$d/calls"
-if [ -f "$d/fail" ] && [ "$*" = '-a com.apple/301.AlwaysConnectProxy -F rules' ]; then exit 1; fi
-"#).unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
-            grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) });
-        let token = dir.path().join("proxy-pf-token");
-        let calls = dir.path().join("calls");
-        let fail = dir.path().join("fail");
-        std::fs::write(&token, "42\n").unwrap();
-        std::fs::write(&fail, "").unwrap();
-        guard.clear_legacy_proxy_at_start();
-        assert!(token.is_file());
-        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
-        std::fs::remove_file(fail).unwrap();
-        std::fs::remove_file(&calls).unwrap();
-        guard.clear_legacy_proxy_at_start();
-        assert!(!token.exists());
-        assert_eq!(std::fs::read_to_string(calls).unwrap(), concat!(
-            "-a com.apple/301.AlwaysConnectProxy -F nat\n",
-            "-a com.apple/301.AlwaysConnectProxy -F rules\n",
-            "-X 42\n",
-        ));
-    }
-
-    #[test]
-    fn failed_table_removal_is_not_reported_as_clean() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("ac-guard-delete-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tool = dir.join("pfctl-stub");
-        std::fs::write(&tool, "#!/bin/sh\ncase \"$*\" in *delete*) exit 1;; -E) echo 'Token : 123' >&2;; esac\ncat >/dev/null\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = Arc::new(Guard::new(Settings { support_dir: dir.clone(), boot: Some("B1".into()),
-            grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into()) }));
-        let inputs = Inputs { tunnel_if: "utun5".into(), gateway_ips: vec!["198.51.100.1".into()],
-            physical_if: "en0".into(), allow_networks: vec![], local_dns_servers: vec![], tunnel_dns_servers:vec![], direct_table: true, strict_dns: false, block_direct: false, ..Inputs::default() };
-        let holder = guard.new_own_holder();
-        assert!(guard.apply(&holder, false, &inputs).is_none());
-        assert!(guard.add_direct(&["203.0.113.9".into()]));
-        assert!(guard.refresh_bootstrap_dns("en5", &["192.168.2.1".into()]));
-        let (_, refreshed) = guard.held().unwrap();
-        assert_eq!(refreshed.physical_if, "en5");
-        assert_eq!(refreshed.local_dns_servers, vec!["192.168.2.1"]);
-        assert_eq!(guard.direct_addresses(), vec!["203.0.113.9"]);
-        assert!(!guard.remove_direct(&["203.0.113.9".into()]));
-        assert_eq!(guard.direct_addresses(), vec!["203.0.113.9"]);
-        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
-        assert!(guard.remove_direct(&["203.0.113.9".into()]));
-        assert!(guard.direct_addresses().is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn service_restart_keeps_base_protection_without_replaying_dynamic_bypasses() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir=std::env::temp_dir().join(format!("ac-guard-restart-{}",std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();let tool=dir.join("pfctl-stub");
-        std::fs::write(&tool,"#!/bin/sh\nif [ \"$1\" = -E ];then echo 'Token : 123' >&2;fi\ncat >/dev/null\nexit 0\n").unwrap();
-        std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let settings=||Settings{support_dir:dir.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())};
-        let guard=Arc::new(Guard::new(settings()));guard.owner_attached();let holder=guard.new_own_holder();
-        let inputs=Inputs{tunnel_if:"utun5".into(),gateway_ips:vec!["198.51.100.1".into()],physical_if:"en0".into(),allow_networks:vec![],local_dns_servers:vec![],tunnel_dns_servers:vec![],direct_table:true,strict_dns:true,block_direct:false,..Inputs::default()};
-        assert!(guard.apply(&holder,false,&inputs).is_none());assert!(guard.add_direct(&["203.0.113.9".into()]));
-        let recovered=Arc::new(Guard::new(settings()));recovered.adopt_at_start();recovered.owner_attached();
-        assert!(recovered.is_holding());assert!(recovered.held().unwrap().1.block_direct);
-        assert!(!recovered.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
-        assert_eq!(recovered.direct_addresses(),vec!["203.0.113.9"]);
-        recovered.release(None,reason::USER);std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_hold_left_by_the_retired_native_engine_is_adopted_and_can_always_be_released() {
-        // Versions before §124 held the network as "cisco" (a kill switch for
-        // Cisco's own client) and wrote two fields that no longer exist.
-        let dir = tempfile::tempdir().unwrap();
-        let tool = dir.path().join("pfctl-stub");
-        std::fs::write(&tool, r#"#!/bin/sh
-d=$(dirname "$0")
-case "$*" in
-    -E) echo "Token: 42" >&2 ;;
-    *" -f -") cat > "$d/rules" ;;
-    *"-F rules") : > "$d/rules" ;;
-esac
-"#).unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let rules = || std::fs::read_to_string(dir.path().join("rules")).unwrap();
-        let start = || {
-            std::fs::write(dir.path().join("guard.json"), r#"{"bootSession":"B1","token":"7","holder":"cisco","connected":true,
-                "inputs":{"tunnelIf":"utun9","gatewayIps":["198.51.100.7"],"physicalIf":"en0","allowNetworks":[],"allowDNS":true,
-                "loginPort":443,"loginUDP":true,"loginGeneration":3}}"#).unwrap();
-            let guard = Arc::new(Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
-                grace: Duration::from_secs(120), pfctl: Some(tool.to_string_lossy().into_owned()) }));
-            guard.adopt_at_start();
-            guard.owner_attached();
-            guard
-        };
-        // Fail closed first: no tunnel of the old client, no open DNS, TCP to the gateway only.
-        let guard = start();
-        assert!(guard.is_holding() && guard.is_blocking_own());
-        assert!(rules().contains("proto tcp to 198.51.100.7 port 443 no state"));
-        assert!(rules().ends_with("block drop out quick all\n") && !rules().contains("utun9"));
-        // The user's "restore the direct network" lets go of it.
-        guard.release(None, reason::USER);
-        assert!(!guard.is_holding() && rules().is_empty());
-        assert!(!dir.path().join("guard.json").exists());
-        // A new connection takes it over and can release it as its own.
-        let guard = start();
-        let holder = guard.new_own_holder();
-        guard.install_login(&holder, &Inputs::login("en0", vec!["192.0.2.1".into()], 443)).unwrap();
-        assert_eq!(guard.holder().as_deref(), Some(holder.as_str()));
-        assert!(!rules().contains("198.51.100.7"));
-        guard.release(Some(&holder), reason::USER);
-        assert!(!guard.is_holding() && rules().is_empty());
-    }
-
-    #[test]
-    fn swift_records_still_decode() {
-        let old = r#"{"bootSession":"B","token":"10088","holder":"cisco","connected":false,
-            "inputs":{"tunnelIf":"utun99","gatewayIps":["198.51.100.7"],"physicalIf":"en0","allowNetworks":[],"allowDNS":true}}"#;
-        let r: Record = serde_json::from_str(old).unwrap();
-        assert_eq!(r.inputs.local_dns_servers, Vec::<String>::new());
-        assert!(!r.inputs.direct_table && r.direct.is_none() && r.token.as_deref() == Some("10088"));
-        let json = serde_json::to_string(&r).unwrap();
-        assert!(!json.contains("allowDNS") && json.contains("\"localDNSServers\":[]") && json.contains("\"bootSession\":\"B\""));
-        assert_eq!(Pfctl::parse_token("No ALTQ support in kernel\nToken : 10093\n").as_deref(), Some("10093"));
-        assert!(is_ip("2001:db8::5") && is_ip("203.0.113.1") && !is_ip("not-an-ip"));
-    }
-    #[test]
-    fn full_apply_restores_direct_table_even_when_reload_clears_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir=std::env::temp_dir().join(format!("ac-table-reload-{}",std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();let tool=dir.join("pfctl-stub");
-        std::fs::write(&tool,r#"#!/bin/sh
-D=$(dirname "$0")
-if [ "$1" = -E ];then echo 'Token : 123' >&2;exit 0;fi
-if [ "$5" = -f ];then cat > "$D/rules"; : > "$D/table";exit 0;fi
-if [ "$5" = -T ];then
-  op=$6;shift 6
-  case "$op" in
-    replace|flush)
-      if [ -f "$D/fail-final" ] && /usr/bin/grep -q 'pass out quick to <ac_direct>' "$D/rules";then exit 1;fi
-      : > "$D/table";;
-  esac
-  case "$op" in add|replace) for ip do echo "$ip" >> "$D/table";done;;esac
-fi
-exit 0
-"#).unwrap();
-        std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard=Arc::new(Guard::new(Settings{support_dir:dir.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())}));
-        guard.owner_attached();let holder=guard.new_own_holder();
-        let inputs=Inputs{tunnel_if:"utun5".into(),gateway_ips:vec!["198.51.100.1".into()],physical_if:"en0".into(),direct_table:true,strict_dns:true,..Inputs::default()};
-        assert!(guard.add_direct(&["203.0.113.9".into()]));
-        assert!(guard.apply(&holder,false,&inputs).is_none());
-        assert_eq!(std::fs::read_to_string(dir.join("table")).unwrap(),"203.0.113.9\n","final rule reload must not leave an empty table");
-        std::fs::write(dir.join("fail-final"),"").unwrap();
-        assert!(guard.apply(&holder,false,&inputs).is_some());
-        assert!(guard.held().unwrap().1.block_direct,"failure after activation must return to the conservative base");
-        assert!(!std::fs::read_to_string(dir.join("rules")).unwrap().contains("pass out quick to <ac_direct>"));
-        guard.release(None,reason::USER);std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn gateway_bootstrap_does_not_replace_an_active_engines_physical_dns() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir=std::env::temp_dir().join(format!("ac-active-bootstrap-{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();
-        let tool=dir.join("pfctl-stub");std::fs::write(&tool,"#!/bin/sh\nif [ \"$1\" = -E ];then echo 'Token : 123' >&2;fi\ncat >/dev/null\nexit 0\n").unwrap();std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard=Arc::new(Guard::new(Settings{support_dir:dir.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())}));guard.owner_attached();
-        let engine=crate::oc_engine::Engine::new(crate::oc_engine::Config{no_routes:true,test_active:true,support_dir:dir.to_string_lossy().into(),script_path:"/usr/bin/true".into(),..Default::default()},crate::oc_engine::Hooks{state:Box::new(|_,_|{}),terminal:Box::new(|_|{}),network_available: Box::new(|| true), physical_network:Box::new(|_|None),local_dns:Box::new(|_|vec![]),system_roots:Box::new(||None), verify_bundled_code: Box::new(|_| false),stopped:Box::new(||{})},guard.clone());
-        let holder=engine.holder();let inputs=Inputs{tunnel_if:"utun5".into(),physical_if:"en7".into(),gateway_ips:vec!["198.51.100.1".into()],local_dns_servers:vec!["192.168.7.1".into()],strict_dns:true,..Default::default()};
-        assert!(guard.apply(&holder,false,&inputs).is_none());
-        let changed=guard.refresh_bootstrap_dns("en0",&["192.168.1.1".into()]);let held=guard.held().unwrap().1;
-        engine.stop(false,false);drop(engine);guard.release(None,reason::USER);
-        assert!(!changed,"a resolver call cannot override the active engine's physical path");assert_eq!(held.physical_if,"en7");assert_eq!(held.local_dns_servers,vec!["192.168.7.1"]);
-        // The actor's asynchronous stop may still finish its private journals.
-    }
-
-}
+mod tests;

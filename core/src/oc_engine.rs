@@ -604,6 +604,7 @@ struct Core {
     network_routes_error: Option<String>,
     routes_need_repoint: bool,
     last_route_audit: Instant,
+    last_pf_audit: Instant,
     route_audit_pending: bool,
     split_addresses: HashSet<String>,
     /// The gate's revision the last sync worked from.
@@ -748,6 +749,7 @@ impl Engine {
                 network_routes_error: None,
                 routes_need_repoint: false,
                 last_route_audit: Instant::now(),
+                last_pf_audit: Instant::now(),
                 route_audit_pending: true,
                 split_revision: 0,
                 network_facts: None,

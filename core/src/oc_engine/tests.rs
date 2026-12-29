@@ -838,7 +838,7 @@ fn optional_route_failure_keeps_initial_and_reenabled_base_protection() {
     let support=std::env::temp_dir().join(format!("ac-base-protection-{}",std::process::id()));
     let _=std::fs::remove_dir_all(&support);std::fs::create_dir_all(&support).unwrap();
     let tool=support.join("pfctl-stub");
-    std::fs::write(&tool,"#!/bin/sh\nif [ \"$1\" = -E ]; then echo 'Token : 123' >&2; fi\ncase \"$*\" in *delete*|*replace*|*flush*) [ ! -f \"$0.fail\" ] || exit 1;; esac\ncat >/dev/null\nexit 0\n").unwrap();
+    std::fs::write(&tool,"#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *delete*|*replace*|*flush*) [ ! -f \"$0.fail\" ] || exit 1 ;;\n  *'-f -') cat >/dev/null ;;\nesac\nexit 0\n").unwrap();
     std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
     let guard=Arc::new(Guard::new(network_guard::Settings {support_dir:support.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())}));
     guard.owner_attached();

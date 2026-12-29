@@ -101,6 +101,11 @@ impl Core {
             && self.last_route_audit.elapsed() >= Duration::from_secs(60)
     }
 
+    fn pf_audit_due(&self) -> bool {
+        self.config.drop_protection && !self.stop_requested
+            && self.last_pf_audit.elapsed() >= Duration::from_secs(60)
+    }
+
     pub(super) fn split_rules(&self) -> dns_forwarder::SplitRules {
         dns_forwarder::SplitRules::new(self.config.direct_domains.as_deref().unwrap_or_default())
             .with_protection(self.protected_sites.clone())
@@ -940,6 +945,7 @@ impl Shared {
         // failures may disable bypasses, never the physical blocking policy.
         if let Some(error)=self.guard.apply(&self.holder,connected,&inputs) {c.pf_error=Some(error.clone());self.report(c,&error);return false;}
         c.pf_needs_load=false;
+        c.last_pf_audit=Instant::now();
         if split {c.split_needs_sync=true;}
         c.pf_error=None;true
     }
@@ -1039,10 +1045,17 @@ impl Shared {
         } else if c.take_repair_turn(Instant::now()) {
             let astray = self.routes.astray();
             if !c.routes_need_repoint && !astray.is_empty() { self.routes.remove(&astray); }
-        } else if !c.route_audit_due() { return; }
+        } else if !c.route_audit_due() && !c.pf_audit_due() { return; }
         // Watcher/fallback events are protection retry opportunities even
         // without fresh physical facts. Optional work has its own gates.
         if c.pf_needs_load { self.apply_base_pf(c); }
+        if c.pf_audit_due() {
+            c.last_pf_audit = Instant::now();
+            if let Some(error) = self.guard.audit_pf(&self.holder) {
+                c.pf_error = Some(error.clone());
+                self.report(c, &error);
+            }
+        }
         if c.recovery_suspended() {
             if c.split_needs_sync { self.sync_split_routes(c); }
             if c.network_routes_error.is_some() || c.routes_need_repoint { self.route_networks_direct(c); }
