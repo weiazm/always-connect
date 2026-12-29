@@ -2260,9 +2260,12 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         step("read clone resources")
         configured = json.loads(tart("get", name, "--format", "json", capture_output=True,
                                      timeout=8).stdout)
-        info.update(cpu_count=configured["CPU"], memory_mib=configured["Memory"])
+        # Starting up keeps a guest's processors busy; two guests may take up
+        # to two thirds of the host's.
+        processors = max(configured["CPU"], min(4, (os.cpu_count() or 0) // 3))
+        info.update(cpu_count=processors, memory_mib=configured["Memory"])
         step("give the clone its own MAC address")
-        tart("set", name, "--random-mac", "--display", f"{display.PIXELS[0]}x{display.PIXELS[1]}px", timeout=30)
+        tart("set", name, "--random-mac", "--cpu", str(processors), "--display", f"{display.PIXELS[0]}x{display.PIXELS[1]}px", timeout=30)
         mac = clone_mac(name)
         step("start the VM's userspace network")
         network = usernet.UserNetwork(WORK, run / "gvproxy.log", mac)
