@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
@@ -48,6 +49,11 @@ import Security
 /// choice are Rust (core/src/relay.rs), called through ac_relay_*.
 final class CertificateRelay {
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
+    struct IssuerSubject: Equatable {
+        let issuer: String
+        let subject: String
+    }
+
     struct ClientIdentity {
         let identity: SecIdentity
         let name: String
@@ -58,6 +64,9 @@ final class CertificateRelay {
         let selfSigned: Bool
         /// SHA-256 of the certificate, the stable key saved in settings.
         let digest: String
+        /// SHA-256 of normalized issuer and subject sequences (F-15).
+        var issuerDigest: String? = nil
+        var subjectDigest: String? = nil
     }
 
     struct Prepared {
@@ -73,13 +82,44 @@ final class CertificateRelay {
     var onDatagramFlow: ((String) -> Void)?
     var onGatewayUnreachable: ((String) -> Void)?
     var onGatewayTrustChanged: ((Bool) -> Void)?
+    /// Called on the relay queue when waiting for the user to approve
+    /// using the client certificate's private key in the keychain (F-16).
+    var onKeyPermissionChanged: ((Bool) -> Void)?
+    /// Handshake budgets (overridable in the relay harness to test F-16 quickly).
+    var gatewaySilentTimeout: TimeInterval = 10
+    var handshakeMaxTimeout: TimeInterval = 20
+    var keyPermissionTimeout: TimeInterval = 300
+    var keyPromptRevealDelay: TimeInterval = 1.5
+    var keyPromptWatchInterval: TimeInterval = 1.0
+    var challengeDelay: TimeInterval = 0
+    /// Positive evidence that macOS is currently showing a keychain permission
+    /// dialog on screen (CGWindowListCopyWindowInfo owner == "SecurityAgent",
+    /// which requires no screen-recording permission). Overridable in tests.
+    var isKeyPromptVisible: () -> Bool = CertificateRelay.hasSecurityAgentPromptOnScreen
     private var gatewayTrusted: Bool?
     private var silentHandshakes = 0
+    private var keyPermissionPairs = 0
 
-    enum RelayError: LocalizedError {
+    static func hasSecurityAgentPromptOnScreen() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return false }
+        return list.contains { window in
+            guard let owner = window[kCGWindowOwnerName as String] as? String,
+                  owner == "SecurityAgent" else { return false }
+            if let bounds = window[kCGWindowBounds as String] as? [String: Any],
+               let width = bounds["Width"] as? Double, let height = bounds["Height"] as? Double {
+                return width > 0 && height > 0
+            }
+            return true
+        }
+    }
+
+    enum RelayError: LocalizedError, Equatable {
         case noIdentity
         case badAddress
         case unresolved
+        case diskFull
         case certificate
         case listener(String)
 
@@ -88,6 +128,7 @@ final class CertificateRelay {
             case .noIdentity: return "钥匙串里没有可用的公司证书，请在设置里选择证书"
             case .badAddress: return "服务器地址无效"
             case .unresolved: return "解析不到网关地址，请检查网络"
+            case .diskFull: return "磁盘空间不足，无法启动登录，请清理磁盘后再试"
             case .certificate: return "生成本地临时证书失败"
             case .listener(let reason): return reason
             }
@@ -102,7 +143,9 @@ final class CertificateRelay {
     /// read and swapped on `queue` only (§45).
     private var clientIdentity: SecIdentity
     private var clientExpires: Date?
+    private var clientDigest: String
     private let renewal: (() -> ClientIdentity?)?
+    private let isPresent: ((String) -> Bool)?
     private var reportedNoRenewal = false
     private let upstreamPort: UInt16
     private let anchor: SecCertificate?
@@ -123,24 +166,46 @@ final class CertificateRelay {
     /// network health (§一百一十二); nil before `prepare`. Its own lock:
     /// the panel reads it every second and must never wait on `queue`.
     var gatewayEndpoint: String? { endpointLock.lock(); defer { endpointLock.unlock() }; return endpoint }
+    /// Issuer and subject digests of the client certificate currently in use (F-15).
+    var activeCertificateIdentity: IssuerSubject? {
+        endpointLock.lock(); defer { endpointLock.unlock() }; return activeIdentity
+    }
+    /// SHA-256 digest of the client certificate currently in use (F-09).
+    var activeCertificateDigest: String {
+        endpointLock.lock(); defer { endpointLock.unlock() }; return activeDigest
+    }
     private let endpointLock = NSLock()
     private var endpoint: String?
+    private var activeIdentity: IssuerSubject?
+    private var activeDigest = ""
+
+    private func setActiveIdentity(digest: String, issuer: String?, subject: String?) {
+        endpointLock.lock()
+        activeDigest = digest
+        activeIdentity = issuer.flatMap { i in subject.map { IssuerSubject(issuer: i, subject: $0) } }
+        endpointLock.unlock()
+    }
 
     /// `upstreamPort` and `anchor` exist for the harness only (a mock
     /// gateway on another loopback port, trusted through its test CA);
     /// the App keeps the gateway's own port and the system trust store.
     /// `renewal` (the automatic choice only) names the certificate to
-    /// use once `expires` has passed (§45).
+    /// use once `expires` has passed (§45) or the identity is removed (§137).
     init(host: String, port: UInt16, identity: SecIdentity, expires: Date? = nil,
+         digest: String = "", issuerDigest: String? = nil, subjectDigest: String? = nil,
          renewal: (() -> ClientIdentity?)? = nil,
+         isPresent: ((String) -> Bool)? = nil,
          upstreamPort: UInt16? = nil, anchor: SecCertificate? = nil) {
         self.host = host
         self.port = port
         self.clientIdentity = identity
         self.clientExpires = expires
+        self.clientDigest = digest
         self.renewal = renewal
+        self.isPresent = isPresent ?? (renewal != nil && !digest.isEmpty ? { Self.identityExists(digest: $0) } : nil)
         self.upstreamPort = upstreamPort ?? port
         self.anchor = anchor
+        setActiveIdentity(digest: digest, issuer: issuerDigest, subject: subjectDigest)
     }
 
     // MARK: - Keychain identities
@@ -148,16 +213,22 @@ final class CertificateRelay {
     /// Client-authentication identities in the keychain, without
     /// touching their private keys (no prompt).
     static func clientIdentities() -> [ClientIdentity] {
+        allClientIdentities(validOnly: true)
+    }
+
+    static func allClientIdentities(validOnly: Bool) -> [ClientIdentity] {
         let context = LAContext()
         context.interactionNotAllowed = true
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecMatchLimit as String: kSecMatchLimitAll,
             kSecReturnRef as String: true,
             kSecMatchPolicy as String: SecPolicyCreateSSL(false, nil),
-            kSecMatchValidOnDate as String: Date(),
             kSecUseAuthenticationContext as String: context,
         ]
+        if validOnly {
+            query[kSecMatchValidOnDate as String] = Date()
+        }
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let entries = result as? [SecIdentity] else { return [] }
@@ -185,24 +256,203 @@ final class CertificateRelay {
             }
             let subject = SecCertificateCopyNormalizedSubjectSequence(certificate) as Data?
             let issuer = SecCertificateCopyNormalizedIssuerSequence(certificate) as Data?
+            func sha256Hex(_ data: Data?) -> String? {
+                data.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+            }
             return ClientIdentity(
                 identity: identity,
                 name: SecCertificateCopySubjectSummary(certificate) as String? ?? "证书",
                 expires: date(kSecOIDX509V1ValidityNotAfter),
                 issued: date(kSecOIDX509V1ValidityNotBefore),
                 selfSigned: subject != nil && subject == issuer,
-                digest: digest)
+                digest: digest,
+                issuerDigest: sha256Hex(issuer),
+                subjectDigest: sha256Hex(subject))
         }.sorted { $0.name < $1.name }
     }
 
+    static func identityExists(digest: String) -> Bool {
+        !digest.isEmpty && clientIdentities().contains { $0.digest == digest }
+    }
+
     /// Certificates that can be the VPN login one: issued by someone
-    /// else (a CA), newest first. Renewals share a name; the newest
-    /// valid one wins (DESIGN.md §23.10).
-    static func loginCandidates() -> [ClientIdentity] {
-        clientIdentities().filter { !$0.selfSigned }.sorted {
+    /// else (a CA), newest first. When `preferred` (the issuer and subject
+    /// that last succeeded, DESIGN.md §137 F-15) is given, matching renewals
+    /// come first; otherwise the newest valid one wins (§23.10).
+    static func loginCandidates(preferring preferred: IssuerSubject? = nil) -> [ClientIdentity] {
+        let sorted = clientIdentities().filter { !$0.selfSigned }.sorted {
             ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
                 > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
         }
+        guard let preferred else { return sorted }
+        let matching = sorted.filter {
+            $0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject
+        }
+        let others = sorted.filter {
+            !($0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject)
+        }
+        return matching + others
+    }
+
+    /// Expired CA-issued client certificates in the keychain, most recently
+    /// expired first (DESIGN.md §137, F-11).
+    static func expiredLoginCandidates(now: Date = Date()) -> [ClientIdentity] {
+        allClientIdentities(validOnly: false)
+            .filter { !$0.selfSigned && ($0.expires ?? .distantFuture) <= now }
+            .sorted {
+                ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
+                    > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
+            }
+    }
+
+    /// Pure metadata for certificate selection and expiry decisions (testable
+    /// without touching the login keychain).
+    struct IdentityRecord: Equatable {
+        let digest: String
+        let expires: Date?
+        let issued: Date?
+        let selfSigned: Bool
+        var issuerDigest: String? = nil
+        var subjectDigest: String? = nil
+    }
+
+    enum LoginIdentityDecision: Equatable {
+        case use(String)
+        case noneExplicit
+        case noCertificate
+        case expired(Date, manual: Bool)
+        case missingManual
+    }
+
+    enum LoginIdentityResolution {
+        case use(ClientIdentity)
+        case noneExplicit
+        case noCertificate
+        case expired(Date, manual: Bool)
+        case missingManual
+    }
+
+    static func decideLoginIdentity(choice: String?, valid: [IdentityRecord], all: [IdentityRecord],
+                                    preferred: IssuerSubject? = nil,
+                                    hostPreviouslyUsedCertificate: Bool = false,
+                                    now: Date = Date()) -> LoginIdentityDecision {
+        if choice == "none" { return .noneExplicit }
+        if let digest = choice {
+            if let match = valid.first(where: { $0.digest == digest }) {
+                return .use(match.digest)
+            }
+            if let expired = all.first(where: { $0.digest == digest }),
+               let date = expired.expires, date <= now {
+                return .expired(date, manual: true)
+            }
+            return .missingManual
+        }
+        let validCandidates = valid.filter { !$0.selfSigned }.sorted {
+            ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
+                > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
+        }
+        if let preferred,
+           let matched = validCandidates.first(where: {
+               $0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject
+           }) {
+            return .use(matched.digest)
+        }
+        if let best = validCandidates.first {
+            return .use(best.digest)
+        }
+        // Only stop locally for an expired automatic certificate when this exact
+        // gateway previously logged in with a client certificate (F-11). Gateways
+        // that do not require a client certificate (§133) must keep logging in direct.
+        guard hostPreviouslyUsedCertificate else { return .noCertificate }
+        let expiredCandidates = all
+            .filter { !$0.selfSigned && ($0.expires ?? .distantFuture) <= now }
+            .sorted {
+                ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
+                    > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
+            }
+        if let preferred,
+           let matched = expiredCandidates.first(where: {
+               $0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject
+           }),
+           let date = matched.expires {
+            return .expired(date, manual: false)
+        }
+        if let latestExpired = expiredCandidates.first, let date = latestExpired.expires {
+            return .expired(date, manual: false)
+        }
+        return .noCertificate
+    }
+
+    static func resolveLoginIdentity(choice: String?, preferred: IssuerSubject? = nil,
+                                     hostPreviouslyUsedCertificate: Bool = false,
+                                     now: Date = Date()) -> LoginIdentityResolution {
+        if choice == "none" { return .noneExplicit }
+        let valid = clientIdentities()
+        let validRecords = valid.map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
+        if let digest = choice, let match = valid.first(where: { $0.digest == digest }) {
+            return .use(match)
+        }
+        if choice == nil, let best = loginCandidates(preferring: preferred).first {
+            return .use(best)
+        }
+        guard choice != nil || hostPreviouslyUsedCertificate else { return .noCertificate }
+        let all = allClientIdentities(validOnly: false)
+        let allRecords = all.map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
+        switch decideLoginIdentity(choice: choice, valid: validRecords, all: allRecords,
+                                   preferred: preferred,
+                                   hostPreviouslyUsedCertificate: hostPreviouslyUsedCertificate,
+                                   now: now) {
+        case .use(let digest):
+            if let match = valid.first(where: { $0.digest == digest }) { return .use(match) }
+            return .noCertificate
+        case .noneExplicit: return .noneExplicit
+        case .noCertificate: return .noCertificate
+        case .expired(let date, let manual): return .expired(date, manual: manual)
+        case .missingManual: return .missingManual
+        }
+    }
+
+    /// When a gateway explicitly rejects client certificates (Certificate Validation
+    /// Failure) and this Mac has only an expired company certificate, return the
+    /// message naming its expiry date (F-11).
+    static func expiredDetailAfterGatewayRefusal(choice: String?, valid: [IdentityRecord],
+                                                 all: [IdentityRecord], now: Date = Date()) -> String? {
+        guard choice != "none" else { return nil }
+        if case .expired(let date, let manual) = decideLoginIdentity(
+            choice: choice, valid: valid, all: all, hostPreviouslyUsedCertificate: true, now: now
+        ) {
+            return expiredMessage(expires: date, manual: manual)
+        }
+        return nil
+    }
+
+    static func expiredDetailAfterGatewayRefusal(choice: String?, now: Date = Date()) -> String? {
+        guard choice != "none" else { return nil }
+        let valid = clientIdentities().map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
+        let all = allClientIdentities(validOnly: false).map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
+        return expiredDetailAfterGatewayRefusal(choice: choice, valid: valid, all: all, now: now)
+    }
+
+    static func expiredMessage(expires: Date, manual: Bool) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let date = formatter.string(from: expires)
+        return manual
+            ? "设置里选的登录证书已于 \(date) 过期，请在账号设置里更换证书或联系管理员更新"
+            : "公司登录证书已于 \(date) 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"
     }
 
     /// The user's manual choice when there is one, else the automatic
@@ -333,23 +583,28 @@ final class CertificateRelay {
         pairs.removeAll()
     }
 
-    /// The certificate for the next gateway connection (§45). The relay
-    /// lives as long as the session, reconnects included, so a
-    /// certificate that expires on the way would be presented on every
-    /// retry and refused. With the automatic choice, an expired one is
-    /// swapped for the newest valid one (a renewal the device
-    /// management put in the keychain) at the next connection. A date
-    /// comparison per connection; the keychain is read only after expiry.
+    /// The certificate for the next gateway connection (§45, §137 F-15).
+    /// With the automatic choice, an expired or removed identity is swapped
+    /// for the best valid candidate in the keychain at the next connection.
     private func identityForNextConnection() -> SecIdentity {
-        guard let expires = clientExpires, expires <= Date(), let renewal else { return clientIdentity }
+        guard let renewal else { return clientIdentity }
+        let expired = clientExpires.map { $0 <= Date() } ?? false
+        let removed = !expired && !clientDigest.isEmpty && (isPresent.map { !$0(clientDigest) } ?? false)
+        guard expired || removed else { return clientIdentity }
         if let fresh = renewal(), (fresh.expires ?? .distantFuture) > Date() {
             clientIdentity = fresh.identity
             clientExpires = fresh.expires
+            clientDigest = fresh.digest
+            setActiveIdentity(digest: fresh.digest, issuer: fresh.issuerDigest, subject: fresh.subjectDigest)
             reportedNoRenewal = false
-            RelayLog.write("client certificate expired: switched to the newest valid one in the keychain")
+            RelayLog.write(removed
+                ? "client certificate removed: switched to another valid one in the keychain"
+                : "client certificate expired: switched to the newest valid one in the keychain")
         } else if !reportedNoRenewal {
             reportedNoRenewal = true
-            RelayLog.write("client certificate expired and the keychain has no valid one")
+            RelayLog.write(removed
+                ? "client certificate removed and the keychain has no valid one"
+                : "client certificate expired and the keychain has no valid one")
         }
         return clientIdentity
     }
@@ -358,9 +613,22 @@ final class CertificateRelay {
         guard let ip = gatewayIp else { incoming.cancel(); return }
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
-        sec_protocol_options_set_local_identity(options, sec_identity_create(identityForNextConnection())!)
-        sec_protocol_options_set_tls_server_name(options, host)
         let anchor = self.anchor
+        let pairBox = BoxPair()
+        sec_protocol_options_set_challenge_block(options, { [weak self] _, complete in
+            guard let self else { complete(nil); return }
+            pairBox.pair?.noteCertificateRequested()
+            let identity = self.identityForNextConnection()
+            let secId = sec_identity_create(identity)
+            if self.challengeDelay > 0 {
+                self.queue.asyncAfter(deadline: .now() + self.challengeDelay) {
+                    complete(secId)
+                }
+            } else {
+                complete(secId)
+            }
+        }, queue)
+        sec_protocol_options_set_tls_server_name(options, host)
         sec_protocol_options_set_verify_block(options, { [weak self] _, trust, complete in
             let object = sec_trust_copy_ref(trust).takeRetainedValue()
             var configured = true
@@ -371,7 +639,10 @@ final class CertificateRelay {
             }
             // System trust and the gateway's host name, as any client.
             let accepted = configured && SecTrustEvaluateWithError(object, nil)
-            if !accepted { Self.log.error("relay: gateway certificate rejected") }
+            if !accepted {
+                Self.log.error("relay: gateway certificate rejected")
+                pairBox.pair?.markGatewayCertificateRejected()
+            }
             if let self, self.gatewayTrusted != accepted {
                 self.gatewayTrusted = accepted
                 self.onGatewayTrustChanged?(accepted)
@@ -391,10 +662,24 @@ final class CertificateRelay {
             using: parameters)
         pairCount += 1
         let pair = Pair(incoming: incoming, outgoing: outgoing, queue: queue, number: pairCount,
-                        gatewayIp: ip)
+                        gatewayIp: ip,
+                        gatewaySilentTimeout: gatewaySilentTimeout,
+                        handshakeMaxTimeout: handshakeMaxTimeout,
+                        keyPermissionTimeout: keyPermissionTimeout,
+                        keyPromptRevealDelay: keyPromptRevealDelay,
+                        keyPromptWatchInterval: keyPromptWatchInterval,
+                        isKeyPromptVisible: isKeyPromptVisible)
+        pairBox.pair = pair
         let key = ObjectIdentifier(pair)
         pair.onDatagramFlow = onDatagramFlow
         pair.onGatewayNetworkFailure = onGatewayNetworkFailure
+        pair.onKeyPermissionChanged = { [weak self] waiting in
+            guard let self else { return }
+            let before = self.keyPermissionPairs > 0
+            self.keyPermissionPairs = max(0, self.keyPermissionPairs + (waiting ? 1 : -1))
+            let after = self.keyPermissionPairs > 0
+            if before != after { self.onKeyPermissionChanged?(after) }
+        }
         pair.onClose = { [weak self] outcome in
             guard let self else { return }
             self.pairs.removeValue(forKey: key)
@@ -418,34 +703,70 @@ final class CertificateRelay {
     /// by the system's openssl, imported into memory only (never the
     /// keychain), files removed at once. Returns the openconnect pin
     /// (pin-sha256 of the public key).
+    static func isOutOfSpaceError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError { return true }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error, isOutOfSpaceError(underlying) {
+            return true
+        }
+        return false
+    }
+
+    static func isOutOfSpaceStderr(_ stderr: String) -> Bool {
+        stderr.localizedCaseInsensitiveContains("no space left on device")
+            || stderr.contains("ENOSPC")
+    }
+
+    private static func volumeHasSpace(at url: URL) -> Bool {
+        var fs = statfs()
+        guard statfs(url.path, &fs) == 0 else { return true }
+        return UInt64(fs.f_bavail) * UInt64(fs.f_bsize) >= 65_536
+    }
+
     static func makeListenerIdentity() throws -> (sec_identity_t, String) {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("ac-relay-\(UUID().uuidString)")
-        try fm.createDirectory(at: dir, withIntermediateDirectories: false,
-                               attributes: [.posixPermissions: 0o700])
+        let base = fm.temporaryDirectory
+        let dir = base.appendingPathComponent("ac-relay-\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            if isOutOfSpaceError(error) || !volumeHasSpace(at: base) { throw RelayError.diskFull }
+            throw error
+        }
         defer { try? fm.removeItem(at: dir) }
         let pass = UUID().uuidString
         let key = dir.appendingPathComponent("k.pem").path
         let cert = dir.appendingPathComponent("c.pem").path
         let p12 = dir.appendingPathComponent("i.p12").path
         let spki = dir.appendingPathComponent("p.der").path
-        guard openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                       "-subj", "/CN=localhost",
-                       "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-                       "-addext", "extendedKeyUsage=serverAuth",
-                       "-keyout", key, "-out", cert]),
-              // The encoding Apple's PKCS#12 import accepts (an EC key
-              // or LibreSSL's defaults crash the memory-only import).
-              openssl(["pkcs12", "-export", "-inkey", key, "-in", cert, "-out", p12,
-                       "-passout", "env:AC_RELAY_PASS", "-keypbe", "PBE-SHA1-3DES",
-                       "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"],
-                      environment: ["AC_RELAY_PASS": pass]),
-              // SubjectPublicKeyInfo, which pin-sha256 hashes. (LibreSSL's
-              // x509 -pubkey ignores -out under -noout.)
-              openssl(["pkey", "-in", key, "-pubout", "-outform", "DER", "-out", spki]),
-              let p12Data = fm.contents(atPath: p12),
+        let steps: [([String], [String: String])] = [
+            (["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+              "-subj", "/CN=localhost",
+              "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+              "-addext", "extendedKeyUsage=serverAuth",
+              "-keyout", key, "-out", cert], [:]),
+            // The encoding Apple's PKCS#12 import accepts (an EC key
+            // or LibreSSL's defaults crash the memory-only import).
+            (["pkcs12", "-export", "-inkey", key, "-in", cert, "-out", p12,
+              "-passout", "env:AC_RELAY_PASS", "-keypbe", "PBE-SHA1-3DES",
+              "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"],
+             ["AC_RELAY_PASS": pass]),
+            // SubjectPublicKeyInfo, which pin-sha256 hashes. (LibreSSL's
+            // x509 -pubkey ignores -out under -noout.)
+            (["pkey", "-in", key, "-pubout", "-outform", "DER", "-out", spki], [:]),
+        ]
+        for (arguments, env) in steps {
+            let (ok, errText) = openssl(arguments, environment: env)
+            if !ok {
+                if isOutOfSpaceStderr(errText) || !volumeHasSpace(at: dir) { throw RelayError.diskFull }
+                throw RelayError.certificate
+            }
+        }
+        guard let p12Data = fm.contents(atPath: p12),
               let spkiData = fm.contents(atPath: spki)
-        else { throw RelayError.certificate }
+        else { throw volumeHasSpace(at: dir) ? RelayError.certificate : RelayError.diskFull }
         var items: CFArray?
         let options = [kSecImportExportPassphrase as String: pass,
                        kSecImportToMemoryOnly as String: true] as CFDictionary
@@ -458,16 +779,18 @@ final class CertificateRelay {
         return (identity, pin)
     }
 
-    private static func openssl(_ arguments: [String], environment: [String: String] = [:]) -> Bool {
+    private static func openssl(_ arguments: [String], environment: [String: String] = [:]) -> (Bool, String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
         process.arguments = arguments
         process.environment = environment
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return false }
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        guard (try? process.run()) != nil else { return (false, "") }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return process.terminationStatus == 0
+        return (process.terminationStatus == 0, String(decoding: errData, as: UTF8.self))
     }
 
     static func resolveIPv4(_ host: String, port: UInt16) -> String? {
@@ -513,7 +836,21 @@ private final class Pair {
     var onDatagramFlow: ((String) -> Void)?
     var onClose: ((Outcome) -> Void)?
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
+    var onKeyPermissionChanged: ((Bool) -> Void)?
+    private let gatewaySilentTimeout: TimeInterval
+    private let handshakeMaxTimeout: TimeInterval
+    private let keyPermissionTimeout: TimeInterval
+    private let keyPromptRevealDelay: TimeInterval
+    private let keyPromptWatchInterval: TimeInterval
+    private let isKeyPromptVisible: () -> Bool
     private var lastGatewayError = "none"
+    private var gatewayHandshakeFailed = false
+    private var gatewayCertificateRejected = false
+    private var certificateRequested = false
+    private var showingKeyPermission = false
+    private var shortTimeoutWork: DispatchWorkItem?
+    private var longTimeoutWork: DispatchWorkItem?
+    private var keyPromptWork: DispatchWorkItem?
     /// The plaintext side — request and answer headers, CSTP packets,
     /// the login trace, the DTLS channel — is Rust (core/src/relay.rs,
     /// §32.7); this class keeps the two TLS connections.
@@ -526,12 +863,24 @@ private final class Pair {
     private let opened = Date()
 
     init(incoming: NWConnection, outgoing: NWConnection, queue: DispatchQueue, number: Int,
-         gatewayIp: String) {
+         gatewayIp: String,
+         gatewaySilentTimeout: TimeInterval = 10,
+         handshakeMaxTimeout: TimeInterval = 20,
+         keyPermissionTimeout: TimeInterval = 300,
+         keyPromptRevealDelay: TimeInterval = 1.5,
+         keyPromptWatchInterval: TimeInterval = 1.0,
+         isKeyPromptVisible: @escaping () -> Bool = CertificateRelay.hasSecurityAgentPromptOnScreen) {
         self.incoming = incoming
         self.outgoing = outgoing
         self.queue = queue
         self.number = number
         self.gatewayIp = gatewayIp
+        self.gatewaySilentTimeout = gatewaySilentTimeout
+        self.handshakeMaxTimeout = handshakeMaxTimeout
+        self.keyPermissionTimeout = keyPermissionTimeout
+        self.keyPromptRevealDelay = keyPromptRevealDelay
+        self.keyPromptWatchInterval = keyPromptWatchInterval
+        self.isKeyPromptVisible = isKeyPromptVisible
         // gatewayIp is always a resolved IPv4 address.
         stream = ac_relay_stream_new(UInt32(number), gatewayIp, nil)
             ?? ac_relay_stream_new(UInt32(number), "0.0.0.0", nil)!
@@ -569,24 +918,108 @@ private final class Pair {
         outgoing.stateUpdateHandler = { [weak self] state in self?.state(state, incoming: false) }
         incoming.start(queue: queue)
         outgoing.start(queue: queue)
+        scheduleNormalHandshakeTimeouts()
+    }
+
+    private func scheduleNormalHandshakeTimeouts() {
+        shortTimeoutWork?.cancel()
+        longTimeoutWork?.cancel()
         // The gateway answers within a second or two (relay log); one that
-        // has not after 10 s while openconnect is there is not going to.
-        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
-            guard let self, !self.started, self.incomingReady, !self.outgoingReady else { return }
+        // has not after 10 s while openconnect is there is not going to —
+        // unless SecurityAgent is visibly prompting for the private key right now.
+        let short = DispatchWorkItem { [weak self] in
+            guard let self, !self.started, !self.closed, self.incomingReady, !self.outgoingReady else { return }
+            if self.certificateRequested && self.isKeyPromptVisible() {
+                self.enterKeyPermissionWait()
+                return
+            }
             self.handshakeTimeout()
         }
-        queue.asyncAfter(deadline: .now() + 20) { [weak self] in
-            guard let self, !self.started else { return }
+        let long = DispatchWorkItem { [weak self] in
+            guard let self, !self.started, !self.closed else { return }
+            if self.certificateRequested && self.isKeyPromptVisible() {
+                self.enterKeyPermissionWait()
+                return
+            }
             self.handshakeTimeout()
         }
+        shortTimeoutWork = short
+        longTimeoutWork = long
+        queue.asyncAfter(deadline: .now() + gatewaySilentTimeout, execute: short)
+        queue.asyncAfter(deadline: .now() + handshakeMaxTimeout, execute: long)
     }
 
     /// Both sides not yet connected and relaying.
     var handshaking: Bool { !started && !closed }
 
+    func markGatewayCertificateRejected() { gatewayCertificateRejected = true }
+
+    /// The gateway sent TLS CertificateRequest (DESIGN.md §137, F-16). Keep the
+    /// normal 10 s / 20 s deadlines intact unless positive evidence shows a
+    /// SecurityAgent prompt on screen. Only check once after `keyPromptRevealDelay`
+    /// (and once more at timeout) while the handshake is still unfinished.
+    func noteCertificateRequested() {
+        guard !closed, !outgoingReady, !certificateRequested else { return }
+        certificateRequested = true
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, !self.outgoingReady, !self.started else { return }
+            if self.isKeyPromptVisible() {
+                self.enterKeyPermissionWait()
+            }
+        }
+        keyPromptWork?.cancel()
+        keyPromptWork = check
+        queue.asyncAfter(deadline: .now() + keyPromptRevealDelay, execute: check)
+    }
+
+    private func enterKeyPermissionWait() {
+        guard !closed, !outgoingReady, !started, !showingKeyPermission else { return }
+        showingKeyPermission = true
+        shortTimeoutWork?.cancel()
+        shortTimeoutWork = nil
+        longTimeoutWork?.cancel()
+        let extended = DispatchWorkItem { [weak self] in
+            guard let self, !self.started, !self.closed else { return }
+            self.close("handshake timeout while awaiting certificate key permission")
+        }
+        longTimeoutWork = extended
+        queue.asyncAfter(deadline: .now() + keyPermissionTimeout, execute: extended)
+        RelayLog.write("pair \(number) waiting for user to allow client certificate key (SecurityAgent visible)")
+        onKeyPermissionChanged?(true)
+        watchKeyPromptDismissal()
+    }
+
+    /// One-shot recheck while SecurityAgent is visible during an unfinished
+    /// handshake; stops as soon as the handshake finishes or the dialog closes.
+    private func watchKeyPromptDismissal() {
+        guard !closed, !outgoingReady, !started, showingKeyPermission else { return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, !self.outgoingReady, !self.started, self.showingKeyPermission else { return }
+            if self.isKeyPromptVisible() {
+                self.watchKeyPromptDismissal()
+            } else {
+                // Dialog dismissed: drop the notice and restore normal deadlines.
+                self.clearKeyPermissionWait()
+                self.scheduleNormalHandshakeTimeouts()
+            }
+        }
+        keyPromptWork?.cancel()
+        keyPromptWork = check
+        queue.asyncAfter(deadline: .now() + keyPromptWatchInterval, execute: check)
+    }
+
+    private func clearKeyPermissionWait() {
+        keyPromptWork?.cancel()
+        keyPromptWork = nil
+        if showingKeyPermission {
+            showingKeyPermission = false
+            onKeyPermissionChanged?(false)
+        }
+    }
+
     static func physicalRoute(_ path: NWPath) -> (interfaces: String, gateways: String) {
         let interfaces = path.availableInterfaces
-            .filter { path.usesInterfaceType($0.type) && $0.name.hasPrefix("en") }
+            .filter { path.usesInterfaceType($0.type) && PhysicalNetwork.isPhysical($0.name) }
             .map(\.name)
         let gateways = path.gateways.compactMap { endpoint -> String? in
             guard case .hostPort(.ipv4(let address), _) = endpoint else { return nil }
@@ -610,6 +1043,11 @@ private final class Pair {
         case .ready:
             if incoming { incomingReady = true } else {
                 outgoingReady = true
+                clearKeyPermissionWait()
+                shortTimeoutWork?.cancel()
+                shortTimeoutWork = nil
+                longTimeoutWork?.cancel()
+                longTimeoutWork = nil
                 Observability.record(.gatewayConnected)
                 onGatewayNetworkFailure?(.none)
                 // The DTLS channel leaves through the interface this TLS
@@ -655,6 +1093,16 @@ private final class Pair {
         } else {
             lastGatewayError = "other"
             detail = .none
+        }
+        if !started && !outgoingReady {
+            switch error {
+            case .posix(let code) where [.ECONNREFUSED, .ECONNRESET, .ECONNABORTED, .ETIMEDOUT, .EHOSTUNREACH, .ENETUNREACH, .EPIPE].contains(code):
+                gatewayHandshakeFailed = true
+            case .tls(let status) where [errSSLClosedAbort, errSSLClosedGraceful, errSSLClosedNoNotify, errSSLConnectionRefused].contains(status):
+                gatewayHandshakeFailed = true
+            default:
+                break
+            }
         }
         onGatewayNetworkFailure?(detail)
     }
@@ -729,6 +1177,12 @@ private final class Pair {
     func close(_ reason: String) {
         guard !closed else { return }
         closed = true
+        let wasWaitingForKeyPrompt = showingKeyPermission
+        shortTimeoutWork?.cancel()
+        shortTimeoutWork = nil
+        longTimeoutWork?.cancel()
+        longTimeoutWork = nil
+        clearKeyPermissionWait()
         let age = Int(Date().timeIntervalSince(opened))
         var counters = ""
         if let raw = ac_relay_stream_close(stream) {
@@ -738,11 +1192,14 @@ private final class Pair {
         RelayLog.write("pair \(number) closed after \(age)s (\(counters)): \(reason)")
         incoming.cancel()
         outgoing.cancel()
-        let outcome: Outcome = started ? .carried
-            : (incomingReady && !outgoingReady && reason.hasPrefix("handshake timeout")) ? .gatewaySilent : .other
+        let unreachable = !started && !outgoingReady && !gatewayCertificateRejected && !wasWaitingForKeyPrompt
+            && ((incomingReady && reason.hasPrefix("handshake timeout")) || gatewayHandshakeFailed)
+        let outcome: Outcome = started ? .carried : (unreachable ? .gatewaySilent : .other)
         onClose?(outcome)
     }
 }
+
+private final class BoxPair { weak var pair: Pair? }
 
 /// Why relayed connections end, readable without administrator rights
 /// (~/Library/Logs/AlwaysConnect/relay.log, bounded). Written by Rust

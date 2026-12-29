@@ -2,6 +2,9 @@ import Combine
 import Darwin
 import Foundation
 
+/// The App shows a window only for a quit someone asked for on screen (DESIGN §140.1).
+enum QuitRecovery { static func markNonInteractiveQuit() {} }
+
 @main
 enum ControlTest {
     @MainActor

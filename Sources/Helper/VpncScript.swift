@@ -216,13 +216,40 @@ enum VpncScript {
     }
 
     private static func installIn(_ dir: URL) throws -> String {
+        let url = dir.appendingPathComponent("alwaysconnect-vpnc.sh")
+        if existingMatches(dir: dir, url: url) {
+            return url.path
+        }
         try FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
-        let url = dir.appendingPathComponent("alwaysconnect-vpnc.sh")
         try text.write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o700], ofItemAtPath: url.path)
         return url.path
+    }
+
+    /// Reuses an existing owner-private `0700` script when its bytes match
+    /// `text` exactly so logins do not fail on a full disk (DESIGN §140.3).
+    private static func existingMatches(dir: URL, url: URL) -> Bool {
+        var dirInfo = stat()
+        guard lstat(dir.path, &dirInfo) == 0,
+              (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+              dirInfo.st_uid == geteuid(),
+              (dirInfo.st_mode & 0o077) == 0 else { return false }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var fileInfo = stat()
+        let expected = Data(text.utf8)
+        guard fstat(fd, &fileInfo) == 0,
+              (fileInfo.st_mode & S_IFMT) == S_IFREG,
+              fileInfo.st_uid == geteuid(),
+              (fileInfo.st_mode & 0o777) == 0o700,
+              Int(fileInfo.st_size) == expected.count,
+              let current = try? handle.read(upToCount: expected.count + 1),
+              current == expected else { return false }
+        return true
     }
 }

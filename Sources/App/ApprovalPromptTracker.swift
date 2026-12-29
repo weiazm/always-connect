@@ -118,6 +118,8 @@ struct ApprovalPromptTracker {
             return .other
         default:
             if detail.hasPrefix("这台 Mac 找不到路由器")
+                || detail.hasPrefix("登录已通过，但配置 Cisco 网络超时")
+                || detail.hasPrefix("登录已通过，但连续配置 Cisco 网络失败")
                 || loginUnsupported(detail)
                 || detail.hasPrefix("登录未通过") {
                 return .other

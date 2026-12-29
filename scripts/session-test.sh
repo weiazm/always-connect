@@ -20,12 +20,12 @@ swiftc -O -parse-as-library -module-name SessionHarness "${SOURCES[@]}" \
 [ -x "$WORK/harness" ] || { echo "FAIL build"; exit 1; }
 
 SCENARIOS=("$@")
-[ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(cold-protected-login cached-protected-login own-split-rules-keep-allowlist bounded-gateway-lookup own-disconnect
+[ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(cold-protected-login cached-protected-login stale-gateway-cache-drops-dead-peer credential-update-while-connected own-split-rules-keep-allowlist bounded-gateway-lookup own-disconnect
     held-login-network-update preconnect-stop preconnect-error
     own-protection-off own-protection-toggle own-reconnect-cause own-login-challenge egress-drop-dependency egress-on-while-connected direct-login-split-and-egress egress-after-late-protection proxy-only-egress-lifecycle
     proxy-only-warning-lifecycle own-disconnect-proxy-handover
     grace-expiry grace-cancelled quit-no-relaunch restart-same-boot restart-other-boot legacy-pf-state
-    own-lan-direct own-replace update-after-disconnect orphan-sweep journal-at-start direct-routes-journal
+    own-lan-direct own-replace update-after-disconnect sigterm-releases-network sigterm-update-keeps-hold orphan-sweep journal-at-start direct-routes-journal
     takeover-adopted takeover-replace old-cisco-hold-takeover protection-off-adopted held-allow-update
     direct-table direct-before-hold direct-adopt old-record)
 # Each scenario has its own scratch root, stubs and harness process, so

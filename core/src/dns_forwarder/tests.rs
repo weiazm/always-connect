@@ -509,6 +509,54 @@ fn complete_negative_answer_does_not_switch_dns_views_or_servers() {
 }
 
 #[test]
+fn servfail_or_refused_primary_falls_through_and_keeps_first_error_when_all_fail() {
+    fn error_udp(rcode: u8) -> (String, std::thread::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0; 512];
+            if let Ok((len, peer)) = socket.recv_from(&mut buf) {
+                if let Some(mut reply) = empty_answer(&buf[..len]) {
+                    reply[3] = (reply[3] & 0xf0) | (rcode & 0x0f);
+                    let _ = socket.send_to(&reply, peer);
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    // Primary returns SERVFAIL (2), backup returns a real answer.
+    let (primary, h1) = error_udp(2);
+    let (backup, seen) = fake_udp([192, 0, 2, 11], false);
+    let servers = vec![primary, format!("127.0.0.1:{backup}")];
+    let reply = exchange(&query("servfail.example", TYPE_A, 15), &servers, 53,
+        Some(loopback_interface()), Duration::from_secs(1)).unwrap();
+    assert_eq!(reply[3] & 15, 0);
+    assert_eq!(ipv4_answers(&reply), vec![Ipv4Addr::new(192, 0, 2, 11)]);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    h1.join().unwrap();
+
+    // Primary returns REFUSED (5), backup returns NXDOMAIN (3) which is final.
+    let (primary, h2) = error_udp(5);
+    let (backup, h3) = error_udp(3);
+    let reply = exchange(&query("refused.example", TYPE_A, 16), &[primary, backup], 53,
+        Some(loopback_interface()), Duration::from_secs(1)).unwrap();
+    assert_eq!(reply[3] & 15, 3);
+    h2.join().unwrap();
+    h3.join().unwrap();
+
+    // Primary returns SERVFAIL (2), backup returns REFUSED (5): return the first error (SERVFAIL).
+    let (primary, h4) = error_udp(2);
+    let (backup, h5) = error_udp(5);
+    let reply = exchange(&query("both-bad.example", TYPE_A, 17), &[primary, backup], 53,
+        Some(loopback_interface()), Duration::from_secs(1)).unwrap();
+    assert_eq!(reply[3] & 15, 2, "must return the initial error reply when all servers fail");
+    h4.join().unwrap();
+    h5.join().unwrap();
+}
+
+#[test]
 fn vpn_dns_notice_distinguishes_missing_upstream_and_negative_answer() {
     let query = query("intranet.example", TYPE_A, 901);
     let up = Upstreams { tunnel: vec![], local: vec![], physical_if: None, tunnel_if: None };
@@ -540,6 +588,50 @@ fn vpn_dns_notice_distinguishes_missing_upstream_and_negative_answer() {
     assert!(notice.contains("intranet.example") && notice.contains("域名不存在"));
     forwarder.inner().recent_failure.lock().unwrap().as_mut().unwrap().observed -= Duration::from_secs(61);
     assert!(forwarder.inner().recent_dns_notice().is_none());
+}
+
+#[test]
+fn vpn_name_resolving_into_attached_lan_reports_overlap_notice_without_routing() {
+    let (vpn_port, _) = fake_udp([10, 20, 30, 42], false);
+    let (local_port, _) = fake_udp([10, 20, 30, 99], false);
+    let direct_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = direct_calls.clone();
+    let forwarder = Forwarder::new(
+        "127.0.0.1:0".parse().unwrap(),
+        53,
+        Duration::from_secs(1),
+        vec!["direct.example".into()],
+        Upstreams {
+            tunnel: vec![format!("127.0.0.1:{vpn_port}")],
+            local: vec![format!("127.0.0.1:{local_port}")],
+            physical_if: None,
+            tunnel_if: Some(loopback_interface().into()),
+        },
+        Some(Box::new(move |_, _| { called.fetch_add(1, Ordering::SeqCst); })),
+    );
+    let lan = cidr_range("10.20.30.0/24").unwrap();
+    forwarder.set_attached_lans(vec![lan]);
+
+    // Direct name in the local LAN must not trigger the VPN overlap warning.
+    assert!(forwarder.inner().resolve(&query("direct.example", TYPE_A, 31)).is_some());
+    assert_eq!(forwarder.inner().lan_overlap_notice(), None);
+    let before_direct = direct_calls.load(Ordering::SeqCst);
+
+    // VPN name resolves into the Mac's own attached subnet: report overlap, do not alter routes.
+    let reply = forwarder.inner().resolve(&query("intranet.example", TYPE_A, 32)).unwrap();
+    assert_eq!(ipv4_answers(&reply), vec![Ipv4Addr::new(10, 20, 30, 42)]);
+    assert_eq!(direct_calls.load(Ordering::SeqCst), before_direct, "must not add direct routes");
+    let notice = forwarder.inner().lan_overlap_notice().expect("overlap notice expected");
+    assert!(notice.contains("网段重合") && notice.contains("intranet.example"), "{notice}");
+
+    // Network/epoch change clears the old overlap notice.
+    forwarder.set_upstreams(Upstreams {
+        tunnel: vec![format!("127.0.0.1:{vpn_port}")],
+        local: vec![format!("127.0.0.1:{local_port}")],
+        physical_if: None,
+        tunnel_if: Some(loopback_interface().into()),
+    });
+    assert_eq!(forwarder.inner().lan_overlap_notice(), None);
 }
 
 fn query(name: &str, qtype: u16, id: u16) -> Vec<u8> {

@@ -321,6 +321,96 @@ def presents(relay_port, fixture_port, d, expected):
     return good
 
 
+def unreachable(relay_port, fixture_port, d, kind):
+    import struct
+    listener = None
+    thread = None
+    if kind == "reset":
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", fixture_port))
+        listener.listen()
+        listener.settimeout(8)
+
+        def serve():
+            for _ in range(3):
+                try:
+                    conn, _ = listener.accept()
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    conn.close()
+                except Exception:
+                    break
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+    for _ in range(3):
+        try:
+            with client_context(d, "relay-client").wrap_socket(
+                    socket.create_connection(("127.0.0.1", relay_port), timeout=5),
+                    server_hostname="localhost") as conn:
+                conn.settimeout(2)
+                conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                conn.recv(1024)
+        except (ssl.SSLError, ConnectionError, OSError):
+            pass
+        time.sleep(0.15)
+    if thread:
+        thread.join(timeout=3)
+    if listener:
+        listener.close()
+    return True
+
+
+def stall_cert(relay_port, fixture_port, d, attempts):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(d / "gateway.pem", d / "gateway.key")
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(d / "ca.pem")
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", fixture_port))
+    listener.listen()
+    listener.settimeout(8)
+
+    def serve():
+        for _ in range(attempts):
+            try:
+                conn, _ = listener.accept()
+                conn.settimeout(3)
+                try:
+                    with ctx.wrap_socket(conn, server_side=True):
+                        pass
+                except Exception:
+                    pass
+                finally:
+                    conn.close()
+            except Exception:
+                break
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    elapsed = []
+    for _ in range(attempts):
+        t0 = time.monotonic()
+        try:
+            with client_context(d, "relay-client").wrap_socket(
+                    socket.create_connection(("127.0.0.1", relay_port), timeout=5),
+                    server_hostname="localhost") as conn:
+                conn.settimeout(5)
+                conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                conn.recv(1024)
+        except (ssl.SSLError, ConnectionError, OSError):
+            pass
+        elapsed.append(time.monotonic() - t0)
+        time.sleep(0.1)
+    thread.join(timeout=4)
+    listener.close()
+    print(f"STALL_ELAPSED {','.join(f'{x:.2f}' for x in elapsed)}")
+    return all(x < 3.0 for x in elapsed)
+
+
 def main():
     mode = sys.argv[1]
     if mode == "frames":
@@ -335,6 +425,10 @@ def main():
             ok = access(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), "relay-client", cert, trusted) and ok
     elif mode == "presents":
         ok = presents(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif mode == "unreachable":
+        ok = unreachable(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif mode == "stall_cert":
+        ok = stall_cert(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
     else:
         sys.exit(2)
     sys.exit(0 if ok else 1)

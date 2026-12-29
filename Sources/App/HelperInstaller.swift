@@ -25,6 +25,9 @@ enum HelperInstaller {
 
     enum InstallError: LocalizedError {
         case approvalRequired
+        case disabledInLoginItems
+        case usedByAnotherAccount
+        case appMoved
         case notEnabled
         case cancelled
         case scriptFailed(String)
@@ -33,6 +36,12 @@ enum HelperInstaller {
             switch self {
             case .approvalRequired:
                 return "请在系统设置的登录项中允许 AlwaysConnect，再回到这里"
+            case .disabledInLoginItems:
+                return "后台服务已在系统设置的「登录项与扩展」中被关闭，请先在那里重新打开"
+            case .usedByAnotherAccount:
+                return "另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect"
+            case .appMoved:
+                return "AlwaysConnect 已被移动或改名，请退出后从新位置重新打开"
             case .notEnabled:
                 return "后台服务未能启用，请检查系统设置中的登录项"
             case .cancelled:
@@ -65,6 +74,49 @@ enum HelperInstaller {
         SMAppService.daemon(plistName: plistName).status
     }
 
+    static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private static func readLaunchctl(_ arguments: [String]) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func isDisabledBySystem() -> Bool {
+        if status == .requiresApproval { return true }
+        guard let output = readLaunchctl(["print-disabled", "system"]) else { return false }
+        return HelperAvailability.isDisabledInLaunchctlOutput(output)
+    }
+
+    static func isServiceRunningInLaunchd() -> Bool {
+        guard let output = readLaunchctl(["print", "system/\(HelperAvailability.serviceLabel)"]) else { return false }
+        return HelperAvailability.isServiceRunningInLaunchctlOutput(output)
+    }
+
+    static func probeUnavailableReason(connectionRefused: Bool) -> HelperUnavailableReason {
+        let disabled = isDisabledBySystem()
+        let running = !disabled && connectionRefused && isServiceRunningInLaunchd()
+        let otherUser = running && HelperAvailability.otherUserAppRunning()
+        return HelperAvailability.classifyUnavailable(
+            isInstalled: isInstalled,
+            matchesBundle: installedHelperMatchesBundle,
+            signedApp: AppIdentity.leafRequirement != nil,
+            disabledBySystem: disabled,
+            serviceRunning: running,
+            connectionRefused: connectionRefused,
+            otherUserAppRunning: otherUser
+        )
+    }
+
     /// A build without a developer-team signature cannot use
     /// SMAppService at all. It installs the same daemon the classic way
     /// instead (DESIGN.md §21.8): the bundled dev-helper.sh, run as root
@@ -84,8 +136,15 @@ enum HelperInstaller {
             invalidateMatchCache()
             doneWaiting()
             if let code = result.errorNumber {
-                completion(.failure(code == -128 ? InstallError.cancelled
-                                                 : InstallError.scriptFailed(result.errorMessage ?? "未知错误")))
+                if code == -128 {
+                    completion(.failure(InstallError.cancelled))
+                } else if let message = result.errorMessage,
+                          HelperAvailability.isLaunchctlDisabledError(message) {
+                    openLoginItemsSettings()
+                    completion(.failure(InstallError.disabledInLoginItems))
+                } else {
+                    completion(.failure(InstallError.scriptFailed(result.errorMessage ?? "未知错误")))
+                }
             } else {
                 completion(.success(()))
             }
@@ -197,8 +256,8 @@ enum HelperInstaller {
     /// restores routes/DNS, empties our pf anchor, gives our pf enable
     /// reference back and clears the held state, without the service.
     static func forceRecover(completion: @escaping (Result<Void, Error>) -> Void) {
-        PrivilegedBundle.run(resource: "dev-helper.sh", arguments: ["recover"],
-                             prompt: "AlwaysConnect 要强制恢复网络（后台服务没有响应）。") { result in
+        PrivilegedBundle.runRecover(arguments: ["--from-app"],
+                                    prompt: "AlwaysConnect 要强制恢复网络（后台服务没有响应）。") { result in
             if let code = result.errorNumber {
                 completion(.failure(code == -128 ? InstallError.cancelled
                                                  : InstallError.scriptFailed(result.errorMessage ?? "未知错误")))
@@ -210,6 +269,22 @@ enum HelperInstaller {
 
     private static let bundledHelperPath = Bundle.main.bundleURL
         .appendingPathComponent("Contents/Library/LaunchDaemons/AlwaysConnectHelper").path
+
+    /// Cached at first read so moving the running App (DESIGN §140.5) does not
+    /// flip `installedHelperMatchesBundle` to false and misreport an outdated service.
+    private static let cachedBundledHelperHash: Data? = codeHash(atPath: bundledHelperPath)
+
+    static var isAppBundlePresent: Bool {
+        HelperAvailability.isBundlePresent(
+            bundlePath: Bundle.main.bundlePath,
+            executablePath: Bundle.main.executableURL?.path
+        )
+    }
+
+    static func warmLaunchCaches() {
+        _ = AppIdentity.leafRequirement
+        _ = cachedBundledHelperHash
+    }
 
     /// Dev install only: the installed daemon's code differs from the
     /// one in this App (the App was rebuilt), so the panel offers an
@@ -251,8 +326,9 @@ enum HelperInstaller {
     }
 
     private static func computeInstalledHelperMatch() -> Bool? {
-        guard FileManager.default.isExecutableFile(atPath: bundledHelperPath),
-              let current = codeHash(atPath: bundledHelperPath) else { return nil }
+        let current = (FileManager.default.isExecutableFile(atPath: bundledHelperPath)
+            ? codeHash(atPath: bundledHelperPath) : nil) ?? cachedBundledHelperHash
+        guard let current else { return nil }
         if let installed = codeHash(atPath: installedHelperPath) { return installed == current }
         guard let recorded = installedHelperReceipt() else { return nil }
         return recorded == current.map { String(format: "%02x", $0) }.joined()
@@ -291,7 +367,16 @@ enum HelperInstaller {
 
     static func install(prompt: String = installPrompt,
                         completion: @escaping (Result<Void, Error>) -> Void) {
+        guard isAppBundlePresent else {
+            completion(.failure(InstallError.appMoved))
+            return
+        }
         guard isTeamSigned else {
+            if isInstalled && isDisabledBySystem() {
+                openLoginItemsSettings()
+                completion(.failure(InstallError.disabledInLoginItems))
+                return
+            }
             // An installed service that can update itself does it after the
             // user's approval in a dialog that offers Touch ID (§69.11); any
             // other case, or a refusal by the service, keeps the password path.

@@ -38,6 +38,11 @@ pub extern "C" fn ac_network_fallback_run(boot: *const c_char) -> c_int {
     c_str(boot).map_or(1, |boot| crate::network_fallback::macos::run(&boot))
 }
 
+#[no_mangle]
+pub extern "C" fn ac_service_update_pending(support: *const c_char) -> u32 {
+    u32::from(c_str(support).is_some_and(|dir| crate::network_snapshot::service_update_pending(std::path::Path::new(&dir))))
+}
+
 // ---- pf anchor generation (core/src/pf.rs) ----
 //
 // ac_pf_generate returns a malloc'd C string the caller frees with

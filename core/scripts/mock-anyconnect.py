@@ -235,6 +235,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     % MOCK_CONTEXT,
                 ])
             elif MODE["question"] and self.auth_count == 2:
+                if MODE["hold"]:
+                    time.sleep(MODE["hold"])
                 self._send_xml('<?xml version="1.0" encoding="UTF-8"?>\n' + QUESTIONS[MODE["question"]], [])
             elif MODE["question"] == "menu" and ">2</" in sent:
                 self._send_xml('<?xml version="1.0" encoding="UTF-8"?>\n' + QUESTIONS["sms"], [])

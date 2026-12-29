@@ -10,6 +10,12 @@ impl Core {
         }
     }
 
+    pub(super) fn request_reroute_protection(&self, filter: crate::reroute::ProtectionFilter) {
+        if !self.config.no_routes && !self.config.test_active {
+            crate::reroute::request_protection(filter);
+        }
+    }
+
     pub(super) fn direct_retry_ready(&self,ip:&Ipv4Addr,now:Instant)->bool { self.direct_retries.ready(ip,now) }
     /// What the session depends on, by role (§81): the VPN gateway, the
     /// physical network's DNS servers, proxy servers given by address.
@@ -59,6 +65,21 @@ impl Core {
         out
     }
 
+    /// PF allowlist for the tunnel rule set. Routerless local VM/container
+    /// networks (`bridge*`, `vmenet*`, `vmnet*`) are included only when
+    /// connected and 本地局域网直连 is on; drop-protection holds keep §25.3.
+    pub(super) fn pf_allow_networks(&self, lan_open: bool, vm_networks: &[String]) -> Vec<String> {
+        let mut out = self.direct_networks();
+        if lan_open && self.tunnel_if.is_some() && !self.tunnel_retrying && !self.recovery_suspended() {
+            for net in vm_networks {
+                if !out.contains(net) {
+                    out.push(net.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// The router or its card changed: every route has to move, now.
     pub(super) fn need_repoint(&mut self) {
         self.routes_need_repoint = true;
@@ -99,6 +120,11 @@ impl Core {
         self.route_audit_pending && self.hook_fired && !self.stop_requested && !self.recovery_suspended() && !self.tunnel_retrying
             && self.tunnel_if.is_some() && !self.routes_need_repoint && !self.pf_needs_load
             && self.last_route_audit.elapsed() >= Duration::from_secs(60)
+    }
+
+    fn pf_audit_due(&self) -> bool {
+        self.config.drop_protection && !self.stop_requested
+            && self.last_pf_audit.elapsed() >= Duration::from_secs(60)
     }
 
     pub(super) fn split_rules(&self) -> dns_forwarder::SplitRules {
@@ -342,12 +368,16 @@ impl Shared {
     pub(super) fn update_forwarder(&self, c: &Core) {
         if let Some(f) = &c.forwarder {
             let tunnel_if = c.tunnel_if.clone().filter(|_| !c.recovery_suspended());
+            let verify = tunnel_if.is_some() && !c.config.no_routes && !c.config.test_active;
             let index=c.tunnel_lease.as_ref().filter(|lease|tunnel_if.as_ref()==Some(&lease.name)&&lease.generation==c.generation).map(|lease|lease.index);
             f.set_pinned_upstreams(Upstreams {
                 tunnel: c.tunnel_dns.clone(), local: c.local_dns.clone(),
                 physical_if: if c.config.no_routes { None } else { Some(c.config.physical_if.clone()) },
                 tunnel_if,
             }, index, &c.tunnel_dns_domains);
+            if verify {
+                f.verify_system_routing();
+            }
         }
     }
 
@@ -424,6 +454,10 @@ impl Shared {
         let Some((target, is_gateway)) = path_probe_target(gateway, router) else { return; };
         let port = c.config.login_port.unwrap_or(443);
         let interface = c.config.physical_if.clone();
+        #[cfg(test)]
+        let override_target = c.config.captive_probe;
+        #[cfg(not(test))]
+        let override_target = None;
         let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
         c.path_probe = Some(token);
         let weak = Arc::downgrade(self);
@@ -432,6 +466,8 @@ impl Shared {
             // The probe just asked the kernel for the router: an entry still
             // unresolved means the login cannot leave this Mac (§116).
             let router_lost = !reachable && router.is_some_and(|r| crate::network_snapshot::router_unresolved(&interface, r));
+            let captive_portal = !reachable && !router_lost && is_gateway
+                && crate::route_health::detect_captive_portal(gateway, port, router, &interface, override_target, false);
             if !reachable && is_gateway {
                 use crate::event_history::{record, Code, Detail};
                 record(Code::GatewayUnreachable, Some(Detail::VpnGateway), None);
@@ -439,7 +475,35 @@ impl Shared {
             }
             // A router that refuses the connection is there all the same.
             let reachable = is_gateway.then_some(reachable);
-            if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable, router_lost }); }
+            if let Some(me) = weak.upgrade() { me.send(Event::PathProbe { token, reachable, router_lost, captive_portal }); }
+        });
+    }
+
+    /// When TLS certificate verification fails while the router is reachable,
+    /// run one card-bound probe to tell a hotel/airport portal from a real
+    /// certificate error (DESIGN §138, F-22). Never opens pf automatically.
+    pub(super) fn probe_captive_on_rejection(self: &Arc<Self>, c: &mut Core) {
+        if c.path_probe.is_some() || c.physical_gateway.is_none() || c.router_lost { return; }
+        #[cfg(test)]
+        let override_target = c.config.captive_probe;
+        #[cfg(not(test))]
+        let override_target = None;
+        if !self.routes.kernel_live() && override_target.is_none() { return; }
+        let gateway = c.critical_paths().into_iter().find(|(role, _)| *role == crate::route_health::Role::Gateway).map(|(_, ip)| ip);
+        let router = c.physical_gateway.as_deref().and_then(|r| r.parse::<std::net::Ipv4Addr>().ok());
+        let port = c.config.login_port.unwrap_or(443);
+        let interface = c.config.physical_if.clone();
+        let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        c.path_probe = Some(token);
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ac-portal-probe".into()).stack_size(64 * 1024).spawn(move || {
+            let router_lost = override_target.is_none()
+                && router.is_some_and(|r| crate::network_snapshot::router_unresolved(&interface, r));
+            let captive_portal = !router_lost
+                && crate::route_health::detect_captive_portal(gateway, port, router, &interface, override_target, true);
+            if let Some(me) = weak.upgrade() {
+                me.send(Event::PathProbe { token, reachable: None, router_lost, captive_portal });
+            }
         });
     }
 
@@ -472,17 +536,19 @@ impl Shared {
         true
     }
 
-    pub(super) fn path_probed(self: &Arc<Self>, c: &mut Core, token: u64, reachable: Option<bool>, router_lost: bool) {
+    pub(super) fn path_probed(self: &Arc<Self>, c: &mut Core, token: u64, reachable: Option<bool>, router_lost: bool, captive_portal: bool) {
         if c.path_probe != Some(token) { return; }
         c.path_probe = None;
         if reachable == Some(true) {
             c.dead_probes = 0;
             c.dead_router = None;
+            c.captive_portal = false;
         } else if reachable == Some(false) || router_lost {
             c.dead_probes = c.dead_probes.saturating_add(1);
             if self.leave_dead_network(c) { return; }
         }
         let was_lost = std::mem::replace(&mut c.router_lost, router_lost && !c.hook_fired);
+        let was_portal = std::mem::replace(&mut c.captive_portal, captive_portal && !router_lost && !c.hook_fired);
         if c.router_lost != was_lost {
             network_guard::log(if c.router_lost {
                 "path check (网关探测): 路由器地址解析不到，这台 Mac 找不到路由器，登录发不出去"
@@ -490,11 +556,17 @@ impl Shared {
                 "path check (网关探测): 路由器地址已能解析"
             });
         }
+        if c.captive_portal != was_portal && c.captive_portal {
+            network_guard::log("path check (门户探测): 检测到网页登录门户，等待用户点恢复直连登录后再连接");
+        }
         if c.router_lost && !c.stop_requested && !c.finished {
             // Say it now rather than at the next exit: the phone will not
             // ring until the router answers again.
             c.last_error = Some(LOGIN_NO_ROUTER.to_owned());
             self.report(c, LOGIN_NO_ROUTER);
+        } else if c.captive_portal && !c.stop_requested && !c.finished {
+            c.last_error = Some(CAPTIVE_PORTAL_NOTICE.to_owned());
+            self.report(c, CAPTIVE_PORTAL_NOTICE);
         }
         let Some(reachable) = reachable else { return; };
         let changed = c.last_probe_reachable.replace(reachable) != Some(reachable);
@@ -751,6 +823,8 @@ impl Shared {
         let pairs: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
         match event {
             "connect" => {
+                Self::cancel(c, Timer::ConnectHook);
+                c.connect_hook_deadline_ms = None;
                 if self.lost_routes_in_login(c) { return; }
                 let hook_start = Instant::now();
                 c.unhooked_attempts = 0;
@@ -807,6 +881,7 @@ impl Shared {
                 }
                 self.log_path(c, "tunnel", tun.as_deref());
                 c.hook_fired = true;
+                c.connect_hook_timeouts = 0;
                 c.router_lost = false;
                 if c.last_error.as_deref().and_then(login_failure_detail).is_some() {
                     c.last_error = None;
@@ -822,12 +897,17 @@ impl Shared {
                 self.remember_tunnel(c);
                 self.update_forwarder(c);
                 Self::cancel(c, Timer::ApprovalTimeout);
-                c.unanswered_since = None;
+                Self::cancel(c, Timer::ApprovalUnanswered);
+                c.approval_probe_deadline_ms = None;
+                c.approval_unanswered_armed = false;
+                c.credential_sent_awake_ms = None;
+                c.unanswered_since_ms = None;
                 c.expired_approvals = 0;
                 c.declined_approvals = 0;
                 c.episode_retries = 0;
                 c.in_drop_episode = false;
-                c.driver.on_auth_outcome(AuthOutcome::Success);
+                c.tunnel_connected_at_ms = Some(self.now_ms());
+                c.driver.on_connected_keeping_backoff();
                 let allow = c.config.allow_direct_egress_when_connected;
                 let guard_start = Instant::now();
                 self.load_pf(c, tun, gateway.into_iter().collect(), allow);
@@ -846,6 +926,7 @@ impl Shared {
             }
             "attempt-reconnect" => {
                 // openconnect is retrying inside the same process (§28.1).
+                let _ = self.settle_tunnel_stability(c);
                 c.proxy_routes_ready = false;
                 let repeated = std::mem::replace(&mut c.tunnel_retrying, true);
                 self.tunnel_broke(c, repeated);
@@ -895,6 +976,9 @@ impl Shared {
                     c.direct_certificate_error = None;
                 }
                 self.route_networks_direct(c);
+                c.tunnel_connected_at_ms = Some(self.now_ms());
+                c.server_disconnected = false;
+                c.server_disconnect_reason = None;
                 self.report(c, "tunnel up");
                 c.request_reroute(crate::reroute::CONNECTION);
             }
@@ -935,11 +1019,13 @@ impl Shared {
         let connected=c.last_allow_direct_egress&&!own_dns&&!c.recovery_suspended();
         let mut tunnel_dns_servers = c.tunnel_dns.clone();
         if let Some(forwarder) = &c.forwarder { tunnel_dns_servers.extend(forwarder.plain_tunnel_dns()); }
-        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks:c.direct_networks(),local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
+        let allow_networks = c.pf_allow_networks(!self.guard.is_lan_closed(), &direct_routes::local_vm_networks());
+        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks,local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
         // The base guard is mandatory. Optional routing, journaling and table
         // failures may disable bypasses, never the physical blocking policy.
         if let Some(error)=self.guard.apply(&self.holder,connected,&inputs) {c.pf_error=Some(error.clone());self.report(c,&error);return false;}
         c.pf_needs_load=false;
+        c.last_pf_audit=Instant::now();
         if split {c.split_needs_sync=true;}
         c.pf_error=None;true
     }
@@ -1039,10 +1125,17 @@ impl Shared {
         } else if c.take_repair_turn(Instant::now()) {
             let astray = self.routes.astray();
             if !c.routes_need_repoint && !astray.is_empty() { self.routes.remove(&astray); }
-        } else if !c.route_audit_due() { return; }
+        } else if !c.route_audit_due() && !c.pf_audit_due() { return; }
         // Watcher/fallback events are protection retry opportunities even
         // without fresh physical facts. Optional work has its own gates.
         if c.pf_needs_load { self.apply_base_pf(c); }
+        if c.pf_audit_due() {
+            c.last_pf_audit = Instant::now();
+            if let Some(error) = self.guard.audit_pf(&self.holder) {
+                c.pf_error = Some(error.clone());
+                self.report(c, &error);
+            }
+        }
         if c.recovery_suspended() {
             if c.split_needs_sync { self.sync_split_routes(c); }
             if c.network_routes_error.is_some() || c.routes_need_repoint { self.route_networks_direct(c); }
@@ -1052,6 +1145,7 @@ impl Shared {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
                 if let Some(proxy) = &c.proxy {
+                    proxy.reset_dead_upstreams();
                     crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
                 }
                 c.tunnel_if = None;
@@ -1067,6 +1161,7 @@ impl Shared {
         };
         if c.physical_gateway.as_ref() != Some(&gateway) || c.config.physical_if != interface {
             self.follow_network(c, &gateway, &interface, true);
+            if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
             c.request_reroute(crate::reroute::NETWORK);
             return;
         }

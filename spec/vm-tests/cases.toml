@@ -2488,6 +2488,230 @@ expect = [
 refs = ["DESIGN §133.3"]
 notes = "2026-12-27 OWN-TUN-24 第一次真跑时发现：后台服务停在「正在连接」，网络一直封着，60 秒内没有再登录。0.7.31 的代码上两种登录都失败"
 
+[[case]]
+id = "OWN-20"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/approval-wait-test.sh"
+timeout_sec = 300
+title = "登录等手机确认或退避时合盖睡眠，唤醒后按真实时间超时并重算（F-07）"
+run = [
+  "scripts/approval-wait-test.sh",
+  "cd core && cargo test oc_engine::login_resilience_tests",
+]
+expect = [
+  "密码发出后等待期间睡过（真实时间比清醒时间多出 30 秒以上）满 180 秒无应答按批准超时重新发起；持续清醒时超过 180 秒不提前超时，满 10 分钟才兜底结束死连接",
+  "合盖睡眠后唤醒立即核对截止时间：已过期的无应答等待和退避马上执行，不从头等",
+  "睡眠后才到达的 Login failed. 按含睡眠时钟判为批准超时，不误判为密码错或手机拒绝",
+]
+refs = ["DESIGN §136.1", "I57"]
+notes = "2026-12-29 提前排查 F-07：macOS 睡眠暂停 Instant 和 thread::sleep，密码发出后也无等待上限。去掉修复后四条单测全部失败"
+
+[[case]]
+id = "OWN-21"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::login_resilience_tests"
+timeout_sec = 300
+title = "隧道协商后连接脚本未回报，限时发 SIGHUP 保留会话重试并提示连续失败（F-10）"
+run = [
+  "cd core && cargo test oc_engine::login_resilience_tests",
+  "scripts/approval-prompt-test.sh",
+]
+expect = [
+  "CSTP 协商完成但连接脚本未回报 AC_HOOK connect 时，到时限发 SIGHUP 结束子进程并保留 cookie，下次直接用会话重试不重发密码",
+  "连续配置超时报出明确原因且保留会话，不一直停在「正在配置 Cisco 网络」",
+]
+refs = ["DESIGN §136.2"]
+notes = "2026-12-29 提前排查 F-10：OpenConnect 9.21 忽略 connect 脚本失败退出并继续运行，界面永远停在「正在配置」。去掉修复后两条单测均超时失败"
+
+[[case]]
+id = "OWN-22"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/approval-wait-test.sh"
+timeout_sec = 300
+title = "换措辞重复密码表单按拒绝停下，被拒后按需与自动连接不再重发旧凭据（F-12）"
+run = [
+  "scripts/approval-wait-test.sh",
+  "scripts/on-demand-test.sh",
+  "cd core && cargo test oc_engine::login_resilience_tests",
+  "cd core && cargo test on_demand::runtime",
+]
+expect = [
+  "真实 openconnect 经过 3 秒静默后收到不含 Login failed. 的重复密码表单，按 §43 只再试一次即以 approval-declined 停止，不再无限重试",
+  "只有网关明确拒绝账号密码（Terminal::CredentialsRejected / reason 7）才暂停自动与按需连接并在面板提示，验证码超时、错 Group 或手机未确认不锁死后续自动连接",
+  "密码被拒且用户点「恢复直连」后，切网、按需连接和启动自动连接都不再触发登录，直到改凭据或手动连接",
+]
+refs = ["DESIGN §136.3", "I57"]
+notes = "2026-12-29 提前排查 F-12：3 秒后仅认字面 Login failed.，且 on-demand 不记拒绝状态。去掉修复后两条单测均失败"
+
+[[case]]
+id = "OWN-23"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::login_resilience_tests"
+timeout_sec = 300
+title = "识别网关主动断开原因，隧道活满一分钟才清退避，连踢三次停下（F-13）"
+run = [
+  "cd core && cargo test oc_engine::login_resilience_tests",
+  "cd core && cargo test oc_engine::cstp_dns",
+]
+expect = [
+  "解析 OpenConnect 9.21 的 Received server disconnect 与 Session terminated by server 输出并记录原因，导出诊断仅保留固定分类不泄原文",
+  "短命隧道被踢不重置退避，连续 3 次由网关主动断开后以 server-disconnected 停止并说明原因：断线保护开着保持封网并给出重新连接与恢复直连，关着立即停分流并恢复直连",
+  "隧道稳定存活满 60 秒后清零退避与连踢计数，偶发时长上限掉线可正常重连",
+]
+refs = ["DESIGN §136.4", "I57"]
+notes = "2026-12-29 提前排查 F-13：旧代码不识 Received server disconnect 且建连立刻清退避。去掉修复后两条引擎单测均失败"
+
+[[case]]
+id = "OWN-25"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh stale-gateway-cache-drops-dead-peer"
+timeout_sec = 300
+title = "网关换地址或某个地址停服时淘汰死缓存、记全已校验地址并对拒连与重置切址（模拟整环）"
+run = [
+  "scripts/session-test.sh stale-gateway-cache-drops-dead-peer",
+  "scripts/login-gateway-test.sh",
+  "scripts/relay-test.sh",
+  "cd core && cargo test login_cache",
+]
+expect = [
+  "经缓存死地址未到达网关就结束登录后，该地址被淘汰，下一次手动连接重新拿准备票据验证新地址",
+  "准备阶段仅接纳通过同样 TLS 校验的地址，建连后保存全部已校验地址",
+  "网关握手连续 3 次被拒绝或被重置时触发 §30.6 切址；网关证书被拒绝不触发切址",
+]
+refs = ["DESIGN §137.1", "DESIGN §30.6", "DESIGN §68"]
+notes = "F-08：旧版 30 天缓存令失效地址一直独占登录，且只记建连单地址、切址仅看握手超时"
+
+[[case]]
+id = "OWN-26"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh credential-update-while-connected"
+timeout_sec = 300
+title = "连着时改密码、证书或 Group 并保存，正在用的连接立即用上新账号信息（模拟整环）"
+run = [
+  "scripts/session-test.sh credential-update-while-connected",
+  "scripts/on-demand-test.sh",
+]
+expect = [
+  "连着时改密码走同登录 SIGHUP 保留会话不需手机确认，会话过期重登发出新密码",
+  "连着时改 Group 清旧 cookie 并用新 authgroup 重连不断网；未连接时保存绝不自动连接",
+  "连着时改证书沿用当前网关地址重建转接，所选证书缺失时保留当前连接不中断",
+]
+refs = ["DESIGN §137.2"]
+notes = "F-09：旧版保存只清 App 密码缓存，会话过期后仍拿旧密码登录被拒"
+
+[[case]]
+id = "OWN-27"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/relay-test.sh"
+timeout_sec = 300
+title = "证书过期停下报日期不误报 Group；优先上次成功的签发者与主体并处理删证重选（模拟整环）"
+run = [
+  "scripts/relay-test.sh",
+  "cd core && cargo test oc_engine::challenge",
+]
+expect = [
+  "本机仅有过期公司证书且无有效证书时停止并给出 yyyy-MM-dd 过期日期，不悄悄改走无证书直连",
+  "网关回 Certificate Validation Failure 伴随 group_list 表单时按证书失败停下，不报成缺少 Group",
+  "自动选证优先匹配上次成功证书的签发者与主体（续期证书仍取到期最晚），手动选证始终优先；未过期证书被删时自动重选",
+]
+refs = ["DESIGN §137.3", "DESIGN §137.5", "DESIGN §45", "I34"]
+notes = "F-11 与 F-15：旧版过期时悄悄无证书直连并被误报 Group，新下发到期更晚的无关证书会抢走自动选证"
+
+[[case]]
+id = "OWN-28"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/login-gateway-test.sh"
+timeout_sec = 300
+title = "查跳转遇挂断/拒绝/重置/TLS 错立即结束；等系统允许证书私钥时放宽时限与保会话（模拟整环）"
+run = [
+  "scripts/login-gateway-test.sh",
+  "scripts/relay-test.sh",
+  "cd core && cargo test oc_engine::hand_back",
+]
+expect = [
+  "查跳转遇到挂断、重置、拒连、匿名 TLS 失败时在毫秒级结束并继续登录，不再白等 10 秒",
+  "收到网关 CertificateRequest 后延迟签名超过普通握手时限时，放宽时限完成握手、报告「等你允许使用证书」、不计入网关静默且暂停引擎静默丢会话计时",
+]
+refs = ["DESIGN §137.4", "DESIGN §137.6"]
+notes = "F-14 与 F-16：旧版忽略 NWConnection .waiting 导致每次多等 10 秒；等私钥授权框超过 10 秒即被掐断并计为网关无回应"
+
+[[case]]
+id = "OWN-29"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/system-roots-test.sh"
+timeout_sec = 300
+title = "不用客户端证书时合并系统根与系统钥匙串管理员信任的 CA 根证书（模拟网关）"
+run = ["scripts/system-roots-test.sh"]
+expect = [
+  "仅用 Apple 内置根证书直连私有 CA 网关被拒；合入系统钥匙串中管理员信任的无域名限制 SSL CA 后通过校验并登录",
+  "忽略非 CA 叶证书、单域名限制策略与非 SSL 策略，遵循管理员 deny，不读取用户域信任设置，钥匙串或策略更新后自动刷新缓存",
+]
+refs = ["DESIGN §137.7", "DESIGN §27.3"]
+notes = "F-17：旧版 --cafile 只导出了 SystemRootCertificates.keychain，公司私有 CA 签发的网关直连会校验失败"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]
@@ -5255,6 +5479,123 @@ timeout_sec = 0
 title = "桌面恢复工具双击"
 refs = ["O3", "L61"]
 
+[[case]]
+id = "SVC-20"
+feature = "background-service"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh sigterm-releases-network"
+timeout_sec = 600
+title = "关闭后台项时 SIGTERM 释放网络、识别系统禁用与退出兜底（模拟）"
+run = [
+  "scripts/session-test.sh sigterm-releases-network",
+  "scripts/session-test.sh sigterm-update-keeps-hold",
+  "scripts/service-swap-test.sh",
+  "scripts/helper-installer-test.sh",
+  "cd core && cargo test network_snapshot",
+]
+expect = [
+  "无新鲜 service-update.pending 时 SIGTERM 释放 pf 与路由；更新期间保留封网",
+  "服务被 launchd 禁用时安装立即失败并给出登录项提示，不重复 bootstrap",
+]
+refs = ["DESIGN §140.1"]
+notes = "真实系统设置里关闭「登录项与扩展」开关的 launchctl 行为仍需签名来宾或真机验证。"
+
+[[case]]
+id = "SVC-21"
+feature = "background-service"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/helper-installer-test.sh"
+timeout_sec = 300
+title = "第二个用户被后台服务拒绝时提示另一账号占用并隐藏安装按钮（模拟）"
+run = [
+  "scripts/helper-installer-test.sh",
+  "scripts/helper-uid-test.sh",
+]
+expect = [
+  "版本匹配且正在运行的服务拒绝当前用户时归类为另一账号正在使用，面板不展示安装按钮，安装调用被拒",
+]
+refs = ["DESIGN §140.4"]
+notes = "真实双用户快速切换体验仍需签名来宾或真机复核。"
+
+[[case]]
+id = "SVC-22"
+feature = "background-service"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/helper-installer-test.sh"
+timeout_sec = 300
+title = "运行中移动或改名 App 后提示重新打开并保留恢复能力（模拟）"
+run = [
+  "scripts/helper-installer-test.sh",
+  "scripts/privileged-bundle-test.sh",
+]
+expect = [
+  "原 App 路径消失后检出移动/改名并提示重新打开；启动缓存的叶证书要求配合 root 私有恢复脚本可继续恢复网络",
+]
+refs = ["DESIGN §140.5"]
+notes = "访达移动运行中 App 的实际交互仍需签名来宾或真机复核。"
+
+[[case]]
+id = "RUN-20"
+feature = "cli-control"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_fallback"
+timeout_sec = 300
+title = "alwaysconnect run 期间合盖不误杀且醒后先等物理网恢复，时钟前跳保持 FB-07（单测）"
+run = [
+  "cd core && cargo test network_fallback",
+]
+expect = [
+  "睡眠时长不计入兜底租约；醒后到期先等物理网络稳定再判定；未睡眠的时钟前跳仍即时在线核验并清记录",
+]
+refs = ["DESIGN §140.2"]
+notes = "真实合盖暗唤醒场景仍需真机验证。"
+
+[[case]]
+id = "RCV-10"
+feature = "network-recovery"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/privileged-bundle-test.sh"
+timeout_sec = 300
+title = "磁盘满时复用未变连接脚本、零拷贝走 root 私有恢复并明示磁盘满登录错误（模拟）"
+run = [
+  "scripts/privileged-bundle-test.sh",
+]
+expect = [
+  "只读目录下未变 vpnc-script 零写入复用，篡改或权限过宽拒绝复用；恢复入口优先校验后直跑 root 私有脚本；磁盘满登录错误明示原因",
+]
+refs = ["DESIGN §140.3"]
+notes = "卷真实占满后的全流程仍需签名来宾验证。"
+
 # ───────────────────────── 体检与诊断 diagnostics / 配置分享 config-share ─────────────────────────
 
 [[case]]
@@ -7743,3 +8084,323 @@ expect = [
 ]
 refs = ["DESIGN §一百一十九", "I47"]
 notes = "WIZ-01 只渲染向导，不点、不保存。"
+
+[[case]]
+id = "DROP-20"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_guard"
+timeout_sec = 300
+title = "外部程序关掉系统防火墙后，装规则与每分钟核对重启用并确认规则生效"
+run = [
+  "cd core && cargo test network_guard",
+  "cd core && cargo test oc_engine",
+]
+expect = [
+  "外部 pfctl -d 后丢掉旧凭据重新 -E，确认防火墙开启且锚点规则有效；每分钟核对同步恢复，不动别人规则",
+]
+refs = ["DESIGN §138.1"]
+notes = "F-18：别的程序运行 pfctl -d 使缓存凭据失效，原本静默装入已关闭防火墙并卡死在登录核验。"
+
+[[case]]
+id = "DROP-21"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test route_health"
+timeout_sec = 300
+title = "酒店或机场门户拦截网关连接或证书时给出网页登录提示且不自动放行"
+run = [
+  "cd core && cargo test route_health",
+  "cd core && cargo test oc_engine",
+]
+expect = [
+  "路由器正常而网关不可达或证书被拒时，绑定物理网卡探测门户跳转并提示先恢复直连登录，不放松 pf",
+]
+refs = ["DESIGN §138.5"]
+notes = "F-22：门户拦截时原本只报连不上或证书校验失败。"
+
+[[case]]
+id = "DNS-30"
+feature = "route-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 300
+title = "第一台 DNS 答 SERVFAIL 或 REFUSED 时继续问下一台，全失败时还最初错误"
+run = ["cd core && cargo test dns_forwarder"]
+expect = [
+  "仅 NOERROR 与 NXDOMAIN 视为最终答案；SERVFAIL/REFUSED 自动改问下一台，全部失败返回最初错误应答",
+]
+refs = ["DESIGN §138.2"]
+notes = "F-19：首台上游返回 SERVFAIL/REFUSED 时原本不再尝试备用上游。"
+
+[[case]]
+id = "DNS-31"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test proxy_only"
+timeout_sec = 300
+title = "只开代理遇无 IPv4 上游、回环 DNS 或别的 VPN 时无出口保护则暂停、有出口保护则保持拦截"
+run = ["cd core && cargo test proxy_only"]
+expect = [
+  "无生效出口保护时，不适合接管则不登记或撤掉 DNS 并暂停，网络恢复后自动重新启用",
+  "有生效出口保护时，不撤 DNS 与代理网卡，受保护网站全程保持假地址拦截；暂停中开关出口保护立即切换状态",
+]
+refs = ["DESIGN §138.3"]
+notes = "F-20：此前无 IPv4 DNS、127.0.0.1 上游或别的 VPN 接管默认路由时仍强行写 127.0.0.1 DNS；出口保护生效时必须保持故障关闭。"
+
+[[case]]
+id = "DNS-32"
+feature = "route-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder::self_probe"
+timeout_sec = 300
+title = "系统解析未发往本机转发器时在约 10 秒重试窗口后检出并提示，不改别人设置"
+run = ["cd core && cargo test dns_forwarder::self_probe"]
+expect = [
+  "随机 example.com 探测在约 10 秒内多次重试，命中后本地回 NXDOMAIN 且不发给上游；全部未到达时给出未生效提示，后续到达或收到正常查询后自动清除",
+]
+refs = ["DESIGN §138.4"]
+notes = "F-21：加密 DNS 描述文件或其他 VPN 绕过本机转发器时原本无感知；避开 RFC 6761 的 .invalid 防本地拦截误报。"
+
+[[case]]
+id = "DNS-33"
+feature = "tunnel-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 300
+title = "走 VPN 的名字解析到本机所在局域网网段时提示网段重合且不改路由"
+run = ["cd core && cargo test dns_forwarder"]
+expect = [
+  "VPN 域名解析落入本机局域网段时面板与体检提示网段重合，直连域名不误报，不改任何路由",
+]
+refs = ["DESIGN §138.7"]
+notes = "F-24：局域网与公司内网网段重合时部分内网站点静默打不开。"
+
+[[case]]
+id = "LAN-10"
+feature = "lan"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test direct_routes"
+timeout_sec = 300
+title = "本地局域网直连打开且已连接时放行无路由器的虚拟机与容器私网，掉线期间仍拦"
+run = [
+  "cd core && cargo test direct_routes",
+  "cd core && cargo test oc_engine",
+  "cd core && cargo test physical_path",
+]
+expect = [
+  "已连接且开本地局域网直连时放行 bridge/vmenet/vmnet 私网；关开关或掉线期间不放行；物理网卡规则唯一",
+]
+refs = ["DESIGN §138.6"]
+notes = "F-23：Cisco 连着时无法访问 Parallels/VMware/OrbStack 等本机虚拟机与容器。"
+
+[[case]]
+id = "LAN-11"
+feature = "route-ownership"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test route_owner"
+timeout_sec = 300
+title = "系统配置给出的 /32 网段外路由器被接受，路由表与台账推断仍做网段过滤"
+run = ["cd core && cargo test route_owner"]
+expect = [
+  "configd 给出的 /32 网段外路由器可用；无 configd 时从路由表和台账推断的越界路由器仍被拒绝",
+]
+refs = ["DESIGN §138.8"]
+notes = "F-25：/32 或 NAT64 网络上路由器不在本网段导致手机确认后连不上。"
+
+[[case]]
+id = "IMM-10"
+feature = "immediate-routing"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tests::foresight_tests"
+timeout_sec = 180
+title = "清单更新或改无关规则时，自定义 DNS 换地址或应答过期不切断经代理长连接（整环模拟）"
+run = ["cd core && cargo test split_proxy::tests::foresight_tests"]
+expect = [
+  "经代理的已建立 TCP 连接，在同域名解析到新 CDN 地址或自定义 DNS 应答过期超 30 分钟后触发规则重查，连接保持不断",
+  "当代理自定义 DNS 服务器本身被修改后，既有连接立即被切断",
+]
+refs = ["DESIGN §139.1"]
+notes = "提前排查 F-26：清单自动更新或改一条无关规则曾按 dial_target 与应答有效期重查，误断正在用的长连接"
+
+[[case]]
+id = "IMM-11"
+feature = "immediate-routing"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test reroute::tests"
+timeout_sec = 180
+title = "出口保护按规则逐条比较，清单更新或改无关规则只切断受影响连接（整环模拟）"
+run = [
+  "cd core && cargo test reroute::tests",
+  "cd core && cargo test split_proxy::tests::foresight_tests",
+]
+expect = [
+  "清单更新往规则 1 新增域名时，原已受规则 1 保护的连接和规则 2 的连接均保持不断，仅新增覆盖的连接被切断",
+  "修改规则 2 允许国家时，经代理与隧道内都只切断规则 2 的连接，规则 1 连接不受影响",
+]
+refs = ["DESIGN §139.1"]
+notes = "提前排查 F-26：出口保护原先整批按保护改变切断全部受保护连接"
+
+[[case]]
+id = "IMM-12"
+feature = "immediate-routing"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test reroute::tests"
+timeout_sec = 180
+title = "只开代理插网线且原 Wi-Fi 仍在网时，不按线路已变切断 Wi-Fi 连接"
+run = ["cd core && cargo test reroute::tests"]
+expect = [
+  "无隧道且原物理网卡仍有地址与路由器时，系统默认路由切至新网卡不切断原网卡上的非代理连接",
+  "原网卡失去路由器、或目标命中代理规则/进入 VPN 隧道时，仍立即切断",
+]
+refs = ["DESIGN §139.3"]
+notes = "提前排查 F-28：只开代理时插上网线，原 Wi-Fi 仍在线却按 route_if != local_if 全断"
+
+[[case]]
+id = "EGR-30"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test egress_control::tests"
+timeout_sec = 180
+title = "换网清掉本地线路过期拦截记录，经代理记录不按目标地址区分且保持故障关闭"
+run = ["cd core && cargo test egress_control::tests"]
+expect = [
+  "本地线路出现出口不对后换网，旧本地记录清除，同规则查不到出口的网站不再被过期记录误拦",
+  "经代理的域名在 CDN 换 IP 后恢复探测成功，旧 IP 的失败记录一并清除；Unverified::Block 仍故障关闭",
+]
+refs = ["DESIGN §139.2"]
+notes = "提前排查 F-27：换网只清缓存未清本地失败记录，且经代理失败记录按目标 IP 区分导致恢复清不掉"
+
+[[case]]
+id = "EGR-31"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tests::foresight_tests"
+timeout_sec = 180
+title = "代理被替换、删除或全部停用时清除该线路的过期「出口不对」记录"
+run = ["cd core && cargo test split_proxy::tests::foresight_tests"]
+expect = [
+  "代理 1 出现出口不对后被替换服务器、删除或全部代理停用，对应线路的过期失败记录立即清除，规则退出已拦截状态",
+]
+refs = ["DESIGN §139.2"]
+notes = "提前排查 F-27：代理停用或删除后，该序号已不存在导致旧拦截记录连手动重查都清不掉"
+
+[[case]]
+id = "CFG-20"
+feature = "config-share"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/settings-recovery-test.sh"
+timeout_sec = 180
+title = "设置含未知枚举值或损坏时原样备份不覆盖、保留可读字段并提示用户"
+run = ["scripts/settings-recovery-test.sh"]
+expect = [
+  "写入未知 DNS 回落枚举或未知出口未核实枚举后执行启动迁移与保存，原始设置数据不被覆盖并原样备份至 appSettingsBackup 与 settings-backup.json",
+  "其余可读的代理、直连名单、出口保护字段均被保留，未知出口未核实枚举按故障关闭回落为 block，并产生面向用户的中文提示",
+]
+refs = ["DESIGN §139.4"]
+notes = "提前排查 F-29：任意一处设置读不懂曾导致 loadAppSettings 返回默认值并被启动迁移覆盖清空"
+
+[[case]]
+id = "PRX-40"
+feature = "split-proxy"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tests::foresight_tests"
+timeout_sec = 180
+title = "经代理上游连接开启 TCP 保活并在换网本端地址消失时立即重置"
+run = ["cd core && cargo test split_proxy::tests::foresight_tests"]
+expect = [
+  "SOCKS5 与 HTTP 代理上游 TCP 套接字均开启 SO_KEEPALIVE",
+  "本端地址仍在线时保持空闲连接；换网后本端地址消失时立即重置连接让程序重连",
+]
+refs = ["DESIGN §139.5"]
+notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"

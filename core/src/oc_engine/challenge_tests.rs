@@ -168,7 +168,7 @@ impl Fixture {
         std::fs::write(&cli, SCRIPT).unwrap();
         std::fs::write(dir.join("mode"), mode).unwrap();
         let pfctl = dir.join("pfctl");
-        std::fs::write(&pfctl, "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n").unwrap();
+        std::fs::write(&pfctl, "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') cat >/dev/null ;;\nesac\n").unwrap();
         for file in [&cli, &pfctl] {
             std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -269,7 +269,7 @@ fn a_login_without_a_question_closes_stdin_and_stops_on_the_refusal() {
     // read EOF at once and the engine must stop, as before §126.
     let f = Fixture::new("plain", None);
     f.engine.start();
-    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
+    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::CredentialsRejected as i32));
     assert!(!f.dir.join("read-more").exists(), "nothing more is ever written after the password");
     assert!(f.question().is_none() && !f.saw(challenge::CHALLENGE_DETAIL), "no input box for a plain login");
     let core = f.engine.shared.core.lock().unwrap();
@@ -320,10 +320,13 @@ fn a_manual_stop_retires_a_pending_question() {
 /// blocked around it.
 #[test]
 fn a_refusal_in_any_shape_reads_eof_and_stops() {
-    for mode in ["bare", "endless"] {
+    for (mode, expected) in [
+        ("bare", Terminal::CredentialsRejected as i32),
+        ("endless", Terminal::AuthFailure as i32),
+    ] {
         let f = Fixture::new(mode, None);
         f.engine.start();
-        assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32), "{mode}");
+        assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(expected), "{mode}");
         assert!(f.dir.join("eof").exists() && !f.dir.join("read-more").exists(), "{mode}");
         assert!(!f.saw(challenge::CHALLENGE_DETAIL), "{mode}: no input box");
         let core = f.engine.shared.core.lock().unwrap();
@@ -461,6 +464,10 @@ fn what_openconnect_will_ask_is_told_from_the_password_asked_again() {
     assert_eq!(read(&form("main", expired), true, &mut seen), challenge::Form::Unsupported(LOGIN_NEW_PASSWORD));
     let browser = r#"<sso-v2-login>https://idp.example/</sso-v2-login><input type="sso" name="sso-token"/>"#;
     assert_eq!(login(browser).0, challenge::Form::Unsupported(LOGIN_SSO));
+    // §20.13 / F-11: gateway rejects missing/expired client cert with error id 86
+    // and only a group_list menu — must stop as a certificate failure, not a Group error.
+    let cert_fail = r#"<config-auth><auth id="main"><error id="86">Certificate Validation Failure</error><form><select name="group_list"><option>Staff</option></select></form></auth></config-auth>"#;
+    assert_eq!(read(cert_fail, false, &mut vec![]), challenge::Form::Unsupported(LOGIN_CLIENT_CERT_FAILED));
     // Nothing openconnect would stop for.
     assert_eq!(read(r#"<auth id="challenge"><message>Notice only.</message><input type="hidden" name="state"/><input type="submit"/></auth>"#, true, &mut seen), Plain);
     assert_eq!(read("", true, &mut seen), Plain);
@@ -489,7 +496,7 @@ fn the_answer_is_masked_like_the_password() {
     assert_eq!(redact("< <auth><message>Hi</message></auth>"), "< <auth><message>Hi</message></auth>", "the gateway's words stay");
     assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>1", "no panic on half a line");
     for text in [challenge::CHALLENGE_DETAIL, LOGIN_CHALLENGE_REJECTED, LOGIN_PASSWORD_OR_CODE_REJECTED, LOGIN_CHALLENGE_TIMEOUT,
-        LOGIN_NEED_GROUP, LOGIN_SSO, LOGIN_POSTURE, LOGIN_SECOND_CERT, LOGIN_NEW_PASSWORD] {
+        LOGIN_CLIENT_CERT_FAILED, LOGIN_NEED_GROUP, LOGIN_SSO, LOGIN_POSTURE, LOGIN_SECOND_CERT, LOGIN_NEW_PASSWORD] {
         assert_eq!(crate::diagnostics::detail(&serde_json::json!(text)), text);
     }
 }

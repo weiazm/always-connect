@@ -62,7 +62,17 @@ stop_service() {
     echo "the old service is still loaded after 15 s" >&2
 }
 
+service_disabled() {
+    local out
+    out=$(launchctl print-disabled system 2>/dev/null || true)
+    printf '%s\n' "$out" | grep -Eq "\"$LABEL\"[[:space:]]*=>[[:space:]]*(disabled|true)"
+}
+
 start_service() {
+    if service_disabled; then
+        echo "SERVICE_DISABLED_IN_LOGIN_ITEMS: 后台服务已在系统设置的「登录项与扩展」中被关闭，请先在那里重新打开" >&2
+        return 78
+    fi
     local i
     for i in $(seq 1 9); do
         launchctl bootstrap system "$PLIST" 2>/dev/null && return 0

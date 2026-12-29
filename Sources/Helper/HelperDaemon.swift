@@ -32,8 +32,8 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         listener.delegate = self
     }
 
-    func shutdown() {
-        session.shutdown()
+    func shutdown(releaseNetwork: Bool = false) {
+        session.shutdown(releaseNetwork: releaseNetwork)
         ac_managed_proxy_stop_all()
         Self.endOwnProcesses()
     }
@@ -200,9 +200,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// reaches a terminal state). A repeated connect with the same
     /// parameters — the App relaunching and auto-connecting — joins
     /// the running session instead of tearing it down.
-    private var activeParameters: [String]?
+    var activeParameters: [String]?
     /// Set by prepareRelay, used by the next connect (DESIGN.md §二十三).
-    private var relay: RelaySettings?
+    var relay: RelaySettings?
     /// Names that go out the local network (DESIGN.md §26.5), from the App.
     /// The split list as the App expanded it, newline-joined (§66.30).
     private var directRuleText = ""
@@ -212,8 +212,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     private var allowNetworks: [String] = []
     /// 断线保护 for the own connection (DESIGN.md §26.19), from the App.
     private var requiresLoginPreparation = !TestSeam.isActive
-    private var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String)?
-    private var pendingLogin: (ticket: UInt64, target: GatewayAddress, physical: String)?
+    var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String, fromCache: Bool)?
+    private var loginTracker = ActiveLoginTracker()
+    var pendingLogin: (ticket: UInt64, target: GatewayAddress, physical: String)?
     private var dropProtection = true
     private var egress = EgressProtection()
     private var egressJSON = ""
@@ -236,14 +237,14 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         case running(ProxyOnlySession)
     }
 
-    private var proxyOnlyWanted = false
+    var proxyOnlyWanted = false
     private var proxyOnlyState: ProxyOnlyState = .inactive
     var proxyOnly: ProxyOnlySession? {
         if case .running(let session) = proxyOnlyState { return session }
         return nil
     }
     private var proxyOnlyNetwork: PhysicalNetworkChanges?
-    private var proxyOnlyOrphan: DispatchWorkItem?
+    var proxyOnlyOrphan: DispatchWorkItem?
     private var proxyOnlyRetry: DispatchWorkItem?
     /// Bounded in-memory table of async managed proxy pre-save probes.
     private var nextProbeTicket: UInt64 = 1
@@ -375,7 +376,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             switch self.proxyOnlyState {
             case .inactive: reply(false, "")
             case .failed(let reason): reply(false, reason)
-            case .running: reply(true, "")
+            case .running(let session):
+                if let paused = session.pausedReason { reply(false, paused) }
+                else { reply(true, "") }
             }
         }
     }
@@ -436,7 +439,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     /// On `queue`.
-    private func stopProxyOnly(handover: Bool = false) {
+    func stopProxyOnly(handover: Bool = false) {
         cancelProxyOnlyRetry()
         let session = proxyOnly
         proxyOnlyState = .inactive
@@ -486,7 +489,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     /// Set by the user's release, cleared by the next connect or arm.
-    private var userReleased = false
+    var userReleased = false
 
     func connect(
         server: String,
@@ -514,8 +517,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// An engine still winding down (a replacement waits for it), and
     /// the start that waits: a later connect or a disconnect bumps the
     /// generation, so a superseded start never runs.
-    private var stoppingEngine: CLIOrchestrator?
-    private var startGeneration = 0
+    var stoppingEngine: CLIOrchestrator?
+    var startGeneration = 0
 
     private func startEngine(
         server: String, group: String, username: String, password: String,
@@ -536,11 +539,19 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         // then start the new one (§25.7). Starting at once left the old
         // blocking set and missing default route in the new one's way.
         var sameLogin = false
+        var sameServer = false
         if let previous = engine, let running = activeParameters {
             stoppingEngine = previous
-            // Same server, group and user: only the App's relay changed
-            // (the App was reopened, or picked another gateway address).
+            // Same server, group and user: only the password or App's relay changed
+            // (e.g. password/certificate update, reopened App, or another gateway IP).
             sameLogin = Array(running.prefix(3)) == Array(parameters.prefix(3))
+            sameServer = running.first == parameters.first
+        }
+        if stoppingEngine != nil && sameServer {
+            prepareRestart(server: server)
+        }
+        if stoppingEngine != nil && !sameLogin {
+            CookieStore(fileURL: CookieStore.defaultFileURL).clear()
         }
         engine = nil
         activeParameters = nil
@@ -635,6 +646,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"
         Self.trimLog()
         let engine = CLIOrchestrator(config: config)
+        loginTracker.begin(target: login?.target ?? GatewayAddress(server), gateways: login?.gateways ?? [],
+                           primaryPeer: relay?.gatewayIp ?? login?.gateways.first, usedCache: login?.fromCache ?? false)
         terminalDetail = nil
         engine.onState = { [weak self, weak engine] state, detail in
             guard let self, let engine else { return }
@@ -642,6 +655,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("state=\(state.rawValue) \(detail)")
             self.queue.async {
                 guard self.engine === engine else { return }
+                self.loginTracker.observe(state: state, detail: detail)
+                if state == .connected {
+                    self.loginTracker.recordConnectedPeers(in: CLIOrchestrator.defaultSupportDir,
+                                                           connectedPeer: self.relay?.gatewayIp ?? engine.gatewayAddresses.first)
+                }
                 if state == .disconnected {
                     self.terminalDetail = detail
                     return
@@ -659,6 +677,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("terminal=\(reason)")
             self.queue.async {
                 guard self.engine === engine else { return }
+                self.loginTracker.observeTerminal(reason)
+                self.loginTracker.forgetUnreachableCachedPeer(in: CLIOrchestrator.defaultSupportDir)
                 // A finished engine is gone: keeping the object made the
                 // next disconnect call its no-op stop() instead of
                 // releasing the network (§25.1, F1).
@@ -670,6 +690,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 case .attemptsExhausted: self.lastReasonCode = 3
                 case .componentMissing: self.lastReasonCode = 4
                 case .approvalDeclined: self.lastReasonCode = 5
+                case .serverDisconnected: self.lastReasonCode = 6
+                case .credentialsRejected: self.lastReasonCode = 7
                 }
                 self.lastRetryCount = retries
                 var detail = self.terminalDetail ?? ""
@@ -723,6 +745,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         pendingLogin = nil
         startGeneration += 1 // a replacement waiting to start never does
         preparedLogin = nil
+        loginTracker.forgetUnreachableCachedPeer(in: CLIOrchestrator.defaultSupportDir)
         relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
         NetworkGuard.shared.release(holder: nil, reason: reason)
@@ -831,7 +854,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         guard dropProtection, let target = GatewayAddress(server), preparedLogin?.target != target,
               let physical = loginPhysicalInterface() else { return }
         let gateways = relay.map { [$0.gatewayIp] } ?? loginAddresses(for: target)
-        if !gateways.isEmpty { preparedLogin = (target, gateways, physical) }
+        if !gateways.isEmpty { preparedLogin = (target, gateways, physical, false) }
     }
 
     func setEgressProtection(_ json: String, withReply reply: @escaping (Bool) -> Void) {
@@ -1042,30 +1065,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         reply(last?.reason ?? "", last?.at.timeIntervalSince1970 ?? 0)
     }
 
-    /// SIGTERM from launchd: take the openconnect child down too. An own
-    /// connection already winding down (the user disconnected, then the
-    /// App started a service update) first finishes taking its routes and
-    /// firewall back: ended mid-way it left hundreds of routes behind that
-    /// only a reboot removed (§80). Bounded well inside launchd's 20 s.
-    func shutdown() {
-        let (current, winding) = queue.sync { () -> (CLIOrchestrator?, [CLIOrchestrator]) in
-            (engine, [engine, stoppingEngine].compactMap { $0 }.filter { $0.stopRequested })
-        }
-        if !winding.isEmpty {
-            let group = DispatchGroup()
-            for engine in winding {
-                group.enter()
-                engine.stop(keepSession: true, completion: { group.leave() })
-            }
-            if group.wait(timeout: .now() + 10) == .timedOut {
-                Self.log("shutdown: the stopping connection did not finish within 10 s")
-            }
-        }
-        current?.killChild()
-        queue.sync { stopProxyOnly() }
-    }
+    // shutdown(releaseNetwork:) lives in HelperDaemon+Shutdown.swift.
 
-    private func activeRelayEngine(_ pin: String) -> CLIOrchestrator? {
+    func activeRelayEngine(_ pin: String) -> CLIOrchestrator? {
         guard !userReleased, !pin.isEmpty, relay?.serverPin == pin, activeParameters?.last == pin else { return nil }
         return engine
     }
@@ -1091,28 +1093,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             let direct = serverPin.isEmpty && !self.userReleased && self.relay == nil && self.activeParameters?.last == ""
             let engine = direct ? self.engine : self.activeRelayEngine(serverPin)
             reply(engine?.hasVerifiedTunnel(incident) ?? false)
-        }
-    }
-
-    private func loginAddresses(for target: GatewayAddress, candidate: String = "") -> [String] {
-        var addresses = LoginGatewayCache.lookup(in: CLIOrchestrator.defaultSupportDir, target: target)
-        if !addresses.contains(candidate) { addresses.insert(candidate, at: 0) }
-        return Array(addresses.filter(isValidIPv4).prefix(8))
-    }
-
-    func hasTrustedLoginGateway(_ server: String, withReply reply: @escaping (Bool) -> Void) {
-        getLoginGatewayReadiness(server) { reply($0 == 1) }
-    }
-
-    private func savedGatewayReadiness(_ target: GatewayAddress) -> Int {
-        guard let peers = LoginGatewayCache.read(in: CLIOrchestrator.defaultSupportDir, target: target) else { return -1 }
-        return peers.contains(where: isValidIPv4) ? 1 : 0
-    }
-
-    func getLoginGatewayReadiness(_ server: String, withReply reply: @escaping (Int) -> Void) {
-        queue.async {
-            guard let target = GatewayAddress(server) else { reply(-1); return }
-            reply(self.savedGatewayReadiness(target))
         }
     }
 
@@ -1157,7 +1137,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             reject(error); return
         }
         guard !addresses.isEmpty else { reject(emptyNotice); return }
-        preparedLogin = (target, addresses, physical)
+        preparedLogin = (target, addresses, physical, candidate.isEmpty)
         Self.log(candidate.isEmpty ? "protected login verified (cache only)" : "protected login verified")
         reply(true, addresses, "")
     }
@@ -1226,7 +1206,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let parsed = LoginGatewayCache.parsePreparedCandidate(candidate, defaultTarget: pending.target,
                                                              isValidPeer: isValidIPv4)
         let routeChanged = parsed != nil && loginDirectInterface() != pending.physical
-        let peers = !routeChanged ? (parsed.map { [$0.peer] } ?? []) : []
+        let peers = !routeChanged ? (parsed?.peers ?? []) : []
         let firewall = NetworkGuard.shared
         if let error = firewall.finishLoginDeadline(ticket, gateways: peers) {
             let notice = firewall.loginDeadlineStatus(ticket) == .timedOutBlocked ? ProtectedLoginNotice.preparationTimedOut : error
@@ -1237,7 +1217,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("protected login paused: " + notice)
             reply(false, [], notice)
         } else {
-            preparedLogin = (parsed?.target ?? pending.target, peers, pending.physical)
+            preparedLogin = (parsed?.target ?? pending.target, peers, pending.physical, false)
             Self.log("protected login verified (prepared gateway)")
             reply(true, peers, "")
         }

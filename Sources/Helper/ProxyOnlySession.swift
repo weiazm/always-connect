@@ -12,6 +12,21 @@ final class ProxyOnlySession {
     /// and the names have to come from where the traffic goes (§135.1).
     private func network() -> String {
         let physical = PhysicalNetwork.current()
+        if TestSeam.isActive {
+            // SessionHarness runs non-root under ALWAYSCONNECT_TEST_ROOT with
+            // no_routes=true; keep it isolated from the host Mac's live VPN or
+            // loopback DNS so tests stay deterministic.
+            let iface = physical?.interface ?? "lo0"
+            let gateway = physical?.gateway ?? "192.0.2.1"
+            let wire: [String: Any] = [
+                "interface": iface,
+                "gateway": gateway,
+                "dns": ["192.0.2.53"],
+                "defaultInterface": iface,
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: wire)) ?? Data("{}".utf8)
+            return String(decoding: data, as: UTF8.self)
+        }
         let interface = physical?.interface
         let dns = interface.map { LocalDNS.servers(for: $0) } ?? []
         var wire: [String: Any] = ["dns": dns]
@@ -47,6 +62,12 @@ final class ProxyOnlySession {
     func updateEgress(_ json: String?) { if let handle { ac_proxy_only_update_egress(handle, json) } }
     func networkChanged() { if let handle { ac_proxy_only_update_network(handle, network()) } }
     var statusJSON: String { handle.flatMap { NetworkGuard.take(ac_proxy_only_status($0)) } ?? "{}" }
+    var pausedReason: String? {
+        guard let data = statusJSON.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reason = json["proxyOnlyPaused"] as? String, !reason.isEmpty else { return nil }
+        return reason
+    }
     func egressStatus() -> String { handle.flatMap { NetworkGuard.take(ac_proxy_only_egress_status($0)) } ?? "{}" }
     func dnsCandidateJob(_ request: String) -> OpaquePointer? {
         handle.flatMap { ac_dns_candidate_job(nil, $0, request) }

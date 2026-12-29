@@ -118,6 +118,15 @@ struct GatewayStatusHarness {
         let still = PanelStatusHeader(client: login, subtitle: login.detail)
         check(still.badge == .code && still.look.headline == "输入验证码" && still.subtitle.isEmpty,
               "a word from the service does not take the question away")
+        // F-16: waiting for macOS keychain key permission tells the user plainly.
+        login.loginChallengePending = false
+        login.awaitingCertificatePermission = true
+        let keyPrompt = PanelStatusHeader(client: login, subtitle: "")
+        check(login.stateLine == "等你允许使用证书"
+              && keyPrompt.look.headline == "等你允许使用证书"
+              && keyPrompt.badge == .code,
+              "key permission prompt shows 等你允许使用证书")
+        login.awaitingCertificatePermission = false
         login.loginChallengePending = false
         check(GlobeIcon.image(.phone).tiffRepresentation != GlobeIcon.image(.busy).tiffRepresentation, "the user's turn looks different")
         login.state = .awaitingApproval

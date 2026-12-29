@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Where the last protected login went, kept in memory for ten minutes once
@@ -128,10 +129,96 @@ extension HelperClient {
         watchLogin("failed")
     }
 
+    /// F-09: apply saved password, Group, username or certificate changes to
+    /// an active connection without disconnecting the user. Clicking Save when
+    /// nothing actually changed does nothing (zero reconnect).
+    func applyCredentialsToRunningSession(certificateChanged: Bool) {
+        guard !AppRole.isSettings, !endingApp, !resettingNetwork,
+              state != .disconnected, onDemand.permitsConnection() else { return }
+        let profile = ProfileStore.loadProfile()
+        guard hasCredentials, let username = ProfileStore.loadUsername() else { return }
+        let resolvedServer = CiscoProfiles.resolve(profile.server)
+        let effectiveServer = (activeConnectionProfileServer == profile.server ? activeConnectionServer : nil) ?? resolvedServer
+        let targetProfileServer = profile.server
+        let currentRelay = relay
+        let currentRelayDigest = currentRelay?.activeCertificateDigest
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let choice = ProfileStore.loadAppSettings().clientCertificate
+            var chosenDigest: String?
+            if certificateChanged, choice != "none" {
+                let candidate = CertificateRelay.selectedIdentity(digest: choice)
+                guard let candidate else {
+                    DispatchQueue.main.async {
+                        if choice != nil {
+                            self.lastError = "找不到设置里选的证书，保留当前连接"
+                        }
+                    }
+                    return
+                }
+                chosenDigest = candidate.digest
+            }
+            let password = self.storedPassword(server: targetProfileServer, username: username)
+            let passwordDigest = password.map(Self.credentialDigest)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.endingApp, !self.resettingNetwork,
+                      self.state != .disconnected, self.onDemand.permitsConnection(),
+                      ProfileStore.loadProfile().server == targetProfileServer else { return }
+                guard let password, let passwordDigest else {
+                    self.lastError = "未能读取钥匙串中的登录密码，保留当前连接"
+                    return
+                }
+                let nextCredentials = AppliedCredentials(
+                    server: effectiveServer,
+                    group: profile.group,
+                    username: username,
+                    passwordDigest: passwordDigest)
+                let credentialsDiffer = self.activeConnectionCredentials != nextCredentials
+                let needsNewRelay: Bool
+                if certificateChanged {
+                    if choice == "none" {
+                        needsNewRelay = self.relay != nil
+                    } else {
+                        needsNewRelay = self.relay == nil || chosenDigest != currentRelayDigest
+                    }
+                } else {
+                    needsNewRelay = (choice == "none" && self.relay != nil)
+                }
+                guard credentialsDiffer || needsNewRelay else { return }
+                let session = self.sessions.start()
+                if needsNewRelay {
+                    var peers: [String]?
+                    if let endpoint = self.relay?.gatewayEndpoint, let ip = endpoint.split(separator: ":").first {
+                        peers = [String(ip)]
+                    } else if let host = GatewayAddress(effectiveServer)?.host {
+                        let remembered = GatewayMemory.load(host).addresses
+                        if !remembered.isEmpty { peers = remembered }
+                    }
+                    self.startOwnConnection(profile, username: username, password: password,
+                                            server: effectiveServer, addresses: peers, session: session)
+                } else {
+                    self.activeConnectionServer = effectiveServer
+                    self.activeConnectionProfileServer = targetProfileServer
+                    self.activeConnectionCredentials = nextCredentials
+                    RelayLog.write("login: applying updated credentials to running session")
+                    self.connect(server: effectiveServer, group: profile.group,
+                                 username: username, password: password, session: session)
+                }
+            }
+        }
+    }
+
+    static func credentialDigest(_ secret: String) -> String {
+        SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     private func connect(server: String, group: String, username: String, password: String, session: UInt64,
                          onAccepted: (() -> Void)? = nil, onRefused: (() -> Void)? = nil) {
         guard onDemand.permitsConnection() else { return }
         guard sessions.isCurrent(session) else { return }
+        activeConnectionCredentials = AppliedCredentials(
+            server: server, group: group, username: username,
+            passwordDigest: Self.credentialDigest(password))
         autoStopNotice = nil
         // Longer than a busy service ever took: giving up on a login that did
         // start would begin a second one, and ask on the phone again.
@@ -215,6 +302,9 @@ extension HelperClient {
             awaitingRestartRecovery = false
             stopUnconfirmed = true
         }
+        activeConnectionServer = nil
+        activeConnectionProfileServer = nil
+        activeConnectionCredentials = nil
         if keepRelayForLogout {
             // Ours to end from here on, whatever becomes of the request.
             retire(relay, within: managed ? Self.logoutGrace : Self.servicePatience + Self.logoutGrace)
@@ -259,6 +349,7 @@ extension HelperClient {
         relayIncident = 0
         revalidatedRelayPin = nil
         pendingRecovery = nil
+        setAwaitingCertificatePermission(false)
         if clearTrustNotice { gatewayTrustFailed = false }
         rejectedLoginHeld = false
         let current = relay
@@ -294,7 +385,11 @@ extension HelperClient {
     /// end up with the gate's grace period instead (§25.4, F10). Then
     /// wind down what the App runs, and drop our XPC connection so the
     /// Helper, with nothing left to do, exits on its own.
-    func shutdownForQuit(completion: @escaping () -> Void) {
+    /// `completion`: true when the network was released (or was never held),
+    /// false when the service did not answer while the network was still held
+    /// (DESIGN §140.1: the caller offers forced recovery before quitting).
+    func shutdownForQuit(completion: @escaping (Bool) -> Void) {
+        let wasHolding = networkHeld || rejectedLoginHeld || (switchIsOn && protectsDrops)
         endingApp = true
         cancelProtectedLoginRetry()
         watchLogin("stopped")
@@ -305,15 +400,27 @@ extension HelperClient {
         if let record = dropTracker.finishForQuit() {
             appendDrop(record)
         }
-        let finish = { [weak self] in
-            self?.connection?.invalidate()
-            self?.connection = nil
-            completion()
+        let finish = { [weak self] (released: Bool) in
+            if released {
+                self?.connection?.invalidate()
+                self?.connection = nil
+            }
+            completion(released)
         }
         pfWarning = nil
         oldStateNotice = nil
         let relay = takeRelay()
         ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { (answer: Bool?) in
+            if answer == nil && wasHolding {
+                relay?.stop()
+                self.retiringRelay?.stop()
+                self.retiringRelay = nil
+                self.endingApp = false
+                self.helperUnresponsive = true
+                self.networkHeld = true
+                finish(false)
+                return
+            }
             // openconnect logs out through the relay on its way down: keep
             // it until the engine has stopped, at most 6 s (as on
             // disconnect, §23.7; F16). A silent service is not waited for.
@@ -321,7 +428,7 @@ extension HelperClient {
                 relay?.stop()
                 self.retiringRelay?.stop()
                 self.retiringRelay = nil
-                finish()
+                finish(true)
             }
         }
     }
@@ -420,7 +527,7 @@ extension HelperClient {
         var rejected = false
         if status == .ready || status == .certificateRejected || !allowPreparation {
             let result = loginPreparation.takeLandingForIntent(target)
-            candidate = result.address ?? ""
+            candidate = result.addresses.joined(separator: ",")
             landingServer = result.server
             rejected = result.certificateRejected
         }
@@ -518,9 +625,10 @@ extension HelperClient {
                 if failedTrust { self.showGatewayRejection() }
                 let withinBudget = DispatchTime.now() < deadline
                 let valid = withinBudget && !failedTrust && readiness == .candidate
-                let ip = valid ? prep.address ?? "" : ""
-                landingServer = valid && !ip.isEmpty ? prep.server : nil
-                let peer = !ip.isEmpty ? (landingServer.map { "\(ip)@\($0)" } ?? ip) : ""
+                let verifiedPeers = valid ? prep.addresses : []
+                landingServer = valid && !verifiedPeers.isEmpty ? prep.server : nil
+                let joined = verifiedPeers.joined(separator: ",")
+                let peer = !joined.isEmpty ? (landingServer.map { "\(joined)@\($0)" } ?? joined) : ""
                 let failure: LoginGatewayReadiness
                 if failedTrust { failure = .certificateRejected }
                 else if !withinBudget { failure = .timedOut }
@@ -577,7 +685,7 @@ extension HelperClient {
                 }
                 // A gateway requiring a client certificate may not answer anonymous GET.
                 // Preserve the original resolver and profile unless a redirect was verified.
-                let peers = result.server == nil ? nil : result.address.map { [$0] }
+                let peers = result.server == nil ? nil : (result.addresses.isEmpty ? nil : result.addresses)
                 if peers != nil { RelayLog.write("login: verified direct gateway redirect") }
                 _ = self.continueStoredConnection(profile, username: username, server: result.server ?? server,
                                                   addresses: peers, session: session)
@@ -655,17 +763,39 @@ extension HelperClient {
         return true
     }
 
+    private enum RelayPreparationFailure {
+        case certificateUnavailable(String)
+        case retryable(String)
+    }
+
     private func startOwnConnection(_ profile: Profile, username: String, password: String,
                                     server: String, addresses: [String]?, session: UInt64) {
+        activeConnectionServer = server
+        activeConnectionProfileServer = profile.server
         // Keychain stays keyed by the entry name the user typed; only
         // the Helper gets the resolved address (DESIGN.md §20.6).
-        prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] error in
+        prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] failure in
             guard let self, self.sessions.isCurrent(session) else { return }
-            if let error {
-                self.lastError = error
-                self.detail = error
-                self.loginStepFailed(error, kind: .relayUnavailable)
-                return
+            if let failure {
+                switch failure {
+                case .certificateUnavailable(let message):
+                    self.lastError = message
+                    self.detail = message
+                    self.preparingEngine = false
+                    self.loginStepFailure = message
+                    RelayLog.write("login: stopped before engine: certificate unavailable")
+                    Observability.record(.loginPreparationFailed, .relayUnavailable)
+                    self.watchLogin("stopped")
+                    if self.networkHeld {
+                        self.loginProtectionNotice = message + "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」"
+                    }
+                    return
+                case .retryable(let error):
+                    self.lastError = error
+                    self.detail = error
+                    self.loginStepFailed(error, kind: .relayUnavailable)
+                    return
+                }
             }
             RelayLog.write("login: relay ready")
             Observability.record(.relayReady)
@@ -738,42 +868,60 @@ extension HelperClient {
     /// Helper to go through it; with no certificate in use, tell it to
     /// go straight to the gateway. Completion on main: nil = ready to
     /// connect, else what to show the user.
-    private func prepareRelay(server: String, authorisedAddresses: [String]? = nil, completion: @escaping (String?) -> Void) {
+    private func prepareRelay(server: String, authorisedAddresses: [String]? = nil, completion: @escaping (RelayPreparationFailure?) -> Void) {
         takeRelay(clearTrustNotice: false)?.stop()
         retiringRelay?.stop()
         retiringRelay = nil
         let generation = relayGeneration
         let choice = ProfileStore.loadAppSettings().clientCertificate
         // A disconnect during the preparation wins: nothing to report.
-        let finish: (String?) -> Void = { error in
+        let finish: (RelayPreparationFailure?) -> Void = { failure in
             DispatchQueue.main.async {
                 guard generation == self.relayGeneration else { return }
-                completion(error)
+                completion(failure)
             }
         }
         DispatchQueue.global(qos: .userInitiated).async {
             // One VPN at a time: the filter of a Cisco Secure Client session
             // started elsewhere would block this tunnel (§124).
             if ac_cisco_release_session() != 0 { RelayLog.write("login: ended the Cisco Secure Client session") }
-            let identity = choice == "none" ? nil : CertificateRelay.selectedIdentity(digest: choice)
-            guard let identity else {
-                if choice != nil, choice != "none" {
-                    finish("找不到设置里选的证书，请重新选择")
-                    return
-                }
+            let address = GatewayAddress(server)
+            let exactPrevious = address.flatMap { CertificateMemory.loadExact($0.host) }
+            let preferredIdentity = exactPrevious ?? address.flatMap { CertificateMemory.load($0.host) }
+            let resolution = CertificateRelay.resolveLoginIdentity(
+                choice: choice,
+                preferred: preferredIdentity,
+                hostPreviouslyUsedCertificate: exactPrevious != nil)
+            let identity: CertificateRelay.ClientIdentity
+            switch resolution {
+            case .use(let chosen):
+                identity = chosen
+            case .noneExplicit, .noCertificate:
                 DispatchQueue.main.async {
                     guard self.relayGeneration == generation else { return }
                     if self.gatewayTrustFailed { self.revalidatedRelayPin = "" }
                     self.sendPrepareRelay(gatewayIp: "", serverPin: "") { _ in finish(nil) }
                 }
                 return
+            case .expired(let date, let manual):
+                finish(.certificateUnavailable(CertificateRelay.expiredMessage(expires: date, manual: manual)))
+                return
+            case .missingManual:
+                finish(.certificateUnavailable("找不到设置里选的证书，请重新选择"))
+                return
             }
-            guard let address = GatewayAddress(server) else { finish("服务器地址无效"); return }
-            // The automatic choice follows renewals while connected (§45);
+            guard let address else { finish(.retryable("服务器地址无效")); return }
+            // The automatic choice follows renewals and removals while connected (§45, §137);
             // a manual one stays the user's choice.
+            let relayHost = address.host
             let relay = CertificateRelay(host: address.host, port: address.port,
                                          identity: identity.identity, expires: identity.expires,
-                                         renewal: choice == nil ? { CertificateRelay.loginCandidates().first } : nil)
+                                         digest: identity.digest,
+                                         issuerDigest: identity.issuerDigest,
+                                         subjectDigest: identity.subjectDigest,
+                                         renewal: choice == nil ? {
+                                             CertificateRelay.loginCandidates(preferring: CertificateMemory.load(relayHost)).first
+                                         } : nil)
             let attempt = Observability.attempt
             relay.onGatewayNetworkFailure = { [weak self] detail in
                 if Observability.relayFailure(attempt: attempt, detail: detail) {
@@ -793,7 +941,7 @@ extension HelperClient {
                         do {
                             prepared = try relay.prepare(prefer: memory.last, avoid: avoid, known: authorisedAddresses ?? memory.addresses, resolved: addresses)
                         } catch {
-                            finish(error.localizedDescription)
+                            finish(.retryable(error.localizedDescription))
                             return
                         }
                         GatewayMemory.save(address.host, last: prepared.gatewayIp,
@@ -812,13 +960,19 @@ extension HelperClient {
                         relay.onGatewayUnreachable = { [weak self] silent in
                             DispatchQueue.main.async { self?.gatewayUnreachable(silent, host: address.host, generation: generation) }
                         }
+                        relay.onKeyPermissionChanged = { [weak self] waiting in
+                            DispatchQueue.main.async {
+                                guard let self, generation == self.relayGeneration else { return }
+                                self.setAwaitingCertificatePermission(waiting, serverPin: prepared.serverPin)
+                            }
+                        }
                         DispatchQueue.main.async {
                             guard generation == self.relayGeneration else { return }
                             self.sendPrepareRelay(gatewayIp: prepared.gatewayIp,
                                                   serverPin: prepared.serverPin) { pem in
                                 guard generation == self.relayGeneration else { return }
                                 guard let pem, let der = Self.certificateDER(pem: pem) else {
-                                    finish("后台服务需要更新：在菜单栏面板里点「更新」")
+                                    finish(.retryable("后台服务需要更新：在菜单栏面板里点「更新」"))
                                     return
                                 }
                                 self.relay = relay
@@ -831,7 +985,7 @@ extension HelperClient {
                                         if let error {
                                             self.relay = nil
                                             relay.stop()
-                                            completion(error.localizedDescription)
+                                            completion(.retryable(error.localizedDescription))
                                             return
                                         }
                                         completion(nil)
@@ -898,16 +1052,28 @@ extension HelperClient {
         }
     }
 
-    /// The relay's gateway address went silent (§30.6): reconnect through
-    /// another address of the same gateway, if it has one. The handover
-    /// keeps the network closed and the session's cookie (§30.1).
+    func setAwaitingCertificatePermission(_ waiting: Bool, serverPin: String? = nil) {
+        guard awaitingCertificatePermission != waiting else { return }
+        awaitingCertificatePermission = waiting
+        watchLogin(waiting ? "keychain_started" : "keychain_finished")
+        if let serverPin, !serverPin.isEmpty {
+            egressRPC({ $0.noteRelayKeyPermission(serverPin, waiting: waiting, withReply: $1) }) { _ in }
+        }
+    }
+
+    /// The relay's gateway address went silent, refused or reset (§30.6, §137):
+    /// drop it from the service's cache and switch to another known address if
+    /// one exists. The handover keeps the network closed and the cookie (§30.1).
     private func gatewayUnreachable(_ silent: String, host: String, generation: Int) {
         guard generation == relayGeneration, switchIsOn else { return }
+        let resolvedServer = CiscoProfiles.resolve(ProfileStore.loadProfile().server)
+        GatewayMemory.forget(host, address: silent)
+        egressRPC({ $0.forgetLoginGatewayAddress(resolvedServer, address: silent, withReply: $1) }) { _ in }
         let others = GatewayMemory.load(host).addresses.filter { $0 != silent }
         guard !others.isEmpty else { return }
-        RelayLog.write("gateway address silent three times in a row: switching to another address of the gateway")
+        RelayLog.write("gateway address unreachable three times in a row: switching to another address of the gateway")
         gatewayToAvoid = silent
-        GatewayMemory.save(host, last: others[0], addresses: GatewayMemory.load(host).addresses)
+        GatewayMemory.save(host, last: others[0], addresses: others)
         _ = connectWithStoredCredentials()
     }
 
@@ -1167,27 +1333,6 @@ extension HelperClient {
                 }
             }
         }
-    }
-}
-
-/// The gateway addresses seen for a server name, and the one the last
-/// session used (§30.6): kept on this Mac only (UserDefaults), so a
-/// reconnect keeps its address while it works and still has the others
-/// when DNS is unreachable during a drop.
-enum GatewayMemory {
-    private static let key = "AlwaysConnectGatewayAddresses"
-
-    static func load(_ host: String) -> (last: String?, addresses: [String]) {
-        let all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
-        let list = all[host] ?? []
-        // First entry: the last used one; then every known address.
-        return (list.first, Array(list.dropFirst()))
-    }
-
-    static func save(_ host: String, last: String, addresses: [String]) {
-        var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
-        all[host] = [last] + addresses.filter(isValidIPv4Address)
-        UserDefaults.standard.set(all, forKey: key)
     }
 }
 

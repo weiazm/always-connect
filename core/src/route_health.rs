@@ -12,8 +12,12 @@
 //! on, without opening the firewall); reachable means routes are not the cause.
 
 use crate::direct_routes::table::{Hop, Table};
-use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::time::{Duration, Instant};
+
+pub(crate) const CAPTIVE_PORTAL_NOTICE: &str =
+    "这个 Wi-Fi 要先在网页上登录：点「恢复直连」，登录后再连接";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role { Gateway, Dns, Proxy }
@@ -146,6 +150,129 @@ pub(crate) fn probe(gateway: Ipv4Addr, port: u16, interface: &str, limit: Durati
     { let _ = (gateway, port, interface, limit); false }
 }
 
+/// Decides whether an HTTP response to an Apple captive-portal probe indicates
+/// interception by a hotel/airport sign-in page (DESIGN §138, F-22).
+/// For `router_target`, ordinary home router admin pages must not false-positive.
+pub(crate) fn is_captive_portal_response(response: &[u8], router_target: bool) -> bool {
+    let text = String::from_utf8_lossy(response);
+    let mut lines = text.lines();
+    let Some(status_line) = lines.next() else { return false; };
+    if !status_line.starts_with("HTTP/1.") { return false; }
+    let code = status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
+    let Some(code) = code else { return false; };
+    if code == 511 { return true; }
+    if matches!(code, 301 | 302 | 303 | 307 | 308) {
+        let location = lines
+            .take_while(|line| !line.trim().is_empty())
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim().eq_ignore_ascii_case("location").then(|| value.trim())
+            });
+        let Some(location) = location.filter(|v| !v.is_empty()) else { return false; };
+        if !router_target { return true; }
+        let lower = location.to_ascii_lowercase();
+        return ["captive", "portal", "hotspot", "wifilogin", "webauth", "redirect", "captive.apple.com"]
+            .iter()
+            .any(|needle| lower.contains(needle));
+    }
+    if !router_target && code == 200 {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("<title>success</title>") { return false; }
+        return lower.contains("http-equiv=\"refresh\"") || lower.contains("window.location");
+    }
+    false
+}
+
+/// One plain HTTP probe bound to the physical interface (`IP_BOUND_IF`).
+/// Never goes through a system proxy and never modifies pf rules.
+pub(crate) fn probe_captive_portal(
+    target: SocketAddrV4,
+    interface: &str,
+    router_target: bool,
+    limit: Duration,
+) -> bool {
+    let deadline = Instant::now() + limit;
+    let remaining = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    };
+    let Ok(socket) = crate::child_io::socket(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    ) else { return false; };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let _ = socket.set_nosigpipe(true);
+        if !interface.is_empty() {
+            let Ok(name) = std::ffi::CString::new(interface) else { return false; };
+            let Some(index) = std::num::NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) }) else {
+                return false;
+            };
+            if socket.bind_device_by_index_v4(Some(index)).is_err() { return false; }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    { let _ = interface; }
+    let Some(left) = remaining() else { return false; };
+    if socket.connect_timeout(&socket2::SockAddr::from(target), left).is_err() {
+        return false;
+    }
+    let mut stream: TcpStream = socket.into();
+    let _ = stream.set_write_timeout(remaining());
+    let req = b"GET /hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\nUser-Agent: CaptiveNetworkSupport\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req).is_err() { return false; }
+    let mut buf = [0u8; 2048];
+    let mut total = 0;
+    while total < buf.len() {
+        let Some(left) = remaining() else { break; };
+        let _ = stream.set_read_timeout(Some(left));
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") && total >= 64 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    total > 0 && is_captive_portal_response(&buf[..total], router_target)
+}
+
+pub(crate) fn detect_captive_portal(
+    gateway: Option<Ipv4Addr>,
+    port: u16,
+    router: Option<Ipv4Addr>,
+    interface: &str,
+    override_target: Option<SocketAddrV4>,
+    try_gateway_port: bool,
+) -> bool {
+    let limit = Duration::from_millis(1500);
+    if let Some(target) = override_target {
+        return probe_captive_portal(target, interface, false, limit);
+    }
+    if try_gateway_port {
+        if let Some(gw) = gateway {
+            if probe_captive_portal(SocketAddrV4::new(gw, port), interface, false, limit) {
+                return true;
+            }
+        }
+    }
+    if let Some(gw) = gateway {
+        if probe_captive_portal(SocketAddrV4::new(gw, 80), interface, false, limit) {
+            return true;
+        }
+    }
+    if let Some(r) = router {
+        if probe_captive_portal(SocketAddrV4::new(r, 80), interface, true, limit) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +338,37 @@ mod tests {
         let closed_port = closed.local_addr().unwrap().as_socket().unwrap().port();
         assert!(!probe(ip("127.0.0.1"), closed_port, "lo0", Duration::from_secs(2)));
         assert!(!probe(ip("127.0.0.1"), port, "nonexistent9", Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn captive_portal_detector_recognises_redirects_and_511_without_flagging_normal_responses() {
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://portal.hotel.example/login\r\n\r\n";
+        let auth_req = b"HTTP/1.1 511 Network Authentication Required\r\n\r\n";
+        let apple_ok = b"HTTP/1.1 200 OK\r\n\r\n<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>";
+        let home_admin = b"HTTP/1.1 302 Found\r\nLocation: /cgi-bin/luci\r\n\r\n";
+        let router_portal = b"HTTP/1.1 302 Found\r\nLocation: http://192.168.1.1/captive/login\r\n\r\n";
+        assert!(is_captive_portal_response(redirect, false));
+        assert!(is_captive_portal_response(auth_req, false));
+        assert!(is_captive_portal_response(auth_req, true));
+        assert!(!is_captive_portal_response(apple_ok, false));
+        assert!(!is_captive_portal_response(home_admin, true), "home router admin redirect must not false-positive");
+        assert!(is_captive_portal_response(router_portal, true));
+
+        // Real socket probe over loopback against a stand-in portal responder.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match listener.local_addr().unwrap() {
+            std::net::SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let worker = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(redirect);
+            }
+        });
+        let lo = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+        assert!(probe_captive_portal(addr, lo, false, Duration::from_secs(2)));
+        worker.join().unwrap();
     }
 }

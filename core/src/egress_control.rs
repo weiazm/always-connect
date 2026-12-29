@@ -31,7 +31,9 @@ mod probe;
 pub use probe::{parse_response, read_trace, trace_request, valid_host, Observation, ProbeHook, ProbeRequest, Response};
 use probe::probe;
 mod refresh;
+mod rule_diff;
 mod steer;
+pub use rule_diff::{EgressRuleStamp, ProtectionDiff};
 pub use refresh::{DEFAULT_HALF_LIFE_MIN, DEFAULT_PREFETCH, MAX_HALF_LIFE_MIN, MAX_PREFETCH};
 use refresh::{Bell, Cache};
 use steer::Ledger;
@@ -452,6 +454,16 @@ struct Target {
     path: EgressPath,
 }
 
+impl Target {
+    /// Proxied host failures do not distinguish destination CDN IPs (§139, F-27).
+    fn same_failure(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.host == other.host
+            && (matches!(self.path, EgressPath::Proxy(_)) && !self.host.is_empty()
+                || self.ip == other.ip)
+    }
+}
+
 struct Failed {
     target: Target,
     observation: Observation,
@@ -525,7 +537,7 @@ impl ControlState {
             }
         }
         let failed = self.failures.entry(group.id).or_default();
-        let previous = failed.iter().position(|f| f.target == target).map(|i| failed.remove(i));
+        let previous = failed.iter().position(|f| f.target.same_failure(&target)).map(|i| failed.remove(i));
         let mut remember = false;
         let verdict = match obs.country.as_deref() {
             Some(country) if group.allows(country) => "allow",
@@ -603,6 +615,22 @@ impl ControlState {
         }
     }
 
+    fn clear_failures(&mut self, mut drop_path: impl FnMut(EgressPath) -> bool) {
+        let mut removed = false;
+        self.failures.retain(|_, failed| {
+            let before = failed.len();
+            failed.retain(|f| !drop_path(f.target.path));
+            removed |= failed.len() != before;
+            !failed.is_empty()
+        });
+        for st in &mut self.status.groups {
+            st.paths.retain(|p| !EgressPath::parse(&p.path).is_some_and(&mut drop_path));
+        }
+        if removed {
+            self.settle();
+        }
+    }
+
     fn replace_config(&mut self, cfg: EgressConfig, marker: &str) {
         self.epoch = self.epoch.wrapping_add(1);
         // The ledger keeps observed exits (facts, not verdicts): each tunnel
@@ -611,9 +639,11 @@ impl ControlState {
         self.cache.forget();
         self.wake_relay_waiters(None, "block");
         let sites = cfg.protected_sites();
+        let local_bypass = cfg.local_policy() == LocalPolicy::Bypass;
         self.failures.retain(|id, failed| {
             let Some(group) = cfg.enabled_group(*id) else { return false };
-            failed.retain(|f| sites.group_for_target(&f.target.host, f.target.ip) == Some(*id)
+            failed.retain(|f| (f.target.path != EgressPath::Local || !local_bypass)
+                && sites.group_for_target(&f.target.host, f.target.ip) == Some(*id)
                 && f.observation.country.as_deref().map_or(group.unverified == Unverified::Block,
                     |country| !group.allows(country)));
             !failed.is_empty()
@@ -689,6 +719,16 @@ impl RelayGate {
         state.sites.group_for_addresses(host, ips.iter().copied())
     }
 
+    /// Governing protection rule stamp for a target, for per-rule reroute comparison (§139).
+    pub fn rule_stamp_for(&self, host: &str, ips: &[IpAddr], is_local: bool) -> Option<EgressRuleStamp> {
+        let state = self.shared.state.lock().ok()?;
+        if !state.config.active() { return None; }
+        let id = state.sites.group_for_addresses(host, ips.iter().copied())?;
+        let group = state.config.enabled_group(id)?;
+        let local_policy = is_local.then(|| state.config.local_policy());
+        Some(EgressRuleStamp::from_group(group, local_policy))
+    }
+
     pub fn is_active(&self) -> bool {
         self.shared.state.lock().ok().is_some_and(|s| s.config.active())
     }
@@ -712,6 +752,16 @@ impl RelayGate {
 
     pub fn invalidate_all(&self) {
         if let Ok(mut state) = self.shared.state.lock() {
+            state.retire_checks();
+        }
+    }
+
+    /// Drops failure records for proxies that were disabled, removed, or replaced (§139, F-27).
+    pub fn reconcile_proxies(&self, active: &std::collections::HashSet<usize>, changed: &[usize]) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.clear_failures(|path| {
+                matches!(path, EgressPath::Proxy(n) if changed.contains(&n) || !active.contains(&n))
+            });
             state.retire_checks();
         }
     }
@@ -1016,9 +1066,10 @@ impl Controller {
         Some(config)
     }
 
-    /// Forget every verdict (network change, wake: §66.6).
+    /// Forget every verdict (network change, wake: §66.6) and stale local-path failures (§139, F-27).
     pub fn invalidate(&self) {
         let mut state = self.shared.state.lock().expect("controller");
+        state.clear_failures(|path| path == EgressPath::Local);
         state.retire_checks();
         state.send("{\"invalidate\":true}");
     }

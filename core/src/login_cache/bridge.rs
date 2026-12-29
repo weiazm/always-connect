@@ -43,7 +43,31 @@ extern "C" fn ac_login_cache_remember(
     let result = string_ptr(dir, |dir| {
         string_ptr(host, |host| {
             string_ptr(address, |address| {
-                remember(Path::new(dir), host, port, address).is_ok()
+                let list: Vec<&str> = address
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                remember_all(Path::new(dir), host, port, &list).is_ok()
+            })
+        })
+    });
+    result.flatten().flatten().unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn ac_login_cache_forget(
+    dir: *const c_char,
+    host: *const c_char,
+    port: u32,
+    address: *const c_char,
+) -> bool {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let port = port as u16;
+    let result = string_ptr(dir, |dir| {
+        string_ptr(host, |host| {
+            string_ptr(address, |address| {
+                forget(Path::new(dir), host, port, address).unwrap_or(false)
             })
         })
     });
@@ -146,12 +170,27 @@ extern "C" fn ac_login_preparation_finish(
         let result = if certificate_rejected {
             Some(PreparedGateway::CertificateRejected)
         } else {
-            string_ptr(address, parse_address)
-                .flatten()
-                .map(|ip| match gateway(landing_host, landing_port as u16) {
-                    Some(landing) => PreparedGateway::Redirect { ip, landing },
-                    None => PreparedGateway::Address(ip),
-                })
+            string_ptr(address, |raw| {
+                let mut ips: Vec<IpAddr> = Vec::new();
+                for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let ip = parse_address(token)?;
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+                ips.truncate(MAX_ADDRESSES);
+                (!ips.is_empty()).then_some(ips)
+            })
+            .flatten()
+            .map(|ips| match gateway(landing_host, landing_port as u16) {
+                Some(landing) => PreparedGateway::Redirect {
+                    ip: ips[0],
+                    extras: ips[1..].to_vec(),
+                    landing,
+                },
+                None if ips.len() == 1 => PreparedGateway::Address(ips[0]),
+                None => PreparedGateway::Addresses(ips),
+            })
         };
         preparation.finish(request, result, Instant::now());
     }
@@ -189,9 +228,15 @@ extern "C" fn ac_login_preparation_take_result_for_intent(
             _ => std::ptr::null_mut(),
         };
     }
-    match result {
-        Some(PreparedGateway::Address(address))
-        | Some(PreparedGateway::Redirect { ip: address, .. }) => into_string(address.to_string()),
-        _ => std::ptr::null_mut(),
+    let peers = result.as_ref().map(PreparedGateway::peers).unwrap_or_default();
+    if peers.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        let csv = peers
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        into_string(csv)
     }
 }

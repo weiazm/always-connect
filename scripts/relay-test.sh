@@ -41,7 +41,7 @@ ssl() { /usr/bin/openssl "$@" >/dev/null 2>&1; }
 (cd "$ROOT/core" && cargo build --release --quiet)
 swiftc -parse-as-library -module-name RelayHarness \
     "$ROOT/Sources/App/CertificateRelay.swift" "$ROOT/Sources/Shared/GatewayAddress.swift" \
-    "$ROOT/Sources/Shared/Observability.swift" \
+    "$ROOT/Sources/Shared/Observability.swift" "$ROOT/Sources/Shared/PhysicalConnectivity.swift" \
     "$ROOT/core/scripts/RelayHarness.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$W/RelayHarness" 2>&1 | grep -v -e warning -e "built for newer" || true
 [ -x "$W/RelayHarness" ] || { echo "FAIL relay harness build"; exit 1; }
@@ -77,8 +77,8 @@ done
 cp "$W/support/relay/client.key" relay-client.key
 [ -s relay-client.pem ] && [ -s relay-client.key ] || { echo "FAIL relay client identity"; exit 1; }
 
-start_relay() { # listen upstream [identity.p12 [renewal.p12]] -> sets RELAY_IP RELAY_PIN
-    "$W/RelayHarness" relay "${3:-company.p12}" test ca.der "$1" "$2" relay-client.pem ${4:+"$4"} \
+start_relay() { # listen upstream [identity.p12 [renewal.p12 [mode]]] -> sets RELAY_IP RELAY_PIN
+    "$W/RelayHarness" relay "${3:-company.p12}" test ca.der "$1" "$2" relay-client.pem ${4:+"$4"} ${5:+"$5"} \
         > "$W/relay-$1.out" 2>&1 &
     PIDS+=($!)
     for _ in $(seq 1 40); do grep -q "^READY\|^SKIP" "$W/relay-$1.out" && break; sleep 0.25; done
@@ -106,6 +106,69 @@ grep -q "client certificate expired: switched" "$W/relay.log" &&
 # Control: a certificate that has not expired is kept.
 start_relay 4467 4468 stranger.p12
 python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4467 4468 "$D" stranger || FAILS=$((FAILS + 1))
+
+# 3c-removed (F-15): an unexpired certificate removed from the keychain is re-picked at the next connection.
+start_relay 4473 4474 stranger.p12 company.p12 removed
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4473 4474 "$D" company || FAILS=$((FAILS + 1))
+grep -q "client certificate removed: switched" "$W/relay.log" &&
+    pass "relay log records switch after certificate removal" || fail "relay log: no removal switch recorded"
+
+# 3d (F-08): refused or reset gateway handshakes also count toward §30.6 failover;
+# rejected gateway certificates never do.
+start_relay 4469 4470
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" unreachable 4469 4470 "$D" refused || FAILS=$((FAILS + 1))
+sleep 0.3
+grep -q "^GATEWAY_UNREACHABLE 127.0.0.1$" "$W/relay-4469.out" &&
+    pass "three refused gateway handshakes trigger failover" ||
+    { fail "refused handshakes did not trigger failover"; cat "$W/relay-4469.out"; }
+
+start_relay 4471 4472
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" unreachable 4471 4472 "$D" reset || FAILS=$((FAILS + 1))
+sleep 0.3
+grep -q "^GATEWAY_UNREACHABLE 127.0.0.1$" "$W/relay-4471.out" &&
+    pass "three reset gateway handshakes trigger failover" ||
+    { fail "reset handshakes did not trigger failover"; cat "$W/relay-4471.out"; }
+
+grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4461.out" &&
+    fail "rejected gateway certificate must not trigger failover" ||
+    pass "rejected gateway certificate does not trigger failover"
+
+# 3e (F-16): only relax the handshake deadline and show key-permission wait
+# when positive evidence confirms SecurityAgent is on screen.
+start_relay 4475 4476 company.p12 company.p12 key-prompt
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4475 4476 "$D" company || FAILS=$((FAILS + 1))
+sleep 0.2
+grep -q "^KEY_PERMISSION waiting$" "$W/relay-4475.out" &&
+    grep -q "^KEY_PERMISSION done$" "$W/relay-4475.out" &&
+    ! grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4475.out" &&
+    pass "visible SecurityAgent dialog relaxes handshake deadline, reports wait and never counts as silent gateway" ||
+    { fail "visible SecurityAgent key permission wait behavior"; cat "$W/relay-4475.out"; }
+
+# 3e-slow: slow gateway without SecurityAgent dialog must not claim key-permission wait.
+start_relay 4477 4478 company.p12 company.p12 slow-no-prompt
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4477 4478 "$D" company || FAILS=$((FAILS + 1))
+sleep 0.2
+! grep -q "^KEY_PERMISSION" "$W/relay-4477.out" &&
+    pass "slow gateway without SecurityAgent dialog never shows key-permission notice" ||
+    { fail "slow gateway falsely showed key-permission notice"; cat "$W/relay-4477.out"; }
+
+# 3e-dead: line stalling after CertificateRequest without SecurityAgent still times out on normal deadline and triggers failover.
+start_relay 4479 4480 company.p12 company.p12 dead-after-cert
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" stall_cert 4479 4480 "$D" 3 || FAILS=$((FAILS + 1))
+sleep 0.3
+! grep -q "^KEY_PERMISSION" "$W/relay-4479.out" &&
+    grep -q "^GATEWAY_UNREACHABLE 127.0.0.1$" "$W/relay-4479.out" &&
+    pass "stall after CertificateRequest without SecurityAgent times out normally and counts as silent gateway" ||
+    { fail "stall after CertificateRequest without SecurityAgent"; cat "$W/relay-4479.out"; }
+
+# 3e-dismissed: once SecurityAgent disappears while the line is still dead, notice clears and normal timeout resumes.
+start_relay 4481 4482 company.p12 company.p12 prompt-dismissed-dead
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" stall_cert 4481 4482 "$D" 1 || FAILS=$((FAILS + 1))
+sleep 0.2
+grep -q "^KEY_PERMISSION waiting$" "$W/relay-4481.out" &&
+    grep -q "^KEY_PERMISSION done$" "$W/relay-4481.out" &&
+    pass "dismissed SecurityAgent dialog clears notice and restores normal timeout" ||
+    { fail "dismissed SecurityAgent dialog behavior"; cat "$W/relay-4481.out"; }
 
 # 4
 python3 -I "$ROOT/core/scripts/mock-anyconnect.py" 4464 gateway.pem gateway.key ca.pem \

@@ -2,7 +2,6 @@
 # Relative path, member name, and normalized Swift code, separated by tabs.
 # Remove an entry when its call is migrated.
 Sources/App/AlwaysConnectApp.swift	checkLastRelease	HelperClient.shared.checkLastRelease()
-Sources/App/AlwaysConnectApp.swift	shutdownForQuit	HelperClient.shared.shutdownForQuit { reply() }
 Sources/App/AlwaysConnectApp.swift	syncWithCisco	ProfileStore.syncWithCisco()
 Sources/App/AlwaysConnectApp.swift	updateHelperAtLaunch	HelperClient.shared.updateHelperAtLaunch(thenConnect: profile.autoConnectOnLaunch)
 Sources/App/ApprovalPrompt.swift	send	if AppRole.isSettings { SettingsLink.shared.send( ); return }

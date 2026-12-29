@@ -67,6 +67,8 @@ setup() {
         "$H/Library/Application Support/AlwaysConnect/control/alwaysconnect-run-fixture/snapshot.json" \
         "$H/Library/Application Support/AlwaysConnect/alwaysconnect-vpnc.sh" \
         "$H/Library/Application Support/AlwaysConnect/GeoData/geosite.txt" "$H/Library/Application Support/AlwaysConnect/GeoData/version" \
+        "$H/Library/Application Support/AlwaysConnect/settings-backup.json" \
+        "$H/Library/Application Support/AlwaysConnect/profile-backup.json" \
         "$H/Library/Preferences/com.alwaysconnect.app.plist" \
         "$H/Library/Preferences/group.com.alwaysconnect.app.plist" \
         "$H/Library/Preferences/group.com.alwaysconnect.render.plist" \
@@ -107,6 +109,8 @@ system_and_user_files_gone() {
     gone "$H/Library/Logs/AlwaysConnect"
     gone "$H/Library/Application Support/AlwaysConnect"
     gone "$H/Library/Application Support/AlwaysConnect/events.jsonl"
+    gone "$H/Library/Application Support/AlwaysConnect/settings-backup.json"
+    gone "$H/Library/Application Support/AlwaysConnect/profile-backup.json"
     gone "$H/Library/Caches/com.alwaysconnect.app"
     gone "$H/Library/Saved Application State/com.alwaysconnect.app.savedState"
     gone "$H/Library/Preferences/group.com.alwaysconnect.render.plist"

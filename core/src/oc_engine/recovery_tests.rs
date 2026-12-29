@@ -56,7 +56,7 @@ fi
         let pfctl = dir.join("pfctl");
         std::fs::write(
             &pfctl,
-            "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n",
+            "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') cat >/dev/null ;;\nesac\n",
         )
         .unwrap();
         for file in [&cli, &pfctl] {
@@ -317,9 +317,13 @@ fn mandatory_retry_via_watcher(stable_facts: bool) {
         f.dir.join("pfctl"),
         r#"#!/bin/sh
 root=$(dirname "$0")
-cat >/dev/null
 if [ -f "$root/fail" ]; then exit 1; fi
-echo 'Token : 123' >&2
+case "$*" in
+    -E) echo 'Token : 123' >&2 ;;
+    '-s info') echo 'Status: Enabled' ;;
+    *'-s rules') echo 'block drop out quick all' ;;
+    *'-f -') cat >/dev/null ;;
+esac
 "#,
     )
     .unwrap();

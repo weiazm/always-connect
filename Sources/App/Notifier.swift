@@ -64,6 +64,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // The bubble or the open panel says it, with the way on (§132).
         if ApprovalPrompt.shared.showsFailure { return }
         switch reasonCode {
+        case 7:
+            post(title: "AlwaysConnect：账号或密码被拒绝，已停止重连",
+                 body: "已暂停自动连接，更新密码或手动连接后恢复。网络如仍暂停，点「恢复直连」恢复。",
+                 held: true)
         case 2:
             if let detail, ApprovalPromptTracker.challengeFailed(detail) {
                 post(title: "AlwaysConnect：需要重新输入验证码",
@@ -81,6 +85,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case 5:
             post(title: "AlwaysConnect：手机上的登录确认没有通过，已停止重连",
                  body: "确认手机能上网后点「重新连接」。网络如仍暂停，点「恢复直连」恢复。",
+                 held: true)
+        case 6:
+            let reason = detail.flatMap { $0.isEmpty ? nil : $0 + "。" } ?? "可能是账号已在其他设备登录或被管理员下线。"
+            post(title: "AlwaysConnect：VPN 网关连续断开连接，已停止重连",
+                 body: reason + "网络如仍暂停，点「恢复直连」恢复。",
                  held: true)
         case 3:
             post(title: "AlwaysConnect：多次重连失败",
@@ -131,6 +140,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func notifyConnectionMoved() {
         post(title: "AlwaysConnect 换了连接方式",
              body: "不再支持经 Cisco Secure Client 连接，现在由 AlwaysConnect 直接连。第一次连接请允许使用钥匙串证书，并在手机上确认登录。")
+    }
+
+    /// Stored settings had an unreadable entry; original raw data was preserved (§139, F-29).
+    func notifyUnreadableSettings(_ detail: String) {
+        post(title: "AlwaysConnect：部分设置无法读取", body: detail)
+    }
+
+    /// Saving edited settings failed because the original unreadable data could not be backed up (§139, F-29).
+    func notifySettingsSaveFailed(_ detail: String) {
+        post(title: "AlwaysConnect：设置没有保存", body: detail)
     }
 
     func notifyGatewayCertificateFailure() {

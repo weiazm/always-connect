@@ -209,7 +209,9 @@ type Attached = [(String, (u32, u32))];
 
 /// The physical path by the one rule (physical_path): the services the
 /// system lists, else the default routes the table shows, else the network
-/// the ledger recorded. A router must be on its card's own network.
+/// the ledger recorded. Table and ledger fallbacks require the router to be
+/// on its card's own subnet; routers supplied directly by system configd do
+/// not, so /32 links and NAT64 routers work (DESIGN §138, F-25).
 fn choose_physical(
     table: &Table<'_>,
     preferred: Option<&Physical>,
@@ -217,6 +219,9 @@ fn choose_physical(
     configured: Vec<Service>,
     choose: impl Fn(&[Service], &str) -> Option<usize>,
 ) -> Option<Physical> {
+    let card_attached = |path: &Physical| {
+        attached.iter().any(|(interface, _)| *interface == path.interface)
+    };
     let reachable = |path: &Physical| {
         attached.iter().any(|(interface, (lo, hi))| {
             *interface == path.interface && (*lo..=*hi).contains(&u32::from(path.router))
@@ -234,7 +239,7 @@ fn choose_physical(
     let mut paths: Vec<_> = configured
         .iter()
         .filter_map(|service| Physical::parse(&service.interface, &service.router))
-        .filter(&reachable)
+        .filter(&card_attached)
         .collect();
     if paths.is_empty() {
         paths = from_table();

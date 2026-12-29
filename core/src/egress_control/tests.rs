@@ -784,3 +784,84 @@ fn concurrent_relay_connections_share_one_probe_and_local_block_policy_refuses()
     assert_eq!(gate.check_connection("www.a.example", &[local_ip], EgressPath::Local, Some(local_ip)), Some(RelayVerdict::Block));
     assert_eq!(*probes.lock().unwrap(), 1, "LocalPolicy::Block never sends a probe");
 }
+
+#[test]
+fn f27_network_change_clears_local_failures_and_proxy_failures_ignore_target_ip() {
+    let remote = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_addr = remote.local_addr().unwrap();
+    std::thread::spawn(move || for _ in remote.incoming() {});
+
+    let opener: RelayOpener = Arc::new(move |_path, _host, peer_ip| {
+        Ok((std::net::TcpStream::connect(remote_addr).map_err(|e| e.to_string())?, Vec::new(), peer_ip))
+    });
+    let reply = Arc::new(Mutex::new(HashMap::<String, Option<String>>::from([
+        ("a.example".into(), Some("YY".into())),
+        ("login.a.example".into(), None),
+    ])));
+    let reply_hook = reply.clone();
+    let hook: ProbeHook = Arc::new(move |req, peer| {
+        *peer = req.connect_ip;
+        let code = reply_hook.lock().unwrap().get(&req.host).cloned().flatten()?;
+        Some(format!("HTTP/1.1 200 OK\r\n\r\nip=198.51.100.9\nloc={code}\n").into_bytes())
+    });
+
+    let config = EgressConfig {
+        enabled: true,
+        prefetch: Some(0),
+        local_policy: Some(LocalPolicy::Probe),
+        groups: vec![Group { unverified: Unverified::WhenWrong, ..rule(1, &["a.example"], &["ZZ"]) }],
+        ..Default::default()
+    };
+    let ctl = Controller::in_process(config, hook).unwrap();
+    let gate = ctl.relay_gate();
+    gate.set_relay_opener(Some(opener));
+
+    let ip1 = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
+    let ip2 = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 2));
+
+    // 1. Local path sees wrong country YY -> rule blocked; unreadable site in same rule is also blocked (WhenWrong).
+    assert_eq!(gate.check_connection("a.example", &[ip1], EgressPath::Local, Some(ip1)), Some(RelayVerdict::Block));
+    assert_eq!(status(&ctl)["groups"][0]["state"], "blocked");
+    assert_eq!(gate.check_connection("login.a.example", &[ip2], EgressPath::Local, Some(ip2)), Some(RelayVerdict::Block));
+
+    // Network changes: old Local failure must be cleared so the rule recovers and no longer blocks login.a.example.
+    ctl.invalidate();
+    assert_eq!(status(&ctl)["groups"][0]["state"], "ok", "network change must clear stale Local failures");
+    assert_eq!(gate.check_connection("login.a.example", &[ip2], EgressPath::Local, Some(ip2)), Some(RelayVerdict::Unverified));
+
+    // 2. Proxy path sees wrong country YY at CDN IP ip1, then later recovers at a different CDN IP ip2:
+    // proxy failure records must not be keyed by destination IP.
+    assert_eq!(gate.check_connection("a.example", &[ip1], EgressPath::Proxy(0), Some(ip1)), Some(RelayVerdict::Block));
+    assert_eq!(status(&ctl)["groups"][0]["state"], "blocked");
+    reply.lock().unwrap().insert("a.example".into(), Some("ZZ".into()));
+    ctl.invalidate_path(EgressPath::Proxy(0));
+    assert_eq!(gate.check_connection("a.example", &[ip2], EgressPath::Proxy(0), Some(ip2)), Some(RelayVerdict::Allow));
+    assert_eq!(status(&ctl)["groups"][0]["state"], "ok", "proxy recovery at a new CDN IP must clear the old failure");
+}
+
+#[test]
+fn f27_unverified_block_still_fails_closed_after_clearing_stale_failures() {
+    let remote = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_addr = remote.local_addr().unwrap();
+    std::thread::spawn(move || for _ in remote.incoming() {});
+
+    let opener: RelayOpener = Arc::new(move |_path, _host, peer_ip| {
+        Ok((std::net::TcpStream::connect(remote_addr).map_err(|e| e.to_string())?, Vec::new(), peer_ip))
+    });
+    let hook: ProbeHook = Arc::new(|_, _| None);
+    let config = EgressConfig {
+        enabled: true,
+        prefetch: Some(0),
+        local_policy: Some(LocalPolicy::Probe),
+        groups: vec![Group { unverified: Unverified::Block, ..rule(1, &["a.example"], &["ZZ"]) }],
+        ..Default::default()
+    };
+    let ctl = Controller::in_process(config, hook).unwrap();
+    let gate = ctl.relay_gate();
+    gate.set_relay_opener(Some(opener));
+    let ip1 = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
+    assert_eq!(gate.check_connection("a.example", &[ip1], EgressPath::Local, Some(ip1)), Some(RelayVerdict::Block));
+    ctl.invalidate();
+    assert_eq!(gate.check_connection("a.example", &[ip1], EgressPath::Local, Some(ip1)), Some(RelayVerdict::Block),
+               "Unverified::Block must still fail closed after network change");
+}

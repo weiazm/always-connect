@@ -196,7 +196,15 @@ impl Cache {
             .collect()
     }
 
+    #[cfg(test)]
     fn record(&mut self, gateway: Gateway, address: IpAddr, now: u64) {
+        self.record_all(gateway, &[address], now);
+    }
+
+    fn record_all(&mut self, gateway: Gateway, addresses: &[IpAddr], now: u64) {
+        if addresses.is_empty() {
+            return;
+        }
         for entry in &mut self.gateways {
             entry.peers.retain(|peer| peer.fresh(now));
         }
@@ -207,17 +215,40 @@ impl Cache {
             .position(|entry| entry.gateway == gateway)
             .map(|index| self.gateways.remove(index).peers)
             .unwrap_or_default();
-        peers.retain(|peer| peer.address != address);
-        peers.insert(
-            0,
-            Peer {
-                address,
-                used_at: now,
-            },
-        );
+        let mut fresh: Vec<IpAddr> = Vec::new();
+        for &address in addresses {
+            if !fresh.contains(&address) {
+                fresh.push(address);
+            }
+        }
+        peers.retain(|peer| !fresh.contains(&peer.address));
+        for (index, address) in fresh.into_iter().enumerate() {
+            peers.insert(
+                index,
+                Peer {
+                    address,
+                    used_at: now,
+                },
+            );
+        }
         peers.truncate(MAX_ADDRESSES);
         self.gateways.insert(0, GatewayPeers { gateway, peers });
         self.gateways.truncate(MAX_GATEWAYS);
+    }
+
+    fn forget(&mut self, gateway: &Gateway, address: IpAddr, now: u64) -> bool {
+        let mut removed = false;
+        for entry in &mut self.gateways {
+            entry.peers.retain(|peer| {
+                let drop_it = entry.gateway == *gateway && peer.address == address;
+                if drop_it {
+                    removed = true;
+                }
+                !drop_it && peer.fresh(now)
+            });
+        }
+        self.gateways.retain(|entry| !entry.peers.is_empty());
+        removed
     }
 
     fn valid(&self) -> bool {
@@ -268,8 +299,39 @@ fn checked_lookup(dir: &Path, host: &str, port: u16) -> io::Result<Vec<String>> 
 /// caller supplies the relay's upstream peer, never its loopback endpoint.
 /// `dir` is the service's existing trusted support directory, not XPC input.
 pub fn remember(dir: &Path, host: &str, port: u16, address: &str) -> io::Result<()> {
+    remember_all(dir, host, port, &[address])
+}
+
+/// Persist one or more TLS-verified addresses for the gateway, preserving the
+/// order given (the connected peer first).
+pub fn remember_all(dir: &Path, host: &str, port: u16, addresses: &[&str]) -> io::Result<()> {
+    let gateway = Gateway::new(host, port).ok_or(io::ErrorKind::InvalidInput)?;
+    if addresses.is_empty() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut parsed = Vec::with_capacity(addresses.len());
+    for raw in addresses {
+        let ip = parse_address(raw).ok_or(io::ErrorKind::InvalidInput)?;
+        if !parsed.contains(&ip) {
+            parsed.push(ip);
+        }
+    }
+    mutate_cache(dir, |cache, now| {
+        cache.record_all(gateway, &parsed, now);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Drop a cached peer that failed to answer a login attempt, so the next
+/// manual connect can prepare and verify the gateway's current addresses.
+pub fn forget(dir: &Path, host: &str, port: u16, address: &str) -> io::Result<bool> {
     let gateway = Gateway::new(host, port).ok_or(io::ErrorKind::InvalidInput)?;
     let address = parse_address(address).ok_or(io::ErrorKind::InvalidInput)?;
+    mutate_cache(dir, |cache, now| cache.forget(&gateway, address, now))
+}
+
+fn mutate_cache(dir: &Path, edit: impl FnOnce(&mut Cache, u64) -> bool) -> io::Result<bool> {
     let dir = open_private_directory(dir)?;
     // Serialize read/modify/write across callers without adding a lock file.
     // Readers see either complete version via renameat and need no lock.
@@ -294,8 +356,11 @@ pub fn remember(dir: &Path, host: &str, port: u16, address: &str) -> io::Result<
         }
         Err(error) => return Err(error),
     };
-    cache.record(gateway, address, unix_time()?);
-    write_cache(&dir, &cache)
+    let changed = edit(&mut cache, unix_time()?);
+    if changed {
+        write_cache(&dir, &cache)?;
+    }
+    Ok(changed)
 }
 
 fn unix_time() -> io::Result<u64> {
@@ -418,10 +483,37 @@ enum PreparationState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreparedGateway {
     Address(IpAddr),
-    Redirect { ip: IpAddr, landing: Gateway },
+    Addresses(Vec<IpAddr>),
+    Redirect { ip: IpAddr, extras: Vec<IpAddr>, landing: Gateway },
     CertificateRejected,
     TimedOut,
     DnsFailed,
+}
+
+impl PreparedGateway {
+    fn is_usable(&self) -> bool {
+        matches!(
+            self,
+            Self::Address(_) | Self::Addresses(_) | Self::Redirect { .. }
+        )
+    }
+
+    fn peers(&self) -> Vec<IpAddr> {
+        match self {
+            Self::Address(ip) => vec![*ip],
+            Self::Addresses(ips) => ips.clone(),
+            Self::Redirect { ip, extras, .. } => {
+                let mut all = vec![*ip];
+                for extra in extras {
+                    if !all.contains(extra) {
+                        all.push(*extra);
+                    }
+                }
+                all
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,8 +551,11 @@ impl Preparation {
                 gateway: active,
                 expires,
                 verified_at,
-                result: Some(PreparedGateway::Address(_) | PreparedGateway::Redirect { .. }),
-            } if *active == gateway && preparation_fresh(now, *expires, *verified_at) => {
+                result: Some(result),
+            } if *active == gateway
+                && result.is_usable()
+                && preparation_fresh(now, *expires, *verified_at) =>
+            {
                 return None
             }
             _ => {}
@@ -511,15 +606,13 @@ impl Preparation {
                 verified_at,
             } if gateway == target && preparation_fresh(now, *expires, *verified_at) => {
                 match result {
-                    Some(PreparedGateway::Address(_) | PreparedGateway::Redirect { .. }) => {
-                        PreparationStatus::Ready
-                    }
+                    Some(value) if value.is_usable() => PreparationStatus::Ready,
                     Some(PreparedGateway::TimedOut) => PreparationStatus::TimedOut,
                     Some(PreparedGateway::DnsFailed) => PreparationStatus::DnsFailed,
                     Some(PreparedGateway::CertificateRejected) => {
                         PreparationStatus::CertificateRejected
                     }
-                    None => PreparationStatus::Unavailable,
+                    _ => PreparationStatus::Unavailable,
                 }
             }
             _ => PreparationStatus::Idle,

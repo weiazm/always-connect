@@ -203,7 +203,7 @@ extension DropRecord {
         switch code {
         case 1:
             if record.outcome == .failed { record.outcome = .stoppedByUser }
-        case 2:
+        case 2, 7:
             record.outcome = .failed
             record.failureReason = "账号或密码被拒绝"
         case 3:
@@ -212,6 +212,9 @@ extension DropRecord {
         case 5:
             record.outcome = .failed
             record.failureReason = "手机上的登录确认没有通过"
+        case 6:
+            record.outcome = .failed
+            record.failureReason = "VPN 网关连续断开连接"
         default:
             break
         }

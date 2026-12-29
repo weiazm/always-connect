@@ -275,6 +275,119 @@ struct SessionHarness {
             check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
                   "cached peer reaches the mock tunnel through the normal login entry")
             check(disconnect(session), "manual disconnect replied")
+        case "stale-gateway-cache-drops-dead-peer":
+            // F-08: once a login through a cached gateway address ends without
+            // reaching the gateway, that address must stop monopolising login so
+            // the next manual connect prepares again and learns all verified peers.
+            let server = "vpn.example.test"
+            let deadPeer = "192.0.2.99"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            let target = GatewayAddress(server)!
+            check(LoginGatewayCache.rememberConnected(in: support, target: target, peer: deadPeer),
+                  "seeded dead cached gateway peer")
+            func openProtected() -> (UInt64, Bool, [String], String)? {
+                let deadline = DispatchTime.now().uptimeNanoseconds + 2_500_000_000
+                return sync { reply in
+                    session.requestProtectedLogin(server, candidate: "", rejected: false,
+                                                  allowPreparation: true, deadline: deadline) {
+                        reply(($0, $1, $2, $3))
+                    }
+                }
+            }
+            setenv("FAKE_PRECONNECT", "refused", 1)
+            let first = openProtected()
+            check(first?.0 == 0 && first?.1 == true && first?.2 == [deadPeer],
+                  "first login starts from the cached peer")
+            check(connect(session) == true, "engine starts with the dead cached peer")
+            check(waitFor(8) {
+                let st = status(session)
+                return st == SessionDriverClient.State.authenticating.rawValue
+                    || st == SessionDriverClient.State.connecting.rawValue
+            }, "engine attempted login through the dead cached peer")
+            usleep(400_000)
+            check(disconnect(session), "manual disconnect after unreachable login")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.disconnected.rawValue && !NetworkGuard.shared.isHolding },
+                  "network released after unreachable cached login")
+            check(LoginGatewayCache.lookup(in: support, target: target).isEmpty,
+                  "unreachable cached peer is dropped after login fails to reach gateway")
+            let second = openProtected()
+            check((second?.0 ?? 0) != 0,
+                  "next manual connect receives a preparation ticket instead of reusing the dead peer")
+            unsetenv("FAKE_PRECONNECT")
+            let finished: (Bool, [String], String)? = sync { reply in
+                session.finishProtectedLogin(second!.0, candidate: "198.51.100.7,198.51.100.11") {
+                    reply(($0, $1, $2))
+                }
+            }
+            check(finished?.0 == true && finished?.1 == ["198.51.100.7", "198.51.100.11"],
+                  "preparation accepts all verified addresses for the gateway name")
+            check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "re-prepared login establishes tunnel")
+            let saved = LoginGatewayCache.lookup(in: support, target: target)
+            check(saved.contains("198.51.100.7") && saved.contains("198.51.100.11") && !saved.contains(deadPeer),
+                  "established session saves all verified peers and keeps dead peer out (\(saved))")
+            check(disconnect(session), "final disconnect replied")
+        case "credential-update-while-connected":
+            // F-09: saving a new password or Group while connected hands over
+            // the running engine without dropping protection or forcing phone
+            // approval when the login identity (server/group/user) is unchanged.
+            let signalLog = root.appendingPathComponent("signals.log")
+            let credLog = root.appendingPathComponent("creds.log")
+            let rejectCookie = root.appendingPathComponent("reject-cookie")
+            setenv("FAKE_SIGNAL_LOG", signalLog.path, 1)
+            setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
+            setenv("FAKE_REJECT_COOKIE_FILE", rejectCookie.path, 1)
+            setenv("FAKE_UP_SECONDS", "2", 1)
+            let server = "vpn.example.test"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "start unprotected")
+            check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "initial session connected")
+            // Enable drop protection after connecting (no preparedLogin cached yet)
+            // so a credential save must reuse the verified active gateway instead of failing closed.
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop protection enabled while connected")
+            let signalsBeforeNoOp = (try? String(contentsOf: signalLog, encoding: .utf8)) ?? ""
+            let unchanged: Bool? = sync { reply in
+                session.connect(server: server, group: "", username: "u", password: "p", withReply: reply)
+            }
+            usleep(200_000)
+            let signalsAfterNoOp = (try? String(contentsOf: signalLog, encoding: .utf8)) ?? ""
+            check(unchanged == true && signalsAfterNoOp == signalsBeforeNoOp,
+                  "re-saving identical credentials does not restart or signal the running engine")
+            let savedPass: Bool? = sync { reply in
+                session.connect(server: server, group: "", username: "u", password: "new-password", withReply: reply)
+            }
+            check(savedPass == true, "saving a new password while connected is accepted without losing protection")
+            check(waitFor(10) {
+                ((try? String(contentsOf: signalLog, encoding: .utf8)) ?? "").contains("HUP")
+            }, "password change keeps session with SIGHUP (no phone approval needed)")
+            check(waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "session stays connected after password save")
+            // Simulate the session cookie expiring later: the running engine must re-login with the new password.
+            try! Data("1\n".utf8).write(to: rejectCookie)
+            check(waitFor(15) {
+                let lines = ((try? String(contentsOf: credLog, encoding: .utf8)) ?? "").split(separator: "\n")
+                return lines.contains { $0 == "0||new-password" }
+            }, "after cookie expiry, engine logs in with the newly saved password")
+            try? FileManager.default.removeItem(at: rejectCookie)
+            check(waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "re-authenticated session connected with new password")
+            let savedGroup: Bool? = sync { reply in
+                session.connect(server: server, group: "staff", username: "u", password: "new-password", withReply: reply)
+            }
+            check(savedGroup == true, "saving a new Group while connected is accepted")
+            check(waitFor(12) {
+                let lines = ((try? String(contentsOf: credLog, encoding: .utf8)) ?? "").split(separator: "\n")
+                return lines.contains { $0 == "0|staff|new-password" }
+            }, "Group change reconnects with the updated authgroup")
+            check(waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "session connected on new Group")
+            check(disconnect(session), "disconnect replied")
+            assertReleased("credential-update-while-connected")
         case "own-split-rules-keep-allowlist":
             // New split rules while a protected own connection is up (a
             // site-list update) must leave the tunnel set's allowlist alone:
@@ -589,6 +702,26 @@ struct SessionHarness {
             check(rows().contains("172.31.240.0/20 192.0.2.1"), "openconnect is still signing off")
             session.shutdown()
             check(!FileManager.default.fileExists(atPath: ledger.path), "its route is undone before the service ends")
+        case "sigterm-releases-network":
+            // F-31 (DESIGN §140.1): SIGTERM without a fresh service-update.pending
+            // marker (e.g. Login Items disabled) releases pf and routes like a quit
+            // instead of leaving the Mac blocked with no service to recover.
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == 4 }, "own tunnel up")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("sigterm-releases-network")
+            check(!CLIOrchestrator.localNetworkHeld(), "sigterm-releases-network: no held state on disk")
+        case "sigterm-update-keeps-hold":
+            // F-31 (DESIGN §140.1): SIGTERM during our own service update keeps the
+            // network held for the replacement service to adopt.
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == 4 }, "own tunnel up")
+            // Drop into blocking hold, then simulate update shutdown.
+            setenv("FAKE_UP_SECONDS", "600", 1)
+            session.shutdown(releaseNetwork: false)
+            check(NetworkGuard.shared.isHolding, "sigterm-update-keeps-hold: pf stays held across update")
+            // Clean up for harness exit.
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
         case "own-protection-off":
             // 断线保护关 (DESIGN.md §26.19): the own connection loads no pf
             // set, and a drop (the stand-in exits after 2 s up) leaves

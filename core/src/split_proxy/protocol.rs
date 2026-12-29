@@ -10,6 +10,9 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_RETRIES: u32 = 5;
 pub(super) const PROXY_CLOSED: &str = "代理关闭了连接";
 pub(super) const PROXY_TIMEOUT: &str = "代理没有回应（超时）";
 pub(super) const HTTP_NOT_A_PROXY: &str = "对方不是 HTTP 代理";
@@ -368,10 +371,21 @@ pub fn open_through_classified_deadline(
     Ok((stream, early))
 }
 
+/// Enable TCP keepalive on upstream relay sockets so connections silently
+/// dropped by a NAT, router, or proxy do not hang indefinitely (§139, F-30).
+pub(super) fn enable_keepalive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
 pub(super) fn finish_handshake(stream: &TcpStream) {
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
     let _ = stream.set_nodelay(true);
+    enable_keepalive(stream);
 }
 
 fn handshake(stream: &mut (impl Read + Write), server: &Server, target: &Target, port: u16) -> Result<Vec<u8>, ProxyError> {
@@ -401,6 +415,7 @@ pub fn udp_associate(server: &Server) -> Result<(TcpStream, UdpSocket), Failure>
     let mut control = connect_proxy_until(server, None).map_err(ProxyError::failure)?;
     socks5_negotiate(&mut control, server.auth.as_ref()).map_err(ProxyError::failure)?;
     let bound = socks5_command(&mut control, 3, &Target::Ip(Ipv4Addr::UNSPECIFIED), 0).map_err(ProxyError::failure)?;
+    finish_handshake(&control);
     let proxy_ip = control.peer_addr().map_err(|e| format!("与代理通信出错（{e}）"))?.ip();
     let relay = match bound {
         Some(addr) if !addr.ip().is_unspecified() => addr,

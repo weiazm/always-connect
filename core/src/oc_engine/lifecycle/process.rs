@@ -161,9 +161,21 @@ impl Shared {
         c.tunnel_retrying = false;
         c.script_tun = false;
         c.saw_login_failed = false;
+        c.saw_password_reprompt = false;
         c.saw_stdin_eof = false;
         c.auth_error = None;
         c.credential_sent_in_attempt = false;
+        c.credential_sent_at_ms = None;
+        c.credential_sent_awake_ms = None;
+        c.approval_probe_deadline_ms = None;
+        c.approval_unanswered_armed = false;
+        c.approval_unanswered_expired = false;
+        c.connect_hook_deadline_ms = None;
+        c.connect_hook_timed_out = false;
+        c.tunnel_connected_at_ms = None;
+        c.server_disconnected = false;
+        c.server_disconnect_reason = None;
+        Self::cancel(c, Timer::ConnectHook);
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;
@@ -423,6 +435,9 @@ impl Shared {
                 c.auth_error = Some(LOGIN_POSTURE);
             } else if line.starts_with("Multiple-certificate authentication requires a second certificate") {
                 c.auth_error = Some(LOGIN_SECOND_CERT);
+            } else if line.contains("Certificate Validation Failure") {
+                c.auth_error = Some(LOGIN_CLIENT_CERT_FAILED);
+                self.close_login_input(c);
             } else if line.contains("fgets (stdin):") {
                 c.saw_stdin_eof = true;
             }
@@ -443,6 +458,12 @@ impl Shared {
             if cstp_dns::log_transport_event(&c.transport_logged, &redacted, now) {
                 crate::network_guard::log(&format!("[engine] openconnect: {redacted}"));
                 c.transport_logged = Some((redacted.clone(), now));
+            }
+        }
+        if let Some(reason) = cstp_dns::server_disconnect(line) {
+            c.server_disconnected = true;
+            if let Some(reason) = reason {
+                c.server_disconnect_reason = Some(redact(&reason));
             }
         }
         if c.config.debug_child_output {
@@ -468,6 +489,7 @@ impl Shared {
         if negotiated && !c.hook_fired && !c.stop_requested && !c.recovery_suspended()
             && matches!(c.driver.state, SessionStatus::Authenticating | SessionStatus::AwaitingApproval) {
             self.report(c, TUNNEL_NEGOTIATED);
+            self.arm_connect_hook_timer(c);
         }
         if negotiated && c.hook_fired {
             // A script-tun gate survives an internal transport reconnect.
@@ -499,7 +521,7 @@ impl Shared {
             self.credential_sent(c);
         } else if line.starts_with("Got HTTP response:") {
             self.gateway_reply_began(c);
-            if c.credential_sent_at.is_some() {
+            if c.credential_sent_at_ms.is_some() {
                 self.credential_answered(c);
             }
         }
