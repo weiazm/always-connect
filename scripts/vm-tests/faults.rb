@@ -1016,7 +1016,12 @@ module VMFaults
                'second-interface DNS must be a canonical fixture, guest or router IPv4')
         bridge_dns = [custom_dns]
       else
-        bridge_dns = en_dns
+        # In other-router mode bridge1 sits on 192.168.127.128/25; putting en0's
+        # own IP (@address) as bridge1's DNS causes IP_BOUND_IF=bridge1 queries
+        # to emit traffic for @address from bridge1's MAC, triggering DHCP DECLINE
+        # on en0 and breaking host SSH forwarding.
+        bridge_dns = mode == 'other-router' ? en_dns.reject { |ip| ip == @address } : en_dns
+        bridge_dns = [target_router] if bridge_dns.empty?
       end
       # If custom_dns is a /32 alias on @interface (e.g. PRX-26's 192.0.2.54),
       # move the alias onto the bridge for the duration of the fault: the
