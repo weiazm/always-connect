@@ -276,6 +276,18 @@ enum ProfileStore {
         defaults?.set(username, forKey: usernameKey)
     }
 
+    /// Last login ended with refused credentials: block non-manual reconnects
+    /// across launches until credentials change or the user connects manually (§136.3).
+    private static let authRefusedKey = "AlwaysConnectAuthRefused"
+
+    static func loadAuthRefused() -> Bool {
+        defaults?.bool(forKey: authRefusedKey) ?? false
+    }
+
+    static func saveAuthRefused(_ refused: Bool) {
+        defaults?.set(refused, forKey: authRefusedKey)
+    }
+
     // MARK: - App settings (menu-bar app preferences, not tunnel config)
 
     private static let appSettingsKey = AppGroups.appSettingsKey

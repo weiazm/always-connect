@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 struct Queue {
     stops: VecDeque<(Instant, Event)>,
     events: VecDeque<(Instant, Event)>,
+    woke: Option<Instant>,
     changed: Option<Instant>,
     watch: Option<(Instant, bool)>,
     converge: Option<Instant>,
@@ -31,6 +32,7 @@ impl Inbox {
         let mut queue = self.queue.lock().unwrap();
         match event {
             Event::Stop { .. } => queue.stops.push_back((now, event)),
+            Event::Woke => { queue.woke.get_or_insert(now); }
             Event::NetworkChanged => { queue.changed.get_or_insert(now); }
             Event::NetWatch { gateway_routes } => queue.watch.get_or_insert((now, false)).1 |= gateway_routes,
             Event::Converge => { queue.converge.get_or_insert(now); }
@@ -56,6 +58,7 @@ impl Inbox {
 impl Queue {
     fn next(&mut self) -> Option<(Instant, Event)> {
         if let Some(next) = self.stops.pop_front().or_else(|| self.events.pop_front()) { return Some(next); }
+        if let Some(since) = self.woke.take() { return Some((since, Event::Woke)); }
         if let Some(since) = self.changed.take() { return Some((since, Event::NetworkChanged)); }
         if let Some((since, gateway_routes)) = self.watch.take() { return Some((since, Event::NetWatch { gateway_routes })); }
         if let Some(since) = self.converge.take() { return Some((since, Event::Converge)); }

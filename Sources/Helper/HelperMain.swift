@@ -357,6 +357,12 @@ struct HelperMain {
             case .approvalDeclined:
                 print("TERMINAL approval-declined")
                 exitCode = 5
+            case .serverDisconnected:
+                print("TERMINAL server-disconnected")
+                exitCode = 6
+            case .credentialsRejected:
+                print("TERMINAL credentials-rejected")
+                exitCode = 1
             case .componentMissing:
                 print("TERMINAL component-missing")
                 exitCode = 4

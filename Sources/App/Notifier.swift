@@ -64,6 +64,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // The bubble or the open panel says it, with the way on (§132).
         if ApprovalPrompt.shared.showsFailure { return }
         switch reasonCode {
+        case 7:
+            post(title: "AlwaysConnect：账号或密码被拒绝，已停止重连",
+                 body: "已暂停自动连接，更新密码或手动连接后恢复。网络如仍暂停，点「恢复直连」恢复。",
+                 held: true)
         case 2:
             if let detail, ApprovalPromptTracker.challengeFailed(detail) {
                 post(title: "AlwaysConnect：需要重新输入验证码",
@@ -81,6 +85,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case 5:
             post(title: "AlwaysConnect：手机上的登录确认没有通过，已停止重连",
                  body: "确认手机能上网后点「重新连接」。网络如仍暂停，点「恢复直连」恢复。",
+                 held: true)
+        case 6:
+            let reason = detail.flatMap { $0.isEmpty ? nil : $0 + "。" } ?? "可能是账号已在其他设备登录或被管理员下线。"
+            post(title: "AlwaysConnect：VPN 网关连续断开连接，已停止重连",
+                 body: reason + "网络如仍暂停，点「恢复直连」恢复。",
                  held: true)
         case 3:
             post(title: "AlwaysConnect：多次重连失败",

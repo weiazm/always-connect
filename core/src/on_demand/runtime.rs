@@ -162,6 +162,9 @@ pub struct Controller {
     pub pending_resume: bool,
     pub pending_launch_connect: bool,
     pub launch_ready: bool,
+    /// Credentials were refused: block non-manual starts until credentials
+    /// change or the user connects manually (DESIGN §136.3).
+    pub auth_refused: bool,
     pub last_facts: Option<Value>,
     pub collected_facts: Option<Value>,
     pub rule_name: Option<String>,
@@ -182,6 +185,7 @@ impl Default for Controller {
             pending_resume: false,
             pending_launch_connect: false,
             launch_ready: true,
+            auth_refused: false,
             last_facts: None,
             collected_facts: None,
             rule_name: None,
@@ -237,18 +241,19 @@ impl Controller {
         out.push(json!({"kind":"update_ui"}));
         match effect.effect.as_str() {
             "disconnect" => out.push(json!({"kind":"disconnect"})),
-            "connect" => self.pending_resume = true,
+            "connect" if !self.auth_refused => self.pending_resume = true,
             _ => (),
         }
     }
     fn flush(&mut self, context: &Value, out: &mut Vec<Value>) {
         if flag(context, "waiting") {
-            if self.pending_resume || self.pending_auto {
+            if !self.auth_refused && (self.pending_resume || self.pending_auto) {
                 out.push(json!({"kind":"recheck"}));
             }
         } else if self.ready
             && self.launch_ready
             && !self.policy.paused
+            && !self.auth_refused
             && (self.pending_auto || self.pending_resume)
         {
             out.push(json!({"kind":if self.pending_auto {"start_auto"} else {"start"},
@@ -321,12 +326,27 @@ impl Controller {
                 self.rules = serde_json::from_value(event["rules"].clone()).unwrap_or_default();
                 self.evaluate("settings", context, out);
             }
-            "manual" => self.manual(context, out),
+            "manual" => {
+                self.auth_refused = false;
+                self.manual(context, out);
+            }
             "user_stop" => {
                 self.manual(context, out);
                 out.push(json!({"kind":if flag(context,"waiting") {"recheck"} else {"stop_user"}}));
             }
+            "auth_refused" => {
+                self.auth_refused = true;
+                self.pending_auto = false;
+                self.pending_resume = false;
+                self.pending_launch_connect = false;
+                out.push(json!({"kind":"update_ui"}));
+            }
+            "credentials_changed" => {
+                self.auth_refused = false;
+                out.push(json!({"kind":"update_ui"}));
+            }
             "manual_request" => {
+                self.auth_refused = false;
                 self.manual(context, out);
                 if flag(context, "waiting") {
                     self.pending_resume = true;
@@ -337,6 +357,9 @@ impl Controller {
                 }
             }
             "automatic" => {
+                if self.auth_refused {
+                    return false;
+                }
                 if flag(context, "waiting") {
                     if !self.policy.paused {
                         self.pending_resume = true;
@@ -396,8 +419,9 @@ impl Controller {
             "hold_launch" => self.launch_ready = false,
             "launch_finished" => {
                 self.launch_ready = true;
-                self.pending_resume |= flag(event, "automatic");
-                self.pending_launch_connect = flag(event, "automatic") && !self.policy.paused;
+                let auto = flag(event, "automatic") && !self.auth_refused;
+                self.pending_resume |= auto;
+                self.pending_launch_connect = auto && !self.policy.paused;
                 if !self.ready && !self.evaluating {
                     self.evaluate("startup", context, out);
                 }
@@ -410,9 +434,9 @@ impl Controller {
                 self.pending_auto = false;
             }
             "service_recovered" => {
-                out.push(json!({"kind":if flag(context,"waiting") || self.policy.paused {"refresh_service"} else {"recover_service"}}));
+                out.push(json!({"kind":if flag(context,"waiting") || self.policy.paused || self.auth_refused {"refresh_service"} else {"recover_service"}}));
             }
-            "permit" => return !self.policy.paused,
+            "permit" => return !self.policy.paused && !self.auth_refused,
             _ => (),
         }
         false
@@ -1155,5 +1179,58 @@ mod login_watch_tests {
         let reply = step(json!({"kind":"login_watch","state":{},"event":{"kind":"held"}}));
         assert_eq!(reply["actions"][0]["kind"], "arm");
         assert_eq!(reply["state"]["armed"], true);
+    }
+
+    #[test]
+    fn auth_refused_blocks_non_manual_connects_until_credentials_change_or_manual() {
+        let mut c = Controller::default();
+        let ctx = json!({"active": false, "auto_connect": true, "waiting": false});
+        let rule = json!({"id":"home","name":"Home","network":"wifi","ssids":["Home"],"action":"connect"});
+        let office = json!({"id":"office","name":"Office","network":"wifi","ssids":["Office"],"action":"disconnect"});
+        let send = |c: &mut Controller, ev: Value| {
+            let mut out = vec![];
+            c.event(&ev, &ctx, &mut out);
+            out
+        };
+        let has_start = |out: &[Value]| out.iter().any(|a| matches!(a["kind"].as_str(), Some("start" | "start_auto")));
+
+        send(&mut c, json!({"kind":"configure","enabled":true,"rules":[office, rule]}));
+        send(&mut c, json!({"kind":"auth_refused"}));
+        assert!(c.auth_refused);
+        // Clicking "恢复直连" (user_stop) must NOT clear the refusal block.
+        send(&mut c, json!({"kind":"user_stop"}));
+        assert!(c.auth_refused);
+
+        // Network changes (both matching connect rule and leaving a disconnect rule) must not start.
+        let out = send(&mut c, json!({"kind":"network"}));
+        let token = out.iter().find(|a| a["kind"] == "collect").unwrap()["token"].as_u64().unwrap();
+        let out = send(&mut c, json!({"kind":"facts","token":token,"reason":"network","facts":{"network":"wifi","ssid":"Home"}}));
+        assert!(!has_start(&out), "connect rule must not auto-start after refusal");
+
+        let out = send(&mut c, json!({"kind":"network"}));
+        let token = out.iter().find(|a| a["kind"] == "collect").unwrap()["token"].as_u64().unwrap();
+        send(&mut c, json!({"kind":"facts","token":token,"reason":"network","facts":{"network":"wifi","ssid":"Office"}}));
+        let out = send(&mut c, json!({"kind":"network"}));
+        let token = out.iter().find(|a| a["kind"] == "collect").unwrap()["token"].as_u64().unwrap();
+        let out = send(&mut c, json!({"kind":"facts","token":token,"reason":"network","facts":{"network":"wifi","ssid":"Cafe"}}));
+        assert!(!has_start(&out), "leaving disconnect rule must not auto-resume after refusal");
+
+        // Automatic entry and launch auto-connect must stay blocked.
+        assert!(!has_start(&send(&mut c, json!({"kind":"automatic"}))));
+        assert!(!has_start(&send(&mut c, json!({"kind":"launch_finished","automatic":true}))));
+
+        // Changing credentials re-enables automatic connects.
+        send(&mut c, json!({"kind":"credentials_changed"}));
+        assert!(!c.auth_refused);
+        let out = send(&mut c, json!({"kind":"network"}));
+        let token = out.iter().find(|a| a["kind"] == "collect").unwrap()["token"].as_u64().unwrap();
+        let out = send(&mut c, json!({"kind":"facts","token":token,"reason":"network","facts":{"network":"wifi","ssid":"Home"}}));
+        assert!(has_start(&out), "after credentials_changed, connect rule may start again");
+
+        // Manual connect clears refusal and starts immediately.
+        send(&mut c, json!({"kind":"auth_refused"}));
+        let out = send(&mut c, json!({"kind":"manual_request"}));
+        assert!(!c.auth_refused);
+        assert!(has_start(&out), "manual connect must proceed after refusal");
     }
 }

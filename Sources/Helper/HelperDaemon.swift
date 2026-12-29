@@ -670,6 +670,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 case .attemptsExhausted: self.lastReasonCode = 3
                 case .componentMissing: self.lastReasonCode = 4
                 case .approvalDeclined: self.lastReasonCode = 5
+                case .serverDisconnected: self.lastReasonCode = 6
+                case .credentialsRejected: self.lastReasonCode = 7
                 }
                 self.lastRetryCount = retries
                 var detail = self.terminalDetail ?? ""
