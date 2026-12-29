@@ -7859,3 +7859,152 @@ expect = [
 ]
 refs = ["DESIGN §一百一十九", "I47"]
 notes = "WIZ-01 只渲染向导，不点、不保存。"
+
+[[case]]
+id = "IMM-10"
+feature = "immediate-routing"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tests::foresight_tests"
+timeout_sec = 180
+title = "清单更新或改无关规则时，自定义 DNS 换地址或应答过期不切断经代理长连接（整环模拟）"
+run = ["cd core && cargo test split_proxy::tests::foresight_tests"]
+expect = [
+  "经代理的已建立 TCP 连接，在同域名解析到新 CDN 地址或自定义 DNS 应答过期超 30 分钟后触发规则重查，连接保持不断",
+  "当代理自定义 DNS 服务器本身被修改后，既有连接立即被切断",
+]
+refs = ["DESIGN §139.1"]
+notes = "提前排查 F-26：清单自动更新或改一条无关规则曾按 dial_target 与应答有效期重查，误断正在用的长连接"
+
+[[case]]
+id = "IMM-11"
+feature = "immediate-routing"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test reroute::tests"
+timeout_sec = 180
+title = "出口保护按规则逐条比较，清单更新或改无关规则只切断受影响连接（整环模拟）"
+run = [
+  "cd core && cargo test reroute::tests",
+  "cd core && cargo test split_proxy::tests::foresight_tests",
+]
+expect = [
+  "清单更新往规则 1 新增域名时，原已受规则 1 保护的连接和规则 2 的连接均保持不断，仅新增覆盖的连接被切断",
+  "修改规则 2 允许国家时，经代理与隧道内都只切断规则 2 的连接，规则 1 连接不受影响",
+]
+refs = ["DESIGN §139.1"]
+notes = "提前排查 F-26：出口保护原先整批按保护改变切断全部受保护连接"
+
+[[case]]
+id = "IMM-12"
+feature = "immediate-routing"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test reroute::tests"
+timeout_sec = 180
+title = "只开代理插网线且原 Wi-Fi 仍在网时，不按线路已变切断 Wi-Fi 连接"
+run = ["cd core && cargo test reroute::tests"]
+expect = [
+  "无隧道且原物理网卡仍有地址与路由器时，系统默认路由切至新网卡不切断原网卡上的非代理连接",
+  "原网卡失去路由器、或目标命中代理规则/进入 VPN 隧道时，仍立即切断",
+]
+refs = ["DESIGN §139.3"]
+notes = "提前排查 F-28：只开代理时插上网线，原 Wi-Fi 仍在线却按 route_if != local_if 全断"
+
+[[case]]
+id = "EGR-30"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test egress_control::tests"
+timeout_sec = 180
+title = "换网清掉本地线路过期拦截记录，经代理记录不按目标地址区分且保持故障关闭"
+run = ["cd core && cargo test egress_control::tests"]
+expect = [
+  "本地线路出现出口不对后换网，旧本地记录清除，同规则查不到出口的网站不再被过期记录误拦",
+  "经代理的域名在 CDN 换 IP 后恢复探测成功，旧 IP 的失败记录一并清除；Unverified::Block 仍故障关闭",
+]
+refs = ["DESIGN §139.2"]
+notes = "提前排查 F-27：换网只清缓存未清本地失败记录，且经代理失败记录按目标 IP 区分导致恢复清不掉"
+
+[[case]]
+id = "EGR-31"
+feature = "egress"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tests::foresight_tests"
+timeout_sec = 180
+title = "代理被替换、删除或全部停用时清除该线路的过期「出口不对」记录"
+run = ["cd core && cargo test split_proxy::tests::foresight_tests"]
+expect = [
+  "代理 1 出现出口不对后被替换服务器、删除或全部代理停用，对应线路的过期失败记录立即清除，规则退出已拦截状态",
+]
+refs = ["DESIGN §139.2"]
+notes = "提前排查 F-27：代理停用或删除后，该序号已不存在导致旧拦截记录连手动重查都清不掉"
+
+[[case]]
+id = "CFG-20"
+feature = "config-share"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/settings-recovery-test.sh"
+timeout_sec = 180
+title = "设置含未知枚举值或损坏时原样备份不覆盖、保留可读字段并提示用户"
+run = ["scripts/settings-recovery-test.sh"]
+expect = [
+  "写入未知 DNS 回落枚举或未知出口未核实枚举后执行启动迁移与保存，原始设置数据不被覆盖并原样备份至 appSettingsBackup 与 settings-backup.json",
+  "其余可读的代理、直连名单、出口保护字段均被保留，未知出口未核实枚举按故障关闭回落为 block，并产生面向用户的中文提示",
+]
+refs = ["DESIGN §139.4"]
+notes = "提前排查 F-29：任意一处设置读不懂曾导致 loadAppSettings 返回默认值并被启动迁移覆盖清空"
+
+[[case]]
+id = "PRX-40"
+feature = "split-proxy"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test split_proxy::tests::foresight_tests"
+timeout_sec = 180
+title = "经代理上游连接开启 TCP 保活并在换网本端地址消失时立即重置"
+run = ["cd core && cargo test split_proxy::tests::foresight_tests"]
+expect = [
+  "SOCKS5 与 HTTP 代理上游 TCP 套接字均开启 SO_KEEPALIVE",
+  "本端地址仍在线时保持空闲连接；换网后本端地址消失时立即重置连接让程序重连",
+]
+refs = ["DESIGN §139.5"]
+notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"

@@ -162,6 +162,7 @@ impl Shared {
             Event::NetworkChanged => {
                 c.route_audit_pending = true;
                 self.egress_invalidate();
+                if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
                 if c.watching && !c.stop_requested { self.refresh_network(c); self.question_network(c); }
             }
             Event::Datagram(flow) => {
@@ -188,6 +189,7 @@ impl Shared {
             Event::EgressGateLost(generation) => self.recover_lost_gate(c, generation),
             Event::Egress(cfg) => {
                 if c.config.egress.as_ref() == Some(&cfg) { return; }
+                let old_egress = c.config.egress.clone();
                 if let Some(ctl) = self.egress.lock().expect("egress").as_ref() {
                     ctl.update(cfg.clone());
                 }
@@ -203,13 +205,36 @@ impl Shared {
                     c.reset_direct_retries();
                     self.sync_split_routes(c);
                     self.sync_proxy_for_change(c, Some(crate::reroute::PROTECTION));
-                    c.request_reroute(crate::reroute::PROTECTION);
+                    let diff = Arc::new(crate::egress_control::ProtectionDiff::between(
+                        old_egress.as_ref(),
+                        c.config.egress.as_ref(),
+                    ));
+                    let forwarder = c.forwarder.as_ref().map(|f| Arc::downgrade(f.inner()));
+                    c.request_reroute_protection(Arc::new(move |ip| {
+                        let host = forwarder.as_ref()
+                            .and_then(|w| w.upgrade())
+                            .and_then(|inner| inner.name_for(ip))
+                            .unwrap_or_default();
+                        diff.changed_for_tunnel(&host, std::net::IpAddr::V4(ip))
+                    }));
                 }
             }
             Event::EgressAllowed(cfg) => {
+                let old_egress = c.config.egress.clone();
                 c.config.egress = Some(cfg);
                 self.sync_proxy_for_change(c, Some(crate::reroute::PROTECTION));
-                c.request_reroute(crate::reroute::PROTECTION);
+                let diff = Arc::new(crate::egress_control::ProtectionDiff::between(
+                    old_egress.as_ref(),
+                    c.config.egress.as_ref(),
+                ));
+                let forwarder = c.forwarder.as_ref().map(|f| Arc::downgrade(f.inner()));
+                c.request_reroute_protection(Arc::new(move |ip| {
+                    let host = forwarder.as_ref()
+                        .and_then(|w| w.upgrade())
+                        .and_then(|inner| inner.name_for(ip))
+                        .unwrap_or_default();
+                    diff.changed_for_tunnel(&host, std::net::IpAddr::V4(ip))
+                }));
             }
             Event::AllowNetworks(n) => {
                 let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())

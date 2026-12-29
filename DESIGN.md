@@ -7605,6 +7605,43 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 脚本级：`scripts/neighbors-test.sh`、`scripts/connection-check-test.sh`。
 - 签名来宾用例与真实双网卡：待跑，见 `spec/foresight.md`。
 
+## 一百三十九、提前排查第五批：出口保护、规则更新、换网切断与设置防清空（2026-12-29）
+
+对应 `spec/foresight.md` 的 F-26 到 F-30。
+
+### 139.1 清单更新或改无关规则不误断长连接（F-26）
+
+- **现象与原因**：规则更新或清单自动更新触发重查时，代理转发器调用 `Routing::target(ip)` 重新检查已有连接：自定义 DNS 应答超过 30 分钟过期，或同域名解析到新的 CDN 地址导致 `dial_target()` 变化，都会把正在用的长连接切断。出口保护在规则或清单变化时对全部受保护连接按整批「保护改变」切断，不区分具体哪条规则有变动。
+- **做法**：
+  - 代理转发器改用 `Routing::target_for_existing`（`core/src/split_proxy/reroute_eval.rs`）：对已建立连接只比较域名/目标、命中代理与自定义 DNS 策略本身是否变化，不再因为缓存应答过期或 CDN 地址轮换切断连接；DNS 策略本身改变、改走别的代理或移出代理时仍立即切断。
+  - 出口保护引入按规则的 `EgressRuleStamp` 与 `ProtectionDiff`（`core/src/egress_control/rule_diff.rs`），代理转发器按连接打开时的规则印记逐条比较，隧道内连接在 `reroute::request_protection` 中按 `ProtectionDiff` 筛选，只切断新增受保护或规则策略（允许国家、无法核实策略、自定义 DNS、本地策略）真有变化的连接；共用 CDN 地址无法唯一归属时仍按故障关闭切断。
+
+### 139.2 清理过期的「出口不对」记录（F-27）
+
+- **现象与原因**：出口保护的失败记录按「网站 + 地址 + 线路」保存，换网时只清缓存未清本地线路记录；代理被停用、删除或替换时未清该代理的失败记录；经代理的命名网站若 CDN 换地址，恢复探测也清不掉旧地址记录，导致规则长期显示已拦截并在「有异常就拦」下误拦同规则里查不到出口的网站。
+- **做法**：换网调用 `Controller::invalidate` 时清理 `EgressPath::Local` 失败记录并结算状态；代理表变化或清空时经 `RelayGate::reconcile_proxies` 清理已变更或消失的 `EgressPath::Proxy(n)` 失败记录与路径状态；经代理的域名记录在匹配失败条目时忽略目标 IP。`Unverified::Block` 与活跃线路的异常记录仍严格故障关闭。
+
+### 139.3 只开代理插网线不切断仍在网的 Wi-Fi 连接（F-28）
+
+- **现象与原因**：只开代理（无 VPN 隧道）时，Wi-Fi 保持在线的情况下插入网线，系统默认路由切到网线；`reroute::decide` 把所有所在网卡与当前默认路由网卡不同的连接都判为 `Cut::Road` 切断。
+- **做法**：`reroute::decide_with_router` 核对连接所在物理网卡是否仍在系统配置中保有路由器（`physical_path::services`）。无隧道且原物理网卡仍有地址与路由器、目标也未落入代理接口时，不按 `Cut::Road` 切断；原网卡失去路由器、或目标命中代理规则/进入 VPN 隧道时仍立即切断。
+
+### 139.4 读不懂设置先原样备份、不覆盖并尽量保留（F-29）
+
+- **现象与原因**：`ProfileStore.loadAppSettings` 遇到任意一个字段无法解码（如降级后遇到新版枚举值，或手工改坏 JSON）即返回默认 `AppSettings()`，随后启动迁移立刻把默认值写回覆盖原设置。
+- **做法**：`ProfileStore` 解码失败时先把原始字节原样另存至 `appSettingsBackup` 键和 0600 权限的 `~/Library/Application Support/AlwaysConnect/settings-backup.json`，启动迁移（`migrateSplitList`、`retireCiscoConnection`）与自动 Cisco 同步（`syncWithCisco(force: false)`）一律禁止覆盖原键；同时逐字段抢救可读设置（未知 `EgressProtection.Unverified` 枚举按故障关闭回落为 `.block`），并通过系统通知和面板橙色提示告知用户。用户经设置窗口、命令行或配置导入主动修改并保存时，先确认原始数据已原样备份成功（含 0600 文件），再以抢救出的设置为基础正常落盘并清除提示；若备份失败（如磁盘满）则拒绝覆盖并明确提示未保存。`Profile` 采用同类机制（备份至 `profileBackup` 与 0600 权限的 `profile-backup.json`）。备份文件已纳入 `scripts/uninstall.sh` 与 `scripts/uninstall-test.sh`。
+
+### 139.5 经代理上游开启 TCP 保活并重置失活本端连接（F-30）
+
+- **现象与原因**：代理虚拟网卡在本机终结 TCP，程序自己的保活只到本机内核；转发器连向代理的上游套接字未设 TCP 保活，中间设备静默丢弃或换网后本端地址消失时，`splice()` 无限阻塞。
+- **做法**：为上游 TCP 套接字与 SOCKS5 UDP 控制连接统一开启 TCP 保活（空闲 60 秒、间隔 10 秒、重试 5 次，`core/src/split_proxy/protocol.rs`）；换网时经 `Listener::reset_dead_upstreams` 检查所有非回环上游本端地址，本端地址已不在本机接口上的连接立即重置，促使应用立刻重连。
+
+### 139.6 验证级别
+
+- 核心单测（本机）：`f26_existing_stream_survives_dns_ip_rotation_and_pin_expiry_but_cuts_on_policy_change`、`f26_egress_reroute_cuts_only_streams_whose_protection_rule_changed`、`f26_per_rule_protection_diff_cuts_only_changed_or_newly_protected_tunnel_sockets`、`f27_network_change_clears_local_failures_and_proxy_failures_ignore_target_ip`、`f27_unverified_block_still_fails_closed_after_clearing_stale_failures`、`f27_disabling_deleting_or_replacing_a_proxy_clears_its_stale_egress_failure`、`f28_proxy_only_cable_plug_keeps_wifi_connections_while_wifi_still_has_router`、`f30_upstream_proxy_connections_enable_tcp_keepalive`、`f30_dead_local_address_resets_idle_proxied_streams_immediately`。
+- 脚本级断言（本机）：`scripts/settings-recovery-test.sh`（独立测试 suite 与临时备份文件，覆盖未知 DNS 回落枚举、未知出口未核实策略故障关闭、损坏 JSON、损坏 Profile 与正常读写）、`scripts/uninstall-test.sh`。
+- 端到端回归登记：`spec/vm-tests/cases.toml` 已登记 `IMM-10`–`IMM-12`、`EGR-30`–`EGR-31`、`CFG-20`、`PRX-40`。真实双网卡保活/换网与中间路由静默丢包效果需虚拟机或真机复验。
+
 ## 一百四十、提前排查：系统状态（后台项关闭、合盖兜底、磁盘满、多用户与移动 App）（2026-12-29）
 
 对应 `spec/foresight.md` 中的 F-31 到 F-35，处理五类打破「后台服务总能重启、时钟总在走、磁盘有空间、单用户、App 不移动」默认前提的系统状态变化。

@@ -10,6 +10,12 @@ impl Core {
         }
     }
 
+    pub(super) fn request_reroute_protection(&self, filter: crate::reroute::ProtectionFilter) {
+        if !self.config.no_routes && !self.config.test_active {
+            crate::reroute::request_protection(filter);
+        }
+    }
+
     pub(super) fn direct_retry_ready(&self,ip:&Ipv4Addr,now:Instant)->bool { self.direct_retries.ready(ip,now) }
     /// What the session depends on, by role (§81): the VPN gateway, the
     /// physical network's DNS servers, proxy servers given by address.
@@ -1052,6 +1058,7 @@ impl Shared {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
                 if let Some(proxy) = &c.proxy {
+                    proxy.reset_dead_upstreams();
                     crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
                 }
                 c.tunnel_if = None;
@@ -1067,6 +1074,7 @@ impl Shared {
         };
         if c.physical_gateway.as_ref() != Some(&gateway) || c.config.physical_if != interface {
             self.follow_network(c, &gateway, &interface, true);
+            if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
             c.request_reroute(crate::reroute::NETWORK);
             return;
         }

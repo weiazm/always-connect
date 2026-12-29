@@ -270,13 +270,26 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var relay: CertificateRelay?
     var relayGeneration = 0
 
+    /// Unreadable stored settings warning; original data was backed up verbatim (§139, F-29).
+    @Published var unreadableSettingsNotice: String?
+
     private override init() {
         super.init()
         dropHistory = ProfileStore.loadDropHistory()
         lastDrop = dropHistory.last
+        unreadableSettingsNotice = ProfileStore.unreadableSettingsNotice
+        NotificationCenter.default.addObserver(forName: ProfileStore.settingsStateChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.unreadableSettingsNotice = ProfileStore.unreadableSettingsNotice
+            if !AppRole.isSettings, let failure = ProfileStore.lastSaveFailure {
+                Notifier.shared.notifySettingsSaveFailed(failure)
+            }
+        }
         // The settings process only mirrors the App (§32.15): no network
         // watch, no engine, nothing that acts.
         if AppRole.isSettings { return }
+        if let notice = unreadableSettingsNotice {
+            Notifier.shared.notifyUnreadableSettings(notice)
+        }
         ProfileStore.migrateSplitList()
         if ProfileStore.retireCiscoConnection() { Notifier.shared.notifyConnectionMoved() }
         watchLocalNetwork()

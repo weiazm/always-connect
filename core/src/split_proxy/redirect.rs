@@ -35,6 +35,12 @@ impl RedirectSession {
             tunnel.reroute(true);
         }
     }
+
+    pub(crate) fn reset_dead_upstreams(&self) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.reset_dead_upstreams();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -52,6 +58,9 @@ pub fn sync_with_egress(
     allow_vpn_tunnel: bool,
 ) -> bool {
     if table.is_empty() && !local_egress {
+        if let Some(gate) = egress.as_ref() {
+            gate.reconcile_proxies(&std::collections::HashSet::new(), &[]);
+        }
         stop(session, Some(forwarder), no_routes);
         return true;
     }
