@@ -326,3 +326,35 @@ wait $!
         "saved cookie must not be deleted on connect-hook timeout");
 }
 
+/// F-12(a): A slow refusal (after the quiet approval window) that re-sends the
+/// password form WITHOUT the words "Login failed." must follow §43's
+/// one-more-try rule and stop as ApprovalDeclined instead of retrying forever.
+#[test]
+fn repeated_password_form_after_silence_follows_declined_rule_and_stops() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r password
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+sleep 0.15
+printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+printf '< <auth id="main"><message>Access denied.</message><form><input type="password" name="password" label="Password:"/></form></auth>\n'
+printf 'Password:' >&2
+if ! read -r again; then
+    printf '\nfgets (stdin): Inappropriate ioctl for device\n' >&2
+fi
+exit 1
+"#;
+    let h = Harness::new("f12-slow-bare-refusal", script, |c| {
+        c.approval_quiet_secs = 0.05;
+        c.approval_expiry_minimum = 60.0;
+        c.push_backoff = vec![0.05];
+        c.max_attempts = Some(4);
+    });
+    h.engine.start();
+    assert_eq!(h.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::ApprovalDeclined as i32),
+        "repeated password form after approval wait must stop as ApprovalDeclined");
+    assert_eq!(h.attempts(), 2, "must try once more (§43) and never a third time");
+    assert!(h.saw_detail("手机上的登录确认没有通过，"), "must report declined confirmation");
+}
+
+

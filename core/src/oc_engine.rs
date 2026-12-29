@@ -598,6 +598,8 @@ struct Core {
     direct_certificate_error: Option<bool>,
     gate_lost: bool,
     saw_login_failed: bool,
+    /// The gateway sent the password form again after credentials went out (§136.3).
+    saw_password_reprompt: bool,
     saw_stdin_eof: bool,
     auth_error: Option<&'static str>,
     credential_sent_in_attempt: bool,
@@ -759,6 +761,7 @@ impl Engine {
                 direct_certificate_error: None,
                 gate_lost: false,
                 saw_login_failed: false,
+                saw_password_reprompt: false,
                 saw_stdin_eof: false,
                 auth_error: None,
                 credential_sent_in_attempt: false,

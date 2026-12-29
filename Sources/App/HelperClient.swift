@@ -254,6 +254,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         passwordLock.lock()
         cachedPassword = nil
         passwordLock.unlock()
+        onDemand.credentialsChanged()
     }
 
     /// The certificate relay (DESIGN.md §二十三): from connect until
@@ -608,6 +609,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 guard let self, let (reason, retries) = info else { return }
                 self.terminalReasonCode = reason
                 self.dropRetryCount = retries
+                if reason == 2 || reason == 5 { self.onDemand.credentialsRefused() }
                 self.applyTerminalToDrop(reason, retries: retries)
                 Notifier.shared.notifyTerminal(reasonCode: reason, detail: self.lastError ?? self.detail)
             }

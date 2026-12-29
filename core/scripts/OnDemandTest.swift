@@ -93,6 +93,35 @@ import Foundation
         check(OnDemandRuleInput.merge(["Corp.Example.COM"], ["corp.example.com", "example.net"], caseInsensitive: true)
               == ["Corp.Example.COM", "example.net"], "fill deduplicates DNS names without changing input spelling")
         check(OnDemandRuleInput.merge(["192.0.2.53"], []) == ["192.0.2.53"], "missing facts never erase input")
+
+        // F-12: After a credentials refusal, non-manual starts (network change,
+        // launch auto-connect, automatic) must stay blocked even after user_stop
+        // ("恢复直连"), until credentials change or the user connects manually.
+        let refused = OnDemandController()
+        var refFacts = OnDemandFacts(network: "wifi", ssid: "Home")
+        var refStarts = 0
+        var refRule = OnDemandRule(); refRule.id = "home-conn"; refRule.name = "Home"; refRule.ssids = ["Home"]; refRule.action = "connect"
+        refused.active = { false }; refused.autoConnect = { true }
+        refused.collect = { _, done in done(refFacts) }
+        refused.connect = { refStarts += 1 }
+        refused.configure(enabled: true, rules: [refRule])
+        refStarts = 0
+        refused.credentialsRefused()
+        refused.userStop()
+        refFacts.ssid = "Cafe"; refused.networkChanged()
+        refFacts.ssid = "Home"; refused.networkChanged()
+        refused.automatic { refStarts += 1 }
+        refused.launchFinished(true)
+        check(refStarts == 0 && refused.authRefused, "refused credentials block on-demand and auto-connect after user stop and network changes")
+        refused.credentialsChanged()
+        refFacts.ssid = "Cafe"; refused.networkChanged()
+        refFacts.ssid = "Home"; refused.networkChanged()
+        check(refStarts == 1 && !refused.authRefused, "changing credentials re-enables automatic on-demand connect")
+        refused.credentialsRefused()
+        var manualRan = 0
+        refused.requestConnection(manual: true) { manualRan += 1 }
+        check(manualRan == 1 && !refused.authRefused, "manual connect clears refusal block and runs immediately")
+
         testProxyOnlyStartup()
         print("\(count) on-demand assertions passed")
     }

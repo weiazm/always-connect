@@ -161,6 +161,7 @@ impl Shared {
         c.tunnel_retrying = false;
         c.script_tun = false;
         c.saw_login_failed = false;
+        c.saw_password_reprompt = false;
         c.saw_stdin_eof = false;
         c.auth_error = None;
         c.credential_sent_in_attempt = false;

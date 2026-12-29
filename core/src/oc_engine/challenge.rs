@@ -409,7 +409,13 @@ impl Shared {
                     c.challenge.ahead = questions.into();
                     self.observe_prompt(c);
                 }
-                Form::Password => self.close_login_input(c),
+                Form::Password => {
+                    if sent {
+                        c.saw_password_reprompt = true;
+                        self.timer(c, Timer::ForceKill, 3.0);
+                    }
+                    self.close_login_input(c);
+                }
                 Form::Unsupported(why) => {
                     c.auth_error = Some(why);
                     self.close_login_input(c);
@@ -525,7 +531,7 @@ impl Shared {
         } else if state.timed_out {
             Some(LOGIN_CHALLENGE_TIMEOUT)
         } else if state.answered && c.credential_sent_in_attempt && !c.hook_fired
-            && (c.saw_login_failed || c.saw_stdin_eof) {
+            && (c.saw_login_failed || c.saw_password_reprompt || c.saw_stdin_eof) {
             Some(if state.with_password { LOGIN_PASSWORD_OR_CODE_REJECTED } else { LOGIN_CHALLENGE_REJECTED })
         } else {
             None

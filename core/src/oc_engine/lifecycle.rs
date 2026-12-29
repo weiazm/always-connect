@@ -859,19 +859,21 @@ impl Shared {
             self.reinitiate_expired_approval(c);
             return;
         }
-        if c.saw_login_failed && c.last_credential_wait >= c.config.approval_expiry_minimum {
+        let refused = c.saw_login_failed || c.saw_password_reprompt;
+        if refused && c.last_credential_wait >= c.config.approval_expiry_minimum {
             // The password waited for the phone that long, then failed:
             // the approval expired. Ask again later instead of stopping.
             self.reinitiate_expired_approval(c);
             return;
         }
-        if c.saw_login_failed && c.approval_waited {
+        if refused && c.approval_waited {
             // The gateway held the password for the phone, so the password
             // was right; the confirmation failed before it could expire —
             // declined, or the phone off the network (a router restart
             // takes both down, §43). Ask once more, then stop: never a
             // stream of pushes after a real "decline".
             c.saw_login_failed = false;
+            c.saw_password_reprompt = false;
             c.approval_waited = false;
             if c.declined_approvals == 0 {
                 c.declined_approvals += 1;
@@ -894,6 +896,14 @@ impl Shared {
             c.last_error = Some(e.clone());
             self.report(c, &e);
             self.finish_terminal(c, Terminal::AuthFailure, &e);
+            return;
+        }
+        if c.saw_password_reprompt {
+            // Gateway returned the password form again without "Login failed." (§136.3).
+            c.driver.on_auth_outcome(AuthOutcome::Rejected);
+            c.last_error = Some(LOGIN_REJECTED_OR_EXTRA.to_owned());
+            self.report(c, LOGIN_REJECTED_OR_EXTRA);
+            self.finish_terminal(c, Terminal::AuthFailure, LOGIN_REJECTED_OR_EXTRA);
             return;
         }
         if let Some(err) = c.auth_error {
@@ -973,6 +983,7 @@ impl Shared {
         c.expired_approvals += 1;
         delay *= jitter();
         c.saw_login_failed = false;
+        c.saw_password_reprompt = false;
         let when = if delay < 90.0 { format!("{} 秒", delay.round() as i64) } else { format!("{} 分钟", (delay / 60.0).round() as i64) };
         self.report(c, &format!("手机上的批准已超时，{when}后重新发起批准"));
         self.respawn_after(c, delay);

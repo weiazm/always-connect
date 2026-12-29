@@ -121,6 +121,7 @@ final class OnDemandController {
     var connectAtLaunch: (() -> Void)?
     var stopUser: () -> Void = {}
     var changed: () -> Void = {}
+    var authRefusedChanged: (Bool) -> Void = { _ in }
     var cancelProbe: () -> Void = {}
     var debounce: (TimeInterval, @escaping () -> Void) -> Void = { _, _ in }
     var recheck: () -> Void = {}
@@ -134,11 +135,14 @@ final class OnDemandController {
     private var recoveryBody: (() -> Void)?
     var state: OnDemandRuntime { decode(machine.state["policy"]) ?? OnDemandRuntime() }
     var ruleName: String? { machine.state["rule_name"] as? String }
+    var authRefused: Bool { machine.state["auth_refused"] as? Bool ?? false }
 
     func configure(enabled: Bool, rules: [OnDemandRule]) {
         send(["kind": "configure", "enabled": enabled, "rules": encode(rules)])
     }
     func manualConnect() { send(["kind": "manual"]) }
+    func credentialsRefused() { send(["kind": "auth_refused"]) }
+    func credentialsChanged() { send(["kind": "credentials_changed"]) }
     func automatic(_ body: @escaping () -> Void) { requestConnection(manual: false, body) }
     func requestConnection(manual: Bool, _ body: @escaping () -> Void) {
         automaticBody = body
@@ -174,7 +178,9 @@ final class OnDemandController {
     private func execute(_ action: [String: Any]) {
         switch action["kind"] as? String {
         case "cancel_probe": cancelProbe()
-        case "update_ui": changed()
+        case "update_ui":
+            authRefusedChanged(authRefused)
+            changed()
         case "disconnect": disconnect()
         case "start", "start_auto":
             let automatic = action["kind"] as? String == "start_auto"

@@ -103,6 +103,7 @@ run no-posture 3 --first posture & approval_pids+=("$!")
 run no-new-password 3 --question new-password & approval_pids+=("$!")
 run no-group 3 --groups & approval_pids+=("$!")
 run code-refusal 3 --question bare-refusal & approval_pids+=("$!")
+APPROVAL_MIN=60 run slow-bare-refusal 3 --question bare-refusal --approval-hold 4 & approval_pids+=("$!")
 setup_failed=0
 for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
 [ "$setup_failed" -eq 0 ] || exit 1
@@ -160,6 +161,10 @@ check "code-wrong: stops and says so" "$(has '二次验证没有通过' code-wro
 check "code-beside-wrong: says it may be the password or the code" "$(has '密码或验证码没有通过' code-beside-wrong)"
 check "code-refusal: never taken for a question" "$(hasnt '^QUESTION' code-refusal)"
 check "code-refusal: stops at once" "$([ "$(cat "$W/code-refusal.seconds")" -le 8 ] && echo yes || echo no)"
+check "slow-bare-refusal: shown as waiting first" "$(has '^STATE awaiting-approval' slow-bare-refusal)"
+check "slow-bare-refusal: follows declined one-more-try rule" "$(has '手机上的登录确认没有通过，' slow-bare-refusal)"
+check "slow-bare-refusal: stops after the second failure" "$(has 'TERMINAL approval-declined' slow-bare-refusal)"
+check "slow-bare-refusal: no third attempt (anti-lockout)" "$(hasnt 'attempt 3' slow-bare-refusal)"
 for name in code-wrong code-beside-wrong code-refusal; do
     check "$name: stops as auth-failure" "$(has 'TERMINAL auth-failure' $name)"
     check "$name: no second try (anti-lockout)" "$(hasnt 'attempt 2' $name)"
