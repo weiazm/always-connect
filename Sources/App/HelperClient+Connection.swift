@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Where the last protected login went, kept in memory for ten minutes once
@@ -129,9 +130,8 @@ extension HelperClient {
     }
 
     /// F-09: apply saved password, Group, username or certificate changes to
-    /// an active connection without disconnecting the user. Password and
-    /// certificate updates reuse `sameLogin` (SIGHUP) so the session survives
-    /// without another phone approval.
+    /// an active connection without disconnecting the user. Clicking Save when
+    /// nothing actually changed does nothing (zero reconnect).
     func applyCredentialsToRunningSession(certificateChanged: Bool) {
         guard !AppRole.isSettings, !endingApp, !resettingNetwork,
               state != .disconnected, onDemand.permitsConnection() else { return }
@@ -140,13 +140,15 @@ extension HelperClient {
         let resolvedServer = CiscoProfiles.resolve(profile.server)
         let effectiveServer = (activeConnectionProfileServer == profile.server ? activeConnectionServer : nil) ?? resolvedServer
         let targetProfileServer = profile.server
-        let session = sessions.start()
+        let currentRelay = relay
+        let currentRelayDigest = currentRelay?.activeCertificateDigest
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let choice = ProfileStore.loadAppSettings().clientCertificate
+            var chosenDigest: String?
             if certificateChanged, choice != "none" {
                 let candidate = CertificateRelay.selectedIdentity(digest: choice)
-                if candidate == nil {
+                guard let candidate else {
                     DispatchQueue.main.async {
                         if choice != nil {
                             self.lastError = "找不到设置里选的证书，保留当前连接"
@@ -154,19 +156,36 @@ extension HelperClient {
                     }
                     return
                 }
+                chosenDigest = candidate.digest
             }
             let password = self.storedPassword(server: targetProfileServer, username: username)
+            let passwordDigest = password.map(Self.credentialDigest)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.sessions.isCurrent(session), !self.endingApp, !self.resettingNetwork,
+                guard let self, !self.endingApp, !self.resettingNetwork,
                       self.state != .disconnected, self.onDemand.permitsConnection(),
                       ProfileStore.loadProfile().server == targetProfileServer else { return }
-                guard let password else {
+                guard let password, let passwordDigest else {
                     self.lastError = "未能读取钥匙串中的登录密码，保留当前连接"
                     return
                 }
-                let needsNewRelay = certificateChanged
-                    || (choice != "none" && self.relay == nil && CertificateRelay.selectedIdentity(digest: choice) != nil)
-                    || (choice == "none" && self.relay != nil)
+                let nextCredentials = AppliedCredentials(
+                    server: effectiveServer,
+                    group: profile.group,
+                    username: username,
+                    passwordDigest: passwordDigest)
+                let credentialsDiffer = self.activeConnectionCredentials != nextCredentials
+                let needsNewRelay: Bool
+                if certificateChanged {
+                    if choice == "none" {
+                        needsNewRelay = self.relay != nil
+                    } else {
+                        needsNewRelay = self.relay == nil || chosenDigest != currentRelayDigest
+                    }
+                } else {
+                    needsNewRelay = (choice == "none" && self.relay != nil)
+                }
+                guard credentialsDiffer || needsNewRelay else { return }
+                let session = self.sessions.start()
                 if needsNewRelay {
                     var peers: [String]?
                     if let endpoint = self.relay?.gatewayEndpoint, let ip = endpoint.split(separator: ":").first {
@@ -180,6 +199,7 @@ extension HelperClient {
                 } else {
                     self.activeConnectionServer = effectiveServer
                     self.activeConnectionProfileServer = targetProfileServer
+                    self.activeConnectionCredentials = nextCredentials
                     RelayLog.write("login: applying updated credentials to running session")
                     self.connect(server: effectiveServer, group: profile.group,
                                  username: username, password: password, session: session)
@@ -188,10 +208,17 @@ extension HelperClient {
         }
     }
 
+    static func credentialDigest(_ secret: String) -> String {
+        SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     private func connect(server: String, group: String, username: String, password: String, session: UInt64,
                          onAccepted: (() -> Void)? = nil, onRefused: (() -> Void)? = nil) {
         guard onDemand.permitsConnection() else { return }
         guard sessions.isCurrent(session) else { return }
+        activeConnectionCredentials = AppliedCredentials(
+            server: server, group: group, username: username,
+            passwordDigest: Self.credentialDigest(password))
         autoStopNotice = nil
         // Longer than a busy service ever took: giving up on a login that did
         // start would begin a second one, and ask on the phone again.
@@ -277,6 +304,7 @@ extension HelperClient {
         }
         activeConnectionServer = nil
         activeConnectionProfileServer = nil
+        activeConnectionCredentials = nil
         if keepRelayForLogout {
             // Ours to end from here on, whatever becomes of the request.
             retire(relay, within: managed ? Self.logoutGrace : Self.servicePatience + Self.logoutGrace)

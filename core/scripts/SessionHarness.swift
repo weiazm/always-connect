@@ -350,6 +350,14 @@ struct SessionHarness {
             // Enable drop protection after connecting (no preparedLogin cached yet)
             // so a credential save must reuse the verified active gateway instead of failing closed.
             check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop protection enabled while connected")
+            let signalsBeforeNoOp = (try? String(contentsOf: signalLog, encoding: .utf8)) ?? ""
+            let unchanged: Bool? = sync { reply in
+                session.connect(server: server, group: "", username: "u", password: "p", withReply: reply)
+            }
+            usleep(200_000)
+            let signalsAfterNoOp = (try? String(contentsOf: signalLog, encoding: .utf8)) ?? ""
+            check(unchanged == true && signalsAfterNoOp == signalsBeforeNoOp,
+                  "re-saving identical credentials does not restart or signal the running engine")
             let savedPass: Bool? = sync { reply in
                 session.connect(server: server, group: "", username: "u", password: "new-password", withReply: reply)
             }

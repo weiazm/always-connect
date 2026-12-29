@@ -7620,12 +7620,12 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 137.2 连着时改密码、证书或 Group 并保存（F-09）
 
 - **现象与原因**：设置页点「保存」只清了 App 内存里的密码缓存，没有通知正在运行的连接，会话过期重登仍用旧密码导致被拒；修改登录证书或 CLI 修改 Group 同样不作用到当前连接。
-- **做法**：保存账号信息或修改登录证书且当前有活跃连接时，`HelperClient` 把新凭据交给正在运行的连接：密码、Group 变更直接复用现有转接发 `connect`，参数未变时零中断；密码与证书变更命中后台服务 `sameLogin`（`SIGHUP` 保留会话，无需重新手机确认），同服务器交接前确保 `preparedLogin` 就绪不断网；Group 或用户名变更时清空旧 cookie 再用新参数认证。所选新证书或密码读取失败时保留当前连接不中断；未连接时保存绝不自动发起连接。
+- **做法**：保存账号信息或修改登录证书且当前有活跃连接时，先对比服务器、Group、用户名、密码摘要与当前在用证书摘要，**没有任何实际变化时直接返回、不重连**；只有真的改了才把新凭据交给正在运行的连接：密码、Group 变更直接复用现有转接发 `connect`；密码与证书变更命中后台服务 `sameLogin`（`SIGHUP` 保留会话，无需重新手机确认），同服务器交接前确保 `preparedLogin` 就绪不断网；Group 或用户名变更时清空旧 cookie 再用新参数认证。所选新证书或密码读取失败时保留当前连接不中断；未连接时保存绝不自动发起连接。
 
 ### 137.3 证书过期而新证书没到（F-11）
 
 - **现象与原因**：自动选证只查当前有效的证书，证书过期且尚未续发时悄悄改走无证书直连；强制客户端证书的网关回 error 86 `Certificate Validation Failure` 和只有 Group 下拉的表单（§20.13），被误报成缺少 Group。
-- **做法**：`CertificateRelay.resolveLoginIdentity` 在没有有效公司证书时检查钥匙串里是否存在已过期的公司证书（非自签）；存在则立即停下并报出具体过期日期（`yyyy-MM-dd`），不再悄悄改成不带证书登录，账号页同步提示过期日期。引擎在表单 `<error>` 与 `stderr` 中识别 `Certificate Validation Failure`，直接作为证书错误停下，不报成 Group 问题。
+- **做法**：`CertificateRelay.resolveLoginIdentity` 仅在**这个网关主机**曾用证书登录成功过（`CertificateMemory.loadExact(host)` 精确匹配，不用 `*` 兜底）或用户手动选定该过期证书时，在没有有效证书的前提下直接停下并报出具体过期日期（`yyyy-MM-dd`），绝不误拦不需要客户端证书的网关（§133）。若未记录过的网关明确返回 `Certificate Validation Failure`，引擎按证书错误停下（不报成 Group），App 再核对本机过期证书并补报过期日期。App 侧用结构化枚举 `RelayPreparationFailure` 区分不可重试的本地证书故障，不再用文案匹配分支。
 
 ### 137.4 查跳转时网关直接挂断（F-14）
 
@@ -7640,7 +7640,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 137.6 系统在问是否允许使用证书私钥（F-16）
 
 - **现象与原因**：系统弹出钥匙串私钥授权框或钥匙串锁定时，超过 10 秒未点击就被转接掐断并记为网关静默，连续 3 次触发切址，久了还可能被引擎当成网关失联而丢掉已保存的会话。
-- **做法**：`CertificateRelay` 上游改用 `sec_protocol_options_set_challenge_block`，从网关发来 `CertificateRequest` 起取消 10 秒／20 秒握手超时并放宽到 300 秒；超过 1.5 秒仍未完成签名时，界面显示「等你允许使用证书」（`status.waiting` 为 `keychain`），同时暂停 `login_watch` 与后台引擎的静默丢会话计时（`ac_oc_set_key_permission_waiting`），且绝不将此次等待计入网关静默。
+- **做法**：`CertificateRelay` 上游改用 `sec_protocol_options_set_challenge_block`。收到 `CertificateRequest` 后保留正常 10 秒／20 秒握手时限不变，仅在握手未完成期间经 `CGWindowListCopyWindowInfo` 检查在屏窗口是否存在 `SecurityAgent`（无需录屏权限）。**仅当确认 `SecurityAgent` 窗口在屏时**，才放宽时限至 300 秒、显示「等你允许使用证书」（`status.waiting` 为 `keychain`）、暂停 `login_watch` 与引擎静默丢会话计时（`ac_oc_set_key_permission_waiting`）且不计入网关静默；窗口消失后立刻撤回提示并恢复正常 10 秒／20 秒时限。慢网关或要证书后线路断开（无系统窗口）均按原时限超时并照常计入网关无回应，无常驻轮询。
 
 ### 137.7 不用客户端证书时信任管理员添加的根证书（F-17）
 

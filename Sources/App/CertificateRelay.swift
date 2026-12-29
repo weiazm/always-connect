@@ -168,12 +168,18 @@ final class CertificateRelay {
     var activeCertificateIdentity: IssuerSubject? {
         endpointLock.lock(); defer { endpointLock.unlock() }; return activeIdentity
     }
+    /// SHA-256 digest of the client certificate currently in use (F-09).
+    var activeCertificateDigest: String {
+        endpointLock.lock(); defer { endpointLock.unlock() }; return activeDigest
+    }
     private let endpointLock = NSLock()
     private var endpoint: String?
     private var activeIdentity: IssuerSubject?
+    private var activeDigest = ""
 
-    private func setActiveIdentity(issuer: String?, subject: String?) {
+    private func setActiveIdentity(digest: String, issuer: String?, subject: String?) {
         endpointLock.lock()
+        activeDigest = digest
         activeIdentity = issuer.flatMap { i in subject.map { IssuerSubject(issuer: i, subject: $0) } }
         endpointLock.unlock()
     }
@@ -197,7 +203,7 @@ final class CertificateRelay {
         self.isPresent = isPresent ?? (renewal != nil && !digest.isEmpty ? { Self.identityExists(digest: $0) } : nil)
         self.upstreamPort = upstreamPort ?? port
         self.anchor = anchor
-        setActiveIdentity(issuer: issuerDigest, subject: subjectDigest)
+        setActiveIdentity(digest: digest, issuer: issuerDigest, subject: subjectDigest)
     }
 
     // MARK: - Keychain identities
@@ -587,7 +593,7 @@ final class CertificateRelay {
             clientIdentity = fresh.identity
             clientExpires = fresh.expires
             clientDigest = fresh.digest
-            setActiveIdentity(issuer: fresh.issuerDigest, subject: fresh.subjectDigest)
+            setActiveIdentity(digest: fresh.digest, issuer: fresh.issuerDigest, subject: fresh.subjectDigest)
             reportedNoRenewal = false
             RelayLog.write(removed
                 ? "client certificate removed: switched to another valid one in the keychain"

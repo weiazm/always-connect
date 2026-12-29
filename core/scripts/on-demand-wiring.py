@@ -169,9 +169,13 @@ struct FactsReader { func watch(enabled: Bool) {} }
 final class Relay {
     var stopped = false
     var gatewayEndpoint: String? = "192.0.2.7:443"
+    var activeCertificateDigest = "cert-a"
     static var selectedExists = true
-    struct ClientIdentity { let digest = "cert-a" }
-    static func selectedIdentity(digest: String?) -> ClientIdentity? { selectedExists ? ClientIdentity() : nil }
+    static var selectedDigest = "cert-a"
+    struct ClientIdentity { let digest: String }
+    static func selectedIdentity(digest: String?) -> ClientIdentity? {
+        selectedExists ? ClientIdentity(digest: digest ?? selectedDigest) : nil
+    }
     func stop() { stopped = true }
 }
 enum GatewayMemory {
@@ -288,8 +292,16 @@ final class Client {
     var starts = 0
     var oldStateNotice: String?
     var lastError: String?
+    struct AppliedCredentials: Equatable {
+        let server: String
+        let group: String
+        let username: String
+        let passwordDigest: String
+    }
     var activeConnectionServer: String?
     var activeConnectionProfileServer: String?
+    var activeConnectionCredentials: AppliedCredentials?
+    static func credentialDigest(_ secret: String) -> String { "sha:\(secret)" }
     var storedPasswordValue: String? = "secret-1"
     var liveConnectCalls: [(server: String, group: String, user: String, password: String)] = []
     var liveOwnStarts: [(server: String, group: String, password: String, peers: [String]?)] = []
@@ -977,13 +989,29 @@ final class ViewLifecycle {
               "production settings disappearance cancels resources and restores test button")
 
         // F-09: saving credentials while connected pushes the new password/Group/cert
-        // to the running session without disconnecting; saving while disconnected does not connect.
+        // to the running session without disconnecting; saving with nothing changed
+        // does not reconnect, and saving while disconnected never starts a connection.
         let credClient = Client()
         credClient.state = .disconnected
         credClient.applyCredentialsToRunningSession(certificateChanged: false)
         check(credClient.liveConnectCalls.isEmpty && credClient.liveOwnStarts.isEmpty,
               "saving credentials while disconnected never starts a connection")
         credClient.state = .connected
+        credClient.activeConnectionServer = "vpn-a.example"
+        credClient.activeConnectionProfileServer = "vpn-a.example"
+        credClient.activeConnectionCredentials = Client.AppliedCredentials(
+            server: "vpn-a.example", group: "", username: "fixture-user",
+            passwordDigest: Client.credentialDigest("secret-1"))
+        // Saving with identical password/Group/username must be a no-op (no reconnect).
+        credClient.applyCredentialsToRunningSession(certificateChanged: false)
+        check(credClient.liveConnectCalls.isEmpty && credClient.liveOwnStarts.isEmpty,
+              "saving unchanged credentials while connected does not reconnect")
+        // Picking the exact same certificate digest already in use must not rebuild the relay.
+        Relay.selectedDigest = "cert-a"
+        credClient.applyCredentialsToRunningSession(certificateChanged: true)
+        check(credClient.liveConnectCalls.isEmpty && credClient.liveOwnStarts.isEmpty,
+              "selecting the same active certificate does not rebuild the relay")
+        // Rotating password or Group hands the updated credentials to the running session.
         credClient.storedPasswordValue = "rotated-pass"
         ProfileStore.profile.group = "staff"
         credClient.applyCredentialsToRunningSession(certificateChanged: false)
@@ -992,15 +1020,18 @@ final class ViewLifecycle {
               && credClient.liveConnectCalls[0].group == "staff"
               && credClient.proxy.calls.filter({ $0 == "disconnect" }).isEmpty,
               "saving password/Group while connected hands new credentials straight to running session")
+        // Switching to a different certificate rebuilds the relay with the active gateway peer.
+        Relay.selectedDigest = "cert-b"
         credClient.applyCredentialsToRunningSession(certificateChanged: true)
         check(credClient.liveOwnStarts.count == 1 && credClient.liveOwnStarts[0].peers == ["192.0.2.7"],
-              "changing login certificate while connected rebuilds relay using the active gateway peer")
+              "changing to a different login certificate while connected rebuilds relay using the active gateway peer")
         Relay.selectedExists = false
         ProfileStore.settings.clientCertificate = "missing-digest"
         credClient.applyCredentialsToRunningSession(certificateChanged: true)
         check(credClient.liveOwnStarts.count == 1 && credClient.proxy.calls.filter({ $0 == "disconnect" }).isEmpty,
               "missing manual certificate keeps the running connection up")
         Relay.selectedExists = true
+        Relay.selectedDigest = "cert-a"
         ProfileStore.settings.clientCertificate = nil
         ProfileStore.profile.group = ""
         print("\(count) production I/O wiring assertions passed")

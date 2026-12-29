@@ -511,6 +511,12 @@ extension ActionDispatcher {
         if password.isEmpty && !HelperClient.shared.hasCredentials {
             return .failure("failed", "请填写密码")
         }
+        let oldProfile = ProfileStore.loadProfile()
+        let oldUser = ProfileStore.loadUsername() ?? ""
+        let profileChanged = oldProfile.server != cleanServer || oldProfile.group != cleanGroup || oldUser != cleanUser
+        if !profileChanged && password.isEmpty {
+            return .success()
+        }
         let saved: Bool
         if password.isEmpty {
             saved = true
@@ -521,7 +527,7 @@ extension ActionDispatcher {
             NSLog("AlwaysConnect: action=credentials.save source=ui result=failed")
             return .failure("failed", "保存失败，请重试")
         }
-        var profile = ProfileStore.loadProfile()
+        var profile = oldProfile
         profile.server = cleanServer
         profile.group = cleanGroup
         ProfileStore.saveProfile(profile)

@@ -269,6 +269,15 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// credential updates keep the exact same server for `sameLogin` handover.
     var activeConnectionServer: String?
     var activeConnectionProfileServer: String?
+    /// Non-secret fingerprint of the credentials last sent to the running
+    /// session, so clicking Save with nothing changed never reconnects (F-09).
+    struct AppliedCredentials: Equatable {
+        let server: String
+        let group: String
+        let username: String
+        let passwordDigest: String
+    }
+    var activeConnectionCredentials: AppliedCredentials?
 
     /// The certificate relay (DESIGN.md §二十三): from connect until
     /// the next connect, a disconnect or quit (idle after a rejected
