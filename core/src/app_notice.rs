@@ -13,6 +13,7 @@ const FIXED: &[&str] = &[
     "后台服务未接受出口保护设置。请更新后台服务后再连接。",
     "后台服务需要更新：在菜单栏面板里点「更新」",
     "找不到设置里选的证书，请重新选择",
+    "找不到设置里选的证书，保留当前连接",
     "服务器地址无效",
     "服务器已切换，本次登录已取消。请先恢复直连。",
     "请更新后台服务。网络拦截尚未确认，已停止登录。",
@@ -23,6 +24,7 @@ const FIXED: &[&str] = &[
     "网络已拦截，正在连接 Cisco",
     "后台服务没有启动 Cisco",
     "未能读取钥匙串中的登录密码",
+    "未能读取钥匙串中的登录密码，保留当前连接",
     "后台服务没有接受连接请求",
     "后台服务没有回应连接请求",
     "后台服务没有及时接受出口保护设置",
@@ -32,6 +34,7 @@ const FIXED: &[&str] = &[
     // The certificate relay.
     "钥匙串里没有可用的公司证书，请在设置里选择证书",
     "解析不到网关地址，请检查网络",
+    "磁盘空间不足，无法启动登录，请清理磁盘后再试",
     "生成本地临时证书失败",
     "本机转接启动失败",
     // ProtectedLoginNotice and the service's own answers.
@@ -75,6 +78,23 @@ const AROUND: &[(&str, &str)] = &[
     ("登录已暂停，保护未确认", ""),
 ];
 const PORT_IN_USE: (&str, &str) = ("本机 ", " 端口被其他程序占用，转接无法启动");
+const EXPIRED_CORP_CERT: (&str, &str) = (
+    "公司登录证书已于 ",
+    " 过期，钥匙串里还没有新证书，请联系管理员更新后再连接",
+);
+const EXPIRED_MANUAL_CERT: (&str, &str) = (
+    "设置里选的登录证书已于 ",
+    " 过期，请在账号设置里更换证书或联系管理员更新",
+);
+const HELD_DISCONNECT_SUFFIX: &str = "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」";
+
+fn is_iso_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9].iter().all(|&i| b[i].is_ascii_digit())
+}
 
 /// The sentence, when all of it is known. A known one around an unknown
 /// reason comes back without the reason.
@@ -84,6 +104,16 @@ pub(crate) fn known(text: &str) -> Option<Cow<'static, str>> {
     }
     if let Some(port) = text.strip_prefix(PORT_IN_USE.0).and_then(|rest| rest.strip_suffix(PORT_IN_USE.1)) {
         return port.parse::<u16>().is_ok().then(|| Cow::Owned(text.to_owned()));
+    }
+    for (before, after) in [EXPIRED_CORP_CERT, EXPIRED_MANUAL_CERT] {
+        if let Some(date) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) {
+            return is_iso_date(date).then(|| Cow::Owned(text.to_owned()));
+        }
+    }
+    if let Some(inner) = text.strip_suffix(HELD_DISCONNECT_SUFFIX) {
+        if let Some(matched) = known(inner) {
+            return Some(Cow::Owned(format!("{matched}{HELD_DISCONNECT_SUFFIX}")));
+        }
     }
     AROUND.iter().find_map(|(before, after)| {
         let reason = text.strip_prefix(before)?.strip_prefix('：')?.strip_suffix(after)?;
@@ -137,7 +167,7 @@ mod tests {
             for line in source.lines().filter(|line| line.contains("let reason = result.certificateRejected ?")) {
                 texts.extend(all(line, r#""([^"]+)""#));
             }
-            texts.extend(all(source, r#"(?:loginStepFailed|finish)\("([^"]+)"|\?\? "：([^"]+)""#));
+            texts.extend(all(source, r#"(?:loginStepFailed|finish)\((?:\.\w+\()?"([^"]+)"|\?\? "：([^"]+)""#));
         }
         texts.extend(all(block(include_str!("../../Sources/Shared/HelperXPC.swift"), "enum ProtectedLoginNotice"), r#" = "([^"]+)""#));
         texts.extend(all(include_str!("../../Sources/Helper/HelperDaemon.swift"),
@@ -178,5 +208,9 @@ mod tests {
         }
         assert_eq!(detail(&json!("登录已暂停，保护未确认：登录保护规则未能装载")), "登录已暂停，保护未确认：登录保护规则未能装载");
         assert_eq!(detail(&json!("服务器地址无效 vpn.example")), "其他详情已省略");
+        let expired = "公司登录证书已于 2026-12-01 过期，钥匙串里还没有新证书，请联系管理员更新后再连接";
+        assert_eq!(detail(&json!(expired)), expired);
+        assert_eq!(detail(&json!(format!("{expired}{HELD_DISCONNECT_SUFFIX}"))), format!("{expired}{HELD_DISCONNECT_SUFFIX}"));
+        assert_eq!(detail(&json!("公司登录证书已于 corp.example 过期，钥匙串里还没有新证书，请联系管理员更新后再连接")), "其他详情已省略");
     }
 }

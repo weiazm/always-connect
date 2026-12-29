@@ -17,15 +17,14 @@
 //! site whose proxy cannot be reached does not open.
 
 use crate::direct_routes::DirectRoutes;
-use crate::dns_forwarder::{Forwarder, SplitRules, Upstreams};
+use crate::dns_forwarder::{Forwarder, Inner as ForwarderInner, SplitRules, Upstreams};
 use crate::egress_control::{Controller, EgressConfig, LocalPolicy, Observation, ProbeHook};
 use crate::network_guard;
-use crate::split_proxy::{redirect, RedirectSession, Table};
-use std::io::Write;
+use crate::split_proxy::{redirect, tunnel, RedirectSession, Routing, Table};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Our own configd service: only a DNS dictionary, never IPv4, so it can
@@ -39,6 +38,77 @@ pub const REDIRECT_FAILED: &str = "代理转发没能接通，走代理的网站
 /// How the panel recognises the line above (DESIGN §112.7).
 pub const REDIRECT_FAILED_LEAD: &str = "代理转发没能接通";
 pub const DNS_FAILED: &str = "没能让系统经过本机的 DNS 转发，走代理的网站暂时可能直连；已停止只开代理";
+pub const PAUSED_OTHER_VPN: &str = "别的 VPN 正在接管网络，分流代理已暂停；断开它后会自动恢复";
+pub const PAUSED_LOOPBACK_DNS: &str = "系统 DNS 指向本机程序，分流代理已暂停；改回网络 DNS 后会自动恢复";
+pub const PAUSED_NO_IPV4_DNS: &str = "当前网络没有可用的 IPv4 DNS，分流代理已暂停；网络恢复后会自动启用";
+pub const HOLDING_OTHER_VPN: &str = "别的 VPN 正在接管网络，出口保护仍生效中；断开别的 VPN 后分流代理可恢复正常";
+pub const HOLDING_LOOPBACK_DNS: &str = "系统 DNS 指向本机程序，出口保护开着，网站暂时打不开。改回网络 DNS，或先关掉出口保护";
+pub const HOLDING_NO_IPV4_DNS: &str = "当前网络没有可用的 IPv4 DNS，出口保护开着，网站暂时打不开。换一个网络，或先关掉出口保护";
+
+/// Reason why proxy-only mode should not take over ordinary system DNS
+/// (DESIGN §138, F-20).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeoverIssue {
+    OtherVpn,
+    LoopbackDns,
+    NoIpv4Dns,
+}
+
+impl TakeoverIssue {
+    pub const fn paused_message(self) -> &'static str {
+        match self {
+            Self::OtherVpn => PAUSED_OTHER_VPN,
+            Self::LoopbackDns => PAUSED_LOOPBACK_DNS,
+            Self::NoIpv4Dns => PAUSED_NO_IPV4_DNS,
+        }
+    }
+
+    pub const fn egress_holding_message(self) -> &'static str {
+        match self {
+            Self::OtherVpn => HOLDING_OTHER_VPN,
+            Self::LoopbackDns => HOLDING_LOOPBACK_DNS,
+            Self::NoIpv4Dns => HOLDING_NO_IPV4_DNS,
+        }
+    }
+}
+
+/// True when `interface` is another VPN's utun (never our own split-proxy utun).
+pub fn is_foreign_vpn_utun(interface: &str) -> bool {
+    interface.strip_prefix("utun")
+        .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_digit()))
+        && !crate::split_proxy::tunnel::is_proxy_interface(interface)
+}
+
+fn usable_ipv4_dns(dns: &[String]) -> (Vec<String>, bool) {
+    let mut usable = Vec::new();
+    let mut saw_loopback = false;
+    for entry in dns {
+        let host = entry.split_once(':').map_or(entry.as_str(), |(h, _)| h);
+        let Ok(ip) = host.parse::<Ipv4Addr>() else { continue; };
+        if ip.is_loopback() {
+            saw_loopback = true;
+            continue;
+        }
+        if ip.is_unspecified() { continue; }
+        usable.push(entry.clone());
+    }
+    (usable, saw_loopback)
+}
+
+/// Single rule for whether proxy-only mode may take over system DNS
+/// (DESIGN §138, F-20). Returns usable non-loopback IPv4 upstreams, or the
+/// takeover issue that pauses ordinary proxy-only (or switches active exit
+/// protection into fail-closed holding mode).
+pub fn check_dns_takeover(network: &Network) -> Result<Vec<String>, TakeoverIssue> {
+    if network.default_interface.as_deref().is_some_and(is_foreign_vpn_utun) {
+        return Err(TakeoverIssue::OtherVpn);
+    }
+    let (usable, saw_loopback) = usable_ipv4_dns(&network.dns);
+    if network.interface.is_none() || usable.is_empty() {
+        return Err(if saw_loopback { TakeoverIssue::LoopbackDns } else { TakeoverIssue::NoIpv4Dns });
+    }
+    Ok(usable)
+}
 
 /// Retry a busy DNS socket while standalone mode is still wanted.
 pub fn startup_retry_ms(reason: &str) -> u32 {
@@ -61,15 +131,12 @@ pub fn dns_script(on: bool) -> String {
     }
 }
 
-/// Applies `dns_script`; true when scutil accepted it.
+/// Applies `dns_script`; true when scutil accepted it. Bounded to 2 s so a
+/// slow configd never stalls status or disconnect (§141).
 pub fn set_dns(on: bool) -> bool {
-    let child = crate::child_io::spawn(Command::new("/usr/sbin/scutil")
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()));
-    let Ok(mut child) = child else { return false };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(dns_script(on).as_bytes());
-    }
-    child.wait().is_ok_and(|status| status.success())
+    let mut command = Command::new("/usr/sbin/scutil");
+    crate::child_io::run_bounded(&mut command, Some(dns_script(on).as_bytes()), Duration::from_secs(2))
+        .is_ok_and(|out| out.status.success())
 }
 
 /// What the session needs from the Mac (the service reads it from configd).
@@ -79,13 +146,90 @@ pub struct Network {
     pub interface: Option<String>,
     pub gateway: Option<String>,
     pub dns: Vec<String>,
+    /// The interface currently carrying the Mac's default IPv4 route.
+    pub default_interface: Option<String>,
 }
 
-fn upstreams(network: &Network) -> Upstreams {
+fn upstreams(interface: Option<&str>, dns: Vec<String>) -> Upstreams {
     // The "tunnel" path of the forwarder is simply the local network here:
     // every name that is not proxied is asked there, bound to its interface.
-    Upstreams { tunnel: network.dns.clone(), local: network.dns.clone(),
-                physical_if: network.interface.clone(), tunnel_if: network.interface.clone() }
+    let iface = interface.map(str::to_owned);
+    Upstreams { tunnel: dns.clone(), local: dns, physical_if: iface.clone(), tunnel_if: iface }
+}
+
+type DnsWriter = Box<dyn Fn(bool) -> bool + Send + Sync>;
+
+struct StatusSnapshot {
+    paused_reason: Option<&'static str>,
+    takeover_notice: Option<&'static str>,
+    error: Option<&'static str>,
+    forwarder: Arc<ForwarderInner>,
+    routing: Option<Arc<Routing>>,
+    proxy_tun: Option<tunnel::StatusChecker>,
+    egress: Option<Arc<Controller>>,
+}
+
+/// Non-blocking status reader decoupled from `ProxyOnly`'s scutil/route mutations (§141).
+#[derive(Clone)]
+pub struct StatusView(Arc<Mutex<StatusSnapshot>>);
+
+impl StatusView {
+    pub fn status_json(&self) -> String {
+        let (paused_reason, takeover_notice, error, forwarder, proxy, proxy_tun) = {
+            let s = self.0.lock().unwrap();
+            (
+                s.paused_reason,
+                s.takeover_notice,
+                s.error,
+                Arc::clone(&s.forwarder),
+                s.routing.clone(),
+                s.proxy_tun.clone(),
+            )
+        };
+        if let Some(reason) = paused_reason {
+            return serde_json::json!({
+                "proxyOnly": false,
+                "proxyOnlyPaused": reason,
+                "splitRunning": false, "splitHits": Vec::<String>::new(), "splitAddresses": 0,
+                "dnsNotice": reason,
+                "dnsHealth": Vec::<serde_json::Value>::new(),
+                "namesUnanswered": false,
+                "reroute": crate::reroute::status_value(),
+            }).to_string();
+        }
+        let proxy_tun = proxy_tun.and_then(|checker| checker.snapshot());
+        let notice = proxy_tun.as_ref().map(|status| (!status.ready).then_some(REDIRECT_FAILED))
+            .unwrap_or(error).map(str::to_owned)
+            .or_else(|| takeover_notice.map(str::to_owned))
+            .or_else(|| forwarder.dns_bypass_notice().map(str::to_owned))
+            .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
+            .or_else(|| forwarder.recent_dns_notice());
+        serde_json::json!({
+            "proxyOnly": true,
+            "splitRunning": false, "splitHits": Vec::<String>::new(), "splitAddresses": 0,
+            "dnsNotice": notice,
+            "dnsHealth": forwarder.dns_health(proxy.as_deref(), false),
+            "namesUnanswered": forwarder.names_unanswered(),
+            "proxyConnections": proxy.as_ref().map(|p| p.connections()),
+            "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
+            "proxyHealth": proxy.map(|p| p.health_json()),
+            "proxyTun": proxy_tun,
+            "reroute": crate::reroute::status_value(),
+        }).to_string()
+    }
+
+    pub fn egress_status(&self) -> String {
+        let ctl = self.0.lock().unwrap().egress.clone();
+        ctl.as_ref().map(|c| c.status_json()).unwrap_or_else(|| "{}".into())
+    }
+
+    pub fn routing(&self) -> Option<Arc<Routing>> {
+        self.0.lock().unwrap().routing.clone()
+    }
+
+    pub(crate) fn candidate_dns_source(&self) -> Arc<ForwarderInner> {
+        Arc::clone(&self.0.lock().unwrap().forwarder)
+    }
 }
 
 pub struct ProxyOnly {
@@ -95,11 +239,19 @@ pub struct ProxyOnly {
     routes: DirectRoutes,
     network: Network,
     lines: Vec<String>,
+    listen: u16,
     no_routes: bool,
+    dns_registered: bool,
+    paused_reason: Option<&'static str>,
+    takeover_notice: Option<&'static str>,
+    dns_writer: DnsWriter,
+    #[cfg(test)]
+    allow_loopback_upstream: bool,
     error: Option<&'static str>,
     egress_cfg: Option<EgressConfig>,
     egress_probe: Option<ProbeHook>,
-    egress: Option<Controller>,
+    egress: Option<Arc<Controller>>,
+    view: StatusView,
 }
 
 impl ProxyOnly {
@@ -121,34 +273,169 @@ impl ProxyOnly {
         egress_cfg: Option<EgressConfig>,
         egress_probe: Option<ProbeHook>,
     ) -> Result<Self, &'static str> {
+        let writer: DnsWriter = if no_routes { Box::new(|_| true) } else { Box::new(set_dns) };
+        Self::start_inner(lines, network, support, boot, listen, no_routes, egress_cfg, egress_probe, writer, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        lines: Vec<String>,
+        network: Network,
+        support: &Path,
+        boot: String,
+        listen: u16,
+        no_routes: bool,
+        egress_cfg: Option<EgressConfig>,
+        egress_probe: Option<ProbeHook>,
+        dns_writer: DnsWriter,
+        #[allow(unused_variables)] allow_loopback_upstream: bool,
+    ) -> Result<Self, &'static str> {
+        let takeover = Self::evaluate_takeover(&network, allow_loopback_upstream);
+        let initial_dns = match &takeover {
+            Ok(dns) => dns.clone(),
+            Err(TakeoverIssue::OtherVpn) => usable_ipv4_dns(&network.dns).0,
+            Err(TakeoverIssue::LoopbackDns | TakeoverIssue::NoIpv4Dns) => Vec::new(),
+        };
         let forwarder = Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, listen), 53, Duration::from_secs(2),
-                                       lines.clone(), upstreams(&network), None);
-        forwarder.start().map_err(|_| PORT_BUSY)?;
+                                       lines.clone(), upstreams(network.interface.as_deref(), initial_dns), None);
+        let view = StatusView(Arc::new(Mutex::new(StatusSnapshot {
+            paused_reason: None,
+            takeover_notice: None,
+            error: None,
+            forwarder: forwarder.inner().clone(),
+            routing: None,
+            proxy_tun: None,
+            egress: None,
+        })));
         let mut me = ProxyOnly {
             forwarder, session: None, reroute: None,
             routes: DirectRoutes::new(support.join(ROUTES), boot, no_routes),
-            network, lines: lines.clone(), no_routes, error: None,
+            network, lines, listen, no_routes,
+            dns_registered: false, paused_reason: None, takeover_notice: None, dns_writer,
+            #[cfg(test)]
+            allow_loopback_upstream,
+            error: None,
             egress_cfg, egress_probe, egress: None,
+            view,
         };
-        me.sync_all(None);
-        if !no_routes && !set_dns(true) {
-            me.stop();
+        match takeover {
+            Err(issue) if !me.has_active_egress() => {
+                let reason = issue.paused_message();
+                me.paused_reason = Some(reason);
+                me.publish_view();
+                network_guard::log(&format!("proxy only: paused ({reason})"));
+                Ok(me)
+            }
+            Err(issue) => {
+                let notice = issue.egress_holding_message();
+                let holding_dns = me.holding_upstreams(issue);
+                me.takeover_notice = Some(notice);
+                me.activate(holding_dns, None, true)?;
+                me.publish_view();
+                network_guard::log(&format!("proxy only: started with exit protection holding ({notice})"));
+                Ok(me)
+            }
+            Ok(usable_dns) => {
+                me.activate(usable_dns, None, true)?;
+                me.publish_view();
+                network_guard::log("proxy only: started");
+                Ok(me)
+            }
+        }
+    }
+
+    pub fn status_view(&self) -> StatusView {
+        self.view.clone()
+    }
+
+    fn publish_view(&self) {
+        let mut snap = self.view.0.lock().unwrap();
+        snap.paused_reason = self.paused_reason;
+        snap.takeover_notice = self.takeover_notice;
+        snap.error = self.error;
+        snap.forwarder = self.forwarder.inner().clone();
+        snap.routing = self.session.as_ref().map(|s| s.routing.clone());
+        snap.proxy_tun = self.session.as_ref().and_then(|s| s.status_checker());
+        snap.egress = self.egress.clone();
+    }
+
+    fn has_active_egress(&self) -> bool {
+        self.egress_cfg.as_ref().is_some_and(EgressConfig::active)
+    }
+
+    fn holding_upstreams(&self, issue: TakeoverIssue) -> Vec<String> {
+        match issue {
+            // Keep pre-F-20 behavior when another VPN is active alongside
+            // exit protection: forward non-protected names to any usable
+            // non-loopback IPv4 DNS while keeping the notice visible.
+            TakeoverIssue::OtherVpn => usable_ipv4_dns(&self.network.dns).0,
+            TakeoverIssue::LoopbackDns | TakeoverIssue::NoIpv4Dns => Vec::new(),
+        }
+    }
+
+    fn evaluate_takeover(network: &Network, #[allow(unused_variables)] allow_loopback: bool) -> Result<Vec<String>, TakeoverIssue> {
+        #[cfg(test)]
+        if allow_loopback {
+            return Ok(network.dns.clone());
+        }
+        check_dns_takeover(network)
+    }
+
+    fn activate(&mut self, usable_dns: Vec<String>, change: Option<&'static str>, initial: bool) -> Result<(), &'static str> {
+        if !initial {
+            self.forwarder = Forwarder::new(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.listen),
+                53,
+                Duration::from_secs(2),
+                self.lines.clone(),
+                upstreams(self.network.interface.as_deref(), usable_dns),
+                None,
+            );
+        }
+        self.forwarder.start().map_err(|_| PORT_BUSY)?;
+        self.sync_all(change);
+        if !(self.dns_writer)(true) {
+            self.pause_active(DNS_FAILED, false);
             return Err(DNS_FAILED);
         }
-        if !no_routes {
-            me.reroute = Some(me.forwarder.register_reroute(false));
-            crate::reroute::request(crate::reroute::CONNECTION);
+        self.dns_registered = true;
+        self.paused_reason = None;
+        self.publish_view();
+        if !self.no_routes {
+            self.reroute = Some(self.forwarder.register_reroute(false));
+            crate::reroute::request(change.unwrap_or(crate::reroute::CONNECTION));
             // Connections opened while the proxy was off (§93.3).
-            me.forwarder.warm_proxy_names();
+            self.forwarder.warm_proxy_names();
+            self.forwarder.verify_system_routing();
         }
-        network_guard::log("proxy only: started");
-        Ok(me)
+        Ok(())
+    }
+
+    fn pause_active(&mut self, reason: &'static str, announce_reroute: bool) {
+        if self.dns_registered {
+            if !(self.dns_writer)(false) {
+                network_guard::log("proxy only: DNS entry removal not confirmed while pausing");
+            }
+            self.dns_registered = false;
+        }
+        redirect::stop_with_handover(&mut self.session, Some(&self.forwarder), self.no_routes, false);
+        let was_active = self.reroute.take().is_some();
+        self.egress = None;
+        self.forwarder.stop();
+        self.error = None;
+        self.paused_reason = Some(reason);
+        self.publish_view();
+        if announce_reroute && was_active {
+            self.request_reroute(crate::reroute::CONNECTION);
+        }
+        network_guard::log(&format!("proxy only: paused ({reason})"));
     }
 
     /// New rules from the App (the split list with the proxies in it).
     pub fn update_rules(&mut self, lines: Vec<String>) {
         let change = (self.lines != lines).then_some(crate::reroute::RULES);
         self.lines = lines;
+        if self.paused_reason.is_some() { return; }
         self.sync_all(change);
         if let Some(reason) = change {
             self.request_reroute(reason);
@@ -160,25 +447,135 @@ impl ProxyOnly {
     pub fn update_egress(&mut self, cfg: Option<EgressConfig>) {
         if self.egress_cfg == cfg { return; }
         self.egress_cfg = cfg;
+        #[cfg(test)]
+        let allow_loopback = self.allow_loopback_upstream;
+        #[cfg(not(test))]
+        let allow_loopback = false;
+        let takeover = Self::evaluate_takeover(&self.network, allow_loopback);
+        if self.paused_reason.is_some() {
+            if !self.has_active_egress() { return; }
+            match takeover {
+                Ok(usable_dns) => {
+                    self.takeover_notice = None;
+                    if let Err(reason) = self.activate(usable_dns, Some(crate::reroute::PROTECTION), false) {
+                        self.paused_reason = Some(reason);
+                        self.publish_view();
+                        network_guard::log(&format!("proxy only: failed to engage for exit protection ({reason})"));
+                    }
+                }
+                Err(issue) => {
+                    let holding_dns = self.holding_upstreams(issue);
+                    let notice = issue.egress_holding_message();
+                    self.takeover_notice = Some(notice);
+                    match self.activate(holding_dns, Some(crate::reroute::PROTECTION), false) {
+                        Ok(()) => {
+                            self.publish_view();
+                            network_guard::log(&format!("proxy only: engaged for exit protection ({notice})"));
+                        }
+                        Err(reason) => {
+                            self.takeover_notice = None;
+                            self.paused_reason = Some(reason);
+                            self.publish_view();
+                            network_guard::log(&format!("proxy only: failed to engage for exit protection ({reason})"));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if !self.has_active_egress() {
+            if let Err(issue) = takeover {
+                self.takeover_notice = None;
+                self.pause_active(issue.paused_message(), true);
+                return;
+            }
+        }
         self.sync_all(Some(crate::reroute::PROTECTION));
         self.request_reroute(crate::reroute::PROTECTION);
     }
 
-    /// The Mac moved to another network or its DNS servers changed.
-    pub fn update_network(&mut self, network: Network) {
-        if network == self.network { return; }
-        self.forwarder.set_upstreams(upstreams(&network));
+    fn apply_active_network_update(&mut self, dns: Vec<String>, run_self_probe: bool) {
+        self.forwarder.set_upstreams(upstreams(self.network.interface.as_deref(), dns));
         if let Some(ctl) = &self.egress {
             ctl.invalidate();
         }
         if let Some(s) = &self.session {
             crate::split_proxy::managed::shared().network_changed();
-            if network.interface.is_none() { crate::split_proxy::managed::shared().physical_network_lost(&s.routing); }
+            if self.network.interface.is_none() { crate::split_proxy::managed::shared().physical_network_lost(&s.routing); }
             else { s.routing.reset_health(); }
         }
-        self.network = network;
         self.sync_all(Some(crate::reroute::NETWORK));
         self.request_reroute(crate::reroute::NETWORK);
+        if run_self_probe && !self.no_routes { self.forwarder.verify_system_routing(); }
+    }
+
+    /// The Mac moved to another network or its DNS servers changed.
+    pub fn update_network(&mut self, network: Network) {
+        if network == self.network { return; }
+        self.network = network;
+        #[cfg(test)]
+        let allow_loopback = self.allow_loopback_upstream;
+        #[cfg(not(test))]
+        let allow_loopback = false;
+        match Self::evaluate_takeover(&self.network, allow_loopback) {
+            Err(issue) => {
+                if self.has_active_egress() {
+                    let notice = issue.egress_holding_message();
+                    let holding_dns = self.holding_upstreams(issue);
+                    if self.paused_reason.is_some() {
+                        self.takeover_notice = Some(notice);
+                        match self.activate(holding_dns, Some(crate::reroute::NETWORK), false) {
+                            Ok(()) => {
+                                self.publish_view();
+                                network_guard::log(&format!("proxy only: holding exit protection ({notice})"));
+                            }
+                            Err(reason) => {
+                                self.takeover_notice = None;
+                                self.paused_reason = Some(reason);
+                                self.publish_view();
+                                network_guard::log(&format!("proxy only: holding deferred ({reason})"));
+                            }
+                        }
+                        return;
+                    }
+                    if self.takeover_notice != Some(notice) {
+                        network_guard::log(&format!("proxy only: holding exit protection ({notice})"));
+                    }
+                    self.takeover_notice = Some(notice);
+                    self.apply_active_network_update(holding_dns, false);
+                    return;
+                }
+                self.takeover_notice = None;
+                let reason = issue.paused_message();
+                if self.paused_reason.is_none() {
+                    self.pause_active(reason, true);
+                } else {
+                    if self.paused_reason != Some(reason) {
+                        network_guard::log(&format!("proxy only: still paused ({reason})"));
+                    }
+                    self.paused_reason = Some(reason);
+                    self.publish_view();
+                }
+            }
+            Ok(usable_dns) => {
+                self.takeover_notice = None;
+                if self.paused_reason.is_some() {
+                    match self.activate(usable_dns, Some(crate::reroute::NETWORK), false) {
+                        Ok(()) => {
+                            self.publish_view();
+                            network_guard::log("proxy only: resumed after network change");
+                        }
+                        Err(reason) => {
+                            self.paused_reason = Some(reason);
+                            self.publish_view();
+                            network_guard::log(&format!("proxy only: resume deferred ({reason})"));
+                        }
+                    }
+                    return;
+                }
+                self.apply_active_network_update(usable_dns, true);
+            }
+        }
     }
 
     fn request_reroute(&self, reason: &'static str) {
@@ -200,7 +597,7 @@ impl ProxyOnly {
                     let hook = self.egress_probe.clone()
                         .unwrap_or_else(|| Arc::new(|_: &crate::egress_control::ProbeRequest, _| None));
                     match Controller::in_process(cfg, hook) {
-                        Ok(ctl) => self.egress = Some(ctl),
+                        Ok(ctl) => self.egress = Some(Arc::new(ctl)),
                         Err(e) => network_guard::log(&format!("proxy only: egress controller failed: {e}")),
                     }
                 }
@@ -216,6 +613,7 @@ impl ProxyOnly {
             self.network.interface.as_deref().map(|interface| (interface, self.network.gateway.as_deref().unwrap_or(""))),
             change, &[], false);
         self.error = (!ok).then_some(REDIRECT_FAILED);
+        self.publish_view();
         if !ok { network_guard::log(REDIRECT_FAILED); }
     }
 
@@ -255,17 +653,23 @@ impl ProxyOnly {
     /// Stops proxy-only; when `handover` is true, keeps managed Hysteria2
     /// clients alive for the incoming own-connection split session.
     pub fn stop_with_handover(&mut self, handover: bool) {
-        if !self.no_routes && !set_dns(false) { network_guard::log("proxy only: DNS entry removal not confirmed"); }
+        if self.dns_registered {
+            if !(self.dns_writer)(false) { network_guard::log("proxy only: DNS entry removal not confirmed"); }
+            self.dns_registered = false;
+        }
         redirect::stop_with_handover(&mut self.session, Some(&self.forwarder), self.no_routes, handover);
         let was_active = self.reroute.take().is_some();
         self.egress = None;
         self.forwarder.stop();
+        self.publish_view();
         if was_active { self.request_reroute(crate::reroute::CONNECTION); }
         network_guard::log("proxy only: stopped");
     }
 
     pub(crate) fn network_check_job(&self) -> impl FnOnce() -> Vec<crate::network_check::Item> + Send + 'static {
         use crate::network_check::{self, Item, ProxyExpected};
+        let paused = self.paused_reason;
+        let holding_notice = self.takeover_notice;
         let config = self.egress_cfg.as_ref().filter(|c| c.active());
         let local_egress = config.is_some_and(|c| c.local_policy() != LocalPolicy::Bypass);
         let routing = self.routing();
@@ -287,16 +691,26 @@ impl ProxyOnly {
                 })));
         }
         let jobs = self.forwarder.dns_check_jobs(false);
+        let bypassed = self.forwarder.inner().dns_bypass_notice();
         let no_live_dns_job = jobs.is_empty() && statuses.iter().any(|row| row.id == "dns.custom");
         let epoch = self.forwarder.epoch();
         let inner = self.forwarder.inner().clone();
         move || {
+            if let Some(reason) = paused {
+                return vec![network_check::proxy_dns_paused(reason)];
+            }
             let mut rows = std::thread::scope(|scope| {
                 let dns = (!no_live_dns_job).then(|| scope.spawn(move || network_check::run_dns(jobs)));
                 let mut rows = network_check::run_proxy_only(&expected);
                 if let Some(dns) = dns { rows.extend(dns.join().unwrap_or_default()); }
                 rows
             });
+            if let Some(reason) = holding_notice {
+                rows.push(network_check::proxy_dns_paused(reason));
+            }
+            if let Some(reason) = bypassed {
+                rows.push(network_check::dns_system_routing(reason));
+            }
             rows.extend(statuses);
             if inner.current(epoch, None) { rows } else { network_check::changed() }
         }
@@ -304,33 +718,11 @@ impl ProxyOnly {
 
     /// The panel's part of the split status (§69.8, §69.17), same keys.
     pub fn status_json(&self) -> String {
-        let proxy = self.session.as_ref().map(|s| s.routing.clone());
-        let proxy_tun = self.session.as_ref().and_then(|session| session.snapshot());
-        let notice = proxy_tun.as_ref().map(|status| (!status.ready).then_some(REDIRECT_FAILED))
-            .unwrap_or(self.error).map(str::to_owned).or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
-            .or_else(|| self.forwarder.inner().recent_dns_notice());
-        serde_json::json!({
-            "proxyOnly": true,
-            "splitRunning": false, "splitHits": Vec::<String>::new(), "splitAddresses": 0,
-            "dnsNotice": notice,
-            "dnsHealth": self.forwarder.inner().dns_health(proxy.as_deref(), false),
-            "namesUnanswered": self.forwarder.inner().names_unanswered(),
-            "proxyConnections": proxy.as_ref().map(|p| p.connections()),
-            "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
-            "proxyHealth": proxy.map(|p| p.health_json()),
-            "proxyTun": proxy_tun,
-            "reroute": crate::reroute::status_value(),
-        }).to_string()
+        self.view.status_json()
     }
 
     /// The local address the forwarder gave a proxied name (connections page).
     pub fn name_for(&self, ip: Ipv4Addr) -> Option<String> { self.forwarder.name_for(ip) }
-
-    /// The proxied sites' table (the root check on CI marks its stand-in
-    /// proxies, which live in the checking process, as apps).
-    pub(crate) fn candidate_dns_source(&self) -> std::sync::Arc<crate::dns_forwarder::Inner> {
-        self.forwarder.inner().clone()
-    }
 
     pub fn routing(&self) -> Option<std::sync::Arc<crate::split_proxy::Routing>> {
         self.session.as_ref().map(|s| s.routing.clone())
@@ -421,8 +813,11 @@ mod tests {
         let lines = vec!["proxy:0 socks5 192.0.2.5 1080".to_string(), "via:0:proxied.example".to_string()];
         let listen = 25353;
         let lo = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
-        let mut session = ProxyOnly::start(lines, Network { interface: Some(lo.into()), gateway: None, dns: vec![format!("127.0.0.1:{upstream_port}")] },
-                                           &dir, "B1".into(), listen, true).expect("started");
+        let mut session = ProxyOnly::start_inner(
+            lines,
+            Network { interface: Some(lo.into()), gateway: None, dns: vec![format!("127.0.0.1:{upstream_port}")], default_interface: None },
+            &dir, "B1".into(), listen, true, None, None, Box::new(|_| true), true,
+        ).expect("started");
         let proxied = ask(listen, "www.proxied.example").expect("answered");
         assert!(proxied.len() == 1 && crate::split_proxy::is_fake(proxied[0]), "our address: {proxied:?}");
         assert!(asked.try_recv().is_err(), "the proxied name was asked of no server");
@@ -437,5 +832,262 @@ mod tests {
         session.stop();
         assert!(ask(listen, "plain.example").is_none(), "stopped: the port is free again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_only_pauses_without_usable_ipv4_dns_or_with_loopback_or_other_vpn() {
+        // Single rule covers all three unsuitable conditions (DESIGN §138, F-20).
+        let net = |iface: Option<&str>, dns: &[&str], def: Option<&str>| Network {
+            interface: iface.map(Into::into),
+            gateway: iface.map(|_| "192.0.2.1".into()),
+            dns: dns.iter().map(|s| (*s).into()).collect(),
+            default_interface: def.map(Into::into),
+        };
+        assert_eq!(check_dns_takeover(&net(Some("en0"), &[], Some("en0"))), Err(TakeoverIssue::NoIpv4Dns));
+        assert_eq!(check_dns_takeover(&net(Some("en0"), &["2001:db8::53"], Some("en0"))), Err(TakeoverIssue::NoIpv4Dns));
+        assert_eq!(check_dns_takeover(&net(Some("en0"), &["127.0.0.1"], Some("en0"))), Err(TakeoverIssue::LoopbackDns));
+        assert_eq!(check_dns_takeover(&net(Some("en0"), &["127.0.0.53"], Some("en0"))), Err(TakeoverIssue::LoopbackDns));
+        assert_eq!(check_dns_takeover(&net(Some("en0"), &["192.0.2.53"], Some("utun7"))), Err(TakeoverIssue::OtherVpn));
+        assert_eq!(check_dns_takeover(&net(Some("en0"), &["127.0.0.1", "192.0.2.53"], Some("en0"))), Ok(vec!["192.0.2.53".into()]));
+
+        // Full lifecycle with a recording DNS writer: start paused -> resume ->
+        // withdraw on other VPN -> stay paused on loopback -> resume again.
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let recorded = events.clone();
+        let writer: DnsWriter = Box::new(move |on| { recorded.lock().unwrap().push(on); true });
+        let lines = vec!["proxy:0 socks5 192.0.2.5 1080".to_string(), "via:0:proxied.example".to_string()];
+
+        let mut session = ProxyOnly::start_inner(
+            lines, net(Some("en0"), &[], Some("en0")),
+            dir.path(), "B1".into(), 0, true, None, None, writer, false,
+        ).expect("starts paused");
+        let status = |s: &ProxyOnly| -> serde_json::Value { serde_json::from_str(&s.status_json()).unwrap() };
+        assert_eq!(status(&session)["proxyOnly"], false);
+        assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+        assert!(events.lock().unwrap().is_empty(), "must not register DNS while paused");
+
+        // Network gains usable IPv4 DNS: resumes automatically and registers DNS.
+        session.update_network(net(Some("en0"), &["192.0.2.53"], Some("en0")));
+        assert_eq!(status(&session)["proxyOnly"], true);
+        assert!(status(&session)["proxyOnlyPaused"].is_null());
+        assert_eq!(*events.lock().unwrap(), vec![true]);
+
+        // Another VPN takes default route on utun8: withdraws DNS and pauses.
+        session.update_network(net(Some("en0"), &["192.0.2.53"], Some("utun8")));
+        assert_eq!(status(&session)["proxyOnly"], false);
+        assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_OTHER_VPN);
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
+
+        // Other VPN disconnects, but system DNS is 127.0.0.1: stays paused with loopback reason.
+        session.update_network(net(Some("en0"), &["127.0.0.1"], Some("en0")));
+        assert_eq!(status(&session)["proxyOnly"], false);
+        assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_LOOPBACK_DNS);
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
+
+        // System DNS returns to network IPv4 DNS: resumes automatically.
+        session.update_network(net(Some("en0"), &["192.0.2.53"], Some("en0")));
+        assert_eq!(status(&session)["proxyOnly"], true);
+        assert_eq!(*events.lock().unwrap(), vec![true, false, true]);
+
+        session.stop();
+        assert_eq!(*events.lock().unwrap(), vec![true, false, true, false]);
+    }
+
+    #[test]
+    fn proxy_only_keeps_active_egress_closed_across_network_and_toggle_transitions() {
+        use crate::egress_control::{EgressPath, Group, RelayVerdict};
+
+        let net = |iface: Option<&str>, dns: &[&str], def: Option<&str>| Network {
+            interface: iface.map(Into::into),
+            gateway: iface.map(|_| "192.0.2.1".into()),
+            dns: dns.iter().map(|s| (*s).into()).collect(),
+            default_interface: def.map(Into::into),
+        };
+        let active_egress = EgressConfig {
+            enabled: true,
+            groups: vec![Group {
+                id: 1,
+                name: "Strict".into(),
+                enabled: true,
+                sites: vec!["protected.example".into()],
+                exceptions: None,
+                expect: vec!["ZZ".into()],
+                unverified: Default::default(),
+                matches: None,
+                exception_matches: None,
+                dns: None,
+            }],
+            prefetch: None,
+            half_life: None,
+            steer: None,
+            local_policy: Some(LocalPolicy::Block),
+        };
+        let disabled_egress = EgressConfig { enabled: false, ..active_egress.clone() };
+        let status = |s: &ProxyOnly| -> serde_json::Value { serde_json::from_str(&s.status_json()).unwrap() };
+        let assert_protected_never_direct = |s: &ProxyOnly, phase: &str| {
+            let port = s.forwarder.local_addr().expect(phase).port();
+            let ips = ask(port, "protected.example").expect(phase);
+            assert!(ips.len() == 1 && crate::split_proxy::is_fake(ips[0]),
+                    "{phase}: protected site must resolve to proxy fake IP, got {ips:?}");
+            let routing = s.routing().expect(phase);
+            assert!(routing.local_egress_active(), "{phase}: local egress must stay active");
+            let gate = s.egress.as_ref().expect(phase).relay_gate();
+            assert_eq!(
+                gate.check_connection("protected.example", &[], EgressPath::Local, None),
+                Some(RelayVerdict::Block),
+                "{phase}: protected site must stay blocked from direct exit"
+            );
+            assert!(s.egress_status().contains("\"running\":true"), "{phase}: egress controller must stay running");
+        };
+
+        // Direction 1: active with exit protection -> unsuitable networks (NoIpv4Dns,
+        // LoopbackDns, OtherVpn) -> recovered usable IPv4 DNS. DNS is never withdrawn
+        // and the protected site can never go direct at any point.
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let recorded = events.clone();
+        let writer: DnsWriter = Box::new(move |on| { recorded.lock().unwrap().push(on); true });
+        let mut session = ProxyOnly::start_inner(
+            vec![],
+            net(Some("en0"), &["192.0.2.53"], Some("en0")),
+            dir.path(), "B1".into(), 0, true, Some(active_egress.clone()), None, writer, false,
+        ).expect("starts active with egress");
+        assert_eq!(*events.lock().unwrap(), vec![true]);
+        assert_protected_never_direct(&session, "initial active");
+
+        // No IPv4 DNS: stays active & holding instead of pausing.
+        session.update_network(net(Some("en0"), &[], Some("en0")));
+        assert_eq!(status(&session)["proxyOnly"], true);
+        assert!(status(&session)["proxyOnlyPaused"].is_null());
+        assert_eq!(status(&session)["dnsNotice"], HOLDING_NO_IPV4_DNS);
+        assert_eq!(*events.lock().unwrap(), vec![true], "DNS must NOT be withdrawn while egress is active");
+        assert_protected_never_direct(&session, "no ipv4 dns");
+
+        // Loopback DNS: stays active & holding with loopback notice.
+        session.update_network(net(Some("en0"), &["127.0.0.1"], Some("en0")));
+        assert_eq!(status(&session)["proxyOnly"], true);
+        assert_eq!(status(&session)["dnsNotice"], HOLDING_LOOPBACK_DNS);
+        assert_eq!(*events.lock().unwrap(), vec![true], "DNS must stay registered on loopback DNS");
+        assert_protected_never_direct(&session, "loopback dns");
+
+        // Another VPN owns default route: stays active & holding with other-VPN notice.
+        session.update_network(net(Some("en0"), &["192.0.2.53"], Some("utun9")));
+        assert_eq!(status(&session)["proxyOnly"], true);
+        assert_eq!(status(&session)["dnsNotice"], HOLDING_OTHER_VPN);
+        assert_eq!(*events.lock().unwrap(), vec![true], "DNS must stay registered with another VPN");
+        assert_protected_never_direct(&session, "other vpn");
+        let check_items = (session.network_check_job())();
+        assert!(check_items.iter().any(|item| item.id == "proxy.dns" && item.detail == HOLDING_OTHER_VPN),
+                "checkup must explain holding notice while egress stays active");
+
+        // Network recovers: notice clears in place without tearing down DNS or egress.
+        session.update_network(net(Some("en0"), &["192.0.2.53"], Some("en0")));
+        assert_eq!(status(&session)["proxyOnly"], true);
+        assert!(status(&session)["dnsNotice"].is_null());
+        assert_eq!(*events.lock().unwrap(), vec![true], "recovery keeps DNS continuously registered");
+        assert_protected_never_direct(&session, "recovered");
+        session.stop();
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
+
+        // Direction 2 & 3: start paused (no egress, no IPv4 DNS) -> user turns ON
+        // exit protection (immediately engages fail-closed holding) -> user turns
+        // OFF exit protection (immediately transitions back to paused).
+        let events2 = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let recorded2 = events2.clone();
+        let writer2: DnsWriter = Box::new(move |on| { recorded2.lock().unwrap().push(on); true });
+        let mut paused = ProxyOnly::start_inner(
+            vec![],
+            net(Some("en0"), &[], Some("en0")),
+            dir.path(), "B1".into(), 0, true, None, None, writer2, false,
+        ).expect("starts paused without egress");
+        assert_eq!(status(&paused)["proxyOnly"], false);
+        assert_eq!(status(&paused)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+        assert!(events2.lock().unwrap().is_empty());
+
+        // Turn ON exit protection while paused -> engages immediately.
+        paused.update_egress(Some(active_egress.clone()));
+        assert_eq!(status(&paused)["proxyOnly"], true);
+        assert!(status(&paused)["proxyOnlyPaused"].is_null());
+        assert_eq!(status(&paused)["dnsNotice"], HOLDING_NO_IPV4_DNS);
+        assert_eq!(*events2.lock().unwrap(), vec![true]);
+        assert_protected_never_direct(&paused, "enabled egress while paused");
+
+        // Turn OFF exit protection while holding -> transitions immediately to paused.
+        paused.update_egress(Some(disabled_egress));
+        assert_eq!(status(&paused)["proxyOnly"], false);
+        assert_eq!(status(&paused)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+        assert_eq!(status(&paused)["dnsNotice"], PAUSED_NO_IPV4_DNS);
+        assert_eq!(*events2.lock().unwrap(), vec![true, false]);
+        assert!(paused.routing().is_none(), "paused session must release proxy routing when egress is off");
+        assert_eq!(paused.egress_status(), "{}");
+        assert!(paused.forwarder.local_addr().is_none(), "forwarder must stop when paused without egress");
+
+        // Starting directly on an unsuitable network WITH active egress engages immediately.
+        let events3 = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let recorded3 = events3.clone();
+        let writer3: DnsWriter = Box::new(move |on| { recorded3.lock().unwrap().push(on); true });
+        let mut cold_hold = ProxyOnly::start_inner(
+            vec![],
+            net(Some("en0"), &[], Some("en0")),
+            dir.path(), "B1".into(), 0, true, Some(active_egress), None, writer3, false,
+        ).expect("starts holding directly when egress is active");
+        assert_eq!(status(&cold_hold)["proxyOnly"], true);
+        assert_eq!(status(&cold_hold)["dnsNotice"], HOLDING_NO_IPV4_DNS);
+        assert_eq!(*events3.lock().unwrap(), vec![true]);
+        assert_protected_never_direct(&cold_hold, "started directly with active egress");
+        cold_hold.stop();
+        assert_eq!(*events3.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn status_view_does_not_wait_for_slow_network_update() {
+        // Regression (§141): while update_network holds the ProxyOnly mutex
+        // during a slow scutil/DNS write, StatusView::status_json returns at once.
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_writer = Arc::clone(&calls);
+        let writer: DnsWriter = Box::new(move |_on| {
+            if calls_writer.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(4));
+            }
+            true
+        });
+        let net = |dns: &[&str]| Network {
+            interface: Some("en0".into()),
+            gateway: Some("192.0.2.1".into()),
+            dns: dns.iter().map(|s| (*s).into()).collect(),
+            default_interface: Some("en0".into()),
+        };
+        let session = ProxyOnly::start_inner(
+            vec!["proxy:0 socks5 192.0.2.5 1080".into(), "via:0:proxied.example".into()],
+            net(&[]),
+            dir.path(), "B1".into(), 0, true, None, None, writer, false,
+        ).expect("starts paused");
+        let view = session.status_view();
+        let handle = Arc::new(Mutex::new(session));
+        let worker_handle = Arc::clone(&handle);
+        let worker = std::thread::spawn(move || {
+            worker_handle.lock().unwrap().update_network(net(&["192.0.2.53"]));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).expect("dns writer entered");
+
+        let started = std::time::Instant::now();
+        let json: serde_json::Value = serde_json::from_str(&view.status_json()).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(json["proxyOnly"], false);
+        assert!(elapsed < Duration::from_millis(300), "StatusView waited {:?}", elapsed);
+        let _ = release_tx.send(());
+        worker.join().unwrap();
+        let after: serde_json::Value = serde_json::from_str(&view.status_json()).unwrap();
+        assert_eq!(after["proxyOnly"], true);
+        handle.lock().unwrap().stop();
     }
 }

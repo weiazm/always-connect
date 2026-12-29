@@ -21,8 +21,14 @@ enum NetworkNeighbors {
         /// Our own session is up (its tunnel may be the default route).
         var oursActive: Bool
         var apps: [String]
-        var systemProxy: String?
+        var systemProxy: SystemProxy?
         var port53Busy: Bool
+    }
+
+    struct SystemProxy: Equatable {
+        var label: String
+        /// Set to a program on this Mac that no longer listens (§135.4).
+        var gone = false
     }
 
     /// Known VPN / proxy clients, by bundle identifier prefix or name.
@@ -51,8 +57,12 @@ enum NetworkNeighbors {
             out.append(NeighborNotice(level: .warning,
                 text: "本机 53 端口被其他程序占用（常见于 Clash 的 DNS）：连上后分流直连和分流代理会暂停，其余照常走 Cisco。"))
         }
-        if let proxy = o.systemProxy, names.isEmpty {
-            out.append(NeighborNotice(level: .info, text: "系统代理已开（\(proxy)），一般可以和 Cisco 共存。"))
+        if let proxy = o.systemProxy, proxy.gone {
+            out.append(NeighborNotice(level: .warning,
+                text: "系统设置里的代理（\(proxy.label)）没有在运行，浏览器会打不开网页。请在「系统设置 → 网络 → 详细信息 → 代理」里关掉它，或重新打开那个代理软件。"))
+        } else if let proxy = o.systemProxy, names.isEmpty {
+            out.append(NeighborNotice(level: .info,
+                text: "系统代理已开（\(proxy.label)），可以和 Cisco 共存；浏览器走这个代理，分流和出口保护的规则对它不生效。"))
         }
         return out
     }
@@ -103,7 +113,7 @@ enum NetworkNeighbors {
         return nil
     }
 
-    private static func systemProxy() -> String? {
+    static func systemProxy() -> SystemProxy? {
         guard let proxies = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return nil }
         for (enable, host, port, label) in [
             (kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPProxy, kSCPropNetProxiesHTTPPort, "HTTP"),
@@ -112,7 +122,9 @@ enum NetworkNeighbors {
         ] where (proxies[enable as String] as? Int) == 1 {
             let h = proxies[host as String] as? String ?? "?"
             let p = proxies[port as String] as? Int
-            return "\(label) \(h)" + (p.map { ":\($0)" } ?? "")
+            let local = ["127.0.0.1", "localhost", "::1"].contains(h)
+            return SystemProxy(label: "\(label) \(h)" + (p.map { ":\($0)" } ?? ""),
+                               gone: local && p.map { !ac_loopback_listens(UInt32(clamping: $0)) } ?? false)
         }
         return nil
     }
@@ -126,6 +138,9 @@ enum NetworkNeighbors {
     }
 }
 
+/// A loopback connection answers or is refused at once.
+@_silgen_name("ac_loopback_listens")
+private func ac_loopback_listens(_ port: UInt32) -> Bool
 @_silgen_name("ac_loopback_dns_busy")
 private func ac_loopback_dns_busy_c32(_ port: UInt32, _ timeoutMilliseconds: UInt32) -> Bool
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).

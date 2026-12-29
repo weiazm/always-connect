@@ -68,6 +68,9 @@ enum PhysicalNetwork {
     }
 
     static func isPhysical(_ interface: String) -> Bool { ac_physical_interface(interface) != 0 }
+    static func isPhysicalLan(_ interface: String, hasRouter: Bool) -> Bool {
+        ac_physical_lan_interface(interface, hasRouter ? 1 : 0) != 0
+    }
 
     /// Rust asks the same question from inside the service and from the
     /// connection script's `routes` command: give it the same facts.
@@ -84,6 +87,8 @@ enum PhysicalNetwork {
 private func ac_physical_choose(_ services: UnsafePointer<CChar>, _ keep: UnsafePointer<CChar>) -> Int32
 @_silgen_name("ac_physical_interface")
 private func ac_physical_interface(_ name: UnsafePointer<CChar>) -> UInt32
+@_silgen_name("ac_physical_lan_interface")
+private func ac_physical_lan_interface(_ name: UnsafePointer<CChar>, _ hasRouter: UInt32) -> UInt32
 @_silgen_name("ac_physical_provider")
 private func ac_physical_provider(_ provider: @convention(c) () -> UnsafeMutablePointer<CChar>?)
 

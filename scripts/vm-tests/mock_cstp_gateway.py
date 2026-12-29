@@ -6,6 +6,7 @@ import base64
 import http.cookies
 import http.server
 import json
+import os
 import secrets
 import socket
 import socketserver
@@ -343,6 +344,8 @@ class Gateway(http.server.ThreadingHTTPServer):
         self.https = https
         self.control_dir = control_dir
         self.event_lock = threading.Lock()
+        self.events = []
+        self._stop_snapshots = threading.Event()
         self.cookie = secrets.token_hex(16)
         self.user_context = secrets.token_hex(16)
         self.context_cookie = secrets.token_hex(16)
@@ -418,8 +421,41 @@ class Gateway(http.server.ThreadingHTTPServer):
     def record(self, kind, **fields):
         line = json.dumps({"event": kind, **fields}) + "\n"
         with self.event_lock:
+            self.events.append(line)
             with (self.control_dir / "events.jsonl").open("a", encoding="utf-8") as log:
                 log.write(line)
+                log.flush()
+
+    def serve_event_snapshots(self):
+        """Answer guest snapshot requests with a fresh filename so VirtioFS
+        never returns a stale cached view of host-appended events.jsonl."""
+        while not self._stop_snapshots.is_set():
+            try:
+                entries = list(os.scandir(self.control_dir))
+            except OSError:
+                break
+            for entry in entries:
+                name = entry.name
+                if not (name.startswith("events-sync-") and name.endswith(".req")):
+                    continue
+                stem = name[:-4]
+                with self.event_lock:
+                    payload = "".join(self.events)
+                tmp = self.control_dir / f"{stem}.tmp"
+                reply = self.control_dir / f"{stem}.jsonl"
+                try:
+                    tmp.write_text(payload, encoding="utf-8")
+                    tmp.replace(reply)
+                except OSError:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                try:
+                    Path(entry.path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._stop_snapshots.wait(0.01)
 
 
 def main():
@@ -456,9 +492,13 @@ def main():
         staging = ready.with_suffix(".partial")
         staging.write_text(json.dumps({"port": gateway.server_port}), encoding="utf-8")
         staging.replace(ready)
+        snapshots = threading.Thread(target=gateway.serve_event_snapshots, daemon=True)
+        snapshots.start()
         try:
             gateway.serve_forever()
         finally:
+            gateway._stop_snapshots.set()
+            snapshots.join(timeout=1)
             ready.unlink(missing_ok=True)
 
 

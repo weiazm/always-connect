@@ -73,12 +73,16 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
     owned(serde_json::to_string(&(job.0)()).unwrap_or_else(|_| "[]".into()))
 }
 
-/// The proxy-only session behind an opaque handle.
-pub struct ProxyOnlyHandle(std::sync::Mutex<crate::proxy_only::ProxyOnly>);
+/// The proxy-only session behind an opaque handle. `StatusView` serves status
+/// and egress reads without taking the session mutex (§141).
+pub struct ProxyOnlyHandle(
+    std::sync::Mutex<crate::proxy_only::ProxyOnly>,
+    crate::proxy_only::StatusView,
+);
 
 impl ProxyOnlyHandle {
     pub(super) fn candidate_dns_source(&self) -> std::sync::Arc<crate::dns_forwarder::Inner> {
-        self.0.lock().unwrap().candidate_dns_source()
+        self.1.candidate_dns_source()
     }
 }
 
@@ -88,7 +92,7 @@ pub struct ProxyConnectionsJob {
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_connections_job(handle: *const ProxyOnlyHandle) -> *mut ProxyConnectionsJob {
-    let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.0.lock().unwrap().routing());
+    let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.1.routing());
     routing.map_or(std::ptr::null_mut(), |routing| Box::into_raw(Box::new(ProxyConnectionsJob { routing })))
 }
 
@@ -144,9 +148,21 @@ pub extern "C" fn ac_proxy_only_set_egress_probe_with_peer(
 
 fn proxy_network(json: Option<String>) -> crate::proxy_only::Network {
     #[derive(serde::Deserialize, Default)]
-    struct Wire { interface: Option<String>, gateway: Option<String>, dns: Vec<String> }
+    #[serde(rename_all = "camelCase")]
+    struct Wire {
+        interface: Option<String>,
+        gateway: Option<String>,
+        dns: Vec<String>,
+        default_interface: Option<String>,
+    }
     let wire: Wire = json.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    crate::proxy_only::Network { interface: wire.interface, gateway: wire.gateway, dns: wire.dns }
+    let default_interface = wire.default_interface.or_else(crate::connections::default_route_interface);
+    crate::proxy_only::Network {
+        interface: wire.interface,
+        gateway: wire.gateway,
+        dns: wire.dns,
+        default_interface,
+    }
 }
 
 fn rule_lines(text: Option<String>) -> Vec<String> {
@@ -182,7 +198,10 @@ pub extern "C" fn ac_proxy_only_start_with_egress(
         hook,
     );
     match result {
-        Ok(session) => Box::into_raw(Box::new(ProxyOnlyHandle(std::sync::Mutex::new(session)))),
+        Ok(session) => {
+            let view = session.status_view();
+            Box::into_raw(Box::new(ProxyOnlyHandle(std::sync::Mutex::new(session), view)))
+        }
         Err(reason) => {
             if !error.is_null() { unsafe { *error = owned(reason.to_owned()) }; }
             std::ptr::null_mut()
@@ -218,13 +237,13 @@ pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, net
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_status(handle: *mut ProxyOnlyHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return owned("{}".into()) };
-    owned(handle.0.lock().unwrap().status_json())
+    owned(handle.1.status_json())
 }
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_egress_status(handle: *mut ProxyOnlyHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return owned("{}".into()) };
-    owned(handle.0.lock().unwrap().egress_status())
+    owned(handle.1.egress_status())
 }
 
 #[no_mangle]
@@ -272,6 +291,7 @@ pub extern "C" fn ac_proxy_only_check_egress_target(
         target: crate::split_proxy::Target::Name(host),
         resolved_ips: Vec::new(),
         pin: None,
+        dns_policy: None,
         chain: vec![proxy_index],
     };
     match routing.check_egress(&target) {

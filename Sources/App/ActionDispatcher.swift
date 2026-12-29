@@ -74,6 +74,10 @@ enum ActionDispatcher {
         }
         switch id {
         case "connect":
+            if !HelperInstaller.isAppBundlePresent {
+                finish(.failure("failed", "AlwaysConnect 已被移动或改名，请退出后从新位置重新打开。"))
+                return
+            }
             if let name = args["server"] as? String {
                 guard let target = serverTarget(name, source: source) else {
                     finish(.failure("usage", "找不到唯一匹配的服务器。"))
@@ -122,7 +126,10 @@ enum ActionDispatcher {
             } else {
                 var profile = ProfileStore.loadProfile()
                 profile.server = target
-                ProfileStore.saveProfile(profile)
+                guard ProfileStore.saveProfile(profile) else {
+                    finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
+                    return
+                }
             }
             notifyPreferencesChanged()
             finish(.success(["accepted": true]))
@@ -414,7 +421,9 @@ enum ActionDispatcher {
         let egressDisabled = !on && settings.egressProtection?.enabled == true
         settings.dropProtection = on
         if !on { settings.egressProtection?.enabled = false }
-        ProfileStore.saveAppSettings(settings, updatingEgress: !on)
+        guard ProfileStore.saveAppSettings(settings, updatingEgress: !on) else {
+            return .failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")
+        }
         HelperClient.shared.dropProtectionChanged()
         notifyPreferencesChanged()
         return .success(["on": on, "egress_disabled": egressDisabled])
@@ -427,7 +436,10 @@ enum ActionDispatcher {
         } else {
             settings.proxiesPaused = on ? nil : true
         }
-        ProfileStore.saveAppSettings(settings)
+        guard ProfileStore.saveAppSettings(settings) else {
+            finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
+            return
+        }
         applySplitSettings()
         if id == "split.proxy.set", on {
             ProxyHealth.shared.check(settings.activeProxyRoutes, force: true)

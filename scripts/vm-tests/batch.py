@@ -1,7 +1,7 @@
 """Host-only scheduling and evidence for the checked-in VM case catalogue."""
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
@@ -18,8 +18,11 @@ import time
 import tomllib
 import uuid
 
+import host_connectivity
 import regression
+import host_connectivity
 import regression_plan
+import host_connectivity
 import regression_retention
 import usernet
 
@@ -495,7 +498,7 @@ def launch(host, requested, slots, legacy=None, case_id=None, regression_state=N
             worker = json.loads(worker_report.read_text())
             worker_completed = worker.get("run_completed") is True
             report["cases"].update(worker["cases"])
-            for field in ("guest_macos", "vm_counts", "sample_error", "queued", "run_completed", "candidate_image"):
+            for field in ("guest_macos", "vm_counts", "sample_error", "queued", "run_completed", "candidate_image", "host_connectivity"):
                 if field in worker:
                     report[field] = worker[field]
         ran_normally = result == 0 or (unattended and worker_completed and result in (1, 3))
@@ -722,6 +725,8 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 return
             report["guest_macos"] = group_report.get("guest_macos") or report["guest_macos"]
             report["cases"].update(deepcopy(group_report["cases"]))
+            if conn_monitor is not None:
+                report["host_connectivity"] = conn_monitor.snapshot()
             if unattended:
                 with boot_lock:
                     report["guest_boots"] = dict(boots)
@@ -729,6 +734,20 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             if unattended:
                 regression.checkpoint(host.WORK, regression_state, report)
 
+    conn_probe = getattr(host, "host_connectivity_probe", None)
+    conn_monitor = (
+        host_connectivity.HostConnectivityMonitor(
+            probe=conn_probe,
+            probe_url=getattr(host, "HOST_CONNECTIVITY_PROBE_URL", host_connectivity.DEFAULT_PROBE_URL),
+            interval_seconds=getattr(host, "HOST_CONNECTIVITY_INTERVAL_SECONDS", host_connectivity.DEFAULT_INTERVAL_SECONDS),
+        )
+        if conn_probe is not None else None
+    )
+    if conn_monitor is not None:
+        conn_monitor.start()
+    conn_cm = host_connectivity.use(conn_monitor) if conn_monitor is not None else None
+    if conn_cm is not None:
+        conn_cm.__enter__()
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
     try:
@@ -848,4 +867,9 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     finally:
         stop.set()
         monitor.join()
+        if conn_cm is not None:
+            conn_cm.__exit__(None, None, None)
+        if conn_monitor is not None:
+            conn_monitor.stop()
+            report["host_connectivity"] = conn_monitor.snapshot()
         write_report(path, report)

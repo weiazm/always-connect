@@ -11,7 +11,7 @@ from quality_ui_cases import _normalize
 from ui_flow_cases import FlowUI
 
 
-CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 28)) | {"DNS-07", "DNS-08", "DNS-09"}
+CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 31)) | {"DNS-07", "DNS-08", "DNS-09"}
 # These log in to a gateway that asks for no client certificate: openconnect
 # goes there itself, without the App's certificate relay.
 NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24"})
@@ -377,3 +377,24 @@ def case_own_tun_26(guest, output):
 
 def case_own_tun_27(guest, output):
     return _run(guest, output, "OWN-TUN-27")
+
+
+def case_own_tun_28(guest, output):
+    return _run(guest, output, "OWN-TUN-28", link_fault=True)
+
+
+def case_own_tun_29(guest, output):
+    return _run(guest, output, "OWN-TUN-29", link_fault=True, timeout=340)
+
+
+def case_own_tun_30(guest, output):
+    screen = Questions(guest, output, "OWN-TUN-30")
+
+    def watch(guest, output):
+        screen.reached("proxy-warning-ready", 210)
+        screen.ui.panel()
+        screen.says("系统设置里的代理", "没有在运行", seconds=25)
+        screen.ui.shot("panel-proxy-warning")
+        (output / "panel-verified").touch()
+
+    return _run(guest, output, "OWN-TUN-30", link_fault=True, during=screen.evidence()(watch), timeout=290)

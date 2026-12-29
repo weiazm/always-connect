@@ -865,7 +865,11 @@ mod tests {
         let gport = gateway.local_addr().unwrap().port();
         let mut s = Stream::new(1, Ipv4Addr::LOCALHOST, None);
         s.set_path(Some("127.0.0.1"), None);
+        assert!(!s.in_tunnel());
+        assert!(s.feed(b"POST /auth HTTP/1.1\r\nContent-Length: 27\r\n\r\n<password>secret</password>", true).is_ok());
+        assert!(!s.in_tunnel(), "waiting for login/approval answer is still pre-tunnel");
         assert_eq!(s.feed(b"CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nX-DTLS-CipherSuite: PSK-NEGOTIATE:AES128-SHA\r\n\r\n", true), Ok(1));
+        assert!(!s.in_tunnel(), "tunnel starts only after gateway 200");
         let answer = format!("HTTP/1.1 200 OK\r\nX-DTLS-Port: {gport}\r\n\r\n");
         let mut data = answer.into_bytes();
         data.extend(packet(10, 0x41));

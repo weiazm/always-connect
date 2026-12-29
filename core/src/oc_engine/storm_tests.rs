@@ -259,3 +259,215 @@ fn unfinished_work_is_tried_again_by_itself_and_ever_less_often() {
     mac.settle();
     assert!(mac.ask("s2.direct.example", site(2), true).is_some());
 }
+
+#[test]
+fn stop_aborts_inflight_network_change_and_signals_child_immediately() {
+    // Regression (§141): when disconnect arrives while ac-engine is busy inside
+    // follow_network (blocked on a slow route command), Engine::stop must flag
+    // manual disconnect and signal openconnect immediately instead of waiting
+    // behind the rest of follow_network, and follow_network must not reload PF.
+    let dir = tempfile::tempdir().unwrap();
+    let support = dir.path().to_path_buf();
+    let script = support.join("fake-oc.sh");
+    let got_term = support.join("got-term");
+    std::fs::write(&script, format!(
+        "#!/bin/sh\n\
+         trap 'echo term > \"{}\"; exit 0' TERM\n\
+         echo 'AC_HOOK connect tun=utun9 gateway=192.0.2.10 phys=en0 physgw=192.0.2.1'\n\
+         while :; do sleep 1; done\n",
+        got_term.display()
+    )).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let pf_stub = support.join("pfctl");
+    let pf_count_file = support.join("pf-loads");
+    std::fs::write(&pf_stub, format!(
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           -E) echo 'Token: 7' >&2 ;;\n\
+           '-s info') echo 'Status: Enabled' ;;\n\
+           *'-s rules') echo 'block drop out quick all' ;;\n\
+           *' -f -') echo x >> \"{}\"; cat >/dev/null ;;\n\
+         esac\n",
+        pf_count_file.display()
+    )).unwrap();
+    std::fs::set_permissions(&pf_stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: support.clone(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(pf_stub.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let router = Arc::new(Mutex::new("192.0.2.1".to_string()));
+    let router_hook = Arc::clone(&router);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_hook = Arc::clone(&stopped);
+    let engine = Engine::new(Config {
+        server: "vpn.example".into(),
+        username: "u".into(),
+        password: "p".into(),
+        openconnect_path: Some(script.to_string_lossy().into_owned()),
+        script_path: "/usr/bin/true".into(),
+        cookie_store_path: support.join("cookie.json").to_string_lossy().into_owned(),
+        physical_if: "en0".into(),
+        no_routes: true,
+        test_active: true,
+        support_dir: support.to_string_lossy().into_owned(),
+        boot_session: "B1".into(),
+        drop_protection: true,
+        direct_domains: Some(vec!["direct.example".into()]),
+        ..Config::default()
+    }, Hooks {
+        state: Box::new(|_, _| {}),
+        terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true),
+        physical_network: Box::new(move |_| Some((router_hook.lock().unwrap().clone(), "en0".into()))),
+        local_dns: Box::new(|_| vec!["192.0.2.53".into()]),
+        system_roots: Box::new(|| None),
+        verify_bundled_code: Box::new(|_| true),
+        stopped: Box::new(move || stopped_hook.store(true, Ordering::SeqCst)),
+    }, Arc::clone(&guard));
+
+    let (route_entered_tx, route_entered_rx) = mpsc::channel();
+    let (route_release_tx, route_release_rx) = mpsc::channel();
+    let route_release_rx = Arc::new(Mutex::new(route_release_rx));
+    let route_entered_tx = Arc::new(Mutex::new(Some(route_entered_tx)));
+    let stall_next_route = Arc::new(AtomicBool::new(false));
+    let stall_flag = Arc::clone(&stall_next_route);
+    engine.shared.routes.test_route_table(
+        Box::new(move |_args| {
+            if stall_flag.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = route_entered_tx.lock().unwrap().take() { let _ = tx.send(()); }
+                let _ = route_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(4));
+            }
+            0
+        }),
+        Box::new(|| crate::network_check::Output {
+            ok: true,
+            text: "Destination Gateway Flags Netif Expire\n203.0.113.9 192.0.2.1 UGHS en0\n".into(),
+        }),
+    );
+
+    engine.start();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !engine.info().tunnel_ready {
+        assert!(Instant::now() < deadline, "fake openconnect did not connect");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(engine.shared.routes.add_via(&["203.0.113.9".into()], "192.0.2.1", Some("en0")));
+    engine.shared.core.lock().unwrap().watching = true;
+
+    // Trigger a router switch whose route repoint stalls for up to 4 s.
+    *router.lock().unwrap() = "192.0.2.2".into();
+    stall_next_route.store(true, Ordering::SeqCst);
+    engine.network_changed();
+    route_entered_rx.recv_timeout(Duration::from_secs(3)).expect("follow_network entered slow route");
+
+    // Disconnect while follow_network is stuck in the slow route command.
+    let loads_before = std::fs::read_to_string(&pf_count_file).unwrap_or_default().lines().count();
+    let stop_started = Instant::now();
+    guard.supersede_own_holders();
+    guard.release(None, network_guard::reason::USER);
+    engine.stop(false, true);
+
+    // Child must receive SIGTERM right away (while the slow route is still blocked).
+    let term_deadline = Instant::now() + Duration::from_secs(1);
+    while !got_term.exists() {
+        assert!(Instant::now() < term_deadline, "child was not signaled immediately during slow network change");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(stop_started.elapsed() < Duration::from_secs(1));
+    assert!(support.join("manual-disconnect").exists());
+
+    // Release the slow route and confirm follow_network does NOT reload PF.
+    let _ = route_release_tx.send(());
+    let done_deadline = Instant::now() + Duration::from_secs(3);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(Instant::now() < done_deadline, "engine did not finish manual stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let loads_after = std::fs::read_to_string(&pf_count_file).unwrap_or_default().lines().count();
+    assert_eq!(loads_after, loads_before, "follow_network must not reload PF after stop");
+    assert!(!guard.is_holding(), "PF must remain released after stop");
+    drop(engine);
+}
+
+#[test]
+fn stop_kills_hung_child_process_group_within_four_seconds() {
+    // Regression (§141): when openconnect ignores SIGTERM (e.g. hung logout on
+    // a changed network) and has a subshell holding stdout open, manual stop
+    // must kill the whole process group and finish well under 5 s (not 8 s+).
+    let dir = tempfile::tempdir().unwrap();
+    let support = dir.path().to_path_buf();
+    let script = support.join("hung-oc.sh");
+    let sub_pid_file = support.join("sub.pid");
+    std::fs::write(&script, format!(
+        "#!/bin/sh\n\
+         trap '' TERM\n\
+         /bin/sleep 30 &\n\
+         echo $! > \"{}\"\n\
+         echo 'AC_HOOK connect tun=utun9 gateway=192.0.2.10 phys=en0 physgw=192.0.2.1'\n\
+         wait\n",
+        sub_pid_file.display()
+    )).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: support.clone(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: None,
+    }));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_hook = Arc::clone(&stopped);
+    let engine = Engine::new(Config {
+        server: "vpn.example".into(),
+        username: "u".into(),
+        password: "p".into(),
+        openconnect_path: Some(script.to_string_lossy().into_owned()),
+        script_path: "/usr/bin/true".into(),
+        cookie_store_path: support.join("cookie.json").to_string_lossy().into_owned(),
+        physical_if: "en0".into(),
+        no_routes: true,
+        test_active: true,
+        support_dir: support.to_string_lossy().into_owned(),
+        boot_session: "B1".into(),
+        drop_protection: false,
+        ..Config::default()
+    }, Hooks {
+        state: Box::new(|_, _| {}),
+        terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true),
+        physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
+        local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None),
+        verify_bundled_code: Box::new(|_| true),
+        stopped: Box::new(move || stopped_hook.store(true, Ordering::SeqCst)),
+    }, guard);
+
+    engine.start();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !engine.info().tunnel_ready || !sub_pid_file.exists() {
+        assert!(Instant::now() < deadline, "hung openconnect stub did not connect");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sub_pid: i32 = std::fs::read_to_string(&sub_pid_file).unwrap().trim().parse().unwrap();
+
+    let started = Instant::now();
+    engine.stop(false, true);
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(Instant::now() < stop_deadline, "manual stop exceeded 5 s on hung child");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(4500), "manual stop took {:?} (expected < 4.5s)", elapsed);
+    // The grandchild sleeping process in the process group must also be gone.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_ne!(unsafe { libc::kill(sub_pid, 0) }, 0, "grandchild process survived StopKill");
+    drop(engine);
+}

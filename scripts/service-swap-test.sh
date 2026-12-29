@@ -51,6 +51,25 @@ check "gives up after ten tries and reports the failure" '[ "$STATUS" != 0 ] && 
 run 100 0
 check "a service that never leaves stops the wait after 30 polls" '[ "$(echo "$CALLS" | grep -o print | wc -l | tr -d " ")" -ge 30 ]'
 
+# F-31: when macOS Login Items / launchd has disabled the daemon, start_service
+# must fail immediately with a clear marker instead of retrying bootstrap 10 times.
+DISABLED_LOG=$(mktemp)
+DISABLED_ERR=""
+LABEL=com.alwaysconnect.app.helper PLIST=/tmp/none.plist
+sleep() { :; }
+launchctl() {
+    echo "$1" >> "$DISABLED_LOG"
+    case $1 in
+        print-disabled) printf '\tdisabled services = {\n\t\t"%s" => disabled\n\t}\n' "$LABEL"; return 0 ;;
+        bootstrap) echo "Bootstrap failed: 125" >&2; return 125 ;;
+    esac
+}
+eval "$FUNCS"
+DISABLED_ERR=$(start_service 2>&1); STATUS=$?
+check "disabled service fails immediately without bootstrap retries" '[ "$STATUS" != 0 ] && [ "$(grep -c "^bootstrap$" "$DISABLED_LOG" || true)" = 0 ]'
+check "disabled service reports the login-items marker" 'printf "%s" "$DISABLED_ERR" | grep -q "SERVICE_DISABLED_IN_LOGIN_ITEMS"'
+rm -f "$DISABLED_LOG"
+
 # §69.15: started by the service, the install leaves the swap to a job
 # of its own (launchd ends everything a service started when it exits).
 WORK=$(mktemp -d)

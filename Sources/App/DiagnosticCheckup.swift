@@ -47,7 +47,9 @@ enum DiagnosticCheckup {
         DispatchQueue.global(qos: .utility).async {
             var observation = NetworkNeighbors.observe(oursActive: vpn, proxyOnlyManagesDNS: proxyOnly)
             // Only the protocol is needed in a shareable result.
-            observation.systemProxy = observation.systemProxy?.split(separator: " ").first.map(String.init)
+            observation.systemProxy = observation.systemProxy.map {
+                .init(label: String($0.label.prefix { $0 != " " }), gone: $0.gone)
+            }
             let notices = NetworkNeighbors.notices(observation)
             let other = LeakCheckItem(id: "connection.neighbors", warning: notices.contains { $0.level == .warning },
                                       item: "其他 VPN 与代理", passed: notices.isEmpty,

@@ -67,11 +67,13 @@ struct StatusLook {
 
 /// What the login waits for the user to do. Everything else on the way to a
 /// connection is the machine's turn (§132).
-enum YourTurn { case phone, code }
+enum YourTurn { case phone, code, certificate }
 
 extension HelperClient {
     var yourTurn: YourTurn? {
-        guard !gatewayTrustFailed, state != .connected, state != .disconnected else { return nil }
+        guard !gatewayTrustFailed, state != .connected else { return nil }
+        if awaitingCertificatePermission { return .certificate }
+        guard state != .disconnected else { return nil }
         if awaitsCode { return .code }
         return state == .awaitingApproval && ownLoginProgressText == nil ? .phone : nil
     }
@@ -79,7 +81,7 @@ extension HelperClient {
     var statusBadge: GlobeIcon.Badge {
         switch yourTurn {
         case .phone: return .phone
-        case .code: return .code
+        case .code, .certificate: return .code
         // Logged in is not enough for the green lock (§134.5).
         case nil where cutOff: return .alert
         case nil: return GlobeIcon.badge(for: panelConnectionState, held: networkHeld, certificateRejected: gatewayTrustFailed)
@@ -100,6 +102,7 @@ struct PanelStatusHeader: View {
         let displayState = client.panelConnectionState
         let turn = client.yourTurn
         look = turn == .code ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "输入验证码")
+            : turn == .certificate ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "等你允许使用证书")
             : StatusLook.of(displayState, held: client.networkHeld, hasCredentials: displayState != .disconnected || client.hasCredentials,
                              onDemand: client.onDemandPaused, certificateRejected: certificateRejected,
                              pendingLogin: client.loginProtectionNotice != nil, cutOff: client.cutOff)

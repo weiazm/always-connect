@@ -24,12 +24,32 @@ pub(crate) fn is_physical(interface: &str) -> bool {
         .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Local virtual bridge / VM / container interfaces (DESIGN §138, F-23).
+pub(crate) fn is_vm_network(interface: &str) -> bool {
+    interface.strip_prefix("bridge")
+        .or_else(|| interface.strip_prefix("vmenet"))
+        .or_else(|| interface.strip_prefix("vmnet"))
+        .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Physical LAN cards for the general allowlist: `en*` always, `bridge*` only
+/// when it has its own router (Thunderbolt/USB bridge). Routerless VM bridges
+/// stay out of drop-protection holds (§25.3) and are opened only while connected.
+pub(crate) fn is_physical_lan(interface: &str, has_router: bool) -> bool {
+    is_physical(interface) && (has_router || !is_vm_network(interface))
+}
+
+/// Before a router: not this one.
+pub(crate) const LEAVE: char = '!';
+
 /// The service in use, out of `services` in the system's own order.
 ///
 /// - The network: `keep`'s while any card still reaches that router. Moving
 ///   to another one can change the address the VPN gateway knows us by, and
 ///   then the login has to be confirmed on the phone again. Otherwise the
 ///   default route's, otherwise the system's first.
+/// - `!router` asks for any network but that one, if there is another: the
+///   VPN gateway no longer answers through it (§135.1).
 /// - The card: the only one on that network, or the one the kernel uses.
 pub(crate) fn choose(
     services: &[Service],
@@ -38,7 +58,12 @@ pub(crate) fn choose(
     kernel: impl Fn(&str) -> Option<String>,
 ) -> Option<usize> {
     let usable = |index: &usize| is_physical(&services[*index].interface);
-    let all: Vec<_> = (0..services.len()).filter(usable).collect();
+    let mut all: Vec<_> = (0..services.len()).filter(usable).collect();
+    if let Some(dead) = keep.strip_prefix(LEAVE) {
+        if all.iter().any(|&index| services[index].router != dead) {
+            all.retain(|&index| services[index].router != dead);
+        }
+    }
     let preferred = all.iter().copied().find(|&index| services[index].router == keep).or_else(|| {
         let name = default()?;
         all.iter().copied().find(|&index| services[index].interface == name)
@@ -95,6 +120,12 @@ pub extern "C" fn ac_physical_interface(name: *const c_char) -> u32 {
     u32::from(unsafe { CStr::from_ptr(name) }.to_str().is_ok_and(is_physical))
 }
 
+#[no_mangle]
+pub extern "C" fn ac_physical_lan_interface(name: *const c_char, has_router: u32) -> u32 {
+    if name.is_null() { return 0; }
+    u32::from(unsafe { CStr::from_ptr(name) }.to_str().is_ok_and(|n| is_physical_lan(n, has_router != 0)))
+}
+
 /// The default route's card while no tunnel holds it; null otherwise.
 #[no_mangle]
 pub extern "C" fn ac_login_direct_interface() -> *mut c_char {
@@ -145,6 +176,18 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_network_is_left_only_for_another_one() {
+        let services = [(HOME, "en0"), (OFFICE, "en11")];
+        // The Wi-Fi is first in the system's order and its internet is gone.
+        assert_eq!(pick(&services, "!192.0.2.1", Some("en0"), None).as_deref(), Some("en11"));
+        // Both cards of the dead network are left together.
+        let three = [(HOME, "en0"), (HOME, "en7"), (OFFICE, "en11")];
+        assert_eq!(pick(&three, "!192.0.2.1", Some("en7"), Some("en7")).as_deref(), Some("en11"));
+        // Nothing else to go to: it stays.
+        assert_eq!(pick(&services[..1], "!192.0.2.1", Some("en0"), None).as_deref(), Some("en0"));
+    }
+
+    #[test]
     fn a_new_session_takes_the_default_route_then_the_system_order() {
         let services = [(OFFICE, "en11"), (HOME, "en0")];
         assert_eq!(pick(&services, "", Some("en0"), None).as_deref(), Some("en0"));
@@ -156,7 +199,11 @@ mod tests {
     #[test]
     fn only_physical_cards_count() {
         for name in ["en0", "en11", "bridge0"] { assert!(is_physical(name), "{name}"); }
-        for name in ["utun5", "en", "bridge", "enx1", "lo0", "awdl0", ""] { assert!(!is_physical(name), "{name}"); }
+        for name in ["utun5", "en", "bridge", "enx1", "lo0", "awdl0", "vmenet0", ""] { assert!(!is_physical(name), "{name}"); }
+        assert!(is_physical_lan("en0", false) && is_physical_lan("bridge0", true));
+        assert!(!is_physical_lan("bridge100", false) && !is_physical_lan("vmenet0", false));
+        assert!(is_vm_network("bridge100") && is_vm_network("vmenet0") && is_vm_network("vmnet8"));
+        assert!(!is_vm_network("en0") && !is_vm_network("utun5"));
         assert_eq!(pick(&[(HOME, "utun5"), (OFFICE, "bridge0")], HOME, None, None).as_deref(), Some("bridge0"));
     }
 

@@ -167,6 +167,21 @@ impl SessionDriver {
         }
     }
 
+    /// Transition to Connected without resetting backoff yet: backoff only
+    /// resets after the tunnel stays up past the stability window (DESIGN §136.4).
+    pub fn on_connected_keeping_backoff(&mut self) -> DriverAction {
+        if self.apply(Event::AuthOk) || self.apply(Event::Approved) {
+            DriverAction::NoAction
+        } else {
+            DriverAction::Ignored
+        }
+    }
+
+    /// Reset reconnect backoff once the tunnel has proven stable.
+    pub fn reset_backoff(&mut self) {
+        self.backoff.reset();
+    }
+
     /// One authentication attempt finished.
     pub fn on_auth_outcome(&mut self, outcome: AuthOutcome) -> DriverAction {
         match outcome {

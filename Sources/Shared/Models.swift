@@ -5,9 +5,11 @@ import Foundation
 enum AppGroups {
     static let suiteName = "group.com.alwaysconnect.app"
     static let profileKey = "profile"
+    static let profileBackupKey = "profileBackup"
     static let rulesKey = "rules"
     static let usernameKey = "username"
     static let appSettingsKey = "appSettings"
+    static let appSettingsBackupKey = "appSettingsBackup"
     static let dropHistoryKey = "dropHistory"
 }
 

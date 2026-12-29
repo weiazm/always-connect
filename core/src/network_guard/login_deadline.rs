@@ -159,6 +159,7 @@ impl Guard {
             cutoff,
             progress: Progress::Waiting,
         });
+        self.publish_snapshot(&state);
         let guard = Arc::clone(self);
         if std::thread::Builder::new()
             .name("ac-login-deadline".into())
@@ -200,6 +201,7 @@ impl Guard {
         }
         let result = Self::deadline_error(&task).map_or(Ok(()), Err);
         state.login_deadline = Some(task);
+        self.publish_snapshot(&state);
         self.login_wake.notify_all();
         result
     }
@@ -321,6 +323,7 @@ impl Guard {
                 };
             self.block_for_deadline(&mut state, &mut task, outcome, remaining);
             state.login_deadline = Some(task);
+            self.publish_snapshot(&state);
         }
     }
 
@@ -358,10 +361,10 @@ impl Guard {
     }
 
     pub fn has_pending_login_deadline(&self) -> bool {
-        self.has_pending_deadline_locked(&self.state.lock().unwrap())
+        self.snapshot.lock().unwrap().has_pending_login_deadline
     }
 
-    fn has_pending_deadline_locked(&self, state: &State) -> bool {
+    pub(super) fn has_pending_deadline_locked(&self, state: &State) -> bool {
         state
             .login_deadline
             .as_ref()
@@ -381,6 +384,7 @@ impl Guard {
 
     pub(super) fn clear_login_deadline(&self, state: &mut State) {
         if state.login_deadline.take().is_some() {
+            self.publish_snapshot(state);
             self.login_wake.notify_all();
         }
     }

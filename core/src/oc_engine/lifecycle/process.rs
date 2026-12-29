@@ -161,9 +161,21 @@ impl Shared {
         c.tunnel_retrying = false;
         c.script_tun = false;
         c.saw_login_failed = false;
+        c.saw_password_reprompt = false;
         c.saw_stdin_eof = false;
         c.auth_error = None;
         c.credential_sent_in_attempt = false;
+        c.credential_sent_at_ms = None;
+        c.credential_sent_awake_ms = None;
+        c.approval_probe_deadline_ms = None;
+        c.approval_unanswered_armed = false;
+        c.approval_unanswered_expired = false;
+        c.connect_hook_deadline_ms = None;
+        c.connect_hook_timed_out = false;
+        c.tunnel_connected_at_ms = None;
+        c.server_disconnected = false;
+        c.server_disconnect_reason = None;
+        Self::cancel(c, Timer::ConnectHook);
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;
@@ -310,7 +322,13 @@ impl Shared {
         let alive = Arc::new(AtomicBool::new(true));
         let pid = child.id() as i32;
         c.child = Some(Child { pid, generation, alive: Arc::clone(&alive) });
-        *self.child_pid.lock().unwrap() = Some((pid, Arc::clone(&alive)));
+        *self.child_pid.lock().unwrap() = Some(LiveChild {
+            pid,
+            generation,
+            alive: Arc::clone(&alive),
+            has_tunnel: false,
+            stop_signaled: false,
+        });
         c.out_buffer.clear();
         c.err_buffer.clear();
         // Feed the credential once. A cookie closes stdin at once: a second
@@ -343,7 +361,15 @@ impl Shared {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let Some(me) = me.upgrade() else { break };
-                            me.send(Event::Output { generation, stdout: is_stdout, bytes: buffer[..n].to_vec() });
+                            let read_at_ms = me.now_ms();
+                            let read_at_awake_ms = me.awake_ms();
+                            me.send(Event::Output {
+                                generation,
+                                stdout: is_stdout,
+                                bytes: buffer[..n].to_vec(),
+                                read_at_ms,
+                                read_at_awake_ms,
+                            });
                         }
                     }
                 }
@@ -373,7 +399,9 @@ impl Shared {
 
     // MARK: Output
 
-    pub(in crate::oc_engine) fn consume(self: &Arc<Self>, c: &mut Core, stdout: bool, bytes: &[u8]) {
+    pub(in crate::oc_engine) fn consume(
+        self: &Arc<Self>, c: &mut Core, stdout: bool, bytes: &[u8], read_at_ms: u64, read_at_awake_ms: u64,
+    ) {
         let buffer = if stdout { &mut c.out_buffer } else { &mut c.err_buffer };
         buffer.extend_from_slice(bytes);
         let mut lines = Vec::new();
@@ -382,14 +410,21 @@ impl Shared {
             lines.push(String::from_utf8_lossy(&line).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
         }
         for line in lines {
-            self.handle_line(c, &line, stdout);
+            self.handle_line_at(c, &line, stdout, read_at_ms, read_at_awake_ms);
         }
         if !stdout {
             self.observe_prompt(c);
         }
     }
 
+    #[cfg(test)]
     pub(in crate::oc_engine) fn handle_line(self: &Arc<Self>, c: &mut Core, line: &str, stdout: bool) {
+        self.handle_line_at(c, line, stdout, self.now_ms(), self.awake_ms());
+    }
+
+    pub(in crate::oc_engine) fn handle_line_at(
+        self: &Arc<Self>, c: &mut Core, line: &str, stdout: bool, read_at_ms: u64, read_at_awake_ms: u64,
+    ) {
         if !stdout && !c.hook_fired && !c.stop_requested {
             use crate::event_history::{record, Code, Detail};
             use crate::network_snapshot::{request, Reason};
@@ -423,6 +458,9 @@ impl Shared {
                 c.auth_error = Some(LOGIN_POSTURE);
             } else if line.starts_with("Multiple-certificate authentication requires a second certificate") {
                 c.auth_error = Some(LOGIN_SECOND_CERT);
+            } else if line.contains("Certificate Validation Failure") {
+                c.auth_error = Some(LOGIN_CLIENT_CERT_FAILED);
+                self.close_login_input(c);
             } else if line.contains("fgets (stdin):") {
                 c.saw_stdin_eof = true;
             }
@@ -443,6 +481,12 @@ impl Shared {
             if cstp_dns::log_transport_event(&c.transport_logged, &redacted, now) {
                 crate::network_guard::log(&format!("[engine] openconnect: {redacted}"));
                 c.transport_logged = Some((redacted.clone(), now));
+            }
+        }
+        if let Some(reason) = cstp_dns::server_disconnect(line) {
+            c.server_disconnected = true;
+            if let Some(reason) = reason {
+                c.server_disconnect_reason = Some(redact(&reason));
             }
         }
         if c.config.debug_child_output {
@@ -468,6 +512,7 @@ impl Shared {
         if negotiated && !c.hook_fired && !c.stop_requested && !c.recovery_suspended()
             && matches!(c.driver.state, SessionStatus::Authenticating | SessionStatus::AwaitingApproval) {
             self.report(c, TUNNEL_NEGOTIATED);
+            self.arm_connect_hook_timer(c);
         }
         if negotiated && c.hook_fired {
             // A script-tun gate survives an internal transport reconnect.
@@ -496,11 +541,11 @@ impl Shared {
         }
         if Self::carries_login_input(c, line) {
             self.login_input_sent(c);
-            self.credential_sent(c);
+            self.credential_sent(c, read_at_ms, read_at_awake_ms);
         } else if line.starts_with("Got HTTP response:") {
             self.gateway_reply_began(c);
-            if c.credential_sent_at.is_some() {
-                self.credential_answered(c);
+            if c.credential_sent_at_ms.is_some() {
+                self.credential_answered(c, read_at_ms);
             }
         }
         if stdout {

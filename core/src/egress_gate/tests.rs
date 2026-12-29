@@ -625,3 +625,40 @@ fn sniffers_read_names() {
     assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n"), HttpHost::Host(Some("2001:db8::1".into())));
     assert_eq!(http_host(b"GET / HTTP/1.0\r\n\r\n"), HttpHost::Host(None));
 }
+
+#[test]
+fn multi_segment_probe_hello_passes_while_protected_client_hello_waits() {
+    let mut g = gate();
+    let now = Instant::now();
+    // 1. A regular client connects to a protected site and waits for its verdict.
+    let client_hello = hello(Some("protected.example"), &[b"h2", b"http/1.1"], false, 0);
+    let (step, held_pkt) = connect_and_send(&mut g, 46001, SITE, &client_hello, now);
+    assert_eq!(step, Step::Consumed);
+    let req_id = request_for(&drain(&mut g), 1);
+
+    // 2. Simultaneously, EgressProbe opens a probe connection to the exact same
+    // protected host+IP with a large post-quantum ClientHello (~1560 bytes)
+    // segmented across 3 TCP packets. It must pass via probe_alpn without
+    // spawning another check.
+    let probe_hello = hello(Some("protected.example"), &[b"http/1.1", b"ac-probe-test"], false, 1260);
+    assert!(probe_hello.len() > 1200);
+    assert_eq!(g.outbound(&tcp4(MAC, 46002, SITE, 443, 2000, 0, SYN, &[]), now), Step::Forward);
+    let seg1 = &probe_hello[..536];
+    let seg2 = &probe_hello[536..1072];
+    let seg3 = &probe_hello[1072..];
+    let p1 = tcp4(MAC, 46002, SITE, 443, 2001, 6001, ACK, seg1);
+    let p2 = tcp4(MAC, 46002, SITE, 443, 2001 + seg1.len() as u32, 6001, ACK, seg2);
+    let p3 = tcp4(MAC, 46002, SITE, 443, 2001 + (seg1.len() + seg2.len()) as u32, 6001, PA, seg3);
+    assert_eq!(g.outbound(&p1, now), Step::Consumed);
+    assert!(drain(&mut g).is_empty());
+    assert_eq!(g.outbound(&p2, now), Step::Consumed);
+    assert!(drain(&mut g).is_empty());
+    assert_eq!(g.outbound(&p3, now), Step::Consumed);
+    let probe_out = drain(&mut g);
+    assert_eq!(probe_out, vec![Out::ToTunnel(p1), Out::ToTunnel(p2), Out::ToTunnel(p3)],
+               "segmented probe hello must be forwarded immediately via probe_alpn");
+
+    // 3. Once the controller returns Allow, the waiting client connection releases.
+    g.verdict(1, req_id, allow(), now);
+    assert_eq!(drain(&mut g), vec![Out::ToTunnel(held_pkt)]);
+}

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import Security
@@ -12,6 +13,8 @@ final class LoginGatewayPreparation {
     private let queue = DispatchQueue(label: "com.alwaysconnect.login-gateway")
     private let preparation = ac_login_preparation_new()
     private var connection: NWConnection?
+    private var peerChecks: [NWConnection] = []
+    private var peerCheckTimeout: DispatchWorkItem?
     private var timeout: DispatchWorkItem?
     private var peekTimeout: DispatchWorkItem?
     private var transportDeadline: DispatchTime?
@@ -27,6 +30,7 @@ final class LoginGatewayPreparation {
 
     #if LOGIN_GATEWAY_PREPARATION_TEST
     var testAnchor: SecCertificate?
+    var testResolveAll: ((String, UInt16) -> [String])?
     var onTestStart: (() -> Void)?
     var onTestFinish: (() -> Void)?
     #endif
@@ -34,7 +38,9 @@ final class LoginGatewayPreparation {
     deinit {
         timeout?.cancel()
         peekTimeout?.cancel()
+        peerCheckTimeout?.cancel()
         connection?.forceCancel()
+        for check in peerChecks { check.forceCancel() }
         ac_login_preparation_free(preparation)
     }
 
@@ -102,8 +108,8 @@ final class LoginGatewayPreparation {
     }
 
     /// Consume the matching ready result, including any TLS-verified HTTPS
-    /// redirect landing server (`host` or `host:port`) when redirected.
-    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool, redirected: Bool) {
+    /// redirect landing server (`host` or `host:port`) and all verified peers.
+    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, addresses: [String], server: String?, certificateRejected: Bool, redirected: Bool) {
         queue.sync {
             stopTransport()
             defer { followedRedirect = false }
@@ -113,14 +119,15 @@ final class LoginGatewayPreparation {
                 preparation, target?.host, target?.port ?? 0, &rejected, &rawServer
             ) else {
                 if let rawServer { ac_login_preparation_freeString(rawServer) }
-                return (nil, nil, rejected, followedRedirect)
+                return (nil, [], nil, rejected, followedRedirect)
             }
             defer { ac_login_preparation_freeString(raw) }
             let server = rawServer.map { pointer -> String in
                 defer { ac_login_preparation_freeString(pointer) }
                 return String(cString: pointer)
             }
-            return (String(cString: raw), server, rejected, followedRedirect)
+            let addresses = String(cString: raw).split(separator: ",").map(String.init)
+            return (addresses.first, addresses, server, rejected, followedRedirect)
         }
     }
 
@@ -188,6 +195,7 @@ final class LoginGatewayPreparation {
         // Network.framework resolves the configured host and reports the
         // numeric remote endpoint of the connection that completed TLS.
         let parameters = NWParameters(tls: tls)
+        parameters.preferNoProxies = true
         if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
             ip.version = .v4
         }
@@ -208,10 +216,13 @@ final class LoginGatewayPreparation {
                                        token: token, deadline: deadline,
                                        hop: hop, redirected: redirected)
                 } else {
-                    self.finish(token, address: peer, landing: redirected ? target : nil)
+                    self.completeVerified(token: token, target: target, primaryPeer: peer,
+                                          landing: redirected ? target : nil, deadline: deadline)
                 }
-            case .failed(.dns):
+            case .failed(.dns), .waiting(.dns):
                 self.finish(token, dnsFailed: true)
+            case .waiting(let error) where Self.isTerminalWaitingError(error):
+                self.finish(token)
             case .failed, .cancelled:
                 self.finish(token)
             default:
@@ -234,7 +245,8 @@ final class LoginGatewayPreparation {
             settled = true
             self.peekTimeout?.cancel()
             self.peekTimeout = nil
-            self.finish(token, address: peer, landing: redirected ? current : nil)
+            self.completeVerified(token: token, target: current, primaryPeer: peer,
+                                  landing: redirected ? current : nil, deadline: deadline)
         }
         let peekDeadline = min(deadline, DispatchTime.now() + (directLogin ? .milliseconds(1500) : Self.redirectPeekBudget))
         let peekTimer = DispatchWorkItem(block: keepCurrent)
@@ -270,7 +282,8 @@ final class LoginGatewayPreparation {
                     self.startTransport(next, token: token,
                                         deadline: deadline, hop: hop + 1, redirected: true)
                 } else {
-                    self.finish(token, address: peer, landing: redirected ? current : nil)
+                    self.completeVerified(token: token, target: current, primaryPeer: peer,
+                                          landing: redirected ? current : nil, deadline: deadline)
                 }
             }
         }
@@ -296,6 +309,139 @@ final class LoginGatewayPreparation {
         return GatewayAddress(port == 443 ? host : "\(host):\(port)")
     }
 
+    /// Verify any other IPv4 addresses the gateway name resolved to, within
+    /// a short slice of the remaining direct budget, using the exact same TLS
+    /// hostname and trust checks (DESIGN.md §137, F-08).
+    private func completeVerified(token: UInt64, target: GatewayAddress, primaryPeer: String,
+                                  landing: GatewayAddress?, deadline: DispatchTime) {
+        guard request == token else { return }
+        let endpointHost = target.host.hasPrefix("[") && target.host.hasSuffix("]")
+            ? String(target.host.dropFirst().dropLast()) : target.host
+        let host = endpointHost.hasSuffix(".") ? String(endpointHost.dropLast()) : endpointHost
+        var literal = in_addr()
+        let isLiteral = inet_pton(AF_INET, host, &literal) == 1
+        let resolved: [String]
+        #if LOGIN_GATEWAY_PREPARATION_TEST
+        if let resolver = testResolveAll {
+            resolved = resolver(host, target.port)
+        } else {
+            resolved = isLiteral ? [] : Self.resolveAllIPv4(host, port: target.port)
+        }
+        #else
+        resolved = isLiteral ? [] : Self.resolveAllIPv4(host, port: target.port)
+        #endif
+        let extras = Array(resolved.filter { $0 != primaryPeer }.prefix(3))
+        guard !extras.isEmpty, DispatchTime.now() < deadline,
+              let port = NWEndpoint.Port(rawValue: target.port) else {
+            finish(token, address: primaryPeer, landing: landing)
+            return
+        }
+        connection?.stateUpdateHandler = nil
+        connection?.forceCancel()
+        connection = nil
+        var verified = [primaryPeer]
+        var remaining = extras.count
+        let policy = SecPolicyCreateSSL(true, host as CFString)
+        let requireLeaf = directLogin ? entryLeaf : nil
+
+        func doneAll() {
+            guard self.request == token else { return }
+            self.peerCheckTimeout?.cancel()
+            self.peerCheckTimeout = nil
+            for check in self.peerChecks { check.stateUpdateHandler = nil; check.forceCancel() }
+            self.peerChecks.removeAll()
+            self.finish(token, address: verified.joined(separator: ","), landing: landing)
+        }
+
+        let extraDeadline = min(deadline, DispatchTime.now() + .milliseconds(600))
+        let timer = DispatchWorkItem(block: doneAll)
+        peerCheckTimeout?.cancel()
+        peerCheckTimeout = timer
+        queue.asyncAfter(deadline: extraDeadline, execute: timer)
+
+        for extraIP in extras {
+            let tls = NWProtocolTLS.Options()
+            let options = tls.securityProtocolOptions
+            sec_protocol_options_set_tls_server_name(options, host)
+            sec_protocol_options_set_tls_resumption_enabled(options, false)
+            sec_protocol_options_set_peer_authentication_required(options, true)
+            var peerAccepted = false
+            sec_protocol_options_set_verify_block(options, { [weak self] _, trust, complete in
+                guard let self, self.request == token else { complete(false); return }
+                let object = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard SecTrustSetPolicies(object, policy) == errSecSuccess,
+                      SecTrustSetNetworkFetchAllowed(object, false) == errSecSuccess else {
+                    complete(false); return
+                }
+                #if LOGIN_GATEWAY_PREPARATION_TEST
+                if let anchor = self.testAnchor {
+                    guard SecTrustSetAnchorCertificates(object, [anchor] as CFArray) == errSecSuccess,
+                          SecTrustSetAnchorCertificatesOnly(object, true) == errSecSuccess else {
+                        complete(false); return
+                    }
+                }
+                #endif
+                let status = SecTrustEvaluateAsyncWithError(object, self.queue) { [weak self] trust, accepted, _ in
+                    guard let self, self.request == token else { complete(false); return }
+                    var ok = accepted
+                    if ok, let expectedLeaf = requireLeaf {
+                        let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate]
+                        let der = chain?.first.map { SecCertificateCopyData($0) as Data }
+                        ok = der == expectedLeaf
+                    }
+                    peerAccepted = ok
+                    complete(ok)
+                }
+                if status != errSecSuccess { complete(false) }
+            }, queue)
+            let parameters = NWParameters(tls: tls)
+            parameters.preferNoProxies = true
+            let probe = NWConnection(host: NWEndpoint.Host(extraIP), port: port, using: parameters)
+            var settled = false
+            func settle(_ accepted: Bool) {
+                guard !settled, self.request == token else { return }
+                settled = true
+                probe.stateUpdateHandler = nil
+                probe.forceCancel()
+                if accepted && !verified.contains(extraIP) { verified.append(extraIP) }
+                remaining -= 1
+                if remaining == 0 { doneAll() }
+            }
+            probe.stateUpdateHandler = { state in
+                switch state {
+                case .ready: settle(peerAccepted)
+                case .failed, .cancelled: settle(false)
+                case .waiting(let error) where Self.isTerminalWaitingError(error): settle(false)
+                default: break
+                }
+            }
+            peerChecks.append(probe)
+            probe.start(queue: queue)
+        }
+    }
+
+    private static func resolveAllIPv4(_ host: String, port: UInt16) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_protocol = IPPROTO_TCP
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &result) == 0, let result else { return [] }
+        defer { freeaddrinfo(result) }
+        var out: [String] = []
+        var cursor: UnsafeMutablePointer<addrinfo>? = result
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ai_next }
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(entry.pointee.ai_addr, entry.pointee.ai_addrlen,
+                              &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0
+            else { continue }
+            let ip = String(cString: buffer)
+            if !out.contains(ip) { out.append(ip) }
+        }
+        return out
+    }
+
     private func limitTransport(_ token: UInt64, deadline: DispatchTime) {
         if let transportDeadline, transportDeadline <= deadline { return }
         transportDeadline = deadline
@@ -303,6 +449,17 @@ final class LoginGatewayPreparation {
         let timeout = DispatchWorkItem { [weak self] in self?.finish(token) }
         self.timeout = timeout
         queue.asyncAfter(deadline: deadline, execute: timeout)
+    }
+
+    private static func isTerminalWaitingError(_ error: NWError) -> Bool {
+        switch error {
+        case .tls:
+            return true
+        case .posix(let code):
+            return [.ECONNREFUSED, .ECONNRESET, .ECONNABORTED, .EPIPE].contains(code)
+        default:
+            return false
+        }
     }
 
     private static func isTrustRejection(_ trust: SecTrust) -> Bool {
@@ -351,10 +508,14 @@ final class LoginGatewayPreparation {
         timeout = nil
         peekTimeout?.cancel()
         peekTimeout = nil
+        peerCheckTimeout?.cancel()
+        peerCheckTimeout = nil
         transportDeadline = nil
         connection?.stateUpdateHandler = nil
         connection?.forceCancel()
         connection = nil
+        for check in peerChecks { check.stateUpdateHandler = nil; check.forceCancel() }
+        peerChecks.removeAll()
     }
 }
 

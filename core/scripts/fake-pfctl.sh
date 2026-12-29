@@ -7,6 +7,9 @@ if [ "$1" = "-a" ] && [ "$3" = "-o" ] && [ "$4" = "none" ]; then set -- "$1" "$2
 if [ "$3" = "-f" ]; then
     [ "$4" = "-" ] || exit 1
     cat > "$D/current.rules"
+    if [ -n "${FAKE_PFCTL_SLEEP_ON_LOAD:-}" ]; then
+        sleep "$FAKE_PFCTL_SLEEP_ON_LOAD"
+    fi
     { echo "=== load"; cat "$D/current.rules"; } >> "$D/pf-rules.log"
 fi
 if [ "$*" = "-E" ]; then

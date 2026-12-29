@@ -44,6 +44,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var pendingRecovery: UInt64?
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
     var certificateProtectionText: String {
+        if detail.contains("这个 Wi-Fi 要先在网页上登录") { return detail }
         if !protectsDrops { return "断线保护已关闭。请联系 IT 管理员。" }
         if rejectedLoginHeld { return "网络已拦截。可点「恢复网络」回到直连。" }
         return "网络拦截尚未确认，其他应用仍可能走直连。请联系 IT 管理员。"
@@ -56,6 +57,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var loginChallengeSubmitting = false
     @Published var loginChallengeError: String?
     @Published var loginChallengeSince: Date?
+    /// True while macOS is prompting the user to allow using the client
+    /// certificate's private key in the keychain (DESIGN.md §137, F-16).
+    @Published var awaitingCertificatePermission = false
     /// Since when this login waits for the phone (the panel's clock).
     var approvalSince: Date?
     /// The address of the last login that reached the gateway (§132).
@@ -87,6 +91,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Whether sites answer, whatever the login says (§134.5).
     @Published var networkVerdict = Reachability.Verdict.unknown
     @Published private(set) var helperAvailable = false
+    /// True only when XPC was invalidated (immediate refusal), not on timeout or crash.
+    private(set) var helperConnectionRefused = false
+    /// Classified once an XPC call fails or is refused (DESIGN §140.1, §140.4).
+    @Published private(set) var helperUnavailableReason: HelperUnavailableReason?
     /// When the current connection was established (nil when not connected).
     @Published var connectedSince: Date?
     /// Most recent completed drop, if any.
@@ -160,6 +168,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     /// Localized details shared by the panel and the menu tooltip.
     var ownLoginProgressText: String? {
+        if awaitingCertificatePermission && state != .connected { return "等你允许使用证书" }
         guard [.authenticating, .awaitingApproval, .reconnecting].contains(state) else { return nil }
         if awaitsCode { return "网关要求输入验证码" }
         switch ApprovalPromptTracker.ownLoginSignal(detail) {
@@ -189,6 +198,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if state == .disconnected && panelConnectionState == .connecting { return loginProtectionNotice ?? "正在准备 Cisco 连接" }
         switch state {
         case .disconnected:
+            if authRefused && !networkHeld { return "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复" }
             if onDemandPaused && !networkHeld { return "已断开 · 按需连接（规则：\(onDemandRuleName ?? "未命名")）" }
             if networkHeld { return "未连接，网络仍处暂停（断开即恢复直连）" }
             return cutOff ? "代理开着，但上不了网" : "未连接（直连网络）"
@@ -214,6 +224,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     @Published var onDemandPaused = false
     @Published var onDemandRuleName: String?
+    /// True after the gateway explicitly refused the password (reason 7):
+    /// automatic and on-demand connects stay paused until credentials change
+    /// or the user connects manually (DESIGN §136.3).
+    @Published var authRefused = false
     let networkFacts = NetworkFacts()
     let onDemand = OnDemandController()
     var onDemandProbe: OnDemandNetworkProbe?
@@ -249,12 +263,32 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
     }
 
-    func credentialsChanged() {
-        if AppRole.isSettings { SettingsLink.shared.send("credentialsChanged"); return }
+    func credentialsChanged(certificateChanged: Bool = false) {
+        if AppRole.isSettings {
+            SettingsLink.shared.send(certificateChanged ? "loginCertificateChanged" : "credentialsChanged")
+            return
+        }
         passwordLock.lock()
         cachedPassword = nil
         passwordLock.unlock()
+        onDemand.credentialsChanged()
+        applyCredentialsToRunningSession(certificateChanged: certificateChanged)
     }
+
+    /// The resolved server string (including any redirect landing) and profile
+    /// entry name of the currently active own connection, so in-session
+    /// credential updates keep the exact same server for `sameLogin` handover.
+    var activeConnectionServer: String?
+    var activeConnectionProfileServer: String?
+    /// Non-secret fingerprint of the credentials last sent to the running
+    /// session, so clicking Save with nothing changed never reconnects (F-09).
+    struct AppliedCredentials: Equatable {
+        let server: String
+        let group: String
+        let username: String
+        let passwordDigest: String
+    }
+    var activeConnectionCredentials: AppliedCredentials?
 
     /// The certificate relay (DESIGN.md §二十三): from connect until
     /// the next connect, a disconnect or quit (idle after a rejected
@@ -266,13 +300,26 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var relay: CertificateRelay?
     var relayGeneration = 0
 
+    /// Unreadable stored settings warning; original data was backed up verbatim (§139, F-29).
+    @Published var unreadableSettingsNotice: String?
+
     private override init() {
         super.init()
         dropHistory = ProfileStore.loadDropHistory()
         lastDrop = dropHistory.last
+        unreadableSettingsNotice = ProfileStore.unreadableSettingsNotice
+        NotificationCenter.default.addObserver(forName: ProfileStore.settingsStateChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.unreadableSettingsNotice = ProfileStore.unreadableSettingsNotice
+            if !AppRole.isSettings, let failure = ProfileStore.lastSaveFailure {
+                Notifier.shared.notifySettingsSaveFailed(failure)
+            }
+        }
         // The settings process only mirrors the App (§32.15): no network
         // watch, no engine, nothing that acts.
         if AppRole.isSettings { return }
+        if let notice = unreadableSettingsNotice {
+            Notifier.shared.notifyUnreadableSettings(notice)
+        }
         ProfileStore.migrateSplitList()
         if ProfileStore.retireCiscoConnection() { Notifier.shared.notifyConnectionMoved() }
         watchLocalNetwork()
@@ -283,8 +330,21 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The Helper answered or pushed: it is up and talking.
     func markHelperReachable() {
         helperAvailable = true
+        helperConnectionRefused = false
+        helperUnavailableReason = nil
         if lastError.flatMap(Self.ownLoginError) == nil { lastError = nil }
         helperUnresponsive = false
+    }
+
+    private func probeHelperUnavailable(connectionRefused: Bool) {
+        guard !AppRole.isSettings else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let reason = HelperInstaller.probeUnavailableReason(connectionRefused: connectionRefused)
+            DispatchQueue.main.async {
+                guard let self, !self.helperAvailable else { return }
+                self.helperUnavailableReason = reason
+            }
+        }
     }
 
     private static func ownLoginError(_ detail: String) -> String? {
@@ -327,6 +387,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         guard panelConnectionState == .disconnected, !gatewayTrustFailed,
               loginProtectionNotice == nil || loginProtectionNotice == "网络已拦截，正在连接 Cisco" else { return nil }
         return ApprovalPromptTracker.stoppedLogin(detail)
+    }
+
+    /// The gateway repeatedly ended the tunnel and the engine stopped (§136.4).
+    /// Driven by the service's numeric terminal reason code (6), never text matching;
+    /// `publishManualStop` clears `detail` when the user restores the direct network.
+    var serverDisconnectedStop: Bool {
+        panelConnectionState == .disconnected && !gatewayTrustFailed && terminalReasonCode == 6 && !detail.isEmpty
     }
 
     /// The network is closed for a login that is under way: planned, brief,
@@ -466,7 +533,16 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         // Nobody waits for this one, and at launch it may first have to start
         // the service: a late answer still tells of a session to take over.
         ask(within: 15, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
-            guard let self, let (stateCode, detail) = status else { return }
+            guard let self else { return }
+            guard let (stateCode, detail) = status else {
+                // A timeout while the XPC connection is still open means the
+                // service hung rather than refused us: clear any stale refusal.
+                if self.connection != nil { self.helperConnectionRefused = false }
+                if !self.helperAvailable {
+                    self.probeHelperUnavailable(connectionRefused: self.helperConnectionRefused)
+                }
+                return
+            }
             guard self.statusReadVersion == readVersion else {
                 self.resumeOwnSessionIfOrphaned(stateCode: self.state.rawValue)
                 return
@@ -558,6 +634,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             // A terminal reason only belongs to the episode that just
             // ended; once anything else happens, a later one is unrelated.
             recordAwaitingTerminal = nil
+            terminalReasonCode = 0
+        } else if old == .disconnected, detail.isEmpty, terminalReasonCode == 6 {
+            terminalReasonCode = 0
         }
         if let record = dropTracker.handle(
             Self.dropEvent(parsed), previous: Self.dropEvent(old),
@@ -565,9 +644,15 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             let id = appendDrop(record)
             recordAwaitingTerminal = parsed == .disconnected ? id.map { ($0, record.retries ?? 0) } : nil
         }
+        if parsed == .connected || parsed == .disconnected {
+            setAwaitingCertificatePermission(false)
+        }
         if parsed == .connected {
             confirmRelayRecovery()
             loginProtectionNotice = nil
+            if !gatewayTrustFailed, let relay, let identity = relay.activeCertificateIdentity {
+                CertificateMemory.remember(relay.host, identity: identity)
+            }
             if old != .connected {
                 connectedSince = Date()
                 // Only a session that has not worked yet (§26.11): one
@@ -582,6 +667,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         updateReachability()
         if parsed == .disconnected {
+            retiringRelay?.stop()
+            retiringRelay = nil
             sessionProven = false
             connectedSince = nil
         }
@@ -604,10 +691,16 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             }
         }
         if parsed == .disconnected, old != .disconnected {
+            if detail == "网关拒绝了客户端证书，请检查证书是否已过期或联系管理员更新",
+               let dated = CertificateRelay.expiredDetailAfterGatewayRefusal(choice: ProfileStore.loadAppSettings().clientCertificate) {
+                self.detail = dated
+                self.lastError = dated
+            }
             fetchSessionInfo { [weak self] info in
                 guard let self, let (reason, retries) = info else { return }
                 self.terminalReasonCode = reason
                 self.dropRetryCount = retries
+                if reason == 7 { self.onDemand.credentialsRefused() }
                 self.applyTerminalToDrop(reason, retries: retries)
                 Notifier.shared.notifyTerminal(reasonCode: reason, detail: self.lastError ?? self.detail)
             }
@@ -682,6 +775,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "preparingEngine": state == .disconnected && panelConnectionState == .connecting,
             "networkHeld": networkHeld, "helperUnresponsive": helperUnresponsive,
             "onDemandPaused": onDemandPaused, "onDemandRuleName": onDemandRuleName ?? "",
+            "authRefused": authRefused,
             "helperUpdatePending": helperUpdatePending, "drops": dropHistory.count,
             "proxyOnlyRunning": proxyOnlyRunning, "proxyOnlyError": proxyOnlyError ?? "",
             "lastDropId": lastDrop?.id.uuidString ?? "", "lastDropSignature": Self.dropSignature(lastDrop),
@@ -691,6 +785,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if let loginProtectionNotice { json["loginProtectionNotice"] = loginProtectionNotice }
         json["rejectedLoginHeld"] = rejectedLoginHeld
         if let lastError { json["lastError"] = lastError }
+        if let helperUnavailableReason { json["helperUnavailableReason"] = helperUnavailableReason.rawValue }
         if let autoStopNotice { json["autoStopNotice"] = autoStopNotice }
         if let pfWarning { json["pfWarning"] = pfWarning }
         if let splitWarning { json["splitWarning"] = splitWarning }
@@ -705,12 +800,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         state = State(rawValue: json["state"] as? Int ?? 0) ?? .disconnected
         detail = json["detail"] as? String ?? ""
         helperAvailable = json["helperAvailable"] as? Bool ?? false
+        helperUnavailableReason = (json["helperUnavailableReason"] as? String).flatMap(HelperUnavailableReason.init)
         terminalReasonCode = json["terminalReasonCode"] as? Int ?? 0
         dropRetryCount = json["dropRetryCount"] as? Int ?? 0
         networkHeld = json["networkHeld"] as? Bool ?? false
         helperUnresponsive = json["helperUnresponsive"] as? Bool ?? false
         onDemandPaused = json["onDemandPaused"] as? Bool ?? false
         onDemandRuleName = json["onDemandRuleName"] as? String
+        authRefused = json["authRefused"] as? Bool ?? false
         helperUpdatePending = json["helperUpdatePending"] as? Bool ?? false
         proxyOnlyRunning = json["proxyOnlyRunning"] as? Bool ?? false
         proxyOnlyError = (json["proxyOnlyError"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -754,6 +851,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         guard !AppRole.isSettings else { return }
         Observability.record(.xpcDisconnected)
         helperAvailable = false
+        helperConnectionRefused = invalidated
+        probeHelperUnavailable(connectionRefused: invalidated)
         holdReadVersion &+= 1
         rejectedLoginHeld = false
         clearLoginChallenge()

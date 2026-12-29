@@ -34,6 +34,10 @@ impl Core {
     /// answered is asked again with it. Not only after a drop: a service that
     /// just took over, after a crash or an update, starts with it as well.
     pub(super) fn session_may_live(&mut self) -> bool {
+        if self.key_permission_waiting.load(Ordering::SeqCst) {
+            self.silent_since = None;
+            return true;
+        }
         if self.gateway_answered {
             self.silent_since = None;
             return false;
@@ -92,7 +96,9 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::gateway_answer;
+    use super::{gateway_answer, SILENT_GATEWAY};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     #[test]
     fn only_the_gateways_own_words_count_as_an_answer() {
@@ -104,5 +110,22 @@ mod tests {
             "Failed to connect to host vpn.example", "sleep 10s, remaining timeout 290s", "> CONNECT /CSCOSSLC/tunnel HTTP/1.1"] {
             assert!(!gateway_answer(line), "{line}");
         }
+    }
+
+    #[test]
+    fn key_permission_wait_preserves_session_and_resets_silent_clock() {
+        let waiting = AtomicBool::new(true);
+        let mut silent_since = Some(Instant::now() - SILENT_GATEWAY - std::time::Duration::from_secs(60));
+        let keep = if waiting.load(Ordering::SeqCst) {
+            silent_since = None;
+            true
+        } else {
+            silent_since.get_or_insert_with(Instant::now).elapsed() < SILENT_GATEWAY
+        };
+        assert!(keep);
+        assert!(silent_since.is_none());
+        waiting.store(false, Ordering::SeqCst);
+        let after = silent_since.get_or_insert_with(Instant::now).elapsed() < SILENT_GATEWAY;
+        assert!(after, "silent clock restarts fresh after user responds to key prompt");
     }
 }

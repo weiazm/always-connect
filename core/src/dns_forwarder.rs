@@ -31,6 +31,7 @@ use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget, QueryError, R
 pub(crate) mod candidate;
 mod packet;
 mod rules;
+pub(crate) mod self_probe;
 mod unanswered;
 mod warm;
 mod upstream;
@@ -147,6 +148,7 @@ struct Settings {
     physical_binding: Option<InterfaceBinding>,
     tunnel_binding: Option<InterfaceBinding>,
     tunnel_domains: Arc<Vec<String>>,
+    attached_lans: Arc<Vec<(u32, u32)>>,
 }
 
 // Only the latest failed VPN A lookup is shown in the local panel.
@@ -157,6 +159,13 @@ struct DnsFailure {
     reason: &'static str,
 }
 
+// VPN name resolved into the Mac's own attached LAN subnet (§138, F-24).
+struct LanOverlap {
+    epoch: u64,
+    observed: Instant,
+    name: String,
+}
+
 
 pub struct Inner {
     upstream_port: u16,
@@ -164,6 +173,7 @@ pub struct Inner {
     settings: RwLock<Settings>,
     on_answer: Option<AnswerHook>,
     recent_failure: Mutex<Option<DnsFailure>>,
+    lan_overlap: Mutex<Option<LanOverlap>>,
     /// A query went unanswered since the system cache was last refreshed
     /// for a recovery, and when that refresh was asked for (§94.7).
     recovery: Mutex<RecoveryFlush>,
@@ -182,6 +192,7 @@ pub struct Inner {
     pool: Pool,
     warm: Mutex<warm::Warm>,
     unanswered: unanswered::Unanswered,
+    self_probe: Arc<self_probe::ProbeGate>,
 }
 
 struct PathSlot<'a>(&'a AtomicUsize);
@@ -313,6 +324,31 @@ impl Inner {
         Some(format!("最近一分钟，{} 查询失败：{}", issue.name, issue.reason))
     }
 
+    fn record_lan_overlap(&self, epoch: u64, name: &str) {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) {
+            return;
+        }
+        let mut overlap = self.lan_overlap.lock().unwrap();
+        let first_in_epoch = overlap.as_ref().is_none_or(|prev| prev.epoch != epoch);
+        *overlap = Some(LanOverlap { epoch, observed: Instant::now(), name: name.to_owned() });
+        if first_in_epoch {
+            crate::network_guard::log("dns forwarder: VPN name resolved into attached local subnet (F-24)");
+        }
+    }
+
+    /// Local panel warning when a VPN name resolves into the Mac's own
+    /// attached LAN subnet (DESIGN §138, F-24). Never alters routes.
+    pub(crate) fn lan_overlap_notice(&self) -> Option<String> {
+        let settings = self.settings.read().unwrap();
+        let mut overlap = self.lan_overlap.lock().unwrap();
+        let issue = overlap.as_ref()?;
+        if !settings.enabled || settings.epoch != issue.epoch || issue.observed.elapsed() >= Duration::from_secs(120) {
+            *overlap = None;
+            return None;
+        }
+        Some(format!("当前局域网和公司内网网段重合，{} 等公司网站可能打不开；换一个网络可避免", issue.name))
+    }
+
     fn resolve_in_session(&self, query: &[u8], session: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<u8>> {
         self.resolve_with(query, session, false)
     }
@@ -320,6 +356,15 @@ impl Inner {
     /// The same for a program on this Mac, noting whether it got its answer.
     fn serve(&self, query: &[u8], session: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
         use unanswered::Outcome;
+        if let Some(q) = question(query) {
+            let clean = trim_dots(&q.name);
+            if self.self_probe.match_probe(&clean) {
+                let mut reply = empty_answer(query)?;
+                reply[3] = (reply[3] & 0xf0) | 3;
+                return Some(reply);
+            }
+            self.self_probe.note_ordinary_query();
+        }
         let resolve = || self.resolve_in_session(query, Some(session));
         match question(query) {
             Some(q) if q.qtype == TYPE_A => self.unanswered.watch(&trim_dots(&q.name), resolve, |answer| {
@@ -329,6 +374,18 @@ impl Inner {
             }),
             _ => resolve(),
         }
+    }
+
+    pub(crate) fn system_dns_bypassed(&self) -> bool {
+        let (enabled, epoch) = {
+            let settings = self.settings.read().unwrap();
+            (settings.enabled, settings.epoch)
+        };
+        enabled && self.self_probe.is_bypassed(epoch)
+    }
+
+    pub(crate) fn dns_bypass_notice(&self) -> Option<&'static str> {
+        self.system_dns_bypassed().then_some(self_probe::SYSTEM_DNS_BYPASSED)
     }
 
     /// Several different names asked for just now, and not one answered.
@@ -605,6 +662,15 @@ impl Inner {
         // Production uses on_answer.
         let settings = self.settings.read().unwrap();
         if settings.epoch != epoch { return None; }
+        if q.qtype == TYPE_A && !uses_local_dns && company.is_some() && direct.is_empty() && !addresses.is_empty() {
+            let overlaps = addresses.iter().any(|ip| {
+                let v = u32::from(*ip);
+                settings.attached_lans.iter().any(|&(lo, hi)| lo <= v && v <= hi)
+            });
+            if overlaps {
+                self.record_lan_overlap(epoch, &clean_name);
+            }
+        }
         if !direct.is_empty() {
             self.direct(entry.as_deref().unwrap_or(&site_name(&q.name)), &direct);
         }
@@ -697,6 +763,8 @@ struct Listening {
     wake: std::os::fd::OwnedFd,
     thread: JoinHandle<()>,
     replies: Arc<Replies>,
+    #[cfg(test)]
+    bound: SocketAddrV4,
 }
 
 /// Workers own this gate, never a copy of the listener's descriptor. Closing
@@ -770,9 +838,11 @@ impl Forwarder {
                 timeout,
                 settings: RwLock::new(Settings { epoch,
                     rules: Arc::new(SplitRules::new(&direct)), upstreams, enabled: true, physical_binding, tunnel_binding,
-                    tunnel_domains: Arc::default() }),
+                    tunnel_domains: Arc::default(),
+                    attached_lans: Arc::new(crate::direct_routes::attached_networks()) }),
                 on_answer,
                 recent_failure: Mutex::default(),
+                lan_overlap: Mutex::default(),
                 recovery: Mutex::default(),
                 preferred_server: Default::default(),
                 names: Mutex::new(HashMap::new()),
@@ -785,6 +855,7 @@ impl Forwarder {
                 pool: Pool::default(),
                 warm: Mutex::default(),
                 unanswered: Default::default(),
+                self_probe: Arc::new(self_probe::ProbeGate::default()),
             }),
             listen,
             listening: Mutex::new(None),
@@ -804,15 +875,54 @@ impl Forwarder {
     /// they started under; the DoH pool must move with it, or every custom
     /// DNS query fails before connecting (2026-12-04: turning exit
     /// protection on while connected left protected names unresolvable).
-    fn advance_epoch(&self, settings: &mut Settings) {
-        settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-        self.inner.tunnel_https.reset(settings.epoch);
+    fn advance_epoch(&self, settings: &mut Settings) -> u64 {
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        settings.epoch = epoch;
+        epoch
+    }
+
+    fn reset_epoch_dependents(&self, epoch: u64) {
+        self.inner.tunnel_https.reset(epoch);
+        self.inner.self_probe.reset(epoch);
+    }
+
+    /// Ask the system resolver for a random `example.com` name across ~10 s
+    /// to verify that queries reach our forwarder (DESIGN §138, F-21).
+    pub fn verify_system_routing(&self) {
+        self_probe::spawn_probe(
+            Arc::clone(&self.inner),
+            Arc::clone(&self.inner.self_probe),
+            self_probe::DEFAULT_PROBE_DELAYS.to_vec(),
+            self_probe::system_resolver(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_system_routing_with(
+        &self,
+        delays: Vec<Duration>,
+        resolver: Box<dyn Fn(&str) + Send + 'static>,
+    ) {
+        self_probe::spawn_probe(
+            Arc::clone(&self.inner),
+            Arc::clone(&self.inner.self_probe),
+            delays,
+            resolver,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> Option<SocketAddrV4> {
+        self.listening.lock().unwrap().as_ref().map(|l| l.bound)
     }
 
     pub fn set_proxy(&self, routing: Option<Arc<crate::split_proxy::Routing>>) {
-        let mut settings = self.inner.settings.write().unwrap();
-        *self.inner.proxy.write().unwrap() = routing;
-        self.advance_epoch(&mut settings);
+        let epoch = {
+            let mut settings = self.inner.settings.write().unwrap();
+            *self.inner.proxy.write().unwrap() = routing;
+            self.advance_epoch(&mut settings)
+        };
+        self.reset_epoch_dependents(epoch);
     }
 
     pub fn set_rules(&self, direct: &[String]) {
@@ -820,9 +930,12 @@ impl Forwarder {
     }
 
     pub(crate) fn set_parsed_rules(&self, parsed: SplitRules) {
-        let mut settings = self.inner.settings.write().unwrap();
-        settings.rules = Arc::new(parsed);
-        self.advance_epoch(&mut settings);
+        let epoch = {
+            let mut settings = self.inner.settings.write().unwrap();
+            settings.rules = Arc::new(parsed);
+            self.advance_epoch(&mut settings)
+        };
+        self.reset_epoch_dependents(epoch);
     }
 
     pub fn set_upstreams(&self, upstreams: Upstreams) {
@@ -832,17 +945,26 @@ impl Forwarder {
         self.update_upstreams(upstreams, index, true, domains);
     }
     fn update_upstreams(&self, upstreams: Upstreams, pinned: Option<u32>, require_pin: bool, domains: &[String]) {
-        let mut settings=self.inner.settings.write().unwrap();
-        settings.physical_binding=upstreams.physical_if.as_deref().and_then(InterfaceBinding::new);
-        settings.tunnel_binding=upstreams.tunnel_if.as_deref().and_then(|name| {
-            if require_pin {pinned.and_then(|index|InterfaceBinding::pinned(name,index))}
-            else {InterfaceBinding::new(name)}
-        });
-        if settings.tunnel_domains.as_slice() != domains {
-            settings.tunnel_domains = Arc::new(domains.to_vec());
-        }
-        settings.upstreams=upstreams;
-        self.advance_epoch(&mut settings);
+        let epoch = {
+            let mut settings=self.inner.settings.write().unwrap();
+            settings.physical_binding=upstreams.physical_if.as_deref().and_then(InterfaceBinding::new);
+            settings.tunnel_binding=upstreams.tunnel_if.as_deref().and_then(|name| {
+                if require_pin {pinned.and_then(|index|InterfaceBinding::pinned(name,index))}
+                else {InterfaceBinding::new(name)}
+            });
+            if settings.tunnel_domains.as_slice() != domains {
+                settings.tunnel_domains = Arc::new(domains.to_vec());
+            }
+            settings.attached_lans = Arc::new(crate::direct_routes::attached_networks());
+            settings.upstreams=upstreams;
+            self.advance_epoch(&mut settings)
+        };
+        self.reset_epoch_dependents(epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_attached_lans(&self, lans: Vec<(u32, u32)>) {
+        self.inner.settings.write().unwrap().attached_lans = Arc::new(lans);
     }
 
     pub(crate) fn plain_tunnel_dns(&self) -> Vec<String> {
@@ -978,6 +1100,11 @@ impl Forwarder {
         let mut listening = self.listening.lock().unwrap();
         self.stop_locked(&mut listening);
         let udp: UdpSocket = listener(Type::DGRAM, self.listen)?.into();
+        #[cfg(test)]
+        let bound = match udp.local_addr()? {
+            std::net::SocketAddr::V4(addr) => addr,
+            std::net::SocketAddr::V6(_) => self.listen,
+        };
         let tcp: TcpListener = listener(Type::STREAM, self.listen)?.into();
         udp.set_nonblocking(true)?;
         tcp.set_nonblocking(true)?;
@@ -1041,7 +1168,13 @@ impl Forwarder {
             }
         })?;
         self.inner.settings.write().unwrap().enabled = true;
-        *listening = Some(Listening { wake: write_end, thread, replies });
+        *listening = Some(Listening {
+            wake: write_end,
+            thread,
+            replies,
+            #[cfg(test)]
+            bound,
+        });
         Ok(())
     }
 
@@ -1055,11 +1188,13 @@ impl Forwarder {
     fn stop_locked(&self, listening: &mut Option<Listening>) {
         use std::os::fd::AsRawFd;
         if let Some(listening) = listening.as_ref() { listening.replies.close(); }
-        {
+        let epoch = {
             let mut settings = self.inner.settings.write().unwrap();
-            self.advance_epoch(&mut settings);
+            let epoch = self.advance_epoch(&mut settings);
             settings.enabled = false;
-        }
+            epoch
+        };
+        self.reset_epoch_dependents(epoch);
         *self.inner.names.lock().unwrap() = HashMap::new();
         let Some(listening) = listening.take() else { return };
         unsafe { libc::write(listening.wake.as_raw_fd(), [1u8].as_ptr() as *const libc::c_void, 1) };

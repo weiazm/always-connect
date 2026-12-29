@@ -88,6 +88,18 @@ class Silent(BaseRequestHandler):
             pass
 
 
+class Hangup(BaseRequestHandler):
+    def handle(self):
+        self.request.close()
+
+
+class Reset(BaseRequestHandler):
+    def handle(self):
+        import socket, struct
+        self.request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+        self.request.close()
+
+
 class RedirectTLS(BaseRequestHandler):
     context = redirect_context
     delay = 0
@@ -143,14 +155,22 @@ with (
     ThreadingTCPServer(('127.0.0.1', 0), BadCertRedirectTLS) as bad_redirect,
     ThreadingTCPServer(('127.0.0.1', 0), SlowRedirectTLS) as slow,
     ThreadingTCPServer(('127.0.0.1', 0), DifferentLeafTLS) as different,
+    ThreadingTCPServer(('127.0.0.1', 0), Hangup) as hangup,
+    ThreadingTCPServer(('127.0.0.1', 0), Reset) as reset,
 ):
+    import socket
+    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed_sock.bind(('127.0.0.1', 0))
+    refused_port = closed_sock.getsockname()[1]
+    closed_sock.close()
     different.first = True
-    for server in (tls, stalled, mutual, delayed, redirect, bad_redirect, slow, different):
+    for server in (tls, stalled, mutual, delayed, redirect, bad_redirect, slow, different, hangup, reset):
         server.daemon_threads = True
         Thread(target=server.serve_forever, daemon=True).start()
     subprocess.run(['./harness', 'ca.der', str(tls.server_address[1]), str(stalled.server_address[1]),
                     str(mutual.server_address[1]), str(delayed.server_address[1]), 'support',
                     str(redirect.server_address[1]), str(bad_redirect.server_address[1]),
-                    str(slow.server_address[1]), str(different.server_address[1])],
+                    str(slow.server_address[1]), str(different.server_address[1]),
+                    str(hangup.server_address[1]), str(reset.server_address[1]), str(refused_port)],
                    check=True, timeout=35)
 PY

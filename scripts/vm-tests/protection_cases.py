@@ -44,7 +44,7 @@ SUPPORT = '/Library/Application Support/AlwaysConnect'
 APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-7])|DNS-0[7-9]|UI-0[2457])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01)\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -165,15 +165,74 @@ def helper_pid
   Integer(text[/^\s+pid = ([1-9]\d*)$/, 1] || '0', 10)
 end
 
-def restart_helper(account)
+def app_pid
+  out = read_command('/bin/ps', '-axo', 'pid=,comm=')
+  line = out.lines.find { |row| row.strip.end_with?('/AlwaysConnect.app/Contents/MacOS/AlwaysConnect') }
+  line ? Integer(line.strip.split(/\s+/, 2).first, 10) : 0
+rescue StandardError
+  0
+end
+
+def sample_process(pid)
+  return 'not running' unless pid && pid > 1
+
+  out, status = Timeout.timeout(10) do
+    Open3.capture2e({'LC_ALL' => 'C'}, '/usr/bin/sample', pid.to_s, '1', '-mayDie')
+  end
+  lines = out.scrub.lines.map(&:rstrip)
+  idx = lines.index { |line| line.start_with?('Call graph:') }
+  kept = idx ? lines[idx, 120] : lines.first(80)
+  text = kept.join("\n")
+  text = text[0, 14_000] if text.bytesize > 14_000
+  status.success? ? text : "sample exit=#{status.exitstatus}\n#{text}"
+rescue StandardError => err
+  "sample error: #{err.class}: #{err.message}"
+end
+
+def running_child_processes(hpid, apid)
+  rows = read_command('/bin/ps', '-axo', 'pid=,ppid=,stat=,etime=,comm=,args=').lines.map do |line|
+    parts = line.strip.split(/\s+/, 6)
+    next if parts.size < 5
+
+    { pid: parts[0].to_i, ppid: parts[1].to_i, stat: parts[2], etime: parts[3],
+      comm: parts[4], args: parts[5] || parts[4] }
+  end.compact
+  roots = [hpid, apid].select { |pid| pid && pid > 1 }
+  watched = roots.dup
+  changed = true
+  while changed
+    changed = false
+    rows.each do |row|
+      if watched.include?(row[:ppid]) && !watched.include?(row[:pid])
+        watched << row[:pid]
+        changed = true
+      end
+    end
+  end
+  interesting = /\b(?:pfctl|route|scutil|netstat|openconnect|sing-box|dscacheutil|networksetup|alwaysconnect|AlwaysConnect)\b/i
+  rows.select { |row| watched.include?(row[:pid]) || interesting.match?(row[:comm]) || interesting.match?(row[:args]) }
+      .first(60)
+      .map { |row| "#{row[:pid]} ppid=#{row[:ppid]} #{row[:stat]} #{row[:etime]} #{row[:args][0, 180]}" }
+rescue StandardError => err
+  ["ps error: #{err.class}: #{err.message}"]
+end
+
+def restart_helper(account, require_block: true)
   guard!(account, 40)
-  raise 'The guard no longer had block rules before SIGKILL' unless anchor.fetch(:block_rules).positive?
+  raise 'The guard no longer had block rules before SIGKILL' if require_block && !anchor.fetch(:block_rules).positive?
   previous = helper_pid
-  raise 'No live background service to kill' unless previous > 1
+  if previous <= 1
+    raise 'No live background service to kill' if require_block
+    return { idle: true, pid_changed: false }
+  end
   read_command('/bin/kill', '-9', previous.to_s)
   wait_for(30, 'launchd did not replace the killed background service') do
     current = helper_pid
-    { pid_changed: true, signal: 9 } if current > 1 && current != previous
+    if require_block
+      { pid_changed: true, signal: 9 } if current > 1 && current != previous
+    elsif current != previous
+      { pid_changed: current > 1, exited: current <= 1, signal: 9 }
+    end
   end
 end
 
@@ -418,16 +477,6 @@ worker = nil
 # Once a tunnel is up it owns the default route, so find en0 before that.
 route = CONNECTED.match?(case_id) ? network : nil
 Signal.trap('HUP', 'IGNORE')
-if %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
-  # The staged gateway answers through an SSH forward that reaches this guest
-  # from the router's address. Closing the home network would cut that too, and
-  # the tunnel with it, which no real gateway is. An anchor before the App's
-  # lets only those packets pass. With two cards the tunnel moves to the
-  # second one and the rules for that moment name only that card.
-  read_command('/bin/sh', '-c', 'printf "%s\\n" "$1" | "$2" -a "$3" -f - 2>/dev/null', 'sh',
-               "pass out quick on #{route.fetch(:interface)} inet proto tcp from any port 22 to #{route.fetch(:gateway)} no state",
-               PF, 'com.apple/100.VMTestGateway')
-end
 answer(directory, 'observer', account, { ready: true })
 if case_id == 'FB-06'
   begin
@@ -437,7 +486,7 @@ if case_id == 'FB-06'
   end
 end
 at_exit { put_app_back }
-wait_for(280, 'The guest observer exceeded its deadline') do
+wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its deadline') do
   break if File.file?(File.join(directory, 'observer-stop'))
 
   Dir.children(directory).grep(/\.request\z/).sort.each do |file|
@@ -446,11 +495,7 @@ wait_for(280, 'The guest observer exceeded its deadline') do
     seen[name] = true
     begin
       case name
-      when 'gateway-channel-closed'
-        raise 'Unexpected gateway channel request' unless %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
-        read_command(PF, '-a', 'com.apple/100.VMTestGateway', '-F', 'rules')
-        answer(directory, name, account, { closed: true })
-      when /\A(?:held|after|sample|released)-[0-9]{1,2}\z/
+      when /\A(?:held|after|sample|released)-[0-9]{1,3}\z/
         guard!(account, 2)
         status = if name.start_with?('released-')
           wait_for(5, 'The protection anchor did not clear') do
@@ -461,15 +506,106 @@ wait_for(280, 'The guest observer exceeded its deadline') do
           anchor
         end
         answer(directory, name, account, status)
-      when 'restart-helper'
+      when /\Arestart-helper(?:-[0-9]{1,2})?\z/
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
+      when /\Arestart-helper-any(?:-[0-9]{1,2})?\z/
+        raise 'Unexpected restart request' unless case_id == 'CHAOS-01'
+        answer(directory, name, account, restart_helper(account, require_block: false))
       when /\Alogin-card-[0-9]{1,2}\z/
         raise 'Unexpected login rule request' unless case_id == 'OWN-TUN-25'
         guard!(account, 5)
         rules = read_command(PF, '-a', 'com.apple/300.AlwaysConnect', '-vsr')
-        card, packets = rules.scan(/^pass out quick on (\S+) inet proto tcp from any to \S+ port = \d+ no state\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/).first
-        answer(directory, name, account, { interface: card, packets: packets.to_i, attempt: name[/\d+\z/].to_i })
+        # Login gateway rule is no longer bound to one card (§135.1). Verify
+        # gateway packets are passed (not blocked) and actually leave on the
+        # second physical interface (bridge*).
+        rule_card, gw_ip, gw_port, pass_pkts = rules.scan(
+          /^pass out quick (?:on (\S+) )?inet proto tcp from any to (\S+) port = (\d+) no state\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/
+        ).first
+        block_pkts = rules[/^block drop out quick all\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/, 1].to_i
+        second_if = read_command('/sbin/ifconfig', '-l').split.find { |iface| iface.match?(/\Abridge\d+\z/) }
+        second_if_pkts = 0
+        if second_if && gw_ip && gw_port
+          Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, '-n', '-l', '-i', second_if, '-c', '3',
+                       'tcp', 'and', 'dst', 'host', gw_ip, 'and', 'dst', 'port', gw_port) do |stdin, out, _err, wait|
+            stdin.close
+            deadline = now + 2.5
+            while now < deadline
+              ready = IO.select([out], nil, nil, [deadline - now, 0.2].min)
+              if ready
+                line = out.gets
+                break unless line
+                second_if_pkts += 1 if line.include?(gw_ip)
+                break if second_if_pkts >= 3
+              elsif !wait.alive?
+                break
+              end
+            end
+            Process.kill('TERM', wait.pid) if wait.alive? rescue nil
+            wait.join(1)
+            Process.kill('KILL', wait.pid) if wait.alive? rescue nil
+          end
+        end
+        answer(directory, name, account, {
+          interface: second_if,
+          rule_interface: rule_card,
+          packets: pass_pkts.to_i,
+          second_interface_packets: second_if_pkts,
+          block_packets: block_pkts,
+          attempt: name[/\d+\z/].to_i
+        })
+      when 'login-destinations-only'
+        raise 'Unexpected login destination check' unless case_id == 'OWN-TUN-28'
+        guard!(account, 5)
+        lines = read_command(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').lines.map(&:strip).reject(&:empty?)
+        has_block_all = lines.include?('block drop out quick all')
+        passes = lines.select { |line| line.start_with?('pass out ') }
+        allowed = lambda do |line|
+          line.include?(' on lo0 ') ||
+            line.match?(/\bon utun\d+\b/) ||
+            line.match?(/\bproto tcp from any to (?:192\.168|10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.0\.2\.)\S+ port = \d+\b/) ||
+            line.match?(/\bfrom any to (?:192\.168|10\.|172\.(?:1[6-9]|2\d|3[01])\.)\S+\b/) ||
+            line.include?('port = 68 to any port = 67') ||
+            line.include?('port = 546 to ff02::1:2 port = 547') ||
+            line.include?('to ff02::/16') ||
+            line.include?('to fe80::/10') ||
+            line.include?('224.0.0.251 port = 5353') ||
+            line.include?('ff02::fb port = 5353')
+        end
+        unexpected = passes.reject(&allowed)
+        answer(directory, name, account, { safe: has_block_all && unexpected.empty?, has_block_all: has_block_all,
+                                           pass_rules: passes.size, unexpected: unexpected })
+      when /\Asample-slow-status(?:-[0-9]{1,3})?\z/
+        raise 'Unexpected slow status sample request' unless case_id == 'CHAOS-01'
+        guard!(account, 15)
+        hpid = begin
+          helper_pid
+        rescue StandardError
+          0
+        end
+        apid = app_pid
+        children = running_child_processes(hpid, apid)
+        helper_thread = Thread.new { sample_process(hpid) }
+        app_thread = Thread.new { sample_process(apid) }
+        answer(directory, name, account, {
+          helper_pid: hpid,
+          app_pid: apid,
+          helper_sample: helper_thread.value,
+          app_sample: app_thread.value,
+          child_processes: children
+        })
+      when /\Afreeze-helper-brief-[0-9]{1,2}\z/
+        raise 'Unexpected brief freeze request' unless case_id == 'CHAOS-01'
+        guard!(account, 20)
+        frozen = helper_pid
+        raise 'No live background service to freeze' unless frozen > 1
+        read_command('/bin/kill', '-STOP', frozen.to_s)
+        begin
+          sleep 3
+        ensure
+          system('/bin/kill', '-CONT', frozen.to_s, err: File::NULL)
+        end
+        answer(directory, name, account, { frozen_seconds: 3, resumed: true, pid: frozen })
       when 'freeze-helper'
         raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
         guard!(account, 60)
@@ -550,8 +686,9 @@ def _panel_caption(rows, holding):
 @contextmanager
 def root_observer(guest, output, case_id):
     """Run the case's guest-root half: firewall reads, the en0 capture and the kills."""
+    observer_timeout = 510 if case_id == "CHAOS-01" else 310
     with ThreadPoolExecutor(max_workers=1) as worker:
-        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=292)
+        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=observer_timeout)
         try:
             def ready():
                 if observer.done():

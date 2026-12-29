@@ -36,7 +36,8 @@ enum ControlStatus {
 
         let pauseReason: String? = (state == "reconnecting" && manager.detail == "等待网络恢复") ? "no_network" : nil
         let waiting = ControlPrompt.waiting
-            ?? (manager.loginChallengePending ? "code"
+            ?? (manager.awaitingCertificatePermission ? "keychain"
+                : manager.loginChallengePending ? "code"
                 : (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil))
         let installed = manager.helperAvailable || HelperInstaller.isInstalled
         let helperMatches = HelperInstaller.installedHelperMatchesBundle
@@ -81,8 +82,10 @@ enum ControlStatus {
         let profile = ProfileStore.loadProfile()
         switch action {
         case "status":
-            await refreshFailedProxyStartup(manager)
-            await refreshDNSHealth(manager)
+            await within(seconds: 0.5) {
+                await refreshFailedProxyStartup(manager)
+                await refreshDNSHealth(manager)
+            }
             return .success(snapshot())
         case "version": return .success(["version": version])
         case "actions":
@@ -137,6 +140,26 @@ enum ControlStatus {
             if let error = result["error"] as? String { return .failure(code: "failed", message: error) }
             return .success(result)
         default: return .failure(code: "not_implemented", message: "这个动作尚未接入 App")
+        }
+    }
+
+    /// Wait at most `seconds` for optional status refreshes so `status --json`
+    /// never blocks 3–6 s on a slow XPC read; the refresh still finishes
+    /// updating the cached flags in the background (§141).
+    private static func within(seconds: TimeInterval, _ work: @escaping @MainActor () async -> Void) async {
+        let task = Task { @MainActor in await work() }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            var done = false
+            let finish: @MainActor () -> Void = {
+                guard !done else { return }
+                done = true
+                continuation.resume()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { finish() }
+            Task { @MainActor in
+                await task.value
+                finish()
+            }
         }
     }
 

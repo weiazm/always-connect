@@ -14,16 +14,18 @@
 import Foundation
 import Security
 
+private var retainedSignalSources: [DispatchSourceSignal] = []
+
 @main
 struct RelayHarness {
     static func main() {
         let args = CommandLine.arguments
         if args.count == 2, args[1] == "framing" {
             framing()
-        } else if args.count == 8 || args.count == 9, args[1] == "relay" {
+        } else if (8...10).contains(args.count), args[1] == "relay" {
             relay(Array(args.dropFirst(2)))
         } else {
-            fputs("usage: RelayHarness framing | relay <p12> <pass> <ca.der> <listen> <upstream> <client.pem> [<renewal.p12>]\n", stderr)
+            fputs("usage: RelayHarness framing | relay <p12> <pass> <ca.der> <listen> <upstream> <client.pem> [<renewal.p12> [removed]]\n", stderr)
             exit(2)
         }
     }
@@ -50,6 +52,67 @@ struct RelayHarness {
               == GatewayAddress("gw.example:8443/other") && GatewayAddress("gw.example:8443")?.port == 8443)
         check("gateway address defaults to 443", GatewayAddress("gw.example")?.port == 443)
         check("non-https address is refused", GatewayAddress("http://gw.example") == nil)
+
+        // F-11: expired company certificate with no valid renewal stops with the date instead of going direct.
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expiredAt = Date(timeIntervalSince1970: 1_790_000_000)
+        let validUntil = Date(timeIntervalSince1970: 1_830_000_000)
+        let expiredCorp = CertificateRelay.IdentityRecord(digest: "expired-corp", expires: expiredAt, issued: Date(timeIntervalSince1970: 1_760_000_000), selfSigned: false)
+        let validCorp = CertificateRelay.IdentityRecord(digest: "valid-corp", expires: validUntil, issued: Date(timeIntervalSince1970: 1_795_000_000), selfSigned: false)
+        let selfSignedValid = CertificateRelay.IdentityRecord(digest: "self-signed", expires: validUntil, issued: Date(timeIntervalSince1970: 1_795_000_000), selfSigned: true)
+        let expiredDecision = CertificateRelay.decideLoginIdentity(
+            choice: nil, valid: [selfSignedValid], all: [selfSignedValid, expiredCorp],
+            hostPreviouslyUsedCertificate: true, now: now)
+        check("expired company certificate stops with date when this gateway previously used a certificate",
+              expiredDecision == .expired(expiredAt, manual: false))
+        let directGatewayDecision = CertificateRelay.decideLoginIdentity(
+            choice: nil, valid: [selfSignedValid], all: [selfSignedValid, expiredCorp],
+            hostPreviouslyUsedCertificate: false, now: now)
+        check("gateway that never used a client certificate keeps logging in direct despite an expired cert in keychain",
+              directGatewayDecision == .noCertificate)
+        let refusalDetail = CertificateRelay.expiredDetailAfterGatewayRefusal(
+            choice: nil, valid: [selfSignedValid], all: [selfSignedValid, expiredCorp], now: now)
+        check("gateway Certificate Validation Failure surfaces the expired certificate date",
+              refusalDetail == CertificateRelay.expiredMessage(expires: expiredAt, manual: false))
+        let expiredText = CertificateRelay.expiredMessage(expires: expiredAt, manual: false)
+        check("expired certificate message gives the expiry date",
+              expiredText.contains("过期") && expiredText.range(of: #"\d{4}-\d{2}-\d{2}"#, options: .regularExpression) != nil)
+        check("valid renewal overrides expired certificate",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [validCorp], all: [validCorp, expiredCorp],
+                                                   hostPreviouslyUsedCertificate: true, now: now) == .use("valid-corp"))
+        check("no company certificates at all allows direct login",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [selfSignedValid], all: [selfSignedValid],
+                                                   hostPreviouslyUsedCertificate: true, now: now) == .noCertificate)
+        check("explicit none skips expired company certificate",
+              CertificateRelay.decideLoginIdentity(choice: "none", valid: [], all: [expiredCorp],
+                                                   hostPreviouslyUsedCertificate: true, now: now) == .noneExplicit)
+        check("manual choice pointing at expired certificate reports expired with date",
+              CertificateRelay.decideLoginIdentity(choice: "expired-corp", valid: [], all: [expiredCorp], now: now) == .expired(expiredAt, manual: true))
+
+        // F-15: remember last successful issuer+subject so a newer unrelated cert (e.g. Wi-Fi)
+        // does not steal automatic selection; manual choice always overrides.
+        let vpnOld = CertificateRelay.IdentityRecord(
+            digest: "vpn-old", expires: Date(timeIntervalSince1970: 1_820_000_000),
+            issued: Date(timeIntervalSince1970: 1_790_000_000), selfSigned: false,
+            issuerDigest: "issuer-vpn", subjectDigest: "subj-vpn")
+        let vpnRenewed = CertificateRelay.IdentityRecord(
+            digest: "vpn-new", expires: Date(timeIntervalSince1970: 1_840_000_000),
+            issued: Date(timeIntervalSince1970: 1_795_000_000), selfSigned: false,
+            issuerDigest: "issuer-vpn", subjectDigest: "subj-vpn")
+        let wifiNewer = CertificateRelay.IdentityRecord(
+            digest: "wifi-newer", expires: Date(timeIntervalSince1970: 1_860_000_000),
+            issued: Date(timeIntervalSince1970: 1_798_000_000), selfSigned: false,
+            issuerDigest: "issuer-wifi", subjectDigest: "subj-wifi")
+        let lastSuccess = CertificateRelay.IssuerSubject(issuer: "issuer-vpn", subject: "subj-vpn")
+        check("automatic choice prefers last successful issuer+subject over newer unrelated cert",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [wifiNewer, vpnOld],
+                                                   all: [wifiNewer, vpnOld], preferred: lastSuccess, now: now) == .use("vpn-old"))
+        check("automatic choice picks newer renewal matching last successful issuer+subject",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [wifiNewer, vpnOld, vpnRenewed],
+                                                   all: [wifiNewer, vpnOld, vpnRenewed], preferred: lastSuccess, now: now) == .use("vpn-new"))
+        check("manual choice always overrides last successful issuer+subject",
+              CertificateRelay.decideLoginIdentity(choice: "wifi-newer", valid: [wifiNewer, vpnOld],
+                                                   all: [wifiNewer, vpnOld], preferred: lastSuccess, now: now) == .use("wifi-newer"))
         print("framing FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
@@ -74,7 +137,11 @@ struct RelayHarness {
         }
         guard let der, let first = identity(p12) else { fputs("identity import failed\n", stderr); exit(2) }
         var renewal: (() -> CertificateRelay.ClientIdentity?)?
-        if a.count == 7 {
+        let removedMode = a.count >= 8 && a[7] == "removed"
+        let mode = a.count >= 8 ? a[7] : ""
+        let keyModes = ["key-prompt", "slow-no-prompt", "dead-after-cert", "prompt-dismissed-dead", "path-events"]
+        let isKeyMode = keyModes.contains(mode)
+        if a.count >= 7 && !isKeyMode {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
             else { fputs("renewal import failed\n", stderr); exit(2) }
             renewal = {
@@ -84,10 +151,98 @@ struct RelayHarness {
             }
         }
         let relay = CertificateRelay(host: "localhost", port: listen, identity: first,
-                                     expires: renewal == nil ? nil : Date(timeIntervalSinceNow: -60),
-                                     renewal: renewal, upstreamPort: upstream, anchor: ca)
+                                     expires: renewal == nil || removedMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
+                                     digest: "initial-digest",
+                                     renewal: renewal,
+                                     isPresent: removedMode ? { $0 != "initial-digest" } : { _ in true },
+                                     upstreamPort: upstream, anchor: ca)
+        switch mode {
+        case "key-prompt":
+            // Positive evidence: SecurityAgent dialog is visible on screen.
+            relay.gatewaySilentTimeout = 0.8
+            relay.handshakeMaxTimeout = 1.2
+            relay.keyPermissionTimeout = 6
+            relay.keyPromptRevealDelay = 0.2
+            relay.keyPromptWatchInterval = 0.2
+            relay.challengeDelay = 1.6
+            relay.isKeyPromptVisible = { true }
+        case "slow-no-prompt":
+            // Slow gateway (0.6 s after CertificateRequest), no SecurityAgent dialog:
+            // must complete without showing the key-permission notice.
+            relay.gatewaySilentTimeout = 2.0
+            relay.handshakeMaxTimeout = 4.0
+            relay.keyPromptRevealDelay = 0.15
+            relay.challengeDelay = 0.6
+            relay.isKeyPromptVisible = { false }
+        case "dead-after-cert":
+            // Line stalls after CertificateRequest with no SecurityAgent dialog:
+            // must time out within the normal deadline and count as silent gateway.
+            relay.gatewaySilentTimeout = 0.6
+            relay.handshakeMaxTimeout = 1.2
+            relay.keyPermissionTimeout = 10
+            relay.keyPromptRevealDelay = 0.15
+            relay.challengeDelay = 3.0
+            relay.isKeyPromptVisible = { false }
+        case "prompt-dismissed-dead":
+            // SecurityAgent appears briefly then disappears while the line is dead:
+            // notice must clear and normal timeout must resume (never wait 10 s).
+            var firstCheck: Date?
+            relay.gatewaySilentTimeout = 0.6
+            relay.handshakeMaxTimeout = 1.2
+            relay.keyPermissionTimeout = 10
+            relay.keyPromptRevealDelay = 0.15
+            relay.keyPromptWatchInterval = 0.15
+            relay.challengeDelay = 5.0
+            relay.isKeyPromptVisible = {
+                let start = firstCheck ?? { let now = Date(); firstCheck = now; return now }()
+                return Date().timeIntervalSince(start) < 0.5
+            }
+        case "path-events":
+            // Test seam for §137.8 (OWN-TUN-28): inject betterPath (SIGUSR1)
+            // and viability=false (SIGUSR2) on the latest relayed pair.
+            relay.pathGoneDelay = 3.0
+            relay.betterPathDelay = 0.4
+            relay.unviableBetterPathDelay = 0.25
+            let sinkLock = NSLock()
+            var latestSink: CertificateRelay.PathEventSink?
+            relay.onPairStarted = { sink in
+                sinkLock.lock()
+                latestSink = sink
+                sinkLock.unlock()
+            }
+            let sigQueue = DispatchQueue(label: "relay.harness.signals")
+            signal(SIGUSR1, SIG_IGN)
+            signal(SIGUSR2, SIG_IGN)
+            let betterSource = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: sigQueue)
+            betterSource.setEventHandler {
+                sinkLock.lock()
+                let sink = latestSink
+                sinkLock.unlock()
+                sink?.setBetterPath(true)
+            }
+            betterSource.resume()
+            let unviableSource = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: sigQueue)
+            unviableSource.setEventHandler {
+                sinkLock.lock()
+                let sink = latestSink
+                sinkLock.unlock()
+                sink?.setViable(false)
+            }
+            unviableSource.resume()
+            retainedSignalSources.append(contentsOf: [betterSource, unviableSource])
+        default:
+            break
+        }
+        relay.onKeyPermissionChanged = { waiting in
+            print("KEY_PERMISSION \(waiting ? "waiting" : "done")")
+            fflush(stdout)
+        }
         relay.onGatewayTrustChanged = { trusted in
             print("GATEWAY_TRUST \(trusted ? "accepted" : "rejected")")
+            fflush(stdout)
+        }
+        relay.onGatewayUnreachable = { ip in
+            print("GATEWAY_UNREACHABLE \(ip)")
             fflush(stdout)
         }
         let prepared: CertificateRelay.Prepared

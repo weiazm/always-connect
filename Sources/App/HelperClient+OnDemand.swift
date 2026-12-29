@@ -50,10 +50,16 @@ extension HelperClient {
             self?.onDemandDisconnect.recover()
             self?.refreshStatus()
         }
+        onDemand.authRefusedChanged = { ProfileStore.saveAuthRefused($0) }
         onDemand.changed = { [weak self] in
             guard let self else { return }
             self.onDemandPaused = self.onDemand.state.paused
             self.onDemandRuleName = self.onDemand.ruleName
+            self.authRefused = self.onDemand.authRefused
+        }
+        if ProfileStore.loadAuthRefused() {
+            onDemand.credentialsRefused()
+            authRefused = onDemand.authRefused
         }
         networkFacts.networkChanged = { [weak self] in self?.scheduleOnDemandEvaluation() }
         onDemandSettingsChanged()

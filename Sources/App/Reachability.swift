@@ -75,17 +75,37 @@ final class Reachability {
         send(["kind": "probed", "token": token, "ok": ok, "offline": !ok && offline()])
     }
 
-    private static let session: URLSession = {
+    /// Straight out, the way the tunnel carries it. The proxy in the system
+    /// settings is somebody else's and may be long gone: asked through it, a
+    /// good VPN looked dead and was given up after half a minute (§135.4).
+    private static let direct = session { $0.connectionProxyDictionary = [:] }
+    /// The way the Mac's browsers go: on some networks the only one.
+    private static let system = session { _ in }
+
+    private static func session(_ adjust: (URLSessionConfiguration) -> Void) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 4
         configuration.timeoutIntervalForResource = 5
         configuration.waitsForConnectivity = false
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.httpMaximumConnectionsPerHost = 1
+        adjust(configuration)
         return URLSession(configuration: configuration)
-    }()
+    }
 
     private static func ask(_ urls: [URL], completion: @escaping (Bool) -> Void) {
+        ask(urls, in: direct) { answered in
+            guard !answered, proxyIsSet() else { completion(answered); return }
+            ask(urls, in: system, completion: completion)
+        }
+    }
+
+    private static func proxyIsSet() -> Bool {
+        let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
+        return settings.contains { $0.key.hasSuffix("Enable") && ($0.value as? Int) == 1 }
+    }
+
+    private static func ask(_ urls: [URL], in session: URLSession, completion: @escaping (Bool) -> Void) {
         let group = DispatchGroup()
         let lock = NSLock()
         var answered = false

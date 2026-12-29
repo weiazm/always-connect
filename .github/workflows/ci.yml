@@ -259,6 +259,8 @@ jobs:
         run: scripts/helper-installer-test.sh
       - name: Protected login gateway preparation (loopback TLS)
         run: scripts/login-gateway-test.sh
+      - name: System roots CA bundle (Apple roots + admin-trusted System keychain CAs)
+        run: scripts/system-roots-test.sh
       - name: Egress probe over a numeric peer with a DNS-name certificate
         run: scripts/egress-peer-probe-test.sh
       - name: Egress probe across Swift EgressProbe and Rust OneShotBridge (SOCKS5 + TLS)

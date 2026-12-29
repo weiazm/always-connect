@@ -199,6 +199,15 @@ pub extern "C" fn ac_dhcp_dns(bytes: *const u8, count: usize) -> *mut c_char {
     CString::new(values.join(",")).unwrap().into_raw()
 }
 
+/// Does a program on this Mac take connections on this port?
+#[no_mangle]
+pub extern "C" fn ac_loopback_listens(port: u32) -> bool {
+    u16::try_from(port).is_ok_and(|port| {
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        crate::child_io::tcp_connect(&address, std::time::Duration::from_millis(300)).is_ok()
+    })
+}
+
 /// Loopback-only compatibility notice probe, never a VPN DNS fallback.
 #[no_mangle]
 pub extern "C" fn ac_loopback_dns_busy(port: u32,timeout_milliseconds:u32)->bool {

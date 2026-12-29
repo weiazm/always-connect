@@ -7,6 +7,7 @@
 //! Unchanged node sets never restart; generations swap atomically and old
 //! generations stay alive only until their remaining in-flight streams close.
 
+mod address;
 pub mod config;
 pub mod probe;
 pub mod process;
@@ -86,6 +87,13 @@ struct ManagerInner {
     draining: Vec<Weak<GenerationLease>>,
     /// Nodes that failed validation or DNS resolution in the latest sync.
     unavailable: HashMap<usize, String>,
+    /// Nodes whose server name had no address: when their next use may ask
+    /// again, and how often it was in vain (§135.2). Nothing runs meanwhile.
+    unresolved: HashMap<usize, (Instant, usize)>,
+    /// The last address of every server name, for a moment without DNS.
+    known_ips: HashMap<String, Ipv4Addr>,
+    /// When a node's address was last asked again because nothing opened.
+    doubted: HashMap<usize, Instant>,
     /// Trojan per-node tunnel preference deadline (60s after a tunnel success).
     tunnel_until: HashMap<usize, Instant>,
     /// Whether the active session allows Trojan via-own-tunnel retry.
@@ -118,6 +126,9 @@ impl Default for ManagerInner {
             current: None,
             draining: Vec::new(),
             unavailable: HashMap::new(),
+            unresolved: HashMap::new(),
+            known_ips: HashMap::new(),
+            doubted: HashMap::new(),
             tunnel_until: HashMap::new(),
             allow_vpn_tunnel: false,
             backoff_step: 0,
@@ -304,6 +315,8 @@ impl ManagedManager {
             return;
         }
 
+        state.unresolved.clear();
+        state.doubted.clear();
         if path_changed {
             state.tunnel_until.clear();
             state.backoff_step = 0;
@@ -374,7 +387,11 @@ impl ManagedManager {
                     }
                 }
             } else {
+                // Its connections belong to the path before. Forget the
+                // fingerprints as well: with them, the same addresses looked
+                // like nothing to do and no entrance ever came back (§135.2).
                 cur.entrances.clear();
+                cur.fingerprints.clear();
                 for &idx in specs.keys() {
                     routing.set_managed_unavailable(idx, "正在应用新的代理配置…".into());
                 }
@@ -469,7 +486,8 @@ impl ManagedManager {
             let rev = state.desired_rev;
             let reconciling = state.reconciling_rev == Some(rev);
             if !reconciling {
-                if let Some(reason) = state.unavailable.get(&index) {
+                let due = state.unresolved.get(&index).is_some_and(|(at, _)| Instant::now() >= *at);
+                if let Some(reason) = state.unavailable.get(&index).filter(|_| !due) {
                     return Err(reason.clone());
                 }
                 // Trigger single-flight on-demand engine startup.
@@ -668,6 +686,8 @@ impl ManagedManager {
             }
             idx
         };
+        // Someone is looking: no waiting for the next turn.
+        if let Some((at, _)) = self.inner.lock().unwrap().unresolved.get_mut(&idx) { *at = Instant::now(); }
         let (ent, guard) = self.ensure_ready_for(idx, timeout).map_err(Some)?;
         let prefer_tunnel = self.prefer_tunnel(idx);
         Ok((ent.local, ent.tunnel, prefer_tunnel, guard))
@@ -866,12 +886,10 @@ fn ensure_idle_watcher_locked(
                         let after_retire = st.test_after_retire_before_term.take();
                         if let Some(old) = old {
                             old.stop_monitor.store(true, Ordering::Release);
-                            if st.path_ready {
+                            if st.path_ready && st.reconciling_rev.is_none() {
                                 if let Some(routing) = st.routing.clone() {
-                                    for &idx in old.entrances.keys() {
-                                        if st.specs.contains_key(&idx) {
-                                            routing.set_managed_standby(idx);
-                                        }
+                                    for &idx in st.specs.keys().filter(|idx| !st.unavailable.contains_key(idx)) {
+                                        routing.set_managed_standby(idx);
                                     }
                                 }
                             }
@@ -955,7 +973,15 @@ fn reconcile_worker(
         if is_stale() {
             return;
         }
-        match resolve_host_ipv4(spec.host(), resolver.as_ref()) {
+        let found = resolve_host_ipv4(spec.host(), resolver.as_ref());
+        let known = {
+            let mut state = inner.lock().unwrap();
+            if let Some(ip) = found { state.known_ips.insert(spec.host().to_owned(), ip); }
+            state.known_ips.get(spec.host()).copied()
+        };
+        // No answer right now: the address it had is the best guess, and
+        // address_in_doubt corrects it when nothing opens there.
+        match found.or(known) {
             Some(ip) => {
                 let want_if = spec.allows_via_cisco().then(|| tunnel_if.clone()).flatten();
                 fingerprints.insert(
@@ -983,9 +1009,13 @@ fn reconcile_worker(
             return;
         }
         for (&idx, reason) in &bad_nodes {
+            let vain = state.unresolved.get(&idx).map_or(0, |(_, vain)| vain + 1);
+            let again = Instant::now() + Duration::from_secs(BACKOFF_SECS[vain.min(BACKOFF_SECS.len() - 1)]);
+            state.unresolved.insert(idx, (again, vain));
             state.unavailable.insert(idx, reason.clone());
-            routing.set_managed_unavailable(idx, reason.clone());
+            routing.set_managed_unavailable_until(idx, reason.clone(), Some(again));
         }
+        for idx in fingerprints.keys() { state.unresolved.remove(idx); }
         if fingerprints.is_empty() {
             if let Some(old) = state.current.take() {
                 old.stop_monitor.store(true, Ordering::Release);

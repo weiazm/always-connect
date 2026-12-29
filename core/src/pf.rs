@@ -178,7 +178,10 @@ pub(crate) fn login_rules_with_proxy(physical: &str, gateways: &[String], port: 
     add_proxy_interface(&mut out, proxy);
     for raw in gateways {
         let ip = raw.parse::<std::net::IpAddr>().ok()?;
-        out.push_str(&format!("pass out quick on {physical} proto tcp to {ip} port {port} no state\n"));
+        // Whatever card the system uses, as in the rules after login (§25.3):
+        // the login goes out by the default route, and a cable plugged in
+        // while the phone is asked must not cut it off (§135.1).
+        out.push_str(&format!("pass out quick proto tcp to {ip} port {port} no state\n"));
     }
     if let Some(f) = flow {
         if f.interface != physical || f.peer.port() != port || f.source.port() < 1024 || f.listener == 0 ||

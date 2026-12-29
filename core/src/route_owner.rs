@@ -209,7 +209,9 @@ type Attached = [(String, (u32, u32))];
 
 /// The physical path by the one rule (physical_path): the services the
 /// system lists, else the default routes the table shows, else the network
-/// the ledger recorded. A router must be on its card's own network.
+/// the ledger recorded. Table and ledger fallbacks require the router to be
+/// on its card's own subnet; routers supplied directly by system configd do
+/// not, so /32 links and NAT64 routers work (DESIGN §138, F-25).
 fn choose_physical(
     table: &Table<'_>,
     preferred: Option<&Physical>,
@@ -217,6 +219,9 @@ fn choose_physical(
     configured: Vec<Service>,
     choose: impl Fn(&[Service], &str) -> Option<usize>,
 ) -> Option<Physical> {
+    let card_attached = |path: &Physical| {
+        attached.iter().any(|(interface, _)| *interface == path.interface)
+    };
     let reachable = |path: &Physical| {
         attached.iter().any(|(interface, (lo, hi))| {
             *interface == path.interface && (*lo..=*hi).contains(&u32::from(path.router))
@@ -234,7 +239,7 @@ fn choose_physical(
     let mut paths: Vec<_> = configured
         .iter()
         .filter_map(|service| Physical::parse(&service.interface, &service.router))
-        .filter(&reachable)
+        .filter(&card_attached)
         .collect();
     if paths.is_empty() {
         paths = from_table();
@@ -319,22 +324,10 @@ impl Kernel for System {
     }
 
     fn remove_dns(&self, tunnel: &str) -> bool {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut command = Command::new("/usr/sbin/scutil");
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let Ok(mut child) = crate::child_io::spawn(&mut command) else {
-            return false;
-        };
+        let mut command = std::process::Command::new("/usr/sbin/scutil");
         let input = format!("open\nremove State:/Network/Service/{tunnel}/IPv4\nremove State:/Network/Service/{tunnel}/DNS\nclose\n");
-        let written = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(input.as_bytes()).is_ok());
-        child.wait().is_ok_and(|status| status.success()) && written
+        crate::child_io::run_bounded(&mut command, Some(input.as_bytes()), Duration::from_secs(2))
+            .is_ok_and(|out| out.status.success())
     }
 }
 

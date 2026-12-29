@@ -13,7 +13,7 @@ SCHEMA = 1
 MODES = {"all", "resume", "rerun-failed"}
 FAILURES = {"fail", "flaky", "inject-failed", "blocked"}
 RESULTS = FAILURES | {"pass"}
-WORKER_PROGRESS = ("vm_counts", "queued", "guest_macos", "sample_error")
+WORKER_PROGRESS = ("vm_counts", "queued", "guest_macos", "sample_error", "host_connectivity")
 
 
 def load(work):
@@ -132,6 +132,7 @@ def finish(work, state, batch_report, exit_code):
         "sha": state["sha"], "candidate": state["candidate"], "exit_code": exit_code,
         "finished_at": _now(),
         "host_network": deepcopy(batch_report.get("host_network", {})),
+        "host_connectivity": deepcopy(batch_report.get("host_connectivity")),
         "disk_cleanup": deepcopy(batch_report.get("disk_cleanup", {})),
         "host_cases": {case_id: deepcopy(row) for case_id, row in batch_report.get("cases", {}).items()
                        if row.get("group") == "host-batch" or case_id.startswith("HOST-")},
@@ -182,6 +183,10 @@ def _apply_report(state, report):
             row.update(status=status, sha=state["sha"], candidate=state["candidate"],
                        notes=incoming.get("notes"), attempts=deepcopy(incoming.get("attempts", [])),
                        observed=deepcopy(incoming.get("observed")), evidence=deepcopy(incoming.get("evidence", [])))
+            if incoming.get("env_reason"):
+                row["env_reason"] = incoming["env_reason"]
+            else:
+                row.pop("env_reason", None)
             row.pop("pending_reason", None)
             completed.add(case_id)
         elif status == "not-run" and case_id not in completed and incoming.get("notes"):
@@ -330,6 +335,10 @@ def _markdown(state):
                          f"候选盘 {disk.get('candidate_disks_allocated_bytes', 0)} 字节，"
                          f"基线占用 {disk['base_disk_allocated_bytes'] / 2**30:.1f} GiB，"
                          f"可用 {disk['available_bytes'] / 2**30:.1f} GiB。")
+        if host.get("host_connectivity") and host["host_connectivity"].get("outage_count"):
+            conn = host["host_connectivity"]
+            lines.append(f"宿主机连通检查：共 {conn['checks']} 次，期间宿主机断网 {conn['outage_count']} 次"
+                         f"（累计 {conn.get('total_outage_seconds', 0.0):.1f} 秒）。")
         if host["error"]:
             lines.append(f"执行问题 · {plain(host['error'])}")
         for case_id, row in host.get("host_cases", {}).items():

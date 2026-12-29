@@ -93,6 +93,11 @@ struct HelperMain {
 
     static func daemon() {
         HelperSession.trimLog()
+        // launchd starts us with room for 256 open files; the proxied
+        // connections we allow need far more, and running out stops DNS,
+        // pfctl and route as well (DESIGN §135.3).
+        let files = ac_raise_file_limit()
+        if files < 4096 { NSLog("AlwaysConnect: 可同时打开的文件只有 \(files) 个") }
         if !TestSeam.isActive {
             let support = CLIOrchestrator.defaultSupportDir
             Observability.start(at: support)
@@ -102,14 +107,18 @@ struct HelperMain {
         _ = NetworkEvents.shared
         let daemon = HelperDaemon()
         retainedDaemon = daemon
-        // launchd stops the daemon with SIGTERM (an update, an uninstall)
-        // and does not take openconnect down with it: an orphaned child
-        // kept retrying through a relay that no longer existed (§23.7).
+        // launchd stops the daemon with SIGTERM (an update, an uninstall,
+        // or the user turning the background item off in Login Items).
+        // Without a fresh service-update.pending marker, treat SIGTERM as an
+        // intentional stop and release the network instead of stranding the
+        // Mac blocked (DESIGN §140.1). Crashes (SIGKILL/fault) never reach
+        // here and keep the 2-minute fail-closed grace period intact.
         signal(SIGTERM, SIG_IGN)
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
         term.setEventHandler {
+            let updating = ac_service_update_pending(CLIOrchestrator.defaultSupportDir.path) != 0
             ac_network_snapshot_update(1)
-            daemon.shutdown()
+            daemon.shutdown(releaseNetwork: !updating)
             ac_network_events_flush(1)
             Observability.flush()
             exit(0)
@@ -348,6 +357,12 @@ struct HelperMain {
             case .approvalDeclined:
                 print("TERMINAL approval-declined")
                 exitCode = 5
+            case .serverDisconnected:
+                print("TERMINAL server-disconnected")
+                exitCode = 6
+            case .credentialsRejected:
+                print("TERMINAL credentials-rejected")
+                exitCode = 1
             case .componentMissing:
                 print("TERMINAL component-missing")
                 exitCode = 4
@@ -395,6 +410,8 @@ struct HelperMain {
     }
 }
 
+@_silgen_name("ac_raise_file_limit") private func ac_raise_file_limit() -> UInt64
+@_silgen_name("ac_service_update_pending") private func ac_service_update_pending(_ support: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_route_owner_command")
 private func ac_route_owner_command(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>,
                                     _ action: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

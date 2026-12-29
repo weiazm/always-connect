@@ -60,9 +60,9 @@ final class NetworkFacts: NSObject, CLLocationManagerDelegate {
         var candidates: [(NWInterface, String)] = []
         for key in keys.sorted() {
             guard let state = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
-                let name = state["InterfaceName"] as? String, name.hasPrefix("en"),
+                let name = state["InterfaceName"] as? String, PhysicalNetwork.isPhysical(name),
                 let i = path.availableInterfaces.first(where: {
-                    $0.name == name && ($0.type == .wifi || $0.type == .wiredEthernet)
+                    $0.name == name && ($0.type == .wifi || $0.type == .wiredEthernet || $0.type == .other)
                 })
             else { continue }
             candidates.append((i, String(key.dropLast(5))))
@@ -236,6 +236,7 @@ final class OnDemandNetworkProbe {
             params = .tcp
         }
         params.requiredInterface = interface
+        params.preferNoProxies = true
         let c = NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: plan.port)!, using: params)
         connection = c
         c.stateUpdateHandler = { [self] state in

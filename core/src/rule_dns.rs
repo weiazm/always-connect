@@ -435,6 +435,9 @@ impl HttpsPool {
 
     pub fn reset(&self, epoch: u64) {
         let mut state = self.state.lock().unwrap();
+        if epoch < state.epoch {
+            return;
+        }
         *state = HttpsState { epoch, idle: Vec::new() };
         self.has_idle.store(false, Ordering::Release);
     }

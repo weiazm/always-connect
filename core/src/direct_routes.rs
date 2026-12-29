@@ -21,9 +21,10 @@ use table::{Path as RoutePath, Table};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 
 pub fn is_network(value: &str) -> bool {
@@ -95,6 +96,68 @@ pub fn attached_networks() -> Vec<(u32, u32)> {
     attached_interfaces().into_iter().map(|(_, n)| n).collect()
 }
 
+fn is_local_private(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || (a == 198 && (b == 18 || b == 19))
+}
+
+/// Directly attached private subnets on routerless local VM/container interfaces
+/// (`bridge*`, `vmenet*`, `vmnet*`), capped at `/16` (DESIGN §138, F-23).
+pub(crate) fn local_vm_networks_from(
+    entries: &[(String, Ipv4Addr, Ipv4Addr)],
+    routed: &HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, addr, mask) in entries {
+        if !crate::physical_path::is_vm_network(name) || routed.contains(name) {
+            continue;
+        }
+        let a = u32::from(*addr);
+        if a >> 16 == 0xA9FE || addr.is_loopback() { continue; }
+        let mut m = u32::from(*mask);
+        if m == 0 { continue; }
+        if m < 0xFFFF_0000 { m = 0xFFFF_0000; }
+        let lo = a & m;
+        let hi = lo | !m;
+        let (first, last) = (Ipv4Addr::from(lo), Ipv4Addr::from(hi));
+        if !is_local_private(first) || !is_local_private(last) { continue; }
+        let bits = m.leading_ones();
+        if bits < 16 { continue; }
+        let cidr = format!("{first}/{bits}");
+        if !out.contains(&cidr) { out.push(cidr); }
+    }
+    out
+}
+
+pub fn local_vm_networks() -> Vec<String> {
+    let routed: HashSet<String> = crate::physical_path::services()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.interface)
+        .collect();
+    let mut entries = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Vec::new();
+    }
+    let mut cursor = list;
+    while !cursor.is_null() {
+        let e = unsafe { &*cursor };
+        cursor = e.ifa_next;
+        if e.ifa_flags & libc::IFF_UP as u32 == 0 || e.ifa_addr.is_null() || e.ifa_netmask.is_null()
+            || unsafe { (*e.ifa_addr).sa_family } as i32 != libc::AF_INET
+        {
+            continue;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }.to_string_lossy().into_owned();
+        let addr = Ipv4Addr::from(u32::from_be(unsafe { (*(e.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr }));
+        let mask = Ipv4Addr::from(u32::from_be(unsafe { (*(e.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr }));
+        entries.push((name, addr, mask));
+    }
+    unsafe { libc::freeifaddrs(list) };
+    local_vm_networks_from(&entries, &routed)
+}
+
 /// Which networks get a route via the physical gateway (§28.5): all but
 /// those inside a network the Mac sits on (reached directly; a gateway
 /// route would break that LAN). A wider network that merely contains it
@@ -146,8 +209,8 @@ pub(crate) fn route(args: &[&str]) -> i32 {
 
 pub(crate) fn route_in_scope(args: &[&str], scope: crate::network_log::RouteScope) -> i32 {
     let mut command = Command::new("/sbin/route");
-    command.args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = crate::child_io::spawn(&mut command).and_then(|child| child.wait_with_output());
+    command.args(args).env("LC_ALL", "C");
+    let output = crate::child_io::run_bounded(&mut command, None, std::time::Duration::from_secs(2));
     let accepted = output.as_ref().is_ok_and(|o| acknowledged(args, o.status.success(), &o.stdout, &o.stderr));
     crate::network_log::route_result(args, scope, accepted, &output);
     if accepted { 0 } else { -1 }
@@ -1012,5 +1075,27 @@ mod tests {
         let nets: Vec<String> = ["192.168.20.0/22", "192.168.30.0/23", "172.16.0.0/12"].iter().map(|s| s.to_string()).collect();
         assert_eq!(networks_to_route(&nets, &two), vec!["172.16.0.0/12"]);
         assert!(is_network("10.0.0.0/8") && !is_network("10.0.0.0/0") && !is_network("10.0.0.0"));
+    }
+
+    #[test]
+    fn routerless_local_vm_private_networks_are_collected_and_routed_or_public_excluded() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let entries = vec![
+            ("bridge100".into(), ip("10.211.55.2"), ip("255.255.255.0")),
+            ("vmenet0".into(), ip("192.168.64.1"), ip("255.255.255.0")),
+            ("vmnet8".into(), ip("172.16.88.1"), ip("255.255.255.0")),
+            ("bridge101".into(), ip("198.19.249.1"), ip("255.255.255.0")),
+            // A Thunderbolt bridge with a router is a physical LAN, not a VM network.
+            ("bridge0".into(), ip("192.168.1.5"), ip("255.255.255.0")),
+            // Physical en0, link-local, and public addresses are excluded.
+            ("en0".into(), ip("192.168.2.5"), ip("255.255.255.0")),
+            ("bridge102".into(), ip("169.254.10.1"), ip("255.255.0.0")),
+            ("bridge103".into(), ip("203.0.113.1"), ip("255.255.255.0")),
+        ];
+        let routed: HashSet<String> = ["bridge0".to_string(), "en0".to_string()].into_iter().collect();
+        assert_eq!(
+            local_vm_networks_from(&entries, &routed),
+            vec!["10.211.55.0/24", "192.168.64.0/24", "172.16.88.0/24", "198.19.249.0/24"]
+        );
     }
 }

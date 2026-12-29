@@ -695,6 +695,18 @@ pub(crate) fn run_dns(jobs: Vec<DnsJob>) -> Vec<Item> {
         .collect())
 }
 
+pub(crate) fn proxy_dns_paused(reason: &str) -> Item {
+    Item::new("proxy.dns", "分流代理域名接管", false, reason)
+}
+
+pub(crate) fn dns_system_routing(reason: &str) -> Item {
+    Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason)
+}
+
+pub(crate) fn dns_lan_overlap(reason: &str) -> Item {
+    Item::new("dns.lan_overlap", "局域网与公司内网网段检查", false, reason)
+}
+
 /// Ordinary-app local router check. Route reads, ping and service
 /// handshakes run within one deadline and expose only counts.
 pub(crate) fn run_lan() -> Item {
@@ -1038,7 +1050,7 @@ mod tests {
         use std::io::Write;
         let rules = crate::pf::login_rules("en0", &["192.168.127.254".into()], 55178,
                                            &["192.168.127.0/24".into()]).unwrap();
-        let dry = |optimizer: &[&str]| {
+        let dry = |rules: &str, optimizer: &[&str]| {
             let mut child = crate::child_io::spawn(Command::new("/sbin/pfctl").args(["-n", "-v"]).args(optimizer)
                 .args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
             child.stdin.take().unwrap().write_all(rules.as_bytes()).unwrap();
@@ -1046,10 +1058,13 @@ mod tests {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             String::from_utf8(output.stdout).unwrap()
         };
-        let exact = dry(&["-o", "none"]);
+        let exact = dry(&rules, &["-o", "none"]);
         assert!(rules_match(&exact, &rules), "printed rules:\n{exact}\nexpected:\n{rules}");
-        // The regression itself: the default optimizer folds the covered rule away.
-        assert!(!rules_match(&dry(&[]), &rules));
+        // The regression itself: the default optimizer folds a covered rule away.
+        let covered = "pass out quick on en0 proto tcp to 192.168.127.254 port 55178 no state\n\
+                       pass out quick on en0 to 192.168.127.0/24 no state\nblock drop out quick all\n";
+        assert!(rules_match(&dry(covered, &["-o", "none"]), covered));
+        assert!(!rules_match(&dry(covered, &[]), covered));
     }
 
     #[cfg(target_os = "macos")]

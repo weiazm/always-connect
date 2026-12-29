@@ -41,6 +41,7 @@ mod probe;
 mod protocol;
 pub mod redirect;
 mod relay;
+mod reroute_eval;
 mod table;
 mod tun_packet;
 pub(crate) mod tunnel;
@@ -247,6 +248,12 @@ impl Pool {
         Some((entry.name.clone(), entry.addresses.clone(), entry.pin.clone()))
     }
 
+    fn entry_peek(&self, ip: Ipv4Addr) -> Option<(String, Vec<Ipv4Addr>)> {
+        if !is_fake(ip) { return None; }
+        let entry = self.by_offset.get(&(u32::from(ip) - FAKE_BASE))?;
+        Some((entry.name.clone(), entry.addresses.clone()))
+    }
+
     fn knows(&self, name: &str) -> bool { self.by_name.contains_key(name) }
 }
 
@@ -269,7 +276,17 @@ enum ManagedProxy {
         ports: String,
         lease: Option<Arc<managed::GenerationLease>>,
     },
-    Unavailable(String),
+    /// Out of use, and why. From `again` on its next use may try once more.
+    Unavailable { reason: String, again: Option<Instant> },
+}
+
+impl ManagedProxy {
+    fn now(self) -> Self {
+        match self {
+            Self::Unavailable { again: Some(at), .. } if Instant::now() >= at => Self::Standby,
+            other => other,
+        }
+    }
 }
 
 /// Where the relay sends one redirected connection (§69, §71).
@@ -319,6 +336,7 @@ pub(crate) struct ResolvedTarget {
     pub target: Target,
     pub via: RouteVia,
     pub pin: Option<Ipv4Addr>,
+    pub dns_policy: Option<std::sync::Weak<crate::rule_dns::Policy>>,
     /// Real IPv4 addresses known from DNS (address rules or local protected).
     pub resolved_ips: Vec<Ipv4Addr>,
     /// The proxies to try for this site, best first (§一百二十二); empty
@@ -461,13 +479,9 @@ impl Routing {
         }
         if !changed.is_empty() {
             let mut fo = self.failover.lock().unwrap();
-            for i in changed {
-                fo.clear_proxy(i);
-            }
+            for &i in &changed { fo.clear_proxy(i); }
         }
-        if let Some(gate) = self.egress.read().unwrap().as_ref() {
-            gate.invalidate_all();
-        }
+        self.reconcile_egress_proxies(&changed);
     }
 
     /// Registers a running managed backend for proxy `n` (tests & simple fixtures).
@@ -511,7 +525,11 @@ impl Routing {
 
     /// Marks managed Hysteria2 proxy `n` unavailable with a plain-Chinese reason (fail closed).
     pub fn set_managed_unavailable(&self, n: usize, reason: String) {
-        self.managed.lock().unwrap().insert(n, ManagedProxy::Unavailable(reason));
+        self.set_managed_unavailable_until(n, reason, None);
+    }
+
+    pub(crate) fn set_managed_unavailable_until(&self, n: usize, reason: String, again: Option<Instant>) {
+        self.managed.lock().unwrap().insert(n, ManagedProxy::Unavailable { reason, again });
         if let Some(gate) = self.egress.read().unwrap().as_ref() {
             gate.invalidate_path(crate::egress_control::EgressPath::Proxy(n));
         }
@@ -611,7 +629,7 @@ impl Routing {
                 return Err("代理配置已更改，请重新连接".to_owned());
             }
         }
-        let state = self.managed.lock().unwrap().get(&n).cloned();
+        let state = self.managed.lock().unwrap().get(&n).cloned().map(ManagedProxy::now);
         match state {
             Some(ManagedProxy::Ready { server, tunnel_server, lease: Some(lease), .. })
                 if lease.is_alive() =>
@@ -634,7 +652,7 @@ impl Routing {
                     managed::shared().ensure_ready_for_spec(n, expected_spec, Duration::from_secs(5))?;
                 Ok((ent.local, ent.tunnel, Some(guard)))
             }
-            Some(ManagedProxy::Unavailable(reason)) => Err(reason),
+            Some(ManagedProxy::Unavailable { reason, .. }) => Err(reason),
             None => self
                 .table()
                 .server(n)
@@ -667,6 +685,7 @@ impl Routing {
 
     pub(crate) fn mark_hop_failed(&self, n: usize, road: failover::Road) {
         self.failover.lock().unwrap().mark_failed(n, road, Instant::now());
+        if self.managed.lock().unwrap().contains_key(&n) { managed::shared().address_in_doubt(n); }
     }
 
     pub(crate) fn mark_hop_succeeded(&self, n: usize, road: failover::Road) {
@@ -738,7 +757,7 @@ impl Routing {
     fn resolve_via_slot(&self, table: &Table, n: usize) -> Result<RouteVia, String> {
         let health_key = self.health_tag(table, n);
         let managed_spec = table.managed.get(&n).cloned();
-        if let Some(entry) = self.managed.lock().unwrap().get(&n).cloned() {
+        if let Some(entry) = self.managed.lock().unwrap().get(&n).cloned().map(ManagedProxy::now) {
             return match entry {
                 ManagedProxy::Ready { lease: Some(lease), .. } if !lease.is_alive() => {
                     Ok(RouteVia::ManagedStandby { index: n, health_key, managed_spec })
@@ -749,7 +768,7 @@ impl Routing {
                 ManagedProxy::Standby => {
                     Ok(RouteVia::ManagedStandby { index: n, health_key, managed_spec })
                 }
-                ManagedProxy::Unavailable(reason) => Err(reason),
+                ManagedProxy::Unavailable { reason, .. } => Err(reason),
             };
         }
         table
@@ -766,7 +785,8 @@ impl Routing {
         if self.failover.lock().unwrap().is_proxy_skipped(n, has_tunnel, Instant::now()) {
             return false;
         }
-        !matches!(self.managed.lock().unwrap().get(&n), Some(ManagedProxy::Unavailable(_)))
+        let state = self.managed.lock().unwrap().get(&n).cloned().map(ManagedProxy::now);
+        !matches!(state, Some(ManagedProxy::Unavailable { .. }))
     }
 
     /// The proxy that takes proxy n's own traffic (its DNS): n, or its
@@ -1178,10 +1198,12 @@ impl Routing {
             let now = Instant::now();
             let (name, addresses, pin) = self.pool.lock().unwrap().entry(ip, now)
                 .ok_or_else(|| (ip.to_string(), "这个地址的记录已过期，请重新打开网页".to_owned()))?;
-            let pin = match (table.dns_for_name(&name), pin) {
+            let (pin, dns_policy) = match (table.dns_for_name(&name), pin) {
                 (Some((_, policy)), Some(pin))
-                    if pin.policy.ptr_eq(&Arc::downgrade(policy)) && pin_usable(pin.expires, now) => pin.ip,
-                (None, None) => None,
+                    if pin.policy.ptr_eq(&Arc::downgrade(policy)) && pin_usable(pin.expires, now) => {
+                    (pin.ip, Some(Arc::downgrade(policy)))
+                }
+                (None, None) => (None, None),
                 _ => return Err((name, "代理的 DNS 设置刚改过，请重新打开网页".into())),
             };
             if let Some(chain) = table.name_chain(&name, &addresses, true) {
@@ -1191,6 +1213,7 @@ impl Routing {
                     via,
                     resolved_ips: addresses,
                     pin,
+                    dns_policy,
                     chain,
                 });
             }
@@ -1202,6 +1225,7 @@ impl Routing {
                         via: RouteVia::Local,
                         resolved_ips: addresses,
                         pin: None,
+                        dns_policy: None,
                         chain: Vec::new(),
                     });
                 }
@@ -1215,6 +1239,7 @@ impl Routing {
             via,
             resolved_ips: vec![ip],
             pin: None,
+            dns_policy: None,
             chain,
         })
     }

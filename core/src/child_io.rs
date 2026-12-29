@@ -34,6 +34,66 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
 pub(crate) fn status(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     spawn(command)?.wait()
 }
+/// Runs a short-lived system command (`pfctl`, `route`, `scutil`) with a hard
+/// wall-clock budget, draining stdout/stderr concurrently and killing + reaping
+/// the child on timeout so a stuck tool never wedges a session lock (§141).
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    limit: std::time::Duration,
+) -> io::Result<std::process::Output> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    const CAP: u64 = 512 * 1024;
+    command
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn(command)?;
+    let stdin = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let deadline = std::time::Instant::now() + limit;
+    fn read_pipe(pipe: Option<impl Read>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = pipe {
+            let _ = pipe.take(CAP).read_to_end(&mut bytes);
+        }
+        bytes
+    }
+    std::thread::scope(|scope| {
+        let writer = stdin.zip(input).map(|(mut pipe, bytes)| {
+            scope.spawn(move || pipe.write_all(bytes))
+        });
+        let out = scope.spawn(move || read_pipe(stdout_pipe));
+        let err = scope.spawn(move || read_pipe(stderr_pipe));
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break Ok(status),
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
+                }
+            }
+        };
+        let status = status?;
+        if let Some(writer) = writer {
+            let written = writer
+                .join()
+                .map_err(|_| io::Error::other("command stdin writer failed"))?;
+            if status.success() {
+                written?;
+            }
+        }
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        Ok(std::process::Output { status, stdout, stderr })
+    })
+}
 /// `Command::output` with stdin closed and both outputs captured. The spawn
 /// shares the window; reading the pipes and waiting happen after it.
 #[cfg(test)]
@@ -141,6 +201,23 @@ pub(crate) fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAdd
 pub(crate) fn unix_pair() -> io::Result<(UnixStream, UnixStream)> {
     creation(UnixStream::pair)
 }
+/// Room for the connections this service allows (256 proxied ones and 256 UDP
+/// flows, up to four descriptors each) and for DNS, pfctl and route besides.
+/// launchd starts a daemon with 256. Returns the limit in force.
+pub fn raise_file_limit() -> u64 {
+    const WANTED: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 { return 0; }
+    if limit.rlim_cur < WANTED {
+        let raised = libc::rlimit { rlim_cur: WANTED.min(limit.rlim_max), rlim_max: limit.rlim_max };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 { limit = raised; }
+    }
+    limit.rlim_cur as u64
+}
+
+#[no_mangle]
+pub extern "C" fn ac_raise_file_limit() -> u64 { raise_file_limit() }
+
 pub(crate) fn duplicate(fd: i32) -> io::Result<OwnedFd> {
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicate < 0 {
@@ -369,5 +446,23 @@ mod tests {
             "unrelated exec must not keep a duplex peer alive: {result:?}"
         );
         assert!(self::duplicate(-1).is_err());
+    }
+
+    #[test]
+    fn the_service_has_room_for_every_connection_it_allows() {
+        assert!(raise_file_limit() >= 4096);
+        assert!(raise_file_limit() >= 4096, "asking again keeps it");
+    }
+
+    #[test]
+    fn run_bounded_kills_slow_child_within_limit() {
+        let started = std::time::Instant::now();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("5");
+        let err = run_bounded(&mut command, None, std::time::Duration::from_millis(200))
+            .expect_err("slow child must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1),
+            "bounded run took {:?}", started.elapsed());
     }
 }

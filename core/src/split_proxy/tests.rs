@@ -1492,7 +1492,7 @@ fn interop_with_managed_proxy_engine() {
     manager.physical_network_lost(&routing);
     assert!(manager.running_socks_for(&hy2_spec).is_none());
     assert_eq!(manager.running_process_count(), 0);
-    manager.sync_on_path(spec_map, routing.clone(), None, Some(("wifi", "router-b")), false);
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, Some(("wifi", "router-b")), false);
     assert_eq!(manager.running_process_count(), 0, "post-loss sync starts in Standby");
     let (rep_ent, _rep_guard) = manager
         .ensure_ready_for(2, Duration::from_secs(10))
@@ -1501,7 +1501,19 @@ fn interop_with_managed_proxy_engine() {
     assert_ne!(replacement.port, before_socks.port);
     let (mut stream, _) = open_through(&replacement, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port()).unwrap();
     round_trip(&mut stream, "");
+
+    // 2b. A cable plugged in or pulled (§135.2): from one path straight to
+    // the next, with a connection still open. The nodes were taken out and
+    // never came back: the addresses had not changed.
+    manager.sync_on_path(spec_map, routing.clone(), None, Some(("cable", "router-b")), false);
+    let (moved, moved_guard) = manager
+        .ensure_ready_for(2, Duration::from_secs(12))
+        .expect("the nodes did not come back on the next card");
+    let (mut stream, _) = open_through(&moved.local, &Target::Ip(Ipv4Addr::LOCALHOST), tcp_origin.address.port()).unwrap();
+    round_trip(&mut stream, "");
+    drop(moved_guard);
     drop(_rep_guard);
+    verify_a_node_finds_its_server_again(&routing);
 
     // 3. Trojan classified retry test:
     //    - 0x81 (cert) / 0x82 (auth) / 0x01 (unknown) MUST NOT retry tunnel
@@ -1665,6 +1677,43 @@ fn interop_with_managed_proxy_engine() {
     assert!(manager.running_socks_for(&hy2_spec).is_none());
 
     managed_e2e::check_routes(&manifest_path, rule_lines, &tcp_origin, udp_origin.port());
+}
+
+/// A server name without an address for a moment, and one that moves
+/// (§135.2). Only the entrance matters here: no server is behind it.
+fn verify_a_node_finds_its_server_again(routing: &Arc<Routing>) {
+    let manager = managed::shared();
+    let answer: Arc<Mutex<Vec<Ipv4Addr>>> = Arc::default();
+    let asked = answer.clone();
+    let resolver: managed::HostResolver = Arc::new(move |_| asked.lock().unwrap().clone());
+    let node = ManagedSpec::AnyTls(uri::anytls::AnyTlsSpec {
+        host: "node.example".into(), port: 9443, password: "pw".into(),
+        sni: Some("node.example".into()), pin_sha256: None, via_cisco: false,
+    });
+    let specs = std::collections::BTreeMap::from([(0, node)]);
+    manager.sync_on_path(specs, routing.clone(), Some(resolver), Some(("wifi", "router-d")), false);
+    let failed = manager.ensure_ready_for(0, Duration::from_secs(5)).err();
+    assert_eq!(failed.as_deref(), Some("解析不了代理服务器地址"));
+    assert!(routing.acquire_stream_endpoint(0).is_err(), "not every connection may ask again");
+    let (first, second) = (Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(9, 9, 9, 9));
+    *answer.lock().unwrap() = vec![first];
+    std::thread::sleep(Duration::from_millis(1100));
+    let (entrance, guard) = manager.ensure_ready_for(0, Duration::from_secs(10)).expect("the name resolves now");
+    assert_eq!(entrance.server_ip, first);
+    drop(guard);
+    // DNS gone for a moment: nothing changes. A new address: a new generation.
+    *answer.lock().unwrap() = Vec::new();
+    routing.mark_hop_failed(0, failover::Road::Direct);
+    std::thread::sleep(Duration::from_millis(200));
+    *answer.lock().unwrap() = vec![second];
+    manager.forget_doubt_for_test(0);
+    routing.mark_hop_failed(0, failover::Road::Direct);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while manager.ensure_ready_for(0, Duration::from_secs(5)).is_ok_and(|(entrance, _)| entrance.server_ip == first) {
+        assert!(Instant::now() < deadline, "the node stayed on the old address");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(manager.ensure_ready_for(0, Duration::from_secs(5)).unwrap().0.server_ip, second);
 }
 
 fn verify_trojan_classified_tunnel_retry(origin: &Origin) {
@@ -1952,3 +2001,5 @@ fn health_follows_the_saved_configuration_and_first_reply() {
 mod order_tests;
 /// A proxy server out of reach leaves a network snapshot (§98.2).
 mod incident_tests;
+/// Foresight F-26 / F-30 regression tests (§一百三十九).
+mod foresight_tests;

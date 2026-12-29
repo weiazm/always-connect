@@ -571,3 +571,43 @@ fn sanitized_summary_counts_routes_and_pending_cleanup_without_addresses() {
     assert_eq!(stale.proxy_routes, 0);
     assert_eq!(stale.pending_cleanup, 3); // stale ledger + stale proxy-routes + legacy direct-routes
 }
+
+#[test]
+fn configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger_keep_subnet_filter() {
+    let table = Table::parse(
+        "Destination Gateway Flags Netif Expire\n\
+         default 192.0.2.1 UGScg en0\n",
+    )
+    .unwrap();
+    // en0 has a /32 address (198.51.100.77/32), so the router 192.0.2.1 is outside (lo, hi).
+    let host_ip = u32::from("198.51.100.77".parse::<Ipv4Addr>().unwrap());
+    let attached = vec![("en0".to_string(), (host_ip, host_ip))];
+    let configured = vec![Service {
+        router: "192.0.2.1".into(),
+        interface: "en0".into(),
+    }];
+    let chosen = choose_physical(&table, None, &attached, configured, |services, _| {
+        (!services.is_empty()).then_some(0)
+    });
+    assert_eq!(
+        chosen,
+        Some(Physical {
+            interface: "en0".into(),
+            router: "192.0.2.1".parse().unwrap(),
+        }),
+        "configd-supplied router must not be rejected for being outside a /32 card subnet"
+    );
+
+    // Without configd, routing-table and ledger fallbacks still require the router on the card's subnet.
+    let preferred = Physical {
+        interface: "en0".into(),
+        router: "192.0.2.1".parse().unwrap(),
+    };
+    let inferred = choose_physical(&table, Some(&preferred), &attached, vec![], |services, _| {
+        (!services.is_empty()).then_some(0)
+    });
+    assert_eq!(
+        inferred, None,
+        "table and ledger fallbacks must still reject off-subnet routers"
+    );
+}
