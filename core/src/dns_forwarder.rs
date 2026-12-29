@@ -192,7 +192,7 @@ pub struct Inner {
     pool: Pool,
     warm: Mutex<warm::Warm>,
     unanswered: unanswered::Unanswered,
-    self_probe: Arc<Mutex<self_probe::SelfProbe>>,
+    self_probe: Arc<self_probe::ProbeGate>,
 }
 
 struct PathSlot<'a>(&'a AtomicUsize);
@@ -358,14 +358,12 @@ impl Inner {
         use unanswered::Outcome;
         if let Some(q) = question(query) {
             let clean = trim_dots(&q.name);
-            let mut probe = self.self_probe.lock().unwrap();
-            if probe.match_probe(&clean) {
-                drop(probe);
+            if self.self_probe.match_probe(&clean) {
                 let mut reply = empty_answer(query)?;
                 reply[3] = (reply[3] & 0xf0) | 3;
                 return Some(reply);
             }
-            probe.note_ordinary_query();
+            self.self_probe.note_ordinary_query();
         }
         let resolve = || self.resolve_in_session(query, Some(session));
         match question(query) {
@@ -380,7 +378,7 @@ impl Inner {
 
     pub(crate) fn system_dns_bypassed(&self) -> bool {
         let settings = self.settings.read().unwrap();
-        settings.enabled && self.self_probe.lock().unwrap().is_bypassed(settings.epoch)
+        settings.enabled && self.self_probe.is_bypassed(settings.epoch)
     }
 
     pub(crate) fn dns_bypass_notice(&self) -> Option<&'static str> {
@@ -854,7 +852,7 @@ impl Forwarder {
                 pool: Pool::default(),
                 warm: Mutex::default(),
                 unanswered: Default::default(),
-                self_probe: Arc::new(Mutex::new(self_probe::SelfProbe::default())),
+                self_probe: Arc::new(self_probe::ProbeGate::default()),
             }),
             listen,
             listening: Mutex::new(None),
@@ -877,17 +875,16 @@ impl Forwarder {
     fn advance_epoch(&self, settings: &mut Settings) {
         settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         self.inner.tunnel_https.reset(settings.epoch);
-        self.inner.self_probe.lock().unwrap().reset(settings.epoch);
+        self.inner.self_probe.reset(settings.epoch);
     }
 
-    /// Ask the system resolver for a random `.invalid` name once to verify
-    /// that queries reach our forwarder (DESIGN §138, F-21).
+    /// Ask the system resolver for a random `example.com` name across ~10 s
+    /// to verify that queries reach our forwarder (DESIGN §138, F-21).
     pub fn verify_system_routing(&self) {
         self_probe::spawn_probe(
             Arc::clone(&self.inner),
             Arc::clone(&self.inner.self_probe),
-            Duration::from_millis(150),
-            Duration::from_secs(1),
+            self_probe::DEFAULT_PROBE_DELAYS.to_vec(),
             self_probe::system_resolver(),
         );
     }
@@ -895,15 +892,13 @@ impl Forwarder {
     #[cfg(test)]
     pub(crate) fn verify_system_routing_with(
         &self,
-        initial_delay: Duration,
-        retry_delay: Duration,
+        delays: Vec<Duration>,
         resolver: Box<dyn Fn(&str) + Send + 'static>,
     ) {
         self_probe::spawn_probe(
             Arc::clone(&self.inner),
             Arc::clone(&self.inner.self_probe),
-            initial_delay,
-            retry_delay,
+            delays,
             resolver,
         );
     }
