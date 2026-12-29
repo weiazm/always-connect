@@ -525,6 +525,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if parsed == .awaitingApproval, state != .awaitingApproval { approvalSince = Date() }
         noteLoginReachedGateway(parsed, detail: detail)
         state = parsed
+        if parsed == .disconnected { stopUnconfirmed = false }  // Its answer may have come too late to count.
         if parsed != .disconnected && old == .disconnected { watchLogin("started") }
         // Cisco on or off: the proxies run by themselves or not (§69.20).
         if (parsed == .disconnected) != (old == .disconnected), !AppRole.isSettings {
