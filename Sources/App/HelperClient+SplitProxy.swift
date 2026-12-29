@@ -220,6 +220,7 @@ extension HelperClient {
                 struct Bytes: Codable { var direct: [UInt64]; var vpn: [UInt64]; var local: [UInt64] }
                 var proxyBytes: Bytes?
                 var proxyOnly: Bool?
+                var proxyOnlyPaused: String?
             }
             let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
             if self.oldStateNotice != status?.oldStateNotice { self.oldStateNotice = status?.oldStateNotice }
@@ -247,6 +248,8 @@ extension HelperClient {
                     // A successful observation supersedes any earlier startup reply.
                     self.proxyOnlyStatusVersion &+= 1
                     self.proxyOnlyError = nil
+                } else if let paused = status?.proxyOnlyPaused, !paused.isEmpty {
+                    self.proxyOnlyError = paused
                 }
                 if self.proxyOnlyRunning != running {
                     self.proxyOnlyRunning = running
@@ -316,6 +319,9 @@ extension HelperClient {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 guard let self else { return }
+                if self.state == .disconnected && self.proxyOnlyWanted {
+                    self.refreshSplitStatus()
+                }
                 let now = LocalNetwork.current()
                 guard now != self.lastLocalNetworks else { return }
                 self.lastLocalNetworks = now

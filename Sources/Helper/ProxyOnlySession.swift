@@ -47,6 +47,12 @@ final class ProxyOnlySession {
     func updateEgress(_ json: String?) { if let handle { ac_proxy_only_update_egress(handle, json) } }
     func networkChanged() { if let handle { ac_proxy_only_update_network(handle, network()) } }
     var statusJSON: String { handle.flatMap { NetworkGuard.take(ac_proxy_only_status($0)) } ?? "{}" }
+    var pausedReason: String? {
+        guard let data = statusJSON.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reason = json["proxyOnlyPaused"] as? String, !reason.isEmpty else { return nil }
+        return reason
+    }
     func egressStatus() -> String { handle.flatMap { NetworkGuard.take(ac_proxy_only_egress_status($0)) } ?? "{}" }
     func dnsCandidateJob(_ request: String) -> OpaquePointer? {
         handle.flatMap { ac_dns_candidate_job(nil, $0, request) }
