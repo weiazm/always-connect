@@ -1179,3 +1179,28 @@ fn captive_portal_is_reported_without_opening_pf_on_cert_rejection_or_unreachabl
     drop(engine);
     std::fs::remove_dir_all(support).unwrap();
 }
+
+#[test]
+fn vm_networks_are_allowed_only_while_connected_with_local_lan_on() {
+    let (engine, support) = split_engine("vm-lan-allow");
+    let vm = vec!["10.211.55.0/24".to_string(), "192.168.64.0/24".to_string()];
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.allow_networks = vec!["192.168.1.0/24".into()];
+        // Before connect (drop/login hold): VM networks stay blocked (§25.3).
+        assert_eq!(c.pf_allow_networks(true, &vm), vec!["192.168.1.0/24"]);
+        // Connected with 本地局域网直连 on: VM networks are admitted.
+        c.tunnel_if = Some("utun5".into());
+        c.tunnel_retrying = false;
+        assert_eq!(c.pf_allow_networks(true, &vm), vec!["192.168.1.0/24", "10.211.55.0/24", "192.168.64.0/24"]);
+        // Connected with 本地局域网直连 off: VM networks stay blocked.
+        assert_eq!(c.pf_allow_networks(false, &vm), vec!["192.168.1.0/24"]);
+        // Drop / reconnecting: VM networks stay blocked (§25.3).
+        c.tunnel_retrying = true;
+        assert_eq!(c.pf_allow_networks(true, &vm), vec!["192.168.1.0/24"]);
+    }
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}

@@ -268,12 +268,14 @@ enum LocalNetwork {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return [] }
         defer { freeifaddrs(list) }
+        let routed = Set(PhysicalNetwork.services().map(\.interface))
         var out: [String] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = cursor {
             defer { cursor = entry.pointee.ifa_next }
             let name = String(cString: entry.pointee.ifa_name)
-            guard name.hasPrefix("en"), entry.pointee.ifa_flags & UInt32(IFF_UP) != 0,
+            guard PhysicalNetwork.isPhysicalLan(name, hasRouter: routed.contains(name)),
+                  entry.pointee.ifa_flags & UInt32(IFF_UP) != 0,
                   let addr = entry.pointee.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET),
                   let mask = entry.pointee.ifa_netmask else { continue }
             let a = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }

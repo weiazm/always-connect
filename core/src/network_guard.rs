@@ -528,6 +528,10 @@ impl Guard {
         self.login_networks_changed(state)
     }
 
+    pub(crate) fn is_lan_closed(&self) -> bool {
+        self.state.lock().unwrap().login.lan_closed
+    }
+
     /// What the gateway left out of the VPN, for the login set of a later
     /// drop; the tunnel's set has it from the engine.
     pub(crate) fn note_gateway_networks(&self, holder: &str, networks: &[String]) {

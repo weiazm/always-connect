@@ -59,6 +59,21 @@ impl Core {
         out
     }
 
+    /// PF allowlist for the tunnel rule set. Routerless local VM/container
+    /// networks (`bridge*`, `vmenet*`, `vmnet*`) are included only when
+    /// connected and 本地局域网直连 is on; drop-protection holds keep §25.3.
+    pub(super) fn pf_allow_networks(&self, lan_open: bool, vm_networks: &[String]) -> Vec<String> {
+        let mut out = self.direct_networks();
+        if lan_open && self.tunnel_if.is_some() && !self.tunnel_retrying && !self.recovery_suspended() {
+            for net in vm_networks {
+                if !out.contains(net) {
+                    out.push(net.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// The router or its card changed: every route has to move, now.
     pub(super) fn need_repoint(&mut self) {
         self.routes_need_repoint = true;
@@ -986,7 +1001,8 @@ impl Shared {
         let connected=c.last_allow_direct_egress&&!own_dns&&!c.recovery_suspended();
         let mut tunnel_dns_servers = c.tunnel_dns.clone();
         if let Some(forwarder) = &c.forwarder { tunnel_dns_servers.extend(forwarder.plain_tunnel_dns()); }
-        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks:c.direct_networks(),local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
+        let allow_networks = c.pf_allow_networks(!self.guard.is_lan_closed(), &direct_routes::local_vm_networks());
+        let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks,local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
         // The base guard is mandatory. Optional routing, journaling and table
         // failures may disable bypasses, never the physical blocking policy.
         if let Some(error)=self.guard.apply(&self.holder,connected,&inputs) {c.pf_error=Some(error.clone());self.report(c,&error);return false;}
