@@ -82,7 +82,7 @@ run() {
 run approved 1 --approval-hold 6 & approval_pids=("$!")
 run quick 1 & approval_pids+=("$!")
 run expired 2 --approval-expire 4 & approval_pids+=("$!")
-APPROVAL_UNANSWERED=5 APPROVAL_MIN=60 run unanswered 2 --approval-hold 60 & approval_pids+=("$!")
+APPROVAL_UNANSWERED=7 APPROVAL_MIN=60 run unanswered 2 --approval-hold 60 & approval_pids+=("$!")
 run rejected 3 --reject-password & approval_pids+=("$!")
 APPROVAL_MIN=60 run declined 3 --approval-expire 4 & approval_pids+=("$!")
 GROUP=WrongGroup run badgroup 3 --groups & approval_pids+=("$!")
@@ -103,7 +103,7 @@ run no-posture 3 --first posture & approval_pids+=("$!")
 run no-new-password 3 --question new-password & approval_pids+=("$!")
 run no-group 3 --groups & approval_pids+=("$!")
 run code-refusal 3 --question bare-refusal & approval_pids+=("$!")
-APPROVAL_MIN=60 run slow-bare-refusal 3 --question bare-refusal --approval-hold 4 & approval_pids+=("$!")
+APPROVAL_MIN=60 run slow-bare-refusal 3 --question bare-refusal --approval-hold 6 & approval_pids+=("$!")
 setup_failed=0
 for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
 [ "$setup_failed" -eq 0 ] || exit 1
