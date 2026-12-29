@@ -545,7 +545,9 @@ impl Shared {
     pub(super) fn finish_terminal(&self, c: &mut Core, reason: Terminal, detail: &str) {
         use crate::event_history::{record, Code};
         match reason {
-            Terminal::AuthFailure | Terminal::ApprovalDeclined => record(Code::AuthenticationRejected, None, None),
+            Terminal::AuthFailure | Terminal::CredentialsRejected | Terminal::ApprovalDeclined => {
+                record(Code::AuthenticationRejected, None, None)
+            }
             _ => (),
         }
         // Retire the offline intent before guard cleanup and terminal callbacks:
@@ -894,12 +896,12 @@ impl Shared {
             return;
         }
         if c.saw_login_failed {
-            // Rejection: stop, never retry (anti-lockout).
+            // Explicit credential rejection: stop and pause automatic retries (anti-lockout, §136.3).
             c.driver.on_auth_outcome(AuthOutcome::Rejected);
             let e = "账号或密码被拒绝，请检查凭据".to_string();
             c.last_error = Some(e.clone());
             self.report(c, &e);
-            self.finish_terminal(c, Terminal::AuthFailure, &e);
+            self.finish_terminal(c, Terminal::CredentialsRejected, &e);
             return;
         }
         if c.saw_password_reprompt {
@@ -907,7 +909,7 @@ impl Shared {
             c.driver.on_auth_outcome(AuthOutcome::Rejected);
             c.last_error = Some(LOGIN_REJECTED_OR_EXTRA.to_owned());
             self.report(c, LOGIN_REJECTED_OR_EXTRA);
-            self.finish_terminal(c, Terminal::AuthFailure, LOGIN_REJECTED_OR_EXTRA);
+            self.finish_terminal(c, Terminal::CredentialsRejected, LOGIN_REJECTED_OR_EXTRA);
             return;
         }
         if let Some(err) = c.auth_error {

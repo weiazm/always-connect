@@ -64,6 +64,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // The bubble or the open panel says it, with the way on (§132).
         if ApprovalPrompt.shared.showsFailure { return }
         switch reasonCode {
+        case 7:
+            post(title: "AlwaysConnect：账号或密码被拒绝，已停止重连",
+                 body: "已暂停自动连接，更新密码或手动连接后恢复。网络如仍暂停，点「恢复直连」恢复。",
+                 held: true)
         case 2:
             if let detail, ApprovalPromptTracker.challengeFailed(detail) {
                 post(title: "AlwaysConnect：需要重新输入验证码",

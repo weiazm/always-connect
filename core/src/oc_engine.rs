@@ -195,6 +195,11 @@ pub enum Terminal {
     /// The gateway actively ended the tunnel repeatedly without it staying up
     /// (e.g. second device on the same account or admin disconnect, §136.4).
     ServerDisconnected = 5,
+    /// The gateway explicitly refused the username/password (immediate
+    /// "Login failed." or repeated password form, §136.3). Distinct from
+    /// AuthFailure (group/SSO/challenge/other stops) so only real credential
+    /// refusals pause subsequent automatic and on-demand logins.
+    CredentialsRejected = 6,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

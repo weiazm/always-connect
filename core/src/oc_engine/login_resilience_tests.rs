@@ -357,6 +357,45 @@ exit 1
     assert!(h.saw_detail("手机上的登录确认没有通过，"), "must report declined confirmation");
 }
 
+/// F-12: Only explicit gateway username/password refusal emits
+/// Terminal::CredentialsRejected (pausing future auto-connects); bad group
+/// and other non-password stops emit Terminal::AuthFailure instead.
+#[test]
+fn only_explicit_password_refusal_emits_credentials_rejected() {
+    let wrong_pass = r#"#!/bin/sh
+read -r password
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+printf 'Login failed.\n' >&2
+exit 1
+"#;
+    let h1 = Harness::new("f12-cred-rejected", wrong_pass, |c| {
+        c.approval_quiet_secs = 3.0;
+        c.approval_expiry_minimum = 20.0;
+    });
+    h1.engine.start();
+    assert_eq!(
+        h1.terminal.recv_timeout(Duration::from_secs(5)).ok(),
+        Some(Terminal::CredentialsRejected as i32),
+        "immediate Login failed. must emit CredentialsRejected"
+    );
+
+    let bad_group = r#"#!/bin/sh
+read -r password
+printf 'Auth choice "WrongGroup" not available\n' >&2
+exit 1
+"#;
+    let h2 = Harness::new("f12-bad-group", bad_group, |c| {
+        c.group = "WrongGroup".into();
+    });
+    h2.engine.start();
+    assert_eq!(
+        h2.terminal.recv_timeout(Duration::from_secs(5)).ok(),
+        Some(Terminal::AuthFailure as i32),
+        "bad group must emit AuthFailure, not CredentialsRejected"
+    );
+}
+
 /// F-13: Repeated server-initiated disconnects on short-lived tunnels must
 /// log and report the gateway's reason, keep growing backoff (not reset on
 /// brief tunnels), and stop after SERVER_DISCONNECT_LIMIT kicks in a row.

@@ -203,7 +203,7 @@ extension DropRecord {
         switch code {
         case 1:
             if record.outcome == .failed { record.outcome = .stoppedByUser }
-        case 2:
+        case 2, 7:
             record.outcome = .failed
             record.failureReason = "账号或密码被拒绝"
         case 3:

@@ -356,6 +356,9 @@ struct HelperMain {
             case .serverDisconnected:
                 print("TERMINAL server-disconnected")
                 exitCode = 6
+            case .credentialsRejected:
+                print("TERMINAL credentials-rejected")
+                exitCode = 1
             case .componentMissing:
                 print("TERMINAL component-missing")
                 exitCode = 4

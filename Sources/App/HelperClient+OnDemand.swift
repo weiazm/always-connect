@@ -55,8 +55,12 @@ extension HelperClient {
             guard let self else { return }
             self.onDemandPaused = self.onDemand.state.paused
             self.onDemandRuleName = self.onDemand.ruleName
+            self.authRefused = self.onDemand.authRefused
         }
-        if ProfileStore.loadAuthRefused() { onDemand.credentialsRefused() }
+        if ProfileStore.loadAuthRefused() {
+            onDemand.credentialsRefused()
+            authRefused = onDemand.authRefused
+        }
         networkFacts.networkChanged = { [weak self] in self?.scheduleOnDemandEvaluation() }
         onDemandSettingsChanged()
     }
