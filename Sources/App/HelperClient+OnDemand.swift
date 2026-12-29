@@ -27,6 +27,7 @@ extension HelperClient {
             self?.onDemandProbe = nil
         }
         setupOnDemandDisconnection()
+        setupReachability()
         onDemand.disconnect = { [weak self] in
             self?.awaitingRestartRecovery = false
             self?.sessions.invalidate(.onDemandStop)
@@ -64,7 +65,7 @@ extension HelperClient {
             guard let self else { return }
             Observability.record(.disconnected, .onDemand)
             self.disconnect(
-                completion: replied,
+                completion: { if $0 { replied() } },
                 onLocalStopped: localStopped,
                 isCurrent: { [weak self] in self?.onDemandDisconnect.isCurrent(token) == true })
         }
@@ -82,10 +83,10 @@ extension HelperClient {
     /// Report raw observations. Rust checks the generation, deadline and idle conditions.
     /// Both RPCs use one proxy, fencing the preceding disconnect on the service queue.
     private func verifyOnDemandIdle(_ done: @escaping (Int, Bool) -> Void) {
-        ensureConnection { proxy in
-            proxy.getStatus { code, _ in
-                proxy.getNetworkHeld { held in DispatchQueue.main.async { done(code, held) } }
-            }
+        ask({ proxy, reply in
+            proxy.getStatus { code, _ in proxy.getNetworkHeld { reply((code, $0)) } }
+        }) { (idle: (Int, Bool)?) in
+            if let (code, held) = idle { done(code, held) }
         }
     }
 

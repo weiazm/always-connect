@@ -241,8 +241,8 @@ end
 # The DNS fixture listens on the guest's own address, so its answers pass lo0,
 # where drop protection rightly lets no lookup through. A site on the direct
 # list needs a resolver on the network, as at home: the router.
-def connected_with_router_dns(session)
-  VMFaults.with_fault('dns-servers', seconds: 150, parameters: [session.router]) { yield }
+def connected_with_router_dns(session, seconds: 150)
+  VMFaults.with_fault('dns-servers', seconds: seconds, parameters: [session.router]) { yield }
 end
 
 # The listed site resolves through the local network, leaves by the physical
@@ -1004,5 +1004,364 @@ def case_own_tun_24(scratch)
       status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
       raise VMFaults::Error.new(status, safe_error(error.message), seen || {})
     end
+  end
+end
+
+def connected_timed_capture(*args, limit:)
+  started = lifecycle_now
+  out, err, code = VMFaults.capture(*args, limit: limit)
+  { ok: code == 0, exit: code, out: out, err: err, seconds: (lifecycle_now - started).round(3), timed_out: false }
+rescue VMFaults::Error => error
+  { ok: false, exit: nil, out: '', err: error.message, seconds: (lifecycle_now - started).round(3), timed_out: true }
+end
+
+# Two physical interfaces on the same subnet and router, with the system
+# preferring the second interface (DESIGN §134). New direct host routes land on
+# the second interface; before the fix, the 60-second check disagreed with the
+# kernel, rewrote routes continuously, stalled tunnel DNS and status/disconnect,
+# and broke direct sites.
+def case_own_tun_25(scratch)
+  connected_case(scratch, 'OWN-TUN-25') do |session|
+    new_direct_hosts = %w[example.com one.one.one.one]
+    all_direct_rules = ([PROBE_HOST] + new_direct_hosts).map { |host| "full:#{host}" }
+    observed = {}
+    failures = []
+
+    connected_with_router_dns(session, seconds: 300) do
+      cli('config', 'set', 'split.direct.rules', JSON.generate(all_direct_rules))
+      cli('split', 'direct', 'on')
+      observed[:initial_direct] = connected_listed_site(session, 'before second interface')
+      own_tun_dns(session.directory, session.options)
+
+      log_started_at = Time.now.utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+      log_baseline = own_helper_log
+
+      VMFaults.with_fault('second-interface', seconds: 260) do |fault|
+        second_if = fault.applied.fetch('interface')
+        observed[:fault_applied] = fault.applied
+
+        # If the product follows the preferred-interface switch with a brief
+        # reconnect, let it settle before resolving new direct domains.
+        settle_started = lifecycle_now
+        begin
+          wait_until(20, 'The VPN did not settle after adding the second interface') do
+            st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
+            state = st[:ok] ? (JSON.parse(st[:out]).dig('connection', 'state') rescue nil) : nil
+            state == 'connected' && !own_tun_interface.nil?
+          end
+          observed[:settled_after_switch_s] = (lifecycle_now - settle_started).round(2)
+        rescue StandardError => err
+          observed[:settled_after_switch_s] = (lifecycle_now - settle_started).round(2)
+          failures << safe_error(err.message)
+        end
+
+        # Resolve at least 2 new direct domains so their host routes land on the second interface.
+        new_routes = {}
+        new_direct_hosts.each do |host|
+          deadline = lifecycle_now + 10
+          entry = nil
+          loop do
+            res = connected_timed_capture('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', host, limit: 6)
+            ips = res[:out].scan(/^ip_address: (\S+)/).flatten.select { |ip| IPAddr.new(ip).ipv4? rescue false }
+            route = ips.first ? own_tun_route(ips.first) : []
+            entry = { resolved: !ips.empty?, ip: ips.first, gateway: route[0], interface: route[1],
+                      seconds: res[:seconds], timed_out: res[:timed_out] }
+            break if entry[:interface] == second_if || lifecycle_now >= deadline
+
+            sleep 0.3
+          end
+          new_routes[host] = entry
+        end
+        observed[:new_direct_routes] = new_routes
+        landed = new_routes.values.count { |row| row[:interface] == second_if }
+        observed[:new_direct_routes_on_second_if] = landed
+        if landed < 2
+          failures << "Expected at least 2 new direct routes on #{second_if}, got #{landed} (#{new_routes.transform_values { |r| r[:interface] }})"
+        end
+
+        # Hold >= 150s across two 60-second route checks.
+        hold_seconds = 150
+        started = lifecycle_now
+        finish = started + hold_seconds
+        dns_samples = 0
+        dns_failures = []
+        dns_max_s = 0.0
+        status_samples = 0
+        status_failures = []
+        status_max_s = 0.0
+        direct_samples = 0
+        direct_failures = []
+        iteration = 0
+
+        while lifecycle_now < finish
+          iteration += 1
+          elapsed_so_far = (lifecycle_now - started).round(1)
+
+          # 1. Resolve tunnel domain within 2s.
+          dns_res = connected_timed_capture('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', OWN_TUN_NAME, limit: 6)
+          dns_samples += 1
+          dns_max_s = [dns_max_s, dns_res[:seconds]].max
+          dns_ips = dns_res[:out].scan(/^ip_address: (\S+)/).flatten
+          if !dns_res[:ok] || !dns_ips.include?(OWN_TUN_ANSWER) || dns_res[:seconds] > 2.0
+            dns_failures << { at_s: elapsed_so_far, seconds: dns_res[:seconds], timed_out: dns_res[:timed_out],
+                              matched: dns_ips.include?(OWN_TUN_ANSWER) }
+          end
+
+          # 2. Check alwaysconnect --json status within 2s.
+          st_res = connected_timed_capture(CLI, '--json', 'status', limit: 6)
+          status_samples += 1
+          status_max_s = [status_max_s, st_res[:seconds]].max
+          parsed_status = begin
+            st_res[:ok] ? JSON.parse(st_res[:out]) : nil
+          rescue JSON::ParserError
+            nil
+          end
+          if !parsed_status || st_res[:seconds] > 2.0
+            status_failures << { at_s: elapsed_so_far, seconds: st_res[:seconds], timed_out: st_res[:timed_out],
+                                 exit: st_res[:exit] }
+          end
+
+          # 3. Every ~15s (every 3rd loop), verify direct website opens.
+          if (iteration % 3) == 1
+            https_res = connected_timed_capture('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4',
+                                                '--silent', '--show-error', '--fail', '--max-time', '5',
+                                                '--output', File::NULL, PROBE, limit: 7)
+            direct_samples += 1
+            unless https_res[:ok]
+              direct_failures << { at_s: elapsed_so_far, seconds: https_res[:seconds], exit: https_res[:exit],
+                                   timed_out: https_res[:timed_out] }
+            end
+          end
+
+          remaining = finish - lifecycle_now
+          sleep([5.0, remaining].min) if remaining.positive?
+        end
+
+        observed[:hold_seconds] = (lifecycle_now - started).round(2)
+        observed[:tunnel_dns] = { samples: dns_samples, failures: dns_failures.size, max_seconds: dns_max_s.round(3),
+                                  first_failure: dns_failures.first, last_failure: dns_failures.last }
+        observed[:status_checks] = { samples: status_samples, failures: status_failures.size, max_seconds: status_max_s.round(3),
+                                     first_failure: status_failures.first, last_failure: status_failures.last }
+        observed[:direct_site] = { samples: direct_samples, failures: direct_failures.size,
+                                   first_failure: direct_failures.first, last_failure: direct_failures.last }
+
+        unless dns_failures.empty?
+          first_f = dns_failures.first
+          failures << "Tunnel DNS failed or exceeded 2s in #{dns_failures.size}/#{dns_samples} checks (max #{dns_max_s.round(2)}s; first at t=#{first_f[:at_s]}s took #{first_f[:seconds]}s)"
+        end
+        unless status_failures.empty?
+          first_f = status_failures.first
+          failures << "alwaysconnect --json status failed or exceeded 2s in #{status_failures.size}/#{status_samples} checks (max #{status_max_s.round(2)}s; first at t=#{first_f[:at_s]}s took #{first_f[:seconds]}s)"
+        end
+        unless direct_failures.empty?
+          first_f = direct_failures.first
+          failures << "Direct site #{PROBE_HOST} failed to open in #{direct_failures.size}/#{direct_samples} checks (first at t=#{first_f[:at_s]}s exit=#{first_f[:exit]})"
+        end
+
+        # 4. Count [route] change lines in background service log during the window.
+        log_res = connected_timed_capture(CLI, '--json', 'logs', '--source', 'helper', '--since', '300s', limit: 12)
+        if log_res[:ok]
+          lines = JSON.parse(log_res[:out]).fetch('result').fetch('lines')
+          window_lines = begin
+            own_lines_after(log_baseline, lines)
+          rescue StandardError
+            lines.select do |line|
+              stamp = line[/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/]
+              stamp && stamp >= log_started_at
+            end
+          end
+          route_changes = window_lines.count { |line| line.include?('[route] change') }
+          observed[:route_change_lines] = route_changes
+          observed[:helper_log_sample] = window_lines.grep(/\[route\]|drift|repoint|physical|network/i).last(15)
+                                                     .map { |line| line.gsub(/\b(?:\d{1,3}\.){3}\d{1,3}\b/, 'ADDR')[0, 200] }
+          if route_changes > 40
+            failures << "Background service logged #{route_changes} '[route] change' lines during the hold (limit 40)"
+          end
+        else
+          observed[:route_change_lines] = nil
+          failures << "Could not read background service log (timed_out=#{log_res[:timed_out]}, exit=#{log_res[:exit]})"
+        end
+
+        # The App rightly refuses to log in next to firewall rules it does not know.
+        protection_request(session.id, 'gateway-channel-closed')
+
+        # 5. Disconnect within 5s, restore direct network, and immediately reconnect.
+        disc_started = lifecycle_now
+        disc_res = connected_timed_capture(CLI, 'disconnect', limit: 15)
+        direct_ok = false
+        if disc_res[:ok]
+          wait_deadline = disc_started + 15.0
+          while lifecycle_now < wait_deadline
+            st = connected_timed_capture(CLI, '--json', 'status', limit: 3)
+            state = begin
+              st[:ok] ? JSON.parse(st[:out]).dig('connection', 'state') : nil
+            rescue JSON::ParserError
+              nil
+            end
+            if state == 'disconnected' && !own_tun_interface &&
+               connected_timed_capture('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4',
+                                       '--silent', '--fail', '--max-time', '3', '--output', File::NULL, PROBE, limit: 4)[:ok]
+              direct_ok = true
+              break
+            end
+            sleep 0.2
+          end
+        end
+        disc_seconds = (lifecycle_now - disc_started).round(3)
+        observed[:disconnect] = { command_ok: disc_res[:ok], command_seconds: disc_res[:seconds],
+                                  timed_out: disc_res[:timed_out], direct_restored: direct_ok,
+                                  total_seconds: disc_seconds }
+        if !disc_res[:ok] || !direct_ok || disc_seconds > 5.0
+          failures << "Disconnect and direct-network restore took #{disc_seconds}s (limit 5s; command_ok=#{disc_res[:ok]}, direct_restored=#{direct_ok})"
+        end
+
+        # The login's own firewall rules have to name the second card, or no
+        # login gets out. This gateway's answers come through SSH to en0,
+        # which those rules cut (no real gateway is reached like that), so the
+        # login itself is finished with drop protection off for a moment.
+        login_card = nil
+        if connected_timed_capture(CLI, 'connect', limit: 15)[:ok]
+          begin
+            wait_until(25, "No login packet left for the gateway") do
+              login_card = protection_request(session.id, "login-card-#{(login_card&.fetch('attempt') || 0) + 1}")
+              login_card.fetch('packets') >= 3
+            end
+          rescue StandardError => err
+            failures << safe_error(err.message)
+          end
+        end
+        observed[:login_card] = login_card
+        failures << "The login rules let #{login_card&.fetch('interface').inspect} out, not #{second_if}" unless login_card&.fetch('interface') == second_if
+        cli('disconnect')
+        cli('wait', '--until', 'direct', '--timeout', '20')
+        cli('drop-protection', 'off')
+
+        # Immediate reconnect.
+        before_reconnect = connected_counts(session.directory)
+        reconn_started = lifecycle_now
+        reconn_cmd = connected_timed_capture(CLI, 'connect', limit: 15)
+        reconn_ok = false
+        reconn_error = nil
+        if reconn_cmd[:ok]
+          begin
+            own_tun_connected(session.directory, connects: before_reconnect.fetch('connected') + 1)
+            cli('drop-protection', 'on')
+            wait_until(8, 'Drop protection did not come back on') do
+              cli_json('status').dig('drop_protection', 'on') == true && connected_state == 'connected'
+            end
+            own_tun_dns(session.directory, session.options)
+            reconn_ok = true
+          rescue StandardError => err
+            reconn_error = safe_error(err.message)
+          end
+        else
+          reconn_error = "connect exited #{reconn_cmd[:exit]} (timed_out=#{reconn_cmd[:timed_out]})"
+        end
+        observed[:reconnect] = { ok: reconn_ok, seconds: (lifecycle_now - reconn_started).round(2), error: reconn_error }
+        unless reconn_ok
+          failures << "Immediate reconnect after disconnect failed: #{reconn_error}"
+        end
+      end
+    end
+
+    unless failures.empty?
+      raise VMFaults::Error.new('fail', failures.join('; '), observed)
+    end
+    observed
+  end
+end
+
+# Seconds until status gives this verdict on whether sites answer (§134.5).
+def connected_network(verdict, seconds, message)
+  started = lifecycle_now
+  wait_until(seconds, message) { cli_json('status')['network'] == verdict }
+  (lifecycle_now - started).round(2)
+end
+
+# Cisco stays logged in and nothing answers any more, as on 2026-12-29: status,
+# the panel and one bubble under the icon have to say so, without a check
+# running while all is well. A session that has worked is never ended by the App
+# (DESIGN §134.5). Then the bubble's own button connects again.
+def case_own_tun_26(scratch)
+  connected_case(scratch, 'OWN-TUN-26') do |session|
+    mute = File.join(session.directory, 'dns-down')
+    observed = { online_after: connected_network('ok', 25, 'status did not say that sites answer') }
+    # Back from a drop it is a session that has worked before.
+    before = connected_counts(session.directory)
+    protection_request(session.id, 'kill-openconnect-1')
+    connected_again(session, before)
+    connected_network('ok', 25, 'status did not say that sites answer after the drop')
+
+    asked = own_tun_events(session.directory, 'web-request').size
+    sleep 25
+    check(own_tun_events(session.directory, 'web-request').size == asked, 'The App kept probing a network that works')
+
+    # What programs do: ask for names. Nothing else tells the App.
+    cut_off = lambda do |label|
+      FileUtils.touch(mute)
+      lookups = 4.times.map { |n| Thread.new { VMFaults.capture('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', "#{label}#{n}.example.net", limit: 20) rescue nil } }
+      connected_network('down', 45, 'status did not say that no site answers')
+    ensure
+      lookups&.each(&:join)
+    end
+    started = lifecycle_now
+    observed[:noticed_after] = cut_off.call('quiet')
+    lifecycle_mark(session.id, 'cut-off')
+    lifecycle_wait(session.id, 'bubble-seen', 45)
+    sleep [35 - (lifecycle_now - started), 0].max
+    check(connected_state == 'connected', 'The App ended a session that had worked before')
+    FileUtils.rm(mute)
+    observed[:recovered_after] = connected_network('ok', 45, 'status did not say that sites answer again')
+    lifecycle_mark(session.id, 'online-again')
+    lifecycle_wait(session.id, 'bubble-gone', 30)
+
+    before = connected_counts(session.directory)
+    cut_off.call('again')
+    lifecycle_mark(session.id, 'cut-off-again')
+    wait_until(45, '「重新连接」 did not end the tunnel that carried nothing') { connected_state != 'connected' }
+    FileUtils.rm(mute)
+    own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
+    observed[:online_after_reconnect] = connected_network('ok', 25, 'status did not say that sites answer after reconnecting')
+    observed
+  end
+end
+
+# The ports the App listens on: the certificate relay's while a session needs it.
+def connected_app_ports
+  out, _, code = VMFaults.capture('/usr/sbin/lsof', '-nP', '-a', '-p', protection_app_pid.to_s, '-iTCP', '-sTCP:LISTEN', '-Fn')
+  code.zero? ? out.scan(/^n\S*:(\d+)$/).flatten.uniq.sort : []
+end
+
+# The background service stops answering (DESIGN §134.4). Disconnecting used to
+# leave the relay's port taken until the App was closed, so the next login died
+# with "port in use". The App has to let go on its own, and once the service is
+# replaced the next login has to work.
+def case_own_tun_27(scratch)
+  connected_case(scratch, 'OWN-TUN-27') do |session|
+    ports = connected_app_ports
+    check(ports.any?, 'The App did not listen for OpenConnect while connected')
+    before = connected_counts(session.directory)
+    protection_request(session.id, 'freeze-helper')
+    started = lifecycle_now
+    cli('disconnect')
+    slowest = 0
+    wait_until(20, "The relay's port stayed taken after a disconnect nobody answered") do
+      asked = lifecycle_now
+      cli_json('status')
+      slowest = [slowest, lifecycle_now - asked].max
+      (connected_app_ports & ports).empty?
+    end
+    freed = (lifecycle_now - started).round(2)
+    check(slowest < 4, "status took #{slowest.round(1)} seconds with a silent background service")
+    protection_request(session.id, 'restart-helper', seconds: 34)
+    # Nobody asks again: the App still owes the user this disconnect.
+    cli('wait', '--until', 'direct', '--timeout', '40')
+    sleep 6
+    check(own_tun_state.last == 'disconnected' && connected_counts(session.directory) == before,
+          'The App connected again although the user had disconnected')
+    cli('connect')
+    own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
+    own_tun_dns(session.directory, session.options)
+    { relay_ports: ports.size, freed_after: freed, slowest_status: slowest.round(2), connected_again: true }
   end
 end

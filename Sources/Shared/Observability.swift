@@ -10,6 +10,7 @@ enum Observability {
         case dropProtectionEnabled, dropProtectionDisabled, egressEnabled, egressDisabled
         case proxyEnabled, proxyDisabled
         case restoreStarted, loginPreparationFailed
+        case sitesUnreachable = 42, sitesReachable
     }
 
     enum Detail: UInt32 {

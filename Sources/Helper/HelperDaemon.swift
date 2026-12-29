@@ -192,7 +192,9 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
 /// callbacks arrive on arbitrary threads and hop onto it.
 final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     let queue = DispatchQueue(label: "com.alwaysconnect.helper.session")
-    private var clients: [ObjectIdentifier: NSXPCConnection] = [:]
+    private(set) var clients: [ObjectIdentifier: NSXPCConnection] = [:]
+    /// Apps that want to hear of unanswered names (HelperDaemon+Names).
+    var nameWatchers: Set<ObjectIdentifier> = []
     var engine: CLIOrchestrator?
     /// The parameters of the engine currently running (nil once it
     /// reaches a terminal state). A repeated connect with the same
@@ -303,6 +305,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func removeClient(_ connection: NSXPCConnection) {
         queue.async {
             guard self.clients.removeValue(forKey: ObjectIdentifier(connection)) != nil else { return }
+            self.nameWatchers.remove(ObjectIdentifier(connection))
             if self.clients.isEmpty { self.ownerGone() }
         }
     }
@@ -607,7 +610,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             openconnectPath: nil,
             scriptPath: script,
             cookieStore: CookieStore(fileURL: CookieStore.defaultFileURL),
-            physicalIf: "en0",
+            physicalIf: loginPhysicalInterface() ?? "en0",  // no network yet: the engine follows the first one
             allowNetworks: allowNetworks,  // the App's last push (§27.1, §30.1)
             maxAttempts: nil,
             noRoutes: TestSeam.isActive,
@@ -963,18 +966,19 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     func getSplitStatus(withReply reply: @escaping (String) -> Void) {
         queue.async {
-            var status = self.engine?.splitStatusJSON() ?? self.proxyOnly?.statusJSON
-                ?? NetworkGuard.take(ac_reroute_status()) ?? "{}"
-            // Old connections the pre-login cleanup left (§94.2), in every mode.
-            if let notice = NetworkGuard.shared.oldStateNoticeJSON, status.last == "}" {
-                status = status == "{}" ? "{\"oldStateNotice\":\(notice)}" : "\(status.dropLast()),\"oldStateNotice\":\(notice)}"
+            let engine = self.engine, version = self.diagnosticsVersionField
+            let standalone = engine == nil ? self.proxyOnly?.statusJSON : nil
+            // Off the session's queue: a disconnect must not wait for it (§134.3).
+            DispatchQueue.global(qos: .userInitiated).async {
+                var status = engine?.splitStatusJSON() ?? standalone ?? NetworkGuard.take(ac_reroute_status()) ?? "{}"
+                // Old connections the pre-login cleanup left (§94.2), in every mode.
+                if let notice = NetworkGuard.shared.oldStateNoticeJSON, status.last == "}" {
+                    status = status == "{}" ? "{\"oldStateNotice\":\(notice)}" : "\(status.dropLast()),\"oldStateNotice\":\(notice)}"
+                }
+                guard let version, status.last == "}" else { reply(status); return }
+                // Rust supplies a JSON object, including {} when no engine is running.
+                reply(status == "{}" ? "{\(version)}" : "\(status.dropLast()),\(version)}")
             }
-            guard let version = self.diagnosticsVersionField, status.last == "}" else {
-                reply(status)
-                return
-            }
-            // Rust supplies a JSON object, including {} when no engine is running.
-            reply(status == "{}" ? "{\(version)}" : "\(status.dropLast()),\(version)}")
         }
     }
 
@@ -1075,7 +1079,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     func recordGatewayRejection(_ serverPin: String, incident: UInt64, withReply reply: @escaping (Bool) -> Void) {
-        queue.async { reply(self.activeRelayEngine(serverPin)?.rejectGatewayCertificate(incident) ?? false) }
+        queue.async {
+            guard let engine = self.activeRelayEngine(serverPin) else { reply(false); return }
+            // The engine answers this one itself: never on the session's queue (§134.3).
+            DispatchQueue.global(qos: .userInitiated).async { reply(engine.rejectGatewayCertificate(incident)) }
+        }
     }
 
     func hasVerifiedRelayTunnel(_ serverPin: String, incident: UInt64, withReply reply: @escaping (Bool) -> Void) {
@@ -1121,7 +1129,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     private func loginPhysicalInterface() -> String? {
-        TestSeam.isActive ? "en0" : PhysicalNetwork.current(preferring: "")?.interface
+        TestSeam.isActive ? "en0" : PhysicalNetwork.current()?.interface
     }
 
     private func loginDirectInterface() -> String? {
@@ -1289,7 +1297,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             withExtendedLifetime(lease) {
                 let context = NetworkGuard.shared.gatewayBootstrapContext
                 guard ac_gateway_active(lease.handle),
-                      let network = PhysicalNetwork.current(preferring: context?.physicalIf ?? "") else { reply([]); return }
+                      let network = PhysicalNetwork.current(on: context?.physicalIf ?? "") else { reply([]); return }
                 let servers = context?.localDNSServers ?? LocalDNS.servers(for: network.interface)
                 let csv = NetworkGuard.take(ac_resolve_gateway(lease.handle, host, servers.joined(separator: ","), network.interface)) ?? ""
                 reply(csv.split(separator: ",").map(String.init))

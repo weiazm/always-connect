@@ -267,9 +267,16 @@ pub(crate) struct Supervisor {
 }
 
 /// A checkup can observe the netif without becoming another owner of it.
+#[derive(Clone, Default)]
 pub(crate) struct StatusChecker(Weak<Mutex<State>>);
 
 impl StatusChecker {
+    pub(crate) fn snapshot(&self) -> Option<Status> {
+        let state = self.0.upgrade()?;
+        let status = state.lock().unwrap().snapshot();
+        Some(status)
+    }
+
     pub(crate) fn check(&self) -> Option<Status> {
         let state = self.0.upgrade()?;
         let (mut status, plan) = {

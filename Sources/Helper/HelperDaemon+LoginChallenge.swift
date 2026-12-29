@@ -16,9 +16,13 @@ extension HelperSession {
 
     func answerLoginChallenge(_ code: String, withReply reply: @escaping (Bool) -> Void) {
         queue.async {
-            let sent = self.engine?.answerLoginChallenge(code) ?? false
-            HelperSession.log(sent ? "login: answer to the gateway's question sent" : "login: answer not taken")
-            reply(sent)
+            let engine = self.engine
+            // The engine answers this one itself: never on the session's queue (§134.3).
+            DispatchQueue.global(qos: .userInitiated).async {
+                let sent = engine?.answerLoginChallenge(code) ?? false
+                HelperSession.log(sent ? "login: answer to the gateway's question sent" : "login: answer not taken")
+                reply(sent)
+            }
         }
     }
 }

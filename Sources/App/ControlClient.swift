@@ -171,7 +171,9 @@ enum ControlClient {
             }
         }
         let payload = Data((request + "\n").utf8)
-        guard sendAll(fd, payload) else { return failed("unavailable", "控制通道写入失败") }
+        // An App that turns this client away says so and hangs up, perhaps
+        // before the request is written: its word is still there to read.
+        let sent = sendAll(fd, payload)
 
         var input = ControlLines()
         var watched = false
@@ -186,7 +188,7 @@ enum ControlClient {
                     continue
                 }
                 return response
-            case .closed: return watched ? nil : failed("unavailable", "控制通道已关闭")
+            case .closed: return watched ? nil : failed("unavailable", sent ? "控制通道已关闭" : "控制通道写入失败")
             case .invalid, .pending: return failed("failed", "App 回复无效或超过 1 MiB")
             case .timedOut: return failed("timeout", "等候 App 回复超时")
             }

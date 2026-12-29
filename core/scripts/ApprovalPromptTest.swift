@@ -271,6 +271,26 @@ struct ApprovalPromptTest {
         _ = chFail.handle(.challenge, now: at(40))
         check(chFail.handle(.ended, now: at(45)) == .hide && !chFail.isVisible, "disconnect hides pending code card")
 
+        // Cisco up and no site answers (§134.5).
+        var net = T()
+        guard case .show(let cut) = net.handle(.cutOff, now: at(50)) else { check(false, "no site answers: the bubble shows"); exit(1) }
+        check(cut.title == "上不了网了" && cut.subtitle(now: at(51)) == "Cisco 连着，但网站都没有应答" && cut.needsUser,
+              "no site answers: says so")
+        check(net.handle(.cutOff, now: at(55)) == .none, "still cut off: one bubble, not one per check")
+        guard case .finish(let back) = net.handle(.sitesAnswer, now: at(60)) else { check(false, "sites answer again"); exit(1) }
+        check(back.title == "恢复了" && !net.isVisible, "sites answer again: 恢复了, then gone")
+        check(net.handle(.sitesAnswer, now: at(61)) == .none, "a healthy network opens nothing")
+        _ = net.handle(.cutOff, now: at(70))
+        net.hide()
+        check(net.handle(.cutOff, now: at(75)) == .none && net.handle(.sitesAnswer, now: at(80)) == .hide, "× keeps it away until the end of it")
+        _ = net.handle(.cutOff, now: at(90))
+        check(net.handle(.other, now: at(91)) == .hide, "the connection dropped: the icon and the panel tell the rest")
+        _ = net.handle(.cutOff, now: at(92))
+        check(net.handle(.connected, now: at(93)) == .hide, "connected again is not yet online again")
+        var login = T()
+        _ = login.handle(.approval, now: at(100))
+        check(login.handle(.sitesAnswer, now: at(101)) == .none && login.isVisible, "a login's card is not the network's to close")
+
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
     }

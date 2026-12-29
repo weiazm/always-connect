@@ -11,14 +11,14 @@ from quality_ui_cases import _normalize
 from ui_flow_cases import FlowUI
 
 
-CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 25)) | {"DNS-07", "DNS-08", "DNS-09"}
+CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 28)) | {"DNS-07", "DNS-08", "DNS-09"}
 # These log in to a gateway that asks for no client certificate: openconnect
 # goes there itself, without the App's certificate relay.
 NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24"})
 FAULT_WORKER = "/private/var/root/alwaysconnect-vm-tests/faults.rb"
 
 
-def _run(guest, output, case_id, *, link_fault=False, during=None):
+def _run(guest, output, case_id, *, link_fault=False, during=None, timeout=275):
     """during(guest, output) acts on the host side once the case is running."""
     host = _host()
     if link_fault and _file_absent(guest, FAULT_WORKER):
@@ -28,7 +28,7 @@ def _run(guest, output, case_id, *, link_fault=False, during=None):
         if during is not None:
             during(guest, output)
         try:
-            host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=275)
+            host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=timeout)
         finally:
             if link_fault:
                 guest.connect(same_boot=True)
@@ -345,3 +345,35 @@ def case_own_tun_23(guest, output):
 
 def case_own_tun_24(guest, output):
     return _run(guest, output, "OWN-TUN-24", link_fault=True)
+
+
+def case_own_tun_25(guest, output):
+    return _run(guest, output, "OWN-TUN-25", link_fault=True, timeout=355)
+
+
+def case_own_tun_26(guest, output):
+    screen = Questions(guest, output, "OWN-TUN-26")
+    title = "上不了网了"
+
+    def watch(guest, output):
+        screen.reached("cut-off", 200)
+        screen.says(title, "网站都没有应答", "重新连接")
+        screen.ui.shot("cut-off")
+        (output / "bubble-seen").touch()
+        screen.reached("online-again", 90)
+        screen.ui.expect("The bubble stayed although sites answer again", lambda rows: not any(
+            title in _normalize(row["text"]) for row in rows), seconds=20)
+        screen.ui.shot("online-again")
+        (output / "bubble-gone").touch()
+        screen.reached("cut-off-again", 90)
+        row = screen.ui.expect("The bubble did not come back for the next outage", lambda rows: next(
+            (row for row in rows if title in _normalize(row["text"])), None))
+        # The white label on the button is unreadable to Vision. The button's
+        # middle is 38 points left of the title's and 44 below it.
+        screen.ui.point(row["x"] - 77 / 2048, row["y"] + 88 / 1536)
+
+    return _run(guest, output, "OWN-TUN-26", during=screen.evidence()(watch))
+
+
+def case_own_tun_27(guest, output):
+    return _run(guest, output, "OWN-TUN-27")

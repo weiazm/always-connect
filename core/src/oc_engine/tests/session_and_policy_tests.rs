@@ -7,7 +7,7 @@ use std::process::Command;
         let result = engine.run_network_check_with(|expected| {
             assert!(expected.routes.is_empty());
             assert!(dns_event(&engine, expected.epoch, "direct.example", true));
-            assert_eq!(engine.check_expected().0.routes, ["203.0.113.9"]);
+            assert_eq!(engine.check_expected().unwrap().0.routes, ["203.0.113.9"]);
             vec![crate::network_check::Item::new("connection.tunnel", "fixture", true, "sampled pass")]
         });
         let rows: serde_json::Value = serde_json::from_str(&result).unwrap();
@@ -415,7 +415,7 @@ esac
         assert!(guard.is_blocking_own());
         engine.shared.handle_hook(&mut c, "reconnect tun=utun5 dns=192.0.2.53");
         drop(c);
-        assert_eq!(engine.check_expected().0.tunnel.as_deref(), Some("utun5"));
+        assert_eq!(engine.check_expected().unwrap().0.tunnel.as_deref(), Some("utun5"));
         assert_eq!(guard.held_record().unwrap().inputs.tunnel_if, "utun5");
         assert!(guard.expected_rules().unwrap().contains("pass out quick on utun5 all"));
         assert_eq!(engine.shared.last_report.lock().unwrap().as_ref().map(|(code, _, held)| (*code, *held)), Some((4, false)));
@@ -431,7 +431,7 @@ esac
         engine.send(Event::Barrier(sent));
         done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!guard.is_holding());
-        assert!(engine.check_expected().0.rules.is_none());
+        assert!(engine.check_expected().unwrap().0.rules.is_none());
         drop(engine);
         std::fs::remove_dir_all(support).unwrap();
     }
@@ -607,7 +607,7 @@ exit 1
         std::fs::write(tool.with_extension("fail"),"").unwrap();
         let epoch={let mut c=engine.shared.core.lock().unwrap();
             c.physical_gateway=Some("192.168.1.1".into());
-            c.split_policy.observe("vpn.example".into(),&["203.0.113.9".parse().unwrap()],&[]);
+            engine.shared.gate.ledger().policy.observe("vpn.example".into(),&["203.0.113.9".parse().unwrap()],&[]);
             c.forwarder=Some(Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST,0),53,Duration::from_millis(10),vec![],Upstreams{tunnel:vec![],local:vec![],physical_if:None,tunnel_if:None},None));
             engine.shared.load_pf(&mut c,Some("utun5".into()),vec!["198.51.100.1".into()],false);
             assert!(c.pf_needs_load);c.forwarder.as_ref().unwrap().epoch()};
@@ -626,10 +626,9 @@ exit 1
         assert!(!dns_event(&engine,epoch,"direct.example",true));
         let mut accepted=0;
         for n in 0..5 {
-            let (tx,rx)=mpsc::channel();
-            engine.send(Event::DnsAnswer(dns_forwarder::Observation{epoch,name:format!("vpn{n}.example"),entry:None,
-                addresses:vec![Ipv4Addr::new(198,51,100,10+n)],direct:vec![]},tx));
-            if rx.recv_timeout(Duration::from_secs(2)).unwrap(){accepted+=1;}
+            let answered=commit(&engine,dns_forwarder::Observation{epoch,name:format!("vpn{n}.example"),entry:None,
+                addresses:vec![Ipv4Addr::new(198,51,100,10+n)],direct:vec![]});
+        if answered{accepted+=1;}
         }
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
         assert_eq!(accepted,5,"optional direct conflict must not poison unrelated VPN DNS");
@@ -638,10 +637,11 @@ exit 1
     #[test]
     fn saturated_split_policy_is_reported_to_the_panel() {
         let (engine,support)=split_engine("claude-capacity-notice");
-        {let mut c=engine.shared.core.lock().unwrap();
-            for n in 0..4097u32 {c.split_policy.observe(format!("{n}.vpn.example"),&[Ipv4Addr::new(198,18,(n>>8) as u8,n as u8)],&[]);}
+        {
+            for n in 0..4096u32 {engine.shared.gate.ledger().policy.observe(format!("{n}.vpn.example"),&[Ipv4Addr::new(198,18,(n>>8) as u8,n as u8)],&[]);}
         }
         let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
+        assert!(dns_event(&engine,epoch,"at-the-limit.example",false));
         assert!(dns_event(&engine,epoch,"after-limit.example",false));
         let shown=engine.shared.info.lock().unwrap().last_error.clone();
         let panel=serde_json::to_value(&*engine.shared.info.lock().unwrap()).unwrap();
@@ -656,8 +656,8 @@ exit 1
         engine.shared.routes.test_commands(Box::new(|args|if args.contains(&"203.0.113.9")&&args.contains(&"add"){1}else{0}),crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n".into()});
         let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
         assert!(!dns_event(&engine,epoch,"bad.direct.example",true));
-        let (tx,rx)=mpsc::channel();engine.send(Event::DnsAnswer(dns_forwarder::Observation{epoch,name:"good.direct.example".into(),entry:Some("direct.example".into()),addresses:vec![Ipv4Addr::new(203,0,113,10)],direct:vec![Ipv4Addr::new(203,0,113,10)]},tx));
-        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        let answered=commit(&engine,dns_forwarder::Observation{epoch,name:"good.direct.example".into(),entry:Some("direct.example".into()),addresses:vec![Ipv4Addr::new(203,0,113,10)],direct:vec![Ipv4Addr::new(203,0,113,10)]});
+        assert!(answered);
         assert_eq!(engine.shared.guard.direct_addresses(),vec!["203.0.113.10"]);
         assert_eq!(engine.shared.routes.addresses(),vec!["203.0.113.10"]);
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
@@ -670,8 +670,8 @@ exit 1
         assert!(dns_event(&engine,epoch,"direct.example",true));
         engine.shared.routes.test_commands(Box::new(|_|1),crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n203.0.113.9 192.168.1.1 UGHS en0\n".into()});
         assert!(!dns_event(&engine,epoch,"shared-vpn.example",false));
-        let (tx,rx)=mpsc::channel();engine.send(Event::DnsAnswer(dns_forwarder::Observation{epoch,name:"unrelated-vpn.example".into(),entry:None,addresses:vec![Ipv4Addr::new(198,51,100,10)],direct:vec![]},tx));
-        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        let answered=commit(&engine,dns_forwarder::Observation{epoch,name:"unrelated-vpn.example".into(),entry:None,addresses:vec![Ipv4Addr::new(198,51,100,10)],direct:vec![]});
+        assert!(answered);
         engine.shared.routes.test_commands(Box::new(|_|0),crate::network_check::Output{ok:true,text:"Destination Gateway Flags Netif Expire\n".into()});
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
     }
@@ -748,8 +748,8 @@ exit 0
         assert_eq!(attempts.load(Ordering::SeqCst),1,"client retries within a backoff window must not execute more route commands");
         assert!(engine.info().split_warning.is_some_and(|s|s.contains("direct.example")),"the panel must name the affected website");
         // A new, unrelated direct IP may proceed while the old one cools down.
-        let (tx,rx)=mpsc::channel();engine.send(Event::DnsAnswer(dns_forwarder::Observation{epoch,name:"good.direct.example".into(),entry:Some("direct.example".into()),addresses:vec![Ipv4Addr::new(203,0,113,10)],direct:vec![Ipv4Addr::new(203,0,113,10)]},tx));
-        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());assert_eq!(attempts.load(Ordering::SeqCst),1);
+        let answered=commit(&engine,dns_forwarder::Observation{epoch,name:"good.direct.example".into(),entry:Some("direct.example".into()),addresses:vec![Ipv4Addr::new(203,0,113,10)],direct:vec![Ipv4Addr::new(203,0,113,10)]});
+        assert!(answered);assert_eq!(attempts.load(Ordering::SeqCst),1);
         // Advance the retry clock without wall-clock sleeps, checking that
         // repeated failures remain bounded rather than growing without limit.
         for _ in 0..8 {

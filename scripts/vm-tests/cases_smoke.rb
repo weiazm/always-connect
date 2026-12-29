@@ -247,10 +247,14 @@ public def case_sec_01(scratch)
   client = File.join(scratch, 'ad-hoc-client')
   FileUtils.cp(APP_EXECUTABLE, client)
   command('/usr/bin/codesign', '--force', '--sign', '-', '--identifier', 'com.alwaysconnect.app', client)
-  reply = JSON.parse(command(client, 'ctl', '--json', 'status', expect: 4))
-  error = reply.dig('error', 'code')
-  check(reply['ok'] == false && error == 'rejected', 'The ad-hoc client did not receive a peer rejection')
-  { exit: 4, error: error }
+  # Again and again: the App may hang up before the request is written, and
+  # the client then once reported a dead channel instead of the refusal.
+  attempts = 20
+  attempts.times do |n|
+    reply = JSON.parse(command(client, 'ctl', '--json', 'status', expect: 4))
+    check(reply['ok'] == false && reply.dig('error', 'code') == 'rejected', "Attempt #{n + 1} did not receive a peer rejection")
+  end
+  { exit: 4, error: 'rejected', attempts: attempts }
 end
 
 SMOKE_TRACE_COUNTRY = 'US'.freeze

@@ -10,7 +10,6 @@ const FIXED: &[&str] = &[
     // The App's connection and its notices (HelperClient).
     "Cisco 连上后 30 秒都上不了网，已自动断开并恢复直连。可以换一个服务器再连，或到设置的「诊断」页运行体检。",
     "Helper 协议不匹配",
-    "Helper 未接受连接请求",
     "后台服务未接受出口保护设置。请更新后台服务后再连接。",
     "后台服务需要更新：在菜单栏面板里点「更新」",
     "找不到设置里选的证书，请重新选择",
@@ -25,6 +24,7 @@ const FIXED: &[&str] = &[
     "后台服务没有启动 Cisco",
     "未能读取钥匙串中的登录密码",
     "后台服务没有接受连接请求",
+    "后台服务没有回应连接请求",
     "后台服务没有及时接受出口保护设置",
     "未确认网络已恢复直连，请检查后台服务后重试。",
     "登录网关证书校验失败",
@@ -123,6 +123,7 @@ mod tests {
         let mut texts = BTreeSet::new();
         let literal = Regex::new(r#""([^"]*)""#).unwrap();
         for source in [CONNECTION, include_str!("../../Sources/App/HelperClient.swift"),
+                       include_str!("../../Sources/App/HelperClient+Reachability.swift"),
                        include_str!("../../Sources/App/HelperClient+ServiceAdmin.swift")] {
             // Adjacent literals joined with +, and nothing else after them.
             let assigned = Regex::new(

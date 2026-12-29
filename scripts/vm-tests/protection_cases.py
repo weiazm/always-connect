@@ -44,7 +44,7 @@ SUPPORT = '/Library/Application Support/AlwaysConnect'
 APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-4])|DNS-0[7-9]|UI-0[2457])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-7])|DNS-0[7-9]|UI-0[2457])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -418,11 +418,12 @@ worker = nil
 # Once a tunnel is up it owns the default route, so find en0 before that.
 route = CONNECTED.match?(case_id) ? network : nil
 Signal.trap('HUP', 'IGNORE')
-if case_id == 'OWN-TUN-17'
+if %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
   # The staged gateway answers through an SSH forward that reaches this guest
   # from the router's address. Closing the home network would cut that too, and
   # the tunnel with it, which no real gateway is. An anchor before the App's
-  # lets only those packets pass.
+  # lets only those packets pass. With two cards the tunnel moves to the
+  # second one and the rules for that moment name only that card.
   read_command('/bin/sh', '-c', 'printf "%s\\n" "$1" | "$2" -a "$3" -f - 2>/dev/null', 'sh',
                "pass out quick on #{route.fetch(:interface)} inet proto tcp from any port 22 to #{route.fetch(:gateway)} no state",
                PF, 'com.apple/100.VMTestGateway')
@@ -446,7 +447,7 @@ wait_for(280, 'The guest observer exceeded its deadline') do
     begin
       case name
       when 'gateway-channel-closed'
-        raise 'Unexpected gateway channel request' unless case_id == 'OWN-TUN-17'
+        raise 'Unexpected gateway channel request' unless %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
         read_command(PF, '-a', 'com.apple/100.VMTestGateway', '-F', 'rules')
         answer(directory, name, account, { closed: true })
       when /\A(?:held|after|sample|released)-[0-9]{1,2}\z/
@@ -463,6 +464,21 @@ wait_for(280, 'The guest observer exceeded its deadline') do
       when 'restart-helper'
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
+      when /\Alogin-card-[0-9]{1,2}\z/
+        raise 'Unexpected login rule request' unless case_id == 'OWN-TUN-25'
+        guard!(account, 5)
+        rules = read_command(PF, '-a', 'com.apple/300.AlwaysConnect', '-vsr')
+        card, packets = rules.scan(/^pass out quick on (\S+) inet proto tcp from any to \S+ port = \d+ no state\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/).first
+        answer(directory, name, account, { interface: card, packets: packets.to_i, attempt: name[/\d+\z/].to_i })
+      when 'freeze-helper'
+        raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
+        guard!(account, 60)
+        frozen = helper_pid
+        raise 'No live background service to freeze' unless frozen > 1
+        # Stopped, not killed: the connection stays up and nothing answers.
+        read_command('/bin/kill', '-STOP', frozen.to_s)
+        at_exit { system('/bin/kill', '-CONT', frozen.to_s, err: File::NULL) }
+        answer(directory, name, account, { frozen: true })
       when 'take-app-away', 'put-app-back'
         raise 'Unexpected App bundle request' unless case_id == 'DROP-08'
         answer(directory, name, account, name == 'take-app-away' ? take_app_away(account) : put_app_back)

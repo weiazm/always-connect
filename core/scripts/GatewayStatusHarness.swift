@@ -167,6 +167,25 @@ struct GatewayStatusHarness {
         check(c.certificateProtectionText.contains("断线保护已关闭"), "protection disabled")
         status(c, rejected: true)
 
+        // Logged in is not enough for the green lock (§134.5).
+        let online = HelperClient()
+        let button = NSButton()
+        func shows(_ badge: GlobeIcon.Badge, _ words: String) -> Bool {
+            StatusLook.updateMenuButton(button, client: online)
+            return online.statusBadge == badge && button.toolTip?.contains(words) == true
+        }
+        check(shows(.lock, "已连接"), "connected, nothing known yet: the lock")
+        online.networkVerdict = .down
+        check(shows(.alert, "上不了网") && PanelStatusHeader(client: online, subtitle: "").look.color == .systemRed,
+              "connected and no site answers: red in the menu bar and the panel")
+        online.networkVerdict = .ok
+        check(shows(.lock, "已连接"), "sites answer again: the lock")
+        online.state = .disconnected
+        online.networkVerdict = .down
+        check(shows(.none, "未连接"), "an old verdict does not outlive the connection")
+        online.proxyOnlyRunning = true
+        check(shows(.alert, "代理开着，但上不了网"), "the proxies alone, and no site answers")
+
         print("PASS gateway certificate failure presentation, rendered header, menu image, tooltip, stale replies and verified recovery")
     }
 }

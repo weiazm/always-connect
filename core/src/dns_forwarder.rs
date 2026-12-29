@@ -31,6 +31,7 @@ use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget, QueryError, R
 pub(crate) mod candidate;
 mod packet;
 mod rules;
+mod unanswered;
 mod warm;
 mod upstream;
 
@@ -119,8 +120,8 @@ pub struct Upstreams {
 /// are routed direct.
 pub type DirectHook = Box<dyn Fn(&str, &[Ipv4Addr]) + Send + Sync>;
 
-/// A DNS observation is committed by the engine's serial event queue before
-/// its answer is published. The epoch rejects old rules, networks and sessions.
+/// A DNS observation is committed (oc_engine::direct_gate) before its answer
+/// is published. The epoch rejects old rules, networks and sessions.
 pub struct Observation {
     pub epoch: u64,
     pub name: String,
@@ -128,7 +129,9 @@ pub struct Observation {
     pub addresses: Vec<Ipv4Addr>,
     pub direct: Vec<Ipv4Addr>,
 }
-pub type AnswerHook = Box<dyn Fn(Observation) -> bool + Send + Sync>;
+/// The second argument says whether the query still belongs to the rules,
+/// network and session in force; ask it under the lock that records the answer.
+pub type AnswerHook = Box<dyn Fn(Observation, &dyn Fn() -> bool) -> bool + Send + Sync>;
 
 /// The addresses to answer a protected name's A query with, None to keep
 /// the resolver's (DESIGN §66.28). Called off the settings lock; must not
@@ -154,7 +157,6 @@ struct DnsFailure {
     reason: &'static str,
 }
 
-type Acknowledged = (u64, Vec<Ipv4Addr>, Vec<Ipv4Addr>);
 
 pub struct Inner {
     upstream_port: u16,
@@ -166,7 +168,6 @@ pub struct Inner {
     /// for a recovery, and when that refresh was asked for (§94.7).
     recovery: Mutex<RecoveryFlush>,
     preferred_server: [Mutex<Option<(u64, usize, Instant)>>; 2],
-    acknowledged: Mutex<HashMap<String, Acknowledged>>,
     // The last four names share one allocation, separated by NUL. Most
     // addresses still have exactly one name.
     names: Mutex<HashMap<Ipv4Addr, String>>,
@@ -180,6 +181,7 @@ pub struct Inner {
     tunnel_https: crate::rule_dns::HttpsPool,
     pool: Pool,
     warm: Mutex<warm::Warm>,
+    unanswered: unanswered::Unanswered,
 }
 
 struct PathSlot<'a>(&'a AtomicUsize);
@@ -313,6 +315,30 @@ impl Inner {
 
     fn resolve_in_session(&self, query: &[u8], session: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<u8>> {
         self.resolve_with(query, session, false)
+    }
+
+    /// The same for a program on this Mac, noting whether it got its answer.
+    fn serve(&self, query: &[u8], session: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+        use unanswered::Outcome;
+        let resolve = || self.resolve_in_session(query, Some(session));
+        match question(query) {
+            Some(q) if q.qtype == TYPE_A => self.unanswered.watch(&trim_dots(&q.name), resolve, |answer| {
+                if !answer_succeeded(answer.as_deref()) { return Outcome::Unanswered; }
+                let own = answer.as_deref().map(ipv4_answers).is_some_and(|ips| ips.iter().copied().any(crate::split_proxy::is_fake));
+                if own { Outcome::OwnAddress } else { Outcome::Answered }
+            }),
+            _ => resolve(),
+        }
+    }
+
+    /// Several different names asked for just now, and not one answered.
+    pub(crate) fn names_unanswered(&self) -> bool { self.unanswered.suspicious() }
+
+    pub(crate) fn name_for(&self, ip: Ipv4Addr) -> Option<String> {
+        if crate::split_proxy::is_fake(ip) {
+            return self.proxy.read().unwrap().as_ref().and_then(|p| p.name_for(ip));
+        }
+        self.names.lock().unwrap().get(&ip).and_then(|recent| recent.rsplit('\0').next()).map(str::to_owned)
     }
 
     /// A failed upstream A lookup may leave a negative entry in the system
@@ -559,21 +585,9 @@ impl Inner {
         if self.settings.read().unwrap().epoch != epoch { return None; }
         if q.qtype == TYPE_A {
             if let Some(hook) = &self.on_answer {
-                let name = trim_dots(&q.name);
-                let duplicate = self.acknowledged.lock().unwrap().get(&name)
-                    .is_some_and(|(seen,ips,allowed)|*seen==epoch&&*ips==addresses&&*allowed==direct);
-                if !duplicate {
-                    if !hook(Observation { epoch, name: name.clone(), entry: entry.clone(), addresses: addresses.clone(), direct: direct.clone() }) {
-                        self.acknowledged.lock().unwrap().clear();
-                        return None;
-                    }
-                    let current = self.settings.read().unwrap();
-                    if current.epoch != epoch { return None; }
-                    let mut known = self.acknowledged.lock().unwrap();
-                    if known.len() >= NAME_CACHE_LIMIT
-                        || known.values().map(|v| v.1.len() + v.2.len()).sum::<usize>() + addresses.len() + direct.len() > 8192 { known.clear(); }
-                    known.insert(name, (epoch, addresses.clone(), direct.clone()));
-                }
+                let observation = Observation { epoch, name: trim_dots(&q.name), entry: entry.clone(),
+                                                addresses: addresses.clone(), direct: direct.clone() };
+                if !hook(observation, &|| self.settings.read().unwrap().epoch == epoch) { return None; }
             }
         }
 
@@ -588,7 +602,7 @@ impl Inner {
         }).flatten();
 
         // Legacy harness hook is protected against concurrent updates too.
-        // Production uses on_answer, which commits under the engine's queue.
+        // Production uses on_answer.
         let settings = self.settings.read().unwrap();
         if settings.epoch != epoch { return None; }
         if !direct.is_empty() {
@@ -761,7 +775,6 @@ impl Forwarder {
                 recent_failure: Mutex::default(),
                 recovery: Mutex::default(),
                 preferred_server: Default::default(),
-                acknowledged: Mutex::new(HashMap::new()),
                 names: Mutex::new(HashMap::new()),
                 on_direct,
                 protected_answer: RwLock::new(None),
@@ -771,6 +784,7 @@ impl Forwarder {
                 tunnel_https,
                 pool: Pool::default(),
                 warm: Mutex::default(),
+                unanswered: Default::default(),
             }),
             listen,
             listening: Mutex::new(None),
@@ -798,7 +812,6 @@ impl Forwarder {
     pub fn set_proxy(&self, routing: Option<Arc<crate::split_proxy::Routing>>) {
         let mut settings = self.inner.settings.write().unwrap();
         *self.inner.proxy.write().unwrap() = routing;
-        self.inner.acknowledged.lock().unwrap().clear();
         self.advance_epoch(&mut settings);
     }
 
@@ -809,7 +822,6 @@ impl Forwarder {
     pub(crate) fn set_parsed_rules(&self, parsed: SplitRules) {
         let mut settings = self.inner.settings.write().unwrap();
         settings.rules = Arc::new(parsed);
-        self.inner.acknowledged.lock().unwrap().clear();
         self.advance_epoch(&mut settings);
     }
 
@@ -821,7 +833,6 @@ impl Forwarder {
     }
     fn update_upstreams(&self, upstreams: Upstreams, pinned: Option<u32>, require_pin: bool, domains: &[String]) {
         let mut settings=self.inner.settings.write().unwrap();
-        self.inner.acknowledged.lock().unwrap().clear();
         settings.physical_binding=upstreams.physical_if.as_deref().and_then(InterfaceBinding::new);
         settings.tunnel_binding=upstreams.tunnel_if.as_deref().and_then(|name| {
             if require_pin {pinned.and_then(|index|InterfaceBinding::pinned(name,index))}
@@ -944,12 +955,7 @@ impl Forwarder {
         self.inner.settings.read().unwrap().epoch == epoch
     }
 
-    pub fn name_for(&self, ip: Ipv4Addr) -> Option<String> {
-        if crate::split_proxy::is_fake(ip) {
-            return self.inner.proxy.read().unwrap().as_ref().and_then(|p| p.name_for(ip));
-        }
-        self.inner.names.lock().unwrap().get(&ip).and_then(|recent| recent.rsplit('\0').next()).map(str::to_owned)
-    }
+    pub fn name_for(&self, ip: Ipv4Addr) -> Option<String> { self.inner.name_for(ip) }
 
     pub(crate) fn register_reroute(&self, has_tunnel: bool) -> crate::reroute::Registration {
         let intent = Arc::downgrade(&self.inner);
@@ -1009,7 +1015,7 @@ impl Forwarder {
                     let query = buffer[..n].to_vec();
                     let reply = Arc::clone(&send_gate);
                     inner.spawn(move |inner| {
-                        if let Some(answer) = inner.resolve_in_session(&query, Some(&reply.active)) {
+                        if let Some(answer) = inner.serve(&query, &reply.active) {
                             reply.send(&answer, from);
                         }
                     });
@@ -1024,7 +1030,7 @@ impl Forwarder {
                     let session = Arc::clone(&send_gate);
                     inner.spawn(move |inner| {
                         if let Some(query) = read_framed_until(&mut client, Instant::now()+Duration::from_secs(5)) {
-                            if let Some(answer) = inner.resolve_in_session(&query, Some(&session.active)) {
+                            if let Some(answer) = inner.serve(&query, &session.active) {
                                 if session.active.load(Ordering::Acquire) {
                                     let _ = write_framed_until(&mut client, &answer, Instant::now()+Duration::from_secs(5));
                                 }
@@ -1054,7 +1060,6 @@ impl Forwarder {
             self.advance_epoch(&mut settings);
             settings.enabled = false;
         }
-        *self.inner.acknowledged.lock().unwrap() = HashMap::new();
         *self.inner.names.lock().unwrap() = HashMap::new();
         let Some(listening) = listening.take() else { return };
         unsafe { libc::write(listening.wake.as_raw_fd(), [1u8].as_ptr() as *const libc::c_void, 1) };

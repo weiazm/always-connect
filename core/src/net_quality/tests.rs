@@ -371,3 +371,11 @@ fn a_proxy_interface_that_passes_nothing_is_the_proxys_fault() {
     assert_eq!(v.level, "ok");
     assert!(v.note.is_some());
 }
+
+#[test]
+fn a_network_we_paused_ourselves_never_blames_the_cable() {
+    let v = run(&Request { held: true, probe: true, physical: Some("en0".into()), ..vpn_wifi() }, 1.0);
+    assert_eq!((v.level, v.root, v.headline.as_str(), v.action), ("down", None, "上网已暂停", None));
+    assert!(v.advice.unwrap().contains("不是网线"));
+    assert_eq!(levels(&run(&Request { held: true, ..vpn_wifi() }, 1.0)), [("unreached", "暂停"); 4]);
+}

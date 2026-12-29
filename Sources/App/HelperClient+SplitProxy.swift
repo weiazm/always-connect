@@ -68,32 +68,16 @@ extension HelperClient {
             }
             return
         }
-        var done = false
-        let finish: (ProxyCheck) -> Void = { check in
-            DispatchQueue.main.async {
-                guard !done else { return }
-                done = true
-                completion(check)
+        ask({ proxy, done in proxy.startProxyProbe(serverLine, rules: rules) { done(($0, $1)) } }) { (started: (UInt64, String)?) in
+            guard let (ticket, errorText) = started else {
+                completion(ProxyCheck(level: .fail, text: "后台服务没有回应，请检查后台服务状态", at: Date()))
+                return
             }
-        }
-        ensureConnection { proxy in
-            var started = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                guard !started else { return }
-                started = true
-                finish(ProxyCheck(level: .fail, text: "后台服务没有回应，请检查后台服务状态", at: Date()))
+            guard ticket != 0 else {
+                completion(ProxyCheck(level: .fail, text: errorText.isEmpty ? "无法启动检测" : errorText, at: Date()))
+                return
             }
-            proxy.startProxyProbe(serverLine, rules: rules) { ticket, errorText in
-                DispatchQueue.main.async {
-                    guard !started else { return }
-                    started = true
-                    guard ticket != 0 else {
-                        finish(ProxyCheck(level: .fail, text: errorText.isEmpty ? "无法启动检测" : errorText, at: Date()))
-                        return
-                    }
-                    self.pollProxyProbe(ticket: ticket, deadline: Date().addingTimeInterval(18), finish: finish)
-                }
-            }
+            self.pollProxyProbe(ticket: ticket, deadline: Date().addingTimeInterval(18), finish: completion)
         }
     }
 
@@ -102,25 +86,14 @@ extension HelperClient {
             finish(ProxyCheck(level: .fail, text: "代理检测超时", at: Date()))
             return
         }
-        ensureConnection { proxy in
-            var answered = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                guard !answered else { return }
-                answered = true
+        ask({ proxy, done in proxy.getProxyProbeResult(ticket) { done(($0, $1)) } }) { (answer: (Bool, String)?) in
+            guard let (ready, json) = answer else {
                 finish(ProxyCheck(level: .fail, text: "后台服务没有回应", at: Date()))
+                return
             }
-            proxy.getProxyProbeResult(ticket) { ready, json in
-                DispatchQueue.main.async {
-                    guard !answered else { return }
-                    answered = true
-                    if !ready {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            self.pollProxyProbe(ticket: ticket, deadline: deadline, finish: finish)
-                        }
-                        return
-                    }
-                    finish(ProxyCheck.decode(json: json))
-                }
+            if ready { finish(ProxyCheck.decode(json: json)); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                self.pollProxyProbe(ticket: ticket, deadline: deadline, finish: finish)
             }
         }
     }
@@ -187,17 +160,7 @@ extension HelperClient {
     func fetchSplitStatusForDiagnostics(_ completion: @escaping (String?) -> Void) {
         if AppRole.isSettings { SettingsLink.shared.send("diagnosticsSplitStatus", done: completion); return }
         guard HelperInstaller.installedHelperMatchesBundle else { completion(nil); return }
-        var finished = false
-        let finish: (String?) -> Void = { result in
-            guard !finished else { return }
-            finished = true
-            completion(result)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(nil) }
-        ensureConnection { proxy in
-            guard !finished else { return }
-            proxy.getSplitStatus { text in DispatchQueue.main.async { finish(text) } }
-        }
+        ask({ $0.getSplitStatus(withReply: $1) }, completion: completion)
     }
 
     var canReadSplitActivity: Bool {
@@ -226,94 +189,82 @@ extension HelperClient {
         }
         let sessionStarted = connectedSince
         let standaloneVersion = proxyOnlyStatusVersion
-        var answered = false
-        let finish = { guard !answered else { return }; answered = true; done?() }
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                defer { finish() }
-                guard !finished, self.connectedSince == sessionStarted else { return }
-                finished = true
+        guard HelperInstaller.installedHelperMatchesBundle else {
+            ask({ proxy, reply in proxy.getSplitActivity { reply(($0, $1, $2)) } }) { (activity: ([String], Int, Bool)?) in
+                defer { done?() }
+                guard self.connectedSince == sessionStarted, activity == nil || self.state == .connected else { return }
                 self.splitWarning = nil
                 self.dnsNotice = nil
                 self.routingChange = nil
+                if let (entries, addresses, running) = activity { self.splitActivity = running ? (entries, addresses) : nil }
             }
-            if HelperInstaller.installedHelperMatchesBundle {
-                proxy.getSplitStatus { text in
-                    DispatchQueue.main.async {
-                        defer { finish() }
-                        guard !finished, self.connectedSince == sessionStarted else { return }
-                        finished = true
-                        struct Status: Decodable {
-                            var splitHits: [String]?; var splitAddresses: Int?
-                            var splitRunning: Bool?; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
-                            var oldStateNotice: String?
-                            var dnsHealth: [DNSHealth]?
-                            struct Reroute: Decodable { let last: RoutingChange? }
-                            var reroute: Reroute?
-                            var proxyHealth: [ProxyTraffic]?
-                            struct Bytes: Codable { var direct: [UInt64]; var vpn: [UInt64]; var local: [UInt64] }
-                            var proxyBytes: Bytes?
-                            var proxyOnly: Bool?
-                        }
-                        let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
-                        if self.oldStateNotice != status?.oldStateNotice { self.oldStateNotice = status?.oldStateNotice }
-                        let change = status?.reroute?.last
-                        let visibleChange = change?.notice == nil ? nil : change
-                        if self.routingChange != visibleChange { self.routingChange = visibleChange }
-                        guard self.canReadSplitActivity else {
-                            self.splitActivity = nil
-                            self.proxyBytes = nil
-                            self.splitWarning = nil
-                            self.dnsNotice = nil
-                            return
-                        }
-                        if let rows = status?.proxyHealth, !rows.isEmpty {
-                            ProxyHealth.shared.merge(rows, routes: ProfileStore.loadAppSettings().activeProxyRoutes)
-                        }
-                        if let status, status.splitRunning == true, let hits = status.splitHits, let addresses = status.splitAddresses {
-                            self.splitActivity = (hits, addresses)
-                        } else {
-                            self.splitActivity = nil
-                        }
-                        if let running = status?.proxyOnly, self.state == .disconnected,
-                           self.proxyOnlyWanted, self.proxyOnlyStatusVersion == standaloneVersion {
-                            if running {
-                                // A successful observation supersedes any earlier startup reply.
-                                self.proxyOnlyStatusVersion &+= 1
-                                self.proxyOnlyError = nil
-                            }
-                            if self.proxyOnlyRunning != running {
-                                self.proxyOnlyRunning = running
-                                self.updateEgressMonitoring()
-                            }
-                        }
-                        self.proxyBytes = status?.proxyBytes.flatMap { bytes in
-                            let reading: [String: Any] = ["at": Date().timeIntervalSince1970,
-                                                          "direct": bytes.direct, "vpn": bytes.vpn, "local": bytes.local]
-                            return (try? JSONSerialization.data(withJSONObject: reading)).map { String(decoding: $0, as: UTF8.self) }
-                        }
-                        let isCurrentMode = status?.proxyOnly == true
-                            ? self.state == .disconnected && self.proxyOnlyWanted && self.proxyOnlyRunning
-                            : self.state == .connected
-                        let dnsNotice = isCurrentMode ? (status?.dnsNotice ?? DNSHealth.notice(status?.dnsHealth ?? [])) : nil
-                        if self.dnsNotice != dnsNotice { self.dnsNotice = dnsNotice }
-                        self.splitWarning = status?.splitWarning
-                        if let status { self.pfWarning = status.pfError }
-                    }
-                }
+            return
+        }
+        ask({ $0.getSplitStatus(withReply: $1) }) { (text: String?) in
+            defer { done?() }
+            guard self.connectedSince == sessionStarted else { return }
+            guard let text else {
+                self.splitWarning = nil
+                self.dnsNotice = nil
+                self.routingChange = nil
                 return
             }
-            proxy.getSplitActivity { entries, addresses, running in
-                DispatchQueue.main.async {
-                    defer { finish() }
-                    guard !finished, self.connectedSince == sessionStarted, self.state == .connected else { return }
-                    finished = true
-                    self.dnsNotice = nil
-                    self.splitActivity = running ? (entries, addresses) : nil
-                    self.splitWarning = nil
+            struct Status: Decodable {
+                var splitHits: [String]?; var splitAddresses: Int?
+                var splitRunning: Bool?; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
+                var oldStateNotice: String?
+                var dnsHealth: [DNSHealth]?
+                struct Reroute: Decodable { let last: RoutingChange? }
+                var reroute: Reroute?
+                var proxyHealth: [ProxyTraffic]?
+                struct Bytes: Codable { var direct: [UInt64]; var vpn: [UInt64]; var local: [UInt64] }
+                var proxyBytes: Bytes?
+                var proxyOnly: Bool?
+            }
+            let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
+            if self.oldStateNotice != status?.oldStateNotice { self.oldStateNotice = status?.oldStateNotice }
+            let change = status?.reroute?.last
+            let visibleChange = change?.notice == nil ? nil : change
+            if self.routingChange != visibleChange { self.routingChange = visibleChange }
+            guard self.canReadSplitActivity else {
+                self.splitActivity = nil
+                self.proxyBytes = nil
+                self.splitWarning = nil
+                self.dnsNotice = nil
+                return
+            }
+            if let rows = status?.proxyHealth, !rows.isEmpty {
+                ProxyHealth.shared.merge(rows, routes: ProfileStore.loadAppSettings().activeProxyRoutes)
+            }
+            if let status, status.splitRunning == true, let hits = status.splitHits, let addresses = status.splitAddresses {
+                self.splitActivity = (hits, addresses)
+            } else {
+                self.splitActivity = nil
+            }
+            if let running = status?.proxyOnly, self.state == .disconnected,
+               self.proxyOnlyWanted, self.proxyOnlyStatusVersion == standaloneVersion {
+                if running {
+                    // A successful observation supersedes any earlier startup reply.
+                    self.proxyOnlyStatusVersion &+= 1
+                    self.proxyOnlyError = nil
+                }
+                if self.proxyOnlyRunning != running {
+                    self.proxyOnlyRunning = running
+                    self.updateEgressMonitoring()
                 }
             }
+            self.proxyBytes = status?.proxyBytes.flatMap { bytes in
+                let reading: [String: Any] = ["at": Date().timeIntervalSince1970,
+                                              "direct": bytes.direct, "vpn": bytes.vpn, "local": bytes.local]
+                return (try? JSONSerialization.data(withJSONObject: reading)).map { String(decoding: $0, as: UTF8.self) }
+            }
+            let isCurrentMode = status?.proxyOnly == true
+                ? self.state == .disconnected && self.proxyOnlyWanted && self.proxyOnlyRunning
+                : self.state == .connected
+            let dnsNotice = isCurrentMode ? (status?.dnsNotice ?? DNSHealth.notice(status?.dnsHealth ?? [])) : nil
+            if self.dnsNotice != dnsNotice { self.dnsNotice = dnsNotice }
+            self.splitWarning = status?.splitWarning
+            if let status { self.pfWarning = status.pfError }
         }
     }
 
@@ -337,16 +288,7 @@ extension HelperClient {
             return
         }
         defer { stopProxyOnly() }
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; completion?(nil) }
-            }
-            let reply: (Bool) -> Void = { ok in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; completion?(ok) }
-                }
-            }
+        ask({ proxy, reply in
             if legacy {
                 // Older services cannot apply the company DNS rules. Keep
                 // their tunnel DNS until the matching service takes over.
@@ -355,7 +297,7 @@ extension HelperClient {
             } else {
                 proxy.setDirectRuleText(text, withReply: reply)
             }
-        }
+        }) { completion?($0) }
     }
 
     func watchLocalNetwork() {
@@ -364,6 +306,7 @@ extension HelperClient {
                 guard let self else { return }
                 ProxyHealth.shared.invalidate()
                 self.protectedLoginPathChanged()
+                self.reachability.networkChanged()
                 self.onDemandPathReady = true
                 self.scheduleOnDemandEvaluation()
                 if let (ssid, done) = self.pendingOnDemandFacts {
@@ -393,17 +336,7 @@ extension HelperClient {
             }
             return
         }
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; completion(nil) }
-            }
-            proxy.updateAllowNetworks(networks) { applied in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; completion(applied) }
-                }
-            }
-        }
+        ask({ $0.updateAllowNetworks(networks, withReply: $1) }, completion: completion)
     }
 
     // MARK: - Exit protection

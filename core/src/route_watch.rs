@@ -50,7 +50,7 @@ impl RouteWatch {
     }
 
     /// Some(gateway_routes) when anything changed; None when the burst held
-    /// only refused requests, which changed nothing (§80).
+    /// only refused requests (§80) or lookups, which changed nothing.
     fn drain(&self) -> Option<bool> {
         let mut buf = [0u8; 2048];
         let mut changed = false;
@@ -124,12 +124,14 @@ enum Message { Refused, Changed { gateway: bool } }
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn message(msg: &[u8]) -> Message {
     if msg.len() < std::mem::size_of::<libc::rt_msghdr>() ||
-        !matches!(msg[3] as i32, libc::RTM_ADD | libc::RTM_CHANGE | libc::RTM_DELETE | libc::RTM_REDIRECT) {
+        !matches!(msg[3] as i32, libc::RTM_ADD | libc::RTM_CHANGE | libc::RTM_DELETE | libc::RTM_REDIRECT | libc::RTM_GET) {
         // Address and interface news always count.
         return Message::Changed { gateway: false };
     }
     let header = unsafe { std::ptr::read_unaligned(msg.as_ptr().cast::<libc::rt_msghdr>()) };
-    if header.rtm_errno != 0 { return Message::Refused; }
+    // A lookup changes nothing. Our own (physical_path) would wake the
+    // watcher that makes it, twice a second for good (§134).
+    if header.rtm_errno != 0 || header.rtm_type as i32 == libc::RTM_GET { return Message::Refused; }
     let family = std::mem::size_of::<libc::rt_msghdr>() + 1;
     Message::Changed { gateway: header.rtm_flags & libc::RTF_GATEWAY != 0 &&
         header.rtm_addrs & libc::RTA_DST != 0 && msg.get(family).is_none_or(|f| *f == libc::AF_INET as u8) }
@@ -170,6 +172,8 @@ mod tests {
         assert_eq!(message(&route_message(libc::RTM_CHANGE, libc::ESRCH, gateway)), Message::Refused);
         assert_eq!(message(&route_message(libc::RTM_ADD, 0, gateway | libc::RTF_DONE)), Message::Changed { gateway: true });
         assert_eq!(message(&route_message(libc::RTM_DELETE, 0, libc::RTF_HOST)), Message::Changed { gateway: false });
+        // Somebody looked a route up.
+        assert_eq!(message(&route_message(libc::RTM_GET, 0, gateway | libc::RTF_DONE)), Message::Refused);
         // Address and interface news always count.
         assert_eq!(message(&route_message(libc::RTM_NEWADDR, 0, 0)), Message::Changed { gateway: false });
     }

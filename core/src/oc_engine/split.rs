@@ -32,11 +32,11 @@ impl Core {
     pub(super) fn reset_direct_retries(&mut self) {
         self.direct_retries.clear();self.direct_retry_warning=None;self.network_retries.clear();
     }
-    fn record_direct_retries(&mut self,intended:&HashSet<String>,attempted:&HashSet<Ipv4Addr>,now:Instant) {
+    fn record_direct_retries(&mut self,policy:&crate::split_policy::SplitPolicy,intended:&HashSet<String>,attempted:&HashSet<Ipv4Addr>,now:Instant) {
         let pending:HashSet<Ipv4Addr>=intended.difference(&self.split_addresses).filter_map(|ip|ip.parse().ok()).collect();
         self.direct_retries.record(&pending,attempted,now);
         if pending.is_empty() {self.direct_retry_warning=None;return;}
-        let name=pending.iter().min().and_then(|ip|self.split_policy.direct_name(ip)).unwrap_or("部分网站");
+        let name=pending.iter().min().and_then(|ip|policy.direct_name(ip)).unwrap_or("部分网站");
         self.direct_retry_warning=Some(format!("直连网站「{name}」暂时不可达，已限制重试频率；其他域名不受影响。可移出直连名单或重新连接后重试。"));
     }
     /// Host routes needed in addition to connected subnets and static routes.
@@ -57,6 +57,30 @@ impl Core {
             }
         }
         out
+    }
+
+    /// The router or its card changed: every route has to move, now.
+    pub(super) fn need_repoint(&mut self) {
+        self.routes_need_repoint = true;
+        self.repair = Repair::default();
+    }
+
+    /// Something is left undone and its next try is due (Shared::schedule_repair).
+    fn take_repair_turn(&mut self, now: Instant) -> bool {
+        let due = self.repair.next.is_none_or(|at| now >= at);
+        if due { self.repair.next = None; }
+        due
+    }
+
+    /// The tunnel of this live child is there but not confirmed for use.
+    fn tunnel_unconfirmed(&self) -> bool {
+        self.tunnel_lease.is_some() && self.tunnel_if.is_none() && self.hook_fired && !self.tunnel_retrying && !self.recovery_suspended()
+    }
+
+    fn route_audit_due(&self) -> bool {
+        self.route_audit_pending && self.hook_fired && !self.stop_requested && !self.recovery_suspended() && !self.tunnel_retrying
+            && self.tunnel_if.is_some() && !self.routes_need_repoint && !self.pf_needs_load
+            && self.last_route_audit.elapsed() >= Duration::from_secs(60)
     }
 
     pub(super) fn split_rules(&self) -> dns_forwarder::SplitRules {
@@ -93,14 +117,9 @@ impl Shared {
         let test_port = 0;
         let port = if c.config.test_active { test_port } else { 53 };
         let weak = Arc::downgrade(self);
-        let hook: dns_forwarder::AnswerHook = Box::new(move |answer| {
+        let hook: dns_forwarder::AnswerHook = Box::new(move |answer, current| {
             let Some(me) = weak.upgrade() else { return false };
-            let (tx, rx) = std::sync::mpsc::channel();
-            me.send(Event::DnsAnswer(answer, tx));
-            // Never acquire the engine lock from a DNS worker. Configuration
-            // and route/pf commits share the engine queue, so old replies cannot
-            // re-add a bypass after its rule or session was removed.
-            rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
+            me.gate.commit(answer, current, || me.send(Event::Converge))
         });
         let forwarder = Forwarder::with_answer_hook(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), 53, Duration::from_secs(2), domains,
             Upstreams { tunnel: Vec::new(), local: Vec::new(), physical_if: None, tunnel_if: None }, None, Some(hook));
@@ -173,16 +192,30 @@ impl Shared {
         }
     }
 
-    /// Confirm this answer, independently of optional work for other names.
-    /// A revoked address must have lost its route and effective PF permission.
-    pub(super) fn dns_observation_ready(&self,c:&Core,addresses:&[Ipv4Addr])->bool {
-        if c.pf_needs_load || c.recovery_suspended() {return false;}
-        let active=!c.config.drop_protection||self.guard.dynamic_direct_enabled(&self.holder);
-        addresses.iter().all(|ip| {
-            let text=ip.to_string();
-            if c.split_policy.allows(ip) {c.split_addresses.contains(&text)&&active}
-            else {!self.routes.contains_address(&text)&&(!active||!self.guard.direct_contains(&text))}
-        })
+    /// One round for every DNS answer that asked for a change since the last.
+    pub(super) fn converge_direct_names(&self, c: &mut Core) {
+        let revision = self.gate.begin();
+        if c.stop_requested || c.recovery_suspended() || c.forwarder.is_none() { return; }
+        let now = Instant::now();
+        // What failed as a whole waits for its turn, whoever asks.
+        let broken = c.pf_needs_load || c.routes_need_repoint;
+        if broken && !c.take_repair_turn(now) { return; }
+        let due = c.split_needs_sync && c.direct_retries.values().any(|retry| now >= retry.until);
+        if broken || due || revision != c.split_revision { self.sync_split_routes(c); }
+    }
+
+    /// After every event: whatever is left undone gets one next turn, later
+    /// each time (§134.2). The events our own changes cause do not count.
+    pub(super) fn schedule_repair(self: &Arc<Self>, c: &mut Core) {
+        let undone = !c.stop_requested && !c.finished
+            && (c.pf_needs_load || c.split_needs_sync || c.routes_need_repoint || c.network_routes_error.is_some() || c.tunnel_unconfirmed());
+        if !undone { c.repair = Repair::default(); return; }
+        if c.repair.next.is_some() { return; }
+        c.repair.failures = c.repair.failures.saturating_add(1);
+        let pause = Repair::pause(c.repair.failures);
+        if c.repair.failures == 4 { network_guard::log("[engine] unfinished route or firewall work, trying less often"); }
+        c.repair.next = Some(Instant::now() + pause);
+        self.after(pause.as_secs_f64(), Event::NetWatch { gateway_routes: false });
     }
 
     pub(super) fn suspend_dynamic_direct(&self, c: &mut Core) -> bool {
@@ -207,7 +240,8 @@ impl Shared {
         if !self.routes.reconcile_metadata(){
             let error="路由退休记录尚未持久化；基础保护保持";c.route_error=Some(error.into());self.report(c,error);return SplitSync::Blocked;
         }
-        let mut desired = c.split_policy.direct();
+        let (mut desired, revision) = self.gate.wanted();
+        c.split_revision = revision;
         if !desired.is_empty() && !suspended {
             let Some(own)=direct_routes::assigned_ipv4() else {
                 let error="本机地址未确认，直连例外未更新；可使用恢复网络";
@@ -230,9 +264,9 @@ impl Shared {
         // usable session; retain the deferred convergence intent.
         let install = c.physical_gateway.as_deref().filter(|_| !suspended).map(|gateway| (gateway, c.config.physical_if.as_str()));
         let step = crate::route_owner::converge_direct(&self.routes, &routable, &routed, |ip| ip.parse().is_ok_and(|ip| attempting.contains(&ip)), install);
-        if !firewall_ok || !step.removed {
+        if !firewall_ok {
             let e = "直连例外清理失败，网络保护状态未确认；可使用恢复网络".to_string();
-            if firewall_ok { c.route_error = Some(e.clone()); } else { c.pf_error = Some(e.clone()); }
+            c.pf_error = Some(e.clone());
             self.report(c, &e);
             return SplitSync::Blocked;
         }
@@ -268,7 +302,13 @@ impl Shared {
         let rearmed=self.rearm_direct_after_sync(c);
         c.split_needs_sync=!rearmed||!additions_ok;
         if !rearmed {return SplitSync::Blocked;}
-        c.record_direct_retries(&intended,&attempting,now);
+        c.record_direct_retries(&self.gate.ledger().policy,&intended,&attempting,now);
+        if !step.removed {
+            // The address is closed in the firewall and no VPN name answers
+            // with it (direct_gate); the other sites go on (§134.2).
+            let error="有直连路由未能撤销，对应网站暂不可用；其他网站不受影响";
+            c.route_error=Some(error.into());c.split_needs_sync=true;self.report(c,error);return SplitSync::PendingAdditions;
+        }
         if !additions_ok {
             let error="部分直连路由安装失败；受影响网站等待重试，其余 DNS 正常，基础保护保持";
             c.route_error=Some(error.into());self.report(c,error);return SplitSync::PendingAdditions;
@@ -526,7 +566,7 @@ impl Shared {
 
     /// The trusted gate program and a running controller (§66.5). Errors are
     /// user-facing: egress protection never falls back to an unchecked tunnel.
-    pub(super) fn start_egress(&self, c: &mut Core) -> Result<String, String> {
+    pub(super) fn start_egress(self: &Arc<Self>, c: &mut Core) -> Result<String, String> {
         let gate = if c.config.test_active {
             c.config.test_gate.clone().filter(|g| !g.is_empty()).ok_or_else(|| "出口保护组件缺失".to_string())?
         } else {
@@ -556,10 +596,10 @@ impl Shared {
             }
         }
         let generation = c.generation + 1;
-        let tx = self.tx.lock().expect("engine sender").clone();
+        let engine = Arc::downgrade(self);
         let ctl = slot.as_ref().expect("controller installed");
         ctl.watch_next_launch(Box::new(move || {
-            let _ = tx.send(Event::EgressGateLost(generation));
+            if let Some(engine) = engine.upgrade() { engine.send(Event::EgressGateLost(generation)); }
         }));
         if let Some(proxy) = &c.proxy {
             proxy.routing.set_egress(Some(ctl.relay_gate()), false);
@@ -610,10 +650,9 @@ impl Shared {
             let error="直连路由清理未确认；可重试恢复网络";
             c.route_error=Some(error.into());self.report(c,error);
         }
-        c.split_hits.clear();
         c.split_addresses.clear();
         c.tunnel_lease = None;
-        c.split_policy = crate::split_policy::SplitPolicy::default();
+        self.gate.forget();
         c.reset_direct_retries();
         if c.last_error.as_deref()==Some(SPLIT_CAPACITY_ERROR) {c.last_error=None;}
         c.split_needs_sync = false;
@@ -672,7 +711,7 @@ impl Shared {
                         "tun" => tun = Some(v.to_string()),
                         "gateway" => gateway = Some(v.to_string()),
                         "phys" if !v.is_empty() => {
-                            if c.config.physical_if != *v { c.routes_need_repoint=true; }
+                            if c.config.physical_if != *v { c.need_repoint(); }
                             c.config.physical_if = v.to_string();
                         }
                         "dns" => c.tunnel_dns = v.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect(),
@@ -687,7 +726,7 @@ impl Shared {
                             // A fresh connect on a different network: this
                             // session's routes still point at the old router.
                             if previous.as_deref() != Some(*v) {
-                                c.routes_need_repoint = true;
+                                c.need_repoint();
                             }
                         }
                         _ => {}
@@ -903,9 +942,7 @@ impl Shared {
     /// worker. A correct route costs no write. If another owner replaced it,
     /// withdraw our dynamic permission before retrying an exclusive install.
     pub(super) fn audit_direct_routes(&self, c: &mut Core, gateway: &str, interface: &str) {
-        if !c.route_audit_pending || !c.hook_fired || c.stop_requested || c.recovery_suspended() || c.tunnel_retrying ||
-            c.tunnel_if.is_none() || c.routes_need_repoint || c.pf_needs_load ||
-            c.last_route_audit.elapsed() < Duration::from_secs(60) { return; }
+        if !c.route_audit_due() { return; }
         c.last_route_audit = Instant::now();
         let Some(stale) = self.routes.drift(gateway, interface) else { return; };
         c.route_audit_pending = false;
@@ -929,8 +966,25 @@ impl Shared {
     }
 
     /// Configd can change DNS without a routing event or a different router.
-    /// All watchers feed this one reducer path; unchanged facts do no work.
+    /// All watchers feed this one reducer path. It reads the facts; only news,
+    /// a repair whose turn has come or the minute's route audit goes further.
     pub(super) fn refresh_network(&self, c: &mut Core) {
+        let path = (self.hooks.physical_network)(c.physical_gateway.as_deref().unwrap_or_default());
+        let dns = path.as_ref().filter(|_| c.manages_split_dns()).map(|(_, interface)| (self.hooks.local_dns)(interface)).unwrap_or_default();
+        let tunnel_present = c.tunnel_lease.as_ref().is_some_and(|lease| interface_index(&lease.name) == Some(lease.index));
+        let facts = NetworkFacts { path: path.clone(), dns: dns.clone(), tunnel_present };
+        let followed = match &path {
+            Some((gateway, interface)) => c.physical_gateway.as_ref() == Some(gateway) && c.config.physical_if == *interface
+                && (!c.manages_split_dns() || c.local_dns == dns),
+            None => c.physical_gateway.is_none() && c.tunnel_if.is_none() && c.local_dns.is_empty(),
+        };
+        if c.network_facts.as_ref() != Some(&facts) || !followed {
+            c.network_facts = Some(facts);
+            c.repair = Repair::default();
+        } else if c.take_repair_turn(Instant::now()) {
+            let astray = self.routes.astray();
+            if !c.routes_need_repoint && !astray.is_empty() { self.routes.remove(&astray); }
+        } else if !c.route_audit_due() { return; }
         // Watcher/fallback events are protection retry opportunities even
         // without fresh physical facts. Optional work has its own gates.
         if c.pf_needs_load { self.apply_base_pf(c); }
@@ -938,7 +992,7 @@ impl Shared {
             if c.split_needs_sync { self.sync_split_routes(c); }
             if c.network_routes_error.is_some() || c.routes_need_repoint { self.route_networks_direct(c); }
         }
-        let Some((gateway, interface)) = (self.hooks.physical_network)(&c.config.physical_if) else {
+        let Some((gateway, interface)) = path else {
             if c.physical_gateway.is_some() || c.tunnel_if.is_some() || !c.local_dns.is_empty() {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
@@ -976,7 +1030,6 @@ impl Shared {
             self.route_networks_direct(c);
         }
         if c.manages_split_dns() {
-            let dns = (self.hooks.local_dns)(&interface);
             if dns != c.local_dns {
                 c.local_dns = dns;
                 self.update_forwarder(c);
@@ -1007,7 +1060,7 @@ impl Shared {
         // The session's direct routes (the split's addresses and the
         // direct networks, §40.1) go via the new router.
         c.proxy_routes_ready = false;
-        c.routes_need_repoint = true;
+        c.need_repoint();
         if let Some(proxy) = &c.proxy {
             crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
         }

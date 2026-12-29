@@ -46,6 +46,8 @@ pub struct Request {
     pub gateway: Option<String>,
     /// The connection carries the default route.
     pub vpn: bool,
+    /// This App has paused the network: nothing gets out because of us.
+    pub held: bool,
     pub hosts: Vec<String>,
     pub proxy: Option<ProxyIn>,
     /// The panel's DNS failure line, if any.
@@ -526,7 +528,7 @@ fn resolve(req: &Request) -> (Request, Option<std::net::Ipv4Addr>) {
     } else {
         crate::connections::default_route_interface()
     };
-    if let Some(name) = routed.filter(|n| n.starts_with("en")) { req.physical = Some(name); }
+    if let Some(name) = routed.filter(|n| crate::physical_path::is_physical(n)) { req.physical = Some(name); }
     req.wired = req.physical.is_some() && req.physical != req.wifi;
     if req.wired { req.rssi = None; }
     let router = req.physical.as_deref().and_then(probe::router_of);
@@ -541,14 +543,34 @@ pub fn run(req: &Request, now: f64) -> Verdict {
         let mut w = window();
         if w.key != key || (w.at > 0.0 && now - w.at > FRESH_SECS) { w.clear(key.clone()); }
     }
-    if req.probe {
+    if req.probe && !req.held {
         // Measured without the lock: a round takes up to ~2.5 s.
         let round = probe::round(&req, router);
         let mut w = window();
         if w.key == key { w.push(round, now); }
     }
+    if req.held { return paused(evaluate(&Window::default(), &req, router.is_some())); }
     let w = window();
     evaluate(&w, &req, router.is_some())
+}
+
+/// While drop protection keeps the network closed every probe fails, and the
+/// card used to tell people to check the cable (DESIGN §134.5).
+fn paused(mut v: Verdict) -> Verdict {
+    let stopped = |seg: &mut Seg| {
+        seg.level = "unreached";
+        seg.text = "暂停".into();
+        seg.help = "断线保护暂停了上网，没有检测这一段".into();
+    };
+    stopped(&mut v.local);
+    stopped(&mut v.exit);
+    v.tunnel.as_mut().map(stopped);
+    v.proxy.as_mut().map(stopped);
+    Verdict {
+        level: "down", root: None, headline: "上网已暂停".into(),
+        advice: Some("是断线保护暂停的，不是网线或 Wi-Fi 的问题。连上 Cisco 或断开它就恢复。".into()),
+        action: None, note: None, ..v
+    }
 }
 
 /// The 体检 row (one click, §92): three rounds of its own, the panel's

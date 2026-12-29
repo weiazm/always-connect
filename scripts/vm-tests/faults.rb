@@ -41,7 +41,7 @@ module VMFaults
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
   PHYSICAL_FAULTS = %w[link-down no-address blackhole slow dns-servers search-domain router-arp router-lost
-                       router-switch observability-gateway].freeze
+                       router-switch second-interface observability-gateway].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address,
     'blackhole' => :blackhole, 'slow' => :slow,
@@ -49,6 +49,7 @@ module VMFaults
     'clock-jump' => :clock_jump, 'lo0-skip' => :lo0_skip,
     'tun-crash' => :tun_crash, 'tun-rebuild' => :tun_rebuild,
     'router-arp' => :router_arp, 'router-lost' => :router_lost, 'router-switch' => :router_switch,
+    'second-interface' => :second_interface,
     'observability-swap' => :observability_swap,
     'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
   }.freeze
@@ -441,7 +442,7 @@ module VMFaults
       log = open_log(account)
       resource = case name
                  when 'link-down', 'no-address', 'blackhole', 'slow', 'lo0-skip', 'router-arp', 'router-lost', 'router-switch',
-                      'observability-gateway' then 'network-path'
+                      'second-interface', 'observability-gateway' then 'network-path'
                  when 'dns-servers', 'search-domain' then 'resolver'
                  else name
                  end
@@ -923,6 +924,140 @@ module VMFaults
         # A connected VPN keeps the default route, so read the settings then.
         VMFaults.poll(10, refusal) { configured.call == peer && physical_route == [@interface, peer] }
         evidence
+      end
+    end
+
+    # Two physical interfaces on the same subnet and router, as when Ethernet
+    # plugs in after Wi-Fi. A bridge with the original card as its member gets
+    # a second address on the same subnet and is ranked ahead of it in configd.
+    def second_interface
+      mask_hex = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
+      verify(mask_hex, 'The guest IPv4 netmask is unreadable')
+      mask_int = Integer(mask_hex, 16)
+      netmask = IPAddr.new(mask_int, Socket::AF_INET).to_s
+      subnet = IPAddr.new(@address).mask(netmask)
+      verify(subnet.private? && subnet.include?(@gateway), 'Expected an isolated guest NAT subnet')
+
+      existing = VMFaults.interfaces
+      bridge = (1..9).map { |n| "bridge#{n}" }.find { |name| !existing.include?(name) }
+      verify(bridge, 'No unused bridge interface is available')
+
+      recorded = read('/usr/sbin/arp', '-an')
+      peer = (10..50).lazy.map do |offset|
+        host = IPAddr.new(subnet.to_range.first.to_i + offset, Socket::AF_INET).to_s
+        next if !subnet.include?(IPAddr.new(host)) || [@address, @gateway].include?(host) || recorded.include?("(#{host})")
+        host
+      end.reject(&:nil?).first
+      verify(peer, 'No unused address in the guest subnet for the second interface')
+
+      scutil = '/usr/sbin/scutil'
+      en_key, en_if, en_router = ethernet_service
+      verify(en_key && en_if == @interface && en_router == @gateway,
+             'The Ethernet card has no network service with the expected router')
+      en_service_id = en_key[%r{State:/Network/Service/([^/]+)/IPv4}, 1]
+      en_dns = %w[Setup State].lazy.map do |scope|
+        text = capture(scutil, input: "show #{scope}:/Network/Service/#{en_service_id}/DNS\n").first
+        text.scan(/^\s*\d+\s*:\s*(\d+(?:\.\d+){3})\s*$/).flatten
+      end.find(&:any?) || [@gateway]
+
+      route_if = lambda do |target|
+        out, _, code = capture(ROUTE, '-n', 'get', '-inet', target)
+        code == 0 ? out[/^\s*interface:\s*(\S+)/, 1] : nil
+      end
+      verify(route_if.call(@gateway) == @interface, 'The router route did not start on the original interface')
+
+      service_id = "alwaysconnect-vm-#{bridge}"
+      ipv4_key = "State:/Network/Service/#{service_id}/IPv4"
+      dns_key = "State:/Network/Service/#{service_id}/DNS"
+      global_setup_key = 'Setup:/Network/Global/IPv4'
+      old_order = capture(scutil, input: "show #{global_setup_key}\n").first
+                  .scan(/^\s*\d+\s*:\s*(\S+)\s*$/).flatten
+      verify(old_order.any?, 'Could not read Setup:/Network/Global/IPv4 ServiceOrder')
+
+      @checks << lambda do
+        verify(!VMFaults.interfaces.include?(bridge), 'The second interface survived rollback')
+        remaining = capture(scutil, input: "show #{ipv4_key}\n").first
+        verify(remaining.include?('No such key'), 'The second interface dynamic store key survived rollback')
+        current_order = capture(scutil, input: "show #{global_setup_key}\n").first
+                        .scan(/^\s*\d+\s*:\s*(\S+)\s*$/).flatten
+        verify(!current_order.include?(service_id), 'The second interface remained in ServiceOrder after rollback')
+        VMFaults.poll(15, 'The router route did not return to the original interface') do
+          route_if.call(@gateway) == @interface
+        end
+        restored = physical_restored
+        restored.merge(second_interface_removed: true, router_interface: @interface)
+      end
+
+      destroy_bridge = lambda do
+        execute('undo:destroy-bridge', IFCONFIG, bridge, 'destroy') if VMFaults.interfaces.include?(bridge)
+      end
+      change('create-bridge', destroy_bridge, IFCONFIG, bridge, 'create')
+
+      remove_member = lambda do
+        capture_step('undo:remove-bridge-member', IFCONFIG, bridge, 'deletem', @interface) if VMFaults.interfaces.include?(bridge)
+      end
+      change('add-bridge-member', remove_member, IFCONFIG, bridge, 'addm', @interface)
+
+      down_bridge = lambda do
+        capture_step('undo:down-bridge', IFCONFIG, bridge, 'down') if VMFaults.interfaces.include?(bridge)
+      end
+      change('configure-bridge-ip', down_bridge, IFCONFIG, bridge, 'inet', peer, 'netmask', netmask, 'up')
+
+      scutil_add = <<~SCUTIL
+        open
+        d.init
+        d.add Addresses * #{peer}
+        d.add SubnetMasks * #{netmask}
+        d.add Router #{@gateway}
+        d.add InterfaceName #{bridge}
+        d.add PrimaryRank First
+        set #{ipv4_key}
+        d.init
+        d.add ServerAddresses * #{en_dns.join(' ')}
+        set #{dns_key}
+        close
+      SCUTIL
+      remove_service = lambda do
+        execute('undo:remove-second-service', scutil, input: "open\nremove #{ipv4_key}\nremove #{dns_key}\nclose\n")
+      end
+      change('register-second-service', remove_service, scutil, input: scutil_add)
+
+      set_order = lambda do |ids|
+        "open\nget #{global_setup_key}\nd.add ServiceOrder * #{ids.join(' ')}\nset #{global_setup_key}\nclose\n"
+      end
+      restore_order = -> { execute('undo:restore-service-order', scutil, input: set_order.call(old_order)) }
+      change('promote-service-order', restore_order, scutil, input: set_order.call([service_id] + old_order))
+
+      @observe = lambda do
+        VMFaults.poll(10, 'The router route did not switch to the second interface') do
+          route_if.call(@gateway) == bridge
+        end
+        en_after_ip = interface_address
+        en_after_scutil = capture(scutil, input: "show #{en_key}\n").first[/Router : (\S+)/, 1]
+        verify(en_after_ip == @address && en_after_scutil == @gateway,
+               'The original interface lost its address or configured router')
+
+        pf_active = !capture(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').first.strip.empty?
+        bridge_ping = capture('/sbin/ping', '-n', '-c', '1', '-W', '1000', '-S', peer, @gateway, limit: 4).last
+        bridge_https = nil
+        unless pf_active
+          verify(bridge_ping == 0, 'The router did not reply over the second interface')
+          bridge_https = https_probe('--interface', bridge).last
+          verify(bridge_https == 0, 'HTTPS did not succeed over the second interface')
+        end
+        primary_if = capture(scutil, input: "show State:/Network/Global/IPv4\n").first[/PrimaryInterface : (\S+)/, 1]
+        {
+          interface: bridge,
+          address: peer,
+          original_interface: @interface,
+          original_address: en_after_ip,
+          router: @gateway,
+          router_interface: route_if.call(@gateway),
+          primary_interface: primary_if,
+          pf_active: pf_active,
+          bridge_ping_exit: bridge_ping,
+          bridge_https_exit: bridge_https
+        }
       end
     end
 

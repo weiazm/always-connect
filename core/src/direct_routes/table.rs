@@ -56,7 +56,7 @@ impl Hop<'_> {
     pub(crate) fn dead(&self, attached: &[(u32, u32)]) -> bool {
         let Ok(next) = self.gateway.parse::<Ipv4Addr>() else { return false };
         let next = u32::from(next);
-        !attached.is_empty() && self.static_gateway && self.interface.starts_with("en")
+        !attached.is_empty() && self.static_gateway && crate::physical_path::is_physical(self.interface)
             && !attached.iter().any(|&(lo, hi)| lo <= next && next <= hi)
     }
     pub(crate) fn is_default(&self) -> bool { self.prefix == "default" }

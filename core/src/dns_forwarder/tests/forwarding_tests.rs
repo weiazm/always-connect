@@ -252,21 +252,20 @@ fn only_related_cname_addresses_can_change_routes() {
 }
 
 #[test]
-fn repeated_observation_skips_only_engine_work_not_dns_or_epoch_validation() {
+fn every_answer_is_committed_and_none_after_the_stop() {
     let (port, queries) = fake_udp([198, 51, 100, 2], false);
     let commits = Arc::new(AtomicUsize::new(0)); let count = commits.clone();
     let fwd = Forwarder::with_answer_hook(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), port,
         Duration::from_millis(100), vec![], Upstreams { tunnel: vec!["127.0.0.1".into()], local: vec![],
             physical_if: None, tunnel_if: Some(loopback_interface().into()) }, None,
-        Some(Box::new(move |_| { count.fetch_add(1, Ordering::SeqCst); true })));
+        Some(Box::new(move |_, _| { count.fetch_add(1, Ordering::SeqCst); true })));
     let q = query("vpn.example", TYPE_A, 1);
     assert!(fwd.inner.resolve(&q).is_some()); assert!(fwd.inner.resolve(&q).is_some());
-    assert_eq!(queries.load(Ordering::SeqCst), 2); assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert_eq!(queries.load(Ordering::SeqCst), 2); assert_eq!(commits.load(Ordering::SeqCst), 2);
     fwd.set_rules(&["another.example".into()]);
     assert!(fwd.inner.resolve(&q).is_some());
-    assert_eq!(commits.load(Ordering::SeqCst), 2, "old acknowledgements cannot survive a rule generation");
+    assert_eq!(commits.load(Ordering::SeqCst), 3);
     fwd.stop(); assert!(fwd.inner.resolve(&q).is_none());
-    assert_eq!(fwd.inner.acknowledged.lock().unwrap().capacity(), 0);
     assert_eq!(fwd.inner.names.lock().unwrap().capacity(), 0);
 }
 
@@ -402,7 +401,7 @@ fn forwards_and_routes_before_answering() {
 fn stopped_forwarder_releases_listener_while_answer_ack_is_pending() {
     let (upstream,_)=fake_udp([203,0,113,9],false);
     let (entered,ready)=mpsc::channel();let (release,wait)=mpsc::channel();let wait=Mutex::new(wait);
-    let hook:AnswerHook=Box::new(move |_|{entered.send(()).unwrap();wait.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();true});
+    let hook:AnswerHook=Box::new(move |_, _|{entered.send(()).unwrap();wait.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();true});
     let port=free_port();
     let forwarder=Forwarder::with_answer_hook(SocketAddrV4::new(Ipv4Addr::LOCALHOST,port),53,Duration::from_millis(500),vec!["direct.example".into()],Upstreams{tunnel:vec![],local:vec![format!("127.0.0.1:{upstream}")],physical_if:None,tunnel_if:None},None,Some(hook));
     forwarder.start().unwrap();
@@ -486,7 +485,7 @@ fn restart_works_before_old_dns_ack_finishes_and_discards_its_answer() {
     let (finished, done) = mpsc::channel();
     let wait = Mutex::new(wait);
     let first = std::sync::atomic::AtomicBool::new(true);
-    let hook: AnswerHook = Box::new(move |_| {
+    let hook: AnswerHook = Box::new(move |_, _| {
         if first.swap(false, Ordering::AcqRel) {
             entered.send(()).unwrap();
             wait.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
@@ -676,4 +675,51 @@ fn protected_sites_follow_proxy_rules_and_local_egress_in_proxy_only() {
     assert!(crate::split_proxy::is_fake(ips_local[0]), "proxy-only D2-A routes protected name through local relay");
     let aaaa = inner.resolve(&query("only-cisco.prot.example", TYPE_AAAA, 5)).unwrap();
     assert_eq!(u16::from_be_bytes([aaaa[6], aaaa[7]]), 0, "no IPv6 bypass");
+}
+
+/// DESIGN §134.5, over real sockets: programs ask, the company's resolver
+/// says nothing, the service notices by itself and is told once; the first
+/// answer ends it. No lookup of our own is ever sent for this.
+#[test]
+fn names_that_get_no_answer_are_noticed_without_asking_anything() {
+    static TOLD: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn told(_: std::ffi::c_int) { TOLD.fetch_add(1, Ordering::SeqCst); }
+    super::super::unanswered::ac_names_unanswered_listener(told);
+    let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _no_tcp = TcpListener::bind(upstream.local_addr().unwrap()).unwrap();
+    let server = upstream.local_addr().unwrap().to_string();
+    let (answering, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (says, count) = (Arc::clone(&answering), Arc::clone(&asked));
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = upstream.recv_from(&mut buf) {
+            count.fetch_add(1, Ordering::SeqCst);
+            if says.load(Ordering::SeqCst) { let _ = upstream.send_to(&answer(&buf[..n], [203, 0, 113, 5], false), from); }
+        }
+    });
+    let port = free_port();
+    let forwarder = Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), 53, Duration::from_millis(100), vec![],
+        Upstreams { tunnel: vec![server], local: vec![], physical_if: None, tunnel_if: Some(loopback_interface().into()) }, None);
+    forwarder.start().unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(Duration::from_millis(600))).unwrap();
+    let ask = |name: &str, qtype: u16| {
+        client.send_to(&query(name, qtype, 9), ("127.0.0.1", port)).unwrap();
+        client.recv(&mut [0u8; 2048]).is_ok()
+    };
+    for name in ["one.example", "two.example"] { assert!(!ask(name, TYPE_A)); }
+    assert!(!ask("one.example", TYPE_A) && !forwarder.inner().names_unanswered(), "the same two names again");
+    assert_eq!(TOLD.load(Ordering::SeqCst), 0);
+    let before = asked.load(Ordering::SeqCst);
+    assert!(!ask("three.example", TYPE_A));
+    assert!(forwarder.inner().names_unanswered());
+    assert_eq!(TOLD.load(Ordering::SeqCst), 1);
+    assert!(!ask("four.example", TYPE_A));
+    assert_eq!(TOLD.load(Ordering::SeqCst), 1, "one word per incident, not one per lookup");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(asked.load(Ordering::SeqCst) - before <= 4, "only the programs' own lookups go out");
+    answering.store(true, Ordering::SeqCst);
+    assert!(ask("five.example", TYPE_A));
+    assert!(!forwarder.inner().names_unanswered());
+    forwarder.stop();
 }

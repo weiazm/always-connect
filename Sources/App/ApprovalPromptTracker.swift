@@ -20,6 +20,10 @@ import Foundation
 /// - failed: a login the user was taking part in stopped for good. The same
 ///   card says so and offers the next login (§132), instead of vanishing.
 ///
+/// - cutOff / sitesAnswer: Cisco is up and no site answers, and the end of
+///   that (§134.5). Not a login, but the same place to say it: the card has
+///   「重新连接」, and turns into 「恢复了」 by itself.
+///
 /// Every new wait counts as one request in the series that runs until
 /// connected or disconnected; a card closed with × stays hidden for that
 /// wait only, the next request shows it again. A card that only made room
@@ -35,11 +39,12 @@ struct ApprovalPromptTracker {
         case expired(Int)
         /// The second step failed and the login stopped; the title to show.
         case failed(String)
+        case cutOff, sitesAnswer
     }
 
-    enum Kind: Equatable { case approval, ownLogin, challenge }
+    enum Kind: Equatable { case approval, ownLogin, challenge, network }
     /// `code`: the card asks for the answer to the gateway's question.
-    enum Stage: Equatable { case waiting, gatewayReply, configuring, establishing, connected, expired, code, failed }
+    enum Stage: Equatable { case waiting, gatewayReply, configuring, establishing, connected, expired, code, failed, cutOff }
 
     struct Card: Equatable {
         var kind: Kind
@@ -53,7 +58,7 @@ struct ApprovalPromptTracker {
         var failure: String? = nil
 
         /// The user has something to do; the other stages only report.
-        var needsUser: Bool { [.waiting, .code, .expired, .failed].contains(stage) }
+        var needsUser: Bool { [.waiting, .code, .expired, .failed, .cutOff].contains(stage) }
     }
 
     private enum Hidden { case no, byUser, forPanel }
@@ -147,6 +152,14 @@ struct ApprovalPromptTracker {
             // Later status readbacks cannot turn an answered request back into a phone prompt.
             // Only a new CLI attempt or a real new approval wait can start one.
             return close(success: false)
+        case .cutOff:
+            if card?.stage == .cutOff { return .none }
+            let next = Card(kind: .network, request: 1, since: now, stage: .cutOff)
+            card = next
+            hiding = .no
+            return .show(next)
+        case .sitesAnswer:
+            return card?.kind == .network ? close(success: true) : .none
         case .ownLogin:
             // Never open the phone-approval bubble before the engine actually
             // enters awaitingApproval (§120). Keep an active post-approval or
@@ -212,7 +225,8 @@ struct ApprovalPromptTracker {
             return hidden ? .none : .update(current)
         case .connected:
             requests = 0
-            return close(success: true)
+            // Up again after a drop, but no site has answered yet.
+            return close(success: card?.kind != .network)
         case .ended:
             requests = 0
             return close(success: false)
@@ -254,6 +268,8 @@ struct ApprovalPromptTracker {
 extension ApprovalPromptTracker.Card {
     var title: String {
         switch (stage, kind) {
+        case (.cutOff, _), (.waiting, .network): return "上不了网了"
+        case (.connected, .network): return "恢复了"
         case (.code, _): return "输入验证码"
         case (.expired, _): return "手机确认已超时"
         case (.failed, _): return failure ?? "登录没有完成"
@@ -262,7 +278,7 @@ extension ApprovalPromptTracker.Card {
         case (.configuring, _): return "正在配置 Cisco 网络"
         case (.connected, _): return "已连接"
         case (.establishing, .approval): return "已确认，正在连接…"
-        case (.establishing, .ownLogin), (.establishing, .challenge): return "正在建立连接…"
+        case (.establishing, _): return "正在建立连接…"
         case (.waiting, .approval): return "在手机上点确认"
         case (.waiting, .ownLogin), (.waiting, .challenge): return "正在登录 Cisco"
         }
@@ -290,6 +306,7 @@ extension ApprovalPromptTracker.Card {
 
     func subtitle(now: Date) -> String {
         switch stage {
+        case .cutOff: return "Cisco 连着，但网站都没有应答"
         case .connected: return "可以继续工作了"
         case .code: return "按网关的提示填"
         case .failed: return "已停止登录"
@@ -311,7 +328,7 @@ extension ApprovalPromptTracker.Card {
             switch kind {
             case .approval:
                 return request > 1 ? "第 \(request) 次请求 · \(waited)" : "登录请求已发到手机 · \(waited)"
-            case .ownLogin, .challenge:
+            case .ownLogin, .challenge, .network:
                 // No phone yet: the password has not reached the gateway
                 // (the real wait is .approval, §30.9, §116).
                 return "正在连 VPN 网关 · " + Self.clock(now.timeIntervalSince(since))

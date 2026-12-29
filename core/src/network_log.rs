@@ -71,10 +71,33 @@ impl Drop for RouteBatch {
     fn drop(&mut self) {
         if let Some(batch) = BATCH.replace(self.previous.take()) {
             for ((action, role), count) in batch.successes {
-                log(&success_line(action, role, count));
+                log_folded(&success_line(action, role, count));
             }
         }
     }
+}
+
+/// A line that repeats within a minute is counted instead: 1,800 copies of
+/// one line once pushed the start of an incident out of the log (§134.2).
+#[derive(Default)]
+struct Folded { line: String, since: Option<std::time::Instant>, more: usize }
+
+impl Folded {
+    fn admit(&mut self, line: &str, now: std::time::Instant) -> Vec<String> {
+        let recent = self.since.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(60));
+        if recent && self.line == line { self.more += 1; return Vec::new(); }
+        let mut out = Vec::new();
+        if self.more > 0 { out.push(format!("{} (repeated {} times)", self.line, self.more)); }
+        *self = Self { line: line.into(), since: Some(now), more: 0 };
+        out.push(line.into());
+        out
+    }
+}
+
+fn log_folded(line: &str) {
+    static LAST: std::sync::Mutex<Folded> = std::sync::Mutex::new(Folded { line: String::new(), since: None, more: 0 });
+    let lines = LAST.lock().unwrap().admit(line, std::time::Instant::now());
+    for line in lines { log(&line); }
 }
 
 fn success_line(action: &str, role: &str, count: usize) -> String {
@@ -119,7 +142,7 @@ pub(crate) fn route_result(
             if let Some(batch) = batch {
                 *batch.successes.entry((action, role)).or_default() += 1;
             } else {
-                log(&success_line(action, role, 1));
+                log_folded(&success_line(action, role, 1));
             }
             return;
         }
@@ -161,6 +184,17 @@ mod tests {
         assert!(line.starts_with("[guard] load kind=login rules=2 gateways=1 port=443 digest="));
         assert!(line.ends_with("result=ok"));
         assert!(!line.contains("203.0.113.2"));
+    }
+
+    #[test]
+    fn a_repeating_line_is_counted_and_never_hides_another() {
+        let mut folded = Folded::default();
+        let start = std::time::Instant::now();
+        assert_eq!(folded.admit("a", start), ["a"]);
+        for n in 1..=240 { assert!(folded.admit("a", start + std::time::Duration::from_millis(200 * n)).is_empty()); }
+        assert_eq!(folded.admit("b", start), ["a (repeated 240 times)", "b"]);
+        assert_eq!(folded.admit("a", start), ["a"]);
+        assert_eq!(folded.admit("a", start + std::time::Duration::from_secs(61)), ["a"], "once a minute it shows again");
     }
 
     #[test]

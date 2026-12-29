@@ -724,7 +724,7 @@ fn exceptions_apply_after_rule_updates_in_the_dns_and_relay_paths() {
         vec!["example.test".into()],
         Upstreams { local: vec![format!("127.0.0.1:{local}")], tunnel: vec![format!("127.0.0.1:{tunnel}")],
             physical_if: None, tunnel_if: Some(loopback_interface().into()) },
-        None, Some(Box::new(|observation: Observation| {
+        None, Some(Box::new(|observation: Observation, _| {
             if observation.name == "login.example.test" && observation.addresses == ["198.51.100.9".parse::<Ipv4Addr>().unwrap()] {
                 assert!(observation.direct.is_empty());
             }

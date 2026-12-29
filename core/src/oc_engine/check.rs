@@ -37,27 +37,29 @@ impl CheckSessionKey {
 }
 impl Engine {
     pub(crate) fn candidate_dns_source(&self) -> Option<Arc<dns_forwarder::Inner>> {
-        let core = self.shared.core.lock().unwrap();
-        if core.tunnel_retrying || core.recovery_suspended() || core.tunnel_if.is_none() { return None; }
-        core.forwarder.as_ref().map(|f| f.inner().clone())
+        let info = self.info();
+        if !info.tunnel_ready { return None; }
+        info.dns_source.upgrade()
     }
 
     /// Site names from failed lookups belong only in the local status UI.
     pub fn split_status_json(&self) -> String {
         let info = self.info();
         let proxy = info.proxy_source.upgrade();
-        let proxy_tun = self.shared.core.lock().unwrap().proxy.as_ref().and_then(|proxy| proxy.snapshot());
+        let proxy_tun = info.proxy_tun.snapshot();
         let dns = info.dns_source.upgrade();
         // A proxy failure is the more actionable line (§69); same panel slot.
         let notice = proxy_tun.as_ref().is_some_and(|status| !status.ready)
             .then(|| crate::proxy_only::REDIRECT_FAILED.to_owned())
             .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
             .or_else(|| dns.as_ref().and_then(|source| source.recent_dns_notice()));
+        let names_unanswered = dns.as_ref().is_some_and(|source| source.names_unanswered());
         let dns_health = dns.map(|source| source.dns_health(proxy.as_deref(), true)).unwrap_or_default();
         serde_json::json!({
             "splitRunning": info.split_running, "splitHits": info.split_hits,
             "splitAddresses": info.split_addresses, "splitWarning": info.split_warning,
             "pfError": info.pf_error, "dnsNotice": notice, "dnsHealth": dns_health,
+            "namesUnanswered": names_unanswered,
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),
@@ -66,14 +68,19 @@ impl Engine {
         }).to_string()
     }
 
-    pub(super) fn check_expected(&self) -> (crate::network_check::Expected, CheckSessionKey) {
-        let c = self.shared.core.lock().unwrap();
-        let key = CheckSessionKey::capture(&c, &self.shared.guard);
+    pub(super) fn check_expected(&self) -> Option<(crate::network_check::Expected, CheckSessionKey)> {
+        self.ask(|shared, c| shared.check_expected(c))
+    }
+}
+
+impl Shared {
+    fn check_expected(&self, c: &Core) -> (crate::network_check::Expected, CheckSessionKey) {
+        let key = CheckSessionKey::capture(c, &self.guard);
         if let Some(mut expected) = key.hold.as_ref().and_then(crate::network_check::held_own_expected) {
             expected.error = c.pf_error.clone();
             return (expected, key);
         }
-        let mut routes = self.shared.routes.tracked_targets();
+        let mut routes = self.routes.tracked_targets();
         // Include outstanding required routes. Relinquishing a conflicting
         // route must not turn a later diagnostic green while it is still wanted.
         if !c.direct_retries.is_empty() {
@@ -97,7 +104,7 @@ impl Engine {
             dns: key.dns.clone(),
             split: key.split,
             protection: key.protection,
-            rules: self.shared.guard.expected_rules(), direct: self.shared.guard.direct_addresses(),
+            rules: self.guard.expected_rules(), direct: self.guard.direct_addresses(),
             routes, error: c.pf_error.clone(),
             route_error: c.route_error.clone().or_else(||c.network_routes_error.clone()),
             attached: direct_routes::attached_networks(),
@@ -106,11 +113,13 @@ impl Engine {
         };
         (expected, key)
     }
+}
+
+impl Engine {
     pub fn run_network_check(&self) -> String {
         self.run_network_check_with(|expected| {
             use crate::network_check::{self, Item};
-            let (jobs, mut statuses, egress, proxy_check) = {
-                let c = self.shared.core.lock().unwrap();
+            let gathered = self.ask(|_, c| {
                 let routing = c.proxy.as_ref().map(|session| session.routing.clone());
                 let active = routing.as_ref().map(|routing| routing.table().check_proxies())
                     .unwrap_or_else(|| crate::split_proxy::Table::parse(c.config.direct_domains.as_deref().unwrap_or_default()).check_proxies());
@@ -120,7 +129,8 @@ impl Engine {
                 }
                 (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone(),
                     c.proxy.as_ref().map(|proxy| proxy.status_checker()))
-            };
+            });
+            let Some((jobs, mut statuses, egress, proxy_check)) = gathered else { return network_check::changed() };
             statuses.extend(network_check::egress_state(egress.as_ref(), &self.egress_status()));
             std::thread::scope(|scope| {
                 let dns = jobs.map(|jobs| scope.spawn(move || network_check::run_dns(jobs)));
@@ -137,24 +147,23 @@ impl Engine {
     }
 
     pub(super) fn run_network_check_with(&self, collect: impl FnOnce(&crate::network_check::Expected) -> Vec<crate::network_check::Item>) -> String {
-        let (expected, key) = self.check_expected();
-        let mut items = collect(&expected);
-        // DNS answers can add direct routes without changing the session.
-        if key != CheckSessionKey::capture(&self.shared.core.lock().unwrap(), &self.shared.guard) {
-            items = crate::network_check::changed();
-        }
+        let items = self.check_expected().map(|(expected, key)| (collect(&expected), key))
+            // DNS answers can add direct routes without changing the session.
+            .filter(|(_, key)| self.ask(|shared, c| CheckSessionKey::capture(c, &shared.guard)).as_ref() == Some(key))
+            .map_or_else(crate::network_check::changed, |(items, _)| items);
         serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
     }
 
     /// The connections page for this session (§28.7).
     pub fn connections_json(&self) -> String {
-        let c = self.shared.core.lock().unwrap();
+        let info = self.info();
+        let (names, proxy) = (info.dns_source.upgrade(), info.proxy_source.upgrade());
         let context = crate::connections::Context {
-            gateway_ips: c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
+            gateway_ips: info.gateway_ips,
             direct_addresses: self.shared.routes.addresses(),
-            direct_networks: c.direct_networks(),
-            names: c.forwarder.as_ref(),
-            proxy: c.proxy.as_ref().map(|session| session.routing.as_ref()),
+            direct_networks: info.direct_networks,
+            names: names.as_deref(),
+            proxy: proxy.as_deref(),
         };
         crate::connections::to_json(&crate::connections::list(&context))
     }

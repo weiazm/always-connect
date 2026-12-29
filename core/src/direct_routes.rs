@@ -62,8 +62,8 @@ fn gateway_entry(entry: &str, own: &HashSet<std::net::Ipv4Addr>) -> bool {
         .iter().any(|(a,b)|lo>=*a &&hi<=*b)
 }
 
-/// The IPv4 networks of every wired/Wi-Fi (en*) interface that is up,
-/// 169.254 left out (no network yet).
+/// The IPv4 networks of every physical interface (physical_path) that is
+/// up, 169.254 left out (no network yet).
 pub fn attached_interfaces() -> Vec<(String, (u32, u32))> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -75,7 +75,7 @@ pub fn attached_interfaces() -> Vec<(String, (u32, u32))> {
         let e = unsafe { &*cursor };
         cursor = e.ifa_next;
         let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }.to_string_lossy().into_owned();
-        if !name.starts_with("en") || e.ifa_flags & libc::IFF_UP as u32 == 0 || e.ifa_addr.is_null() || e.ifa_netmask.is_null()
+        if !crate::physical_path::is_physical(&name) || e.ifa_flags & libc::IFF_UP as u32 == 0 || e.ifa_addr.is_null() || e.ifa_netmask.is_null()
             || unsafe { (*e.ifa_addr).sa_family } as i32 != libc::AF_INET
         {
             continue;
@@ -525,6 +525,11 @@ impl DirectRoutes {
     /// Recheck ownership immediately before each mutation. Record only a
     /// bounded group of intents, so a crash cannot consume the authority of
     /// hundreds of entries that have not even been processed.
+    ///
+    /// Each entry has its own result (§134.2): one that does not end up on
+    /// the wanted path is withdrawn, which leaves its address to the normal
+    /// adding with its own backoff, and the others are done. False means the
+    /// table or the ledger could not be read or written: nothing is known.
     pub(crate) fn repoint_entries(&self, entries: &[String], gateway: &str, interface: Option<&str>) -> bool {
         if entries.is_empty() { return self.reconcile_metadata(); }
         let mut state = self.state.lock().unwrap();
@@ -535,6 +540,7 @@ impl DirectRoutes {
         if ipv4(gateway).is_none() || !self.flush(&mut state) { return false; }
         let Some(own) = assigned_ipv4() else { return false; };
         let mut ok = true;
+        let mut astray = Vec::new();
         for chunk in entries.chunks(32) {
             let _audit = crate::network_log::RouteBatch::begin(crate::network_log::RouteScope::Direct);
             let mut changes = Vec::new();
@@ -553,7 +559,7 @@ impl DirectRoutes {
             let before = (!self.skip_routes()).then(|| self.table());
             let mut attached = None;
             let before = before.as_ref().map(|output| output.ok.then(|| Table::parse(&output.text)).flatten());
-            let mut changed = Vec::new();
+            let mut moved = Vec::new();
             for (entry, _) in &changes {
                 let prior = state.active[entry].signature();
                 // Our signature, live or stranded on the old network's next hop.
@@ -567,33 +573,46 @@ impl DirectRoutes {
                         state.retired.insert(entry.clone());
                     }
                     Some(true) => {
-                        if self.skip_routes() || self.command(&["-n", "change", kind(entry), entry, gateway]) == 0 {
-                            changed.push(entry);
-                        } else { ok = false; }
+                        if !self.skip_routes() { self.command(&["-n", "change", kind(entry), entry, gateway]); }
+                        moved.push(entry);
+                    }
+                    None if before.as_ref().is_some_and(|table| table.is_some()) => {
+                        // Two routes to it: neither ours to touch nor to rely on.
+                        state.active.get_mut(entry).unwrap().pending = Some(gateway.into());
                     }
                     None => ok = false,
                 }
             }
-            if !changed.is_empty() {
+            if !moved.is_empty() {
                 let snapshot = (!self.skip_routes()).then(|| self.table());
                 let table = snapshot.as_ref().filter(|s| s.ok).and_then(|s| Table::parse(&s.text));
-                for entry in changed {
+                for entry in moved {
                     let tracked = state.active.get_mut(entry).unwrap();
                     if self.skip_routes() || table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches) {
                         tracked.gateway = gateway.into();
                         tracked.pending = None;
+                    } else if let Some(table) = &table {
+                        // Still on the old router, or on another card than the
+                        // network's. Until it is gone nothing may count on it.
+                        if table.path(entry, &tracked.gateway, None) != RoutePath::Matches { tracked.gateway = gateway.into(); }
+                        tracked.pending = Some(tracked.gateway.clone());
+                        astray.push(entry.clone());
                     } else {
-                        // Persist an intent if neither old nor new is proven.
-                        // An unreadable table must never produce an active row.
-                        if !table.as_ref().is_some_and(|t| t.path(entry, &tracked.gateway, None) == RoutePath::Matches) {
-                            tracked.pending = Some(gateway.into());
-                        }
+                        // Persist an intent: neither old nor new is proven.
+                        tracked.pending = Some(gateway.into());
                         ok = false;
                     }
                 }
             }
             state.dirty = true;
             if !self.flush(&mut state) { return false; }
+        }
+        drop(_lock);
+        drop(state);
+        if !astray.is_empty() {
+            let gone = self.remove(&astray);
+            crate::network_guard::log(&format!("[route] withdraw astray count={} interface={} confirmed={gone}",
+                astray.len(), interface.unwrap_or("-")));
         }
         ok
     }
@@ -637,6 +656,10 @@ impl DirectRoutes {
             if !self.flush(&mut state){return false;}
         }
         self.flush(&mut state)&&ok
+    }
+    /// Entries of ours that are not where they should be and would not go.
+    pub(crate) fn astray(&self) -> Vec<String> {
+        self.state.lock().unwrap().active.iter().filter(|(_, row)| row.pending.is_some()).map(|(entry, _)| entry.clone()).collect()
     }
     pub(crate) fn tracked_targets(&self) -> Vec<String> { self.state.lock().unwrap().active.keys().cloned().collect() }
     pub fn addresses(&self) -> Vec<String> {

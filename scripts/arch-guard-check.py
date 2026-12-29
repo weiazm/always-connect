@@ -30,6 +30,17 @@ TEST_CFG = r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]'
 TEST_MODULE = re.compile(TEST_CFG + r'(?:\s*#\s*\[[^\[\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{')
 APP_TIMER = re.compile(r'\bTimer\s*\.\s*publish\s*\(')
 HELPER_TIMER = re.compile(r'\b(?:DispatchSource\s*\.\s*makeTimerSource|Timer\s*\.\s*(?:scheduledTimer|publish))\b')
+# What the 2026-12-29 outage was made of (DESIGN §134.6): each pattern may
+# appear only so many times, in these files.
+RESTRICTED = [
+    ("core/src/oc_engine", re.compile(r'\bcore\s*\.\s*(?:try_)?lock\s*\('), {"core/src/oc_engine/lifecycle.rs": 1},
+     "only the engine's own thread takes its lock; read Info or use Engine::ask (DESIGN §134.3)"),
+    ("", re.compile(r'"(?:en|bridge)\d+"'), {"Sources/Helper/HelperDaemon.swift": 3, "Sources/Helper/HelperMain.swift": 1},
+     "no network card is named in code; ask physical_path / PhysicalNetwork (DESIGN §134.2)"),
+    ("Sources/App/", re.compile(r'\bensureConnection\s*(?:\(\s*)?\{'),
+     {"Sources/App/HelperClient.swift": 1, "Sources/App/HelperClient+SplitProxy.swift": 1},
+     "ask the background service through HelperClient.ask, which always ends (DESIGN §134.4)"),
+]
 CODE_LITERAL = re.compile(
     r'//[^\n]*|/\*|\b[bc]?r(?P<rust_hash>\#*)".*?"(?P=rust_hash)'
     r'|(?P<swift_hash>\#+)(?:""".*?"""|"[^\n]*?")(?P=swift_hash)'
@@ -123,6 +134,11 @@ def check_sources(sources, harnesses, previous):
             for export in FFI_EXPORT.finditer(code):
                 if not re.search(TEST_CFG, export["attrs"]):
                     exports[export["name"]] = (path, code.count("\n", 0, export.start("name")) + 1)
+        for prefix, pattern, allowed, reason in RESTRICTED:
+            if path.startswith(prefix):
+                for found in list(pattern.finditer(code))[allowed.get(path, 0):]:
+                    errors.append(f"{path}:{code.count(chr(10), 0, found.start()) + 1}: {reason}")
+        if path.endswith(".rs"):
             continue
 
         imports.update(match[1] for match in SILGEN.finditer(code))

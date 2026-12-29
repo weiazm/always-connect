@@ -3,6 +3,7 @@ use super::{decide, transition, Request, Rule, Runtime, Transition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 mod proxy_startup;
+mod reachability;
 
 /// Identity of the current connection attempt. Swift holds only the number.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -522,6 +523,11 @@ pub fn step(request: Value) -> Value {
             serde_json::from_value(request["state"].clone()).unwrap_or_default();
         let allowed = state.event(event, &mut actions);
         json!({"state":state,"actions":actions,"allowed":allowed})
+    } else if request["kind"] == "reachability" {
+        let mut state: reachability::Reachability =
+            serde_json::from_value(request["state"].clone()).unwrap_or_default();
+        state.event(event, &mut actions);
+        json!({"state":state,"actions":actions,"allowed":false})
     } else if request["kind"] == "session" {
         let mut state: Session =
             serde_json::from_value(request["state"].clone()).unwrap_or_default();

@@ -67,6 +67,8 @@ struct NetQualityInput: Encodable, Equatable {
     var rssi: Int?
     var gateway: String?
     var vpn = false
+    /// We are the ones who paused the network.
+    var held = false
     var hosts: [String] = []
     var proxy: Proxy?
     var dns: String?
@@ -133,7 +135,7 @@ final class NetworkQuality: ObservableObject {
         let wifi = CWWiFiClient.shared().interface()
         input.wifi = wifi?.interfaceName
         input.rssi = wifi.map { $0.rssiValue() }.flatMap { $0 < 0 ? $0 : nil }
-        input.physical = PhysicalNetwork.current(preferring: input.wifi ?? "")?.interface
+        input.physical = PhysicalNetwork.current()?.interface
     }
 
     /// The 体检 row: three rounds of its own (Rust), about 6 s; never on
@@ -151,7 +153,7 @@ final class NetworkQuality: ObservableObject {
     }
 
     /// The probe hosts the panel already used (§69.8).
-    static var hosts: [String] { ConnectionCheck.probes.compactMap(\.host) }
+    static var hosts: [String] { Reachability.probes.compactMap(\.host) }
 }
 
 extension HelperClient {

@@ -20,7 +20,7 @@ members = [
     'enum State: Int', 'var awaitsCode: Bool', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'var showsConnected: Bool',
     'var certificateProtectionText: String', 'func showGatewayRejection()',
     'func observeRelayTrust(', 'func confirmRelayRecovery()',
-    'func updateNetworkHeld(',
+    'func updateNetworkHeld(', 'var cutOff: Bool',
 ]
 status_source = (repo / 'Sources/App/ControlStatus.swift').read_text()
 holding = re.search(r'"drop_protection": \["on": [^,]+, "holding": ([^\]]+)\]', status_source)[1]
@@ -50,6 +50,7 @@ final class Service {
         recoveries.append((incident, withReply))
     }
 }
+enum Reachability { enum Verdict { case unknown, ok, down } }
 final class HelperClient {
     enum GatewayReadiness: Equatable { case idle, ready, networkUnknown }
     let service = Service()
@@ -84,7 +85,10 @@ final class HelperClient {
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { networkHoldReplies.append(completion) }
     func resetGatewayPreparation() {}
     func prepareGatewayWhileDirect() {}
-    func startConnectionCheck() {}
+    struct Watch { func gone() {} }
+    let reachability = Watch()
+    var networkVerdict = Reachability.Verdict.unknown
+    func updateReachability(unproven: Bool = false) {}
     func egressRPC(_ call: (Service, @escaping (Bool) -> Void) -> Void, completion: @escaping (Bool?) -> Void) {
         call(service) { completion($0) }
     }

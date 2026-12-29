@@ -1,7 +1,7 @@
 //! Session events, retries and shutdown.
 
 use super::*;
-use std::sync::mpsc::Receiver;
+use direct_gate::Access;
 
 mod process;
 
@@ -35,6 +35,11 @@ impl Shared {
     }
 
     pub(super) fn publish(&self, c: &Core) {
+        let tunnel_ready = c.tunnel_if.is_some() && !c.tunnel_retrying && !c.recovery_suspended() && !c.stop_requested;
+        let (split_hits, saturated) = {
+            let ledger = self.gate.ledger();
+            (if c.forwarder.is_some() { ledger.hits.clone() } else { Vec::new() }, ledger.policy.is_saturated())
+        };
         let info = Info {
             tunnel_if: c.last_pf.as_ref().map(|p| p.0.clone()),
             gateway_ips: c.last_pf.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
@@ -47,8 +52,15 @@ impl Shared {
             split_running: c.forwarder.is_some(),
             dns_source: c.forwarder.as_ref().map(|f| Arc::downgrade(f.inner())).unwrap_or_default(),
             proxy_source: c.proxy.as_ref().map(|p| Arc::downgrade(&p.routing)).unwrap_or_default(),
-            split_hits: if c.forwarder.is_some() { c.split_hits.clone() } else { Vec::new() },
-            split_warning: if c.split_policy.is_saturated() {Some(SPLIT_CAPACITY_ERROR.into())}else{c.direct_retry_warning.clone()},
+            proxy_tun: c.proxy.as_ref().and_then(|p| p.status_checker()).unwrap_or_default(),
+            tunnel_ready,
+            child_alive: c.child_alive(),
+            verified_incident: (tunnel_ready && c.hook_fired && c.child_alive() && !c.finished && c.direct_certificate_error.is_none()
+                && c.driver.state == SessionStatus::Connected && !(c.config.drop_protection && c.pf_needs_load))
+                .then_some(c.certificate_incident),
+            retry_allowed: c.retry_now_allowed(),
+            split_hits,
+            split_warning: if saturated {Some(SPLIT_CAPACITY_ERROR.into())}else{c.direct_retry_warning.clone()},
             split_addresses: if c.forwarder.is_some() { c.split_addresses.len() } else { 0 },
             direct_networks: c.direct_networks(),
             tail: c.tail.clone(),
@@ -58,7 +70,7 @@ impl Shared {
     }
 
     pub(super) fn send(&self, e: Event) {
-        let _ = self.tx.lock().unwrap().send(e);
+        self.inbox.send(e);
     }
 
     pub(super) fn timer(self: &Arc<Self>, c: &mut Core, timer: Timer, after: f64) {
@@ -72,170 +84,192 @@ impl Shared {
     }
 
     pub(super) fn after(self: &Arc<Self>, secs: f64, event: Event) {
-        let tx = self.tx.lock().unwrap().clone();
+        let engine = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("ac-engine-timer".into()).stack_size(32 * 1024).spawn(move || {
             std::thread::sleep(Duration::from_secs_f64(secs.max(0.0)));
-            let _ = tx.send(event);
+            if let Some(engine) = engine.upgrade() { engine.send(event); }
         });
     }
 
-    pub(super) fn run(self: Arc<Self>, rx: Receiver<Event>) {
-        while let Ok(event) = rx.recv() {
-            let mut c = self.core.lock().unwrap();
-            match event {
-                Event::Start => {
-                    c.network.start();
-                    self.begin(&mut c);
-                }
-                Event::Availability(available) => self.network_event(&mut c, None, available),
-                Event::OfflineDeadline(token) => {
-                    self.network_event(&mut c, Some(token), (self.hooks.network_available)());
-                }
-                Event::Stop { keep_session, notify } => self.stop(&mut c, keep_session, notify),
-                Event::Output { generation, stdout, bytes } => {
-                    if generation == c.generation && c.child.is_some() && !c.recovery_suspended() {
-                        self.consume(&mut c, stdout, &bytes);
-                    }
-                }
-                Event::Exited { generation } => {
-                    if generation == c.generation && c.child.is_some() {
-                        self.child_exited(&mut c);
-                    }
-                }
-                Event::NetWatch { gateway_routes } => {
-                    c.route_audit_pending |= gateway_routes;
-                    if c.watching && !c.stop_requested { self.refresh_network(&mut c); }
-                }
-                Event::Fire { timer, token } => {
-                    if c.tokens[timer as usize] == token {
-                        c.tokens[timer as usize] = 0;
-                        self.fire(&mut c, timer);
-                    }
-                }
-                Event::StopKill { pid, generation } => {
-                    if c.child.as_ref().is_some_and(|ch| ch.generation == generation && ch.pid == pid) && c.child_alive() {
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
-                    }
-                }
-                Event::NetworkChanged => {
-                    c.route_audit_pending = true;
-                    self.egress_invalidate();
-                    if c.watching && !c.stop_requested { self.refresh_network(&mut c); }
-                }
-                Event::Datagram(flow) => {
-                    if !c.hook_fired && c.child_alive() && !c.stop_requested && !c.recovery_suspended() {
-                        if c.datagram_started || c.datagram.as_ref() == Some(&flow) { continue; }
-                        self.retire_datagram(&mut c);
-                        c.datagram = Some(flow);
-                        self.prepare_datagram(&mut c);
-                    }
-                }
-                Event::DirectDomains(d) => {
-                    if !c.manages_split_dns() { continue; }
-                    let change = (c.config.direct_domains.as_ref() != Some(&d)).then_some(crate::reroute::RULES);
-                    c.config.direct_domains = Some(d);
-                    c.reset_direct_retries();
-                    let rules = c.split_rules();
-                    c.install_dns_rules(&rules);
-                    c.split_policy.revalidate(&rules);
-                    self.sync_split_routes(&mut c);
-                    self.sync_proxy_for_change(&mut c, change);
-                    if let Some(reason) = change { c.request_reroute(reason); }
-                }
-                Event::DropProtection(on) => self.update_drop_protection(&mut c, on),
-                Event::EgressGateLost(generation) => self.recover_lost_gate(&mut c, generation),
-                Event::Egress(cfg) => {
-                    if c.config.egress.as_ref() == Some(&cfg) { continue; }
-                    if let Some(ctl) = self.egress.lock().expect("egress").as_ref() {
-                        ctl.update(cfg.clone());
-                    }
-                    c.config.egress = Some(cfg);
-                    let was_active = c.protected_sites.is_some();
-                    c.protected_sites = egress_active(&c.config)
-                        .then(|| Arc::new(c.config.egress.as_ref().expect("active").protected_sites()));
-                    if was_active || c.protected_sites.is_some() {
-                        // Protected sites stay in the VPN and lose their ECH configs (§66.25).
-                        let rules = c.split_rules();
-                        c.install_dns_rules(&rules);
-                        c.split_policy.revalidate(&rules);
-                        c.reset_direct_retries();
-                        self.sync_split_routes(&mut c);
-                        self.sync_proxy_for_change(&mut c, Some(crate::reroute::PROTECTION));
-                        c.request_reroute(crate::reroute::PROTECTION);
-                    }
-                }
-                Event::AllowNetworks(n) => {
-                    let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())
-                        .filter(|x| network_guard::is_cidr(x)).collect();
-                    let changed = c.config.allow_networks != networks;
-                    if let Some(error) = self.guard.note_allow_networks(&networks) { network_guard::log(&error); }
-                    c.reset_direct_retries();
-                    c.config.allow_networks = networks;
-                    self.sync_split_routes(&mut c);
-                    self.route_networks_direct(&mut c);
-                    if let Some((tun, gws)) = c.last_pf.clone() {
-                        let allow = c.last_allow_direct_egress;
-                        self.load_pf(&mut c, Some(tun), gws, allow);
-                    }
-                    if changed { c.request_reroute(crate::reroute::DROP_PROTECTION); }
-                }
-                Event::DnsAnswer(answer, reply) => {
-                    // Do not acknowledge cancelled-session work, even if a
-                    // local/direct query acquired the current DNS epoch.
-                    if c.recovery_suspended() && c.pf_needs_load { self.apply_base_pf(&mut c); }
-                    let current = !c.stop_requested && !c.recovery_suspended()
-                        && c.forwarder.as_ref().is_some_and(|f| f.is_current(answer.epoch));
-                    let committed = if current {
-                        let direct=if answer.direct.is_empty() {Vec::new()} else {
-                            direct_routes::assigned_ipv4().map(|own|answer.direct.iter().copied().filter(|ip|!own.contains(ip)).collect()).unwrap_or_else(||answer.direct.clone())
-                        };
-                        let changed = c.split_policy.observe(answer.name, &answer.addresses, &direct);
-                        let needs_answer_sync=c.split_needs_sync&&!self.dns_observation_ready(&c,&answer.addresses);
-                        let now=Instant::now();
-                        let retry_ready=answer.addresses.iter().any(|ip|!c.split_policy.allows(ip)||c.direct_retry_ready(ip,now));
-                        if changed || c.pf_needs_load || (needs_answer_sync && retry_ready) {
-                            self.sync_split_routes(&mut c);
-                        }
-                        if c.split_policy.is_saturated() && c.last_error.as_deref()!=Some(SPLIT_CAPACITY_ERROR) {
-                            c.last_error=Some(SPLIT_CAPACITY_ERROR.into());self.report(&c,SPLIT_CAPACITY_ERROR);
-                        } else if !c.split_policy.is_saturated() && c.last_error.as_deref()==Some(SPLIT_CAPACITY_ERROR) {
-                            c.last_error=None;self.report(&c,"分流已恢复");
-                        }
-                        let ok=self.dns_observation_ready(&c,&answer.addresses);
-                        if let Some(entry) = answer.entry {
-                            c.split_hits.retain(|e| *e != entry);
-                            c.split_hits.insert(0, entry);
-                            c.split_hits.truncate(20);
-                        }
-                        ok
-                    } else { false };
-                    let _ = reply.send(committed);
-                }
-                Event::Respawn(epoch) => {
-                    if epoch == c.respawn_epoch && !c.stop_requested {
-                        c.respawn_waiting = false;
-                        self.spawn_next(&mut c);
-                    }
-                }
-                Event::RetryNow => {
-                    if c.retry_now_allowed() {
-                        c.respawn_epoch += 1;
-                        c.respawn_waiting = false;
-                        self.report(&c, "retry requested by the user");
-                        self.spawn_next(&mut c);
-                    }
-                }
-                #[cfg(test)]
-                Event::Barrier(done) => {
-                    let _ = done.send(());
-                }
-                Event::Release => c.released = true,
-                Event::PathProbe { token, reachable, router_lost } => self.path_probed(&mut c, token, reachable, router_lost),
+    pub(super) fn run(self: Arc<Self>) {
+        let mut last_notice = None;
+        loop {
+            let (event, waited) = self.inbox.recv();
+            // The thread has fallen behind: said once a minute, so that the
+            // next such incident can be read from the log (§134.3).
+            if waited > Duration::from_secs(2) && last_notice.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(60)) {
+                last_notice = Some(Instant::now());
+                network_guard::log(&format!("[engine] behind: an event waited {:.1} s", waited.as_secs_f64()));
+                crate::event_history::record(crate::event_history::Code::EngineBehind, None, None);
             }
+            let mut c = self.core.lock().unwrap();
+            #[cfg(test)]
+            if let Event::Barrier(done) = event {
+                self.publish(&c);
+                self.settle_gate(&c);
+                let _ = done.send(());
+                continue;
+            }
+            self.handle(&mut c, event);
+            self.note_capacity(&mut c);
+            self.schedule_repair(&mut c);
             self.publish(&c);
+            self.settle_gate(&c);
             if c.released && c.finished && !c.child_alive() {
                 return;
             }
+        }
+    }
+
+    fn handle(self: &Arc<Self>, c: &mut Core, event: Event) {
+        match event {
+            Event::Start => {
+                // A stop asked for meanwhile has gone ahead of it.
+                if c.stop_requested { return; }
+                c.network.start();
+                self.begin(c);
+            }
+            Event::Availability(available) => self.network_event(c, None, available),
+            Event::OfflineDeadline(token) => {
+                self.network_event(c, Some(token), (self.hooks.network_available)());
+            }
+            Event::Stop { keep_session, notify } => self.stop(c, keep_session, notify),
+            Event::Output { generation, stdout, bytes } => {
+                if generation == c.generation && c.child.is_some() && !c.recovery_suspended() {
+                    self.consume(c, stdout, &bytes);
+                }
+            }
+            Event::Exited { generation } => {
+                if generation == c.generation && c.child.is_some() {
+                    self.child_exited(c);
+                }
+            }
+            Event::NetWatch { gateway_routes } => {
+                c.route_audit_pending |= gateway_routes;
+                if c.watching && !c.stop_requested { self.refresh_network(c); }
+            }
+            Event::Fire { timer, token } => {
+                if c.tokens[timer as usize] == token {
+                    c.tokens[timer as usize] = 0;
+                    self.fire(c, timer);
+                }
+            }
+            Event::StopKill { pid, generation } => {
+                if c.child.as_ref().is_some_and(|ch| ch.generation == generation && ch.pid == pid) && c.child_alive() {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+            Event::NetworkChanged => {
+                c.route_audit_pending = true;
+                self.egress_invalidate();
+                if c.watching && !c.stop_requested { self.refresh_network(c); }
+            }
+            Event::Datagram(flow) => {
+                if !c.hook_fired && c.child_alive() && !c.stop_requested && !c.recovery_suspended() {
+                    if c.datagram_started || c.datagram.as_ref() == Some(&flow) { return; }
+                    self.retire_datagram(c);
+                    c.datagram = Some(flow);
+                    self.prepare_datagram(c);
+                }
+            }
+            Event::DirectDomains(d) => {
+                if !c.manages_split_dns() { return; }
+                let change = (c.config.direct_domains.as_ref() != Some(&d)).then_some(crate::reroute::RULES);
+                c.config.direct_domains = Some(d);
+                c.reset_direct_retries();
+                let rules = c.split_rules();
+                c.install_dns_rules(&rules);
+                self.gate.revalidate(&rules);
+                self.sync_split_routes(c);
+                self.sync_proxy_for_change(c, change);
+                if let Some(reason) = change { c.request_reroute(reason); }
+            }
+            Event::DropProtection(on) => self.update_drop_protection(c, on),
+            Event::EgressGateLost(generation) => self.recover_lost_gate(c, generation),
+            Event::Egress(cfg) => {
+                if c.config.egress.as_ref() == Some(&cfg) { return; }
+                if let Some(ctl) = self.egress.lock().expect("egress").as_ref() {
+                    ctl.update(cfg.clone());
+                }
+                c.config.egress = Some(cfg);
+                let was_active = c.protected_sites.is_some();
+                c.protected_sites = egress_active(&c.config)
+                    .then(|| Arc::new(c.config.egress.as_ref().expect("active").protected_sites()));
+                if was_active || c.protected_sites.is_some() {
+                    // Protected sites stay in the VPN and lose their ECH configs (§66.25).
+                    let rules = c.split_rules();
+                    c.install_dns_rules(&rules);
+                    self.gate.revalidate(&rules);
+                    c.reset_direct_retries();
+                    self.sync_split_routes(c);
+                    self.sync_proxy_for_change(c, Some(crate::reroute::PROTECTION));
+                    c.request_reroute(crate::reroute::PROTECTION);
+                }
+            }
+            Event::EgressAllowed(cfg) => {
+                c.config.egress = Some(cfg);
+                self.sync_proxy_for_change(c, Some(crate::reroute::PROTECTION));
+                c.request_reroute(crate::reroute::PROTECTION);
+            }
+            Event::AllowNetworks(n) => {
+                let networks: Vec<_> = n.iter().map(|x| x.trim().to_string())
+                    .filter(|x| network_guard::is_cidr(x)).collect();
+                let changed = c.config.allow_networks != networks;
+                if let Some(error) = self.guard.note_allow_networks(&networks) { network_guard::log(&error); }
+                c.reset_direct_retries();
+                c.config.allow_networks = networks;
+                self.sync_split_routes(c);
+                self.route_networks_direct(c);
+                if let Some((tun, gws)) = c.last_pf.clone() {
+                    let allow = c.last_allow_direct_egress;
+                    self.load_pf(c, Some(tun), gws, allow);
+                }
+                if changed { c.request_reroute(crate::reroute::DROP_PROTECTION); }
+            }
+            Event::Converge => self.converge_direct_names(c),
+            Event::Ask(work) => work(self, c),
+            Event::Respawn(epoch) => {
+                if epoch == c.respawn_epoch && !c.stop_requested {
+                    c.respawn_waiting = false;
+                    self.spawn_next(c);
+                }
+            }
+            Event::RetryNow => {
+                if c.retry_now_allowed() {
+                    c.respawn_epoch += 1;
+                    c.respawn_waiting = false;
+                    self.report(c, "retry requested by the user");
+                    self.spawn_next(c);
+                }
+            }
+            #[cfg(test)]
+            Event::Barrier(_) => unreachable!("answered by the loop"),
+            Event::Release => c.released = true,
+            Event::PathProbe { token, reachable, router_lost } => self.path_probed(c, token, reachable, router_lost),
+        }
+    }
+
+    /// What DNS answers may count on from here (direct_gate).
+    fn settle_gate(&self, c: &Core) {
+        let access = if c.stop_requested || c.finished || c.recovery_suspended() || c.forwarder.is_none() { Access::Closed }
+            else if c.pf_needs_load { Access::Unknown } else { Access::Open };
+        let parsed = |list: Vec<String>| list.iter().filter_map(|ip| ip.parse::<Ipv4Addr>().ok()).collect::<HashSet<_>>();
+        let in_force = !c.config.drop_protection || self.guard.dynamic_direct_enabled(&self.holder);
+        let granted = if in_force { parsed(c.split_addresses.iter().cloned().collect()) } else { HashSet::new() };
+        let mut live = parsed(self.routes.tracked_targets());
+        live.extend(parsed(self.guard.direct_addresses()));
+        self.gate.settle(access, granted, live);
+    }
+
+    fn note_capacity(&self, c: &mut Core) {
+        let shown = c.last_error.as_deref() == Some(SPLIT_CAPACITY_ERROR);
+        let full = c.forwarder.is_some() && self.gate.ledger().policy.is_saturated();
+        if full && !shown {
+            c.last_error = Some(SPLIT_CAPACITY_ERROR.into());
+            self.report(c, SPLIT_CAPACITY_ERROR);
+        } else if !full && shown {
+            c.last_error = None;
+            self.report(c, "分流已恢复");
         }
     }
 

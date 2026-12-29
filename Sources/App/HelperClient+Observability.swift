@@ -11,10 +11,10 @@ extension HelperClient {
     func noteObservation(_ event: Observability.Event, detail: Observability.Detail = .none,
                          attempt: UInt32, gateway: String = "") {
         guard HelperInstaller.installedHelperMatchesBundle else { return }
-        ensureConnection { proxy in
+        ask({ proxy, done in
             guard Observability.attempt == attempt else { return }
-            proxy.noteObservability(event.rawValue, detail: detail.rawValue, attempt: attempt, gateway: gateway) {}
-        }
+            proxy.noteObservability(event.rawValue, detail: detail.rawValue, attempt: attempt, gateway: gateway) { done(true) }
+        }) { (_: Bool?) in }
     }
 
     func fetchObservability(_ action: String, args: String = "{}", completion: @escaping (String?) -> Void) {
@@ -29,17 +29,9 @@ extension HelperClient {
             return
         }
         guard HelperInstaller.installedHelperMatchesBundle else { completion(nil); return }
-        var complete = false
-        let finish: (String?) -> Void = { [weak self] value in
-            guard !complete else { return }
-            complete = true
+        ask({ $0.readObservability(action, args: args, withReply: $1) }) { [weak self] text in
             self?.endReadOnlyConnection()
-            completion(value)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(nil) }
-        ensureConnection { proxy in
-            guard !complete else { return }
-            proxy.readObservability(action, args: args) { text in DispatchQueue.main.async { finish(text) } }
+            completion(text)
         }
     }
 }

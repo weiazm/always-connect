@@ -655,7 +655,7 @@ extension ActionDispatcher {
             if beforeProfile.server != nextProfile.server {
                 client.switchServer(to: nextProfile.server)
             } else if active {
-                client.disconnect { _ = client.connectWithStoredCredentials() }
+                client.disconnect { _ in _ = client.connectWithStoredCredentials() }
             }
         }
         if writeEgressNow { complete(.success()); return }

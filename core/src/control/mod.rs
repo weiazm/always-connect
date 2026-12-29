@@ -432,7 +432,9 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
             Some("keychain") => " · 等钥匙串授权",
             _ => "",
         };
-        return format!("Cisco · {state}{holding}{waiting}");
+        // Logged in, or the proxies on, and no site answers (§134.5).
+        let cut_off = if status["network"] == "down" { " · 上不了网" } else { "" };
+        return format!("Cisco · {state}{cut_off}{holding}{waiting}");
     }
     if let Some(path) = value["result"]["path"].as_str() {
         return format!("已导出到 {path:?}");
@@ -710,6 +712,8 @@ mod tests {
             render("status", &response, false),
             "Cisco · 已断开 · 网络已拦截"
         );
+        let cut_off = json!({"ok":true,"result":{"connection":{"state":"connected"},"network":"down"}});
+        assert_eq!(render("status", &cut_off, false), "Cisco · 已连接 · 上不了网");
         assert_eq!(
             render("status", &response, true),
             response["result"].to_string()

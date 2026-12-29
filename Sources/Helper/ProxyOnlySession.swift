@@ -7,9 +7,13 @@ import Foundation
 final class ProxyOnlySession {
     private var handle: OpaquePointer?
 
+    /// The router of the network the session is on.
+    private var router = ""
+
     /// The local network the session asks for every name it does not proxy.
-    static func network() -> String {
-        let physical = PhysicalNetwork.current(preferring: "en0")
+    private func network() -> String {
+        let physical = PhysicalNetwork.current(keeping: router)
+        router = physical?.gateway ?? ""
         let interface = physical?.interface
         let dns = interface.map { LocalDNS.servers(for: $0) } ?? []
         var wire: [String: Any] = ["dns": dns]
@@ -32,18 +36,18 @@ final class ProxyOnlySession {
     static func start(rules: String, egressJSON: String? = nil) -> (ProxyOnlySession?, String?) {
         installProbeIfNeeded()
         var error: UnsafeMutablePointer<CChar>?
-        let handle = ac_proxy_only_start_with_egress(rules, network(), egressJSON,
+        let session = ProxyOnlySession()
+        let handle = ac_proxy_only_start_with_egress(rules, session.network(), egressJSON,
                                                      CLIOrchestrator.defaultSupportDir.path,
                                                      BootSession.id ?? "", TestSeam.isActive, &error)
         guard let handle else { return (nil, NetworkGuard.take(error) ?? "只开代理没能启动") }
-        let session = ProxyOnlySession()
         session.handle = handle
         return (session, nil)
     }
 
     func update(rules: String) { if let handle { ac_proxy_only_update_rules(handle, rules) } }
     func updateEgress(_ json: String?) { if let handle { ac_proxy_only_update_egress(handle, json) } }
-    func networkChanged() { if let handle { ac_proxy_only_update_network(handle, Self.network()) } }
+    func networkChanged() { if let handle { ac_proxy_only_update_network(handle, network()) } }
     var statusJSON: String { handle.flatMap { NetworkGuard.take(ac_proxy_only_status($0)) } ?? "{}" }
     func egressStatus() -> String { handle.flatMap { NetworkGuard.take(ac_proxy_only_egress_status($0)) } ?? "{}" }
     func dnsCandidateJob(_ request: String) -> OpaquePointer? {

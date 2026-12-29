@@ -341,6 +341,7 @@ struct PanelView: View {
     private var qualityInput: NetQualityInput {
         var input = NetQualityInput()
         input.vpn = manager.showsConnected
+        input.held = manager.networkHeld
         input.gateway = manager.showsConnected ? manager.vpnGatewayEndpoint(server: profile.server) : nil
         input.hosts = NetworkQuality.hosts
         input.dns = manager.dnsNotice
@@ -443,6 +444,10 @@ struct PanelView: View {
             StoppedLoginButtons(held: manager.networkHeld, onLogin: onStart, onRestore: onStop)
                 .padding(.leading, 57)
                 .padding(.bottom, 12)
+        } else if manager.showsConnected && manager.cutOff {
+            ReconnectButton()
+                .padding(.leading, 57)
+                .padding(.bottom, 12)
         }
     }
 
@@ -486,7 +491,7 @@ struct PanelView: View {
 
     /// Held, dropped or refused: the card's edge says it too.
     private var cardAlarm: Bool {
-        manager.gatewayTrustFailed || manager.panelConnectionState == .reconnecting || (manager.networkHeld && manager.panelConnectionState == .disconnected)
+        manager.gatewayTrustFailed || manager.cutOff || manager.panelConnectionState == .reconnecting || (manager.networkHeld && manager.panelConnectionState == .disconnected)
     }
 
     /// Cisco: the globe and the server menu on the left, the state under
@@ -495,6 +500,7 @@ struct PanelView: View {
         let header = PanelStatusHeader(client: manager, subtitle: subtitle)
         let red = cardAlarm
         let (caption, tint): (String, Color) = {
+            if manager.showsConnected && manager.cutOff { return (header.look.headline, .red) }
             if manager.showsConnected {
                 // The numbers live in the speed card; the row only says
                 // when the tunnel itself is the part that is down.

@@ -199,6 +199,10 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// crash), "reboot", "upgrade"; "" when it never did. at = seconds
     /// since 1970. The App tells the user once, at its next launch.
     func getLastRelease(withReply reply: @escaping (String, Double) -> Void)
+
+    /// Asks for `namesUnanswered` on this connection (§134.5). An App that
+    /// does not know that call never subscribes, and is never sent it.
+    func watchNames(withReply reply: @escaping (Bool) -> Void)
 }
 
 /// Upgrade safety for the additive methods above (evaluateRule,
@@ -217,6 +221,9 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
 /// polls.
 @objc protocol AlwaysConnectHelperClientProtocol {
     func statusChanged(state: Int, detail: String)
+    /// Several different names were asked for and not one was answered
+    /// (§134.5): only to an App that called `watchNames`.
+    func namesUnanswered()
 }
 
 

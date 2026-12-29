@@ -33,6 +33,7 @@ struct HelperMain {
         // otherwise SIGPIPE the whole root daemon on the write; ignored,
         // the write fails with EPIPE and the exit is classified normally.
         signal(SIGPIPE, SIG_IGN)
+        PhysicalNetwork.provideToCore()
         var args = CommandLine.arguments.dropFirst()
         guard let command = args.first else {
             usage()
