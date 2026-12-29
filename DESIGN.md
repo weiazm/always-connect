@@ -7605,6 +7605,49 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 脚本级：`scripts/neighbors-test.sh`、`scripts/connection-check-test.sh`。
 - 签名来宾用例与真实双网卡：待跑，见 `spec/foresight.md`。
 
+## 一百三十六、提前排查第二批：登录等待、配置卡住、重复拒绝与网关踢下线（2026-12-29）
+
+承接 `spec/foresight.md`，本节处理登录引擎的四条问题（F-07、F-10、F-12、F-13）。
+
+### 136.1 登录等待与退避改用含睡眠时钟，唤醒立即重算（F-07）
+
+- **现象与原因**：等手机确认或重试退避期间合盖睡眠，macOS 上 `Instant` 和 `thread::sleep` 会随睡眠暂停，密码发出后又没有上限时限。唤醒后可能一直停在「在手机上点确认」、把睡眠后才到达的 `Login failed.` 当成密码错或手机上点了拒绝，或继续苦等剩下的退避时间。
+- **做法**：
+  - 密码等待计时、批准超时门槛（`approval_expiry_minimum`）、退避截止、静默期（`QUIET_AFTER`）和验证码输入时限统一改用包含睡眠时间的单调时钟（`evidence_clock_ms`，macOS `CLOCK_MONOTONIC` / Linux `CLOCK_BOOTTIME`），并与不含睡眠的清醒时钟（macOS `CLOCK_UPTIME_RAW` / Linux `CLOCK_MONOTONIC`）对照判断是否在等待期间睡过。
+  - 不对真实网关的手机确认超时做一刀切猜测：等待期间睡过（真实时间比不含睡眠时间多出 30 秒以上）时，密码发出满 180 秒真实时间仍无任何网关回应即结束卡住的 OpenConnect 进程并按「手机上的批准已超时」走现有重新发起流程；一直醒着时放宽到 10 分钟（`APPROVAL_UNANSWERED_AWAKE_SECS = 600`），仅兜底连接已死却无人知晓的情况，绝不当成密码错或手机拒绝。
+  - 后台服务通过 IOKit（`IORegisterForSystemPower`，`Sources/Helper/SystemWake.swift`）接收系统唤醒事件（含暗唤醒，无轮询、无常驻计时器），经 `ac_oc_woke` 通知引擎立即重算所有截止时间：已过期的马上处理，未过期的按剩余真实时间重设。
+
+### 136.2 隧道协商完成后限时等连接脚本，超时保留会话重试（F-10）
+
+- **现象与原因**：登录成功并完成 CSTP 隧道协商后，若 `vpnc-script` 在 `connect` 阶段失败退出（如路由被其他 VPN 占用或系统网络波动），OpenConnect 9.21 会忽略脚本退出码继续运行而不回报 `AC_HOOK connect`，界面一直停在「正在配置 Cisco 网络」且断线保护持续封网。
+- **做法**：从收到 `CSTP connected. DPD …` 到收到 `AC_HOOK connect` 之间加一次性 30 秒时限（`CONNECT_HOOK_TIMEOUT_SECS`，唤醒时同步复核）。到时发送 `SIGHUP` 结束子进程并保留已保存的会话 cookie，直接用会话重试、不再要手机确认；单次与连续多次失败都向面板说明原因，不再被「连接在隧道建立前中断」覆盖。
+
+### 136.3 重复密码表单等同拒绝，被拒后阻止自动与按需重连（F-12）
+
+- **现象与原因**：
+  1. 密码发出 3 秒静默后（`approval_waited`），只有字面 `"Login failed."` 会进入 §43 的「再试一次」拒绝规则；网关换一种说法拒绝并重发密码表单时，只关闭 stdin，退出后落进无限瞬时重试。
+  2. 凭据被拒（`AuthFailure` / `ApprovalDeclined`）并点击「恢复直连」后，按需连接状态机只看当前是否活跃、不记拒绝原因，换网或重新打开 App（开机自动连接）仍会反复发送同一份被拒凭据，有锁账号风险。
+- **做法**：
+  - 提交密码后再次收到密码表单（`Form::Password`）记为 `saw_password_reprompt`，与 `"Login failed."` 同等走 §43（3 秒后拒则再试一次后停在 `ApprovalDeclined`，20 秒以上算批准过期，立即拒则停在 `AuthFailure`）。
+  - 在 Rust 登录引擎拆出独立的 `Terminal::CredentialsRejected`（XPC 原因码 7），仅当网关明确拒绝账号密码（立即 `"Login failed."` 或立即重发密码表单）时发出；其余终止原因（`AuthFailure` 下的验证码超时/失败、Group 不对、不支持的登录方式，以及 `ApprovalDeclined` 手机未确认）只停这一次，不影响之后的自动连接，Swift 侧按原因码判断、不做文案匹配。
+  - 在 Rust `on_demand::runtime::Controller` 增加 `auth_refused` 门控（跨重启记在 `ProfileStore` 的本机偏好键中，随卸载清除）：仅收到 `CredentialsRejected`（原因码 7）后阻止按需连接、换网自动重连与启动自动连接（点击「恢复直连」不解除），直到修改凭据或用户手动连接；被拦时面板和状态行明确提示「上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复」。
+
+### 136.4 识别网关主动断开，长活清零退避、连踢停下（F-13）
+
+- **现象与原因**：OpenConnect 9.21 收到网关主动断开包时输出 `Received server disconnect: %02x '%s'`（或 `Received server disconnect`、`Session terminated by server; exiting.`），但旧日志过滤只看 `Server terminated connection`，原因完全丢失；且每次建连立刻清零退避，两台设备共用账号或被管理员下线时会每 1–2 秒互相顶掉线。
+- **做法**：
+  - 按 OpenConnect 9.21 公开源码与实机二进制确认的格式解析并记录网关断开原因（本地界面展示原因，导出诊断包归类为固定文案不泄露自由文本）。
+  - 建连时保留当前退避，仅当隧道稳定存活满 60 秒（`STABLE_TUNNEL_SECS`）才清零退避和连续被踢计数（无需额外常驻计时器，在掉线或重连时按含睡眠时钟结算）。
+  - 连续 3 次短命隧道均由网关主动断开时停止重连（`Terminal::ServerDisconnected` / reason code 6）并向用户说明原因与下一步：断线保护开着时保持 pf 封网，面板直接给出「重新连接」和「恢复直连」两个出口；断线保护关着时停止分流并归还路由与防火墙，网络立即恢复直连。真实网关的断开措辞与多设备策略待真机核对，见 `docs/mac-proof-checklist.md`（I57）。
+
+### 136.5 验证级别
+
+- 核心单测与进程级模拟（`core/src/oc_engine/login_resilience_tests.rs`、`core/src/oc_engine/cstp_dns.rs`、`core/src/on_demand/runtime.rs`）：13 条登录引擎用例（覆盖睡眠 180 秒 / 持续清醒 10 分钟、连接脚本超时、慢重复密码表单、仅明确密码被拒触发 `CredentialsRejected`、网关连踢与断线保护开/关两种收尾）+ 1 条解析单测 + 1 条按需门控单测全部通过；去掉每条修复后对应测试均确认失败。
+- 真实 OpenConnect 9.21 + 模拟网关（本机回环 TLS）：`scripts/approval-wait-test.sh` 新增 `unanswered`（无应答 5 秒超时重发）和 `slow-bare-refusal`（4 秒后换措辞重复密码表单按 §43 试一次即停）。
+- Swift + Rust 集成：`scripts/on-demand-test.sh`、`scripts/approval-prompt-test.sh`、`scripts/drop-history-test.sh`、`scripts/session-test.sh`、架构门禁与 FFI ABI 检查全部通过。
+- 真机待测：真实 Mac 合盖睡眠唤醒、真实网关换措辞拒绝与真实网关踢下线措辞，见 I57。
+- 开销：没有新增常驻计时器或轮询线程；`SystemWakeMonitor` 仅在连接运行期间注册 IOKit 系统电源事件并在停止时同步注销，隧道稳定期在掉线时按时钟差计算。
+
 ## 一百三十八、提前排查：DNS、防火墙与局域网共存（2026-12-29）
 
 本节对应 `spec/foresight.md` 中的 F-18 到 F-25，收拢防火墙外部关闭、DNS 上游异常与旁路、酒店门户拦截、本机虚拟机网段、局域网网段重合和 `/32` 路由器。
@@ -7621,13 +7664,16 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 138.3 只开代理时不适合接管域名解析（F-20）
 
-- **现象与原因**：物理网卡没有可用 IPv4 DNS（仅 IPv6）、系统 DNS 指向本机回环（如本机 DNS 程序），或默认路由在别的 VPN 的 `utun` 上时，只开代理仍登记 `127.0.0.1` 接管全机解析，导致网站无法解析或绕过别的 VPN 解析。
-- **做法**：在 `core/src/proxy_only.rs` 写一处统一判定 `check_dns_takeover`。启动或不适合时进入暂停态，不登记（运行中则撤掉）自己的 DNS，不占 53 端口，在面板和体检说明原因；保留现有的 `PhysicalNetworkChanges` 监听，条件恢复后自动恢复接管。
+- **现象与原因**：物理网卡没有可用 IPv4 DNS（仅 IPv6）、系统 DNS 指向本机回环（如本机 DNS 程序），或默认路由在别的 VPN 的 `utun` 上时，只开代理仍登记 `127.0.0.1` 接管全机解析，导致网站无法解析或绕过别的 VPN 解析；但若出口保护有生效中的规则，撤掉 DNS 和代理网卡会让受保护网站经直连或别的 VPN 漏出，违反故障关闭。
+- **做法**：在 `core/src/proxy_only.rs` 写一处统一判定 `check_dns_takeover`（返回 `TakeoverIssue`）。
+  - 出口保护没有生效规则时，进入暂停态：不登记（运行中则撤掉）自己的 DNS、停转发器与代理网卡，在面板和体检说明原因，由现有 `PhysicalNetworkChanges` 监听在条件恢复后自动恢复。
+  - 出口保护有生效规则时，保持故障关闭：不撤 DNS、不撤代理网卡，受保护网站继续按原规则由转发器分配假地址并经出口保护闸门拦截（无可用 IPv4 DNS 或回环 DNS 时清空上游避免自环，别的 VPN 接管时保留非回环 IPv4 上游并加提示），并在面板和体检说明当前状况与退出方式（换网、改回 DNS 或先关掉出口保护）。
+  - 暂停期间打开出口保护立即切入上述拦截态；拦截态下关掉出口保护立即转回暂停态。
 
 ### 138.4 系统不向本机转发器查域名（F-21）
 
 - **现象与原因**：加密 DNS 描述文件、iCloud 专用代理或别的 VPN 接管解析后，系统根本不来问 `127.0.0.1:53`，代理和分流规则静默失效。
-- **做法**：`core/src/dns_forwarder/self_probe.rs` 在接管系统 DNS 和换网后，用一次性短线程通过系统解析器查询一个随机 `.invalid` 名字；若到达本机转发器则本地直接回 NXDOMAIN，不查上游、不记失败；若两次都未到达，在面板和体检提示代理和分流规则未生效及可能原因，不改别人的设置；收到任意正常查询后自动清除提示。
+- **做法**：`core/src/dns_forwarder/self_probe.rs` 在接管系统 DNS 和换网后，用一次性短线程（`Condvar` 等待，无轮询、停止或换代立即退出）通过系统解析器在约 10 秒内分 6 次（0.25 s、1 s、2 s、4 s、6 s、10 s）查询随机 `ac-probe-<16hex>.example.com` 域名。之所以避开 `.invalid`，是因为 RFC 6761 §6.4 允许解析器本地直接返回 NXDOMAIN 而不发查询（Apple 开源 `mDNSResponder-2881.120.11` 的 `mDNSCore/mDNS.c` `AnswerNewQuestion` / `mDNS_StartQuery_internal` 已按 RFC 6761 §6.3 本地拦截 `localhost.`，且新版 `mDNSMacOSX/` 未开源），而 RFC 6761 §6.5 规定 `example.com` 必须按普通域名解析；同时本机转发器在规则匹配与上游查询之前拦截该随机名并直接回本地 NXDOMAIN，绝不发往任何上游、不记失败。任一次探测或任意普通系统查询到达即算正常；全部超时未到时在面板和体检提示代理和分流规则未生效及可能原因，不改别人的设置。
 
 ### 138.5 酒店、机场的网页登录门户（F-22）
 
@@ -7651,6 +7697,105 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 138.9 验证级别
 
-- 单测（Rust 核心，去掉修复均确认失败）：`disabled_pf_drops_stale_token_reenables_and_verifies_rules`、`minute_audit_re_enables_pf_disabled_outside_engine`、`servfail_or_refused_primary_falls_through_and_keeps_first_error_when_all_fail`、`proxy_only_pauses_without_usable_ipv4_dns_or_with_loopback_or_other_vpn`、`probe_detects_bypassed_system_resolver_and_clears_when_reached`、`captive_portal_detector_recognises_redirects_and_511_without_flagging_normal_responses`、`captive_portal_is_reported_without_opening_pf_on_cert_rejection_or_unreachable_gateway`、`routerless_local_vm_private_networks_are_collected_and_routed_or_public_excluded`、`vm_networks_are_allowed_only_while_connected_with_local_lan_on`、`vpn_name_resolving_into_attached_lan_reports_overlap_notice_without_routing`、`configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger_keep_subnet_filter`。
+- 单测（Rust 核心，去掉修复均确认失败）：`disabled_pf_drops_stale_token_reenables_and_verifies_rules`、`minute_audit_re_enables_pf_disabled_outside_engine`、`servfail_or_refused_primary_falls_through_and_keeps_first_error_when_all_fail`、`proxy_only_pauses_without_usable_ipv4_dns_or_with_loopback_or_other_vpn`、`proxy_only_keeps_active_egress_closed_across_network_and_toggle_transitions`、`default_probe_schedule_spans_about_ten_seconds_with_multiple_attempts`、`probe_detects_bypassed_system_resolver_and_clears_when_reached`、`captive_portal_detector_recognises_redirects_and_511_without_flagging_normal_responses`、`captive_portal_is_reported_without_opening_pf_on_cert_rejection_or_unreachable_gateway`、`routerless_local_vm_private_networks_are_collected_and_routed_or_public_excluded`、`vm_networks_are_allowed_only_while_connected_with_local_lan_on`、`vpn_name_resolving_into_attached_lan_reports_overlap_notice_without_routing`、`configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger_keep_subnet_filter`。
 - 登记回归用例：`DROP-20`、`DROP-21`、`DNS-30`～`DNS-33`、`LAN-10`、`LAN-11`（`spec/vm-tests/cases.toml`）。
 - 真实系统交互（真实 `pfctl -d`、真实加密 DNS 描述文件、真实酒店门户、真实虚拟机网桥、真实 `/32` 运营商链路）：需虚拟机或真机实测。
+
+## 一百三十九、提前排查第五批：出口保护、规则更新、换网切断与设置防清空（2026-12-29）
+
+对应 `spec/foresight.md` 的 F-26 到 F-30。
+
+### 139.1 清单更新或改无关规则不误断长连接（F-26）
+
+- **现象与原因**：规则更新或清单自动更新触发重查时，代理转发器调用 `Routing::target(ip)` 重新检查已有连接：自定义 DNS 应答超过 30 分钟过期，或同域名解析到新的 CDN 地址导致 `dial_target()` 变化，都会把正在用的长连接切断。出口保护在规则或清单变化时对全部受保护连接按整批「保护改变」切断，不区分具体哪条规则有变动。
+- **做法**：
+  - 代理转发器改用 `Routing::target_for_existing`（`core/src/split_proxy/reroute_eval.rs`）：对已建立连接只比较域名/目标、命中代理与自定义 DNS 策略本身是否变化，不再因为缓存应答过期或 CDN 地址轮换切断连接；DNS 策略本身改变、改走别的代理或移出代理时仍立即切断。
+  - 出口保护引入按规则的 `EgressRuleStamp` 与 `ProtectionDiff`（`core/src/egress_control/rule_diff.rs`），代理转发器按连接打开时的规则印记逐条比较，隧道内连接在 `reroute::request_protection` 中按 `ProtectionDiff` 筛选，只切断新增受保护或规则策略（允许国家、无法核实策略、自定义 DNS、本地策略）真有变化的连接；共用 CDN 地址无法唯一归属时仍按故障关闭切断。
+
+### 139.2 清理过期的「出口不对」记录（F-27）
+
+- **现象与原因**：出口保护的失败记录按「网站 + 地址 + 线路」保存，换网时只清缓存未清本地线路记录；代理被停用、删除或替换时未清该代理的失败记录；经代理的命名网站若 CDN 换地址，恢复探测也清不掉旧地址记录，导致规则长期显示已拦截并在「有异常就拦」下误拦同规则里查不到出口的网站。
+- **做法**：换网调用 `Controller::invalidate` 时清理 `EgressPath::Local` 失败记录并结算状态；代理表变化或清空时经 `RelayGate::reconcile_proxies` 清理已变更或消失的 `EgressPath::Proxy(n)` 失败记录与路径状态；经代理的域名记录在匹配失败条目时忽略目标 IP。`Unverified::Block` 与活跃线路的异常记录仍严格故障关闭。
+
+### 139.3 只开代理插网线不切断仍在网的 Wi-Fi 连接（F-28）
+
+- **现象与原因**：只开代理（无 VPN 隧道）时，Wi-Fi 保持在线的情况下插入网线，系统默认路由切到网线；`reroute::decide` 把所有所在网卡与当前默认路由网卡不同的连接都判为 `Cut::Road` 切断。
+- **做法**：`reroute::decide_with_router` 核对连接所在物理网卡是否仍在系统配置中保有路由器（`physical_path::services`）。无隧道且原物理网卡仍有地址与路由器、目标也未落入代理接口时，不按 `Cut::Road` 切断；原网卡失去路由器、或目标命中代理规则/进入 VPN 隧道时仍立即切断。
+
+### 139.4 读不懂设置先原样备份、不覆盖并尽量保留（F-29）
+
+- **现象与原因**：`ProfileStore.loadAppSettings` 遇到任意一个字段无法解码（如降级后遇到新版枚举值，或手工改坏 JSON）即返回默认 `AppSettings()`，随后启动迁移立刻把默认值写回覆盖原设置。
+- **做法**：`ProfileStore` 解码失败时先把原始字节原样另存至 `appSettingsBackup` 键和 0600 权限的 `~/Library/Application Support/AlwaysConnect/settings-backup.json`，启动迁移（`migrateSplitList`、`retireCiscoConnection`）与自动 Cisco 同步（`syncWithCisco(force: false)`）一律禁止覆盖原键；同时逐字段抢救可读设置（未知 `EgressProtection.Unverified` 枚举按故障关闭回落为 `.block`），并通过系统通知和面板橙色提示告知用户。用户经设置窗口、命令行或配置导入主动修改并保存时，先确认原始数据已原样备份成功（含 0600 文件），再以抢救出的设置为基础正常落盘并清除提示；若备份失败（如磁盘满）则拒绝覆盖并明确提示未保存。`Profile` 采用同类机制（备份至 `profileBackup` 与 0600 权限的 `profile-backup.json`）。备份文件已纳入 `scripts/uninstall.sh` 与 `scripts/uninstall-test.sh`。
+
+### 139.5 经代理上游开启 TCP 保活并重置失活本端连接（F-30）
+
+- **现象与原因**：代理虚拟网卡在本机终结 TCP，程序自己的保活只到本机内核；转发器连向代理的上游套接字未设 TCP 保活，中间设备静默丢弃或换网后本端地址消失时，`splice()` 无限阻塞。
+- **做法**：为上游 TCP 套接字与 SOCKS5 UDP 控制连接统一开启 TCP 保活（空闲 60 秒、间隔 10 秒、重试 5 次，`core/src/split_proxy/protocol.rs`）；换网时经 `Listener::reset_dead_upstreams` 检查所有非回环上游本端地址，本端地址已不在本机接口上的连接立即重置，促使应用立刻重连。
+
+### 139.6 验证级别
+
+- 核心单测（本机）：`f26_existing_stream_survives_dns_ip_rotation_and_pin_expiry_but_cuts_on_policy_change`、`f26_egress_reroute_cuts_only_streams_whose_protection_rule_changed`、`f26_per_rule_protection_diff_cuts_only_changed_or_newly_protected_tunnel_sockets`、`f27_network_change_clears_local_failures_and_proxy_failures_ignore_target_ip`、`f27_unverified_block_still_fails_closed_after_clearing_stale_failures`、`f27_disabling_deleting_or_replacing_a_proxy_clears_its_stale_egress_failure`、`f28_proxy_only_cable_plug_keeps_wifi_connections_while_wifi_still_has_router`、`f30_upstream_proxy_connections_enable_tcp_keepalive`、`f30_dead_local_address_resets_idle_proxied_streams_immediately`。
+- 脚本级断言（本机）：`scripts/settings-recovery-test.sh`（独立测试 suite 与临时备份文件，覆盖未知 DNS 回落枚举、未知出口未核实策略故障关闭、损坏 JSON、损坏 Profile 与正常读写）、`scripts/uninstall-test.sh`。
+- 端到端回归登记：`spec/vm-tests/cases.toml` 已登记 `IMM-10`–`IMM-12`、`EGR-30`–`EGR-31`、`CFG-20`、`PRX-40`。真实双网卡保活/换网与中间路由静默丢包效果需虚拟机或真机复验。
+
+## 一百四十、提前排查：系统状态（后台项关闭、合盖兜底、磁盘满、多用户与移动 App）（2026-12-29）
+
+对应 `spec/foresight.md` 中的 F-31 到 F-35，处理五类打破「后台服务总能重启、时钟总在走、磁盘有空间、单用户、App 不移动」默认前提的系统状态变化。
+
+### 140.1 系统设置里关掉后台项目（F-31）
+
+- **现象与原因**：用户在系统设置的「登录项与扩展」里关掉 AlwaysConnect 的后台项目后，launchd 向后台服务发 `SIGTERM`；原 `shutdown()` 只停 openconnect 和代理，不释放 pf 锚点和路由，两分钟宽限时钟也只活在已退出的进程里，导致整机断网；App 重试后放弃并把状态报成「后台服务未运行」，点「安装后台服务」又反复在 `dev-helper.sh` 里重试 `launchctl bootstrap` 10 次并抛出原始错误；退出 App 时服务 5 秒无回应却仍直接退出，留下封网状态。
+- **做法**：
+  - 后台服务收到 `SIGTERM` 时经 Rust 的 `ac_service_update_pending` 校验 `service-update.pending`（属主私有常规文件、120 秒内新鲜）。更新自己时保留原交接行为（保持封网、SIGHUP 不登出）；非更新时按退出处理（`HelperDaemon+Shutdown.swift`），立即释放 pf 并恢复路由与 DNS。崩溃（SIGKILL/异常退出）不走 `SIGTERM`，仍保留 2 分钟宽限与故障关闭。
+  - `dev-helper.sh` 的 `start_service` 在重试 `bootstrap` 前先查 `launchctl print-disabled system`，发现已被禁用立即带 `SERVICE_DISABLED_IN_LOGIN_ITEMS` 退出；App（`HelperAvailability` + `HelperInstaller`）识别「已安装但系统不让启动」或对应 launchctl 错误，面板改为说明「后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动」并提供「打开登录项设置」（调用 `SMAppService.openSystemSettingsLoginItems()`），不再展示原始 launchctl 报错。
+  - 退出 App 时若网络仍被拦截且后台服务 5 秒无回应（`QuitRecovery`），不再静默退出，而是恢复菜单栏图标并弹出提示，提供「强制恢复网络并退出」（走 `recover.force`）、「取消退出」和「仍然退出」。`applicationShouldTerminate:` 入口同步读取 `kAEQuitReason`（`shut`/`rest`/`logo`/`rlgo`）并结合 `willPowerOffNotification`、`UpdateChecker.shared.installing` 以及命令行 `app.quit` / 卸载的非交互标记，确保系统关机、重启、注销、App 内更新与命令行退出不弹窗、不阻塞。
+
+### 140.2 `alwaysconnect run` 期间合盖（F-32）
+
+- **现象与原因**：`run.rs` 的测试超时用 `Instant`（macOS 上不含睡眠），而根进程 `network_fallback.rs` 仅按墙钟 `libc::time` 判定租约截止。合盖超过租约时长后，唤醒瞬间（含暗唤醒）墙钟已过截止，兜底进程在 Wi-Fi/隧道恢复前连探两次失败并执行 `reset-network.sh`，强杀 App 并断开 VPN。
+- **做法**：`network_fallback.rs` 同时读取 `CLOCK_REALTIME`、`CLOCK_MONOTONIC`（macOS 含睡眠连续时钟）和 `CLOCK_UPTIME_RAW`（不含睡眠的清醒运行时间），`deadline.json` 保留原墙钟 `deadline` 字段并补充 `uptime_deadline` 与 `sleep_base`。租约到期按清醒时间判定；若墙钟前进量超出睡眠增量（未睡眠而系统时钟被往前拨），仍按原逻辑触发在线复核并清记录，保持 FB-07 行为不变。检测到睡眠唤醒后（`continuous - uptime` 跳升 >= 5 秒），若租约到期，先等待物理网卡经 `physical_path` 恢复并稳定 15 秒（最多等 45 秒，且期间 `disarm` 仍由 `kqueue` 立即唤醒退出），再探测决定是否恢复直连。
+
+### 140.3 磁盘满（F-33）
+
+- **现象与原因**：每次登录都原子重写未变化的 `alwaysconnect-vpnc.sh` 且在临时目录生成临时证书，磁盘满时直接失败并报「生成本地临时证书失败」或「后台服务没有接受连接请求」；「恢复网络」和「强制恢复网络」都要先把 62 MB 的 App 复制到 `/private/tmp` 再校验，磁盘满时两个恢复入口全部失效。
+- **做法**：
+  - `VpncScript.install` 先用 `O_NOFOLLOW` + `fstat` 核对已有脚本（常规文件、属主一致、权限 0700、字节完全一致），匹配时直接复用、零写入；`RelayClientIdentity.ensure` 目录与密钥权限已就绪时也不做多余属性写操作。
+  - `RootBootstrap.recoverScript`（供 `NetworkReset` 与 `HelperInstaller.forceRecover` 共用）优先校验并使用已装好的 root 私有 `/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh`：逐级确认父目录与脚本均非符号链接、属主 root、权限 `mode & 077 == 0`，并用 `codesign --verify --strict -R='certificate leaf = H"..."'` 校验 `/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper` 与当前 App 同证书，校验通过即直接执行、零临时拷贝；未安装或未通过校验时才回落到原有的整包拷贝验签路径。提权边界不放松。
+  - `CertificateRelay.makeListenerIdentity` 捕获 `NSFileWriteOutOfSpaceError`、`ENOSPC`、openssl `No space left on device` 及卷余量不足，归类为 `RelayError.diskFull` 并明示「磁盘空间不足，无法启动登录，请清理磁盘后再试」。
+
+### 140.4 第二个用户也开着 App（F-34）
+
+- **现象与原因**：快速切换用户时，`ClientUIDPolicy` 拒绝第二个登录用户的 XPC 连接，App 误把拒绝当成「后台服务未运行」并展示「安装后台服务」按钮；第二个用户输入管理员密码重装会直接停掉第一个用户的隧道。另一方面，后台服务卡死（如被 `SIGSTOP` 或应答超时）或崩溃重启时，`launchctl print` 仍显示服务在运行，若仅凭「已安装且在运行」就判成另一账号占用，会把单用户困死且隐藏安装入口。
+- **做法**：仅当同时满足两项正面证据时，`HelperAvailability.classifyUnavailable` 才判为「另一个账号正在使用」：
+  1. XPC 连接被**立即拒绝**（触发 `invalidationHandler`，而非应答超时或崩溃后的 `interruptionHandler`）；且
+  2. 通过只读 `sysctl(KERN_PROC_ALL)` + `proc_pidpath` 查到本机确有**另一个非 root 用户**的 `AlwaysConnect` App 进程在运行（不做轮询）。
+  满足时，面板改为提示「另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect，再回到这里操作。」并隐藏安装按钮，`HelperClient.installHelper` 共用同一判断拒绝安装；缺少任一证据（如服务卡住超时、崩溃重启或并无另一用户的 App 进程）则仍按未运行/无响应处理，保留恢复、强制恢复与安装入口。
+
+### 140.5 运行中移动或改名 App（F-35）
+
+- **现象与原因**：运行中在访达移动或改名 App 后，`Bundle.main` 仍指向旧路径，`SettingsProcess` 静默启动失败、`AppIdentity.leafRequirement` 与 `bundledHelperPath` 重算失败导致误报「请更新后台服务」且恢复入口失效。
+- **做法**：App 启动时经 `HelperInstaller.warmLaunchCaches()` 预先缓存自身签名叶证书要求（`AppIdentity.leafRequirement` 改为 `static let`）与内置 Helper 哈希；面板打开、启动设置进程、发起连接或安装时通过 `HelperAvailability.isBundlePresent` 检查原路径是否存在，缺失时明确提示「AlwaysConnect 已被移动或改名，请退出后从新位置重新打开」。恢复网络走 140.3 的 root 私有已装恢复脚本，并在 `AdminScript` 子进程无法启动时回落到进程内授权执行，移动或改名后仍可恢复网络。
+
+### 140.6 验证级别
+
+- Rust 单测：`network_snapshot::tests::service_update_pending_requires_fresh_owner_private_regular_file`；`network_fallback::tests::{sleep_longer_than_lease_does_not_expire_or_reset_on_wake, expiry_after_wake_waits_for_physical_network_settle_before_probing, expiry_after_wake_still_recovers_if_physical_network_never_returns, forward_wall_clock_jump_without_sleep_still_expires_like_fb07}`。
+- 脚本与整环模拟（本机）：`scripts/session-test.sh`（`sigterm-releases-network`、`sigterm-update-keeps-hold`、`update-after-disconnect`）、`scripts/service-swap-test.sh`（禁用后台服务快速失败）、`scripts/helper-installer-test.sh`（登录项禁用、launchctl 错误归类、另一账号占用、移动 App 检测）、`scripts/privileged-bundle-test.sh`（root 私有恢复快路径顺序与语法、只读目录下 `VpncScript` 零写入复用与篡改拒绝、`CertificateRelay` 磁盘满分类）。均已确认去掉修复后会失败。
+- 需签名来宾或真机验证：系统设置里真实切换「登录项与扩展」开关后的 `launchctl` 实际返回码、真实合盖唤醒、真实占满卷后的全流程、双用户快速切换、访达拖拽改名运行中 App（见 `SVC-20`、`SVC-21`、`SVC-22`、`RUN-20`、`RCV-10`）。
+
+## 一百四十一、提前排查 F-01～F-06 的来宾用例与随机组合演练（2026-12-29）
+
+### 141.1 现象与原因
+
+§135 修复了 F-01～F-06 后，来宾自动化还缺少双路由器双网卡、原路由器停转、只开代理切网与 80 条并发长连接、失效系统代理这些端到端回归用例；同时 `second-interface` 原只支持同一台路由器，且 `OWN-TUN-25` 的 `login-card` 仍按旧版登录规则绑定第二块网卡名来匹配，在 §135.1 取消登录网关规则绑网卡后会误报。另外单条用例只能覆盖事先想到的路径，需要一套按种子可复现的随机组合演练。
+
+### 141.2 做法
+
+- **注入扩展（`scripts/vm-tests/faults.rb`）**：`second-interface` 支持可选参数 `mode`（`same` / `other-router`）、`dns` 和 `rank`（`primary` / `secondary`）。`other-router` 模式在不给宿主机加网卡的前提下，在用户态网络上给 `bridge1` 划出 `/25` 独立子网（`192.168.127.128/25`）并指向 gvproxy 的第二台路由器（`192.168.127.253`），与 `en0`（`192.168.127.1`）分走两张网卡。另增 `first-router-dead`（在 `com.apple/150.VMTestRouterDead` 只拦截 `en0` 发往网关的包，保留 SSH 与 `bridge1`）与 `system-proxy`（将系统 HTTP/HTTPS 代理指向本机无人监听端口并自动回滚）。
+- **`OWN-TUN-25` 登录校验更新**：`login-card-N` 改为核对 §135.1 的不绑网卡放行规则（或放行第二块网卡）的放行计数，并在 `bridge1` 上抓包确认发往网关的 TCP 包实际从第二块网卡发出且未被拦截。
+- **F-01～F-06 来宾回归用例（`scripts/vm-tests/cases_foresight.rb`）**：登记 `OWN-TUN-28`（等手机确认期间接入另一网段另一路由器）、`OWN-TUN-29`（单网停转不换、双网停转自动切回且断线保护不漏）、`PRX-26`（只开代理切第二张网且首网 DNS 停答）、`PRX-27`（托管代理持长连接直接切网卡 15 秒恢复）、`PRX-28`（80 条并发长连接下普通域名照常解析且后台 CPU 不打满）、`OWN-TUN-30`（失效系统代理下 Cisco 60 秒不断开且面板提示）。
+- **随机组合演练 `CHAOS-01`（`scripts/vm-tests/cases_chaos.rb`、`chaos_cases.py`）**：纯确定性 `chaos_plan(seed, count:, max_steps:, skip_steps:)` 按种子排列 16 种网络/进程/开关动作（含 `first_router_dead` 仅在双异路由器时触发，以及 8 秒 `link_down`/`link_up`），复用现有注入与检查；每步捕获超时异常（`step_completes`）并检验五条不变量（`status` ≤ 1s、`converges` 预期已连接时 45 秒内必须收敛回 `connected` 且隧道 DNS 与站点均通不漏判卡在 `reconnecting`/`holding`、该通则通该拦则拦、无路由循环改写、断开 ≤ 5s 恢复直连）；单次限 8 分钟内，支持 `--chaos-seed`、`--chaos-steps N` 与 `--chaos-skip 3,5`（及同名环境变量）指定种子、前缀重放与跳步最小化，失败写出 `chaos-failure.json` 含种子、完整序列、首条被打破的不变量、后台服务日志最后 40 行、路由表与重放命令。
+
+### 141.3 验证级别
+
+- 脚本级自测（本机，未启动虚拟机）：`ruby -c`、`python3 scripts/test-cases-check.py`、`python3 scripts/feature-coverage-check.py`、`python3 scripts/arch-guard-check.py`、以及 `scripts/vm-tests` 全套 Python 单测（含新增 `test_chaos_drill.py`，覆盖种子确定性、前 N 步前缀重放、资源锁互斥、全动作覆盖、`login-card` 正则与观察器 Ruby 语法）。
+- 签名来宾实测：待统筹线程排队运行 `OWN-TUN-25`、`OWN-TUN-28`、`OWN-TUN-29`、`OWN-TUN-30`、`PRX-26`、`PRX-27`、`PRX-28` 与 `CHAOS-01` 后补录结果。

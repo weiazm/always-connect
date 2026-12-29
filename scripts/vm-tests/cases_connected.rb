@@ -1215,23 +1215,30 @@ def case_own_tun_25(scratch)
           failures << "Disconnect and direct-network restore took #{disc_seconds}s (limit 5s; command_ok=#{disc_res[:ok]}, direct_restored=#{direct_ok})"
         end
 
-        # The login's own firewall rules have to name the second card, or no
-        # login gets out. This gateway's answers come through SSH to en0,
-        # which those rules cut (no real gateway is reached like that), so the
-        # login itself is finished with drop protection off for a moment.
+        # The login's gateway pass rule no longer binds a single interface (§135.1),
+        # so verify gateway packets leave on the second card and are passed (not
+        # blocked) by the login rules. This gateway's answers come through SSH to
+        # en0, which those rules cut (no real gateway is reached like that), so
+        # the login itself is finished with drop protection off for a moment.
         login_card = nil
         if connected_timed_capture(CLI, 'connect', limit: 15)[:ok]
           begin
-            wait_until(25, "No login packet left for the gateway") do
+            wait_until(25, "No unblocked login packet left on #{second_if} for the gateway") do
               login_card = protection_request(session.id, "login-card-#{(login_card&.fetch('attempt') || 0) + 1}")
-              login_card.fetch('packets') >= 3
+              login_card.fetch('packets') >= 3 && login_card.fetch('second_interface_packets') >= 1
             end
           rescue StandardError => err
             failures << safe_error(err.message)
           end
         end
         observed[:login_card] = login_card
-        failures << "The login rules let #{login_card&.fetch('interface').inspect} out, not #{second_if}" unless login_card&.fetch('interface') == second_if
+        rule_card = login_card&.fetch('rule_interface', nil)
+        unless login_card&.fetch('interface') == second_if &&
+               login_card&.fetch('second_interface_packets').to_i >= 1 &&
+               login_card&.fetch('packets').to_i >= 3 &&
+               (rule_card.nil? || rule_card == second_if)
+          failures << "Expected unblocked gateway packets on #{second_if} (got #{login_card.inspect})"
+        end
         cli('disconnect')
         cli('wait', '--until', 'direct', '--timeout', '20')
         cli('drop-protection', 'off')

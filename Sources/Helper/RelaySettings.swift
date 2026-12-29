@@ -56,8 +56,12 @@ enum RelayClientIdentity {
     static func ensure(supportDir: URL) throws -> Files {
         let fm = FileManager.default
         let dir = supportDir.appendingPathComponent("relay")
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true,
-                               attributes: [.posixPermissions: 0o700])
+        var dirInfo = stat()
+        if !(lstat(dir.path, &dirInfo) == 0 && (dirInfo.st_mode & S_IFMT) == S_IFDIR
+             && dirInfo.st_uid == geteuid() && (dirInfo.st_mode & 0o077) == 0) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+        }
         let cert = dir.appendingPathComponent("client.pem").path
         let key = dir.appendingPathComponent("client.key").path
         let usable = fm.fileExists(atPath: key)
@@ -73,7 +77,10 @@ enum RelayClientIdentity {
                            "-keyout", key, "-out", cert])
             else { throw CocoaError(.fileWriteUnknown) }
         }
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key)
+        var keyInfo = stat()
+        if !(lstat(key, &keyInfo) == 0 && (keyInfo.st_mode & 0o777) == 0o600) {
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key)
+        }
         guard let pem = try? String(contentsOfFile: cert, encoding: .utf8) else {
             throw CocoaError(.fileReadUnknown)
         }

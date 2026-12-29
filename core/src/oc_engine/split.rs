@@ -10,6 +10,12 @@ impl Core {
         }
     }
 
+    pub(super) fn request_reroute_protection(&self, filter: crate::reroute::ProtectionFilter) {
+        if !self.config.no_routes && !self.config.test_active {
+            crate::reroute::request_protection(filter);
+        }
+    }
+
     pub(super) fn direct_retry_ready(&self,ip:&Ipv4Addr,now:Instant)->bool { self.direct_retries.ready(ip,now) }
     /// What the session depends on, by role (§81): the VPN gateway, the
     /// physical network's DNS servers, proxy servers given by address.
@@ -817,6 +823,8 @@ impl Shared {
         let pairs: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
         match event {
             "connect" => {
+                Self::cancel(c, Timer::ConnectHook);
+                c.connect_hook_deadline_ms = None;
                 if self.lost_routes_in_login(c) { return; }
                 let hook_start = Instant::now();
                 c.unhooked_attempts = 0;
@@ -873,6 +881,7 @@ impl Shared {
                 }
                 self.log_path(c, "tunnel", tun.as_deref());
                 c.hook_fired = true;
+                c.connect_hook_timeouts = 0;
                 c.router_lost = false;
                 if c.last_error.as_deref().and_then(login_failure_detail).is_some() {
                     c.last_error = None;
@@ -888,12 +897,17 @@ impl Shared {
                 self.remember_tunnel(c);
                 self.update_forwarder(c);
                 Self::cancel(c, Timer::ApprovalTimeout);
-                c.unanswered_since = None;
+                Self::cancel(c, Timer::ApprovalUnanswered);
+                c.approval_probe_deadline_ms = None;
+                c.approval_unanswered_armed = false;
+                c.credential_sent_awake_ms = None;
+                c.unanswered_since_ms = None;
                 c.expired_approvals = 0;
                 c.declined_approvals = 0;
                 c.episode_retries = 0;
                 c.in_drop_episode = false;
-                c.driver.on_auth_outcome(AuthOutcome::Success);
+                c.tunnel_connected_at_ms = Some(self.now_ms());
+                c.driver.on_connected_keeping_backoff();
                 let allow = c.config.allow_direct_egress_when_connected;
                 let guard_start = Instant::now();
                 self.load_pf(c, tun, gateway.into_iter().collect(), allow);
@@ -912,6 +926,7 @@ impl Shared {
             }
             "attempt-reconnect" => {
                 // openconnect is retrying inside the same process (§28.1).
+                let _ = self.settle_tunnel_stability(c);
                 c.proxy_routes_ready = false;
                 let repeated = std::mem::replace(&mut c.tunnel_retrying, true);
                 self.tunnel_broke(c, repeated);
@@ -961,6 +976,9 @@ impl Shared {
                     c.direct_certificate_error = None;
                 }
                 self.route_networks_direct(c);
+                c.tunnel_connected_at_ms = Some(self.now_ms());
+                c.server_disconnected = false;
+                c.server_disconnect_reason = None;
                 self.report(c, "tunnel up");
                 c.request_reroute(crate::reroute::CONNECTION);
             }
@@ -1127,6 +1145,7 @@ impl Shared {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
                 if let Some(proxy) = &c.proxy {
+                    proxy.reset_dead_upstreams();
                     crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
                 }
                 c.tunnel_if = None;
@@ -1142,6 +1161,7 @@ impl Shared {
         };
         if c.physical_gateway.as_ref() != Some(&gateway) || c.config.physical_if != interface {
             self.follow_network(c, &gateway, &interface, true);
+            if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
             c.request_reroute(crate::reroute::NETWORK);
             return;
         }

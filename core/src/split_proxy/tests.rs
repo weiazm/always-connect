@@ -2001,3 +2001,5 @@ fn health_follows_the_saved_configuration_and_first_reply() {
 mod order_tests;
 /// A proxy server out of reach leaves a network snapshot (§98.2).
 mod incident_tests;
+/// Foresight F-26 / F-30 regression tests (§一百三十九).
+mod foresight_tests;

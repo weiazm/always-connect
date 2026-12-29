@@ -32,6 +32,7 @@ module VMFaults
   DNCTL = '/usr/sbin/dnctl'.freeze
   SYSCTL = '/usr/sbin/sysctl'.freeze
   SLOW_ANCHOR = 'com.apple/990.VMTestFault'.freeze
+  ROUTER_DEAD_ANCHOR = 'com.apple/150.VMTestRouterDead'.freeze
   BLACKHOLE_NETS = %w[0.0.0.0/1 128.0.0.0/1].freeze
   FALLBACK_DEADLINE = '/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json'.freeze
   HELPER_JOB = 'system/com.alwaysconnect.app.helper'.freeze
@@ -41,7 +42,7 @@ module VMFaults
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
   PHYSICAL_FAULTS = %w[link-down no-address blackhole slow dns-servers search-domain router-arp router-lost
-                       router-switch second-interface observability-gateway].freeze
+                       router-switch second-interface first-router-dead system-proxy observability-gateway].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address,
     'blackhole' => :blackhole, 'slow' => :slow,
@@ -49,7 +50,8 @@ module VMFaults
     'clock-jump' => :clock_jump, 'lo0-skip' => :lo0_skip,
     'tun-crash' => :tun_crash, 'tun-rebuild' => :tun_rebuild,
     'router-arp' => :router_arp, 'router-lost' => :router_lost, 'router-switch' => :router_switch,
-    'second-interface' => :second_interface,
+    'second-interface' => :second_interface, 'first-router-dead' => :first_router_dead,
+    'system-proxy' => :system_proxy,
     'observability-swap' => :observability_swap,
     'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
   }.freeze
@@ -479,30 +481,33 @@ module VMFaults
       lock&.close
     end
 
+    # Start a live fault and return its Lease. Always call lease.close (or use
+    # with_fault) so the worker rolls back and pipes are reaped.
+    def start_fault(name, seconds:, parameters: [])
+      args = privileged_args('--worker', name, seconds.to_s, *parameters.map(&:to_s))
+      control, output, errors, worker = Open3.popen3(*args)
+      drain = Thread.new do
+        errors.read
+      rescue IOError
+        nil
+      end
+      lease = Lease.new(control, output, seconds, errors: errors, drain: drain, worker: worker)
+      lease.applied = receive(output, 45).fetch('observed')
+      lease
+    rescue StandardError
+      lease&.close
+      raise
+    end
+
     # The block observes the live fault. Close normally to roll back now, or
     # let the independent deadline expire by calling lease.wait. Either way
     # the acknowledgement contains restoration readback.
     def with_fault(name, seconds:, parameters: [])
-      args = privileged_args('--worker', name, seconds.to_s, *parameters.map(&:to_s))
-      Open3.popen3(*args) do |control, output, errors, _worker|
-        drain = Thread.new do
-          errors.read
-        rescue IOError
-          nil
-        end
-        lease = Lease.new(control, output, seconds)
-        begin
-          lease.applied = receive(output, 45).fetch('observed')
-          yield lease
-        ensure
-          if lease.applied
-            lease.restore
-          else
-            # This also covers a lost or timed-out application handshake.
-            lease.cancel
-          end
-          drain.join(1)
-        end
+      lease = start_fault(name, seconds: seconds, parameters: parameters)
+      begin
+        yield lease
+      ensure
+        lease.close
       end
     end
   end
@@ -510,10 +515,13 @@ module VMFaults
   class Lease
     attr_accessor :applied
 
-    def initialize(control, output, seconds)
+    def initialize(control, output, seconds, errors: nil, drain: nil, worker: nil)
       @control = control
       @output = output
       @seconds = seconds
+      @errors = errors
+      @drain = drain
+      @worker = worker
     end
 
     def cancel
@@ -538,6 +546,21 @@ module VMFaults
     rescue Error => failure
       @failure = failure
       raise
+    end
+
+    def close
+      return if @closed
+
+      @closed = true
+      if applied
+        restore
+      else
+        cancel
+      end
+    ensure
+      [@control, @output, @errors].compact.each { |io| io.close unless io.closed? }
+      @drain&.join(1)
+      @worker&.value
     end
   end
 
@@ -601,8 +624,10 @@ module VMFaults
       case @name
       when 'slow'
         verify(@parameters.length == 2, 'slow requires delay milliseconds and packet loss')
-      when 'dns-servers', 'search-domain', 'clock-jump'
+      when 'dns-servers', 'search-domain', 'clock-jump', 'first-router-dead', 'system-proxy'
         verify(@parameters.length == 1, "#{@name} requires one argument")
+      when 'second-interface'
+        verify(@parameters.length <= 3, 'second-interface accepts at most mode, dns and rank')
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
       end
@@ -927,10 +952,18 @@ module VMFaults
       end
     end
 
-    # Two physical interfaces on the same subnet and router, as when Ethernet
-    # plugs in after Wi-Fi. A bridge with the original card as its member gets
-    # a second address on the same subnet and is ranked ahead of it in configd.
+    # Two physical interfaces in the guest, either behind the same router
+    # (`same`, default) or on a separate /25 subnet and gvproxy's second router
+    # (`other-router`, 192.168.127.253). Optional parameters:
+    #   [mode=same|other-router, dns=<ipv4 or auto>, rank=primary|secondary]
     def second_interface
+      mode = @parameters[0] || 'same'
+      verify(%w[same other-router].include?(mode), 'second-interface mode must be same or other-router')
+      custom_dns = @parameters[1]
+      custom_dns = nil if custom_dns.nil? || custom_dns.empty? || custom_dns == 'auto'
+      rank = @parameters[2] || 'primary'
+      verify(%w[primary secondary].include?(rank), 'second-interface rank must be primary or secondary')
+
       mask_hex = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
       verify(mask_hex, 'The guest IPv4 netmask is unreadable')
       mask_int = Integer(mask_hex, 16)
@@ -943,9 +976,25 @@ module VMFaults
       verify(bridge, 'No unused bridge interface is available')
 
       recorded = read('/usr/sbin/arp', '-an')
-      peer = (10..50).lazy.map do |offset|
+      if mode == 'other-router'
+        target_router = IPAddr.new(subnet.to_range.last.to_i - 2, Socket::AF_INET).to_s
+        verify(target_router != @gateway, 'The guest already uses the second router')
+        capture('/sbin/ping', '-n', '-c', '1', '-W', '500', target_router, limit: 3)
+        entry, = capture('/usr/sbin/arp', '-n', target_router, limit: 3)
+        verify(entry.match?(/ at (?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}\b/i), 'The second router did not answer ARP')
+        # Upper /25 of the /24 userspace network: includes 192.168.127.253
+        # (second router) and .254 (staged gateway) while excluding .1 (en0's router).
+        bridge_netmask = '255.255.255.128'
+        offset_range = 200..245
+      else
+        target_router = @gateway
+        bridge_netmask = netmask
+        offset_range = 10..50
+      end
+      peer = offset_range.lazy.map do |offset|
         host = IPAddr.new(subnet.to_range.first.to_i + offset, Socket::AF_INET).to_s
-        next if !subnet.include?(IPAddr.new(host)) || [@address, @gateway].include?(host) || recorded.include?("(#{host})")
+        next if !subnet.include?(IPAddr.new(host)) || [@address, @gateway, target_router].include?(host) ||
+                recorded.include?("(#{host})")
         host
       end.reject(&:nil?).first
       verify(peer, 'No unused address in the guest subnet for the second interface')
@@ -959,6 +1008,16 @@ module VMFaults
         text = capture(scutil, input: "show #{scope}:/Network/Service/#{en_service_id}/DNS\n").first
         text.scan(/^\s*\d+\s*:\s*(\d+(?:\.\d+){3})\s*$/).flatten
       end.find(&:any?) || [@gateway]
+      if custom_dns
+        parsed_dns = IPAddr.new(custom_dns)
+        fixtures = %w[192.0.2.0/24 198.51.100.0/24 203.0.113.0/24 127.0.0.0/8].map { |net| IPAddr.new(net) }
+        verify(custom_dns == parsed_dns.to_s &&
+               (fixtures.any? { |net| net.include?(parsed_dns) } || [@address, @gateway, target_router].include?(custom_dns)),
+               'second-interface DNS must be a canonical fixture, guest or router IPv4')
+        bridge_dns = [custom_dns]
+      else
+        bridge_dns = en_dns
+      end
 
       route_if = lambda do |target|
         out, _, code = capture(ROUTE, '-n', 'get', '-inet', target)
@@ -1001,19 +1060,19 @@ module VMFaults
       down_bridge = lambda do
         capture_step('undo:down-bridge', IFCONFIG, bridge, 'down') if VMFaults.interfaces.include?(bridge)
       end
-      change('configure-bridge-ip', down_bridge, IFCONFIG, bridge, 'inet', peer, 'netmask', netmask, 'up')
+      change('configure-bridge-ip', down_bridge, IFCONFIG, bridge, 'inet', peer, 'netmask', bridge_netmask, 'up')
 
+      rank_line = rank == 'primary' ? "d.add PrimaryRank First\n" : ''
       scutil_add = <<~SCUTIL
         open
         d.init
         d.add Addresses * #{peer}
-        d.add SubnetMasks * #{netmask}
-        d.add Router #{@gateway}
+        d.add SubnetMasks * #{bridge_netmask}
+        d.add Router #{target_router}
         d.add InterfaceName #{bridge}
-        d.add PrimaryRank First
-        set #{ipv4_key}
+        #{rank_line}set #{ipv4_key}
         d.init
-        d.add ServerAddresses * #{en_dns.join(' ')}
+        d.add ServerAddresses * #{bridge_dns.join(' ')}
         set #{dns_key}
         close
       SCUTIL
@@ -1025,12 +1084,22 @@ module VMFaults
       set_order = lambda do |ids|
         "open\nget #{global_setup_key}\nd.add ServiceOrder * #{ids.join(' ')}\nset #{global_setup_key}\nclose\n"
       end
+      new_order = rank == 'primary' ? ([service_id] + old_order) : (old_order + [service_id])
       restore_order = -> { execute('undo:restore-service-order', scutil, input: set_order.call(old_order)) }
-      change('promote-service-order', restore_order, scutil, input: set_order.call([service_id] + old_order))
+      change('promote-service-order', restore_order, scutil, input: set_order.call(new_order))
 
       @observe = lambda do
-        VMFaults.poll(10, 'The router route did not switch to the second interface') do
-          route_if.call(@gateway) == bridge
+        expected_router_if = (mode == 'same' && rank == 'secondary') ? @interface : bridge
+        VMFaults.poll(10, 'The router route did not settle on the expected interface') do
+          route_if.call(target_router) == expected_router_if
+        end
+        if mode == 'other-router'
+          verify(route_if.call(@gateway) == @interface, 'The first router left the original interface')
+        end
+        if rank == 'primary' && !default_route.first&.start_with?('utun')
+          VMFaults.poll(8, 'The direct default route did not move to the second interface') do
+            default_route == [bridge, target_router]
+          end
         end
         en_after_ip = interface_address
         en_after_scutil = capture(scutil, input: "show #{en_key}\n").first[/Router : (\S+)/, 1]
@@ -1038,7 +1107,7 @@ module VMFaults
                'The original interface lost its address or configured router')
 
         pf_active = !capture(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').first.strip.empty?
-        bridge_ping = capture('/sbin/ping', '-n', '-c', '1', '-W', '1000', '-S', peer, @gateway, limit: 4).last
+        bridge_ping = capture('/sbin/ping', '-n', '-c', '1', '-W', '1000', '-S', peer, target_router, limit: 4).last
         bridge_https = nil
         unless pf_active
           verify(bridge_ping == 0, 'The router did not reply over the second interface')
@@ -1047,17 +1116,97 @@ module VMFaults
         end
         primary_if = capture(scutil, input: "show State:/Network/Global/IPv4\n").first[/PrimaryInterface : (\S+)/, 1]
         {
+          mode: mode,
+          rank: rank,
           interface: bridge,
           address: peer,
+          netmask: bridge_netmask,
+          dns: bridge_dns,
           original_interface: @interface,
           original_address: en_after_ip,
-          router: @gateway,
-          router_interface: route_if.call(@gateway),
+          original_router: @gateway,
+          original_router_interface: route_if.call(@gateway),
+          router: target_router,
+          router_interface: route_if.call(target_router),
           primary_interface: primary_if,
           pf_active: pf_active,
           bridge_ping_exit: bridge_ping,
           bridge_https_exit: bridge_https
         }
+      end
+    end
+
+    # Stop the original physical interface from reaching a specific destination
+    # (e.g. the staged VPN gateway) while keeping SSH and a second bridge
+    # interface working. Uses a dedicated test anchor ahead of the App's anchor.
+    def first_router_dead
+      target = @parameters.fetch(0)
+      parsed = IPAddr.new(target)
+      subnet = guest_subnet
+      verify(target == parsed.to_s && parsed.ipv4? && subnet.include?(parsed) &&
+             ![@address, @gateway].include?(target),
+             'first-router-dead requires an isolated gateway IPv4 in the guest subnet')
+      rules = -> { read(PF, '-a', ROUTER_DEAD_ANCHOR, '-sr').strip }
+      verify(rules.call.empty?, 'The first-router-dead test anchor is already loaded')
+      rule = "block drop out quick on #{@interface} inet from #{@address} to #{target}\n"
+      read(PF, '-n', '-a', ROUTER_DEAD_ANCHOR, '-f', '-', input: rule)
+      arm
+      token = nil
+      @undo << ['pf-reference', -> { execute('undo:pf-reference', PF, '-X', token) if token }]
+      clear = -> { execute('undo:first-router-dead', PF, '-a', ROUTER_DEAD_ANCHOR, '-f', '-', input: '') }
+      change('first-router-dead', clear, PF, '-a', ROUTER_DEAD_ANCHOR, '-f', '-', input: rule)
+      out, err, status = capture(PF, '-E')
+      token = [out, err].join("\n")[/^\s*Token\s*:\s*(\d+)\s*$/i, 1]
+      verify(status.zero? && token, 'Could not acquire a PF reference for first-router-dead')
+      @checks << lambda do
+        verify(rules.call.empty?, 'first-router-dead rule survived rollback')
+        { first_router_restored: true }
+      end
+      @observe = lambda do
+        verify(rules.call.include?("on #{@interface} inet from #{@address} to #{target}"),
+               'first-router-dead rule was not loaded')
+        { blocked_interface: @interface, blocked_source: @address, blocked_destination: target }
+      end
+    end
+
+    # Point the guest's system HTTP and HTTPS proxies to an unused loopback port,
+    # reproducing stale proxy settings left by another app (DESIGN §135.4).
+    def system_proxy
+      port = Integer(@parameters.fetch(0), 10)
+      verify(port.between?(1024, 65_535), 'system-proxy requires a port between 1024 and 65535')
+      service = network_service
+      read_proxy = lambda do |kind|
+        text = read(DNS, "-get#{kind}", service)
+        {
+          enabled: text[/^Enabled:\s*(\S+)/, 1] == 'Yes',
+          server: text[/^Server:\s*(\S+)/, 1],
+          port: text[/^Port:\s*(\d+)/, 1]
+        }
+      end
+      baseline_http = read_proxy.call('webproxy')
+      baseline_https = read_proxy.call('securewebproxy')
+      verify(!baseline_http[:enabled] && !baseline_https[:enabled],
+             'System HTTP/HTTPS proxy must start disabled before injection')
+      proxy_state = -> { read('/usr/sbin/scutil', '--proxy') }
+      @checks << lambda do
+        VMFaults.poll(8, 'System HTTP/HTTPS proxy did not return to disabled') do
+          !read_proxy.call('webproxy')[:enabled] && !read_proxy.call('securewebproxy')[:enabled]
+        end
+        { system_proxy_restored: true }
+      end
+      off_http = -> { execute('undo:http-proxy-off', DNS, '-setwebproxystate', service, 'off') }
+      off_https = -> { execute('undo:https-proxy-off', DNS, '-setsecurewebproxystate', service, 'off') }
+      change('set-http-proxy', off_http, DNS, '-setwebproxy', service, '127.0.0.1', port.to_s)
+      change('set-https-proxy', off_https, DNS, '-setsecurewebproxy', service, '127.0.0.1', port.to_s)
+      execute('apply:http-proxy-on', DNS, '-setwebproxystate', service, 'on')
+      execute('apply:https-proxy-on', DNS, '-setsecurewebproxystate', service, 'on')
+      @observe = lambda do
+        VMFaults.poll(5, 'System proxy settings did not appear in scutil --proxy') do
+          text = proxy_state.call
+          text.include?('HTTPEnable : 1') && text.include?("HTTPPort : #{port}") &&
+            text.include?('HTTPSEnable : 1') && text.include?("HTTPSPort : #{port}")
+        end
+        { service: service, host: '127.0.0.1', port: port, http_enabled: true, https_enabled: true }
       end
     end
 

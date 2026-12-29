@@ -112,6 +112,18 @@ pub struct Config {
     pub boot_session: String,
     pub approval_quiet_secs: f64,
     pub approval_expiry_minimum: f64,
+    /// Real time (including sleep) before an unanswered password expires
+    /// when the Mac slept during the wait (DESIGN §136.1). Default 180 s.
+    pub approval_unanswered_secs: Option<f64>,
+    /// Backstop real time before an unanswered password expires while the
+    /// Mac stayed continuously awake (DESIGN §136.1). Default 600 s.
+    pub approval_unanswered_awake_secs: Option<f64>,
+    /// One-shot limit between CSTP tunnel negotiation and AC_HOOK connect
+    /// before retrying on the saved session (DESIGN §136.2). Default 30 s.
+    pub connect_hook_timeout_secs: Option<f64>,
+    /// Minimum tunnel uptime before reconnect backoff and consecutive
+    /// server-disconnect counters reset (DESIGN §136.4). Default 60 s.
+    pub stable_tunnel_secs: Option<f64>,
     pub push_backoff: Vec<f64>,
     /// Egress protection (DESIGN §66): when on (and drop protection is on),
     /// openconnect runs in --script-tun mode through the gate program.
@@ -127,9 +139,80 @@ pub struct Config {
 
 pub const QUIET_AFTER: f64 = 3600.0;
 pub const QUIET_INTERVAL: f64 = 900.0;
+/// Password sent, gateway silent while the Mac slept (>= 30 s sleep gap):
+/// treat as an expired phone approval after this much real time (DESIGN §136.1).
+pub const APPROVAL_UNANSWERED_AFTER_SLEEP_SECS: f64 = 180.0;
+/// Backstop when the Mac stayed continuously awake: never guess a real
+/// gateway's approval timeout, only recover a silently dead connection (DESIGN §136.1).
+pub const APPROVAL_UNANSWERED_AWAKE_SECS: f64 = 600.0;
+/// Minimum divergence between sleep-inclusive and awake clocks to count as
+/// having slept during the approval wait (DESIGN §136.1).
+pub const APPROVAL_SLEEP_GAP_SECS: f64 = 30.0;
+/// Limit between CSTP tunnel negotiation and the connect script reporting
+/// back (`AC_HOOK connect`), after which the attempt retries on the saved
+/// session via SIGHUP (DESIGN §136.2).
+pub const CONNECT_HOOK_TIMEOUT_SECS: f64 = 30.0;
+/// Minimum time a tunnel must stay up before backoff and consecutive
+/// server-disconnect counts reset (DESIGN §136.4).
+pub const STABLE_TUNNEL_SECS: f64 = 60.0;
+/// Consecutive server-initiated disconnects without reaching `STABLE_TUNNEL_SECS`
+/// before stopping instead of fighting another session (DESIGN §136.4).
+pub const SERVER_DISCONNECT_LIMIT: u32 = 3;
 /// After a quick failed phone confirmation, ask once more after this
 /// (±20%; the first push backoff when configured) before giving up (§43).
 pub const DECLINED_RETRY: f64 = 30.0;
+
+pub(super) fn sleep_clock_ms() -> u64 {
+    crate::egress_gate::evidence_clock_ms().unwrap_or_else(|| {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+    })
+}
+
+/// Awake-only monotonic clock (pauses during system sleep). Comparing
+/// `sleep_clock_ms()` against this tells whether the Mac slept (§136.1).
+pub(super) fn awake_clock_ms() -> u64 {
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut value = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(clock, &mut value) } == 0 {
+        if let Some(ms) = u64::try_from(value.tv_sec)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000))
+            .and_then(|s| s.checked_add(u64::try_from(value.tv_nsec).ok()? / 1_000_000))
+        {
+            return ms;
+        }
+    }
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+pub(super) fn secs_to_ms(secs: f64) -> u64 {
+    (secs.max(0.0) * 1000.0).round() as u64
+}
+
+/// Remaining seconds before an unanswered password wait expires, or `None`
+/// if already due. Uses `after_sleep_secs` (180 s) when real elapsed exceeds
+/// awake elapsed by at least 30 s, and `awake_secs` (600 s) otherwise (§136.1).
+pub(super) fn approval_wait_remaining(
+    real_elapsed_ms: u64,
+    awake_elapsed_ms: u64,
+    after_sleep_secs: f64,
+    awake_secs: f64,
+) -> Option<f64> {
+    let slept = real_elapsed_ms.saturating_sub(awake_elapsed_ms) >= secs_to_ms(APPROVAL_SLEEP_GAP_SECS);
+    let limit_ms = secs_to_ms(if slept { after_sleep_secs } else { awake_secs });
+    if real_elapsed_ms >= limit_ms {
+        None
+    } else {
+        Some(limit_ms.saturating_sub(real_elapsed_ms) as f64 / 1000.0)
+    }
+}
 
 type BundledCodeVerifier = dyn Fn(&Path) -> bool + Send + Sync;
 
@@ -162,6 +245,14 @@ pub enum Terminal {
     /// confirmation failed quickly twice in a row (§43): declined on the
     /// phone, or the phone could not reach its service.
     ApprovalDeclined = 4,
+    /// The gateway actively ended the tunnel repeatedly without it staying up
+    /// (e.g. second device on the same account or admin disconnect, §136.4).
+    ServerDisconnected = 5,
+    /// The gateway explicitly refused the username/password (immediate
+    /// "Login failed." or repeated password form, §136.3). Distinct from
+    /// AuthFailure (group/SSO/challenge/other stops) so only real credential
+    /// refusals pause subsequent automatic and on-demand logins.
+    CredentialsRejected = 6,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,6 +289,8 @@ const LOGIN_CHALLENGE_REJECTED: &str = "二次验证没有通过，已停止登�
 /// which of the two it refused.
 const LOGIN_PASSWORD_OR_CODE_REJECTED: &str = "密码或验证码没有通过，已停止登录。请核对密码后重新连接";
 const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止登录。请重新连接";
+const LOGIN_CONFIG_TIMEOUT: &str = "登录已通过，但配置 Cisco 网络超时，正在保留会话重试";
+const LOGIN_CONFIG_REPEATED: &str = "登录已通过，但连续配置 Cisco 网络失败（可能有其他 VPN 占用路由或网络不稳定），正在重试";
 
 /// Whom to connect to after an attempt that never reached the tunnel, and
 /// whether that is the gateway. With no gateway address known, connecting to
@@ -235,6 +328,8 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_CHALLENGE_REJECTED,
         LOGIN_PASSWORD_OR_CODE_REJECTED,
         LOGIN_CHALLENGE_TIMEOUT,
+        LOGIN_CONFIG_TIMEOUT,
+        LOGIN_CONFIG_REPEATED,
     ]
         .into_iter().find(|label| *label == detail)
 }
@@ -244,9 +339,17 @@ enum Timer {
     ForceKill,
     ApprovalProbe,
     ApprovalTimeout,
+    /// Real-time limit for an unanswered password (§136.1).
+    ApprovalUnanswered,
+    /// One-shot limit between CSTP negotiation and AC_HOOK connect (§136.2).
+    ConnectHook,
     HandBack,
     /// Bounds a password attempt's open stdin and a pending question (§126).
     Challenge,
+}
+
+impl Timer {
+    const COUNT: usize = 7;
 }
 
 enum Event {
@@ -256,6 +359,8 @@ enum Event {
     Exited { generation: u64 },
     Fire { timer: Timer, token: u64 },
     StopKill { pid: i32, generation: u64 },
+    /// The Mac woke from sleep: re-check real-time deadlines (§136.1).
+    Woke,
     NetworkChanged,
     NetWatch { gateway_routes: bool },
     Datagram(crate::relay::DatagramFlow),
@@ -551,6 +656,8 @@ struct Core {
     reroute: Option<crate::reroute::Registration>,
     /// A retry is scheduled and no attempt is running.
     respawn_waiting: bool,
+    /// Sleep-inclusive deadline for the scheduled respawn (§136.1).
+    respawn_deadline_ms: Option<u64>,
     /// Bumped by RetryNow so the retired backoff timers do nothing.
     respawn_epoch: u64,
     config: Config,
@@ -566,6 +673,8 @@ struct Core {
     direct_certificate_error: Option<bool>,
     gate_lost: bool,
     saw_login_failed: bool,
+    /// The gateway sent the password form again after credentials went out (§136.3).
+    saw_password_reprompt: bool,
     saw_stdin_eof: bool,
     auth_error: Option<&'static str>,
     credential_sent_in_attempt: bool,
@@ -579,7 +688,7 @@ struct Core {
     /// The local network was given back while this child was signing in.
     gave_back_in_login: bool,
     attempts: u32,
-    tokens: [u64; 5],
+    tokens: [u64; Timer::COUNT],
     /// The password attempt's stdin and the gateway's extra question (§126).
     challenge: challenge::State,
     manual_flag_installed: bool,
@@ -588,9 +697,23 @@ struct Core {
     tail: Vec<String>,
     /// The last transport event logged, to keep a retry loop quiet (§114).
     transport_logged: Option<(String, Instant)>,
-    credential_sent_at: Option<Instant>,
+    credential_sent_at_ms: Option<u64>,
+    credential_sent_awake_ms: Option<u64>,
+    approval_probe_deadline_ms: Option<u64>,
+    approval_unanswered_armed: bool,
+    approval_unanswered_expired: bool,
+    connect_hook_deadline_ms: Option<u64>,
+    connect_hook_timed_out: bool,
+    connect_hook_timeouts: u32,
+    /// When the current tunnel entered Connected (sleep-inclusive ms, §136.4).
+    tunnel_connected_at_ms: Option<u64>,
+    /// OpenConnect printed a server-initiated disconnect line in this attempt.
+    server_disconnected: bool,
+    server_disconnect_reason: Option<String>,
+    /// Short-lived tunnels ended by the gateway in a row (§136.4).
+    consecutive_server_disconnects: u32,
     last_credential_wait: f64,
-    unanswered_since: Option<Instant>,
+    unanswered_since_ms: Option<u64>,
     expired_approvals: usize,
     /// This password attempt was held for the phone (the gateway took
     /// the password: it was right).
@@ -688,6 +811,10 @@ pub struct Shared {
     /// the core so status and set-up probes never wait for it.
     egress: Mutex<Option<crate::egress_control::Controller>>,
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
+    #[cfg(test)]
+    clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
+    #[cfg(test)]
+    awake_clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
 }
 
 pub struct Engine {
@@ -707,6 +834,7 @@ impl Engine {
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 respawn_waiting: false,
+                respawn_deadline_ms: None,
                 respawn_epoch: 0,
                 driver: SessionDriver::new(seed),
                 config,
@@ -721,6 +849,7 @@ impl Engine {
                 direct_certificate_error: None,
                 gate_lost: false,
                 saw_login_failed: false,
+                saw_password_reprompt: false,
                 saw_stdin_eof: false,
                 auth_error: None,
                 credential_sent_in_attempt: false,
@@ -731,16 +860,27 @@ impl Engine {
                 silent_since: None,
                 gave_back_in_login: false,
                 attempts: 0,
-                tokens: [0; 5],
+                tokens: [0; Timer::COUNT],
                 challenge: Default::default(),
                 manual_flag_installed: false,
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),
                 tail: Vec::new(),
                 transport_logged: None,
-                credential_sent_at: None,
+                credential_sent_at_ms: None,
+                credential_sent_awake_ms: None,
+                approval_probe_deadline_ms: None,
+                approval_unanswered_armed: false,
+                approval_unanswered_expired: false,
+                connect_hook_deadline_ms: None,
+                connect_hook_timed_out: false,
+                connect_hook_timeouts: 0,
+                tunnel_connected_at_ms: None,
+                server_disconnected: false,
+                server_disconnect_reason: None,
+                consecutive_server_disconnects: 0,
                 last_credential_wait: 0.0,
-                unanswered_since: None,
+                unanswered_since_ms: None,
                 expired_approvals: 0,
                 approval_waited: false,
                 declined_approvals: 0,
@@ -811,6 +951,10 @@ impl Engine {
             info: Mutex::new(Info::default()),
             egress: Mutex::new(None),
             egress_probe: Mutex::new(None),
+            #[cfg(test)]
+            clock: Mutex::new(None),
+            #[cfg(test)]
+            awake_clock: Mutex::new(None),
         });
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -858,6 +1002,18 @@ impl Engine {
         }
     }
     pub fn network_changed(&self) { self.send(Event::NetworkChanged); }
+    /// The Mac woke from sleep: re-check login deadlines against real time (§136.1).
+    pub fn system_woke(&self) { self.send(Event::Woke); }
+
+    #[cfg(test)]
+    pub(super) fn set_test_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self.shared.clock.lock().unwrap() = Some(clock);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_awake_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self.shared.awake_clock.lock().unwrap() = Some(clock);
+    }
 
     /// The platform's HTTPS-through-the-tunnel probe (§66.4).
     pub fn set_egress_probe(&self, hook: crate::egress_control::ProbeHook) {
@@ -977,6 +1133,8 @@ impl Drop for Engine {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod login_resilience_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]

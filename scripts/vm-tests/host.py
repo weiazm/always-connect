@@ -46,6 +46,7 @@ import release_recovery_cases
 import dns_picker_cases
 import sharing_cases
 import connected_cases
+import chaos_cases
 import cisco_import_cases
 import display
 import usernet
@@ -79,9 +80,9 @@ GUEST_PROBE_HOST = "example.org"
 FIXTURE_CERTIFICATE_NAME = "AlwaysConnect VM fixture"
 SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "CFG-13")
+HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "PRX-27", "CFG-13")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
-CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
+CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_SECOND_NAME = "vm-cstp-b.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
@@ -89,7 +90,8 @@ CSTP_FIXTURE_PASSWORD = "synthetic-cstp-fixture"
 CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "DIAG-11",
-                  "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-03"}
+                  "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-03",
+                  "PRX-26", "PRX-27", "PRX-28"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
@@ -2584,7 +2586,7 @@ def run_case(guest, output, case_id, dns_control=None):
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
                       (protection_cases, lifecycle_cases, startup_cases, cli_extra_cases, service_cases,
-                       release_recovery_cases, sharing_cases, connected_cases, cisco_import_cases,
+                       release_recovery_cases, sharing_cases, connected_cases, chaos_cases, cisco_import_cases,
                        dns_picker_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases)
                       if hasattr(module, method)), globals().get(method))
@@ -2592,6 +2594,10 @@ def run_case(guest, output, case_id, dns_control=None):
         attachments = ()
         if case_id == "DNS-23":
             attachments = ("dns-picker.png", "dns-picker-failure.png")
+        if case_id == "CHAOS-01":
+            attachments = ("chaos-config.json", "chaos-failure.json", "result.json")
+        if case_id == "OWN-TUN-30":
+            attachments = ("panel-proxy-warning.png", "result.json")
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
         quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases))
@@ -2667,10 +2673,11 @@ def run_case(guest, output, case_id, dns_control=None):
             cleanup.enter_context(legacy_proxy_route(guest))
         if case_id == "DIAG-12":
             cleanup.enter_context(test_dns(guest))
-        if case_id == "DNS-17":
+        if case_id in ("DNS-17", "PRX-26"):
             # Keep the verified baseline resolver available during guarded rollback.
             # The replacement peer listens on a separate guest-only address.
-            baseline = cleanup.enter_context(test_dns(guest, product_probe=True))
+            baseline = cleanup.enter_context(test_dns(guest, product_probe=True,
+                                                      control_dir=dns_control if case_id == "PRX-26" else None))
             guest.root("/sbin/ifconfig", "en0", "alias", DNS_SWITCH_ADDRESS, "netmask", "255.255.255.255")
             cleanup.callback(guest.root, "/sbin/ifconfig", "en0", "-alias", DNS_SWITCH_ADDRESS)
             cleanup.enter_context(launch_dns_peer(guest, DNS_SWITCH_JOB, DNS_SWITCH_ADDRESS,
@@ -2681,7 +2688,7 @@ def run_case(guest, output, case_id, dns_control=None):
         if case_id == "EGR-21":
             cleanup.enter_context(test_dns(guest, product_probe=True))
             trust_fixture_certificate(guest)
-        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08",
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "PRX-26", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08",
                        *DIRECT_COUNTER_CASES):
             cleanup.enter_context(direct_origin(guest, case_id))
         if case_id in OWN_TUN_CASES:
@@ -2806,8 +2813,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         with ExitStack() as cleanup:
             dns_control = None
             declared_fixtures = (not service_cases.ISOLATED.isdisjoint(selected) or
-                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16", "RUN-18",
-                                                 "EGR-16", "EGR-17", "TRF-02", "UI-03", "NQ-03"} for case_id in selected))
+                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16", "PRX-26", "PRX-27", "PRX-28",
+                                                 "RUN-18", "EGR-16", "EGR-17", "TRF-02", "UI-03", "NQ-03"} for case_id in selected))
             if declared_fixtures:
                 dns_control = cleanup.enter_context(regression_guest.prepare_fixtures(
                     sys.modules[__name__], guest, [row for row in rows if row["id"] in selected]))
@@ -2929,8 +2936,26 @@ def main():
     parser.add_argument("--reuse-app", action="store_true",
                         help="stage only: reuse a signed archive if the App build inputs are unchanged")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--chaos-seed", type=int, default=None,
+                        help="CHAOS-01: deterministic integer seed for randomized action sequence")
+    parser.add_argument("--chaos-steps", type=int, default=None,
+                        help="CHAOS-01: replay only the first N steps of the given seed")
+    parser.add_argument("--chaos-skip", default=None,
+                        help="CHAOS-01: comma-separated 1-based step numbers to skip (e.g. 3,5)")
     parser.add_argument("--legacy", choices=("clone-acceptance", *CLONE_CASES))
     args = parser.parse_args()
+    if args.chaos_steps is not None and args.chaos_steps < 1:
+        parser.error("--chaos-steps must be a positive integer")
+    if args.chaos_skip is not None:
+        try:
+            skip_list = chaos_cases.parse_skip_steps(args.chaos_skip)
+        except ValueError as error:
+            parser.error(str(error))
+        os.environ["ALWAYSCONNECT_CHAOS_SKIP"] = ",".join(str(n) for n in skip_list)
+    if args.chaos_seed is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_SEED"] = str(args.chaos_seed)
+    if args.chaos_steps is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_STEPS"] = str(args.chaos_steps)
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
     regression_cli.validate(parser, args)

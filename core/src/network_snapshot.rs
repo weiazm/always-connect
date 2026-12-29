@@ -247,6 +247,21 @@ fn targets() -> Vec<AddressTarget> {
     targets
 }
 
+/// True when `dev-helper.sh` left a fresh, owner-private `service-update.pending`
+/// marker right before stopping the service for an update (DESIGN §140.1).
+/// Without it, SIGTERM is treated as an intentional stop (e.g. Login Items disabled)
+/// rather than a brief service swap.
+pub(crate) fn service_update_pending(support: &Path) -> bool {
+    let marker = support.join("service-update.pending");
+    let Ok(metadata) = marker.symlink_metadata() else { return false };
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return false;
+    }
+    metadata.modified().ok().and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(120))
+}
+
 #[cfg(target_os = "macos")]
 mod ffi {
     use super::*;
@@ -264,16 +279,9 @@ mod ffi {
     #[no_mangle]
     pub extern "C" fn ac_network_snapshot_update(before: u32) {
         let Some(runtime) = RUNTIME.get() else { return };
-        let marker = runtime.support.join("service-update.pending");
-        let Ok(metadata) = marker.symlink_metadata() else { return };
-        use std::os::unix::fs::MetadataExt;
-        if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
-            return;
-        }
-        let fresh = metadata.modified().ok().and_then(|at| at.elapsed().ok())
-            .is_some_and(|age| age < Duration::from_secs(120));
+        let fresh = service_update_pending(&runtime.support);
         if before == 0 {
-            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(runtime.support.join("service-update.pending"));
         }
         if !fresh { return; }
         crate::event_history::record(crate::event_history::Code::ServiceReplaced, Some(crate::event_history::Detail::Upgrade), None);
@@ -317,5 +325,36 @@ mod tests {
         assert!(result.contains("trigger=dns-unreachable\nskipped=4\nrecent-release=true"));
         assert!(result.ends_with("truncated=true\n[snapshot] end id=deadbeef"));
         assert!(result.len() <= MAX_BYTES);
+    }
+
+    #[test]
+    fn service_update_pending_requires_fresh_owner_private_regular_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("service-update.pending");
+        assert!(!service_update_pending(dir.path()), "absent marker is not an update");
+
+        std::fs::write(&marker, b"").unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(service_update_pending(dir.path()), "fresh owner-private marker marks an update");
+
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!service_update_pending(dir.path()), "group/world-readable marker is rejected");
+
+        std::fs::remove_file(&marker).unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, b"").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real, &marker).unwrap();
+        assert!(!service_update_pending(dir.path()), "symlink marker is rejected");
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let old = unsafe { libc::time(std::ptr::null_mut()) } - 300;
+        let times = [libc::timeval { tv_sec: old, tv_usec: 0 }, libc::timeval { tv_sec: old, tv_usec: 0 }];
+        let cpath = std::ffi::CString::new(marker.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::utimes(cpath.as_ptr(), times.as_ptr()) }, 0);
+        assert!(!service_update_pending(dir.path()), "stale marker older than 120 s is ignored");
     }
 }
