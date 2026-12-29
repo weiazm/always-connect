@@ -318,9 +318,36 @@ fn preparation_preserves_verified_redirect_landing_until_consumed() {
     let mut prep = Preparation::default();
     prep.confirm_direct();
     let request = prep.begin(entry.clone(), now).unwrap();
-    let expected = PreparedGateway::Redirect { ip, landing: landing.clone() };
+    let expected = PreparedGateway::Redirect { ip, extras: Vec::new(), landing: landing.clone() };
     prep.finish(request, Some(expected.clone()), now);
     assert_eq!(prep.status(&entry, now), PreparationStatus::Ready);
     assert_eq!(prep.take_for_intent(Some(&entry), now), Some(expected));
     assert_eq!(prep.take_for_intent(Some(&entry), now), None);
+}
+
+#[test]
+fn forget_drops_only_unreachable_peer_and_remember_all_keeps_all_verified_peers() {
+    let dir = Scratch::new();
+    remember_all(&dir.0, HOST, 443, &["192.0.2.10", "192.0.2.11", "192.0.2.10"]).unwrap();
+    assert_eq!(lookup(&dir.0, HOST, 443), ["192.0.2.10", "192.0.2.11"]);
+    assert!(forget(&dir.0, HOST, 443, "192.0.2.10").unwrap());
+    assert_eq!(lookup(&dir.0, HOST, 443), ["192.0.2.11"]);
+    assert!(!forget(&dir.0, HOST, 443, "192.0.2.10").unwrap());
+    assert!(forget(&dir.0, HOST, 443, "192.0.2.11").unwrap());
+    assert!(lookup(&dir.0, HOST, 443).is_empty());
+}
+
+#[test]
+fn prepared_gateway_carries_all_verified_peers() {
+    let now = Instant::now();
+    let entry = Gateway::new(HOST, 443).unwrap();
+    let ip1 = parse_address("192.0.2.10").unwrap();
+    let ip2 = parse_address("192.0.2.11").unwrap();
+    let mut prep = Preparation::default();
+    prep.confirm_direct();
+    let req = prep.begin(entry.clone(), now).unwrap();
+    prep.finish(req, Some(PreparedGateway::Addresses(vec![ip1, ip2])), now);
+    assert_eq!(prep.status(&entry, now), PreparationStatus::Ready);
+    let taken = prep.take_for_intent(Some(&entry), now).unwrap();
+    assert_eq!(taken.peers(), vec![ip1, ip2]);
 }

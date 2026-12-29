@@ -321,6 +321,47 @@ def presents(relay_port, fixture_port, d, expected):
     return good
 
 
+def unreachable(relay_port, fixture_port, d, kind):
+    import struct
+    listener = None
+    thread = None
+    if kind == "reset":
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", fixture_port))
+        listener.listen()
+        listener.settimeout(8)
+
+        def serve():
+            for _ in range(3):
+                try:
+                    conn, _ = listener.accept()
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    conn.close()
+                except Exception:
+                    break
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+    for _ in range(3):
+        try:
+            with client_context(d, "relay-client").wrap_socket(
+                    socket.create_connection(("127.0.0.1", relay_port), timeout=5),
+                    server_hostname="localhost") as conn:
+                conn.settimeout(2)
+                conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                conn.recv(1024)
+        except (ssl.SSLError, ConnectionError, OSError):
+            pass
+        time.sleep(0.15)
+    if thread:
+        thread.join(timeout=3)
+    if listener:
+        listener.close()
+    return True
+
+
 def main():
     mode = sys.argv[1]
     if mode == "frames":
@@ -335,6 +376,8 @@ def main():
             ok = access(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), "relay-client", cert, trusted) and ok
     elif mode == "presents":
         ok = presents(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif mode == "unreachable":
+        ok = unreachable(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
     else:
         sys.exit(2)
     sys.exit(0 if ok else 1)

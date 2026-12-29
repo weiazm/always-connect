@@ -420,7 +420,7 @@ extension HelperClient {
         var rejected = false
         if status == .ready || status == .certificateRejected || !allowPreparation {
             let result = loginPreparation.takeLandingForIntent(target)
-            candidate = result.address ?? ""
+            candidate = result.addresses.joined(separator: ",")
             landingServer = result.server
             rejected = result.certificateRejected
         }
@@ -518,9 +518,10 @@ extension HelperClient {
                 if failedTrust { self.showGatewayRejection() }
                 let withinBudget = DispatchTime.now() < deadline
                 let valid = withinBudget && !failedTrust && readiness == .candidate
-                let ip = valid ? prep.address ?? "" : ""
-                landingServer = valid && !ip.isEmpty ? prep.server : nil
-                let peer = !ip.isEmpty ? (landingServer.map { "\(ip)@\($0)" } ?? ip) : ""
+                let verifiedPeers = valid ? prep.addresses : []
+                landingServer = valid && !verifiedPeers.isEmpty ? prep.server : nil
+                let joined = verifiedPeers.joined(separator: ",")
+                let peer = !joined.isEmpty ? (landingServer.map { "\(joined)@\($0)" } ?? joined) : ""
                 let failure: LoginGatewayReadiness
                 if failedTrust { failure = .certificateRejected }
                 else if !withinBudget { failure = .timedOut }
@@ -577,7 +578,7 @@ extension HelperClient {
                 }
                 // A gateway requiring a client certificate may not answer anonymous GET.
                 // Preserve the original resolver and profile unless a redirect was verified.
-                let peers = result.server == nil ? nil : result.address.map { [$0] }
+                let peers = result.server == nil ? nil : (result.addresses.isEmpty ? nil : result.addresses)
                 if peers != nil { RelayLog.write("login: verified direct gateway redirect") }
                 _ = self.continueStoredConnection(profile, username: username, server: result.server ?? server,
                                                   addresses: peers, session: session)
@@ -898,16 +899,19 @@ extension HelperClient {
         }
     }
 
-    /// The relay's gateway address went silent (§30.6): reconnect through
-    /// another address of the same gateway, if it has one. The handover
-    /// keeps the network closed and the session's cookie (§30.1).
+    /// The relay's gateway address went silent, refused or reset (§30.6, §137):
+    /// drop it from the service's cache and switch to another known address if
+    /// one exists. The handover keeps the network closed and the cookie (§30.1).
     private func gatewayUnreachable(_ silent: String, host: String, generation: Int) {
         guard generation == relayGeneration, switchIsOn else { return }
+        let resolvedServer = CiscoProfiles.resolve(ProfileStore.loadProfile().server)
+        GatewayMemory.forget(host, address: silent)
+        egressRPC({ $0.forgetLoginGatewayAddress(resolvedServer, address: silent, withReply: $1) }) { _ in }
         let others = GatewayMemory.load(host).addresses.filter { $0 != silent }
         guard !others.isEmpty else { return }
-        RelayLog.write("gateway address silent three times in a row: switching to another address of the gateway")
+        RelayLog.write("gateway address unreachable three times in a row: switching to another address of the gateway")
         gatewayToAvoid = silent
-        GatewayMemory.save(host, last: others[0], addresses: GatewayMemory.load(host).addresses)
+        GatewayMemory.save(host, last: others[0], addresses: others)
         _ = connectWithStoredCredentials()
     }
 
@@ -1186,7 +1190,23 @@ enum GatewayMemory {
 
     static func save(_ host: String, last: String, addresses: [String]) {
         var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
-        all[host] = [last] + addresses.filter(isValidIPv4Address)
+        var unique: [String] = []
+        for item in [last] + addresses where isValidIPv4Address(item) && !unique.contains(item) {
+            unique.append(item)
+        }
+        all[host] = [last] + unique
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    static func forget(_ host: String, address: String) {
+        var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
+        guard let list = all[host], !list.isEmpty else { return }
+        let remaining = Array(list.dropFirst()).filter { $0 != address }
+        if let next = (list.first == address ? remaining.first : list.first) {
+            all[host] = [next] + remaining
+        } else {
+            all.removeValue(forKey: host)
+        }
         UserDefaults.standard.set(all, forKey: key)
     }
 }

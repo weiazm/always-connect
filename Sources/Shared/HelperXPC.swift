@@ -122,6 +122,10 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
                               withReply reply: @escaping (Bool, [String], String) -> Void)
     func beginProtectedLogin(_ server: String, candidate: String,
                              withReply reply: @escaping (Bool, [String], String) -> Void)
+    /// Drop a cached gateway peer that failed to answer (DESIGN.md §137, F-08).
+    /// Only called on a matching service with a 3-second timeout.
+    func forgetLoginGatewayAddress(_ server: String, address: String,
+                                   withReply reply: @escaping (Bool) -> Void)
     func prepareRelay(gatewayIp: String, serverPin: String,
                       withReply reply: @escaping (String) -> Void)
     /// Own connection's domain split (DESIGN.md §26.5): the names (and

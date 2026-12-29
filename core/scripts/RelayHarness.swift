@@ -90,6 +90,10 @@ struct RelayHarness {
             print("GATEWAY_TRUST \(trusted ? "accepted" : "rejected")")
             fflush(stdout)
         }
+        relay.onGatewayUnreachable = { ip in
+            print("GATEWAY_UNREACHABLE \(ip)")
+            fflush(stdout)
+        }
         let prepared: CertificateRelay.Prepared
         do {
             prepared = try relay.prepare()

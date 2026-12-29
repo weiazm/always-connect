@@ -361,6 +361,7 @@ final class CertificateRelay {
         sec_protocol_options_set_local_identity(options, sec_identity_create(identityForNextConnection())!)
         sec_protocol_options_set_tls_server_name(options, host)
         let anchor = self.anchor
+        let pairBox = BoxPair()
         sec_protocol_options_set_verify_block(options, { [weak self] _, trust, complete in
             let object = sec_trust_copy_ref(trust).takeRetainedValue()
             var configured = true
@@ -371,7 +372,10 @@ final class CertificateRelay {
             }
             // System trust and the gateway's host name, as any client.
             let accepted = configured && SecTrustEvaluateWithError(object, nil)
-            if !accepted { Self.log.error("relay: gateway certificate rejected") }
+            if !accepted {
+                Self.log.error("relay: gateway certificate rejected")
+                pairBox.pair?.markGatewayCertificateRejected()
+            }
             if let self, self.gatewayTrusted != accepted {
                 self.gatewayTrusted = accepted
                 self.onGatewayTrustChanged?(accepted)
@@ -392,6 +396,7 @@ final class CertificateRelay {
         pairCount += 1
         let pair = Pair(incoming: incoming, outgoing: outgoing, queue: queue, number: pairCount,
                         gatewayIp: ip)
+        pairBox.pair = pair
         let key = ObjectIdentifier(pair)
         pair.onDatagramFlow = onDatagramFlow
         pair.onGatewayNetworkFailure = onGatewayNetworkFailure
@@ -514,6 +519,8 @@ private final class Pair {
     var onClose: ((Outcome) -> Void)?
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
     private var lastGatewayError = "none"
+    private var gatewayHandshakeFailed = false
+    private var gatewayCertificateRejected = false
     /// The plaintext side — request and answer headers, CSTP packets,
     /// the login trace, the DTLS channel — is Rust (core/src/relay.rs,
     /// §32.7); this class keeps the two TLS connections.
@@ -583,6 +590,8 @@ private final class Pair {
 
     /// Both sides not yet connected and relaying.
     var handshaking: Bool { !started && !closed }
+
+    func markGatewayCertificateRejected() { gatewayCertificateRejected = true }
 
     static func physicalRoute(_ path: NWPath) -> (interfaces: String, gateways: String) {
         let interfaces = path.availableInterfaces
@@ -655,6 +664,16 @@ private final class Pair {
         } else {
             lastGatewayError = "other"
             detail = .none
+        }
+        if !started && !outgoingReady {
+            switch error {
+            case .posix(let code) where [.ECONNREFUSED, .ECONNRESET, .ECONNABORTED, .ETIMEDOUT, .EHOSTUNREACH, .ENETUNREACH, .EPIPE].contains(code):
+                gatewayHandshakeFailed = true
+            case .tls(let status) where [errSSLClosedAbort, errSSLClosedGraceful, errSSLClosedNoNotify, errSSLConnectionRefused].contains(status):
+                gatewayHandshakeFailed = true
+            default:
+                break
+            }
         }
         onGatewayNetworkFailure?(detail)
     }
@@ -738,11 +757,14 @@ private final class Pair {
         RelayLog.write("pair \(number) closed after \(age)s (\(counters)): \(reason)")
         incoming.cancel()
         outgoing.cancel()
-        let outcome: Outcome = started ? .carried
-            : (incomingReady && !outgoingReady && reason.hasPrefix("handshake timeout")) ? .gatewaySilent : .other
+        let unreachable = !started && !outgoingReady && !gatewayCertificateRejected
+            && ((incomingReady && reason.hasPrefix("handshake timeout")) || gatewayHandshakeFailed)
+        let outcome: Outcome = started ? .carried : (unreachable ? .gatewaySilent : .other)
         onClose?(outcome)
     }
 }
+
+private final class BoxPair { weak var pair: Pair? }
 
 /// Why relayed connections end, readable without administrator rights
 /// (~/Library/Logs/AlwaysConnect/relay.log, bounded). Written by Rust

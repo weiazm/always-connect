@@ -164,6 +164,23 @@ enum LoginGatewayHarness {
               "redirected prepared candidate carries the verified landing target")
         let wrongPortCandidate = LoginGatewayCache.parsePreparedCandidate("198.51.100.13@node-3.example.test:443", defaultTarget: defaultTarget) { $0 == "198.51.100.13" }
         check(wrongPortCandidate == nil, "redirected prepared candidate with mismatched port is rejected")
+        let multiCandidate = LoginGatewayCache.parsePreparedCandidate("198.51.100.9,198.51.100.10@node-3.example.test:\(redirectPort)", defaultTarget: defaultTarget) { $0.hasPrefix("198.51.100.") }
+        check(multiCandidate?.peers == ["198.51.100.9", "198.51.100.10"] && multiCandidate?.target.host == "node-3.example.test",
+              "multi-address prepared candidate keeps every valid peer")
+        let badMulti = LoginGatewayCache.parsePreparedCandidate("198.51.100.9,bad-ip", defaultTarget: defaultTarget) { $0.hasPrefix("198.51.100.") }
+        check(badMulti == nil, "multi-address candidate with any invalid peer is rejected")
+
+        // F-08: extra addresses returned by DNS must pass the same TLS check; unreachable ones are excluded.
+        let multiPrep = LoginGatewayPreparation()
+        let multiDone = DispatchSemaphore(value: 0)
+        multiPrep.onTestFinish = { multiDone.signal() }
+        multiPrep.testAnchor = anchor
+        multiPrep.testResolveAll = { _, _ in ["127.0.0.1", "192.0.2.250"] }
+        multiPrep.confirmDirect()
+        check(multiPrep.prepareWhileDirect(gateway) == .preparing, "multi-peer preparation starts")
+        check(multiDone.wait(timeout: .now() + 3) == .success, "multi-peer preparation finishes within budget")
+        let multiResult = multiPrep.takeLandingForIntent(gateway)
+        check(multiResult.addresses == ["127.0.0.1"], "unverified/unreachable extra DNS peer is never admitted (\(multiResult.addresses))")
 
         // F-14: gateways that hang up, reset, refuse or require a client cert end the look promptly instead of waiting 10 s.
         for (name, port) in [("hangup", args[11]), ("reset", args[12]), ("refused", args[13]), ("mutual-tls", args[4])] {

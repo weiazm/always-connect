@@ -212,7 +212,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     private var allowNetworks: [String] = []
     /// 断线保护 for the own connection (DESIGN.md §26.19), from the App.
     private var requiresLoginPreparation = !TestSeam.isActive
-    private var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String)?
+    private var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String, fromCache: Bool)?
+    private var loginTracker = ActiveLoginTracker()
     private var pendingLogin: (ticket: UInt64, target: GatewayAddress, physical: String)?
     private var dropProtection = true
     private var egress = EgressProtection()
@@ -635,6 +636,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"
         Self.trimLog()
         let engine = CLIOrchestrator(config: config)
+        loginTracker.begin(target: login?.target ?? GatewayAddress(server), gateways: login?.gateways ?? [],
+                           primaryPeer: relay?.gatewayIp ?? login?.gateways.first, usedCache: login?.fromCache ?? false)
         terminalDetail = nil
         engine.onState = { [weak self, weak engine] state, detail in
             guard let self, let engine else { return }
@@ -642,6 +645,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("state=\(state.rawValue) \(detail)")
             self.queue.async {
                 guard self.engine === engine else { return }
+                self.loginTracker.observe(state: state, detail: detail)
+                if state == .connected {
+                    self.loginTracker.recordConnectedPeers(in: CLIOrchestrator.defaultSupportDir,
+                                                           connectedPeer: self.relay?.gatewayIp ?? engine.gatewayAddresses.first)
+                }
                 if state == .disconnected {
                     self.terminalDetail = detail
                     return
@@ -659,6 +667,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("terminal=\(reason)")
             self.queue.async {
                 guard self.engine === engine else { return }
+                self.loginTracker.observeTerminal(reason)
+                self.loginTracker.forgetUnreachableCachedPeer(in: CLIOrchestrator.defaultSupportDir)
                 // A finished engine is gone: keeping the object made the
                 // next disconnect call its no-op stop() instead of
                 // releasing the network (§25.1, F1).
@@ -723,6 +733,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         pendingLogin = nil
         startGeneration += 1 // a replacement waiting to start never does
         preparedLogin = nil
+        loginTracker.forgetUnreachableCachedPeer(in: CLIOrchestrator.defaultSupportDir)
         relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
         NetworkGuard.shared.release(holder: nil, reason: reason)
@@ -831,7 +842,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         guard dropProtection, let target = GatewayAddress(server), preparedLogin?.target != target,
               let physical = loginPhysicalInterface() else { return }
         let gateways = relay.map { [$0.gatewayIp] } ?? loginAddresses(for: target)
-        if !gateways.isEmpty { preparedLogin = (target, gateways, physical) }
+        if !gateways.isEmpty { preparedLogin = (target, gateways, physical, false) }
     }
 
     func setEgressProtection(_ json: String, withReply reply: @escaping (Bool) -> Void) {
@@ -1094,28 +1105,6 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
-    private func loginAddresses(for target: GatewayAddress, candidate: String = "") -> [String] {
-        var addresses = LoginGatewayCache.lookup(in: CLIOrchestrator.defaultSupportDir, target: target)
-        if !addresses.contains(candidate) { addresses.insert(candidate, at: 0) }
-        return Array(addresses.filter(isValidIPv4).prefix(8))
-    }
-
-    func hasTrustedLoginGateway(_ server: String, withReply reply: @escaping (Bool) -> Void) {
-        getLoginGatewayReadiness(server) { reply($0 == 1) }
-    }
-
-    private func savedGatewayReadiness(_ target: GatewayAddress) -> Int {
-        guard let peers = LoginGatewayCache.read(in: CLIOrchestrator.defaultSupportDir, target: target) else { return -1 }
-        return peers.contains(where: isValidIPv4) ? 1 : 0
-    }
-
-    func getLoginGatewayReadiness(_ server: String, withReply reply: @escaping (Int) -> Void) {
-        queue.async {
-            guard let target = GatewayAddress(server) else { reply(-1); return }
-            reply(self.savedGatewayReadiness(target))
-        }
-    }
-
     private func startLoginHolder() -> String {
         self.requiresLoginPreparation = true
         self.preparedLogin = nil
@@ -1157,7 +1146,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             reject(error); return
         }
         guard !addresses.isEmpty else { reject(emptyNotice); return }
-        preparedLogin = (target, addresses, physical)
+        preparedLogin = (target, addresses, physical, candidate.isEmpty)
         Self.log(candidate.isEmpty ? "protected login verified (cache only)" : "protected login verified")
         reply(true, addresses, "")
     }
@@ -1226,7 +1215,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let parsed = LoginGatewayCache.parsePreparedCandidate(candidate, defaultTarget: pending.target,
                                                              isValidPeer: isValidIPv4)
         let routeChanged = parsed != nil && loginDirectInterface() != pending.physical
-        let peers = !routeChanged ? (parsed.map { [$0.peer] } ?? []) : []
+        let peers = !routeChanged ? (parsed?.peers ?? []) : []
         let firewall = NetworkGuard.shared
         if let error = firewall.finishLoginDeadline(ticket, gateways: peers) {
             let notice = firewall.loginDeadlineStatus(ticket) == .timedOutBlocked ? ProtectedLoginNotice.preparationTimedOut : error
@@ -1237,7 +1226,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             Self.log("protected login paused: " + notice)
             reply(false, [], notice)
         } else {
-            preparedLogin = (parsed?.target ?? pending.target, peers, pending.physical)
+            preparedLogin = (parsed?.target ?? pending.target, peers, pending.physical, false)
             Self.log("protected login verified (prepared gateway)")
             reply(true, peers, "")
         }

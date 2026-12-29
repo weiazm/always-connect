@@ -107,6 +107,26 @@ grep -q "client certificate expired: switched" "$W/relay.log" &&
 start_relay 4467 4468 stranger.p12
 python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4467 4468 "$D" stranger || FAILS=$((FAILS + 1))
 
+# 3d (F-08): refused or reset gateway handshakes also count toward §30.6 failover;
+# rejected gateway certificates never do.
+start_relay 4469 4470
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" unreachable 4469 4470 "$D" refused || FAILS=$((FAILS + 1))
+sleep 0.3
+grep -q "^GATEWAY_UNREACHABLE 127.0.0.1$" "$W/relay-4469.out" &&
+    pass "three refused gateway handshakes trigger failover" ||
+    { fail "refused handshakes did not trigger failover"; cat "$W/relay-4469.out"; }
+
+start_relay 4471 4472
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" unreachable 4471 4472 "$D" reset || FAILS=$((FAILS + 1))
+sleep 0.3
+grep -q "^GATEWAY_UNREACHABLE 127.0.0.1$" "$W/relay-4471.out" &&
+    pass "three reset gateway handshakes trigger failover" ||
+    { fail "reset handshakes did not trigger failover"; cat "$W/relay-4471.out"; }
+
+grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4461.out" &&
+    fail "rejected gateway certificate must not trigger failover" ||
+    pass "rejected gateway certificate does not trigger failover"
+
 # 4
 python3 -I "$ROOT/core/scripts/mock-anyconnect.py" 4464 gateway.pem gateway.key ca.pem \
     --require-client-cert > "$W/mock.log" 2>&1 &

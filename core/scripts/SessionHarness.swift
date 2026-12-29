@@ -275,6 +275,60 @@ struct SessionHarness {
             check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
                   "cached peer reaches the mock tunnel through the normal login entry")
             check(disconnect(session), "manual disconnect replied")
+        case "stale-gateway-cache-drops-dead-peer":
+            // F-08: once a login through a cached gateway address ends without
+            // reaching the gateway, that address must stop monopolising login so
+            // the next manual connect prepares again and learns all verified peers.
+            let server = "vpn.example.test"
+            let deadPeer = "192.0.2.99"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            let target = GatewayAddress(server)!
+            check(LoginGatewayCache.rememberConnected(in: support, target: target, peer: deadPeer),
+                  "seeded dead cached gateway peer")
+            func openProtected() -> (UInt64, Bool, [String], String)? {
+                let deadline = DispatchTime.now().uptimeNanoseconds + 2_500_000_000
+                return sync { reply in
+                    session.requestProtectedLogin(server, candidate: "", rejected: false,
+                                                  allowPreparation: true, deadline: deadline) {
+                        reply(($0, $1, $2, $3))
+                    }
+                }
+            }
+            setenv("FAKE_PRECONNECT", "refused", 1)
+            let first = openProtected()
+            check(first?.0 == 0 && first?.1 == true && first?.2 == [deadPeer],
+                  "first login starts from the cached peer")
+            check(connect(session) == true, "engine starts with the dead cached peer")
+            check(waitFor(8) {
+                let st = status(session)
+                return st == SessionDriverClient.State.authenticating.rawValue
+                    || st == SessionDriverClient.State.connecting.rawValue
+            }, "engine attempted login through the dead cached peer")
+            usleep(400_000)
+            check(disconnect(session), "manual disconnect after unreachable login")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.disconnected.rawValue && !NetworkGuard.shared.isHolding },
+                  "network released after unreachable cached login")
+            check(LoginGatewayCache.lookup(in: support, target: target).isEmpty,
+                  "unreachable cached peer is dropped after login fails to reach gateway")
+            let second = openProtected()
+            check((second?.0 ?? 0) != 0,
+                  "next manual connect receives a preparation ticket instead of reusing the dead peer")
+            unsetenv("FAKE_PRECONNECT")
+            let finished: (Bool, [String], String)? = sync { reply in
+                session.finishProtectedLogin(second!.0, candidate: "198.51.100.7,198.51.100.11") {
+                    reply(($0, $1, $2))
+                }
+            }
+            check(finished?.0 == true && finished?.1 == ["198.51.100.7", "198.51.100.11"],
+                  "preparation accepts all verified addresses for the gateway name")
+            check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "re-prepared login establishes tunnel")
+            let saved = LoginGatewayCache.lookup(in: support, target: target)
+            check(saved.contains("198.51.100.7") && saved.contains("198.51.100.11") && !saved.contains(deadPeer),
+                  "established session saves all verified peers and keeps dead peer out (\(saved))")
+            check(disconnect(session), "final disconnect replied")
         case "own-split-rules-keep-allowlist":
             // New split rules while a protected own connection is up (a
             // site-list update) must leave the tunnel set's allowlist alone:
