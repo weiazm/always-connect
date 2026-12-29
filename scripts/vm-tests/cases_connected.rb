@@ -1182,6 +1182,9 @@ def case_own_tun_25(scratch)
           failures << "Could not read background service log (timed_out=#{log_res[:timed_out]}, exit=#{log_res[:exit]})"
         end
 
+        # The App rightly refuses to log in next to firewall rules it does not know.
+        protection_request(session.id, 'gateway-channel-closed')
+
         # 5. Disconnect within 5s, restore direct network, and immediately reconnect.
         disc_started = lifecycle_now
         disc_res = connected_timed_capture(CLI, 'disconnect', limit: 15)

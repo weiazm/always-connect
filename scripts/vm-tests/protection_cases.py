@@ -418,11 +418,12 @@ worker = nil
 # Once a tunnel is up it owns the default route, so find en0 before that.
 route = CONNECTED.match?(case_id) ? network : nil
 Signal.trap('HUP', 'IGNORE')
-if case_id == 'OWN-TUN-17'
+if %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
   # The staged gateway answers through an SSH forward that reaches this guest
   # from the router's address. Closing the home network would cut that too, and
   # the tunnel with it, which no real gateway is. An anchor before the App's
-  # lets only those packets pass.
+  # lets only those packets pass. With two cards the tunnel moves to the
+  # second one and the rules for that moment name only that card.
   read_command('/bin/sh', '-c', 'printf "%s\\n" "$1" | "$2" -a "$3" -f - 2>/dev/null', 'sh',
                "pass out quick on #{route.fetch(:interface)} inet proto tcp from any port 22 to #{route.fetch(:gateway)} no state",
                PF, 'com.apple/100.VMTestGateway')
@@ -446,7 +447,7 @@ wait_for(280, 'The guest observer exceeded its deadline') do
     begin
       case name
       when 'gateway-channel-closed'
-        raise 'Unexpected gateway channel request' unless case_id == 'OWN-TUN-17'
+        raise 'Unexpected gateway channel request' unless %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
         read_command(PF, '-a', 'com.apple/100.VMTestGateway', '-F', 'rules')
         answer(directory, name, account, { closed: true })
       when /\A(?:held|after|sample|released)-[0-9]{1,2}\z/
