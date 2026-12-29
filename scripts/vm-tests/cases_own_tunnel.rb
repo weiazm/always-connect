@@ -25,24 +25,29 @@ end
 
 def own_tun_gateway(directory)
   options = JSON.parse(File.read(File.join(directory, 'options.json')))
-  staged = File.expand_path('../../guest-python/bin/python3.12', __dir__)
-  python = File.executable?(staged) ? staged : '/usr/bin/python3'
-  _, _, available = Open3.capture3(python, '-I', '-B', '-c', 'import ssl, sys; sys.exit(sys.version_info < (3, 9))')
-  unless available.success?
-    raise VMFaults::Error.new('blocked', 'No usable guest Python; stage with a uv-managed Python 3.12 on the host')
-  end
   ready = File.join(directory, 'ready.json')
-  File.unlink(ready) if File.exist?(ready)
-  identity = own_tun_certificate?(directory) ? ['--require-client-cert', File.join(directory, 'ca.pem')] : []
-  child = Process.spawn(python, '-I', '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
-                        '--port', options.fetch('gateway_port').to_s,
-                        '--cert', File.join(directory, 'server.pem'), '--key', File.join(directory, 'server.key'),
-                        '--expected-server-name', options.fetch('hostname'),
-                        *identity, '--control-dir', directory,
-                        out: File::NULL, err: File::NULL)
-  wait_until(8, 'The test gateway did not start') { File.file?(ready) }
+  child = nil
+  if options['host_gateway']
+    wait_until(8, 'The host test gateway was not ready') { File.file?(ready) }
+  else
+    staged = File.expand_path('../../guest-python/bin/python3.12', __dir__)
+    python = File.executable?(staged) ? staged : '/usr/bin/python3'
+    _, _, available = Open3.capture3(python, '-I', '-B', '-c', 'import ssl, sys; sys.exit(sys.version_info < (3, 9))')
+    unless available.success?
+      raise VMFaults::Error.new('blocked', 'No usable guest Python; stage with a uv-managed Python 3.12 on the host')
+    end
+    File.unlink(ready) if File.exist?(ready)
+    identity = own_tun_certificate?(directory) ? ['--require-client-cert', File.join(directory, 'ca.pem')] : []
+    child = Process.spawn(python, '-I', '-B', File.join(__dir__, 'mock_cstp_gateway.py'),
+                          '--port', options.fetch('gateway_port').to_s,
+                          '--cert', File.join(directory, 'server.pem'), '--key', File.join(directory, 'server.key'),
+                          '--expected-server-name', options.fetch('hostname'),
+                          *identity, '--control-dir', directory,
+                          out: File::NULL, err: File::NULL)
+    wait_until(8, 'The test gateway did not start') { File.file?(ready) }
+  end
   guest_tcp(options.fetch('address'), options.fetch('port'), 3, &:close)
-  probe_handshakes = wait_until(5, 'The NAT TCP relay did not reach the guest gateway') do
+  probe_handshakes = wait_until(5, 'The NAT TCP relay did not reach the mock gateway') do
     count = own_tun_events(directory, 'tls-handshake-failed').size
     count if count.positive?
   end
@@ -192,26 +197,66 @@ rescue SystemCallError
 end
 
 def own_tun_failure_evidence(directory, probe_handshakes)
-  status = cli_json('status')
-  events = %w[tls-established login-username-form login-password-form login-complete connected connect-rejected]
-  failures = own_tun_events(directory, 'tls-handshake-failed').drop(probe_handshakes)
-             .group_by { |event| event.fetch('reason') }.transform_values(&:size)
-  server_names = own_tun_events(directory, 'tls-server-name')
-                 .group_by { |event| event.fetch('outcome') }.transform_values(&:size)
+  status = begin
+    cli_json('status')
+  rescue StandardError
+    {}
+  end
+  events = %w[tls-established login-username-form login-password-form approval-pending
+              login-complete connected connect-rejected]
+  gateway_events = begin
+    events.to_h { |name| [name, own_tun_events(directory, name).size] }
+  rescue StandardError
+    {}
+  end
+  failures = begin
+    own_tun_events(directory, 'tls-handshake-failed').drop(probe_handshakes)
+      .group_by { |event| event.fetch('reason') }.transform_values(&:size)
+  rescue StandardError
+    {}
+  end
+  server_names = begin
+    own_tun_events(directory, 'tls-server-name')
+      .group_by { |event| event.fetch('outcome') }.transform_values(&:size)
+  rescue StandardError
+    {}
+  end
   relay = begin
     Array(cli_json('logs', '--source', 'relay', '--redact').dig('result', 'lines')).last(8)
-  rescue GuestCommandFailed, JSON::ParserError
+  rescue StandardError
     []
   end
-  { connection: status.fetch('connection').fetch('state'), last_error: status['last_error'],
-    waiting: status['waiting'], gateway_events: events.to_h { |name| [name, own_tun_events(directory, name).size] },
-    gateway_tls_failures: failures, tls_server_names: server_names, relay_handshake_timeout: own_tun_last_handshake_timeout,
-    relay_events: relay, routes: { default: own_tun_route, tunnel_dns: own_tun_route(OWN_TUN_ANSWER) },
-    route_table: command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.drop(4).map { |line| line.split.first(4).join(' ') }.first(60),
-    relay_log: File.readlines(File.expand_path('~/Library/Logs/AlwaysConnect/relay.log'), encoding: 'UTF-8').last(30).map { |line| line.scrub.strip[0, 240] },
-    service_log: own_helper_log.last(70).map { |line| line[0, 240] } }
-rescue StandardError
-  {}
+  routes = {
+    default: (own_tun_route rescue nil),
+    tunnel_dns: (own_tun_route(OWN_TUN_ANSWER) rescue nil)
+  }
+  route_table = begin
+    command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.drop(4)
+      .map { |line| line.split.first(4).join(' ') }.first(60)
+  rescue StandardError
+    []
+  end
+  relay_log_path = File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')
+  relay_log = begin
+    if File.file?(relay_log_path)
+      File.readlines(relay_log_path, encoding: 'UTF-8').last(30).map { |line| line.scrub.strip[0, 240] }
+    else
+      []
+    end
+  rescue StandardError
+    []
+  end
+  service_log = begin
+    own_helper_log.last(70).map { |line| line[0, 240] }
+  rescue StandardError
+    []
+  end
+  { connection: status.dig('connection', 'state'), last_error: status['last_error'],
+    waiting: status['waiting'], gateway_events: gateway_events,
+    gateway_tls_failures: failures, tls_server_names: server_names,
+    relay_handshake_timeout: (own_tun_last_handshake_timeout rescue nil),
+    relay_events: relay, routes: routes, route_table: route_table,
+    relay_log: relay_log, service_log: service_log }
 end
 
 def own_tun_dns(directory, options)

@@ -762,7 +762,17 @@ def run_direct_origin
   serve_https(listener, staged_certificate_context, marker: DIRECT_MARKER, connections: connections).join
 end
 
+def raise_fixture_nofile_limit(desired = 4096)
+  soft, hard = Process.getrlimit(Process::RLIMIT_NOFILE)
+  cap = hard == Process::RLIM_INFINITY ? desired : [desired, hard].min
+  Process.setrlimit(Process::RLIMIT_NOFILE, cap, hard) if soft < cap
+  Process.getrlimit(Process::RLIMIT_NOFILE)
+rescue SystemCallError
+  Process.getrlimit(Process::RLIMIT_NOFILE) rescue nil
+end
+
 def run_proxy_fixtures(directory)
+  nofile_limit = raise_fixture_nofile_limit(4096)
   auth_path = File.join(directory, 'proxy-auth.json')
   auth = JSON.parse(File.read(auth_path)) if File.file?(auth_path)
   dns_tcp = TCPServer.new('127.0.0.1', 0)
@@ -782,7 +792,7 @@ def run_proxy_fixtures(directory)
              serve(proxy) { |peer| socks_request(peer, tls.addr[1], directory, auth: auth) },
              serve(http_proxy) { |peer| http_connect(peer, tls.addr[1], directory, auth: auth) }]
   ports = { dns: dns.addr[1], proxy: proxy.addr[1], http: http.addr[1], tls: tls.addr[1],
-            http_proxy: http_proxy.addr[1] }
+            http_proxy: http_proxy.addr[1], pid: Process.pid, nofile_limit: nofile_limit }
   second_directory = File.join(directory, 'second-socks')
   if File.directory?(second_directory)
     second = TCPServer.new('127.0.0.1', 0)

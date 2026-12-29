@@ -54,7 +54,8 @@ def chaos_precondition_met?(state, action)
   when 'dns_restore' then state[:dns_down]
   when 'disconnect' then state[:connected]
   when 'connect' then !state[:connected]
-  when 'toggle_egress' then state[:proxy_on] || state[:connected]
+  when 'toggle_egress'
+    state[:egress_on] || (state[:drop_protection] && (state[:proxy_on] || state[:connected]))
   else true
   end
 end
@@ -86,6 +87,7 @@ def chaos_apply_state!(state, action, params)
     state[:proxy_on] = params.fetch(:enabled)
   when 'toggle_drop_protection'
     state[:drop_protection] = params.fetch(:enabled)
+    state[:egress_on] = false unless state[:drop_protection]
   when 'toggle_egress'
     state[:egress_on] = params.fetch(:enabled)
   when 'disconnect'
@@ -215,7 +217,7 @@ def chaos_count_route_changes(baseline, started_utc)
   [delta_lines.count { |line| line.include?('[route] change') }, lines]
 end
 
-def chaos_failure_diagnostics
+def chaos_failure_diagnostics(directory: nil)
   log_tail = begin
     res = connected_timed_capture(CLI, '--json', 'logs', '--source', 'helper', '--since', '300s', limit: 8)
     if res[:ok]
@@ -226,6 +228,28 @@ def chaos_failure_diagnostics
   rescue StandardError => err
     ["<helper log error: #{safe_error(err.message)}>"]
   end
+  relay_log_path = File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')
+  relay_tail = begin
+    if File.file?(relay_log_path)
+      File.readlines(relay_log_path, encoding: 'UTF-8').last(25).map { |line| line.scrub.strip[0, 240] }
+    else
+      []
+    end
+  rescue StandardError => err
+    ["<relay log error: #{safe_error(err.message)}>"]
+  end
+  gateway_events = if directory
+                     begin
+                       %w[tls-established login-username-form login-password-form approval-pending
+                          login-complete connected connect-rejected].to_h do |name|
+                         [name, own_tun_events(directory, name).size]
+                       end
+                     rescue StandardError
+                       {}
+                     end
+                   else
+                     {}
+                   end
   routes = begin
     command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.drop(4).map { |line| line.split.first(4).join(' ') }.first(60)
   rescue StandardError => err
@@ -237,7 +261,13 @@ def chaos_failure_diagnostics
   rescue StandardError => err
     { error: safe_error(err.message) }
   end
-  { helper_log_tail: log_tail, route_table: routes, status_snapshot: status }
+  {
+    helper_log_tail: log_tail,
+    relay_log_tail: relay_tail,
+    gateway_events: gateway_events,
+    route_table: routes,
+    status_snapshot: status
+  }
 end
 
 def chaos_tunnel_web_ok?(session)
@@ -474,8 +504,8 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
   }
 end
 
-def chaos_build_failure(seed:, max_steps:, skip_steps:, failed_step:, invariant_name:, reason:, detail:, sequence:)
-  diagnostics = chaos_failure_diagnostics
+def chaos_build_failure(seed:, max_steps:, skip_steps:, failed_step:, invariant_name:, reason:, detail:, sequence:, directory: nil)
+  diagnostics = chaos_failure_diagnostics(directory: directory)
   replay_cmd = chaos_replay_command(seed, steps: failed_step, skip_steps: skip_steps)
   minimize_example = failed_step > 1 ? chaos_replay_command(seed, steps: failed_step, skip_steps: (skip_steps + [1]).uniq.sort) : nil
   {
@@ -491,6 +521,8 @@ def chaos_build_failure(seed:, max_steps:, skip_steps:, failed_step:, invariant_
     replay_command: replay_cmd,
     minimize_command_example: minimize_example,
     sequence: sequence,
+    gateway_events: diagnostics.fetch(:gateway_events),
+    relay_log_tail: diagnostics.fetch(:relay_log_tail),
     helper_log_tail: diagnostics.fetch(:helper_log_tail),
     route_table: diagnostics.fetch(:route_table),
     status_snapshot: diagnostics.fetch(:status_snapshot)
@@ -509,7 +541,9 @@ def case_chaos_01(scratch)
       gw_ip = session.options.fetch('address')
       drop_flag = File.join(session.directory, 'drop-tunnel')
       FileUtils.touch(File.join(session.directory, 'serve-doh'))
-      egress_rule = vm_egress_fixture_rule('VM chaos rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
+      # Stage the egress rule disabled so startup does not flip egress ON
+      # (matching chaos_initial_state[:egress_on] == false).
+      egress_rule = vm_egress_fixture_rule('VM chaos rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
       vm_egress_set_rules(egress_rule)
 
       second_lease = nil
@@ -644,7 +678,7 @@ def case_chaos_01(scratch)
             failure = chaos_build_failure(
               seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
               invariant_name: 'step_completes', reason: verdict[:reason], detail: verdict[:detail],
-              sequence: executed
+              sequence: executed, directory: session.directory
             )
             break
           end
@@ -667,7 +701,7 @@ def case_chaos_01(scratch)
           failure = chaos_build_failure(
             seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
             invariant_name: verdict.fetch(:invariant), reason: verdict.fetch(:reason),
-            detail: verdict.fetch(:detail), sequence: executed
+            detail: verdict.fetch(:detail), sequence: executed, directory: session.directory
           )
           break
         end
@@ -683,7 +717,7 @@ def case_chaos_01(scratch)
               invariant_name: 'disconnect_restores_direct',
               reason: "Final disconnect took #{final_disc[:seconds]}s (limit #{CHAOS_DISCONNECT_LIMIT_SECONDS}s)",
               detail: final_disc,
-              sequence: executed
+              sequence: executed, directory: session.directory
             )
           end
         end

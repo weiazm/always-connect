@@ -1,4 +1,6 @@
-"""Unit tests for CHAOS-01 deterministic planner, invariants, skip minimization, and OWN-TUN-25 login-card parsing."""
+"""Unit tests for CHAOS-01 deterministic planner, invariants, skip minimization,
+OWN-TUN-25 login-card parsing, observer rules, and local stub dry-runs of all
+F-01..F-06 + CHAOS-01 Ruby case paths."""
 
 import json
 from pathlib import Path
@@ -60,7 +62,7 @@ class ChaosDrillTest(unittest.TestCase):
 
     def test_plan_respects_resource_locks_and_covers_all_actions(self):
         seen_actions = set()
-        for seed in range(1, 50):
+        for seed in range(1, 80):
             steps = _ruby_plan(seed, count=14)
             second_net = False
             second_mode = None
@@ -68,6 +70,8 @@ class ChaosDrillTest(unittest.TestCase):
             router_switched = False
             dns_down = False
             connected = True
+            drop_protection = True
+            egress_on = False
             for step in steps:
                 action = step["action"]
                 seen_actions.add(action)
@@ -109,6 +113,15 @@ class ChaosDrillTest(unittest.TestCase):
                 elif action == "dns_restore":
                     self.assertTrue(dns_down)
                     dns_down = False
+                elif action == "toggle_drop_protection":
+                    drop_protection = step["params"]["enabled"]
+                    if not drop_protection:
+                        egress_on = False
+                    self.assertEqual(step["expected"]["egress_on"], egress_on)
+                elif action == "toggle_egress":
+                    if step["params"]["enabled"]:
+                        self.assertTrue(drop_protection)
+                    egress_on = step["params"]["enabled"]
                 elif action == "disconnect":
                     self.assertTrue(connected)
                     connected = False
@@ -226,10 +239,437 @@ puts JSON.generate([r1, r2, r3])
         found_bound = pattern.findall(bound)
         self.assertEqual(found_bound, [("en0", "192.168.127.254", "51838", "0")])
 
-    def test_observer_ruby_syntax_is_valid(self):
+    def test_observer_ruby_syntax_and_no_foreign_gateway_anchor(self):
         result = subprocess.run(["/usr/bin/ruby", "-c"], input=protection_cases._OBSERVER,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Mock CSTP gateway runs on host loopback via gvproxy NAT, so no foreign
+        # com.apple/100.VMTestGateway anchor should ever exist ahead of 300.AlwaysConnect.
+        self.assertNotIn("VMTestGateway", protection_cases._OBSERVER)
+        self.assertNotIn("gateway-channel-open", protection_cases._OBSERVER)
+        self.assertNotIn("gateway-channel-closed", protection_cases._OBSERVER)
+
+    def test_cstp_host_gateway_starts_records_probe_and_shuts_down(self):
+        import socket
+        import tempfile
+        import host as vm_host
+
+        with tempfile.TemporaryDirectory() as tmp:
+            control = Path(tmp)
+            vm_host.stage_cstp_identities(control, "192.168.127.254")
+            with vm_host.cstp_host_gateway(control, require_client_cert=True) as port:
+                self.assertGreater(port, 1024)
+                self.assertTrue((control / "ready.json").is_file())
+                with socket.create_connection(("127.0.0.1", port), timeout=3):
+                    pass
+                vm_host.await_condition(
+                    5, "Host CSTP gateway did not record probe handshake failure",
+                    lambda: (control / "events.jsonl").is_file()
+                    and "tls-handshake-failed" in (control / "events.jsonl").read_text(encoding="utf-8"),
+                )
+            self.assertFalse((control / "ready.json").is_file())
+
+    def test_own_tun_failure_evidence_survives_missing_relay_log(self):
+        harness = f"""
+require 'json'
+require 'tmpdir'
+OWN_TUN_ANSWER = '198.18.200.20'
+load {(RUNNER / 'cases_own_tunnel.rb').as_posix()!r}
+
+def cli_json(*args)
+  case args.first
+  when 'status'
+    {{ 'connection' => {{ 'state' => 'connecting' }}, 'last_error' => '防火墙调用顺序未确认，已停止登录', 'waiting' => nil }}
+  when 'logs'
+    {{ 'result' => {{ 'lines' => ['relay-event-1'] }} }}
+  else
+    {{}}
+  end
+end
+def own_tun_route(*); ['192.168.127.1', 'en0']; end
+def own_helper_log; ['2026-12-29T11:55:00Z state=1 防火墙调用顺序未确认，已停止登录']; end
+def command(*); "Routing tables\\n\\nInternet:\\nDestination Gateway Flags Netif\\ndefault 192.168.127.1 UGScg en0\\n"; end
+
+Dir.mktmpdir do |tmp|
+  ENV['HOME'] = tmp
+  ev = own_tun_failure_evidence(tmp, 0)
+  puts JSON.generate(ev)
+end
+"""
+        out = subprocess.run(["/usr/bin/ruby", "-e", harness], check=True, capture_output=True, text=True).stdout
+        ev = json.loads(out)
+        self.assertEqual(ev["connection"], "connecting")
+        self.assertEqual(ev["last_error"], "防火墙调用顺序未确认，已停止登录")
+        self.assertEqual(ev["relay_log"], [])
+        self.assertEqual(len(ev["service_log"]), 1)
+        self.assertEqual(len(ev["route_table"]), 1)
+        self.assertIn("approval-pending", ev["gateway_events"])
+
+    def test_all_new_foresight_and_chaos_cases_dry_run_with_stubs(self):
+        """Exercise every new Ruby case path (OWN-TUN-28/29/30, PRX-26/27/28, CHAOS-01)
+        plus failure-evidence preservation locally with real method signatures."""
+        harness = f"""
+require 'fileutils'
+require 'json'
+require 'open3'
+require 'openssl'
+require 'socket'
+require 'tmpdir'
+
+CLI = 'alwaysconnect'
+VM_DNS_LOCAL = 'vm-local.example'
+VM_DNS_LOCAL_IP = '203.0.113.32'
+VM_PROXY_DIRECT_IP = '203.0.113.31'
+VM_DNS_HTTPS = {{ 'mode' => 'doh' }}
+OWN_TUN_NAME = 'corp-tunnel.example'
+OWN_TUN_ANSWER = '198.18.200.20'
+CONNECTED_UNLISTED = '203.0.113.77'
+
+module VMFaults
+  class Error < StandardError
+    attr_reader :status, :observed
+    def initialize(status, message, observed = nil)
+      super(message)
+      @status = status
+      @observed = observed
+    end
+  end
+
+  Lease = Struct.new(:applied) do
+    def wait; {{ 'same_default_route' => true, 'ipv4_present' => true }}; end
+    def close; nil; end
+  end
+
+  def self.start_fault(name, seconds:, parameters: [])
+    case name
+    when 'second-interface'
+      Lease.new({{ 'interface' => 'bridge1', 'router' => '192.168.127.253', 'router_interface' => 'bridge1' }})
+    when 'first-router-dead'
+      Lease.new({{ 'blocked_interface' => 'en0', 'blocked_destination' => parameters.first }})
+    when 'system-proxy'
+      Lease.new({{ 'service' => 'Ethernet', 'host' => '127.0.0.1', 'port' => parameters.first, 'http_enabled' => true, 'https_enabled' => true }})
+    when 'link-down'
+      Lease.new({{ 'interface_up' => false, 'physical_default_present' => false }})
+    else
+      Lease.new({{ 'router' => '192.168.127.253' }})
+    end
+  end
+
+  def self.with_fault(name, seconds:, parameters: [])
+    lease = start_fault(name, seconds: seconds, parameters: parameters)
+    yield lease
+  ensure
+    lease&.close
+  end
+end
+
+# Load REAL proxy_checks.rb (for fixture_stream arity!), cases_foresight.rb, cases_chaos.rb.
+load {(RUNNER / 'proxy_checks.rb').as_posix()!r}
+load {(RUNNER / 'cases_foresight.rb').as_posix()!r}
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+
+# Override only the low-level transport inside fixture_stream so its real
+# 4-arg (scratch, host, address, port: 443) signature is tested verbatim.
+FakeStream = Struct.new(:closed) {{ def close; self.closed = true; end }}
+def guest_tcp(_host, _port, _timeout)
+  raise Errno::ECONNREFUSED if $refuse_dead_port
+  :fake_tcp
+end
+module OpenSSL
+  module SSL
+    class SSLContext
+      def set_params(*); end
+    end
+    class SSLSocket
+      def initialize(_tcp, _ctx); end
+      attr_accessor :sync_close, :hostname
+      def connect; true; end
+      def close; true; end
+    end
+  end
+end
+
+def check(cond, msg); raise msg unless cond; end
+def safe_error(msg); msg.to_s; end
+def wait_until(_s, msg)
+  res = yield
+  raise msg unless res
+  res
+end
+def sleep(secs = 0); $clock += secs.to_f if $fast_forward_sleep; nil; end
+
+$clock = 0.0
+$fast_forward_sleep = false
+def lifecycle_now; $clock += 0.05; end
+def vm_proxy_now; $clock += 0.2; end
+
+$state = 'connected'
+$holding = true
+$proxy_running = false
+$egress_on = false
+$drop_on = true
+$connected_count = 1
+$dropped_count = 0
+$gw_requests = []
+$proxy_active_now = true
+$case_dir = nil
+
+def lifecycle_case_dir(_id); $case_dir; end
+def lifecycle_mark(_id, _name); nil; end
+def lifecycle_wait(_id, _name, _s); nil; end
+def online?; true; end
+def proxy_running?; $proxy_running; end
+def connected_state; $state; end
+def vm_proxy_on; $proxy_running = true; end
+def vm_proxy_off; $proxy_running = false; end
+def vm_proxy_route_tun(_addr); 'utun9'; end
+def vm_proxy_https(*); 0; end
+def vm_proxy_request(_stream, _host, expected: PROXY_ORIGIN); true; end
+def vm_proxy_direct_stream(*); FakeStream.new(false); end
+def vm_proxy_routing_requests(_scratch); 0; end
+def vm_tun_data_requests(_scratch, _before, _kind, _port); 80; end
+def address_after_rule_change(_host, synthetic: false); '198.18.0.10'; end
+def vm_dns_helper_pid; 4242; end
+def vm_dns_system_peer; 'system'; end
+def vm_dns_control(*); nil; end
+def vm_dns_events(_dir, _name); $dns_ev = ($dns_ev || 0) + 1; Array.new($dns_ev); end
+def vm_dns_dig(name, server: '127.0.0.1', port: 53, options: [])
+  case name
+  when 'vm-local.example', 'example.com' then {{ rcode: 'NOERROR', answers: [[name, 'A', '203.0.113.32']] }}
+  when 'vm-slow.example' then {{ rcode: 'NOERROR', answers: [[name, 'A', '203.0.113.35']] }}
+  when 'vm-hysteria.example' then {{ rcode: 'NOERROR', answers: [[name, 'A', '127.0.0.1']] }}
+  when PROXY_HOST then {{ rcode: 'NOERROR', answers: [[name, 'A', '198.18.0.10']] }}
+  else {{ rcode: 'NXDOMAIN', answers: [] }}
+  end
+end
+def vm_dns_a(reply); reply[:rcode] == 'NOERROR' ? reply[:answers].map(&:last) : []; end
+def vm_dns_synthetic(reply); vm_dns_a(reply).first; end
+def system_ipv4(_name); [IPAddr.new('198.18.0.10')]; end
+
+def vm_hysteria_running(_s, _a, _p); {{ https_exit: 0, client_pids: [1054] }}; end
+def vm_hysteria_link_recovery(_s, _a, _p, _t, attempts)
+  sample = {{ elapsed_ms: 850, curl_exit: 0, fixture_body: true }}
+  attempts << sample
+  sample
+end
+def vm_hysteria_client_pids; [1054]; end
+def vm_hysteria_connection_times(_log); [1.0, 2.0]; end
+def vm_with_hysteria_fixture(_scratch)
+  $proxy_running = true
+  yield({{ 'tls' => 44443 }}, '198.18.0.10', '/dev/null')
+end
+def vm_case_proxy_fixture(_scratch)
+  yield({{ 'pid' => Process.pid, 'nofile_limit' => [4096, 10240] }})
+end
+def with_proxy_fixture(_scratch)
+  yield({{ 'pid' => Process.pid, 'nofile_limit' => [4096, 10240] }})
+end
+def vm_egress_fixture_rule(name, sites, exceptions: [])
+  {{ name: name, rules: sites, countries: ['US'], exceptions: exceptions, enabled: true, when_unverified: 'block' }}
+end
+def vm_egress_set_rules(*rules)
+  $staged_egress = rules
+end
+
+def cli(*args)
+  case args
+  when ['drop-protection', 'on'] then $drop_on = true
+  when ['drop-protection', 'off'] then $drop_on = false; $egress_on = false
+  when ['egress', 'set', 'on'] then raise '请先打开断线保护' unless $drop_on; $egress_on = true
+  when ['egress', 'set', 'off'] then $egress_on = false
+  when ['disconnect'] then $state = 'disconnected'; $holding = false
+  when ['connect'] then $state = 'connected'; $connected_count += 1
+  end
+  ''
+end
+
+def cli_json(*args)
+  case args.first
+  when 'status'
+    {{ 'connection' => {{ 'state' => $state }}, 'waiting' => ($in_approval ? 'phone' : nil),
+       'last_error' => nil, 'drop_protection' => {{ 'on' => $drop_on, 'holding' => $holding }} }}
+  when 'checkup'
+    warn_flag = $proxy_active_now
+    {{ 'result' => {{ 'items' => [{{ 'id' => 'connection.neighbors', 'warning' => warn_flag }}] }} }}
+  when 'egress'
+    {{ 'result' => {{ 'on' => $egress_on }} }}
+  when 'logs'
+    {{ 'result' => {{ 'lines' => ['2026-12-29T12:00:00Z state=4 tunnel up'] }} }}
+  else
+    {{}}
+  end
+end
+
+def command(*args)
+  case args.first
+  when '/bin/ps' then '0:00.10'
+  when '/usr/sbin/scutil'
+    if $proxy_active_now
+      "HTTPEnable : 1\\nHTTPProxy : 127.0.0.1\\nHTTPPort : #{{$dead_port}}\\nHTTPSEnable : 1\\nHTTPSProxy : 127.0.0.1\\nHTTPSPort : #{{$dead_port}}\\n"
+    else
+      "HTTPEnable : 0\\nHTTPSEnable : 0\\nSOCKSEnable : 0\\n"
+    end
+  when '/usr/sbin/netstat'
+    "Routing tables\\n\\nInternet:\\nDestination Gateway Flags Netif\\ndefault 192.168.127.1 UGScg en0\\n"
+  else
+    ''
+  end
+end
+
+def connected_timed_capture(*args, limit:)
+  case args.first
+  when CLI
+    case args[1]
+    when '--json'
+      if args[2] == 'status'
+        {{ ok: true, exit: 0, seconds: 0.02, timed_out: false, out: JSON.generate(cli_json('status')) }}
+      else
+        {{ ok: true, exit: 0, seconds: 0.02, timed_out: false, out: JSON.generate(cli_json('logs')) }}
+      end
+    when 'disconnect'
+      cli('disconnect')
+      {{ ok: true, exit: 0, seconds: 0.1, timed_out: false, out: '' }}
+    end
+  when '/usr/bin/dscacheutil'
+    {{ ok: true, exit: 0, seconds: 0.01, timed_out: false, out: "ip_address: #{{OWN_TUN_ANSWER}}\\n" }}
+  when '/usr/bin/curl'
+    {{ ok: true, exit: 0, seconds: 0.05, timed_out: false, out: 'alwaysconnect-cstp-origin' }}
+  else
+    {{ ok: true, exit: 0, seconds: 0.01, timed_out: false, out: '' }}
+  end
+end
+
+def protection_block_rules(_id, _name); {{ 'block_rules' => 2 }}; end
+def protection_anchor(_id, _name); {{ 'block_rules' => ($state == 'disconnected' ? 0 : 2) }}; end
+def protection_https(_addr, seconds: 3); $state == 'disconnected' ? 0 : 28; end
+def protection_curl_is_blocked(code); code == 28; end
+def protection_request(_id, name, seconds: 10)
+  $gw_requests << name
+  case name
+  when 'login-destinations-only' then {{ 'safe' => true, 'unexpected' => [] }}
+  when /\\Agateway-channel-open/ then {{ 'open' => true }}
+  when /\\Agateway-channel-closed/ then {{ 'closed' => true }}
+  else {{ 'ok' => true }}
+  end
+end
+
+def own_tun_events(_dir, name)
+  case name
+  when 'approval-pending' then [{{ 'event' => name }}]
+  when 'tunnel-dropped' then $dropped_count += 1; Array.new($dropped_count)
+  when 'connected' then $connected_count += 1 if $bump_connect; Array.new($connected_count)
+  when 'login-complete' then [{{ 'event' => name }}]
+  when 'web-request' then [{{ 'event' => name }}]
+  else []
+  end
+end
+def connected_counts(_dir); {{ 'login-complete' => 1, 'connected' => $connected_count }}; end
+def own_tun_connected(_dir, connects: 1); $state = 'connected'; 'utun4'; end
+def own_tun_dns(*); true; end
+def own_tun_interface; $state == 'connected' ? 'utun4' : nil; end
+def own_tun_route(target = 'default')
+  return ['192.168.127.253', 'bridge1'] if target == '192.168.127.254'
+  return [nil, 'utun4'] if target == CONNECTED_UNLISTED && $state == 'connected'
+  ['192.168.127.1', 'en0']
+end
+def own_helper_log; ['2026-12-29T12:00:00Z 改用这台 Mac 的另一个网络', '2026-12-29T12:00:01Z network changed: now via bridge1']; end
+def own_new_log(_base)
+  $dual_phase ? ['2026-12-29T12:00:00Z 改用这台 Mac 的另一个网络', '2026-12-29T12:00:01Z network changed: now via bridge1'] : []
+end
+def own_lines_after(_base, lines); lines; end
+def connected_wait_for_hold; $bump_connect = true; true; end
+def connected_again(*); $bump_connect = false; 1.2; end
+def connected_settled(*, **); 1.0; end
+def connected_without_leaks(_s); $dual_phase = true; yield; ensure $dual_phase = false; end
+
+Session = Struct.new(:id, :directory, :options, :router, :address, keyword_init: true)
+def connected_case(_scratch, id, protect_first: false, before_connect: nil, during_login: nil)
+  dir = File.join($case_dir, 'cstp')
+  FileUtils.mkdir_p(dir)
+  session = Session.new(id: id, directory: dir, options: {{ 'address' => '192.168.127.254' }},
+                        router: '192.168.127.1', address: '203.0.113.1')
+  before_connect&.call(session)
+  if during_login
+    $in_approval = true
+    during_login.call(session)
+    $in_approval = false
+  end
+  $state = 'connected'
+  prev_proxy = $proxy_active_now
+  $proxy_active_now = false if id == 'OWN-TUN-30'
+  res = yield(session)
+  $state = 'disconnected'
+  $proxy_active_now = prev_proxy if id == 'OWN-TUN-30'
+  {{ preflight: {{ certificate_trusted: true }} }}.merge(res)
+end
+
+Dir.mktmpdir do |scratch|
+  $case_dir = scratch
+  results = {{}}
+
+  $refuse_dead_port = false
+  results['OWN-TUN-28'] = case_own_tun_28(scratch)
+  results['OWN-TUN-29'] = case_own_tun_29(scratch)
+
+  $refuse_dead_port = true
+  # Capture the ephemeral port chosen by case_own_tun_30 by matching scutil output dynamically.
+  orig_scutil_proxy = method(:foresight_scutil_proxy)
+  define_method(:foresight_scutil_proxy) do
+    if $proxy_active_now
+      {{ active: true, http_enabled: true, http_proxy: '127.0.0.1', http_port: $chosen_dead_port,
+         https_enabled: true, https_proxy: '127.0.0.1', https_port: $chosen_dead_port, socks_enabled: false }}
+    else
+      {{ active: false, http_enabled: false, http_proxy: nil, http_port: nil,
+         https_enabled: false, https_proxy: nil, https_port: nil, socks_enabled: false }}
+    end
+  end
+  orig_tcp_open = TCPServer.method(:open)
+  TCPServer.define_singleton_method(:open) do |host, port, &blk|
+    orig_tcp_open.call(host, port) do |srv|
+      $chosen_dead_port = srv.addr.fetch(1)
+      blk.call(srv)
+    end
+  end
+  $fast_forward_sleep = true
+  results['OWN-TUN-30'] = case_own_tun_30(scratch)
+  $fast_forward_sleep = false
+  TCPServer.define_singleton_method(:open, orig_tcp_open)
+  define_method(:foresight_scutil_proxy, orig_scutil_proxy)
+  $refuse_dead_port = false
+
+  results['PRX-26'] = case_prx_26(scratch)
+  results['PRX-27'] = case_prx_27(scratch)
+  results['PRX-28'] = case_prx_28(scratch)
+
+  # Verify PRX-28 failure preserves open_connections, dns_lookups (with rcode),
+  # fixture_fds, helper_fds and attaches foresight_failure_evidence.
+  orig_dig = method(:vm_dns_dig)
+  define_method(:vm_dns_dig) {{ |_name, **_kw| {{ rcode: 'NXDOMAIN', answers: [] }} }}
+  prx28_err = nil
+  begin
+    case_prx_28(scratch)
+  rescue VMFaults::Error => err
+    prx28_err = err.observed
+  end
+  define_method(:vm_dns_dig, orig_dig)
+  raise 'PRX-28 failure did not preserve FD/DNS evidence' unless prx28_err &&
+    prx28_err[:open_connections] == 80 &&
+    prx28_err[:dns_lookups]&.first&.fetch(:rcode) == 'NXDOMAIN' &&
+    prx28_err.key?(:fixture_fds) && prx28_err.key?(:helper_fds) &&
+    prx28_err.key?(:service_log) && prx28_err.key?(:route_table)
+
+  File.write(File.join(scratch, 'chaos-config.json'), JSON.generate(seed: 20261229, total_steps: 4, max_steps: 4, skip_steps: []))
+  $state = 'connected'; $drop_on = true; $egress_on = false; $holding = false
+  results['CHAOS-01'] = case_chaos_01(scratch)
+  raise 'CHAOS-01 must stage egress rule disabled' unless $staged_egress.first[:enabled] == false
+
+  puts JSON.generate(results.keys.sort)
+end
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        ran = json.loads(proc.stdout)
+        self.assertEqual(ran, ["CHAOS-01", "OWN-TUN-28", "OWN-TUN-29", "OWN-TUN-30", "PRX-26", "PRX-27", "PRX-28"])
 
 
 if __name__ == "__main__":

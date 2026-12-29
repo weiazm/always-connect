@@ -7596,7 +7596,9 @@ launchd 给后台服务的上限是 256 个描述符，而代码允许 256 条�
 
 ### 135.4 系统设置里的代理（F-06）
 
-App 自己的探测、登录、证书转接和出口检测都不走系统设置里的代理。原来代理软件退出后留下的设置会让探测全部失败，Cisco 连上 30 秒就被当成「上不了网」断开。直连探测没有回应、而系统设了代理时，再经那个代理问一次，任一有回应就算能上网。代理指向本机、又没有程序在听时，面板直接说明，并说在哪里关掉。
+App 自己的探测、登录、证书转接和出口检测都不走系统设置里的代理。直连探测没有回应、而系统设了代理时，再经那个代理问一次，任一有回应就算能上网。代理指向本机、又没有程序在听时，体检与面板直接说明，并说在哪里关掉。
+
+**验证说明（防御性修改，未重现）**：0.7.32／0.7.33 中 `Reachability.swift` 的 `URLSession` 未设 `connectionProxyDictionary = [:]`，理论上会跟随系统全局代理；但连接 Cisco 后 `VpncScript.swift` 会为隧道服务写入 `OverridePrimary # 1`，macOS 将主服务切到 `utun`，原本挂在以太网或 Wi-Fi 服务上的代理不再出现在 `SCDynamicStoreCopyProxies`（`scutil --proxy`）中。2026-12-29 签名来宾实测（`OWN-TUN-29` `primary_interface=utun4`、`OWN-TUN-30` 连接后 `connection.neighbors` 未触发）也印证了这一点。因此「连着 Cisco 因旧系统代理 30 秒被误断」无法仅靠旧版代码证明必然发生，探测绕过系统代理属于防御性修改（未重现），可防止全局或登录前／只开代理场景下失效系统代理干扰探测与登录；失效本地代理的体检与面板提醒在系统代理实际生效的场景（未连接、只开分流代理）下触发。
 
 ### 135.5 验证级别
 
@@ -7838,10 +7840,11 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 141.2 做法
 
-- **注入扩展（`scripts/vm-tests/faults.rb`）**：`second-interface` 支持可选参数 `mode`（`same` / `other-router`）、`dns` 和 `rank`（`primary` / `secondary`）。`other-router` 模式在不给宿主机加网卡的前提下，在用户态网络上给 `bridge1` 划出 `/25` 独立子网（`192.168.127.128/25`）并指向 gvproxy 的第二台路由器（`192.168.127.253`），与 `en0`（`192.168.127.1`）分走两张网卡。另增 `first-router-dead`（在 `com.apple/150.VMTestRouterDead` 只拦截 `en0` 发往网关的包，保留 SSH 与 `bridge1`）与 `system-proxy`（将系统 HTTP/HTTPS 代理指向本机无人监听端口并自动回滚）。
+- **注入扩展（`scripts/vm-tests/faults.rb`）**：`second-interface` 支持可选参数 `mode`（`same` / `other-router`）、`dns` 和 `rank`（`primary` / `secondary`）。`other-router` 模式在不给宿主机加网卡的前提下，在用户态网络上给 `bridge1` 划出 `/25` 独立子网（`192.168.127.128/25`）并指向 gvproxy 的第二台路由器（`192.168.127.253`），与 `en0`（`192.168.127.1`）分走两张网卡；因 `192.168.127.253` 只回 ARP 与转发流量、不回 ICMP Echo，无拦网规则时改用 ARP 解析加 `https_probe --interface bridge1` 验证连通。另增 `first-router-dead`（在 `com.apple/150.VMTestRouterDead` 只拦截 `en0` 发往网关的包，保留 SSH 与 `bridge1`）与 `system-proxy`（将系统 HTTP/HTTPS 代理指向本机无人监听端口并自动回滚）。`fixtures.rb` 启动代理夹具时将 `RLIMIT_NOFILE` 提至 4096 并输出 `pid` 与上限，避免 80 并发长连接触及 Ruby 夹具默认 256 FD 上限。
 - **`OWN-TUN-25` 登录校验更新**：`login-card-N` 改为核对 §135.1 的不绑网卡放行规则（或放行第二块网卡）的放行计数，并在 `bridge1` 上抓包确认发往网关的 TCP 包实际从第二块网卡发出且未被拦截。
-- **F-01～F-06 来宾回归用例（`scripts/vm-tests/cases_foresight.rb`）**：登记 `OWN-TUN-28`（等手机确认期间接入另一网段另一路由器）、`OWN-TUN-29`（单网停转不换、双网停转自动切回且断线保护不漏）、`PRX-26`（只开代理切第二张网且首网 DNS 停答）、`PRX-27`（托管代理持长连接直接切网卡 15 秒恢复）、`PRX-28`（80 条并发长连接下普通域名照常解析且后台 CPU 不打满）、`OWN-TUN-30`（失效系统代理下 Cisco 60 秒不断开且面板提示）。
-- **随机组合演练 `CHAOS-01`（`scripts/vm-tests/cases_chaos.rb`、`chaos_cases.py`）**：纯确定性 `chaos_plan(seed, count:, max_steps:, skip_steps:)` 按种子排列 16 种网络/进程/开关动作（含 `first_router_dead` 仅在双异路由器时触发，以及 8 秒 `link_down`/`link_up`），复用现有注入与检查；每步捕获超时异常（`step_completes`）并检验五条不变量（`status` ≤ 1s、`converges` 预期已连接时 45 秒内必须收敛回 `connected` 且隧道 DNS 与站点均通不漏判卡在 `reconnecting`/`holding`、该通则通该拦则拦、无路由循环改写、断开 ≤ 5s 恢复直连）；单次限 8 分钟内，支持 `--chaos-seed`、`--chaos-steps N` 与 `--chaos-skip 3,5`（及同名环境变量）指定种子、前缀重放与跳步最小化，失败写出 `chaos-failure.json` 含种子、完整序列、首条被打破的不变量、后台服务日志最后 40 行、路由表与重放命令。
+- **测试模拟网关直连宿主机回环（消除 `com.apple/100.VMTestGateway`）**：原先 `mock_cstp_gateway.py` 跑在来宾里，经宿主机回环中转与 SSH 转发绕回来宾 `en0:22 -> 192.168.127.1`，关局域网或切到第二张网时会切断 SSH 返回包，不得不在 `com.apple/100.VMTestGateway` 放一条先于 `300.AlwaysConnect` 的 `pass out quick`；一旦触发受保护登录，`pf_verify::verify_rule_chain`（§94.2）就会按设计报「防火墙调用顺序未确认，已停止登录」。现改为由 `host.py`（`cstp_host_gateway`）直接在宿主机 `127.0.0.1:0` 启动 `mock_cstp_gateway.py`（通过 VirtioFS 共用 `output/<case>/cstp` 控制目录），来宾经 gvproxy NAT 直接访问配置的网关 `192.168.127.254:<port>`——完全落在产品登录规则与隧道规则已放行的网关目的地上，不再经过 `en0:22` 也不再安装 `com.apple/100.VMTestGateway`，彻底消除与 `verify_rule_chain` 的冲突且不掩盖任何抓包泄漏（反而去掉了唯一一条非产品放行规则）。
+- **F-01～F-06 来宾回归用例（`scripts/vm-tests/cases_foresight.rb`）**：登记 `OWN-TUN-28`（等手机确认期间接入另一网段另一路由器）、`OWN-TUN-29`（单网停转不换、双网停转自动切回且断线保护不漏）、`PRX-26`（只开代理切第二张网且首网 DNS 停答）、`PRX-27`（托管代理持长连接直接切网卡 15 秒恢复）、`PRX-28`（80 条并发长连接下普通域名照常解析且后台 CPU 不打满，记录应答码与夹具/后台 FD 计数）、`OWN-TUN-30`（记录连接前后 `scutil --proxy`，连着 Cisco 60 秒不断开、网站能打开且全局代理未生效时不误报；未连接、只开分流代理时系统代理实际生效，体检与面板说明代理没在运行）。7 条新用例失败时均保留已观测内容并附带连接状态、`waiting`、`last_error`、网关事件计数、转接日志与后台服务日志尾部及 IPv4 路由表（同时加固 `own_tun_failure_evidence` 逐项容错，避免缺少 `relay.log` 时清空现场）。
+- **随机组合演练 `CHAOS-01`（`scripts/vm-tests/cases_chaos.rb`、`chaos_cases.py`）**：纯确定性 `chaos_plan(seed, count:, max_steps:, skip_steps:)` 按种子排列 16 种网络/进程/开关动作（含 `first_router_dead` 仅在双异路由器时触发，以及 8 秒 `link_down`/`link_up`），复用现有注入与检查；初始出口保护规则按 `enabled: false` 预置；每步捕获超时异常（`step_completes`）并检验五条不变量（`status` ≤ 1s、`converges` 预期已连接时 45 秒内必须收敛回 `connected` 且隧道 DNS 与站点均通不漏判卡在 `reconnecting`/`holding`、该通则通该拦则拦、无路由循环改写、断开 ≤ 5s 恢复直连）；单次限 8 分钟内，支持 `--chaos-seed`、`--chaos-steps N` 与 `--chaos-skip 3,5`（及同名环境变量）指定种子、前缀重放与跳步最小化，失败写出 `chaos-failure.json` 含种子、完整序列、首条被打破的不变量、网关事件计数、转接日志最后 25 行、后台服务日志最后 40 行、路由表与重放命令。
 
 ### 141.3 验证级别
 
