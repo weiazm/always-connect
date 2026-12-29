@@ -355,7 +355,15 @@ impl Shared {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let Some(me) = me.upgrade() else { break };
-                            me.send(Event::Output { generation, stdout: is_stdout, bytes: buffer[..n].to_vec() });
+                            let read_at_ms = me.now_ms();
+                            let read_at_awake_ms = me.awake_ms();
+                            me.send(Event::Output {
+                                generation,
+                                stdout: is_stdout,
+                                bytes: buffer[..n].to_vec(),
+                                read_at_ms,
+                                read_at_awake_ms,
+                            });
                         }
                     }
                 }
@@ -385,7 +393,9 @@ impl Shared {
 
     // MARK: Output
 
-    pub(in crate::oc_engine) fn consume(self: &Arc<Self>, c: &mut Core, stdout: bool, bytes: &[u8]) {
+    pub(in crate::oc_engine) fn consume(
+        self: &Arc<Self>, c: &mut Core, stdout: bool, bytes: &[u8], read_at_ms: u64, read_at_awake_ms: u64,
+    ) {
         let buffer = if stdout { &mut c.out_buffer } else { &mut c.err_buffer };
         buffer.extend_from_slice(bytes);
         let mut lines = Vec::new();
@@ -394,14 +404,21 @@ impl Shared {
             lines.push(String::from_utf8_lossy(&line).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
         }
         for line in lines {
-            self.handle_line(c, &line, stdout);
+            self.handle_line_at(c, &line, stdout, read_at_ms, read_at_awake_ms);
         }
         if !stdout {
             self.observe_prompt(c);
         }
     }
 
+    #[cfg(test)]
     pub(in crate::oc_engine) fn handle_line(self: &Arc<Self>, c: &mut Core, line: &str, stdout: bool) {
+        self.handle_line_at(c, line, stdout, self.now_ms(), self.awake_ms());
+    }
+
+    pub(in crate::oc_engine) fn handle_line_at(
+        self: &Arc<Self>, c: &mut Core, line: &str, stdout: bool, read_at_ms: u64, read_at_awake_ms: u64,
+    ) {
         if !stdout && !c.hook_fired && !c.stop_requested {
             use crate::event_history::{record, Code, Detail};
             use crate::network_snapshot::{request, Reason};
@@ -518,11 +535,11 @@ impl Shared {
         }
         if Self::carries_login_input(c, line) {
             self.login_input_sent(c);
-            self.credential_sent(c);
+            self.credential_sent(c, read_at_ms, read_at_awake_ms);
         } else if line.starts_with("Got HTTP response:") {
             self.gateway_reply_began(c);
             if c.credential_sent_at_ms.is_some() {
-                self.credential_answered(c);
+                self.credential_answered(c, read_at_ms);
             }
         }
         if stdout {

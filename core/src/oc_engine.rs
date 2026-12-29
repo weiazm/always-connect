@@ -357,7 +357,7 @@ impl Timer {
 enum Event {
     Start,
     Stop { keep_session: bool, notify: bool },
-    Output { generation: u64, stdout: bool, bytes: Vec<u8> },
+    Output { generation: u64, stdout: bool, bytes: Vec<u8>, read_at_ms: u64, read_at_awake_ms: u64 },
     Exited { generation: u64 },
     Fire { timer: Timer, token: u64 },
     StopKill { pid: i32, generation: u64 },

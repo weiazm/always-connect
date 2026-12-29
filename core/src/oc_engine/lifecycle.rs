@@ -165,9 +165,9 @@ impl Shared {
                 self.network_event(c, Some(token), (self.hooks.network_available)());
             }
             Event::Stop { keep_session, notify } => self.stop(c, keep_session, notify),
-            Event::Output { generation, stdout, bytes } => {
+            Event::Output { generation, stdout, bytes, read_at_ms, read_at_awake_ms } => {
                 if generation == c.generation && c.child.is_some() && !c.recovery_suspended() {
-                    self.consume(c, stdout, &bytes);
+                    self.consume(c, stdout, &bytes, read_at_ms, read_at_awake_ms);
                 }
             }
             Event::Exited { generation } => {
@@ -795,10 +795,9 @@ impl Shared {
 
     // MARK: Approval wait (§30.9, §136.1)
 
-    pub(super) fn credential_sent(self: &Arc<Self>, c: &mut Core) {
-        let now = self.now_ms();
-        c.credential_sent_at_ms = Some(now);
-        c.credential_sent_awake_ms = Some(self.awake_ms());
+    pub(super) fn credential_sent(self: &Arc<Self>, c: &mut Core, sent_real_ms: u64, sent_awake_ms: u64) {
+        c.credential_sent_at_ms = Some(sent_real_ms);
+        c.credential_sent_awake_ms = Some(sent_awake_ms);
         c.credential_sent_in_attempt = true;
         c.last_credential_wait = 0.0;
         c.approval_waited = false;
@@ -806,17 +805,25 @@ impl Shared {
         c.approval_unanswered_expired = false;
         if !c.code_answered() {
             let quiet = c.config.approval_quiet_secs;
-            c.approval_probe_deadline_ms = Some(now.saturating_add(secs_to_ms(quiet)));
-            self.timer(c, Timer::ApprovalProbe, quiet);
+            let deadline = sent_real_ms.saturating_add(secs_to_ms(quiet));
+            c.approval_probe_deadline_ms = Some(deadline);
+            let left = deadline.saturating_sub(self.now_ms()) as f64 / 1000.0;
+            self.timer(c, Timer::ApprovalProbe, left);
             c.approval_unanswered_armed = true;
             let awake_limit = c.approval_unanswered_awake_secs();
             self.timer(c, Timer::ApprovalUnanswered, awake_limit);
         }
     }
 
-    pub(super) fn credential_answered(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn credential_answered(self: &Arc<Self>, c: &mut Core, answered_real_ms: u64) {
         if let Some(sent) = c.credential_sent_at_ms.take() {
-            c.last_credential_wait = self.now_ms().saturating_sub(sent) as f64 / 1000.0;
+            c.last_credential_wait = answered_real_ms.saturating_sub(sent) as f64 / 1000.0;
+        }
+        // If the reply arrived after the quiet window (§30.9, §43), the gateway
+        // already held the password for the phone even when Timer::ApprovalProbe
+        // lost the race or the engine loop was busy (§136.3).
+        if c.approval_probe_deadline_ms.is_some_and(|deadline| answered_real_ms >= deadline) {
+            c.approval_waited = true;
         }
         c.credential_sent_awake_ms = None;
         c.approval_probe_deadline_ms = None;
@@ -862,6 +869,8 @@ impl Shared {
         }
         let resume_after_exit = std::mem::take(&mut c.resume_after_exit);
         let gate_lost = std::mem::take(&mut c.gate_lost);
+        let exit_real = self.now_ms();
+        let exit_awake = self.awake_ms();
         // Partial trailing lines.
         for stdout in [true, false] {
             if c.network.paused || resume_after_exit || gate_lost {
@@ -870,7 +879,7 @@ impl Shared {
             let rest = std::mem::take(if stdout { &mut c.out_buffer } else { &mut c.err_buffer });
             if !rest.is_empty() {
                 let line = String::from_utf8_lossy(&rest).trim_matches(|ch| ch == '\n' || ch == '\r').to_string();
-                self.handle_line(c, &line, stdout);
+                self.handle_line_at(c, &line, stdout, exit_real, exit_awake);
             }
         }
         c.child = None;
@@ -878,6 +887,9 @@ impl Shared {
         Self::cancel(c, Timer::ApprovalProbe);
         Self::cancel(c, Timer::ApprovalUnanswered);
         Self::cancel(c, Timer::ConnectHook);
+        if c.approval_probe_deadline_ms.is_some_and(|deadline| exit_real >= deadline) {
+            c.approval_waited = true;
+        }
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
         c.credential_sent_awake_ms = None;
@@ -885,7 +897,7 @@ impl Shared {
         let connect_hook_timed_out = std::mem::take(&mut c.connect_hook_timed_out);
         let challenge_end = self.challenge_exit(c);
         if let Some(sent) = c.credential_sent_at_ms.take() {
-            c.last_credential_wait = self.now_ms().saturating_sub(sent) as f64 / 1000.0;
+            c.last_credential_wait = exit_real.saturating_sub(sent) as f64 / 1000.0;
         }
         self.leave_approval_wait(c, "openconnect exited");
         if c.stop_requested {

@@ -695,6 +695,8 @@ fn restoration_after_reaping_still_fences_output_until_exited_is_consumed() {
         generation,
         stdout: true,
         bytes: b"AC_HOOK connect tun=utun99 gateway=198.51.100.7\n".to_vec(),
+        read_at_ms: f.engine.shared.now_ms(),
+        read_at_awake_ms: f.engine.shared.awake_ms(),
     });
     f.engine.shared.send(Event::Respawn(0));
     f.barrier();

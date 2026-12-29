@@ -1,6 +1,10 @@
 //! Login engine resilience tests (DESIGN §136): sleep-inclusive deadlines
 //! and wake re-evaluation (F-07), connect-hook timeout (F-10), repeated
-//! password form refusals (F-12), and gateway-initiated disconnects (F-13).
+//! password form refusals and busy-engine classification (F-12), and
+//! gateway-initiated disconnects (F-13).
+//!
+//! Every scenario drives time via the injectable test clocks and waits on
+//! engine state / file-marker handshakes rather than fixed wall-clock sleeps.
 
 use super::*;
 use std::os::unix::fs::PermissionsExt;
@@ -25,6 +29,8 @@ fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
     }
     true
 }
+
+const WAIT: Duration = Duration::from_secs(10);
 
 impl Harness {
     fn new(name: &str, script: &str, tune: impl FnOnce(&mut Config)) -> Self {
@@ -61,9 +67,9 @@ impl Harness {
             username: "staff".into(),
             server: "https://vpn.example".into(),
             boot_session: "test-boot".into(),
-            approval_quiet_secs: 0.05,
+            approval_quiet_secs: 3.0,
             approval_expiry_minimum: 20.0,
-            push_backoff: vec![0.1],
+            push_backoff: vec![30.0],
             ..Config::default()
         };
         tune(&mut config);
@@ -107,7 +113,60 @@ impl Harness {
     fn barrier(&self) {
         let (tx, rx) = mpsc::channel();
         self.engine.send(Event::Barrier(tx));
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(WAIT).unwrap();
+    }
+
+    /// Fire a currently armed engine timer immediately on the engine thread.
+    fn fire_timer(&self, timer: Timer) {
+        let token = self.engine.shared.core.lock().unwrap().tokens[timer as usize];
+        assert_ne!(token, 0, "timer {timer:?} must be armed before firing");
+        self.engine.send(Event::Fire { timer, token });
+    }
+
+    /// Wait until the engine itself has processed the password line for `attempt`.
+    fn wait_credential_sent(&self, attempt: u32) {
+        assert!(wait_for(WAIT, || {
+            let c = self.engine.shared.core.lock().unwrap();
+            c.attempts == attempt && c.credential_sent_at_ms.is_some()
+        }), "engine did not record credential_sent for attempt {attempt}");
+    }
+
+    /// Wait until CSTP negotiation armed the one-shot connect-hook deadline for `attempt`.
+    fn wait_connect_hook_armed(&self, attempt: u32) {
+        assert!(wait_for(WAIT, || {
+            let c = self.engine.shared.core.lock().unwrap();
+            c.attempts == attempt && c.connect_hook_deadline_ms.is_some()
+        }), "engine did not arm connect-hook timer for attempt {attempt}");
+    }
+
+    /// Wait until the engine processed `AC_HOOK connect` for `attempt`.
+    fn wait_tunnel_connected(&self, attempt: u32) {
+        assert!(wait_for(WAIT, || {
+            let c = self.engine.shared.core.lock().unwrap();
+            c.attempts == attempt && c.hook_fired && c.tunnel_connected_at_ms.is_some()
+        }), "engine did not record tunnel_connected for attempt {attempt}");
+    }
+
+    /// Wait until `attempt` exited and entered respawn backoff, returning the remaining ms.
+    fn wait_respawn_waiting(&self, attempt: u32) -> u64 {
+        assert!(wait_for(WAIT, || {
+            let c = self.engine.shared.core.lock().unwrap();
+            c.attempts == attempt && c.respawn_waiting && c.respawn_deadline_ms.is_some()
+        }), "attempt {attempt} did not enter respawn backoff");
+        let c = self.engine.shared.core.lock().unwrap();
+        c.respawn_deadline_ms.unwrap().saturating_sub(self.engine.shared.now_ms())
+    }
+
+    /// Skip the pending respawn backoff via the test clock + wake path.
+    fn wake_past_respawn(&self, attempt: u32) -> u64 {
+        let left = self.wait_respawn_waiting(attempt);
+        self.advance_awake_ms(left + 100);
+        self.engine.system_woke();
+        left
+    }
+
+    fn signal(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "1").unwrap();
     }
 
     fn saw_detail(&self, needle: &str) -> bool {
@@ -126,7 +185,7 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         self.engine.stop(false, false);
-        let _ = self.terminal.recv_timeout(Duration::from_secs(5));
+        let _ = self.terminal.recv_timeout(WAIT);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -136,22 +195,31 @@ impl Drop for Harness {
 #[test]
 fn unanswered_password_expires_after_limit_and_reinitiates() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
 read -r password
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
-sleep 30
+sleep 30 &
+wait $!
 "#;
     let h = Harness::new("f07-unanswered", script, |c| {
-        c.approval_unanswered_secs = Some(0.25);
-        c.approval_unanswered_awake_secs = Some(0.25);
-        c.approval_quiet_secs = 0.05;
-        c.push_backoff = vec![0.05];
+        c.approval_unanswered_secs = Some(180.0);
+        c.approval_unanswered_awake_secs = Some(600.0);
+        c.approval_quiet_secs = 3.0;
+        c.push_backoff = vec![30.0];
         c.max_attempts = Some(2);
     });
+    h.use_test_clock();
     h.engine.start();
-    assert!(wait_for(Duration::from_secs(5), || h.saw_state(3)), "enters awaiting-approval");
-    assert!(wait_for(Duration::from_secs(5), || h.saw_detail("手机上的批准已超时")), "expires unanswered wait");
-    assert!(wait_for(Duration::from_secs(5), || h.attempts() >= 2), "re-initiates a second attempt");
-    assert!(h.terminal.try_recv().is_err() || h.attempts() >= 2, "must not stop as auth failure");
+    h.wait_credential_sent(1);
+    h.advance_awake_ms(5_000);
+    h.fire_timer(Timer::ApprovalProbe);
+    assert!(wait_for(WAIT, || h.saw_state(3)), "enters awaiting-approval");
+    h.advance_awake_ms(600_000);
+    h.fire_timer(Timer::ApprovalUnanswered);
+    assert!(wait_for(WAIT, || h.saw_detail("手机上的批准已超时")), "expires unanswered wait");
+    h.wake_past_respawn(1);
+    h.wait_credential_sent(2);
+    assert!(h.terminal.try_recv().is_err(), "must not stop as auth failure");
 }
 
 /// F-07(a)+(c): Closing the lid while waiting for phone approval leaves the
@@ -160,28 +228,27 @@ sleep 30
 #[test]
 fn woke_after_sleep_expires_unanswered_approval_at_once() {
     let script = r#"#!/bin/sh
-root=$(dirname "$0")
+trap 'exit 0' HUP TERM
 read -r password
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
-touch "$root/sent"
-sleep 30
+sleep 30 &
+wait $!
 "#;
     let h = Harness::new("f07-wake-approval", script, |c| {
         c.approval_unanswered_secs = Some(180.0);
         c.approval_quiet_secs = 3.0;
-        c.push_backoff = vec![0.05];
+        c.push_backoff = vec![30.0];
     });
     h.use_test_clock();
     h.engine.start();
-    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent").exists()));
-    h.barrier();
-    // Simulate 200 s of sleep: wall/boot clock jumped, Instant barely moved.
+    h.wait_credential_sent(1);
+    // Simulate 200 s of sleep: real clock jumped while awake clock stayed put.
     h.advance_ms(200_000);
     h.engine.system_woke();
-    assert!(wait_for(Duration::from_secs(3), || h.saw_detail("手机上的批准已超时")),
+    assert!(wait_for(WAIT, || h.saw_detail("手机上的批准已超时")),
         "wake must expire the 180 s unanswered approval immediately");
-    assert!(wait_for(Duration::from_secs(3), || h.attempts() >= 2),
-        "must re-initiate after waking from sleep");
+    h.wake_past_respawn(1);
+    h.wait_credential_sent(2);
 }
 
 /// F-07(a): Staying continuously awake must NOT expire at 180 s (never guess a
@@ -190,24 +257,26 @@ sleep 30
 #[test]
 fn awake_unanswered_password_does_not_expire_at_180s_and_uses_10_minute_backstop() {
     let script = r#"#!/bin/sh
-root=$(dirname "$0")
+trap 'exit 0' HUP TERM
 read -r password
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
-touch "$root/sent"
-sleep 30
+sleep 30 &
+wait $!
 "#;
     let h = Harness::new("f07-awake-backstop", script, |c| {
         c.approval_unanswered_secs = Some(180.0);
         c.approval_unanswered_awake_secs = Some(600.0);
-        c.approval_quiet_secs = 0.05;
-        c.push_backoff = vec![0.05];
+        c.approval_quiet_secs = 3.0;
+        c.push_backoff = vec![30.0];
     });
     h.use_test_clock();
     h.engine.start();
-    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent").exists()));
-    assert!(wait_for(Duration::from_secs(3), || h.saw_state(3)), "enters awaiting-approval");
-    // 200 s pass while awake (sleep gap = 0 < 30 s): must NOT expire at 180 s.
-    h.advance_awake_ms(200_000);
+    h.wait_credential_sent(1);
+    h.advance_awake_ms(5_000);
+    h.engine.network_changed();
+    assert!(wait_for(WAIT, || h.saw_state(3)), "enters awaiting-approval");
+    // 200 s total while awake (sleep gap = 0 < 30 s): must NOT expire at 180 s.
+    h.advance_awake_ms(195_000);
     h.engine.network_changed();
     h.barrier();
     assert!(!h.saw_detail("手机上的批准已超时"),
@@ -216,10 +285,10 @@ sleep 30
     // Another 410 s awake (total 610 s >= 600 s backstop): now expires as dead connection.
     h.advance_awake_ms(410_000);
     h.engine.network_changed();
-    assert!(wait_for(Duration::from_secs(3), || h.saw_detail("手机上的批准已超时")),
+    assert!(wait_for(WAIT, || h.saw_detail("手机上的批准已超时")),
         "awake wait past 10-minute backstop must expire and re-initiate");
-    assert!(wait_for(Duration::from_secs(3), || h.attempts() >= 2),
-        "must re-initiate after 10-minute awake backstop");
+    h.wake_past_respawn(1);
+    h.wait_credential_sent(2);
 }
 
 /// F-07(a): Pure sleep-vs-awake threshold check (gap >= 30 s -> 180 s, else 600 s).
@@ -243,34 +312,38 @@ fn approval_wait_remaining_distinguishes_sleep_gap_from_awake_wait() {
 #[test]
 fn sleep_before_late_login_failed_is_expired_not_wrong_password() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
 root=$(dirname "$0")
 read -r password
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
-# Only the first attempt is refused; the next one waits for the phone.
-[ -f "$root/sent" ] && exec sleep 30
-touch "$root/sent"
-while [ ! -f "$root/fail" ]; do sleep 0.01; done
-printf 'Got HTTP response: HTTP/1.1 200 OK\n'
-printf 'Login failed.\n' >&2
-exit 1
+if [ "$count" -eq 1 ]; then
+    while [ ! -f "$root/fail-1" ]; do sleep 0.01; done
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    printf 'Login failed.\n' >&2
+    exit 1
+fi
+sleep 30 &
+wait $!
 "#;
     let h = Harness::new("f07-sleep-late-fail", script, |c| {
         c.approval_quiet_secs = 10.0;
         c.approval_expiry_minimum = 20.0;
         c.approval_unanswered_secs = Some(180.0);
-        c.push_backoff = vec![0.05];
+        c.push_backoff = vec![30.0];
     });
     h.use_test_clock();
     h.engine.start();
-    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent").exists()));
-    h.barrier();
-    // 60 s passed during sleep, while awake Instant is < 1 s.
+    h.wait_credential_sent(1);
+    // 60 s passed during sleep, while awake clock stayed at 0.
     h.advance_ms(60_000);
-    std::fs::write(h.dir.join("fail"), "1").unwrap();
-    assert!(wait_for(Duration::from_secs(3), || h.saw_detail("手机上的批准已超时")),
+    h.signal("fail-1");
+    assert!(wait_for(WAIT, || h.saw_detail("手机上的批准已超时")),
         "60 s of sleep before Login failed. must count as expired approval");
-    assert!(wait_for(Duration::from_secs(3), || h.attempts() >= 2),
-        "must re-initiate instead of stopping");
+    h.wake_past_respawn(1);
+    h.wait_credential_sent(2);
     assert!(h.terminal.try_recv().is_err(),
         "must never terminate as AuthFailure or ApprovalDeclined");
 }
@@ -281,6 +354,7 @@ exit 1
 #[test]
 fn woke_after_sleep_runs_overdue_respawn_backoff_immediately() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
 root=$(dirname "$0")
 read -r password
 count=$(cat "$root/count" 2>/dev/null || echo 0)
@@ -288,14 +362,14 @@ count=$((count + 1))
 echo "$count" > "$root/count"
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
 if [ "$count" -eq 1 ]; then
-    touch "$root/sent1"
-    while [ ! -f "$root/fail1" ]; do sleep 0.01; done
+    while [ ! -f "$root/fail-1" ]; do sleep 0.01; done
     printf 'Got HTTP response: HTTP/1.1 200 OK\n'
     printf 'Login failed.\n' >&2
     exit 1
 fi
 touch "$root/attempt2"
-sleep 30
+sleep 30 &
+wait $!
 "#;
     let h = Harness::new("f07-wake-backoff", script, |c| {
         c.approval_quiet_secs = 10.0;
@@ -304,16 +378,15 @@ sleep 30
     });
     h.use_test_clock();
     h.engine.start();
-    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent1").exists()));
-    h.barrier();
+    h.wait_credential_sent(1);
     h.advance_ms(60_000);
-    std::fs::write(h.dir.join("fail1"), "1").unwrap();
-    assert!(wait_for(Duration::from_secs(3), || h.engine.shared.core.lock().unwrap().respawn_waiting),
-        "attempt 1 expired and entered 300 s respawn backoff");
+    h.signal("fail-1");
+    h.wait_respawn_waiting(1);
     // Sleep 400 s: backoff deadline (300 s * 1.2 max jitter = 360 s) has passed.
     h.advance_ms(400_000);
     h.engine.system_woke();
-    assert!(wait_for(Duration::from_secs(3), || h.dir.join("attempt2").exists()),
+    h.wait_credential_sent(2);
+    assert!(wait_for(WAIT, || h.dir.join("attempt2").exists()),
         "wake past backoff deadline must spawn attempt 2 immediately");
 }
 
@@ -347,10 +420,16 @@ printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
 while [ ! -f "$root/done" ]; do sleep 0.01; done
 "#;
     let h = Harness::new("f10-connect-hook", script, |c| {
-        c.connect_hook_timeout_secs = Some(0.25);
+        c.connect_hook_timeout_secs = Some(30.0);
     });
+    h.use_test_clock();
     h.engine.start();
-    assert!(wait_for(Duration::from_secs(5), || h.saw_state(4)),
+    h.wait_connect_hook_armed(1);
+    h.advance_awake_ms(31_000);
+    h.engine.system_woke();
+    h.wake_past_respawn(1);
+    h.wait_tunnel_connected(2);
+    assert!(wait_for(WAIT, || h.saw_state(4)),
         "attempt 2 must recover and connect after attempt 1's missing connect hook");
     assert_eq!(std::fs::read_to_string(h.dir.join("sig-1")).unwrap().trim(), "HUP",
         "must send SIGHUP to preserve the gateway session");
@@ -360,7 +439,7 @@ while [ ! -f "$root/done" ]; do sleep 0.01; done
     let creds = std::fs::read_to_string(h.dir.join("creds")).unwrap();
     assert!(creds.lines().any(|l| l == "2 savedcookie99"),
         "attempt 2 must receive the saved cookie: {creds}");
-    std::fs::write(h.dir.join("done"), "1").unwrap();
+    h.signal("done");
 }
 
 /// F-10: Repeated missing connect hooks preserve the cookie and surface a clear
@@ -368,12 +447,12 @@ while [ ! -f "$root/done" ]; do sleep 0.01; done
 #[test]
 fn repeated_missing_connect_hook_reports_configuration_failure() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
 root=$(dirname "$0")
 read -r cred
 count=$(cat "$root/count" 2>/dev/null || echo 0)
 count=$((count + 1))
 echo "$count" > "$root/count"
-trap 'exit 0' HUP TERM
 printf '> CONNECT /CSCOSSLC/tunnel HTTP/1.1\n'
 printf '> Cookie: webvpn=savedcookie99\n'
 printf 'Got CONNECT response: HTTP/1.1 200 OK\n'
@@ -382,10 +461,20 @@ sleep 30 &
 wait $!
 "#;
     let h = Harness::new("f10-repeated", script, |c| {
-        c.connect_hook_timeout_secs = Some(0.2);
+        c.connect_hook_timeout_secs = Some(30.0);
     });
+    h.use_test_clock();
     h.engine.start();
-    assert!(wait_for(Duration::from_secs(6), || h.saw_detail(LOGIN_CONFIG_REPEATED)),
+    h.wait_connect_hook_armed(1);
+    h.advance_awake_ms(31_000);
+    h.engine.system_woke();
+    assert!(wait_for(WAIT, || h.saw_detail(LOGIN_CONFIG_TIMEOUT)),
+        "first connect-hook timeout must report the initial config failure reason");
+    h.wake_past_respawn(1);
+    h.wait_connect_hook_armed(2);
+    h.advance_awake_ms(31_000);
+    h.engine.system_woke();
+    assert!(wait_for(WAIT, || h.saw_detail(LOGIN_CONFIG_REPEATED)),
         "consecutive connect-hook timeouts must report the repeated failure reason");
     assert!(login_failure_detail(LOGIN_CONFIG_REPEATED).is_some(),
         "repeated config failure must pass through own_login_failure allowlist");
@@ -399,10 +488,14 @@ wait $!
 #[test]
 fn repeated_password_form_after_silence_follows_declined_rule_and_stops() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
 root=$(dirname "$0")
 read -r password
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
-sleep 0.15
+while [ ! -f "$root/reply-$count" ]; do sleep 0.01; done
 printf 'Got HTTP response: HTTP/1.1 200 OK\n'
 printf '< <auth id="main"><message>Access denied.</message><form><input type="password" name="password" label="Password:"/></form></auth>\n'
 printf 'Password:' >&2
@@ -412,16 +505,184 @@ fi
 exit 1
 "#;
     let h = Harness::new("f12-slow-bare-refusal", script, |c| {
-        c.approval_quiet_secs = 0.05;
+        c.approval_quiet_secs = 3.0;
         c.approval_expiry_minimum = 60.0;
-        c.push_backoff = vec![0.05];
+        c.push_backoff = vec![30.0];
         c.max_attempts = Some(4);
     });
+    h.use_test_clock();
     h.engine.start();
-    assert_eq!(h.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::ApprovalDeclined as i32),
+
+    h.wait_credential_sent(1);
+    h.advance_awake_ms(5_000);
+    h.engine.system_woke();
+    assert!(wait_for(WAIT, || h.saw_state(3)), "attempt 1 enters awaiting-approval");
+    h.signal("reply-1");
+    h.wake_past_respawn(1);
+
+    h.wait_credential_sent(2);
+    h.advance_awake_ms(5_000);
+    h.engine.system_woke();
+    h.signal("reply-2");
+
+    assert_eq!(h.terminal.recv_timeout(WAIT).ok(), Some(Terminal::ApprovalDeclined as i32),
         "repeated password form after approval wait must stop as ApprovalDeclined");
     assert_eq!(h.attempts(), 2, "must try once more (§43) and never a third time");
     assert!(h.saw_detail("手机上的登录确认没有通过，"), "must report declined confirmation");
+}
+
+/// F-12 product race regression: If the gateway held the password past the
+/// quiet approval window and then declined, the reply may arrive before
+/// Timer::ApprovalProbe fires on a busy machine. The engine must judge from
+/// the elapsed wait (read timestamps) and still treat it as ApprovalDeclined,
+/// NEVER misclassifying it as CredentialsRejected (which would pause auto-connect).
+#[test]
+fn approval_probe_timer_race_still_treats_slow_refusal_as_declined() {
+    let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
+root=$(dirname "$0")
+read -r password
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+while [ ! -f "$root/reply-$count" ]; do sleep 0.01; done
+printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+printf 'Login failed.\n' >&2
+exit 1
+"#;
+    let h = Harness::new("f12-probe-race", script, |c| {
+        c.approval_quiet_secs = 3.0;
+        c.approval_expiry_minimum = 60.0;
+        c.push_backoff = vec![30.0];
+        c.max_attempts = Some(4);
+    });
+    h.use_test_clock();
+    h.engine.start();
+
+    for attempt in 1..=2 {
+        h.wait_credential_sent(attempt);
+        // Advance past the 3 s quiet window WITHOUT letting Timer::ApprovalProbe fire.
+        h.advance_awake_ms(4_000);
+        assert!(!h.engine.shared.core.lock().unwrap().approval_waited,
+            "Timer::ApprovalProbe has not fired yet before the reply arrives");
+        h.signal(&format!("reply-{attempt}"));
+        if attempt == 1 {
+            h.wake_past_respawn(1);
+        }
+    }
+
+    assert_eq!(h.terminal.recv_timeout(WAIT).ok(), Some(Terminal::ApprovalDeclined as i32),
+        "slow refusal arriving ahead of Timer::ApprovalProbe must stay ApprovalDeclined, never CredentialsRejected");
+    assert_eq!(h.attempts(), 2);
+}
+
+/// F-12 product race regression: When the engine's main loop is blocked for
+/// seconds while pipe output events queue up in the inbox, classification must
+/// use the read timestamps carried on Event::Output:
+/// - a 4 s phone decline queued behind a busy loop stays ApprovalDeclined;
+/// - a 50 ms wrong password queued behind a busy loop stays CredentialsRejected.
+#[test]
+fn busy_engine_loop_uses_read_timestamps_for_refusal_classification() {
+    let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
+root=$(dirname "$0")
+read -r password
+while [ ! -f "$root/exit" ]; do sleep 0.01; done
+exit 1
+"#;
+
+    // Direction A: 4 s phone decline queued while the main loop was busy for 5 s.
+    let slow = Harness::new("f12-busy-slow", script, |c| {
+        c.approval_quiet_secs = 3.0;
+        c.approval_expiry_minimum = 60.0;
+        c.push_backoff = vec![30.0];
+        c.max_attempts = Some(2);
+    });
+    slow.use_test_clock();
+    slow.engine.start();
+    assert!(wait_for(WAIT, || {
+        let c = slow.engine.shared.core.lock().unwrap();
+        c.attempts == 1 && c.child.is_some()
+    }));
+    let gen = slow.engine.shared.core.lock().unwrap().generation;
+    slow.advance_awake_ms(5_000);
+    slow.engine.send(Event::Output {
+        generation: gen,
+        stdout: true,
+        bytes: b"> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><password>x</password></auth></config-auth>\n".to_vec(),
+        read_at_ms: 1_000_000,
+        read_at_awake_ms: 1_000_000,
+    });
+    slow.engine.send(Event::Output {
+        generation: gen,
+        stdout: true,
+        bytes: b"Got HTTP response: HTTP/1.1 200 OK\n".to_vec(),
+        read_at_ms: 1_004_000,
+        read_at_awake_ms: 1_004_000,
+    });
+    slow.engine.send(Event::Output {
+        generation: gen,
+        stdout: false,
+        bytes: b"Login failed.\n".to_vec(),
+        read_at_ms: 1_004_000,
+        read_at_awake_ms: 1_004_000,
+    });
+    slow.barrier();
+    {
+        let c = slow.engine.shared.core.lock().unwrap();
+        assert!(c.approval_waited, "4 s gap between read timestamps must set approval_waited");
+        assert!((c.last_credential_wait - 4.0).abs() < 0.01, "expected 4.0 s wait, got {}", c.last_credential_wait);
+    }
+    slow.signal("exit");
+    slow.wait_respawn_waiting(1);
+    assert!(slow.terminal.try_recv().is_err(), "first slow decline must retry once instead of emitting CredentialsRejected");
+
+    // Direction B: 50 ms wrong password queued while the main loop was busy for 5 s.
+    let fast = Harness::new("f12-busy-fast", script, |c| {
+        c.approval_quiet_secs = 3.0;
+        c.approval_expiry_minimum = 60.0;
+        c.push_backoff = vec![30.0];
+        c.max_attempts = Some(2);
+    });
+    fast.use_test_clock();
+    fast.engine.start();
+    assert!(wait_for(WAIT, || {
+        let c = fast.engine.shared.core.lock().unwrap();
+        c.attempts == 1 && c.child.is_some()
+    }));
+    let gen = fast.engine.shared.core.lock().unwrap().generation;
+    fast.advance_awake_ms(5_000);
+    fast.engine.send(Event::Output {
+        generation: gen,
+        stdout: true,
+        bytes: b"> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><password>x</password></auth></config-auth>\n".to_vec(),
+        read_at_ms: 1_000_000,
+        read_at_awake_ms: 1_000_000,
+    });
+    fast.engine.send(Event::Output {
+        generation: gen,
+        stdout: true,
+        bytes: b"Got HTTP response: HTTP/1.1 200 OK\n".to_vec(),
+        read_at_ms: 1_000_050,
+        read_at_awake_ms: 1_000_050,
+    });
+    fast.engine.send(Event::Output {
+        generation: gen,
+        stdout: false,
+        bytes: b"Login failed.\n".to_vec(),
+        read_at_ms: 1_000_050,
+        read_at_awake_ms: 1_000_050,
+    });
+    fast.barrier();
+    {
+        let c = fast.engine.shared.core.lock().unwrap();
+        assert!(!c.approval_waited, "50 ms gap between read timestamps must NOT set approval_waited");
+        assert!((c.last_credential_wait - 0.05).abs() < 0.01, "expected 0.05 s wait, got {}", c.last_credential_wait);
+    }
+    fast.signal("exit");
+    assert_eq!(fast.terminal.recv_timeout(WAIT).ok(), Some(Terminal::CredentialsRejected as i32),
+        "50 ms wrong password queued during busy loop must still stop as CredentialsRejected");
 }
 
 /// F-12: Only explicit gateway username/password refusal emits
@@ -437,12 +698,13 @@ printf 'Login failed.\n' >&2
 exit 1
 "#;
     let h1 = Harness::new("f12-cred-rejected", wrong_pass, |c| {
-        c.approval_quiet_secs = 3.0;
-        c.approval_expiry_minimum = 20.0;
+        c.approval_quiet_secs = 30.0;
+        c.approval_expiry_minimum = 60.0;
     });
+    h1.use_test_clock();
     h1.engine.start();
     assert_eq!(
-        h1.terminal.recv_timeout(Duration::from_secs(5)).ok(),
+        h1.terminal.recv_timeout(WAIT).ok(),
         Some(Terminal::CredentialsRejected as i32),
         "immediate Login failed. must emit CredentialsRejected"
     );
@@ -457,7 +719,7 @@ exit 1
     });
     h2.engine.start();
     assert_eq!(
-        h2.terminal.recv_timeout(Duration::from_secs(5)).ok(),
+        h2.terminal.recv_timeout(WAIT).ok(),
         Some(Terminal::AuthFailure as i32),
         "bad group must emit AuthFailure, not CredentialsRejected"
     );
@@ -469,12 +731,14 @@ exit 1
 #[test]
 fn server_disconnect_records_reason_backs_off_and_stops_after_consecutive_kicks() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
 root=$(dirname "$0")
 read -r cred
 count=$(cat "$root/count" 2>/dev/null || echo 0)
 count=$((count + 1))
 echo "$count" > "$root/count"
 printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+while [ ! -f "$root/kick-$count" ]; do sleep 0.01; done
 printf "Received server disconnect: b0 'User disconnected'\n" >&2
 printf 'Session terminated by server; exiting.\n' >&2
 exit 1
@@ -485,25 +749,18 @@ exit 1
     });
     h.use_test_clock();
     h.engine.start();
-    // Advance the test clock only 5 s on each kick (< 60 s stability window),
-    // and let system_woke skip the real-time backoff sleep so the test is fast
-    // while verifying that the second backoff deadline is strictly longer than the first.
     let mut delays = Vec::new();
-    for attempt in 1..SERVER_DISCONNECT_LIMIT {
-        assert!(wait_for(Duration::from_secs(5), || {
-            let c = h.engine.shared.core.lock().unwrap();
-            c.attempts == attempt && c.respawn_waiting
-        }), "attempt {attempt} should enter respawn backoff");
-        let (now, deadline) = {
-            let c = h.engine.shared.core.lock().unwrap();
-            (h.engine.shared.now_ms(), c.respawn_deadline_ms.expect("respawn deadline"))
-        };
-        delays.push(deadline.saturating_sub(now));
-        h.advance_ms(deadline.saturating_sub(now) + 100);
-        h.engine.system_woke();
+    for attempt in 1..=SERVER_DISCONNECT_LIMIT {
+        h.wait_tunnel_connected(attempt);
+        // Tunnel lives 5 s (< 60 s stability window) before being kicked.
+        h.advance_awake_ms(5_000);
+        h.signal(&format!("kick-{attempt}"));
+        if attempt < SERVER_DISCONNECT_LIMIT {
+            delays.push(h.wake_past_respawn(attempt));
+        }
     }
     assert_eq!(
-        h.terminal.recv_timeout(Duration::from_secs(5)).ok(),
+        h.terminal.recv_timeout(WAIT).ok(),
         Some(Terminal::ServerDisconnected as i32),
         "must stop with Terminal::ServerDisconnected after {} consecutive kicks",
         SERVER_DISCONNECT_LIMIT
@@ -532,20 +789,21 @@ exit 1
 #[test]
 fn long_lived_tunnel_resets_backoff_and_server_disconnect_counter() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
 root=$(dirname "$0")
 read -r cred
 count=$(cat "$root/count" 2>/dev/null || echo 0)
 count=$((count + 1))
 echo "$count" > "$root/count"
 printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
-touch "$root/up-$count"
 while [ ! -f "$root/kick-$count" ]; do sleep 0.01; done
 if [ "$count" -le 3 ]; then
     printf "Received server disconnect: b3 'Session timeout'\n" >&2
     printf 'Session terminated by server; exiting.\n' >&2
     exit 1
 fi
-sleep 30
+sleep 30 &
+wait $!
 "#;
     let h = Harness::new("f13-stable-reset", script, |c| {
         c.stable_tunnel_secs = Some(60.0);
@@ -556,38 +814,25 @@ sleep 30
 
     // Attempts 1 and 2: short-lived (5 s < 60 s) kicks -> consecutive = 1, 2.
     for n in 1..=2 {
-        assert!(wait_for(Duration::from_secs(5), || h.dir.join(format!("up-{n}")).exists()));
-        h.barrier();
-        h.advance_ms(5_000);
-        std::fs::write(h.dir.join(format!("kick-{n}")), "1").unwrap();
-        assert!(wait_for(Duration::from_secs(5), || h.engine.shared.core.lock().unwrap().respawn_waiting));
-        let left = {
-            let c = h.engine.shared.core.lock().unwrap();
-            c.respawn_deadline_ms.unwrap().saturating_sub(h.engine.shared.now_ms())
-        };
-        h.advance_ms(left + 100);
-        h.engine.system_woke();
+        h.wait_tunnel_connected(n);
+        h.advance_awake_ms(5_000);
+        h.signal(&format!("kick-{n}"));
+        h.wake_past_respawn(n);
     }
 
     // Attempt 3: lives 90 s (>= 60 s!) before being kicked -> resets counter and backoff.
-    assert!(wait_for(Duration::from_secs(5), || h.dir.join("up-3").exists()));
-    h.barrier();
-    h.advance_ms(90_000);
-    std::fs::write(h.dir.join("kick-3"), "1").unwrap();
-    assert!(wait_for(Duration::from_secs(5), || h.engine.shared.core.lock().unwrap().respawn_waiting),
-        "a tunnel that lived 90 s must reset consecutive kicks and retry instead of stopping");
-    let (consecutive, delay_ms) = {
-        let c = h.engine.shared.core.lock().unwrap();
-        (c.consecutive_server_disconnects, c.respawn_deadline_ms.unwrap().saturating_sub(h.engine.shared.now_ms()))
-    };
+    h.wait_tunnel_connected(3);
+    h.advance_awake_ms(90_000);
+    h.signal("kick-3");
+    let delay_ms = h.wait_respawn_waiting(3);
+    let consecutive = h.engine.shared.core.lock().unwrap().consecutive_server_disconnects;
     assert_eq!(consecutive, 1, "counter reset before counting the post-stable kick as #1");
     assert!(delay_ms <= 2_000, "backoff reset after 90 s uptime, got {delay_ms} ms");
 
     // Advance past ~1 s backoff and verify attempt 4 comes up.
-    h.advance_ms(delay_ms + 100);
+    h.advance_awake_ms(delay_ms + 100);
     h.engine.system_woke();
-    assert!(wait_for(Duration::from_secs(5), || h.dir.join("up-4").exists()),
-        "attempt 4 must come up after stable reset");
+    h.wait_tunnel_connected(4);
     assert!(h.terminal.try_recv().is_err(), "must not have terminated");
 }
 
@@ -597,8 +842,14 @@ sleep 30
 #[test]
 fn server_disconnect_stop_holds_when_drop_protection_on_and_releases_when_off() {
     let script = r#"#!/bin/sh
+trap 'exit 0' HUP TERM
+root=$(dirname "$0")
 read -r cred
+count=$(cat "$root/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$root/count"
 printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+while [ ! -f "$root/kick-$count" ]; do sleep 0.01; done
 printf "Received server disconnect: b0 'User disconnected'\n" >&2
 printf 'Session terminated by server; exiting.\n' >&2
 exit 1
@@ -662,20 +913,29 @@ exit 1
         engine.set_test_clock(Arc::new(move || c1.load(Ordering::SeqCst)));
         engine.set_test_awake_clock(Arc::new(move || a1.load(Ordering::SeqCst)));
         engine.start();
-        for attempt in 1..SERVER_DISCONNECT_LIMIT {
-            assert!(wait_for(Duration::from_secs(5), || {
+        for attempt in 1..=SERVER_DISCONNECT_LIMIT {
+            assert!(wait_for(WAIT, || {
                 let c = engine.shared.core.lock().unwrap();
-                c.attempts == attempt && c.respawn_waiting
+                c.attempts == attempt && c.hook_fired && c.tunnel_connected_at_ms.is_some()
             }));
-            let left = {
-                let c = engine.shared.core.lock().unwrap();
-                c.respawn_deadline_ms.unwrap().saturating_sub(engine.shared.now_ms())
-            };
-            clock.fetch_add(left + 100, Ordering::SeqCst);
-            awake.fetch_add(left + 100, Ordering::SeqCst);
-            engine.system_woke();
+            clock.fetch_add(5_000, Ordering::SeqCst);
+            awake.fetch_add(5_000, Ordering::SeqCst);
+            std::fs::write(dir.join(format!("kick-{attempt}")), "1").unwrap();
+            if attempt < SERVER_DISCONNECT_LIMIT {
+                assert!(wait_for(WAIT, || {
+                    let c = engine.shared.core.lock().unwrap();
+                    c.attempts == attempt && c.respawn_waiting && c.respawn_deadline_ms.is_some()
+                }));
+                let left = {
+                    let c = engine.shared.core.lock().unwrap();
+                    c.respawn_deadline_ms.unwrap().saturating_sub(engine.shared.now_ms())
+                };
+                clock.fetch_add(left + 100, Ordering::SeqCst);
+                awake.fetch_add(left + 100, Ordering::SeqCst);
+                engine.system_woke();
+            }
         }
-        assert_eq!(terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::ServerDisconnected as i32));
+        assert_eq!(terminal.recv_timeout(WAIT).ok(), Some(Terminal::ServerDisconnected as i32));
         if drop_protection {
             assert!(guard.is_holding() && guard.is_blocking_own(),
                 "drop protection ON must keep pf blocking after ServerDisconnected");
@@ -690,7 +950,3 @@ exit 1
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
-
-
-
