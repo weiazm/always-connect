@@ -1,0 +1,73 @@
+import Foundation
+
+extension HelperSession {
+    /// SIGTERM from launchd.
+    ///
+    /// - `releaseNetwork == false` (service update in progress, marked by
+    ///   `service-update.pending`): keep pf held for the replacement service
+    ///   to adopt; finish any already-stopping connection first (§80), then
+    ///   end openconnect with SIGHUP so the saved cookie survives the swap.
+    /// - `releaseNetwork == true` (SIGTERM without a fresh update marker,
+    ///   e.g. the user turned the background item off in Login Items, or
+    ///   system shutdown, DESIGN §140.1): treat as an intentional quit —
+    ///   release pf and restore routes/DNS instead of leaving the Mac blocked.
+    ///   Bounded well inside launchd's 20 s SIGKILL window.
+    func shutdown(releaseNetwork: Bool = false) {
+        if !releaseNetwork {
+            let (current, winding) = queue.sync { () -> (CLIOrchestrator?, [CLIOrchestrator]) in
+                (engine, [engine, stoppingEngine].compactMap { $0 }.filter { $0.stopRequested })
+            }
+            if !winding.isEmpty {
+                let group = DispatchGroup()
+                for engine in winding {
+                    group.enter()
+                    engine.stop(keepSession: true, completion: { group.leave() })
+                }
+                if group.wait(timeout: .now() + 10) == .timedOut {
+                    Self.log("shutdown: the stopping connection did not finish within 10 s")
+                }
+            }
+            current?.killChild()
+            queue.sync { stopProxyOnly() }
+            return
+        }
+
+        let engines: [CLIOrchestrator] = queue.sync {
+            proxyOnlyOrphan?.cancel()
+            proxyOnlyOrphan = nil
+            proxyOnlyWanted = false
+            stopProxyOnly(handover: false)
+            pendingLogin = nil
+            startGeneration += 1
+            preparedLogin = nil
+            relay = nil
+            userReleased = true
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)
+            var list: [CLIOrchestrator] = []
+            if let current = engine { list.append(current) }
+            if let stopping = stoppingEngine, stopping !== engine { list.append(stopping) }
+            engine = nil
+            activeParameters = nil
+            stoppingEngine = nil
+            return list
+        }
+        if !engines.isEmpty {
+            let group = DispatchGroup()
+            for item in engines {
+                group.enter()
+                item.stop(keepSession: false, completion: { group.leave() })
+            }
+            if group.wait(timeout: .now() + 10) == .timedOut {
+                Self.log("shutdown: the connection did not finish releasing within 10 s")
+                engines.forEach { $0.killChild() }
+                CLIOrchestrator.restoreLocalNetworkWithoutEngine(
+                    reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
+            }
+            // Guarantee pf is released even if a late engine event re-applied a hold.
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)
+        } else {
+            CLIOrchestrator.restoreLocalNetworkWithoutEngine(
+                reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
+        }
+    }
+}

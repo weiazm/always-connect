@@ -10,12 +10,70 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const MAX_RECORD_BYTES: u64 = 512;
+/// Sleep gap (continuous - uptime) large enough to mean the Mac slept (DESIGN §140.2).
+const WAKE_SLEEP_THRESHOLD: i64 = 5;
+/// After wake, require this many awake seconds with a physical network before
+/// judging an expired lease offline and resetting.
+const WAKE_PHYSICAL_SETTLE_SECONDS: i64 = 15;
+/// Upper bound on waiting for a physical network after wake so an unplugged
+/// Mac still recovers.
+const WAKE_MAX_WAIT_SECONDS: i64 = 45;
+const WAKE_POLL_SECONDS: i64 = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    wall: i64,
+    continuous: i64,
+    uptime: i64,
+}
+
+impl Clock {
+    #[cfg(test)]
+    fn wall_only(now: i64) -> Self {
+        Self { wall: now, continuous: now, uptime: now }
+    }
+
+    fn sleep_offset(self) -> i64 {
+        self.continuous.saturating_sub(self.uptime)
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct Lease {
     boot: String,
     uid: u32,
     deadline: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uptime_deadline: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sleep_base: Option<i64>,
+}
+
+impl Lease {
+    fn sleep_elapsed(&self, clock: Clock) -> i64 {
+        self.sleep_base
+            .map(|base| clock.sleep_offset().saturating_sub(base).max(0))
+            .unwrap_or(0)
+    }
+
+    /// Due when awake uptime reached the lease duration OR the wall clock
+    /// moved past the deadline without sleep accounting for the jump (FB-07).
+    fn is_due(&self, clock: Clock) -> bool {
+        let awake_due = self.uptime_deadline.is_some_and(|d| clock.uptime >= d);
+        let wall_due = clock.wall.saturating_sub(self.sleep_elapsed(clock)) >= self.deadline;
+        awake_due || wall_due
+    }
+
+    fn wait_seconds(&self, clock: Clock) -> i64 {
+        let wall_remaining = self
+            .deadline
+            .saturating_sub(clock.wall.saturating_sub(self.sleep_elapsed(clock)));
+        let remaining = self
+            .uptime_deadline
+            .map(|d| d.saturating_sub(clock.uptime).min(wall_remaining))
+            .unwrap_or(wall_remaining);
+        remaining.max(1)
+    }
 }
 
 struct Store<'a> {
@@ -110,10 +168,21 @@ impl Store<'_> {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn arm<T>(&self, uid: u32, deadline: i64, now: i64, capture: impl FnOnce() -> T) -> io::Result<T> {
+        self.arm_with_clock(uid, deadline, Clock::wall_only(now), capture)
+    }
+
+    fn arm_with_clock<T>(
+        &self,
+        uid: u32,
+        deadline: i64,
+        clock: Clock,
+        capture: impl FnOnce() -> T,
+    ) -> io::Result<T> {
         if self.boot.is_empty()
-            || deadline <= now
-            || deadline > now.saturating_add(MAX_NETWORK_FALLBACK_LEASE_SECONDS)
+            || deadline <= clock.wall
+            || deadline > clock.wall.saturating_add(MAX_NETWORK_FALLBACK_LEASE_SECONDS)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -126,10 +195,13 @@ impl Store<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        let lease_seconds = deadline - clock.wall;
         let lease = Lease {
             boot: self.boot.into(),
             uid,
             deadline,
+            uptime_deadline: Some(clock.uptime.saturating_add(lease_seconds)),
+            sleep_base: Some(clock.sleep_offset()),
         };
         let bytes = serde_json::to_vec(&lease)?;
         let mut random = [0u8; 8];
@@ -170,14 +242,40 @@ impl Store<'_> {
         Ok(Some(report))
     }
 
+    #[cfg(test)]
     fn run(
         &self,
         now: impl Fn() -> i64,
         mut wait_until: impl FnMut(i64) -> io::Result<()>,
+        probe: impl FnMut() -> io::Result<bool>,
+        reset: impl FnMut() -> bool,
+        log: impl Fn(&str),
+    ) -> io::Result<()> {
+        self.run_with_clock(
+            || Clock::wall_only(now()),
+            |seconds| wait_until(now().saturating_add(seconds)),
+            || true,
+            probe,
+            reset,
+            log,
+        )
+    }
+
+    fn run_with_clock(
+        &self,
+        clock: impl Fn() -> Clock,
+        mut wait_for: impl FnMut(i64) -> io::Result<()>,
+        mut physical_up: impl FnMut() -> bool,
         mut probe: impl FnMut() -> io::Result<bool>,
         mut reset: impl FnMut() -> bool,
         log: impl Fn(&str),
     ) -> io::Result<()> {
+        struct WakeGrace {
+            woke_at: i64,
+            physical_since: Option<i64>,
+        }
+        let mut last_sleep_offset: Option<i64> = None;
+        let mut wake_grace: Option<WakeGrace> = None;
         loop {
             let (lease, observed) = {
                 let _lock = self.lock(false)?;
@@ -186,9 +284,37 @@ impl Store<'_> {
                 };
                 current
             };
-            if now() < lease.deadline {
-                wait_until(lease.deadline)?;
+            let now = clock();
+            let sleep_offset = now.sleep_offset();
+            let baseline = last_sleep_offset.unwrap_or_else(|| lease.sleep_base.unwrap_or(sleep_offset));
+            if sleep_offset.saturating_sub(baseline) >= WAKE_SLEEP_THRESHOLD {
+                wake_grace = Some(WakeGrace { woke_at: now.uptime, physical_since: None });
+            }
+            last_sleep_offset = Some(sleep_offset);
+
+            if !lease.is_due(now) {
+                wait_for(lease.wait_seconds(now))?;
                 continue;
+            }
+
+            if let Some(mut grace) = wake_grace.take() {
+                if physical_up() {
+                    let since = *grace.physical_since.get_or_insert(now.uptime);
+                    let settled = now.uptime.saturating_sub(since);
+                    if settled < WAKE_PHYSICAL_SETTLE_SECONDS {
+                        wake_grace = Some(grace);
+                        wait_for((WAKE_PHYSICAL_SETTLE_SECONDS - settled).min(WAKE_POLL_SECONDS))?;
+                        continue;
+                    }
+                } else {
+                    grace.physical_since = None;
+                    let waited = now.uptime.saturating_sub(grace.woke_at);
+                    if waited < WAKE_MAX_WAIT_SECONDS {
+                        wake_grace = Some(grace);
+                        wait_for((WAKE_MAX_WAIT_SECONDS - waited).min(WAKE_POLL_SECONDS))?;
+                        continue;
+                    }
+                }
             }
 
             let online = probe();
@@ -198,7 +324,7 @@ impl Store<'_> {
             };
             // Keep the original fd open so its inode cannot be reused during
             // the probe. A cancel and a rearm with the same deadline is new.
-            if file.metadata()?.ino() != observed.metadata()?.ino() || now() < current.deadline {
+            if file.metadata()?.ino() != observed.metadata()?.ino() || !current.is_due(clock()) {
                 continue;
             }
             match online {
@@ -232,6 +358,27 @@ pub(crate) mod macos {
         unsafe { libc::time(std::ptr::null_mut()) }
     }
 
+    fn clock_seconds(id: libc::clockid_t, fallback: i64) -> i64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(id, &mut ts) } == 0 {
+            ts.tv_sec as i64
+        } else {
+            fallback
+        }
+    }
+
+    fn clock() -> Clock {
+        let wall = now();
+        let continuous = clock_seconds(libc::CLOCK_MONOTONIC, wall);
+        let uptime = clock_seconds(libc::CLOCK_UPTIME_RAW, continuous);
+        Clock { wall, continuous, uptime }
+    }
+
+    fn physical_up() -> bool {
+        crate::physical_path::services()
+            .is_some_and(|list| crate::physical_path::current(&list, "").is_some())
+    }
+
     fn store(boot: &str) -> io::Result<Store<'_>> {
         if unsafe { libc::geteuid() } != 0 || boot.is_empty() {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -263,7 +410,7 @@ pub(crate) mod macos {
         {
             return Err(io::ErrorKind::NotFound.into());
         }
-        store.arm(uid, deadline, now(), || ())
+        store.arm_with_clock(uid, deadline, clock(), || ())
     }
 
     pub fn disarm(boot: &str, uid: u32) -> io::Result<()> {
@@ -322,9 +469,10 @@ pub(crate) mod macos {
         let result = (|| {
             let store = store(boot)?;
             let watch = Watch::new(&store.pending())?;
-            store.run(
-                now,
-                |deadline| watch.wait_until(deadline),
+            store.run_with_clock(
+                clock,
+                |seconds| watch.wait_for(seconds),
+                physical_up,
                 probe,
                 || reset(&store),
                 log,
@@ -379,31 +527,23 @@ pub(crate) mod macos {
             })
         }
 
-        fn wait_until(&self, deadline: i64) -> io::Result<()> {
-            let timer = libc::kevent {
-                ident: 1,
-                filter: libc::EVFILT_TIMER,
-                flags: libc::EV_ADD | libc::EV_ONESHOT,
-                fflags: libc::NOTE_ABSOLUTE | libc::NOTE_SECONDS,
-                data: deadline as isize,
-                udata: std::ptr::null_mut(),
-            };
-            // The kernel does not reliably re-evaluate an absolute timer after
-            // the wall clock jumps forward; it may keep the original wait.
-            // Return at least this often so the caller re-reads the clock.
-            let recheck = libc::timespec {
-                tv_sec: WALL_CLOCK_RECHECK_SECONDS,
+        fn wait_for(&self, seconds: i64) -> io::Result<()> {
+            // Bound each wait so a forward wall-clock jump (FB-07) or a wake
+            // from sleep is noticed promptly, while EVFILT_VNODE wakes at once
+            // when disarm removes deadline.json.
+            let timeout = libc::timespec {
+                tv_sec: seconds.clamp(1, WALL_CLOCK_RECHECK_SECONDS) as libc::time_t,
                 tv_nsec: 0,
             };
             let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
             let count = unsafe {
                 libc::kevent(
                     self.queue.as_raw_fd(),
-                    &timer,
-                    1,
+                    std::ptr::null(),
+                    0,
                     event.as_mut_ptr(),
                     1,
-                    &recheck,
+                    &timeout,
                 )
             };
             if count < 0 {
@@ -423,7 +563,7 @@ pub(crate) mod macos {
 
     #[cfg(test)]
     #[test]
-    fn macos_watch_can_wake_for_removal_and_for_the_absolute_deadline() {
+    fn macos_watch_can_wake_for_removal_and_for_the_wait_duration() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
@@ -433,11 +573,11 @@ pub(crate) mod macos {
         File::create(&record).unwrap();
         let watch = Watch::new(directory.path()).unwrap();
         fs::remove_file(&record).unwrap();
-        let later = now() + 4;
-        watch.wait_until(later).unwrap();
-        assert!(now() < later, "record removal did not wake the worker");
+        let start = now();
+        watch.wait_for(4).unwrap();
+        assert!(now() < start + 4, "record removal did not wake the worker");
 
-        // Bound the test even if the kernel timer registration regresses.
+        // Bound the test even if the kernel wait regresses.
         let (done, cancelled) = std::sync::mpsc::channel();
         let wake_file = record.clone();
         let watchdog = std::thread::spawn(move || {
@@ -447,14 +587,14 @@ pub(crate) mod macos {
             }
             true
         });
-        let deadline = now() + 1;
-        watch.wait_until(deadline).unwrap();
+        let before = now();
+        watch.wait_for(1).unwrap();
         let _ = done.send(());
         assert!(
             watchdog.join().unwrap(),
-            "absolute timer did not wake the worker"
+            "wait did not return after its duration"
         );
-        assert!(now() >= deadline, "absolute timer woke before the deadline");
+        assert!(now() >= before + 1, "wait returned early");
     }
 }
 
@@ -698,5 +838,151 @@ mod tests {
         assert!(!store.path().exists());
         assert_eq!(store.disarm(UID, || panic!("must not use a stale fingerprint")).unwrap(), None::<()>);
         store.arm(UID, 30, 20, || assert!(!store.fingerprint_path().exists())).unwrap();
+    }
+
+    #[test]
+    fn sleep_longer_than_lease_does_not_expire_or_reset_on_wake() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 1000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 1450, start, || ()).unwrap();
+        let current = Cell::new(start);
+        let step = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |seconds| {
+                    step.set(step.get() + 1);
+                    if step.get() == 1 {
+                        // Lid closes for 1000 s: wall and continuous advance, uptime freezes.
+                        assert_eq!(seconds, 450);
+                        current.set(Clock { wall: 2000, continuous: 1500, uptime: 500 });
+                    } else {
+                        // Still 450 s of awake lease left; the test wakes and disarms.
+                        assert_eq!(seconds, 450);
+                        store.disarm(UID, || ()).unwrap();
+                    }
+                    Ok(())
+                },
+                || false,
+                || panic!("sleep must not trigger a probe before awake lease expires"),
+                || panic!("sleep must not reset the network on wake"),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(step.get(), 2);
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn expiry_after_wake_waits_for_physical_network_settle_before_probing() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 1000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 1060, start, || ()).unwrap();
+        let current = Cell::new(start);
+        let step = Cell::new(0);
+        let probed_at_uptime = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |seconds| {
+                    step.set(step.get() + 1);
+                    let mut c = current.get();
+                    if step.get() == 1 {
+                        // Awake 55 s, then sleep 600 s, then wake with 5 s of lease left.
+                        c = Clock { wall: 1655, continuous: 1155, uptime: 555 };
+                    } else {
+                        c.wall += seconds;
+                        c.continuous += seconds;
+                        c.uptime += seconds;
+                    }
+                    current.set(c);
+                    Ok(())
+                },
+                // Physical Wi-Fi is absent for 8 s after wake, then comes back at uptime 568.
+                || current.get().uptime >= 568,
+                || {
+                    probed_at_uptime.set(current.get().uptime);
+                    Ok(true)
+                },
+                || panic!("recovered connection after wake settle must not reset"),
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            probed_at_uptime.get() >= 568 + WAKE_PHYSICAL_SETTLE_SECONDS,
+            "probed too early at uptime {} before physical network settled",
+            probed_at_uptime.get()
+        );
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn expiry_after_wake_still_recovers_if_physical_network_never_returns() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 1000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 1060, start, || ()).unwrap();
+        let current = Cell::new(Clock { wall: 1660, continuous: 1160, uptime: 560 });
+        let resets = Cell::new(0);
+        let probed_at = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |seconds| {
+                    let mut c = current.get();
+                    c.wall += seconds;
+                    c.continuous += seconds;
+                    c.uptime += seconds;
+                    current.set(c);
+                    Ok(())
+                },
+                || false,
+                || {
+                    probed_at.set(current.get().uptime);
+                    Ok(false)
+                },
+                || {
+                    resets.set(resets.get() + 1);
+                    false
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(probed_at.get() >= 560 + WAKE_MAX_WAIT_SECONDS);
+        assert_eq!(resets.get(), 1);
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn forward_wall_clock_jump_without_sleep_still_expires_like_fb07() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 1000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 1150, start, || ()).unwrap();
+        let current = Cell::new(start);
+        let waits = Cell::new(0);
+        let probes = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |_| {
+                    waits.set(waits.get() + 1);
+                    // Wall clock jumped +2h while continuous and uptime only moved 10 s (no sleep).
+                    current.set(Clock { wall: 8210, continuous: 510, uptime: 510 });
+                    Ok(())
+                },
+                || true,
+                || {
+                    probes.set(probes.get() + 1);
+                    Ok(true)
+                },
+                || panic!("online clock-jump expiry must not reset"),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!((waits.get(), probes.get()), (1, 1));
+        assert!(!store.path().exists());
     }
 }

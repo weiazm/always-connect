@@ -7605,6 +7605,50 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 脚本级：`scripts/neighbors-test.sh`、`scripts/connection-check-test.sh`。
 - 签名来宾用例与真实双网卡：待跑，见 `spec/foresight.md`。
 
+## 一百四十、提前排查：系统状态（后台项关闭、合盖兜底、磁盘满、多用户与移动 App）（2026-12-29）
+
+对应 `spec/foresight.md` 中的 F-31 到 F-35，处理五类打破「后台服务总能重启、时钟总在走、磁盘有空间、单用户、App 不移动」默认前提的系统状态变化。
+
+### 140.1 系统设置里关掉后台项目（F-31）
+
+- **现象与原因**：用户在系统设置的「登录项与扩展」里关掉 AlwaysConnect 的后台项目后，launchd 向后台服务发 `SIGTERM`；原 `shutdown()` 只停 openconnect 和代理，不释放 pf 锚点和路由，两分钟宽限时钟也只活在已退出的进程里，导致整机断网；App 重试后放弃并把状态报成「后台服务未运行」，点「安装后台服务」又反复在 `dev-helper.sh` 里重试 `launchctl bootstrap` 10 次并抛出原始错误；退出 App 时服务 5 秒无回应却仍直接退出，留下封网状态。
+- **做法**：
+  - 后台服务收到 `SIGTERM` 时经 Rust 的 `ac_service_update_pending` 校验 `service-update.pending`（属主私有常规文件、120 秒内新鲜）。更新自己时保留原交接行为（保持封网、SIGHUP 不登出）；非更新时按退出处理（`HelperDaemon+Shutdown.swift`），立即释放 pf 并恢复路由与 DNS。崩溃（SIGKILL/异常退出）不走 `SIGTERM`，仍保留 2 分钟宽限与故障关闭。
+  - `dev-helper.sh` 的 `start_service` 在重试 `bootstrap` 前先查 `launchctl print-disabled system`，发现已被禁用立即带 `SERVICE_DISABLED_IN_LOGIN_ITEMS` 退出；App（`HelperAvailability` + `HelperInstaller`）识别「已安装但系统不让启动」或对应 launchctl 错误，面板改为说明「后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动」并提供「打开登录项设置」（调用 `SMAppService.openSystemSettingsLoginItems()`），不再展示原始 launchctl 报错。
+  - 退出 App 时若网络仍被拦截且后台服务 5 秒无回应（`QuitRecovery`），不再静默退出，而是恢复菜单栏图标并弹出提示，提供「强制恢复网络并退出」（走 `recover.force`）、「取消退出」和「仍然退出」。`applicationShouldTerminate:` 入口同步读取 `kAEQuitReason`（`shut`/`rest`/`logo`/`rlgo`）并结合 `willPowerOffNotification`、`UpdateChecker.shared.installing` 以及命令行 `app.quit` / 卸载的非交互标记，确保系统关机、重启、注销、App 内更新与命令行退出不弹窗、不阻塞。
+
+### 140.2 `alwaysconnect run` 期间合盖（F-32）
+
+- **现象与原因**：`run.rs` 的测试超时用 `Instant`（macOS 上不含睡眠），而根进程 `network_fallback.rs` 仅按墙钟 `libc::time` 判定租约截止。合盖超过租约时长后，唤醒瞬间（含暗唤醒）墙钟已过截止，兜底进程在 Wi-Fi/隧道恢复前连探两次失败并执行 `reset-network.sh`，强杀 App 并断开 VPN。
+- **做法**：`network_fallback.rs` 同时读取 `CLOCK_REALTIME`、`CLOCK_MONOTONIC`（macOS 含睡眠连续时钟）和 `CLOCK_UPTIME_RAW`（不含睡眠的清醒运行时间），`deadline.json` 保留原墙钟 `deadline` 字段并补充 `uptime_deadline` 与 `sleep_base`。租约到期按清醒时间判定；若墙钟前进量超出睡眠增量（未睡眠而系统时钟被往前拨），仍按原逻辑触发在线复核并清记录，保持 FB-07 行为不变。检测到睡眠唤醒后（`continuous - uptime` 跳升 >= 5 秒），若租约到期，先等待物理网卡经 `physical_path` 恢复并稳定 15 秒（最多等 45 秒，且期间 `disarm` 仍由 `kqueue` 立即唤醒退出），再探测决定是否恢复直连。
+
+### 140.3 磁盘满（F-33）
+
+- **现象与原因**：每次登录都原子重写未变化的 `alwaysconnect-vpnc.sh` 且在临时目录生成临时证书，磁盘满时直接失败并报「生成本地临时证书失败」或「后台服务没有接受连接请求」；「恢复网络」和「强制恢复网络」都要先把 62 MB 的 App 复制到 `/private/tmp` 再校验，磁盘满时两个恢复入口全部失效。
+- **做法**：
+  - `VpncScript.install` 先用 `O_NOFOLLOW` + `fstat` 核对已有脚本（常规文件、属主一致、权限 0700、字节完全一致），匹配时直接复用、零写入；`RelayClientIdentity.ensure` 目录与密钥权限已就绪时也不做多余属性写操作。
+  - `RootBootstrap.recoverScript`（供 `NetworkReset` 与 `HelperInstaller.forceRecover` 共用）优先校验并使用已装好的 root 私有 `/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh`：逐级确认父目录与脚本均非符号链接、属主 root、权限 `mode & 077 == 0`，并用 `codesign --verify --strict -R='certificate leaf = H"..."'` 校验 `/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper` 与当前 App 同证书，校验通过即直接执行、零临时拷贝；未安装或未通过校验时才回落到原有的整包拷贝验签路径。提权边界不放松。
+  - `CertificateRelay.makeListenerIdentity` 捕获 `NSFileWriteOutOfSpaceError`、`ENOSPC`、openssl `No space left on device` 及卷余量不足，归类为 `RelayError.diskFull` 并明示「磁盘空间不足，无法启动登录，请清理磁盘后再试」。
+
+### 140.4 第二个用户也开着 App（F-34）
+
+- **现象与原因**：快速切换用户时，`ClientUIDPolicy` 拒绝第二个登录用户的 XPC 连接，App 误把拒绝当成「后台服务未运行」并展示「安装后台服务」按钮；第二个用户输入管理员密码重装会直接停掉第一个用户的隧道。另一方面，后台服务卡死（如被 `SIGSTOP` 或应答超时）或崩溃重启时，`launchctl print` 仍显示服务在运行，若仅凭「已安装且在运行」就判成另一账号占用，会把单用户困死且隐藏安装入口。
+- **做法**：仅当同时满足两项正面证据时，`HelperAvailability.classifyUnavailable` 才判为「另一个账号正在使用」：
+  1. XPC 连接被**立即拒绝**（触发 `invalidationHandler`，而非应答超时或崩溃后的 `interruptionHandler`）；且
+  2. 通过只读 `sysctl(KERN_PROC_ALL)` + `proc_pidpath` 查到本机确有**另一个非 root 用户**的 `AlwaysConnect` App 进程在运行（不做轮询）。
+  满足时，面板改为提示「另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect，再回到这里操作。」并隐藏安装按钮，`HelperClient.installHelper` 共用同一判断拒绝安装；缺少任一证据（如服务卡住超时、崩溃重启或并无另一用户的 App 进程）则仍按未运行/无响应处理，保留恢复、强制恢复与安装入口。
+
+### 140.5 运行中移动或改名 App（F-35）
+
+- **现象与原因**：运行中在访达移动或改名 App 后，`Bundle.main` 仍指向旧路径，`SettingsProcess` 静默启动失败、`AppIdentity.leafRequirement` 与 `bundledHelperPath` 重算失败导致误报「请更新后台服务」且恢复入口失效。
+- **做法**：App 启动时经 `HelperInstaller.warmLaunchCaches()` 预先缓存自身签名叶证书要求（`AppIdentity.leafRequirement` 改为 `static let`）与内置 Helper 哈希；面板打开、启动设置进程、发起连接或安装时通过 `HelperAvailability.isBundlePresent` 检查原路径是否存在，缺失时明确提示「AlwaysConnect 已被移动或改名，请退出后从新位置重新打开」。恢复网络走 140.3 的 root 私有已装恢复脚本，并在 `AdminScript` 子进程无法启动时回落到进程内授权执行，移动或改名后仍可恢复网络。
+
+### 140.6 验证级别
+
+- Rust 单测：`network_snapshot::tests::service_update_pending_requires_fresh_owner_private_regular_file`；`network_fallback::tests::{sleep_longer_than_lease_does_not_expire_or_reset_on_wake, expiry_after_wake_waits_for_physical_network_settle_before_probing, expiry_after_wake_still_recovers_if_physical_network_never_returns, forward_wall_clock_jump_without_sleep_still_expires_like_fb07}`。
+- 脚本与整环模拟（本机）：`scripts/session-test.sh`（`sigterm-releases-network`、`sigterm-update-keeps-hold`、`update-after-disconnect`）、`scripts/service-swap-test.sh`（禁用后台服务快速失败）、`scripts/helper-installer-test.sh`（登录项禁用、launchctl 错误归类、另一账号占用、移动 App 检测）、`scripts/privileged-bundle-test.sh`（root 私有恢复快路径顺序与语法、只读目录下 `VpncScript` 零写入复用与篡改拒绝、`CertificateRelay` 磁盘满分类）。均已确认去掉修复后会失败。
+- 需签名来宾或真机验证：系统设置里真实切换「登录项与扩展」开关后的 `launchctl` 实际返回码、真实合盖唤醒、真实占满卷后的全流程、双用户快速切换、访达拖拽改名运行中 App（见 `SVC-20`、`SVC-21`、`SVC-22`、`RUN-20`、`RCV-10`）。
+
 ## 一百四十一、提前排查 F-01～F-06 的来宾用例与随机组合演练（2026-12-29）
 
 ### 141.1 现象与原因

@@ -46,6 +46,7 @@ struct PanelView: View {
     @State private var resetMessage: String?
     /// Read once per panel open (it compares two binaries).
     @State private var helperOutdated = HelperInstaller.installedHelperOutdated
+    @State private var appMoved = !HelperInstaller.isAppBundlePresent
     @State private var installMessage: String?
     /// The 网速 card's reader, only while the panel is open (§45.4).
     @StateObject private var speed = PanelSpeed()
@@ -131,6 +132,7 @@ struct PanelView: View {
                 return
             }
             settings = ProfileStore.loadAppSettings()
+            appMoved = !HelperInstaller.isAppBundlePresent
             proxyHealth.configure(settings.activeProxyRoutes)
             manager.prepareGatewayWhileDirect()
             // Also refreshes the split status (正在直连, proxied totals).
@@ -152,6 +154,7 @@ struct PanelView: View {
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
             guard preview == nil else { return }
             settings = ProfileStore.loadAppSettings()
+            appMoved = !HelperInstaller.isAppBundlePresent
             protectionOn = settings.isDropProtectionOn
             siteCount = DirectSites.sites(settings).count
             let profile = ProfileStore.loadProfile()
@@ -167,6 +170,13 @@ struct PanelView: View {
     /// Everything between the switches and the toolbar.
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if appMoved, preview == nil {
+                Label("AlwaysConnect 已被移动或改名，请退出后从新位置重新打开（仍可直接点「恢复网络」回到直连）",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if manager.loginPausesNetwork {
                 loginPause
             } else if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
@@ -282,23 +292,41 @@ struct PanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !manager.helperAvailable, preview == nil {
-                // "Helper" is our word, not the user's: say what it is
-                // for (UI-DESIGN.md §四).
-                HStack {
-                    Text("后台服务未运行：断线时无法封网")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                    Spacer()
-                    Button("安装后台服务") {
-                        ActionDispatcher.ui("helper.install") { reply in
-                            installMessage = reply.ok ? "后台服务已安装" : reply.message
+                if manager.helperUnavailableReason == .disabledInLoginItems {
+                    HStack {
+                        Text("后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("打开登录项设置") {
+                            HelperInstaller.openLoginItemsSettings()
                         }
                     }
-                }
-                if let installMessage {
-                    Text(installMessage)
+                } else if manager.helperUnavailableReason == .usedByAnotherAccount {
+                    Text("另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect，再回到这里操作。")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    // "Helper" is our word, not the user's: say what it is
+                    // for (UI-DESIGN.md §四).
+                    HStack {
+                        Text("后台服务未运行：断线时无法封网")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("安装后台服务") {
+                            ActionDispatcher.ui("helper.install") { reply in
+                                installMessage = reply.ok ? "后台服务已安装" : reply.message
+                            }
+                        }
+                    }
+                    if let installMessage {
+                        Text(installMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             if manager.helperAvailable, helperOutdated {

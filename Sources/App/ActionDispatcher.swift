@@ -74,6 +74,10 @@ enum ActionDispatcher {
         }
         switch id {
         case "connect":
+            if !HelperInstaller.isAppBundlePresent {
+                finish(.failure("failed", "AlwaysConnect 已被移动或改名，请退出后从新位置重新打开。"))
+                return
+            }
             if let name = args["server"] as? String {
                 guard let target = serverTarget(name, source: source) else {
                     finish(.failure("usage", "找不到唯一匹配的服务器。"))
