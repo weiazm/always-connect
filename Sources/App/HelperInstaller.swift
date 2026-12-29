@@ -102,13 +102,18 @@ enum HelperInstaller {
         return HelperAvailability.isServiceRunningInLaunchctlOutput(output)
     }
 
-    static func probeUnavailableReason() -> HelperUnavailableReason {
-        HelperAvailability.classifyUnavailable(
+    static func probeUnavailableReason(connectionRefused: Bool) -> HelperUnavailableReason {
+        let disabled = isDisabledBySystem()
+        let running = !disabled && connectionRefused && isServiceRunningInLaunchd()
+        let otherUser = running && HelperAvailability.otherUserAppRunning()
+        return HelperAvailability.classifyUnavailable(
             isInstalled: isInstalled,
             matchesBundle: installedHelperMatchesBundle,
             signedApp: AppIdentity.leafRequirement != nil,
-            disabledBySystem: isDisabledBySystem(),
-            serviceRunning: isServiceRunningInLaunchd()
+            disabledBySystem: disabled,
+            serviceRunning: running,
+            connectionRefused: connectionRefused,
+            otherUserAppRunning: otherUser
         )
     }
 

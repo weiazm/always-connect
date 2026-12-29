@@ -11,7 +11,8 @@ extension HelperClient {
     /// the session connected again, whether or not the install went
     /// through (a cancelled password prompt must not leave the VPN off).
     func installHelper(waited: Bool = false, completion: @escaping (Result<Void, Error>) -> Void) {
-        if !helperAvailable && HelperInstaller.probeUnavailableReason() == .usedByAnotherAccount {
+        if !helperAvailable
+            && HelperInstaller.probeUnavailableReason(connectionRefused: helperConnectionRefused) == .usedByAnotherAccount {
             completion(.failure(HelperInstaller.InstallError.usedByAnotherAccount))
             return
         }

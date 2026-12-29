@@ -17,12 +17,19 @@ service_admin = (app / "HelperClient+ServiceAdmin.swift").read_text()
 panel = (app / "PanelAndSettings.swift").read_text()
 settings_proc = (app / "SettingsProcess.swift").read_text()
 entry = (app / "AlwaysConnectApp.swift").read_text()
+control_srv = (app / "ControlServer.swift").read_text()
 
-# F-34: another logged-in account owning the matching service must not be offered install.
+# F-34: another logged-in account owning the matching service must not be offered install,
+# and installHelper uses the exact same connectionRefused + otherUserAppRunning probe.
 another_branch = panel.split("manager.helperUnavailableReason == .usedByAnotherAccount", 1)[1].split("} else {", 1)[0]
 assert "另一个账号正在使用" in another_branch and "安装后台服务" not in another_branch
 install_body = service_admin.split("func installHelper", 1)[1].split("\n    }", 1)[0]
-assert ".usedByAnotherAccount" in install_body
+assert "probeUnavailableReason(connectionRefused: helperConnectionRefused) == .usedByAnotherAccount" in install_body
+
+# F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
+assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
+assert "QuitRecovery.consumeNonInteractiveQuit()" in entry
+assert "QuitRecovery.markNonInteractiveQuit()" in control_srv
 
 # F-35: launch warms signing/hash caches; Settings and Panel detect moved/renamed App.
 assert "HelperInstaller.warmLaunchCaches()" in entry
@@ -196,28 +203,69 @@ struct AvailabilityTest {
 
         expect(HelperAvailability.classifyUnavailable(
             isInstalled: true, matchesBundle: true, signedApp: true,
-            disabledBySystem: true, serviceRunning: false
+            disabledBySystem: true, serviceRunning: false,
+            connectionRefused: true, otherUserAppRunning: true
         ) == .disabledInLoginItems, "disabled installed service classified as disabledInLoginItems")
+        // F-34 positive case: immediately refused (invalidated) AND another user's App is running.
         expect(HelperAvailability.classifyUnavailable(
             isInstalled: true, matchesBundle: true, signedApp: true,
-            disabledBySystem: false, serviceRunning: true
-        ) == .usedByAnotherAccount, "matching running service refusing signed App classified as another account")
+            disabledBySystem: false, serviceRunning: true,
+            connectionRefused: true, otherUserAppRunning: true
+        ) == .usedByAnotherAccount, "refused matching service with another user's App classified as another account")
+        // F-34 negative case 1: hung / SIGSTOP'd service times out (not refused) -> must NOT blame another account.
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: true, signedApp: true,
+            disabledBySystem: false, serviceRunning: true,
+            connectionRefused: false, otherUserAppRunning: false
+        ) == .notRunning, "timed-out/hung service must stay notRunning so install and forced recovery stay reachable")
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: true, signedApp: true,
+            disabledBySystem: false, serviceRunning: true,
+            connectionRefused: false, otherUserAppRunning: true
+        ) == .notRunning, "timeout/interruption without XPC refusal must not be classified as another account")
+        // F-34 negative case 2: refused, but no other user's AlwaysConnect App is running -> must NOT blame another account.
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: true, signedApp: true,
+            disabledBySystem: false, serviceRunning: true,
+            connectionRefused: true, otherUserAppRunning: false
+        ) == .notRunning, "refusal without another user's App process must stay notRunning")
         expect(HelperAvailability.classifyUnavailable(
             isInstalled: true, matchesBundle: false, signedApp: true,
-            disabledBySystem: false, serviceRunning: true
+            disabledBySystem: false, serviceRunning: true,
+            connectionRefused: true, otherUserAppRunning: true
         ) == .notRunning, "mismatched service is not classified as another account")
         expect(HelperAvailability.classifyUnavailable(
             isInstalled: true, matchesBundle: true, signedApp: false,
-            disabledBySystem: false, serviceRunning: true
+            disabledBySystem: false, serviceRunning: true,
+            connectionRefused: true, otherUserAppRunning: true
         ) == .notRunning, "unsigned ad-hoc App must not be classified as another account")
         expect(HelperAvailability.classifyUnavailable(
             isInstalled: true, matchesBundle: true, signedApp: true,
-            disabledBySystem: false, serviceRunning: false
+            disabledBySystem: false, serviceRunning: false,
+            connectionRefused: true, otherUserAppRunning: true
         ) == .notRunning, "stopped service must not be classified as another account")
         expect(HelperAvailability.classifyUnavailable(
             isInstalled: false, matchesBundle: false, signedApp: true,
-            disabledBySystem: true, serviceRunning: false
+            disabledBySystem: true, serviceRunning: false,
+            connectionRefused: true, otherUserAppRunning: true
         ) == .notRunning, "uninstalled service is classified as notRunning")
+
+        // F-34 process-list matching (UID != 0, UID != self, AlwaysConnect App executable).
+        let selfUID: uid_t = 502
+        expect(!HelperAvailability.hasOtherUserApp(in: [
+            .init(uid: 502, name: "AlwaysConnect", path: "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"),
+            .init(uid: 0, name: "AlwaysConnect", path: "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"),
+            .init(uid: 501, name: "OtherApp", path: "/Applications/OtherApp.app/Contents/MacOS/OtherApp"),
+        ], selfUID: selfUID), "own App, root processes, and unrelated apps do not count as another user's App")
+        expect(HelperAvailability.hasOtherUserApp(in: [
+            .init(uid: 501, name: "AlwaysConnect", path: "/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect"),
+        ], selfUID: selfUID), "another non-root user's AlwaysConnect App matches")
+        expect(HelperAvailability.hasOtherUserApp(in: [
+            .init(uid: 501, name: "AlwaysConnect", path: nil),
+        ], selfUID: selfUID), "another non-root user's AlwaysConnect matches when proc_pidpath is unavailable")
+        expect(!HelperAvailability.hasOtherUserApp(in: [
+            .init(uid: 501, name: "AlwaysConnect", path: "/tmp/AlwaysConnect"),
+        ], selfUID: selfUID), "non-bundle executable with same name is rejected when path is readable")
         // F-35: bundle presence detects when the running App is moved or renamed.
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let bundle = root.appendingPathComponent("Moving.app", isDirectory: true)

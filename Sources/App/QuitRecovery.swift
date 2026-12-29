@@ -3,6 +3,40 @@ import AppKit
 /// Coordinates graceful quit with forced-recovery fallback when the background
 /// service does not respond while the network is still held (DESIGN §140.1).
 enum QuitRecovery {
+    /// Four-char codes for `kAEQuitReason` ('why?') delivered by loginwindow on
+    /// macOS shutdown, restart, and user logout (before `willPowerOffNotification`).
+    private static let quitReasonKeyword: AEKeyword = 0x7768_793f // 'why?'
+    private static let systemQuitReasons: Set<OSType> = [
+        0x7368_7574, // 'shut' (kAEShutDown)
+        0x7265_7374, // 'rest' (kAERestart)
+        0x6c6f_676f, // 'logo' (kAELogOut)
+        0x726c_676f, // 'rlgo' (kAEReallyLogOut)
+    ]
+
+    private static var nonInteractiveRequested = false
+
+    static func markNonInteractiveQuit() {
+        nonInteractiveRequested = true
+    }
+
+    static func consumeNonInteractiveQuit() -> Bool {
+        defer { nonInteractiveRequested = false }
+        return nonInteractiveRequested
+    }
+
+    static func isSystemQuitReason(_ code: OSType) -> Bool {
+        systemQuitReasons.contains(code)
+    }
+
+    /// Synchronously inspects the active Apple Event inside
+    /// `applicationShouldTerminate:` so macOS shutdown, restart and logout
+    /// never block on a modal recovery dialog.
+    static func isSystemLogoutOrShutdown() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              let reason = event.attributeDescriptor(forKeyword: quitReasonKeyword) else { return false }
+        return isSystemQuitReason(reason.typeCodeValue)
+    }
+
     static func shutdown(completion: @escaping (Bool) -> Void) {
         HelperClient.shared.shutdownForQuit(completion: completion)
     }

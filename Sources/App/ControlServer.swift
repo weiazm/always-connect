@@ -121,7 +121,10 @@ final class ControlServer {
                 result = .failure(code: "not_implemented", message: "这个修改动作尚未接入 App")
             }
             peer?.reply(result)
-            if action == "app.quit", case .success = result { AppQuit.request() }
+            if action == "app.quit", case .success = result {
+                QuitRecovery.markNonInteractiveQuit()
+                AppQuit.request()
+            }
         }
     }
 

@@ -297,6 +297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        // Capture shutdown/logout AppleEvent reason and non-interactive quit
+        // flags synchronously before the AppleEvent stack unwinds.
+        let suppressRecoveryPrompt = systemPoweringOff
+            || QuitRecovery.isSystemLogoutOrShutdown()
+            || QuitRecovery.consumeNonInteractiveQuit()
+            || UpdateChecker.shared.installing
         // The 15 s cap is a run-loop timer in every mode, not a main-queue
         // block: it fires even when the quit was started from inside one
         // and the main queue is stalled (§37).
@@ -304,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         RunLoop.main.add(cap, forMode: .common)
         QuitRecovery.shutdown { [weak self] released in
             guard let self else { reply(); return }
-            if released || self.systemPoweringOff || UpdateChecker.shared.installing {
+            if released || suppressRecoveryPrompt || self.systemPoweringOff || UpdateChecker.shared.installing {
                 cap.invalidate()
                 reply()
                 return

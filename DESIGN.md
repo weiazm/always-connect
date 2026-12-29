@@ -7615,7 +7615,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **做法**：
   - 后台服务收到 `SIGTERM` 时经 Rust 的 `ac_service_update_pending` 校验 `service-update.pending`（属主私有常规文件、120 秒内新鲜）。更新自己时保留原交接行为（保持封网、SIGHUP 不登出）；非更新时按退出处理（`HelperDaemon+Shutdown.swift`），立即释放 pf 并恢复路由与 DNS。崩溃（SIGKILL/异常退出）不走 `SIGTERM`，仍保留 2 分钟宽限与故障关闭。
   - `dev-helper.sh` 的 `start_service` 在重试 `bootstrap` 前先查 `launchctl print-disabled system`，发现已被禁用立即带 `SERVICE_DISABLED_IN_LOGIN_ITEMS` 退出；App（`HelperAvailability` + `HelperInstaller`）识别「已安装但系统不让启动」或对应 launchctl 错误，面板改为说明「后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动」并提供「打开登录项设置」（调用 `SMAppService.openSystemSettingsLoginItems()`），不再展示原始 launchctl 报错。
-  - 退出 App 时若网络仍被拦截且后台服务 5 秒无回应（`QuitRecovery`），不再静默退出，而是恢复菜单栏图标并弹出提示，提供「强制恢复网络并退出」（走 `recover.force`）、「取消退出」和「仍然退出」。系统关机/注销（`willPowerOffNotification`）与升级期间不拦截。
+  - 退出 App 时若网络仍被拦截且后台服务 5 秒无回应（`QuitRecovery`），不再静默退出，而是恢复菜单栏图标并弹出提示，提供「强制恢复网络并退出」（走 `recover.force`）、「取消退出」和「仍然退出」。`applicationShouldTerminate:` 入口同步读取 `kAEQuitReason`（`shut`/`rest`/`logo`/`rlgo`）并结合 `willPowerOffNotification`、`UpdateChecker.shared.installing` 以及命令行 `app.quit` / 卸载的非交互标记，确保系统关机、重启、注销、App 内更新与命令行退出不弹窗、不阻塞。
 
 ### 140.2 `alwaysconnect run` 期间合盖（F-32）
 
@@ -7632,8 +7632,11 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 140.4 第二个用户也开着 App（F-34）
 
-- **现象与原因**：快速切换用户时，`ClientUIDPolicy` 拒绝第二个登录用户的 XPC 连接，App 误把拒绝当成「后台服务未运行」并展示「安装后台服务」按钮；第二个用户输入管理员密码重装会直接停掉第一个用户的隧道。
-- **做法**：当已签名 App 连不上后台服务时，`HelperAvailability.classifyUnavailable` 结合安装状态、代码哈希匹配、未被系统禁用与 `launchctl print` 中服务正在运行，识别为「另一个账号正在使用」：面板改为提示「另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect，再回到这里操作。」，隐藏安装按钮；`installHelper` 同步拒绝该状态下的安装请求。
+- **现象与原因**：快速切换用户时，`ClientUIDPolicy` 拒绝第二个登录用户的 XPC 连接，App 误把拒绝当成「后台服务未运行」并展示「安装后台服务」按钮；第二个用户输入管理员密码重装会直接停掉第一个用户的隧道。另一方面，后台服务卡死（如被 `SIGSTOP` 或应答超时）或崩溃重启时，`launchctl print` 仍显示服务在运行，若仅凭「已安装且在运行」就判成另一账号占用，会把单用户困死且隐藏安装入口。
+- **做法**：仅当同时满足两项正面证据时，`HelperAvailability.classifyUnavailable` 才判为「另一个账号正在使用」：
+  1. XPC 连接被**立即拒绝**（触发 `invalidationHandler`，而非应答超时或崩溃后的 `interruptionHandler`）；且
+  2. 通过只读 `sysctl(KERN_PROC_ALL)` + `proc_pidpath` 查到本机确有**另一个非 root 用户**的 `AlwaysConnect` App 进程在运行（不做轮询）。
+  满足时，面板改为提示「另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect，再回到这里操作。」并隐藏安装按钮，`HelperClient.installHelper` 共用同一判断拒绝安装；缺少任一证据（如服务卡住超时、崩溃重启或并无另一用户的 App 进程）则仍按未运行/无响应处理，保留恢复、强制恢复与安装入口。
 
 ### 140.5 运行中移动或改名 App（F-35）
 
