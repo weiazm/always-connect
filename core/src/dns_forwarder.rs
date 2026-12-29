@@ -31,6 +31,7 @@ use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget, QueryError, R
 pub(crate) mod candidate;
 mod packet;
 mod rules;
+mod unanswered;
 mod warm;
 mod upstream;
 
@@ -180,6 +181,7 @@ pub struct Inner {
     tunnel_https: crate::rule_dns::HttpsPool,
     pool: Pool,
     warm: Mutex<warm::Warm>,
+    unanswered: unanswered::Unanswered,
 }
 
 struct PathSlot<'a>(&'a AtomicUsize);
@@ -314,6 +316,23 @@ impl Inner {
     fn resolve_in_session(&self, query: &[u8], session: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<u8>> {
         self.resolve_with(query, session, false)
     }
+
+    /// The same for a program on this Mac, noting whether it got its answer.
+    fn serve(&self, query: &[u8], session: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+        use unanswered::Outcome;
+        let resolve = || self.resolve_in_session(query, Some(session));
+        match question(query) {
+            Some(q) if q.qtype == TYPE_A => self.unanswered.watch(&trim_dots(&q.name), resolve, |answer| {
+                if !answer_succeeded(answer.as_deref()) { return Outcome::Unanswered; }
+                let own = answer.as_deref().map(ipv4_answers).is_some_and(|ips| ips.iter().copied().any(crate::split_proxy::is_fake));
+                if own { Outcome::OwnAddress } else { Outcome::Answered }
+            }),
+            _ => resolve(),
+        }
+    }
+
+    /// Several different names asked for just now, and not one answered.
+    pub(crate) fn names_unanswered(&self) -> bool { self.unanswered.suspicious() }
 
     pub(crate) fn name_for(&self, ip: Ipv4Addr) -> Option<String> {
         if crate::split_proxy::is_fake(ip) {
@@ -765,6 +784,7 @@ impl Forwarder {
                 tunnel_https,
                 pool: Pool::default(),
                 warm: Mutex::default(),
+                unanswered: Default::default(),
             }),
             listen,
             listening: Mutex::new(None),
@@ -995,7 +1015,7 @@ impl Forwarder {
                     let query = buffer[..n].to_vec();
                     let reply = Arc::clone(&send_gate);
                     inner.spawn(move |inner| {
-                        if let Some(answer) = inner.resolve_in_session(&query, Some(&reply.active)) {
+                        if let Some(answer) = inner.serve(&query, &reply.active) {
                             reply.send(&answer, from);
                         }
                     });
@@ -1010,7 +1030,7 @@ impl Forwarder {
                     let session = Arc::clone(&send_gate);
                     inner.spawn(move |inner| {
                         if let Some(query) = read_framed_until(&mut client, Instant::now()+Duration::from_secs(5)) {
-                            if let Some(answer) = inner.resolve_in_session(&query, Some(&session.active)) {
+                            if let Some(answer) = inner.serve(&query, &session.active) {
                                 if session.active.load(Ordering::Acquire) {
                                     let _ = write_framed_until(&mut client, &answer, Instant::now()+Duration::from_secs(5));
                                 }

@@ -270,6 +270,7 @@ extension HelperClient {
             },
             center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.dropTracker.noteWake()
+                self?.reachability.networkChanged()
             },
         ]
     }

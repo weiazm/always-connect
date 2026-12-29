@@ -123,6 +123,7 @@ mod tests {
         let mut texts = BTreeSet::new();
         let literal = Regex::new(r#""([^"]*)""#).unwrap();
         for source in [CONNECTION, include_str!("../../Sources/App/HelperClient.swift"),
+                       include_str!("../../Sources/App/HelperClient+Reachability.swift"),
                        include_str!("../../Sources/App/HelperClient+ServiceAdmin.swift")] {
             // Adjacent literals joined with +, and nothing else after them.
             let assigned = Regex::new(

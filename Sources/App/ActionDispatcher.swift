@@ -100,6 +100,9 @@ enum ActionDispatcher {
             client.retryLoginNow { ok in
                 finish(ok ? .success(["accepted": true]) : .failure("failed", "没有可以重试的登录。"))
             }
+        case "reconnect" where source == .ui:
+            client.reconnect()
+            finish(.success(["accepted": true]))
         case "login.answer" where source == .ui:
             // The gateway's extra question (§126). The code itself is never logged.
             guard let code = args["code"] as? String else {

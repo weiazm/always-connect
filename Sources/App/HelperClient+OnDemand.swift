@@ -27,6 +27,7 @@ extension HelperClient {
             self?.onDemandProbe = nil
         }
         setupOnDemandDisconnection()
+        setupReachability()
         onDemand.disconnect = { [weak self] in
             self?.awaitingRestartRecovery = false
             self?.sessions.invalidate(.onDemandStop)

@@ -4,7 +4,7 @@ import AppKit
 /// choice 2026-11-05), with our states as a badge
 /// in the lower right: green padlock = connected, yellow dots =
 /// connecting, orange phone or key = the login waits for the user (§132),
-/// red "!" = dropped and blocked (or still held), no badge and a dimmed globe = off. Drawn in code at any
+/// red "!" = dropped and blocked (or still held), or up while no site answers (§134.5), no badge and a dimmed globe = off. Drawn in code at any
 /// size, so the menu bar (18 pt) and the panel header share one look;
 /// the globe uses label colours, which resolve per appearance at draw
 /// time (light/dark menu bar).

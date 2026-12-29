@@ -314,6 +314,7 @@ impl ProxyOnly {
             "splitRunning": false, "splitHits": Vec::<String>::new(), "splitAddresses": 0,
             "dnsNotice": notice,
             "dnsHealth": self.forwarder.inner().dns_health(proxy.as_deref(), false),
+            "namesUnanswered": self.forwarder.inner().names_unanswered(),
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),

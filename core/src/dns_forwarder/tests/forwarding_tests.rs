@@ -676,3 +676,50 @@ fn protected_sites_follow_proxy_rules_and_local_egress_in_proxy_only() {
     let aaaa = inner.resolve(&query("only-cisco.prot.example", TYPE_AAAA, 5)).unwrap();
     assert_eq!(u16::from_be_bytes([aaaa[6], aaaa[7]]), 0, "no IPv6 bypass");
 }
+
+/// DESIGN §134.5, over real sockets: programs ask, the company's resolver
+/// says nothing, the service notices by itself and is told once; the first
+/// answer ends it. No lookup of our own is ever sent for this.
+#[test]
+fn names_that_get_no_answer_are_noticed_without_asking_anything() {
+    static TOLD: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn told(_: std::ffi::c_int) { TOLD.fetch_add(1, Ordering::SeqCst); }
+    super::super::unanswered::ac_names_unanswered_listener(told);
+    let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _no_tcp = TcpListener::bind(upstream.local_addr().unwrap()).unwrap();
+    let server = upstream.local_addr().unwrap().to_string();
+    let (answering, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (says, count) = (Arc::clone(&answering), Arc::clone(&asked));
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = upstream.recv_from(&mut buf) {
+            count.fetch_add(1, Ordering::SeqCst);
+            if says.load(Ordering::SeqCst) { let _ = upstream.send_to(&answer(&buf[..n], [203, 0, 113, 5], false), from); }
+        }
+    });
+    let port = free_port();
+    let forwarder = Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), 53, Duration::from_millis(100), vec![],
+        Upstreams { tunnel: vec![server], local: vec![], physical_if: None, tunnel_if: Some(loopback_interface().into()) }, None);
+    forwarder.start().unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(Duration::from_millis(600))).unwrap();
+    let ask = |name: &str, qtype: u16| {
+        client.send_to(&query(name, qtype, 9), ("127.0.0.1", port)).unwrap();
+        client.recv(&mut [0u8; 2048]).is_ok()
+    };
+    for name in ["one.example", "two.example"] { assert!(!ask(name, TYPE_A)); }
+    assert!(!ask("one.example", TYPE_A) && !forwarder.inner().names_unanswered(), "the same two names again");
+    assert_eq!(TOLD.load(Ordering::SeqCst), 0);
+    let before = asked.load(Ordering::SeqCst);
+    assert!(!ask("three.example", TYPE_A));
+    assert!(forwarder.inner().names_unanswered());
+    assert_eq!(TOLD.load(Ordering::SeqCst), 1);
+    assert!(!ask("four.example", TYPE_A));
+    assert_eq!(TOLD.load(Ordering::SeqCst), 1, "one word per incident, not one per lookup");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(asked.load(Ordering::SeqCst) - before <= 4, "only the programs' own lookups go out");
+    answering.store(true, Ordering::SeqCst);
+    assert!(ask("five.example", TYPE_A));
+    assert!(!forwarder.inner().names_unanswered());
+    forwarder.stop();
+}

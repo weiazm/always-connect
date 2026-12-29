@@ -12,7 +12,7 @@ struct StatusLook {
     static let certificateHeadline = "Cisco 网关证书校验失败"
 
     static func of(_ state: HelperClient.State, held: Bool, hasCredentials: Bool, onDemand: Bool = false,
-                   certificateRejected: Bool = false, pendingLogin: Bool = false) -> StatusLook {
+                   certificateRejected: Bool = false, pendingLogin: Bool = false, cutOff: Bool = false) -> StatusLook {
         if certificateRejected {
             return StatusLook(symbol: "exclamationmark.shield.fill", color: .systemRed, headline: certificateHeadline)
         }
@@ -20,6 +20,8 @@ struct StatusLook {
             return StatusLook(symbol: "shield.lefthalf.fill", color: .systemYellow, headline: "Cisco 尚未连接")
         }
         switch state {
+        case .connected where cutOff:
+            return StatusLook(symbol: "exclamationmark.shield.fill", color: .systemRed, headline: "Cisco 连着，但上不了网")
         case .connected:
             return StatusLook(symbol: "checkmark.shield.fill", color: .systemGreen, headline: "Cisco 已连接")
         case .connecting, .authenticating:
@@ -78,6 +80,8 @@ extension HelperClient {
         switch yourTurn {
         case .phone: return .phone
         case .code: return .code
+        // Logged in is not enough for the green lock (§134.5).
+        case nil where cutOff: return .alert
         case nil: return GlobeIcon.badge(for: panelConnectionState, held: networkHeld, certificateRejected: gatewayTrustFailed)
         }
     }
@@ -98,7 +102,7 @@ struct PanelStatusHeader: View {
         look = turn == .code ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "输入验证码")
             : StatusLook.of(displayState, held: client.networkHeld, hasCredentials: displayState != .disconnected || client.hasCredentials,
                              onDemand: client.onDemandPaused, certificateRejected: certificateRejected,
-                             pendingLogin: client.loginProtectionNotice != nil)
+                             pendingLogin: client.loginProtectionNotice != nil, cutOff: client.cutOff)
         badge = client.statusBadge
         self.subtitle = certificateRejected ? client.certificateProtectionText : turn != nil ? "" : (progress ??
             (client.state == .disconnected && displayState == .connecting ? client.stateLine : subtitle()))

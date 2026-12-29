@@ -18,7 +18,7 @@ enum ApprovalBubbleMetrics {
     static func bodyHeight(for stage: ApprovalPromptTracker.Stage?, question: String?) -> CGFloat {
         switch stage {
         case .code: return codeBodyHeight(question)
-        case .failed: return failedBodyHeight
+        case .failed, .cutOff: return failedBodyHeight
         default: return bodyHeight
         }
     }
@@ -89,13 +89,14 @@ struct ApprovalCardView: View {
     var onRetry: () -> Void = {}
     var onLogin: () -> Void = {}
     var onRestore: () -> Void = {}
+    var onReconnect: () -> Void = {}
     var onSubmit: (String) -> Void = { _ in }
 
     var body: some View {
         Group {
             if let card = model.card {
                 ApprovalBubble(card: card, arrowX: model.arrowX, onHide: onHide, onOpen: onOpen, onRetry: onRetry,
-                               onLogin: onLogin, onRestore: onRestore, held: model.held,
+                               onLogin: onLogin, onRestore: onRestore, onReconnect: onReconnect, held: model.held,
                                question: model.question, submitting: model.submitting, codeError: model.codeError,
                                onSubmit: onSubmit)
             } else {
@@ -124,6 +125,8 @@ struct ApprovalBubble: View {
     /// 「重新登录」 and 「恢复直连」 on a login that stopped (§132).
     var onLogin: () -> Void = {}
     var onRestore: () -> Void = {}
+    /// 「重新连接」 while no site answers (§134.5).
+    var onReconnect: () -> Void = {}
     var held = false
     /// The code card (§126): the gateway's question, sending state, error.
     var question: String? = nil
@@ -141,7 +144,7 @@ struct ApprovalBubble: View {
     static func iconColor(_ stage: ApprovalPromptTracker.Stage) -> Color {
         switch stage {
         case .waiting, .expired, .code: return .orange
-        case .failed: return .red
+        case .failed, .cutOff: return .red
         case .gatewayReply, .configuring, .establishing: return .blue
         case .connected: return .green
         }
@@ -150,7 +153,7 @@ struct ApprovalBubble: View {
     var body: some View {
         let shape = CalloutShape(arrowX: arrowX, arrowHeight: ApprovalBubbleMetrics.arrowHeight)
         let ink: Color = scheme == .dark ? .white : .black
-        let opensPanel = card.stage != .code && card.stage != .failed
+        let opensPanel = ![.code, .failed, .cutOff].contains(card.stage)
         VStack(alignment: .leading, spacing: 8) {
             header(ink: ink)
             if card.stage == .code {
@@ -159,6 +162,8 @@ struct ApprovalBubble: View {
                     .id(card.since)
             } else if card.stage == .failed {
                 StoppedLoginButtons(held: held, onLogin: onLogin, onRestore: onRestore)
+            } else if card.stage == .cutOff {
+                ReconnectButton(action: onReconnect)
             }
         }
         .padding(.horizontal, 11)
@@ -243,12 +248,30 @@ struct StoppedLoginButtons: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            button("重新登录", fill: Color(nsColor: .systemBlue), ink: .white, action: onLogin)
-            if held { button("恢复直连", fill: Color.primary.opacity(0.13), ink: .primary, action: onRestore) }
+            CapsuleButton(title: "重新登录", fill: Color(nsColor: .systemBlue), ink: .white, action: onLogin)
+            if held { CapsuleButton(title: "恢复直连", fill: Color.primary.opacity(0.13), ink: .primary, action: onRestore) }
         }
     }
+}
 
-    private func button(_ title: String, fill: Color, ink: Color, action: @escaping () -> Void) -> some View {
+/// The one thing to do while Cisco is up and no site answers (§134.5): in
+/// the bubble and under the panel's Cisco row.
+struct ReconnectButton: View {
+    var action: () -> Void = { ActionDispatcher.ui("reconnect") }
+
+    var body: some View {
+        CapsuleButton(title: "重新连接", fill: Color(nsColor: .systemBlue), ink: .white, action: action)
+            .help("断开再连一次 Cisco")
+    }
+}
+
+private struct CapsuleButton: View {
+    var title: String
+    var fill: Color
+    var ink: Color
+    var action: () -> Void
+
+    var body: some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
@@ -502,7 +525,7 @@ struct ApprovalCardIcon: View {
             case .code:
                 Image(systemName: "key.fill")
                     .font(.system(size: 14, weight: .semibold))
-            case .failed:
+            case .failed, .cutOff:
                 Image(systemName: "exclamationmark")
                     .font(.system(size: 14, weight: .heavy))
             }

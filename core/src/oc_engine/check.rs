@@ -53,11 +53,13 @@ impl Engine {
             .then(|| crate::proxy_only::REDIRECT_FAILED.to_owned())
             .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
             .or_else(|| dns.as_ref().and_then(|source| source.recent_dns_notice()));
+        let names_unanswered = dns.as_ref().is_some_and(|source| source.names_unanswered());
         let dns_health = dns.map(|source| source.dns_health(proxy.as_deref(), true)).unwrap_or_default();
         serde_json::json!({
             "splitRunning": info.split_running, "splitHits": info.split_hits,
             "splitAddresses": info.split_addresses, "splitWarning": info.split_warning,
             "pfError": info.pf_error, "dnsNotice": notice, "dnsHealth": dns_health,
+            "namesUnanswered": names_unanswered,
             "proxyConnections": proxy.as_ref().map(|p| p.connections()),
             "proxyBytes": proxy.as_ref().map(|p| p.traffic_json()),
             "proxyHealth": proxy.map(|p| p.health_json()),

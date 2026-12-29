@@ -306,6 +306,7 @@ extension HelperClient {
                 guard let self else { return }
                 ProxyHealth.shared.invalidate()
                 self.protectedLoginPathChanged()
+                self.reachability.networkChanged()
                 self.onDemandPathReady = true
                 self.scheduleOnDemandEvaluation()
                 if let (ssid, done) = self.pendingOnDemandFacts {

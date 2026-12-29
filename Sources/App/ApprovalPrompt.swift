@@ -87,6 +87,21 @@ final class ApprovalPrompt {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.stateChanged($0) }
             .store(in: &cancellables)
+        // Cisco up and no site answers, or answering again (§134.5). Not the
+        // phone reminder, so its switch does not matter here.
+        client.$networkVerdict
+            .combineLatest(client.$state)
+            .map { verdict, state in state == .connected ? verdict : .unknown }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                switch $0 {
+                case .down: self?.apply(.cutOff)
+                case .ok: self?.apply(.sitesAnswer)
+                case .unknown: if self?.tracker.card?.kind == .network { self?.apply(.other) }
+                }
+            }
+            .store(in: &cancellables)
         client.$networkHeld
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.model.held = $0 }
@@ -114,7 +129,7 @@ final class ApprovalPrompt {
     func settingsChanged() {
         if AppRole.isSettings { SettingsLink.shared.send("approvalCard"); return }
         if !ProfileStore.loadAppSettings().isApprovalCardOn {
-            guard tracker.card?.kind != .challenge else { return }
+            guard tracker.card?.kind != .challenge, tracker.card?.kind != .network else { return }
             tracker = ApprovalPromptTracker()
             dismiss(animated: true)
         } else {
@@ -146,7 +161,7 @@ final class ApprovalPrompt {
     private func stateChanged(_ signal: ApprovalPromptTracker.Signal) {
         let cardOn = ProfileStore.loadAppSettings().isApprovalCardOn
         let forChallenge = signal == .challenge || tracker.card?.kind == .challenge
-        guard cardOn || forChallenge else { return }
+        guard cardOn || forChallenge || tracker.card?.kind == .network else { return }
         apply(signal)
     }
 
@@ -299,6 +314,10 @@ final class ApprovalPrompt {
             onRestore: { [weak self] in
                 self?.userHid()
                 ActionDispatcher.ui("disconnect")
+            },
+            onReconnect: { [weak self] in
+                self?.userHid()
+                ActionDispatcher.ui("reconnect")
             },
             onSubmit: { ActionDispatcher.ui("login.answer", ["code": $0]) })
         let host = FirstClickHostingView(rootView: view)

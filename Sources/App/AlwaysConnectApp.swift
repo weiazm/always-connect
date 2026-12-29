@@ -118,7 +118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
         HelperClient.shared.$detail.map { _ in () }
             .merge(with: HelperClient.shared.$preparingEngine.map { _ in () },
-                   HelperClient.shared.$loginProtectionNotice.map { _ in () })
+                   HelperClient.shared.$loginProtectionNotice.map { _ in () },
+                   HelperClient.shared.$networkVerdict.map { _ in () })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.updateStatusIcon() }
             .store(in: &cancellables)

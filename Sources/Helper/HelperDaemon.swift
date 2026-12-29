@@ -192,7 +192,9 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
 /// callbacks arrive on arbitrary threads and hop onto it.
 final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     let queue = DispatchQueue(label: "com.alwaysconnect.helper.session")
-    private var clients: [ObjectIdentifier: NSXPCConnection] = [:]
+    private(set) var clients: [ObjectIdentifier: NSXPCConnection] = [:]
+    /// Apps that want to hear of unanswered names (HelperDaemon+Names).
+    var nameWatchers: Set<ObjectIdentifier> = []
     var engine: CLIOrchestrator?
     /// The parameters of the engine currently running (nil once it
     /// reaches a terminal state). A repeated connect with the same
@@ -303,6 +305,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func removeClient(_ connection: NSXPCConnection) {
         queue.async {
             guard self.clients.removeValue(forKey: ObjectIdentifier(connection)) != nil else { return }
+            self.nameWatchers.remove(ObjectIdentifier(connection))
             if self.clients.isEmpty { self.ownerGone() }
         }
     }

@@ -67,6 +67,8 @@ struct NetQualityInput: Encodable, Equatable {
     var rssi: Int?
     var gateway: String?
     var vpn = false
+    /// We are the ones who paused the network.
+    var held = false
     var hosts: [String] = []
     var proxy: Proxy?
     var dns: String?
@@ -151,7 +153,7 @@ final class NetworkQuality: ObservableObject {
     }
 
     /// The probe hosts the panel already used (§69.8).
-    static var hosts: [String] { ConnectionCheck.probes.compactMap(\.host) }
+    static var hosts: [String] { Reachability.probes.compactMap(\.host) }
 }
 
 extension HelperClient {

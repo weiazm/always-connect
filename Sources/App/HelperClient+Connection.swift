@@ -44,6 +44,18 @@ extension HelperClient {
             return
         }
         guard state != .disconnected || networkHeld else { return }
+        restartSession(at: target)
+    }
+
+    /// 「重新连接」 while Cisco is up and no site answers (§134.5).
+    func reconnect() {
+        guard state != .disconnected else { return }
+        sessions.invalidate(.serverChanged)
+        cancelProtectedLoginRetry()
+        restartSession(at: ProfileStore.loadProfile().server)
+    }
+
+    private func restartSession(at target: String) {
         let reconnect = { [weak self] in
             guard let self, !self.endingApp, !self.resettingNetwork,
                   self.onDemand.permitsConnection(),
@@ -214,22 +226,6 @@ extension HelperClient {
             completion?(answer != nil)
         }
         onLocalStopped?()
-    }
-
-    /// §26.11: connected but nothing gets through
-    /// for 30 s within the first two minutes -> VPN off, direct network
-    /// back, and the panel and a notification say so. The user is never
-    /// left to rescue the network by hand.
-    func startConnectionCheck() {
-        guard ProfileStore.loadAppSettings().egressProtection?.isActive != true else { return }
-        connectionCheck.start { [weak self] in
-            guard let self, self.state == .connected, !self.gatewayTrustFailed,
-                  ProfileStore.loadAppSettings().egressProtection?.isActive != true else { return }
-            self.autoStopNotice = "Cisco 连上后 30 秒都上不了网，已自动断开并恢复直连。"
-                + "可以换一个服务器再连，或到设置的「诊断」页运行体检。"
-            self.disconnect()
-            Notifier.shared.notifyOwnConnectionUnusable()
-        }
     }
 
     /// A connect or disconnect the service has not answered by then stays
@@ -881,13 +877,14 @@ extension HelperClient {
             guard generation == self.relayGeneration, incident == self.relayIncident else { return }
             self.pendingRecovery = nil
             guard verified == true, self.state == .connected, self.revalidatedRelayPin == pin else { return }
-            self.gatewayTrustFailed = false
+            self.gatewayTrustFailed = false  // Checks the network again.
             self.rejectedLoginHeld = false
             self.revalidatedRelayPin = nil
             self.connectedSince = Date()
             if !self.sessionProven {
                 self.sessionProven = true
-                self.startConnectionCheck()
+                self.reachability.gone()
+                self.updateReachability(unproven: true)
             }
         }
     }

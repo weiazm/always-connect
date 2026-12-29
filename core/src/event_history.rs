@@ -62,6 +62,9 @@ pub(crate) enum Code {
     LoginTransportFailed,
     /// The engine thread fell behind its events (§134.5).
     EngineBehind,
+    /// Logged in, or the proxies on, and no site answers (§134.5).
+    SitesUnreachable,
+    SitesReachable,
 }
 
 const APP_CODES: &[(u32, Code)] = &[
@@ -76,6 +79,7 @@ const APP_CODES: &[(u32, Code)] = &[
     (36, Code::SplitProxyEnabled), (37, Code::SplitProxyDisabled),
     (38, Code::RestoreStarted),
     (39, Code::LoginPreparationFailed),
+    (42, Code::SitesUnreachable), (43, Code::SitesReachable),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

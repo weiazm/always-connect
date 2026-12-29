@@ -37,7 +37,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The connection stopped itself after its self-check found no
     /// usable network (§26.11); shown on the panel until the next connect.
     @Published var autoStopNotice: String?
-    @Published var gatewayTrustFailed = false
+    @Published var gatewayTrustFailed = false { didSet { if gatewayTrustFailed != oldValue { updateReachability() } } }
     @Published var rejectedLoginHeld = false
     var relayIncident: UInt64 = 0
     var revalidatedRelayPin: String?
@@ -83,7 +83,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// What the stuck login's last failed step said, for the give-up line.
     var loginStepFailure: String?
     var endingApp = false
-    let connectionCheck = ConnectionCheck()
+    let reachability = Reachability()
+    /// Whether sites answer, whatever the login says (§134.5).
+    @Published var networkVerdict = Reachability.Verdict.unknown
     @Published private(set) var helperAvailable = false
     /// When the current connection was established (nil when not connected).
     @Published var connectedSince: Date?
@@ -188,7 +190,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         switch state {
         case .disconnected:
             if onDemandPaused && !networkHeld { return "已断开 · 按需连接（规则：\(onDemandRuleName ?? "未命名")）" }
-            return networkHeld ? "未连接，网络仍处暂停（断开即恢复直连）" : "未连接（直连网络）"
+            if networkHeld { return "未连接，网络仍处暂停（断开即恢复直连）" }
+            return cutOff ? "代理开着，但上不了网" : "未连接（直连网络）"
         case .connecting: return "连接中…"
         case .authenticating:
             // The phone only comes in once the password
@@ -197,7 +200,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             // ended — the router lost, the gateway silent (§116).
             return lastError.flatMap(Self.ownLoginError) ?? "正在连 VPN 网关…"
         case .awaitingApproval: return "等你在手机上确认登录"
-        case .connected: return "已连接 · \(ProfileStore.loadProfile().server)"
+        case .connected: return cutOff ? "Cisco 连着，但上不了网" : "已连接 · \(ProfileStore.loadProfile().server)"
         case .reconnecting:
             if detail == "等待网络恢复" { return detail }
             let progress = dropRetryCount > 0 ? "连接重试 \(dropRetryCount) 轮" : "正在重连"
@@ -376,7 +379,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var serviceMark: ServiceMark { ServiceMark(process: connection?.processIdentifier ?? 0, losses: serviceLosses) }
 
     /// The service runs the proxies by themselves (no connection owns them).
-    @Published var proxyOnlyRunning = false
+    @Published var proxyOnlyRunning = false { didSet { if proxyOnlyRunning != oldValue { updateReachability() } } }
     let proxyOnlyStartup = ProxyOnlyStartup()
     @Published var proxyOnlyError: String?
     var proxyOnlyStatusVersion: UInt64 = 0
@@ -570,12 +573,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 // must not turn the VPN off (§30.4).
                 if !sessionProven, !gatewayTrustFailed {
                     sessionProven = true
-                    startConnectionCheck()
+                    updateReachability(unproven: true)
                 }
             }
-        } else {
-            connectionCheck.stop()
         }
+        updateReachability()
         if parsed == .disconnected {
             sessionProven = false
             connectedSince = nil
@@ -679,6 +681,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "lastDropId": lastDrop?.id.uuidString ?? "", "lastDropSignature": Self.dropSignature(lastDrop),
         ]
         json["gatewayTrustFailed"] = gatewayTrustFailed
+        json["networkVerdict"] = networkVerdict.rawValue
         if let loginProtectionNotice { json["loginProtectionNotice"] = loginProtectionNotice }
         json["rejectedLoginHeld"] = rejectedLoginHeld
         if let lastError { json["lastError"] = lastError }
@@ -707,6 +710,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         proxyOnlyError = (json["proxyOnlyError"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         splitWarning = json["splitWarning"] as? String
         gatewayTrustFailed = json["gatewayTrustFailed"] as? Bool ?? false
+        networkVerdict = (json["networkVerdict"] as? String).flatMap(Reachability.Verdict.init) ?? .unknown
         loginProtectionNotice = json["loginProtectionNotice"] as? String
         rejectedLoginHeld = json["rejectedLoginHeld"] as? Bool ?? false
         lastError = json["lastError"] as? String
