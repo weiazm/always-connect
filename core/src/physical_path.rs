@@ -181,13 +181,17 @@ mod tests {
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
         assert_eq!(unsafe { libc::geteuid() }, 0);
         fn ifconfig(args: &[&str]) { assert!(crate::child_io::status(Command::new("/sbin/ifconfig").args(args)).unwrap().success(), "{args:?}"); }
-        struct Card(&'static str);
+        struct Card(&'static str, &'static str);
         impl Card {
-            fn new(name: &'static str, address: &str) -> Self {
+            fn new(name: &'static str, address: &'static str) -> Self {
                 ifconfig(&[name, "create"]);
-                let card = Card(name);
-                ifconfig(&[name, "inet", address, "netmask", "255.255.255.0", "up"]);
+                let card = Card(name, address);
+                card.address(true);
                 card
+            }
+            fn address(&self, present: bool) {
+                if present { ifconfig(&[self.0, "inet", self.1, "netmask", "255.255.255.0", "up"]); }
+                else { ifconfig(&[self.0, "inet", self.1, "delete"]); }
             }
         }
         impl Drop for Card {
@@ -214,8 +218,13 @@ mod tests {
         assert_eq!(routes.drift(ROUTER, other).unwrap().len(), targets.len(), "naming the other card is what never ended");
 
         cards.retain(|card| card.0 != first);
+        // On a Mac in use the system then gives the network to the other card.
+        // Nobody manages these two: a renewed address does the same.
+        cards[0].address(false);
+        cards[0].address(true);
         let second = named(&cards);
         assert_eq!(second, other);
+        assert_eq!(crate::connections::route_interface(ROUTER).as_deref(), Some(&*second), "the network did not move over");
         routes.repoint_via(ROUTER, Some(&second));
         let missing: Vec<_> = targets.iter().filter(|ip| !routes.contains_address(ip)).cloned().collect();
         if !missing.is_empty() { assert!(routes.add_via(&missing, ROUTER, Some(&second))); }
