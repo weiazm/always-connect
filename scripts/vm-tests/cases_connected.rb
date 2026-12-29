@@ -1212,6 +1212,27 @@ def case_own_tun_25(scratch)
           failures << "Disconnect and direct-network restore took #{disc_seconds}s (limit 5s; command_ok=#{disc_res[:ok]}, direct_restored=#{direct_ok})"
         end
 
+        # The login's own firewall rules have to name the second card, or no
+        # login gets out. This gateway's answers come through SSH to en0,
+        # which those rules cut (no real gateway is reached like that), so the
+        # login itself is finished with drop protection off for a moment.
+        login_card = nil
+        if connected_timed_capture(CLI, 'connect', limit: 15)[:ok]
+          begin
+            wait_until(25, "No login packet left for the gateway") do
+              login_card = protection_request(session.id, "login-card-#{(login_card&.fetch('attempt') || 0) + 1}")
+              login_card.fetch('packets') >= 3
+            end
+          rescue StandardError => err
+            failures << safe_error(err.message)
+          end
+        end
+        observed[:login_card] = login_card
+        failures << "The login rules let #{login_card&.fetch('interface').inspect} out, not #{second_if}" unless login_card&.fetch('interface') == second_if
+        cli('disconnect')
+        cli('wait', '--until', 'direct', '--timeout', '20')
+        cli('drop-protection', 'off')
+
         # Immediate reconnect.
         before_reconnect = connected_counts(session.directory)
         reconn_started = lifecycle_now
@@ -1221,6 +1242,10 @@ def case_own_tun_25(scratch)
         if reconn_cmd[:ok]
           begin
             own_tun_connected(session.directory, connects: before_reconnect.fetch('connected') + 1)
+            cli('drop-protection', 'on')
+            wait_until(8, 'Drop protection did not come back on') do
+              cli_json('status').dig('drop_protection', 'on') == true && connected_state == 'connected'
+            end
             own_tun_dns(session.directory, session.options)
             reconn_ok = true
           rescue StandardError => err

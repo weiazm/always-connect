@@ -463,6 +463,12 @@ wait_for(280, 'The guest observer exceeded its deadline') do
       when 'restart-helper'
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
+      when /\Alogin-card-[0-9]{1,2}\z/
+        raise 'Unexpected login rule request' unless case_id == 'OWN-TUN-25'
+        guard!(account, 5)
+        rules = read_command(PF, '-a', 'com.apple/300.AlwaysConnect', '-vsr')
+        card, packets = rules.scan(/^pass out quick on (\S+) inet proto tcp from any to \S+ port = \d+ no state\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/).first
+        answer(directory, name, account, { interface: card, packets: packets.to_i, attempt: name[/\d+\z/].to_i })
       when 'freeze-helper'
         raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
         guard!(account, 60)
