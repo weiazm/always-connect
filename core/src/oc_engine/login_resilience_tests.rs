@@ -246,6 +246,8 @@ fn sleep_before_late_login_failed_is_expired_not_wrong_password() {
 root=$(dirname "$0")
 read -r password
 printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+# Only the first attempt is refused; the next one waits for the phone.
+[ -f "$root/sent" ] && exec sleep 30
 touch "$root/sent"
 while [ ! -f "$root/fail" ]; do sleep 0.01; done
 printf 'Got HTTP response: HTTP/1.1 200 OK\n'
