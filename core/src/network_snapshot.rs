@@ -251,7 +251,7 @@ fn targets() -> Vec<AddressTarget> {
 /// marker right before stopping the service for an update (DESIGN §140.1).
 /// Without it, SIGTERM is treated as an intentional stop (e.g. Login Items disabled)
 /// rather than a brief service swap.
-pub(crate) fn service_update_pending(support: &Path) -> bool {
+pub(crate) fn service_update_pending(support: &std::path::Path) -> bool {
     let marker = support.join("service-update.pending");
     let Ok(metadata) = marker.symlink_metadata() else { return false };
     use std::os::unix::fs::MetadataExt;
