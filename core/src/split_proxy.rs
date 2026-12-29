@@ -269,7 +269,17 @@ enum ManagedProxy {
         ports: String,
         lease: Option<Arc<managed::GenerationLease>>,
     },
-    Unavailable(String),
+    /// Out of use, and why. From `again` on its next use may try once more.
+    Unavailable { reason: String, again: Option<Instant> },
+}
+
+impl ManagedProxy {
+    fn now(self) -> Self {
+        match self {
+            Self::Unavailable { again: Some(at), .. } if Instant::now() >= at => Self::Standby,
+            other => other,
+        }
+    }
 }
 
 /// Where the relay sends one redirected connection (§69, §71).
@@ -511,7 +521,11 @@ impl Routing {
 
     /// Marks managed Hysteria2 proxy `n` unavailable with a plain-Chinese reason (fail closed).
     pub fn set_managed_unavailable(&self, n: usize, reason: String) {
-        self.managed.lock().unwrap().insert(n, ManagedProxy::Unavailable(reason));
+        self.set_managed_unavailable_until(n, reason, None);
+    }
+
+    pub(crate) fn set_managed_unavailable_until(&self, n: usize, reason: String, again: Option<Instant>) {
+        self.managed.lock().unwrap().insert(n, ManagedProxy::Unavailable { reason, again });
         if let Some(gate) = self.egress.read().unwrap().as_ref() {
             gate.invalidate_path(crate::egress_control::EgressPath::Proxy(n));
         }
@@ -611,7 +625,7 @@ impl Routing {
                 return Err("代理配置已更改，请重新连接".to_owned());
             }
         }
-        let state = self.managed.lock().unwrap().get(&n).cloned();
+        let state = self.managed.lock().unwrap().get(&n).cloned().map(ManagedProxy::now);
         match state {
             Some(ManagedProxy::Ready { server, tunnel_server, lease: Some(lease), .. })
                 if lease.is_alive() =>
@@ -634,7 +648,7 @@ impl Routing {
                     managed::shared().ensure_ready_for_spec(n, expected_spec, Duration::from_secs(5))?;
                 Ok((ent.local, ent.tunnel, Some(guard)))
             }
-            Some(ManagedProxy::Unavailable(reason)) => Err(reason),
+            Some(ManagedProxy::Unavailable { reason, .. }) => Err(reason),
             None => self
                 .table()
                 .server(n)
@@ -667,6 +681,7 @@ impl Routing {
 
     pub(crate) fn mark_hop_failed(&self, n: usize, road: failover::Road) {
         self.failover.lock().unwrap().mark_failed(n, road, Instant::now());
+        if self.managed.lock().unwrap().contains_key(&n) { managed::shared().address_in_doubt(n); }
     }
 
     pub(crate) fn mark_hop_succeeded(&self, n: usize, road: failover::Road) {
@@ -738,7 +753,7 @@ impl Routing {
     fn resolve_via_slot(&self, table: &Table, n: usize) -> Result<RouteVia, String> {
         let health_key = self.health_tag(table, n);
         let managed_spec = table.managed.get(&n).cloned();
-        if let Some(entry) = self.managed.lock().unwrap().get(&n).cloned() {
+        if let Some(entry) = self.managed.lock().unwrap().get(&n).cloned().map(ManagedProxy::now) {
             return match entry {
                 ManagedProxy::Ready { lease: Some(lease), .. } if !lease.is_alive() => {
                     Ok(RouteVia::ManagedStandby { index: n, health_key, managed_spec })
@@ -749,7 +764,7 @@ impl Routing {
                 ManagedProxy::Standby => {
                     Ok(RouteVia::ManagedStandby { index: n, health_key, managed_spec })
                 }
-                ManagedProxy::Unavailable(reason) => Err(reason),
+                ManagedProxy::Unavailable { reason, .. } => Err(reason),
             };
         }
         table
@@ -766,7 +781,8 @@ impl Routing {
         if self.failover.lock().unwrap().is_proxy_skipped(n, has_tunnel, Instant::now()) {
             return false;
         }
-        !matches!(self.managed.lock().unwrap().get(&n), Some(ManagedProxy::Unavailable(_)))
+        let state = self.managed.lock().unwrap().get(&n).cloned().map(ManagedProxy::now);
+        !matches!(state, Some(ManagedProxy::Unavailable { .. }))
     }
 
     /// The proxy that takes proxy n's own traffic (its DNS): n, or its
