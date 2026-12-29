@@ -1,7 +1,8 @@
 //! The engine thread's inbox (DESIGN §134.3). Nothing piles up in it: news
 //! about a level ("look at the network again", "DNS asks for something") is
-//! kept once however often it arrives, and what the user or the service asks
-//! for goes ahead of the engine's own errands. A disconnect once stood behind
+//! kept once however often it arrives, and comes after everything the user or
+//! the service asked for. That keeps its order, so a question sees what was
+//! switched before it; only a disconnect goes ahead. One once stood behind
 //! minutes of network events.
 
 use super::*;
@@ -9,7 +10,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 struct Queue {
-    first: VecDeque<(Instant, Event)>,
+    stops: VecDeque<(Instant, Event)>,
     events: VecDeque<(Instant, Event)>,
     changed: Option<Instant>,
     watch: Option<(Instant, bool)>,
@@ -29,7 +30,7 @@ impl Inbox {
         let now = Instant::now();
         let mut queue = self.queue.lock().unwrap();
         match event {
-            Event::Stop { .. } | Event::Ask(_) => queue.first.push_back((now, event)),
+            Event::Stop { .. } => queue.stops.push_back((now, event)),
             Event::NetworkChanged => { queue.changed.get_or_insert(now); }
             Event::NetWatch { gateway_routes } => queue.watch.get_or_insert((now, false)).1 |= gateway_routes,
             Event::Converge => { queue.converge.get_or_insert(now); }
@@ -54,7 +55,7 @@ impl Inbox {
 
 impl Queue {
     fn next(&mut self) -> Option<(Instant, Event)> {
-        if let Some(next) = self.first.pop_front().or_else(|| self.events.pop_front()) { return Some(next); }
+        if let Some(next) = self.stops.pop_front().or_else(|| self.events.pop_front()) { return Some(next); }
         if let Some(since) = self.changed.take() { return Some((since, Event::NetworkChanged)); }
         if let Some((since, gateway_routes)) = self.watch.take() { return Some((since, Event::NetWatch { gateway_routes })); }
         if let Some(since) = self.converge.take() { return Some((since, Event::Converge)); }
@@ -80,6 +81,8 @@ mod tests {
                 Event::Converge => "converge".into(),
                 Event::Availability(there) => format!("available {there}"),
                 Event::Barrier(_) => "barrier".into(),
+                Event::DropProtection(on) => format!("protection {on}"),
+                Event::Ask(_) => "question".into(),
                 _ => "other".into(),
             });
         }
@@ -98,6 +101,18 @@ mod tests {
         inbox.send(Event::Stop { keep_session: false, notify: false });
         assert_eq!(drained(&inbox), ["stop", "available true", "changed", "watch true", "converge"]);
         assert!(drained(&inbox).is_empty());
+    }
+
+    /// Found by OWN-TUN-02: a checkup right after switching drop protection on
+    /// overtook the switch and reported it as off.
+    #[test]
+    fn a_question_sees_what_was_switched_before_it() {
+        let inbox = Inbox::default();
+        inbox.send(Event::NetworkChanged);
+        inbox.send(Event::DropProtection(true));
+        inbox.send(Event::Ask(Box::new(|_, _| ())));
+        inbox.send(Event::DropProtection(false));
+        assert_eq!(drained(&inbox), ["protection true", "question", "protection false", "changed"]);
     }
 
     #[test]

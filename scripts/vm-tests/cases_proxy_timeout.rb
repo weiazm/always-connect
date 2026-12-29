@@ -50,7 +50,8 @@ def case_prx_08(scratch)
     File.write(File.join(scratch, 'http-proxy-silent'), '')
     before = vm_proxy_routing_requests(scratch)
     attempt = Thread.new do
-      # Leave time for the backend's ten-second handshake deadline to fire.
+      # Leave time for the backend's six-second handshake deadline to fire
+      # (HANDSHAKE_TIMEOUT, DESIGN §129; ten seconds until 0.7.28).
       _, _, status = proxy_curl(scratch, '--ipv4', '--max-time', '16', '--resolve', "#{PROXY_HOST}:443:#{affected}")
       [status.exitstatus, vm_proxy_now]
     end
@@ -66,7 +67,7 @@ def case_prx_08(scratch)
       vm_proxy_timeout_requests(scratch, before, expected)
 
       elapsed = finished - stalled.fetch('silent_since')
-      check((9.0..13.0).cover?(elapsed) && [35, 52, 55, 56].include?(exit_code),
+      check((5.0..9.0).cover?(elapsed) && [35, 52, 55, 56].include?(exit_code),
             "The stalled CONNECT did not fail at the backend deadline (curl #{exit_code}, #{(elapsed * 1000).round} ms)")
       check(control_finished < finished, 'The healthy SOCKS5 request did not finish while HTTP CONNECT was stalled')
       observed = { stalled_proxy: 'http', peer_accepted: true, curl_exit: exit_code, timeout_ms: (elapsed * 1000).round,

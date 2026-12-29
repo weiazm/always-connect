@@ -284,7 +284,7 @@ def case_dns_12(scratch)
     check(ipv6.last[:rcode] == 'NOERROR' && ipv6.last[:answers].empty?, 'An unmatched name kept its IPv6 address')
     check(https.last[:rcode] == 'NOERROR' && https.last[:answers].size == 1 &&
           vm_dns_https_hints(https.last[:answers].first.last).empty?,
-          'An unmatched name lost its HTTPS record or kept its address hints')
+          "An unmatched name lost its HTTPS record or kept its address hints: #{https.last.inspect}")
     addresses = [PROXY_HOST, PROXY_HOST.upcase, PROXY_HOST + '.'].map { |host| vm_dns_synthetic(vm_dns_dig(host)) }
     check(addresses.uniq.size == 1, 'Case or a trailing dot changed a matching name’s synthetic address')
     { records: counts, missing: codes.last, unmatched_aaaa: 0, unmatched_https_hints: 0,
