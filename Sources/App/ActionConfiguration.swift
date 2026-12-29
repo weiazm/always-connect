@@ -49,7 +49,7 @@ extension ActionDispatcher {
         case "general.auto_connect_on_launch":
             guard let on else { finish(invalid); return }
             profile.autoConnectOnLaunch = on
-            ProfileStore.saveProfile(profile)
+            guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
         case "general.approval_card":
             guard let on else { finish(invalid); return }
             settings.approvalCard = on
@@ -101,7 +101,7 @@ extension ActionDispatcher {
             guard value.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
             let changed = profile.group != value
             profile.group = value
-            ProfileStore.saveProfile(profile)
+            guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
             if changed { HelperClient.shared.credentialsChanged() }
         case "cisco.server":
             guard let servers = decode([ShareServer].self, value),
@@ -124,7 +124,7 @@ extension ActionDispatcher {
                 profile.server = entries.first?.target ?? ""
             }
             profile.servers = entries
-            ProfileStore.saveProfile(profile)
+            guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
         case "local.server_list" where source == .ui:
             guard let edit = decode(ServerListEdit.self, value) else { finish(invalid); return }
             profile.servers = edit.entries
@@ -132,14 +132,14 @@ extension ActionDispatcher {
             for entry in edit.dismissed where !entry.isEmpty && !profile.dismissedCisco.contains(entry) {
                 profile.dismissedCisco.append(entry)
             }
-            ProfileStore.saveProfile(profile)
+            guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
         case "local.login_certificate" where source == .ui:
             if value == "null" { settings.clientCertificate = nil }
             else if let certificate = decode(String.self, value) { settings.clientCertificate = certificate }
             else { finish(invalid); return }
         case "local.secure_mode" where source == .ui:
             profile.defaultMode = .secure
-            ProfileStore.saveProfile(profile)
+            guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
         case "local.wizard_completed" where source == .ui:
             guard let on else { finish(invalid); return }
             settings.wizardCompleted = on
@@ -208,7 +208,10 @@ extension ActionDispatcher {
         }
 
         if settings != oldSettings {
-            ProfileStore.saveAppSettings(settings)
+            guard ProfileStore.saveAppSettings(settings) else {
+                finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
+                return
+            }
             applyChanges(from: oldSettings, to: settings)
         }
         notifyPreferencesChanged()
@@ -434,7 +437,10 @@ extension ActionDispatcher {
             return
         }
         settings.tunnelDNS = next
-        ProfileStore.saveAppSettings(settings)
+        guard ProfileStore.saveAppSettings(settings) else {
+            finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
+            return
+        }
         notifyPreferencesChanged()
         HelperClient.shared.pushDirectDomains { taken in
             if taken == true {
@@ -530,7 +536,9 @@ extension ActionDispatcher {
         var profile = oldProfile
         profile.server = cleanServer
         profile.group = cleanGroup
-        ProfileStore.saveProfile(profile)
+        guard ProfileStore.saveProfile(profile) else {
+            return .failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")
+        }
         ProfileStore.saveUsername(cleanUser)
         NSLog("AlwaysConnect: action=credentials.save source=ui result=ok")
         notifyPreferencesChanged()
@@ -654,9 +662,15 @@ extension ActionDispatcher {
         // Keep the active target recorded until HelperClient switches servers.
         var profile = nextProfile
         if moveConnection { profile.server = beforeProfile.server }
-        ProfileStore.saveProfile(profile)
+        guard ProfileStore.saveProfile(profile) else {
+            finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
+            return
+        }
         let writeEgressNow = beforeEgress == afterEgress
-        ProfileStore.saveAppSettings(next, updatingEgress: writeEgressNow)
+        guard ProfileStore.saveAppSettings(next, updatingEgress: writeEgressNow) else {
+            finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
+            return
+        }
         applyChanges(from: beforeSettings, to: next)
         func complete(_ reply: Reply) {
             notifyPreferencesChanged()

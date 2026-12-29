@@ -65,6 +65,7 @@ run() {
     [ -n "${GROUP:-}" ] && extra+=(--group "$GROUP")
     local started=$SECONDS
     ( printf 'testpass\n%s' "${ANSWERS:-}" | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
+        ALWAYSCONNECT_TEST_APPROVAL_UNANSWERED="${APPROVAL_UNANSWERED:-}" \
         "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser "${extra[@]+"${extra[@]}"}" --cafile "$W/ca.pem" \
         --max-attempts "$attempts" --no-routes --debug-child-output --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
         > "$W/$name.out" 2>&1 ) &
@@ -81,6 +82,7 @@ run() {
 run approved 1 --approval-hold 6 & approval_pids=("$!")
 run quick 1 & approval_pids+=("$!")
 run expired 2 --approval-expire 4 & approval_pids+=("$!")
+APPROVAL_UNANSWERED=5 APPROVAL_MIN=60 run unanswered 2 --approval-hold 60 & approval_pids+=("$!")
 run rejected 3 --reject-password & approval_pids+=("$!")
 APPROVAL_MIN=60 run declined 3 --approval-expire 4 & approval_pids+=("$!")
 GROUP=WrongGroup run badgroup 3 --groups & approval_pids+=("$!")
@@ -101,22 +103,28 @@ run no-posture 3 --first posture & approval_pids+=("$!")
 run no-new-password 3 --question new-password & approval_pids+=("$!")
 run no-group 3 --groups & approval_pids+=("$!")
 run code-refusal 3 --question bare-refusal & approval_pids+=("$!")
+APPROVAL_MIN=60 run slow-bare-refusal 3 --question bare-refusal --approval-hold 4 & approval_pids+=("$!")
 setup_failed=0
 for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
 [ "$setup_failed" -eq 0 ] || exit 1
 
 check "approved: the held password shows as waiting for the phone" "$(has '^STATE awaiting-approval' approved)"
 check "approved: the answer ends the wait" "$(grep '^STATE' "$W/approved.out" | grep -A1 '^STATE awaiting-approval' | grep -q 'approval answered' && echo yes || echo no)"
-check "approved: not taken as a rejected password" "$(hasnt 'TERMINAL auth-failure' approved)"
+check "approved: not taken as a rejected password" "$(grep -qE 'TERMINAL (auth-failure|credentials-rejected)' "$W/approved.out" && echo no || echo yes)"
 
 check "quick: an instant answer never shows as an approval wait" "$(hasnt 'awaiting-approval' quick)"
 
 check "expired: shown as waiting first" "$(has '^STATE awaiting-approval' expired)"
 check "expired: the approval is asked for again" "$(has '手机上的批准已超时' expired)"
 check "expired: a second login follows" "$(has 'spawning openconnect (attempt 2' expired)"
-check "expired: never stopped as a rejected password" "$(hasnt 'TERMINAL auth-failure' expired)"
+check "expired: never stopped as a rejected password" "$(grep -qE 'TERMINAL (auth-failure|credentials-rejected)' "$W/expired.out" && echo no || echo yes)"
 
-check "rejected: a wrong password still stops at once" "$(has 'TERMINAL auth-failure' rejected)"
+check "unanswered: shown as waiting first" "$(has '^STATE awaiting-approval' unanswered)"
+check "unanswered: silent gateway expires and asks again" "$(has '手机上的批准已超时' unanswered)"
+check "unanswered: a second login follows" "$(has 'spawning openconnect (attempt 2' unanswered)"
+check "unanswered: never stopped as wrong password or declined" "$(grep -qE 'TERMINAL (auth-failure|approval-declined)' "$W/unanswered.out" && echo no || echo yes)"
+
+check "rejected: a wrong password still stops at once" "$(has 'TERMINAL credentials-rejected' rejected)"
 check "rejected: never shown as an approval wait" "$(hasnt 'awaiting-approval' rejected)"
 check "rejected: no second try (anti-lockout)" "$(hasnt 'attempt 2' rejected)"
 
@@ -124,7 +132,7 @@ check "declined: shown as waiting first" "$(has '^STATE awaiting-approval' decli
 check "declined: asked once more" "$(has '手机上的登录确认没有通过，' declined)"
 check "declined: a second login follows" "$(has 'spawning openconnect (attempt 2' declined)"
 check "declined: stops after the second failure" "$(has 'TERMINAL approval-declined' declined)"
-check "declined: never called a wrong password" "$(hasnt 'TERMINAL auth-failure' declined)"
+check "declined: never called a wrong password" "$(grep -qE 'TERMINAL (auth-failure|credentials-rejected)' "$W/declined.out" && echo no || echo yes)"
 check "declined: no third push" "$(hasnt 'attempt 3' declined)"
 
 check "badgroup: stops cleanly with wrong-group message" "$(has '网关没有这个登录组' badgroup)"
@@ -153,10 +161,16 @@ check "code-wrong: stops and says so" "$(has '二次验证没有通过' code-wro
 check "code-beside-wrong: says it may be the password or the code" "$(has '密码或验证码没有通过' code-beside-wrong)"
 check "code-refusal: never taken for a question" "$(hasnt '^QUESTION' code-refusal)"
 check "code-refusal: stops at once" "$([ "$(cat "$W/code-refusal.seconds")" -le 8 ] && echo yes || echo no)"
-for name in code-wrong code-beside-wrong code-refusal; do
+check "slow-bare-refusal: shown as waiting first" "$(has '^STATE awaiting-approval' slow-bare-refusal)"
+check "slow-bare-refusal: follows declined one-more-try rule" "$(has '手机上的登录确认没有通过，' slow-bare-refusal)"
+check "slow-bare-refusal: stops after the second failure" "$(has 'TERMINAL approval-declined' slow-bare-refusal)"
+check "slow-bare-refusal: no third attempt (anti-lockout)" "$(hasnt 'attempt 3' slow-bare-refusal)"
+for name in code-wrong code-beside-wrong; do
     check "$name: stops as auth-failure" "$(has 'TERMINAL auth-failure' $name)"
     check "$name: no second try (anti-lockout)" "$(hasnt 'attempt 2' $name)"
 done
+check "code-refusal: stops as credentials-rejected" "$(has 'TERMINAL credentials-rejected' code-refusal)"
+check "code-refusal: no second try (anti-lockout)" "$(hasnt 'attempt 2' code-refusal)"
 stops() {
     check "$1: says why" "$(has "^STATE disconnected $2" "$1")"
     check "$1: stops as auth-failure" "$(has 'TERMINAL auth-failure' "$1")"

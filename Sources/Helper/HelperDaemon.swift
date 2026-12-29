@@ -32,8 +32,8 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         listener.delegate = self
     }
 
-    func shutdown() {
-        session.shutdown()
+    func shutdown(releaseNetwork: Bool = false) {
+        session.shutdown(releaseNetwork: releaseNetwork)
         ac_managed_proxy_stop_all()
         Self.endOwnProcesses()
     }
@@ -200,9 +200,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// reaches a terminal state). A repeated connect with the same
     /// parameters — the App relaunching and auto-connecting — joins
     /// the running session instead of tearing it down.
-    private var activeParameters: [String]?
+    var activeParameters: [String]?
     /// Set by prepareRelay, used by the next connect (DESIGN.md §二十三).
-    private var relay: RelaySettings?
+    var relay: RelaySettings?
     /// Names that go out the local network (DESIGN.md §26.5), from the App.
     /// The split list as the App expanded it, newline-joined (§66.30).
     private var directRuleText = ""
@@ -212,9 +212,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     private var allowNetworks: [String] = []
     /// 断线保护 for the own connection (DESIGN.md §26.19), from the App.
     private var requiresLoginPreparation = !TestSeam.isActive
-    private var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String, fromCache: Bool)?
+    var preparedLogin: (target: GatewayAddress, gateways: [String], physical: String, fromCache: Bool)?
     private var loginTracker = ActiveLoginTracker()
-    private var pendingLogin: (ticket: UInt64, target: GatewayAddress, physical: String)?
+    var pendingLogin: (ticket: UInt64, target: GatewayAddress, physical: String)?
     private var dropProtection = true
     private var egress = EgressProtection()
     private var egressJSON = ""
@@ -237,14 +237,14 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         case running(ProxyOnlySession)
     }
 
-    private var proxyOnlyWanted = false
+    var proxyOnlyWanted = false
     private var proxyOnlyState: ProxyOnlyState = .inactive
     var proxyOnly: ProxyOnlySession? {
         if case .running(let session) = proxyOnlyState { return session }
         return nil
     }
     private var proxyOnlyNetwork: PhysicalNetworkChanges?
-    private var proxyOnlyOrphan: DispatchWorkItem?
+    var proxyOnlyOrphan: DispatchWorkItem?
     private var proxyOnlyRetry: DispatchWorkItem?
     /// Bounded in-memory table of async managed proxy pre-save probes.
     private var nextProbeTicket: UInt64 = 1
@@ -437,7 +437,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     /// On `queue`.
-    private func stopProxyOnly(handover: Bool = false) {
+    func stopProxyOnly(handover: Bool = false) {
         cancelProxyOnlyRetry()
         let session = proxyOnly
         proxyOnlyState = .inactive
@@ -487,7 +487,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     /// Set by the user's release, cleared by the next connect or arm.
-    private var userReleased = false
+    var userReleased = false
 
     func connect(
         server: String,
@@ -515,8 +515,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// An engine still winding down (a replacement waits for it), and
     /// the start that waits: a later connect or a disconnect bumps the
     /// generation, so a superseded start never runs.
-    private var stoppingEngine: CLIOrchestrator?
-    private var startGeneration = 0
+    var stoppingEngine: CLIOrchestrator?
+    var startGeneration = 0
 
     private func startEngine(
         server: String, group: String, username: String, password: String,
@@ -688,6 +688,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 case .attemptsExhausted: self.lastReasonCode = 3
                 case .componentMissing: self.lastReasonCode = 4
                 case .approvalDeclined: self.lastReasonCode = 5
+                case .serverDisconnected: self.lastReasonCode = 6
+                case .credentialsRejected: self.lastReasonCode = 7
                 }
                 self.lastRetryCount = retries
                 var detail = self.terminalDetail ?? ""
@@ -1061,28 +1063,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         reply(last?.reason ?? "", last?.at.timeIntervalSince1970 ?? 0)
     }
 
-    /// SIGTERM from launchd: take the openconnect child down too. An own
-    /// connection already winding down (the user disconnected, then the
-    /// App started a service update) first finishes taking its routes and
-    /// firewall back: ended mid-way it left hundreds of routes behind that
-    /// only a reboot removed (§80). Bounded well inside launchd's 20 s.
-    func shutdown() {
-        let (current, winding) = queue.sync { () -> (CLIOrchestrator?, [CLIOrchestrator]) in
-            (engine, [engine, stoppingEngine].compactMap { $0 }.filter { $0.stopRequested })
-        }
-        if !winding.isEmpty {
-            let group = DispatchGroup()
-            for engine in winding {
-                group.enter()
-                engine.stop(keepSession: true, completion: { group.leave() })
-            }
-            if group.wait(timeout: .now() + 10) == .timedOut {
-                Self.log("shutdown: the stopping connection did not finish within 10 s")
-            }
-        }
-        current?.killChild()
-        queue.sync { stopProxyOnly() }
-    }
+    // shutdown(releaseNetwork:) lives in HelperDaemon+Shutdown.swift.
 
     func activeRelayEngine(_ pin: String) -> CLIOrchestrator? {
         guard !userReleased, !pin.isEmpty, relay?.serverPin == pin, activeParameters?.last == pin else { return nil }

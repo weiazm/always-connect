@@ -702,6 +702,26 @@ struct SessionHarness {
             check(rows().contains("172.31.240.0/20 192.0.2.1"), "openconnect is still signing off")
             session.shutdown()
             check(!FileManager.default.fileExists(atPath: ledger.path), "its route is undone before the service ends")
+        case "sigterm-releases-network":
+            // F-31 (DESIGN §140.1): SIGTERM without a fresh service-update.pending
+            // marker (e.g. Login Items disabled) releases pf and routes like a quit
+            // instead of leaving the Mac blocked with no service to recover.
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == 4 }, "own tunnel up")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("sigterm-releases-network")
+            check(!CLIOrchestrator.localNetworkHeld(), "sigterm-releases-network: no held state on disk")
+        case "sigterm-update-keeps-hold":
+            // F-31 (DESIGN §140.1): SIGTERM during our own service update keeps the
+            // network held for the replacement service to adopt.
+            check(connect(session) == true, "own connection accepted")
+            check(waitFor(10) { status(session) == 4 }, "own tunnel up")
+            // Drop into blocking hold, then simulate update shutdown.
+            setenv("FAKE_UP_SECONDS", "600", 1)
+            session.shutdown(releaseNetwork: false)
+            check(NetworkGuard.shared.isHolding, "sigterm-update-keeps-hold: pf stays held across update")
+            // Clean up for harness exit.
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
         case "own-protection-off":
             // 断线保护关 (DESIGN.md §26.19): the own connection loads no pf
             // set, and a drop (the stand-in exits after 2 s up) leaves

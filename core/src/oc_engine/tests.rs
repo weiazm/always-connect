@@ -462,7 +462,7 @@ fn login_progress_distinguishes_http_reply_and_cstp_from_tunnel_readiness() {
         c.driver.start();
         c.driver.on_authenticated();
         c.driver.on_auth_outcome(AuthOutcome::NeedsApproval);
-        c.credential_sent_at = Some(Instant::now());
+        c.credential_sent_at_ms = Some(engine.shared.now_ms());
         engine.shared.handle_line(&mut c, "Got HTTP response: HTTP/1.1 200 OK", true);
         let auth = state_code(SessionStatus::Authenticating);
         assert_eq!(*reports.lock().unwrap(), [(auth, "approval answered".to_owned())]);

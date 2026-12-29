@@ -280,6 +280,7 @@ final class Client {
     let sessions = SessionTickets()
     var onDemandPaused = false
     var onDemandRuleName: String?
+    var authRefused = false
     var awaitingRestartRecovery = false
     var stopUnconfirmed = false
     var onDemandDebounce: DispatchWorkItem?

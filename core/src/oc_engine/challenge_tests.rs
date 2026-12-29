@@ -269,7 +269,7 @@ fn a_login_without_a_question_closes_stdin_and_stops_on_the_refusal() {
     // read EOF at once and the engine must stop, as before §126.
     let f = Fixture::new("plain", None);
     f.engine.start();
-    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
+    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::CredentialsRejected as i32));
     assert!(!f.dir.join("read-more").exists(), "nothing more is ever written after the password");
     assert!(f.question().is_none() && !f.saw(challenge::CHALLENGE_DETAIL), "no input box for a plain login");
     let core = f.engine.shared.core.lock().unwrap();
@@ -320,10 +320,13 @@ fn a_manual_stop_retires_a_pending_question() {
 /// blocked around it.
 #[test]
 fn a_refusal_in_any_shape_reads_eof_and_stops() {
-    for mode in ["bare", "endless"] {
+    for (mode, expected) in [
+        ("bare", Terminal::CredentialsRejected as i32),
+        ("endless", Terminal::AuthFailure as i32),
+    ] {
         let f = Fixture::new(mode, None);
         f.engine.start();
-        assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32), "{mode}");
+        assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(expected), "{mode}");
         assert!(f.dir.join("eof").exists() && !f.dir.join("read-more").exists(), "{mode}");
         assert!(!f.saw(challenge::CHALLENGE_DETAIL), "{mode}: no input box");
         let core = f.engine.shared.core.lock().unwrap();

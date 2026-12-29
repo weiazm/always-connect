@@ -272,6 +272,7 @@ pub extern "C" fn ac_proxy_only_check_egress_target(
         target: crate::split_proxy::Target::Name(host),
         resolved_ips: Vec::new(),
         pin: None,
+        dns_policy: None,
         chain: vec![proxy_index],
     };
     match routing.check_egress(&target) {

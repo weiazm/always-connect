@@ -385,7 +385,11 @@ extension HelperClient {
     /// end up with the gate's grace period instead (§25.4, F10). Then
     /// wind down what the App runs, and drop our XPC connection so the
     /// Helper, with nothing left to do, exits on its own.
-    func shutdownForQuit(completion: @escaping () -> Void) {
+    /// `completion`: true when the network was released (or was never held),
+    /// false when the service did not answer while the network was still held
+    /// (DESIGN §140.1: the caller offers forced recovery before quitting).
+    func shutdownForQuit(completion: @escaping (Bool) -> Void) {
+        let wasHolding = networkHeld || rejectedLoginHeld || (switchIsOn && protectsDrops)
         endingApp = true
         cancelProtectedLoginRetry()
         watchLogin("stopped")
@@ -396,15 +400,27 @@ extension HelperClient {
         if let record = dropTracker.finishForQuit() {
             appendDrop(record)
         }
-        let finish = { [weak self] in
-            self?.connection?.invalidate()
-            self?.connection = nil
-            completion()
+        let finish = { [weak self] (released: Bool) in
+            if released {
+                self?.connection?.invalidate()
+                self?.connection = nil
+            }
+            completion(released)
         }
         pfWarning = nil
         oldStateNotice = nil
         let relay = takeRelay()
         ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { (answer: Bool?) in
+            if answer == nil && wasHolding {
+                relay?.stop()
+                self.retiringRelay?.stop()
+                self.retiringRelay = nil
+                self.endingApp = false
+                self.helperUnresponsive = true
+                self.networkHeld = true
+                finish(false)
+                return
+            }
             // openconnect logs out through the relay on its way down: keep
             // it until the engine has stopped, at most 6 s (as on
             // disconnect, §23.7; F16). A silent service is not waited for.
@@ -412,7 +428,7 @@ extension HelperClient {
                 relay?.stop()
                 self.retiringRelay?.stop()
                 self.retiringRelay = nil
-                finish()
+                finish(true)
             }
         }
     }

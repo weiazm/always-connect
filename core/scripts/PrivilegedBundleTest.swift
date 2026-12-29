@@ -39,6 +39,19 @@ import Foundation
         guard let appleScript = NSAppleScript(source: source), appleScript.compileAndReturnError(&error) else {
             fputs("FAIL AppleScript compilation\n", stderr); exit(1)
         }
-        print("PASS copy/verify/execute ordering, private staging, shell and AppleScript quoting")
+        // §140.3 & §140.5: recovery prefers the verified root-private installed
+        // reset-network.sh (zero disk copy, survives moved App), verified by leaf pin.
+        let leafPin = RootBootstrap.leafPinRequirement(from: requirement)
+        precondition(leafPin == "certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"")
+        precondition(RootBootstrap.leafPinRequirement(from: "identifier \"com.alwaysconnect.app\"") == nil)
+        let recover = PrivilegedBundle.recoverBootstrap(bundle: bundle, requirement: requirement, arguments: ["--from-app"])
+        let checkInstalled = recover.range(of: "exec /bin/bash \"$installed\" '--from-app'")!
+        let fallbackCopy = recover.range(of: "/usr/bin/ditto ")!
+        let verifyHelper = recover.range(of: "/usr/bin/codesign --verify --strict -R='certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"' \"$helper\"")!
+        precondition(verifyHelper.lowerBound < checkInstalled.lowerBound && checkInstalled.lowerBound < fallbackCopy.lowerBound)
+        if CommandLine.arguments.count > 4 {
+            try recover.write(to: URL(fileURLWithPath: CommandLine.arguments[4]), atomically: true, encoding: .utf8)
+        }
+        print("PASS copy/verify/execute ordering, private staging, recover fast-path, shell and AppleScript quoting")
     }
 }

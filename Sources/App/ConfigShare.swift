@@ -428,7 +428,11 @@ enum ConfigShare {
                 tunnelNote = "Cisco 的 DNS 没有导入（先在「通用」里更新后台服务，再导入一次）"
             }
         }
-        ProfileStore.saveAppSettings(settings, updatingEgress: egressOffWithDrop)
+        guard ProfileStore.saveAppSettings(settings, updatingEgress: egressOffWithDrop) else {
+            ProxyPasswords.delete(for: newRoutes)
+            completion(Outcome(line: "没有导入：\(ProfileStore.lastSaveFailure ?? "保存设置失败。")", undo: nil))
+            return
+        }
 
         if let servers = applied.cisco_servers {
             profile.servers = servers.map {
@@ -438,7 +442,12 @@ enum ConfigShare {
         }
         if let selected = applied.selected { profile.server = selected }
         if let group = applied.group { profile.group = group }
-        if profile != oldProfile { ProfileStore.saveProfile(profile) }
+        if profile != oldProfile, !ProfileStore.saveProfile(profile) {
+            ProxyPasswords.delete(for: newRoutes)
+            _ = ProfileStore.saveAppSettings(oldSettings, updatingEgress: egressOffWithDrop)
+            completion(Outcome(line: "没有导入：\(ProfileStore.lastSaveFailure ?? "保存设置失败。")", undo: nil))
+            return
+        }
 
         notify(dropChanged: dropChanged, approvalChanged: applied.general.contains { $0.key == "approval_card" })
 

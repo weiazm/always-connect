@@ -115,10 +115,11 @@ final class CertificateRelay {
         }
     }
 
-    enum RelayError: LocalizedError {
+    enum RelayError: LocalizedError, Equatable {
         case noIdentity
         case badAddress
         case unresolved
+        case diskFull
         case certificate
         case listener(String)
 
@@ -127,6 +128,7 @@ final class CertificateRelay {
             case .noIdentity: return "钥匙串里没有可用的公司证书，请在设置里选择证书"
             case .badAddress: return "服务器地址无效"
             case .unresolved: return "解析不到网关地址，请检查网络"
+            case .diskFull: return "磁盘空间不足，无法启动登录，请清理磁盘后再试"
             case .certificate: return "生成本地临时证书失败"
             case .listener(let reason): return reason
             }
@@ -701,34 +703,70 @@ final class CertificateRelay {
     /// by the system's openssl, imported into memory only (never the
     /// keychain), files removed at once. Returns the openconnect pin
     /// (pin-sha256 of the public key).
+    static func isOutOfSpaceError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError { return true }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error, isOutOfSpaceError(underlying) {
+            return true
+        }
+        return false
+    }
+
+    static func isOutOfSpaceStderr(_ stderr: String) -> Bool {
+        stderr.localizedCaseInsensitiveContains("no space left on device")
+            || stderr.contains("ENOSPC")
+    }
+
+    private static func volumeHasSpace(at url: URL) -> Bool {
+        var fs = statfs()
+        guard statfs(url.path, &fs) == 0 else { return true }
+        return UInt64(fs.f_bavail) * UInt64(fs.f_bsize) >= 65_536
+    }
+
     static func makeListenerIdentity() throws -> (sec_identity_t, String) {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("ac-relay-\(UUID().uuidString)")
-        try fm.createDirectory(at: dir, withIntermediateDirectories: false,
-                               attributes: [.posixPermissions: 0o700])
+        let base = fm.temporaryDirectory
+        let dir = base.appendingPathComponent("ac-relay-\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            if isOutOfSpaceError(error) || !volumeHasSpace(at: base) { throw RelayError.diskFull }
+            throw error
+        }
         defer { try? fm.removeItem(at: dir) }
         let pass = UUID().uuidString
         let key = dir.appendingPathComponent("k.pem").path
         let cert = dir.appendingPathComponent("c.pem").path
         let p12 = dir.appendingPathComponent("i.p12").path
         let spki = dir.appendingPathComponent("p.der").path
-        guard openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                       "-subj", "/CN=localhost",
-                       "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-                       "-addext", "extendedKeyUsage=serverAuth",
-                       "-keyout", key, "-out", cert]),
-              // The encoding Apple's PKCS#12 import accepts (an EC key
-              // or LibreSSL's defaults crash the memory-only import).
-              openssl(["pkcs12", "-export", "-inkey", key, "-in", cert, "-out", p12,
-                       "-passout", "env:AC_RELAY_PASS", "-keypbe", "PBE-SHA1-3DES",
-                       "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"],
-                      environment: ["AC_RELAY_PASS": pass]),
-              // SubjectPublicKeyInfo, which pin-sha256 hashes. (LibreSSL's
-              // x509 -pubkey ignores -out under -noout.)
-              openssl(["pkey", "-in", key, "-pubout", "-outform", "DER", "-out", spki]),
-              let p12Data = fm.contents(atPath: p12),
+        let steps: [([String], [String: String])] = [
+            (["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+              "-subj", "/CN=localhost",
+              "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+              "-addext", "extendedKeyUsage=serverAuth",
+              "-keyout", key, "-out", cert], [:]),
+            // The encoding Apple's PKCS#12 import accepts (an EC key
+            // or LibreSSL's defaults crash the memory-only import).
+            (["pkcs12", "-export", "-inkey", key, "-in", cert, "-out", p12,
+              "-passout", "env:AC_RELAY_PASS", "-keypbe", "PBE-SHA1-3DES",
+              "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"],
+             ["AC_RELAY_PASS": pass]),
+            // SubjectPublicKeyInfo, which pin-sha256 hashes. (LibreSSL's
+            // x509 -pubkey ignores -out under -noout.)
+            (["pkey", "-in", key, "-pubout", "-outform", "DER", "-out", spki], [:]),
+        ]
+        for (arguments, env) in steps {
+            let (ok, errText) = openssl(arguments, environment: env)
+            if !ok {
+                if isOutOfSpaceStderr(errText) || !volumeHasSpace(at: dir) { throw RelayError.diskFull }
+                throw RelayError.certificate
+            }
+        }
+        guard let p12Data = fm.contents(atPath: p12),
               let spkiData = fm.contents(atPath: spki)
-        else { throw RelayError.certificate }
+        else { throw volumeHasSpace(at: dir) ? RelayError.certificate : RelayError.diskFull }
         var items: CFArray?
         let options = [kSecImportExportPassphrase as String: pass,
                        kSecImportToMemoryOnly as String: true] as CFDictionary
@@ -741,16 +779,18 @@ final class CertificateRelay {
         return (identity, pin)
     }
 
-    private static func openssl(_ arguments: [String], environment: [String: String] = [:]) -> Bool {
+    private static func openssl(_ arguments: [String], environment: [String: String] = [:]) -> (Bool, String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
         process.arguments = arguments
         process.environment = environment
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return false }
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        guard (try? process.run()) != nil else { return (false, "") }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return process.terminationStatus == 0
+        return (process.terminationStatus == 0, String(decoding: errData, as: UTF8.self))
     }
 
     static func resolveIPv4(_ host: String, port: UInt16) -> String? {

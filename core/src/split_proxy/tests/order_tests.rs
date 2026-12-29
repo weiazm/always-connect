@@ -18,7 +18,7 @@ fn resolved(routing: &Routing, name: &str) -> ResolvedTarget {
     ResolvedTarget {
         target: Target::Name(name.into()),
         via,
-        pin: None, resolved_ips: Vec::new(), chain,
+        pin: None, dns_policy: None, resolved_ips: Vec::new(), chain,
     }
 }
 

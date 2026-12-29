@@ -46,6 +46,7 @@ struct PanelView: View {
     @State private var resetMessage: String?
     /// Read once per panel open (it compares two binaries).
     @State private var helperOutdated = HelperInstaller.installedHelperOutdated
+    @State private var appMoved = !HelperInstaller.isAppBundlePresent
     @State private var installMessage: String?
     /// The 网速 card's reader, only while the panel is open (§45.4).
     @StateObject private var speed = PanelSpeed()
@@ -131,6 +132,7 @@ struct PanelView: View {
                 return
             }
             settings = ProfileStore.loadAppSettings()
+            appMoved = !HelperInstaller.isAppBundlePresent
             proxyHealth.configure(settings.activeProxyRoutes)
             manager.prepareGatewayWhileDirect()
             // Also refreshes the split status (正在直连, proxied totals).
@@ -152,6 +154,7 @@ struct PanelView: View {
         .onReceive(ActionDispatcher.preferencesChanged) { _ in
             guard preview == nil else { return }
             settings = ProfileStore.loadAppSettings()
+            appMoved = !HelperInstaller.isAppBundlePresent
             protectionOn = settings.isDropProtectionOn
             siteCount = DirectSites.sites(settings).count
             let profile = ProfileStore.loadProfile()
@@ -167,6 +170,13 @@ struct PanelView: View {
     /// Everything between the switches and the toolbar.
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if appMoved, preview == nil {
+                Label("AlwaysConnect 已被移动或改名，请退出后从新位置重新打开（仍可直接点「恢复网络」回到直连）",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if manager.loginPausesNetwork {
                 loginPause
             } else if !manager.gatewayTrustFailed, manager.state != .disconnected, let notice = manager.loginProtectionNotice {
@@ -177,6 +187,12 @@ struct PanelView: View {
                 Label(notice, systemImage: change.isWarning ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
                     .font(.caption)
                     .foregroundStyle(change.isWarning ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let notice = manager.unreadableSettingsNotice, preview == nil {
+                Label(notice, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if connectionMoved, preview == nil || preview?.connectionMoved == true {
@@ -236,9 +252,20 @@ struct PanelView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if manager.serverDisconnectedStop, !manager.detail.isEmpty {
+                Text(manager.detail)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let notice = manager.autoStopNotice, manager.state == .disconnected {
                 Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if manager.authRefused, manager.state == .disconnected {
+                Text("上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -282,23 +309,41 @@ struct PanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !manager.helperAvailable, preview == nil {
-                // "Helper" is our word, not the user's: say what it is
-                // for (UI-DESIGN.md §四).
-                HStack {
-                    Text("后台服务未运行：断线时无法封网")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                    Spacer()
-                    Button("安装后台服务") {
-                        ActionDispatcher.ui("helper.install") { reply in
-                            installMessage = reply.ok ? "后台服务已安装" : reply.message
+                if manager.helperUnavailableReason == .disabledInLoginItems {
+                    HStack {
+                        Text("后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("打开登录项设置") {
+                            HelperInstaller.openLoginItemsSettings()
                         }
                     }
-                }
-                if let installMessage {
-                    Text(installMessage)
+                } else if manager.helperUnavailableReason == .usedByAnotherAccount {
+                    Text("另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect，再回到这里操作。")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    // "Helper" is our word, not the user's: say what it is
+                    // for (UI-DESIGN.md §四).
+                    HStack {
+                        Text("后台服务未运行：断线时无法封网")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("安装后台服务") {
+                            ActionDispatcher.ui("helper.install") { reply in
+                                installMessage = reply.ok ? "后台服务已安装" : reply.message
+                            }
+                        }
+                    }
+                    if let installMessage {
+                        Text(installMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             if manager.helperAvailable, helperOutdated {
@@ -403,8 +448,8 @@ struct PanelView: View {
     /// network (never trapped, §24.6), missing credentials, and cancelling
     /// a protected login.
     private var primaryButtonNeeded: Bool {
-        // Those two carry their own way back to the direct network (§132).
-        guard !manager.loginPausesNetwork, manager.stoppedLogin == nil else { return false }
+        // Those carry their own way back to the direct network (§132, §136.4).
+        guard !manager.loginPausesNetwork, manager.stoppedLogin == nil, !manager.serverDisconnectedStop else { return false }
         return manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
             || !manager.hasCredentials
             || (manager.state == .disconnected && manager.loginProtectionNotice != nil)
@@ -442,6 +487,10 @@ struct PanelView: View {
                 .padding([.horizontal, .bottom], 14)
         } else if manager.stoppedLogin != nil {
             StoppedLoginButtons(held: manager.networkHeld, onLogin: onStart, onRestore: onStop)
+                .padding(.leading, 57)
+                .padding(.bottom, 12)
+        } else if manager.serverDisconnectedStop {
+            StoppedLoginButtons(held: manager.networkHeld, loginTitle: "重新连接", onLogin: onStart, onRestore: onStop)
                 .padding(.leading, 57)
                 .padding(.bottom, 12)
         } else if manager.showsConnected && manager.cutOff {
@@ -507,6 +556,7 @@ struct PanelView: View {
                 return quality.verdict?.tunnelDown == true ? ("Cisco 已连接 · 隧道不通", .red) : ("Cisco 已连接", .green)
             }
             if let stopped = manager.stoppedLogin { return (stopped + (manager.networkHeld ? " · 网络仍暂停" : ""), .red) }
+            if manager.serverDisconnectedStop { return ("网关连续断开" + (manager.networkHeld ? " · 网络仍暂停" : ""), .red) }
             if manager.loginStopped { return (header.subtitle, .orange) }
             let tint: Color = red && manager.panelConnectionState != .connecting ? .red : (manager.panelConnectionState == .disconnected ? .secondary : .orange)
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
@@ -559,7 +609,7 @@ struct PanelView: View {
                     .help(manager.showsConnected ? (since ?? "") + "\n上网检测：面板开着时每 2 秒试着打开几个常用网址，取最快的应答" : "")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            AlwaysSwitchTrack(isOn: Binding(get: { manager.switchIsOn && !manager.loginStopped && manager.stoppedLogin == nil }, set: { on in
+            AlwaysSwitchTrack(isOn: Binding(get: { manager.switchIsOn && !manager.loginStopped && manager.stoppedLogin == nil && !manager.serverDisconnectedStop }, set: { on in
                 if on {
                     showConfirmDisconnect = false
                     if manager.hasCredentials { onStart() } else { onOpenSettings("credentials") }

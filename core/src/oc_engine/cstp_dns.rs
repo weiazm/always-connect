@@ -21,9 +21,55 @@ pub(super) fn transport_event(line: &str) -> bool {
         "CSTP Dead Peer Detection detected dead peer!", "DTLS Dead Peer Detection detected dead peer!",
         "CSTP rekey due", "DTLS rekey due", "DTLS Rehandshake failed; reconnecting.", "Idle timeout",
         "Reconnect failed", "CSTP reconnect failed", "Failed to send keepalive request. Expect disconnect",
+        "Session terminated by server; exiting.",
     ];
-    const PREFIX: &[&str] = &["Server terminated connection", "Read error on ", "Write error on "];
+    const PREFIX: &[&str] = &[
+        "Received server disconnect",
+        "Server terminated connection",
+        "Read error on ",
+        "Write error on ",
+    ];
     EXACT.contains(&line) || PREFIX.iter().any(|prefix| line.starts_with(prefix))
+}
+
+/// OpenConnect 9.21 server-initiated disconnect lines (`cstp.c` / `mainloop.c`):
+/// - `Received server disconnect: %02x '%s'`
+/// - `Received server disconnect`
+/// - `Session terminated by server; exiting.`
+/// - `Server terminated connection` / `Server terminated connection (<reason>)`
+/// Returns `Some(reason)` when the line indicates a server-initiated disconnect,
+/// with `reason = Some(text)` if OpenConnect printed a non-empty reason payload
+/// (DESIGN §136.4).
+pub(super) fn server_disconnect(line: &str) -> Option<Option<String>> {
+    const MAX_REASON_CHARS: usize = 120;
+    let clean = |raw: &str| -> Option<String> {
+        let text: String = raw
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(MAX_REASON_CHARS)
+            .collect();
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    if let Some(rest) = line.strip_prefix("Received server disconnect: ") {
+        if let Some((_, quoted)) = rest.split_once('\'') {
+            let reason = quoted.strip_suffix('\'').unwrap_or(quoted);
+            return Some(clean(reason));
+        }
+        return Some(None);
+    }
+    if line == "Received server disconnect" || line == "Session terminated by server; exiting." {
+        return Some(None);
+    }
+    if let Some(rest) = line.strip_prefix("Server terminated connection") {
+        let reason = rest
+            .trim()
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(clean);
+        return Some(reason);
+    }
+    None
 }
 
 /// The same line again this soon is not logged again: an outage retried
@@ -123,6 +169,9 @@ mod tests {
     #[test]
     fn openconnect_transport_events_are_recognised_and_not_repeated() {
         for line in ["CSTP Dead Peer Detection detected dead peer!", "CSTP rekey due",
+                     "Received server disconnect: b0 'User disconnected'",
+                     "Received server disconnect",
+                     "Session terminated by server; exiting.",
                      "Server terminated connection (idle timeout)", "Read error on SSL session: The TLS connection was non-properly terminated.",
                      "Write error on SSL session: Error in the push function.", "DTLS Dead Peer Detection detected dead peer!"] {
             assert!(transport_event(line), "{line}");
@@ -137,6 +186,30 @@ mod tests {
         assert!(!log_transport_event(&last, dead, now + std::time::Duration::from_secs(5)), "a retry loop logs once a minute");
         assert!(log_transport_event(&last, "CSTP rekey due", now), "a different cause is logged at once");
         assert!(log_transport_event(&last, dead, now + TRANSPORT_EVENT_REPEAT));
+    }
+
+    #[test]
+    fn openconnect_server_disconnect_lines_are_parsed() {
+        assert_eq!(
+            server_disconnect("Received server disconnect: b0 'User disconnected'"),
+            Some(Some("User disconnected".to_owned()))
+        );
+        assert_eq!(
+            server_disconnect("Received server disconnect: 00 ''"),
+            Some(None)
+        );
+        assert_eq!(server_disconnect("Received server disconnect"), Some(None));
+        assert_eq!(
+            server_disconnect("Session terminated by server; exiting."),
+            Some(None)
+        );
+        assert_eq!(
+            server_disconnect("Server terminated connection (idle timeout)"),
+            Some(Some("idle timeout".to_owned()))
+        );
+        assert_eq!(server_disconnect("Server terminated connection"), Some(None));
+        assert_eq!(server_disconnect("CSTP Dead Peer Detection detected dead peer!"), None);
+        assert_eq!(server_disconnect("Got CSTP Keepalive"), None);
     }
 
     #[test]

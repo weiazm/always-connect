@@ -35,7 +35,9 @@ struct ActiveLoginTracker {
     }
 
     mutating func observeTerminal(_ reason: CLIOrchestrator.TerminalReason) {
-        if reason == .authFailure || reason == .approvalDeclined {
+        if reason == .authFailure || reason == .approvalDeclined
+            || reason == .credentialsRejected || reason == .serverDisconnected
+        {
             reachedGateway = true
         }
     }
