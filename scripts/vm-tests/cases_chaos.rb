@@ -669,7 +669,9 @@ def case_chaos_01(scratch)
               sleep 2
             when 'restart_helper'
               restart_seq += 1
-              protection_request(id, "restart-helper-#{restart_seq}", seconds: 34)
+              req_name = expected[:drop_protection] && expected[:connected] ?
+                "restart-helper-#{restart_seq}" : "restart-helper-any-#{restart_seq}"
+              protection_request(id, req_name, seconds: 34)
               wait_until(20, 'App did not reconnect to restarted helper') do
                 connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok]
               end

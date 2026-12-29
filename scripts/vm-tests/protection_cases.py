@@ -217,15 +217,22 @@ rescue StandardError => err
   ["ps error: #{err.class}: #{err.message}"]
 end
 
-def restart_helper(account)
+def restart_helper(account, require_block: true)
   guard!(account, 40)
-  raise 'The guard no longer had block rules before SIGKILL' unless anchor.fetch(:block_rules).positive?
+  raise 'The guard no longer had block rules before SIGKILL' if require_block && !anchor.fetch(:block_rules).positive?
   previous = helper_pid
-  raise 'No live background service to kill' unless previous > 1
+  if previous <= 1
+    raise 'No live background service to kill' if require_block
+    return { idle: true, pid_changed: false }
+  end
   read_command('/bin/kill', '-9', previous.to_s)
   wait_for(30, 'launchd did not replace the killed background service') do
     current = helper_pid
-    { pid_changed: true, signal: 9 } if current > 1 && current != previous
+    if require_block
+      { pid_changed: true, signal: 9 } if current > 1 && current != previous
+    elsif current != previous
+      { pid_changed: current > 1, exited: current <= 1, signal: 9 }
+    end
   end
 end
 
@@ -502,6 +509,9 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
       when /\Arestart-helper(?:-[0-9]{1,2})?\z/
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
+      when /\Arestart-helper-any(?:-[0-9]{1,2})?\z/
+        raise 'Unexpected restart request' unless case_id == 'CHAOS-01'
+        answer(directory, name, account, restart_helper(account, require_block: false))
       when /\Alogin-card-[0-9]{1,2}\z/
         raise 'Unexpected login rule request' unless case_id == 'OWN-TUN-25'
         guard!(account, 5)
