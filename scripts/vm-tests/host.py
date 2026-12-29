@@ -2662,7 +2662,11 @@ def run_case(guest, output, case_id, dns_control=None):
         else:
             launch_detached(guest, "case", f"{case_id}/result.json", *arguments,
                             graphical=case_id in GUI_KEYCHAIN_CASES or case_id in GRAPHICAL_UPDATE_CASES)
-        wait_for_guest_case(guest, case_id, case_dir / "exit-code")
+        try:
+            wait_for_guest_case(guest, case_id, case_dir / "exit-code")
+        finally:
+            if case_id in ("PRX-26", "PRX-27"):
+                guest.connect(same_boot=True)
     status = int((case_dir / "exit-code").read_text())
     path = case_dir / "result.json"
     if not path.is_file():
