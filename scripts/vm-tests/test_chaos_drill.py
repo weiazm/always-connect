@@ -305,6 +305,15 @@ end
         self.assertEqual(len(ev["route_table"]), 1)
         self.assertIn("approval-pending", ev["gateway_events"])
 
+    def test_second_interface_moves_custom_dns_alias_and_refreshes_arp(self):
+        faults_text = (RUNNER / "faults.rb").read_text(encoding="utf-8")
+        self.assertIn("remove-dns-alias-from-original", faults_text)
+        self.assertIn("add-dns-alias-to-bridge", faults_text)
+        self.assertIn("undo:restore-dns-alias-on-original", faults_text)
+        self.assertIn("undo:remove-dns-alias-from-bridge", faults_text)
+        self.assertIn("capture('/usr/sbin/arp', '-d', target_router", faults_text)
+        self.assertIn("https_probe('--interface', bridge)", faults_text)
+
     def test_all_new_foresight_and_chaos_cases_dry_run_with_stubs(self):
         """Exercise every new Ruby case path (OWN-TUN-28/29/30, PRX-26/27/28, CHAOS-01)
         plus failure-evidence preservation locally with real method signatures."""
