@@ -1031,6 +1031,10 @@ module VMFaults
         code == 0 ? out[/^\s*interface:\s*(\S+)/, 1] : nil
       end
       verify(route_if.call(@gateway) == @interface, 'The router route did not start on the original interface')
+      probe_host = PROBE.sub(%r{\Ahttps?://([^/:]+).*}, '\1')
+      probe_ip_out, _, probe_ip_code = https_probe
+      probe_resolve = (probe_ip_code == 0 && probe_ip_out.strip.match?(/\A\d+(?:\.\d+){3}\z/)) ?
+                        ['--resolve', "#{probe_host}:443:#{probe_ip_out.strip}"] : []
 
       service_id = "alwaysconnect-vm-#{bridge}"
       ipv4_key = "State:/Network/Service/#{service_id}/IPv4"
@@ -1155,7 +1159,7 @@ module VMFaults
           # newly promoted second interface before failing self-check.
           https_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12
           loop do
-            _, err_text, code = https_probe('--interface', bridge)
+            _, err_text, code = https_probe('--interface', bridge, *probe_resolve)
             bridge_https = code
             bridge_https_err = err_text.strip[0, 160] unless code == 0
             break if code == 0 || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= https_deadline

@@ -446,20 +446,10 @@ class Guest:
             input_password=CSTP_KEYCHAIN_PASSWORD, confirm_labels=("always allow", "始终允许"), require_button=True)
 
     def approve_fixture_vault(self):
-        connection, secret = self.console()
-        with connection:
-            screen = Console(connection, secret)
-            rows = screen.text(str(OCR))
-            text = " ".join(row["text"] for row in rows).casefold()
-            if not all(label in text for label in ("alwaysconnect wants to access", "com.alwaysconnect.app",
-                                                    "in your keychain", "login")):
-                return False
-            button = next((row for row in rows if row["text"].strip() == "Always Allow"), None)
-            if button is None:
-                return False
-            screen.macro(password())
-            screen.click(round(button["x"] * screen.width), round(button["y"] * screen.height))
-            return True
+        return self.approve_password_prompt(
+            lambda text: all(label in text for label in (
+                "alwaysconnect wants to access", "com.alwaysconnect.app", "in your keychain", "login")),
+            confirm_labels=("always allow", "始终允许"), require_button=True)
 
     def approve_local_network_prompt(self):
         connection, secret = self.console()
@@ -1420,21 +1410,21 @@ def keychain_item_present(guest, *attributes):
 
 
 def wait_for_guest_case(guest, case_id, done, *, ready=None, timeout=None):
-    approved = False
     next_approval = 0.0
     cstp = case_id in CSTP_KEY_CASES or case_id in ("ROUTE-01", "CLI-11")
     needs_vault = (case_id in HYSTERIA_VAULT_CASES or case_id in protection_cases.OWN_VAULT_CASES
                    or cstp or case_id in ("PRX-07", "OBS-06", "OBS-07", "OBS-09", "OD-02", "DIAG-08"))
 
     def completed():
-        nonlocal approved, next_approval
+        nonlocal next_approval
         if done.is_file() or (ready is not None and ready.is_file()):
             return True
         if cstp and guest.approve_cstp_key():
             print("Approved the disposable guest's CSTP signing key", flush=True)
             return False
-        if needs_vault and not approved and time.monotonic() >= next_approval:
-            approved = guest.approve_fixture_vault()
+        if needs_vault and time.monotonic() >= next_approval:
+            if guest.approve_fixture_vault():
+                print("Approved the disposable guest's fixture vault", flush=True)
             next_approval = time.monotonic() + 2
         if cstp:
             guest.approve_local_network_prompt()

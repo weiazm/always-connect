@@ -312,7 +312,7 @@ end
         self.assertIn("undo:restore-dns-alias-on-original", faults_text)
         self.assertIn("undo:remove-dns-alias-from-bridge", faults_text)
         self.assertIn("capture('/usr/sbin/arp', '-d', target_router", faults_text)
-        self.assertIn("https_probe('--interface', bridge)", faults_text)
+        self.assertIn("https_probe('--interface', bridge, *probe_resolve)", faults_text)
 
     def test_all_new_foresight_and_chaos_cases_dry_run_with_stubs(self):
         """Exercise every new Ruby case path (OWN-TUN-28/29/30, PRX-26/27/28, CHAOS-01)
@@ -439,7 +439,7 @@ def vm_proxy_routing_requests(_scratch); 0; end
 def vm_tun_data_requests(_scratch, _before, _kind, _port); 80; end
 def address_after_rule_change(_host, synthetic: false); '198.18.0.10'; end
 def vm_dns_helper_pid; 4242; end
-def vm_dns_system_peer; 'system'; end
+def vm_dns_system_peer; ['system', '192.168.127.2']; end
 def vm_dns_control(*); nil; end
 def vm_dns_events(_dir, _name); $dns_ev = ($dns_ev || 0) + 1; Array.new($dns_ev); end
 def vm_dns_dig(name, server: '127.0.0.1', port: 53, options: [])

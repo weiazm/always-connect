@@ -287,10 +287,11 @@ def case_prx_26(scratch)
     baseline_proxy_ip = address_after_rule_change(PROXY_HOST, synthetic: true)
     observed[:baseline_proxy_https] = vm_proxy_https(scratch, PROXY_HOST, baseline_proxy_ip)
 
+    system_dns_dir, = vm_dns_system_peer
     VMFaults.with_fault('second-interface', seconds: 80, parameters: ['other-router', second_dns, 'primary']) do |fault|
       observed[:second_network] = fault.applied
       begin
-        vm_dns_control(vm_dns_system_peer, 'system', 'mode' => 'silent')
+        vm_dns_control(system_dns_dir, 'system', 'mode' => 'silent')
         before_second = vm_dns_events(directory, 'vm-slow.example').size
         wait_until(15, 'Only-proxy DNS forwarder did not follow the preferred second network') do
           reply = vm_dns_dig('vm-slow.example', options: ['+time=1', '+tries=1'])
@@ -308,7 +309,7 @@ def case_prx_26(scratch)
                         proxied_ip: proxied_ip, proxied_https_exit: proxied_exit,
                         second_dns_queries: vm_dns_events(directory, 'vm-slow.example').size - before_second)
       ensure
-        vm_dns_control(vm_dns_system_peer, 'system', 'mode' => 'normal')
+        vm_dns_control(system_dns_dir, 'system', 'mode' => 'normal')
       end
     end
   end
