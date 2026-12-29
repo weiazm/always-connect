@@ -384,6 +384,8 @@ final class CertificateRelay {
         // kept off utun loses viability and its sends stall while
         // receives still trickle in (first real full-tunnel run, §23.6).
         parameters.prohibitedInterfaceTypes = [.other]
+        // Nor through a proxy set in the system settings (§135.4).
+        parameters.preferNoProxies = true
         let outgoing = NWConnection(
             host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: upstreamPort)!,
             using: parameters)

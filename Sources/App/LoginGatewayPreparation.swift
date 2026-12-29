@@ -188,6 +188,7 @@ final class LoginGatewayPreparation {
         // Network.framework resolves the configured host and reports the
         // numeric remote endpoint of the connection that completed TLS.
         let parameters = NWParameters(tls: tls)
+        parameters.preferNoProxies = true
         if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
             ip.version = .v4
         }

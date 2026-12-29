@@ -99,6 +99,7 @@ enum EgressProbe {
             }
             let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
             parameters.requiredInterface = interface
+            parameters.preferNoProxies = true
             let stream = NWConnection(host: endpoint, port: port, using: parameters)
             connection = stream
             stream.stateUpdateHandler = { [weak stream] state in

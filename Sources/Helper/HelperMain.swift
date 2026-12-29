@@ -93,6 +93,11 @@ struct HelperMain {
 
     static func daemon() {
         HelperSession.trimLog()
+        // launchd starts us with room for 256 open files; the proxied
+        // connections we allow need far more, and running out stops DNS,
+        // pfctl and route as well (DESIGN §135.3).
+        let files = ac_raise_file_limit()
+        if files < 4096 { NSLog("AlwaysConnect: 可同时打开的文件只有 \(files) 个") }
         if !TestSeam.isActive {
             let support = CLIOrchestrator.defaultSupportDir
             Observability.start(at: support)
@@ -395,6 +400,7 @@ struct HelperMain {
     }
 }
 
+@_silgen_name("ac_raise_file_limit") private func ac_raise_file_limit() -> UInt64
 @_silgen_name("ac_route_owner_command")
 private func ac_route_owner_command(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>,
                                     _ action: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

@@ -141,6 +141,23 @@ pub(crate) fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAdd
 pub(crate) fn unix_pair() -> io::Result<(UnixStream, UnixStream)> {
     creation(UnixStream::pair)
 }
+/// Room for the connections this service allows (256 proxied ones and 256 UDP
+/// flows, up to four descriptors each) and for DNS, pfctl and route besides.
+/// launchd starts a daemon with 256. Returns the limit in force.
+pub fn raise_file_limit() -> u64 {
+    const WANTED: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 { return 0; }
+    if limit.rlim_cur < WANTED {
+        let raised = libc::rlimit { rlim_cur: WANTED.min(limit.rlim_max), rlim_max: limit.rlim_max };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 { limit = raised; }
+    }
+    limit.rlim_cur as u64
+}
+
+#[no_mangle]
+pub extern "C" fn ac_raise_file_limit() -> u64 { raise_file_limit() }
+
 pub(crate) fn duplicate(fd: i32) -> io::Result<OwnedFd> {
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicate < 0 {
@@ -369,5 +386,11 @@ mod tests {
             "unrelated exec must not keep a duplex peer alive: {result:?}"
         );
         assert!(self::duplicate(-1).is_err());
+    }
+
+    #[test]
+    fn the_service_has_room_for_every_connection_it_allows() {
+        assert!(raise_file_limit() >= 4096);
+        assert!(raise_file_limit() >= 4096, "asking again keeps it");
     }
 }

@@ -300,9 +300,22 @@ impl Listener {
                     if polled[2].revents != 0 { ingress.finish_tcp(&mut buffer); return; }
                     if polled[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { return; }
                     if polled[0].revents & libc::POLLIN != 0 {
-                        while let Ok((stream, _)) = crate::child_io::accept(&tcp) {
-                            let flow = ingress.tcp_flow(&stream);
-                            accept(stream, &routing, flow, &open, &active, &stopped);
+                        loop {
+                            match crate::child_io::accept(&tcp) {
+                                Ok((stream, _)) => {
+                                    let flow = ingress.tcp_flow(&stream);
+                                    accept(stream, &routing, flow, &open, &active, &stopped);
+                                }
+                                Err(error) => {
+                                    // No descriptor for it: the connection stays in the
+                                    // queue and the next poll returns at once. Wait for
+                                    // others to close instead of spinning (§135.3).
+                                    if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+                                        std::thread::sleep(Duration::from_millis(100));
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     }
                     if polled[1].revents & libc::POLLIN == 0 { continue; }

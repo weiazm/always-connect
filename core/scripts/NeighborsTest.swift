@@ -32,8 +32,16 @@ struct NeighborsTest {
         var dns = calm; dns.port53Busy = true
         check("port 53 taken is a warning", NetworkNeighbors.notices(dns).first?.level == .warning)
 
-        var sys = calm; sys.systemProxy = "HTTP 127.0.0.1:7890"
+        var sys = calm; sys.systemProxy = .init(label: "HTTP 127.0.0.1:7890")
         check("a system proxy alone is information", NetworkNeighbors.notices(sys).first?.level == .info)
+        // Left behind by a proxy client that is gone (DESIGN §135.4): sites fail, and only this says why.
+        sys.systemProxy?.gone = true
+        for apps in [[], ["ClashX"]] {
+            sys.apps = apps
+            let dead = NetworkNeighbors.notices(sys).last
+            check("a dead system proxy is a warning (\(apps.count) clients)",
+                  dead?.level == .warning && dead?.text.contains("127.0.0.1:7890") == true)
+        }
         print("neighbors FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }

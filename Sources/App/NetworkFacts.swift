@@ -236,6 +236,7 @@ final class OnDemandNetworkProbe {
             params = .tcp
         }
         params.requiredInterface = interface
+        params.preferNoProxies = true
         let c = NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: plan.port)!, using: params)
         connection = c
         c.stateUpdateHandler = { [self] state in
