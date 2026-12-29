@@ -174,6 +174,7 @@ struct FakeMac {
     owners: HashMap<(Proto, u16), (i32, String)>,
     routes: HashMap<Ipv4Addr, String>,
     interfaces: HashMap<Ipv4Addr, String>,
+    routers: std::collections::HashSet<String>,
     /// Sockets that ignore the first resets (a sequence number moved on).
     stubborn: RefCell<HashMap<u16, usize>>,
     cut: RefCell<Vec<u16>>,
@@ -185,6 +186,7 @@ impl Mac for FakeMac {
     fn sockets(&self) -> Option<Vec<Socket>> { Some(self.sockets.borrow().clone()) }
     fn interface_of(&self, local: Ipv4Addr) -> Option<String> { self.interfaces.get(&local).cloned() }
     fn route_of(&self, remote: Ipv4Addr) -> Option<String> { self.routes.get(&remote).cloned() }
+    fn has_router(&self, interface: &str) -> bool { self.routers.contains(interface) }
     fn owners(&self, wanted: &[(Proto, u16)]) -> HashMap<(Proto, u16), (i32, String)> {
         self.owners.iter().filter(|(k, _)| wanted.contains(k)).map(|(k, v)| (*k, v.clone())).collect()
     }
@@ -380,6 +382,51 @@ fn f26_per_rule_protection_diff_cuts_only_changed_or_newly_protected_tunnel_sock
     assert!(!cut_ports.contains(&50001), "unchanged Rule 1 socket must stay open");
     assert!(cut_ports.contains(&50002), "changed Rule 2 socket must be cut");
     assert!(cut_ports.contains(&50003), "newly protected socket must be cut");
+}
+
+#[test]
+fn f28_proxy_only_cable_plug_keeps_wifi_connections_while_wifi_still_has_router() {
+    let wifi_ip: Ipv4Addr = "192.168.1.20".parse().unwrap();
+    let remote_ip: Ipv4Addr = "203.0.113.4".parse().unwrap();
+    let proxy_only = Policy {
+        intent: Box::new(|_| Intent::default()),
+        tunnel_if: Box::new(|| None),
+        exempt_pids: Box::new(Vec::new),
+        relay_connections: Box::new(Default::default),
+    };
+
+    // 1. Cable (en7) plugged in and becomes preferred route, while Wi-Fi (en0) still has IP and router.
+    let mut mac = FakeMac::default();
+    mac.interfaces.insert(wifi_ip, "en0".into());
+    mac.routers.insert("en0".into());
+    mac.routes.insert(remote_ip, "en7".into());
+    *mac.sockets.borrow_mut() = vec![sock(Proto::Tcp, "192.168.1.20:51001", "203.0.113.4:443", 501)];
+    let out = settle(&BTreeSet::from([NETWORK]), false, Some(&proxy_only), &mac);
+    assert_eq!(out.cut, 0, "Wi-Fi connection must stay open when Wi-Fi still has its IP and router");
+
+    // 2. Wi-Fi loses its router: the road is truly gone, so the connection must be cut.
+    mac.routers.remove("en0");
+    let out = settle(&BTreeSet::from([NETWORK]), false, Some(&proxy_only), &mac);
+    assert_eq!(out.cut, 1, "connection on an interface whose router disappeared must be cut");
+
+    // 3. Even while Wi-Fi still has IP and router, a site that now matches a proxy rule is cut immediately.
+    mac.routers.insert("en0".into());
+    *mac.sockets.borrow_mut() = vec![sock(Proto::Tcp, "192.168.1.20:51002", "203.0.113.4:443", 501)];
+    let proxied = Policy {
+        intent: Box::new(|_| intent(true, false, false)),
+        tunnel_if: Box::new(|| None),
+        exempt_pids: Box::new(Vec::new),
+        relay_connections: Box::new(Default::default),
+    };
+    let out = settle(&BTreeSet::from([RULES]), false, Some(&proxied), &mac);
+    assert_eq!(out.cut, 1, "site moved to proxy must still be cut");
+
+    // 4. With a Cisco tunnel up, an en0 connection now routed into utun4 must still be cut even if en0 has a router.
+    mac.routes.insert(remote_ip, "utun4".into());
+    *mac.sockets.borrow_mut() = vec![sock(Proto::Tcp, "192.168.1.20:51003", "203.0.113.4:443", 501)];
+    let cisco = policy(&[], &[], vec![]);
+    let out = settle(&BTreeSet::from([CONNECTION]), false, Some(&cisco), &mac);
+    assert_eq!(out.cut, 1, "connection routed into our VPN tunnel must still be cut");
 }
 
 #[cfg(target_os = "macos")]

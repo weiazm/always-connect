@@ -76,6 +76,22 @@ impl Cut {
 /// our own tunnel, when one is up and our split decides.
 pub fn decide(s: &Socket, local_if: Option<&str>, route_if: Option<&str>, intent: Intent,
               tunnel_if: Option<&str>, protection_changed: bool) -> Option<Cut> {
+    decide_with_router(s, local_if, false, route_if, intent, tunnel_if, protection_changed)
+}
+
+/// Like `decide`, taking whether `local_if` is a physical interface that still
+/// has its own router. Without a VPN tunnel (proxy-only), plugging in a second
+/// card changes the system default route while the original card still carries
+/// its existing connections (§139, F-28).
+pub fn decide_with_router(
+    s: &Socket,
+    local_if: Option<&str>,
+    local_has_router: bool,
+    route_if: Option<&str>,
+    intent: Intent,
+    tunnel_if: Option<&str>,
+    protection_changed: bool,
+) -> Option<Cut> {
     if s.uid == 0 { return None; }
     let (local, remote) = (*s.local.ip(), *s.remote.ip());
     if local.is_loopback() || remote.is_loopback() || local.is_unspecified() || remote.is_unspecified()
@@ -88,7 +104,16 @@ pub fn decide(s: &Socket, local_if: Option<&str>, route_if: Option<&str>, intent
     if intent.direct && in_tunnel { return Some(Cut::Direct); }
     if protection_changed && intent.protected && in_tunnel { return Some(Cut::Protection); }
     match route_if {
-        Some(route) if route != local_if => Some(Cut::Road),
+        Some(route) if route != local_if => {
+            if tunnel_if.is_none()
+                && local_has_router
+                && !crate::split_proxy::tunnel::is_proxy_interface(route)
+            {
+                None
+            } else {
+                Some(Cut::Road)
+            }
+        }
         _ => None,
     }
 }
@@ -325,6 +350,8 @@ pub trait Mac {
     fn sockets(&self) -> Option<Vec<Socket>>;
     fn interface_of(&self, local: Ipv4Addr) -> Option<String>;
     fn route_of(&self, remote: Ipv4Addr) -> Option<String>;
+    /// Whether `interface` is a physical interface that still has a router (§139, F-28).
+    fn has_router(&self, _interface: &str) -> bool { false }
     /// (pid, program) owning each app end, by protocol and local port
     /// (one pass over the processes).
     fn owners(&self, wanted: &[(Proto, u16)]) -> std::collections::HashMap<(Proto, u16), (i32, String)>;
@@ -361,14 +388,18 @@ pub(crate) fn settle_with_scope(
     let relayed = policy.map(|p| (p.relay_connections)()).unwrap_or_default();
     let mut interfaces = std::collections::HashMap::new();
     let mut routes = std::collections::HashMap::new();
+    let mut routers = std::collections::HashMap::new();
     let mut wanted: Vec<(Socket, Cut)> = Vec::new();
     for s in sockets {
         if relayed.contains(&(s.proto, s.local, s.remote)) { outcome.skipped.relayed += 1; continue; }
         let local_if = interfaces.entry(*s.local.ip()).or_insert_with(|| mac.interface_of(*s.local.ip())).clone();
         let route_if = routes.entry(*s.remote.ip()).or_insert_with(|| mac.route_of(*s.remote.ip())).clone();
+        let local_has_router = local_if.as_ref().is_some_and(|iface| {
+            *routers.entry(iface.clone()).or_insert_with(|| mac.has_router(iface))
+        });
         let intent = policy.map(|p| (p.intent)(*s.remote.ip())).unwrap_or_default();
         let protection_changed = protection.applies(*s.remote.ip());
-        if let Some(cut) = decide(&s, local_if.as_deref(), route_if.as_deref(), intent, tunnel_if.as_deref(), protection_changed) {
+        if let Some(cut) = decide_with_router(&s, local_if.as_deref(), local_has_router, route_if.as_deref(), intent, tunnel_if.as_deref(), protection_changed) {
             wanted.push((s, cut));
         } else if local_if.is_none() && !s.local.ip().is_unspecified() && !s.local.ip().is_loopback() {
             outcome.skipped.no_local_address += 1;
@@ -457,6 +488,12 @@ impl Mac for System {
     }
     fn interface_of(&self, local: Ipv4Addr) -> Option<String> { sys::interface_of(local) }
     fn route_of(&self, remote: Ipv4Addr) -> Option<String> { crate::connections::route_interface(&remote.to_string()) }
+    fn has_router(&self, interface: &str) -> bool {
+        crate::physical_path::is_physical(interface)
+            && crate::physical_path::services().is_some_and(|services| {
+                services.iter().any(|s| s.interface == interface && !s.router.is_empty())
+            })
+    }
     fn owners(&self, wanted: &[(Proto, u16)]) -> std::collections::HashMap<(Proto, u16), (i32, String)> {
         let tcp = |p: Proto| p == Proto::Tcp;
         let found = crate::split_proxy::owner::owners(&wanted.iter().map(|(p, port)| (tcp(*p), *port)).collect::<Vec<_>>());
