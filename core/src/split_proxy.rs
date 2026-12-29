@@ -479,13 +479,9 @@ impl Routing {
         }
         if !changed.is_empty() {
             let mut fo = self.failover.lock().unwrap();
-            for i in changed {
-                fo.clear_proxy(i);
-            }
+            for &i in &changed { fo.clear_proxy(i); }
         }
-        if let Some(gate) = self.egress.read().unwrap().as_ref() {
-            gate.invalidate_all();
-        }
+        self.reconcile_egress_proxies(&changed);
     }
 
     /// Registers a running managed backend for proxy `n` (tests & simple fixtures).

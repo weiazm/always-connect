@@ -130,3 +130,94 @@ fn f26_egress_reroute_cuts_only_streams_whose_protection_rule_changed() {
         other => panic!("stream_b in edited Rule 2 still open: {other:?}"),
     }
 }
+
+#[test]
+fn f27_disabling_deleting_or_replacing_a_proxy_clears_its_stale_egress_failure() {
+    let site = origin();
+    let p0 = socks_proxy(site.address, Behaviour::default());
+    let p1 = socks_proxy(site.address, Behaviour::default());
+    let p2 = socks_proxy(site.address, Behaviour::default());
+    let line0 = format!("proxy:0 socks5 127.0.0.1 {}", p0.port);
+    let line1 = format!("proxy:1 socks5 127.0.0.1 {}", p1.port);
+    let line1_replaced = format!("proxy:1 socks5 127.0.0.1 {}", p2.port);
+    let rig = rig(&list(&[&line0, &line1, "via:0:full:ok.example", "via:1:full:bad.example"]));
+
+    let hook: ProbeHook = Arc::new(|req, peer| {
+        *peer = req.connect_ip;
+        if req.host == "bad.example" {
+            Some(b"HTTP/1.1 200 OK\r\n\r\nloc=YY\n".to_vec())
+        } else {
+            Some(b"HTTP/1.1 200 OK\r\n\r\nloc=ZZ\n".to_vec())
+        }
+    });
+    let cfg = EgressConfig {
+        enabled: true,
+        prefetch: Some(0),
+        groups: vec![Group {
+            id: 1, name: "Rule1".into(), enabled: true,
+            sites: vec!["ok.example".into(), "bad.example".into()],
+            expect: vec!["ZZ".into()],
+            unverified: Unverified::WhenWrong,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let ctl = Controller::in_process(cfg, hook).unwrap();
+    rig.routing.set_egress(Some(ctl.relay_gate()), false);
+
+    // Trigger wrong-exit failure on Proxy(1).
+    refused(rig.try_open("bad.example", 443));
+    let st: serde_json::Value = serde_json::from_str(&ctl.status_json()).unwrap();
+    assert_eq!(st["groups"][0]["state"], "blocked");
+
+    // 1. Replace proxy:1 with a different server -> old failure for Proxy(1) must be cleared.
+    rig.routing.set_table(Table::parse(&list(&[&line0, &line1_replaced, "via:0:full:ok.example", "via:1:full:bad.example"])));
+    let st: serde_json::Value = serde_json::from_str(&ctl.status_json()).unwrap();
+    assert_eq!(st["groups"][0]["state"], "ok", "replacing proxy:1 must clear its stale failure");
+
+    // Trigger wrong-exit failure on Proxy(1) again, then delete/disable proxy:1.
+    refused(rig.try_open("bad.example", 443));
+    let st: serde_json::Value = serde_json::from_str(&ctl.status_json()).unwrap();
+    assert_eq!(st["groups"][0]["state"], "blocked");
+
+    rig.routing.set_table(Table::parse(&list(&[&line0, "via:0:full:ok.example"])));
+    let st: serde_json::Value = serde_json::from_str(&ctl.status_json()).unwrap();
+    assert_eq!(st["groups"][0]["state"], "ok", "deleting proxy:1 must clear its stale failure");
+
+    // 2. Also verify when ALL proxies are disabled (table becomes empty via redirect::sync_with_egress).
+    let rig2 = rig_empty_after_failure();
+    let _ = rig2;
+}
+
+fn rig_empty_after_failure() {
+    let site = origin();
+    let p0 = socks_proxy(site.address, Behaviour::default());
+    let line0 = format!("proxy:0 socks5 127.0.0.1 {}", p0.port);
+    let rig = rig(&list(&[&line0, "via:0:full:bad.example"]));
+    let hook: ProbeHook = Arc::new(|req, peer| {
+        *peer = req.connect_ip;
+        Some(b"HTTP/1.1 200 OK\r\n\r\nloc=YY\n".to_vec())
+    });
+    let cfg = EgressConfig {
+        enabled: true,
+        prefetch: Some(0),
+        groups: vec![Group {
+            id: 1, name: "Rule1".into(), enabled: true,
+            sites: vec!["bad.example".into()],
+            expect: vec!["ZZ".into()],
+            unverified: Unverified::WhenWrong,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let ctl = Controller::in_process(cfg, hook).unwrap();
+    rig.routing.set_egress(Some(ctl.relay_gate()), false);
+    refused(rig.try_open("bad.example", 443));
+    let st: serde_json::Value = serde_json::from_str(&ctl.status_json()).unwrap();
+    assert_eq!(st["groups"][0]["state"], "blocked");
+
+    // Disabling the last proxy makes the table empty.
+    rig.routing.set_table(Table::default());
+    let st: serde_json::Value = serde_json::from_str(&ctl.status_json()).unwrap();
+    assert_eq!(st["groups"][0]["state"], "ok", "disabling the last proxy must clear its stale failure");
+}

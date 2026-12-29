@@ -7,6 +7,16 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 impl Routing {
+    pub(crate) fn reconcile_egress_proxies(&self, changed: &[usize]) {
+        let Some(gate) = self.egress.read().unwrap().clone() else { return; };
+        let table = self.table();
+        let mut active: std::collections::HashSet<usize> = table.servers.iter().enumerate()
+            .filter_map(|(i, s)| s.is_some().then_some(i))
+            .collect();
+        active.extend(table.managed.keys().copied());
+        gate.reconcile_proxies(&active, changed);
+    }
+
     pub(crate) fn egress_rule_for(
         &self,
         target: &Target,
