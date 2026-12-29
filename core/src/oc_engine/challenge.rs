@@ -162,6 +162,11 @@ pub(super) fn read_form(xml: &str, sent: bool, login: &mut Vec<Input>) -> Form {
     if ["sso-v2-login", "sso-login"].iter().any(|name| element(form, name).is_some()) {
         return Form::Unsupported(LOGIN_SSO);
     }
+    if tag_text(form, "error")
+        .is_some_and(|err| err.to_ascii_lowercase().contains("certificate validation failure"))
+    {
+        return Form::Unsupported(LOGIN_CLIENT_CERT_FAILED);
+    }
     let challenge = attribute(tag, "id") == Some("challenge");
     let mut inputs = inputs(form);
     if inputs.iter().any(|input| input.secret && input.name == "new_password") {

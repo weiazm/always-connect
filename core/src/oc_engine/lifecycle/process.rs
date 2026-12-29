@@ -435,6 +435,9 @@ impl Shared {
                 c.auth_error = Some(LOGIN_POSTURE);
             } else if line.starts_with("Multiple-certificate authentication requires a second certificate") {
                 c.auth_error = Some(LOGIN_SECOND_CERT);
+            } else if line.contains("Certificate Validation Failure") {
+                c.auth_error = Some(LOGIN_CLIENT_CERT_FAILED);
+                self.close_login_input(c);
             } else if line.contains("fgets (stdin):") {
                 c.saw_stdin_eof = true;
             }

@@ -277,3 +277,11 @@ pub extern "C" fn ac_oc_note_datagram(engine: *const oc_engine::Engine, json: *c
 pub extern "C" fn ac_oc_verified_tunnel(engine: *const oc_engine::Engine, incident: u64) -> bool {
     unsafe { engine.as_ref() }.is_some_and(|e| e.verified_tunnel(incident))
 }
+
+#[no_mangle]
+pub extern "C" fn ac_oc_set_key_permission_waiting(engine: *const oc_engine::Engine, waiting: u32) -> bool {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let Some(engine) = (unsafe { engine.as_ref() }) else { return false };
+    engine.set_key_permission_waiting(waiting != 0);
+    true
+}

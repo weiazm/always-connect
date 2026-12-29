@@ -11,10 +11,23 @@
 # shell command line for /bin/sh -c, the reason is in $reason (no
 # argument). Running it as "$script" connect hid two bugs (§23.5).
 script=""
+group=""
+using_cookie=0
 for arg in "$@"; do
-  case "$arg" in --script=*) script=${arg#--script=} ;; esac
+  case "$arg" in
+    --script=*) script=${arg#--script=} ;;
+    --authgroup=*) group=${arg#--authgroup=} ;;
+    --cookie-on-stdin) using_cookie=1 ;;
+  esac
 done
 read -r credential || true
+if [ -n "${FAKE_CREDENTIAL_LOG:-}" ]; then
+  printf '%s|%s|%s\n' "$using_cookie" "$group" "$credential" >> "$FAKE_CREDENTIAL_LOG"
+fi
+if [ "$using_cookie" = "1" ] && [ -n "${FAKE_REJECT_COOKIE_FILE:-}" ] && [ -f "$FAKE_REJECT_COOKIE_FILE" ]; then
+  echo "Cookie is no longer valid, ending session" >&2
+  exit 1
+fi
 if [ -n "${FAKE_CHALLENGE:-}" ]; then
   printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$credential"
   printf 'Got HTTP response: HTTP/1.1 200 OK\n'

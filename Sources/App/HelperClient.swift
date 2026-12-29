@@ -57,6 +57,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var loginChallengeSubmitting = false
     @Published var loginChallengeError: String?
     @Published var loginChallengeSince: Date?
+    /// True while macOS is prompting the user to allow using the client
+    /// certificate's private key in the keychain (DESIGN.md §137, F-16).
+    @Published var awaitingCertificatePermission = false
     /// Since when this login waits for the phone (the panel's clock).
     var approvalSince: Date?
     /// The address of the last login that reached the gateway (§132).
@@ -165,6 +168,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     /// Localized details shared by the panel and the menu tooltip.
     var ownLoginProgressText: String? {
+        if awaitingCertificatePermission && state != .connected { return "等你允许使用证书" }
         guard [.authenticating, .awaitingApproval, .reconnecting].contains(state) else { return nil }
         if awaitsCode { return "网关要求输入验证码" }
         switch ApprovalPromptTracker.ownLoginSignal(detail) {
@@ -259,13 +263,32 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
     }
 
-    func credentialsChanged() {
-        if AppRole.isSettings { SettingsLink.shared.send("credentialsChanged"); return }
+    func credentialsChanged(certificateChanged: Bool = false) {
+        if AppRole.isSettings {
+            SettingsLink.shared.send(certificateChanged ? "loginCertificateChanged" : "credentialsChanged")
+            return
+        }
         passwordLock.lock()
         cachedPassword = nil
         passwordLock.unlock()
         onDemand.credentialsChanged()
+        applyCredentialsToRunningSession(certificateChanged: certificateChanged)
     }
+
+    /// The resolved server string (including any redirect landing) and profile
+    /// entry name of the currently active own connection, so in-session
+    /// credential updates keep the exact same server for `sameLogin` handover.
+    var activeConnectionServer: String?
+    var activeConnectionProfileServer: String?
+    /// Non-secret fingerprint of the credentials last sent to the running
+    /// session, so clicking Save with nothing changed never reconnects (F-09).
+    struct AppliedCredentials: Equatable {
+        let server: String
+        let group: String
+        let username: String
+        let passwordDigest: String
+    }
+    var activeConnectionCredentials: AppliedCredentials?
 
     /// The certificate relay (DESIGN.md §二十三): from connect until
     /// the next connect, a disconnect or quit (idle after a rejected
@@ -621,9 +644,15 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             let id = appendDrop(record)
             recordAwaitingTerminal = parsed == .disconnected ? id.map { ($0, record.retries ?? 0) } : nil
         }
+        if parsed == .connected || parsed == .disconnected {
+            setAwaitingCertificatePermission(false)
+        }
         if parsed == .connected {
             confirmRelayRecovery()
             loginProtectionNotice = nil
+            if !gatewayTrustFailed, let relay, let identity = relay.activeCertificateIdentity {
+                CertificateMemory.remember(relay.host, identity: identity)
+            }
             if old != .connected {
                 connectedSince = Date()
                 // Only a session that has not worked yet (§26.11): one
@@ -660,6 +689,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             }
         }
         if parsed == .disconnected, old != .disconnected {
+            if detail == "网关拒绝了客户端证书，请检查证书是否已过期或联系管理员更新",
+               let dated = CertificateRelay.expiredDetailAfterGatewayRefusal(choice: ProfileStore.loadAppSettings().clientCertificate) {
+                self.detail = dated
+                self.lastError = dated
+            }
             fetchSessionInfo { [weak self] info in
                 guard let self, let (reason, retries) = info else { return }
                 self.terminalReasonCode = reason

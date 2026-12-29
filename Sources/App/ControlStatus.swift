@@ -36,7 +36,8 @@ enum ControlStatus {
 
         let pauseReason: String? = (state == "reconnecting" && manager.detail == "等待网络恢复") ? "no_network" : nil
         let waiting = ControlPrompt.waiting
-            ?? (manager.loginChallengePending ? "code"
+            ?? (manager.awaitingCertificatePermission ? "keychain"
+                : manager.loginChallengePending ? "code"
                 : (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil))
         let installed = manager.helperAvailable || HelperInstaller.isInstalled
         let helperMatches = HelperInstaller.installedHelperMatchesBundle

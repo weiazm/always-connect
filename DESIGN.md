@@ -7648,6 +7648,54 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 真机待测：真实 Mac 合盖睡眠唤醒、真实网关换措辞拒绝与真实网关踢下线措辞，见 I57。
 - 开销：没有新增常驻计时器或轮询线程；`SystemWakeMonitor` 仅在连接运行期间注册 IOKit 系统电源事件并在停止时同步注销，隧道稳定期在掉线时按时钟差计算。
 
+## 一百三十七、提前排查：网关换地址、改密码生效与证书处理（2026-12-29）
+
+本节对应 `spec/foresight.md` 中的 F-08、F-09、F-11、F-14、F-15、F-16、F-17。
+
+### 137.1 网关换地址或停掉其中一个（F-08）
+
+- **现象与原因**：§68 缓存每个连上过的网关地址 30 天，只要缓存里有任意一条，登录就跳过准备阶段且只放行缓存里的地址；网关换地址或下线某个地址后，用户关开开关仍一直命中死地址。且每次只记住建连的那一个地址，学不到同一名字下的备用地址；运行中切址（§30.6）也只把握手超时算作不可达，遇到连接被拒（`ECONNREFUSED`）或被重置（`ECONNRESET` / `errSSLClosedAbort`）不切换。
+- **做法**：
+  - `core/src/login_cache.rs` 新增 `forget` 与 `remember_all`。受保护登录若经缓存地址发起并在从未到达网关的情况下结束，后台服务立即从缓存中淘汰该地址，使下一次手动连接在直连状态下重新走 TLS 准备并找到新地址；App 侧 `GatewayMemory` 同步淘汰。
+  - 直连准备阶段（`LoginGatewayPreparation`，尚未拦网）主连接通过 TLS 证书校验后，如域名解析出多个 IPv4，在剩余短预算内对其他地址并行做同样的主机名与信任链 TLS 校验，仅接纳通过校验的地址；建连成功后后台服务把全部已校验地址一并写入缓存。拦网登录期间仍不放开普通 DNS，已有的 TLS 校验不放松。
+  - `CertificateRelay` 把网关侧握手拒绝、重置、中止、超时（排除网关证书被拒）一并计入连续 3 次不可达切换（§30.6），并经 `forgetLoginGatewayAddress` 通知后台淘汰失效地址。
+
+### 137.2 连着时改密码、证书或 Group 并保存（F-09）
+
+- **现象与原因**：设置页点「保存」只清了 App 内存里的密码缓存，没有通知正在运行的连接，会话过期重登仍用旧密码导致被拒；修改登录证书或 CLI 修改 Group 同样不作用到当前连接。
+- **做法**：保存账号信息或修改登录证书且当前有活跃连接时，先对比服务器、Group、用户名、密码摘要与当前在用证书摘要，**没有任何实际变化时直接返回、不重连**；只有真的改了才把新凭据交给正在运行的连接：密码、Group 变更直接复用现有转接发 `connect`；密码与证书变更命中后台服务 `sameLogin`（`SIGHUP` 保留会话，无需重新手机确认），同服务器交接前确保 `preparedLogin` 就绪不断网；Group 或用户名变更时清空旧 cookie 再用新参数认证。所选新证书或密码读取失败时保留当前连接不中断；未连接时保存绝不自动发起连接。
+
+### 137.3 证书过期而新证书没到（F-11）
+
+- **现象与原因**：自动选证只查当前有效的证书，证书过期且尚未续发时悄悄改走无证书直连；强制客户端证书的网关回 error 86 `Certificate Validation Failure` 和只有 Group 下拉的表单（§20.13），被误报成缺少 Group。
+- **做法**：`CertificateRelay.resolveLoginIdentity` 仅在**这个网关主机**曾用证书登录成功过（`CertificateMemory.loadExact(host)` 精确匹配，不用 `*` 兜底）或用户手动选定该过期证书时，在没有有效证书的前提下直接停下并报出具体过期日期（`yyyy-MM-dd`），绝不误拦不需要客户端证书的网关（§133）。若未记录过的网关明确返回 `Certificate Validation Failure`，引擎按证书错误停下（不报成 Group），App 再核对本机过期证书并补报过期日期。App 侧用结构化枚举 `RelayPreparationFailure` 区分不可重试的本地证书故障，不再用文案匹配分支。
+
+### 137.4 查跳转时网关直接挂断（F-14）
+
+- **现象与原因**：`LoginGatewayPreparation` 忽略了 `NWConnection` 的 `.waiting` 状态，遇到连接被拒、被重置、直接挂断或匿名 TLS 失败时白等满 10 秒（直连预算）或 2 秒（受保护预算）。
+- **做法**：对 `.waiting(.dns)` 立即按解析失败结束，对 `.waiting(.tls)` 与 `.waiting(.posix)` 的 `ECONNREFUSED` / `ECONNRESET` / `ECONNABORTED` / `EPIPE` 立即按不可用结束查看并继续登录。同步把 `OWN-03` 等待上限从 26 秒收回 15 秒、`OFF-01` 从 26 秒收回 16 秒。
+
+### 137.5 钥匙串里多了到期更晚的公司证书（F-15）
+
+- **现象与原因**：自动选证只按到期时间排序，IT 新下发到期更晚的 Wi-Fi 或设备证书会抢走登录选证；已选中的未过期证书被提前删掉时，运行中的转接只在过期后重选。
+- **做法**：登录成功时按主机名（并带全局兜底）在本机记住该证书规范化签发者与主体的 SHA-256 摘要，自动选证优先匹配该签发者与主体的有效证书（同签发者与主体的续期证书仍取到期最晚）；用户手动选定的证书始终优先。自动模式下每次建连前确认当前证书仍在钥匙串中（不触发授权弹窗），被删掉时自动重选并记日志。
+
+### 137.6 系统在问是否允许使用证书私钥（F-16）
+
+- **现象与原因**：系统弹出钥匙串私钥授权框或钥匙串锁定时，超过 10 秒未点击就被转接掐断并记为网关静默，连续 3 次触发切址，久了还可能被引擎当成网关失联而丢掉已保存的会话。
+- **做法**：`CertificateRelay` 上游改用 `sec_protocol_options_set_challenge_block`。收到 `CertificateRequest` 后保留正常 10 秒／20 秒握手时限不变，仅在握手未完成期间经 `CGWindowListCopyWindowInfo` 检查在屏窗口是否存在 `SecurityAgent`（无需录屏权限）。**仅当确认 `SecurityAgent` 窗口在屏时**，才放宽时限至 300 秒、显示「等你允许使用证书」（`status.waiting` 为 `keychain`）、暂停 `login_watch` 与引擎静默丢会话计时（`ac_oc_set_key_permission_waiting`）且不计入网关静默；窗口消失后立刻撤回提示并恢复正常 10 秒／20 秒时限。慢网关或要证书后线路断开（无系统窗口）均按原时限超时并照常计入网关无回应，无常驻轮询。
+
+### 137.7 不用客户端证书时信任管理员添加的根证书（F-17）
+
+- **现象与原因**：直连 openconnect 的 `--cafile` 原先只导出 `/System/Library/Keychains/SystemRootCertificates.keychain`，MDM 或管理员安装到 `/Library/Keychains/System.keychain` 的公司私有 CA 无法通过校验。
+- **做法**：`Sources/Helper/SystemRoots.swift` 在 Apple 内置根证书之外，额外合并同时满足「位于 `/Library/Keychains/System.keychain`、是 CA 证书、在 `SecTrustSettingsDomain.admin` 中对无域名限制的 SSL 设为 `trustRoot`（或空设置数组）」的根证书，并遵循管理员 `deny`（含对内置根的拒绝）。绝不读取 `.user` 信任域，绝不关闭证书校验，并在 `System.keychain` 或 `Admin.plist` 变更时刷新缓存。
+
+### 137.8 验证级别
+
+- Rust 单测：`login_cache::tests::forget_drops_only_unreachable_peer_and_remember_all_keeps_all_verified_peers`、`login_cache::tests::prepared_gateway_carries_all_verified_peers`、`oc_engine::challenge::tests::what_openconnect_will_ask_is_told_from_the_password_asked_again`、`oc_engine::hand_back::tests::key_permission_wait_preserves_session_and_resets_silent_clock`。
+- 整环模拟与脚本级（真套接字、测试证书）：`scripts/login-gateway-test.sh`（F-14、F-08 多地址校验）、`scripts/session-test.sh`（`stale-gateway-cache-drops-dead-peer`、`credential-update-while-connected`）、`scripts/on-demand-test.sh`（F-09 App 侧热更新）、`scripts/relay-test.sh`（F-08 拒连/重置切址、F-11 过期停下、F-15 签发者与主体记忆及删证重选、F-16 放宽握手时限与界面提示）、`scripts/system-roots-test.sh`（F-17 策略筛选与真 openconnect 对私有 CA 网关正反对照）。已登记为 `OWN-25`～`OWN-29`。
+- 需虚拟机或真机实测：真实钥匙串私钥授权弹窗下的 F-16、真实 `/Library/Keychains/System.keychain` 管理员信任导入后的 F-17、`OWN-03` 与 `OFF-01` 在来宾中复跑，以及真实网关换址与续证（I34、I43）。
+
 ## 一百三十八、提前排查：DNS、防火墙与局域网共存（2026-12-29）
 
 本节对应 `spec/foresight.md` 中的 F-18 到 F-25，收拢防火墙外部关闭、DNS 上游异常与旁路、酒店门户拦截、本机虚拟机网段、局域网网段重合和 `/32` 路由器。

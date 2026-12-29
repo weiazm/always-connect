@@ -99,8 +99,10 @@ extension ActionDispatcher {
             settings.onDemandRules = config.rules
         case "cisco.group":
             guard value.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
+            let changed = profile.group != value
             profile.group = value
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
+            if changed { HelperClient.shared.credentialsChanged() }
         case "cisco.server":
             guard let servers = decode([ShareServer].self, value),
                   Set(servers.map(\.name)).count == servers.count,
@@ -460,6 +462,9 @@ extension ActionDispatcher {
         if before.onDemandEnabled != after.onDemandEnabled || before.onDemandRules != after.onDemandRules {
             client.onDemandSettingsChanged()
         }
+        if before.clientCertificate != after.clientCertificate {
+            client.credentialsChanged(certificateChanged: true)
+        }
         if before.directSites != after.directSites || before.directExceptions != after.directExceptions
             || before.directPaused != after.directPaused || before.proxiesPaused != after.proxiesPaused
             || before.proxyRoutes != after.proxyRoutes || before.tunnelDNS != after.tunnelDNS
@@ -512,6 +517,12 @@ extension ActionDispatcher {
         if password.isEmpty && !HelperClient.shared.hasCredentials {
             return .failure("failed", "请填写密码")
         }
+        let oldProfile = ProfileStore.loadProfile()
+        let oldUser = ProfileStore.loadUsername() ?? ""
+        let profileChanged = oldProfile.server != cleanServer || oldProfile.group != cleanGroup || oldUser != cleanUser
+        if !profileChanged && password.isEmpty {
+            return .success()
+        }
         let saved: Bool
         if password.isEmpty {
             saved = true
@@ -522,7 +533,7 @@ extension ActionDispatcher {
             NSLog("AlwaysConnect: action=credentials.save source=ui result=failed")
             return .failure("failed", "保存失败，请重试")
         }
-        var profile = ProfileStore.loadProfile()
+        var profile = oldProfile
         profile.server = cleanServer
         profile.group = cleanGroup
         guard ProfileStore.saveProfile(profile) else {

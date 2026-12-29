@@ -163,10 +163,10 @@ def case_own_03(scratch)
       baseline = own_helper_log
       cli('connect')
       # The App itself comes first, looking for a redirect (DESIGN §128). A
-      # gateway that hangs up on it may still answer: it waits ten seconds.
+      # gateway that hangs up ends the look at once (DESIGN §137).
       own_fixture_accept(server, 12, 'The App').close
       looked = lifecycle_now
-      client = own_fixture_accept(server, 26)
+      client = own_fixture_accept(server, 15)
       first_attempt = lifecycle_now
       backoffs = []
       killed_pids = []

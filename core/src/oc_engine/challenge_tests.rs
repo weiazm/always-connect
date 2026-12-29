@@ -464,6 +464,10 @@ fn what_openconnect_will_ask_is_told_from_the_password_asked_again() {
     assert_eq!(read(&form("main", expired), true, &mut seen), challenge::Form::Unsupported(LOGIN_NEW_PASSWORD));
     let browser = r#"<sso-v2-login>https://idp.example/</sso-v2-login><input type="sso" name="sso-token"/>"#;
     assert_eq!(login(browser).0, challenge::Form::Unsupported(LOGIN_SSO));
+    // §20.13 / F-11: gateway rejects missing/expired client cert with error id 86
+    // and only a group_list menu — must stop as a certificate failure, not a Group error.
+    let cert_fail = r#"<config-auth><auth id="main"><error id="86">Certificate Validation Failure</error><form><select name="group_list"><option>Staff</option></select></form></auth></config-auth>"#;
+    assert_eq!(read(cert_fail, false, &mut vec![]), challenge::Form::Unsupported(LOGIN_CLIENT_CERT_FAILED));
     // Nothing openconnect would stop for.
     assert_eq!(read(r#"<auth id="challenge"><message>Notice only.</message><input type="hidden" name="state"/><input type="submit"/></auth>"#, true, &mut seen), Plain);
     assert_eq!(read("", true, &mut seen), Plain);
@@ -492,7 +496,7 @@ fn the_answer_is_masked_like_the_password() {
     assert_eq!(redact("< <auth><message>Hi</message></auth>"), "< <auth><message>Hi</message></auth>", "the gateway's words stay");
     assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>1", "no panic on half a line");
     for text in [challenge::CHALLENGE_DETAIL, LOGIN_CHALLENGE_REJECTED, LOGIN_PASSWORD_OR_CODE_REJECTED, LOGIN_CHALLENGE_TIMEOUT,
-        LOGIN_NEED_GROUP, LOGIN_SSO, LOGIN_POSTURE, LOGIN_SECOND_CERT, LOGIN_NEW_PASSWORD] {
+        LOGIN_CLIENT_CERT_FAILED, LOGIN_NEED_GROUP, LOGIN_SSO, LOGIN_POSTURE, LOGIN_SECOND_CERT, LOGIN_NEW_PASSWORD] {
         assert_eq!(crate::diagnostics::detail(&serde_json::json!(text)), text);
     }
 }

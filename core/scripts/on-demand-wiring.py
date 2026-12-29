@@ -39,7 +39,7 @@ methods = [
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
     'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
     'func refreshStatus()', 'func resumeOwnSessionIfOrphaned(',
-    'func updateNetworkHeld(for',
+    'func updateNetworkHeld(for', 'func applyCredentialsToRunningSession(',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
 body += '\n' + next(line for line in source.splitlines() if 'static let servicePatience' in line)
@@ -97,7 +97,7 @@ struct AppRole { static let isSettings = false }
 enum RelayLog { static var lines: [String] = []; static func write(_ line: String) { lines.append(line) } }
 final class SettingsLink { static let shared = SettingsLink(); func send(_ action: String) {} }
 struct Settings { var onDemandEnabled: Bool?; var onDemandRules: [OnDemandRule]?; var isDropProtectionOn = true; var clientCertificate: String? }
-struct Profile { var server = "vpn-a.example" }
+struct Profile { var server = "vpn-a.example"; var group = "" }
 enum ProfileStore {
     static var settings = Settings(onDemandEnabled: true, onDemandRules: [])
     static var profile = Profile()
@@ -151,9 +151,10 @@ final class LoginGatewayPreparation {
         cancel()
         return result
     }
-    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, server: String?, certificateRejected: Bool, redirected: Bool) {
+    func takeLandingForIntent(_ target: GatewayAddress?) -> (address: String?, addresses: [String], server: String?, certificateRejected: Bool, redirected: Bool) {
         let result = takeResultForIntent(target)
-        return (result.address, landing, result.certificateRejected, landing != nil)
+        let list = result.address.map { [$0] } ?? []
+        return (result.address, list, landing, result.certificateRejected, landing != nil)
     }
     func cancel() { phase = .idle; done = nil }
 }
@@ -167,7 +168,18 @@ final class Resource {
 struct FactsReader { func watch(enabled: Bool) {} }
 final class Relay {
     var stopped = false
+    var gatewayEndpoint: String? = "192.0.2.7:443"
+    var activeCertificateDigest = "cert-a"
+    static var selectedExists = true
+    static var selectedDigest = "cert-a"
+    struct ClientIdentity { let digest: String }
+    static func selectedIdentity(digest: String?) -> ClientIdentity? {
+        selectedExists ? ClientIdentity(digest: digest ?? selectedDigest) : nil
+    }
     func stop() { stopped = true }
+}
+enum GatewayMemory {
+    static func load(_ host: String) -> (last: String?, addresses: [String]) { (nil, []) }
 }
 @_silgen_name("ac_control_status_label")
 func ac_control_status_label(_ kind: UnsafePointer<CChar>, _ detail: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
@@ -276,11 +288,36 @@ final class Client {
     let networkFacts = FactsReader()
     let dropTracker = Tracker()
     var resettingNetwork = false
+    var connection: AnyObject? = nil
+    var helperAvailable = true
+    var helperConnectionRefused = false
+    func probeHelperUnavailable(connectionRefused: Bool) {}
     var helperUnresponsive = false
     var hasCredentials = true
     var starts = 0
     var oldStateNotice: String?
     var lastError: String?
+    struct AppliedCredentials: Equatable {
+        let server: String
+        let group: String
+        let username: String
+        let passwordDigest: String
+    }
+    var activeConnectionServer: String?
+    var activeConnectionProfileServer: String?
+    var activeConnectionCredentials: AppliedCredentials?
+    static func credentialDigest(_ secret: String) -> String { "sha:\(secret)" }
+    var storedPasswordValue: String? = "secret-1"
+    var liveConnectCalls: [(server: String, group: String, user: String, password: String)] = []
+    var liveOwnStarts: [(server: String, group: String, password: String, peers: [String]?)] = []
+    func storedPassword(server: String, username: String) -> String? { storedPasswordValue }
+    func connect(server: String, group: String, username: String, password: String, session: UInt64) {
+        liveConnectCalls.append((server, group, username, password))
+    }
+    func startOwnConnection(_ profile: Profile, username: String, password: String,
+                            server: String, addresses: [String]?, session: UInt64) {
+        liveOwnStarts.append((server, profile.group, password, addresses))
+    }
     var relay: Relay? = Relay()
     var retiringRelay: Relay?
     var statusReadVersion: UInt64 = 0
@@ -955,6 +992,53 @@ final class ViewLifecycle {
         view.disappear()
         check(!view.testing && probe.cancelled && view.testProbe == nil && view.testMonitor == nil,
               "production settings disappearance cancels resources and restores test button")
+
+        // F-09: saving credentials while connected pushes the new password/Group/cert
+        // to the running session without disconnecting; saving with nothing changed
+        // does not reconnect, and saving while disconnected never starts a connection.
+        let credClient = Client()
+        credClient.state = .disconnected
+        credClient.applyCredentialsToRunningSession(certificateChanged: false)
+        check(credClient.liveConnectCalls.isEmpty && credClient.liveOwnStarts.isEmpty,
+              "saving credentials while disconnected never starts a connection")
+        credClient.state = .connected
+        credClient.activeConnectionServer = "vpn-a.example"
+        credClient.activeConnectionProfileServer = "vpn-a.example"
+        credClient.activeConnectionCredentials = Client.AppliedCredentials(
+            server: "vpn-a.example", group: "", username: "fixture-user",
+            passwordDigest: Client.credentialDigest("secret-1"))
+        // Saving with identical password/Group/username must be a no-op (no reconnect).
+        credClient.applyCredentialsToRunningSession(certificateChanged: false)
+        check(credClient.liveConnectCalls.isEmpty && credClient.liveOwnStarts.isEmpty,
+              "saving unchanged credentials while connected does not reconnect")
+        // Picking the exact same certificate digest already in use must not rebuild the relay.
+        Relay.selectedDigest = "cert-a"
+        credClient.applyCredentialsToRunningSession(certificateChanged: true)
+        check(credClient.liveConnectCalls.isEmpty && credClient.liveOwnStarts.isEmpty,
+              "selecting the same active certificate does not rebuild the relay")
+        // Rotating password or Group hands the updated credentials to the running session.
+        credClient.storedPasswordValue = "rotated-pass"
+        ProfileStore.profile.group = "staff"
+        credClient.applyCredentialsToRunningSession(certificateChanged: false)
+        check(credClient.liveConnectCalls.count == 1
+              && credClient.liveConnectCalls[0].password == "rotated-pass"
+              && credClient.liveConnectCalls[0].group == "staff"
+              && credClient.proxy.calls.filter({ $0 == "disconnect" }).isEmpty,
+              "saving password/Group while connected hands new credentials straight to running session")
+        // Switching to a different certificate rebuilds the relay with the active gateway peer.
+        Relay.selectedDigest = "cert-b"
+        credClient.applyCredentialsToRunningSession(certificateChanged: true)
+        check(credClient.liveOwnStarts.count == 1 && credClient.liveOwnStarts[0].peers == ["192.0.2.7"],
+              "changing to a different login certificate while connected rebuilds relay using the active gateway peer")
+        Relay.selectedExists = false
+        ProfileStore.settings.clientCertificate = "missing-digest"
+        credClient.applyCredentialsToRunningSession(certificateChanged: true)
+        check(credClient.liveOwnStarts.count == 1 && credClient.proxy.calls.filter({ $0 == "disconnect" }).isEmpty,
+              "missing manual certificate keeps the running connection up")
+        Relay.selectedExists = true
+        Relay.selectedDigest = "cert-a"
+        ProfileStore.settings.clientCertificate = nil
+        ProfileStore.profile.group = ""
         print("\(count) production I/O wiring assertions passed")
     }
 }

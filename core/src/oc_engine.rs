@@ -273,6 +273,7 @@ use crate::route_health::CAPTIVE_PORTAL_NOTICE;
 const LOGIN_NO_ROUTER: &str = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi";
 const LOGIN_BAD_GROUP: &str = "网关没有这个登录组（Group），请在账号设置里清空或修改 Group";
 const LOGIN_CLIENT_CERT_REQUIRED: &str = "VPN 网关需要客户端证书，请在设置的「账号」页选择证书";
+const LOGIN_CLIENT_CERT_FAILED: &str = "网关拒绝了客户端证书，请检查证书是否已过期或联系管理员更新";
 const LOGIN_NEED_GROUP: &str = "网关有多个登录组，请在设置的「账号」页填写 Group";
 const LOGIN_EXTRA_INPUT: &str = "网关要求额外验证输入，AlwaysConnect 暂不支持";
 /// Ways to sign in that need more than the user's answers (§126.4). Each
@@ -318,6 +319,7 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         CAPTIVE_PORTAL_NOTICE,
         LOGIN_BAD_GROUP,
         LOGIN_CLIENT_CERT_REQUIRED,
+        LOGIN_CLIENT_CERT_FAILED,
         LOGIN_NEED_GROUP,
         LOGIN_EXTRA_INPUT,
         LOGIN_SSO,
@@ -685,6 +687,9 @@ struct Core {
     gateway_answered: bool,
     /// First of the attempts on the saved session that got no answer.
     silent_since: Option<Instant>,
+    /// Shared flag set while the App waits for the user to allow the client
+    /// certificate's private key in the macOS keychain (DESIGN.md §137, F-16).
+    key_permission_waiting: Arc<AtomicBool>,
     /// The local network was given back while this child was signing in.
     gave_back_in_login: bool,
     attempts: u32,
@@ -811,6 +816,7 @@ pub struct Shared {
     /// the core so status and set-up probes never wait for it.
     egress: Mutex<Option<crate::egress_control::Controller>>,
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
+    key_permission_waiting: Arc<AtomicBool>,
     #[cfg(test)]
     clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     #[cfg(test)]
@@ -831,6 +837,7 @@ impl Engine {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
         let protected_sites = egress_active(&config)
             .then(|| Arc::new(config.egress.as_ref().expect("active").protected_sites()));
+        let key_permission_waiting = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 respawn_waiting: false,
@@ -858,6 +865,7 @@ impl Engine {
                 cookie_fallback_used: false,
                 gateway_answered: false,
                 silent_since: None,
+                key_permission_waiting: Arc::clone(&key_permission_waiting),
                 gave_back_in_login: false,
                 attempts: 0,
                 tokens: [0; Timer::COUNT],
@@ -951,6 +959,7 @@ impl Engine {
             info: Mutex::new(Info::default()),
             egress: Mutex::new(None),
             egress_probe: Mutex::new(None),
+            key_permission_waiting,
             #[cfg(test)]
             clock: Mutex::new(None),
             #[cfg(test)]
@@ -1101,6 +1110,10 @@ impl Engine {
 
     pub fn verified_tunnel(&self, incident: u64) -> bool {
         self.info().verified_incident == Some(incident) && !self.shared.guard.was_superseded(&self.shared.holder)
+    }
+
+    pub fn set_key_permission_waiting(&self, waiting: bool) {
+        self.shared.key_permission_waiting.store(waiting, Ordering::SeqCst);
     }
 
     pub fn info(&self) -> Info {
