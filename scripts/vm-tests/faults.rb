@@ -1144,12 +1144,16 @@ module VMFaults
             default_route == [bridge, target_router]
           end
         end
+        # After an earlier link-down (`ipconfig set en0 DHCP`), promote-service-order
+        # can cause configd to replace the ephemeral ipconfig service key with en0's
+        # persistent Setup service UUID, so re-read `ethernet_service` instead of
+        # querying the stale pre-promotion `en_key`.
         en_after_ip = nil
         en_after_scutil = nil
         VMFaults.poll(8, 'The original interface lost its address or configured router') do
           en_after_ip = interface_address
-          en_after_scutil = capture(scutil, input: "show #{en_key}\n").first[/Router : (\S+)/, 1]
-          en_after_ip == @address && en_after_scutil == @gateway
+          _, en_after_if, en_after_scutil = ethernet_service
+          en_after_ip == @address && en_after_if == @interface && en_after_scutil == @gateway
         end
 
         pf_active = !capture(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').first.strip.empty?

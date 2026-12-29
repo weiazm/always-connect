@@ -316,6 +316,7 @@ end
         self.assertIn("unless tunnel_default", faults_text)
         self.assertIn("bridge_dns = en_dns.reject { |ip| ip == @address }", faults_text)
         self.assertIn("VMFaults.poll(8, 'The original interface lost its address or configured router')", faults_text)
+        self.assertIn("_, en_after_if, en_after_scutil = ethernet_service", faults_text)
 
     def test_chaos_verify_proxy_site_waits_briefly_and_fails_when_broken(self):
         harness = f"""
