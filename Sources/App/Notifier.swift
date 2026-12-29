@@ -138,6 +138,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         post(title: "AlwaysConnect：部分设置无法读取", body: detail)
     }
 
+    /// Saving edited settings failed because the original unreadable data could not be backed up (§139, F-29).
+    func notifySettingsSaveFailed(_ detail: String) {
+        post(title: "AlwaysConnect：设置没有保存", body: detail)
+    }
+
     func notifyGatewayCertificateFailure() {
         post(title: "Cisco 网关证书校验失败", body: "打开 AlwaysConnect 查看网络拦截状态，或联系 IT 管理员。")
     }

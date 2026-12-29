@@ -274,6 +274,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         dropHistory = ProfileStore.loadDropHistory()
         lastDrop = dropHistory.last
         unreadableSettingsNotice = ProfileStore.unreadableSettingsNotice
+        NotificationCenter.default.addObserver(forName: ProfileStore.settingsStateChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.unreadableSettingsNotice = ProfileStore.unreadableSettingsNotice
+            if !AppRole.isSettings, let failure = ProfileStore.lastSaveFailure {
+                Notifier.shared.notifySettingsSaveFailed(failure)
+            }
+        }
         // The settings process only mirrors the App (§32.15): no network
         // watch, no engine, nothing that acts.
         if AppRole.isSettings { return }

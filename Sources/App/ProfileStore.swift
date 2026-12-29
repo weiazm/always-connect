@@ -14,6 +14,11 @@ enum ProfileStore {
 
     /// Test seam: write the raw settings backup file here instead of the user's Library.
     static var backupFileURLOverride: URL?
+    /// Posted whenever unreadable-settings recovery or save-failure status changes.
+    static let settingsStateChanged = Notification.Name("AlwaysConnectSettingsStateChanged")
+    static let backupFailedMessage = "原始设置备份失败，为防止丢失已取消保存（请检查磁盘空间）"
+    private static var lastSaveFailureState: (raw: Data, message: String)?
+    static var lastSaveFailure: String? { lastSaveFailureState?.message }
 
     private static var defaults: UserDefaults? {
         UserDefaults(suiteName: suite)
@@ -27,6 +32,58 @@ enum ProfileStore {
             .appendingPathComponent("settings-backup.json")
     }
 
+    private static var profileBackupFileURL: URL? {
+        settingsBackupFileURL?.deletingLastPathComponent().appendingPathComponent("profile-backup.json")
+    }
+
+    /// Writes `raw` atomically with mode 0600 (never world-readable).
+    private static func writePrivateBackupFile(_ raw: Data, to url: URL) -> Bool {
+        let fm = FileManager.default
+        if let existing = try? Data(contentsOf: url), existing == raw,
+           let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let perms = attrs[.posixPermissions] as? NSNumber,
+           (perms.intValue & 0o777) == 0o600 {
+            return true
+        }
+        let dir = url.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            return false
+        }
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
+        let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return false }
+        var ok = Darwin.fchmod(fd, 0o600) == 0
+        if ok {
+            raw.withUnsafeBytes { buf in
+                guard let base = buf.baseAddress else { return }
+                var written = 0
+                while written < buf.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        ok = false
+                        break
+                    }
+                    if n == 0 { ok = false; break }
+                    written += n
+                }
+            }
+        }
+        if Darwin.close(fd) != 0 { ok = false }
+        guard ok else {
+            _ = Darwin.unlink(tmp.path)
+            return false
+        }
+        guard Darwin.rename(tmp.path, url.path) == 0 else {
+            _ = Darwin.unlink(tmp.path)
+            return false
+        }
+        return (try? Data(contentsOf: url)) == raw
+    }
+
     static func syncPreferences() { defaults?.synchronize() }
 
     private static func isStoredProfileUnreadable() -> Data? {
@@ -35,10 +92,18 @@ enum ProfileStore {
         return data
     }
 
-    private static func preserveUnreadableProfile(_ raw: Data) {
-        if defaults?.data(forKey: profileBackupKey) != raw {
-            defaults?.set(raw, forKey: profileBackupKey)
+    @discardableResult
+    private static func preserveUnreadableProfile(_ raw: Data) -> Bool {
+        guard let defaults else { return false }
+        if defaults.data(forKey: profileBackupKey) != raw {
+            defaults.set(raw, forKey: profileBackupKey)
+            defaults.synchronize()
         }
+        guard defaults.data(forKey: profileBackupKey) == raw else { return false }
+        if let url = profileBackupFileURL, !writePrivateBackupFile(raw, to: url) {
+            return false
+        }
+        return true
     }
 
     static func loadProfile() -> Profile {
@@ -48,7 +113,7 @@ enum ProfileStore {
         if let profile = try? JSONDecoder().decode(Profile.self, from: data) {
             return profile
         }
-        preserveUnreadableProfile(data)
+        _ = preserveUnreadableProfile(data)
         return Profile()
     }
 
@@ -115,6 +180,10 @@ enum ProfileStore {
     /// are only read. nil = the core gave no answer.
     @discardableResult
     static func syncWithCisco(force: Bool = false) -> CiscoSync? {
+        if !force, let raw = isStoredProfileUnreadable() {
+            _ = preserveUnreadableProfile(raw)
+            return nil
+        }
         var profile = loadProfile()
         let request = SyncRequest(
             servers: profile.servers.map {
@@ -168,14 +237,20 @@ enum ProfileStore {
         return loadServers().first { $0.target == profile.server }?.name ?? profile.server
     }
 
-    static func saveProfile(_ profile: Profile) {
+    @discardableResult
+    static func saveProfile(_ profile: Profile) -> Bool {
         if let raw = isStoredProfileUnreadable() {
-            preserveUnreadableProfile(raw)
-            return
+            guard preserveUnreadableProfile(raw) else {
+                lastSaveFailureState = (raw, backupFailedMessage)
+                NotificationCenter.default.post(name: settingsStateChanged, object: nil)
+                return false
+            }
         }
-        if let data = try? JSONEncoder().encode(profile) {
-            defaults?.set(data, forKey: profileKey)
-        }
+        guard let defaults, let data = try? JSONEncoder().encode(profile) else { return false }
+        defaults.set(data, forKey: profileKey)
+        lastSaveFailureState = nil
+        NotificationCenter.default.post(name: settingsStateChanged, object: nil)
+        return true
     }
 
     static func loadRules() -> [Rule] {
@@ -353,17 +428,18 @@ enum ProfileStore {
         return AppSettingsLoad(settings: s, unreadable: true, salvagedAny: salvaged > 0)
     }
 
-    private static func preserveUnreadableAppSettings(_ raw: Data) {
-        if defaults?.data(forKey: appSettingsBackupKey) != raw {
-            defaults?.set(raw, forKey: appSettingsBackupKey)
+    @discardableResult
+    private static func preserveUnreadableAppSettings(_ raw: Data) -> Bool {
+        guard let defaults else { return false }
+        if defaults.data(forKey: appSettingsBackupKey) != raw {
+            defaults.set(raw, forKey: appSettingsBackupKey)
+            defaults.synchronize()
         }
-        if let url = settingsBackupFileURL {
-            if (try? Data(contentsOf: url)) != raw {
-                try? FileManager.default.createDirectory(
-                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? raw.write(to: url, options: .atomic)
-            }
+        guard defaults.data(forKey: appSettingsBackupKey) == raw else { return false }
+        if let url = settingsBackupFileURL, !writePrivateBackupFile(raw, to: url) {
+            return false
         }
+        return true
     }
 
     static func loadAppSettingsWithStatus() -> AppSettingsLoad {
@@ -372,12 +448,20 @@ enum ProfileStore {
         }
         let loaded = decodeAppSettings(from: data)
         if loaded.unreadable {
-            preserveUnreadableAppSettings(data)
+            _ = preserveUnreadableAppSettings(data)
         }
         return loaded
     }
 
     static var unreadableSettingsNotice: String? {
+        if let failure = lastSaveFailureState {
+            let currentApp = defaults?.data(forKey: appSettingsKey)
+            let currentProfile = defaults?.data(forKey: profileKey)
+            if currentApp == failure.raw || currentProfile == failure.raw {
+                return failure.message
+            }
+            lastSaveFailureState = nil
+        }
         let loaded = loadAppSettingsWithStatus()
         guard loaded.unreadable else { return nil }
         if loaded.salvagedAny {
@@ -436,17 +520,27 @@ enum ProfileStore {
         return true
     }
 
-    static func saveAppSettings(_ settings: AppSettings, updatingEgress: Bool = false) {
-        if let raw = defaults?.data(forKey: appSettingsKey),
-           decodeAppSettings(from: raw).unreadable {
-            preserveUnreadableAppSettings(raw)
-            return
-        }
+    @discardableResult
+    static func saveAppSettings(_ settings: AppSettings, updatingEgress: Bool = false) -> Bool {
         var settings = settings
-        if !updatingEgress { settings.egressProtection = loadAppSettings().egressProtection }
-        if let data = try? JSONEncoder().encode(settings) {
-            defaults?.set(data, forKey: appSettingsKey)
+        if let raw = defaults?.data(forKey: appSettingsKey) {
+            let loaded = decodeAppSettings(from: raw)
+            if loaded.unreadable {
+                guard preserveUnreadableAppSettings(raw) else {
+                    lastSaveFailureState = (raw, backupFailedMessage)
+                    NotificationCenter.default.post(name: settingsStateChanged, object: nil)
+                    return false
+                }
+            }
+            if !updatingEgress { settings.egressProtection = loaded.settings.egressProtection }
+        } else if !updatingEgress {
+            settings.egressProtection = nil
         }
+        guard let defaults, let data = try? JSONEncoder().encode(settings) else { return false }
+        defaults.set(data, forKey: appSettingsKey)
+        lastSaveFailureState = nil
+        NotificationCenter.default.post(name: settingsStateChanged, object: nil)
+        return true
     }
 
     // MARK: - Drop history (for the panel's history line and Diagnostics)

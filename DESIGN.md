@@ -7629,7 +7629,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 139.4 读不懂设置先原样备份、不覆盖并尽量保留（F-29）
 
 - **现象与原因**：`ProfileStore.loadAppSettings` 遇到任意一个字段无法解码（如降级后遇到新版枚举值，或手工改坏 JSON）即返回默认 `AppSettings()`，随后启动迁移立刻把默认值写回覆盖原设置。
-- **做法**：`ProfileStore` 解码失败时先把原始字节原样另存至 `appSettingsBackup` 键和 `~/Library/Application Support/AlwaysConnect/settings-backup.json`，并在原数据仍不可读期间禁止启动迁移与常规保存覆盖原键；同时逐字段抢救可读设置（未知 `EgressProtection.Unverified` 枚举按故障关闭回落为 `.block`），并通过系统通知和面板橙色提示告知用户。`Profile` 采用同类防覆盖备份。备份文件已纳入 `scripts/uninstall.sh` 与 `scripts/uninstall-test.sh`。
+- **做法**：`ProfileStore` 解码失败时先把原始字节原样另存至 `appSettingsBackup` 键和 0600 权限的 `~/Library/Application Support/AlwaysConnect/settings-backup.json`，启动迁移（`migrateSplitList`、`retireCiscoConnection`）与自动 Cisco 同步（`syncWithCisco(force: false)`）一律禁止覆盖原键；同时逐字段抢救可读设置（未知 `EgressProtection.Unverified` 枚举按故障关闭回落为 `.block`），并通过系统通知和面板橙色提示告知用户。用户经设置窗口、命令行或配置导入主动修改并保存时，先确认原始数据已原样备份成功（含 0600 文件），再以抢救出的设置为基础正常落盘并清除提示；若备份失败（如磁盘满）则拒绝覆盖并明确提示未保存。`Profile` 采用同类机制（备份至 `profileBackup` 与 0600 权限的 `profile-backup.json`）。备份文件已纳入 `scripts/uninstall.sh` 与 `scripts/uninstall-test.sh`。
 
 ### 139.5 经代理上游开启 TCP 保活并重置失活本端连接（F-30）
 
