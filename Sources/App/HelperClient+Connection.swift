@@ -50,7 +50,7 @@ extension HelperClient {
                   ProfileStore.loadProfile().server == target else { return }
             _ = self.connectWithStoredCredentials(manual: true)
         }
-        disconnect { [weak self] in
+        disconnect { [weak self] _ in
             guard let self, !self.endingApp, !self.resettingNetwork,
                   self.onDemand.permitsConnection(),
                   ProfileStore.loadProfile().server == target else { return }
@@ -121,21 +121,14 @@ extension HelperClient {
         guard onDemand.permitsConnection() else { return }
         guard sessions.isCurrent(session) else { return }
         autoStopNotice = nil
-        ensureConnection { proxy in
-            guard self.sessions.isCurrent(session), self.onDemand.permitsConnection() else { return }
-            proxy.connect(
-                server: server, group: group, username: username, password: password
-            ) { [weak self] accepted in
-                DispatchQueue.main.async {
-                    guard self?.sessions.isCurrent(session) == true else { return }
-                    if !accepted {
-                        self?.lastError = "Helper 未接受连接请求"
-                        onRefused?()
-                    } else {
-                        onAccepted?()
-                    }
-                }
-            }
+        ask(within: Self.servicePatience, {
+            $0.connect(server: server, group: group, username: username, password: password, withReply: $1)
+        }) { [weak self] accepted in
+            guard self?.sessions.isCurrent(session) == true else { return }
+            if accepted == true { onAccepted?(); return }
+            self?.lastError = "后台服务没有接受连接请求"
+            if accepted == nil { self?.lastError = "后台服务没有回应连接请求" }
+            onRefused?()
         }
     }
 
@@ -150,23 +143,9 @@ extension HelperClient {
             completion?()
             return
         }
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished {
-                    finished = true
-                    self.helperIgnoresDropSetting = !on
-                    completion?()
-                }
-            }
-            proxy.setDropProtection(on) { _ in
-                DispatchQueue.main.async {
-                    guard !finished else { return }
-                    finished = true
-                    self.helperIgnoresDropSetting = false
-                    completion?()
-                }
-            }
+        ask({ $0.setDropProtection(on, withReply: $1) }) { answer in
+            self.helperIgnoresDropSetting = answer == nil && !on
+            completion?()
         }
     }
 
@@ -189,33 +168,17 @@ extension HelperClient {
         }
     }
 
-    /// The restore must visibly do something: no answer from the
-    /// background service in 5 s offers the forced restore (F9).
-    private func watchRestore(
-        managed: Bool = false,
-        isCurrent: @escaping () -> Bool = { true },
-        _ send: (@escaping () -> Void) -> Void
-    ) {
-        var answered = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            if !managed && !answered && isCurrent() { self?.helperUnresponsive = true }
-        }
-        send {
-            DispatchQueue.main.async {
-                answered = true
-                if !managed && isCurrent() { self.helperUnresponsive = false }
-            }
-        }
-    }
-
     func disconnectByUser() {
         cancelProtectedLoginRetry()
         sessions.invalidate(.manualStop)
         onDemand.userStop()
     }
 
+    /// `completion`: true once the service has let go of the network, false
+    /// when it did not answer. Then the panel offers the forced restore (F9)
+    /// and whatever waited for the disconnect goes on.
     func disconnect(
-        completion: (() -> Void)? = nil,
+        completion: ((Bool) -> Void)? = nil,
         onLocalStopped: (() -> Void)? = nil,
         isCurrent: @escaping () -> Bool = { true }
     ) {
@@ -233,25 +196,22 @@ extension HelperClient {
         sessions.invalidate(.disconnect)
         dropTracker.noteUserStop()
         let relay = takeRelay()
+        let managed = onLocalStopped != nil
         if keepRelayForLogout {
-            if onLocalStopped != nil { retire(relay) }
+            // Ours to end from here on, whatever becomes of the request.
+            retire(relay, within: managed ? Self.logoutGrace : Self.servicePatience + Self.logoutGrace)
         } else {
             relay?.stop()
         }
-        watchRestore(managed: onLocalStopped != nil, isCurrent: isCurrent) { answered in
-            ensureConnection { proxy in
-                proxy.disconnect { [weak self] in
-                    answered()
-                    // An engine-less restore (held network, no session)
-                    // pushes nothing; re-read state and the held flag.
-                    DispatchQueue.main.async {
-                        guard isCurrent() else { return }
-                        if keepRelayForLogout && onLocalStopped == nil { self?.retire(relay) }
-                        self?.refreshStatus()
-                        completion?()
-                    }
-                }
-            }
+        ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { [weak self] (answer: Bool?) in
+            guard isCurrent() else { return }
+            if !managed { self?.helperUnresponsive = answer == nil }
+            // The service has begun to stop: the usual grace from now.
+            if answer != nil, !managed, let relay, self?.retiringRelay === relay { self?.retire(relay) }
+            // An engine-less restore (held network, no session)
+            // pushes nothing; re-read state and the held flag.
+            self?.refreshStatus()
+            completion?(answer != nil)
         }
         onLocalStopped?()
     }
@@ -272,11 +232,16 @@ extension HelperClient {
         }
     }
 
-    private func retire(_ relay: CertificateRelay?) {
+    /// A connect or disconnect the service has not answered by then stays
+    /// unanswered (F9); openconnect logs out through the relay within the
+    /// grace (§23.7).
+    private static let servicePatience: TimeInterval = 5, logoutGrace: TimeInterval = 6
+
+    private func retire(_ relay: CertificateRelay?, within grace: TimeInterval = logoutGrace) {
         guard let relay else { return }
-        retiringRelay?.stop()
+        if retiringRelay !== relay { retiringRelay?.stop() }
         retiringRelay = relay
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + grace) { [weak self] in
             guard let self, self.retiringRelay === relay else { return }
             relay.stop()
             self.retiringRelay = nil
@@ -344,19 +309,15 @@ extension HelperClient {
         pfWarning = nil
         oldStateNotice = nil
         let relay = takeRelay()
-        ensureConnection { proxy in
-            proxy.disconnect {
-                DispatchQueue.main.async {
-                    // openconnect logs out through the relay on its way
-                    // down: keep it until the engine has stopped, at
-                    // most 6 s (as on disconnect, §23.7; F16).
-                    self.whenOwnEngineStopped(timeout: relay == nil ? 0 : 6) {
-                        relay?.stop()
-                        self.retiringRelay?.stop()
-                        self.retiringRelay = nil
-                        finish()
-                    }
-                }
+        ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { (answer: Bool?) in
+            // openconnect logs out through the relay on its way down: keep
+            // it until the engine has stopped, at most 6 s (as on
+            // disconnect, §23.7; F16). A silent service is not waited for.
+            self.whenOwnEngineStopped(timeout: relay == nil || answer == nil ? 0 : Self.logoutGrace) {
+                relay?.stop()
+                self.retiringRelay?.stop()
+                self.retiringRelay = nil
+                finish()
             }
         }
     }
@@ -764,17 +725,7 @@ extension HelperClient {
             }
         }
         guard HelperInstaller.installedHelperMatchesBundle else { finish([]); return }
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; finish([]) }
-            }
-            proxy.resolveGatewayIPv4(host) { addresses in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; finish(addresses) }
-                }
-            }
-        }
+        ask({ $0.resolveGatewayIPv4(host, withReply: $1) }) { finish($0 ?? []) }
     }
 
     /// DESIGN.md §二十三: start a certificate relay
@@ -958,16 +909,8 @@ extension HelperClient {
     /// or an invalid request.
     private func sendPrepareRelay(gatewayIp: String, serverPin: String,
                                   completion: @escaping (String?) -> Void) {
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; completion(nil) }
-            }
-            proxy.prepareRelay(gatewayIp: gatewayIp, serverPin: serverPin) { pem in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; completion(pem.isEmpty ? nil : pem) }
-                }
-            }
+        ask({ $0.prepareRelay(gatewayIp: gatewayIp, serverPin: serverPin, withReply: $1) }) { (pem: String?) in
+            completion(pem.flatMap { $0.isEmpty ? nil : $0 })
         }
     }
 
@@ -1145,20 +1088,7 @@ extension HelperClient {
     /// instead of after the backoff. The engine ignores it unless a
     /// retry is waiting, so it never starts a second login.
     func retryLoginNow(completion: @escaping (Bool) -> Void = { _ in }) {
-        guard HelperInstaller.installedHelperMatchesBundle else {
-            completion(false)
-            return
-        }
-        var pending = true
-        func finish(_ taken: Bool) {
-            guard pending else { return }
-            pending = false
-            completion(taken)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(false) }
-        ensureConnection { proxy in
-            proxy.retryLoginNow { taken in DispatchQueue.main.async { finish(taken) } }
-        }
+        egressRPC({ $0.retryLoginNow(withReply: $1) }) { completion($0 == true) }
     }
 
     /// Read-only panel query. An unavailable or outdated service gives an unknown result.
@@ -1197,35 +1127,32 @@ extension HelperClient {
     }
 
     private func recoverAfterInterruption(wasActive: Bool) {
-        ensureConnection { proxy in
-            proxy.getStatus { [weak self] stateCode, detail in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    guard !self.resettingNetwork else { return }
-                    self.onDemand.serviceRecovered { [weak self] in
-                        guard let self else { return }
-                        let awaited = self.awaitingRestartRecovery
-                        self.awaitingRestartRecovery = false
-                        self.markHelperReachable()
-                        // A restarted service starts empty: what should run
-                        // (rules, proxies, exit protection) comes from here
-                        // again, whatever happens next (§94.3).
-                        self.pushDirectDomains()
-                        if wasActive, awaited, stateCode == State.disconnected.rawValue {
-                            // The service restarted under a live session (an
-                            // update, a crash): a drop being recovered, not
-                            // the end of one. Applied as "disconnected" it
-                            // closed the episode at once as 断了 2 秒，停止重试
-                            // while the App was already connecting again
-                            // (user report, DESIGN.md §27.5).
-                            self.applyState(
-                                stateCode: State.reconnecting.rawValue,
-                                detail: "后台服务重启了，正在重新连接…")
-                            _ = self.connectWithStoredCredentials()
-                        } else {
-                            self.applyState(stateCode: stateCode, detail: detail)
-                        }
-                    }
+        ask({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
+            // Silent: the caller asks again (scheduleRestartRecovery).
+            guard let self, let (stateCode, detail) = status else { return }
+            guard !self.resettingNetwork else { return }
+            self.onDemand.serviceRecovered { [weak self] in
+                guard let self else { return }
+                let awaited = self.awaitingRestartRecovery
+                self.awaitingRestartRecovery = false
+                self.markHelperReachable()
+                // A restarted service starts empty: what should run
+                // (rules, proxies, exit protection) comes from here
+                // again, whatever happens next (§94.3).
+                self.pushDirectDomains()
+                if wasActive, awaited, stateCode == State.disconnected.rawValue {
+                    // The service restarted under a live session (an
+                    // update, a crash): a drop being recovered, not
+                    // the end of one. Applied as "disconnected" it
+                    // closed the episode at once as 断了 2 秒，停止重试
+                    // while the App was already connecting again
+                    // (user report, DESIGN.md §27.5).
+                    self.applyState(
+                        stateCode: State.reconnecting.rawValue,
+                        detail: "后台服务重启了，正在重新连接…")
+                    _ = self.connectWithStoredCredentials()
+                } else {
+                    self.applyState(stateCode: stateCode, detail: detail)
                 }
             }
         }

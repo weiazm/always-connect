@@ -29,7 +29,7 @@ def block(text, marker):
 
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func watchRestore(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
@@ -42,6 +42,7 @@ methods = [
     'func updateNetworkHeld(for',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
+body += '\n' + next(line for line in source.splitlines() if 'static let servicePatience' in line)
 assert 'updateNetworkHeld(for: parsed)' in block(source, 'func applyState(')
 assert 'manager.state != .disconnected' in (root / 'Sources/App/DiagnosticCheckup.swift').read_text()
 # The ordering fixtures use a synthetic engine start. Entry fixtures opt in to the complete production method.
@@ -73,11 +74,23 @@ struct DispatchQueue {
     static func global(qos: DispatchQoS.QoSClass) -> Queue { main }
 }
 final class Queue {
-    var timers: [() -> Void] = []
+    var timers: [() -> Void] = [] { didSet { if timers.isEmpty { delays = [] } } }
+    var delays: [Double] = []
     func async(execute: () -> Void) { execute() }
-    func asyncAfter(deadline: DispatchTime, execute: @escaping () -> Void) { timers.append(execute) }
+    func asyncAfter(deadline: DispatchTime, execute: @escaping () -> Void) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        delays.append(deadline.uptimeNanoseconds > now ? (Double(deadline.uptimeNanoseconds - now) / 1e9).rounded() : 0)
+        timers.append(execute)
+    }
+    /// Runs what is due by `seconds`, as if that much time had passed.
+    func pass(_ seconds: Double) {
+        let due = zip(delays, timers).filter { $0.0 <= seconds }, later = zip(delays, timers).filter { $0.0 > seconds }
+        timers = later.map(\.1)
+        delays = later.map { $0.0 - seconds }
+        due.sorted { $0.0 < $1.0 }.forEach { $0.1() }
+    }
     func asyncAfter(deadline: DispatchTime, execute work: DispatchWorkItem) {
-        timers.append { if !work.isCancelled { work.perform() } }
+        asyncAfter(deadline: deadline) { if !work.isCancelled { work.perform() } }
     }
 }
 struct AppRole { static let isSettings = false }
@@ -166,6 +179,8 @@ enum ControlWire {
         return String(cString: raw)
     }
 }
+typealias CertificateRelay = Relay
+typealias AlwaysConnectHelperProtocol = Proxy
 final class Proxy {
     var code = 1
     var held = false
@@ -283,7 +298,6 @@ final class Client {
     }
     func ensureConnection(_ body: (Proxy) -> Void) { body(proxy) }
     func takeRelay() -> Relay? { let current = relay; relay = nil; return current }
-    func retire(_ relay: Relay?) { retiringRelay = relay }
     func refreshHeld() {}
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { holdReplies.append(completion) }
     func fetchTrustedLoginGateway(_ server: String, completion: @escaping (Bool?) -> Void) {
@@ -381,6 +395,38 @@ final class ViewLifecycle {
         let activeRelay = connected.relay!
         connected.disconnect(onLocalStopped: {})
         check(!activeRelay.stopped && connected.retiringRelay === activeRelay, "connected disconnect keeps the relay for logout")
+
+        // §134.4: the App ends its own relay, whatever the service does.
+        let hung = Client()
+        hung.state = .connected
+        hung.proxy.blocked = true
+        DispatchQueue.main.timers = []
+        let hungRelay = hung.relay!
+        var outcomes: [Bool] = []
+        hung.disconnect(completion: { outcomes.append($0) })
+        DispatchQueue.main.pass(4)
+        check(outcomes.isEmpty && !hung.helperUnresponsive && !hungRelay.stopped, "a slow disconnect still has time to log out")
+        DispatchQueue.main.pass(1)
+        check(outcomes == [false] && hung.helperUnresponsive, "a silent service ends the request and offers the forced restore")
+        DispatchQueue.main.pass(6)
+        check(hungRelay.stopped && hung.retiringRelay == nil, "the local port is released although the service never answered")
+        hung.proxy.blocked = false
+        hung.proxy.drain()
+        hung.proxy.replies.forEach { $0() }
+        check(outcomes == [false], "the late reply does not end the request a second time")
+
+        let prompt = Client()
+        prompt.state = .connected
+        DispatchQueue.main.timers = []
+        let promptRelay = prompt.relay!
+        prompt.disconnect(completion: { outcomes.append($0) })
+        prompt.proxy.replies.removeFirst()()
+        DispatchQueue.main.pass(5)
+        check(outcomes == [false, true] && !promptRelay.stopped && !prompt.helperUnresponsive, "an answered disconnect keeps the relay for the logout")
+        DispatchQueue.main.pass(1)
+        check(promptRelay.stopped && prompt.retiringRelay == nil, "the relay stops six seconds after the answer")
+        DispatchQueue.main.timers = []
+
         prelogin.updateOwnLoginError(state: .connecting, detail: "VPN 网关拒绝连接")
         let statusError = prelogin.lastError.flatMap { ControlWire.owned(ac_control_status_label("detail", $0)) }
         check(statusError == "VPN 网关拒绝连接", "status has the allowlisted first connection error")

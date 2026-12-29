@@ -16,10 +16,11 @@ connection = (app / "HelperClient+Connection.swift").read_text()
 
 assert "static let isTeamSigned: Bool = {" in installer
 assert "compute: computeInstalledHelperMatch" in installer
-for source, name in ((client, "egressRPC"), (connection, "retryLoginNow")):
-    body = source.split(f"func {name}", 1)[1].split("\n    }", 1)[0]
-    assert "guard HelperInstaller.installedHelperMatchesBundle else" in body, name
-    assert "installedHelperOutdated" not in body, name
+body = client.split("func egressRPC", 1)[1].split("\n    }", 1)[0]
+assert "guard HelperInstaller.installedHelperMatchesBundle else" in body and "installedHelperOutdated" not in body
+# A method newer than the installed service goes through that same check.
+retry = connection.split("func retryLoginNow", 1)[1].split("\n    }", 1)[0]
+assert "egressRPC(" in retry and "ensureConnection" not in retry
 
 close = client.split("func endReadOnlyConnection()", 1)[1].split("\n    }", 1)[0]
 order = [close.index(step) for step in (

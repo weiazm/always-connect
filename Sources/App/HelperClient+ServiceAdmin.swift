@@ -59,31 +59,25 @@ extension HelperClient {
         }
         // Only an idle service is replaced here: one that still runs a
         // session (this App was reopened under it) is left to the panel.
-        ensureConnection { proxy in
-            var finished = false
-            let decide: (Int) -> Void = { [weak self] code in
-                guard let self, !finished else { return }
-                finished = true
-                guard code <= State.disconnected.rawValue else {
-                    self.finishLaunchConnection(connect)
-                    return
-                }
-                self.helperUpdatePending = true
-                HelperInstaller.install(prompt: HelperInstaller.updatePrompt) { [weak self] result in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        self.helperUpdatePending = false
-                        self.refreshStatus()
-                        guard case .success = result else { self.finishLaunchConnection(connect); return }
-                        // Connect only once the new service answers (§69.10).
-                        self.waitUntilServiceAnswers(deadline: Date().addingTimeInterval(10)) { [weak self] _ in
-                            self?.finishLaunchConnection(connect)
-                        }
+        ask({ proxy, done in proxy.getStatus { code, _ in done(code) } }) { [weak self] (code: Int?) in
+            guard let self else { return }
+            guard code ?? -1 <= State.disconnected.rawValue else {
+                self.finishLaunchConnection(connect)
+                return
+            }
+            self.helperUpdatePending = true
+            HelperInstaller.install(prompt: HelperInstaller.updatePrompt) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.helperUpdatePending = false
+                    self.refreshStatus()
+                    guard case .success = result else { self.finishLaunchConnection(connect); return }
+                    // Connect only once the new service answers (§69.10).
+                    self.waitUntilServiceAnswers(deadline: Date().addingTimeInterval(10)) { [weak self] _ in
+                        self?.finishLaunchConnection(connect)
                     }
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { decide(-1) }
-            proxy.getStatus { code, _ in DispatchQueue.main.async { decide(code) } }
         }
     }
 
@@ -91,17 +85,8 @@ extension HelperClient {
     /// updates itself. nil = no answer in 3 s (the caller falls back to the
     /// password path); false + reason = refused; true = started.
     func askServiceToUpdate(_ authorization: Data, completion: @escaping (Bool?, String) -> Void) {
-        var pending = true
-        func finish(_ started: Bool?, _ reason: String) {
-            guard pending else { return }
-            pending = false
-            completion(started, reason)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(nil, "") }
-        ensureConnection { proxy in
-            proxy.updateService(authorization) { started, reason in
-                DispatchQueue.main.async { finish(started, reason) }
-            }
+        ask({ proxy, done in proxy.updateService(authorization) { done(($0, $1)) } }) { (answer: (Bool, String)?) in
+            completion(answer?.0, answer?.1 ?? "")
         }
     }
 
@@ -114,22 +99,14 @@ extension HelperClient {
     /// login prepared in that gap was lost with it (the new service then
     /// refused the connect: 2026-11-26, twice).
     func waitUntilServiceAnswers(deadline: Date, replacing old: ServiceMark? = nil, completion: @escaping (Bool) -> Void) {
-        var answered = false
-        ensureConnection { proxy in
-            proxy.getStatus { _, _ in
-                DispatchQueue.main.async {
-                    guard !answered else { return }
-                    if let old, !self.serviceMark.replaced(old) { return }  // the old one: ask again
-                    answered = true
-                    completion(true)
-                }
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, !answered else { return }
-            answered = true
+        ask(within: 1, { proxy, done in proxy.getStatus { _, _ in done(true) } }) { [weak self] (answer: Bool?) in
+            guard let self else { return }
+            if answer != nil, old.map({ self.serviceMark.replaced($0) }) ?? true { completion(true); return }
             if Date() >= deadline { completion(false); return }
-            self.waitUntilServiceAnswers(deadline: deadline, replacing: old, completion: completion)
+            // The old one answers at once: ask again in a second.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (answer == nil ? 0 : 1)) {
+                self.waitUntilServiceAnswers(deadline: deadline, replacing: old, completion: completion)
+            }
         }
     }
 
@@ -219,19 +196,12 @@ extension HelperClient {
     /// Launch: the network gate let go on its own while the App was
     /// gone (§25.2) — tell the user once.
     func checkLastRelease() {
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finished = true }
-            proxy.getLastRelease { reason, at in
-                DispatchQueue.main.async {
-                    guard !finished else { return }
-                    finished = true
-                    let key = "AlwaysConnectLastReleaseShown"
-                    guard reason == "app-gone", at > UserDefaults.standard.double(forKey: key) else { return }
-                    UserDefaults.standard.set(at, forKey: key)
-                    Notifier.shared.notifyReleasedWhileAway()
-                }
-            }
+        ask({ proxy, done in proxy.getLastRelease { done(($0, $1)) } }) { (release: (String, Double)?) in
+            let key = "AlwaysConnectLastReleaseShown"
+            guard let (reason, at) = release, reason == "app-gone",
+                  at > UserDefaults.standard.double(forKey: key) else { return }
+            UserDefaults.standard.set(at, forKey: key)
+            Notifier.shared.notifyReleasedWhileAway()
         }
     }
 
@@ -257,17 +227,8 @@ extension HelperClient {
             completion(false, "要先安装或更新后台服务")
             return
         }
-        var pending = true
-        func finish(_ ok: Bool, _ message: String) {
-            guard pending else { return }
-            pending = false
-            completion(ok, message)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(timeout)) {
-            finish(false, "后台服务 \(timeout) 秒内没有确认断网兜底")
-        }
-        ensureConnection { proxy in
-            call(proxy) { ok, message in DispatchQueue.main.async { finish(ok, message) } }
+        ask(within: TimeInterval(timeout), { proxy, done in call(proxy) { done(($0, $1)) } }) { (answer: (Bool, String)?) in
+            completion(answer?.0 ?? false, answer?.1 ?? "后台服务 \(timeout) 秒内没有确认断网兜底")
         }
     }
 
@@ -355,37 +316,18 @@ extension HelperClient {
         let rulesJSON = String(
             data: (try? JSONEncoder().encode(rules)) ?? Data("[]".utf8),
             encoding: .utf8) ?? "[]"
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; completion(nil) }
-            }
+        ask({ proxy, done in
             proxy.evaluateRule(
                 app: app, domain: domain, ip: ip,
                 rulesJSON: rulesJSON, defaultMode: defaultMode == .secure ? 0 : 1
-            ) { direction, reason in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; completion((direction, reason)) }
-                }
-            }
-        }
+            ) { done(($0, $1)) }
+        }, completion: completion)
     }
 
     func fetchStats(completion: @escaping ((Int64, Int64, String)?) -> Void) {
-        let done: ((Int64, Int64, String)?) -> Void = { [weak self] result in
+        ask({ proxy, done in proxy.getStats { done(($0, $1, $2)) } }) { [weak self] (stats: (Int64, Int64, String)?) in
             self?.endReadOnlyConnection()
-            completion(result)
-        }
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; done(nil) }
-            }
-            proxy.getStats { bytesIn, bytesOut, tunnelIf in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; done((bytesIn, bytesOut, tunnelIf)) }
-                }
-            }
+            completion(stats)
         }
     }
 
@@ -398,23 +340,15 @@ extension HelperClient {
             completion(result)
         }
         guard !HelperInstaller.installedHelperOutdated else { done(nil); return }
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; done(nil) }
-            }
-            proxy.getConnections { json in
-                let rows = try? JSONDecoder().decode([ConnectionRow].self, from: Data(json.utf8))
-                DispatchQueue.main.async {
-                    if !finished { finished = true; done(rows) }
-                }
-            }
-        }
+        ask({ proxy, reply in
+            // Decoded off the main queue: the list can be long.
+            proxy.getConnections { reply(try? JSONDecoder().decode([ConnectionRow].self, from: Data($0.utf8))) }
+        }) { (rows: [ConnectionRow]??) in done(rows ?? nil) }
     }
 
     func runLeakCheck(completion: @escaping (DiagnosticCheckupPolicy.Reply) -> Void) {
         DiagnosticCheckupPolicy.request(send: { reply in
-            ensureConnection { $0.runLeakCheck(withReply: reply) }
+            ask(within: 8, { $0.runLeakCheck(withReply: $1) }) { (json: String?) in json.map(reply) }
         }) { [weak self] result in
             self?.endReadOnlyConnection()
             completion(result)
@@ -424,32 +358,12 @@ extension HelperClient {
     /// Held-network flag (DESIGN.md §20.9). Completion nil on 3s
     /// timeout (old Helper): treated as not held, the pre-§20.9 view.
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) {
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; completion(nil) }
-            }
-            proxy.getNetworkHeld { held in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; completion(held) }
-                }
-            }
-        }
+        ask({ $0.getNetworkHeld(withReply: $1) }, completion: completion)
     }
 
     /// Terminal reason + drop-episode retries (DESIGN.md §十九).
     /// Completion nil on 3s timeout (old Helper).
     func fetchSessionInfo(completion: @escaping ((Int, Int)?) -> Void) {
-        ensureConnection { proxy in
-            var finished = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if !finished { finished = true; completion(nil) }
-            }
-            proxy.getSessionInfo { reason, retries in
-                DispatchQueue.main.async {
-                    if !finished { finished = true; completion((reason, retries)) }
-                }
-            }
-        }
+        ask({ proxy, done in proxy.getSessionInfo { done(($0, $1)) } }, completion: completion)
     }
 }

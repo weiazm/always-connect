@@ -460,20 +460,16 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         statusReadVersion &+= 1
         let readVersion = statusReadVersion
-        ensureConnection { proxy in
-            proxy.getStatus { [weak self] stateCode, detail in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    guard self.statusReadVersion == readVersion else {
-                        self.resumeOwnSessionIfOrphaned(stateCode: self.state.rawValue)
-                        return
-                    }
-                    self.markHelperReachable()
-                    self.onDemandDisconnect.recheck()
-                    self.applyState(stateCode: stateCode, detail: detail)
-                    self.resumeOwnSessionIfOrphaned(stateCode: stateCode)
-                }
+        ask({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
+            guard let self, let (stateCode, detail) = status else { return }
+            guard self.statusReadVersion == readVersion else {
+                self.resumeOwnSessionIfOrphaned(stateCode: self.state.rawValue)
+                return
             }
+            self.markHelperReachable()
+            self.onDemandDisconnect.recheck()
+            self.applyState(stateCode: stateCode, detail: detail)
+            self.resumeOwnSessionIfOrphaned(stateCode: stateCode)
         }
     }
 
@@ -621,13 +617,24 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             completion(nil)
             return
         }
+        ask(call, completion: completion)
+    }
+
+    /// Every request to the background service ends exactly once, on the
+    /// main queue: with its answer, or with nil after `limit` seconds
+    /// (§134.4). What has to be cleaned up afterwards goes into `completion`,
+    /// never into the reply alone: a stuck service once kept the relay's port
+    /// that way, and no later login could start.
+    func ask<Value>(within limit: TimeInterval = 3,
+                    _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
+                    completion: @escaping (Value?) -> Void) {
         var pending = true
         func finish(_ result: Value?) {
             guard pending else { return }
             pending = false
             completion(result)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(nil) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { finish(nil) }
         ensureConnection { proxy in
             call(proxy) { result in DispatchQueue.main.async { finish(result) } }
         }
@@ -740,6 +747,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         holdReadVersion &+= 1
         rejectedLoginHeld = false
         clearLoginChallenge()
+        // Nothing is left to log out through a detached relay (§134.4).
+        retiringRelay?.stop()
+        retiringRelay = nil
         // Pending replies from the stopped service cannot confirm that its
         // replacement is already running the standalone proxy.
         proxyOnlyStatusVersion &+= 1
