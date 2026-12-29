@@ -1018,6 +1018,13 @@ module VMFaults
       else
         bridge_dns = en_dns
       end
+      # If custom_dns is a /32 alias on @interface (e.g. PRX-26's 192.0.2.54),
+      # move the alias onto the bridge for the duration of the fault: the
+      # product's DNS forwarder binds upstream sockets with IP_BOUND_IF=bridge,
+      # and macOS scoped routing will not deliver an IP_BOUND_IF=bridge packet
+      # to a local alias that still sits on en0.
+      move_dns_alias = !custom_dns.nil? && custom_dns != @address &&
+                       read(IFCONFIG, @interface).match?(/^\s*inet #{Regexp.escape(custom_dns)}\s/)
 
       route_if = lambda do |target|
         out, _, code = capture(ROUTE, '-n', 'get', '-inet', target)
@@ -1040,6 +1047,10 @@ module VMFaults
         current_order = capture(scutil, input: "show #{global_setup_key}\n").first
                         .scan(/^\s*\d+\s*:\s*(\S+)\s*$/).flatten
         verify(!current_order.include?(service_id), 'The second interface remained in ServiceOrder after rollback')
+        if move_dns_alias
+          verify(read(IFCONFIG, @interface).match?(/^\s*inet #{Regexp.escape(custom_dns)}\s/),
+                 "The DNS alias #{custom_dns} did not return to #{@interface}")
+        end
         VMFaults.poll(15, 'The router route did not return to the original interface') do
           route_if.call(@gateway) == @interface
         end
@@ -1061,6 +1072,21 @@ module VMFaults
         capture_step('undo:down-bridge', IFCONFIG, bridge, 'down') if VMFaults.interfaces.include?(bridge)
       end
       change('configure-bridge-ip', down_bridge, IFCONFIG, bridge, 'inet', peer, 'netmask', bridge_netmask, 'up')
+
+      if move_dns_alias
+        restore_en_alias = lambda do
+          execute('undo:restore-dns-alias-on-original', IFCONFIG, @interface, 'alias', custom_dns, 'netmask', '255.255.255.255')
+        end
+        change('remove-dns-alias-from-original', restore_en_alias, IFCONFIG, @interface, '-alias', custom_dns)
+
+        remove_bridge_alias = lambda do
+          if VMFaults.interfaces.include?(bridge)
+            capture_step('undo:remove-dns-alias-from-bridge', IFCONFIG, bridge, '-alias', custom_dns)
+          end
+        end
+        change('add-dns-alias-to-bridge', remove_bridge_alias,
+               IFCONFIG, bridge, 'alias', custom_dns, 'netmask', '255.255.255.255')
+      end
 
       rank_line = rank == 'primary' ? "d.add PrimaryRank First\n" : ''
       scutil_add = <<~SCUTIL
@@ -1107,10 +1133,16 @@ module VMFaults
                'The original interface lost its address or configured router')
 
         pf_active = !capture(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').first.strip.empty?
+        # Clear any pre-bridge ARP entry on en0 so the probe below forces a
+        # fresh ARP request from `peer` on `bridge` — this both proves ARP on
+        # `bridge` and seeds gvproxy's neighbor table with `peer -> bridge_mac`
+        # before external TCP packets are forwarded.
+        capture('/usr/sbin/arp', '-d', target_router, limit: 3) unless pf_active
         bridge_ping = capture('/sbin/ping', '-n', '-c', '1', '-W', '1000', '-S', peer, target_router, limit: 4).last
         bridge_arp_entry, = capture('/usr/sbin/arp', '-n', target_router, limit: 3)
         bridge_arp_resolved = bridge_arp_entry.match?(/ at (?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}\b/i)
         bridge_https = nil
+        bridge_https_err = nil
         unless pf_active
           if mode == 'same'
             verify(bridge_ping == 0, 'The router did not reply over the second interface')
@@ -1119,8 +1151,18 @@ module VMFaults
             # IP traffic, but does not reply to ICMP echo (same as router-switch).
             verify(bridge_arp_resolved, 'The second router did not answer ARP over the second interface')
           end
-          bridge_https = https_probe('--interface', bridge).last
-          verify(bridge_https == 0, 'HTTPS did not succeed over the second interface')
+          # Allow a brief window for proxy-only DNS forwarder to follow the
+          # newly promoted second interface before failing self-check.
+          https_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12
+          loop do
+            _, err_text, code = https_probe('--interface', bridge)
+            bridge_https = code
+            bridge_https_err = err_text.strip[0, 160] unless code == 0
+            break if code == 0 || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= https_deadline
+            sleep 0.5
+          end
+          verify(bridge_https == 0,
+                 "HTTPS did not succeed over the second interface (exit=#{bridge_https}, err=#{bridge_https_err})")
         end
         primary_if = capture(scutil, input: "show State:/Network/Global/IPv4\n").first[/PrimaryInterface : (\S+)/, 1]
         {
@@ -1130,6 +1172,7 @@ module VMFaults
           address: peer,
           netmask: bridge_netmask,
           dns: bridge_dns,
+          dns_alias_moved: move_dns_alias,
           original_interface: @interface,
           original_address: en_after_ip,
           original_router: @gateway,

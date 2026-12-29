@@ -106,6 +106,7 @@ def connected_case(scratch, id, protection: true, before_connect: nil, during_lo
         connected_cleanup(session, baseline)
       rescue StandardError => cleanup
         observed[:cleanup_failure] = safe_error(cleanup.message)
+        observed[:cleanup_evidence] = own_tun_failure_evidence(directory, probe_handshakes)
         raise unless failure
       end
     end
