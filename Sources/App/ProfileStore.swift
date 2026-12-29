@@ -7,21 +7,49 @@ import Foundation
 enum ProfileStore {
     private static let suite = AppGroups.suiteName
     private static let profileKey = AppGroups.profileKey
+    private static let profileBackupKey = AppGroups.profileBackupKey
     private static let rulesKey = AppGroups.rulesKey
     private static let usernameKey = AppGroups.usernameKey
+    private static let appSettingsBackupKey = AppGroups.appSettingsBackupKey
+
+    /// Test seam: write the raw settings backup file here instead of the user's Library.
+    static var backupFileURLOverride: URL?
 
     private static var defaults: UserDefaults? {
         UserDefaults(suiteName: suite)
     }
 
+    private static var settingsBackupFileURL: URL? {
+        if let override = backupFileURLOverride { return override }
+        guard suite == "group.com.alwaysconnect.app" else { return nil }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("AlwaysConnect", isDirectory: true)
+            .appendingPathComponent("settings-backup.json")
+    }
+
     static func syncPreferences() { defaults?.synchronize() }
 
+    private static func isStoredProfileUnreadable() -> Data? {
+        guard let data = defaults?.data(forKey: profileKey) else { return nil }
+        if (try? JSONDecoder().decode(Profile.self, from: data)) != nil { return nil }
+        return data
+    }
+
+    private static func preserveUnreadableProfile(_ raw: Data) {
+        if defaults?.data(forKey: profileBackupKey) != raw {
+            defaults?.set(raw, forKey: profileBackupKey)
+        }
+    }
+
     static func loadProfile() -> Profile {
-        guard let data = defaults?.data(forKey: profileKey),
-              let profile = try? JSONDecoder().decode(Profile.self, from: data) else {
+        guard let data = defaults?.data(forKey: profileKey) else {
             return Profile()
         }
-        return profile
+        if let profile = try? JSONDecoder().decode(Profile.self, from: data) {
+            return profile
+        }
+        preserveUnreadableProfile(data)
+        return Profile()
     }
 
     /// The user's server list (DESIGN.md §21.13), always containing the
@@ -141,6 +169,10 @@ enum ProfileStore {
     }
 
     static func saveProfile(_ profile: Profile) {
+        if let raw = isStoredProfileUnreadable() {
+            preserveUnreadableProfile(raw)
+            return
+        }
         if let data = try? JSONEncoder().encode(profile) {
             defaults?.set(data, forKey: profileKey)
         }
@@ -173,19 +205,198 @@ enum ProfileStore {
 
     private static let appSettingsKey = AppGroups.appSettingsKey
 
-    static func loadAppSettings() -> AppSettings {
-        guard let data = defaults?.data(forKey: appSettingsKey),
-              let settings = try? JSONDecoder().decode(AppSettings.self, from: data) else {
-            return AppSettings()
+    struct AppSettingsLoad {
+        var settings: AppSettings
+        var unreadable: Bool
+        var salvagedAny: Bool
+    }
+
+    private static func decodeValue<T: Decodable>(_ type: T.Type, from raw: Any) -> T? {
+        guard JSONSerialization.isValidJSONObject([raw]),
+              let data = try? JSONSerialization.data(withJSONObject: [raw]),
+              let array = try? JSONDecoder().decode([T].self, from: data) else { return nil }
+        return array.first
+    }
+
+    private static func salvageDNSOverride(_ raw: Any) -> DNSOverride? {
+        if let strict = decodeValue(DNSOverride.self, from: raw) { return strict }
+        guard var dict = raw as? [String: Any] else { return nil }
+        dict.removeValue(forKey: "fallback")
+        return decodeValue(DNSOverride.self, from: dict)
+    }
+
+    private static func salvageTunnelDNS(_ raw: Any) -> TunnelDNSSettings? {
+        if let strict = decodeValue(TunnelDNSSettings.self, from: raw) { return strict }
+        guard let dict = raw as? [String: Any],
+              let rawDNS = dict["dns"],
+              let dns = salvageDNSOverride(rawDNS) else { return nil }
+        let rules = (dict["rules"] as? [String]) ?? []
+        return TunnelDNSSettings(dns: dns, rules: rules)
+    }
+
+    private static func salvageProxyRoutes(_ raw: Any) -> [ProxyRoute]? {
+        if let strict = decodeValue([ProxyRoute].self, from: raw) { return strict }
+        guard let items = raw as? [Any] else { return nil }
+        var kept: [ProxyRoute] = []
+        for item in items {
+            if let route = decodeValue(ProxyRoute.self, from: item) {
+                kept.append(route)
+            } else if var dict = item as? [String: Any], let rawDNS = dict["dns"] {
+                let salvagedDNS = salvageDNSOverride(rawDNS)
+                dict.removeValue(forKey: "dns")
+                if var route = decodeValue(ProxyRoute.self, from: dict) {
+                    route.dns = salvagedDNS
+                    kept.append(route)
+                }
+            }
         }
-        return settings
+        return kept.isEmpty ? nil : kept
+    }
+
+    private static func salvageEgressProtection(_ raw: Any) -> EgressProtection? {
+        if let strict = decodeValue(EgressProtection.self, from: raw) { return strict }
+        guard let dict = raw as? [String: Any] else { return nil }
+        var egress = EgressProtection()
+        var salvaged = false
+        if let v = dict["enabled"] as? Bool { egress.enabled = v; salvaged = true }
+        if let v = dict["prefetch"] as? Int { egress.prefetch = v; salvaged = true }
+        if let v = dict["steer"] as? Bool { egress.steer = v; salvaged = true }
+        if let v = dict["halfLife"] as? Int { egress.halfLife = v; salvaged = true }
+        if let rawGroups = dict["groups"] as? [Any] {
+            var groups: [EgressProtection.Group] = []
+            for item in rawGroups {
+                if let g = decodeValue(EgressProtection.Group.self, from: item) {
+                    groups.append(g)
+                } else if var gd = item as? [String: Any] {
+                    // Fail closed when an unknown `unverified` mode cannot be decoded.
+                    if let rawUnverified = gd["unverified"] as? String,
+                       EgressProtection.Unverified(rawValue: rawUnverified) == nil {
+                        gd["unverified"] = EgressProtection.Unverified.block.rawValue
+                    }
+                    let salvagedDNS = gd["dns"].flatMap { salvageDNSOverride($0) }
+                    if gd["dns"] != nil && decodeValue(DNSOverride.self, from: gd["dns"]!) == nil {
+                        gd.removeValue(forKey: "dns")
+                    }
+                    if var g = decodeValue(EgressProtection.Group.self, from: gd) {
+                        if g.dns == nil { g.dns = salvagedDNS }
+                        groups.append(g)
+                    }
+                }
+            }
+            if !groups.isEmpty { egress.groups = groups; salvaged = true }
+        }
+        return salvaged ? egress : nil
+    }
+
+    /// Decodes `AppSettings`, falling back to per-field salvage when any entry
+    /// is unreadable (e.g. an unknown enum value from a newer version, §139 F-29).
+    static func decodeAppSettings(from data: Data) -> AppSettingsLoad {
+        if let strict = try? JSONDecoder().decode(AppSettings.self, from: data) {
+            return AppSettingsLoad(settings: strict, unreadable: false, salvagedAny: false)
+        }
+        guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return AppSettingsLoad(settings: AppSettings(), unreadable: true, salvagedAny: false)
+        }
+        var s = AppSettings()
+        var salvaged = 0
+        func take<T: Decodable>(_ key: String, _ type: T.Type, _ assign: (T) -> Void) {
+            guard let raw = dict[key], let value = decodeValue(type, from: raw) else { return }
+            assign(value)
+            salvaged += 1
+        }
+        take("notificationAggregation", Bool.self) { s.notificationAggregation = $0 }
+        take("globalHotkeyEnabled", Bool.self) { s.globalHotkeyEnabled = $0 }
+        take("hotkeyKeyCode", UInt16.self) { s.hotkeyKeyCode = $0 }
+        take("hotkeyModifiers", UInt.self) { s.hotkeyModifiers = $0 }
+        take("hotkeyCharacters", String.self) { s.hotkeyCharacters = $0 }
+        take("dropProtection", Bool.self) { s.dropProtection = $0 }
+        take("connectionMode", String.self) { s.connectionMode = $0 }
+        take("clientCertificate", String.self) { s.clientCertificate = $0 }
+        take("directGroups", [String].self) { s.directGroups = $0 }
+        take("directCustom", [String].self) { s.directCustom = $0 }
+        take("directExceptions", [String].self) { s.directExceptions = $0 }
+        take("autoLAN", Bool.self) { s.autoLAN = $0 }
+        take("networksMigrated", Bool.self) { s.networksMigrated = $0 }
+        take("presetsDropped", Bool.self) { s.presetsDropped = $0 }
+        take("approvalCard", Bool.self) { s.approvalCard = $0 }
+        take("onDemandEnabled", Bool.self) { s.onDemandEnabled = $0 }
+        take("directPaused", Bool.self) { s.directPaused = $0 }
+        take("proxiesPaused", Bool.self) { s.proxiesPaused = $0 }
+        take("egressPausedRules", [UInt32].self) { s.egressPausedRules = $0 }
+        take("siteListsAutoUpdate", Bool.self) { s.siteListsAutoUpdate = $0 }
+        take("wizardCompleted", Bool.self) { s.wizardCompleted = $0 }
+        if let raw = dict["directSites"] {
+            if let sites = decodeValue([DirectSite].self, from: raw) {
+                s.directSites = sites; salvaged += 1
+            } else if let items = raw as? [Any] {
+                let kept = items.compactMap { decodeValue(DirectSite.self, from: $0) }
+                if !kept.isEmpty { s.directSites = kept; salvaged += 1 }
+            }
+        }
+        if let raw = dict["onDemandRules"] {
+            if let rules = decodeValue([OnDemandRule].self, from: raw) {
+                s.onDemandRules = rules; salvaged += 1
+            } else if let items = raw as? [Any] {
+                let kept = items.compactMap { decodeValue(OnDemandRule.self, from: $0) }
+                if !kept.isEmpty { s.onDemandRules = kept; salvaged += 1 }
+            }
+        }
+        if let raw = dict["proxyRoutes"], let routes = salvageProxyRoutes(raw) {
+            s.proxyRoutes = routes; salvaged += 1
+        }
+        if let raw = dict["tunnelDNS"], let tdns = salvageTunnelDNS(raw) {
+            s.tunnelDNS = tdns; salvaged += 1
+        }
+        if let raw = dict["egressProtection"], let egress = salvageEgressProtection(raw) {
+            s.egressProtection = egress; salvaged += 1
+        }
+        return AppSettingsLoad(settings: s, unreadable: true, salvagedAny: salvaged > 0)
+    }
+
+    private static func preserveUnreadableAppSettings(_ raw: Data) {
+        if defaults?.data(forKey: appSettingsBackupKey) != raw {
+            defaults?.set(raw, forKey: appSettingsBackupKey)
+        }
+        if let url = settingsBackupFileURL {
+            if (try? Data(contentsOf: url)) != raw {
+                try? FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? raw.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    static func loadAppSettingsWithStatus() -> AppSettingsLoad {
+        guard let data = defaults?.data(forKey: appSettingsKey) else {
+            return AppSettingsLoad(settings: AppSettings(), unreadable: false, salvagedAny: false)
+        }
+        let loaded = decodeAppSettings(from: data)
+        if loaded.unreadable {
+            preserveUnreadableAppSettings(data)
+        }
+        return loaded
+    }
+
+    static var unreadableSettingsNotice: String? {
+        let loaded = loadAppSettingsWithStatus()
+        guard loaded.unreadable else { return nil }
+        if loaded.salvagedAny {
+            return "部分设置无法读取，已将原始设置原样备份，未覆盖原设置；其余设置已尽量保留。如果刚退回旧版本，请换回新版本。"
+        }
+        return "设置内容损坏无法读取，已将原始数据原样备份，未用默认值覆盖。"
+    }
+
+    static func loadAppSettings() -> AppSettings {
+        loadAppSettingsWithStatus().settings
     }
 
     /// One-time (§26.13): the Network page's networks join the list;
     /// the shipped 192.168.0.0/16 default is dropped (the local network
     /// is now detected). Old groups become entries as in §26.12.
     static func migrateSplitList() {
-        var settings = loadAppSettings()
+        let loaded = loadAppSettingsWithStatus()
+        guard !loaded.unreadable else { return }
+        var settings = loaded.settings
         if settings.presetsDropped != true {
             // §26.15: the old ready-made groups are not carried over.
             settings.directGroups = nil
@@ -214,7 +425,9 @@ enum ProfileStore {
     /// become the App's own connection (§124). True when somebody who had
     /// been connecting the old way has to be told.
     static func retireCiscoConnection(clientPresent: Bool = CiscoProfiles.isPresent) -> Bool {
-        let settings = loadAppSettings()
+        let loaded = loadAppSettingsWithStatus()
+        guard !loaded.unreadable else { return false }
+        let settings = loaded.settings
         let moved = settings.movedToOwnConnection()
         guard moved != settings else { return false }
         saveAppSettings(moved)
@@ -224,6 +437,11 @@ enum ProfileStore {
     }
 
     static func saveAppSettings(_ settings: AppSettings, updatingEgress: Bool = false) {
+        if let raw = defaults?.data(forKey: appSettingsKey),
+           decodeAppSettings(from: raw).unreadable {
+            preserveUnreadableAppSettings(raw)
+            return
+        }
         var settings = settings
         if !updatingEgress { settings.egressProtection = loadAppSettings().egressProtection }
         if let data = try? JSONEncoder().encode(settings) {

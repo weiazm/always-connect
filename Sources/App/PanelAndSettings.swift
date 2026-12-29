@@ -179,6 +179,12 @@ struct PanelView: View {
                     .foregroundStyle(change.isWarning ? Color.orange : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let notice = manager.unreadableSettingsNotice, preview == nil {
+                Label(notice, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if connectionMoved, preview == nil || preview?.connectionMoved == true {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("不再支持经 Cisco Secure Client 连接，现在由 AlwaysConnect 直接连。第一次连接请允许使用钥匙串证书，并在手机上确认登录。原来由公司名单直连的网站现在也走 Cisco。")
