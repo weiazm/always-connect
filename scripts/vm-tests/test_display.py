@@ -1,11 +1,15 @@
 """The guest's screen must not depend on the monitors of the Mac that runs it."""
 
+import json
 from pathlib import Path
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import display
+import host
 
 
 class DisplayTest(unittest.TestCase):
@@ -47,6 +51,14 @@ class DisplayTest(unittest.TestCase):
         host = Path(display.__file__).with_name("host.py").read_text()
         self.assertIn('"--display", f"{display.PIXELS[0]}x{display.PIXELS[1]}px"', host)
         self.assertEqual((display.PIXELS, display.MODE), ((2048, 1536), "1024x768@2048x1536"))
+
+    def test_one_hanging_call_after_the_login_is_not_the_end(self):
+        replies = [subprocess.TimeoutExpired("guest-display", 6), SimpleNamespace(stdout=json.dumps({"now": display.MODE}))]
+        guest = SimpleNamespace(inputs="/guest", graphical_call=Mock(side_effect=replies))
+        with patch.object(host.time, "sleep"):
+            host.Guest.sharpen_display(guest)
+        self.assertEqual(guest.display["now"], display.MODE)
+        self.assertLess(3 * guest.graphical_call.call_args.kwargs["timeout"], 45, "room for more than one try")
 
 
 if __name__ == "__main__":

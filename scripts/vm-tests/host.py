@@ -312,9 +312,10 @@ class Guest:
     def sharpen_display(self):
         """The same sharp screen in every session, whatever monitor the host has."""
         def sharp():
-            # The window server is still settling right after the login.
+            # The window server is still settling right after the login and
+            # may leave one call hanging; the next one is answered at once.
             try:
-                reply = self.graphical_call(f"{self.inputs}/guest-display", *map(str, display.POINTS), timeout=15)
+                reply = self.graphical_call(f"{self.inputs}/guest-display", *map(str, display.POINTS), timeout=6)
                 self.display = json.loads(reply.stdout)
             except subprocess.CalledProcessError as error:
                 self.display = {"exit": error.returncode, "output": (error.stdout or "")[-1500:], "error": (error.stderr or "")[-400:]}
@@ -324,7 +325,7 @@ class Guest:
 
         self.display = None
         try:
-            await_condition(12, "The guest did not take the sharp display mode", sharp)
+            await_condition(45, "The guest did not take the sharp display mode", sharp)
         except RuntimeError as error:
             error.add_note(f"display: {json.dumps(self.display)}")
             raise
