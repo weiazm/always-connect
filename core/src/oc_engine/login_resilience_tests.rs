@@ -12,6 +12,7 @@ struct Harness {
     states: Arc<Mutex<Vec<(i32, String)>>>,
     terminal: Receiver<i32>,
     clock_ms: Arc<AtomicU64>,
+    awake_clock_ms: Arc<AtomicU64>,
 }
 
 fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
@@ -81,16 +82,26 @@ impl Harness {
             guard,
         );
         let clock_ms = Arc::new(AtomicU64::new(1_000_000));
-        Self { engine, dir, states, terminal, clock_ms }
+        let awake_clock_ms = Arc::new(AtomicU64::new(1_000_000));
+        Self { engine, dir, states, terminal, clock_ms, awake_clock_ms }
     }
 
     fn use_test_clock(&self) {
         let clock = Arc::clone(&self.clock_ms);
+        let awake = Arc::clone(&self.awake_clock_ms);
         self.engine.set_test_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        self.engine.set_test_awake_clock(Arc::new(move || awake.load(Ordering::SeqCst)));
     }
 
+    /// Advance real (sleep-inclusive) time only — simulates system sleep.
     fn advance_ms(&self, delta: u64) {
         self.clock_ms.fetch_add(delta, Ordering::SeqCst);
+    }
+
+    /// Advance both real and awake clocks together — simulates staying awake.
+    fn advance_awake_ms(&self, delta: u64) {
+        self.clock_ms.fetch_add(delta, Ordering::SeqCst);
+        self.awake_clock_ms.fetch_add(delta, Ordering::SeqCst);
     }
 
     fn barrier(&self) {
@@ -131,6 +142,7 @@ sleep 30
 "#;
     let h = Harness::new("f07-unanswered", script, |c| {
         c.approval_unanswered_secs = Some(0.25);
+        c.approval_unanswered_awake_secs = Some(0.25);
         c.approval_quiet_secs = 0.05;
         c.push_backoff = vec![0.05];
         c.max_attempts = Some(2);
@@ -170,6 +182,59 @@ sleep 30
         "wake must expire the 180 s unanswered approval immediately");
     assert!(wait_for(Duration::from_secs(3), || h.attempts() >= 2),
         "must re-initiate after waking from sleep");
+}
+
+/// F-07(a): Staying continuously awake must NOT expire at 180 s (never guess a
+/// real gateway's phone-approval timeout); only the 10-minute backstop ends a
+/// silently dead connection.
+#[test]
+fn awake_unanswered_password_does_not_expire_at_180s_and_uses_10_minute_backstop() {
+    let script = r#"#!/bin/sh
+root=$(dirname "$0")
+read -r password
+printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$password"
+touch "$root/sent"
+sleep 30
+"#;
+    let h = Harness::new("f07-awake-backstop", script, |c| {
+        c.approval_unanswered_secs = Some(180.0);
+        c.approval_unanswered_awake_secs = Some(600.0);
+        c.approval_quiet_secs = 0.05;
+        c.push_backoff = vec![0.05];
+    });
+    h.use_test_clock();
+    h.engine.start();
+    assert!(wait_for(Duration::from_secs(3), || h.dir.join("sent").exists()));
+    assert!(wait_for(Duration::from_secs(3), || h.saw_state(3)), "enters awaiting-approval");
+    // 200 s pass while awake (sleep gap = 0 < 30 s): must NOT expire at 180 s.
+    h.advance_awake_ms(200_000);
+    h.engine.network_changed();
+    h.barrier();
+    assert!(!h.saw_detail("手机上的批准已超时"),
+        "continuously awake wait at 200 s must not expire on the 180 s sleep limit");
+    assert_eq!(h.attempts(), 1, "still waiting on attempt 1 while awake");
+    // Another 410 s awake (total 610 s >= 600 s backstop): now expires as dead connection.
+    h.advance_awake_ms(410_000);
+    h.engine.network_changed();
+    assert!(wait_for(Duration::from_secs(3), || h.saw_detail("手机上的批准已超时")),
+        "awake wait past 10-minute backstop must expire and re-initiate");
+    assert!(wait_for(Duration::from_secs(3), || h.attempts() >= 2),
+        "must re-initiate after 10-minute awake backstop");
+}
+
+/// F-07(a): Pure sleep-vs-awake threshold check (gap >= 30 s -> 180 s, else 600 s).
+#[test]
+fn approval_wait_remaining_distinguishes_sleep_gap_from_awake_wait() {
+    // Continuously awake at 200 s -> 400 s left on 600 s backstop.
+    assert_eq!(approval_wait_remaining(200_000, 200_000, 180.0, 600.0), Some(400.0));
+    // Minor 20 s gap (< 30 s) at 200 s -> still uses 600 s backstop.
+    assert_eq!(approval_wait_remaining(200_000, 180_000, 180.0, 600.0), Some(400.0));
+    // Slept 40 s (>= 30 s) and real time is 160 s -> 20 s left on 180 s sleep limit.
+    assert_eq!(approval_wait_remaining(160_000, 120_000, 180.0, 600.0), Some(20.0));
+    // Slept 40 s (>= 30 s) and real time reached 180 s -> expired immediately.
+    assert_eq!(approval_wait_remaining(180_000, 140_000, 180.0, 600.0), None);
+    // Continuously awake reached 600 s -> expired on backstop.
+    assert_eq!(approval_wait_remaining(600_000, 600_000, 180.0, 600.0), None);
 }
 
 /// F-07(b): A late "Login failed." arriving right after waking from sleep

@@ -113,8 +113,11 @@ pub struct Config {
     pub approval_quiet_secs: f64,
     pub approval_expiry_minimum: f64,
     /// Real time (including sleep) before an unanswered password expires
-    /// and re-initiates phone approval (DESIGN §136.1). Default 180 s.
+    /// when the Mac slept during the wait (DESIGN §136.1). Default 180 s.
     pub approval_unanswered_secs: Option<f64>,
+    /// Backstop real time before an unanswered password expires while the
+    /// Mac stayed continuously awake (DESIGN §136.1). Default 600 s.
+    pub approval_unanswered_awake_secs: Option<f64>,
     /// One-shot limit between CSTP tunnel negotiation and AC_HOOK connect
     /// before retrying on the saved session (DESIGN §136.2). Default 30 s.
     pub connect_hook_timeout_secs: Option<f64>,
@@ -133,9 +136,15 @@ pub struct Config {
 
 pub const QUIET_AFTER: f64 = 3600.0;
 pub const QUIET_INTERVAL: f64 = 900.0;
-/// Password sent, gateway silent for this much real time (including sleep):
-/// treat as an expired phone approval and re-initiate (DESIGN §136.1).
-pub const APPROVAL_UNANSWERED_SECS: f64 = 180.0;
+/// Password sent, gateway silent while the Mac slept (>= 30 s sleep gap):
+/// treat as an expired phone approval after this much real time (DESIGN §136.1).
+pub const APPROVAL_UNANSWERED_AFTER_SLEEP_SECS: f64 = 180.0;
+/// Backstop when the Mac stayed continuously awake: never guess a real
+/// gateway's approval timeout, only recover a silently dead connection (DESIGN §136.1).
+pub const APPROVAL_UNANSWERED_AWAKE_SECS: f64 = 600.0;
+/// Minimum divergence between sleep-inclusive and awake clocks to count as
+/// having slept during the approval wait (DESIGN §136.1).
+pub const APPROVAL_SLEEP_GAP_SECS: f64 = 30.0;
 /// Limit between CSTP tunnel negotiation and the connect script reporting
 /// back (`AC_HOOK connect`), after which the attempt retries on the saved
 /// session via SIGHUP (DESIGN §136.2).
@@ -157,8 +166,49 @@ pub(super) fn sleep_clock_ms() -> u64 {
     })
 }
 
+/// Awake-only monotonic clock (pauses during system sleep). Comparing
+/// `sleep_clock_ms()` against this tells whether the Mac slept (§136.1).
+pub(super) fn awake_clock_ms() -> u64 {
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut value = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(clock, &mut value) } == 0 {
+        if let Some(ms) = u64::try_from(value.tv_sec)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000))
+            .and_then(|s| s.checked_add(u64::try_from(value.tv_nsec).ok()? / 1_000_000))
+        {
+            return ms;
+        }
+    }
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 pub(super) fn secs_to_ms(secs: f64) -> u64 {
     (secs.max(0.0) * 1000.0).round() as u64
+}
+
+/// Remaining seconds before an unanswered password wait expires, or `None`
+/// if already due. Uses `after_sleep_secs` (180 s) when real elapsed exceeds
+/// awake elapsed by at least 30 s, and `awake_secs` (600 s) otherwise (§136.1).
+pub(super) fn approval_wait_remaining(
+    real_elapsed_ms: u64,
+    awake_elapsed_ms: u64,
+    after_sleep_secs: f64,
+    awake_secs: f64,
+) -> Option<f64> {
+    let slept = real_elapsed_ms.saturating_sub(awake_elapsed_ms) >= secs_to_ms(APPROVAL_SLEEP_GAP_SECS);
+    let limit_ms = secs_to_ms(if slept { after_sleep_secs } else { awake_secs });
+    if real_elapsed_ms >= limit_ms {
+        None
+    } else {
+        Some(limit_ms.saturating_sub(real_elapsed_ms) as f64 / 1000.0)
+    }
 }
 
 type BundledCodeVerifier = dyn Fn(&Path) -> bool + Send + Sync;
@@ -640,8 +690,9 @@ struct Core {
     /// The last transport event logged, to keep a retry loop quiet (§114).
     transport_logged: Option<(String, Instant)>,
     credential_sent_at_ms: Option<u64>,
+    credential_sent_awake_ms: Option<u64>,
     approval_probe_deadline_ms: Option<u64>,
-    approval_deadline_ms: Option<u64>,
+    approval_unanswered_armed: bool,
     approval_unanswered_expired: bool,
     connect_hook_deadline_ms: Option<u64>,
     connect_hook_timed_out: bool,
@@ -751,6 +802,8 @@ pub struct Shared {
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
     #[cfg(test)]
     clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
+    #[cfg(test)]
+    awake_clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
 }
 
 pub struct Engine {
@@ -804,8 +857,9 @@ impl Engine {
                 tail: Vec::new(),
                 transport_logged: None,
                 credential_sent_at_ms: None,
+                credential_sent_awake_ms: None,
                 approval_probe_deadline_ms: None,
-                approval_deadline_ms: None,
+                approval_unanswered_armed: false,
                 approval_unanswered_expired: false,
                 connect_hook_deadline_ms: None,
                 connect_hook_timed_out: false,
@@ -886,6 +940,8 @@ impl Engine {
             egress_probe: Mutex::new(None),
             #[cfg(test)]
             clock: Mutex::new(None),
+            #[cfg(test)]
+            awake_clock: Mutex::new(None),
         });
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -939,6 +995,11 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn set_test_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
         *self.shared.clock.lock().unwrap() = Some(clock);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_awake_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self.shared.awake_clock.lock().unwrap() = Some(clock);
     }
 
     /// The platform's HTTPS-through-the-tunnel probe (§66.4).

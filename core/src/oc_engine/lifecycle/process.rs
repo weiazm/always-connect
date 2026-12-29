@@ -166,8 +166,9 @@ impl Shared {
         c.auth_error = None;
         c.credential_sent_in_attempt = false;
         c.credential_sent_at_ms = None;
+        c.credential_sent_awake_ms = None;
         c.approval_probe_deadline_ms = None;
-        c.approval_deadline_ms = None;
+        c.approval_unanswered_armed = false;
         c.approval_unanswered_expired = false;
         c.connect_hook_deadline_ms = None;
         c.connect_hook_timed_out = false;

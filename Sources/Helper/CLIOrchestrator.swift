@@ -114,7 +114,10 @@ final class CLIOrchestrator {
             "approvalQuietSecs": Self.approvalQuietSeconds,
             "approvalExpiryMinimum": Self.approvalExpiryMinimum, "pushBackoff": Self.pushBackoff,
         ]
-        if let unanswered = Self.approvalUnansweredSeconds { json["approvalUnansweredSecs"] = unanswered }
+        if let unanswered = Self.approvalUnansweredSeconds {
+            json["approvalUnansweredSecs"] = unanswered
+            json["approvalUnansweredAwakeSecs"] = unanswered
+        }
         if let connectHook = Self.connectHookTimeoutSeconds { json["connectHookTimeoutSecs"] = connectHook }
         if let path = config.openconnectPath { json["openconnectPath"] = path }
         if let cafile = config.cafile { json["cafile"] = cafile }

@@ -827,7 +827,8 @@ impl Shared {
                 Self::cancel(c, Timer::ApprovalTimeout);
                 Self::cancel(c, Timer::ApprovalUnanswered);
                 c.approval_probe_deadline_ms = None;
-                c.approval_deadline_ms = None;
+                c.approval_unanswered_armed = false;
+                c.credential_sent_awake_ms = None;
                 c.unanswered_since_ms = None;
                 c.expired_approvals = 0;
                 c.declined_approvals = 0;

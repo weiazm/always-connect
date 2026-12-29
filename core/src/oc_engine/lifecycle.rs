@@ -28,8 +28,12 @@ impl Core {
         self.child.as_ref().is_some_and(|c| c.alive.load(Ordering::SeqCst))
     }
 
-    pub(super) fn approval_unanswered_secs(&self) -> f64 {
-        self.config.approval_unanswered_secs.filter(|v| *v > 0.0).unwrap_or(APPROVAL_UNANSWERED_SECS)
+    pub(super) fn approval_unanswered_after_sleep_secs(&self) -> f64 {
+        self.config.approval_unanswered_secs.filter(|v| *v > 0.0).unwrap_or(APPROVAL_UNANSWERED_AFTER_SLEEP_SECS)
+    }
+
+    pub(super) fn approval_unanswered_awake_secs(&self) -> f64 {
+        self.config.approval_unanswered_awake_secs.filter(|v| *v > 0.0).unwrap_or(APPROVAL_UNANSWERED_AWAKE_SECS)
     }
 
     pub(super) fn connect_hook_timeout_secs(&self) -> f64 {
@@ -48,6 +52,14 @@ impl Shared {
             return clock();
         }
         sleep_clock_ms()
+    }
+
+    pub(super) fn awake_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = self.awake_clock.lock().unwrap().as_ref() {
+            return clock();
+        }
+        awake_clock_ms()
     }
     pub(super) fn stop_kill_grace(c: &Core) -> f64 {
         if c.hook_fired || c.tunnel_if.is_some() { 8.0 } else { 1.0 }
@@ -363,7 +375,8 @@ impl Shared {
         Self::cancel(c, Timer::ApprovalUnanswered);
         Self::cancel(c, Timer::ConnectHook);
         c.approval_probe_deadline_ms = None;
-        c.approval_deadline_ms = None;
+        c.approval_unanswered_armed = false;
+        c.credential_sent_awake_ms = None;
         c.connect_hook_deadline_ms = None;
         // The login being cancelled can take no answer any more (§126).
         self.close_login_input(c);
@@ -519,7 +532,8 @@ impl Shared {
         c.respawn_waiting = false;
         c.respawn_deadline_ms = None;
         c.approval_probe_deadline_ms = None;
-        c.approval_deadline_ms = None;
+        c.approval_unanswered_armed = false;
+        c.credential_sent_awake_ms = None;
         c.connect_hook_deadline_ms = None;
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ApprovalProbe);
@@ -580,7 +594,7 @@ impl Shared {
                     self.handle_approval_signal(c);
                 }
             }
-            Timer::ApprovalUnanswered => self.expire_unanswered_approval(c),
+            Timer::ApprovalUnanswered => self.check_approval_unanswered(c, true),
             Timer::ConnectHook => self.connect_hook_timed_out(c),
             Timer::HandBack => self.hand_back(c),
             Timer::Challenge => {
@@ -602,13 +616,35 @@ impl Shared {
         }
     }
 
+    fn check_approval_unanswered(self: &Arc<Self>, c: &mut Core, rearm: bool) {
+        if !c.approval_unanswered_armed || c.stop_requested || !c.child_alive() || c.approval_unanswered_expired {
+            return;
+        }
+        let (Some(sent_real), Some(sent_awake)) = (c.credential_sent_at_ms, c.credential_sent_awake_ms) else {
+            return;
+        };
+        let real_elapsed = self.now_ms().saturating_sub(sent_real);
+        let awake_elapsed = self.awake_ms().saturating_sub(sent_awake);
+        match approval_wait_remaining(
+            real_elapsed,
+            awake_elapsed,
+            c.approval_unanswered_after_sleep_secs(),
+            c.approval_unanswered_awake_secs(),
+        ) {
+            None => self.expire_unanswered_approval(c),
+            Some(left) if rearm => self.timer(c, Timer::ApprovalUnanswered, left),
+            Some(_) => {}
+        }
+    }
+
     fn expire_unanswered_approval(self: &Arc<Self>, c: &mut Core) {
         if c.credential_sent_at_ms.is_none() || c.stop_requested || !c.child_alive() || c.approval_unanswered_expired {
             return;
         }
         c.approval_unanswered_expired = true;
         c.approval_probe_deadline_ms = None;
-        c.approval_deadline_ms = None;
+        c.approval_unanswered_armed = false;
+        c.credential_sent_awake_ms = None;
         Self::cancel(c, Timer::ApprovalProbe);
         Self::cancel(c, Timer::ApprovalTimeout);
         Self::cancel(c, Timer::ApprovalUnanswered);
@@ -662,14 +698,7 @@ impl Shared {
             return;
         }
         let now = self.now_ms();
-        if let Some(deadline) = c.approval_deadline_ms {
-            if now >= deadline {
-                self.expire_unanswered_approval(c);
-            } else if woke {
-                let left = deadline.saturating_sub(now) as f64 / 1000.0;
-                self.timer(c, Timer::ApprovalUnanswered, left);
-            }
-        }
+        self.check_approval_unanswered(c, woke);
         if let Some(deadline) = c.approval_probe_deadline_ms {
             if now >= deadline {
                 c.approval_probe_deadline_ms = None;
@@ -741,17 +770,19 @@ impl Shared {
     pub(super) fn credential_sent(self: &Arc<Self>, c: &mut Core) {
         let now = self.now_ms();
         c.credential_sent_at_ms = Some(now);
+        c.credential_sent_awake_ms = Some(self.awake_ms());
         c.credential_sent_in_attempt = true;
         c.last_credential_wait = 0.0;
         c.approval_waited = false;
+        c.approval_unanswered_armed = false;
         c.approval_unanswered_expired = false;
         if !c.code_answered() {
             let quiet = c.config.approval_quiet_secs;
             c.approval_probe_deadline_ms = Some(now.saturating_add(secs_to_ms(quiet)));
             self.timer(c, Timer::ApprovalProbe, quiet);
-            let limit = c.approval_unanswered_secs();
-            c.approval_deadline_ms = Some(now.saturating_add(secs_to_ms(limit)));
-            self.timer(c, Timer::ApprovalUnanswered, limit);
+            c.approval_unanswered_armed = true;
+            let awake_limit = c.approval_unanswered_awake_secs();
+            self.timer(c, Timer::ApprovalUnanswered, awake_limit);
         }
     }
 
@@ -759,8 +790,9 @@ impl Shared {
         if let Some(sent) = c.credential_sent_at_ms.take() {
             c.last_credential_wait = self.now_ms().saturating_sub(sent) as f64 / 1000.0;
         }
+        c.credential_sent_awake_ms = None;
         c.approval_probe_deadline_ms = None;
-        c.approval_deadline_ms = None;
+        c.approval_unanswered_armed = false;
         Self::cancel(c, Timer::ApprovalProbe);
         Self::cancel(c, Timer::ApprovalUnanswered);
         let detail = if c.cstp_dns.accepted().is_some() { TUNNEL_NEGOTIATED } else { "approval answered" };
@@ -819,7 +851,8 @@ impl Shared {
         Self::cancel(c, Timer::ApprovalUnanswered);
         Self::cancel(c, Timer::ConnectHook);
         c.approval_probe_deadline_ms = None;
-        c.approval_deadline_ms = None;
+        c.approval_unanswered_armed = false;
+        c.credential_sent_awake_ms = None;
         c.connect_hook_deadline_ms = None;
         let connect_hook_timed_out = std::mem::take(&mut c.connect_hook_timed_out);
         let challenge_end = self.challenge_exit(c);
