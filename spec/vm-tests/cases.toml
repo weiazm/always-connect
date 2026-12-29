@@ -702,6 +702,34 @@ refs = ["DESIGN §133", "I55"]
 notes = "外部贡献 PR #234：后台服务只在有证书转接时才把分流规则和出口保护交给引擎，不用证书的登录三样都不生效，出口保护还显示生效中。引擎级的同一故障见 OWN-15"
 
 [[case]]
+id = "OWN-TUN-25"
+feature = "route-ownership"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_25"
+timeout_sec = 420
+harness = "batch"
+title = "同网段双网卡切换首选时，路由不循环改写、域名与状态不堵死、断开重连正常"
+steps = [
+  "连上模拟网关并开启断线保护，把一个直连网站加入名单并打开过",
+  "注入 second-interface：同网段同一路由器新增第二块物理网卡并成为系统首选",
+  "解析至少 2 个新的直连域名让新主机路由落在第二块网卡上，保持至少 150 秒（跨过两次 60 秒核对），期间持续解析走 Cisco 的域名并轮询状态与直连网站",
+  "最后执行断开并恢复直连，随即重新连接",
+]
+expect = [
+  "走 Cisco 的域名每次 2 秒内应答，直连网站可正常打开，alwaysconnect --json status 每次 2 秒内返回",
+  "后台服务日志里该时间窗内的 [route] change 行数不超过 40 行",
+  "断开在 5 秒内完成并恢复直连，随后能立即重新连接",
+]
+refs = ["DESIGN §134"]
+notes = "2026-12-29 真实故障：Wi-Fi 先连上，几秒后网线接入同一路由器。系统改走网线后新加的直连主机路由落在网线上，产品仍认定 Wi-Fi，约 60 秒一次的例行核对永远对不上，导致每秒约 4 次持续改路由停不下来；直连网站和代理全部不可用，域名解析越来越慢直至全无应答，面板状态与断开无反应，强制结束后台服务后本机转接端口未释放导致重新登录失败"
+
+[[case]]
 id = "OWN-TUN-03"
 feature = "drop-protection"
 type = "fault"

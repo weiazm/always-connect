@@ -89,7 +89,8 @@ python3 scripts/vm-tests/host.py regress run --changed-from origin/main --plan-o
 | 切 Wi-Fi：同一网关重连 | 来宾近似 | `link-down` 5 秒 | 物理网络消失后，即使回来时网关相同也重新连接 | 换到另一个网关的网络 |
 | 切 Wi-Fi：换到另一个路由器 | 来宾近似 | `router-switch` | 系统网络配置换成另一台能用的路由器时，VPN、默认路由和直连名单都跟过去，途中不漏 | 网段和出口地址变化：网关按出口地址认会话，换了要重新批准。mock：`cd core && cargo test route_watch`、`direct_routes`、`route_health`，`scripts/session-test.sh`；真机：I13、L22、L33、L40–L42、L56 |
 | 本机 DNS 服务器或搜索域变化 | 来宾真实触发 | `dns-servers`、`search-domain` | 换网后本地 DNS 跟着走（§28.1），按需连接的 DNS 条件 | 无 |
-| Wi-Fi 名称条件、手机热点、USB 网卡、有线换无线 | 不在来宾做 | 无 | 无 | mock：`scripts/on-demand-test.sh`；真机清单 |
+| 双网卡同网段切换首选（有线接入同一路由器） | 来宾近似 | `second-interface` | 同网段、同一路由器下新增第二块物理网卡（`bridge` 成员挂接 `en0`）并成为系统首选：新主机路由落点、60 秒路由核对、域名解析、状态查询与断开重连 | 真实硬件 USB 网卡驱动、双 Wi-Fi/有线独立物理链路、唤醒后热插拔扩展坞。去真机清单 |
+| Wi-Fi 名称条件、手机热点、真实 USB 网卡热插拔 | 不在来宾做 | 无 | 无 | mock：`scripts/on-demand-test.sh`；真机清单 |
 | 重启、开机 | 来宾真实触发 | 在来宾里 `sudo shutdown -r now` | 开机不封网、旧兜底作废、开机后恢复设置 | 连着真实 VPN 重启见 I7 |
 | App 或后台服务崩溃 | 来宾真实触发 | `kill -9`、`launchctl kickstart -k` | 宽限期、自动拉起、面板等于实际 | 无 |
 | 时钟跳变 | 来宾真实触发 | `clock-jump` | 兜底与计时不受改时钟影响 | 无 |
@@ -279,6 +280,7 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 | `clock-jump <+秒>` | `systemsetup -setusingnetworktime off; date $(date -v+<秒>S +%m%d%H%M%Y.%S)` | `date +%s` 比注入前大约多出设定秒数 | `systemsetup -setusingnetworktime on; sntp -sS time.apple.com` |
 | `router-lost` | `scutil` 把 `State:/Network/Service/<主服务>/IPv4` 的 `Router` 换成同网段不回 ARP 的地址 | 配置与默认路由都指向该地址 | `scutil` 写回原路由器 |
 | `router-switch` | 同 `router-lost`，但换成 `192.168.127.253`：用户态网络的路由器也用它应答 ARP 并转发，相当于另一台能用的路由器。不能用 `.254`，那是模拟 VPN 网关的地址 | 该地址有 ARP 应答，网络配置里的路由器已换 | `scutil` 写回原路由器 |
+| `second-interface` | 创建 `bridge1` 并把原物理网卡加为成员，配置同网段另一地址，经 `scutil` 写入动态存储 IPv4/DNS 键（`PrimaryRank=First`）并把该服务排到 `Setup:/Network/Global/IPv4` `ServiceOrder` 首位，由 `configd` 提升为首选 | `route -n get <路由器>` 指向 `bridge1`，原网卡仍保留原地址和路由器配置；未启用断线保护时经 `bridge1` 的路由器 ping 与 HTTPS 均通 | 恢复原 `ServiceOrder`，移除 `scutil` 动态存储键，停用并移除成员后销毁 `bridge1` |
 | `lo0-skip` | `printf 'set skip on lo0\n' \| pfctl -O -f -` | `pfctl -s Interfaces -v` 显示 `lo0 (skip)` | `pfctl -O -f /etc/pf.conf` |
 
 宿主机侧的注入只有一种：中断整批（HOST-07）。宿主机的网卡、路由、防火墙和 DNS 一律不碰。
