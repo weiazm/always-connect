@@ -819,7 +819,7 @@ impl Engine {
         self.send(Event::Stop { keep_session, notify });
     }
 
-    /// Runs `work` on the engine thread, ahead of its own errands, and waits
+    /// Runs `work` on the engine thread, after what was asked of it before, and waits
     /// for the result. None when the engine did not get to it in time; then
     /// it never runs. Nothing else outside the engine thread sees its state:
     /// reads are served from `info` (§134.3).
