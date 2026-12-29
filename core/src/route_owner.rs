@@ -324,22 +324,10 @@ impl Kernel for System {
     }
 
     fn remove_dns(&self, tunnel: &str) -> bool {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut command = Command::new("/usr/sbin/scutil");
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let Ok(mut child) = crate::child_io::spawn(&mut command) else {
-            return false;
-        };
+        let mut command = std::process::Command::new("/usr/sbin/scutil");
         let input = format!("open\nremove State:/Network/Service/{tunnel}/IPv4\nremove State:/Network/Service/{tunnel}/DNS\nclose\n");
-        let written = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(input.as_bytes()).is_ok());
-        child.wait().is_ok_and(|status| status.success()) && written
+        crate::child_io::run_bounded(&mut command, Some(input.as_bytes()), Duration::from_secs(2))
+            .is_ok_and(|out| out.status.success())
     }
 }
 

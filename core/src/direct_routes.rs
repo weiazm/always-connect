@@ -24,7 +24,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 
 pub fn is_network(value: &str) -> bool {
@@ -209,8 +209,8 @@ pub(crate) fn route(args: &[&str]) -> i32 {
 
 pub(crate) fn route_in_scope(args: &[&str], scope: crate::network_log::RouteScope) -> i32 {
     let mut command = Command::new("/sbin/route");
-    command.args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = crate::child_io::spawn(&mut command).and_then(|child| child.wait_with_output());
+    command.args(args).env("LC_ALL", "C");
+    let output = crate::child_io::run_bounded(&mut command, None, std::time::Duration::from_secs(2));
     let accepted = output.as_ref().is_ok_and(|o| acknowledged(args, o.status.success(), &o.stdout, &o.stderr));
     crate::network_log::route_result(args, scope, accepted, &output);
     if accepted { 0 } else { -1 }

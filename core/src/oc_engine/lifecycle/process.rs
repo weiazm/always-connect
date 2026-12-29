@@ -322,7 +322,13 @@ impl Shared {
         let alive = Arc::new(AtomicBool::new(true));
         let pid = child.id() as i32;
         c.child = Some(Child { pid, generation, alive: Arc::clone(&alive) });
-        *self.child_pid.lock().unwrap() = Some((pid, Arc::clone(&alive)));
+        *self.child_pid.lock().unwrap() = Some(LiveChild {
+            pid,
+            generation,
+            alive: Arc::clone(&alive),
+            has_tunnel: false,
+            stop_signaled: false,
+        });
         c.out_buffer.clear();
         c.err_buffer.clear();
         // Feed the credential once. A cookie closes stdin at once: a second

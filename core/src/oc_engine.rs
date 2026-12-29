@@ -589,6 +589,14 @@ struct Child {
     alive: Arc<AtomicBool>,
 }
 
+pub(super) struct LiveChild {
+    pub(super) pid: i32,
+    pub(super) generation: u64,
+    pub(super) alive: Arc<AtomicBool>,
+    pub(super) has_tunnel: bool,
+    pub(super) stop_signaled: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct TunnelLease { name: String, index: u32, generation: u64, confirmed_at: Instant }
 
@@ -803,8 +811,12 @@ pub struct Shared {
     inbox: inbox::Inbox,
     /// Where DNS answers meet the direct routes, without this thread.
     gate: direct_gate::DirectGate,
-    /// The running child, for kill_child from another thread.
-    child_pid: Mutex<Option<(i32, Arc<AtomicBool>)>>,
+    /// The running child, for stop/kill_child from another thread (§141).
+    child_pid: Mutex<Option<LiveChild>>,
+    /// Set atomically by Engine::stop so an in-flight network refresh aborts
+    /// before touching routes or PF again (§141).
+    stopping: AtomicBool,
+    manual_flag_path: PathBuf,
     timer_seq: AtomicU64,
     /// The last state and detail handed to the service: an unchanged one is
     /// not handed again (§80; a stuck retry once wrote ~5 lines a second).
@@ -954,6 +966,8 @@ impl Engine {
             inbox: inbox::Inbox::default(),
             gate: direct_gate::DirectGate::default(),
             child_pid: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+            manual_flag_path: support.join("manual-disconnect"),
             timer_seq: AtomicU64::new(0),
             last_report: Mutex::new(None),
             info: Mutex::new(Info::default()),
@@ -987,7 +1001,12 @@ impl Engine {
     /// `notify`: call the `stopped` hook once openconnect is gone and
     /// routes and pf are restored. `keep_session`: SIGHUP (no log-off).
     pub fn stop(&self, keep_session: bool, notify: bool) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.gate.stop();
+        // Flag and signal before queueing Event::Stop so an in-flight network
+        // transition does not delay openconnect's logout or force-kill (§141).
+        self.shared.install_manual_flag_file();
+        self.shared.signal_child_stop(keep_session);
         self.send(Event::Stop { keep_session, notify });
     }
 
@@ -1084,7 +1103,7 @@ impl Engine {
     /// Daemon shutdown: the child must not outlive the daemon. SIGHUP (no
     /// log-off, the saved cookie still works), SIGKILL after 2 s.
     pub fn kill_child(&self) {
-        let Some((pid, alive)) = self.shared.child_pid.lock().unwrap().clone() else { return };
+        let Some((pid, alive)) = self.shared.child_pid.lock().unwrap().as_ref().map(|c| (c.pid, Arc::clone(&c.alive))) else { return };
         if !alive.load(Ordering::SeqCst) {
             return;
         }
@@ -1096,8 +1115,15 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(100));
         }
         if alive.load(Ordering::SeqCst) {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            Self::kill_child_group(pid);
         }
+    }
+
+    pub(super) fn kill_child_group(pid: i32) {
+        if pid > 1 {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
 
     pub fn reject_gateway_certificate(&self) -> bool {

@@ -239,7 +239,7 @@ impl Shared {
     /// One round for every DNS answer that asked for a change since the last.
     pub(super) fn converge_direct_names(&self, c: &mut Core) {
         let revision = self.gate.begin();
-        if c.stop_requested || c.recovery_suspended() || c.forwarder.is_none() { return; }
+        if self.is_stopping(c) || c.recovery_suspended() || c.forwarder.is_none() { return; }
         let now = Instant::now();
         // What failed as a whole waits for its turn, whoever asks.
         let broken = c.pf_needs_load || c.routes_need_repoint;
@@ -277,10 +277,13 @@ impl Shared {
     }
 
     pub(super) fn try_sync_split_routes(&self, c: &mut Core) -> SplitSync {
+        if self.is_stopping(c) { return SplitSync::Complete; }
         let recovering=c.pf_error.is_some()||c.route_error.is_some();
         if c.pf_needs_load && !self.apply_base_pf(c) { return SplitSync::Blocked; }
+        if self.is_stopping(c) { return SplitSync::Complete; }
         let suspended = c.recovery_suspended();
         if !suspended && !self.repoint_routes(c) { return SplitSync::Blocked; }
+        if self.is_stopping(c) { return SplitSync::Complete; }
         if !self.routes.reconcile_metadata(){
             let error="路由退休记录尚未持久化；基础保护保持";c.route_error=Some(error.into());self.report(c,error);return SplitSync::Blocked;
         }
@@ -435,7 +438,7 @@ impl Shared {
     /// whoever wrote it (§81): one table read, repairs, one log line. `sweep`
     /// also repairs dead routes no critical destination uses.
     pub(super) fn check_paths(&self, c: &mut Core, reason: &str, sweep: bool) {
-        if !self.routes.kernel_live() { return; }
+        if !self.routes.kernel_live() || (reason != "断开" && self.is_stopping(c)) { return; }
         c.last_path_check = Some(Instant::now());
         crate::route_owner::check_paths(
             &self.routes, &c.support(), &c.config.boot_session, &c.critical_paths(),
@@ -586,6 +589,7 @@ impl Shared {
     }
 
     pub(super) fn route_networks_direct(&self, c: &mut Core) {
+        if self.is_stopping(c) { return; }
         let suspended = c.recovery_suspended();
         let repointed = suspended || self.repoint_routes(c);
         // The proxies need the physical path and the move to the current
@@ -989,7 +993,7 @@ impl Shared {
     // MARK: pf and manual stop
 
     pub(super) fn load_pf(&self, c: &mut Core, tunnel_if: Option<String>, gateway_ips: Vec<String>, allow_direct_egress: bool) {
-        if c.stop_requested {return;}
+        if self.is_stopping(c) {return;}
         let Some(tun)=tunnel_if.filter(|_|!gateway_ips.is_empty()) else {
             let error="pf 兜底未生效：缺少隧道接口或网关 IP";c.pf_error=Some(error.into());self.report(c,error);return;
         };
@@ -1005,7 +1009,7 @@ impl Shared {
     /// Retryable mandatory work, separate from optional split convergence so
     /// either network refresh or DNS acknowledgement can recover it safely.
     pub(super) fn apply_base_pf(&self, c: &mut Core) -> bool {
-        if c.stop_requested {return false;}
+        if self.is_stopping(c) {return false;}
         if c.config.drop_protection && c.config.login_port.is_some()
             && (c.tunnel_retrying || c.tunnel_if.is_none() || c.recovery_suspended()) {
             c.pf_needs_load = !self.require_login_hold(c);
@@ -1031,7 +1035,7 @@ impl Shared {
     }
 
     pub(super) fn rearm_direct_after_sync(&self,c:&mut Core)->bool {
-        if !c.config.drop_protection || c.stop_requested {return true;}
+        if !c.config.drop_protection || self.is_stopping(c) {return true;}
         if c.config.login_port.is_some() && (c.tunnel_if.is_none() || c.tunnel_retrying) { return true; }
         // Route/PF cleanup may converge while offline; only restoration may
         // reopen optional bypasses. Mandatory base protection still retries.
@@ -1044,6 +1048,11 @@ impl Shared {
     }
 
     pub(super) fn remember_tunnel(&self, c: &mut Core) {
+        if c.tunnel_if.is_some() {
+            if let Some(live) = self.child_pid.lock().unwrap().as_mut() {
+                if live.generation == c.generation { live.has_tunnel = true; }
+            }
+        }
         c.tunnel_lease = c.tunnel_if.as_ref().and_then(|name| interface_index(name)
             .map(|index| TunnelLease { name: name.clone(), index, generation: c.generation, confirmed_at: Instant::now() }));
         if c.tunnel_lease.is_some() && c.last_error.as_deref()==Some(TUNNEL_RECONFIRM_ERROR) { c.last_error=None; }
@@ -1083,7 +1092,7 @@ impl Shared {
     /// worker. A correct route costs no write. If another owner replaced it,
     /// withdraw our dynamic permission before retrying an exclusive install.
     pub(super) fn audit_direct_routes(&self, c: &mut Core, gateway: &str, interface: &str) {
-        if !c.route_audit_due() { return; }
+        if self.is_stopping(c) || !c.route_audit_due() { return; }
         c.last_route_audit = Instant::now();
         let Some(stale) = self.routes.drift(gateway, interface) else { return; };
         c.route_audit_pending = false;
@@ -1110,6 +1119,7 @@ impl Shared {
     /// All watchers feed this one reducer path. It reads the facts; only news,
     /// a repair whose turn has come or the minute's route audit goes further.
     pub(super) fn refresh_network(&self, c: &mut Core) {
+        if self.is_stopping(c) { return; }
         let path = (self.hooks.physical_network)(&c.network_wish());
         let dns = path.as_ref().filter(|_| c.manages_split_dns()).map(|(_, interface)| (self.hooks.local_dns)(interface)).unwrap_or_default();
         let tunnel_present = c.tunnel_lease.as_ref().is_some_and(|lease| interface_index(&lease.name) == Some(lease.index));
@@ -1198,6 +1208,7 @@ impl Shared {
 
     /// The physical network changed under a live session (§28.1).
     pub(super) fn follow_network(&self, c: &mut Core, gateway: &str, interface: &str, move_gateway_route: bool) {
+        if self.is_stopping(c) { return; }
         c.cstp_dns.retire_listener();
         self.retire_datagram(c);
         c.reset_direct_retries();
@@ -1209,6 +1220,7 @@ impl Shared {
         if move_gateway_route && c.recovery_suspended() && !self.follow_gateway(c, gateway, interface) {
             network_guard::log("CLIOrchestrator: gateway route move remains pending");
         }
+        if self.is_stopping(c) { return; }
         // The session's direct routes (the split's addresses and the
         // direct networks, §40.1) go via the new router.
         c.proxy_routes_ready = false;
@@ -1220,16 +1232,23 @@ impl Shared {
         if c.manages_split_dns() {
             c.local_dns = if c.config.no_routes { Vec::new() } else { (self.hooks.local_dns)(interface) };
         }
+        if self.is_stopping(c) { return; }
         self.reconfirm_tunnel(c);
+        if self.is_stopping(c) { return; }
         self.update_forwarder(c);
+        if self.is_stopping(c) { return; }
         self.sync_split_routes(c);
+        if self.is_stopping(c) { return; }
         self.route_networks_direct(c);
+        if self.is_stopping(c) { return; }
         if let Some((tun, gws)) = c.last_pf.clone() {
             // pf passes the gateway on the physical interface.
             let allow = c.last_allow_direct_egress;
             self.load_pf(c, Some(tun), gws, allow);
         }
+        if self.is_stopping(c) { return; }
         self.check_paths(c, "换网", false);
+        if self.is_stopping(c) { return; }
         self.report(c, if c.tunnel_if.is_some() { "网络已更新，继续使用当前 VPN" } else { "网络已更新，等待确认 VPN 接口；断线保护保持" });
     }
 }

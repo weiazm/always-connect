@@ -667,6 +667,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         updateReachability()
         if parsed == .disconnected {
+            retiringRelay?.stop()
+            retiringRelay = nil
             sessionProven = false
             connectedSince = nil
         }

@@ -130,10 +130,10 @@ fn stop_grace_depends_on_the_current_child_having_reached_a_tunnel() {
     let mut core = engine.shared.core.lock().unwrap();
     assert_eq!(Shared::stop_kill_grace(&core), 1.0);
     core.hook_fired = true;
-    assert_eq!(Shared::stop_kill_grace(&core), 8.0);
+    assert_eq!(Shared::stop_kill_grace(&core), 3.0);
     core.hook_fired = false;
     core.tunnel_if = Some("utun99".into());
-    assert_eq!(Shared::stop_kill_grace(&core), 8.0);
+    assert_eq!(Shared::stop_kill_grace(&core), 3.0);
     drop(core);
     drop(engine);
     std::fs::remove_dir_all(support).unwrap();

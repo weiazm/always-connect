@@ -62,7 +62,49 @@ impl Shared {
         awake_clock_ms()
     }
     pub(super) fn stop_kill_grace(c: &Core) -> f64 {
-        if c.hook_fired || c.tunnel_if.is_some() { 8.0 } else { 1.0 }
+        if c.hook_fired || c.tunnel_if.is_some() { 3.0 } else { 1.0 }
+    }
+
+    pub(super) fn is_stopping(&self, c: &Core) -> bool {
+        c.stop_requested || self.stopping.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn install_manual_flag_file(&self) -> bool {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(dir) = self.manual_flag_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::OpenOptions::new()
+            .write(true).create(true).truncate(true).mode(0o600)
+            .open(&self.manual_flag_path)
+            .is_ok()
+    }
+
+    pub(super) fn signal_child_stop(self: &Arc<Self>, keep_session: bool) {
+        let target = {
+            let mut slot = self.child_pid.lock().unwrap();
+            let Some(live) = slot.as_mut() else { return };
+            if !live.alive.load(Ordering::SeqCst) || live.stop_signaled { return; }
+            live.stop_signaled = true;
+            (live.pid, live.generation, Arc::clone(&live.alive), live.has_tunnel)
+        };
+        let (pid, _generation, alive, has_tunnel) = target;
+        unsafe { libc::kill(pid, if keep_session { libc::SIGHUP } else { libc::SIGTERM }) };
+        let grace = if has_tunnel { 3.0 } else { 1.0 };
+        let _ = std::thread::Builder::new()
+            .name("ac-stop-kill".into())
+            .stack_size(32 * 1024)
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs_f64(grace);
+                while Instant::now() < deadline {
+                    if !alive.load(Ordering::SeqCst) { return; }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if alive.load(Ordering::SeqCst) {
+                    Engine::kill_child_group(pid);
+                }
+            });
     }
 
     pub(super) fn publish(&self, c: &Core) {
@@ -187,7 +229,7 @@ impl Shared {
             }
             Event::StopKill { pid, generation } => {
                 if c.child.as_ref().is_some_and(|ch| ch.generation == generation && ch.pid == pid) && c.child_alive() {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    Engine::kill_child_group(pid);
                 }
             }
             Event::Woke => self.recheck_deadlines(c, true),
@@ -574,11 +616,7 @@ impl Shared {
         // Flag file first: the script's disconnect path reads it.
         self.install_manual_flag(c);
         if c.child_alive() {
-            let child = c.child.as_ref().unwrap();
-            let (pid, generation) = (child.pid, child.generation);
-            unsafe { libc::kill(pid, if keep_session { libc::SIGHUP } else { libc::SIGTERM }) };
-            // Only a child that reached a tunnel needs time to log out.
-            self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
+            self.signal_child_stop(keep_session);
         } else {
             self.finish_manual_stop(c);
         }
@@ -883,6 +921,7 @@ impl Shared {
             }
         }
         c.child = None;
+        *self.child_pid.lock().unwrap() = None;
         Self::cancel(c, Timer::ForceKill);
         Self::cancel(c, Timer::ApprovalProbe);
         Self::cancel(c, Timer::ApprovalUnanswered);
@@ -1147,11 +1186,7 @@ impl Shared {
     }
 
     fn install_manual_flag(&self, c: &mut Core) {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let dir = c.support();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        if std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(c.manual_flag_path()).is_ok() {
+        if self.install_manual_flag_file() {
             c.manual_flag_installed = true;
         } else {
             network_guard::log("CLIOrchestrator: manual flag install failed");
