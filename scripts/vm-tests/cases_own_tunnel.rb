@@ -228,8 +228,10 @@ def own_tun_proxy(scratch, tunnel)
   address = wait_until(12, 'DNS did not return the proxy synthetic address') do
     system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
   end
-  proxy = vm_proxy_route_tun(address)
-  check(proxy && proxy != tunnel && proxy != 'en0', 'Tunnel, proxy and physical interfaces were not distinct')
+  # DNS answers for a proxied site a moment before its route is in, so that no
+  # connection starts towards the real address meanwhile.
+  proxy = wait_until(5, 'The proxied address did not get its route') { vm_proxy_route_tun(address) }
+  check(proxy != tunnel && proxy != 'en0', 'Tunnel, proxy and physical interfaces were not distinct')
   check(command('/sbin/ifconfig', 'en0').match?(/^\s*inet /), 'Physical Ethernet interface was inactive')
   body, _, status = proxy_curl(scratch)
   check(status.success? && body.strip == PROXY_ORIGIN, 'HTTPS did not cross the SOCKS5 proxy')

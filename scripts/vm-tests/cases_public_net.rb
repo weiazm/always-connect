@@ -327,11 +327,20 @@ def public_net_https_answers(name, server)
 end
 
 # A cached answer can expire between the two queries, so compare up to three times.
+# The real server failing for a moment leaves nothing to compare with.
 def public_net_compare(name, type, server, options: [])
   pair = nil
+  failures = 0
   3.times do |attempt|
     sleep 1 if attempt.positive?
-    pair = [vm_dns_dig(name, type, server: server, options: options), vm_dns_dig(name, type, options: options)]
+    direct = vm_dns_dig(name, type, server: server, options: options)
+    while direct[:rcode] == 'SERVFAIL'
+      failures += 1
+      public_net_blocked("The real DNS server kept failing for #{name} #{type}") if failures > 10
+      sleep 2
+      direct = vm_dns_dig(name, type, server: server, options: options)
+    end
+    pair = [direct, vm_dns_dig(name, type, options: options)]
     return pair if yield(*pair)
   end
   raise "The forwarder changed the real #{type} answer for #{name} (#{pair[0][:rcode]} direct, #{pair[1][:rcode]} forwarded)"

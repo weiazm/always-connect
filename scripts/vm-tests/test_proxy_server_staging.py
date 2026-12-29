@@ -133,6 +133,8 @@ class ProxyServerStagingTests(unittest.TestCase):
                 p = fake_app / comp
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(b"#!/bin/sh\n")
+                # Not left to the umask: the regression runner's is 077.
+                os.chmod(p.parent, 0o755)
                 os.chmod(p, 0o755)
             # Verify our forbidden-file guard fires (after codesign stub or direct check).
             with unittest.mock.patch.object(host, "command"):
