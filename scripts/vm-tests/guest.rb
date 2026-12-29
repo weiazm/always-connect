@@ -460,7 +460,7 @@ GUARDED_FIXTURE_CASES = %w[
   TUN-02 TUN-06 TUN-08 TUN-09 TUN-10
   OWN-02 OWN-TUN-01 OWN-TUN-02 OWN-TUN-03 OWN-TUN-04 OWN-TUN-05 OWN-TUN-06 OWN-TUN-07 OWN-TUN-08
   OWN-TUN-09 OWN-TUN-10 OWN-TUN-11 OWN-TUN-12 OWN-TUN-13 OWN-TUN-14 OWN-TUN-15 OWN-TUN-16 OWN-TUN-17 OWN-TUN-19 OWN-TUN-20 OWN-TUN-21
-  OWN-TUN-22 OWN-TUN-23 OWN-TUN-24 OWN-TUN-25 OWN-TUN-26 OWN-TUN-27 OWN-TUN-28 OWN-TUN-29 OWN-TUN-30 SEC-06
+  OWN-TUN-22 OWN-TUN-23 OWN-TUN-24 OWN-TUN-25 OWN-TUN-26 OWN-TUN-27 OWN-TUN-28 OWN-TUN-29 OWN-TUN-30 CHAOS-01 SEC-06
   PUB-01 PUB-02 PUB-03 PUB-04 PUB-05 PUB-06 PUB-07 PUB-08
   UI-02 UI-03 UI-04 UI-05 UI-07 NQ-03
 ].freeze
@@ -484,8 +484,9 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
         public_net_preflight if PUBLIC_NET_CASES.include?(id)
         if GUARDED_FIXTURE_CASES.include?(id)
           evidence = File.join(scratch, 'observed.json')
+          run_timeout = id == 'CHAOS-01' ? '470' : '360'
           begin
-            cli('run', '--timeout', '360', '--max-offline', '50', '--', RUBY, __FILE__,
+            cli('run', '--timeout', run_timeout, '--max-offline', '50', '--', RUBY, __FILE__,
                 'registered-child', id, scratch, evidence, check_failed_run_cleanup: batch)
           rescue GuestCleanupIncomplete
             begin

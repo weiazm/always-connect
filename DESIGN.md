@@ -7604,3 +7604,21 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 真实代理程序，本机回环：`scripts/proxy-engine-interop-test.sh` 加了直接换网卡、域名先解析不到、服务器换地址三步。
 - 脚本级：`scripts/neighbors-test.sh`、`scripts/connection-check-test.sh`。
 - 签名来宾用例与真实双网卡：待跑，见 `spec/foresight.md`。
+
+## 一百四十一、提前排查 F-01～F-06 的来宾用例与随机组合演练（2026-12-29）
+
+### 141.1 现象与原因
+
+§135 修复了 F-01～F-06 后，来宾自动化还缺少双路由器双网卡、原路由器停转、只开代理切网与 80 条并发长连接、失效系统代理这些端到端回归用例；同时 `second-interface` 原只支持同一台路由器，且 `OWN-TUN-25` 的 `login-card` 仍按旧版登录规则绑定第二块网卡名来匹配，在 §135.1 取消登录网关规则绑网卡后会误报。另外单条用例只能覆盖事先想到的路径，需要一套按种子可复现的随机组合演练。
+
+### 141.2 做法
+
+- **注入扩展（`scripts/vm-tests/faults.rb`）**：`second-interface` 支持可选参数 `mode`（`same` / `other-router`）、`dns` 和 `rank`（`primary` / `secondary`）。`other-router` 模式在不给宿主机加网卡的前提下，在用户态网络上给 `bridge1` 划出 `/25` 独立子网（`192.168.127.128/25`）并指向 gvproxy 的第二台路由器（`192.168.127.253`），与 `en0`（`192.168.127.1`）分走两张网卡。另增 `first-router-dead`（在 `com.apple/150.VMTestRouterDead` 只拦截 `en0` 发往网关的包，保留 SSH 与 `bridge1`）与 `system-proxy`（将系统 HTTP/HTTPS 代理指向本机无人监听端口并自动回滚）。
+- **`OWN-TUN-25` 登录校验更新**：`login-card-N` 改为核对 §135.1 的不绑网卡放行规则（或放行第二块网卡）的放行计数，并在 `bridge1` 上抓包确认发往网关的 TCP 包实际从第二块网卡发出且未被拦截。
+- **F-01～F-06 来宾回归用例（`scripts/vm-tests/cases_foresight.rb`）**：登记 `OWN-TUN-28`（等手机确认期间接入另一网段另一路由器）、`OWN-TUN-29`（单网停转不换、双网停转自动切回且断线保护不漏）、`PRX-26`（只开代理切第二张网且首网 DNS 停答）、`PRX-27`（托管代理持长连接直接切网卡 15 秒恢复）、`PRX-28`（80 条并发长连接下普通域名照常解析且后台 CPU 不打满）、`OWN-TUN-30`（失效系统代理下 Cisco 60 秒不断开且面板提示）。
+- **随机组合演练 `CHAOS-01`（`scripts/vm-tests/cases_chaos.rb`、`chaos_cases.py`）**：纯确定性 `chaos_plan(seed, count:, max_steps:)` 按种子排列 14 种网络/进程/开关动作，复用现有注入与检查，每步后检验四条不变量（`status` ≤ 1s、该通则通该拦则拦、无路由循环改写、断开 ≤ 5s 恢复直连）；单次限 8 分钟内，支持 `--chaos-seed` / `--chaos-steps N`（或同名环境变量）指定种子与只重放前 N 步，失败写出 `chaos-failure.json` 含种子、完整序列、首条被打破的不变量与重放命令。
+
+### 141.3 验证级别
+
+- 脚本级自测（本机，未启动虚拟机）：`ruby -c`、`python3 scripts/test-cases-check.py`、`python3 scripts/feature-coverage-check.py`、`python3 scripts/arch-guard-check.py`、以及 `scripts/vm-tests` 全套 Python 单测（含新增 `test_chaos_drill.py`，覆盖种子确定性、前 N 步前缀重放、资源锁互斥、全动作覆盖、`login-card` 正则与观察器 Ruby 语法）。
+- 签名来宾实测：待统筹线程排队运行 `OWN-TUN-25`、`OWN-TUN-28`、`OWN-TUN-29`、`OWN-TUN-30`、`PRX-26`、`PRX-27`、`PRX-28` 与 `CHAOS-01` 后补录结果。

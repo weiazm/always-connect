@@ -860,6 +860,33 @@ refs = ["DESIGN §135.4", "DESIGN §141"]
 notes = "提前排查 F-06：旧版 App 自检与连接走系统代理设置，别的代理软件退出留下失效代理会导致 Cisco 连上 30 秒被当成上不了网断开"
 
 [[case]]
+id = "CHAOS-01"
+feature = "route-ownership"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "tls_cert", "guarded_run", "fault_worker"]
+entry = "py:chaos_cases:case_chaos_01"
+timeout_sec = 480
+harness = "batch"
+title = "随机组合演练：按种子随机排列换网、DNS、后台服务与开关动作并逐步检验不变量"
+steps = [
+  "连上模拟网关并准备代理与出口夹具，按指定种子（--chaos-seed / ALWAYSCONNECT_CHAOS_SEED）生成固定动作序列，支持用 --chaos-steps N 只重放前 N 步",
+  "依次执行随机排列的动作：接入/拔掉第二张网、切换首选、换路由器、DNS 停答与恢复、重启后台服务、停住后台服务 3 秒、开关分流代理/断线保护/出口保护、连接与断开（8 分钟预算内）",
+  "每步后立即检验同一组不变量；失败时写出种子、完整序列、第一条被打破的不变量和重放命令并立即收尾",
+]
+expect = [
+  "每步后 alwaysconnect --json status 1 秒内返回",
+  "每步后该通的能通（隧道 DNS/代理/直连），该拦的拦着（断线保护持有时阻断外部访问），且后台服务无高频 [route] change 循环改写",
+  "每次断开与收尾断开均在 5 秒内恢复直连并清掉断线保护规则",
+]
+refs = ["DESIGN §141"]
+notes = "随机组合演练（spec/foresight.md）：用固定种子发现单条用例想不到的状态组合问题，单次控制在 8 分钟内，可通过参数指定不同种子批量排队"
+
+[[case]]
 id = "OWN-TUN-03"
 feature = "drop-protection"
 type = "fault"

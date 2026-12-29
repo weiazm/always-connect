@@ -46,6 +46,7 @@ import release_recovery_cases
 import dns_picker_cases
 import sharing_cases
 import connected_cases
+import chaos_cases
 import cisco_import_cases
 import display
 import usernet
@@ -81,7 +82,7 @@ SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "PRX-27", "CFG-13")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
-CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
+CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_SECOND_NAME = "vm-cstp-b.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
@@ -2585,7 +2586,7 @@ def run_case(guest, output, case_id, dns_control=None):
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
                       (protection_cases, lifecycle_cases, startup_cases, cli_extra_cases, service_cases,
-                       release_recovery_cases, sharing_cases, connected_cases, cisco_import_cases,
+                       release_recovery_cases, sharing_cases, connected_cases, chaos_cases, cisco_import_cases,
                        dns_picker_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases)
                       if hasattr(module, method)), globals().get(method))
@@ -2593,6 +2594,10 @@ def run_case(guest, output, case_id, dns_control=None):
         attachments = ()
         if case_id == "DNS-23":
             attachments = ("dns-picker.png", "dns-picker-failure.png")
+        if case_id == "CHAOS-01":
+            attachments = ("chaos-config.json", "chaos-failure.json", "result.json")
+        if case_id == "OWN-TUN-30":
+            attachments = ("panel-proxy-warning.png", "result.json")
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
         quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases))
@@ -2931,8 +2936,18 @@ def main():
     parser.add_argument("--reuse-app", action="store_true",
                         help="stage only: reuse a signed archive if the App build inputs are unchanged")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--chaos-seed", type=int, default=None,
+                        help="CHAOS-01: deterministic integer seed for randomized action sequence")
+    parser.add_argument("--chaos-steps", type=int, default=None,
+                        help="CHAOS-01: replay only the first N steps of the given seed")
     parser.add_argument("--legacy", choices=("clone-acceptance", *CLONE_CASES))
     args = parser.parse_args()
+    if args.chaos_steps is not None and args.chaos_steps < 1:
+        parser.error("--chaos-steps must be a positive integer")
+    if args.chaos_seed is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_SEED"] = str(args.chaos_seed)
+    if args.chaos_steps is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_STEPS"] = str(args.chaos_steps)
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
     regression_cli.validate(parser, args)

@@ -437,7 +437,7 @@ if case_id == 'FB-06'
   end
 end
 at_exit { put_app_back }
-wait_for(280, 'The guest observer exceeded its deadline') do
+wait_for(case_id == 'CHAOS-01' ? 490 : 280, 'The guest observer exceeded its deadline') do
   break if File.file?(File.join(directory, 'observer-stop'))
 
   Dir.children(directory).grep(/\.request\z/).sort.each do |file|
@@ -450,7 +450,7 @@ wait_for(280, 'The guest observer exceeded its deadline') do
         raise 'Unexpected gateway channel request' unless %w[OWN-TUN-17 OWN-TUN-25 OWN-TUN-28 OWN-TUN-29 CHAOS-01].include?(case_id)
         read_command(PF, '-a', 'com.apple/100.VMTestGateway', '-F', 'rules')
         answer(directory, name, account, { closed: true })
-      when /\A(?:held|after|sample|released)-[0-9]{1,2}\z/
+      when /\A(?:held|after|sample|released)-[0-9]{1,3}\z/
         guard!(account, 2)
         status = if name.start_with?('released-')
           wait_for(5, 'The protection anchor did not clear') do
@@ -461,7 +461,7 @@ wait_for(280, 'The guest observer exceeded its deadline') do
           anchor
         end
         answer(directory, name, account, status)
-      when 'restart-helper'
+      when /\Arestart-helper(?:-[0-9]{1,2})?\z/
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
       when /\Alogin-card-[0-9]{1,2}\z/
@@ -527,6 +527,18 @@ wait_for(280, 'The guest observer exceeded its deadline') do
         unexpected = passes.reject(&allowed)
         answer(directory, name, account, { safe: has_block_all && unexpected.empty?, has_block_all: has_block_all,
                                            pass_rules: passes.size, unexpected: unexpected })
+      when /\Afreeze-helper-brief-[0-9]{1,2}\z/
+        raise 'Unexpected brief freeze request' unless case_id == 'CHAOS-01'
+        guard!(account, 20)
+        frozen = helper_pid
+        raise 'No live background service to freeze' unless frozen > 1
+        read_command('/bin/kill', '-STOP', frozen.to_s)
+        begin
+          sleep 3
+        ensure
+          system('/bin/kill', '-CONT', frozen.to_s, err: File::NULL)
+        end
+        answer(directory, name, account, { frozen_seconds: 3, resumed: true, pid: frozen })
       when 'freeze-helper'
         raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
         guard!(account, 60)
