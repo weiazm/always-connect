@@ -993,6 +993,7 @@ impl Shared {
                 ));
                 if c.consecutive_server_disconnects >= SERVER_DISCONNECT_LIMIT {
                     if !c.config.drop_protection {
+                        self.stop_split(c);
                         self.give_back_local_network(c);
                     } else if let Some((tun, gws)) = c.last_pf.clone() {
                         self.load_pf(c, Some(tun), gws, false);

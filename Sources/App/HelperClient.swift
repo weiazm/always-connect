@@ -335,6 +335,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         return ApprovalPromptTracker.stoppedLogin(detail)
     }
 
+    /// The gateway repeatedly ended the tunnel and the engine stopped (§136.4).
+    /// Driven by the service's numeric terminal reason code (6), never text matching;
+    /// `publishManualStop` clears `detail` when the user restores the direct network.
+    var serverDisconnectedStop: Bool {
+        panelConnectionState == .disconnected && !gatewayTrustFailed && terminalReasonCode == 6 && !detail.isEmpty
+    }
+
     /// The network is closed for a login that is under way: planned, brief,
     /// and nothing to be alarmed about (§132).
     var loginPausesNetwork: Bool {
@@ -564,6 +571,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             // A terminal reason only belongs to the episode that just
             // ended; once anything else happens, a later one is unrelated.
             recordAwaitingTerminal = nil
+            terminalReasonCode = 0
+        } else if old == .disconnected, detail.isEmpty, terminalReasonCode == 6 {
+            terminalReasonCode = 0
         }
         if let record = dropTracker.handle(
             Self.dropEvent(parsed), previous: Self.dropEvent(old),

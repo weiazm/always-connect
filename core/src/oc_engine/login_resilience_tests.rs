@@ -589,5 +589,106 @@ sleep 30
     assert!(h.terminal.try_recv().is_err(), "must not have terminated");
 }
 
+/// F-13: Stopping after consecutive server disconnects keeps the blocking pf
+/// hold in force when drop protection is on, and releases pf + stops split when
+/// drop protection is off.
+#[test]
+fn server_disconnect_stop_holds_when_drop_protection_on_and_releases_when_off() {
+    let script = r#"#!/bin/sh
+read -r cred
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+printf "Received server disconnect: b0 'User disconnected'\n" >&2
+printf 'Session terminated by server; exiting.\n' >&2
+exit 1
+"#;
+    for drop_protection in [true, false] {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ac-f13-dp-{drop_protection}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("openconnect");
+        let pfctl = dir.join("pfctl");
+        std::fs::write(&cli, script).unwrap();
+        std::fs::write(&pfctl, "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n").unwrap();
+        for f in [&cli, &pfctl] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.clone(),
+            boot: Some("test-boot".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        let (term_tx, terminal) = mpsc::channel();
+        let engine = Engine::new(
+            Config {
+                no_routes: true,
+                test_active: true,
+                test_openconnect: Some(cli.to_string_lossy().into_owned()),
+                script_path: "/usr/bin/true".into(),
+                support_dir: dir.to_string_lossy().into_owned(),
+                cookie_store_path: dir.join("cookie.json").to_string_lossy().into_owned(),
+                physical_if: "en0".into(),
+                drop_protection,
+                password: "secret".into(),
+                username: "staff".into(),
+                server: "https://vpn.example".into(),
+                boot_session: "test-boot".into(),
+                stable_tunnel_secs: Some(60.0),
+                direct_domains: Some(vec!["direct.example".into()]),
+                ..Config::default()
+            },
+            Hooks {
+                state: Box::new(|_, _| {}),
+                terminal: Box::new(move |r| { let _ = term_tx.send(r); }),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
+                local_dns: Box::new(|_| vec![]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
+                stopped: Box::new(|| {}),
+            },
+            Arc::clone(&guard),
+        );
+        let clock = Arc::new(AtomicU64::new(1_000_000));
+        let awake = Arc::new(AtomicU64::new(1_000_000));
+        let (c1, a1) = (Arc::clone(&clock), Arc::clone(&awake));
+        engine.set_test_clock(Arc::new(move || c1.load(Ordering::SeqCst)));
+        engine.set_test_awake_clock(Arc::new(move || a1.load(Ordering::SeqCst)));
+        engine.start();
+        for attempt in 1..SERVER_DISCONNECT_LIMIT {
+            assert!(wait_for(Duration::from_secs(5), || {
+                let c = engine.shared.core.lock().unwrap();
+                c.attempts == attempt && c.respawn_waiting
+            }));
+            let left = {
+                let c = engine.shared.core.lock().unwrap();
+                c.respawn_deadline_ms.unwrap().saturating_sub(engine.shared.now_ms())
+            };
+            clock.fetch_add(left + 100, Ordering::SeqCst);
+            awake.fetch_add(left + 100, Ordering::SeqCst);
+            engine.system_woke();
+        }
+        assert_eq!(terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::ServerDisconnected as i32));
+        if drop_protection {
+            assert!(guard.is_holding() && guard.is_blocking_own(),
+                "drop protection ON must keep pf blocking after ServerDisconnected");
+        } else {
+            assert!(!guard.is_holding(),
+                "drop protection OFF must release pf to direct network after ServerDisconnected");
+            assert!(engine.shared.core.lock().unwrap().forwarder.is_none(),
+                "drop protection OFF must stop split forwarder on ServerDisconnected");
+        }
+        engine.stop(false, false);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
 
 

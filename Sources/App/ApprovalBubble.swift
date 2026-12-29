@@ -243,12 +243,13 @@ struct ApprovalBubble: View {
 /// by the bubble and the menu-bar panel.
 struct StoppedLoginButtons: View {
     var held: Bool
+    var loginTitle: String = "重新登录"
     var onLogin: () -> Void
     var onRestore: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            CapsuleButton(title: "重新登录", fill: Color(nsColor: .systemBlue), ink: .white, action: onLogin)
+            CapsuleButton(title: loginTitle, fill: Color(nsColor: .systemBlue), ink: .white, action: onLogin)
             if held { CapsuleButton(title: "恢复直连", fill: Color.primary.opacity(0.13), ink: .primary, action: onRestore) }
         }
     }

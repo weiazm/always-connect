@@ -236,6 +236,11 @@ struct PanelView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if manager.serverDisconnectedStop, !manager.detail.isEmpty {
+                Text(manager.detail)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let notice = manager.autoStopNotice, manager.state == .disconnected {
                 Text(notice)
@@ -409,8 +414,8 @@ struct PanelView: View {
     /// network (never trapped, §24.6), missing credentials, and cancelling
     /// a protected login.
     private var primaryButtonNeeded: Bool {
-        // Those two carry their own way back to the direct network (§132).
-        guard !manager.loginPausesNetwork, manager.stoppedLogin == nil else { return false }
+        // Those carry their own way back to the direct network (§132, §136.4).
+        guard !manager.loginPausesNetwork, manager.stoppedLogin == nil, !manager.serverDisconnectedStop else { return false }
         return manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
             || !manager.hasCredentials
             || (manager.state == .disconnected && manager.loginProtectionNotice != nil)
@@ -448,6 +453,10 @@ struct PanelView: View {
                 .padding([.horizontal, .bottom], 14)
         } else if manager.stoppedLogin != nil {
             StoppedLoginButtons(held: manager.networkHeld, onLogin: onStart, onRestore: onStop)
+                .padding(.leading, 57)
+                .padding(.bottom, 12)
+        } else if manager.serverDisconnectedStop {
+            StoppedLoginButtons(held: manager.networkHeld, loginTitle: "重新连接", onLogin: onStart, onRestore: onStop)
                 .padding(.leading, 57)
                 .padding(.bottom, 12)
         } else if manager.showsConnected && manager.cutOff {
@@ -513,6 +522,7 @@ struct PanelView: View {
                 return quality.verdict?.tunnelDown == true ? ("Cisco 已连接 · 隧道不通", .red) : ("Cisco 已连接", .green)
             }
             if let stopped = manager.stoppedLogin { return (stopped + (manager.networkHeld ? " · 网络仍暂停" : ""), .red) }
+            if manager.serverDisconnectedStop { return ("网关连续断开" + (manager.networkHeld ? " · 网络仍暂停" : ""), .red) }
             if manager.loginStopped { return (header.subtitle, .orange) }
             let tint: Color = red && manager.panelConnectionState != .connecting ? .red : (manager.panelConnectionState == .disconnected ? .secondary : .orange)
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
@@ -565,7 +575,7 @@ struct PanelView: View {
                     .help(manager.showsConnected ? (since ?? "") + "\n上网检测：面板开着时每 2 秒试着打开几个常用网址，取最快的应答" : "")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            AlwaysSwitchTrack(isOn: Binding(get: { manager.switchIsOn && !manager.loginStopped && manager.stoppedLogin == nil }, set: { on in
+            AlwaysSwitchTrack(isOn: Binding(get: { manager.switchIsOn && !manager.loginStopped && manager.stoppedLogin == nil && !manager.serverDisconnectedStop }, set: { on in
                 if on {
                     showConfirmDisconnect = false
                     if manager.hasCredentials { onStart() } else { onOpenSettings("credentials") }
