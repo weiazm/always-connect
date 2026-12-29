@@ -2384,6 +2384,129 @@ expect = [
 refs = ["DESIGN §133.3"]
 notes = "2026-12-27 OWN-TUN-24 第一次真跑时发现：后台服务停在「正在连接」，网络一直封着，60 秒内没有再登录。0.7.31 的代码上两种登录都失败"
 
+[[case]]
+id = "OWN-25"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh stale-gateway-cache-drops-dead-peer"
+timeout_sec = 300
+title = "网关换地址或某个地址停服时淘汰死缓存、记全已校验地址并对拒连与重置切址（模拟整环）"
+run = [
+  "scripts/session-test.sh stale-gateway-cache-drops-dead-peer",
+  "scripts/login-gateway-test.sh",
+  "scripts/relay-test.sh",
+  "cd core && cargo test login_cache",
+]
+expect = [
+  "经缓存死地址未到达网关就结束登录后，该地址被淘汰，下一次手动连接重新拿准备票据验证新地址",
+  "准备阶段仅接纳通过同样 TLS 校验的地址，建连后保存全部已校验地址",
+  "网关握手连续 3 次被拒绝或被重置时触发 §30.6 切址；网关证书被拒绝不触发切址",
+]
+refs = ["DESIGN §137.1", "DESIGN §30.6", "DESIGN §68"]
+notes = "F-08：旧版 30 天缓存令失效地址一直独占登录，且只记建连单地址、切址仅看握手超时"
+
+[[case]]
+id = "OWN-26"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh credential-update-while-connected"
+timeout_sec = 300
+title = "连着时改密码、证书或 Group 并保存，正在用的连接立即用上新账号信息（模拟整环）"
+run = [
+  "scripts/session-test.sh credential-update-while-connected",
+  "scripts/on-demand-test.sh",
+]
+expect = [
+  "连着时改密码走同登录 SIGHUP 保留会话不需手机确认，会话过期重登发出新密码",
+  "连着时改 Group 清旧 cookie 并用新 authgroup 重连不断网；未连接时保存绝不自动连接",
+  "连着时改证书沿用当前网关地址重建转接，所选证书缺失时保留当前连接不中断",
+]
+refs = ["DESIGN §137.2"]
+notes = "F-09：旧版保存只清 App 密码缓存，会话过期后仍拿旧密码登录被拒"
+
+[[case]]
+id = "OWN-27"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/relay-test.sh"
+timeout_sec = 300
+title = "证书过期停下报日期不误报 Group；优先上次成功的签发者与主体并处理删证重选（模拟整环）"
+run = [
+  "scripts/relay-test.sh",
+  "cd core && cargo test oc_engine::challenge",
+]
+expect = [
+  "本机仅有过期公司证书且无有效证书时停止并给出 yyyy-MM-dd 过期日期，不悄悄改走无证书直连",
+  "网关回 Certificate Validation Failure 伴随 group_list 表单时按证书失败停下，不报成缺少 Group",
+  "自动选证优先匹配上次成功证书的签发者与主体（续期证书仍取到期最晚），手动选证始终优先；未过期证书被删时自动重选",
+]
+refs = ["DESIGN §137.3", "DESIGN §137.5", "DESIGN §45", "I34"]
+notes = "F-11 与 F-15：旧版过期时悄悄无证书直连并被误报 Group，新下发到期更晚的无关证书会抢走自动选证"
+
+[[case]]
+id = "OWN-28"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/login-gateway-test.sh"
+timeout_sec = 300
+title = "查跳转遇挂断/拒绝/重置/TLS 错立即结束；等系统允许证书私钥时放宽时限与保会话（模拟整环）"
+run = [
+  "scripts/login-gateway-test.sh",
+  "scripts/relay-test.sh",
+  "cd core && cargo test oc_engine::hand_back",
+]
+expect = [
+  "查跳转遇到挂断、重置、拒连、匿名 TLS 失败时在毫秒级结束并继续登录，不再白等 10 秒",
+  "收到网关 CertificateRequest 后延迟签名超过普通握手时限时，放宽时限完成握手、报告「等你允许使用证书」、不计入网关静默且暂停引擎静默丢会话计时",
+]
+refs = ["DESIGN §137.4", "DESIGN §137.6"]
+notes = "F-14 与 F-16：旧版忽略 NWConnection .waiting 导致每次多等 10 秒；等私钥授权框超过 10 秒即被掐断并计为网关无回应"
+
+[[case]]
+id = "OWN-29"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/system-roots-test.sh"
+timeout_sec = 300
+title = "不用客户端证书时合并系统根与系统钥匙串管理员信任的 CA 根证书（模拟网关）"
+run = ["scripts/system-roots-test.sh"]
+expect = [
+  "仅用 Apple 内置根证书直连私有 CA 网关被拒；合入系统钥匙串中管理员信任的无域名限制 SSL CA 后通过校验并登录",
+  "忽略非 CA 叶证书、单域名限制策略与非 SSL 策略，遵循管理员 deny，不读取用户域信任设置，钥匙串或策略更新后自动刷新缓存",
+]
+refs = ["DESIGN §137.7", "DESIGN §27.3"]
+notes = "F-17：旧版 --cafile 只导出了 SystemRootCertificates.keychain，公司私有 CA 签发的网关直连会校验失败"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]
