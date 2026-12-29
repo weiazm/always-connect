@@ -471,8 +471,3 @@ pub extern "C" fn ac_private_fd_duplicate(fd:i32)->i32 {
     use std::os::fd::IntoRawFd;
     crate::child_io::duplicate(fd).map(IntoRawFd::into_raw_fd).unwrap_or(-1)
 }
-
-#[no_mangle]
-pub extern "C" fn ac_login_direct_route() -> bool {
-    crate::connections::default_route_interface().is_some_and(|name| name.starts_with("en"))
-}

@@ -133,7 +133,7 @@ final class NetworkQuality: ObservableObject {
         let wifi = CWWiFiClient.shared().interface()
         input.wifi = wifi?.interfaceName
         input.rssi = wifi.map { $0.rssiValue() }.flatMap { $0 < 0 ? $0 : nil }
-        input.physical = PhysicalNetwork.current(preferring: input.wifi ?? "")?.interface
+        input.physical = PhysicalNetwork.current()?.interface
     }
 
     /// The 体检 row: three rounds of its own (Rust), about 6 s; never on

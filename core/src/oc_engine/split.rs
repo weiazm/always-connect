@@ -938,7 +938,7 @@ impl Shared {
             if c.split_needs_sync { self.sync_split_routes(c); }
             if c.network_routes_error.is_some() || c.routes_need_repoint { self.route_networks_direct(c); }
         }
-        let Some((gateway, interface)) = (self.hooks.physical_network)(&c.config.physical_if) else {
+        let Some((gateway, interface)) = (self.hooks.physical_network)(c.physical_gateway.as_deref().unwrap_or_default()) else {
             if c.physical_gateway.is_some() || c.tunnel_if.is_some() || !c.local_dns.is_empty() {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;

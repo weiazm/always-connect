@@ -62,8 +62,8 @@ fn gateway_entry(entry: &str, own: &HashSet<std::net::Ipv4Addr>) -> bool {
         .iter().any(|(a,b)|lo>=*a &&hi<=*b)
 }
 
-/// The IPv4 networks of every wired/Wi-Fi (en*) interface that is up,
-/// 169.254 left out (no network yet).
+/// The IPv4 networks of every physical interface (physical_path) that is
+/// up, 169.254 left out (no network yet).
 pub fn attached_interfaces() -> Vec<(String, (u32, u32))> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -75,7 +75,7 @@ pub fn attached_interfaces() -> Vec<(String, (u32, u32))> {
         let e = unsafe { &*cursor };
         cursor = e.ifa_next;
         let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }.to_string_lossy().into_owned();
-        if !name.starts_with("en") || e.ifa_flags & libc::IFF_UP as u32 == 0 || e.ifa_addr.is_null() || e.ifa_netmask.is_null()
+        if !crate::physical_path::is_physical(&name) || e.ifa_flags & libc::IFF_UP as u32 == 0 || e.ifa_addr.is_null() || e.ifa_netmask.is_null()
             || unsafe { (*e.ifa_addr).sa_family } as i32 != libc::AF_INET
         {
             continue;

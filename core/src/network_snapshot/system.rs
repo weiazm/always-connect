@@ -205,10 +205,10 @@ pub(super) fn router_check(helper: bool) -> crate::network_check::Item {
     let table = routes.ok.then(|| Table::parse(&routes.text)).flatten();
     let local = interfaces();
     let router = table.as_ref().and_then(|table| {
-        std::iter::once(None).chain(local.iter().filter(|(name, _)| name.starts_with("en") || name.starts_with("bridge"))
+        std::iter::once(None).chain(local.iter().filter(|(name, _)| crate::physical_path::is_physical(name))
             .map(|(name, _)| Some(name.as_str()))).filter_map(|scope| table.default_route(scope).flatten())
             .find_map(|row| {
-                if !row.interface.starts_with("en") && !row.interface.starts_with("bridge") { return None; }
+                if !crate::physical_path::is_physical(row.interface) { return None; }
                 Some((row.interface, row.gateway.parse::<Ipv4Addr>().ok()?))
             })
     });
@@ -322,7 +322,7 @@ fn collect_paths(support: &Path, output: &mut String) {
     for scope in std::iter::once(None).chain(scopes.into_iter().take(16).map(Some)) {
         let Some(row) = table.as_ref().and_then(|table| table.default_route(scope)).flatten() else { continue };
         let _ = writeln!(output, "default scope={} if={} via={} flags={}", scope.unwrap_or("-"), row.interface, row.gateway, row.flags);
-        if row.interface.starts_with("en") || row.interface.starts_with("bridge") {
+        if crate::physical_path::is_physical(row.interface) {
             if let Ok(ip) = row.gateway.parse::<Ipv4Addr>() {
                 if router.is_none() || physical == Some(row.interface) { router = Some((row.interface, ip)); }
             }

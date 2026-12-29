@@ -61,7 +61,7 @@ final class Relay {
 }
 final class GatewayLookupLease { let handle = 1; init?() {} }
 enum PhysicalNetwork {
-    static func current(preferring interface: String) -> (gateway: String, interface: String)? {
+    static func current(on interface: String) -> (gateway: String, interface: String)? {
         ("192.168.7.1", interface == "en7" ? "en7" : "en0")
     }
 }

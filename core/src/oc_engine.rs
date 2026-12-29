@@ -133,8 +133,9 @@ pub struct Hooks {
     pub state: Box<dyn Fn(i32, &str) + Send + Sync>,
     /// 0 = manual stop, 1 = auth failure, 2 = attempts exhausted.
     pub terminal: Box<dyn Fn(i32) + Send + Sync>,
-    /// The physical network now (configd): (router, interface).
     pub network_available: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The physical network now, (router, interface), given the router in
+    /// use ("" for none): crate::physical_path's rule on configd's facts.
     pub physical_network: Box<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>,
     /// The local network's DNS servers for an interface (configd).
     pub local_dns: Box<dyn Fn(&str) -> Vec<String> + Send + Sync>,

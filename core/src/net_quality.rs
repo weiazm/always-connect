@@ -526,7 +526,7 @@ fn resolve(req: &Request) -> (Request, Option<std::net::Ipv4Addr>) {
     } else {
         crate::connections::default_route_interface()
     };
-    if let Some(name) = routed.filter(|n| n.starts_with("en")) { req.physical = Some(name); }
+    if let Some(name) = routed.filter(|n| crate::physical_path::is_physical(n)) { req.physical = Some(name); }
     req.wired = req.physical.is_some() && req.physical != req.wifi;
     if req.wired { req.rssi = None; }
     let router = req.physical.as_deref().and_then(probe::router_of);

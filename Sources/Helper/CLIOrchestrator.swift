@@ -145,8 +145,8 @@ final class CLIOrchestrator {
                 handler?(value)
             },
             networkAvailable: { _ in TestSeam.isActive || PhysicalConnectivity.available() },
-            physicalNetwork: { _, prefer in
-                guard let prefer, let now = PhysicalNetwork.current(preferring: String(cString: prefer)) else { return nil }
+            physicalNetwork: { _, router in
+                guard let router, let now = PhysicalNetwork.current(keeping: String(cString: router)) else { return nil }
                 return strdup("\(now.gateway)|\(now.interface)")
             },
             localDNS: { _, iface in
@@ -265,7 +265,6 @@ final class CLIOrchestrator {
     }
     var tunnelInterface: String? { info?.tunnelIf }
     var gatewayAddresses: [String] { info?.gatewayIps ?? [] }
-    var physicalInterface: String { info?.physicalIf ?? "en0" }
     var tunnelDnsServers: [String] { info?.tunnelDns ?? [] }
     func dnsCandidateJob(_ request: String) -> OpaquePointer? { ac_dns_candidate_job(handle, nil, request) }
 

@@ -105,7 +105,7 @@ struct GatewayAddress: Equatable {
 enum CiscoProfiles { static func resolve(_ name: String) -> String { name } }
 enum PhysicalNetwork {
     static var available = true
-    static func current(preferring: String) -> String? { available ? "en0" : nil }
+    static func current() -> String? { available ? "en0" : nil }
 }
 var directRoute = true
 func ac_login_direct_route() -> Bool { directRoute }

@@ -607,7 +607,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             openconnectPath: nil,
             scriptPath: script,
             cookieStore: CookieStore(fileURL: CookieStore.defaultFileURL),
-            physicalIf: "en0",
+            physicalIf: loginPhysicalInterface() ?? "en0",  // no network yet: the engine follows the first one
             allowNetworks: allowNetworks,  // the App's last push (§27.1, §30.1)
             maxAttempts: nil,
             noRoutes: TestSeam.isActive,
@@ -1121,7 +1121,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     private func loginPhysicalInterface() -> String? {
-        TestSeam.isActive ? "en0" : PhysicalNetwork.current(preferring: "")?.interface
+        TestSeam.isActive ? "en0" : PhysicalNetwork.current()?.interface
     }
 
     private func loginDirectInterface() -> String? {
@@ -1289,7 +1289,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             withExtendedLifetime(lease) {
                 let context = NetworkGuard.shared.gatewayBootstrapContext
                 guard ac_gateway_active(lease.handle),
-                      let network = PhysicalNetwork.current(preferring: context?.physicalIf ?? "") else { reply([]); return }
+                      let network = PhysicalNetwork.current(on: context?.physicalIf ?? "") else { reply([]); return }
                 let servers = context?.localDNSServers ?? LocalDNS.servers(for: network.interface)
                 let csv = NetworkGuard.take(ac_resolve_gateway(lease.handle, host, servers.joined(separator: ","), network.interface)) ?? ""
                 reply(csv.split(separator: ",").map(String.init))

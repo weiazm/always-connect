@@ -4,6 +4,7 @@ use crate::direct_routes::{
     self,
     table::{DefaultRoute, Table},
 };
+use crate::physical_path::Service;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -129,10 +130,7 @@ struct Physical {
 
 impl Physical {
     fn parse(interface: &str, router: &str) -> Option<Self> {
-        let physical = interface
-            .strip_prefix("en")
-            .or_else(|| interface.strip_prefix("bridge"))?;
-        if physical.is_empty() || !physical.bytes().all(|b| b.is_ascii_digit()) {
+        if !crate::physical_path::is_physical(interface) {
             return None;
         }
         let router = router
@@ -206,6 +204,51 @@ impl Session {
     }
 }
 
+type Attached = [(String, (u32, u32))];
+
+/// The physical path by the one rule (physical_path): the services the
+/// system lists, else the default routes the table shows, else the network
+/// the ledger recorded. A router must be on its card's own network.
+fn choose_physical(
+    table: &Table<'_>,
+    preferred: Option<&Physical>,
+    attached: &Attached,
+    configured: Vec<Service>,
+    choose: impl Fn(&[Service], &str) -> Option<usize>,
+) -> Option<Physical> {
+    let reachable = |path: &Physical| {
+        attached.iter().any(|(interface, (lo, hi))| {
+            *interface == path.interface && (*lo..=*hi).contains(&u32::from(path.router))
+        })
+    };
+    let from_table = || {
+        std::iter::once(None)
+            .chain(attached.iter().map(|(interface, _)| Some(interface.as_str())))
+            .filter_map(|scope| table.default_route(scope).flatten())
+            .filter(|route| route.flags.contains('U'))
+            .filter_map(|route| Physical::parse(route.interface, route.gateway).filter(|path| path.matches(route)))
+            .filter(&reachable)
+            .collect::<Vec<_>>()
+    };
+    let mut paths: Vec<_> = configured
+        .iter()
+        .filter_map(|service| Physical::parse(&service.interface, &service.router))
+        .filter(&reachable)
+        .collect();
+    if paths.is_empty() {
+        paths = from_table();
+    }
+    if paths.is_empty() {
+        paths.extend(preferred.filter(|path| reachable(path)).cloned());
+    }
+    let services: Vec<_> = paths
+        .iter()
+        .map(|path| Service { router: path.router.to_string(), interface: path.interface.clone() })
+        .collect();
+    let keep = preferred.map(|path| path.router.to_string()).unwrap_or_default();
+    choose(&services, &keep).map(|index| paths[index].clone())
+}
+
 trait Kernel {
     fn table(&self) -> Option<String>;
     fn interface_exists(&self, interface: &str) -> bool;
@@ -264,56 +307,10 @@ impl Kernel for System {
 
     fn physical(&self, table: &Table<'_>, preferred: Option<&Physical>) -> Option<Physical> {
         let attached = direct_routes::attached_interfaces();
-        let read = |route: DefaultRoute<'_>| {
-            let path = Physical::parse(route.interface, route.gateway)?;
-            let router = u32::from(path.router);
-            (path.matches(route)
-                && route.flags.contains('U')
-                && attached.iter().any(|(interface, (lo, hi))| {
-                    *interface == path.interface && *lo <= router && router <= *hi
-                }))
-            .then_some(path)
-        };
-        table
-            .default_route(None)
-            .flatten()
-            .and_then(read)
-            .or_else(|| {
-                preferred
-                    .and_then(|p| table.default_route(Some(&p.interface)).flatten())
-                    .and_then(read)
-            })
-            .or_else(|| {
-                attached.iter().find_map(|(interface, _)| {
-                    table
-                        .default_route(Some(interface))
-                        .flatten()
-                        .and_then(read)
-                })
-            })
-            .or_else(|| {
-                preferred
-                    .filter(|p| {
-                        attached.iter().any(|(interface, (lo, hi))| {
-                            let router = u32::from(p.router);
-                            *interface == p.interface && *lo <= router && router <= *hi
-                        })
-                    })
-                    .cloned()
-            })
-            .or_else(|| {
-                attached.iter().find_map(|(interface, (lo, hi))| {
-                    let args = ["getoption".into(), interface.clone(), "router".into()];
-                    let output = crate::network_check::read_command(
-                        "/usr/sbin/ipconfig",
-                        &args,
-                        Duration::from_millis(250),
-                    );
-                    let path = Physical::parse(interface, output.text.trim())?;
-                    let router = u32::from(path.router);
-                    (output.ok && *lo <= router && router <= *hi).then_some(path)
-                })
-            })
+        let configured = crate::physical_path::services().unwrap_or_default();
+        choose_physical(table, preferred, &attached, configured, |services, keep| {
+            crate::physical_path::current(services, keep)
+        })
     }
 
     fn route(&self, args: &[&str]) -> bool {

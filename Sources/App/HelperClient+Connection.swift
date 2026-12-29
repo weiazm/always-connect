@@ -631,7 +631,7 @@ extension HelperClient {
     }
 
     func protectedLoginPathChanged() {
-        guard let wakeProtectedLoginForNetwork, PhysicalNetwork.current(preferring: "") != nil else { return }
+        guard let wakeProtectedLoginForNetwork, PhysicalNetwork.current() != nil else { return }
         wakeProtectedLoginForNetwork()
     }
 
@@ -649,7 +649,7 @@ extension HelperClient {
                 self.cancelProtectedLoginRetry()
                 return
             }
-            let ready = !self.protectedLoginRetry.waitingForNetwork || PhysicalNetwork.current(preferring: "") != nil
+            let ready = !self.protectedLoginRetry.waitingForNetwork || PhysicalNetwork.current() != nil
             switch self.protectedLoginRetry.timerFired(physicalReady: ready) {
             case .ignore: break
             case .retry: _ = self.startStoredConnection(allowLookup: allowLookup, start: start, retry: true)

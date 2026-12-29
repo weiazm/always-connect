@@ -37,6 +37,7 @@ pub mod pf;
 pub mod pf_listing;
 pub mod pf_verify;
 pub mod protected_login;
+mod physical_path;
 pub mod proxy_only;
 pub mod proxy_health;
 pub mod relay;
