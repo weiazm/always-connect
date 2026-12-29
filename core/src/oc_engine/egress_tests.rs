@@ -183,3 +183,22 @@ fn stale_gate_loss_and_manual_stop_do_not_start_another_vpn() {
     assert_eq!(run.terminal.recv_timeout(Duration::from_secs(5)).unwrap(), Terminal::StoppedManual as i32);
     assert_eq!(run.engine.shared.core.lock().unwrap().generation, generation);
 }
+
+#[test]
+fn system_wake_invalidates_egress_gate_verdicts() {
+    let run = run(true, true, Some("/opt/test/alwaysconnect-gate"));
+    let _ = args(&run);
+    let stream = UnixStream::connect(run.dir.join("egress.sock")).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut gate = BufReader::new(stream);
+    let mut policy = String::new();
+    assert!(gate.read_line(&mut policy).unwrap() > 0);
+
+    run.engine.system_woke();
+
+    let mut line = String::new();
+    let read = gate.read_line(&mut line).expect("system wake must send invalidate to egress gate");
+    assert!(read > 0);
+    let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(msg["invalidate"], true);
+}

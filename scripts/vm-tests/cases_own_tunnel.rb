@@ -292,6 +292,34 @@ def own_tun_failure_evidence(directory, probe_handshakes)
     relay_log: relay_log, service_log: service_log }
 end
 
+# Failure diagnostics for protected-site exit checks inside a live tunnel
+# (OWN-TUN-24, DNS-08): full egress status, gateway exit/DNS event counts,
+# resolved addresses and routes for the protected host, plus the last curl error.
+def own_tun_egress_failure_evidence(directory, host: PROXY_HOST, last_curl: nil)
+  egress = begin
+    cli_json('egress', 'status')
+  rescue StandardError => error
+    { error: safe_error(error.message) }
+  end
+  counts = %w[exit-trace exit-business dns doh].to_h do |name|
+    [name, (own_tun_events(directory, name).size rescue nil)]
+  end
+  counts['dns_for_host'] = (own_tun_events(directory, 'dns').count { |row| row['name'] == host } rescue nil)
+  counts['doh_for_host'] = (own_tun_events(directory, 'doh').count { |row| row['name'] == host } rescue nil)
+  dig_ips = (vm_dns_a(vm_dns_dig(host, options: ['+time=2', '+tries=1'])) rescue [])
+  sys_ips = (system_ipv4(host).map(&:to_s) rescue [])
+  route_targets = ([DNS_TUNNEL_ANSWER] + dig_ips + sys_ips).compact.uniq
+  routes = { default: (own_tun_route rescue nil) }
+  route_targets.each { |ip| routes[ip] = (own_tun_route(ip) rescue nil) }
+  evidence = {
+    egress_status: egress,
+    gateway_egress_events: counts,
+    protected_host: { host: host, dig_a: dig_ips, system_ipv4: sys_ips, routes: routes }
+  }
+  evidence[:last_curl] = last_curl if last_curl
+  evidence
+end
+
 def own_tun_dns(directory, options)
   seen = own_tun_events(directory, 'dns').count { |event| event['name'] == OWN_TUN_NAME }
   wait_until(10, 'The system resolver did not use the tunnel DNS') do

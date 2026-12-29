@@ -232,7 +232,10 @@ impl Shared {
                     Engine::kill_child_group(pid);
                 }
             }
-            Event::Woke => self.recheck_deadlines(c, true),
+            Event::Woke => {
+                self.egress_invalidate();
+                self.recheck_deadlines(c, true);
+            }
             Event::NetworkChanged => {
                 c.route_audit_pending = true;
                 self.egress_invalidate();

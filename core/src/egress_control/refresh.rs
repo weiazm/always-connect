@@ -220,15 +220,16 @@ pub(super) fn refresh_loop(shared: Arc<Shared>) {
         for key in due {
             let Some(rule) = state.config.enabled_group(key.0).cloned() else { continue };
             state.cache.running.insert(key.clone(), Vec::new());
-            let (worker, interface, opener, epoch) = (
+            let (worker, interface, opener, epoch, path_epoch) = (
                 shared.clone(),
                 state.interface.clone(),
                 state.relay_opener.clone(),
                 state.epoch,
+                state.path_epoch(key.1),
             );
             let run_key = key.clone();
             let spawned = std::thread::Builder::new().name("egress-refresh".into())
-                .spawn(move || run_refresh(&worker, rule, run_key, &interface, opener, epoch));
+                .spawn(move || run_refresh(&worker, rule, run_key, &interface, opener, epoch, path_epoch));
             if spawned.is_err() {
                 state.cache.running.remove(&key);
                 let retry = now + REFRESH_EVERY;
@@ -245,7 +246,7 @@ pub(super) fn refresh_loop(shared: Arc<Shared>) {
     }
 }
 
-fn run_refresh(shared: &Arc<Shared>, rule: Group, key: Key, interface: &str, opener: Option<RelayOpener>, epoch: u64) {
+fn run_refresh(shared: &Arc<Shared>, rule: Group, key: Key, interface: &str, opener: Option<RelayOpener>, epoch: u64, path_epoch: u64) {
     let obs = if key.1.is_cisco() {
         probe(&shared.hook, &key.2, key.3, &shared.marker, interface)
     } else if let Some(opener) = opener.as_ref() {
@@ -255,7 +256,7 @@ fn run_refresh(shared: &Arc<Shared>, rule: Group, key: Key, interface: &str, ope
         return;
     };
     let mut state = shared.state.lock().expect("controller");
-    if state.epoch != epoch || state.config.enabled_group(rule.id).is_none() { return; }
+    if state.epoch != epoch || state.path_epoch(key.1) != path_epoch || state.config.enabled_group(rule.id).is_none() { return; }
     let Some(waiting) = state.cache.running.remove(&key) else { return; };
     let wrong_cloudflare = key.1.is_cisco() && obs.country.is_some()
         && matches!(key.3, IpAddr::V4(ip) if steer::cloudflare(ip));

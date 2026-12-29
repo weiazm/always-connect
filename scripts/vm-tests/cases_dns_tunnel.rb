@@ -119,11 +119,18 @@ public def case_dns_08(scratch)
       wait_until(20, "Exit protection was not active after #{step}") { vm_egress_status['active'] == true }
       answered = dns_tunnel_answered(gateway, step)
       business = own_tun_events(gateway, 'exit-business').size
-      _, _, https = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--fail',
-                                   '--max-time', '7', '--cacert', File.join(gateway, 'ca.pem'),
-                                   '--resolve', "#{PROXY_HOST}:443:#{DNS_TUNNEL_ANSWER}", "https://#{PROXY_HOST}/")
-      check(https.success? && own_tun_events(gateway, 'exit-business').size > business &&
-            vm_egress_status.fetch('level') == 'ok', "The protected site did not pass its exit check after #{step}")
+      _, err, https = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--show-error',
+                                     '--fail', '--max-time', '7', '--cacert', File.join(gateway, 'ca.pem'),
+                                     '--resolve', "#{PROXY_HOST}:443:#{DNS_TUNNEL_ANSWER}", "https://#{PROXY_HOST}/")
+      delta = own_tun_events(gateway, 'exit-business').size - business
+      egress_level = (vm_egress_status['level'] rescue nil)
+      unless https.success? && delta.positive? && egress_level == 'ok'
+        last_curl = { exit: https.exitstatus, business_delta: delta, stderr: err.to_s.strip[0, 200] }
+        extra = (own_tun_egress_failure_evidence(gateway, last_curl: last_curl) rescue {})
+        extra[:failed_step] = step
+        extra[:service_log] = (own_helper_log.last(50).map { |line| line[0, 240] } rescue [])
+        raise VMFaults::Error.new('fail', "The protected site did not pass its exit check after #{step}", extra)
+      end
       [step, answered]
     end
     { seconds_to_answer: seconds }

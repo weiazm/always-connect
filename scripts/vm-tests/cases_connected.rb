@@ -928,12 +928,14 @@ def case_own_tun_17(scratch)
 end
 
 # The protected site inside the tunnel, by the address its rule's DNS gave.
-def connected_protected_site(session)
+def connected_protected_site(session, detail: nil)
   before = own_tun_events(session.directory, 'exit-business').size
-  _, _, https = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--fail',
-                               '--max-time', '7', '--cacert', File.join(session.directory, 'ca.pem'),
-                               '--resolve', "#{PROXY_HOST}:443:#{DNS_TUNNEL_ANSWER}", "https://#{PROXY_HOST}/")
-  [https.success?, own_tun_events(session.directory, 'exit-business').size - before]
+  _, err, https = Open3.capture3('/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--show-error',
+                                 '--fail', '--max-time', '7', '--cacert', File.join(session.directory, 'ca.pem'),
+                                 '--resolve', "#{PROXY_HOST}:443:#{DNS_TUNNEL_ANSWER}", "https://#{PROXY_HOST}/")
+  delta = own_tun_events(session.directory, 'exit-business').size - before
+  detail&.replace(exit: https.exitstatus, business_delta: delta, stderr: err.to_s.strip[0, 200])
+  [https.success?, delta]
 end
 
 # What the background service holds, for a before and after comparison.
@@ -972,12 +974,13 @@ def case_own_tun_24(scratch)
         seen[:protected_after] = connected_again(session, before)
         wait_until(15, 'Exit protection did not become active') { vm_egress_status['active'] == true }
         seen[:answered_after] = dns_tunnel_answered(session.directory, 'turning exit protection on')
+        last_curl = {}
         wait_until(15, 'The protected site did not open from an allowed country') do
-          connected_protected_site(session) == [true, 1] && vm_egress_status.fetch('level') == 'ok'
+          connected_protected_site(session, detail: last_curl) == [true, 1] && vm_egress_status.fetch('level') == 'ok'
         end
         vm_egress_set_rules(rule.merge(countries: [VM_EGRESS_WRONG_COUNTRY]))
         wait_until(15, 'The protected site stayed open from a country that is not allowed') do
-          connected_protected_site(session) == [false, 0]
+          connected_protected_site(session, detail: last_curl) == [false, 0]
         end
         vm_egress_set_rules(rule)
 
@@ -1001,7 +1004,8 @@ def case_own_tun_24(scratch)
       seen
     rescue StandardError => error
       status = error.is_a?(VMFaults::Error) ? error.status : 'fail'
-      raise VMFaults::Error.new(status, safe_error(error.message), seen || {})
+      extra = (own_tun_egress_failure_evidence(session.directory, last_curl: last_curl) rescue {})
+      raise VMFaults::Error.new(status, safe_error(error.message), (seen || {}).merge(extra))
     end
   end
 end
