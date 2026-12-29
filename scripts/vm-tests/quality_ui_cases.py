@@ -434,7 +434,7 @@ def case_drop_13(guest, output):
         evidence["after_crash"]["panel"] = caption(True)
         _ui_report(output, evidence)
         _ack(output, "resumed")
-        return {**_guest_result(output, 25), **evidence}
+        return {**_guest_result(output, 55), **evidence}
 
 
 def case_prx_16(guest, output):

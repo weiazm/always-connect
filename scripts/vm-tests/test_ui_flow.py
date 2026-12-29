@@ -1,10 +1,13 @@
 """Offline checks for what the panel and wizard cases read off the screen."""
 
 from contextlib import nullcontext
+import struct
 import unittest
 from unittest.mock import Mock, patch
+import zlib
 
 from quality_ui_cases import _repeated_sentence
+from sharing_cases import _switch_center_beside
 from ui_flow_cases import (
     BLAMES_ANOTHER, FlowUI, _healthy_card, _milliseconds, _printable, _slow_local_card, _switch_is_on,
 )
@@ -105,6 +108,33 @@ class UIFlowReadings(unittest.TestCase):
         self.assertIn("vm-1a2b3c4d@account", _printable(text))
         self.assertIn(name, _printable(f'    "gena"<blob>=0x{name.encode().hex().upper()}  "..."'))
         self.assertNotIn("vm-1a2b3c4d@account", _printable('    "gena"<blob>=<NULL>'))
+
+    def test_switch_center_beside_finds_blue_column_or_grey_track(self):
+        def make_png(width, height, paint):
+            raw = bytearray()
+            for y in range(height):
+                raw.append(0)
+                for x in range(width):
+                    raw.extend(paint(x, y))
+
+            def chunk(tag, data):
+                return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+            ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+
+        badge = {"x": 140 / 400, "y": 200 / 300}
+        # 1. Blue toggle above in the same column (x=176..184 -> center 180)
+        blue_png = make_png(400, 300, lambda x, y: (10, 120, 245) if 176 <= x <= 184 and 172 <= y <= 180 else (255, 255, 255))
+        pos = _switch_center_beside(blue_png, badge)
+        self.assertAlmostEqual(pos["x"] * 400, 180.0, delta=0.5)
+        self.assertEqual(pos["y"], badge["y"])
+
+        # 2. Fallback: no blue toggle above, scan past white gap to grey track (x=168..178 -> center 173)
+        grey_png = make_png(400, 300, lambda x, y: (180, 180, 180) if (140 <= x <= 154 or 168 <= x <= 178) and 196 <= y <= 204 else (255, 255, 255))
+        pos2 = _switch_center_beside(grey_png, badge)
+        self.assertAlmostEqual(pos2["x"] * 400, 173.0, delta=0.5)
+        self.assertEqual(pos2["y"], badge["y"])
 
 
 if __name__ == "__main__":

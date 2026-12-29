@@ -246,6 +246,7 @@ end
 
 def case_drop_13(scratch)
   id = 'DROP-13'
+  disconnect_wait_s = nil
   observed = vm_fault_run(scratch, seconds: 140, offline: 110) do |finish|
     cli('config', 'set', 'general.auto_connect_on_launch', 'off')
     cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: '192.0.2.29' }]))
@@ -266,12 +267,18 @@ def case_drop_13(scratch)
     end
     check(!online?, 'Public HTTPS succeeded after the process crash')
     quality_stage(id, 'resumed')
+    disconnect_started = vm_proxy_now
     cli('disconnect')
-    cli('wait', '--until', 'disconnected', '--timeout', '18')
+    # After an App crash, state is already disconnected while holding=true;
+    # wait for --until direct (holding=false) before exiting the guarded run so
+    # `alwaysconnect run` does not probe while PF is still flushing.
+    cli('wait', '--until', 'direct', '--timeout', '18')
+    disconnect_wait_s = (vm_proxy_now - disconnect_started).round(3)
     finish.call
   end
   check(online?, 'Public HTTPS did not recover after the explicit disconnect')
-  { blocked_before_and_after_crash: true, guarded_run_exit: observed.fetch(:exit), public_https_recovered: true }
+  { blocked_before_and_after_crash: true, guarded_run_exit: observed.fetch(:exit),
+    disconnect_wait_s: disconnect_wait_s, public_https_recovered: true }
 end
 
 def case_prx_16(scratch)

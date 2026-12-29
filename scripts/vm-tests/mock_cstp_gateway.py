@@ -115,9 +115,14 @@ def echo_answer(packet, gateway):
         sport, dport, size, _ = struct.unpack_from("!4H", payload)
         if dport != 53 or size != len(payload):
             return None
+        extra = {}
+        if gateway.flag("serve-web"):
+            extra.update(WEB_NAMES)
+        if gateway.flag("serve-doh"):
+            extra.update(NAMES)
         response = dns_answer(payload[8:], lambda name: gateway.record("dns", name=name, alternate=alternate),
                               tunnel_answer=ALTERNATE_HOST_IP if alternate else HOST_IP, ttl=60 if cache_dns else 0,
-                              extra=NAMES if gateway.flag("serve-doh") else WEB_NAMES if gateway.flag("serve-web") else None)
+                              extra=extra or None)
         if response and not gateway.flag("dns-down"):
             return ipv4(destination, source, protocol, udp(destination, source, 53, sport, response))
     if (protocol == socket.IPPROTO_ICMP and destination in (DNS_IP, HOST_IP)

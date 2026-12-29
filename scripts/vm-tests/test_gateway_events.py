@@ -52,6 +52,32 @@ puts JSON.generate({{
                 gw._stop_snapshots.set()
                 worker.join(timeout=2)
 
+    def test_serve_doh_and_serve_web_resolve_simultaneously(self):
+        import socket, struct
+        with tempfile.TemporaryDirectory() as tmp:
+            control = Path(tmp)
+            (control / "serve-doh").touch()
+            (control / "serve-web").touch()
+            gw = object.__new__(gateway_mod.Gateway)
+            gw.control_dir = control
+            gw.event_lock = threading.Lock()
+            gw.events = []
+
+            def build_dns_query(name):
+                q = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
+                return struct.pack("!6H", 0x1234, 0x0100, 1, 0, 0, 0) + q + struct.pack("!HH", 1, 1)
+
+            for hostname in ("www.gstatic.com", "vm-proxy.example", "vm-dns-primary.example"):
+                dns_payload = build_dns_query(hostname)
+                udp_pkt = gateway_mod.udp(socket.inet_aton("198.18.200.2"), gateway_mod.DNS_IP, 55555, 53, dns_payload)
+                ip_pkt = gateway_mod.ipv4(socket.inet_aton("198.18.200.2"), gateway_mod.DNS_IP, socket.IPPROTO_UDP, udp_pkt)
+                reply = gateway_mod.echo_answer(ip_pkt, gw)
+                self.assertIsNotNone(reply, f"Expected DNS answer for {hostname}")
+                # UDP payload starts at byte 28; DNS header ancount is at offset 6..8.
+                _, flags, _, ancount, _, _ = struct.unpack_from("!6H", reply, 28)
+                self.assertEqual(flags & 0x000f, 0, f"Expected NOERROR for {hostname}")
+                self.assertEqual(ancount, 1, f"Expected 1 A record for {hostname}")
+
 
 if __name__ == "__main__":
     unittest.main()
