@@ -10,12 +10,45 @@ def own_tun_dir(id)
   File.join('/Volumes/My Shared Files/output', id, 'cstp')
 end
 
-def own_tun_events(directory, event)
+def own_tun_host_gateway?(directory)
+  $own_tun_host_gateway_cache ||= {}
+  return $own_tun_host_gateway_cache[directory] if $own_tun_host_gateway_cache.key?(directory)
+
+  options_path = File.join(directory, 'options.json')
+  flag = File.file?(options_path) && JSON.parse(File.read(options_path))['host_gateway'] == true
+  $own_tun_host_gateway_cache[directory] = flag
+rescue StandardError
+  false
+end
+
+def own_tun_event_lines(directory)
+  if own_tun_host_gateway?(directory) && File.file?(File.join(directory, 'ready.json'))
+    stem = "events-sync-#{SecureRandom.hex(8)}"
+    req = File.join(directory, "#{stem}.req")
+    reply = File.join(directory, "#{stem}.jsonl")
+    begin
+      File.write(req, '')
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1.0
+      until File.file?(reply) || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        sleep 0.015
+      end
+      return File.readlines(reply) if File.file?(reply)
+    rescue StandardError
+      nil
+    ensure
+      File.unlink(req) if File.exist?(req)
+      File.unlink(reply) if File.exist?(reply)
+    end
+  end
   path = File.join(directory, 'events.jsonl')
   return [] unless File.file?(path)
 
-  File.readlines(path).select { |line| line.end_with?("\n") }
-      .map { |line| JSON.parse(line) }.select { |item| item.fetch('event') == event }
+  File.readlines(path)
+end
+
+def own_tun_events(directory, event)
+  own_tun_event_lines(directory).select { |line| line.end_with?("\n") }
+                                .map { |line| JSON.parse(line) }.select { |item| item.fetch('event') == event }
 end
 
 # Whether this case's gateway asks for the client certificate (host.py decides).
