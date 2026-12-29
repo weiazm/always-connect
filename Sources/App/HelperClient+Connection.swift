@@ -133,7 +133,9 @@ extension HelperClient {
         guard onDemand.permitsConnection() else { return }
         guard sessions.isCurrent(session) else { return }
         autoStopNotice = nil
-        ask(within: Self.servicePatience, {
+        // Longer than a busy service ever took: giving up on a login that did
+        // start would begin a second one, and ask on the phone again.
+        ask(within: 12, {
             $0.connect(server: server, group: group, username: username, password: password, withReply: $1)
         }) { [weak self] accepted in
             guard self?.sessions.isCurrent(session) == true else { return }
@@ -235,9 +237,8 @@ extension HelperClient {
         onLocalStopped?()
     }
 
-    /// A connect or disconnect the service has not answered by then stays
-    /// unanswered (F9); openconnect logs out through the relay within the
-    /// grace (§23.7).
+    /// A disconnect the service has not answered by then stays unanswered
+    /// (F9); openconnect logs out through the relay within the grace (§23.7).
     private static let servicePatience: TimeInterval = 5, logoutGrace: TimeInterval = 6
 
     private func retire(_ relay: CertificateRelay?, within grace: TimeInterval = logoutGrace) {

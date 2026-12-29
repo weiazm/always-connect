@@ -463,7 +463,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         statusReadVersion &+= 1
         let readVersion = statusReadVersion
-        ask({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
+        // Nobody waits for this one, and at launch it may first have to start
+        // the service: a late answer still tells of a session to take over.
+        ask(within: 15, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
             guard let self, let (stateCode, detail) = status else { return }
             guard self.statusReadVersion == readVersion else {
                 self.resumeOwnSessionIfOrphaned(stateCode: self.state.rawValue)
