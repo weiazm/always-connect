@@ -125,3 +125,81 @@ SWIFT
 swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
     "$WORK/HelperMatchCache.swift" "$WORK/CacheTest.swift" -o "$WORK/test"
 "$WORK/test" "$WORK"
+
+cat > "$WORK/AvailabilityTest.swift" <<'SWIFT'
+import Foundation
+
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else { fatalError(message) }
+}
+
+@main
+struct AvailabilityTest {
+    static func main() {
+        let disabledOutput = """
+        \tdisabled services = {
+        \t\t"com.apple.ftpd" => disabled
+        \t\t"com.alwaysconnect.app.helper" => disabled
+        \t}
+        """
+        let enabledOutput = """
+        \tdisabled services = {
+        \t\t"com.alwaysconnect.app.helper" => enabled
+        \t}
+        """
+        let legacyTrueOutput = """
+        \tdisabled services = {
+        \t\t"com.alwaysconnect.app.helper" => true
+        \t}
+        """
+        expect(HelperAvailability.isDisabledInLaunchctlOutput(disabledOutput), "detects disabled service")
+        expect(HelperAvailability.isDisabledInLaunchctlOutput(legacyTrueOutput), "detects legacy true disabled format")
+        expect(!HelperAvailability.isDisabledInLaunchctlOutput(enabledOutput), "enabled service is not disabled")
+        expect(!HelperAvailability.isDisabledInLaunchctlOutput(""), "empty output is not disabled")
+
+        expect(HelperAvailability.isLaunchctlDisabledError("SERVICE_DISABLED_IN_LOGIN_ITEMS: ..."), "marker recognized")
+        expect(HelperAvailability.isLaunchctlDisabledError("Bootstrap failed: 125: Domain does not support specified action"), "125 recognized")
+        expect(HelperAvailability.isLaunchctlDisabledError("Bootstrap failed: 126: Input/output error"), "126 recognized")
+        expect(HelperAvailability.isLaunchctlDisabledError("Service is disabled"), "disabled text recognized")
+        expect(!HelperAvailability.isLaunchctlDisabledError("Bootstrap failed: 37: Operation already in progress"), "transient error not misclassified")
+
+        let runningOutput = """
+        system/com.alwaysconnect.app.helper = {
+        \tactive count = 1
+        \tstate = running
+        \tpid = 4321
+        }
+        """
+        let idleOutput = """
+        system/com.alwaysconnect.app.helper = {
+        \tactive count = 0
+        \tstate = not running
+        }
+        """
+        expect(HelperAvailability.isServiceRunningInLaunchctlOutput(runningOutput), "running daemon detected")
+        expect(!HelperAvailability.isServiceRunningInLaunchctlOutput(idleOutput), "idle daemon not marked running")
+
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: true, signedApp: true,
+            disabledBySystem: true, serviceRunning: false
+        ) == .disabledInLoginItems, "disabled installed service classified as disabledInLoginItems")
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: true, signedApp: true,
+            disabledBySystem: false, serviceRunning: true
+        ) == .usedByAnotherAccount, "matching running service refusing signed App classified as another account")
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: false, signedApp: true,
+            disabledBySystem: false, serviceRunning: true
+        ) == .notRunning, "mismatched service is not classified as another account")
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: false, matchesBundle: false, signedApp: true,
+            disabledBySystem: true, serviceRunning: false
+        ) == .notRunning, "uninstalled service is classified as notRunning")
+        print("PASS helper availability (disabled in Login Items, launchctl errors, another account)")
+    }
+}
+SWIFT
+
+swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
+    "$ROOT/Sources/App/HelperAvailability.swift" "$WORK/AvailabilityTest.swift" -o "$WORK/avail-test"
+"$WORK/avail-test"

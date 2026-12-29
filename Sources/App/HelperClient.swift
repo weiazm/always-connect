@@ -87,6 +87,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Whether sites answer, whatever the login says (§134.5).
     @Published var networkVerdict = Reachability.Verdict.unknown
     @Published private(set) var helperAvailable = false
+    /// Classified once an XPC call fails or is refused (DESIGN §140.1, §140.4).
+    @Published private(set) var helperUnavailableReason: HelperUnavailableReason?
     /// When the current connection was established (nil when not connected).
     @Published var connectedSince: Date?
     /// Most recent completed drop, if any.
@@ -283,8 +285,20 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The Helper answered or pushed: it is up and talking.
     func markHelperReachable() {
         helperAvailable = true
+        helperUnavailableReason = nil
         if lastError.flatMap(Self.ownLoginError) == nil { lastError = nil }
         helperUnresponsive = false
+    }
+
+    private func probeHelperUnavailable() {
+        guard !AppRole.isSettings else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let reason = HelperInstaller.probeUnavailableReason()
+            DispatchQueue.main.async {
+                guard let self, !self.helperAvailable else { return }
+                self.helperUnavailableReason = reason
+            }
+        }
     }
 
     private static func ownLoginError(_ detail: String) -> String? {
@@ -466,7 +480,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         // Nobody waits for this one, and at launch it may first have to start
         // the service: a late answer still tells of a session to take over.
         ask(within: 15, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
-            guard let self, let (stateCode, detail) = status else { return }
+            guard let self else { return }
+            guard let (stateCode, detail) = status else {
+                if !self.helperAvailable { self.probeHelperUnavailable() }
+                return
+            }
             guard self.statusReadVersion == readVersion else {
                 self.resumeOwnSessionIfOrphaned(stateCode: self.state.rawValue)
                 return
@@ -754,6 +772,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         guard !AppRole.isSettings else { return }
         Observability.record(.xpcDisconnected)
         helperAvailable = false
+        probeHelperUnavailable()
         holdReadVersion &+= 1
         rejectedLoginHeld = false
         clearLoginChallenge()

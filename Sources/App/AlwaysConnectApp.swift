@@ -37,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var wizardWindow: NSWindow?
     private var controlServer: ControlServer?
+    private var powerOffObserver: NSObjectProtocol?
+    private var systemPoweringOff = false
 
     private static func removeLegacyUserScript(in directory: URL) {
         let path = directory.path
@@ -133,6 +135,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the App was closed must show up even without auto-connect.
         HelperClient.shared.refreshStatus()
         Notifier.shared.requestAuthorization()
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.systemPoweringOff = true
+        }
         SettingsLink.shared.startAppSide()
         ApprovalPrompt.shared.anchor = { [weak self] in self?.statusItem?.button }
         ApprovalPrompt.shared.openPanel = { [weak self] in self?.togglePanel(nil) }
@@ -287,12 +294,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        HelperClient.shared.shutdownForQuit { reply() }
         // The 15 s cap is a run-loop timer in every mode, not a main-queue
         // block: it fires even when the quit was started from inside one
         // and the main queue is stalled (§37).
         let cap = Timer(timeInterval: 15, repeats: false) { _ in reply() }
         RunLoop.main.add(cap, forMode: .common)
+        QuitRecovery.shutdown { [weak self] released in
+            guard let self else { reply(); return }
+            if released || self.systemPoweringOff || UpdateChecker.shared.installing {
+                cap.invalidate()
+                reply()
+                return
+            }
+            // The service did not answer while the network was held: do not
+            // quit silently and strand the Mac offline (DESIGN §140.1).
+            cap.invalidate()
+            self.statusItem?.isVisible = true
+            self.quitting = false
+            AppQuit.onRunLoop { [weak self] in
+                guard let self else { return }
+                QuitRecovery.offerForcedRecovery(
+                    thenExit: reply,
+                    onRestoreSucceeded: { [weak self] in
+                        self?.quitting = true
+                        self?.statusItem?.isVisible = false
+                    },
+                    onCancel: {
+                        AppQuit.onRunLoop { NSApp.reply(toApplicationShouldTerminate: false) }
+                    }
+                )
+            }
+        }
         return .terminateLater
     }
 

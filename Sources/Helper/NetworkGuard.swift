@@ -47,6 +47,7 @@ final class NetworkGuard {
         static let appGone = "app-gone"
         static let reboot = "reboot"
         static let upgrade = "upgrade"
+        static let serviceStopped = "service-stopped"
     }
 
     /// How long a hold outlives its last App (DESIGN.md §25.2).

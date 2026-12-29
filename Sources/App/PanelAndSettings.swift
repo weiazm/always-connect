@@ -282,23 +282,36 @@ struct PanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !manager.helperAvailable, preview == nil {
-                // "Helper" is our word, not the user's: say what it is
-                // for (UI-DESIGN.md §四).
-                HStack {
-                    Text("后台服务未运行：断线时无法封网")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                    Spacer()
-                    Button("安装后台服务") {
-                        ActionDispatcher.ui("helper.install") { reply in
-                            installMessage = reply.ok ? "后台服务已安装" : reply.message
+                if manager.helperUnavailableReason == .disabledInLoginItems {
+                    HStack {
+                        Text("后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("打开登录项设置") {
+                            HelperInstaller.openLoginItemsSettings()
                         }
                     }
-                }
-                if let installMessage {
-                    Text(installMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                } else {
+                    // "Helper" is our word, not the user's: say what it is
+                    // for (UI-DESIGN.md §四).
+                    HStack {
+                        Text("后台服务未运行：断线时无法封网")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("安装后台服务") {
+                            ActionDispatcher.ui("helper.install") { reply in
+                                installMessage = reply.ok ? "后台服务已安装" : reply.message
+                            }
+                        }
+                    }
+                    if let installMessage {
+                        Text(installMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             if manager.helperAvailable, helperOutdated {

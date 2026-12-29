@@ -25,6 +25,7 @@ enum HelperInstaller {
 
     enum InstallError: LocalizedError {
         case approvalRequired
+        case disabledInLoginItems
         case notEnabled
         case cancelled
         case scriptFailed(String)
@@ -33,6 +34,8 @@ enum HelperInstaller {
             switch self {
             case .approvalRequired:
                 return "请在系统设置的登录项中允许 AlwaysConnect，再回到这里"
+            case .disabledInLoginItems:
+                return "后台服务已在系统设置的「登录项与扩展」中被关闭，请先在那里重新打开"
             case .notEnabled:
                 return "后台服务未能启用，请检查系统设置中的登录项"
             case .cancelled:
@@ -65,6 +68,44 @@ enum HelperInstaller {
         SMAppService.daemon(plistName: plistName).status
     }
 
+    static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private static func readLaunchctl(_ arguments: [String]) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func isDisabledBySystem() -> Bool {
+        if status == .requiresApproval { return true }
+        guard let output = readLaunchctl(["print-disabled", "system"]) else { return false }
+        return HelperAvailability.isDisabledInLaunchctlOutput(output)
+    }
+
+    static func isServiceRunningInLaunchd() -> Bool {
+        guard let output = readLaunchctl(["print", "system/\(HelperAvailability.serviceLabel)"]) else { return false }
+        return HelperAvailability.isServiceRunningInLaunchctlOutput(output)
+    }
+
+    static func probeUnavailableReason() -> HelperUnavailableReason {
+        HelperAvailability.classifyUnavailable(
+            isInstalled: isInstalled,
+            matchesBundle: installedHelperMatchesBundle,
+            signedApp: AppIdentity.leafRequirement != nil,
+            disabledBySystem: isDisabledBySystem(),
+            serviceRunning: isServiceRunningInLaunchd()
+        )
+    }
+
     /// A build without a developer-team signature cannot use
     /// SMAppService at all. It installs the same daemon the classic way
     /// instead (DESIGN.md §21.8): the bundled dev-helper.sh, run as root
@@ -84,8 +125,15 @@ enum HelperInstaller {
             invalidateMatchCache()
             doneWaiting()
             if let code = result.errorNumber {
-                completion(.failure(code == -128 ? InstallError.cancelled
-                                                 : InstallError.scriptFailed(result.errorMessage ?? "未知错误")))
+                if code == -128 {
+                    completion(.failure(InstallError.cancelled))
+                } else if let message = result.errorMessage,
+                          HelperAvailability.isLaunchctlDisabledError(message) {
+                    openLoginItemsSettings()
+                    completion(.failure(InstallError.disabledInLoginItems))
+                } else {
+                    completion(.failure(InstallError.scriptFailed(result.errorMessage ?? "未知错误")))
+                }
             } else {
                 completion(.success(()))
             }
@@ -292,6 +340,11 @@ enum HelperInstaller {
     static func install(prompt: String = installPrompt,
                         completion: @escaping (Result<Void, Error>) -> Void) {
         guard isTeamSigned else {
+            if isInstalled && isDisabledBySystem() {
+                openLoginItemsSettings()
+                completion(.failure(InstallError.disabledInLoginItems))
+                return
+            }
             // An installed service that can update itself does it after the
             // user's approval in a dialog that offers Touch ID (§69.11); any
             // other case, or a refusal by the service, keeps the password path.
