@@ -57,6 +57,7 @@ final class HelperClient {
     var state = State.connected
     var detail = ""
     var loginChallengePending = false
+    var awaitingCertificatePermission = false
     var hasCredentials = true
     var onDemandPaused = false
     var onDemandRuleName: String?

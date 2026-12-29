@@ -1084,7 +1084,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.sync { stopProxyOnly() }
     }
 
-    private func activeRelayEngine(_ pin: String) -> CLIOrchestrator? {
+    func activeRelayEngine(_ pin: String) -> CLIOrchestrator? {
         guard !userReleased, !pin.isEmpty, relay?.serverPin == pin, activeParameters?.last == pin else { return nil }
         return engine
     }

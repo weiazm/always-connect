@@ -133,6 +133,19 @@ grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4461.out" &&
     fail "rejected gateway certificate must not trigger failover" ||
     pass "rejected gateway certificate does not trigger failover"
 
+# 3e (F-16): when the gateway requests a client certificate and the keychain
+# prompt delays signing beyond the normal handshake limit, the relay relaxes
+# the deadline, announces the permission wait, completes the handshake and
+# never counts it as a silent gateway.
+start_relay 4475 4476 company.p12 company.p12 key-prompt
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4475 4476 "$D" company || FAILS=$((FAILS + 1))
+sleep 0.2
+grep -q "^KEY_PERMISSION waiting$" "$W/relay-4475.out" &&
+    grep -q "^KEY_PERMISSION done$" "$W/relay-4475.out" &&
+    ! grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4475.out" &&
+    pass "key permission delay relaxes handshake deadline, reports wait and never counts as silent gateway" ||
+    { fail "key permission wait behavior"; cat "$W/relay-4475.out"; }
+
 # 4
 python3 -I "$ROOT/core/scripts/mock-anyconnect.py" 4464 gateway.pem gateway.key ca.pem \
     --require-client-cert > "$W/mock.log" 2>&1 &

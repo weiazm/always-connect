@@ -321,6 +321,7 @@ extension HelperClient {
         relayIncident = 0
         revalidatedRelayPin = nil
         pendingRecovery = nil
+        setAwaitingCertificatePermission(false)
         if clearTrustNotice { gatewayTrustFailed = false }
         rejectedLoginHeld = false
         let current = relay
@@ -902,6 +903,12 @@ extension HelperClient {
                         relay.onGatewayUnreachable = { [weak self] silent in
                             DispatchQueue.main.async { self?.gatewayUnreachable(silent, host: address.host, generation: generation) }
                         }
+                        relay.onKeyPermissionChanged = { [weak self] waiting in
+                            DispatchQueue.main.async {
+                                guard let self, generation == self.relayGeneration else { return }
+                                self.setAwaitingCertificatePermission(waiting, serverPin: prepared.serverPin)
+                            }
+                        }
                         DispatchQueue.main.async {
                             guard generation == self.relayGeneration else { return }
                             self.sendPrepareRelay(gatewayIp: prepared.gatewayIp,
@@ -985,6 +992,15 @@ extension HelperClient {
                 self.reachability.gone()
                 self.updateReachability(unproven: true)
             }
+        }
+    }
+
+    func setAwaitingCertificatePermission(_ waiting: Bool, serverPin: String? = nil) {
+        guard awaitingCertificatePermission != waiting else { return }
+        awaitingCertificatePermission = waiting
+        watchLogin(waiting ? "keychain_started" : "keychain_finished")
+        if let serverPin, !serverPin.isEmpty {
+            egressRPC({ $0.noteRelayKeyPermission(serverPin, waiting: waiting, withReply: $1) }) { _ in }
         }
     }
 

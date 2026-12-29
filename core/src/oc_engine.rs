@@ -570,6 +570,9 @@ struct Core {
     gateway_answered: bool,
     /// First of the attempts on the saved session that got no answer.
     silent_since: Option<Instant>,
+    /// Shared flag set while the App waits for the user to allow the client
+    /// certificate's private key in the macOS keychain (DESIGN.md §137, F-16).
+    key_permission_waiting: Arc<AtomicBool>,
     /// The local network was given back while this child was signing in.
     gave_back_in_login: bool,
     attempts: u32,
@@ -679,6 +682,7 @@ pub struct Shared {
     /// the core so status and set-up probes never wait for it.
     egress: Mutex<Option<crate::egress_control::Controller>>,
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
+    key_permission_waiting: Arc<AtomicBool>,
 }
 
 pub struct Engine {
@@ -695,6 +699,7 @@ impl Engine {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
         let protected_sites = egress_active(&config)
             .then(|| Arc::new(config.egress.as_ref().expect("active").protected_sites()));
+        let key_permission_waiting = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 respawn_waiting: false,
@@ -720,6 +725,7 @@ impl Engine {
                 cookie_fallback_used: false,
                 gateway_answered: false,
                 silent_since: None,
+                key_permission_waiting: Arc::clone(&key_permission_waiting),
                 gave_back_in_login: false,
                 attempts: 0,
                 tokens: [0; 5],
@@ -800,6 +806,7 @@ impl Engine {
             info: Mutex::new(Info::default()),
             egress: Mutex::new(None),
             egress_probe: Mutex::new(None),
+            key_permission_waiting,
         });
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -934,6 +941,10 @@ impl Engine {
 
     pub fn verified_tunnel(&self, incident: u64) -> bool {
         self.info().verified_incident == Some(incident) && !self.shared.guard.was_superseded(&self.shared.holder)
+    }
+
+    pub fn set_key_permission_waiting(&self, waiting: bool) {
+        self.shared.key_permission_waiting.store(waiting, Ordering::SeqCst);
     }
 
     pub fn info(&self) -> Info {

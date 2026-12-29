@@ -56,6 +56,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var loginChallengeSubmitting = false
     @Published var loginChallengeError: String?
     @Published var loginChallengeSince: Date?
+    /// True while macOS is prompting the user to allow using the client
+    /// certificate's private key in the keychain (DESIGN.md §137, F-16).
+    @Published var awaitingCertificatePermission = false
     /// Since when this login waits for the phone (the panel's clock).
     var approvalSince: Date?
     /// The address of the last login that reached the gateway (§132).
@@ -160,6 +163,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     /// Localized details shared by the panel and the menu tooltip.
     var ownLoginProgressText: String? {
+        if awaitingCertificatePermission && state != .connected { return "等你允许使用证书" }
         guard [.authenticating, .awaitingApproval, .reconnecting].contains(state) else { return nil }
         if awaitsCode { return "网关要求输入验证码" }
         switch ApprovalPromptTracker.ownLoginSignal(detail) {
@@ -574,6 +578,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             engine: "own", retries: dropRetryCount) {
             let id = appendDrop(record)
             recordAwaitingTerminal = parsed == .disconnected ? id.map { ($0, record.retries ?? 0) } : nil
+        }
+        if parsed == .connected || parsed == .disconnected {
+            setAwaitingCertificatePermission(false)
         }
         if parsed == .connected {
             confirmRelayRecovery()

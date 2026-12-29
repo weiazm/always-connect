@@ -81,8 +81,18 @@ final class CertificateRelay {
     var onDatagramFlow: ((String) -> Void)?
     var onGatewayUnreachable: ((String) -> Void)?
     var onGatewayTrustChanged: ((Bool) -> Void)?
+    /// Called on the relay queue when waiting for the user to approve
+    /// using the client certificate's private key in the keychain (F-16).
+    var onKeyPermissionChanged: ((Bool) -> Void)?
+    /// Handshake budgets (overridable in the relay harness to test F-16 quickly).
+    var gatewaySilentTimeout: TimeInterval = 10
+    var handshakeMaxTimeout: TimeInterval = 20
+    var keyPermissionTimeout: TimeInterval = 300
+    var keyPromptRevealDelay: TimeInterval = 1.5
+    var challengeDelay: TimeInterval = 0
     private var gatewayTrusted: Bool?
     private var silentHandshakes = 0
+    private var keyPermissionPairs = 0
 
     enum RelayError: LocalizedError {
         case noIdentity
@@ -530,10 +540,22 @@ final class CertificateRelay {
         guard let ip = gatewayIp else { incoming.cancel(); return }
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
-        sec_protocol_options_set_local_identity(options, sec_identity_create(identityForNextConnection())!)
-        sec_protocol_options_set_tls_server_name(options, host)
         let anchor = self.anchor
         let pairBox = BoxPair()
+        sec_protocol_options_set_challenge_block(options, { [weak self] _, complete in
+            guard let self else { complete(nil); return }
+            pairBox.pair?.noteCertificateRequested()
+            let identity = self.identityForNextConnection()
+            let secId = sec_identity_create(identity)
+            if self.challengeDelay > 0 {
+                self.queue.asyncAfter(deadline: .now() + self.challengeDelay) {
+                    complete(secId)
+                }
+            } else {
+                complete(secId)
+            }
+        }, queue)
+        sec_protocol_options_set_tls_server_name(options, host)
         sec_protocol_options_set_verify_block(options, { [weak self] _, trust, complete in
             let object = sec_trust_copy_ref(trust).takeRetainedValue()
             var configured = true
@@ -567,11 +589,22 @@ final class CertificateRelay {
             using: parameters)
         pairCount += 1
         let pair = Pair(incoming: incoming, outgoing: outgoing, queue: queue, number: pairCount,
-                        gatewayIp: ip)
+                        gatewayIp: ip,
+                        gatewaySilentTimeout: gatewaySilentTimeout,
+                        handshakeMaxTimeout: handshakeMaxTimeout,
+                        keyPermissionTimeout: keyPermissionTimeout,
+                        keyPromptRevealDelay: keyPromptRevealDelay)
         pairBox.pair = pair
         let key = ObjectIdentifier(pair)
         pair.onDatagramFlow = onDatagramFlow
         pair.onGatewayNetworkFailure = onGatewayNetworkFailure
+        pair.onKeyPermissionChanged = { [weak self] waiting in
+            guard let self else { return }
+            let before = self.keyPermissionPairs > 0
+            self.keyPermissionPairs = max(0, self.keyPermissionPairs + (waiting ? 1 : -1))
+            let after = self.keyPermissionPairs > 0
+            if before != after { self.onKeyPermissionChanged?(after) }
+        }
         pair.onClose = { [weak self] outcome in
             guard let self else { return }
             self.pairs.removeValue(forKey: key)
@@ -690,9 +723,19 @@ private final class Pair {
     var onDatagramFlow: ((String) -> Void)?
     var onClose: ((Outcome) -> Void)?
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
+    var onKeyPermissionChanged: ((Bool) -> Void)?
+    private let gatewaySilentTimeout: TimeInterval
+    private let handshakeMaxTimeout: TimeInterval
+    private let keyPermissionTimeout: TimeInterval
+    private let keyPromptRevealDelay: TimeInterval
     private var lastGatewayError = "none"
     private var gatewayHandshakeFailed = false
     private var gatewayCertificateRejected = false
+    private var certificateRequested = false
+    private var showingKeyPermission = false
+    private var shortTimeoutWork: DispatchWorkItem?
+    private var longTimeoutWork: DispatchWorkItem?
+    private var keyPromptWork: DispatchWorkItem?
     /// The plaintext side — request and answer headers, CSTP packets,
     /// the login trace, the DTLS channel — is Rust (core/src/relay.rs,
     /// §32.7); this class keeps the two TLS connections.
@@ -705,12 +748,20 @@ private final class Pair {
     private let opened = Date()
 
     init(incoming: NWConnection, outgoing: NWConnection, queue: DispatchQueue, number: Int,
-         gatewayIp: String) {
+         gatewayIp: String,
+         gatewaySilentTimeout: TimeInterval = 10,
+         handshakeMaxTimeout: TimeInterval = 20,
+         keyPermissionTimeout: TimeInterval = 300,
+         keyPromptRevealDelay: TimeInterval = 1.5) {
         self.incoming = incoming
         self.outgoing = outgoing
         self.queue = queue
         self.number = number
         self.gatewayIp = gatewayIp
+        self.gatewaySilentTimeout = gatewaySilentTimeout
+        self.handshakeMaxTimeout = handshakeMaxTimeout
+        self.keyPermissionTimeout = keyPermissionTimeout
+        self.keyPromptRevealDelay = keyPromptRevealDelay
         // gatewayIp is always a resolved IPv4 address.
         stream = ac_relay_stream_new(UInt32(number), gatewayIp, nil)
             ?? ac_relay_stream_new(UInt32(number), "0.0.0.0", nil)!
@@ -750,20 +801,59 @@ private final class Pair {
         outgoing.start(queue: queue)
         // The gateway answers within a second or two (relay log); one that
         // has not after 10 s while openconnect is there is not going to.
-        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
-            guard let self, !self.started, self.incomingReady, !self.outgoingReady else { return }
+        let short = DispatchWorkItem { [weak self] in
+            guard let self, !self.started, self.incomingReady, !self.outgoingReady, !self.certificateRequested else { return }
             self.handshakeTimeout()
         }
-        queue.asyncAfter(deadline: .now() + 20) { [weak self] in
-            guard let self, !self.started else { return }
+        let long = DispatchWorkItem { [weak self] in
+            guard let self, !self.started, !self.certificateRequested else { return }
             self.handshakeTimeout()
         }
+        shortTimeoutWork = short
+        longTimeoutWork = long
+        queue.asyncAfter(deadline: .now() + gatewaySilentTimeout, execute: short)
+        queue.asyncAfter(deadline: .now() + handshakeMaxTimeout, execute: long)
     }
 
     /// Both sides not yet connected and relaying.
     var handshaking: Bool { !started && !closed }
 
     func markGatewayCertificateRejected() { gatewayCertificateRejected = true }
+
+    /// The gateway sent TLS CertificateRequest: the keychain may now prompt the
+    /// user to allow private-key signing (DESIGN.md §137, F-16). Relax the
+    /// handshake deadline, never count this wait as a silent gateway, and tell
+    /// the UI if signing does not finish within `keyPromptRevealDelay`.
+    func noteCertificateRequested() {
+        guard !closed, !outgoingReady, !certificateRequested else { return }
+        certificateRequested = true
+        shortTimeoutWork?.cancel()
+        shortTimeoutWork = nil
+        longTimeoutWork?.cancel()
+        let extended = DispatchWorkItem { [weak self] in
+            guard let self, !self.started, !self.closed else { return }
+            self.close("handshake timeout while awaiting certificate key permission")
+        }
+        longTimeoutWork = extended
+        queue.asyncAfter(deadline: .now() + keyPermissionTimeout, execute: extended)
+        let reveal = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, !self.outgoingReady, !self.showingKeyPermission else { return }
+            self.showingKeyPermission = true
+            RelayLog.write("pair \(self.number) waiting for user to allow client certificate key")
+            self.onKeyPermissionChanged?(true)
+        }
+        keyPromptWork = reveal
+        queue.asyncAfter(deadline: .now() + keyPromptRevealDelay, execute: reveal)
+    }
+
+    private func clearKeyPermissionWait() {
+        keyPromptWork?.cancel()
+        keyPromptWork = nil
+        if showingKeyPermission {
+            showingKeyPermission = false
+            onKeyPermissionChanged?(false)
+        }
+    }
 
     static func physicalRoute(_ path: NWPath) -> (interfaces: String, gateways: String) {
         let interfaces = path.availableInterfaces
@@ -791,6 +881,11 @@ private final class Pair {
         case .ready:
             if incoming { incomingReady = true } else {
                 outgoingReady = true
+                clearKeyPermissionWait()
+                shortTimeoutWork?.cancel()
+                shortTimeoutWork = nil
+                longTimeoutWork?.cancel()
+                longTimeoutWork = nil
                 Observability.record(.gatewayConnected)
                 onGatewayNetworkFailure?(.none)
                 // The DTLS channel leaves through the interface this TLS
@@ -920,6 +1015,11 @@ private final class Pair {
     func close(_ reason: String) {
         guard !closed else { return }
         closed = true
+        shortTimeoutWork?.cancel()
+        shortTimeoutWork = nil
+        longTimeoutWork?.cancel()
+        longTimeoutWork = nil
+        clearKeyPermissionWait()
         let age = Int(Date().timeIntervalSince(opened))
         var counters = ""
         if let raw = ac_relay_stream_close(stream) {
@@ -929,7 +1029,7 @@ private final class Pair {
         RelayLog.write("pair \(number) closed after \(age)s (\(counters)): \(reason)")
         incoming.cancel()
         outgoing.cancel()
-        let unreachable = !started && !outgoingReady && !gatewayCertificateRejected
+        let unreachable = !started && !outgoingReady && !gatewayCertificateRejected && !certificateRequested
             && ((incomingReady && reason.hasPrefix("handshake timeout")) || gatewayHandshakeFailed)
         let outcome: Outcome = started ? .carried : (unreachable ? .gatewaySilent : .other)
         onClose?(outcome)

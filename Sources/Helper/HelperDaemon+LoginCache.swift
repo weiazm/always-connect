@@ -97,6 +97,12 @@ extension HelperSession {
         }
     }
 
+    func noteRelayKeyPermission(_ serverPin: String, waiting: Bool, withReply reply: @escaping (Bool) -> Void) {
+        queue.async {
+            reply(self.activeRelayEngine(serverPin)?.setKeyPermissionWaiting(waiting) ?? false)
+        }
+    }
+
     func forgetLoginGatewayAddress(_ server: String, address: String,
                                    withReply reply: @escaping (Bool) -> Void) {
         queue.async {

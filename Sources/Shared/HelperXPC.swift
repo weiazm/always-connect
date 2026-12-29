@@ -106,6 +106,9 @@ let AlwaysConnectHelperMachService = "com.alwaysconnect.app.helper"
     /// The candidate, if provided, was TLS-verified before this login intent.
     /// Scope a rejected handshake and its later tunnel verification to the same relay and incident.
     func noteRelayDatagram(_ serverPin: String, flow: String, withReply reply: @escaping (Bool) -> Void)
+    /// App is waiting for the user to allow the client certificate private key
+    /// in the keychain; pause the engine's silent-gateway session drop timer (F-16).
+    func noteRelayKeyPermission(_ serverPin: String, waiting: Bool, withReply reply: @escaping (Bool) -> Void)
     func recordGatewayRejection(_ serverPin: String, incident: UInt64, withReply reply: @escaping (Bool) -> Void)
     func hasVerifiedRelayTunnel(_ serverPin: String, incident: UInt64, withReply reply: @escaping (Bool) -> Void)
     func gatewayCertificateRejected(_ serverPin: String, withReply reply: @escaping (Bool) -> Void)

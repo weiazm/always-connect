@@ -122,7 +122,8 @@ struct RelayHarness {
         guard let der, let first = identity(p12) else { fputs("identity import failed\n", stderr); exit(2) }
         var renewal: (() -> CertificateRelay.ClientIdentity?)?
         let removedMode = a.count >= 8 && a[7] == "removed"
-        if a.count >= 7 {
+        let keyPromptMode = a.count >= 8 && a[7] == "key-prompt"
+        if a.count >= 7 && !keyPromptMode {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
             else { fputs("renewal import failed\n", stderr); exit(2) }
             renewal = {
@@ -137,6 +138,17 @@ struct RelayHarness {
                                      renewal: renewal,
                                      isPresent: removedMode ? { $0 != "initial-digest" } : { _ in true },
                                      upstreamPort: upstream, anchor: ca)
+        if keyPromptMode {
+            relay.gatewaySilentTimeout = 0.8
+            relay.handshakeMaxTimeout = 1.2
+            relay.keyPermissionTimeout = 6
+            relay.keyPromptRevealDelay = 0.2
+            relay.challengeDelay = 1.6
+        }
+        relay.onKeyPermissionChanged = { waiting in
+            print("KEY_PERMISSION \(waiting ? "waiting" : "done")")
+            fflush(stdout)
+        }
         relay.onGatewayTrustChanged = { trusted in
             print("GATEWAY_TRUST \(trusted ? "accepted" : "rejected")")
             fflush(stdout)
