@@ -1108,9 +1108,17 @@ module VMFaults
 
         pf_active = !capture(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').first.strip.empty?
         bridge_ping = capture('/sbin/ping', '-n', '-c', '1', '-W', '1000', '-S', peer, target_router, limit: 4).last
+        bridge_arp_entry, = capture('/usr/sbin/arp', '-n', target_router, limit: 3)
+        bridge_arp_resolved = bridge_arp_entry.match?(/ at (?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}\b/i)
         bridge_https = nil
         unless pf_active
-          verify(bridge_ping == 0, 'The router did not reply over the second interface')
+          if mode == 'same'
+            verify(bridge_ping == 0, 'The router did not reply over the second interface')
+          else
+            # gvproxy's SECOND_ROUTER (192.168.127.253) answers ARP and forwards
+            # IP traffic, but does not reply to ICMP echo (same as router-switch).
+            verify(bridge_arp_resolved, 'The second router did not answer ARP over the second interface')
+          end
           bridge_https = https_probe('--interface', bridge).last
           verify(bridge_https == 0, 'HTTPS did not succeed over the second interface')
         end
@@ -1131,6 +1139,7 @@ module VMFaults
           primary_interface: primary_if,
           pf_active: pf_active,
           bridge_ping_exit: bridge_ping,
+          bridge_arp_resolved: bridge_arp_resolved,
           bridge_https_exit: bridge_https
         }
       end

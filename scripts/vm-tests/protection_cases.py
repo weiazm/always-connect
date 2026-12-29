@@ -418,16 +418,6 @@ worker = nil
 # Once a tunnel is up it owns the default route, so find en0 before that.
 route = CONNECTED.match?(case_id) ? network : nil
 Signal.trap('HUP', 'IGNORE')
-if %w[OWN-TUN-17 OWN-TUN-25 OWN-TUN-28 OWN-TUN-29 CHAOS-01].include?(case_id)
-  # The staged gateway answers through an SSH forward that reaches this guest
-  # from the router's address. Closing the home network would cut that too, and
-  # the tunnel with it, which no real gateway is. An anchor before the App's
-  # lets only those packets pass. With two cards the tunnel moves to the
-  # second one and the rules for that moment name only that card.
-  read_command('/bin/sh', '-c', 'printf "%s\\n" "$1" | "$2" -a "$3" -f - 2>/dev/null', 'sh',
-               "pass out quick on #{route.fetch(:interface)} inet proto tcp from any port 22 to #{route.fetch(:gateway)} no state",
-               PF, 'com.apple/100.VMTestGateway')
-end
 answer(directory, 'observer', account, { ready: true })
 if case_id == 'FB-06'
   begin
@@ -437,7 +427,7 @@ if case_id == 'FB-06'
   end
 end
 at_exit { put_app_back }
-wait_for(case_id == 'CHAOS-01' ? 490 : 280, 'The guest observer exceeded its deadline') do
+wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its deadline') do
   break if File.file?(File.join(directory, 'observer-stop'))
 
   Dir.children(directory).grep(/\.request\z/).sort.each do |file|
@@ -446,10 +436,6 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 280, 'The guest observer exceeded its dea
     seen[name] = true
     begin
       case name
-      when 'gateway-channel-closed'
-        raise 'Unexpected gateway channel request' unless %w[OWN-TUN-17 OWN-TUN-25 OWN-TUN-28 OWN-TUN-29 CHAOS-01].include?(case_id)
-        read_command(PF, '-a', 'com.apple/100.VMTestGateway', '-F', 'rules')
-        answer(directory, name, account, { closed: true })
       when /\A(?:held|after|sample|released)-[0-9]{1,3}\z/
         guard!(account, 2)
         status = if name.start_with?('released-')
@@ -619,8 +605,9 @@ def _panel_caption(rows, holding):
 @contextmanager
 def root_observer(guest, output, case_id):
     """Run the case's guest-root half: firewall reads, the en0 capture and the kills."""
+    observer_timeout = 510 if case_id == "CHAOS-01" else 310
     with ThreadPoolExecutor(max_workers=1) as worker:
-        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=292)
+        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=observer_timeout)
         try:
             def ready():
                 if observer.done():

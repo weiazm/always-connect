@@ -391,10 +391,10 @@ def case_own_tun_30(guest, output):
     screen = Questions(guest, output, "OWN-TUN-30")
 
     def watch(guest, output):
-        screen.reached("proxy-warning-ready", 180)
+        screen.reached("proxy-warning-ready", 210)
         screen.ui.panel()
         screen.says("系统设置里的代理", "没有在运行", seconds=25)
         screen.ui.shot("panel-proxy-warning")
         (output / "panel-verified").touch()
 
-    return _run(guest, output, "OWN-TUN-30", link_fault=True, during=screen.evidence()(watch))
+    return _run(guest, output, "OWN-TUN-30", link_fault=True, during=screen.evidence()(watch), timeout=290)

@@ -1131,82 +1131,44 @@ def cstp_host_address(guest, router):
 
 
 @contextmanager
-def cstp_nat_relay(guest, address):
-    # The guest reaches this loopback relay through gvproxy's host address;
-    # nothing listens on a host LAN interface. SSH is also bound to host
-    # loopback; the TLS handshake itself stays between App and fixture.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve:
-        reserve.bind(("127.0.0.1", 0))
-        forward_port = reserve.getsockname()[1]
-
-    class Relay(socketserver.ThreadingTCPServer):
-        daemon_threads = True
-
-        def verify_request(self, request, client_address):
-            return client_address[0] == "127.0.0.1"
-
-    class RelayConnection(socketserver.BaseRequestHandler):
-        def handle(self):
-            with suppress(OSError), socket.create_connection(("127.0.0.1", forward_port), timeout=5) as upstream:
-                self.request.settimeout(5)
-                peers = {self.request: upstream, upstream: self.request}
-                while True:
-                    readable, _, _ = select.select(list(peers), [], [])
-                    for peer in readable:
-                        data = peer.recv(16384)
-                        if not data:
-                            return
-                        peers[peer].sendall(data)
-
-    with Relay(("127.0.0.1", 0), RelayConnection) as relay:
-        port = relay.server_address[1]
-        with cstp_ssh_forward(guest, port, forward_port) as remote:
-            thread = Thread(target=relay.serve_forever, daemon=True)
-            thread.start()
-            try:
-                yield port, remote
-            finally:
-                relay.shutdown()
-                thread.join()
-
-
-@contextmanager
-def cstp_ssh_forward(guest, port, forward_port):
-    # CertificateRelay uses the advertised port on the guest loopback.
-    # Have the mock gateway listen on a different guest loopback port.
-    remote = guest.call(
-        "/usr/bin/ruby", "-rsocket", "-e",
-        "loop do; port = TCPServer.open('127.0.0.1', 0) { |s| s.local_address.ip_port }; "
-        "next if port.to_s == ARGV.fetch(0); puts port; break; end",
-        str(port), capture_output=True, timeout=8).stdout.strip()
-    if not remote.isdecimal() or not 1024 < int(remote) < 65536 or int(remote) == port:
-        raise RuntimeError("Expected a separate guest loopback port for the CSTP gateway")
-    ssh = guest.ssh_args()
-    args = (ssh[0], "-S", "none", "-o", "ControlMaster=no", *ssh[1:-2],
-            "-o", "ExitOnForwardFailure=yes", "-N",
-            "-L", f"127.0.0.1:{forward_port}:127.0.0.1:{remote}", ssh[-2])
+def cstp_host_gateway(local, *, require_client_cert):
+    """Run mock_cstp_gateway.py directly on host loopback (reached via gvproxy NAT
+    at HOST_ADDRESS). Every guest packet travels only on the configured gateway
+    IP:port — which login and tunnel pf rules already allow on any card — with no
+    SSH hairpin through guest en0:22 and no foreign com.apple/100.VMTestGateway
+    pf anchor ahead of com.apple/300.AlwaysConnect."""
+    ready = local / "ready.json"
+    ready.unlink(missing_ok=True)
+    identity = ("--require-client-cert", str(local / "ca.pem")) if require_client_cert else ()
+    args = (
+        sys.executable, "-I", "-B", str(Path(__file__).resolve().parent / "mock_cstp_gateway.py"),
+        "--listen", "127.0.0.1", "--port", "0",
+        "--cert", str(local / "server.pem"), "--key", str(local / "server.key"),
+        "--expected-server-name", CSTP_GATEWAY_NAME,
+        *identity,
+        "--control-dir", str(local),
+    )
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL) as forward:
-        def ready():
-            if forward.poll() is not None:
-                raise RuntimeError("The guest-only CSTP TCP relay did not start")
-            try:
-                with socket.create_connection(("127.0.0.1", forward_port), timeout=0.2):
-                    return True
-            except OSError:
-                return False
+                          stderr=subprocess.PIPE, text=True) as child:
+        def is_ready():
+            if child.poll() is not None:
+                err = (child.stderr.read() or "").strip() if child.stderr else ""
+                raise RuntimeError(f"Host CSTP gateway exited {child.returncode}: {err}")
+            return ready.is_file()
 
         try:
-            await_condition(8, "The guest-only CSTP TCP relay did not listen", ready)
-            yield int(remote)
+            await_condition(8, "The host CSTP gateway did not start", is_ready)
+            port = int(json.loads(ready.read_text(encoding="utf-8"))["port"])
+            yield port
         finally:
-            if forward.poll() is None:
-                forward.terminate()
+            if child.poll() is None:
+                child.terminate()
             try:
-                forward.wait(timeout=5)
+                child.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                forward.kill()
-                forward.wait(timeout=5)
+                child.kill()
+                child.wait(timeout=5)
+            ready.unlink(missing_ok=True)
 
 
 # This root command invokes the system tcpdump, writes as the test user,
@@ -1374,10 +1336,13 @@ def own_tunnel_fixture(guest, output, case_id):
                 capture_output=True, check=True, timeout=10).stdout
             identity = hashlib.sha256(certificate_der).hexdigest()
         guest.graphical_call(*guest.runner, "cstp-select-identity", identity, timeout=60)
-        port, gateway_port = cleanup.enter_context(cstp_nat_relay(guest, address))
+        port = cleanup.enter_context(
+            cstp_host_gateway(local, require_client_cert=case_id not in connected_cases.NO_CERTIFICATE_CASES)
+        )
         batch.write_report(local / "options.json", {"address": address, "hostname": CSTP_GATEWAY_NAME,
                                                    "second_hostname": CSTP_SECOND_NAME,
-                                                   "port": port, "gateway_port": gateway_port,
+                                                   "port": port, "gateway_port": port,
+                                                   "host_gateway": True,
                                                    "physical_dns": dns_dir,
                                                    "public_probe": baseline[GUEST_PROBE_HOST]})
         if case_id == "OWN-TUN-02":

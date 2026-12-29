@@ -253,10 +253,10 @@ def check_proxy_dns_health(scratch)
   end
 end
 
-def fixture_stream(scratch, host, address)
+def fixture_stream(scratch, host, address, port: 443)
   context = OpenSSL::SSL::SSLContext.new
   context.set_params(ca_file: File.join(scratch, 'fixture-cert.pem'))
-  tcp = guest_tcp(address.to_s, 443, 5)
+  tcp = guest_tcp(address.to_s, port, 5)
   tls = OpenSSL::SSL::SSLSocket.new(tcp, context)
   tls.sync_close = true
   tls.hostname = host

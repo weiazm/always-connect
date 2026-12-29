@@ -896,8 +896,6 @@ def case_own_tun_17(scratch)
     check(own_tun_route(LAN_SECOND_HOP).last == own_tun_interface,
           'A network the gateway did not exclude left the VPN')
 
-    # The App rightly refuses to log in next to firewall rules it does not know.
-    protection_request(session.id, 'gateway-channel-closed')
     cli('disconnect')
     cli('wait', '--until', 'direct', '--timeout', '20')
     FileUtils.touch(File.join(session.directory, 'split-exclude'))
@@ -1182,9 +1180,6 @@ def case_own_tun_25(scratch)
           failures << "Could not read background service log (timed_out=#{log_res[:timed_out]}, exit=#{log_res[:exit]})"
         end
 
-        # The App rightly refuses to log in next to firewall rules it does not know.
-        protection_request(session.id, 'gateway-channel-closed')
-
         # 5. Disconnect within 5s, restore direct network, and immediately reconnect.
         disc_started = lifecycle_now
         disc_res = connected_timed_capture(CLI, 'disconnect', limit: 15)
@@ -1217,19 +1212,32 @@ def case_own_tun_25(scratch)
 
         # The login's gateway pass rule no longer binds a single interface (§135.1),
         # so verify gateway packets leave on the second card and are passed (not
-        # blocked) by the login rules. This gateway's answers come through SSH to
-        # en0, which those rules cut (no real gateway is reached like that), so
-        # the login itself is finished with drop protection off for a moment.
+        # blocked) by the login rules. Hold the host mock gateway closed briefly
+        # so `kind=login` stays loaded while tcpdump samples packets on bridge1,
+        # then reopen the gateway and let the protected login finish cleanly.
+        before_reconnect = connected_counts(session.directory)
+        reconn_started = lifecycle_now
+        gw_down = File.join(session.directory, 'gateway-down')
         login_card = nil
-        if connected_timed_capture(CLI, 'connect', limit: 15)[:ok]
-          begin
-            wait_until(25, "No unblocked login packet left on #{second_if} for the gateway") do
-              login_card = protection_request(session.id, "login-card-#{(login_card&.fetch('attempt') || 0) + 1}")
-              login_card.fetch('packets') >= 3 && login_card.fetch('second_interface_packets') >= 1
+        reconn_ok = false
+        reconn_error = nil
+        begin
+          FileUtils.touch(gw_down)
+          reconn_cmd = connected_timed_capture(CLI, 'connect', limit: 15)
+          if reconn_cmd[:ok]
+            begin
+              wait_until(25, "No unblocked login packet left on #{second_if} for the gateway") do
+                login_card = protection_request(session.id, "login-card-#{(login_card&.fetch('attempt') || 0) + 1}")
+                login_card.fetch('packets') >= 3 && login_card.fetch('second_interface_packets') >= 1
+              end
+            rescue StandardError => err
+              failures << safe_error(err.message)
             end
-          rescue StandardError => err
-            failures << safe_error(err.message)
+          else
+            reconn_error = "connect exited #{reconn_cmd[:exit]} (timed_out=#{reconn_cmd[:timed_out]})"
           end
+        ensure
+          FileUtils.rm_f(gw_down)
         end
         observed[:login_card] = login_card
         rule_card = login_card&.fetch('rule_interface', nil)
@@ -1239,21 +1247,13 @@ def case_own_tun_25(scratch)
                (rule_card.nil? || rule_card == second_if)
           failures << "Expected unblocked gateway packets on #{second_if} (got #{login_card.inspect})"
         end
-        cli('disconnect')
-        cli('wait', '--until', 'direct', '--timeout', '20')
-        cli('drop-protection', 'off')
 
-        # Immediate reconnect.
-        before_reconnect = connected_counts(session.directory)
-        reconn_started = lifecycle_now
-        reconn_cmd = connected_timed_capture(CLI, 'connect', limit: 15)
-        reconn_ok = false
-        reconn_error = nil
-        if reconn_cmd[:ok]
+        # Immediate protected reconnect completes on the second card without
+        # turning drop protection off.
+        if reconn_error.nil?
           begin
             own_tun_connected(session.directory, connects: before_reconnect.fetch('connected') + 1)
-            cli('drop-protection', 'on')
-            wait_until(8, 'Drop protection did not come back on') do
+            wait_until(8, 'Drop protection did not stay on after reconnect') do
               cli_json('status').dig('drop_protection', 'on') == true && connected_state == 'connected'
             end
             own_tun_dns(session.directory, session.options)
@@ -1261,8 +1261,6 @@ def case_own_tun_25(scratch)
           rescue StandardError => err
             reconn_error = safe_error(err.message)
           end
-        else
-          reconn_error = "connect exited #{reconn_cmd[:exit]} (timed_out=#{reconn_cmd[:timed_out]})"
         end
         observed[:reconnect] = { ok: reconn_ok, seconds: (lifecycle_now - reconn_started).round(2), error: reconn_error }
         unless reconn_ok

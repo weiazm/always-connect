@@ -844,20 +844,20 @@ isolation = "fresh-clone"
 cuts_network = true
 requires = ["own_cstp", "guarded_run", "fault_worker", "console"]
 entry = "py:connected_cases:case_own_tun_30"
-timeout_sec = 240
+timeout_sec = 280
 harness = "batch"
-title = "系统 HTTP/HTTPS 代理指向本机无人监听端口时：Cisco 60 秒不断开且面板说明代理没在运行"
+title = "系统 HTTP/HTTPS 代理指向本机无人监听端口时：连着 Cisco 不误断不误报，只开分流代理时体检与面板说明代理没在运行"
 steps = [
-  "选一个本机无人监听的回环端口，注入 system-proxy 将系统 HTTP 与 HTTPS 代理指向该端口",
-  "连接模拟网关并保持 60 秒（跨过 30 秒首连自检窗口），期间检查连接状态与体检项",
-  "打开菜单栏面板识别提示文案",
+  "选一个本机无人监听的回环端口，注入 system-proxy 将系统 HTTP 与 HTTPS 代理指向该端口，并记录连接前的 scutil --proxy",
+  "连接模拟网关后记录 scutil --proxy，保持 60 秒（跨过 30 秒首连自检窗口），验证隧道站点可打开与体检项",
+  "断开 Cisco 后开启只开分流代理模式，确认 scutil --proxy 中系统代理重新生效，检查体检项并打开菜单栏面板识别提示文案",
 ]
 expect = [
-  "60 秒内持续保持 connected 不被误断，隧道测试站点收到 App 自检请求",
-  "体检标出本地代理异常，面板说明系统设置里的代理没有在运行",
+  "连着 Cisco 期间 60 秒内持续保持 connected 不被误断，隧道测试站点与 HTTPS 可打开；连接后全局代理未生效时不误报提醒",
+  "未连接、只开分流代理时全局系统代理生效，体检标出本地代理异常，面板说明系统设置里的代理没有在运行",
 ]
 refs = ["DESIGN §135.4", "DESIGN §141"]
-notes = "提前排查 F-06：旧版 App 自检与连接走系统代理设置，别的代理软件退出留下失效代理会导致 Cisco 连上 30 秒被当成上不了网断开"
+notes = "提前排查 F-06：连接 Cisco 后主服务切到 utun，网卡上的系统代理不再出现在全局 scutil --proxy 中；验证连着 Cisco 时不断开不误报，并在系统代理真正生效的只开分流代理场景下验证体检与面板提醒"
 
 [[case]]
 id = "CHAOS-01"
