@@ -130,10 +130,10 @@ impl Engine {
                     statuses.push(Item::new("dns.custom", "自定义 DNS", false, "本机 DNS 转发器尚未运行").info());
                 } else {
                     if let Some(reason) = c.forwarder.as_ref().and_then(|f| f.inner().dns_bypass_notice()) {
-                        statuses.push(Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason));
+                        statuses.push(network_check::dns_system_routing(reason));
                     }
                     if let Some(reason) = c.forwarder.as_ref().and_then(|f| f.inner().lan_overlap_notice()) {
-                        statuses.push(Item::new("dns.lan_overlap", "局域网与公司内网网段检查", false, reason));
+                        statuses.push(network_check::dns_lan_overlap(&reason));
                     }
                 }
                 (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone(),

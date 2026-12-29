@@ -455,7 +455,7 @@ impl ProxyOnly {
         let inner = self.forwarder.inner().clone();
         move || {
             if let Some(reason) = paused {
-                return vec![Item::new("proxy.dns", "分流代理域名接管", false, reason)];
+                return vec![network_check::proxy_dns_paused(reason)];
             }
             let mut rows = std::thread::scope(|scope| {
                 let dns = (!no_live_dns_job).then(|| scope.spawn(move || network_check::run_dns(jobs)));
@@ -464,7 +464,7 @@ impl ProxyOnly {
                 rows
             });
             if let Some(reason) = bypassed {
-                rows.push(Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason));
+                rows.push(network_check::dns_system_routing(reason));
             }
             rows.extend(statuses);
             if inner.current(epoch, None) { rows } else { network_check::changed() }

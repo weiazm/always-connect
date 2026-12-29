@@ -7604,3 +7604,53 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 真实代理程序，本机回环：`scripts/proxy-engine-interop-test.sh` 加了直接换网卡、域名先解析不到、服务器换地址三步。
 - 脚本级：`scripts/neighbors-test.sh`、`scripts/connection-check-test.sh`。
 - 签名来宾用例与真实双网卡：待跑，见 `spec/foresight.md`。
+
+## 一百三十八、提前排查：DNS、防火墙与局域网共存（2026-12-29）
+
+本节对应 `spec/foresight.md` 中的 F-18 到 F-25，收拢防火墙外部关闭、DNS 上游异常与旁路、酒店门户拦截、本机虚拟机网段、局域网网段重合和 `/32` 路由器。
+
+### 138.1 系统防火墙被外部程序关闭（F-18）
+
+- **现象与原因**：别的程序执行 `pfctl -d` 后，我们缓存的启用凭据已失效；后续装规则跳过 `-E` 把规则装进关闭的防火墙，断线时漏网，登录前核验也一直卡在「系统防火墙状态未确认，已停止登录」。
+- **做法**：`core/src/network_guard.rs` 每次复核或复用凭据前先读 `pfctl -s info`，发现未启用就丢掉旧凭据重新 `-E`，装完后再核对防火墙处于开启状态且本锚点存在有效规则；在引擎现有的 60 秒例行核对里顺带调用 `Guard::audit_pf`，不新增计时器，只启用和管理我们自己的锚点，不动别人的规则。
+
+### 138.2 第一台 DNS 返回 SERVFAIL 或 REFUSED（F-19）
+
+- **现象与原因**：本地与隧道 DNS 转发器收到任意结构合法的应答就立刻返回，第一台上游答 SERVFAIL 或 REFUSED 时不会继续问第二台。
+- **做法**：`core/src/dns_forwarder/upstream.rs` 统一仅把 NOERROR（0）和 NXDOMAIN（3）视为最终应答（与 `rule_dns.rs` 一致）；其余错误码继续问下一台，所有上游都失败时把最初收到的错误应答还给程序。
+
+### 138.3 只开代理时不适合接管域名解析（F-20）
+
+- **现象与原因**：物理网卡没有可用 IPv4 DNS（仅 IPv6）、系统 DNS 指向本机回环（如本机 DNS 程序），或默认路由在别的 VPN 的 `utun` 上时，只开代理仍登记 `127.0.0.1` 接管全机解析，导致网站无法解析或绕过别的 VPN 解析。
+- **做法**：在 `core/src/proxy_only.rs` 写一处统一判定 `check_dns_takeover`。启动或不适合时进入暂停态，不登记（运行中则撤掉）自己的 DNS，不占 53 端口，在面板和体检说明原因；保留现有的 `PhysicalNetworkChanges` 监听，条件恢复后自动恢复接管。
+
+### 138.4 系统不向本机转发器查域名（F-21）
+
+- **现象与原因**：加密 DNS 描述文件、iCloud 专用代理或别的 VPN 接管解析后，系统根本不来问 `127.0.0.1:53`，代理和分流规则静默失效。
+- **做法**：`core/src/dns_forwarder/self_probe.rs` 在接管系统 DNS 和换网后，用一次性短线程通过系统解析器查询一个随机 `.invalid` 名字；若到达本机转发器则本地直接回 NXDOMAIN，不查上游、不记失败；若两次都未到达，在面板和体检提示代理和分流规则未生效及可能原因，不改别人的设置；收到任意正常查询后自动清除提示。
+
+### 138.5 酒店、机场的网页登录门户（F-22）
+
+- **现象与原因**：断线保护拦网时门户登录页打不开，旧版只报连不上网关或网关证书校验失败，而 §十三 和 `UI-DESIGN.md` 曾误写为已实现单域临时放行。
+- **做法**：在 `core/src/route_health.rs` 与 `oc_engine` 中，当网关连不上或证书校验失败且路由器正常时，发一次绑定物理网卡的明文 HTTP 探测判断 511 / 重定向 / 跳转特征（对路由器自身仅认明确门户特征以防家用路由器管理页误报）。命中时提示「这个 Wi-Fi 要先在网页上登录：点「恢复直连」，登录后再连接」，不自动放行、不放松防火墙，并同步更正 §十三 和 `UI-DESIGN.md`。
+
+### 138.6 Cisco 连着时访问本机虚拟机与容器，统一物理网卡规则（F-23）
+
+- **现象与原因**：App 里有三处只认 `en*` 网卡，未统一走 `core/src/physical_path.rs`；同时本机无路由器的虚拟机、容器私网（`bridge*`、`vmenet*`、`vmnet*`）在连接 Cisco 时被防火墙拦截。
+- **做法**：App 三处（`ListRules.swift`、`NetworkFacts.swift`、`CertificateRelay.swift`）全部收拢到 `PhysicalNetwork` / `core/src/physical_path.rs`；在 Rust 中收集无路由器的本机虚拟私网，仅在「本地局域网直连」打开且已连接时放行，掉线拦网期间保持 §25.3 现状。
+
+### 138.7 所在局域网与公司内网网段重合（F-24）
+
+- **现象与原因**：所在局域网与公司内网网段重合时，系统直连路由优先于隧道默认路由，部分内网站点静默打不开。
+- **做法**：转发器缓存本机已连接局域网网段；当走 VPN 的域名解析结果落入本机所在网段时，在面板和体检说明网段重合，不改路由。
+
+### 138.8 路由器不在网卡自身网段（/32）（F-25）
+
+- **现象与原因**：`/32` 链路或 NAT64 环境下，系统配置给出的路由器不在网卡自己的子网内，原逻辑把所有来源都做子网包含过滤导致拒绝可用路由器。
+- **做法**：`core/src/route_owner.rs` 对系统配置（configd）明确给出的路由器只检查对应网卡在线，不再要求在本网段；子网包含过滤只保留给从路由表和台账推断的来源。
+
+### 138.9 验证级别
+
+- 单测（Rust 核心，去掉修复均确认失败）：`disabled_pf_drops_stale_token_reenables_and_verifies_rules`、`minute_audit_re_enables_pf_disabled_outside_engine`、`servfail_or_refused_primary_falls_through_and_keeps_first_error_when_all_fail`、`proxy_only_pauses_without_usable_ipv4_dns_or_with_loopback_or_other_vpn`、`probe_detects_bypassed_system_resolver_and_clears_when_reached`、`captive_portal_detector_recognises_redirects_and_511_without_flagging_normal_responses`、`captive_portal_is_reported_without_opening_pf_on_cert_rejection_or_unreachable_gateway`、`routerless_local_vm_private_networks_are_collected_and_routed_or_public_excluded`、`vm_networks_are_allowed_only_while_connected_with_local_lan_on`、`vpn_name_resolving_into_attached_lan_reports_overlap_notice_without_routing`、`configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger_keep_subnet_filter`。
+- 登记回归用例：`DROP-20`、`DROP-21`、`DNS-30`～`DNS-33`、`LAN-10`、`LAN-11`（`spec/vm-tests/cases.toml`）。
+- 真实系统交互（真实 `pfctl -d`、真实加密 DNS 描述文件、真实酒店门户、真实虚拟机网桥、真实 `/32` 运营商链路）：需虚拟机或真机实测。

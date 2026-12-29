@@ -7563,3 +7563,173 @@ expect = [
 ]
 refs = ["DESIGN §一百一十九", "I47"]
 notes = "WIZ-01 只渲染向导，不点、不保存。"
+
+[[case]]
+id = "DROP-20"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_guard"
+timeout_sec = 300
+title = "外部程序关掉系统防火墙后，装规则与每分钟核对重启用并确认规则生效"
+run = [
+  "cd core && cargo test network_guard",
+  "cd core && cargo test oc_engine",
+]
+expect = [
+  "外部 pfctl -d 后丢掉旧凭据重新 -E，确认防火墙开启且锚点规则有效；每分钟核对同步恢复，不动别人规则",
+]
+refs = ["DESIGN §138.1"]
+notes = "F-18：别的程序运行 pfctl -d 使缓存凭据失效，原本静默装入已关闭防火墙并卡死在登录核验。"
+
+[[case]]
+id = "DROP-21"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test route_health"
+timeout_sec = 300
+title = "酒店或机场门户拦截网关连接或证书时给出网页登录提示且不自动放行"
+run = [
+  "cd core && cargo test route_health",
+  "cd core && cargo test oc_engine",
+]
+expect = [
+  "路由器正常而网关不可达或证书被拒时，绑定物理网卡探测门户跳转并提示先恢复直连登录，不放松 pf",
+]
+refs = ["DESIGN §138.5"]
+notes = "F-22：门户拦截时原本只报连不上或证书校验失败。"
+
+[[case]]
+id = "DNS-30"
+feature = "route-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 300
+title = "第一台 DNS 答 SERVFAIL 或 REFUSED 时继续问下一台，全失败时还最初错误"
+run = ["cd core && cargo test dns_forwarder"]
+expect = [
+  "仅 NOERROR 与 NXDOMAIN 视为最终答案；SERVFAIL/REFUSED 自动改问下一台，全部失败返回最初错误应答",
+]
+refs = ["DESIGN §138.2"]
+notes = "F-19：首台上游返回 SERVFAIL/REFUSED 时原本不再尝试备用上游。"
+
+[[case]]
+id = "DNS-31"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test proxy_only"
+timeout_sec = 300
+title = "只开代理遇无 IPv4 上游、回环 DNS 或别的 VPN 时暂停并自动恢复"
+run = ["cd core && cargo test proxy_only"]
+expect = [
+  "不适合接管时不登记或撤掉自己的 DNS 并报告暂停原因；网络恢复后按同一规则自动重新启用",
+]
+refs = ["DESIGN §138.3"]
+notes = "F-20：此前无 IPv4 DNS、127.0.0.1 上游或别的 VPN 接管默认路由时仍强行写 127.0.0.1 DNS。"
+
+[[case]]
+id = "DNS-32"
+feature = "route-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder::self_probe"
+timeout_sec = 300
+title = "系统解析未发往本机转发器时探测检出并提示，不改别人设置"
+run = ["cd core && cargo test dns_forwarder::self_probe"]
+expect = [
+  "随机 .invalid 探测未到达本机转发器时给出规则未生效提示；到达或收到正常查询后自动清除",
+]
+refs = ["DESIGN §138.4"]
+notes = "F-21：加密 DNS 描述文件或其他 VPN 绕过本机转发器时原本无感知。"
+
+[[case]]
+id = "DNS-33"
+feature = "tunnel-dns"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 300
+title = "走 VPN 的名字解析到本机所在局域网网段时提示网段重合且不改路由"
+run = ["cd core && cargo test dns_forwarder"]
+expect = [
+  "VPN 域名解析落入本机局域网段时面板与体检提示网段重合，直连域名不误报，不改任何路由",
+]
+refs = ["DESIGN §138.7"]
+notes = "F-24：局域网与公司内网网段重合时部分内网站点静默打不开。"
+
+[[case]]
+id = "LAN-10"
+feature = "lan"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test direct_routes"
+timeout_sec = 300
+title = "本地局域网直连打开且已连接时放行无路由器的虚拟机与容器私网，掉线期间仍拦"
+run = [
+  "cd core && cargo test direct_routes",
+  "cd core && cargo test oc_engine",
+  "cd core && cargo test physical_path",
+]
+expect = [
+  "已连接且开本地局域网直连时放行 bridge/vmenet/vmnet 私网；关开关或掉线期间不放行；物理网卡规则唯一",
+]
+refs = ["DESIGN §138.6"]
+notes = "F-23：Cisco 连着时无法访问 Parallels/VMware/OrbStack 等本机虚拟机与容器。"
+
+[[case]]
+id = "LAN-11"
+feature = "route-ownership"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test route_owner"
+timeout_sec = 300
+title = "系统配置给出的 /32 网段外路由器被接受，路由表与台账推断仍做网段过滤"
+run = ["cd core && cargo test route_owner"]
+expect = [
+  "configd 给出的 /32 网段外路由器可用；无 configd 时从路由表和台账推断的越界路由器仍被拒绝",
+]
+refs = ["DESIGN §138.8"]
+notes = "F-25：/32 或 NAT64 网络上路由器不在本网段导致手机确认后连不上。"
