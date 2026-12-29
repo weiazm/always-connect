@@ -44,7 +44,7 @@ SUPPORT = '/Library/Application Support/AlwaysConnect'
 APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-7])|DNS-0[7-9]|UI-0[2457])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01)\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -418,7 +418,7 @@ worker = nil
 # Once a tunnel is up it owns the default route, so find en0 before that.
 route = CONNECTED.match?(case_id) ? network : nil
 Signal.trap('HUP', 'IGNORE')
-if %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
+if %w[OWN-TUN-17 OWN-TUN-25 OWN-TUN-28 OWN-TUN-29 CHAOS-01].include?(case_id)
   # The staged gateway answers through an SSH forward that reaches this guest
   # from the router's address. Closing the home network would cut that too, and
   # the tunnel with it, which no real gateway is. An anchor before the App's
@@ -447,7 +447,7 @@ wait_for(280, 'The guest observer exceeded its deadline') do
     begin
       case name
       when 'gateway-channel-closed'
-        raise 'Unexpected gateway channel request' unless %w[OWN-TUN-17 OWN-TUN-25].include?(case_id)
+        raise 'Unexpected gateway channel request' unless %w[OWN-TUN-17 OWN-TUN-25 OWN-TUN-28 OWN-TUN-29 CHAOS-01].include?(case_id)
         read_command(PF, '-a', 'com.apple/100.VMTestGateway', '-F', 'rules')
         answer(directory, name, account, { closed: true })
       when /\A(?:held|after|sample|released)-[0-9]{1,2}\z/
@@ -468,8 +468,65 @@ wait_for(280, 'The guest observer exceeded its deadline') do
         raise 'Unexpected login rule request' unless case_id == 'OWN-TUN-25'
         guard!(account, 5)
         rules = read_command(PF, '-a', 'com.apple/300.AlwaysConnect', '-vsr')
-        card, packets = rules.scan(/^pass out quick on (\S+) inet proto tcp from any to \S+ port = \d+ no state\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/).first
-        answer(directory, name, account, { interface: card, packets: packets.to_i, attempt: name[/\d+\z/].to_i })
+        # Login gateway rule is no longer bound to one card (§135.1). Verify
+        # gateway packets are passed (not blocked) and actually leave on the
+        # second physical interface (bridge*).
+        rule_card, gw_ip, gw_port, pass_pkts = rules.scan(
+          /^pass out quick (?:on (\S+) )?inet proto tcp from any to (\S+) port = (\d+) no state\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/
+        ).first
+        block_pkts = rules[/^block drop out quick all\n\s*\[ Evaluations: \d+\s+Packets: (\d+)/, 1].to_i
+        second_if = read_command('/sbin/ifconfig', '-l').split.find { |iface| iface.match?(/\Abridge\d+\z/) }
+        second_if_pkts = 0
+        if second_if && gw_ip && gw_port
+          Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, '-n', '-l', '-i', second_if, '-c', '3',
+                       'tcp', 'and', 'dst', 'host', gw_ip, 'and', 'dst', 'port', gw_port) do |stdin, out, _err, wait|
+            stdin.close
+            deadline = now + 2.5
+            while now < deadline
+              ready = IO.select([out], nil, nil, [deadline - now, 0.2].min)
+              if ready
+                line = out.gets
+                break unless line
+                second_if_pkts += 1 if line.include?(gw_ip)
+                break if second_if_pkts >= 3
+              elsif !wait.alive?
+                break
+              end
+            end
+            Process.kill('TERM', wait.pid) if wait.alive? rescue nil
+            wait.join(1)
+            Process.kill('KILL', wait.pid) if wait.alive? rescue nil
+          end
+        end
+        answer(directory, name, account, {
+          interface: second_if,
+          rule_interface: rule_card,
+          packets: pass_pkts.to_i,
+          second_interface_packets: second_if_pkts,
+          block_packets: block_pkts,
+          attempt: name[/\d+\z/].to_i
+        })
+      when 'login-destinations-only'
+        raise 'Unexpected login destination check' unless case_id == 'OWN-TUN-28'
+        guard!(account, 5)
+        lines = read_command(PF, '-a', 'com.apple/300.AlwaysConnect', '-sr').lines.map(&:strip).reject(&:empty?)
+        has_block_all = lines.include?('block drop out quick all')
+        passes = lines.select { |line| line.start_with?('pass out ') }
+        allowed = lambda do |line|
+          line.include?(' on lo0 ') ||
+            line.match?(/\bon utun\d+\b/) ||
+            line.match?(/\bproto tcp from any to (?:192\.168|10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.0\.2\.)\S+ port = \d+\b/) ||
+            line.match?(/\bfrom any to (?:192\.168|10\.|172\.(?:1[6-9]|2\d|3[01])\.)\S+\b/) ||
+            line.include?('port = 68 to any port = 67') ||
+            line.include?('port = 546 to ff02::1:2 port = 547') ||
+            line.include?('to ff02::/16') ||
+            line.include?('to fe80::/10') ||
+            line.include?('224.0.0.251 port = 5353') ||
+            line.include?('ff02::fb port = 5353')
+        end
+        unexpected = passes.reject(&allowed)
+        answer(directory, name, account, { safe: has_block_all && unexpected.empty?, has_block_all: has_block_all,
+                                           pass_rules: passes.size, unexpected: unexpected })
       when 'freeze-helper'
         raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
         guard!(account, 60)

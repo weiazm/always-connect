@@ -39,6 +39,7 @@ SHARED_TEST_FILES = {"host.py", "batch.py", "faults.rb", "fixtures.rb", "guest.r
 # Some case entries point to a Python coordinator which calls a Ruby case.
 RUBY_CASE_GROUPS = {
     "cases_cli_extra.rb": ("fallback",),
+    "cases_foresight.rb": ("own-tunnel", "proxy", "hysteria", "split-proxy"),
     "cases_imm_04.rb": ("reroute",),
     "cases_lifecycle.rb": ("fallback", "lifecycle", "reboot"),
     "cases_protection.rb": ("protection", "network-faults"),

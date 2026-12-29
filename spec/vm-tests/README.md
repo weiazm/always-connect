@@ -280,7 +280,9 @@ GW=$(route -n get default | awk '/gateway:/{print $2}')
 | `clock-jump <+秒>` | `systemsetup -setusingnetworktime off; date $(date -v+<秒>S +%m%d%H%M%Y.%S)` | `date +%s` 比注入前大约多出设定秒数 | `systemsetup -setusingnetworktime on; sntp -sS time.apple.com` |
 | `router-lost` | `scutil` 把 `State:/Network/Service/<主服务>/IPv4` 的 `Router` 换成同网段不回 ARP 的地址 | 配置与默认路由都指向该地址 | `scutil` 写回原路由器 |
 | `router-switch` | 同 `router-lost`，但换成 `192.168.127.253`：用户态网络的路由器也用它应答 ARP 并转发，相当于另一台能用的路由器。不能用 `.254`，那是模拟 VPN 网关的地址 | 该地址有 ARP 应答，网络配置里的路由器已换 | `scutil` 写回原路由器 |
-| `second-interface` | 创建 `bridge1` 并把原物理网卡加为成员，配置同网段另一地址，经 `scutil` 写入动态存储 IPv4/DNS 键（`PrimaryRank=First`）并把该服务排到 `Setup:/Network/Global/IPv4` `ServiceOrder` 首位，由 `configd` 提升为首选 | `route -n get <路由器>` 指向 `bridge1`，原网卡仍保留原地址和路由器配置；未启用断线保护时经 `bridge1` 的路由器 ping 与 HTTPS 均通 | 恢复原 `ServiceOrder`，移除 `scutil` 动态存储键，停用并移除成员后销毁 `bridge1` |
+| `second-interface [mode] [dns] [rank]` | 创建 `bridge1` 并把原物理网卡加为成员；`same`（默认）为同网段同路由器，`other-router` 划出 `/25` 独立网段并指向用户态第二台路由器 `192.168.127.253`；经 `scutil` 写入动态存储 IPv4/DNS 键并按 `primary`/`secondary` 调整 `ServiceOrder` | 目标路由器路由落到预期接口，原网卡保留原地址与原路由器；未启用断线保护时经 `bridge1` 的路由器 ping 与 HTTPS 均通 | 恢复原 `ServiceOrder`，移除 `scutil` 动态存储键，停用并移除成员后销毁 `bridge1` |
+| `first-router-dead <网关IP>` | 在 `com.apple/150.VMTestRouterDead` 锚点加载拦截规则，丢弃原物理网卡发往指定网关 IP 的出站包，保留 SSH 与第二块网卡 | `pfctl -a com.apple/150.VMTestRouterDead -sr` 含该拦截规则 | 清空该测试锚点并释放 `pfctl -E` 令牌 |
+| `system-proxy <端口>` | 用 `networksetup` 将主网络服务的系统 HTTP 与 HTTPS 代理指向 `127.0.0.1:<端口>` 并开启 | `scutil --proxy` 显示 HTTP 与 HTTPS 代理均指向该回环端口 | 关闭系统 HTTP 与 HTTPS 代理并核对 `scutil --proxy` 恢复 |
 | `lo0-skip` | `printf 'set skip on lo0\n' \| pfctl -O -f -` | `pfctl -s Interfaces -v` 显示 `lo0 (skip)` | `pfctl -O -f /etc/pf.conf` |
 
 宿主机侧的注入只有一种：中断整批（HOST-07）。宿主机的网卡、路由、防火墙和 DNS 一律不碰。

@@ -724,7 +724,7 @@ steps = [
 expect = [
   "走 Cisco 的域名每次 2 秒内应答，直连网站可正常打开，alwaysconnect --json status 每次 2 秒内返回",
   "后台服务日志里该时间窗内的 [route] change 行数不超过 40 行",
-  "断开在 5 秒内完成并恢复直连；拦网下重新登录时，发往网关的包从第二块网卡出去；随后能重新连上并打开断线保护",
+  "断开在 5 秒内完成并恢复直连；拦网下重新登录时，第二块网卡上有发往网关的包且未被登录规则拦截（不绑死旧网卡）；随后能重新连上并打开断线保护",
 ]
 refs = ["DESIGN §134"]
 notes = "2026-12-29 真实故障：Wi-Fi 先连上，几秒后网线接入同一路由器。系统改走网线后新加的直连主机路由落在网线上，产品仍认定 Wi-Fi，约 60 秒一次的例行核对永远对不上，导致每秒约 4 次持续改路由停不下来；直连网站和代理全部不可用，域名解析越来越慢直至全无应答，面板状态与断开无反应，强制结束后台服务后本机转接端口未释放导致重新登录失败"
@@ -781,6 +781,83 @@ expect = [
 ]
 refs = ["DESIGN §134", "DESIGN §23.7"]
 notes = "2026-12-29 真实故障的后半段：后台服务堵死，强制结束后 App 的证书转接端口没人释放，之后每次登录都报端口被占用，只能退出 App"
+
+[[case]]
+id = "OWN-TUN-28"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_28"
+timeout_sec = 240
+harness = "batch"
+title = "等手机确认期间接入另一网段另一路由器的第二张网：确认后仍连上且未放开别的目的地"
+steps = [
+  "开启断线保护并向模拟网关发起登录，网关扣住密码应答使登录停在等手机确认",
+  "注入 second-interface（other-router）：接入不同网段（/25）和不同路由器（.253）的第二张网并成为系统首选",
+  "核对登录防火墙规则只放行网关与本地允许项、外部 HTTPS 仍被拦截，再放行手机确认完成登录",
+]
+expect = [
+  "换网前后断线保护全程保持拦截，没有放开别的目的地",
+  "放行确认后仅一次登录即成功连上，隧道 DNS 正常",
+]
+refs = ["DESIGN §135.1", "DESIGN §141"]
+notes = "提前排查 F-01：原登录规则到网关那条绑死登录开始时的物理网卡，等手机确认时插上另一台路由器的网线会导致登录流量全被拦死"
+
+[[case]]
+id = "OWN-TUN-29"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker"]
+entry = "py:connected_cases:case_own_tun_29"
+timeout_sec = 360
+harness = "batch"
+title = "原网络不通时：单网不乱换，有第二张网时自动切过去连回且断线保护不漏"
+steps = [
+  "连上模拟网关并开启断线保护；只有一张网时注入 first-router-dead 拦截第一张网发往网关的流量并断开隧道，保持 12 秒再恢复",
+  "接入不同路由器的第二张网（second-interface other-router），保持原会话不动，开启抓包后再次注入 first-router-dead 并断开隧道",
+]
+expect = [
+  "只有一张网时断线保护全程保持，不会离开原网络；恢复后连回",
+  "有第二张网时连续两次网关探测失败后自动切换到第二张网并连回，日志记录换网且网关路由落到第二张网，全程抓包无泄漏",
+]
+refs = ["DESIGN §135.1", "DESIGN §141"]
+notes = "提前排查 F-03：会话守住原路由器避免多一次手机确认，但原网络已不再转发且存在另一张可用网时会永远卡在重连"
+
+[[case]]
+id = "OWN-TUN-30"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "fault_worker", "console"]
+entry = "py:connected_cases:case_own_tun_30"
+timeout_sec = 240
+harness = "batch"
+title = "系统 HTTP/HTTPS 代理指向本机无人监听端口时：Cisco 60 秒不断开且面板说明代理没在运行"
+steps = [
+  "选一个本机无人监听的回环端口，注入 system-proxy 将系统 HTTP 与 HTTPS 代理指向该端口",
+  "连接模拟网关并保持 60 秒（跨过 30 秒首连自检窗口），期间检查连接状态与体检项",
+  "打开菜单栏面板识别提示文案",
+]
+expect = [
+  "60 秒内持续保持 connected 不被误断，隧道测试站点收到 App 自检请求",
+  "体检标出本地代理异常，面板说明系统设置里的代理没有在运行",
+]
+refs = ["DESIGN §135.4", "DESIGN §141"]
+notes = "提前排查 F-06：旧版 App 自检与连接走系统代理设置，别的代理软件退出留下失效代理会导致 Cisco 连上 30 秒被当成上不了网断开"
 
 [[case]]
 id = "OWN-TUN-03"
@@ -6598,6 +6675,82 @@ expect = [
 ]
 refs = ["DESIGN §129", "L94"]
 notes = "验证扩展至全部 TCP 托管协议并启用 viaCisco 后，在真实签名来宾中经密钥链凭据、单进程托管引擎与代理虚拟网卡端到端降级接管正常"
+
+[[case]]
+id = "PRX-26"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "proxy"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "dns_control", "product_probe", "dns_switch", "direct_origin", "tls_cert", "guarded_run", "fault_worker"]
+entry = "ruby:cases_foresight:case_prx_26"
+timeout_sec = 180
+harness = "batch"
+title = "只开代理时接入第二张网成为首选且第一张网 DNS 停答：普通域名和代理域名均可用"
+steps = [
+  "在只开代理模式下核对基线普通域名与代理域名均可用",
+  "注入 second-interface（other-router，指定第二张网 DNS 为 192.0.2.54 且为首选），将第一张网 DNS 夹具设为静默不答",
+  "解析普通域名并直连打开源站，再解析并经代理打开代理域名",
+]
+expect = [
+  "15 秒内转发器改问第二张网 DNS（192.0.2.54），普通域名解析成功且直连 HTTPS 正常",
+  "代理域名仍解析到合成地址并经 SOCKS5 代理打开",
+]
+refs = ["DESIGN §135.1", "DESIGN §141"]
+notes = "提前排查 F-02：只开代理没有 VPN 会话可守，原先仍沿用旧网络导致旧网 DNS 不通时普通域名全部失效"
+
+[[case]]
+id = "PRX-27"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "hysteria"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "hysteria_vault", "tls_cert", "guarded_run", "fault_worker"]
+entry = "ruby:cases_foresight:case_prx_27"
+timeout_sec = 180
+harness = "batch"
+title = "只开代理下托管代理持长连接时直接切网卡：新连接 15 秒内恢复"
+steps = [
+  "在只开代理模式下启用托管 Hysteria2 夹具并保持一条活跃 TLS 长连接",
+  "不经过断网间隙，直接注入 second-interface（other-router）切换系统首选物理网卡",
+  "逐秒发起新的托管代理 HTTPS 请求直至恢复",
+]
+expect = [
+  "15 秒内新连接经托管代理恢复成功并返回夹具响应，托管客户端进程存活且分流代理正常",
+]
+refs = ["DESIGN §135.2", "DESIGN §141"]
+notes = "提前排查 F-04：直接换网卡时旧节点被清掉，但因服务器地址未变后台误以为无需重建，托管代理一直停在不可用"
+
+[[case]]
+id = "PRX-28"
+feature = "split-proxy"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "split-proxy"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "tls_cert", "guarded_run"]
+entry = "ruby:cases_foresight:case_prx_28"
+timeout_sec = 180
+harness = "batch"
+title = "80 条代理长连接同时保持时：普通域名照常解析，后台服务不占满 CPU"
+steps = [
+  "在只开代理模式下同时建立并保持 80 条经 SOCKS5 的 TLS 长连接",
+  "连接保持期间连续做 5 次普通域名解析，并采样后台服务 CPU 与 status 响应",
+]
+expect = [
+  "80 条长连接全部建立；5 次普通域名解析每次 2 秒内返回正确地址",
+  "后台服务未重启、CPU 低于 50%，alwaysconnect --json status 2 秒内返回",
+]
+refs = ["DESIGN §135.3", "DESIGN §141"]
+notes = "提前排查 F-05：launchd 默认 256 描述符上限在约 55 条代理连接时耗尽，导致域名转发、pfctl、route 全部失败且接入循环空转占满 CPU"
 
 [[case]]
 id = "CFG-13"

@@ -79,7 +79,7 @@ GUEST_PROBE_HOST = "example.org"
 FIXTURE_CERTIFICATE_NAME = "AlwaysConnect VM fixture"
 SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "CFG-13")
+HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "PRX-27", "CFG-13")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
 CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
@@ -89,7 +89,8 @@ CSTP_FIXTURE_PASSWORD = "synthetic-cstp-fixture"
 CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "DIAG-11",
-                  "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-03"}
+                  "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-03",
+                  "PRX-26", "PRX-27", "PRX-28"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
 
@@ -2667,10 +2668,11 @@ def run_case(guest, output, case_id, dns_control=None):
             cleanup.enter_context(legacy_proxy_route(guest))
         if case_id == "DIAG-12":
             cleanup.enter_context(test_dns(guest))
-        if case_id == "DNS-17":
+        if case_id in ("DNS-17", "PRX-26"):
             # Keep the verified baseline resolver available during guarded rollback.
             # The replacement peer listens on a separate guest-only address.
-            baseline = cleanup.enter_context(test_dns(guest, product_probe=True))
+            baseline = cleanup.enter_context(test_dns(guest, product_probe=True,
+                                                      control_dir=dns_control if case_id == "PRX-26" else None))
             guest.root("/sbin/ifconfig", "en0", "alias", DNS_SWITCH_ADDRESS, "netmask", "255.255.255.255")
             cleanup.callback(guest.root, "/sbin/ifconfig", "en0", "-alias", DNS_SWITCH_ADDRESS)
             cleanup.enter_context(launch_dns_peer(guest, DNS_SWITCH_JOB, DNS_SWITCH_ADDRESS,
@@ -2681,7 +2683,7 @@ def run_case(guest, output, case_id, dns_control=None):
         if case_id == "EGR-21":
             cleanup.enter_context(test_dns(guest, product_probe=True))
             trust_fixture_certificate(guest)
-        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08",
+        if case_id in ("PRX-01", "PRX-02", "PRX-06", "PRX-14", "PRX-26", "IMM-01", "IMM-03", "EGR-04", "EGR-06", "EGR-08",
                        *DIRECT_COUNTER_CASES):
             cleanup.enter_context(direct_origin(guest, case_id))
         if case_id in OWN_TUN_CASES:
@@ -2806,8 +2808,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
         with ExitStack() as cleanup:
             dns_control = None
             declared_fixtures = (not service_cases.ISOLATED.isdisjoint(selected) or
-                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16", "RUN-18",
-                                                 "EGR-16", "EGR-17", "TRF-02", "UI-03", "NQ-03"} for case_id in selected))
+                                 any(case_id in {"DROP-13", "OD-02", "CLI-11", "PRX-16", "PRX-26", "PRX-27", "PRX-28",
+                                                 "RUN-18", "EGR-16", "EGR-17", "TRF-02", "UI-03", "NQ-03"} for case_id in selected))
             if declared_fixtures:
                 dns_control = cleanup.enter_context(regression_guest.prepare_fixtures(
                     sys.modules[__name__], guest, [row for row in rows if row["id"] in selected]))
