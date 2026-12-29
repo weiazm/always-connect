@@ -288,6 +288,10 @@ final class Client {
     let networkFacts = FactsReader()
     let dropTracker = Tracker()
     var resettingNetwork = false
+    var connection: AnyObject? = nil
+    var helperAvailable = true
+    var helperConnectionRefused = false
+    func probeHelperUnavailable(connectionRefused: Bool) {}
     var helperUnresponsive = false
     var hasCredentials = true
     var starts = 0

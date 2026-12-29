@@ -5489,11 +5489,12 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:scripts/session-test.sh sigterm-releases-network sigterm-update-keeps-hold"
+entry = "mock:scripts/session-test.sh sigterm-releases-network"
 timeout_sec = 600
 title = "关闭后台项时 SIGTERM 释放网络、识别系统禁用与退出兜底（模拟）"
 run = [
-  "scripts/session-test.sh sigterm-releases-network sigterm-update-keeps-hold",
+  "scripts/session-test.sh sigterm-releases-network",
+  "scripts/session-test.sh sigterm-update-keeps-hold",
   "scripts/service-swap-test.sh",
   "scripts/helper-installer-test.sh",
   "cd core && cargo test network_snapshot",

@@ -61,6 +61,7 @@ final class HelperClient {
     var hasCredentials = true
     var onDemandPaused = false
     var onDemandRuleName: String?
+    var authRefused = false
     var dropRetryCount = 0
     var networkHeld = false
     private var holdReadVersion: UInt64 = 0
