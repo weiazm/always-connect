@@ -966,13 +966,20 @@ def case_own_tun_24(scratch)
 
         # Drop protection came on after this login. Exit protection starts the
         # login over behind it and must keep the session: no second approval.
+        # Record `before` BEFORE staging the enabled rule so that if setting
+        # the rule activates egress immediately, the reconnect is counted once
+        # rather than racing ahead of `before`.
         FileUtils.touch(File.join(session.directory, 'serve-doh'))
         rule = vm_egress_fixture_rule('VM direct login', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
-        vm_egress_set_rules(rule)
         before = connected_counts(session.directory)
-        cli('egress', 'set', 'on')
+        vm_egress_set_rules(rule)
+        cli('egress', 'set', 'on') unless vm_egress_status['on'] == true
         seen[:protected_after] = connected_again(session, before)
         wait_until(15, 'Exit protection did not become active') { vm_egress_status['active'] == true }
+        wait_until(15, 'The App did not report sites answering after exit protection reconnect') do
+          cli_json('status')['network'] == 'ok'
+        end
+        seen[:network_after_egress] = 'ok'
         seen[:answered_after] = dns_tunnel_answered(session.directory, 'turning exit protection on')
         last_curl = {}
         wait_until(15, 'The protected site did not open from an allowed country') do

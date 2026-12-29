@@ -9,7 +9,8 @@ CHAOS_DEFAULT_STEPS = 14
 CHAOS_TIME_BUDGET_SECONDS = 420
 CHAOS_STATUS_LIMIT_SECONDS = 1.0
 CHAOS_CONVERGE_LIMIT_SECONDS = 45.0
-CHAOS_PROXY_CONVERGE_LIMIT_SECONDS = 15.0
+CHAOS_PROXY_TOGGLE_LIMIT_SECONDS = 2.0
+CHAOS_PROXY_RESTART_LIMIT_SECONDS = 15.0
 CHAOS_DISCONNECT_LIMIT_SECONDS = 5.0
 CHAOS_STEP_ROUTE_CHANGE_LIMIT = 15
 CHAOS_TOTAL_ROUTE_CHANGE_LIMIT = 60
@@ -309,12 +310,13 @@ def chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
     command_ok: cmd[:ok], restored: restored, seconds: elapsed }
 end
 
-def chaos_verify_proxy_site(scratch, conn_state, state_label)
-  # Bounded convergence wait for split proxy after rule toggle (DESIGN §93.1 1s
-  # reroute coalescing) or background service restart (App's 2s restart recovery
-  # + proxy-only startup). A genuinely broken proxy still fails after the bound.
+def chaos_verify_proxy_site(scratch, conn_state, state_label, limit: CHAOS_PROXY_TOGGLE_LIMIT_SECONDS)
+  # Bounded convergence wait for split proxy:
+  # - toggle_proxy / normal steps: <= 2.0s (matches DESIGN §93.1 1s reroute coalescing + DNS flush)
+  # - restart_helper: <= 15.0s (App's 2s restart recovery + proxy-only startup)
+  # Always returns [failure_or_nil, waited_seconds] so every step records exact wait time.
   started = lifecycle_now
-  deadline = started + CHAOS_PROXY_CONVERGE_LIMIT_SECONDS
+  deadline = started + limit
   last_ip = nil
   last_err = nil
   loop do
@@ -328,30 +330,35 @@ def chaos_verify_proxy_site(scratch, conn_state, state_label)
     if proxy_ip
       begin
         vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s)
-        return nil
+        return [nil, (lifecycle_now - started).round(3)]
       rescue StandardError => err
         last_err = safe_error(err.message)
       end
     end
     break if lifecycle_now >= deadline
 
-    sleep 0.5
+    sleep 0.2
   end
-  {
-    ok: false,
-    invariant: 'traffic_policy',
-    reason: "Proxied site #{PROXY_HOST} failed while split proxy was enabled (#{state_label})",
-    detail: {
-      state: conn_state,
-      proxy_ip: last_ip&.to_s,
-      last_error: last_err,
-      waited_s: (lifecycle_now - started).round(2)
-    }.compact
-  }
+  waited = (lifecycle_now - started).round(3)
+  [
+    {
+      ok: false,
+      invariant: 'traffic_policy',
+      reason: "Proxied site #{PROXY_HOST} failed while split proxy was enabled (#{state_label}, waited #{waited}s, limit #{limit}s)",
+      detail: {
+        state: conn_state,
+        proxy_ip: last_ip&.to_s,
+        last_error: last_err,
+        waited_s: waited,
+        limit_s: limit
+      }.compact
+    },
+    waited
+  ]
 end
 
 def chaos_check_invariants(scratch, session, id, expected, step_route_changes, total_route_changes,
-                           sample_seq, disconnect_result: nil)
+                           sample_seq, disconnect_result: nil, action: nil)
   # 1. Status must respond within 1 second.
   st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
   parsed = st[:ok] ? (JSON.parse(st[:out]) rescue nil) : nil
@@ -413,6 +420,9 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
   conn_state = parsed.dig('connection', 'state')
   holding = parsed.dig('drop_protection', 'holding') == true
   converge_seconds = 0.0
+  converge_trace = []
+  proxy_wait_seconds = nil
+  proxy_limit = action == 'restart_helper' ? CHAOS_PROXY_RESTART_LIMIT_SECONDS : CHAOS_PROXY_TOGGLE_LIMIT_SECONDS
 
   if expected[:connected]
     converge_started = lifecycle_now
@@ -426,6 +436,7 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
     dns_ok = false
     site_ok = false
     converged = false
+    converge_attempts = 0
 
     loop do
       if last_holding
@@ -461,6 +472,7 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
         end
       end
 
+      converge_attempts += 1
       if last_state == 'connected'
         last_tunnel = own_tun_interface
         last_unlisted_if = own_tun_route(CONNECTED_UNLISTED).last
@@ -469,16 +481,25 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
             converged = true
             break
           else
+            dns_started = lifecycle_now
             dns_res = connected_timed_capture('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', OWN_TUN_NAME, limit: 5)
+            dns_s = (lifecycle_now - dns_started).round(3)
             answers = dns_res[:out].scan(/^ip_address: (\S+)/).flatten
             dns_ok = dns_res[:ok] && answers.include?(OWN_TUN_ANSWER)
+            web_started = lifecycle_now
             site_ok = dns_ok && chaos_tunnel_web_ok?(session)
+            web_s = (lifecycle_now - web_started).round(3)
             if dns_ok && site_ok
               converged = true
               break
             end
+            converge_trace << { attempt: converge_attempts, state: last_state, dns_ok: dns_ok, dns_s: dns_s, site_ok: site_ok, web_s: web_s }
           end
+        else
+          converge_trace << { attempt: converge_attempts, state: last_state, tunnel: last_tunnel, unlisted_if: last_unlisted_if }
         end
+      else
+        converge_trace << { attempt: converge_attempts, state: last_state, holding: last_holding }
       end
 
       break if lifecycle_now >= converge_deadline
@@ -513,7 +534,7 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
     holding = last_holding
 
     if expected[:proxy_on] && !expected[:egress_on] && !expected[:dns_down]
-      proxy_failure = chaos_verify_proxy_site(scratch, conn_state, 'connected')
+      proxy_failure, proxy_wait_seconds = chaos_verify_proxy_site(scratch, conn_state, 'connected', limit: proxy_limit)
       return proxy_failure if proxy_failure
     end
   else
@@ -539,12 +560,12 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
       }
     end
     if expected[:proxy_on] && !expected[:egress_on] && !expected[:dns_down]
-      proxy_failure = chaos_verify_proxy_site(scratch, conn_state, 'disconnected')
+      proxy_failure, proxy_wait_seconds = chaos_verify_proxy_site(scratch, conn_state, 'disconnected', limit: proxy_limit)
       return proxy_failure if proxy_failure
     end
   end
 
-  {
+  result = {
     ok: true,
     status_seconds: st[:seconds],
     converge_seconds: converge_seconds,
@@ -553,6 +574,9 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
     step_route_changes: step_route_changes,
     total_route_changes: total_route_changes
   }
+  result[:proxy_wait_seconds] = proxy_wait_seconds unless proxy_wait_seconds.nil?
+  result[:converge_trace] = converge_trace.first(8) unless converge_trace.empty?
+  result
 end
 
 def chaos_build_failure(seed:, max_steps:, skip_steps:, failed_step:, invariant_name:, reason:, detail:, sequence:, directory: nil)
@@ -740,7 +764,7 @@ def case_chaos_01(scratch)
           total_route_changes += step_rc if step_rc
           verdict = chaos_check_invariants(
             scratch, session, id, expected, step_rc, total_route_changes, sample_seq,
-            disconnect_result: disconnect_result
+            disconnect_result: disconnect_result, action: action
           )
           executed << {
             step: step_num,

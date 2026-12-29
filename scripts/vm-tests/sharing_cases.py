@@ -24,7 +24,7 @@ def case_dns_21(guest, output):
         return _guest_result(output, 1)
 
 
-def _green_badge_pixels(frame, location):
+def _decode_rgb_png(frame):
     # Console.screenshot emits unfiltered RGB PNG rows.
     if frame[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("Expected a console PNG")
@@ -44,6 +44,11 @@ def _green_badge_pixels(frame, location):
     stride = 1 + width * 3
     if len(data) != height * stride:
         raise ValueError("Unexpected console PNG size")
+    return width, height, stride, data
+
+
+def _green_badge_pixels(frame, location):
+    width, height, stride, data = _decode_rgb_png(frame)
     x, y = round(location["x"] * width), round(location["y"] * height)
     if not (17 <= x < width - 17 and 8 <= y < height - 8):
         raise ValueError("DNS replacement badge is outside the console")
@@ -57,6 +62,53 @@ def _green_badge_pixels(frame, location):
             red, green_channel, blue = data[pixel:pixel + 3]
             green += green_channel - max(red, blue) >= 28
     return green
+
+
+def _switch_center_beside(frame, badge):
+    """Locate the Toggle(.switch) directly to the right of `badge` on the import sheet
+    by actual rendered geometry (aligned with the active blue toggle on the row above,
+    or by finding the switch bounding span past the pill gap) instead of a fixed offset."""
+    width, height, stride, data = _decode_rgb_png(frame)
+    bx = round(badge["x"] * width)
+    by = round(badge["y"] * height)
+    # 1. Prefer the active blue switch directly above in the same VStack column
+    #    (the egress row right above Cisco DNS starts enabled).
+    top = max(0, by - round(height * 0.12))
+    bottom = max(top, by - round(height * 0.03))
+    right_limit = min(width, bx + round(width * 0.12))
+    blue_xs = []
+    for y in range(top, bottom):
+        start = y * stride + 1
+        for x in range(bx, right_limit):
+            r, g, b = data[start + x * 3:start + x * 3 + 3]
+            if b > 180 and r < 110 and g < 180:
+                blue_xs.append(x)
+    if len(blue_xs) >= 20:
+        return {"x": ((min(blue_xs) + max(blue_xs)) / 2) / width, "y": badge["y"]}
+    # 2. Fallback: scan rightward on the badge's own row past the white gap after
+    #    the pill to find the grey switch outline/track and click its center.
+    band_top = max(0, by - 12)
+    band_bot = min(height, by + 13)
+    in_gap = False
+    switch_xs = []
+    for x in range(bx + 10, right_limit):
+        dark = False
+        for y in range(band_top, band_bot, 2):
+            p = y * stride + 1 + x * 3
+            if (data[p] + data[p + 1] + data[p + 2]) < 710:
+                dark = True
+                break
+        if not in_gap:
+            if not dark:
+                in_gap = True
+        else:
+            if dark:
+                switch_xs.append(x)
+            elif switch_xs and x - switch_xs[-1] > 18:
+                break
+    if switch_xs:
+        return {"x": ((min(switch_xs) + max(switch_xs)) / 2) / width, "y": badge["y"]}
+    raise RuntimeError("Could not locate the DNS replacement switch beside its badge")
 
 
 def _replacement_badge(rows):
@@ -167,7 +219,7 @@ class _ShareImportConsole:
             temporary_frame.write_bytes(frame)
             recognized = json.loads(run_ocr((str(self.host.OCR), str(temporary_frame))))
         badge = _replacement_badge(recognized)
-        return (badge, _green_badge_pixels(frame, badge)) if badge else None
+        return (badge, _green_badge_pixels(frame, badge), frame) if badge else None
 
     def import_button(self):
         cancel = self.visible("取消")
@@ -190,11 +242,25 @@ def case_cfg_12(guest, output):
         filename = ready["filename"]
         _require(filename == "guestshare.toml", "Unexpected multi-section share fixture")
         ui.open_preview(filename, downloads=True)
-        # Keep the frame: without it a failure does not say what the sheet showed.
-        badge, unchecked = host.await_condition(10, "The import sheet did not show the DNS replacement",
-                                               lambda: ui.capture_badge(output / "import-sheet.png"))
+        # Wait until the import sheet finishes animating so the switch coordinates are steady.
+        last_y = None
+        def steady_badge():
+            nonlocal last_y
+            found = ui.capture_badge(output / "import-sheet.png")
+            if not found:
+                last_y = None
+                return None
+            y = found[0]["y"]
+            settled = last_y is not None and abs(y - last_y) < 0.003
+            last_y = y
+            return found if settled else None
+
+        badge, unchecked, frame = host.await_condition(12, "The import sheet did not show the DNS replacement", steady_badge)
         _require(unchecked == 0, "The DNS replacement started selected")
-        ui.click(ui.offset(badge, dx=74))
+        switch_point = _switch_center_beside(frame, badge)
+        ui.click(switch_point)
+        with ui.connect() as screen:
+            screen.move(60, 1000)
         host.await_condition(10, "The DNS replacement did not become selected",
                              lambda: (observed := ui.capture_badge(None)) and observed[1] >= 16)
         (output / "preview-selected").touch()
