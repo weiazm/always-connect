@@ -624,6 +624,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             }
         }
         if parsed == .disconnected, old != .disconnected {
+            if detail == "网关拒绝了客户端证书，请检查证书是否已过期或联系管理员更新",
+               let dated = CertificateRelay.expiredDetailAfterGatewayRefusal(choice: ProfileStore.loadAppSettings().clientCertificate) {
+                self.detail = dated
+                self.lastError = dated
+            }
             fetchSessionInfo { [weak self] info in
                 guard let self, let (reason, retries) = info else { return }
                 self.terminalReasonCode = reason

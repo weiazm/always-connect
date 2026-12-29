@@ -166,7 +166,7 @@ mod tests {
             for line in source.lines().filter(|line| line.contains("let reason = result.certificateRejected ?")) {
                 texts.extend(all(line, r#""([^"]+)""#));
             }
-            texts.extend(all(source, r#"(?:loginStepFailed|finish)\("([^"]+)"|\?\? "：([^"]+)""#));
+            texts.extend(all(source, r#"(?:loginStepFailed|finish)\((?:\.\w+\()?"([^"]+)"|\?\? "：([^"]+)""#));
         }
         texts.extend(all(block(include_str!("../../Sources/Shared/HelperXPC.swift"), "enum ProtectedLoginNotice"), r#" = "([^"]+)""#));
         texts.extend(all(include_str!("../../Sources/Helper/HelperDaemon.swift"),

@@ -719,30 +719,39 @@ extension HelperClient {
         return true
     }
 
+    private enum RelayPreparationFailure {
+        case certificateUnavailable(String)
+        case retryable(String)
+    }
+
     private func startOwnConnection(_ profile: Profile, username: String, password: String,
                                     server: String, addresses: [String]?, session: UInt64) {
         activeConnectionServer = server
         activeConnectionProfileServer = profile.server
         // Keychain stays keyed by the entry name the user typed; only
         // the Helper gets the resolved address (DESIGN.md §20.6).
-        prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] error in
+        prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] failure in
             guard let self, self.sessions.isCurrent(session) else { return }
-            if let error {
-                self.lastError = error
-                self.detail = error
-                if error.contains("过期") || error.contains("找不到设置里选的证书") {
+            if let failure {
+                switch failure {
+                case .certificateUnavailable(let message):
+                    self.lastError = message
+                    self.detail = message
                     self.preparingEngine = false
-                    self.loginStepFailure = error
+                    self.loginStepFailure = message
                     RelayLog.write("login: stopped before engine: certificate unavailable")
                     Observability.record(.loginPreparationFailed, .relayUnavailable)
                     self.watchLogin("stopped")
                     if self.networkHeld {
-                        self.loginProtectionNotice = error + "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」"
+                        self.loginProtectionNotice = message + "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」"
                     }
                     return
+                case .retryable(let error):
+                    self.lastError = error
+                    self.detail = error
+                    self.loginStepFailed(error, kind: .relayUnavailable)
+                    return
                 }
-                self.loginStepFailed(error, kind: .relayUnavailable)
-                return
             }
             RelayLog.write("login: relay ready")
             Observability.record(.relayReady)
@@ -815,17 +824,17 @@ extension HelperClient {
     /// Helper to go through it; with no certificate in use, tell it to
     /// go straight to the gateway. Completion on main: nil = ready to
     /// connect, else what to show the user.
-    private func prepareRelay(server: String, authorisedAddresses: [String]? = nil, completion: @escaping (String?) -> Void) {
+    private func prepareRelay(server: String, authorisedAddresses: [String]? = nil, completion: @escaping (RelayPreparationFailure?) -> Void) {
         takeRelay(clearTrustNotice: false)?.stop()
         retiringRelay?.stop()
         retiringRelay = nil
         let generation = relayGeneration
         let choice = ProfileStore.loadAppSettings().clientCertificate
         // A disconnect during the preparation wins: nothing to report.
-        let finish: (String?) -> Void = { error in
+        let finish: (RelayPreparationFailure?) -> Void = { failure in
             DispatchQueue.main.async {
                 guard generation == self.relayGeneration else { return }
-                completion(error)
+                completion(failure)
             }
         }
         DispatchQueue.global(qos: .userInitiated).async {
@@ -833,8 +842,12 @@ extension HelperClient {
             // started elsewhere would block this tunnel (§124).
             if ac_cisco_release_session() != 0 { RelayLog.write("login: ended the Cisco Secure Client session") }
             let address = GatewayAddress(server)
-            let preferredIdentity = address.flatMap { CertificateMemory.load($0.host) }
-            let resolution = CertificateRelay.resolveLoginIdentity(choice: choice, preferred: preferredIdentity)
+            let exactPrevious = address.flatMap { CertificateMemory.loadExact($0.host) }
+            let preferredIdentity = exactPrevious ?? address.flatMap { CertificateMemory.load($0.host) }
+            let resolution = CertificateRelay.resolveLoginIdentity(
+                choice: choice,
+                preferred: preferredIdentity,
+                hostPreviouslyUsedCertificate: exactPrevious != nil)
             let identity: CertificateRelay.ClientIdentity
             switch resolution {
             case .use(let chosen):
@@ -847,13 +860,13 @@ extension HelperClient {
                 }
                 return
             case .expired(let date, let manual):
-                finish(CertificateRelay.expiredMessage(expires: date, manual: manual))
+                finish(.certificateUnavailable(CertificateRelay.expiredMessage(expires: date, manual: manual)))
                 return
             case .missingManual:
-                finish("找不到设置里选的证书，请重新选择")
+                finish(.certificateUnavailable("找不到设置里选的证书，请重新选择"))
                 return
             }
-            guard let address else { finish("服务器地址无效"); return }
+            guard let address else { finish(.retryable("服务器地址无效")); return }
             // The automatic choice follows renewals and removals while connected (§45, §137);
             // a manual one stays the user's choice.
             let relayHost = address.host
@@ -884,7 +897,7 @@ extension HelperClient {
                         do {
                             prepared = try relay.prepare(prefer: memory.last, avoid: avoid, known: authorisedAddresses ?? memory.addresses, resolved: addresses)
                         } catch {
-                            finish(error.localizedDescription)
+                            finish(.retryable(error.localizedDescription))
                             return
                         }
                         GatewayMemory.save(address.host, last: prepared.gatewayIp,
@@ -915,7 +928,7 @@ extension HelperClient {
                                                   serverPin: prepared.serverPin) { pem in
                                 guard generation == self.relayGeneration else { return }
                                 guard let pem, let der = Self.certificateDER(pem: pem) else {
-                                    finish("后台服务需要更新：在菜单栏面板里点「更新」")
+                                    finish(.retryable("后台服务需要更新：在菜单栏面板里点「更新」"))
                                     return
                                 }
                                 self.relay = relay
@@ -928,7 +941,7 @@ extension HelperClient {
                                         if let error {
                                             self.relay = nil
                                             relay.stop()
-                                            completion(error.localizedDescription)
+                                            completion(.retryable(error.localizedDescription))
                                             return
                                         }
                                         completion(nil)
@@ -1322,10 +1335,19 @@ enum GatewayMemory {
 enum CertificateMemory {
     private static let key = "AlwaysConnectLastLoginCertificate"
 
-    static func load(_ host: String) -> CertificateRelay.IssuerSubject? {
+    /// Exact host match only (no `*` fallback): true iff this gateway previously
+    /// succeeded with a client certificate (F-11).
+    static func loadExact(_ host: String) -> CertificateRelay.IssuerSubject? {
+        guard !host.isEmpty else { return nil }
         let all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
-        let pair = all[host] ?? all["*"]
-        guard let pair, pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty else { return nil }
+        guard let pair = all[host], pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty else { return nil }
+        return CertificateRelay.IssuerSubject(issuer: pair[0], subject: pair[1])
+    }
+
+    static func load(_ host: String) -> CertificateRelay.IssuerSubject? {
+        if let exact = loadExact(host) { return exact }
+        let all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
+        guard let pair = all["*"], pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty else { return nil }
         return CertificateRelay.IssuerSubject(issuer: pair[0], subject: pair[1])
     }
 

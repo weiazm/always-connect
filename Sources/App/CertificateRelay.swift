@@ -326,6 +326,7 @@ final class CertificateRelay {
 
     static func decideLoginIdentity(choice: String?, valid: [IdentityRecord], all: [IdentityRecord],
                                     preferred: IssuerSubject? = nil,
+                                    hostPreviouslyUsedCertificate: Bool = false,
                                     now: Date = Date()) -> LoginIdentityDecision {
         if choice == "none" { return .noneExplicit }
         if let digest = choice {
@@ -351,12 +352,23 @@ final class CertificateRelay {
         if let best = validCandidates.first {
             return .use(best.digest)
         }
+        // Only stop locally for an expired automatic certificate when this exact
+        // gateway previously logged in with a client certificate (F-11). Gateways
+        // that do not require a client certificate (§133) must keep logging in direct.
+        guard hostPreviouslyUsedCertificate else { return .noCertificate }
         let expiredCandidates = all
             .filter { !$0.selfSigned && ($0.expires ?? .distantFuture) <= now }
             .sorted {
                 ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
                     > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
             }
+        if let preferred,
+           let matched = expiredCandidates.first(where: {
+               $0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject
+           }),
+           let date = matched.expires {
+            return .expired(date, manual: false)
+        }
         if let latestExpired = expiredCandidates.first, let date = latestExpired.expires {
             return .expired(date, manual: false)
         }
@@ -364,6 +376,7 @@ final class CertificateRelay {
     }
 
     static func resolveLoginIdentity(choice: String?, preferred: IssuerSubject? = nil,
+                                     hostPreviouslyUsedCertificate: Bool = false,
                                      now: Date = Date()) -> LoginIdentityResolution {
         if choice == "none" { return .noneExplicit }
         let valid = clientIdentities()
@@ -377,12 +390,16 @@ final class CertificateRelay {
         if choice == nil, let best = loginCandidates(preferring: preferred).first {
             return .use(best)
         }
+        guard choice != nil || hostPreviouslyUsedCertificate else { return .noCertificate }
         let all = allClientIdentities(validOnly: false)
         let allRecords = all.map {
             IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
                            selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
         }
-        switch decideLoginIdentity(choice: choice, valid: validRecords, all: allRecords, preferred: preferred, now: now) {
+        switch decideLoginIdentity(choice: choice, valid: validRecords, all: allRecords,
+                                   preferred: preferred,
+                                   hostPreviouslyUsedCertificate: hostPreviouslyUsedCertificate,
+                                   now: now) {
         case .use(let digest):
             if let match = valid.first(where: { $0.digest == digest }) { return .use(match) }
             return .noCertificate
@@ -391,6 +408,33 @@ final class CertificateRelay {
         case .expired(let date, let manual): return .expired(date, manual: manual)
         case .missingManual: return .missingManual
         }
+    }
+
+    /// When a gateway explicitly rejects client certificates (Certificate Validation
+    /// Failure) and this Mac has only an expired company certificate, return the
+    /// message naming its expiry date (F-11).
+    static func expiredDetailAfterGatewayRefusal(choice: String?, valid: [IdentityRecord],
+                                                 all: [IdentityRecord], now: Date = Date()) -> String? {
+        guard choice != "none" else { return nil }
+        if case .expired(let date, let manual) = decideLoginIdentity(
+            choice: choice, valid: valid, all: all, hostPreviouslyUsedCertificate: true, now: now
+        ) {
+            return expiredMessage(expires: date, manual: manual)
+        }
+        return nil
+    }
+
+    static func expiredDetailAfterGatewayRefusal(choice: String?, now: Date = Date()) -> String? {
+        guard choice != "none" else { return nil }
+        let valid = clientIdentities().map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
+        let all = allClientIdentities(validOnly: false).map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
+        return expiredDetailAfterGatewayRefusal(choice: choice, valid: valid, all: all, now: now)
     }
 
     static func expiredMessage(expires: Date, manual: Bool) -> String {
