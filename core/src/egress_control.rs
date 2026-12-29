@@ -484,6 +484,9 @@ struct ControlState {
     peer: Option<UnixStream>,
     peer_id: u64,
     epoch: u64,
+    /// Per-path invalidation counters so updating/removing one proxy discards
+    /// its own stale probes without retiring Cisco or other paths (§139, F-27).
+    path_epochs: HashMap<EgressPath, u64>,
     /// Keyed by (gate peer, request id); explicit rechecks use peer 0,
     /// relay checks use peer u64::MAX.
     checks: HashMap<(u64, u64), ActiveCheck>,
@@ -665,9 +668,39 @@ impl ControlState {
         self.wake_relay_waiters(None, "block");
     }
 
+    fn path_epoch(&self, path: EgressPath) -> u64 {
+        self.path_epochs.get(&path).copied().unwrap_or(0)
+    }
+
     fn invalidate_path(&mut self, path: EgressPath) {
+        let entry = self.path_epochs.entry(path).or_insert(0);
+        *entry = entry.wrapping_add(1);
         self.cache.forget_path(path);
         self.wake_relay_waiters(Some(path), "block");
+        if path.is_cisco() {
+            self.send("{\"invalidate\":true}");
+        }
+    }
+
+    fn affected_proxies(&self, active: &std::collections::HashSet<usize>, changed: &[usize]) -> Vec<usize> {
+        let mut affected: std::collections::HashSet<usize> = changed.iter().copied().collect();
+        let mut note = |path: EgressPath| {
+            if let EgressPath::Proxy(n) = path {
+                if !active.contains(&n) { affected.insert(n); }
+            }
+        };
+        for failed in self.failures.values() {
+            for f in failed { note(f.target.path); }
+        }
+        for st in &self.status.groups {
+            for p in &st.paths {
+                if let Some(path) = EgressPath::parse(&p.path) { note(path); }
+            }
+        }
+        for k in self.cache.fresh.keys().chain(self.cache.running.keys()).chain(self.relay_running.keys()) {
+            note(k.1);
+        }
+        affected.into_iter().collect()
     }
 
     fn disconnect(&mut self) {
@@ -753,16 +786,22 @@ impl RelayGate {
     pub fn invalidate_all(&self) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.retire_checks();
+            state.send("{\"invalidate\":true}");
         }
     }
 
-    /// Drops failure records for proxies that were disabled, removed, or replaced (§139, F-27).
+    /// Drops failure records and cached verdicts only for proxies that were
+    /// disabled, removed, or replaced (§139, F-27), without disturbing Cisco,
+    /// Local, or unchanged proxies.
     pub fn reconcile_proxies(&self, active: &std::collections::HashSet<usize>, changed: &[usize]) {
         if let Ok(mut state) = self.shared.state.lock() {
-            state.clear_failures(|path| {
-                matches!(path, EgressPath::Proxy(n) if changed.contains(&n) || !active.contains(&n))
-            });
-            state.retire_checks();
+            let affected = state.affected_proxies(active, changed);
+            if affected.is_empty() { return; }
+            let set: std::collections::HashSet<usize> = affected.iter().copied().collect();
+            state.clear_failures(|path| matches!(path, EgressPath::Proxy(n) if set.contains(&n)));
+            for n in affected {
+                state.invalidate_path(EgressPath::Proxy(n));
+            }
         }
     }
 
@@ -777,7 +816,7 @@ impl RelayGate {
     ) -> Option<RelayVerdict> {
         let clean_host = host.trim_end_matches('.').to_ascii_lowercase();
         let wait_slot: Option<RelaySlot>;
-        let probe_ctx: Option<(u32, Group, refresh::Key, u64, (u64, u64), RelayOpener, RelaySlot)>;
+        let probe_ctx: Option<(u32, Group, refresh::Key, u64, u64, (u64, u64), RelayOpener, RelaySlot)>;
         let group_id: u32;
         {
             let mut state = self.shared.state.lock().ok()?;
@@ -851,13 +890,14 @@ impl RelayGate {
                     return Some(RelayVerdict::Block);
                 }
                 let epoch = state.epoch;
+                let path_epoch = state.path_epoch(path);
                 state.next_relay_check = state.next_relay_check.wrapping_add(1).max(1);
                 let check_key = (u64::MAX, state.next_relay_check);
                 state.checks.insert(check_key, ActiveCheck { group: id, epoch });
                 let slot: RelaySlot = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
                 state.relay_running.insert(key.clone(), slot.clone());
                 wait_slot = None;
-                probe_ctx = Some((id, rule, key, epoch, check_key, opener, slot));
+                probe_ctx = Some((id, rule, key, epoch, path_epoch, check_key, opener, slot));
             }
         }
 
@@ -894,13 +934,13 @@ impl RelayGate {
             return Some(verdict_from_str(final_ans));
         }
 
-        let (id, _rule, key, epoch, check_key, opener, slot) = probe_ctx.expect("probe_ctx");
+        let (id, _rule, key, epoch, path_epoch, check_key, opener, slot) = probe_ctx.expect("probe_ctx");
         let obs = bridge::probe_via_relay(&self.shared.hook, &opener, &path, &clean_host, resolved_local_ip);
         let answer = {
             let mut state = self.shared.state.lock().expect("controller");
             state.checks.remove(&check_key);
             state.relay_running.remove(&key);
-            if state.epoch != epoch || self.shared.stop.load(Ordering::SeqCst) {
+            if state.epoch != epoch || state.path_epoch(path) != path_epoch || self.shared.stop.load(Ordering::SeqCst) {
                 "block"
             } else if let Some(rule) = state.config.enabled_group(id).cloned() {
                 let target = Target { host: clean_host.clone(), ip: key.3, path };
@@ -933,7 +973,7 @@ impl Controller {
         let shared = Arc::new(Shared {
             state: Mutex::new(ControlState {
                 sites: cfg.protected_sites(), config: cfg, status: Status::default(), interface: String::new(), peer: None, peer_id: 0,
-                epoch: 0, checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
+                epoch: 0, path_epochs: HashMap::new(), checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
                 ledger: Ledger::default(), cache: Cache::with_half_life(half_life), on_peer_loss: None,
                 relay_opener: None, relay_running: HashMap::new(), next_relay_check: 0,
             }),
@@ -958,7 +998,7 @@ impl Controller {
         let shared = Arc::new(Shared {
             state: Mutex::new(ControlState {
                 sites: cfg.protected_sites(), config: cfg, status: Status::default(), interface: String::new(), peer: None, peer_id: 0,
-                epoch: 0, checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
+                epoch: 0, path_epochs: HashMap::new(), checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
                 ledger: Ledger::default(), cache: Cache::with_half_life(half_life), on_peer_loss: None,
                 relay_opener: None, relay_running: HashMap::new(), next_relay_check: 0,
             }),
@@ -1022,9 +1062,9 @@ impl Controller {
         state.config.enabled_group(id)?;
         let cisco_ready = !state.interface.is_empty() && state.peer.is_some();
         let relay_opener = state.relay_opener.clone();
-        let targets: Vec<Target> = state.failures.get(&id)?.iter()
+        let targets: Vec<(Target, u64)> = state.failures.get(&id)?.iter()
             .filter(|f| if f.target.path.is_cisco() { cisco_ready } else { relay_opener.is_some() })
-            .map(|f| f.target.clone())
+            .map(|f| (f.target.clone(), state.path_epoch(f.target.path)))
             .collect();
         let key = (0, u64::from(id)); // gate peer ids start at one
         if targets.is_empty() || state.checks.contains_key(&key) || state.checks.len() >= MAX_CHECKS { return None; }
@@ -1227,12 +1267,13 @@ fn read_loop(stream: UnixStream, shared: Arc<Shared>, peer_id: u64) {
         }
         state.cache.running.insert(server, Vec::new());
         let epoch = state.epoch;
+        let path_epoch = state.path_epoch(EgressPath::Cisco);
         let interface = state.interface.clone();
         state.checks.insert(key, ActiveCheck { group: check.group, epoch });
         let worker = shared.clone();
         let target = Target { host, ip: check.ip, path: EgressPath::Cisco };
         if std::thread::Builder::new().name("egress-check".into())
-            .spawn(move || run_check(&worker, check.group, vec![target], &interface, None, key)).is_err()
+            .spawn(move || run_check(&worker, check.group, vec![(target, path_epoch)], &interface, None, key)).is_err()
         {
             state.checks.remove(&key);
             state.send(&verdict(check.group, id, "block", None));
@@ -1242,10 +1283,10 @@ fn read_loop(stream: UnixStream, shared: Arc<Shared>, peer_id: u64) {
     if state.peer_id == peer_id { state.peer_lost(); }
 }
 
-fn run_check(shared: &Arc<Shared>, group: u32, targets: Vec<Target>, interface: &str,
+fn run_check(shared: &Arc<Shared>, group: u32, targets: Vec<(Target, u64)>, interface: &str,
              opener: Option<RelayOpener>, key: (u64, u64)) -> bool {
-    let results: Vec<(Target, Observation)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = targets.iter().map(|target| {
+    let results: Vec<(Target, u64, Observation)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = targets.iter().map(|(target, path_epoch)| {
             let opener = opener.clone();
             let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                 if target.path.is_cisco() {
@@ -1263,9 +1304,9 @@ fn run_check(shared: &Arc<Shared>, group: u32, targets: Vec<Target>, interface: 
                     }
                 }
             });
-            (target, worker)
+            (target, *path_epoch, worker)
         }).collect();
-        workers.into_iter().map(|(target, worker)| {
+        workers.into_iter().map(|(target, path_epoch, worker)| {
             let obs = worker.ok().and_then(|w| w.join().ok()).unwrap_or_else(|| Observation {
                 host: target.host.clone(),
                 peer_address: (target.ip != IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)).then_some(target.ip),
@@ -1273,7 +1314,7 @@ fn run_check(shared: &Arc<Shared>, group: u32, targets: Vec<Target>, interface: 
                 path: Some(target.path.wire()),
                 ..Default::default()
             });
-            (target.clone(), obs)
+            (target.clone(), path_epoch, obs)
         }).collect()
     });
     let mut state = shared.state.lock().expect("controller");
@@ -1284,7 +1325,10 @@ fn run_check(shared: &Arc<Shared>, group: u32, targets: Vec<Target>, interface: 
     let mut at = None;
     let mut searches = Vec::new();
     let mut joined = Vec::new();
-    for (target, obs) in results {
+    let mut recorded_any = false;
+    for (target, path_epoch, obs) in results {
+        if state.path_epoch(target.path) != path_epoch { continue; }
+        recorded_any = true;
         at = obs.evidence_at_ms;
         let wrong_cloudflare = target.path.is_cisco() && obs.country.is_some()
             && matches!(target.ip, IpAddr::V4(ip) if steer::cloudflare(ip));
@@ -1300,6 +1344,7 @@ fn run_check(shared: &Arc<Shared>, group: u32, targets: Vec<Target>, interface: 
             searches.extend(state.search_job(shared, &rule, &host));
         }
     }
+    if !recorded_any { return false; }
     if key.0 != 0 {
         state.send(&verdict(group, key.1, answer, at));
     }

@@ -18,6 +18,39 @@ enum EgressProbe {
     static var testAnchor: SecCertificate?
     #endif
 
+    private static let logLock = NSLock()
+    private static var lastFailureLogUptime: TimeInterval = -.infinity
+    private static var suppressedFailureLogs: Int = 0
+
+    private static func logFailure(interface: String, stage: String, error: String, elapsedMs: Int, bytes: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        logLock.lock()
+        let since = now - lastFailureLogUptime
+        if since < 5.0 {
+            suppressedFailureLogs += 1
+            logLock.unlock()
+            return
+        }
+        let skipped = suppressedFailureLogs
+        suppressedFailureLogs = 0
+        lastFailureLogUptime = now
+        logLock.unlock()
+        let safeIf = interface.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let extra = skipped > 0 ? " suppressed=\(skipped)" : ""
+        let line = "\(stamp) [egress-probe] fail if=\(safeIf.isEmpty ? "-" : safeIf) stage=\(stage) err=\(error) ms=\(elapsedMs) bytes=\(bytes)\(extra)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+
+    private static func describeNWError(_ error: NWError) -> String {
+        switch error {
+        case .posix(let code): return "posix:\(code.rawValue)"
+        case .dns(let code): return "dns:\(code)"
+        case .tls(let status): return "tls:\(status)"
+        default: return "nw:other"
+        }
+    }
+
     static func exchange(_ json: UnsafePointer<CChar>, length: UnsafeMutablePointer<Int>,
                          peerBuffer: UnsafeMutablePointer<UInt8>? = nil, capacity: Int = 0) -> UnsafeMutablePointer<UInt8>? {
         guard let request = try? JSONDecoder().decode(Request.self, from: Data(String(cString: json).utf8)),
@@ -30,6 +63,7 @@ enum EgressProbe {
         } else {
             endpoint = NWEndpoint.Host(request.host)
         }
+        let startedAt = ProcessInfo.processInfo.systemUptime
         let deadline = DispatchTime.now() + .milliseconds(request.timeoutMs)
         let queue = DispatchQueue(label: "com.alwaysconnect.egress-probe")
         let loopback = request.interface == "lo0"
@@ -49,10 +83,14 @@ enum EgressProbe {
         var buffer = Data()
         var finished = false
         var observedPeer: String?
+        var failureStage = "no-interface"
+        var failureError = "none"
 
-        func finish(_ data: Data? = nil) {
+        func finish(_ data: Data? = nil, stage: String? = nil, error: String? = nil) {
             guard !finished else { return }
             finished = true
+            if let stage { failureStage = stage }
+            if let error { failureError = error }
             if case .hostPort(let peer, let actualPort) = connection?.currentPath?.remoteEndpoint, actualPort == port {
                 observedPeer = numericAddress(peer) ?? observedPeer
             }
@@ -63,19 +101,29 @@ enum EgressProbe {
         }
 
         func receive(_ connection: NWConnection) {
+            failureStage = "receiving"
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536 - buffer.count) { data, _, eof, error in
                 guard !finished else { return }
                 if let data { buffer.append(data) }
-                if error == nil && (eof || buffer.count == 65_536) { finish(buffer) }
-                else if error != nil { finish() }
-                else { receive(connection) }
+                if error == nil && (eof || buffer.count == 65_536) {
+                    finish(buffer, stage: buffer.isEmpty ? "empty" : nil)
+                } else if let error {
+                    finish(stage: "recv", error: describeNWError(error))
+                } else {
+                    receive(connection)
+                }
             }
         }
 
         monitor.pathUpdateHandler = { path in
-            guard !finished, connection == nil,
-                  let interface = path.availableInterfaces.first(where: { $0.name == request.interface }) else { return }
+            guard !finished, connection == nil else { return }
+            guard let interface = path.availableInterfaces.first(where: { $0.name == request.interface }) else {
+                failureError = "path:\(path.status)-ifs:\(path.availableInterfaces.count)"
+                return
+            }
             monitor.cancel()
+            failureStage = "connecting"
+            failureError = "none"
             let tls = NWProtocolTLS.Options()
             for protocolName in request.alpn {
                 sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, protocolName)
@@ -86,15 +134,35 @@ enum EgressProbe {
                 sec_protocol_options_set_peer_authentication_required(tls.securityProtocolOptions, true)
                 sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, done in
                     let peer = sec_trust_copy_ref(trust).takeRetainedValue()
-                    guard SecTrustSetPolicies(peer, policy) == errSecSuccess else { done(false); return }
+                    let policyStatus = SecTrustSetPolicies(peer, policy)
+                    guard policyStatus == errSecSuccess else {
+                        failureStage = "trust-policy"
+                        failureError = "sec:\(policyStatus)"
+                        done(false)
+                        return
+                    }
                     #if EGRESS_PROBE_TEST
                     if let anchor = testAnchor {
                         guard SecTrustSetAnchorCertificates(peer, [anchor] as CFArray) == errSecSuccess,
                               SecTrustSetAnchorCertificatesOnly(peer, true) == errSecSuccess else { done(false); return }
                     }
                     #endif
-                    let result = SecTrustEvaluateAsyncWithError(peer, queue) { _, accepted, _ in done(accepted) }
-                    if result != errSecSuccess { done(false) }
+                    let result = SecTrustEvaluateAsyncWithError(peer, queue) { _, accepted, cfError in
+                        if !accepted {
+                            failureStage = "trust-rejected"
+                            if let cfError {
+                                failureError = "sec:\(CFErrorGetCode(cfError))"
+                            } else {
+                                failureError = "sec:rejected"
+                            }
+                        }
+                        done(accepted)
+                    }
+                    if result != errSecSuccess {
+                        failureStage = "trust-eval"
+                        failureError = "sec:\(result)"
+                        done(false)
+                    }
                 }, queue)
             }
             let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
@@ -105,27 +173,46 @@ enum EgressProbe {
             stream.stateUpdateHandler = { [weak stream] state in
                 guard !finished, let stream else { return }
                 switch state {
+                case .waiting(let err):
+                    if failureStage.hasPrefix("trust-") {
+                        failureError = "\(failureError)/\(describeNWError(err))"
+                    } else {
+                        failureStage = "waiting"
+                        failureError = describeNWError(err)
+                    }
                 case .ready:
                     if case .hostPort(let peer, let actualPort) = stream.currentPath?.remoteEndpoint, actualPort == port {
                         observedPeer = numericAddress(peer)
                     }
                     if request.connectIp != nil {
                         guard case .hostPort(let peer, let actualPort) = stream.currentPath?.remoteEndpoint,
-                              actualPort == port, sameAddress(peer, endpoint) else { finish(); return }
+                              actualPort == port, sameAddress(peer, endpoint) else {
+                            finish(stage: "peer-mismatch", error: "endpoint")
+                            return
+                        }
                     }
+                    failureStage = "sending"
                     stream.send(content: Data(request.request.utf8), completion: .contentProcessed { error in
                         guard !finished else { return }
-                        if error != nil { finish() } else { receive(stream) }
+                        if let error {
+                            finish(stage: "send", error: describeNWError(error))
+                        } else {
+                            receive(stream)
+                        }
                     })
-                case .failed, .cancelled:
-                    finish()
+                case .failed(let err):
+                    let stage = failureStage.hasPrefix("trust-") ? failureStage : "failed"
+                    let code = failureStage.hasPrefix("trust-") ? "\(failureError)/\(describeNWError(err))" : describeNWError(err)
+                    finish(stage: stage, error: code)
+                case .cancelled:
+                    finish(stage: "cancelled")
                 default: break
                 }
             }
             stream.start(queue: queue)
         }
         monitor.start(queue: queue)
-        queue.asyncAfter(deadline: deadline) { finish() }
+        queue.asyncAfter(deadline: deadline) { finish(stage: "timeout-\(failureStage)") }
         complete.wait()
         if let observedPeer, let peerBuffer, observedPeer.utf8.count < capacity {
             let bytes = Array(observedPeer.utf8) + [0]
@@ -134,7 +221,12 @@ enum EgressProbe {
             }
         }
         guard let response, !response.isEmpty,
-              let bytes = malloc(response.count)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+              let bytes = malloc(response.count)?.assumingMemoryBound(to: UInt8.self) else {
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            logFailure(interface: request.interface, stage: failureStage, error: failureError,
+                       elapsedMs: elapsedMs, bytes: buffer.count)
+            return nil
+        }
         length.pointee = response.count
         response.copyBytes(to: bytes, count: response.count)
         return bytes

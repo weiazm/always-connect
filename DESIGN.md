@@ -7774,7 +7774,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 139.2 清理过期的「出口不对」记录（F-27）
 
 - **现象与原因**：出口保护的失败记录按「网站 + 地址 + 线路」保存，换网时只清缓存未清本地线路记录；代理被停用、删除或替换时未清该代理的失败记录；经代理的命名网站若 CDN 换地址，恢复探测也清不掉旧地址记录，导致规则长期显示已拦截并在「有异常就拦」下误拦同规则里查不到出口的网站。
-- **做法**：换网调用 `Controller::invalidate` 时清理 `EgressPath::Local` 失败记录并结算状态；代理表变化或清空时经 `RelayGate::reconcile_proxies` 清理已变更或消失的 `EgressPath::Proxy(n)` 失败记录与路径状态；经代理的域名记录在匹配失败条目时忽略目标 IP。`Unverified::Block` 与活跃线路的异常记录仍严格故障关闭。
+- **做法**：换网调用 `Controller::invalidate` 时清理 `EgressPath::Local` 失败记录并结算状态；系统睡眠唤醒（`Event::Woke`）同样调用 `egress_invalidate`（§66.6）；代理表变化或清空时经 `RelayGate::reconcile_proxies` 按 `path_epochs` 仅清理和作废已变更或消失的 `EgressPath::Proxy(n)` 失败记录、缓存与在途探测，不再全局 `retire_checks()` 误丢 Cisco 在途闸门核验或其它未变路径；`RelayGate::invalidate_all` 同步向 `alwaysconnect-gate` 发送 `{"invalidate":true}`；经代理的域名记录在匹配失败条目时忽略目标 IP。`Unverified::Block` 与活跃线路的异常记录仍严格故障关闭。`EgressProbe` 探测失败时向 `helper.log` 写一条脱敏且限频（每 5 秒最多 1 条）的失败阶段与数值错误码日志，便于定位隧道内探测异常。
 
 ### 139.3 只开代理插网线不切断仍在网的 Wi-Fi 连接（F-28）
 
@@ -7793,7 +7793,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 139.6 验证级别
 
-- 核心单测（本机）：`f26_existing_stream_survives_dns_ip_rotation_and_pin_expiry_but_cuts_on_policy_change`、`f26_egress_reroute_cuts_only_streams_whose_protection_rule_changed`、`f26_per_rule_protection_diff_cuts_only_changed_or_newly_protected_tunnel_sockets`、`f27_network_change_clears_local_failures_and_proxy_failures_ignore_target_ip`、`f27_unverified_block_still_fails_closed_after_clearing_stale_failures`、`f27_disabling_deleting_or_replacing_a_proxy_clears_its_stale_egress_failure`、`f28_proxy_only_cable_plug_keeps_wifi_connections_while_wifi_still_has_router`、`f30_upstream_proxy_connections_enable_tcp_keepalive`、`f30_dead_local_address_resets_idle_proxied_streams_immediately`。
+- 核心单测（本机）：`f26_existing_stream_survives_dns_ip_rotation_and_pin_expiry_but_cuts_on_policy_change`、`f26_egress_reroute_cuts_only_streams_whose_protection_rule_changed`、`f26_per_rule_protection_diff_cuts_only_changed_or_newly_protected_tunnel_sockets`、`f27_network_change_clears_local_failures_and_proxy_failures_ignore_target_ip`、`f27_unverified_block_still_fails_closed_after_clearing_stale_failures`、`f27_disabling_deleting_or_replacing_a_proxy_clears_its_stale_egress_failure`、`reconcile_proxies_does_not_drop_inflight_cisco_gate_check`、`reconcile_proxies_discards_stale_inflight_proxy_probe_via_path_epoch`、`reverification_matrix_across_all_invalidating_and_preserving_changes`、`system_wake_invalidates_egress_gate_verdicts`、`multi_segment_probe_hello_passes_while_protected_client_hello_waits`、`f28_proxy_only_cable_plug_keeps_wifi_connections_while_wifi_still_has_router`、`f30_upstream_proxy_connections_enable_tcp_keepalive`、`f30_dead_local_address_resets_idle_proxied_streams_immediately`。
 - 脚本级断言（本机）：`scripts/settings-recovery-test.sh`（独立测试 suite 与临时备份文件，覆盖未知 DNS 回落枚举、未知出口未核实策略故障关闭、损坏 JSON、损坏 Profile 与正常读写）、`scripts/uninstall-test.sh`。
 - 端到端回归登记：`spec/vm-tests/cases.toml` 已登记 `IMM-10`–`IMM-12`、`EGR-30`–`EGR-31`、`CFG-20`、`PRX-40`。真实双网卡保活/换网与中间路由静默丢包效果需虚拟机或真机复验。
 
