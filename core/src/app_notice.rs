@@ -32,6 +32,7 @@ const FIXED: &[&str] = &[
     // The certificate relay.
     "钥匙串里没有可用的公司证书，请在设置里选择证书",
     "解析不到网关地址，请检查网络",
+    "磁盘空间不足，无法启动登录，请清理磁盘后再试",
     "生成本地临时证书失败",
     "本机转接启动失败",
     // ProtectedLoginNotice and the service's own answers.
