@@ -6001,12 +6001,13 @@ timeout_sec = 90
 harness = "batch"
 title = "ad-hoc 签名的命令行客户端被拒"
 steps = [
-  "用 ad-hoc 签名的客户端连控制套接字发 status"
+  "用 ad-hoc 签名的客户端连控制套接字发 status，连续 20 次"
 ]
 expect = [
-  "错误码 rejected，退出码 4"
+  "每次都是错误码 rejected，退出码 4"
 ]
 refs = ["DESIGN §八十九", "O1"]
+notes = "2026-12-29 偶发：App 先回拒绝再关连接，客户端恰好在关闭后才写请求，只报「写入失败」（退出码 3），没去读那句拒绝"
 
 [[case]]
 id = "SEC-02"
