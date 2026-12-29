@@ -363,7 +363,9 @@ struct LoginCertificateSection: View {
         .onAppear {
             guard !preview else { return }
             settings = ProfileStore.loadAppSettings()
-            certificates = CertificateRelay.loginCandidates()
+            let server = CiscoProfiles.resolve(ProfileStore.loadProfile().server)
+            let preferred = GatewayAddress(server).flatMap { CertificateMemory.load($0.host) }
+            certificates = CertificateRelay.loginCandidates(preferring: preferred)
             expiredCertificate = certificates.isEmpty ? CertificateRelay.expiredLoginCandidates().first : nil
         }
     }

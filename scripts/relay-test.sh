@@ -77,8 +77,8 @@ done
 cp "$W/support/relay/client.key" relay-client.key
 [ -s relay-client.pem ] && [ -s relay-client.key ] || { echo "FAIL relay client identity"; exit 1; }
 
-start_relay() { # listen upstream [identity.p12 [renewal.p12]] -> sets RELAY_IP RELAY_PIN
-    "$W/RelayHarness" relay "${3:-company.p12}" test ca.der "$1" "$2" relay-client.pem ${4:+"$4"} \
+start_relay() { # listen upstream [identity.p12 [renewal.p12 [mode]]] -> sets RELAY_IP RELAY_PIN
+    "$W/RelayHarness" relay "${3:-company.p12}" test ca.der "$1" "$2" relay-client.pem ${4:+"$4"} ${5:+"$5"} \
         > "$W/relay-$1.out" 2>&1 &
     PIDS+=($!)
     for _ in $(seq 1 40); do grep -q "^READY\|^SKIP" "$W/relay-$1.out" && break; sleep 0.25; done
@@ -106,6 +106,12 @@ grep -q "client certificate expired: switched" "$W/relay.log" &&
 # Control: a certificate that has not expired is kept.
 start_relay 4467 4468 stranger.p12
 python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4467 4468 "$D" stranger || FAILS=$((FAILS + 1))
+
+# 3c-removed (F-15): an unexpired certificate removed from the keychain is re-picked at the next connection.
+start_relay 4473 4474 stranger.p12 company.p12 removed
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4473 4474 "$D" company || FAILS=$((FAILS + 1))
+grep -q "client certificate removed: switched" "$W/relay.log" &&
+    pass "relay log records switch after certificate removal" || fail "relay log: no removal switch recorded"
 
 # 3d (F-08): refused or reset gateway handshakes also count toward §30.6 failover;
 # rejected gateway certificates never do.

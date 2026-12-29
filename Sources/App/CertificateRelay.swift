@@ -48,6 +48,11 @@ import Security
 /// choice are Rust (core/src/relay.rs), called through ac_relay_*.
 final class CertificateRelay {
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
+    struct IssuerSubject: Equatable {
+        let issuer: String
+        let subject: String
+    }
+
     struct ClientIdentity {
         let identity: SecIdentity
         let name: String
@@ -58,6 +63,9 @@ final class CertificateRelay {
         let selfSigned: Bool
         /// SHA-256 of the certificate, the stable key saved in settings.
         let digest: String
+        /// SHA-256 of normalized issuer and subject sequences (F-15).
+        var issuerDigest: String? = nil
+        var subjectDigest: String? = nil
     }
 
     struct Prepared {
@@ -102,7 +110,9 @@ final class CertificateRelay {
     /// read and swapped on `queue` only (§45).
     private var clientIdentity: SecIdentity
     private var clientExpires: Date?
+    private var clientDigest: String
     private let renewal: (() -> ClientIdentity?)?
+    private let isPresent: ((String) -> Bool)?
     private var reportedNoRenewal = false
     private let upstreamPort: UInt16
     private let anchor: SecCertificate?
@@ -123,24 +133,40 @@ final class CertificateRelay {
     /// network health (§一百一十二); nil before `prepare`. Its own lock:
     /// the panel reads it every second and must never wait on `queue`.
     var gatewayEndpoint: String? { endpointLock.lock(); defer { endpointLock.unlock() }; return endpoint }
+    /// Issuer and subject digests of the client certificate currently in use (F-15).
+    var activeCertificateIdentity: IssuerSubject? {
+        endpointLock.lock(); defer { endpointLock.unlock() }; return activeIdentity
+    }
     private let endpointLock = NSLock()
     private var endpoint: String?
+    private var activeIdentity: IssuerSubject?
+
+    private func setActiveIdentity(issuer: String?, subject: String?) {
+        endpointLock.lock()
+        activeIdentity = issuer.flatMap { i in subject.map { IssuerSubject(issuer: i, subject: $0) } }
+        endpointLock.unlock()
+    }
 
     /// `upstreamPort` and `anchor` exist for the harness only (a mock
     /// gateway on another loopback port, trusted through its test CA);
     /// the App keeps the gateway's own port and the system trust store.
     /// `renewal` (the automatic choice only) names the certificate to
-    /// use once `expires` has passed (§45).
+    /// use once `expires` has passed (§45) or the identity is removed (§137).
     init(host: String, port: UInt16, identity: SecIdentity, expires: Date? = nil,
+         digest: String = "", issuerDigest: String? = nil, subjectDigest: String? = nil,
          renewal: (() -> ClientIdentity?)? = nil,
+         isPresent: ((String) -> Bool)? = nil,
          upstreamPort: UInt16? = nil, anchor: SecCertificate? = nil) {
         self.host = host
         self.port = port
         self.clientIdentity = identity
         self.clientExpires = expires
+        self.clientDigest = digest
         self.renewal = renewal
+        self.isPresent = isPresent ?? (renewal != nil && !digest.isEmpty ? { Self.identityExists(digest: $0) } : nil)
         self.upstreamPort = upstreamPort ?? port
         self.anchor = anchor
+        setActiveIdentity(issuer: issuerDigest, subject: subjectDigest)
     }
 
     // MARK: - Keychain identities
@@ -191,24 +217,42 @@ final class CertificateRelay {
             }
             let subject = SecCertificateCopyNormalizedSubjectSequence(certificate) as Data?
             let issuer = SecCertificateCopyNormalizedIssuerSequence(certificate) as Data?
+            func sha256Hex(_ data: Data?) -> String? {
+                data.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+            }
             return ClientIdentity(
                 identity: identity,
                 name: SecCertificateCopySubjectSummary(certificate) as String? ?? "证书",
                 expires: date(kSecOIDX509V1ValidityNotAfter),
                 issued: date(kSecOIDX509V1ValidityNotBefore),
                 selfSigned: subject != nil && subject == issuer,
-                digest: digest)
+                digest: digest,
+                issuerDigest: sha256Hex(issuer),
+                subjectDigest: sha256Hex(subject))
         }.sorted { $0.name < $1.name }
     }
 
+    static func identityExists(digest: String) -> Bool {
+        !digest.isEmpty && clientIdentities().contains { $0.digest == digest }
+    }
+
     /// Certificates that can be the VPN login one: issued by someone
-    /// else (a CA), newest first. Renewals share a name; the newest
-    /// valid one wins (DESIGN.md §23.10).
-    static func loginCandidates() -> [ClientIdentity] {
-        clientIdentities().filter { !$0.selfSigned }.sorted {
+    /// else (a CA), newest first. When `preferred` (the issuer and subject
+    /// that last succeeded, DESIGN.md §137 F-15) is given, matching renewals
+    /// come first; otherwise the newest valid one wins (§23.10).
+    static func loginCandidates(preferring preferred: IssuerSubject? = nil) -> [ClientIdentity] {
+        let sorted = clientIdentities().filter { !$0.selfSigned }.sorted {
             ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
                 > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
         }
+        guard let preferred else { return sorted }
+        let matching = sorted.filter {
+            $0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject
+        }
+        let others = sorted.filter {
+            !($0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject)
+        }
+        return matching + others
     }
 
     /// Expired CA-issued client certificates in the keychain, most recently
@@ -229,6 +273,8 @@ final class CertificateRelay {
         let expires: Date?
         let issued: Date?
         let selfSigned: Bool
+        var issuerDigest: String? = nil
+        var subjectDigest: String? = nil
     }
 
     enum LoginIdentityDecision: Equatable {
@@ -248,6 +294,7 @@ final class CertificateRelay {
     }
 
     static func decideLoginIdentity(choice: String?, valid: [IdentityRecord], all: [IdentityRecord],
+                                    preferred: IssuerSubject? = nil,
                                     now: Date = Date()) -> LoginIdentityDecision {
         if choice == "none" { return .noneExplicit }
         if let digest = choice {
@@ -264,6 +311,12 @@ final class CertificateRelay {
             ($0.expires ?? .distantPast, $0.issued ?? .distantPast)
                 > ($1.expires ?? .distantPast, $1.issued ?? .distantPast)
         }
+        if let preferred,
+           let matched = validCandidates.first(where: {
+               $0.issuerDigest == preferred.issuer && $0.subjectDigest == preferred.subject
+           }) {
+            return .use(matched.digest)
+        }
         if let best = validCandidates.first {
             return .use(best.digest)
         }
@@ -279,20 +332,26 @@ final class CertificateRelay {
         return .noCertificate
     }
 
-    static func resolveLoginIdentity(choice: String?, now: Date = Date()) -> LoginIdentityResolution {
+    static func resolveLoginIdentity(choice: String?, preferred: IssuerSubject? = nil,
+                                     now: Date = Date()) -> LoginIdentityResolution {
         if choice == "none" { return .noneExplicit }
         let valid = clientIdentities()
-        let validRecords = valid.map { IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued, selfSigned: $0.selfSigned) }
-        // Fast path: if valid identities already give a usable pick, avoid reading expired ones.
+        let validRecords = valid.map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
         if let digest = choice, let match = valid.first(where: { $0.digest == digest }) {
             return .use(match)
         }
-        if choice == nil, let best = loginCandidates().first {
+        if choice == nil, let best = loginCandidates(preferring: preferred).first {
             return .use(best)
         }
         let all = allClientIdentities(validOnly: false)
-        let allRecords = all.map { IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued, selfSigned: $0.selfSigned) }
-        switch decideLoginIdentity(choice: choice, valid: validRecords, all: allRecords, now: now) {
+        let allRecords = all.map {
+            IdentityRecord(digest: $0.digest, expires: $0.expires, issued: $0.issued,
+                           selfSigned: $0.selfSigned, issuerDigest: $0.issuerDigest, subjectDigest: $0.subjectDigest)
+        }
+        switch decideLoginIdentity(choice: choice, valid: validRecords, all: allRecords, preferred: preferred, now: now) {
         case .use(let digest):
             if let match = valid.first(where: { $0.digest == digest }) { return .use(match) }
             return .noCertificate
@@ -441,23 +500,28 @@ final class CertificateRelay {
         pairs.removeAll()
     }
 
-    /// The certificate for the next gateway connection (§45). The relay
-    /// lives as long as the session, reconnects included, so a
-    /// certificate that expires on the way would be presented on every
-    /// retry and refused. With the automatic choice, an expired one is
-    /// swapped for the newest valid one (a renewal the device
-    /// management put in the keychain) at the next connection. A date
-    /// comparison per connection; the keychain is read only after expiry.
+    /// The certificate for the next gateway connection (§45, §137 F-15).
+    /// With the automatic choice, an expired or removed identity is swapped
+    /// for the best valid candidate in the keychain at the next connection.
     private func identityForNextConnection() -> SecIdentity {
-        guard let expires = clientExpires, expires <= Date(), let renewal else { return clientIdentity }
+        guard let renewal else { return clientIdentity }
+        let expired = clientExpires.map { $0 <= Date() } ?? false
+        let removed = !expired && !clientDigest.isEmpty && (isPresent.map { !$0(clientDigest) } ?? false)
+        guard expired || removed else { return clientIdentity }
         if let fresh = renewal(), (fresh.expires ?? .distantFuture) > Date() {
             clientIdentity = fresh.identity
             clientExpires = fresh.expires
+            clientDigest = fresh.digest
+            setActiveIdentity(issuer: fresh.issuerDigest, subject: fresh.subjectDigest)
             reportedNoRenewal = false
-            RelayLog.write("client certificate expired: switched to the newest valid one in the keychain")
+            RelayLog.write(removed
+                ? "client certificate removed: switched to another valid one in the keychain"
+                : "client certificate expired: switched to the newest valid one in the keychain")
         } else if !reportedNoRenewal {
             reportedNoRenewal = true
-            RelayLog.write("client certificate expired and the keychain has no valid one")
+            RelayLog.write(removed
+                ? "client certificate removed and the keychain has no valid one"
+                : "client certificate expired and the keychain has no valid one")
         }
         return clientIdentity
     }

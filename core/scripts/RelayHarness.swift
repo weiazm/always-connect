@@ -20,10 +20,10 @@ struct RelayHarness {
         let args = CommandLine.arguments
         if args.count == 2, args[1] == "framing" {
             framing()
-        } else if args.count == 8 || args.count == 9, args[1] == "relay" {
+        } else if (8...10).contains(args.count), args[1] == "relay" {
             relay(Array(args.dropFirst(2)))
         } else {
-            fputs("usage: RelayHarness framing | relay <p12> <pass> <ca.der> <listen> <upstream> <client.pem> [<renewal.p12>]\n", stderr)
+            fputs("usage: RelayHarness framing | relay <p12> <pass> <ca.der> <listen> <upstream> <client.pem> [<renewal.p12> [removed]]\n", stderr)
             exit(2)
         }
     }
@@ -72,6 +72,31 @@ struct RelayHarness {
               CertificateRelay.decideLoginIdentity(choice: "none", valid: [], all: [expiredCorp], now: now) == .noneExplicit)
         check("manual choice pointing at expired certificate reports expired with date",
               CertificateRelay.decideLoginIdentity(choice: "expired-corp", valid: [], all: [expiredCorp], now: now) == .expired(expiredAt, manual: true))
+
+        // F-15: remember last successful issuer+subject so a newer unrelated cert (e.g. Wi-Fi)
+        // does not steal automatic selection; manual choice always overrides.
+        let vpnOld = CertificateRelay.IdentityRecord(
+            digest: "vpn-old", expires: Date(timeIntervalSince1970: 1_820_000_000),
+            issued: Date(timeIntervalSince1970: 1_790_000_000), selfSigned: false,
+            issuerDigest: "issuer-vpn", subjectDigest: "subj-vpn")
+        let vpnRenewed = CertificateRelay.IdentityRecord(
+            digest: "vpn-new", expires: Date(timeIntervalSince1970: 1_840_000_000),
+            issued: Date(timeIntervalSince1970: 1_795_000_000), selfSigned: false,
+            issuerDigest: "issuer-vpn", subjectDigest: "subj-vpn")
+        let wifiNewer = CertificateRelay.IdentityRecord(
+            digest: "wifi-newer", expires: Date(timeIntervalSince1970: 1_860_000_000),
+            issued: Date(timeIntervalSince1970: 1_798_000_000), selfSigned: false,
+            issuerDigest: "issuer-wifi", subjectDigest: "subj-wifi")
+        let lastSuccess = CertificateRelay.IssuerSubject(issuer: "issuer-vpn", subject: "subj-vpn")
+        check("automatic choice prefers last successful issuer+subject over newer unrelated cert",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [wifiNewer, vpnOld],
+                                                   all: [wifiNewer, vpnOld], preferred: lastSuccess, now: now) == .use("vpn-old"))
+        check("automatic choice picks newer renewal matching last successful issuer+subject",
+              CertificateRelay.decideLoginIdentity(choice: nil, valid: [wifiNewer, vpnOld, vpnRenewed],
+                                                   all: [wifiNewer, vpnOld, vpnRenewed], preferred: lastSuccess, now: now) == .use("vpn-new"))
+        check("manual choice always overrides last successful issuer+subject",
+              CertificateRelay.decideLoginIdentity(choice: "wifi-newer", valid: [wifiNewer, vpnOld],
+                                                   all: [wifiNewer, vpnOld], preferred: lastSuccess, now: now) == .use("wifi-newer"))
         print("framing FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
@@ -96,7 +121,8 @@ struct RelayHarness {
         }
         guard let der, let first = identity(p12) else { fputs("identity import failed\n", stderr); exit(2) }
         var renewal: (() -> CertificateRelay.ClientIdentity?)?
-        if a.count == 7 {
+        let removedMode = a.count >= 8 && a[7] == "removed"
+        if a.count >= 7 {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
             else { fputs("renewal import failed\n", stderr); exit(2) }
             renewal = {
@@ -106,8 +132,11 @@ struct RelayHarness {
             }
         }
         let relay = CertificateRelay(host: "localhost", port: listen, identity: first,
-                                     expires: renewal == nil ? nil : Date(timeIntervalSinceNow: -60),
-                                     renewal: renewal, upstreamPort: upstream, anchor: ca)
+                                     expires: renewal == nil || removedMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
+                                     digest: "initial-digest",
+                                     renewal: renewal,
+                                     isPresent: removedMode ? { $0 != "initial-digest" } : { _ in true },
+                                     upstreamPort: upstream, anchor: ca)
         relay.onGatewayTrustChanged = { trusted in
             print("GATEWAY_TRUST \(trusted ? "accepted" : "rejected")")
             fflush(stdout)

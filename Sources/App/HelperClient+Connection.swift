@@ -831,7 +831,9 @@ extension HelperClient {
             // One VPN at a time: the filter of a Cisco Secure Client session
             // started elsewhere would block this tunnel (§124).
             if ac_cisco_release_session() != 0 { RelayLog.write("login: ended the Cisco Secure Client session") }
-            let resolution = CertificateRelay.resolveLoginIdentity(choice: choice)
+            let address = GatewayAddress(server)
+            let preferredIdentity = address.flatMap { CertificateMemory.load($0.host) }
+            let resolution = CertificateRelay.resolveLoginIdentity(choice: choice, preferred: preferredIdentity)
             let identity: CertificateRelay.ClientIdentity
             switch resolution {
             case .use(let chosen):
@@ -850,12 +852,18 @@ extension HelperClient {
                 finish("找不到设置里选的证书，请重新选择")
                 return
             }
-            guard let address = GatewayAddress(server) else { finish("服务器地址无效"); return }
-            // The automatic choice follows renewals while connected (§45);
+            guard let address else { finish("服务器地址无效"); return }
+            // The automatic choice follows renewals and removals while connected (§45, §137);
             // a manual one stays the user's choice.
+            let relayHost = address.host
             let relay = CertificateRelay(host: address.host, port: address.port,
                                          identity: identity.identity, expires: identity.expires,
-                                         renewal: choice == nil ? { CertificateRelay.loginCandidates().first } : nil)
+                                         digest: identity.digest,
+                                         issuerDigest: identity.issuerDigest,
+                                         subjectDigest: identity.subjectDigest,
+                                         renewal: choice == nil ? {
+                                             CertificateRelay.loginCandidates(preferring: CertificateMemory.load(relayHost)).first
+                                         } : nil)
             let attempt = Observability.attempt
             relay.onGatewayNetworkFailure = { [weak self] detail in
                 if Observability.relayFailure(attempt: attempt, detail: detail) {
@@ -1288,6 +1296,28 @@ enum GatewayMemory {
         } else {
             all.removeValue(forKey: host)
         }
+        UserDefaults.standard.set(all, forKey: key)
+    }
+}
+
+/// Remembers the issuer and subject digests of the client certificate that last
+/// succeeded on this Mac (DESIGN.md §137, F-15), so a newer unrelated company
+/// certificate (e.g. Wi-Fi) does not steal automatic selection.
+enum CertificateMemory {
+    private static let key = "AlwaysConnectLastLoginCertificate"
+
+    static func load(_ host: String) -> CertificateRelay.IssuerSubject? {
+        let all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
+        let pair = all[host] ?? all["*"]
+        guard let pair, pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty else { return nil }
+        return CertificateRelay.IssuerSubject(issuer: pair[0], subject: pair[1])
+    }
+
+    static func remember(_ host: String, identity: CertificateRelay.IssuerSubject) {
+        var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
+        let value = [identity.issuer, identity.subject]
+        if !host.isEmpty { all[host] = value }
+        all["*"] = value
         UserDefaults.standard.set(all, forKey: key)
     }
 }

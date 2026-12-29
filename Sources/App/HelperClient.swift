@@ -578,6 +578,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if parsed == .connected {
             confirmRelayRecovery()
             loginProtectionNotice = nil
+            if !gatewayTrustFailed, let relay, let identity = relay.activeCertificateIdentity {
+                CertificateMemory.remember(relay.host, identity: identity)
+            }
             if old != .connected {
                 connectedSince = Date()
                 // Only a session that has not worked yet (§26.11): one
