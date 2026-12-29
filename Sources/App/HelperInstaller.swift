@@ -245,8 +245,8 @@ enum HelperInstaller {
     /// restores routes/DNS, empties our pf anchor, gives our pf enable
     /// reference back and clears the held state, without the service.
     static func forceRecover(completion: @escaping (Result<Void, Error>) -> Void) {
-        PrivilegedBundle.run(resource: "dev-helper.sh", arguments: ["recover"],
-                             prompt: "AlwaysConnect 要强制恢复网络（后台服务没有响应）。") { result in
+        PrivilegedBundle.runRecover(arguments: ["--from-app"],
+                                    prompt: "AlwaysConnect 要强制恢复网络（后台服务没有响应）。") { result in
             if let code = result.errorNumber {
                 completion(.failure(code == -128 ? InstallError.cancelled
                                                  : InstallError.scriptFailed(result.errorMessage ?? "未知错误")))

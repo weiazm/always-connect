@@ -15,7 +15,11 @@ enum AppIdentity {
 
     /// Always pin the leaf, including Apple team signatures. No certificate
     /// means no automatic root execution; ad-hoc builds can still be tested.
-    static var leafRequirement: String? {
+    /// Cached once at first read so moving or renaming the running App
+    /// (DESIGN §140.5) does not break recovery verification.
+    static let leafRequirement: String? = computeLeafRequirement()
+
+    private static func computeLeafRequirement() -> String? {
         guard let (code, disk) = ownCode() else { return nil }
         var info: CFDictionary?
         guard SecCodeCopySigningInformation(disk, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
