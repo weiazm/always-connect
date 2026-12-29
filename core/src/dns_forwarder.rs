@@ -31,6 +31,7 @@ use crate::rule_dns::{exchange_endpoint, Endpoint, FallbackTarget, QueryError, R
 pub(crate) mod candidate;
 mod packet;
 mod rules;
+pub(crate) mod self_probe;
 mod unanswered;
 mod warm;
 mod upstream;
@@ -182,6 +183,7 @@ pub struct Inner {
     pool: Pool,
     warm: Mutex<warm::Warm>,
     unanswered: unanswered::Unanswered,
+    self_probe: Arc<Mutex<self_probe::SelfProbe>>,
 }
 
 struct PathSlot<'a>(&'a AtomicUsize);
@@ -320,6 +322,17 @@ impl Inner {
     /// The same for a program on this Mac, noting whether it got its answer.
     fn serve(&self, query: &[u8], session: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
         use unanswered::Outcome;
+        if let Some(q) = question(query) {
+            let clean = trim_dots(&q.name);
+            let mut probe = self.self_probe.lock().unwrap();
+            if probe.match_probe(&clean) {
+                drop(probe);
+                let mut reply = empty_answer(query)?;
+                reply[3] = (reply[3] & 0xf0) | 3;
+                return Some(reply);
+            }
+            probe.note_ordinary_query();
+        }
         let resolve = || self.resolve_in_session(query, Some(session));
         match question(query) {
             Some(q) if q.qtype == TYPE_A => self.unanswered.watch(&trim_dots(&q.name), resolve, |answer| {
@@ -329,6 +342,15 @@ impl Inner {
             }),
             _ => resolve(),
         }
+    }
+
+    pub(crate) fn system_dns_bypassed(&self) -> bool {
+        let settings = self.settings.read().unwrap();
+        settings.enabled && self.self_probe.lock().unwrap().is_bypassed(settings.epoch)
+    }
+
+    pub(crate) fn dns_bypass_notice(&self) -> Option<&'static str> {
+        self.system_dns_bypassed().then_some(self_probe::SYSTEM_DNS_BYPASSED)
     }
 
     /// Several different names asked for just now, and not one answered.
@@ -697,6 +719,8 @@ struct Listening {
     wake: std::os::fd::OwnedFd,
     thread: JoinHandle<()>,
     replies: Arc<Replies>,
+    #[cfg(test)]
+    bound: SocketAddrV4,
 }
 
 /// Workers own this gate, never a copy of the listener's descriptor. Closing
@@ -785,6 +809,7 @@ impl Forwarder {
                 pool: Pool::default(),
                 warm: Mutex::default(),
                 unanswered: Default::default(),
+                self_probe: Arc::new(Mutex::new(self_probe::SelfProbe::default())),
             }),
             listen,
             listening: Mutex::new(None),
@@ -807,6 +832,40 @@ impl Forwarder {
     fn advance_epoch(&self, settings: &mut Settings) {
         settings.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         self.inner.tunnel_https.reset(settings.epoch);
+        self.inner.self_probe.lock().unwrap().reset(settings.epoch);
+    }
+
+    /// Ask the system resolver for a random `.invalid` name once to verify
+    /// that queries reach our forwarder (DESIGN §138, F-21).
+    pub fn verify_system_routing(&self) {
+        self_probe::spawn_probe(
+            Arc::clone(&self.inner),
+            Arc::clone(&self.inner.self_probe),
+            Duration::from_millis(150),
+            Duration::from_secs(1),
+            self_probe::system_resolver(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_system_routing_with(
+        &self,
+        initial_delay: Duration,
+        retry_delay: Duration,
+        resolver: Box<dyn Fn(&str) + Send + 'static>,
+    ) {
+        self_probe::spawn_probe(
+            Arc::clone(&self.inner),
+            Arc::clone(&self.inner.self_probe),
+            initial_delay,
+            retry_delay,
+            resolver,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> Option<SocketAddrV4> {
+        self.listening.lock().unwrap().as_ref().map(|l| l.bound)
     }
 
     pub fn set_proxy(&self, routing: Option<Arc<crate::split_proxy::Routing>>) {
@@ -978,6 +1037,11 @@ impl Forwarder {
         let mut listening = self.listening.lock().unwrap();
         self.stop_locked(&mut listening);
         let udp: UdpSocket = listener(Type::DGRAM, self.listen)?.into();
+        #[cfg(test)]
+        let bound = match udp.local_addr()? {
+            std::net::SocketAddr::V4(addr) => addr,
+            std::net::SocketAddr::V6(_) => self.listen,
+        };
         let tcp: TcpListener = listener(Type::STREAM, self.listen)?.into();
         udp.set_nonblocking(true)?;
         tcp.set_nonblocking(true)?;
@@ -1041,7 +1105,13 @@ impl Forwarder {
             }
         })?;
         self.inner.settings.write().unwrap().enabled = true;
-        *listening = Some(Listening { wake: write_end, thread, replies });
+        *listening = Some(Listening {
+            wake: write_end,
+            thread,
+            replies,
+            #[cfg(test)]
+            bound,
+        });
         Ok(())
     }
 

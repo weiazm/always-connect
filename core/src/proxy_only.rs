@@ -248,6 +248,7 @@ impl ProxyOnly {
             crate::reroute::request(change.unwrap_or(crate::reroute::CONNECTION));
             // Connections opened while the proxy was off (§93.3).
             self.forwarder.warm_proxy_names();
+            self.forwarder.verify_system_routing();
         }
         Ok(())
     }
@@ -333,6 +334,7 @@ impl ProxyOnly {
                 }
                 self.sync_all(Some(crate::reroute::NETWORK));
                 self.request_reroute(crate::reroute::NETWORK);
+                if !self.no_routes { self.forwarder.verify_system_routing(); }
             }
         }
     }
@@ -447,6 +449,7 @@ impl ProxyOnly {
                 })));
         }
         let jobs = self.forwarder.dns_check_jobs(false);
+        let bypassed = self.forwarder.inner().dns_bypass_notice();
         let no_live_dns_job = jobs.is_empty() && statuses.iter().any(|row| row.id == "dns.custom");
         let epoch = self.forwarder.epoch();
         let inner = self.forwarder.inner().clone();
@@ -460,6 +463,9 @@ impl ProxyOnly {
                 if let Some(dns) = dns { rows.extend(dns.join().unwrap_or_default()); }
                 rows
             });
+            if let Some(reason) = bypassed {
+                rows.push(Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason));
+            }
             rows.extend(statuses);
             if inner.current(epoch, None) { rows } else { network_check::changed() }
         }
@@ -481,7 +487,9 @@ impl ProxyOnly {
         let proxy = self.session.as_ref().map(|s| s.routing.clone());
         let proxy_tun = self.session.as_ref().and_then(|session| session.snapshot());
         let notice = proxy_tun.as_ref().map(|status| (!status.ready).then_some(REDIRECT_FAILED))
-            .unwrap_or(self.error).map(str::to_owned).or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
+            .unwrap_or(self.error).map(str::to_owned)
+            .or_else(|| self.forwarder.inner().dns_bypass_notice().map(str::to_owned))
+            .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
             .or_else(|| self.forwarder.inner().recent_dns_notice());
         serde_json::json!({
             "proxyOnly": true,

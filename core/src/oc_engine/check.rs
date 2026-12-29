@@ -51,6 +51,7 @@ impl Engine {
         // A proxy failure is the more actionable line (§69); same panel slot.
         let notice = proxy_tun.as_ref().is_some_and(|status| !status.ready)
             .then(|| crate::proxy_only::REDIRECT_FAILED.to_owned())
+            .or_else(|| dns.as_ref().and_then(|source| source.dns_bypass_notice()).map(str::to_owned))
             .or_else(|| proxy.as_ref().and_then(|p| p.recent_notice()))
             .or_else(|| dns.as_ref().and_then(|source| source.recent_dns_notice()));
         let names_unanswered = dns.as_ref().is_some_and(|source| source.names_unanswered());
@@ -126,6 +127,8 @@ impl Engine {
                 let mut statuses = network_check::proxy_health(routing.as_deref(), &active);
                 if c.forwarder.is_none() {
                     statuses.push(Item::new("dns.custom", "自定义 DNS", false, "本机 DNS 转发器尚未运行").info());
+                } else if let Some(reason) = c.forwarder.as_ref().and_then(|f| f.inner().dns_bypass_notice()) {
+                    statuses.push(Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason));
                 }
                 (c.forwarder.as_ref().map(|f| f.dns_check_jobs(true)), statuses, c.config.egress.clone(),
                     c.proxy.as_ref().map(|proxy| proxy.status_checker()))

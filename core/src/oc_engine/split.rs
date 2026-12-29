@@ -347,12 +347,16 @@ impl Shared {
     pub(super) fn update_forwarder(&self, c: &Core) {
         if let Some(f) = &c.forwarder {
             let tunnel_if = c.tunnel_if.clone().filter(|_| !c.recovery_suspended());
+            let verify = tunnel_if.is_some() && !c.config.no_routes && !c.config.test_active;
             let index=c.tunnel_lease.as_ref().filter(|lease|tunnel_if.as_ref()==Some(&lease.name)&&lease.generation==c.generation).map(|lease|lease.index);
             f.set_pinned_upstreams(Upstreams {
                 tunnel: c.tunnel_dns.clone(), local: c.local_dns.clone(),
                 physical_if: if c.config.no_routes { None } else { Some(c.config.physical_if.clone()) },
                 tunnel_if,
             }, index, &c.tunnel_dns_domains);
+            if verify {
+                f.verify_system_routing();
+            }
         }
     }
 
