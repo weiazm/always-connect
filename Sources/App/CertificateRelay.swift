@@ -626,7 +626,7 @@ private final class Pair {
 
     static func physicalRoute(_ path: NWPath) -> (interfaces: String, gateways: String) {
         let interfaces = path.availableInterfaces
-            .filter { path.usesInterfaceType($0.type) && $0.name.hasPrefix("en") }
+            .filter { path.usesInterfaceType($0.type) && PhysicalNetwork.isPhysical($0.name) }
             .map(\.name)
         let gateways = path.gateways.compactMap { endpoint -> String? in
             guard case .hostPort(.ipv4(let address), _) = endpoint else { return nil }

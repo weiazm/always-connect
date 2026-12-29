@@ -127,6 +127,9 @@ pub struct Config {
     pub push_backoff: Vec<f64>,
     /// Egress protection (DESIGN §66): when on (and drop protection is on),
     /// openconnect runs in --script-tun mode through the gate program.
+    /// Test-only captive-portal probe endpoint (DESIGN §138, F-22).
+    #[cfg(test)]
+    pub captive_probe: Option<std::net::SocketAddrV4>,
     pub egress: Option<crate::egress_control::EgressConfig>,
     /// The platform shell verified the separately signed installed gate.
     pub gate_signature_verified: bool,
@@ -263,6 +266,8 @@ const LOGIN_UNREACHABLE: &str = "无法到达 VPN 网关";
 const LOGIN_REFUSED: &str = "VPN 网关拒绝连接";
 const LOGIN_TIMEOUT: &str = "连接 VPN 网关超时";
 const LOGIN_COMPONENT_UNTRUSTED: &str = "内置连接组件缺失或不可信，请重新安装后台服务";
+use crate::route_health::CAPTIVE_PORTAL_NOTICE;
+
 /// The gateway probe failed and the router's ARP entry is unresolved: the
 /// login never left this Mac, so no phone confirmation can come (§116).
 const LOGIN_NO_ROUTER: &str = "这台 Mac 找不到路由器，登录发不出去；网络恢复后自动继续，久了可关开一次 Wi-Fi";
@@ -294,10 +299,12 @@ fn path_probe_target(gateway: Option<Ipv4Addr>, router: Option<Ipv4Addr>) -> Opt
     gateway.map(|ip| (ip, true)).or(router.map(|ip| (ip, false)))
 }
 
-/// What an attempt that ended before the tunnel tells the user (§116): a
-/// lost router first, then the transport error openconnect printed.
-fn login_exit_detail(router_lost: bool, transport: Option<&'static str>) -> &'static str {
-    if router_lost { LOGIN_NO_ROUTER } else { transport.unwrap_or(LOGIN_NO_TUNNEL) }
+/// What an attempt that ended before the tunnel tells the user (§116, §138): a
+/// lost router first, then a detected captive portal, then the transport error.
+fn login_exit_detail(router_lost: bool, captive_portal: bool, transport: Option<&'static str>) -> &'static str {
+    if router_lost { LOGIN_NO_ROUTER }
+    else if captive_portal { CAPTIVE_PORTAL_NOTICE }
+    else { transport.unwrap_or(LOGIN_NO_TUNNEL) }
 }
 
 pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
@@ -308,6 +315,7 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_TIMEOUT,
         LOGIN_COMPONENT_UNTRUSTED,
         LOGIN_NO_ROUTER,
+        CAPTIVE_PORTAL_NOTICE,
         LOGIN_BAD_GROUP,
         LOGIN_CLIENT_CERT_REQUIRED,
         LOGIN_NEED_GROUP,
@@ -379,7 +387,7 @@ enum Event {
     EgressGateLost(u64),
     /// The gateway probe over the physical interface (§81). `reachable` is
     /// None when no gateway address was known and only the router was asked.
-    PathProbe { token: u64, reachable: Option<bool>, router_lost: bool },
+    PathProbe { token: u64, reachable: Option<bool>, router_lost: bool, captive_portal: bool },
 }
 
 type Errand = dyn FnOnce(&Arc<Shared>, &mut Core) + Send;
@@ -727,6 +735,7 @@ struct Core {
     network_routes_error: Option<String>,
     routes_need_repoint: bool,
     last_route_audit: Instant,
+    last_pf_audit: Instant,
     route_audit_pending: bool,
     split_addresses: HashSet<String>,
     /// The gate's revision the last sync worked from.
@@ -762,6 +771,8 @@ struct Core {
     /// The last gateway probe failed with the router's ARP entry unresolved
     /// (§116); cleared by a reachable probe or the connect hook.
     router_lost: bool,
+    /// Captive portal sign-in page intercepted a card-bound probe (§138, F-22).
+    captive_portal: bool,
     last_path_check: Option<Instant>,
     last_path_sweep: Option<Instant>,
     tunnel_retrying: bool,
@@ -888,6 +899,7 @@ impl Engine {
                 network_routes_error: None,
                 routes_need_repoint: false,
                 last_route_audit: Instant::now(),
+                last_pf_audit: Instant::now(),
                 route_audit_pending: true,
                 split_revision: 0,
                 network_facts: None,
@@ -914,6 +926,7 @@ impl Engine {
                 dead_probes: 0,
                 dead_router: None,
                 router_lost: false,
+                captive_portal: false,
                 last_path_check: None,
                 last_path_sweep: None,
                 tunnel_retrying: false,

@@ -194,42 +194,73 @@ pub fn exchange(query: &[u8], servers: &[String], port: u16, interface: Option<&
 const BACKUP_DELAY: Duration = Duration::from_millis(350);
 pub(super) const PREFER_BACKUP_FOR: Duration = Duration::from_secs(30);
 
+/// Only NOERROR (0) and NXDOMAIN (3) are final answers; SERVFAIL (2),
+/// REFUSED (5), etc. continue to the next upstream server (DESIGN §138, F-19).
+fn is_final_reply(answer: &[u8]) -> bool {
+    answer.len() >= 4 && matches!(answer[3] & 0x0f, 0 | 3)
+}
+
 pub(super) fn exchange_bound(query: &[u8], servers: &[String], port: u16, interface: Option<&InterfaceBinding>,
                   timeout: Duration, first: usize) -> Option<(usize, Vec<u8>)> {
     let attempts = u32::try_from(servers.len().saturating_mul(2)).unwrap_or(u32::MAX);
     let deadline = Instant::now() + timeout.saturating_mul(attempts).min(Duration::from_secs(8));
+    let mut fallback: Option<(usize, Vec<u8>)> = None;
+    let mut responded = vec![false; servers.len()];
     if servers.len() > 1 && timeout > BACKUP_DELAY {
         // A silent primary must not exhaust the system resolver's own timeout.
         // Try only peers in this DNS view, using the same interface binding.
         for offset in 0..servers.len() {
-            remaining(deadline)?;
+            if remaining(deadline).is_none() { return fallback; }
             let index = (first + offset) % servers.len();
             let server = &servers[index];
             if let Some(answer) = udp_exchange_until(query, server, port, interface, deadline.min(Instant::now() + BACKUP_DELAY)) {
-                if !is_truncated(&answer) { return Some((index, answer)); }
+                if !is_truncated(&answer) {
+                    if is_final_reply(&answer) { return Some((index, answer)); }
+                    responded[index] = true;
+                    fallback.get_or_insert((index, answer));
+                    continue;
+                }
                 if let Some(full) = tcp_exchange_until(query, server, port, interface, deadline.min(Instant::now() + BACKUP_DELAY)) {
-                    if !is_truncated(&full) { return Some((index, full)); }
+                    if !is_truncated(&full) {
+                        if is_final_reply(&full) { return Some((index, full)); }
+                        responded[index] = true;
+                        fallback.get_or_insert((index, full));
+                    }
                 }
             }
         }
     }
     // Slow UDP-only and TCP-only resolvers retain the full transport attempts.
-    exchange_until(query, servers, port, interface, timeout, deadline)
+    exchange_until_inner(query, servers, port, interface, timeout, deadline, &responded, fallback)
 }
 
 fn exchange_until(query: &[u8], servers: &[String], port: u16, interface: Option<&InterfaceBinding>,
                   attempt: Duration, deadline: Instant) -> Option<(usize, Vec<u8>)> {
+    exchange_until_inner(query, servers, port, interface, attempt, deadline, &[], None)
+}
+
+fn exchange_until_inner(query: &[u8], servers: &[String], port: u16, interface: Option<&InterfaceBinding>,
+                        attempt: Duration, deadline: Instant, skip: &[bool],
+                        mut fallback: Option<(usize, Vec<u8>)>) -> Option<(usize, Vec<u8>)> {
     for (index, server) in servers.iter().enumerate() {
-        remaining(deadline)?;
-        if let Some(answer) = udp_exchange_until(query,server,port,interface,deadline.min(Instant::now()+attempt)) {
-            if !is_truncated(&answer) { return Some((index, answer)); }
+        if skip.get(index).copied().unwrap_or(false) { continue; }
+        if remaining(deadline).is_none() { return fallback; }
+        if let Some(answer) = udp_exchange_until(query, server, port, interface, deadline.min(Instant::now() + attempt)) {
+            if !is_truncated(&answer) {
+                if is_final_reply(&answer) { return Some((index, answer)); }
+                fallback.get_or_insert((index, answer));
+                continue;
+            }
         }
-        remaining(deadline)?;
-        if let Some(answer) = tcp_exchange_until(query,server,port,interface,deadline.min(Instant::now()+attempt)) {
-            if !is_truncated(&answer) { return Some((index, answer)); }
+        if remaining(deadline).is_none() { return fallback; }
+        if let Some(answer) = tcp_exchange_until(query, server, port, interface, deadline.min(Instant::now() + attempt)) {
+            if !is_truncated(&answer) {
+                if is_final_reply(&answer) { return Some((index, answer)); }
+                fallback.get_or_insert((index, answer));
+            }
         }
     }
-    None
+    fallback
 }
 
 pub fn read_framed<R: Read>(r: &mut R) -> Option<Vec<u8>> {

@@ -41,7 +41,7 @@ use std::process::Command;
         let dir = std::env::temp_dir().join(format!("ac-datagram-stage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pfctl = dir.join("pfctl");
-        std::fs::write(&pfctl, "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n").unwrap();
+        std::fs::write(&pfctl, "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') cat >/dev/null ;;\nesac\n").unwrap();
         std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
         let guard = Arc::new(Guard::new(network_guard::Settings { support_dir: dir.clone(),
             boot: Some("test".into()), grace: Duration::from_secs(120), pfctl: Some(pfctl.to_string_lossy().into()) }));
@@ -128,7 +128,7 @@ use std::process::Command;
         let pfctl = dir.join("fake-pfctl");
         std::fs::write(
             &pfctl,
-            "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n",
+            "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') cat >/dev/null ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -205,7 +205,7 @@ use std::process::Command;
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir(&dir).unwrap();
         let pfctl = dir.join("fake-pfctl");
-        std::fs::write(&pfctl, "#!/bin/sh\ncat >/dev/null\necho 'Token : 123' >&2\n").unwrap();
+        std::fs::write(&pfctl, "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') cat >/dev/null ;;\nesac\n").unwrap();
         std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
         let guard = Arc::new(Guard::new(network_guard::Settings {
             support_dir: dir.clone(), boot: Some("test".into()), grace: Duration::from_secs(120),
@@ -274,7 +274,7 @@ use std::process::Command;
         let support=std::env::temp_dir().join(format!("ac-r3-{name}-{}",std::process::id()));
         std::fs::create_dir_all(&support).unwrap();
         let tool=support.join("pfctl-stub");
-        std::fs::write(&tool,"#!/bin/sh\nif [ \"$1\" = -E ];then echo 'Token : 99' >&2;fi\ncase \"$*\" in *'-f -'*) [ ! -f \"$0.fail\" ] || exit 1;;esac\ncat >/dev/null\nexit 0\n").unwrap();
+        std::fs::write(&tool,"#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 99' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *'-f -') [ ! -f \"$0.fail\" ] || exit 1; cat >/dev/null ;;\nesac\nexit 0\n").unwrap();
         std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
         let guard=Arc::new(Guard::new(network_guard::Settings {support_dir:support.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())}));
         guard.owner_attached();(support,guard,tool)
@@ -711,6 +711,8 @@ exit 1
         std::fs::write(&tool,r#"#!/bin/sh
 D=$(dirname "$0")
 if [ "$1" = -E ];then echo 'Token : 123' >&2;exit 0;fi
+if [ "$*" = '-s info' ];then echo 'Status: Enabled';exit 0;fi
+if [ "$*" = '-a com.apple/300.AlwaysConnect -s rules' ];then cat "$D/rules";exit 0;fi
 if [ "$5" = -f ];then cat > "$D/rules";exit 0;fi
 if [ "$5" = -T ];then
  op=$6;shift 6
@@ -863,4 +865,79 @@ exit 0
         drop(disabled);
         std::fs::remove_dir_all(support).unwrap();
         std::fs::remove_dir_all(disabled_support).unwrap();
+    }
+
+    #[test]
+    fn minute_audit_re_enables_pf_disabled_outside_engine() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pfctl = dir.path().join("pfctl-stub");
+        std::fs::write(&pfctl, r#"#!/bin/sh
+d=$(dirname "$0")
+case "$*" in
+    -E)
+        n=$(( $(cat "$d/tok" 2>/dev/null || echo 0) + 1 ))
+        echo "$n" > "$d/tok"
+        echo 1 > "$d/enabled"
+        echo "Token : 200$n" >&2 ;;
+    '-s info')
+        if [ -f "$d/enabled" ]; then echo 'Status: Enabled'; else echo 'Status: Disabled'; fi ;;
+    '-a com.apple/300.AlwaysConnect -s rules')
+        [ -f "$d/rules" ] && cat "$d/rules" ;;
+    *'-f -')
+        cat > "$d/rules" ;;
+    *'-F rules')
+        : > "$d/rules" ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let engine = Engine::new(
+            Config {
+                no_routes: true,
+                test_active: true,
+                support_dir: dir.path().to_string_lossy().into(),
+                boot_session: "B1".into(),
+                script_path: "/usr/bin/true".into(),
+                physical_if: "en0".into(),
+                drop_protection: true,
+                ..Config::default()
+            },
+            Hooks {
+                state: Box::new(|_, _| {}),
+                terminal: Box::new(|_| {}),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| Some(("192.168.1.1".into(), "en0".into()))),
+                local_dns: Box::new(|_| vec![]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
+                stopped: Box::new(|| {}),
+            },
+            guard.clone(),
+        );
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.physical_gateway = Some("192.168.1.1".into());
+            engine.shared.load_pf(&mut c, Some("utun5".into()), vec!["198.51.100.1".into()], false);
+            assert!(dir.path().join("enabled").exists());
+            assert_eq!(guard.held_record().unwrap().token.as_deref(), Some("2001"));
+            // Another program turns pf off while connected.
+            std::fs::remove_file(dir.path().join("enabled")).unwrap();
+            std::fs::write(dir.path().join("rules"), "").unwrap();
+            // Advance the existing minute audit clock and deliver the existing network tick.
+            c.last_pf_audit = Instant::now() - Duration::from_secs(61);
+            engine.shared.refresh_network(&mut c);
+            assert!(dir.path().join("enabled").exists(), "minute audit must restore pf");
+            assert_eq!(guard.held_record().unwrap().token.as_deref(), Some("2002"));
+            assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().contains("block drop out quick all"));
+        }
+        engine.stop(false, false);
+        drop(engine);
+        guard.release(None, network_guard::reason::USER);
     }

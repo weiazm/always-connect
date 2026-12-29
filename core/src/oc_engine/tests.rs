@@ -74,31 +74,31 @@ fn a_failed_gateway_probe_with_the_router_unresolved_says_the_router_is_lost() {
     {
         let mut c = engine.shared.core.lock().unwrap();
         c.path_probe = Some(7);
-        engine.shared.path_probed(&mut c, 7, Some(false), true);
+        engine.shared.path_probed(&mut c, 7, Some(false), true, false);
         assert!(c.router_lost);
         assert_eq!(c.last_error.as_deref(), Some(LOGIN_NO_ROUTER));
         assert_eq!(details.lock().unwrap().last().map(String::as_str), Some(LOGIN_NO_ROUTER));
         assert_eq!(login_failure_detail(LOGIN_NO_ROUTER), Some(LOGIN_NO_ROUTER), "the panel and the diagnostics must show it");
-        assert_eq!(login_exit_detail(c.router_lost, Some(LOGIN_UNREACHABLE)), LOGIN_NO_ROUTER);
+        assert_eq!(login_exit_detail(c.router_lost, false, Some(LOGIN_UNREACHABLE)), LOGIN_NO_ROUTER);
         // A gateway that is silent behind a working router stays as before.
         c.path_probe = Some(8);
-        engine.shared.path_probed(&mut c, 8, Some(false), false);
+        engine.shared.path_probed(&mut c, 8, Some(false), false, false);
         assert!(!c.router_lost);
-        assert_eq!(login_exit_detail(c.router_lost, None), LOGIN_NO_TUNNEL);
-        assert_eq!(login_exit_detail(c.router_lost, Some(LOGIN_UNREACHABLE)), LOGIN_UNREACHABLE);
+        assert_eq!(login_exit_detail(c.router_lost, false, None), LOGIN_NO_TUNNEL);
+        assert_eq!(login_exit_detail(c.router_lost, false, Some(LOGIN_UNREACHABLE)), LOGIN_UNREACHABLE);
         // No gateway address was known, so only the router was asked: a lost
         // one is named just the same, and nothing is claimed about the gateway.
         c.path_probe = Some(10);
-        engine.shared.path_probed(&mut c, 10, None, true);
-        assert_eq!(login_exit_detail(c.router_lost, None), LOGIN_NO_ROUTER);
+        engine.shared.path_probed(&mut c, 10, None, true, false);
+        assert_eq!(login_exit_detail(c.router_lost, false, None), LOGIN_NO_ROUTER);
         assert_eq!(c.last_probe_reachable, Some(false), "the gateway's last answer stands");
         c.path_probe = Some(11);
-        engine.shared.path_probed(&mut c, 11, None, false);
-        assert_eq!(login_exit_detail(c.router_lost, None), LOGIN_NO_TUNNEL);
+        engine.shared.path_probed(&mut c, 11, None, false, false);
+        assert_eq!(login_exit_detail(c.router_lost, false, None), LOGIN_NO_TUNNEL);
         // Once the tunnel exists, an old probe result says nothing.
         c.hook_fired = true;
         c.path_probe = Some(9);
-        engine.shared.path_probed(&mut c, 9, Some(false), true);
+        engine.shared.path_probed(&mut c, 9, Some(false), true, false);
         assert!(!c.router_lost);
     }
     engine.stop(false, false);
@@ -189,17 +189,17 @@ fn routes_a_previous_network_left_in_front_of_the_gateway_and_dns_are_repaired()
     {
         let mut c = engine.shared.core.lock().unwrap();
         c.path_probe = Some(7);
-        engine.shared.path_probed(&mut c, 6, Some(false), false);
+        engine.shared.path_probed(&mut c, 6, Some(false), false, false);
         assert!(kernel.lock().unwrap().contains_key("203.0.113.77"), "a stale probe result is ignored");
-        engine.shared.path_probed(&mut c, 7, Some(false), false);
+        engine.shared.path_probed(&mut c, 7, Some(false), false, false);
         assert!(!kernel.lock().unwrap().contains_key("203.0.113.77"), "an unreachable gateway sweeps every dead route");
         assert_eq!(kernel.lock().unwrap()["203.0.113.78"].0, "198.51.100.1", "live routes stay");
         kernel.lock().unwrap().insert("203.0.113.79".into(), ("192.0.2.1".into(), "UGHS"));
         c.path_probe = Some(8);
-        engine.shared.path_probed(&mut c, 8, Some(false), false);
+        engine.shared.path_probed(&mut c, 8, Some(false), false, false);
         assert!(kernel.lock().unwrap().contains_key("203.0.113.79"), "at most one sweep a minute");
         c.path_probe = Some(9);
-        engine.shared.path_probed(&mut c, 9, Some(true), false);
+        engine.shared.path_probed(&mut c, 9, Some(true), false, false);
         assert!(c.path_probe.is_none());
     }
     engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
@@ -838,7 +838,7 @@ fn optional_route_failure_keeps_initial_and_reenabled_base_protection() {
     let support=std::env::temp_dir().join(format!("ac-base-protection-{}",std::process::id()));
     let _=std::fs::remove_dir_all(&support);std::fs::create_dir_all(&support).unwrap();
     let tool=support.join("pfctl-stub");
-    std::fs::write(&tool,"#!/bin/sh\nif [ \"$1\" = -E ]; then echo 'Token : 123' >&2; fi\ncase \"$*\" in *delete*|*replace*|*flush*) [ ! -f \"$0.fail\" ] || exit 1;; esac\ncat >/dev/null\nexit 0\n").unwrap();
+    std::fs::write(&tool,"#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') echo 'block drop out quick all' ;;\n  *delete*|*replace*|*flush*) [ ! -f \"$0.fail\" ] || exit 1 ;;\n  *'-f -') cat >/dev/null ;;\nesac\nexit 0\n").unwrap();
     std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o700)).unwrap();
     let guard=Arc::new(Guard::new(network_guard::Settings {support_dir:support.clone(),boot:Some("B1".into()),grace:Duration::from_secs(120),pfctl:Some(tool.to_string_lossy().into())}));
     guard.owner_attached();
@@ -989,7 +989,7 @@ fn pre_tunnel_auth_and_config_errors_surface_real_reason_and_stop_retrying() {
         let mut c = engine2.shared.core.lock().unwrap();
         engine2.shared.handle_line(&mut c, "Failed to read from TLS/DTLS socket: A TLS fatal alert has been received.", false);
         assert_eq!(c.transport_error, Some(LOGIN_CLIENT_CERT_REQUIRED));
-        assert_eq!(login_exit_detail(false, c.transport_error), LOGIN_CLIENT_CERT_REQUIRED);
+        assert_eq!(login_exit_detail(false, false, c.transport_error), LOGIN_CLIENT_CERT_REQUIRED);
         assert_eq!(login_failure_detail(LOGIN_CLIENT_CERT_REQUIRED), Some(LOGIN_CLIENT_CERT_REQUIRED));
     }
     drop(engine2);
@@ -1092,7 +1092,7 @@ fn a_session_leaves_a_network_the_gateway_no_longer_answers_through() {
         let mut c = engine.shared.core.lock().unwrap();
         let unanswered = |c: &mut Core, token: u64| {
             c.path_probe = Some(token);
-            engine.shared.path_probed(c, token, Some(false), false);
+            engine.shared.path_probed(c, token, Some(false), false, false);
         };
         c.hook_fired = true;
         // The tunnel works: a stray probe result moves nothing.
@@ -1107,7 +1107,7 @@ fn a_session_leaves_a_network_the_gateway_no_longer_answers_through() {
         engine.shared.refresh_network(&mut c);
         assert_eq!(c.config.physical_if, "en0", "one more look before a move that may cost a phone approval");
         c.path_probe = Some(5);
-        engine.shared.path_probed(&mut c, 5, Some(true), false);
+        engine.shared.path_probed(&mut c, 5, Some(true), false, false);
         unanswered(&mut c, 6);
         assert_eq!(c.config.physical_if, "en0", "a single lost probe is no verdict");
         unanswered(&mut c, 7);
@@ -1120,6 +1120,84 @@ fn a_session_leaves_a_network_the_gateway_no_longer_answers_through() {
         assert_eq!(c.config.physical_if, "en11");
         unanswered(&mut c, 9);
         assert_eq!(c.config.physical_if, "en0");
+    }
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn captive_portal_is_reported_without_opening_pf_on_cert_rejection_or_unreachable_gateway() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let portal = match listener.local_addr().unwrap() {
+        std::net::SocketAddr::V4(v4) => v4,
+        _ => unreachable!(),
+    };
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://hotel.example/login\r\n\r\n");
+        }
+    });
+    let details = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = details.clone();
+    let (engine, support) = split_engine_with_hooks("captive-portal", Hooks {
+        state: Box::new(move |_, detail| seen.lock().unwrap().push(detail.to_owned())),
+        terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true),
+        physical_network: Box::new(|_| Some(("192.0.2.1".into(), "lo0".into()))),
+        local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None),
+        verify_bundled_code: Box::new(|_| false),
+        stopped: Box::new(|| {}),
+    });
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.physical_if = if cfg!(target_os = "macos") { "lo0".into() } else { "lo".into() };
+        c.config.captive_probe = Some(portal);
+        c.physical_gateway = Some("192.0.2.1".into());
+        c.config.drop_protection = false;
+    }
+    // Certificate rejection while router works triggers the card-bound portal probe.
+    engine.record_gateway_rejection(42);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if details.lock().unwrap().iter().any(|d| d == CAPTIVE_PORTAL_NOTICE) { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(details.lock().unwrap().iter().any(|d| d == CAPTIVE_PORTAL_NOTICE),
+        "captive portal notice must be reported: {:?}", details.lock().unwrap());
+    assert_eq!(login_failure_detail(CAPTIVE_PORTAL_NOTICE), Some(CAPTIVE_PORTAL_NOTICE));
+    assert_eq!(login_exit_detail(false, true, Some(LOGIN_UNREACHABLE)), CAPTIVE_PORTAL_NOTICE);
+    assert_eq!(login_exit_detail(true, true, Some(LOGIN_UNREACHABLE)), LOGIN_NO_ROUTER, "lost router takes precedence");
+    server.join().unwrap();
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn vm_networks_are_allowed_only_while_connected_with_local_lan_on() {
+    let (engine, support) = split_engine("vm-lan-allow");
+    let vm = vec!["10.211.55.0/24".to_string(), "192.168.64.0/24".to_string()];
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.allow_networks = vec!["192.168.1.0/24".into()];
+        // Before connect (drop/login hold): VM networks stay blocked (§25.3).
+        assert_eq!(c.pf_allow_networks(true, &vm), vec!["192.168.1.0/24"]);
+        // Connected with 本地局域网直连 on: VM networks are admitted.
+        c.tunnel_if = Some("utun5".into());
+        c.tunnel_retrying = false;
+        assert_eq!(c.pf_allow_networks(true, &vm), vec!["192.168.1.0/24", "10.211.55.0/24", "192.168.64.0/24"]);
+        // Connected with 本地局域网直连 off: VM networks stay blocked.
+        assert_eq!(c.pf_allow_networks(false, &vm), vec!["192.168.1.0/24"]);
+        // Drop / reconnecting: VM networks stay blocked (§25.3).
+        c.tunnel_retrying = true;
+        assert_eq!(c.pf_allow_networks(true, &vm), vec!["192.168.1.0/24"]);
     }
     engine.stop(false, false);
     assert!(!dns_event(&engine, 0, "barrier.example", false));

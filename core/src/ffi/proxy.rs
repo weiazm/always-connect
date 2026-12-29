@@ -144,9 +144,21 @@ pub extern "C" fn ac_proxy_only_set_egress_probe_with_peer(
 
 fn proxy_network(json: Option<String>) -> crate::proxy_only::Network {
     #[derive(serde::Deserialize, Default)]
-    struct Wire { interface: Option<String>, gateway: Option<String>, dns: Vec<String> }
+    #[serde(rename_all = "camelCase")]
+    struct Wire {
+        interface: Option<String>,
+        gateway: Option<String>,
+        dns: Vec<String>,
+        default_interface: Option<String>,
+    }
     let wire: Wire = json.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    crate::proxy_only::Network { interface: wire.interface, gateway: wire.gateway, dns: wire.dns }
+    let default_interface = wire.default_interface.or_else(crate::connections::default_route_interface);
+    crate::proxy_only::Network {
+        interface: wire.interface,
+        gateway: wire.gateway,
+        dns: wire.dns,
+        default_interface,
+    }
 }
 
 fn rule_lines(text: Option<String>) -> Vec<String> {

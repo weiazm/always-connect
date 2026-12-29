@@ -375,7 +375,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             switch self.proxyOnlyState {
             case .inactive: reply(false, "")
             case .failed(let reason): reply(false, reason)
-            case .running: reply(true, "")
+            case .running(let session):
+                if let paused = session.pausedReason { reply(false, paused) }
+                else { reply(true, "") }
             }
         }
     }

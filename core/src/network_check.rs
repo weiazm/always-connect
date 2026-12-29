@@ -695,6 +695,18 @@ pub(crate) fn run_dns(jobs: Vec<DnsJob>) -> Vec<Item> {
         .collect())
 }
 
+pub(crate) fn proxy_dns_paused(reason: &str) -> Item {
+    Item::new("proxy.dns", "分流代理域名接管", false, reason)
+}
+
+pub(crate) fn dns_system_routing(reason: &str) -> Item {
+    Item::new("dns.system_routing", "系统实际经过本机域名转发", false, reason)
+}
+
+pub(crate) fn dns_lan_overlap(reason: &str) -> Item {
+    Item::new("dns.lan_overlap", "局域网与公司内网网段检查", false, reason)
+}
+
 /// Ordinary-app local router check. Route reads, ping and service
 /// handshakes run within one deadline and expose only counts.
 pub(crate) fn run_lan() -> Item {
