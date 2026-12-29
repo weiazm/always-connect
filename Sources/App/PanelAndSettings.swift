@@ -293,6 +293,11 @@ struct PanelView: View {
                             HelperInstaller.openLoginItemsSettings()
                         }
                     }
+                } else if manager.helperUnavailableReason == .usedByAnotherAccount {
+                    Text("另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect，再回到这里操作。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     // "Helper" is our word, not the user's: say what it is
                     // for (UI-DESIGN.md §四).

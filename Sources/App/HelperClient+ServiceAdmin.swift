@@ -11,6 +11,10 @@ extension HelperClient {
     /// the session connected again, whether or not the install went
     /// through (a cancelled password prompt must not leave the VPN off).
     func installHelper(waited: Bool = false, completion: @escaping (Result<Void, Error>) -> Void) {
+        if !helperAvailable && HelperInstaller.probeUnavailableReason() == .usedByAnotherAccount {
+            completion(.failure(HelperInstaller.InstallError.usedByAnotherAccount))
+            return
+        }
         // A login waiting for the phone is let finish first: replacing
         // the service would throw that approval away (§26.17, the user
         // got two approval pushes). At most 2 minutes, once (§30.4).

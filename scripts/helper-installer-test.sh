@@ -13,6 +13,14 @@ app = Path(sys.argv[1]) / "Sources/App"
 installer = (app / "HelperInstaller.swift").read_text()
 client = (app / "HelperClient.swift").read_text()
 connection = (app / "HelperClient+Connection.swift").read_text()
+service_admin = (app / "HelperClient+ServiceAdmin.swift").read_text()
+panel = (app / "PanelAndSettings.swift").read_text()
+
+# F-34: another logged-in account owning the matching service must not be offered install.
+another_branch = panel.split("manager.helperUnavailableReason == .usedByAnotherAccount", 1)[1].split("} else {", 1)[0]
+assert "另一个账号正在使用" in another_branch and "安装后台服务" not in another_branch
+install_body = service_admin.split("func installHelper", 1)[1].split("\n    }", 1)[0]
+assert ".usedByAnotherAccount" in install_body
 
 assert "static let isTeamSigned: Bool = {" in installer
 assert "compute: computeInstalledHelperMatch" in installer
@@ -191,6 +199,14 @@ struct AvailabilityTest {
             isInstalled: true, matchesBundle: false, signedApp: true,
             disabledBySystem: false, serviceRunning: true
         ) == .notRunning, "mismatched service is not classified as another account")
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: true, signedApp: false,
+            disabledBySystem: false, serviceRunning: true
+        ) == .notRunning, "unsigned ad-hoc App must not be classified as another account")
+        expect(HelperAvailability.classifyUnavailable(
+            isInstalled: true, matchesBundle: true, signedApp: true,
+            disabledBySystem: false, serviceRunning: false
+        ) == .notRunning, "stopped service must not be classified as another account")
         expect(HelperAvailability.classifyUnavailable(
             isInstalled: false, matchesBundle: false, signedApp: true,
             disabledBySystem: true, serviceRunning: false

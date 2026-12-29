@@ -709,6 +709,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if let loginProtectionNotice { json["loginProtectionNotice"] = loginProtectionNotice }
         json["rejectedLoginHeld"] = rejectedLoginHeld
         if let lastError { json["lastError"] = lastError }
+        if let helperUnavailableReason { json["helperUnavailableReason"] = helperUnavailableReason.rawValue }
         if let autoStopNotice { json["autoStopNotice"] = autoStopNotice }
         if let pfWarning { json["pfWarning"] = pfWarning }
         if let splitWarning { json["splitWarning"] = splitWarning }
@@ -723,6 +724,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         state = State(rawValue: json["state"] as? Int ?? 0) ?? .disconnected
         detail = json["detail"] as? String ?? ""
         helperAvailable = json["helperAvailable"] as? Bool ?? false
+        helperUnavailableReason = (json["helperUnavailableReason"] as? String).flatMap(HelperUnavailableReason.init)
         terminalReasonCode = json["terminalReasonCode"] as? Int ?? 0
         dropRetryCount = json["dropRetryCount"] as? Int ?? 0
         networkHeld = json["networkHeld"] as? Bool ?? false

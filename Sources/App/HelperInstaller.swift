@@ -26,6 +26,7 @@ enum HelperInstaller {
     enum InstallError: LocalizedError {
         case approvalRequired
         case disabledInLoginItems
+        case usedByAnotherAccount
         case notEnabled
         case cancelled
         case scriptFailed(String)
@@ -36,6 +37,8 @@ enum HelperInstaller {
                 return "请在系统设置的登录项中允许 AlwaysConnect，再回到这里"
             case .disabledInLoginItems:
                 return "后台服务已在系统设置的「登录项与扩展」中被关闭，请先在那里重新打开"
+            case .usedByAnotherAccount:
+                return "另一个账号正在使用后台服务，请先在那个账号退出 AlwaysConnect"
             case .notEnabled:
                 return "后台服务未能启用，请检查系统设置中的登录项"
             case .cancelled:
