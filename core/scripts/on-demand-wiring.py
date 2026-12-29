@@ -29,7 +29,7 @@ def block(text, marker):
 
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func recoverAfterInterruption(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
@@ -269,6 +269,7 @@ final class Client {
     var onDemandPaused = false
     var onDemandRuleName: String?
     var awaitingRestartRecovery = false
+    var stopUnconfirmed = false
     var onDemandDebounce: DispatchWorkItem?
     var pendingOnDemandFacts: Int?
     let networkFacts = FactsReader()
@@ -414,6 +415,34 @@ final class ViewLifecycle {
         hung.proxy.drain()
         hung.proxy.replies.forEach { $0() }
         check(outcomes == [false], "the late reply does not end the request a second time")
+
+        // The service is replaced before it confirmed the disconnect.
+        for stopped in [false, true] {
+            let replaced = Client()
+            replaced.state = .connected
+            replaced.proxy.blocked = true
+            if stopped { replaced.disconnect(); DispatchQueue.main.pass(5) }
+            replaced.proxy.queue = []
+            replaced.proxy.calls = []
+            replaced.proxy.code = 0
+            replaced.proxy.held = true
+            replaced.proxy.blocked = false
+            replaced.awaitingRestartRecovery = true
+            replaced.recoverAfterInterruption(wasActive: true)
+            check(replaced.starts == (stopped ? 0 : 1), stopped ? "a new service never reconnects what the user disconnected"
+                  : "a new service gets the session back")
+            check(replaced.proxy.calls.contains("disconnect") == stopped && replaced.proxy.held != stopped,
+                  "the disconnect reaches the new service, which lets go of the network")
+        }
+        // Said again to the new service before the recovery ran.
+        let answered = Client()
+        answered.state = .connected
+        answered.awaitingRestartRecovery = true
+        answered.proxy.code = 0
+        answered.disconnect()
+        answered.proxy.replies.removeFirst()()
+        answered.recoverAfterInterruption(wasActive: true)
+        check(answered.starts == 0, "a confirmed disconnect ends the recovery of the old session")
 
         let prompt = Client()
         prompt.state = .connected

@@ -60,7 +60,7 @@ pub(crate) enum Code {
     RestoreStarted,
     LoginPreparationFailed,
     LoginTransportFailed,
-    /// The engine thread fell behind its events (§134.5).
+    /// The engine thread fell behind its events (§134.3).
     EngineBehind,
     /// Logged in, or the proxies on, and no site answers (§134.5).
     SitesUnreachable,

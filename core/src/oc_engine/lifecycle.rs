@@ -96,7 +96,7 @@ impl Shared {
         loop {
             let (event, waited) = self.inbox.recv();
             // The thread has fallen behind: said once a minute, so that the
-            // next such incident can be read from the log (§134.5).
+            // next such incident can be read from the log (§134.3).
             if waited > Duration::from_secs(2) && last_notice.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(60)) {
                 last_notice = Some(Instant::now());
                 network_guard::log(&format!("[engine] behind: an event waited {:.1} s", waited.as_secs_f64()));

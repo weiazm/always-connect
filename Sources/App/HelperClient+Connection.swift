@@ -209,6 +209,10 @@ extension HelperClient {
         dropTracker.noteUserStop()
         let relay = takeRelay()
         let managed = onLocalStopped != nil
+        if !managed {
+            awaitingRestartRecovery = false
+            stopUnconfirmed = true
+        }
         if keepRelayForLogout {
             // Ours to end from here on, whatever becomes of the request.
             retire(relay, within: managed ? Self.logoutGrace : Self.servicePatience + Self.logoutGrace)
@@ -217,7 +221,10 @@ extension HelperClient {
         }
         ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { [weak self] (answer: Bool?) in
             guard isCurrent() else { return }
-            if !managed { self?.helperUnresponsive = answer == nil }
+            if !managed {
+                self?.helperUnresponsive = answer == nil
+                if answer != nil { self?.stopUnconfirmed = false }
+            }
             // The service has begun to stop: the usual grace from now.
             if answer != nil, !managed, let relay, self?.retiringRelay === relay { self?.retire(relay) }
             // An engine-less restore (held network, no session)
@@ -378,6 +385,7 @@ extension HelperClient {
         let allowPreparation = allowLookup && (!loginIntentActive || retry) && state == .disconnected && !networkHeld && !gatewayTrustFailed
         splitWarning = nil
         loginIntentActive = true
+        stopUnconfirmed = false
         let session = sessions.start()
         let server = CiscoProfiles.resolve(profile.server)
         let target = GatewayAddress(server)
@@ -1137,7 +1145,12 @@ extension HelperClient {
                 // (rules, proxies, exit protection) comes from here
                 // again, whatever happens next (§94.3).
                 self.pushDirectDomains()
-                if wasActive, awaited, stateCode == State.disconnected.rawValue {
+                if self.stopUnconfirmed {
+                    // Disconnect was the user's last word: say it again
+                    // instead of connecting for them.
+                    self.applyState(stateCode: stateCode, detail: detail)
+                    self.disconnect()
+                } else if wasActive, awaited, stateCode == State.disconnected.rawValue {
                     // The service restarted under a live session (an
                     // update, a crash): a drop being recovered, not
                     // the end of one. Applied as "disconnected" it

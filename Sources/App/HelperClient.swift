@@ -659,6 +659,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// try gets no answer (the old service was still being replaced),
     /// it is tried again, up to half a minute (§30.4).
     var awaitingRestartRecovery = false
+    /// The user's disconnect, until the service has confirmed it: a service
+    /// that went away meanwhile takes the request with it (§134.4).
+    var stopUnconfirmed = false
     var restartRecoveryGeneration = 0
 
     // MARK: - Settings process mirror (§32.15)

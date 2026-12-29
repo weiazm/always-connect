@@ -1326,8 +1326,11 @@ def case_own_tun_27(scratch)
     freed = (lifecycle_now - started).round(2)
     check(slowest < 4, "status took #{slowest.round(1)} seconds with a silent background service")
     protection_request(session.id, 'restart-helper', seconds: 34)
-    cli('disconnect')
+    # Nobody asks again: the App still owes the user this disconnect.
     cli('wait', '--until', 'direct', '--timeout', '40')
+    sleep 6
+    check(own_tun_state.last == 'disconnected' && connected_counts(session.directory) == before,
+          'The App connected again although the user had disconnected')
     cli('connect')
     own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
     own_tun_dns(session.directory, session.options)

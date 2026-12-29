@@ -78,7 +78,7 @@ impl Drop for RouteBatch {
 }
 
 /// A line that repeats within a minute is counted instead: 1,800 copies of
-/// one line once pushed the start of an incident out of the log (§134.5).
+/// one line once pushed the start of an incident out of the log (§134.2).
 #[derive(Default)]
 struct Folded { line: String, since: Option<std::time::Instant>, more: usize }
 
