@@ -59,7 +59,7 @@ enum LoginGatewayHarness {
                  label: "a rejection is unavailable to a different hostname")
         prepared(wrongName, anchor: anchor, expected: (nil, false), intent: stalled,
                  label: "a rejection is unavailable to a different port")
-        prepared(mutualTLS, anchor: anchor, expected: (nil, false), failures: [.unavailable, .timedOut],
+        prepared(mutualTLS, anchor: anchor, expected: (nil, false), failures: [.unavailable],
                  label: "failure to present a client certificate is not a server trust rejection")
         prepared(delayed, anchor: nil, expected: (nil, false), failures: [.timedOut],
                  label: "a server responding with TLS after the deadline does not report rejection")
@@ -164,5 +164,26 @@ enum LoginGatewayHarness {
               "redirected prepared candidate carries the verified landing target")
         let wrongPortCandidate = LoginGatewayCache.parsePreparedCandidate("198.51.100.13@node-3.example.test:443", defaultTarget: defaultTarget) { $0 == "198.51.100.13" }
         check(wrongPortCandidate == nil, "redirected prepared candidate with mismatched port is rejected")
+
+        // F-14: gateways that hang up, reset, refuse or require a client cert end the look promptly instead of waiting 10 s.
+        for (name, port) in [("hangup", args[11]), ("reset", args[12]), ("refused", args[13]), ("mutual-tls", args[4])] {
+            let entry = GatewayAddress("localhost:\(port)")!
+            let fastPrep = LoginGatewayPreparation()
+            let fastDone = DispatchSemaphore(value: 0)
+            fastPrep.onTestFinish = { fastDone.signal() }
+            fastPrep.testAnchor = anchor
+            fastPrep.confirmDirect()
+            let start = DispatchTime.now()
+            check(fastPrep.prepareWhileDirect(entry, deadline: start + LoginGatewayPreparation.directLoginBudget,
+                                              directLogin: true, completion: nil) == .preparing,
+                  "direct look against \(name) starts")
+            check(fastDone.wait(timeout: .now() + 3) == .success,
+                  "direct look against \(name) finishes promptly without waiting 10 s")
+            let elapsedMs = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+            let state = fastPrep.status(for: entry)
+            let taken = fastPrep.takeLandingForIntent(entry)
+            check(elapsedMs < 3000 && state == .unavailable && taken.address == nil && !taken.certificateRejected,
+                  "direct look against \(name) ends unavailable in \(elapsedMs)ms (state=\(state))")
+        }
     }
 }

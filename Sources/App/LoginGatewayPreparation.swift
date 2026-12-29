@@ -211,8 +211,10 @@ final class LoginGatewayPreparation {
                 } else {
                     self.finish(token, address: peer, landing: redirected ? target : nil)
                 }
-            case .failed(.dns):
+            case .failed(.dns), .waiting(.dns):
                 self.finish(token, dnsFailed: true)
+            case .waiting(let error) where Self.isTerminalWaitingError(error):
+                self.finish(token)
             case .failed, .cancelled:
                 self.finish(token)
             default:
@@ -304,6 +306,17 @@ final class LoginGatewayPreparation {
         let timeout = DispatchWorkItem { [weak self] in self?.finish(token) }
         self.timeout = timeout
         queue.asyncAfter(deadline: deadline, execute: timeout)
+    }
+
+    private static func isTerminalWaitingError(_ error: NWError) -> Bool {
+        switch error {
+        case .tls:
+            return true
+        case .posix(let code):
+            return [.ECONNREFUSED, .ECONNRESET, .ECONNABORTED, .EPIPE].contains(code)
+        default:
+            return false
+        }
     }
 
     private static func isTrustRejection(_ trust: SecTrust) -> Bool {

@@ -131,10 +131,10 @@ def case_off_01(scratch)
       baseline = own_helper_log
       asked_at = Time.now.utc
       cli('connect')
-      # With drop protection off the App first looks for a redirect at the
-      # gateway, for up to ten seconds (DESIGN §128); then come the attempts.
+      # With drop protection off the App first looks for a redirect (DESIGN §128).
+      # A refused endpoint ends that look immediately (DESIGN §137).
       attempts_before_fault = begin
-        wait_until(26, 'The unreachable endpoint did not start retrying') do
+        wait_until(16, 'The unreachable endpoint did not start retrying') do
           attempts = own_new_log(baseline).grep(/spawning openconnect \(attempt /)
           attempts if attempts.size >= 2
         end
