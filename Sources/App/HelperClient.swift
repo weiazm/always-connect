@@ -361,11 +361,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     }
 
     private func probeHelperUnavailable(connectionRefused: Bool) {
-        guard !AppRole.isSettings else { return }
+        guard !AppRole.isSettings, !resettingNetwork else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let reason = HelperInstaller.probeUnavailableReason(connectionRefused: connectionRefused)
             DispatchQueue.main.async {
-                guard let self, !self.helperAvailable else { return }
+                guard let self, !self.helperAvailable, !self.resettingNetwork else { return }
                 self.helperUnavailableReason = reason
             }
         }
@@ -514,10 +514,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var routingChange: RoutingChange?
     var lastSplitRead = Date.distantPast
 
-    /// The panel's "恢复网络" (DESIGN.md §24.6): our own session ends
-    /// first, and while the reset runs (it stops the background service)
-    /// an interrupted connection is not taken as a reason to reconnect.
-    var resettingNetwork = false
+    /// The panel's "恢复网络" (DESIGN.md §24.6, §153.1): our own session ends
+    /// first, and while the reset runs (it unloads the background service)
+    /// the panel shows "正在恢复网络" and an interrupted connection is not
+    /// taken as a reason to reconnect.
+    @Published var resettingNetwork = false
 
     var gatewayToAvoid: String?
     private var statusReadVersion: UInt64 = 0
@@ -553,12 +554,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             SettingsLink.shared.send("refreshStatus")
             return
         }
+        if resettingNetwork { return }
         statusReadVersion &+= 1
         let readVersion = statusReadVersion
         // Nobody waits for this one, and at launch it may first have to start
         // the service: a late answer still tells of a session to take over.
         ask(within: 15, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
             guard let self else { return }
+            guard !self.resettingNetwork else { return }
             guard let (stateCode, detail) = status else {
                 // A timeout while the XPC connection is still open means the
                 // service hung rather than refused us: clear any stale refusal.
@@ -800,6 +803,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "terminalReasonCode": terminalReasonCode, "dropRetryCount": dropRetryCount,
             "preparingEngine": state == .disconnected && panelConnectionState == .connecting,
             "networkHeld": networkHeld, "pfConfirmed": pfConfirmed, "helperUnresponsive": helperUnresponsive,
+            "resettingNetwork": resettingNetwork,
             "onDemandPaused": onDemandPaused, "onDemandRuleName": onDemandRuleName ?? "",
             "authRefused": authRefused,
             "loginChallengePending": loginChallengePending,
@@ -836,6 +840,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         networkHeld = json["networkHeld"] as? Bool ?? false
         pfConfirmed = json["pfConfirmed"] as? Bool ?? true
         helperUnresponsive = json["helperUnresponsive"] as? Bool ?? false
+        resettingNetwork = json["resettingNetwork"] as? Bool ?? false
         onDemandPaused = json["onDemandPaused"] as? Bool ?? false
         onDemandRuleName = json["onDemandRuleName"] as? String
         authRefused = json["authRefused"] as? Bool ?? false
@@ -886,7 +891,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         Observability.record(.xpcDisconnected)
         helperAvailable = false
         helperConnectionRefused = invalidated
-        probeHelperUnavailable(connectionRefused: invalidated)
+        if !resettingNetwork {
+            probeHelperUnavailable(connectionRefused: invalidated)
+        }
         holdReadVersion &+= 1
         rejectedLoginHeld = false
         clearLoginChallenge()

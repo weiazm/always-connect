@@ -313,6 +313,20 @@ if PROCESSES_CONFIRMED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WOR
     echo 'FAIL a working page hid a process stop failure'; exit 1
 fi
 grep -q '没能确认 AlwaysConnect 已停止' "$WORK/verify-output"
+# Surviving daemon after bootout: service is intentionally not re-registered,
+# so user-facing output must explicitly advise restarting the Mac (§153.1).
+if PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+    echo 'FAIL surviving unloaded daemon reported success'; exit 1
+fi
+grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+    echo 'FAIL surviving daemon did not explain restart next step'; cat "$WORK/verify-output"; exit 1
+}
+if CLEANUP_ONLY=1 PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+    echo 'FAIL cleanup-only accepted surviving unloaded daemon'; exit 1
+fi
+grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+    echo 'FAIL cleanup-only surviving daemon did not explain restart next step'; cat "$WORK/verify-output"; exit 1
+}
 
 : > "$WORK/probe-calls"
 CLEANUP_ONLY=1 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 1 > "$WORK/verify-output"
@@ -399,7 +413,7 @@ assert_process_calls stuck 0 0 0 $'bootout\nforce-daemon\nclear-network'
 assert_process_calls force 0 1 0 $'bootout\nforce-daemon\ndaemon-exited\nclear-network\nbootstrap'
 assert_process_calls preview 1 0 0 'clear-network'
 
-# R2-12A/B (DESIGN §152.1): in --from-app mode, launchd must NOT respawn the
+# R2-12A/B (DESIGN §153.1): in --from-app mode, launchd must NOT respawn the
 # daemon via KeepAlive.Crashed (on kill -9) or MachServices (from panel polling)
 # during cleanup or before the Final safety pass; and after cleanup finishes
 # (even if a cleanup step failed or bootstrap hits a transient error), the
@@ -507,6 +521,84 @@ for race_mode in keepalive-crash panel-poll panel-poll-after-reload cleanup-fail
     : > "$WORK/race-calls"
     BOOTSTRAP_FAILS=$([ "$race_mode" = cleanup-failed ] && echo 1 || echo 0) \
         bash "$WORK/from-app-race-harness.sh" "$WORK" "$race_mode"
+done
+
+# R2-12A/B follow-up (§153.1): if reset-network.sh is interrupted by TERM,
+# HUP, INT or exits abnormally AFTER bootout and BEFORE normal reload, the
+# EXIT trap must re-register the idle service (unless --keep-unloaded or the
+# daemon process is still surviving).
+cat > "$WORK/interrupt-harness.sh" <<'SH'
+#!/bin/bash
+set -u
+WORK=$1; SIGNAL_MODE=$2; KEEP_UNLOADED=$3; DAEMON_STUCK=$4
+LABEL=com.alwaysconnect.app.helper
+DRY=0; FROM_APP=1
+job=1; daemon=1
+RESET_TMP="$WORK/fake-reset-tmp"
+mkdir -p "$RESET_TMP"
+record() { printf '%s\n' "$*" >> "$WORK/interrupt-calls"; }
+say() { :; }
+sleep() { :; }
+launchctl() {
+    case "$1" in
+        print) [ "$job" = 1 ] ;;
+        bootout) job=0; record bootout ;;
+        bootstrap) job=1; record bootstrap ;;
+        *) return 99 ;;
+    esac
+}
+pgrep() {
+    if [ "$1" = '-u' ] && [ "$2" = 0 ] && [ "$3" = '-fx' ]; then
+        [ "$daemon" = 1 ] && { echo 31; return 0; }
+        return 1
+    fi
+    return 1
+}
+kill() {
+    if [ "$2" = 31 ]; then
+        record force-daemon
+        [ "$DAEMON_STUCK" = 1 ] || daemon=0
+        return 0
+    fi
+    command kill "$@"
+}
+run() { "$@"; }
+
+source "$WORK/stop.sh"
+PLIST="$WORK/daemon.plist"
+case "$SIGNAL_MODE" in
+    TERM) command kill -TERM $$ ;;
+    HUP) command kill -HUP $$ ;;
+    INT) command kill -INT $$ ;;
+    ABNORMAL) exit 1 ;;
+esac
+SH
+run_interrupt_case() {
+    python3 -c 'import signal, subprocess, sys
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, signal.SIG_DFL)
+sys.exit(subprocess.call(sys.argv[1:]))' bash "$WORK/interrupt-harness.sh" "$@"
+}
+for sig in TERM HUP INT ABNORMAL; do
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" 0 0 || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $sig exited 0"; exit 1; }
+    grep -qx 'bootout' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig did not bootout"; exit 1; }
+    grep -qx 'bootstrap' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig left service unloaded"; cat "$WORK/interrupt-calls"; exit 1; }
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $sig leaked RESET_TMP"; exit 1; }
+done
+# Interrupted with --keep-unloaded or a surviving daemon must NOT re-register.
+for case in "TERM:1:0" "TERM:0:1"; do
+    IFS=: read -r sig keep stuck <<< "$case"
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" "$keep" "$stuck" || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $case exited 0"; exit 1; }
+    if grep -qx 'bootstrap' "$WORK/interrupt-calls"; then
+        echo "FAIL interrupt $case unexpectedly re-registered service"; cat "$WORK/interrupt-calls"; exit 1
+    fi
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $case leaked RESET_TMP"; exit 1; }
 done
 
 daemon_pattern=$(sed -n "s/^DAEMON_PATTERN='\(.*\)'$/\1/p" "$WORK/stop.sh")

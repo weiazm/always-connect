@@ -88,11 +88,11 @@ struct PanelView: View {
                     DiagnosticsExporter.export(manager: manager)
                 }
                 .help("导出诊断信息（不含密码与账号）")
-                PanelToolButton(title: resettingNetwork ? "恢复中…" : "恢复网络",
+                PanelToolButton(title: (resettingNetwork || manager.resettingNetwork) ? "恢复中…" : "恢复网络",
                                 symbol: "arrow.uturn.backward.circle") {
                     showConfirmReset = true
                 }
-                .disabled(resettingNetwork)
+                .disabled(resettingNetwork || manager.resettingNetwork)
                 .help("上不了网、被 AlwaysConnect 卡住时：断开 Cisco，清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连")
                 Spacer(minLength: 0)
                 // Quit = VPN off, direct network, nothing of ours left
@@ -270,7 +270,7 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if manager.helperUnresponsive {
+            if manager.helperUnresponsive, !manager.resettingNetwork, !resettingNetwork {
                 // The restore got no answer (DESIGN.md §25.5): the way
                 // out that needs no background service at all.
                 VStack(alignment: .leading, spacing: 6) {
@@ -309,7 +309,12 @@ struct PanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !manager.helperAvailable, preview == nil {
-                if manager.helperUnavailableReason == .disabledInLoginItems {
+                if manager.resettingNetwork || resettingNetwork {
+                    Label("正在恢复网络…", systemImage: "arrow.uturn.backward.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if manager.helperUnavailableReason == .disabledInLoginItems {
                     HStack {
                         Text("后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动")
                             .font(.caption)
