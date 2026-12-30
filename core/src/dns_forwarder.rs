@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::lock_order::{LockRank, OrderedMutex, OrderedRwLock};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -170,27 +171,27 @@ struct LanOverlap {
 pub struct Inner {
     upstream_port: u16,
     timeout: Duration,
-    settings: RwLock<Settings>,
+    settings: OrderedRwLock<Settings>,
     on_answer: Option<AnswerHook>,
     recent_failure: Mutex<Option<DnsFailure>>,
     lan_overlap: Mutex<Option<LanOverlap>>,
     /// A query went unanswered since the system cache was last refreshed
     /// for a recovery, and when that refresh was asked for (§94.7).
-    recovery: Mutex<RecoveryFlush>,
+    recovery: OrderedMutex<RecoveryFlush>,
     preferred_server: [Mutex<Option<(u64, usize, Instant)>>; 2],
     // The last four names share one allocation, separated by NUL. Most
     // addresses still have exactly one name.
-    names: Mutex<HashMap<Ipv4Addr, String>>,
+    names: OrderedMutex<HashMap<Ipv4Addr, String>>,
     on_direct: Option<DirectHook>,
     protected_answer: RwLock<Option<ProtectedAnswerHook>>,
     /// Names that go through a proxy (§69): answered from its own range.
-    proxy: RwLock<Option<Arc<crate::split_proxy::Routing>>>,
+    proxy: OrderedRwLock<Option<Arc<crate::split_proxy::Routing>>>,
     inflight: AtomicUsize,
     /// [company DNS, direct/local DNS, proxy DNS] exchanges in progress.
     path_inflight: [AtomicUsize; 3],
     tunnel_https: crate::rule_dns::HttpsPool,
     pool: Pool,
-    warm: Mutex<warm::Warm>,
+    warm: OrderedMutex<warm::Warm>,
     unanswered: unanswered::Unanswered,
     self_probe: Arc<self_probe::ProbeGate>,
 }
@@ -790,7 +791,7 @@ impl Replies {
 pub struct Forwarder {
     inner: Arc<Inner>,
     listen: SocketAddrV4,
-    listening: Mutex<Option<Listening>>,
+    listening: OrderedMutex<Option<Listening>>,
 }
 
 /// How long a restart waits for its own port. A child started just before the
@@ -836,29 +837,29 @@ impl Forwarder {
             inner: Arc::new(Inner {
                 upstream_port,
                 timeout,
-                settings: RwLock::new(Settings { epoch,
+                settings: OrderedRwLock::new(LockRank::DnsForwarderSettings, Settings { epoch,
                     rules: Arc::new(SplitRules::new(&direct)), upstreams, enabled: true, physical_binding, tunnel_binding,
                     tunnel_domains: Arc::default(),
                     attached_lans: Arc::new(crate::direct_routes::attached_networks()) }),
                 on_answer,
                 recent_failure: Mutex::default(),
                 lan_overlap: Mutex::default(),
-                recovery: Mutex::default(),
+                recovery: OrderedMutex::new(LockRank::DnsForwarderRecovery, RecoveryFlush::default()),
                 preferred_server: Default::default(),
-                names: Mutex::new(HashMap::new()),
+                names: OrderedMutex::new(LockRank::DnsForwarderNames, HashMap::new()),
                 on_direct,
                 protected_answer: RwLock::new(None),
-                proxy: RwLock::new(None),
+                proxy: OrderedRwLock::new(LockRank::DnsForwarderProxy, None),
                 inflight: AtomicUsize::new(0),
                 path_inflight: Default::default(),
                 tunnel_https,
                 pool: Pool::default(),
-                warm: Mutex::default(),
+                warm: OrderedMutex::new(LockRank::DnsForwarderWarm, warm::Warm::default()),
                 unanswered: Default::default(),
                 self_probe: Arc::new(self_probe::ProbeGate::default()),
             }),
             listen,
-            listening: Mutex::new(None),
+            listening: OrderedMutex::new(LockRank::DnsForwarderListening, None),
         }
     }
 

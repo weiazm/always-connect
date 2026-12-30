@@ -137,7 +137,7 @@ struct State {
     /// The last route sync failure, logged once until it changes.
     sync_error: Option<String>,
     /// Published snapshot read by status callers without touching `state` (§141).
-    published: Arc<Mutex<Status>>,
+    published: Arc<crate::lock_order::OrderedMutex<Status>>,
 }
 
 impl State {
@@ -283,8 +283,8 @@ fn repair(interface_answers: bool, routes_confirmed: bool) -> Repair {
 }
 
 pub(crate) struct Supervisor {
-    state: Arc<Mutex<State>>,
-    published: Arc<Mutex<Status>>,
+    state: Arc<crate::lock_order::OrderedMutex<State>>,
+    published: Arc<crate::lock_order::OrderedMutex<Status>>,
     cancel: Arc<AtomicBool>,
     stop: UnixStream,
     worker: Option<JoinHandle<()>>,
@@ -293,8 +293,8 @@ pub(crate) struct Supervisor {
 /// A checkup can observe the netif without becoming another owner of it.
 #[derive(Clone, Default)]
 pub(crate) struct StatusChecker {
-    state: Weak<Mutex<State>>,
-    published: Weak<Mutex<Status>>,
+    state: Weak<crate::lock_order::OrderedMutex<State>>,
+    published: Weak<crate::lock_order::OrderedMutex<Status>>,
 }
 
 impl StatusChecker {
@@ -338,9 +338,14 @@ impl Supervisor {
                 *parked = None;
             }
         }
-        let published = Arc::new(Mutex::new(Status::default()));
+        let published = Arc::new(crate::lock_order::OrderedMutex::new(
+            crate::lock_order::LockRank::TunnelSupervisorPublished,
+            Status::default(),
+        ));
         let cancel = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(State {
+        let state = Arc::new(crate::lock_order::OrderedMutex::new(
+            crate::lock_order::LockRank::TunnelSupervisorState,
+            State {
             journal: journal.into(),
             boot: boot.into(),
             routing,
@@ -445,7 +450,7 @@ impl Drop for Supervisor {
     }
 }
 
-fn supervise(state: Arc<Mutex<State>>, cancel: Arc<AtomicBool>, stop: UnixStream) {
+fn supervise(state: Arc<crate::lock_order::OrderedMutex<State>>, cancel: Arc<AtomicBool>, stop: UnixStream) {
     let route_watch = RouteWatch::new();
     let mut periodic = Instant::now();
     loop {
@@ -606,15 +611,20 @@ mod tests {
 
     #[test]
     fn snapshot_does_not_wait_while_supervisor_state_is_busy() {
-        let published = Arc::new(Mutex::new(Status {
-            interface: Some("utun9".into()),
-            route_count: 2,
-            unparked_hosts: 0,
-            ready: true,
-            probe_ok: Some(true),
-            routes_confirmed: false,
-        }));
-        let state = Arc::new(Mutex::new(State {
+        let published = Arc::new(crate::lock_order::OrderedMutex::new(
+            crate::lock_order::LockRank::TunnelSupervisorPublished,
+            Status {
+                interface: Some("utun9".into()),
+                route_count: 2,
+                unparked_hosts: 0,
+                ready: true,
+                probe_ok: Some(true),
+                routes_confirmed: false,
+            },
+        ));
+        let state = Arc::new(crate::lock_order::OrderedMutex::new(
+            crate::lock_order::LockRank::TunnelSupervisorState,
+            State {
             journal: PathBuf::from("/tmp/unused-proxy-journal"),
             boot: "B1".into(),
             routing: Routing::new(super::super::Table::default()),

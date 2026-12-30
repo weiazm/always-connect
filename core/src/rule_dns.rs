@@ -423,10 +423,21 @@ impl HttpsState {
 
 /// Idle connections belong to one forwarder and one bound tunnel epoch.
 /// A query owns its socket until the complete response has been read.
-#[derive(Default)]
 pub(crate) struct HttpsPool {
-    state: Mutex<HttpsState>,
+    state: crate::lock_order::OrderedMutex<HttpsState>,
     has_idle: AtomicBool,
+}
+
+impl Default for HttpsPool {
+    fn default() -> Self {
+        Self {
+            state: crate::lock_order::OrderedMutex::new(
+                crate::lock_order::LockRank::DnsForwarderTunnelHttps,
+                HttpsState::default(),
+            ),
+            has_idle: AtomicBool::new(false),
+        }
+    }
 }
 
 impl HttpsPool {

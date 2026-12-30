@@ -514,12 +514,7 @@ fn idle_retire_and_try_acquire_are_mutually_exclusive() {
     // Window A: idle_watcher seals retirement before running terminate_now().
     // A concurrent Ready fast-path call to lease.try_acquire_stream() during
     // that exact window MUST observe None instead of binding to the dying lease.
-    let mgr = super::ManagedManager {
-        inner: Arc::new(std::sync::Mutex::new(super::ManagerInner::default())),
-        ready_cv: Arc::new(std::sync::Condvar::new()),
-        idle_cv: Arc::new(std::sync::Condvar::new()),
-        next_gen: std::sync::atomic::AtomicU64::new(1),
-    };
+    let mgr = super::ManagedManager::isolated_for_test();
     mgr.set_idle_release_for_test(Duration::from_millis(20));
 
     let entered_window = Arc::new(Barrier::new(2));
@@ -571,12 +566,7 @@ fn idle_watcher_never_misses_last_guard_drop_before_wait() {
     // immediately before calling `idle_cv.wait(st)`. Another thread drops the
     // last guard concurrently. Because `on_idle` serializes on ManagerInner,
     // the notification cannot be lost and retirement must complete promptly.
-    let mgr = super::ManagedManager {
-        inner: Arc::new(std::sync::Mutex::new(super::ManagerInner::default())),
-        ready_cv: Arc::new(std::sync::Condvar::new()),
-        idle_cv: Arc::new(std::sync::Condvar::new()),
-        next_gen: std::sync::atomic::AtomicU64::new(1),
-    };
+    let mgr = super::ManagedManager::isolated_for_test();
     mgr.set_idle_release_for_test(Duration::from_millis(30));
 
     let lease = super::process::GenerationLease::dummy_for_test();
