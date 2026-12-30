@@ -624,3 +624,122 @@ fn tunnel_blocking_policy_preserves_tunnels_gateway_lan_direct_and_kills_public_
 fn concat_rows<const N: usize>(rows: [String; N]) -> String {
     rows.concat()
 }
+
+#[test]
+fn closing_pf_verify_states_mutants_killed() {
+    // 1. BlockingPolicy::for_tunnel interface validation + is_utun/local_interface boundaries.
+    for bad_if in ["", "aaaaaaaaaaaaaaaa", "en0!", "all", "lo0", "utun0", "utun12"] {
+        assert!(
+            BlockingPolicy::for_tunnel(bad_if, &[], &[], &[]).is_err(),
+            "for_tunnel must reject interface {bad_if:?}"
+        );
+    }
+    // `utun` with non-digit suffix is not a utun interface, so for_tunnel accepts it (kills is_utun && -> ||).
+    assert!(BlockingPolicy::for_tunnel("utunx", &[], &[], &[]).is_ok());
+
+    let policy = BlockingPolicy::for_tunnel(
+        "en0",
+        &["192.0.2.10".into()],
+        &["fd00:1234::/32".into()],
+        &[],
+    )
+    .unwrap();
+
+    // 2. IPv4 DHCP/mDNS + IPv6 link-local/ICMPv6/mDNS/DHCPv6 + IPv6 CIDR Network::contains.
+    let allowed_rows = [
+        row(1, "en0 udp 192.168.127.2:68 -> 192.168.127.1:67 MULTIPLE:MULTIPLE"),
+        row(2, "en0 udp 192.168.127.2:5353 -> 224.0.0.251:5353 MULTIPLE:MULTIPLE"),
+        row(3, "en0 tcp fe80::2[50000] -> fe80::1[443] ESTABLISHED:ESTABLISHED"),
+        row(4, "en0 ipv6-icmp fe80::2 -> ff02::1 MULTIPLE:MULTIPLE"),
+        row(5, "en0 udp fe80::2[5353] -> ff02::fb[5353] MULTIPLE:MULTIPLE"),
+        row(6, "en0 udp fe80::2[546] -> ff02::1:2[547] MULTIPLE:MULTIPLE"),
+        row(7, "en0 tcp fd00:1234::2[50001] -> fd00:1234:abcd::1[443] ESTABLISHED:ESTABLISHED"),
+    ];
+    for r in &allowed_rows {
+        assert_eq!(
+            run_steps([states(r)], |run| check_states(&policy, run)),
+            Ok(()),
+            "must preserve allowed state:\n{r}"
+        );
+    }
+
+    let blocked_rows = [
+        row(11, "en0 tcp 192.168.127.2:68 -> 192.168.127.1:67 ESTABLISHED:ESTABLISHED"),
+        row(12, "en0 udp 192.168.127.2:69 -> 192.168.127.1:67 MULTIPLE:MULTIPLE"),
+        row(13, "en0 udp 192.168.127.2:68 -> 192.168.127.1:68 MULTIPLE:MULTIPLE"),
+        row(14, "en0 udp 192.168.127.2:5353 -> 224.0.0.251:5354 MULTIPLE:MULTIPLE"),
+        row(15, "en0 udp 192.168.127.2:5353 -> 224.0.0.252:5353 MULTIPLE:MULTIPLE"),
+        row(16, "en0 tcp fe80::2[50002] -> ff02::1[443] ESTABLISHED:ESTABLISHED"),
+        row(17, "en0 udp fe80::2[5353] -> ff02::fb[5354] MULTIPLE:MULTIPLE"),
+        row(18, "en0 udp 2001:db8::2[546] -> ff02::1:2[547] MULTIPLE:MULTIPLE"),
+        row(19, "en0 udp fe80::2[545] -> ff02::1:2[547] MULTIPLE:MULTIPLE"),
+        row(20, "en0 udp fe80::2[546] -> ff02::1:2[548] MULTIPLE:MULTIPLE"),
+        row(21, "en0 tcp fd00:1234::2[50003] -> fd00:9999::1[443] ESTABLISHED:ESTABLISHED"),
+    ];
+    for r in &blocked_rows {
+        assert_eq!(
+            run_steps([states(r)], |run| check_states(&policy, run)),
+            Err(StateError::BlockedStateRemains),
+            "must reject blocked state:\n{r}"
+        );
+    }
+
+    // 3. flush_states age calculation (hours*3600 + minutes*60 + seconds), fresh vs stale survivor,
+    // and kill_succeeded rejecting extra stderr diagnostic lines.
+    let kill_if = |iface: &str, fam: &str, extra: &str| {
+        (
+            ["-i", iface, "-k", fam].map(str::to_owned).to_vec(),
+            Ok(PfOutput {
+                stdout: String::new(),
+                stderr: format!("killed 1 states from 1 sources and 1 destinations\n{extra}"),
+            }),
+        )
+    };
+    for age in ["01:00:00", "00:01:00", "00:00:05"] {
+        let stale = format!(
+            "en0 tcp 192.168.127.2:50000 -> 203.0.113.9:443 ESTABLISHED:ESTABLISHED\n\
+             \x20  age {age}, expires in 00:02:00, 1:1 pkts, 64:64 bytes\n\
+             \x20  id: 0000000000000099 creatorid: 00000001\n"
+        );
+        assert_eq!(
+            run_steps(
+                [
+                    states(&stale),
+                    kill_if("en0", "0.0.0.0/0", ""),
+                    kill_if("en0", "::/0", ""),
+                    states(&stale),
+                ],
+                |run| flush_states(run),
+            ),
+            Err(FlushError::Survivors(1)),
+            "age {age} must exceed 1s survivor window"
+        );
+    }
+    let fresh = "en0 tcp 192.168.127.2:50000 -> 203.0.113.9:443 ESTABLISHED:ESTABLISHED\n\
+        \x20  age 00:00:00, expires in 00:02:00, 1:1 pkts, 64:64 bytes\n\
+        \x20  id: 0000000000000098 creatorid: 00000001\n";
+    assert_eq!(
+        run_steps(
+            [
+                states(fresh),
+                kill_if("en0", "0.0.0.0/0", ""),
+                kill_if("en0", "::/0", ""),
+                states(fresh),
+            ],
+            |run| flush_states(run),
+        ),
+        Ok(()),
+        "age 00:00:00 must be treated as newly created under strict rules"
+    );
+    assert_eq!(
+        run_steps(
+            [
+                states(fresh),
+                kill_if("en0", "0.0.0.0/0", "pfctl: unexpected trailing warning\n"),
+            ],
+            |run| flush_states(run),
+        ),
+        Err(FlushError::KillFailed),
+        "unexpected trailing stderr line must fail kill_succeeded"
+    );
+}
