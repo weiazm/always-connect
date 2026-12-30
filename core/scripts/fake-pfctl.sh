@@ -1,5 +1,6 @@
 #!/bin/bash
-D=$(dirname "$0")
+D=${0%/*}
+[ "$D" = "$0" ] && D=.
 RAW_ARGS="$*"
 printf "%s\n" "$RAW_ARGS" >> "$D/pfctl.log"
 

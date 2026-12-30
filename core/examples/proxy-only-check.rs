@@ -498,7 +498,7 @@ mod macos {
                 }],
                 ..Default::default()
             };
-            session.update_egress(Some(egress_cfg));
+            session.update_egress(Some(egress_cfg.clone()));
             if probe_443 {
                 let mut ok_app = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                     .map_err(|e| format!("hysteria2 egress allow connect: {e}"))?;
@@ -509,7 +509,11 @@ mod macos {
                 if &ok_back != b"hy2-egress!" { return Err("hysteria2 egress allow wrong bytes".into()); }
             }
             *hy_country.lock().unwrap() = "YY".into();
-            session.update_rules(lines);
+            // After PRX-20 (§152.1), unchanged `update_rules` is a no-op and
+            // intentionally preserves cached egress verdicts; toggle egress off
+            // and back on to force a fresh probe for the simulated country flip.
+            session.update_egress(None);
+            session.update_egress(Some(egress_cfg));
             let mut blocked = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                 .map_err(|e| format!("hysteria2 egress block connect: {e}"))?;
             blocked.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
