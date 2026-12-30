@@ -85,10 +85,14 @@ def targets_main(repo, head):
 
 
 # Every ci.yml job that tests code, by name (macos-intel: the x86_64 build,
-# DESIGN.md §七十九; checks and macos-harness-2: DESIGN.md §82.4). `changes`
-# only classifies the diff and `reuse` only decides main's rerun.
-REQUIRED_JOBS = ("checks", "rust-linux", "macos", "macos-harness", "macos-harness-2",
-                 "macos-openconnect", "macos-intel")
+# DESIGN.md §七十九; checks and macos-harness-2: DESIGN.md §82.4;
+# macos-os-e2e matrix: DESIGN.md §149). `changes` only classifies the diff
+# and `reuse` only decides main's rerun.
+REQUIRED_JOBS = (
+    "checks", "rust-linux", "macos", "macos-harness", "macos-harness-2",
+    "macos-openconnect", "macos-intel",
+    "macos-15-e2e", "macos-15-intel-e2e", "macos-26-e2e",
+)
 # One package per architecture, the same version (DESIGN.md §七十九).
 ARCHITECTURES = ("arm64", "x86_64")
 

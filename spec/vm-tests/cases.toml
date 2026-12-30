@@ -8502,3 +8502,104 @@ expect = [
 ]
 refs = ["DESIGN §139.5"]
 notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"
+
+[[case]]
+id = "SIM-01"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:python3 scripts/ocserv-parity-test.py --mode mock-only"
+timeout_sec = 180
+title = "真实 ocserv 与模拟 CSTP 网关协议逐项对比（Linux CI 对照 + 模拟契约）"
+run = ["python3 scripts/ocserv-parity-test.py --mode mock-only", "python3 scripts/mock-cstp-gateway-test.py"]
+expect = [
+  "Linux CI rust-linux 使用同一份真实 openconnect 对照真实 ocserv 与 mock_cstp_gateway.py：表单、错密码、Set-Cookie、伪造 Cookie 401、CSTP CONNECT 响应头、SIGTERM 主动注销作废 Cookie 全部一致",
+  "模拟网关额外覆盖 REKEY 应答、X-CSTP-Session-Timeout 到期断开及服务端带原因主动踢下线",
+]
+refs = ["DESIGN §149", "I5", "I9", "A1", "A4", "F3"]
+notes = "Linux CI 执行 --mode parity 完整对照真实 ocserv；macOS 与本地执行 --mode mock-only"
+
+[[case]]
+id = "SIM-02"
+feature = "own-connection"
+type = "edge"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/gateway-profiles-test.sh"
+timeout_sec = 240
+title = "真实网关行为档案与未知/认不出来的措辞变体整环测试"
+run = ["scripts/gateway-profiles-test.sh"]
+expect = [
+  "已实测档案（登录横幅误导词、证书 error 86、多登录组、302 跳转）按设计分类并正常处理",
+  "未知变体（非标准中英文立即/延迟拒绝、空消息重发密码、503/200 HTML 门户页、未知断开文案连踢 3 次）全部故障关闭、不锁账号、不死循环、不泄露密码或 Cookie",
+]
+refs = ["DESIGN §149", "A2", "A3", "A4", "F2", "F3", "I48", "I49", "I57"]
+
+[[case]]
+id = "HWR-01"
+feature = "background-service"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/ci-macos-e2e-runner.sh"
+timeout_sec = 1800
+title = "GitHub macos-15 (ARM64) 真实系统临时签名打包、实装后台服务、CSTP 隧道、PF 保护与卸载"
+run = ["scripts/ci-macos-e2e-runner.sh"]
+expect = [
+  "在 GitHub Actions macos-15 机器上用现生成现销毁的临时证书签包、安装 /Applications 与 LaunchDaemon、经自带 openconnect 建立真实 utun 隧道、验真 pf 拦截与恢复、跑托管代理 utun 并干净卸载零残留",
+]
+refs = ["DESIGN §149", "I21", "I23", "I26", "I28"]
+notes = "CI 委派（macos-15-e2e），覆盖 C-14 最低支持系统版本"
+
+[[case]]
+id = "HWR-02"
+feature = "background-service"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/ci-macos-e2e-runner.sh"
+timeout_sec = 1800
+title = "GitHub macos-15-intel (x86_64) 真实 Intel 机器打包、实装、CSTP 隧道、代理降权与卸载"
+run = ["scripts/ci-macos-e2e-runner.sh"]
+expect = [
+  "在 GitHub Actions macos-15-intel 上完整验证 x86_64 包架构、自带 GnuTLS+DTLS openconnect、alwaysconnect-proxy x86_64 实装与真实 utun、pf 保护恢复及干净卸载",
+]
+refs = ["DESIGN §149", "N1", "N2", "N3", "N4", "N5", "N6"]
+notes = "CI 委派（macos-15-intel-e2e），替代 Intel 真机 N 组与 C-14"
+
+[[case]]
+id = "HWR-03"
+feature = "background-service"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/ci-macos-e2e-runner.sh"
+timeout_sec = 1800
+title = "GitHub macos-26 (ARM64) 真实系统临时签名打包、实装后台服务、CSTP 隧道、PF 保护与卸载"
+run = ["scripts/ci-macos-e2e-runner.sh"]
+expect = [
+  "在 GitHub Actions macos-26 机器上完整跑通临时签名打包、真实安装、CSTP utun 隧道、pf 拦截恢复、托管代理与干净卸载",
+]
+refs = ["DESIGN §149", "I21", "I23"]
+notes = "CI 委派（macos-26-e2e），覆盖 C-14 macOS 26 系统版本"

@@ -167,6 +167,14 @@ jobs:
           AC_TEST_CA: /tmp/ocserv-test/ca-cert.pem
           AC_TEST_USER: testuser
         run: sudo -E core/scripts/cli-behavior-test.sh
+      - name: Real ocserv vs mock CSTP gateway protocol parity (DESIGN §149, SIM-01)
+        timeout-minutes: 5
+        env:
+          AC_TEST_URL: https://127.0.0.1:4443
+          AC_TEST_CA: /tmp/ocserv-test/ca-cert.pem
+          AC_TEST_USER: testuser
+          AC_TEST_PASS: testpass
+        run: sudo -E python3 -I scripts/ocserv-parity-test.py --mode parity
       - name: Egress gate harness (openconnect --script-tun through the gate, DESIGN §66.13)
         timeout-minutes: 6
         env:
@@ -721,6 +729,14 @@ jobs:
         run: |
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           scripts/approval-wait-test.sh "$HELPER"
+      - name: Mock CSTP gateway contract with real openconnect (DESIGN §149, SIM-01)
+        timeout-minutes: 5
+        run: python3 -I scripts/ocserv-parity-test.py --mode mock-only
+      - name: Gateway behavior profiles and unrecognized variants (DESIGN §149, SIM-02)
+        timeout-minutes: 6
+        run: |
+          HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
+          scripts/gateway-profiles-test.sh "$HELPER"
       - name: Bundled openconnect is self-contained and works through the relay
         # DESIGN.md §27.3: the App ships openconnect with its libraries,
         # relinked to load only from the bundle (the script fails on any
@@ -806,3 +822,66 @@ jobs:
             AC_PROXY_ENGINE_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy" \
             AC_PROXY_TEST_SERVER=/tmp/proxy-engine-server-x86_64 \
             scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check
+
+  # Real macOS OS version & architecture install/tunnel/pf/uninstall E2E
+  # (DESIGN §149, C-14, HWR-01..HWR-03, N1..N6): runs on macos-15 (ARM64),
+  # macos-15-intel (x86_64), and macos-26 (ARM64) with an ephemeral
+  # self-signed certificate created and destroyed within the job.
+  macos-15-e2e:
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install openconnect
+        timeout-minutes: 15
+        run: brew install openconnect
+      - name: Real macOS 15 ARM64 install, signed helper, CSTP utun, pf protection, proxy engine and uninstall
+        timeout-minutes: 30
+        run: scripts/ci-macos-e2e-runner.sh
+
+  macos-15-intel-e2e:
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_FROM_API: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install pinned Intel openconnect
+        timeout-minutes: 20
+        run: |
+          test "$(uname -m)" = x86_64
+          scripts/install-openconnect.sh
+      - name: Real macOS 15 Intel install, signed helper, CSTP utun, pf protection, proxy engine and uninstall
+        timeout-minutes: 45
+        run: scripts/ci-macos-e2e-runner.sh
+
+  macos-26-e2e:
+    needs: [reuse, changes]
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install openconnect
+        timeout-minutes: 15
+        run: brew install openconnect
+      - name: Real macOS 26 ARM64 install, signed helper, CSTP utun, pf protection, proxy engine and uninstall
+        timeout-minutes: 30
+        run: scripts/ci-macos-e2e-runner.sh

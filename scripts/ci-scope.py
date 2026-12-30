@@ -32,6 +32,7 @@ INTEL_PREFIXES = (
     ".github/", "project.yml",
     "scripts/build-local.sh", "scripts/local-checks.sh", "scripts/bundle-",
     "scripts/install-openconnect.sh", "scripts/check-app-bundle.sh",
+    "scripts/ci-macos-e2e-runner.sh",
     "scripts/release-ci", "scripts/ci-scope", "scripts/ffi-abi-check.py",
     # A new version number: the code about to be released. Its merge reuses
     # this run only if every job was in it, and the release waits for that.
