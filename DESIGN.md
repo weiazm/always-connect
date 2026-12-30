@@ -8392,3 +8392,36 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **Rust 单测**：`hand_back::tests`（4/4，先证 301 红灯后绿）与 `network_guard::tests`（33/33，先证跨重启 `pf-release-token` 红灯后绿）。
 - **Swift 整环与单元测试**：`scripts/session-test.sh` 新增 `drop-on-mid-connect-no-relay-starts-new-engine`（R2-8A）与 `drop-off-on-with-egress-keeps-session-cookie`（R2-8B），均先证红灯后与 6 条交接/重连回归共 8/8 绿灯；`scripts/gateway-status-test.sh`（R2-10A/7A 红→绿）与新增 `scripts/round2-app-fixes-test.sh`（R2-8D/8E、低项 1/5 红→绿，及 R2-5A/5B、R2-8C、R2-10C 全绿，已接入 `scripts/local-checks.sh`）。
 - **虚拟机回归用例（已编写并登记，待虚拟机队列执行）**：`MIG-05`（`scripts/vm-tests/service_cases.py:case_mig_05` + `scripts/vm-tests/cases_service.rb:case_mig_05` + `spec/vm-tests/cases.toml`），安装 `v0.7.33` 并开启断线保护与出口保护连上隧道，保留旧后台服务替换候选版 App，依次验证混用期隧道 DNS 保留、掉线封网持锁、断开、恢复网络，再更新后台服务并确认自动重新接上。
+
+## 一百五十八、引擎单定时线程调度与休眠线程收口（SOAK-01 线程泄漏与起线程失败防丢重连，2026-12-30）
+
+### 158.1 现象、根因核实与原有时间语义
+- **现象**：`SOAK-01`（20 轮反复连接/断开，约 3 分钟）两次失败，后台服务线程数由 30 涨至 59、61。
+- **核实根因**：
+  1. `core/src/oc_engine/lifecycle.rs` 的 `Shared::after()` 与 `Shared::respawn_at()` 每次武装定时器均新起一个 OS 线程执行不可中断的 `std::thread::sleep(Duration)`；`Shared::cancel()` 仅将 `c.tokens[timer]` 清零，睡眠中的线程不会醒来退出。每轮连接会武装 `ApprovalUnanswered`（90–180s）、`ConnectHook`（45s）、`Challenge`（45–90s）、`ApprovalProbe`（3s）等，20 轮在 3 分钟内累积 30+ 个仍在死睡的过期定时线程（30 + 20 + ~10 = 60 左右，与实测完全吻合）。
+  2. `let _ = std::thread::Builder::new().spawn(...)` 静默吞掉起线程失败；一旦系统线程上限或内存压力导致 `respawn_at` 起线程失败，重连事件永久丢失，引擎停在断开态不再重连。
+- **原有时间语义（改造前后严格一致）**：
+  - 原 `std::thread::sleep(Duration)` 与 `Instant::now()` 在 macOS 均基于 `CLOCK_UPTIME_RAW`（系统休眠期间不走时）；改为 `Instant` 排期 + `Condvar::wait_timeout` 后，系统休眠期间同样不走时。
+  - 含休眠墙钟截止时间（`approval_probe_deadline_ms`、`connect_hook_deadline_ms`、`challenge.deadline_ms`、`respawn_deadline_ms`、`credential_sent_at_ms`）仍由 `self.now_ms()` 判定，清醒时长（`credential_sent_awake_ms`）仍由 `self.awake_ms()` 判定，唤醒或换网时仍经 `recheck_deadlines(c, woke)` 按墙钟与清醒钟补触发或重武装，行为完全不变。
+
+### 158.2 单定时线程调度器与起线程失败后路
+- 新增 `core/src/oc_engine/timer.rs`（`TimerScheduler`，新叶锁 `LockRank::OcEngineTimer = 99`，绝不在持锁时调用 `Inbox::send` 或 `Inbox::wake`）：
+  - **懒启动单线程**：引擎未设任何定时前占 0 线程；首次设定时起唯一一个 `"ac-engine-timer"` 线程，按 `(due, seq)` 升序触发（同截止时间按入队先后 FIFO）；队列为空时阻塞在 `Condvar::wait`（0 次 CPU 唤醒）。
+  - **即时取消与退出**：按 `TimerKey`（`Named(Timer)`、`Respawn`、`OfflineDeadline`、`NetWatch`、`StopKill`、`Once`）即时移除或覆盖并唤醒 `Condvar`；`stop()` 清空全部定时、`finish_terminal()` 停止定时线程、`Shared::run` 退出及 `Drop` 永久关闭调度器，定时线程毫秒级退出。
+  - **起线程失败后路**：若 `spawn` 返回 `Err`，记录日志 `[engine] timer thread spawn failed (...); falling back to engine loop timer wait`，保留队列条目并置 `fallback_active = true` 唤醒 `Inbox::wake()`；`Shared::run` 通过 `Inbox::recv_until(fallback_next_due())` 在既有的 `"ac-engine"` 线程上直接等到期并投递事件，保证重连与超时定时绝不丢失。
+
+### 158.3 常驻路径「起线程只为睡一会儿」全仓审计与一并收口
+- **已一并收口**：
+  1. `core/src/oc_engine/lifecycle.rs` `after()` / `respawn_at()` → 全部迁至 `TimerScheduler`。
+  2. `core/src/network_guard.rs` `allow_login_flow()`（`"ac-dtls-bootstrap"` 原不可中断睡 15s + 1s 轮询）→ 改用 `Guard.dtls_wake` 条件变量 + `dtls_flow_generation`，隧道连上、换流或释放时毫秒级唤醒退出。
+  3. `core/src/split_proxy/managed.rs` `sync_on_path()`（L285）与 `begin_handover()`（L574，`"ac-proxy-handover"` 原 100ms 轮询/死睡 15s `HANDOVER_GRACE`）→ 改用 `idle_cv.wait_timeout` 并在每次 `handover_token` 递增时 `idle_cv.notify_all()`，交接被取消或停止时零轮询即时退出。
+- **已逐项核查、无需改动（已有界或已改用条件变量）**：
+  - `core/src/ffi/proxy.rs`（`ProxyOnlyHandle`）：已用单 `OrderedMutex` + `OrderedCondvar` 并在 stop 时唤醒并 join。
+  - `core/src/network_guard.rs`（`"ac-guard-grace"`）与 `core/src/network_guard/login_deadline.rs`（`"ac-login-deadline"`）：均已用各自 `OrderedCondvar`（`grace_wake`/`login_wake`）且最多 1 个线程。
+  - `core/src/reroute.rs`（`"ac-reroute"`）：全局单工作线程（`running` 互斥，空闲退出，仅睡 ~250ms 防抖）。
+  - `core/src/oc_engine/lifecycle.rs` `signal_child_stop()`（`"ac-stop-kill"`）：每退出子进程至多 1 个、上限 1–3s 且每 50ms 查 `alive` 立即退，按 §141 刻意不拿 `Core` 锁。
+  - `Sources/App/*`：`Task.sleep` 属 Swift 结构化并发协程，不占 OS 线程。
+
+### 158.4 验证级别
+- **Rust 单测与 TSan（云端 Linux 实跑，登记为 `SOAK-04`）**：`core/src/oc_engine/timer_tests.rs` 覆盖 4 项回归：① 连续设置和取消 1000 次定时后 `worker_spawn_count == 1` 且进程线程数不增长；② 含 3600s 定时与重连定时的引擎停止后定时线程 2 秒内退出归零；③ 注入起线程失败后重连仍借主循环 `Inbox::recv_until` 正常触发；④ 乱序及同截止时间定时严格按 `(due, seq)` 触发且已取消项不触发（均已反证去掉修复必失败）。
+- **虚拟机实测**：`SOAK-01` 真实来宾 20 轮线程增长验收待合入集成分支后随虚拟机批次复跑。

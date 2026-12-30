@@ -285,7 +285,7 @@ fn round2_lifecycle_mutants_killed() {
         // 2. timer (150:67): first token must be 1 (non-zero, not 0 * 1 = 0).
         engine.shared.timer(&mut c, Timer::HandBack, 30.0);
         assert_eq!(c.tokens[Timer::HandBack as usize], 1);
-        Shared::cancel(&mut c, Timer::HandBack);
+        engine.shared.cancel(&mut c, Timer::HandBack);
 
         // 3. publish verified_incident (132:93): drop_protection=false & pf_needs_load=true still publishes verified_incident.
         let alive = Arc::new(AtomicBool::new(true));
