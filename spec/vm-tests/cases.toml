@@ -9243,3 +9243,24 @@ expect = [
 ]
 refs = ["DESIGN §146.6"]
 notes = "C-07 边界输入审计发现：含换行的密码写入 openconnect 开放 stdin 后，换行后字节可被当作二次验证码提交；单行脱敏无法遮蔽跨行 XML 密码"
+
+id = "SVC-23"
+feature = "background-service"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/helper-update-race-test.sh"
+timeout_sec = 180
+title = "后台服务更新在登录准备与重连等验证码期间延后、单飞互斥且状态允许后自动续跑"
+run = ["scripts/helper-update-race-test.sh"]
+expect = [
+  "处于登录准备（preparingEngine / pendingProtectedStart / protectedLoginRetryPending）、重连中等验证码或等证书私钥授权时，installHelper 延后而不打断登录",
+  "waiting 与 installing 期间并发调用 installHelper / updateHelperAtLaunch 严格只执行一次安装，所有等待方均收到同一次结果",
+  "状态转为 connected 或 disconnected 后由事件驱动立即自动续跑延后的更新（不丢失），2 分钟兜底定时器对已启动的更新幂等不重复触发",
+]
+refs = ["DESIGN §146.7"]
+notes = "C-04 状态矩阵审计发现：installHelper 此前仅等待 connecting/authenticating/awaitingApproval，未覆盖登录准备与重连等验证码，且缺少并发互斥"

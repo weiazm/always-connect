@@ -8044,6 +8044,15 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - **跨行脱敏（`core/src/oc_engine/redact.rs`、`challenge.rs`）**：`redact_single` 与 `mask_request` 支持跨行及未闭合 `<password>` / `<auth>` 字段尾部掩码；`Core` 为 stdout/stderr 各自维护 `StreamRedactor` 状态机，跨多行拆分的 `<password>` 与 `<auth>` 字段逐行掩码，确保 `helper.log`、内存 `tail` 与导出诊断包中均不残留任何片段。
 - **验证级别**：Rust 单元与引擎整环测试（`core/src/oc_engine/redact.rs`、`core/src/config_share/tests.rs`）及 Swift 单测（`scripts/credential-input-test.sh`），登记为 `EDGE-05`；本提交在 `v0.7.36` 打标签前先留本地，待打标签解禁后跑本地与 CI 验证。
 
+### 146.7 后台服务更新单飞互斥、登录准备/验证码延后与自动续跑（`SVC-23`）
+
+- **现象与根因**：`Sources/App/HelperClient+ServiceAdmin.swift` 原先的 `installHelper()` 仅在 `state` 属于 `[.connecting, .authenticating, .awaitingApproval]` 时延后更新，未覆盖「登录准备」（`preparingEngine`、`pendingProtectedStart`、`protectedLoginRetryPending`）、「重连期间等二次验证码」（`.reconnecting` + `loginChallengePending`）与「等钥匙串证书私钥授权」（`awaitingCertificatePermission`）；且 `helperUpdatePending == true` 时没有在协调器层做单飞互斥，面板、启动自动更新或 CLI 并发调用可能重入两次安装。
+- **修复**：新增可独立单测的纯状态协调器 `Sources/Shared/HelperUpdateCoordinator.swift` 并接入 `HelperClient` / `HelperClient+ServiceAdmin`：
+  - `Snapshot.shouldDefer` 完整覆盖 `connecting`/`authenticating`/`awaitingApproval`、登录准备三项标志、`loginChallengePending`（含 `.reconnecting`）与 `awaitingCertificatePermission`；
+  - `request()` 保证任意时刻全局最多一次更新在跑（`.waiting` 或 `.installing`），并发调用方加入同一批回调队列，绝不并发启动两次 `HelperInstaller.install`，完成后全部调用方均收到结果；
+  - `HelperClient` 在 `applyStatus` 及上述状态标志清零的 `didSet` 中事件驱动调用 `scheduleDeferredHelperUpdateCheck()`，状态一允许即立刻自动续跑延后的更新（绝不丢失），原有 2 分钟 `whenSettled` 保留作兜底且经 `tryResume` 严格幂等不重复触发。
+- **验证级别**：Swift 单测（`scripts/helper-update-race-test.sh`，登记为 `SVC-23`）与既有 `scripts/helper-installer-test.sh`；本提交在 `v0.7.36` 打标签前先留本地，待打标签解禁后跑本地与 CI 验证。
+
 ## 一百四十七、测试覆盖登记检查、并发检查、测试有效性与畸形输入验证（2026-12-30）
 
 ### 147.1 测试覆盖登记检查（`spec/test-matrix.toml`、`scripts/test-matrix-check.py`）

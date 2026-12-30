@@ -52,14 +52,18 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var loginProtectionNotice: String?
     /// The gateway asked for an extra answer besides the password (§126):
     /// shown on demand in the panel and the bubble, never stored.
-    @Published var loginChallengePending = false
+    @Published var loginChallengePending = false {
+        didSet { if !loginChallengePending && oldValue { scheduleDeferredHelperUpdateCheck() } }
+    }
     @Published var loginChallengeQuestion: String?
     @Published var loginChallengeSubmitting = false
     @Published var loginChallengeError: String?
     @Published var loginChallengeSince: Date?
     /// True while macOS is prompting the user to allow using the client
     /// certificate's private key in the keychain (DESIGN.md §137, F-16).
-    @Published var awaitingCertificatePermission = false
+    @Published var awaitingCertificatePermission = false {
+        didSet { if !awaitingCertificatePermission && oldValue { scheduleDeferredHelperUpdateCheck() } }
+    }
     /// Since when this login waits for the phone (the panel's clock).
     var approvalSince: Date?
     /// The address of the last login that reached the gateway (§132).
@@ -71,9 +75,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var loginPreparationForConnection: UInt64?
     var loginPreparationTarget: GatewayAddress?
     var loginPreparationProfileName: String?
-    @Published var preparingEngine = false
+    @Published var preparingEngine = false {
+        didSet { if !preparingEngine && oldValue { scheduleDeferredHelperUpdateCheck() } }
+    }
     var loginIntentActive = false
-    var pendingProtectedStart: UInt64?
+    var pendingProtectedStart: UInt64? {
+        didSet { if pendingProtectedStart == nil && oldValue != nil { scheduleDeferredHelperUpdateCheck() } }
+    }
     /// Rust owns the retry policy. The App owns the scheduled system work (§106).
     let protectedLoginRetry = ProtectedLoginRetryMachine()
     var protectedLoginRetryTimer: DispatchWorkItem?
@@ -430,6 +438,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Set while installHelper winds a session down, replaces the
     /// service and connects again, for the panel.
     @Published var helperUpdatePending = false
+    let helperUpdateCoordinator = HelperUpdateCoordinator()
 
     /// Which background service this App is talking to: the process it
     /// last heard from (0 before any answer) and how many times the
@@ -618,6 +627,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { GeoUpdater.shared.checkIfDue(networkReady: true) }
         }
         syncLoginChallenge(state: parsed, detail: detail)
+        scheduleDeferredHelperUpdateCheck()
         if parsed != .connected { splitWarning = nil }
         if parsed != old || !canReadSplitActivity, dnsNotice != nil { dnsNotice = nil }
         if parsed != old {

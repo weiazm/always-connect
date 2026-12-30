@@ -530,6 +530,8 @@ jobs:
         run: scripts/dns-picker-test.sh
       - name: Credential input line-break sanitization
         run: scripts/credential-input-test.sh
+      - name: Helper update single-flight deferral and auto-resume
+        run: scripts/helper-update-race-test.sh
 
   # Script harnesses that build what they need themselves (cargo +
   # swiftc); split from `macos` so the slow ones run in parallel.
