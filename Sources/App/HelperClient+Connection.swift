@@ -546,7 +546,7 @@ extension HelperClient {
                let delay = protectedLoginRetry.wait(forNetwork: true, start: start) {
                 detail = "等待网络恢复"
                 scheduleProtectedLoginRetry(after: delay, session: session, server: profile.server, username: username,
-                                            start: start, allowLookup: allowLookup, requireDropProtection: false)
+                                            start: start, allowLookup: allowLookup, requireDropProtection: false, recheckNow: true)
                 return true
             }
             if let target, state == .disconnected, !networkHeld,
@@ -607,7 +607,7 @@ extension HelperClient {
                     : ProtectedLoginNotice.serviceSlowRetrying
                 refreshHeld()
                 scheduleProtectedLoginRetry(after: delay, session: session, server: profile.server, username: username,
-                                            start: start, allowLookup: allowLookup)
+                                            start: start, allowLookup: allowLookup, recheckNow: !retry)
                 return
             }
             cancelProtectedLoginRetry()
@@ -752,7 +752,7 @@ extension HelperClient {
         protectedLoginRetryTimer = nil
         wakeProtectedLoginForNetwork = nil
         protectedLoginRetry.reset()
-        if wasPending && detail == "等待网络恢复" && state == .disconnected { detail = "" }
+        if wasPending && detail == "等待网络恢复" && (state == .disconnected || state == .reconnecting) { detail = "" }
         if wasPending { scheduleDeferredHelperUpdateCheck() }
     }
 
@@ -763,33 +763,33 @@ extension HelperClient {
 
     private func scheduleProtectedLoginRetry(after delay: TimeInterval, session: UInt64, server: String, username: String,
                                              start: ProtectedLoginStart, allowLookup: Bool,
-                                             requireDropProtection: Bool = true) {
+                                             requireDropProtection: Bool = true, recheckNow: Bool = false) {
         let fire = { [weak self] in
             guard let self else { return }
-            self.protectedLoginRetryTimer?.cancel()
-            self.protectedLoginRetryTimer = nil
-            self.wakeProtectedLoginForNetwork = nil
-            guard self.loginIntentActive, self.state == .disconnected, self.pendingProtectedStart == nil,
-                  self.sessions.isCurrent(session), !self.endingApp, !self.resettingNetwork,
-                  (!requireDropProtection || self.protectsDrops), !self.gatewayTrustFailed, self.onDemand.permitsConnection(),
+            self.protectedLoginRetryTimer?.cancel(); self.protectedLoginRetryTimer = nil; self.wakeProtectedLoginForNetwork = nil
+            guard self.loginIntentActive, (self.state == .disconnected || self.state == .reconnecting),
+                  !self.preparingEngine, self.pendingProtectedStart == nil, self.sessions.isCurrent(session),
+                  !self.endingApp, !self.resettingNetwork, (!requireDropProtection || self.protectsDrops),
+                  !self.gatewayTrustFailed, self.onDemand.permitsConnection(),
                   ProfileStore.loadProfile().server == server, ProfileStore.loadUsername() == username else {
-                self.cancelProtectedLoginRetry()
-                return
+                self.cancelProtectedLoginRetry(); return
             }
             let ready = !self.protectedLoginRetry.waitingForNetwork || PhysicalNetwork.current() != nil
             switch self.protectedLoginRetry.timerFired(physicalReady: ready) {
             case .ignore: break
             case .retry: _ = self.startStoredConnection(allowLookup: allowLookup, start: start, retry: true)
-            case .wait(let delay):
-                self.scheduleProtectedLoginRetry(after: delay, session: session, server: server, username: username,
-                                                 start: start, allowLookup: allowLookup,
-                                                 requireDropProtection: requireDropProtection)
+            case .wait(let next):
+                self.scheduleProtectedLoginRetry(after: next, session: session, server: server, username: username,
+                                                 start: start, allowLookup: allowLookup, requireDropProtection: requireDropProtection)
             }
         }
-        let timer = DispatchWorkItem(block: fire)
-        protectedLoginRetryTimer = timer
+        let timer = DispatchWorkItem(block: fire); protectedLoginRetryTimer = timer
         if protectedLoginRetry.waitingForNetwork { wakeProtectedLoginForNetwork = fire }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timer)
+        let wait = ProtectedLoginRetryMachine.effectiveDelay(
+            after: delay, waitingForNetwork: protectedLoginRetry.waitingForNetwork,
+            physicalReady: protectedLoginRetry.waitingForNetwork && PhysicalNetwork.current() != nil,
+            recheckNow: recheckNow, requireDropProtection: requireDropProtection)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: timer)
     }
 
     private func continueStoredConnection(_ profile: Profile, username: String, server: String,

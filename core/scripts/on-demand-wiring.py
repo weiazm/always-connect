@@ -38,7 +38,7 @@ methods = [
     'func prepareGatewayForConnection(', 'private func prepareDirectLogin(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
-    'private static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
+    'static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
     'func refreshStatus()', 'func refreshHeld()', 'func resumeOwnSessionIfOrphaned(',
     'func updateNetworkHeld(for', 'func applyCredentialsToRunningSession(',
 ]
@@ -214,13 +214,16 @@ final class Proxy {
     var held = false
     var cachedGateway = true
     var opens = 0
+    var forceOfflineOnce = false
     var finishPeers: [String] = []
     func requestProtectedLogin(_ server: String, candidate: String, rejected: Bool,
                                allowPreparation: Bool, deadline: UInt64,
                                withReply reply: @escaping (UInt64, Bool, [String], String) -> Void) {
         opens += 1
         enqueue {
-            if !PhysicalNetwork.available {
+            let offline = !PhysicalNetwork.available || self.forceOfflineOnce
+            self.forceOfflineOnce = false
+            if offline {
                 self.held = true
                 reply(0, false, [], ProtectedLoginNotice.physicalNetworkUnavailable)
             }
@@ -315,6 +318,7 @@ final class Client {
     var starts = 0
     var oldStateNotice: String?
     var lastError: String?
+    var activeExpiredCertificateNotice: String?
     var detail = ""
     var restartSessionGeneration: UInt64 = 0
     var pfConfirmed = true
@@ -1212,6 +1216,120 @@ final class ViewLifecycle {
         }
         check(!deadService.helperAvailable && !deadService.restartRecoveryPending && DispatchQueue.main.timers.isEmpty,
               "disconnected restart recovery stops after bounded retries when service stays down")
+
+        // CHAOS-01 (seed=20261230): service restarts while VPN was active ->
+        // recoverAfterInterruption sets state = .reconnecting and starts an
+        // automatic protected login -> physical network is momentarily missing
+        // while the restarted service undoes the old route ledger -> network
+        // recovers immediately afterwards with ZERO NWPathMonitor callbacks.
+        // The bounded fallback timer MUST reconnect within seconds instead of
+        // cancelling the retry on `state != .disconnected` and stranding PF held.
+        DispatchQueue.main.timers = []
+        let restartProtected = Client()
+        restartProtected.onDemand.configure(enabled: false, rules: [])
+        restartProtected.exerciseCommonLogin = true
+        restartProtected.state = .connected
+        restartProtected.networkHeld = true
+        restartProtected.awaitingRestartRecovery = true
+        restartProtected.proxy.code = Client.State.disconnected.rawValue
+        PhysicalNetwork.available = false
+        restartProtected.scheduleRestartRecovery(wasActive: true)
+        DispatchQueue.main.pass(2)  // recoverAfterInterruption -> .reconnecting + requestProtectedLogin -> physicalNetworkUnavailable
+        check(restartProtected.state == .reconnecting && restartProtected.networkHeld
+              && restartProtected.loginProtectionNotice == ProtectedLoginNotice.waitingForPhysicalNetwork
+              && restartProtected.protectedLoginRetryPending,
+              "service restart with transient offline enters network wait while keeping state=.reconnecting and PF held")
+        // Network recovers WITHOUT any protectedLoginPathChanged() notification!
+        PhysicalNetwork.available = true
+        DispatchQueue.main.pass(2)
+        check(restartProtected.starts == 1 && restartProtected.networkHeld
+              && !restartProtected.protectedLoginRetryPending
+              && restartProtected.loginProtectionNotice == "网络已拦截，正在连接 Cisco",
+              "service restart network wait must auto-reconnect via bounded timer without NWPathMonitor callback (starts=\(restartProtected.starts), pending=\(restartProtected.protectedLoginRetryPending), notice=\(restartProtected.loginProtectionNotice ?? "none"))")
+
+        // Arm-then-recheck window: Helper saw offline while XPC was in flight,
+        // physical network ALREADY recovered before App armed wait, and no
+        // further NWPathMonitor callback ever arrives -> prompt recheck within 1 s.
+        DispatchQueue.main.timers = []
+        let racedRestart = Client()
+        racedRestart.onDemand.configure(enabled: false, rules: [])
+        racedRestart.exerciseCommonLogin = true
+        racedRestart.state = .connected
+        racedRestart.networkHeld = true
+        racedRestart.awaitingRestartRecovery = true
+        racedRestart.proxy.code = Client.State.disconnected.rawValue
+        PhysicalNetwork.available = true
+        racedRestart.proxy.forceOfflineOnce = true
+        racedRestart.scheduleRestartRecovery(wasActive: true)
+        DispatchQueue.main.pass(2)  // Helper saw transient offline; by arm time PhysicalNetwork.available is ALREADY true
+        check(racedRestart.state == .reconnecting && racedRestart.protectedLoginRetryPending,
+              "raced restart entered network wait even though network recovered during XPC")
+        // ZERO NWPathMonitor callbacks: prompt post-arm recheck recovers within 1 s (before 1.5 s backoff).
+        DispatchQueue.main.pass(1)
+        check(racedRestart.starts == 1 && !racedRestart.protectedLoginRetryPending,
+              "raced restart recovers promptly via post-arm recheck without path callback (starts=\(racedRestart.starts))")
+
+        // Backed-off automatic wait: multiple offline ticks push backoff past 1.5 s,
+        // then network recovers with NO NWPathMonitor callback -> still reconnects.
+        DispatchQueue.main.timers = []
+        let armRace = Client()
+        armRace.onDemand.configure(enabled: false, rules: [])
+        armRace.exerciseCommonLogin = true
+        armRace.state = .connected
+        armRace.networkHeld = true
+        armRace.awaitingRestartRecovery = true
+        armRace.proxy.code = Client.State.disconnected.rawValue
+        PhysicalNetwork.available = false
+        armRace.scheduleRestartRecovery(wasActive: true)
+        DispatchQueue.main.pass(2)
+        // Simulate multiple prior offline ticks so backoff has grown beyond 1.5 s (now 3 s -> 6 s).
+        DispatchQueue.main.pass(2)
+        DispatchQueue.main.pass(4)
+        check(armRace.starts == 0 && armRace.protectedLoginRetryPending,
+              "still waiting while physical network stays down")
+        // Now network recovers with NO NWPathMonitor callback; bounded timer catches it.
+        PhysicalNetwork.available = true
+        DispatchQueue.main.pass(6)
+        check(armRace.starts == 1 && !armRace.protectedLoginRetryPending,
+              "backed-off wait still reconnects via bounded timer with zero path callbacks")
+
+        // Service restart with drop protection OFF + transient offline -> recovers
+        // without NWPathMonitor callback.
+        DispatchQueue.main.timers = []
+        ProfileStore.settings.isDropProtectionOn = false
+        let restartUnprotected = Client()
+        restartUnprotected.onDemand.configure(enabled: false, rules: [])
+        restartUnprotected.exerciseCommonLogin = true
+        restartUnprotected.state = .connected
+        restartUnprotected.awaitingRestartRecovery = true
+        restartUnprotected.proxy.code = Client.State.disconnected.rawValue
+        PhysicalNetwork.available = false
+        restartUnprotected.scheduleRestartRecovery(wasActive: true)
+        DispatchQueue.main.pass(2)
+        check(restartUnprotected.state == .reconnecting && restartUnprotected.protectedLoginRetryPending,
+              "unprotected service restart waits for network while state=.reconnecting")
+        PhysicalNetwork.available = true
+        DispatchQueue.main.pass(2)
+        check(restartUnprotected.starts == 1 && !restartUnprotected.protectedLoginRetryPending,
+              "unprotected service restart reconnects via bounded timer without path callbacks (starts=\(restartUnprotected.starts))")
+
+        // Unprotected launch while offline -> network recovers with ZERO NWPathMonitor callback.
+        DispatchQueue.main.timers = []
+        let launchUnprotectedSilent = Client()
+        launchUnprotectedSilent.onDemand.configure(enabled: false, rules: [])
+        launchUnprotectedSilent.exerciseCommonLogin = true
+        PhysicalNetwork.available = false
+        launchUnprotectedSilent.onDemand.holdLaunch()
+        launchUnprotectedSilent.onDemand.launchFinished(true)
+        check(launchUnprotectedSilent.protectedLoginRetryPending && launchUnprotectedSilent.starts == 0,
+              "unprotected launch waits when offline")
+        PhysicalNetwork.available = true
+        DispatchQueue.main.pass(2)
+        check(launchUnprotectedSilent.holdReplies.count == 1 && !launchUnprotectedSilent.protectedLoginRetryPending,
+              "unprotected launch reconnects via bounded timer even with zero path callbacks")
+        ProfileStore.settings.isDropProtectionOn = true
+        PhysicalNetwork.available = true
+
         print("\(count) production I/O wiring assertions passed")
     }
 }

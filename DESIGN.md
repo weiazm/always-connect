@@ -8564,3 +8564,17 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与根因**：来宾实测 `TIME-04` 发现客户端证书在连着期间过期、隧道断开重连时，网关在 TLS 握手层以 `-9828: certificate expired` 拒接，不会发 HTTP `<error id="86">`；`CertificateRelay` 只在日志写 `client certificate expired and the keychain has no valid one` 却未通知 `HelperClient`，导致 App 在断线保护封网下无限停在 `reconnecting` 且 `last_error` 为空。
 - **契约**：`CertificateRelay` 新增 `onClientCertificateExpired` 回调；当本地客户端证书已过期且钥匙串无有效新证书（自动选择与手动选择均覆盖）且网关在 TLS 层以证书过期/被拒错误断开时，向 `HelperClient` 推送带日期的过期文案（复用 `CertificateRelay.expiredMessage`），并通过 `app_notice::is_expired_client_cert_notice` 纳入 `own_login_failure` 白名单以防 `markHelperReachable()` 轮询清掉；断线保护保持不漏，手动断开或换入有效新证书建连后自动清除。
 - **验证级别**：Rust 单测（`app_notice::tests` 2/2 通过）与模拟整环（`scripts/relay-test.sh` 新增 `3c-expired-no-renewal` 通过，`relay FAILS=0`）；待在集成最终候选包上实跑虚拟机 `TIME-04` 闭环验收。
+
+### 157.5 服务重启或离线等待物理网络就绪时不再永久卡死封网（`CHAOS-01 seed=20261230`，2026-12-31）
+- **现象与根因**：
+  1. 连着 VPN 时后台服务被杀重启，新服务接管封网并执行 `undoJournalAtStart()` 删除旧网关路由、还原路由台账的同一瞬间，App 侧 `recoverAfterInterruption(wasActive: true)` 按 §27.5 先把界面状态设为 `.reconnecting` 再调用 `connectWithStoredCredentials()` 申请登录保护；后台服务恰逢默认路由瞬态缺失，返回 `physicalNetworkUnavailable` 并保持 PF 封网。
+  2. App 侧 `scheduleProtectedLoginRetry` 虽已挂载 `1.5 s → 3 s → … → 30 s` 有上限兜底定时器和 `wakeProtectedLoginForNetwork`（`NWPathMonitor` 回调），但触发守卫写死了 `guard self.state == .disconnected`：1.5 秒后定时器一响（或收到路径通知）即因 `state == .reconnecting` 触发 `cancelProtectedLoginRetry()`，永久撤掉定时器和路径回调，留下 `state = .reconnecting`、`holding = true`、`loginProtectionNotice = "网络已拦截，等待物理网络就绪后自动连接"` 且无引擎运行。**`v0.7.33`（`7b6ded08`）存在完全相同的缺陷**（`HelperClient+Connection.swift:611`）。
+  3. 同步审计全仓「等网络就绪」路径还发现两处同类空档：① App 侧进入等待后未在挂好回调后再查一次当前物理网络，若网络在检查与武装之间已恢复且无后续 `NWPathMonitor` 事件会空等整轮退避；② Rust 侧 `oc_engine::suspend_offline` 暂停后仅依赖 `RouteWatch` 的 `Event::Availability(true)`（`no_routes` 下无监听，正常时最差等 60 秒轮询），且 `Event::Woke` / `Event::NetworkChanged` 不会唤醒已暂停的引擎；③ 只开代理 `reconcileProxyOnly` 在启动暂停态后才挂 `PhysicalNetworkChanges`，武装后未立即复查。
+- **通用契约**：
+  1. **App 侧（`HelperClient+Connection.swift` / `ProtectedLoginRetry.swift`）**：`scheduleProtectedLoginRetry` 允许 `.disconnected` 与 `.reconnecting`（且 `!preparingEngine`、仍受当前 `sessions.isCurrent(session)` 与 `loginIntentActive` 约束），同时覆盖断线保护开/关两种自动登录与重启恢复；先武装 `protectedLoginRetryTimer` 与 `wakeProtectedLoginForNetwork`，武装后立即复查 `PhysicalNetwork.current() != nil`，已就绪时首次等待按 0.05 s（无保护）/ 0.5 s（有保护）尽快复试，且保留有上限（1.5 s → 30 s）定时重查，不单靠 `NWPathMonitor`。
+  2. **Rust 引擎侧（`core/src/oc_engine/lifecycle.rs` / `timer.rs`）**：复用单定时线程调度器新增 `TimerKey::OfflineRecheck`（0 额外线程，非暂停态 0 唤醒）；`suspend_offline` 在进入暂停后立刻复查 `(self.hooks.network_available)()`（若已恢复则 0.05 s 内异步续连，避免同步递归），否则按 `[1.5, 3.0, 6.0, 10.0]` 秒有上限退避定时重查；`Event::Woke` 与 `Event::NetworkChanged` 在暂停态同样即时复查恢复；`Action::Resume`、`stop`、`finish_terminal` 立即取消定时器。
+  3. **只开代理（`HelperDaemon.swift`）**：首次武装 `proxyOnlyNetwork` 后若会话处于暂停态立即触发一次 `networkChanged()` 复查。
+- **验证级别**：
+  - Swift/Rust 生产接线测试（`scripts/on-demand-test.sh`，158 条断言）：覆盖服务重启 `.reconnecting` 瞬态无网后零路径通知自动续连、XPC 在途已恢复的武装后复查、退避后零通知续连、无断线保护重启/开机零通知续连（去掉修复必失败）。
+  - Rust 核心单测（`oc_engine::recovery_tests::offline_pause_*` 与 `manual_stop_cancels_offline_recheck_cleanly`，4/4 通过）：覆盖无 `Event::Availability` 靠 `OfflineRecheck` 恢复、武装前已恢复即时复查、`Event::Woke`/`NetworkChanged` 即时恢复、手动停止彻底清理定时（去掉修复 3/3 必失败）。
+  - 签名来宾实测：在修复版构建包上使用同一种子 `CHAOS-01 seed=20261230` 连续实跑 5 次验收。
