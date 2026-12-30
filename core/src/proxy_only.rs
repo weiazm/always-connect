@@ -21,10 +21,11 @@ use crate::dns_forwarder::{Forwarder, Inner as ForwarderInner, SplitRules, Upstr
 use crate::egress_control::{Controller, EgressConfig, LocalPolicy, Observation, ProbeHook};
 use crate::network_guard;
 use crate::split_proxy::{redirect, tunnel, RedirectSession, Routing, Table};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::Duration;
@@ -161,10 +162,60 @@ fn upstreams(interface: Option<&str>, dns: Vec<String>) -> Upstreams {
     Upstreams { tunnel: dns.clone(), local: dns, physical_if: iface.clone(), tunnel_if: iface }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessOwner {
+    ProxyOnly(u64),
+    OwnVpn(u64),
+}
+
+struct OwnerTable {
+    next_id: u64,
+    current: HashMap<PathBuf, ProcessOwner>,
+}
+
+/// Process-wide ownership table for ProxyOnly's global DNS key and shared
+/// `proxy-routes` ledger, keyed by support directory (single entry in
+/// production; isolated per tempdir in parallel tests). Every new ProxyOnly
+/// session or own-VPN engine claims a fresh ID under this lock before writing
+/// DNS/routes, and a late-returning deferred worker checks its ID under the
+/// same lock before rolling back so it never deletes a newer session's state
+/// or interleaves with its startup writes.
+static PROCESS_OWNER: OnceLock<crate::lock_order::OrderedMutex<OwnerTable>> = OnceLock::new();
+
+fn process_owner_lock() -> &'static crate::lock_order::OrderedMutex<OwnerTable> {
+    PROCESS_OWNER.get_or_init(|| {
+        crate::lock_order::OrderedMutex::new(
+            crate::lock_order::LockRank::ProxyOnlyOwner,
+            OwnerTable {
+                next_id: 0,
+                current: HashMap::new(),
+            },
+        )
+    })
+}
+
+fn claim_for_proxy_only(support: &Path) -> u64 {
+    let mut table = process_owner_lock().lock().unwrap();
+    table.next_id = table.next_id.wrapping_add(1).max(1);
+    let id = table.next_id;
+    table.current.insert(support.to_path_buf(), ProcessOwner::ProxyOnly(id));
+    id
+}
+
+pub(crate) fn claim_for_own_vpn(support: &Path) -> u64 {
+    let mut table = process_owner_lock().lock().unwrap();
+    table.next_id = table.next_id.wrapping_add(1).max(1);
+    let id = table.next_id;
+    table.current.insert(support.to_path_buf(), ProcessOwner::OwnVpn(id));
+    id
+}
+
 pub(crate) type DnsWriter = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 
 pub(crate) struct DeferredIpRefreshJob {
     pub(crate) generation: u64,
+    owner_id: u64,
+    support_dir: PathBuf,
     pub(crate) network: Network,
     routes: Arc<DirectRoutes>,
     dns_writer: DnsWriter,
@@ -174,6 +225,8 @@ pub(crate) struct DeferredIpRefreshJob {
 
 pub(crate) struct DeferredIpRefreshResult {
     pub(crate) generation: u64,
+    owner_id: u64,
+    support_dir: PathBuf,
     pub(crate) network: Network,
     routes: Arc<DirectRoutes>,
     dns_writer: DnsWriter,
@@ -199,6 +252,8 @@ impl DeferredIpRefreshJob {
         let wrote_dns = self.dns_action.map(|on| (on, (self.dns_writer)(on)));
         DeferredIpRefreshResult {
             generation: self.generation,
+            owner_id: self.owner_id,
+            support_dir: self.support_dir,
             network: self.network,
             routes: self.routes,
             dns_writer: self.dns_writer,
@@ -210,20 +265,37 @@ impl DeferredIpRefreshJob {
 
 impl DeferredIpRefreshResult {
     /// Undoes external route/DNS writes performed by a job that was stopped or
-    /// superseded before it could commit, without clobbering a new session.
+    /// superseded before it could commit, without clobbering a newer ProxyOnly
+    /// session or an own-VPN engine that has since claimed process ownership.
     pub(crate) fn rollback(self, stopped: bool, handover: bool, current_dns_registered: bool) {
+        let table = process_owner_lock().lock().unwrap();
+        let owner = table.current.get(&self.support_dir).copied();
         if stopped {
-            if !handover {
-                if self.did_repoint {
-                    let _ = self.routes.remove_all();
+            match owner {
+                Some(ProcessOwner::ProxyOnly(current)) if current == self.owner_id => {
+                    if !handover && self.did_repoint {
+                        let _ = self.routes.remove_all();
+                    }
+                    if self.wrote_dns.is_some_and(|(on, _)| on) {
+                        let _ = (self.dns_writer)(false);
+                    }
                 }
-                if self.wrote_dns.is_some_and(|(on, _)| on) {
-                    let _ = (self.dns_writer)(false);
+                Some(ProcessOwner::OwnVpn(_)) => {
+                    // Own VPN now owns shared `proxy-routes`: never touch
+                    // routes; only clean a stale AlwaysConnect-Proxy DNS write.
+                    if self.wrote_dns.is_some_and(|(on, _)| on) {
+                        let _ = (self.dns_writer)(false);
+                    }
                 }
-            } else if self.wrote_dns.is_some_and(|(on, _)| on) {
-                let _ = (self.dns_writer)(false);
+                _ => {
+                    // A newer ProxyOnly session owns the global DNS key and
+                    // routes now: leave both untouched.
+                }
             }
-        } else if self.wrote_dns.is_some_and(|(on, _)| on) && !current_dns_registered {
+        } else if owner == Some(ProcessOwner::ProxyOnly(self.owner_id))
+            && self.wrote_dns.is_some_and(|(on, _)| on)
+            && !current_dns_registered
+        {
             let _ = (self.dns_writer)(false);
         }
     }
@@ -303,6 +375,8 @@ impl StatusView {
 }
 
 pub struct ProxyOnly {
+    owner_id: u64,
+    support_dir: PathBuf,
     forwarder: Forwarder,
     reroute: Option<crate::reroute::Registration>,
     session: Option<RedirectSession>,
@@ -381,7 +455,10 @@ impl ProxyOnly {
             proxy_tun: None,
             egress: None,
         })));
+        let owner_id = claim_for_proxy_only(support);
         let mut me = ProxyOnly {
+            owner_id,
+            support_dir: support.to_path_buf(),
             forwarder, session: None, reroute: None,
             routes: Arc::new(DirectRoutes::new(support.join(ROUTES), boot, no_routes)),
             network, lines, listen, no_routes,
@@ -731,6 +808,8 @@ impl ProxyOnly {
         };
         TakeDeferredRefresh::Run(DeferredIpRefreshJob {
             generation,
+            owner_id: self.owner_id,
+            support_dir: self.support_dir.clone(),
             network: pending,
             routes: Arc::clone(&self.routes),
             dns_writer: Arc::clone(&self.dns_writer),

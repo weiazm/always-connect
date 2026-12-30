@@ -894,6 +894,7 @@ impl Engine {
         let support = PathBuf::from(&config.support_dir);
         let routes = DirectRoutes::new(support.join(crate::route_owner::LEDGER), config.boot_session.clone(), config.no_routes);
         let proxy_routes = DirectRoutes::new(support.join(PROXY_ROUTES), config.boot_session.clone(), config.no_routes);
+        crate::proxy_only::claim_for_own_vpn(&support);
         let holder = guard.new_own_holder();
         guard.own_engine_started(&holder);
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
