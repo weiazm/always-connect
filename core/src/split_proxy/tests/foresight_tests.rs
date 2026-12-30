@@ -268,3 +268,152 @@ fn f30_dead_local_address_resets_idle_proxied_streams_immediately() {
     assert!(super::super::reroute_eval::local_address_exists(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)));
     assert!(!super::super::reroute_eval::local_address_exists(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254))));
 }
+
+#[test]
+fn proxy_only_noop_and_unrelated_rule_updates_do_not_abort_inflight_egress_probe() {
+    use crate::egress_control::{EgressPath, RelayVerdict};
+    use crate::proxy_only::{Network, ProxyOnly};
+
+    let site = origin();
+    let proxy = socks_proxy(site.address, Behaviour::default());
+    let server = format!("proxy:0 socks5 127.0.0.1 {}", proxy.port);
+    let initial_lines = list(&[&server, "via:0:full:protected.example"]);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let hook: ProbeHook = Arc::new(move |req, peer| {
+        *peer = req.connect_ip;
+        let _ = entered_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        Some(b"HTTP/1.1 200 OK\r\n\r\nloc=CA\nip=198.51.100.1\n".to_vec())
+    });
+    let cfg = EgressConfig {
+        enabled: true,
+        prefetch: Some(0),
+        groups: vec![Group {
+            id: 1,
+            name: "Allowed".into(),
+            enabled: true,
+            sites: vec!["full:protected.example".into()],
+            expect: vec!["CA".into()],
+            unverified: Unverified::Block,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let net = Network {
+        interface: Some("en0".into()),
+        gateway: Some("192.0.2.1".into()),
+        dns: vec!["192.0.2.53".into()],
+        default_interface: Some("en0".into()),
+        local_ip: None,
+    };
+    let mut session = ProxyOnly::start_with_egress(
+        initial_lines.clone(),
+        net,
+        dir.path(),
+        "B1".into(),
+        0,
+        true,
+        Some(cfg),
+        Some(hook),
+    )
+    .expect("proxy-only with egress started");
+
+    let routing = session.routing().expect("routing");
+    let gate = routing.egress.read().unwrap().clone().expect("relay gate");
+    let probe_thread = std::thread::spawn(move || {
+        gate.check_connection("protected.example", &[], EgressPath::Proxy(0), None)
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("egress probe started");
+
+    // 1. Re-pushing identical rules (what App's async syncProxyOnly sends right
+    // after enabling exit protection) must not invalidate the in-flight probe.
+    session.update_rules(initial_lines.clone());
+    // 2. Adding an unrelated direct rule while egress config is unchanged must
+    // not invalidate the in-flight egress probe either.
+    let mut with_direct = initial_lines;
+    with_direct.push("full:unrelated.example".into());
+    session.update_rules(with_direct);
+
+    let _ = release_tx.send(());
+    let verdict = probe_thread.join().unwrap();
+    session.stop();
+    assert_eq!(
+        verdict,
+        Some(RelayVerdict::Allow),
+        "in-flight egress probe must not be aborted by identical or unrelated rule sync"
+    );
+}
+
+#[test]
+fn set_egress_reattaching_same_controller_never_drops_relay_opener() {
+    use crate::egress_control::{EgressPath, RelayVerdict};
+
+    let site = origin();
+    let proxy = socks_proxy(site.address, Behaviour::default());
+    let server = format!("proxy:0 socks5 127.0.0.1 {}", proxy.port);
+    let rig = rig(&list(&[&server, "via:0:full:protected.example"]));
+
+    let hook: ProbeHook = Arc::new(|req, peer| {
+        *peer = req.connect_ip;
+        Some(b"HTTP/1.1 200 OK\r\n\r\nloc=CA\nip=198.51.100.1\n".to_vec())
+    });
+    let cfg = EgressConfig {
+        enabled: true,
+        prefetch: Some(0),
+        groups: vec![Group {
+            id: 1,
+            name: "Allowed".into(),
+            enabled: true,
+            sites: vec!["protected.example".into()],
+            expect: vec!["CA".into()],
+            unverified: Unverified::Block,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let ctl = Controller::in_process(cfg, hook).unwrap();
+    let gate = ctl.relay_gate();
+    rig.routing.set_egress(Some(gate.clone()), false);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let routing_bg = rig.routing.clone();
+    let gate_bg = gate.clone();
+    let writer = std::thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            routing_bg.set_egress(Some(gate_bg.clone()), false);
+        }
+    });
+
+    let mut blocked = 0usize;
+    for i in 0..80 {
+        let host = format!("sub-{i}.protected.example");
+        let status_before = ctl.status_json();
+        let running = serde_json::from_str::<serde_json::Value>(&status_before)
+            .ok()
+            .and_then(|v| v["running"].as_bool())
+            .unwrap_or(false);
+        if !running {
+            blocked += 1;
+            break;
+        }
+        // Unique subdomain bypasses cache so check_connection must read state.relay_opener.
+        if gate.check_connection(&host, &[], EgressPath::Proxy(0), None)
+            == Some(RelayVerdict::Block)
+        {
+            blocked += 1;
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    assert_eq!(blocked, 0, "reattaching the same egress controller must never clear relay_opener");
+}

@@ -449,6 +449,7 @@ impl ProxyOnly {
 
     /// New rules from the App (the split list with the proxies in it).
     pub fn update_rules(&mut self, lines: Vec<String>) {
+        if self.lines == lines && self.error.is_none() { return; }
         let change = (self.lines != lines).then_some(crate::reroute::RULES);
         self.lines = lines;
         if self.paused_reason.is_some() { return; }
@@ -652,7 +653,7 @@ impl ProxyOnly {
             .is_some_and(|e| e.local_policy() != LocalPolicy::Bypass);
         match active_egress {
             Some(cfg) => match &self.egress {
-                Some(ctl) => ctl.update(cfg),
+                Some(ctl) => ctl.update_if_changed(cfg),
                 None => {
                     let hook = self.egress_probe.clone()
                         .unwrap_or_else(|| Arc::new(|_: &crate::egress_control::ProbeRequest, _| None));
@@ -1152,5 +1153,35 @@ mod tests {
         let after: serde_json::Value = serde_json::from_str(&view.status_json()).unwrap();
         assert_eq!(after["proxyOnly"], true);
         handle.lock().unwrap().stop();
+    }
+
+    #[test]
+    fn update_rules_with_same_lines_retries_after_redirect_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = vec!["proxy:0 socks5 192.0.2.5 1080".to_string(), "via:0:proxied.example".to_string()];
+        let net = Network {
+            interface: Some("en0".into()),
+            gateway: Some("192.0.2.1".into()),
+            dns: vec!["192.0.2.53".into()],
+            default_interface: Some("en0".into()),
+            local_ip: None,
+        };
+        let mut session = ProxyOnly::start_inner(
+            lines.clone(), net, dir.path(), "B1".into(), 0, true, None, None, Box::new(|_| true), false,
+        ).expect("started");
+        // Simulate a failed initial redirect (Supervisor did not start, error = REDIRECT_FAILED).
+        session.session = None;
+        session.error = Some(REDIRECT_FAILED);
+        session.publish_view();
+        let before: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
+        assert_eq!(before["dnsNotice"], REDIRECT_FAILED);
+
+        // Re-pushing identical rules must retry sync_all and recover the redirect session.
+        session.update_rules(lines);
+        assert!(session.error.is_none(), "expected redirect error cleared after retry");
+        assert!(session.session.is_some(), "expected redirect session restored after retry");
+        let after: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
+        assert!(after["dnsNotice"].is_null(), "expected REDIRECT_FAILED notice cleared: {after}");
+        session.stop();
     }
 }
