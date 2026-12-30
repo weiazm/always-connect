@@ -11,7 +11,7 @@ from quality_ui_cases import _normalize
 from ui_flow_cases import FlowUI
 
 
-CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 31)) | {"DNS-07", "DNS-08", "DNS-09"}
+CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 32)) | {"DNS-07", "DNS-08", "DNS-09"}
 # These log in to a gateway that asks for no client certificate: openconnect
 # goes there itself, without the App's certificate relay.
 NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24"})
@@ -408,3 +408,54 @@ def case_own_tun_30(guest, output):
         (output / "panel-verified").touch()
 
     return _run(guest, output, "OWN-TUN-30", link_fault=True, during=screen.evidence()(watch), timeout=290)
+
+
+def case_own_tun_31(guest, output):
+    """Panel 「恢复网络」 while connected with drop protection on, then reconnect (§153.1)."""
+    host = _host()
+    screen = Questions(guest, output, "OWN-TUN-31")
+
+    def watch(guest, output):
+        screen.reached("connected-ready", 200)
+        ui = screen.ui
+        ui.panel()
+        ui.shot("connected-panel")
+        ui.click_in("menu-panel", "恢复网络", bottom=True)
+        confirm = ui.expect("恢复网络 did not ask first", lambda rows: rows if len(rows) == 2 else None,
+                            read=lambda: ui.labels("恢复网络", ui.window("menu-panel")))
+        ui.shot("reset-confirm")
+        confirm = min(confirm, key=lambda row: row["y"])
+        ui.point(confirm["x"], confirm["y"])
+        host.await_condition(35, "恢复网络 did not ask for an administrator", guest.approve_helper_prompt)
+        (output / "password-approved").touch()
+
+        # Re-open the popover if the macOS password sheet dismissed it, and
+        # watch until the guest confirms restore-complete without flashing
+        # 「安装后台服务」 or reporting a false failure.
+        saw_install = False
+        saw_failure = False
+        deadline = time.monotonic() + 55
+        while time.monotonic() < deadline:
+            if ui.window("menu-panel") is None:
+                try:
+                    ui.panel()
+                except Exception:
+                    pass
+            rows = ui.panel_rows()
+            words = "".join(_normalize(row["text"]) for row in rows)
+            if "安装后台服务" in words or "后台服务未运行" in words:
+                saw_install = True
+                ui.shot("unexpected-install-banner")
+            if "没有完全恢复" in words or "恢复没有完成" in words:
+                saw_failure = True
+                ui.shot("unexpected-reset-failure")
+            if (output / "reset-observed").is_file() or (output / "exit-code").is_file():
+                ui.shot("after-reset-panel")
+                break
+            time.sleep(0.5)
+        _require(not saw_install, "Panel flashed 「安装后台服务」/「后台服务未运行」 during 恢复网络")
+        _require(not saw_failure, "Panel reported false failure during 恢复网络")
+        _require((output / "reset-observed").is_file(), "Guest did not observe restore-complete in time")
+        (output / "panel-verified").touch()
+
+    return _run(guest, output, "OWN-TUN-31", during=screen.evidence()(watch), timeout=290)
