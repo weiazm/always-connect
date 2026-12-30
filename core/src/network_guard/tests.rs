@@ -2518,9 +2518,9 @@ case "$*" in
     -E) echo "Token : 88" >&2 ;;
     '-s info') echo 'Status: Enabled' ;;
     '-vv -s states') [ -f "$d/states.txt" ] && cat "$d/states.txt" ;;
-    '-k id -k '*)
+    '-i en0 -k '*)
         : > "$d/states.txt"
-        echo 'killed 1 states' >&2 ;;
+        echo 'killed 1 states from 1 sources and 1 destinations' >&2 ;;
     *" -f -") cat > /dev/null ;;
 esac
 "#,
@@ -2549,7 +2549,7 @@ esac
     }
     let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
     assert!(
-        calls.contains("-k id -k 00000000000000aa/01020304"),
+        calls.contains("-i en0 -k 192.168.127.2 -k 203.0.113.9"),
         "direct_table=false must kill non-allowed state to 203.0.113.9 despite state.direct entry; calls:\n{calls}"
     );
 }
