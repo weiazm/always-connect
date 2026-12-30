@@ -24,7 +24,9 @@ use crate::split_proxy::{redirect, tunnel, RedirectSession, Routing, Table};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Our own configd service: only a DNS dictionary, never IPv4, so it can
@@ -171,7 +173,7 @@ struct StatusSnapshot {
 
 /// Non-blocking status reader decoupled from `ProxyOnly`'s scutil/route mutations (§141).
 #[derive(Clone)]
-pub struct StatusView(Arc<Mutex<StatusSnapshot>>);
+pub struct StatusView(Arc<crate::lock_order::OrderedMutex<StatusSnapshot>>);
 
 impl StatusView {
     pub fn status_json(&self) -> String {
@@ -298,7 +300,9 @@ impl ProxyOnly {
         };
         let forwarder = Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, listen), 53, Duration::from_secs(2),
                                        lines.clone(), upstreams(network.interface.as_deref(), initial_dns), None);
-        let view = StatusView(Arc::new(Mutex::new(StatusSnapshot {
+        let view = StatusView(Arc::new(crate::lock_order::OrderedMutex::new(
+            crate::lock_order::LockRank::ProxyOnlyStatusView,
+            StatusSnapshot {
             paused_reason: None,
             takeover_notice: None,
             error: None,
@@ -349,14 +353,20 @@ impl ProxyOnly {
     }
 
     fn publish_view(&self) {
-        let mut snap = self.view.0.lock().unwrap();
-        snap.paused_reason = self.paused_reason;
-        snap.takeover_notice = self.takeover_notice;
-        snap.error = self.error;
-        snap.forwarder = self.forwarder.inner().clone();
-        snap.routing = self.session.as_ref().map(|s| s.routing.clone());
-        snap.proxy_tun = self.session.as_ref().and_then(|s| s.status_checker());
-        snap.egress = self.egress.clone();
+        // Drop replaced handles (especially `egress::Controller`) outside the
+        // snapshot lock so `StatusView` never acquires `EgressControlState` or
+        // joins background threads while held (§141, §147.2).
+        let _retired = {
+            let mut snap = self.view.0.lock().unwrap();
+            snap.paused_reason = self.paused_reason;
+            snap.takeover_notice = self.takeover_notice;
+            snap.error = self.error;
+            let old_forwarder = std::mem::replace(&mut snap.forwarder, self.forwarder.inner().clone());
+            let old_routing = std::mem::replace(&mut snap.routing, self.session.as_ref().map(|s| s.routing.clone()));
+            let old_tun = std::mem::replace(&mut snap.proxy_tun, self.session.as_ref().and_then(|s| s.status_checker()));
+            let old_egress = std::mem::replace(&mut snap.egress, self.egress.clone());
+            (old_forwarder, old_routing, old_tun, old_egress)
+        };
     }
 
     fn has_active_egress(&self) -> bool {

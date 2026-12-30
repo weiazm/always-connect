@@ -5,12 +5,13 @@ use crate::direct_routes::{self, DirectRoutes};
 use crate::dns_forwarder::Forwarder;
 use crate::network_guard;
 use crate::route_owner::proxy::Plan;
-use std::sync::{Arc, Mutex};
+use crate::lock_order::{LockRank, OrderedMutex};
+use std::sync::Arc;
 
 // Keep previously advertised addresses tied to their names until this
 // service exits. During a handover the active session itself is retained.
-static RETIRED_POOL: Mutex<Option<Pool>> = Mutex::new(None);
-static HANDOVER: Mutex<Option<RedirectSession>> = Mutex::new(None);
+static RETIRED_POOL: OrderedMutex<Option<Pool>> = OrderedMutex::new(LockRank::SplitProxyRetiredPool, None);
+static HANDOVER: OrderedMutex<Option<RedirectSession>> = OrderedMutex::new(LockRank::SplitProxyHandover, None);
 
 pub struct RedirectSession {
     pub routing: Arc<Routing>,

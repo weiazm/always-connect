@@ -17,7 +17,8 @@
 
 use std::io::Read;
 use std::net::ToSocketAddrs;
-use std::sync::{Arc, Condvar, Mutex};
+use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const SYSTEM_DNS_BYPASSED: &str =
@@ -43,10 +44,18 @@ pub(super) struct SelfProbe {
     in_flight_epoch: Option<u64>,
 }
 
-#[derive(Default)]
 pub(super) struct ProbeGate {
-    state: Mutex<SelfProbe>,
-    wake: Condvar,
+    state: OrderedMutex<SelfProbe>,
+    wake: OrderedCondvar,
+}
+
+impl Default for ProbeGate {
+    fn default() -> Self {
+        Self {
+            state: OrderedMutex::new(LockRank::DnsForwarderSelfProbe, SelfProbe::default()),
+            wake: OrderedCondvar::new(),
+        }
+    }
 }
 
 impl ProbeGate {
@@ -173,13 +182,14 @@ pub(super) fn spawn_probe(
                     break;
                 }
             }
+            let still_current = inner.current(epoch, None);
             let mut state = gate.state.lock().unwrap();
             if state.epoch == epoch {
                 state.expected = None;
                 if state.in_flight_epoch == Some(epoch) {
                     state.in_flight_epoch = None;
                 }
-                if inner.current(epoch, None) {
+                if still_current {
                     state.bypassed = !reached;
                     if !reached {
                         crate::network_guard::log("dns forwarder: system resolver did not query our forwarder (F-21)");

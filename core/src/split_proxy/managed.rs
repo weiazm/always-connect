@@ -17,7 +17,8 @@ mod tests;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::network_guard;
@@ -147,9 +148,9 @@ impl Default for ManagerInner {
 }
 
 pub struct ManagedManager {
-    inner: Arc<Mutex<ManagerInner>>,
-    ready_cv: Arc<Condvar>,
-    idle_cv: Arc<Condvar>,
+    inner: Arc<OrderedMutex<ManagerInner>>,
+    ready_cv: Arc<OrderedCondvar>,
+    idle_cv: Arc<OrderedCondvar>,
     next_gen: AtomicU64,
 }
 
@@ -157,9 +158,9 @@ static MANAGER: OnceLock<ManagedManager> = OnceLock::new();
 
 pub fn shared() -> &'static ManagedManager {
     MANAGER.get_or_init(|| ManagedManager {
-        inner: Arc::new(Mutex::new(ManagerInner::default())),
-        ready_cv: Arc::new(Condvar::new()),
-        idle_cv: Arc::new(Condvar::new()),
+        inner: Arc::new(OrderedMutex::new(LockRank::SplitProxyManaged, ManagerInner::default())),
+        ready_cv: Arc::new(OrderedCondvar::new()),
+        idle_cv: Arc::new(OrderedCondvar::new()),
         next_gen: AtomicU64::new(1),
     })
 }
@@ -762,9 +763,9 @@ impl ManagedManager {
     #[cfg(test)]
     pub(crate) fn isolated_for_test() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(ManagerInner::default())),
-            ready_cv: Arc::new(Condvar::new()),
-            idle_cv: Arc::new(Condvar::new()),
+            inner: Arc::new(OrderedMutex::new(LockRank::SplitProxyManaged, ManagerInner::default())),
+            ready_cv: Arc::new(OrderedCondvar::new()),
+            idle_cv: Arc::new(OrderedCondvar::new()),
             next_gen: AtomicU64::new(1),
         }
     }
@@ -832,8 +833,8 @@ impl ManagedManager {
 }
 
 struct ReconcileGuard {
-    inner: Arc<Mutex<ManagerInner>>,
-    ready_cv: Arc<Condvar>,
+    inner: Arc<OrderedMutex<ManagerInner>>,
+    ready_cv: Arc<OrderedCondvar>,
     rev: u64,
 }
 
@@ -850,8 +851,8 @@ impl Drop for ReconcileGuard {
 
 fn ensure_idle_watcher_locked(
     state: &mut ManagerInner,
-    inner: &Arc<Mutex<ManagerInner>>,
-    idle_cv: &Arc<Condvar>,
+    inner: &Arc<OrderedMutex<ManagerInner>>,
+    idle_cv: &Arc<OrderedCondvar>,
 ) {
     if state.idle_watcher_active {
         return;
@@ -928,9 +929,9 @@ fn ensure_idle_watcher_locked(
 
 #[allow(clippy::too_many_arguments)]
 fn reconcile_worker(
-    inner: Arc<Mutex<ManagerInner>>,
-    ready_cv: Arc<Condvar>,
-    idle_cv: Arc<Condvar>,
+    inner: Arc<OrderedMutex<ManagerInner>>,
+    ready_cv: Arc<OrderedCondvar>,
+    idle_cv: Arc<OrderedCondvar>,
     rev: u64,
     gen_id: u64,
     specs: BTreeMap<usize, ManagedSpec>,
@@ -1338,9 +1339,9 @@ fn reconcile_worker(
 
 #[allow(clippy::too_many_arguments)]
 fn schedule_retry(
-    inner: Arc<Mutex<ManagerInner>>,
-    ready_cv: Arc<Condvar>,
-    idle_cv: Arc<Condvar>,
+    inner: Arc<OrderedMutex<ManagerInner>>,
+    ready_cv: Arc<OrderedCondvar>,
+    idle_cv: Arc<OrderedCondvar>,
     rev: u64,
     delay: Duration,
     specs: BTreeMap<usize, ManagedSpec>,

@@ -14,7 +14,7 @@
 use super::*;
 use crate::split_policy::SplitPolicy;
 use dns_forwarder::Observation;
-use std::sync::MutexGuard;
+use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex, OrderedMutexGuard};
 
 /// Longer than any single round of route changes; the client asks again.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -54,14 +54,22 @@ impl Ledger {
     }
 }
 
-#[derive(Default)]
 pub(super) struct DirectGate {
-    ledger: Mutex<Ledger>,
-    round_over: Condvar,
+    ledger: OrderedMutex<Ledger>,
+    round_over: OrderedCondvar,
+}
+
+impl Default for DirectGate {
+    fn default() -> Self {
+        Self {
+            ledger: OrderedMutex::new(LockRank::DirectGateLedger, Ledger::default()),
+            round_over: OrderedCondvar::new(),
+        }
+    }
 }
 
 impl DirectGate {
-    pub(super) fn ledger(&self) -> MutexGuard<'_, Ledger> { self.ledger.lock().unwrap() }
+    pub(super) fn ledger(&self) -> OrderedMutexGuard<'_, Ledger> { self.ledger.lock().unwrap() }
 
     /// From a DNS worker, before it answers. `current`: the query still
     /// belongs to the rules, network and session in force. `converge` wakes

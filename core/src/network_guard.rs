@@ -27,7 +27,8 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex, OrderedMutexGuard};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod login_deadline;
@@ -430,10 +431,10 @@ struct Snapshot {
 
 pub struct Guard {
     settings: Settings,
-    state: Mutex<State>,
-    snapshot: Mutex<Snapshot>,
-    grace_wake: Condvar,
-    login_wake: Condvar,
+    state: OrderedMutex<State>,
+    snapshot: OrderedMutex<Snapshot>,
+    grace_wake: OrderedCondvar,
+    login_wake: OrderedCondvar,
     on_grace_expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Set when old connections could not all be cleared before a login
     /// that went ahead anyway (§94.2); shown on the panel until the next
@@ -467,7 +468,7 @@ impl Guard {
         };
         Guard {
             settings,
-            state: Mutex::new(State {
+            state: OrderedMutex::new(LockRank::NetworkGuardState, State {
                 record: None,
                 login: LoginNetworks::default(),
                 own_generation: 0,
@@ -481,9 +482,9 @@ impl Guard {
                 direct: BTreeSet::new(),
                 pf,
             }),
-            snapshot: Mutex::new(Snapshot::default()),
-            grace_wake: Condvar::new(),
-            login_wake: Condvar::new(),
+            snapshot: OrderedMutex::new(LockRank::NetworkGuardSnapshot, Snapshot::default()),
+            grace_wake: OrderedCondvar::new(),
+            login_wake: OrderedCondvar::new(),
             old_state_notice: Mutex::new(None),
             on_grace_expired: Mutex::new(None),
         }
@@ -636,7 +637,7 @@ impl Guard {
         if !Self::is_stale(&state, holder) { state.login.gateway = networks.to_vec(); }
     }
 
-    fn login_networks_changed(self: &Arc<Self>, mut guarded: std::sync::MutexGuard<'_, State>) -> Option<String> {
+    fn login_networks_changed(self: &Arc<Self>, mut guarded: OrderedMutexGuard<'_, State>) -> Option<String> {
         let state = &mut *guarded;
         if let Some(task) = state.login_deadline.as_mut() { task.update_networks(&state.login); }
         // Only the login set (no tunnel yet, as text() decides) uses the

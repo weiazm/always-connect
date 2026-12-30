@@ -23,7 +23,7 @@
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::Condvar;
+use crate::lock_order::OrderedCondvar;
 
 pub(super) const REUSE_UNDER: Duration = Duration::from_millis(800);
 pub(super) const REFRESH_EVERY: Duration = Duration::from_millis(600);
@@ -201,7 +201,7 @@ impl Cache {
 
 /// The refresher's wake-up call (a check arrived, the rules changed, stop).
 #[derive(Default)]
-pub(super) struct Bell(pub Condvar);
+pub(super) struct Bell(pub OrderedCondvar);
 
 pub(super) fn refresh_loop(shared: Arc<Shared>) {
     let mut state = shared.state.lock().expect("controller");

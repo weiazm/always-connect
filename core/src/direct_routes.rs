@@ -25,6 +25,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
 use std::sync::Mutex;
 
 pub fn is_network(value: &str) -> bool {
@@ -297,7 +298,7 @@ fn undo_with(journal: &Path, no_routes: bool, remove: &dyn Fn(&str)->bool) -> Cl
 fn undo(journal:&Path,no_routes:bool)->Cleanup {
     let text=match fs::read_to_string(journal){Ok(text)=>text,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Cleanup::default(),Err(_)=>return Cleanup{retired:0,pending:1}};
     let boot=text.lines().find_map(|line|line.strip_prefix("boot ")).unwrap_or("").to_owned();
-    undo_with_routes(journal,&DirectRoutes::new(journal.to_owned(),boot,no_routes))
+    undo_with_routes(journal,&DirectRoutes::new_recovery(journal.to_owned(),boot,no_routes))
 }
 fn undo_with_routes(journal:&Path,recovery:&DirectRoutes)->Cleanup {
     let no_routes=recovery.skip_routes();
@@ -377,7 +378,7 @@ impl OwnedRoute {
 struct RouteState { active:HashMap<String,OwnedRoute>, retired:HashSet<String>, dirty:bool }
 
 pub struct DirectRoutes {
-    journal:PathBuf, boot:String, no_routes:bool, state:Mutex<RouteState>,
+    journal:PathBuf, boot:String, no_routes:bool, state:crate::lock_order::OrderedMutex<RouteState>,
     #[cfg(test)]
     test_system:Mutex<Option<(Box<dyn Fn(&[&str])->i32+Send+Sync>,Box<dyn Fn()->crate::network_check::Output+Send+Sync>)>>,
     #[cfg(test)]
@@ -388,7 +389,13 @@ pub struct DirectRoutes {
 impl DirectRoutes {
     pub(crate) fn location(&self) -> (&Path, &str) { (&self.journal, &self.boot) }
     pub fn new(journal:PathBuf,boot:String,no_routes:bool)->Self {
-        Self {journal,boot,no_routes,state:Mutex::new(RouteState::default()),
+        Self::with_rank(journal, boot, no_routes, crate::lock_order::LockRank::DirectRoutesState)
+    }
+    fn new_recovery(journal:PathBuf,boot:String,no_routes:bool)->Self {
+        Self::with_rank(journal, boot, no_routes, crate::lock_order::LockRank::DirectRoutesRecoveryState)
+    }
+    fn with_rank(journal:PathBuf,boot:String,no_routes:bool,rank:crate::lock_order::LockRank)->Self {
+        Self {journal,boot,no_routes,state:crate::lock_order::OrderedMutex::new(rank, RouteState::default()),
             #[cfg(test)] test_system:Mutex::new(None), #[cfg(test)] writes_left:Mutex::new(None),
             #[cfg(test)] test_attached:Mutex::new(None)}
     }

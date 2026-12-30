@@ -6,6 +6,7 @@
 //! minutes of network events.
 
 use super::*;
+use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -20,10 +21,18 @@ struct Queue {
     barriers: VecDeque<(Instant, Event)>,
 }
 
-#[derive(Default)]
 pub(super) struct Inbox {
-    queue: Mutex<Queue>,
-    ready: Condvar,
+    queue: OrderedMutex<Queue>,
+    ready: OrderedCondvar,
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
+        Self {
+            queue: OrderedMutex::new(LockRank::OcEngineInbox, Queue::default()),
+            ready: OrderedCondvar::new(),
+        }
+    }
 }
 
 impl Inbox {

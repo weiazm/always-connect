@@ -439,7 +439,7 @@ impl Status {
 // --------------------------------------------------------------- controller
 
 struct Shared {
-    state: Mutex<ControlState>,
+    state: crate::lock_order::OrderedMutex<ControlState>,
     marker: String,
     hook: ProbeHook,
     stop: AtomicBool,
@@ -971,7 +971,7 @@ impl Controller {
         let (wake, wake_stop) = crate::child_io::pipe()?;
         let listener = crate::child_io::creation(|| UnixListener::bind(path))?;
         let shared = Arc::new(Shared {
-            state: Mutex::new(ControlState {
+            state: crate::lock_order::OrderedMutex::new(crate::lock_order::LockRank::EgressControlState, ControlState {
                 sites: cfg.protected_sites(), config: cfg, status: Status::default(), interface: String::new(), peer: None, peer_id: 0,
                 epoch: 0, path_epochs: HashMap::new(), checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
                 ledger: Ledger::default(), cache: Cache::with_half_life(half_life), on_peer_loss: None,
@@ -996,7 +996,7 @@ impl Controller {
     pub fn in_process(cfg: EgressConfig, hook: ProbeHook) -> std::io::Result<Controller> {
         let half_life = cfg.half_life();
         let shared = Arc::new(Shared {
-            state: Mutex::new(ControlState {
+            state: crate::lock_order::OrderedMutex::new(crate::lock_order::LockRank::EgressControlState, ControlState {
                 sites: cfg.protected_sites(), config: cfg, status: Status::default(), interface: String::new(), peer: None, peer_id: 0,
                 epoch: 0, path_epochs: HashMap::new(), checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
                 ledger: Ledger::default(), cache: Cache::with_half_life(half_life), on_peer_loss: None,
