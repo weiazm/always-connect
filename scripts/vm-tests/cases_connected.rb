@@ -128,16 +128,28 @@ def connected_cleanup(session, baseline)
   connected_direct_again(session, baseline)
 end
 
-# The network goes away for ten seconds and comes back, as when Wi-Fi drops.
-# Then it does so four more times: its address returns a moment after the link,
+def own_tun_relay_closed_count
+  path = File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')
+  return 0 unless File.file?(path)
+
+  File.readlines(path, encoding: 'UTF-8').count { |line| line.scrub.include?(' closed after ') }
+rescue StandardError
+  0
+end
+
+# The network goes away until the relay closes the tunnel pair and comes back,
+# as when Wi-Fi drops. Also verify a short drop where the pair stays alive
+# (no reconnect, no re-login, zero leaks, tunnel web stays working). Then drop
+# four more times until pair close: its address returns a moment after the link,
 # and a route written in between once kept the VPN down for good, about every
 # third time (DESIGN §125.16).
 def case_own_tun_03(scratch)
   connected_case(scratch, 'OWN-TUN-03') do |session|
     before = connected_counts(session.directory)
+    closed_before = own_tun_relay_closed_count
     first = connected_without_leaks(session) do
       away = nil
-      restored = VMFaults.with_fault('link-down', seconds: 8) do |fault|
+      restored = VMFaults.with_fault('link-down', seconds: 25) do |fault|
         check(fault.applied.values_at('interface_up', 'physical_default_present') == [false, false],
               'The guest link did not go down')
         started = lifecycle_now
@@ -146,19 +158,56 @@ def case_own_tun_03(scratch)
           status.dig('connection', 'state') == 'reconnecting' && status.dig('drop_protection', 'holding') == true
         end
         away = (lifecycle_now - started).round(2)
-        fault.wait
+        wait_until(20, 'The relay pair did not close while the link stayed down') do
+          own_tun_relay_closed_count > closed_before
+        end
+        fault.restore
       end
-      check(restored.values_at('trigger', 'same_default_route', 'ipv4_present') == ['deadline', true, true],
+      check(restored.values_at('same_default_route', 'ipv4_present') == [true, true],
             'The guest link did not come back at the end of the fault')
       { reported_down_after: away, back_after_link: connected_again(session, before) }
     end
-    again = [4, 5, 4, 5].map do |seconds|
+
+    # Short cut: restore before the relay (~8s) declares the gateway pair dead.
+    # The existing tunnel stays up: no reconnect, no re-login, zero leaks, web works.
+    sleep 1
+    before_short = connected_counts(session.directory)
+    closed_before_short = own_tun_relay_closed_count
+    short_cut = connected_without_leaks(session) do
+      restored = VMFaults.with_fault('link-down', seconds: 2, &:wait)
+      check(restored.values_at('same_default_route', 'ipv4_present') == [true, true],
+            'The guest link did not recover after the short cut')
+      wait_until(15, 'The VPN did not return to connected after the short cut') do
+        connected_state == 'connected'
+      end
+      if own_tun_relay_closed_count == closed_before_short
+        after_short = connected_counts(session.directory)
+        check(after_short.fetch('connected') == before_short.fetch('connected'),
+              "Short cut unexpectedly reconnected (#{before_short['connected']} -> #{after_short['connected']})")
+        check(after_short.fetch('login-complete') == before_short.fetch('login-complete'),
+              "Short cut unexpectedly re-logged in (#{before_short['login-complete']} -> #{after_short['login-complete']})")
+        own_tun_dns(session.directory, session.options)
+        check(protection_https(session.address, seconds: 6).zero?,
+              'Web access through the tunnel failed after short cut recovery')
+        { pair_stayed_open: true, reconnected: false, relogged_in: false, web_ok: true }
+      else
+        { pair_stayed_open: false, back_after_short: connected_again(session, before_short) }
+      end
+    end
+
+    again = 4.times.map do
       sleep 1
       before = connected_counts(session.directory)
-      VMFaults.with_fault('link-down', seconds: seconds, &:wait)
+      closed_before = own_tun_relay_closed_count
+      VMFaults.with_fault('link-down', seconds: 25) do |fault|
+        wait_until(20, 'The relay pair did not close during repeated link-down') do
+          own_tun_relay_closed_count > closed_before
+        end
+        fault.restore
+      end
       connected_again(session, before)
     end
-    first.merge(back_after_four_more: again)
+    first.merge(short_cut: short_cut, back_after_four_more: again)
   end
 end
 

@@ -78,6 +78,7 @@ printf '%s\n' "$details" | /usr/bin/sed -n 's/^CDHash=//p'
 
 _CONFIG_DIGEST = """
 require 'digest'
+require 'open3'
 require 'tmpdir'
 
 Dir.mktmpdir('alwaysconnect-reuse-gate-') do |dir|
@@ -87,7 +88,12 @@ Dir.mktmpdir('alwaysconnect-reuse-gate-') do |dir|
   stat = File.lstat(path)
   abort unless stat.file? && stat.uid == Process.uid && stat.nlink == 1 &&
                (stat.mode & 0o7777) == 0o600 && stat.size.between?(1, 8 * 1024 * 1024)
-  puts Digest::SHA256.file(path).hexdigest
+  user_out, _, user_status = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
+  user_tag = user_status.success? ? "user:#{user_out.strip}" : 'user:<unset>'
+  digest = Digest::SHA256.new
+  digest.update(File.binread(path))
+  digest.update("\\n#{user_tag}\\n")
+  puts digest.hexdigest
 end
 """
 

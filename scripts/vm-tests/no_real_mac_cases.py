@@ -10,7 +10,7 @@ import connected_cases
 from console import Console
 from lifecycle_cases import (
     APP, HELPER, _anchor_count, _app_pid, _guest_result, _host, _https,
-    _job_pid, _launch, _open_panel, _require, _seed_hold_account,
+    _job_pid, _launch, _open_panel, _require, _seed_hold_account, _seeded_hold_account,
 )
 import protection_cases
 import quality_system_cases
@@ -105,19 +105,26 @@ def case_ntf_03(guest, output):
     """System notification trigger path and equivalent in-panel action availability."""
     before_pid = _app_pid(guest)
     original_drop = json.loads(guest.call(guest.cli, "--json", "status", capture_output=True, timeout=10).stdout)["drop_protection"]["on"]
-    _seed_hold_account(guest)
+    snap_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-ntf03.XXXXXXXX",
+                          capture_output=True, timeout=8).stdout.strip()
+    snap = f"{snap_dir}/settings.json"
+    guest.call(guest.cli, "config", "export", snap, "--snapshot", timeout=12)
     try:
-        guest.call(guest.cli, "drop-protection", "on", timeout=12)
-        # Open panel and confirm the equivalent user-visible controls are present regardless of DND.
-        read_panel = _open_panel(guest)
-        words = "".join("".join(row["text"].split()) for row in read_panel())
-        _require("断线保护" in words or "Cisco" in words, "Panel did not render equivalent controls")
-        _require(_app_pid(guest) == before_pid, "App exited during notification/panel check")
-        return {"panel_equivalent_controls_visible": True, "app_healthy": True}
+        with _seeded_hold_account(guest):
+            guest.call(guest.cli, "drop-protection", "on", timeout=12)
+            # Open panel and confirm the equivalent user-visible controls are present regardless of DND.
+            read_panel = _open_panel(guest)
+            words = "".join("".join(row["text"].split()) for row in read_panel())
+            _require("断线保护" in words or "Cisco" in words, "Panel did not render equivalent controls")
+            _require(_app_pid(guest) == before_pid, "App exited during notification/panel check")
+            return {"panel_equivalent_controls_visible": True, "app_healthy": True}
     finally:
-        guest.call(guest.cli, "drop-protection", "on" if original_drop else "off", timeout=12)
-        guest.graphical_call("/bin/sh", "-c",
-                             '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true')
+        with suppress(subprocess.SubprocessError):
+            guest.call(guest.cli, "drop-protection", "on" if original_drop else "off", timeout=12)
+        with suppress(subprocess.SubprocessError):
+            guest.call(guest.cli, "config", "import", snap, "--snapshot", timeout=12)
+        with suppress(subprocess.SubprocessError):
+            guest.call("/bin/rm", "-rf", snap_dir, timeout=8)
 
 
 def case_sys_01(guest, output):

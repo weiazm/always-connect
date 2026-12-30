@@ -164,6 +164,9 @@ def protection_guard(scratch, id, seconds: 140)
   outcome = nil
   receipt = vm_fault_run(scratch, seconds: seconds, offline: 35) do |finish|
     failure = nil
+    prev_user_out, _, prev_user_status = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
+    had_prev_user = prev_user_status.success?
+    prev_user = prev_user_out.strip
     begin
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.on_demand_enabled', 'off')
@@ -177,6 +180,11 @@ def protection_guard(scratch, id, seconds: 140)
       raise
     ensure
       begin
+        if had_prev_user
+          Open3.capture3('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', prev_user)
+        else
+          Open3.capture3('/usr/bin/defaults', 'delete', 'group.com.alwaysconnect.app', 'username')
+        end
         protection_cleanup(id, ip)
       rescue GuestCleanupIncomplete => error
         raise unless failure

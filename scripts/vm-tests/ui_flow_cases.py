@@ -14,7 +14,8 @@ import tomllib
 from uuid import uuid4
 
 from lifecycle_cases import (
-    APP, APP_EXEC, HELPER, _anchor_count, _app_pid, _guest_result, _host, _https, _require, _seed_hold_account,
+    APP, APP_EXEC, HELPER, _anchor_count, _app_pid, _guest_result, _host, _https, _require,
+    _seed_hold_account, _seeded_hold_account,
 )
 from protection_cases import _panel_caption, root_observer
 from quality_ui_cases import GuestUI, _ack, _normalize, _observe_ui, _phase, _read, _ui_report
