@@ -43,8 +43,9 @@ OPENCONNECT = '/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/open
 SUPPORT = '/Library/Application Support/AlwaysConnect'
 APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
-# Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01)\z/
+# Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
+# cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-0[1-8]|TIME-0[1-4]|SOAK-0[12])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -485,8 +486,105 @@ if case_id == 'FB-06'
     answer(directory, 'fallback-link', account, { error: error.message })
   end
 end
+def soak_process_metrics(pid)
+  return { pid: nil, fds: nil, threads: nil, mem_mib: nil, idlew_per_s: nil } unless pid && pid > 1
+
+  fds = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/lsof', '-n', '-P', '-p', pid.to_s)
+    st.success? ? [out.lines.size - 1, 0].max : nil
+  rescue StandardError
+    nil
+  end
+  threads = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/bin/ps', '-M', '-p', pid.to_s)
+    st.success? ? [out.lines.size - 1, 0].max : nil
+  rescue StandardError
+    nil
+  end
+  mem_mib = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/footprint', '--pid', pid.to_s)
+    if st.success? && (m = out.match(/phys_footprint:\s*([\d.]+)\s*([KMGT]?B)/i))
+      val = m[1].to_f
+      case m[2].upcase
+      when 'GB' then (val * 1024.0).round(2)
+      when 'MB' then val.round(2)
+      when 'KB' then (val / 1024.0).round(2)
+      else (val / (1024.0 * 1024.0)).round(2)
+      end
+    else
+      rss_out, _, rss_st = Open3.capture3({'LC_ALL' => 'C'}, '/bin/ps', '-o', 'rss=', '-p', pid.to_s)
+      rss_st.success? && !rss_out.strip.empty? ? (rss_out.strip.to_f / 1024.0).round(2) : nil
+    end
+  rescue StandardError
+    nil
+  end
+  idlew_per_s = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/top', '-l', '2', '-s', '1',
+                                '-pid', pid.to_s, '-stats', 'pid,idlew')
+    if st.success?
+      matches = out.scan(/^\s*#{pid}\s+(\d+)([+-])?\s*$/).map { |num, _| num.to_f }
+      matches.last
+    end
+  rescue StandardError
+    nil
+  end
+  { pid: pid, fds: fds, threads: threads, mem_mib: mem_mib, idlew_per_s: idlew_per_s }
+end
+
+def soak_metrics(account)
+  hpid = begin
+    helper_pid
+  rescue StandardError
+    0
+  end
+  apid = app_pid
+  log_dirs = ['/Library/Logs/AlwaysConnect', File.join(account.dir, 'Library/Logs/AlwaysConnect')]
+  log_bytes = log_dirs.sum do |dir|
+    Dir.exist?(dir) ? Dir.children(dir).sum { |f| p = File.join(dir, f); File.file?(p) ? File.size(p) : 0 } : 0
+  end
+  pf_main = begin
+    read_command(PF, '-a', ANCHOR, '-sr').lines.map(&:strip).reject(&:empty?).size
+  rescue StandardError
+    0
+  end
+  pf_proxy = begin
+    read_command(PF, '-a', 'com.apple/301.AlwaysConnectProxy', '-sr').lines.map(&:strip).reject(&:empty?).size
+  rescue StandardError
+    0
+  end
+  leftover_routes = begin
+    read_command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map(&:strip).select do |line|
+      cols = line.split
+      next false if cols.size < 4
+      dst, _gw, _flags, netif = cols[0], cols[1], cols[2], cols[3]
+      dst.start_with?('198.18.', '198.19.') || netif.start_with?('utun')
+    end
+  rescue StandardError
+    []
+  end
+  leftover_utuns = begin
+    read_command('/sbin/ifconfig', '-l').split.grep(/\Autun\d+\z/)
+  rescue StandardError
+    []
+  end
+  {
+    helper: soak_process_metrics(hpid),
+    app: soak_process_metrics(apid),
+    log_total_mib: (log_bytes.to_f / (1024.0 * 1024.0)).round(3),
+    pf_rules_total: pf_main + pf_proxy,
+    leftover_routes: leftover_routes,
+    leftover_utuns: leftover_utuns
+  }
+end
+
 at_exit { put_app_back }
-wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its deadline') do
+observer_limit = case case_id
+                 when 'SOAK-02' then 3600
+                 when 'SOAK-01' then 600
+                 when 'CHAOS-01' then 490
+                 else 300
+                 end
+wait_for(observer_limit, 'The guest observer exceeded its deadline') do
   break if File.file?(File.join(directory, 'observer-stop'))
 
   Dir.children(directory).grep(/\.request\z/).sort.each do |file|
@@ -495,7 +593,7 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
     seen[name] = true
     begin
       case name
-      when /\A(?:held|after|sample|released)-[0-9]{1,3}\z/
+      when /\A(?:held|after|sample|released|overlap-sample)-[0-9]{1,3}\z/
         guard!(account, 2)
         status = if name.start_with?('released-')
           wait_for(5, 'The protection anchor did not clear') do
@@ -506,6 +604,9 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
           anchor
         end
         answer(directory, name, account, status)
+      when /\Asoak-metrics-[a-z0-9_]+\z/
+        raise 'Unexpected soak-metrics request' unless %w[SOAK-01 SOAK-02].include?(case_id)
+        answer(directory, name, account, soak_metrics(account))
       when /\Arestart-helper(?:-[0-9]{1,2})?\z/
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))

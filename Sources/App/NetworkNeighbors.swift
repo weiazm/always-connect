@@ -115,6 +115,10 @@ enum NetworkNeighbors {
 
     static func systemProxy() -> SystemProxy? {
         guard let proxies = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return nil }
+        return systemProxy(from: proxies) { ac_loopback_listens(UInt32($0)) }
+    }
+
+    static func systemProxy(from proxies: [String: Any], listens: (UInt16) -> Bool) -> SystemProxy? {
         for (enable, host, port, label) in [
             (kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPProxy, kSCPropNetProxiesHTTPPort, "HTTP"),
             (kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSProxy, kSCPropNetProxiesHTTPSPort, "HTTPS"),
@@ -123,8 +127,19 @@ enum NetworkNeighbors {
             let h = proxies[host as String] as? String ?? "?"
             let p = proxies[port as String] as? Int
             let local = ["127.0.0.1", "localhost", "::1"].contains(h)
-            return SystemProxy(label: "\(label) \(h)" + (p.map { ":\($0)" } ?? ""),
-                               gone: local && p.map { !ac_loopback_listens(UInt32(clamping: $0)) } ?? false)
+            let gone = local && p.flatMap { UInt16(exactly: $0) }.map { !listens($0) } ?? false
+            return SystemProxy(label: "\(label) \(h)" + (p.map { ":\($0)" } ?? ""), gone: gone)
+        }
+        if (proxies[kSCPropNetProxiesProxyAutoConfigEnable as String] as? Int) == 1 {
+            let raw = (proxies[kSCPropNetProxiesProxyAutoConfigURLString as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let url = URL(string: raw), let host = url.host?.lowercased(),
+               ["127.0.0.1", "localhost", "::1"].contains(host) {
+                let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+                let gone = UInt16(exactly: port).map { !listens($0) } ?? false
+                return SystemProxy(label: "自动配置脚本 \(host):\(port)", gone: gone)
+            }
+            return SystemProxy(label: "自动配置脚本", gone: false)
         }
         return nil
     }

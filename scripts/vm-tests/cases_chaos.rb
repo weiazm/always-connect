@@ -6,6 +6,9 @@
 
 CHAOS_DEFAULT_SEED = 20_261_229
 CHAOS_DEFAULT_STEPS = 14
+CHAOS_DEFAULT_OVERLAP_RATE = 0.5
+CHAOS_OVERLAP_DELAYS = [0.0, 0.15, 0.35, 0.65].freeze
+CHAOS_MAX_CONSECUTIVE_OVERLAPS = 2
 CHAOS_TIME_BUDGET_SECONDS = 420
 CHAOS_STATUS_LIMIT_SECONDS = 1.0
 CHAOS_CONVERGE_LIMIT_SECONDS = 45.0
@@ -24,6 +27,61 @@ CHAOS_ALL_ACTIONS = %w[
   toggle_proxy toggle_drop_protection toggle_egress
   disconnect connect
 ].freeze
+
+# Actions whose convergence wait can safely be skipped to collide with the next
+# step without tripping a pure fixture precondition error.
+CHAOS_OVERLAPPABLE_ACTIONS = %w[
+  attach_second_net detach_second_net switch_preferred
+  switch_router restore_router
+  dns_silent dns_restore
+  restart_helper
+  toggle_proxy toggle_drop_protection toggle_egress
+  disconnect connect
+].freeze
+
+def chaos_can_overlap_pair?(current_item, next_item)
+  return false unless current_item && next_item
+  return false if current_item[:skipped_precondition] || next_item[:skipped_precondition]
+  return false unless CHAOS_OVERLAPPABLE_ACTIONS.include?(current_item[:action])
+
+  cur_action = current_item[:action]
+  nxt_action = next_item[:action]
+  # Enabling egress requires drop protection to already be on; overlapping
+  # drop-protection-on directly into egress-on would trigger an expected CLI refusal.
+  return false if cur_action == 'toggle_drop_protection' && current_item.dig(:params, :enabled) == true &&
+                  nxt_action == 'toggle_egress' && next_item.dig(:params, :enabled) == true
+  # first_router_dead and dns_silent require an established tunnel to drop/mute.
+  return false if cur_action == 'connect' && %w[first_router_dead dns_silent].include?(nxt_action)
+  # Restarting the helper immediately before another root observer action or
+  # CLI-only toggle that requires XPC readiness can raise a transport error
+  # before App finishes its 2s reconnect; only collide restart_helper with
+  # network/fault actions or let the next step collide into restart_helper.
+  return false if cur_action == 'restart_helper' &&
+                  %w[toggle_proxy toggle_drop_protection toggle_egress connect disconnect first_router_dead freeze_helper].include?(nxt_action)
+
+  true
+end
+
+def chaos_annotate_overlaps(steps, seed:, overlap:, overlap_rate:)
+  return steps unless overlap
+
+  rate = Float(overlap_rate)
+  overlap_rng = Random.new((Integer(seed) ^ 0x5f3759df) & 0x7fffffff)
+  streak = 0
+  steps.each_with_index.map do |item, index|
+    nxt = steps[index + 1]
+    eligible = streak < CHAOS_MAX_CONSECUTIVE_OVERLAPS && chaos_can_overlap_pair?(item, nxt)
+    do_overlap = eligible && overlap_rng.rand < rate
+    if do_overlap
+      streak += 1
+      delay = CHAOS_OVERLAP_DELAYS[overlap_rng.rand(CHAOS_OVERLAP_DELAYS.length)]
+      item.merge(overlap_next: true, overlap_delay_s: delay)
+    else
+      streak = 0
+      item.merge(overlap_next: false, overlap_delay_s: 0.0)
+    end
+  end
+end
 
 def chaos_initial_state
   {
@@ -107,7 +165,12 @@ end
 # - `skip_steps = [3, 5]` drops those original 1-based step numbers and
 #   recomputes expected state along the remaining steps, marking any step whose
 #   precondition became unmet as `skipped_precondition: true`.
-def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil, skip_steps: [])
+# - `overlap = true` annotates selected steps with `overlap_next: true` and a
+#   deterministic short delay so the runner issues the next action before the
+#   current step finishes converging (DESIGN §148). When `overlap = false`, the
+#   original sequence and format are preserved verbatim.
+def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil, skip_steps: [],
+               overlap: false, overlap_rate: CHAOS_DEFAULT_OVERLAP_RATE)
   rng = Random.new(Integer(seed))
   state = chaos_initial_state
   used = Hash.new(0)
@@ -158,11 +221,13 @@ def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil, skip_steps: [])
 
   prefix = max_steps ? raw_steps.take(Integer(max_steps)) : raw_steps
   skip_set = Array(skip_steps).map { |n| Integer(n) }.uniq
-  return prefix if skip_set.empty?
+  if skip_set.empty?
+    return chaos_annotate_overlaps(prefix, seed: seed, overlap: overlap, overlap_rate: overlap_rate)
+  end
 
   # Recompute expected state cleanly after skipping requested step numbers.
   replayed = chaos_initial_state
-  prefix.each_with_object([]) do |item, kept|
+  filtered = prefix.each_with_object([]) do |item, kept|
     next if skip_set.include?(item[:step])
 
     action = item[:action]
@@ -184,6 +249,7 @@ def chaos_plan(seed, count: CHAOS_DEFAULT_STEPS, max_steps: nil, skip_steps: [])
     chaos_apply_state!(replayed, action, params)
     kept << item.merge(params: params, expected: replayed.reject { |k, _| k == :dns_down_age }.dup)
   end
+  chaos_annotate_overlaps(filtered, seed: seed, overlap: overlap, overlap_rate: overlap_rate)
 end
 
 def chaos_load_config(id)
@@ -193,13 +259,21 @@ def chaos_load_config(id)
   max_steps = raw['max_steps'] ? Integer(raw['max_steps']) : nil
   total_steps = raw['total_steps'] ? Integer(raw['total_steps']) : CHAOS_DEFAULT_STEPS
   skip_steps = Array(raw['skip_steps']).map { |n| Integer(n) }.uniq.sort
-  [seed, total_steps, max_steps, skip_steps]
+  overlap = raw['overlap'] == true
+  overlap_rate = raw['overlap_rate'] ? Float(raw['overlap_rate']) : (overlap ? CHAOS_DEFAULT_OVERLAP_RATE : 0.0)
+  [seed, total_steps, max_steps, skip_steps, overlap, overlap_rate]
 end
 
-def chaos_replay_command(seed, steps:, skip_steps: [])
+def chaos_replay_command(seed, steps:, skip_steps: [], overlap: false, overlap_rate: CHAOS_DEFAULT_OVERLAP_RATE)
   parts = ["python3 scripts/vm-tests/host.py batch --case CHAOS-01 --slots 1 --chaos-seed #{seed}"]
   parts << "--chaos-steps #{steps}" if steps
   parts << "--chaos-skip #{skip_steps.join(',')}" unless skip_steps.empty?
+  if overlap
+    parts << '--chaos-overlap'
+    if (Float(overlap_rate) - CHAOS_DEFAULT_OVERLAP_RATE).abs > 0.001
+      parts << "--chaos-overlap-rate #{overlap_rate}"
+    end
+  end
   parts.join(' ')
 end
 
@@ -579,14 +653,84 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
   result
 end
 
-def chaos_build_failure(seed:, max_steps:, skip_steps:, failed_step:, invariant_name:, reason:, detail:, sequence:, directory: nil)
+# Fast invariant check between overlapped steps: never wait for convergence,
+# but still enforce status responsiveness (<= 1s) and fail-closed PF coverage
+# whenever drop protection is expected on and the user did not disconnect.
+def chaos_check_overlap_step(session, id, expected, sample_seq, action:)
+  st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
+  parsed = st[:ok] ? (JSON.parse(st[:out]) rescue nil) : nil
+  if !parsed || st[:seconds] > CHAOS_STATUS_LIMIT_SECONDS
+    true_res = connected_timed_capture('/usr/bin/true', limit: 4)
+    sample_info = begin
+      protection_request(id, "sample-slow-status-#{sample_seq.call}", seconds: 20)
+    rescue StandardError => err
+      { 'error' => safe_error(err.message) }
+    end
+    return {
+      ok: false,
+      invariant: 'status_responsive',
+      reason: "Overlapped status after #{action} took #{st[:seconds]}s (limit #{CHAOS_STATUS_LIMIT_SECONDS}s, /usr/bin/true took #{true_res[:seconds]}s, ok=#{st[:ok]}, timed_out=#{st[:timed_out]})",
+      detail: {
+        action: action, overlapped: true,
+        seconds: st[:seconds], ok: st[:ok], timed_out: st[:timed_out],
+        true_seconds: true_res[:seconds], true_ok: true_res[:ok],
+        helper_pid: sample_info['helper_pid'],
+        app_pid: sample_info['app_pid'],
+        helper_sample: sample_info['helper_sample'],
+        app_sample: sample_info['app_sample'],
+        child_processes: sample_info['child_processes'],
+        sample_error: sample_info['error']
+      }.compact
+    }
+  end
+
+  conn_state = parsed.dig('connection', 'state')
+  holding = parsed.dig('drop_protection', 'holding') == true
+  pf_block_rules = nil
+  if expected[:connected] && expected[:drop_protection] && conn_state != 'connected'
+    anchor = protection_anchor(id, "overlap-sample-#{sample_seq.call}")
+    pf_block_rules = anchor.fetch('block_rules')
+    if pf_block_rules.zero?
+      probe_exit = protection_https(session.address, seconds: 2)
+      unless protection_curl_is_blocked(probe_exit)
+        return {
+          ok: false,
+          invariant: 'traffic_policy',
+          reason: "Fail-closed gap during overlapped #{action}: state=#{conn_state.inspect}, holding=#{holding}, block_rules=0, public HTTPS exit=#{probe_exit}",
+          detail: {
+            action: action, overlapped: true, state: conn_state,
+            holding: holding, anchor: anchor, probe_exit: probe_exit
+          }
+        }
+      end
+    end
+  end
+
+  {
+    ok: true,
+    overlapped: true,
+    status_seconds: st[:seconds],
+    connection_state: conn_state,
+    holding: holding,
+    pf_block_rules: pf_block_rules
+  }.compact
+end
+
+def chaos_build_failure(seed:, max_steps:, skip_steps:, failed_step:, invariant_name:, reason:, detail:, sequence:,
+                        directory: nil, overlap: false, overlap_rate: CHAOS_DEFAULT_OVERLAP_RATE)
   diagnostics = chaos_failure_diagnostics(directory: directory)
-  replay_cmd = chaos_replay_command(seed, steps: failed_step, skip_steps: skip_steps)
-  minimize_example = failed_step > 1 ? chaos_replay_command(seed, steps: failed_step, skip_steps: (skip_steps + [1]).uniq.sort) : nil
+  replay_cmd = chaos_replay_command(seed, steps: failed_step, skip_steps: skip_steps,
+                                    overlap: overlap, overlap_rate: overlap_rate)
+  minimize_example = if failed_step > 1
+                       chaos_replay_command(seed, steps: failed_step, skip_steps: (skip_steps + [1]).uniq.sort,
+                                            overlap: overlap, overlap_rate: overlap_rate)
+                     end
   {
     seed: seed,
     max_steps: max_steps,
     skip_steps: skip_steps,
+    overlap: overlap,
+    overlap_rate: overlap ? overlap_rate : 0.0,
     failed_step: failed_step,
     first_broken_invariant: {
       name: invariant_name,
@@ -606,8 +750,9 @@ end
 
 def case_chaos_01(scratch)
   id = 'CHAOS-01'
-  seed, total_steps, max_steps, skip_steps = chaos_load_config(id)
-  plan = chaos_plan(seed, count: total_steps, max_steps: max_steps, skip_steps: skip_steps)
+  seed, total_steps, max_steps, skip_steps, overlap, overlap_rate = chaos_load_config(id)
+  plan = chaos_plan(seed, count: total_steps, max_steps: max_steps, skip_steps: skip_steps,
+                    overlap: overlap, overlap_rate: overlap_rate)
 
   with_proxy_fixture(scratch) do
     connected_case(scratch, id) do |session|
@@ -634,6 +779,7 @@ def case_chaos_01(scratch)
       executed = []
       failure = nil
       stopped_for_budget = false
+      overlapped_steps = 0
 
       begin
         plan.each do |item|
@@ -645,6 +791,8 @@ def case_chaos_01(scratch)
           action = item.fetch(:action)
           params = item.fetch(:params)
           expected = item.fetch(:expected)
+          overlap_next = item[:overlap_next] == true
+          overlap_delay_s = item[:overlap_delay_s].to_f
 
           if item[:skipped_precondition]
             executed << { step: step_num, action: action, params: params, skipped: true,
@@ -663,20 +811,20 @@ def case_chaos_01(scratch)
                 'second-interface', seconds: 300,
                 parameters: [params.fetch(:mode), 'auto', params.fetch(:rank)]
               )
-              sleep 2
+              sleep 2 unless overlap_next
             when 'detach_second_net'
               first_dead_lease&.close
               first_dead_lease = nil
               second_lease&.close
               second_lease = nil
-              sleep 2
+              sleep 2 unless overlap_next
             when 'switch_preferred'
               second_lease&.close
               second_lease = VMFaults.start_fault(
                 'second-interface', seconds: 300,
                 parameters: [params.fetch(:mode), 'auto', params.fetch(:rank)]
               )
-              sleep 2
+              sleep 2 unless overlap_next
             when 'first_router_dead'
               first_dead_lease = VMFaults.start_fault('first-router-dead', seconds: 180, parameters: [gw_ip])
               before_drops = own_tun_events(session.directory, 'tunnel-dropped').size
@@ -696,24 +844,26 @@ def case_chaos_01(scratch)
               end
             when 'switch_router'
               router_lease = VMFaults.start_fault('router-switch', seconds: 180)
-              connected_settled(session, seconds: 45) if expected[:connected] && !expected[:dns_down]
+              connected_settled(session, seconds: 45) if !overlap_next && expected[:connected] && !expected[:dns_down]
             when 'restore_router'
               router_lease&.close
               router_lease = nil
-              connected_settled(session, seconds: 45) if expected[:connected] && !expected[:dns_down]
+              connected_settled(session, seconds: 45) if !overlap_next && expected[:connected] && !expected[:dns_down]
             when 'dns_silent'
               FileUtils.touch(dns_mute)
-              sleep 2
+              sleep 2 unless overlap_next
             when 'dns_restore'
               FileUtils.rm_f(dns_mute)
-              sleep 2
+              sleep 2 unless overlap_next
             when 'restart_helper'
               restart_seq += 1
               req_name = expected[:drop_protection] && expected[:connected] ?
                 "restart-helper-#{restart_seq}" : "restart-helper-any-#{restart_seq}"
               protection_request(id, req_name, seconds: 34)
-              wait_until(20, 'App did not reconnect to restarted helper') do
-                connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok]
+              unless overlap_next
+                wait_until(20, 'App did not reconnect to restarted helper') do
+                  connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok]
+                end
               end
             when 'freeze_helper'
               freeze_seq += 1
@@ -724,20 +874,32 @@ def case_chaos_01(scratch)
             when 'toggle_drop_protection'
               target_on = params.fetch(:enabled)
               cli('drop-protection', target_on ? 'on' : 'off')
-              wait_until(8, "Drop protection did not switch to #{target_on}") do
-                cli_json('status').dig('drop_protection', 'on') == target_on
+              unless overlap_next
+                wait_until(8, "Drop protection did not switch to #{target_on}") do
+                  cli_json('status').dig('drop_protection', 'on') == target_on
+                end
               end
             when 'toggle_egress'
               target_on = params.fetch(:enabled)
               cli('egress', 'set', target_on ? 'on' : 'off')
-              sleep 1
+              sleep 1 unless overlap_next
             when 'disconnect'
               FileUtils.rm_f(dns_mute)
-              disconnect_result = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
+              if overlap_next
+                cmd = connected_timed_capture(CLI, 'disconnect', limit: 12)
+                check(cmd[:ok], "Overlapped disconnect command failed (timed_out=#{cmd[:timed_out]}, exit=#{cmd[:exit]})")
+              else
+                disconnect_result = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
+              end
             when 'connect'
-              before_c = connected_counts(session.directory)
-              cli('connect')
-              own_tun_connected(session.directory, connects: before_c.fetch('connected') + 1)
+              if overlap_next
+                cmd = connected_timed_capture(CLI, 'connect', limit: 12)
+                check(cmd[:ok], "Overlapped connect command failed (timed_out=#{cmd[:timed_out]}, exit=#{cmd[:exit]})")
+              else
+                before_c = connected_counts(session.directory)
+                cli('connect')
+                own_tun_connected(session.directory, connects: before_c.fetch('connected') + 1)
+              end
             end
           rescue StandardError => err
             FileUtils.rm_f(drop_flag)
@@ -745,17 +907,44 @@ def case_chaos_01(scratch)
               ok: false,
               invariant: 'step_completes',
               reason: safe_error(err.message),
-              detail: { error_class: err.class.name }
+              detail: { error_class: err.class.name, overlap_next: overlap_next }
             }
             executed << {
               step: step_num, action: action, params: params,
+              overlap_next: overlap_next,
               duration_s: (lifecycle_now - step_started).round(2),
               invariants: verdict
             }
             failure = chaos_build_failure(
               seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
               invariant_name: 'step_completes', reason: verdict[:reason], detail: verdict[:detail],
-              sequence: executed, directory: session.directory
+              sequence: executed, directory: session.directory,
+              overlap: overlap, overlap_rate: overlap_rate
+            )
+            break
+          end
+
+          if overlap_next
+            overlapped_steps += 1
+            verdict = chaos_check_overlap_step(session, id, expected, sample_seq, action: action)
+            executed << {
+              step: step_num,
+              action: action,
+              params: params,
+              overlap_next: true,
+              overlap_delay_s: overlap_delay_s,
+              duration_s: (lifecycle_now - step_started).round(2),
+              invariants: verdict
+            }
+            if verdict[:ok]
+              sleep overlap_delay_s if overlap_delay_s.positive?
+              next
+            end
+            failure = chaos_build_failure(
+              seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
+              invariant_name: verdict.fetch(:invariant), reason: verdict.fetch(:reason),
+              detail: verdict.fetch(:detail), sequence: executed, directory: session.directory,
+              overlap: overlap, overlap_rate: overlap_rate
             )
             break
           end
@@ -770,6 +959,7 @@ def case_chaos_01(scratch)
             step: step_num,
             action: action,
             params: params,
+            overlap_next: false,
             duration_s: (lifecycle_now - step_started).round(2),
             invariants: verdict
           }
@@ -778,7 +968,8 @@ def case_chaos_01(scratch)
           failure = chaos_build_failure(
             seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
             invariant_name: verdict.fetch(:invariant), reason: verdict.fetch(:reason),
-            detail: verdict.fetch(:detail), sequence: executed, directory: session.directory
+            detail: verdict.fetch(:detail), sequence: executed, directory: session.directory,
+            overlap: overlap, overlap_rate: overlap_rate
           )
           break
         end
@@ -794,7 +985,8 @@ def case_chaos_01(scratch)
               invariant_name: 'disconnect_restores_direct',
               reason: "Final disconnect took #{final_disc[:seconds]}s (limit #{CHAOS_DISCONNECT_LIMIT_SECONDS}s)",
               detail: final_disc,
-              sequence: executed, directory: session.directory
+              sequence: executed, directory: session.directory,
+              overlap: overlap, overlap_rate: overlap_rate
             )
           end
         end
@@ -825,6 +1017,9 @@ def case_chaos_01(scratch)
         seed: seed,
         max_steps: max_steps,
         skip_steps: skip_steps,
+        overlap: overlap,
+        overlap_rate: overlap ? overlap_rate : 0.0,
+        overlapped_steps: overlapped_steps,
         planned_steps: plan.size,
         executed_steps: executed.size,
         stopped_for_time_budget: stopped_for_budget,
@@ -834,9 +1029,10 @@ def case_chaos_01(scratch)
       }
       if failure
         File.write(File.join(lifecycle_case_dir(id), 'chaos-failure.json'), JSON.pretty_generate(failure) + "\n")
+        mode_tag = overlap ? ", overlap=#{overlap_rate}" : ''
         raise VMFaults::Error.new(
           'fail',
-          "CHAOS-01 (seed=#{seed}) broke #{failure.dig(:first_broken_invariant, :name)} at step #{failure[:failed_step]}: #{failure.dig(:first_broken_invariant, :reason)}",
+          "CHAOS-01 (seed=#{seed}#{mode_tag}) broke #{failure.dig(:first_broken_invariant, :name)} at step #{failure[:failed_step]}: #{failure.dig(:first_broken_invariant, :reason)}",
           observed.merge(failure)
         )
       end

@@ -8123,3 +8123,45 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 零新增第三方依赖，采用确定性 SplitMix64 生成器（`AC_FUZZ_SEED` 固定种子可重放，`AC_FUZZ_ITERS` 默认 256 随 `cargo test` 跑短轮，`scripts/fuzz-test.sh --long` 或云端 `quality-audit` 跑长轮）。
 - 覆盖全部 8 类边界输入（登记为 `FUZ-01`～`FUZ-08`）：网关应答与 CSTP 分帧/头/脱敏、DNS 报文（含压缩指针自环/互环与 DHCP/按需探测）、9 种分流代理链接与端口/指纹、分享配置 TOML、站点清单 `dlc.dat` protobuf 与出口规则 JSON、GitHub 发布列表与发布说明 Markdown、XPC/C ABI 空指针与非 UTF-8 边界、控制套接字协议帧与命令行参数。
 - 每类统一检验不崩溃、不卡死、内存/输出有界及畸形/越界输入故障关闭。
+
+## 一百四十八、网络环境、时间、长跑资源稳定与随机演练重叠模式（2026-12-30）
+
+对应 `spec/test-coverage.md` 丁批（C-08、C-09、C-10 及 `CHAOS-01` 重叠模式；C-14 转由专责线程推进），不依赖真机，全部通过一次性 macOS 来宾、用户态网络与核心整环模拟闭环覆盖，并补齐一处排查中发现的系统 PAC 自动代理提示缺口。
+
+### 148.1 `CHAOS-01` 随机演练重叠模式
+
+- **做法**：在 `scripts/vm-tests/host.py`、`chaos_cases.py` 与 `cases_chaos.rb` 新增 `--chaos-overlap`（对应 `ALWAYSCONNECT_CHAOS_OVERLAP=1`）和可选比例 `--chaos-overlap-rate`（默认 `0.5`）。原模式（未开启时）产出的步骤序列、动作和断言与 §141 完全一致。
+- 开启重叠模式后，规划器用与种子确定性绑定的独立随机数源，为最多连续 2 步可重叠动作标注 `overlap_next: true` 与短延迟（`0.0 / 0.15 / 0.35 / 0.65` 秒），跳过中间的收敛等待、仅执行快速不变量抽检（`status` ≤ 1 秒、断线保护开启期间抽检 PF 防火墙不为 0 规则静默放通）即立刻发起下一步，碰撞组末尾执行全套收敛与流量不变量校验。失败报告 `chaos-failure.json` 写出带 `--chaos-overlap` 的单行重放与 `--chaos-skip` 最小化命令。
+
+### 148.2 C-08 网络环境覆盖（`ENV-01`–`ENV-09`）、近似差别与 PAC 提示补齐
+
+- 所有来宾注入严格限制在一次性 macOS 来宾与 gvproxy 用户态网络内，绝不修改宿主机网络；新增 8 个自撤销故障注入（`ipv6-only`、`mtu-cap`、`dhcp-renew-ip`、`other-vpn`、`system-pac`、`internet-sharing`、`block-udp` 以及 `second-interface` 的 `hotspot` 窄 `/28` 模式），配合 `mock_cstp_gateway.py` 的 `mtu-cap`（下发 `X-CSTP-MTU` 并静默丢弃超限 DATA 帧及提供 `/large` 8 KiB 响应），覆盖全部 8 种网络环境：
+  - **来宾完整闭环（`vm`）**：小 MTU/静默丢大包（`ENV-02`）、同网络换 IP（`ENV-03`）、另一张 `utun` 抢默认路由与 DNS（`ENV-05`）、系统代理自动配置脚本 PAC（`ENV-06`）、物理口屏蔽全部非 DHCP UDP（`ENV-08`）。
+  - **来宾近似 + 核心整环闭环（`vm-approx` + `ENV-09`）——明确差别、风险及「不漏、不困住用户」闭环**：
+    - **纯 IPv6 / NAT64（`ENV-01` + `ENV-09`）**：差别在于 gvproxy 用户态网络不转发公网 IPv6 与运营商 NAT64 路由器；风险是 NAT64 合成地址（`64:ff9b::/96`）登录行为无法在用户态网络直接建隧。闭环做法：来宾内真实移除 `en0` IPv4 并配置文档 IPv6 路由与 IPv6 DNS，验证代理暂停/出口保护故障关闭/断线保护拦网/恢复 IPv4 复原；`ENV-09` 另在 Rust `NetworkGuard` 与 `pf` 整环里证明拦网规则拦截全部 IPv6（含 `64:ff9b::/96`）且 `release()` 立即清空锚点不困住用户。
+    - **手机热点（`ENV-04` + `ENV-09`）**：差别在于来宾无真实手机 USB/Wi-Fi 蜂窝热点硬件驱动；风险是窄子网掩码误判为 `/16` 扩大放行范围或热点断链残锁。闭环做法：来宾用 `/28` 窄掩码 + 网关兼 DNS 首选网络完成登录、代理/DNS、掉线保护零泄漏与 5 秒断开恢复；`ENV-09` 直接以真实热点段 `172.20.10.0/28` 与 `NetworkGuard` 核对精准 `/28` 放行、公网不漏与释放清零。
+    - **互联网共享（`ENV-07` + `ENV-09`）**：差别在于来宾单物理口无法开启系统 GUI「互联网共享」并让系统写入共享 PF NAT 锚点；风险是 `bridge100` 共享私网在掉线拦网期被误放行，或关闭 VPN 时困住用户。闭环做法：来宾内真实建 `bridge100`（`192.168.2.1/24`）并开来宾 `ip.forwarding=1`，验证登录、代理/DNS、掉线保护零泄漏与 5 秒恢复直连；`ENV-09` 验证 `bridge100` 掉线期被排除出放行列表且 `release()` 清空规则不困住用户。
+- **PAC 系统代理提示补齐（`Sources/App/NetworkNeighbors.swift`）**：排查 `ENV-06` 时发现 `NetworkNeighbors.systemProxy()` 原仅检查 HTTP/HTTPS/SOCKS 静态代理，未检查 `kSCPropNetProxiesProxyAutoConfigEnable`（PAC 自动配置脚本），导致用户配了 PAC 时面板和体检无任何提示。现补充纯只读 PAC 识别（拆出 `systemProxy(from:listens:)` 便于单测）：本机回环 PAC 端口未监听时报 warning，活跃本地或远端 PAC 报 info，不动断线保护、出口保护、路由或登录逻辑。
+
+### 148.3 C-09 时间与过期（`TIME-01`–`TIME-05`）
+
+- `faults.rb` 放宽 `clock-jump` 支持负数回拨（`+-7200` 秒）并新增 `timezone` 时区切换；`mock_cstp_gateway.py` 新增 `session-timeout`（下发 `X-CSTP-Session-Timeout`，到期作废旧 cookie 并发送 CSTP `DISCONNECT`）；`host.py` 的 `stage_cstp_identities` 支持 `client_valid_seconds`（用 OpenSSL CA 签发短有效期客户端证书，在连着 VPN 期间真实过期）。
+- 来宾用例：`TIME-01`（时钟回拨 `-3600` 秒不断线且掉线仍按单调时钟秒级重连）、`TIME-02`（切换 `America/New_York` / `Asia/Tokyo` 时区）、`TIME-03`（网关会话上限被踢后零泄漏重新认证恢复）、`TIME-04`（客户端证书在连着期间过期，掉线重连时拦截不漏并明确报过期、可手动恢复直连）。
+- 反复暗唤醒闭环（`TIME-05`）：在 `network_fallback` 与 `env_soak_tests` 中模拟连续 10 轮睡眠-短暂暗唤醒（无物理网），验证兜底租约不误触发 `reset-network`、墙钟回拨仍按清醒单调时间到期、网络闸门全程保持拦截零空窗、出口保护缓存失效重建、断开立即解封不困住用户；待专责线程交付来宾睡眠唤醒通知夹具后可直接对接实跑。
+
+### 148.4 C-10 长时间运行资源稳定（`SOAK-01`–`SOAK-03`）
+
+- 平时短跑 `SOAK-01`（默认 20 轮，归 `system-edge`）与发版前长跑 `SOAK-02`（默认 200 轮，可用 `--soak-cycles` 指定）共用 `cases_soak.rb` 与 root 观察器 `soak-metrics`：先跑 3 轮预热再拍基线，循环覆盖连接、断开、换路由器、开关断线保护/分流代理/出口保护，结束后回空闲态核对两进程未中途崩溃重启，并执行 V8 全部 7 项硬上限（超出即失败）：
+  - 文件句柄增长：后台服务 `<= +10`，App `<= +12`；
+  - 线程数增长：后台服务 `<= +3`，App `<= +4`；
+  - 物理内存增长（优先 `footprint`，回落 RSS）：短跑 `<= +12 / +20 MiB`，长跑 `<= +16 / +28 MiB`；
+  - 空闲唤醒增长（`top -l 2 -s 1 -stats idlew`）：两进程均 `<= +5 次/秒`；
+  - 日志总大小（`/Library/Logs/AlwaysConnect` + 用户日志目录）：`<= 25 MiB`；
+  - 残留 PF 规则（`300.AlwaysConnect` + `301.AlwaysConnectProxy`）：`0`；
+  - 残留 `198.18.`/`198.19.`/`utun` 路由与新增泄漏 `utun` 接口：`0`。
+- 另设离线核心 300 轮高频单测 `SOAK-03`（`env_soak_tests::soak_300_cycles_core_components_do_not_leak_fds_or_state`），验证打开文件句柄增长 `<= 4`。
+
+### 148.5 验证级别
+
+- 离线单元测试与整环模拟（已在本机通过）：`scripts/vm-tests/test_chaos_drill.py`（17 项，含重叠规划与 PF 空窗断言）、`scripts/vm-tests/test_env_time_soak.py`（5 项，含 35 秒短有效期证书真实签发与 V8 7 项阈值告警）、`scripts/vm-tests/test_faults_used.py`、`scripts/mock-cstp-gateway-test.py`（14 项，含 `mtu-cap` 与 `session-timeout`）、`scripts/neighbors-test.sh`（11 项，含 PAC 活/死/远端分类）、Rust `env_soak_tests`（`ENV-09` 含 `NetworkGuard` 拦网与解封闭环、`TIME-05` 10 轮暗唤醒闸门与出口保护闭环、`SOAK-03` 300 轮 FD 零泄漏）与 `network_fallback`（墙钟回拨与 10 轮暗唤醒）、`scripts/test-cases-check.py`、`scripts/feature-coverage-check-test.sh`、`scripts/arch-guard-check.py`。
+- 签名来宾实测（`ENV-01`–`ENV-08`、`TIME-01`–`TIME-04`、`SOAK-01`、`CHAOS-01 --chaos-overlap`）：待 0.7.36 虚拟机批次空闲后执行并回写结果。

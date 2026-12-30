@@ -11,6 +11,29 @@ from protection_cases import root_observer
 CASES = frozenset({"CHAOS-01"})
 DEFAULT_SEED = 20261229
 DEFAULT_TOTAL_STEPS = 14
+DEFAULT_OVERLAP_RATE = 0.5
+
+
+def parse_overlap_flag(raw):
+    text = (raw or "").strip().lower()
+    if not text or text in ("0", "false", "no", "off"):
+        return False
+    if text in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"Invalid ALWAYSCONNECT_CHAOS_OVERLAP: {raw!r}")
+
+
+def parse_overlap_rate(raw):
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError as error:
+        raise ValueError(f"Invalid ALWAYSCONNECT_CHAOS_OVERLAP_RATE: {raw!r}") from error
+    if not (0.0 < value <= 1.0):
+        raise ValueError("ALWAYSCONNECT_CHAOS_OVERLAP_RATE must be in (0.0, 1.0]")
+    return round(value, 3)
 
 
 def parse_skip_steps(raw):
@@ -57,11 +80,15 @@ def chaos_parameters(env=None):
         max_steps = None
 
     skip_steps = parse_skip_steps(source.get("ALWAYSCONNECT_CHAOS_SKIP", ""))
+    overlap_rate = parse_overlap_rate(source.get("ALWAYSCONNECT_CHAOS_OVERLAP_RATE", ""))
+    overlap = parse_overlap_flag(source.get("ALWAYSCONNECT_CHAOS_OVERLAP", "")) or (overlap_rate is not None)
     return {
         "seed": seed,
         "total_steps": DEFAULT_TOTAL_STEPS,
         "max_steps": max_steps,
         "skip_steps": skip_steps,
+        "overlap": overlap,
+        "overlap_rate": (overlap_rate if overlap_rate is not None else DEFAULT_OVERLAP_RATE) if overlap else 0.0,
     }
 
 

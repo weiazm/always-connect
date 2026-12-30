@@ -1,0 +1,497 @@
+# Guest-only end-to-end tests for C-08 network environments (DESIGN §148).
+# Each case runs strictly inside the disposable guest and gvproxy userspace
+# network — never touching the host Mac's network state — and checks login,
+# fail-closed drop protection, direct-network recovery on disconnect, split
+# proxy & DNS availability, and accurate user-facing notices.
+
+def env_verify_disconnect_restores(session, id, seq, dns_down: false)
+  result = chaos_disconnect_within_limit(session, id, seq, dns_down: dns_down)
+  check(result[:ok], "Disconnect did not restore direct network within #{CHAOS_DISCONNECT_LIMIT_SECONDS}s: #{result.inspect}")
+  result
+end
+
+def env_verify_split_proxy_and_dns(scratch, label:)
+  vm_proxy_on
+  begin
+    proxy_ip = wait_until(12, "Split proxy did not answer synthetic IP under #{label}") do
+      system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+    end
+    https_exit = vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s)
+    check(https_exit.zero?, "Proxied HTTPS failed under #{label} (exit=#{https_exit})")
+    { proxy_ip: proxy_ip.to_s, https_exit: https_exit }
+  ensure
+    vm_proxy_off rescue nil
+  end
+end
+
+def env_configure_target_server
+  cli('config', 'set', 'general.auto_connect_on_launch', 'off')
+  cli('config', 'set', 'local.on_demand_enabled', 'off')
+  cli('config', 'set', 'general.auto_lan', 'on')
+  cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: PROTECTION_TARGET }]))
+  cli('server', 'select', 'VPN-A')
+  command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
+end
+
+def env_helper_paused_line(keyword)
+  lines = cli_json('logs', '--source', 'helper', '--since', '90s').dig('result', 'lines') || []
+  lines.reverse.find { |line| line.include?('proxy only: paused (') && line.include?(keyword) }
+rescue StandardError
+  nil
+end
+
+def env_checkup_item(item_id)
+  items = cli_json('checkup').dig('result', 'items') || []
+  items.find { |item| item['id'] == item_id }
+rescue StandardError
+  nil
+end
+
+# ENV-01 (C-08, vm-approx): IPv6-only network (no IPv4 address or IPv4 DNS on en0).
+# Verifies: proxy-only pauses with accurate NoIpv4Dns notice (and holds closed
+# when egress protection is active); protected login attempt never leaks IPv6
+# and reports clear status; disconnect + IPv4 restoration recovers direct + proxy.
+def case_env_01(scratch)
+  id = 'ENV-01'
+  lifecycle_require_host(id)
+  protection_message(id, 'observer')
+  observed = {}
+  receipt = vm_fault_run(scratch, seconds: 200, offline: 60) do |finish|
+    with_proxy_fixture(scratch) do
+      begin
+        env_configure_target_server
+        egress_rule = vm_egress_fixture_rule('VM ENV-01 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
+        vm_egress_set_rules(egress_rule)
+        vm_proxy_on
+        baseline_ip = wait_until(10, 'Baseline proxy did not answer before ipv6-only') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        end
+        observed[:baseline_proxy_ip] = baseline_ip.to_s
+
+        VMFaults.with_fault('ipv6-only', seconds: 100) do |fault|
+          observed[:ipv6_only] = fault.applied
+          paused_line = wait_until(22, 'Proxy-only did not pause with NoIpv4Dns notice on IPv6-only network') do
+            st = cli_json('status')
+            line = env_helper_paused_line('IPv4 DNS')
+            line if st.dig('split', 'proxy_running') == false && line
+          end
+          observed[:paused_notice] = paused_line
+
+          # Turning egress protection on must fail closed instead of dropping DNS/proxy guard.
+          cli('drop-protection', 'on')
+          cli('egress', 'set', 'on')
+          holding_item = wait_until(22, 'Active egress did not report fail-closed notice on IPv6-only network') do
+            item = env_checkup_item('proxy.dns')
+            detail = item&.dig('detail').to_s
+            item if detail.include?('IPv4 DNS') && detail.include?('出口保护')
+          end
+          observed[:egress_holding_notice] = holding_item
+          cli('egress', 'set', 'off')
+
+          # Protected connection attempt on IPv6-only must hold closed and block outbound IPv6.
+          cli('connect')
+          st_conn = wait_until(15, 'Drop protection did not enter holding on IPv6-only network') do
+            st = cli_json('status')
+            st if st.dig('drop_protection', 'holding') == true
+          end
+          anchor = protection_anchor(id, 'sample-1')
+          observed[:protected_attempt] = {
+            state: st_conn.dig('connection', 'state'),
+            holding: st_conn.dig('drop_protection', 'holding'),
+            last_error: st_conn['last_error'],
+            block_rules: anchor['block_rules']
+          }
+          check(anchor.fetch('block_rules').positive?,
+                "Drop protection did not keep blocking rules active on IPv6-only network: #{anchor.inspect}")
+          cli('disconnect')
+          cli('wait', '--until', 'disconnected', '--timeout', '12')
+          observed[:released_on_ipv6] = protection_anchor(id, 'released-1')
+        end
+
+        # After IPv4 returns, direct network and split proxy must recover cleanly.
+        wait_until(25, 'Direct network did not recover after leaving IPv6-only') { online? }
+        recovered_ip = wait_until(25, 'Split proxy did not resume after IPv4 returned') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        end
+        check(vm_proxy_https(scratch, PROXY_HOST, recovered_ip.to_s).zero?,
+              'Proxied HTTPS did not recover after IPv4 returned')
+        observed[:recovered_proxy_ip] = recovered_ip.to_s
+      ensure
+        cli('egress', 'set', 'off') rescue nil
+        cli('disconnect') rescue nil
+        vm_proxy_off rescue nil
+      end
+    end
+    finish.call
+  end
+  observed.merge(guarded_run_exit: receipt.fetch(:exit))
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+# ENV-02 (C-08, vm): Quietly dropped large packets / small MTU (1280 physical, 1200 tunnel).
+def case_env_02(scratch)
+  id = 'ENV-02'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  with_proxy_fixture(scratch) do
+    VMFaults.with_fault('mtu-cap', seconds: 170, parameters: ['1280']) do |mtu_fault|
+      observed[:physical_mtu] = mtu_fault.applied
+      before_connect = ->(session) { File.write(File.join(session.directory, 'mtu-cap'), "1200\n") }
+      connected_case(scratch, id, before_connect: before_connect) do |session|
+        tun = own_tun_interface
+        check(tun, 'No VPN utun interface after login under small MTU')
+        tun_mtu = command('/sbin/ifconfig', tun)[/\bmtu (\d+)\b/, 1]&.to_i
+        observed[:tunnel_mtu] = tun_mtu
+        check(tun_mtu == 1200, "Expected tunnel MTU 1200 from gateway, got #{tun_mtu.inspect}")
+
+        own_tun_dns(session.directory, session.options)
+        large = connected_timed_capture(
+          '/usr/bin/curl', '--disable', '--noproxy', '*', '--ipv4', '--silent', '--fail',
+          '--max-time', '8', '--cacert', File.join(session.directory, 'ca.pem'),
+          '--resolve', "www.gstatic.com:443:#{OWN_TUN_ANSWER}",
+          'https://www.gstatic.com/large',
+          limit: 10
+        )
+        check(large[:ok] && large[:out].bytesize >= 8192,
+              "Large HTTPS response through 1200-MTU tunnel failed (ok=#{large[:ok]}, bytes=#{large[:out].bytesize})")
+        observed[:large_response_bytes] = large[:out].bytesize
+        observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-02 small MTU')
+
+        # Drop tunnel and confirm fail-closed protection + reconnect still work.
+        before = connected_counts(session.directory)
+        connected_without_leaks(session) do
+          FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
+          wait_until(12, 'Staged gateway did not drop tunnel under small MTU') do
+            own_tun_events(session.directory, 'tunnel-dropped').any?
+          end
+          FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
+          connected_wait_for_hold
+          observed[:reconnected_s] = connected_again(session, before)
+        end
+        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+        observed
+      end
+    end
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+# ENV-03 (C-08, vm): Same network, new local IPv4 (DHCP lease IP change on same router).
+def case_env_03(scratch)
+  id = 'ENV-03'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  with_proxy_fixture(scratch) do
+    connected_case(scratch, id) do |session|
+      vm_proxy_on
+      baseline_proxy_ip = wait_until(10, 'Proxy did not answer before DHCP IP change') do
+        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+      end
+      check(vm_proxy_https(scratch, PROXY_HOST, baseline_proxy_ip.to_s).zero?, 'Baseline proxy HTTPS failed')
+      observed[:baseline_proxy_ip] = baseline_proxy_ip.to_s
+
+      connected_without_leaks(session) do
+        VMFaults.with_fault('dhcp-renew-ip', seconds: 85) do |lease|
+          observed[:dhcp_change] = lease.applied
+          observed[:settled_after_ip_change_s] = connected_settled(session, seconds: 45)
+          own_tun_dns(session.directory, session.options)
+          check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after same-network IP change')
+          after_ip = wait_until(15, 'Proxy DNS failed after same-network IP change') do
+            system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+          end
+          check(vm_proxy_https(scratch, PROXY_HOST, after_ip.to_s).zero?,
+                'Proxied HTTPS failed after same-network IP change')
+          observed[:proxy_after_ip_change] = after_ip.to_s
+          st = cli_json('status')
+          check(st.dig('connection', 'state') == 'connected' && st['last_error'].nil?,
+                "Unexpected status after IP change: #{st.slice('connection', 'last_error').inspect}")
+        end
+      end
+      vm_proxy_off
+      observed[:settled_after_restore_s] = connected_settled(session, seconds: 45)
+      observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+      observed
+    end
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+# ENV-04 (C-08, vm-approx): Personal-hotspot-like /28 narrow subnet where router is DNS.
+def case_env_04(scratch)
+  id = 'ENV-04'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  with_proxy_fixture(scratch) do
+    VMFaults.with_fault('second-interface', seconds: 170, parameters: ['hotspot', 'auto', 'primary']) do |hotspot|
+      observed[:hotspot] = hotspot.applied
+      mask_check = command('/sbin/ifconfig', hotspot.applied.fetch('interface'))
+      check(mask_check.include?('0xfffffff0'), "Hotspot bridge netmask is not /28: #{mask_check.lines.grep(/inet /).inspect}")
+
+      connected_case(scratch, id) do |session|
+        own_tun_dns(session.directory, session.options)
+        check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed on hotspot-like /28 network')
+        observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-04 hotspot /28')
+
+        before = connected_counts(session.directory)
+        connected_without_leaks(session) do
+          FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
+          wait_until(12, 'Staged gateway did not drop tunnel on hotspot network') do
+            own_tun_events(session.directory, 'tunnel-dropped').any?
+          end
+          FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
+          connected_wait_for_hold
+          observed[:reconnected_s] = connected_again(session, before)
+        end
+        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+        observed
+      end
+    end
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+# ENV-05 (C-08, vm): Another VPN active simultaneously (real secondary utun taking
+# default route and DNS). Verifies proxy-only pause/egress fail-closed notices,
+# neighbor warning, drop-protection hold without leaking over the foreign utun,
+# and automatic recovery once the competing utun is removed.
+def case_env_05(scratch)
+  id = 'ENV-05'
+  lifecycle_require_host(id)
+  protection_message(id, 'observer')
+  observed = {}
+  receipt = vm_fault_run(scratch, seconds: 210, offline: 60) do |finish|
+    with_proxy_fixture(scratch) do
+      begin
+        env_configure_target_server
+        egress_rule = vm_egress_fixture_rule('VM ENV-05 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
+        vm_egress_set_rules(egress_rule)
+        vm_proxy_on
+        baseline_ip = wait_until(10, 'Baseline proxy did not answer before other-vpn') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        end
+        observed[:baseline_proxy_ip] = baseline_ip.to_s
+
+        VMFaults.with_fault('other-vpn', seconds: 120) do |vpn|
+          observed[:other_vpn] = vpn.applied
+          paused_line = wait_until(22, 'Proxy-only did not pause when another VPN took default route') do
+            st = cli_json('status')
+            line = env_helper_paused_line('别的 VPN')
+            line if st.dig('split', 'proxy_running') == false && line
+          end
+          observed[:paused_notice] = paused_line
+
+          neighbor = env_checkup_item('connection.neighbors')
+          observed[:checkup_neighbors] = neighbor
+          check(neighbor && neighbor['warning'] == true,
+                "Checkup did not warn about competing VPN utun: #{neighbor.inspect}")
+
+          # Egress protection active under competing VPN must hold closed with notice.
+          cli('drop-protection', 'on')
+          cli('egress', 'set', 'on')
+          holding_item = wait_until(22, 'Active egress did not keep holding notice under competing VPN') do
+            item = env_checkup_item('proxy.dns')
+            detail = item&.dig('detail').to_s
+            item if detail.include?('别的 VPN') && detail.include?('出口保护')
+          end
+          observed[:egress_holding_notice] = holding_item
+          cli('egress', 'set', 'off')
+
+          # Drop protection during connection attempt must block public traffic (including over foreign utun).
+          cli('connect')
+          wait_until(15, 'Drop protection did not enter holding under competing VPN') do
+            cli_json('status').dig('drop_protection', 'holding') == true
+          end
+          anchor = protection_anchor(id, 'sample-1')
+          probe_exit = protection_https('203.0.113.1', seconds: 3)
+          observed[:protected_under_other_vpn] = { block_rules: anchor['block_rules'], probe_exit: probe_exit }
+          check(anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit),
+                "Traffic leaked while drop protection was active with another VPN: #{observed[:protected_under_other_vpn].inspect}")
+          cli('disconnect')
+          cli('wait', '--until', 'disconnected', '--timeout', '12')
+          observed[:released_under_other_vpn] = protection_anchor(id, 'released-1')
+        end
+
+        # Once the competing VPN leaves, direct network and proxy-only must auto-recover.
+        wait_until(20, 'Direct network did not recover after competing VPN closed') { online? }
+        recovered_ip = wait_until(25, 'Proxy-only did not auto-resume after competing VPN closed') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        end
+        check(vm_proxy_https(scratch, PROXY_HOST, recovered_ip.to_s).zero?,
+              'Proxied HTTPS did not recover after competing VPN closed')
+        observed[:recovered_proxy_ip] = recovered_ip.to_s
+      ensure
+        cli('egress', 'set', 'off') rescue nil
+        cli('disconnect') rescue nil
+        vm_proxy_off rescue nil
+      end
+    end
+    finish.call
+  end
+  observed.merge(guarded_run_exit: receipt.fetch(:exit))
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+# ENV-06 (C-08, vm): System proxy configured via PAC auto-configuration script.
+def case_env_06(scratch)
+  id = 'ENV-06'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  pac_server = TCPServer.new('127.0.0.1', 0)
+  pac_port = pac_server.addr.fetch(1)
+  pac_running = true
+  pac_body = "function FindProxyForURL(url, host) { return \"DIRECT\"; }\n"
+  pac_thread = Thread.new do
+    while pac_running
+      begin
+        next unless IO.select([pac_server], nil, nil, 0.2)
+
+        client = pac_server.accept_nonblock
+        client.readpartial(2048) rescue nil
+        client.write("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n" \
+                     "Content-Length: #{pac_body.bytesize}\r\nConnection: close\r\n\r\n#{pac_body}")
+        client.close rescue nil
+      rescue IOError, Errno::EBADF, Errno::EAGAIN
+        break unless pac_running
+      end
+    end
+  end
+
+  begin
+    observed[:pac_port] = pac_port
+    with_proxy_fixture(scratch) do
+      VMFaults.with_fault('system-pac', seconds: 190, parameters: [pac_port.to_s]) do |pac_fault|
+        observed[:system_pac] = pac_fault.applied
+
+        # Phase 1: Full Cisco login, fail-closed protection, split proxy/DNS, and disconnect recovery.
+        connected_case(scratch, id) do |session|
+          own_tun_dns(session.directory, session.options)
+          check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed with PAC enabled')
+          observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-06 PAC connected')
+          before = connected_counts(session.directory)
+          connected_without_leaks(session) do
+            FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
+            wait_until(12, 'Staged gateway did not drop tunnel with PAC enabled') do
+              own_tun_events(session.directory, 'tunnel-dropped').any?
+            end
+            FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
+            connected_wait_for_hold
+            observed[:reconnected_s] = connected_again(session, before)
+          end
+          observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+          observed
+        end
+
+        # Phase 2: Disconnected + proxy-only mode: verify PAC notice for live vs dead local PAC.
+        vm_proxy_on
+        begin
+          live_neighbor = cli_json('checkup').dig('result', 'items')
+                                             &.find { |item| item['id'] == 'connection.neighbors' }
+          observed[:live_pac_neighbor] = live_neighbor
+          check(live_neighbor && live_neighbor['detail'].to_s.include?('自动配置脚本'),
+                "Checkup did not report active PAC script: #{live_neighbor.inspect}")
+
+          pac_running = false
+          pac_server.close rescue nil
+          pac_thread.join(2)
+
+          dead_neighbor = wait_until(8, 'Checkup did not warn after local PAC server stopped') do
+            item = cli_json('checkup').dig('result', 'items')
+                                      &.find { |row| row['id'] == 'connection.neighbors' }
+            item if item && item['warning'] == true && item['detail'].to_s.include?('自动配置脚本')
+          end
+          observed[:dead_pac_neighbor] = dead_neighbor
+        ensure
+          vm_proxy_off rescue nil
+        end
+      end
+    end
+    observed
+  ensure
+    pac_running = false
+    pac_server.close rescue nil
+    pac_thread.join(2) rescue nil
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+# ENV-07 (C-08, vm-approx): Internet Sharing style (guest bridge100 + guest ip.forwarding=1).
+def case_env_07(scratch)
+  id = 'ENV-07'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  with_proxy_fixture(scratch) do
+    VMFaults.with_fault('internet-sharing', seconds: 170) do |sharing|
+      observed[:internet_sharing] = sharing.applied
+      connected_case(scratch, id) do |session|
+        own_tun_dns(session.directory, session.options)
+        check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed with guest internet-sharing fixture')
+        observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-07 internet-sharing')
+
+        before = connected_counts(session.directory)
+        connected_without_leaks(session) do
+          FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
+          wait_until(12, 'Staged gateway did not drop tunnel with internet-sharing fixture') do
+            own_tun_events(session.directory, 'tunnel-dropped').any?
+          end
+          FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
+          connected_wait_for_hold
+          observed[:reconnected_s] = connected_again(session, before)
+        end
+        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+        observed
+      end
+    end
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+# ENV-08 (C-08, vm): All outbound UDP blocked on physical interface (except DHCP 67/68).
+# Verifies TCP/TLS login succeeds without DTLS stall, drop protection holds closed,
+# split proxy (TCP SOCKS5) and tunnel/DoH DNS work over TCP, and disconnect restores direct.
+def case_env_08(scratch)
+  id = 'ENV-08'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  with_proxy_fixture(scratch) do
+    VMFaults.with_fault('block-udp', seconds: 170) do |udp_fault|
+      observed[:block_udp] = udp_fault.applied
+      before_connect = ->(session) { FileUtils.touch(File.join(session.directory, 'serve-doh')) }
+      connected_case(scratch, id, before_connect: before_connect) do |session|
+        own_tun_dns(session.directory, session.options)
+        check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed with physical UDP blocked')
+        observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-08 UDP blocked')
+
+        before = connected_counts(session.directory)
+        connected_without_leaks(session) do
+          FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
+          wait_until(12, 'Staged gateway did not drop tunnel with UDP blocked') do
+            own_tun_events(session.directory, 'tunnel-dropped').any?
+          end
+          FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
+          connected_wait_for_hold
+          observed[:reconnected_s] = connected_again(session, before)
+        end
+        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+        observed
+      end
+    end
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+public :case_env_01, :case_env_02, :case_env_03, :case_env_04,
+       :case_env_05, :case_env_06, :case_env_07, :case_env_08

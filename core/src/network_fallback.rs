@@ -1062,4 +1062,91 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn backward_wall_clock_jump_still_expires_on_awake_uptime() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 10_000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 10_060, start, || ()).unwrap();
+        // Wall clock jumps backward by 1 hour (-3600s) right after arming.
+        let current = Cell::new(Clock { wall: 6_400, continuous: 500, uptime: 500 });
+        let max_wait = Cell::new(0i64);
+        let probes = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |seconds| {
+                    max_wait.set(max_wait.get().max(seconds));
+                    let mut c = current.get();
+                    c.wall += seconds;
+                    c.continuous += seconds;
+                    c.uptime += seconds;
+                    current.set(c);
+                    Ok(())
+                },
+                || true,
+                || {
+                    probes.set(probes.get() + 1);
+                    Ok(true)
+                },
+                || panic!("online backward clock jump must not reset"),
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            max_wait.get() <= 60,
+            "backward clock jump inflated fallback wait to {}s instead of 60s",
+            max_wait.get()
+        );
+        assert_eq!(probes.get(), 1);
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn repeated_dark_wakes_do_not_falsely_reset_or_starve_lease() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 1_000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 1_060, start, || ()).unwrap();
+        let current = Cell::new(start);
+        let dark_wakes = Cell::new(0);
+        let probed_at_uptime = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |seconds| {
+                    let mut c = current.get();
+                    if dark_wakes.get() < 10 {
+                        // Each dark wake: Mac slept 180s and woke briefly for 5s with Wi-Fi still off.
+                        dark_wakes.set(dark_wakes.get() + 1);
+                        c.wall += 185;
+                        c.continuous += 185;
+                        c.uptime += 5;
+                    } else {
+                        c.wall += seconds;
+                        c.continuous += seconds;
+                        c.uptime += seconds;
+                    }
+                    current.set(c);
+                    Ok(())
+                },
+                // Physical network is absent across all 10 dark wakes and returns after full wake.
+                || dark_wakes.get() >= 10 && current.get().uptime >= 565,
+                || {
+                    probed_at_uptime.set(current.get().uptime);
+                    Ok(true)
+                },
+                || panic!("repeated dark wakes must not falsely trigger network reset"),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(dark_wakes.get(), 10);
+        assert!(
+            probed_at_uptime.get() >= 565 + WAKE_PHYSICAL_SETTLE_SECONDS,
+            "probed too early after repeated dark wakes at uptime {}",
+            probed_at_uptime.get()
+        );
+        assert!(!store.path().exists());
+    }
 }

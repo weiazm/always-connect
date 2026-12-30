@@ -6,7 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import lru_cache
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
@@ -48,6 +48,7 @@ import dns_picker_cases
 import sharing_cases
 import connected_cases
 import chaos_cases
+import env_time_soak_cases
 import cisco_import_cases
 import display
 import usernet
@@ -85,7 +86,7 @@ SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "PRX-27", "CFG-13")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
-CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
+CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | env_time_soak_cases.CSTP_CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_SECOND_NAME = "vm-cstp-b.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
@@ -1079,7 +1080,7 @@ def trust_fixture_certificate(guest, certificate=None):
     set_trust("add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", keychain, certificate)
 
 
-def stage_cstp_identities(directory, address):
+def stage_cstp_identities(directory, address, *, client_valid_seconds=None):
     def openssl(*args):
         command("/usr/bin/openssl", *args, cwd=directory, capture_output=True, timeout=15)
 
@@ -1105,12 +1106,37 @@ def stage_cstp_identities(directory, address):
                        "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n")
     openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "client.key")
     openssl("req", "-new", "-key", "client.key", "-subj", "/CN=CSTP fixture client", "-out", "client.csr")
-    openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-            "-set_serial", "1", "-days", "1", "-extfile", options, "-out", "client.pem")
+    expires_epoch = None
+    if client_valid_seconds is not None:
+        now = datetime.now(timezone.utc)
+        start = (now - timedelta(seconds=60)).strftime("%y%m%d%H%M%SZ")
+        end_dt = now + timedelta(seconds=int(client_valid_seconds))
+        end = end_dt.strftime("%y%m%d%H%M%SZ")
+        expires_epoch = int(end_dt.timestamp())
+        (directory / "index.txt").write_text("", encoding="utf-8")
+        (directory / "serial").write_text("01\n", encoding="utf-8")
+        ca_cfg = directory / "short-ca.cnf"
+        ca_cfg.write_text(
+            "[ca]\ndefault_ca=CA_default\n[CA_default]\ndir=.\ndatabase=$dir/index.txt\n"
+            "new_certs_dir=$dir\ncertificate=$dir/ca.pem\nserial=$dir/serial\nprivate_key=$dir/ca.key\n"
+            "default_md=sha256\npolicy=policy_any\ncopy_extensions=none\n"
+            "[policy_any]\ncommonName=supplied\n"
+            "[client_ext]\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+            "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n",
+            encoding="utf-8",
+        )
+        openssl("ca", "-batch", "-config", str(ca_cfg), "-extensions", "client_ext",
+                "-startdate", start, "-enddate", end, "-in", "client.csr", "-out", "client.pem")
+        for extra in ("index.txt", "index.txt.old", "index.txt.attr", "serial", "serial.old", "01.pem", "short-ca.cnf"):
+            (directory / extra).unlink(missing_ok=True)
+    else:
+        openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                "-set_serial", "1", "-days", "1", "-extfile", options, "-out", "client.pem")
     openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
             "-name", CSTP_CLIENT_LABEL, "-out", "client.p12", "-passout", f"pass:{CSTP_KEYCHAIN_PASSWORD}")
     for name in ("ca.key", "client.key", "client.csr", "server.csr", "cert.cnf"):
         (directory / name).unlink()
+    return expires_epoch
 
 
 def cstp_host_address(guest, router):
@@ -1276,7 +1302,7 @@ def cstp_guest_identity(guest, p12):
 
 
 @contextmanager
-def own_tunnel_fixture(guest, output, case_id):
+def own_tunnel_fixture(guest, output, case_id, *, client_valid_seconds=None):
     route = guest.call("/sbin/route", "-n", "get", "-inet", "default", capture_output=True, timeout=8).stdout
     interface = re.search(r"^\s*interface:\s+en0\s*$", route, re.M)
     gateway = re.search(r"^\s*gateway:\s+(\S+)\s*$", route, re.M)
@@ -1301,7 +1327,7 @@ def own_tunnel_fixture(guest, output, case_id):
             raise RuntimeError("Expected a dedicated guest DNS fixture directory")
         cleanup.callback(guest.call, "/usr/bin/find", dns_dir, "-depth", "-delete", timeout=8)
         baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir, cstp_gateway=address))
-        stage_cstp_identities(local, address)
+        expires_epoch = stage_cstp_identities(local, address, client_valid_seconds=client_valid_seconds)
         trust_fixture_certificate(guest, f"{remote}/ca.pem")
         cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
         account = "vm-cstp-fixture@account"
@@ -1332,12 +1358,15 @@ def own_tunnel_fixture(guest, output, case_id):
         port = cleanup.enter_context(
             cstp_host_gateway(local, require_client_cert=case_id not in connected_cases.NO_CERTIFICATE_CASES)
         )
-        batch.write_report(local / "options.json", {"address": address, "hostname": CSTP_GATEWAY_NAME,
-                                                   "second_hostname": CSTP_SECOND_NAME,
-                                                   "port": port, "gateway_port": port,
-                                                   "host_gateway": True,
-                                                   "physical_dns": dns_dir,
-                                                   "public_probe": baseline[GUEST_PROBE_HOST]})
+        options_payload = {"address": address, "hostname": CSTP_GATEWAY_NAME,
+                           "second_hostname": CSTP_SECOND_NAME,
+                           "port": port, "gateway_port": port,
+                           "host_gateway": True,
+                           "physical_dns": dns_dir,
+                           "public_probe": baseline[GUEST_PROBE_HOST]}
+        if expires_epoch is not None:
+            options_payload["client_cert_expires_epoch"] = expires_epoch
+        batch.write_report(local / "options.json", options_payload)
         if case_id == "OWN-TUN-02":
             cleanup.enter_context(cstp_packet_observer(guest, local, remote, baseline[GUEST_PROBE_HOST]))
         yield
@@ -2544,8 +2573,8 @@ def run_case(guest, output, case_id, dns_control=None):
     method = "case_" + case_id.lower().replace("-", "_")
     host_case = next((getattr(module, method) for module in
                       (protection_cases, lifecycle_cases, startup_cases, cli_extra_cases, service_cases,
-                       release_recovery_cases, sharing_cases, connected_cases, chaos_cases, cisco_import_cases,
-                       dns_picker_cases, security_cases, proxy_input_cases,
+                       release_recovery_cases, sharing_cases, connected_cases, chaos_cases, env_time_soak_cases,
+                       cisco_import_cases, dns_picker_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
@@ -2950,10 +2979,20 @@ def main():
                         help="CHAOS-01: replay only the first N steps of the given seed")
     parser.add_argument("--chaos-skip", default=None,
                         help="CHAOS-01: comma-separated 1-based step numbers to skip (e.g. 3,5)")
+    parser.add_argument("--chaos-overlap", action="store_true",
+                        help="CHAOS-01: issue selected follow-up actions before the prior step finishes converging")
+    parser.add_argument("--chaos-overlap-rate", type=float, default=None,
+                        help="CHAOS-01: fraction (0, 1] of eligible steps overlapped with the next step (implies --chaos-overlap)")
+    parser.add_argument("--soak-cycles", type=int, default=None,
+                        help="SOAK-01/SOAK-02: override number of connect/disconnect/switch cycles")
     parser.add_argument("--legacy", choices=("clone-acceptance", *CLONE_CASES))
     args = parser.parse_args()
     if args.chaos_steps is not None and args.chaos_steps < 1:
         parser.error("--chaos-steps must be a positive integer")
+    if args.soak_cycles is not None and args.soak_cycles < 1:
+        parser.error("--soak-cycles must be a positive integer")
+    if args.chaos_overlap_rate is not None and not (0.0 < args.chaos_overlap_rate <= 1.0):
+        parser.error("--chaos-overlap-rate must be in (0.0, 1.0]")
     if args.chaos_skip is not None:
         try:
             skip_list = chaos_cases.parse_skip_steps(args.chaos_skip)
@@ -2964,6 +3003,12 @@ def main():
         os.environ["ALWAYSCONNECT_CHAOS_SEED"] = str(args.chaos_seed)
     if args.chaos_steps is not None:
         os.environ["ALWAYSCONNECT_CHAOS_STEPS"] = str(args.chaos_steps)
+    if args.chaos_overlap or args.chaos_overlap_rate is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_OVERLAP"] = "1"
+    if args.chaos_overlap_rate is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_OVERLAP_RATE"] = str(args.chaos_overlap_rate)
+    if args.soak_cycles is not None:
+        os.environ["ALWAYSCONNECT_SOAK_CYCLES"] = str(args.soak_cycles)
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
     regression_cli.validate(parser, args)

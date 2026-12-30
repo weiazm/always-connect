@@ -91,3 +91,4 @@ pub mod on_demand;
 mod fuzz_tests;
 mod persisted_files_tests;
 mod boundary_input_tests;
+mod env_soak_tests;
