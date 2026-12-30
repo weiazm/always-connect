@@ -1282,7 +1282,7 @@ require 'ipaddr'
 directory, address, guest_stop = ARGV
 account = Etc.getpwnam('vmtest')
 abort unless Process.euid.zero? && IPAddr.new(address).ipv4?
-abort unless directory == '/Volumes/My Shared Files/output/OWN-TUN-02/cstp'
+abort unless %w[OWN-TUN-02 DROP-15 PRX-18].any? { |id| directory == "/Volumes/My Shared Files/output/#{id}/cstp" }
 abort if guest_stop && !guest_stop.match?(/\A\/private\/var\/root\/alwaysconnect-cstp-[0-9a-f]{12}\.stop\z/)
 at_exit { File.unlink(guest_stop) if guest_stop && File.file?(guest_stop) rescue nil }
 
@@ -1474,7 +1474,7 @@ def own_tunnel_fixture(guest, output, case_id):
                                                    "host_gateway": True,
                                                    "physical_dns": dns_dir,
                                                    "public_probe": baseline[GUEST_PROBE_HOST]})
-        if case_id == "OWN-TUN-02":
+        if case_id in ("OWN-TUN-02", "DROP-15", "PRX-18"):
             cleanup.enter_context(cstp_packet_observer(guest, local, remote, baseline[GUEST_PROBE_HOST]))
         yield
 
