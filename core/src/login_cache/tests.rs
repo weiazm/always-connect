@@ -399,3 +399,72 @@ fn ipv6_redirects_and_deduped_redirect_peers_and_duplicate_begin_are_handled() {
     prep.finish(req, Some(PreparedGateway::Address(ip1)), now);
     assert_eq!(prep.begin(current.clone(), now), None, "fresh ready result coalesces");
 }
+
+#[test]
+fn cache_validation_usable_address_redirect_authority_and_file_size_bounds() {
+    // 1. Broadcast IPv4 and link-local IPv6 must be rejected by usable_address.
+    assert_eq!(parse_address("255.255.255.255"), None);
+    assert_eq!(parse_address("fe80::1"), None);
+    assert_eq!(parse_address("0.0.0.0"), None);
+    assert_eq!(parse_address("224.0.0.1"), None);
+
+    // 2. Redirect rejects empty authority, whitespace, and control chars.
+    let current = Gateway::new("vpn.example.test", 443).unwrap();
+    for bad in [
+        b"HTTP/1.1 302 Found\r\nLocation: https:///login\r\n\r\n".as_slice(),
+        b"HTTP/1.1 302 Found\r\nLocation: https://bad host/login\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: https://bad\x01host/login\r\n\r\n",
+    ] {
+        assert_eq!(parse_https_redirect(bad, &current), None);
+    }
+
+    // 3. checked_lookup distinguishes NotFound (Ok([])) from corrupt JSON (Err).
+    let dir = Scratch::new();
+    assert_eq!(checked_lookup(&dir.0, HOST, 443).unwrap(), Vec::<String>::new());
+
+    let now = unix_time().unwrap();
+    assert!(now > 1_600_000_000, "unix_time must return realistic epoch seconds, got {now}");
+    let ip_single = parse_address(FIRST).unwrap();
+    assert_eq!(PreparedGateway::Address(ip_single).peers(), vec![ip_single]);
+    let cache_file = dir.0.join("login-gateway-cache.json");
+    let write_raw = |json: &str| {
+        std::fs::write(&cache_file, json).unwrap();
+        std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    // Wrong version, duplicate gateway, duplicate peer, invalid host, broadcast peer -> all rejected.
+    let bad_caches = [
+        format!(r#"{{"version":2,"gateways":[{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{{"address":"{FIRST}","used_at":{now}}}]}}]}}"#),
+        format!(r#"{{"version":1,"gateways":[{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{{"address":"{FIRST}","used_at":{now}}}]}},{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{{"address":"192.0.2.11","used_at":{now}}}]}}]}}"#),
+        format!(r#"{{"version":1,"gateways":[{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{{"address":"{FIRST}","used_at":{now}}},{{"address":"{FIRST}","used_at":{now}}}]}}]}}"#),
+        format!(r#"{{"version":1,"gateways":[{{"gateway":{{"host":"BAD HOST!","port":443}},"peers":[{{"address":"{FIRST}","used_at":{now}}}]}}]}}"#),
+        format!(r#"{{"version":1,"gateways":[{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{{"address":"255.255.255.255","used_at":{now}}}]}}]}}"#),
+    ];
+    for raw in &bad_caches {
+        write_raw(raw);
+        assert!(checked_lookup(&dir.0, HOST, 443).is_err(), "tampered cache must fail validation: {raw}");
+        assert!(lookup(&dir.0, HOST, 443).is_empty());
+    }
+
+    // Too many peers (> MAX_ADDRESSES) and too many gateways (> MAX_GATEWAYS) rejected.
+    let peers: Vec<String> = (1..=(MAX_ADDRESSES + 1))
+        .map(|i| format!(r#"{{"address":"192.0.2.{i}","used_at":{now}}}"#))
+        .collect();
+    write_raw(&format!(r#"{{"version":1,"gateways":[{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{}]}}]}}"#, peers.join(",")));
+    assert!(checked_lookup(&dir.0, HOST, 443).is_err());
+
+    let gws: Vec<String> = (0..=(MAX_GATEWAYS))
+        .map(|i| format!(r#"{{"gateway":{{"host":"gw{i}.example.test","port":443}},"peers":[{{"address":"{FIRST}","used_at":{now}}}]}}"#))
+        .collect();
+    write_raw(&format!(r#"{{"version":1,"gateways":[{}]}}"#, gws.join(",")));
+    assert!(checked_lookup(&dir.0, "gw0.example.test", 443).is_err());
+
+    // 4. Exact MAX_FILE_BYTES accepted; MAX_FILE_BYTES + 1 rejected.
+    let valid_base = format!(r#"{{"version":1,"gateways":[{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{{"address":"{FIRST}","used_at":{now}}}]}}]}}"#);
+    let exact = format!("{valid_base}{}", " ".repeat(MAX_FILE_BYTES - valid_base.len()));
+    assert_eq!(exact.len(), MAX_FILE_BYTES);
+    write_raw(&exact);
+    assert_eq!(checked_lookup(&dir.0, HOST, 443).unwrap(), vec![FIRST.to_string()]);
+    write_raw(&format!("{exact} "));
+    assert!(checked_lookup(&dir.0, HOST, 443).is_err(), "MAX_FILE_BYTES + 1 must be rejected");
+}

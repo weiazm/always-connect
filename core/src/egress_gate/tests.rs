@@ -667,8 +667,15 @@ fn multi_segment_probe_hello_passes_while_protected_client_hello_waits() {
 fn invalidate_blocks_in_flight_checked_releases() {
     // A flow that already received Allow and queued Out::SendChecked must be
     // blocked (with a RST to Mac) if invalidate() fires before send_checked commits.
-    let mut g = gate();
+    // Queue an earlier ToMac alongside SendChecked so invalidate() must retain
+    // non-check outputs while removing SendChecked.
+    let mut g = gate_with(GateConfig { max_held_bytes: 32, ..GateConfig::default() });
     let now = Instant::now();
+    connect_and_send(&mut g, 47000, SITE, &[0x16u8; 64], now);
+    // Do not drain the ToMac yet; now queue a valid flow on a fresh gate with normal limit.
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToHost(_))));
+
+    let mut g = gate();
     let (step, _pkt) = connect_and_send(&mut g, 47001, SITE, &hello(Some("protected.example"), &[], false, 0), now);
     assert_eq!(step, Step::Consumed);
     let req_id = request_for(&g.drain(), 1);
@@ -678,10 +685,14 @@ fn invalidate_blocks_in_flight_checked_releases() {
         [Out::SendChecked(id)] => *id,
         other => panic!("expected single SendChecked, got {other:?}"),
     };
+    // Queue another SendChecked and a ToMac simultaneously before invalidate.
+    g.out.push(Out::ToHost(vec![0x45; 40]));
+    g.out.push(Out::SendChecked(release_id));
 
     g.invalidate();
     let out = g.drain();
-    assert!(out.iter().any(|o| matches!(o, Out::ToHost(_))), "invalidate must emit RST for queued release: {out:?}");
+    let to_mac_count = out.iter().filter(|o| matches!(o, Out::ToHost(_))).count();
+    assert!(to_mac_count >= 2, "invalidate must keep prior ToMac AND emit RST for queued release: {out:?}");
     assert!(!out.iter().any(|o| matches!(o, Out::SendChecked(_) | Out::ToTunnel(_))));
 
     // A stale send_checked callback for that release_id must be a silent no-op.
@@ -699,8 +710,8 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     connect_and_send(&mut g, 47101, SITE, &hello(Some("protected.example"), &[], false, 0), now);
     let req_id = request_for(&g.drain(), 1);
     g.verdict(1, req_id, allow(), now);
-    let pending = g.drain();
-    let [Out::SendChecked(rid)] = pending.as_slice() else { panic!("expected SendChecked") };
+    let drained = g.drain();
+    let [Out::SendChecked(rid)] = drained.as_slice() else { panic!("expected SendChecked") };
     g.send_checked(*rid, now, |_| false);
     let out = g.drain();
     assert!(out.iter().any(|o| matches!(o, Out::ToHost(_))), "enqueue failure must RST flow: {out:?}");
@@ -716,8 +727,8 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     let req1 = request_for(&g.drain(), 1);
     let issued_at = CLOCK.get().unwrap();
     g.verdict(1, req1, Verdict::Allow { evidence_at_ms: issued_at }, now);
-    let pending = g.drain();
-    let [Out::SendChecked(rid)] = pending.as_slice() else { panic!("expected SendChecked") };
+    let drained = g.drain();
+    let [Out::SendChecked(rid)] = drained.as_slice() else { panic!("expected SendChecked") };
     CLOCK.set(Some(issued_at + EVIDENCE_AGE_MS + 1));
     g.send_checked(*rid, now, |_| panic!("stale evidence must not send"));
     let retry_out = g.drain();
@@ -733,8 +744,8 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     connect_and_send(&mut g, 47103, SITE, &hello(Some("protected.example"), &[], false, 0), now);
     let req = request_for(&g.drain(), 1);
     g.verdict(1, req, allow(), now);
-    let pending = g.drain();
-    let [Out::SendChecked(rid)] = pending.as_slice() else { panic!("expected SendChecked") };
+    let drained = g.drain();
+    let [Out::SendChecked(rid)] = drained.as_slice() else { panic!("expected SendChecked") };
     CLOCK.set(None);
     g.send_checked(*rid, now, |_| panic!("missing clock must fail closed"));
     let out = g.drain();
@@ -820,4 +831,111 @@ fn parse_ip_and_client_hello_cover_fragments_ipv6_ext_and_oversized_records() {
         records.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x00]);
     }
     assert_eq!(client_hello(&records), Hello::Other);
+}
+
+#[test]
+fn evidence_clock_dns_policies_blocked_flows_and_verdict_age_boundary() {
+    // 1. Real monotonic evidence clock returns non-trivial monotonically non-decreasing ms.
+    let t1 = evidence_clock_ms().expect("evidence_clock_ms");
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = evidence_clock_ms().expect("evidence_clock_ms");
+    assert!(t1 > 1 && t2 >= t1, "unexpected clock values: {t1} -> {t2}");
+
+    // 2. ProtectedSites DNS policy plumbing & address-exception matching.
+    let mut ps = ProtectedSites::new(&[
+        SiteGroup { id: 1, sites: vec!["protected.example".into(), "except:ipcidr:198.51.100.99/32".into()] },
+        SiteGroup { id: 2, sites: vec!["*.second.example".into()] },
+    ]);
+    let policy = std::sync::Arc::new(
+        crate::rule_dns::Config {
+            primary: "198.51.100.53".into(),
+            backup: None,
+            doh: false,
+            fallback: None,
+        }
+        .compile()
+        .expect("valid plain DNS config"),
+    );
+    ps.set_dns(vec![(1, policy.clone())]);
+    assert!(ps.dns_for_name("protected.example").is_some());
+    assert!(ps.dns_for_name("a.second.example").is_none());
+    assert!(ps.dns_for_name("other.example").is_none());
+    let health: Vec<_> = ps.dns_health(7).collect();
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0].route, "egress:1");
+    let policies: Vec<_> = ps.dns_policies().collect();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].0, 0);
+    let servers: Vec<_> = ps.plain_dns_servers().collect();
+    assert_eq!(servers, vec![Ipv4Addr::new(198, 51, 100, 53)]);
+
+    assert!(ps.name_needs_addresses("protected.example"));
+    assert!(!ps.name_needs_addresses("a.second.example"));
+    assert!(!ps.name_needs_addresses("other.example"));
+    let no_exc = ProtectedSites::new(&[SiteGroup { id: 1, sites: vec!["protected.example".into()] }]);
+    assert!(!no_exc.name_needs_addresses("protected.example"));
+    assert_eq!(ps.group_for_addresses("protected.example", std::iter::empty()), Some(1));
+    assert_eq!(
+        ps.group_for_addresses("protected.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)))),
+        None
+    );
+    assert_eq!(
+        ps.group_for_addresses("protected.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))),
+        Some(1)
+    );
+
+    // 3. BlockedFlows deduplicates same (flow, isn) and accurately counts repeated hosts.
+    let mut bf = BlockedFlows::default();
+    let k1 = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 50001, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    let k2 = FlowKey { sport: 50002, ..k1 };
+    let k3 = FlowKey { sport: 50003, ..k1 };
+    bf.record(k1, 100, 1, "protected.example");
+    bf.record(k1, 100, 1, "protected.example"); // duplicate flow+ISN ignored
+    bf.record(k2, 200, 1, "protected.example");
+    bf.record(k3, 300, 1, "protected.example");
+    let stats = bf.groups.get(&1).expect("group 1 recorded");
+    assert_eq!(stats.count, 3);
+    assert_eq!(stats.hosts.len(), 1);
+    assert_eq!(stats.hosts[0].count, 3);
+    assert_eq!(stats.last_host.as_deref(), Some("protected.example"));
+
+    // 4. Gate::verdict strict boundary: age == EVIDENCE_AGE_MS retries; age == EVIDENCE_AGE_MS - 1 allows.
+    let now = Instant::now();
+    let mut g = gate();
+    CLOCK.set(Some(20_000));
+    connect_and_send(&mut g, 47401, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let req1 = request_for(&g.drain(), 1);
+    g.verdict(1, req1, Verdict::Allow { evidence_at_ms: 20_000 - EVIDENCE_AGE_MS }, now);
+    let out1 = g.drain();
+    assert!(out1.iter().any(|o| matches!(o, Out::Check { .. })), "age == EVIDENCE_AGE_MS must retry, not release: {out1:?}");
+    let req2 = request_for(&out1, 1);
+    g.verdict(1, req2, Verdict::Allow { evidence_at_ms: 20_000 - (EVIDENCE_AGE_MS - 1) }, now);
+    let out2 = g.drain();
+    assert!(out2.iter().any(|o| matches!(o, Out::SendChecked(_))), "age == EVIDENCE_AGE_MS - 1 must queue release: {out2:?}");
+
+    // 5. send_checked strict boundary: age == EVIDENCE_AGE_MS retries; tick evicts cached verdict at exact reuse.
+    let [Out::SendChecked(rid)] = out2.as_slice() else { panic!("expected SendChecked") };
+    CLOCK.set(Some(20_000 + 1)); // evidence_at_ms = 20_000 - (EVIDENCE_AGE_MS - 1) => age == EVIDENCE_AGE_MS
+    g.send_checked(*rid, now, |_| panic!("age == EVIDENCE_AGE_MS at send_checked must not send"));
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToHost(_) | Out::Check { .. })));
+
+    let mut g2 = gate();
+    CLOCK.set(Some(30_000));
+    connect_and_send(&mut g2, 47402, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let r = request_for(&g2.drain(), 1);
+    g2.verdict(1, r, allow(), now);
+    let _ = drain(&mut g2);
+    // Advance exactly by cfg.reuse -> cached entry must expire and trigger a fresh Check.
+    let t_exp = now + g2.cfg.reuse;
+    g2.tick(t_exp);
+    connect_and_send(&mut g2, 47403, SITE, &hello(Some("protected.example"), &[], false, 0), t_exp);
+    assert!(g2.drain().iter().any(|o| matches!(o, Out::Check { .. })), "cached verdict must expire at exact reuse boundary");
+
+    // 6. group_for_addresses excludes a host matching except: even when its IP is inside a protected CIDR.
+    let ps_exc = ProtectedSites::new(&[SiteGroup {
+        id: 1,
+        sites: vec!["ipcidr:198.51.100.0/24".into(), "except:full:bypass.example".into()],
+    }]);
+    assert_eq!(ps_exc.group_for_addresses("bypass.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), None);
+    assert_eq!(ps_exc.group_for_addresses("other.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), Some(1));
 }

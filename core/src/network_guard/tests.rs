@@ -1209,3 +1209,188 @@ fn flush_direct_and_refresh_proxy_interface_reload_pf_state() {
     assert!(pf_log.contains("-T flush"), "flush_direct must flush pf direct table: {pf_log}");
     assert!(!guard.release(None, reason::USER));
 }
+
+#[test]
+fn guard_helpers_snapshots_and_locked_decisions_cover_all_boundaries() {
+    // 1. Inputs::login, Record::blocks_own, GatewayLookupContext, log_entry, is_cidr, Pfctl helpers.
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    assert!(login.strict_dns, "Inputs::login must enable strict_dns");
+    assert_eq!(login.login_port, Some(443));
+    let login_rules = text(false, &login).expect("login rules");
+    assert!(login_rules.contains("port 53"), "login rules must block port 53: {login_rules}");
+
+    let rec_conn = Record { boot_session: "B1".into(), token: None, holder: "own:1".into(), connected: true, inputs: login.clone(), direct: None };
+    let rec_blk = Record { connected: false, ..rec_conn.clone() };
+    assert!(!rec_conn.blocks_own());
+    assert!(rec_blk.blocks_own());
+
+    assert!(!GatewayLookupContext::disabled().is_blocked());
+    assert!(!GatewayLookupContext::allowed(None).is_blocked());
+    assert!(GatewayLookupContext::blocked().is_blocked());
+
+    let entry = log_entry(1_700_000_000, "guard-line");
+    assert!(entry.contains("guard-line") && entry.ends_with('\n'));
+    let multi = log_entry(1_700_000_000, "a\nb");
+    assert!(multi.contains("a\nb\n"));
+
+    for ok in ["10.0.0.0/8", "192.168.1.1/32", "0.0.0.0/0", "255.255.255.255/32"] {
+        assert!(is_cidr(ok), "expected valid CIDR: {ok}");
+    }
+    for bad in ["10.0.0.0/33", "10.0.0.0", "256.0.0.1/24", "10.0.0/24", "10.0.0.1/24/1", "2001:db8::/32", ""] {
+        assert!(!is_cidr(bad), "expected invalid CIDR: {bad}");
+    }
+
+    assert!(!Pfctl::has_active_rules(""));
+    assert!(!Pfctl::has_active_rules("# comment only\n   \n# second\n"));
+    assert!(Pfctl::has_active_rules("# comment\nblock drop out quick all\n"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let enabled_tool = write_pfctl_stub(dir.path(), "");
+    let disabled_dir = tempfile::tempdir().unwrap();
+    let disabled_tool = write_pfctl_stub(disabled_dir.path(), "if [ \"$*\" = \"-s info\" ]; then echo \"Status: Disabled\"; exit 0; fi\n");
+    let pf_en = Pfctl { path: Some(enabled_tool.to_string_lossy().into_owned()), token: None, bounded_load_attempts: 0, audit_child_timed_out: std::cell::Cell::new(false) };
+    let pf_dis = Pfctl { path: Some(disabled_tool.to_string_lossy().into_owned()), token: None, bounded_load_attempts: 0, audit_child_timed_out: std::cell::Cell::new(false) };
+    assert!(pf_en.is_enabled_before(Instant::now() + Duration::from_secs(2)));
+    assert!(!pf_dis.is_enabled_before(Instant::now() + Duration::from_secs(2)));
+
+    // 2. Snapshot readers when idle vs connected vs blocking, plus wrong-holder release guard.
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(enabled_tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    assert!(!guard.is_blocking_own_snapshot());
+    assert!(guard.held_snapshot().is_none());
+    assert!(guard.expected_rules_snapshot().is_none());
+    assert!(guard.direct_addresses_snapshot().is_empty());
+    assert_eq!(guard.direct_gate_state_locked("own:1"), (false, vec![]));
+    assert!(!guard.gateway_lookup_context_locked().is_blocked());
+    assert!(guard.gateway_lookup_context_locked().context.is_none());
+    assert!(!guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
+    assert!(guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]));
+    assert!(matches!(guard.set_direct_blocked("cisco", true), DirectToggleOutcome::NoRecord));
+    assert!(matches!(guard.set_direct_blocked("own:1", true), DirectToggleOutcome::NoChange));
+    assert!(matches!(guard.take_over_held_set("own:1", true, None, vec![]), TakeOverOutcome::None));
+
+    // Advance generation twice via supersede_own_holders (kills += 1 -> *= 1).
+    guard.supersede_own_holders();
+    guard.supersede_own_holders();
+    let h1 = guard.new_own_holder();
+    assert_eq!(h1, "own:3");
+    guard.own_engine_started(&h1);
+
+    let tunnel = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        local_dns_servers: vec!["192.168.1.1".into()],
+        direct_table: true,
+        strict_dns: true,
+        block_direct: false,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&h1, true, &tunnel), None);
+    assert!(guard.add_direct(&["203.0.113.9".into()]));
+    assert!(!guard.is_blocking_own_snapshot(), "connected hold is not blocking own");
+    assert_eq!(guard.held_snapshot().map(|(h, _)| h), Some(h1.clone()));
+    assert!(guard.expected_rules_snapshot().is_some_and(|r| r.contains("utun5")));
+    assert_eq!(guard.direct_addresses_snapshot(), vec!["203.0.113.9".to_string()]);
+    assert_eq!(guard.direct_gate_state_locked(&h1), (true, vec!["203.0.113.9".to_string()]));
+    assert_eq!(guard.direct_gate_state_locked("own:99"), (false, vec!["203.0.113.9".to_string()]));
+
+    // Gateway lookup context: active own holder returns allowed(Some(inputs)).
+    let ctx = guard.gateway_lookup_context_locked();
+    assert!(!ctx.is_blocked());
+    assert_eq!(ctx.context.as_ref().map(|i| i.tunnel_if.as_str()), Some("utun5"));
+
+    // refresh_bootstrap_dns while active_own matches returns true only if physical & servers match.
+    assert!(guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]));
+    assert!(!guard.refresh_bootstrap_dns("en0", &["192.168.1.2".into()]));
+
+    // update_held_allow_networks updates tunnel hold and returns false (not login hold).
+    assert!(!guard.update_held_allow_networks(&["192.168.0.0/16".into()]));
+    assert!(!guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
+    assert_eq!(guard.held_snapshot().unwrap().1.allow_networks, vec!["10.0.0.0/8".to_string()]);
+
+    // Wrong non-stale holder cannot release or toggle direct_blocked.
+    assert!(guard.release(Some("cisco"), reason::USER), "wrong holder must not release");
+    assert!(matches!(guard.set_direct_blocked("cisco", true), DirectToggleOutcome::OtherHolder));
+    assert!(matches!(guard.set_direct_blocked(&h1, false), DirectToggleOutcome::NoChange));
+    assert!(matches!(guard.set_direct_blocked(&h1, true), DirectToggleOutcome::Applied(None)));
+    assert_eq!(guard.direct_gate_state_locked(&h1).0, false);
+    assert!(guard.is_blocking_own_snapshot(), "blocking hold must report is_blocking_own_snapshot=true");
+
+    // Supersede h1: stale holder cannot take over, refresh_bootstrap_dns updates physical+servers,
+    // and a new holder can take over or release on drop_protection=false.
+    guard.supersede_own_holders();
+    assert!(guard.gateway_lookup_context_locked().context.is_none());
+    assert!(guard.refresh_bootstrap_dns("en1", &["192.168.2.1".into()]));
+    assert_eq!(guard.held_snapshot().unwrap().1.physical_if, "en1");
+    assert!(matches!(guard.take_over_held_set(&h1, true, None, vec![]), TakeOverOutcome::None));
+
+    let h2 = guard.new_own_holder();
+    match guard.take_over_held_set(&h2, true, Some("198.51.100.8"), vec!["10.1.0.0/16".into()]) {
+        TakeOverOutcome::TakenOver { prior_holder, tunnel_if, gateway_ips, error } => {
+            assert_eq!(prior_holder, h1);
+            assert_eq!(tunnel_if, "utun5");
+            assert_eq!(gateway_ips, vec!["198.51.100.8".to_string()]);
+            assert_eq!(error, None);
+        }
+        other => panic!("expected TakenOver, got {:?}", std::mem::discriminant(&other)),
+    }
+    match guard.take_over_held_set(&h2, false, None, vec![]) {
+        TakeOverOutcome::Released { prior_holder } => assert_eq!(prior_holder, h2),
+        other => panic!("expected Released, got {:?}", std::mem::discriminant(&other)),
+    }
+    assert!(!guard.is_holding_locked());
+
+    // Pre-login hold blocks gateway lookup context and returns true from update_held_allow_networks.
+    let h3 = guard.new_own_holder();
+    guard.install_login(&h3, &login).unwrap();
+    assert!(guard.gateway_lookup_context_locked().is_blocked());
+    assert!(guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
+
+    // expire_login_flow removes only matching holder + matching flow.
+    let flow = crate::relay::DatagramFlow {
+        listener: 45011,
+        source: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 10), 54322),
+        peer: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 7), 443),
+        interface: "en0".into(),
+    };
+    let other_flow = crate::relay::DatagramFlow { listener: 45012, ..flow.clone() };
+    assert!(guard.allow_login_flow(&h3, &flow));
+    assert!(guard.expire_login_flow("cisco", &flow));
+    assert_eq!(guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow), Some(flow.clone()));
+    assert!(guard.expire_login_flow(&h3, &other_flow));
+    assert_eq!(guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow), Some(flow.clone()));
+    assert!(guard.expire_login_flow(&h3, &flow));
+    assert_eq!(guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow), None);
+
+    // USER release does not write last-release.json; APP_GONE release writes it.
+    assert!(!guard.release(Some(&h3), reason::USER));
+    assert!(guard.last_release().is_none());
+
+    // excludes_tunnel_dns_snapshot checks tunnel_if, strict_dns/direct_table, and tunnel_dns_servers.
+    let h4 = guard.new_own_holder();
+    let dns_tunnel = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        tunnel_dns_servers: vec!["10.0.0.53".into()],
+        strict_dns: true,
+        direct_table: false,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&h4, true, &dns_tunnel), None);
+    assert!(!guard.excludes_tunnel_dns_snapshot("utun5", std::net::Ipv4Addr::new(10, 0, 0, 53)));
+    assert!(guard.excludes_tunnel_dns_snapshot("utun5", std::net::Ipv4Addr::new(10, 0, 0, 54)));
+    assert!(!guard.excludes_tunnel_dns_snapshot("utun9", std::net::Ipv4Addr::new(10, 0, 0, 54)));
+    let loose_tunnel = Inputs { strict_dns: false, direct_table: false, ..dns_tunnel };
+    assert_eq!(guard.apply(&h4, true, &loose_tunnel), None);
+    assert!(!guard.excludes_tunnel_dns_snapshot("utun5", std::net::Ipv4Addr::new(10, 0, 0, 54)));
+    assert!(!guard.release(Some(&h4), reason::APP_GONE));
+    assert_eq!(guard.last_release().map(|r| r.reason), Some(reason::APP_GONE.to_string()));
+}

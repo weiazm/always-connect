@@ -230,4 +230,31 @@ mod tests {
         assert!(!outdated.commit(answer("old.example", SITE, false), &|| false, || ()));
         assert!(!outdated.ledger().policy.allows(&SITE));
     }
+
+    #[test]
+    fn revalidate_and_forget_advance_revision_monotonically_and_dedup_hits() {
+        let gate = DirectGate::default();
+        open(&gate, &[SITE], &[SITE]);
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || ()));
+        assert!(gate.commit(answer("other.example", SITE, true), &|| true, || ()));
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || ()));
+        assert_eq!(gate.ledger().hits, vec!["direct.example".to_string(), "other.example".to_string()]);
+
+        let r0 = gate.begin();
+        let rules = dns_forwarder::SplitRules::new::<&str>(&[]);
+        gate.revalidate(&rules);
+        let r1 = gate.begin();
+        gate.revalidate(&rules);
+        let r2 = gate.begin();
+        assert_eq!(r1, r0 + 1);
+        assert_eq!(r2, r1 + 1, "consecutive revalidate must increment revision (not *= 1)");
+
+        gate.forget();
+        let r3 = gate.begin();
+        gate.forget();
+        let r4 = gate.begin();
+        assert_eq!(r3, r2 + 1);
+        assert_eq!(r4, r3 + 1, "consecutive forget must increment revision (not *= 1)");
+        assert!(gate.ledger().hits.is_empty());
+    }
 }
