@@ -7980,14 +7980,14 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **修复（`Sources/Helper/HelperDaemon.swift`）**：
   - `releaseEverythingLocked` 立即将活跃引擎移交 `stoppingEngine` 并清空 `engine = nil`、`activeParameters = nil`，在 `supersedeOwnHolders()` / `release()` 之前以 `startGeneration` 守卫登记 `stopping.stop(completion:)`；
   - 回调内先按对象引用清 `stoppingEngine = nil`，再校验 `self.startGeneration == generation` 决定是否 `publishManualStop()`；
-  - `isIdle` 增加 `stoppingEngine == nil` 守卫并以 5 秒 `stoppingDeadline` + 超时回调兜底，避免后台服务在旧引擎正常退出前自退，同时保证即使旧引擎卡死不退出，`isIdle` 也会在 5 秒上限后恢复为真、后台服务能够退出。
+  - `isIdle` 增加 `stoppingEngine == nil` 守卫并以 5 秒 `stoppingDeadline` + 超时回调兜底，避免后台服务在旧引擎正常退出前自退；若旧引擎卡死触发 5 秒兜底，经与 `HelperDaemon+Shutdown` 共用的 `forceStopAndRestoreLocalNetwork` 结束子进程（`killChild` 同时置 `abandoned` 标记）并恢复本地路由/DNS/PF，旧引擎迟到的 `finish_manual_stop` 见到 `abandoned` 或已有新连接接管时仅释放自身进程内句柄、绝不触碰共享路由与 PF；`publishManualStop` 按 `CLIOrchestrator.localNetworkHeldLocked()` 判定是否真的恢复，未确认时向面板与设置页显示「本地网络恢复未确认，可点「恢复网络」」（红感叹号图标 + 红色「恢复网络」按钮），绝不误报「已断开」；冷登录准备失败后关闭断线保护经 `disableDropProtectionAndRelease` 同步复位 `login_deadline_needs_recovery` 并清残留 PF/令牌。
 - **四条保证**：
   1. 断开后马上以相同或不同参数连接，均经 `startEngine` 等旧引擎退出后只登录一次（不多触发手机确认）；
   2. 旧引擎迟到的 `onState` / `onTerminal` / `publishManualStop` 被对象引用与 `startGeneration` 拦截，绝不覆盖新连接状态；
   3. 连续点击「断开 → 连接 → 断开」，被覆盖的中间连接返回 `false` 且不拉起新登录，最终收敛为断开并在 5 秒内恢复直连；
   4. 断开后 5 秒内恢复直连不变，且旧引擎卡死时 5 秒上限兜底恢复 `isIdle`。
 - **额外规则一致性校验**：已连接且开启断线保护时连续点击「关 → 开」，在 1 秒内恢复完整拦截规则且规则全文与关闭前完全一致（含 `<ac_direct>`、放行网段、隧道口与 `block drop out quick all`）。
-- **验证级别**：Swift 整环（`scripts/session-test.sh` 登记为 `OVL-01`、`OVL-02`：`disconnect-reconnect-same-server`、`disconnect-reconnect-switch-server`、`disconnect-connect-disconnect`、`disconnect-stuck-engine-becomes-idle`、`drop-off-on-restores-identical-rules`），经 GitHub CI macOS 整环验证。
+- **验证级别**：Swift 整环（`scripts/session-test.sh` 登记为 `OVL-01`、`OVL-02`：`disconnect-reconnect-same-server`、`disconnect-reconnect-switch-server`、`disconnect-connect-disconnect`、`disconnect-stuck-engine-becomes-idle`、`disconnect-stuck-engine-restores-and-unconfirmed-notice`、`drop-off-after-failed-cold-login-resets-deadline-recovery`、`drop-off-on-restores-identical-rules`）、Rust 单测 `oc_engine::tests::abandoned_engine_late_manual_stop_does_not_clobber_new_route_ledger` 与 `GatewayStatusHarness` 未确认恢复显示断言。
 
 ### 145.2 统一可控命令替身与有状态假路由表（甲批公共基础）
 - **定位（`spec/test-coverage.md` §四.1）**：集中建设可复用的命令替身目录 `core/scripts/fault-stubs/`（供甲/乙/丙/丁批共用），覆盖 `pfctl`、`route`、`netstat`、`scutil`、`ifconfig`、`openconnect`、`managed-proxy`、`route-helper` 八个命令入口，支持先录下正常流程的外部命令轨迹（`stub-trace.jsonl`），再自动展开为对每一次调用逐个注入 `slow` / `fail` / `hang` / `fake_success` / `kill_before` / `kill_after` 六种故障。
@@ -8007,7 +8007,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **缺陷 2（#A，C-02 `pfctl -s info` 三态、持有与确认分离及退避重试）**：原 `is_enabled()` 将命令失败/超时与明确的 `Status: Disabled` 混同为 `false`，导致瞬时失败清空令牌并泄漏；改为三态 `PfStatus::{Enabled, Disabled, Unknown}`（并拆分 `core/src/network_guard/pfctl.rs`），仅明确 `Status: Disabled` 时丢弃旧令牌。将「有没有拦着」与「拦截是否确认生效」拆成两个字段：
   - `is_holding_snapshot` / `is_blocking_own_snapshot` 仍看 `record`（宁可多报），保证规则已装但状态读不到时，面板的一键恢复直连出口、`status` 的 `drop_protection.holding`、`wait --until direct` 与 `run` 兜底全部照常生效，不把断着的网络当成已直连；
   - 新增 `is_confirmed_snapshot`（经 `ac_guard_is_confirmed_snapshot` 写入 `getSplitStatus` 的 `"pfConfirmed":false` 与 `ControlStatus` 的 `drop_protection.confirmed = false`），未确认时界面与命令行写「正在确认断线保护」而不是「网络已拦截」，并提示 `UNCONFIRMED_ERROR`（`断线保护状态未确认，正在重试确认`）；引擎按 `Repair::pause`（1s → 2s → 4s → 8s → 16s → 32s → 60s 上限）退避重试（`audit_pf` 失败亦置 `pf_needs_load`），不每秒空转。
-- **缺陷 3（#C，C-02 `pfctl -X` 归还失败保留令牌且不重复 `-E`）**：`release_enable_timeout` 仅在 `pfctl -X` 成功时清空 `self.token`；保留旧令牌后下次 `acquire_enable` 直接复用（`Enabled | Unknown` 不再重复调用 `pfctl -E` 丢掉旧令牌），后续释放可干净 `-X` 归还。
+- **缺陷 3（#C，C-02 `pfctl -X` 归还失败保留令牌且不重复 `-E`）**：`release_enable_timeout` 仅在 `pfctl -X` 成功时清空 `self.token`；保留旧令牌后下次 `acquire_enable` 直接复用（`Enabled | Unknown` 不再重复调用 `pfctl -E` 丢掉旧令牌），后续释放可干净 `-X` 归还。另补充三处边界修复：初始装载失败时清除 `persist_notice` 并卸载可能半落地的锚点规则；`release_locked` 卸载与回写 `guard.json` 同失败时保留 `pf-release-token`；`adopt_at_start` 跨重启同步删除旧周期残留的 `pf-release-token`。
 - **剩余已知物理边界（接受）**：`pfctl -E` 自身返回令牌前的 `kill_after` 与 `pfctl -X` 的 `fake_success`（macOS `pfctl` 无列举活跃令牌接口）属操作系统 CLI 原子性边界，不影响断线保护不漏与直连恢复。
 - **验证级别**：Rust 单测 9 项 + `control::tests::status_rendering_and_wait_use_the_same_fields` + Swift 整环 `session-test.sh unconfirmed-pf-still-holds-and-recovers` + `v0.7.33` 对照实测 + `scripts/fault-injection-test.py` 全量 C-01（190 + 60 组）/ C-02 / C-03 整环复跑。
 
@@ -8015,8 +8015,8 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与先证红灯**：对 `scripts/reset-network.sh`、`scripts/dev-helper.sh recover`、`scripts/uninstall.sh`（覆盖桌面双击副本、`dev-helper.sh recover`、`alwaysconnect run` 到期兜底与卸载四个入口）做逐次命令故障注入，修前代码在 `scutil` / `launchctl` 卡死时均无限挂死（`HANG (>8s)`），且旧版 `reset-network.sh` 先做 `scutil` / `dscacheutil` / 台账清理最后才清防火墙规则。
 - **修复（`scripts/reset-network.sh`、`scripts/uninstall.sh`）**：
   1. **纯 Shell 有界超时（零 perl/python 依赖）与安全参数边界**：在两个脚本内提供 `run_bounded`、`capture_bounded`、`capture_err_bounded`（默认单条命令上限 `CMD_TIMEOUT=4s`）；**root 运行时完全忽略外部超时环境变量**，仅非 root 沙箱测试接受纯数字 `1..30` 校验（杜绝原始环境变量进入 `$(( ))` 算术展开）；超时后发 `SIGTERM`→`SIGKILL` 且**绝不调用 `wait` 死等子进程**，确保即使子进程卡在内核不可中断态（D-state）也不会拖死恢复流程；失败或超时的步骤经 `note_failed`（兼容 macOS `/bin/bash` 3.2 `set -u`）汇总打印。
-  2. **root 私有临时目录与磁盘满无盘管道限时回退**：两脚本绝不读取 `$TMPDIR`；root 仅在 `/private/var/root` 下创建临时目录（含 `uninstall.sh` 的 `STAGE`），设 `0700` 并经 `stat -f '%u'/'%Lp'` 与 `! -L` 校验属主和权限；当磁盘满导致 `mktemp` 或写盘失败时，所有捕获命令自动切换到匿名内核管道（`exec 3< <(...) 2>/dev/null` + `read -r -t 1` 轮询，兼容 macOS Bash 3.2 返回码与直接子进程 PID 查杀），不退回无时限命令也不依赖磁盘块。
-  3. **关键顺序前移与结束前二次清网**：`reset-network.sh` 调整为「先有界停掉本项目进程 → **立刻作废 `guard.json`、清空我们的 PF 锚点并归还令牌 → 立刻恢复默认路由与路由台账** → 做 `scutil` 隧道/代理 DNS 清理、刷新 DNS 缓存、清理其余台账与重新登记空闲后台服务 → **结束前复核是否仍有未停掉的本项目进程并逐个报出名称与 PID，同时再次读回 PF 锚点，若发现被存活进程重新装回则再次清空**」，保证任何一条辅助命令卡死时用户都能在 15 秒内先恢复上网。
+  2. **root 私有临时目录与磁盘满无盘管道限时回退**：两脚本绝不读取 `$TMPDIR`；root 仅在 `/private/var/root` 下创建临时目录（含 `uninstall.sh` 的 `STAGE`），设 `0700` 并经 `stat -f '%u'/'%Lp'` 与 `! -L` 校验属主和权限；`uninstall.sh` 仅在 `--finish` 阶段创建工作临时目录并在 `exec` 前清零，同时清理历史残留的 `alwaysconnect-uninst.*` / `alwaysconnect-reset.*`；当磁盘满导致 `mktemp` 或写盘失败时，所有捕获命令自动切换到匿名内核管道（`exec 3< <(...) 2>/dev/null` + `watch_diskless_child` 私有看门狗等待子进程退出后再写返回码，子进程 PID 不经标准输出传递，避免与无换行输出交错），不退回无时限命令也不依赖磁盘块。
+  3. **关键顺序前移与结束前二次清网**：`reset-network.sh` 调整为「先有界停掉本项目进程 → **立刻作废 `guard.json`、清空我们的 PF 锚点并归还令牌 → 立刻恢复默认路由与路由台账（回退路径在台账清理之后再采样 `DEF_IF`）** → 做 `scutil` 隧道/代理 DNS 清理、刷新 DNS 缓存、清理其余台账与重新登记空闲后台服务 → **结束前复核是否仍有未停掉的本项目进程并逐个报出名称与 PID，同时再次读回 PF 锚点，若发现被存活进程重新装回则再次清空**」，保证任何一条辅助命令卡死时用户都能在 15 秒内先恢复上网。
   4. **卸载防断网兜底**：`uninstall.sh` 在删除 App 包和桌面「AlwaysConnect 恢复网络.command」之前，执行有界 `pfctl -a com.apple/300.AlwaysConnect -s rules` 复核（仍有规则或无法确认时重试一次 `-F all` / `-F rules`）；若仍无法确认拦截已清，**拒绝删除 App 与桌面恢复工具**并提示先恢复网络或重启电脑后非零退出，避免留下「App 没了但还在拦」的状态。
 - **验证级别**：`scripts/reset-network-test.sh`（忽略 `SIGTERM` 子进程超时返回 124、零 perl/python、禁 `$TMPDIR` 与 root 私有目录检查、恶意 `ALWAYSCONNECT_RESET_CMD_TIMEOUT` 算术注入负例、无盘管道限时模式、PF→路由→DNS 顺序与 Bash 3.2 `note_failed`）、`scripts/uninstall-test.sh`、`scripts/recovery-shortcut-test.sh`、`scripts/network-fallback-test.sh`、`scripts/emergency-fault-test.sh`（`FLT-04`：5 入口录制 + 全量 `fail`/`hang` 逐次注入 + 4 项卸载 PF 拦截兜底 + 磁盘满同时 `scutil` 卡死 + 存活后台服务重装 PF 复清）及来宾真内核用例 `FLT-05`（`scripts/vm-tests/release_recovery_cases.py`，交虚拟机批次执行）。
 

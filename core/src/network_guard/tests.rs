@@ -1948,3 +1948,141 @@ esac
     assert_eq!(pf.token.as_deref(), Some("7701"), "Disabled pf must drop stale token and re-enable");
     assert!(enables() > e1);
 }
+
+#[test]
+fn initial_load_failure_clears_persist_notice_and_flushes_partial_anchor() {
+    // Review #7a: when disk is full (persist_record sets PERSIST_NOTICE) AND
+    // the initial `pfctl -f -` fails/times out after writing partial rules,
+    // load_and_persist must clear persist_notice AND unload the partial anchor
+    // so the panel never claims PF is active and no ghost rules remain.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl-init-fail.log");
+    let rules = dir.path().join("rules");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *\" -f -\"*)\n\
+                 echo 'block drop out quick all' > '{}'\n\
+                 exit 1 ;;\n\
+             esac\n",
+            log.display(),
+            rules.display()
+        ),
+    );
+    // Block guard.json.tmp with a directory so persist_record fails (EISDIR).
+    std::fs::create_dir(dir.path().join("guard.json.tmp")).unwrap();
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        ..Inputs::default()
+    };
+    assert!(guard.apply(&holder, false, &inputs).is_some(), "initial load must fail");
+    assert_eq!(
+        guard.old_state_notice(),
+        None,
+        "failed initial load must clear misleading PERSIST_NOTICE"
+    );
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("-F rules"),
+        "failed initial load must flush any partial anchor rules: {logged}"
+    );
+    assert!(
+        std::fs::read_to_string(&rules).unwrap().trim().is_empty(),
+        "partial anchor rules must be flushed after initial load failure"
+    );
+}
+
+#[test]
+fn release_unload_and_repersist_both_fail_keeps_release_token() {
+    // Review #7b: if pfctl -F rules fails during release AND re-persisting
+    // guard.json also fails (e.g. disk full), pf-release-token must be kept so
+    // a subsequent crash can still return the kernel PF enable token.
+    let dir = tempfile::tempdir().unwrap();
+    let fail_flush = dir.path().join("fail-flush");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "case \"$*\" in\n\
+               *\"-F rules\"*) [ -f '{}' ] && exit 1 ;;\n\
+             esac\n",
+            fail_flush.display()
+        ),
+    );
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    // Inject both unload failure and guard.json re-persist failure (EISDIR).
+    std::fs::write(&fail_flush, "").unwrap();
+    std::fs::create_dir(dir.path().join("guard.json.tmp")).unwrap();
+    assert!(guard.release(None, reason::USER), "failed unload keeps hold active");
+    assert!(
+        dir.path().join("pf-release-token").is_file(),
+        "pf-release-token must be kept when both unload and guard.json re-persist fail"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("pf-release-token")).unwrap().trim(),
+        "42"
+    );
+}
+
+#[test]
+fn adopt_at_start_different_boot_clears_stale_release_token() {
+    // Review #7c: after a reboot, an earlier boot's guard.json AND any stale
+    // pf-release-token must both be removed so status/reset-network never read
+    // an expired token from the previous boot.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    let saved = Record {
+        boot_session: "OLD_BOOT".into(),
+        token: Some("42".into()),
+        holder: "own:1".into(),
+        connected: false,
+        inputs: Inputs {
+            tunnel_if: "utun5".into(),
+            gateway_ips: vec!["198.51.100.7".into()],
+            physical_if: "en0".into(),
+            ..Inputs::default()
+        },
+        direct: None,
+    };
+    std::fs::write(dir.path().join("guard.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+    std::fs::write(dir.path().join("pf-release-token"), "42").unwrap();
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("NEW_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.adopt_at_start();
+    assert!(!dir.path().join("guard.json").exists());
+    assert!(
+        !dir.path().join("pf-release-token").exists(),
+        "reboot cleanup must also remove stale pf-release-token from the earlier boot"
+    );
+}

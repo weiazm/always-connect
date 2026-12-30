@@ -43,6 +43,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var revalidatedRelayPin: String?
     var pendingRecovery: UInt64?
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
+    /// Disconnected, yet the service could not confirm routes/DNS/PF were restored.
+    var localNetworkRecoveryUnconfirmed: Bool {
+        state == .disconnected && detail.contains("本地网络恢复未确认")
+    }
     var certificateProtectionText: String {
         if detail.contains("这个 Wi-Fi 要先在网页上登录") { return detail }
         if !protectsDrops { return "断线保护已关闭。请联系 IT 管理员。" }
@@ -211,6 +215,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if state == .disconnected && panelConnectionState == .connecting { return loginProtectionNotice ?? "正在准备 Cisco 连接" }
         switch state {
         case .disconnected:
+            if localNetworkRecoveryUnconfirmed { return detail }
             if authRefused && !networkHeld { return "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复" }
             if onDemandPaused && !networkHeld { return "已断开 · 按需连接（规则：\(onDemandRuleName ?? "未命名")）" }
             if networkHeld {

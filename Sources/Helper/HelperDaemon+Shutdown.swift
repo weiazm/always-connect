@@ -12,6 +12,23 @@ extension HelperSession {
     ///   system shutdown, DESIGN §140.1): treat as an intentional quit —
     ///   release pf and restore routes/DNS instead of leaving the Mac blocked.
     ///   Bounded well inside launchd's 20 s SIGKILL window.
+    /// Shared forced-stop fallback when stopping engines do not finish within the
+    /// bounded wait: terminate children, restore routes/DNS/PF without waiting
+    /// for the wedged engine, and return whether local network recovery is confirmed.
+    @discardableResult
+    func forceStopAndRestoreLocalNetwork(
+        engines: [CLIOrchestrator],
+        reason: String,
+        proxyOnlyActive: Bool
+    ) -> Bool {
+        engines.forEach { $0.killChild() }
+        CLIOrchestrator.restoreLocalNetworkWithoutEngine(
+            reason: reason, proxyOnlyActive: proxyOnlyActive)
+        // Guarantee PF is released even if a late engine event raced before killChild took effect.
+        NetworkGuard.shared.release(holder: nil, reason: reason)
+        return !CLIOrchestrator.localNetworkHeldLocked()
+    }
+
     func shutdown(releaseNetwork: Bool = false) {
         if !releaseNetwork {
             let (current, winding) = queue.sync { () -> (CLIOrchestrator?, [CLIOrchestrator]) in
@@ -60,12 +77,12 @@ extension HelperSession {
             }
             if group.wait(timeout: .now() + 10) == .timedOut {
                 Self.log("shutdown: the connection did not finish releasing within 10 s")
-                engines.forEach { $0.killChild() }
-                CLIOrchestrator.restoreLocalNetworkWithoutEngine(
-                    reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
+                _ = forceStopAndRestoreLocalNetwork(
+                    engines: engines, reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
+            } else {
+                // Guarantee pf is released even if a late engine event re-applied a hold.
+                NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)
             }
-            // Guarantee pf is released even if a late engine event re-applied a hold.
-            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)
         } else {
             CLIOrchestrator.restoreLocalNetworkWithoutEngine(
                 reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)

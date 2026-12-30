@@ -838,6 +838,10 @@ pub struct Shared {
     /// Set atomically by Engine::stop so an in-flight network refresh aborts
     /// before touching routes or PF again (§141).
     stopping: AtomicBool,
+    /// Set by Engine::kill_child when stop was already requested (forced timeout
+    /// fallback): any late finish_manual_stop only cleans up in-process handles
+    /// and never touches shared routes, PF, reroute, or manual-disconnect.
+    abandoned: AtomicBool,
     /// Latest requested drop-protection toggle so rapid off->on / on->off->on
     /// sequences skip stale intermediate events (§144.4).
     drop_protection_epoch: AtomicU64,
@@ -1004,6 +1008,7 @@ impl Engine {
             gate: direct_gate::DirectGate::default(),
             child_pid: OrderedMutex::new(LockRank::OcEngineChildPid, None),
             stopping: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             drop_protection_epoch: AtomicU64::new(0),
             drop_protection_desired: AtomicBool::new(drop_protection_initial),
             manual_flag_path: support.join("manual-disconnect"),
@@ -1146,6 +1151,9 @@ impl Engine {
     /// Daemon shutdown: the child must not outlive the daemon. SIGHUP (no
     /// log-off, the saved cookie still works), SIGKILL after 2 s.
     pub fn kill_child(&self) {
+        if self.shared.stopping.load(Ordering::SeqCst) {
+            self.shared.abandoned.store(true, Ordering::SeqCst);
+        }
         let Some((pid, alive)) = self.shared.child_pid.lock().unwrap().as_ref().map(|c| (c.pid, Arc::clone(&c.alive))) else { return };
         if !alive.load(Ordering::SeqCst) {
             return;

@@ -194,6 +194,15 @@ struct GatewayStatusHarness {
         check(shows(.none, "未连接"), "an old verdict does not outlive the connection")
         online.proxyOnlyRunning = true
         check(shows(.alert, "代理开着，但上不了网"), "the proxies alone, and no site answers")
+        online.proxyOnlyRunning = false
+        online.networkVerdict = .unknown
+        online.detail = "本地网络恢复未确认，可点「恢复网络」"
+        check(shows(.alert, "本地网络恢复未确认")
+              && PanelStatusHeader(client: online, subtitle: "").look.color == .systemRed
+              && PanelStatusHeader(client: online, subtitle: "").look.headline == "本地网络恢复未确认",
+              "unconfirmed local network recovery never claims plain disconnected")
+        online.detail = ""
+        check(shows(.none, "未连接"), "confirmed recovery returns to plain disconnected")
 
         print("PASS gateway certificate failure presentation, rendered header, menu image, tooltip, stale replies and verified recovery")
     }

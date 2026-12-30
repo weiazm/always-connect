@@ -87,7 +87,7 @@ struct ConnectPage: View {
             return ("已连接 \(serverName)\(since)", SettingsTone.vpn, .green)
         }
         if manager.gatewayTrustFailed || manager.panelConnectionState == .reconnecting
-            || manager.networkHeld || manager.rejectedLoginHeld {
+            || manager.networkHeld || manager.rejectedLoginHeld || manager.localNetworkRecoveryUnconfirmed {
             return (manager.stateLine, .red, .red)
         }
         if manager.helperUpdatePending {

@@ -55,6 +55,10 @@ if [ "$3" = "-f" ]; then
     cat > "$D/current.rules.incoming.$$"
     delay=$(slow_delay_for load)
     enter_slow load "$delay"
+    if [ -f "$D/pfctl-fail-load" ]; then
+        rm -f "$D/current.rules.incoming.$$"
+        exit 1
+    fi
     mv "$D/current.rules.incoming.$$" "$D/current.rules"
     { echo "=== load"; cat "$D/current.rules"; } >> "$D/pf-rules.log"
 fi
@@ -73,6 +77,7 @@ case "$*" in
     '-a com.apple/300.AlwaysConnect -F rules')
         delay=$(slow_delay_for flush)
         enter_slow flush "$delay"
+        [ -f "$D/pfctl-fail-flush" ] && exit 1
         : > "$D/current.rules" ;;
     '-a com.apple/300.AlwaysConnect -t '*)
         delay=$(slow_delay_for table)

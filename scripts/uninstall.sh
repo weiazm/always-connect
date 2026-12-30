@@ -98,7 +98,7 @@ make_private_tmp() {
     printf '%s\n' "$dir"
 }
 UNINST_TMP=""
-if [ "$DRY" = 0 ] && [ "$TESTING" = 0 ]; then
+if [ "$DRY" = 0 ] && [ "$TESTING" = 0 ] && [ "$FINISH" = 1 ]; then
     UNINST_TMP=$(make_private_tmp || true)
     [ -n "$UNINST_TMP" ] && trap '/bin/rm -rf "$UNINST_TMP"' EXIT
 fi
@@ -138,22 +138,37 @@ run_bounded() {
     wait "$pid" 2>/dev/null || rc=$?
     return "$rc"
 }
+watch_diskless_child() {
+    local limit=$1 p=$2 rc=0 sub_start=$SECONDS w=""
+    (
+        sleep "$limit" &
+        sp=$!
+        trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
+        wait "$sp" 2>/dev/null || true
+        kill -TERM "$p" 2>/dev/null || true
+        sleep 0.1
+        kill -KILL "$p" 2>/dev/null || true
+    ) </dev/null >/dev/null 2>&1 &
+    w=$!
+    wait "$p" 2>/dev/null || rc=$?
+    kill -TERM "$w" 2>/dev/null || true
+    wait "$w" 2>/dev/null || true
+    if [ $(( SECONDS - sub_start )) -ge "$limit" ] && [ "$rc" -ge 128 ]; then
+        rc=124
+    fi
+    printf '\n__AC_RC__=%s\n' "$rc"
+}
 capture_pipe_read() {
-    local limit=$1 line="" cpid="" out="" rc=124 got_rc=0 start=$SECONDS
+    local limit=$1 line="" out="" rc=124 got_rc=0 start=$SECONDS
+    local hard_limit=$(( limit + 1 ))
     while :; do
-        if [ $(( SECONDS - start )) -ge "$limit" ]; then
-            if [ -n "$cpid" ]; then
-                kill -TERM "$cpid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$cpid" 2>/dev/null || true
-            fi
+        if [ $(( SECONDS - start )) -ge "$hard_limit" ]; then
             exec 3<&-
             CAP_OUT=$out
             return 124
         fi
         if IFS= read -r -t 1 line <&3; then
             case "$line" in
-                __AC_PID__=*) cpid=${line#__AC_PID__=} ;;
                 __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
                 *)
                     if [ -n "$line" ]; then
@@ -164,29 +179,10 @@ ${line}"; else out=$line; fi
             esac
         else
             [ "$got_rc" = 1 ] && break
-            if [ $(( SECONDS - start )) -ge "$limit" ]; then
-                if [ -n "$cpid" ]; then
-                    kill -TERM "$cpid" 2>/dev/null || true
-                    sleep 0.1
-                    kill -KILL "$cpid" 2>/dev/null || true
-                fi
+            if [ $(( SECONDS - start )) -ge "$hard_limit" ]; then
                 exec 3<&-
                 CAP_OUT=$out
                 return 124
-            fi
-            if [ -n "$cpid" ] && ! kill -0 "$cpid" 2>/dev/null; then
-                while IFS= read -r -t 1 line <&3; do
-                    case "$line" in
-                        __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
-                        *)
-                            if [ -n "$line" ]; then
-                                if [ -n "$out" ]; then out="${out}
-${line}"; else out=$line; fi
-                            fi
-                            ;;
-                    esac
-                done
-                break
             fi
         fi
     done
@@ -239,19 +235,13 @@ capture_bounded() {
     if [ -n "$stdin_body" ]; then
         exec 3< <(
             "$@" < <(printf '%s' "$stdin_body") 2>/dev/null &
-            p=$!
-            printf '__AC_PID__=%s\n' "$p"
-            wait "$p" 2>/dev/null
-            printf '\n__AC_RC__=%s\n' "$?"
-        ) 2>/dev/null
+            watch_diskless_child "$limit" "$!"
+        ) 2>/dev/null || return 124
     else
         exec 3< <(
             "$@" </dev/null 2>/dev/null &
-            p=$!
-            printf '__AC_PID__=%s\n' "$p"
-            wait "$p" 2>/dev/null
-            printf '\n__AC_RC__=%s\n' "$?"
-        ) 2>/dev/null
+            watch_diskless_child "$limit" "$!"
+        ) 2>/dev/null || return 124
     fi
     capture_pipe_read "$limit"
 }
@@ -290,11 +280,8 @@ capture_err_bounded() {
     fi
     exec 3< <(
         "$@" </dev/null 2>&1 >/dev/null &
-        p=$!
-        printf '__AC_PID__=%s\n' "$p"
-        wait "$p" 2>/dev/null
-        printf '\n__AC_RC__=%s\n' "$?"
-    ) 2>/dev/null
+        watch_diskless_child "$limit" "$!"
+    ) 2>/dev/null || return 124
     capture_pipe_read "$limit"
 }
 # A command that changes the Mac outside our own files (bounded so a hung
@@ -386,6 +373,7 @@ if [ $FINISH = 0 ] && [ $DRY = 0 ]; then
         echo "== 卸载已开始：AlwaysConnect 退出后几秒内完成。"
         exit 0
     fi
+    [ -n "${UNINST_TMP:-}" ] && /bin/rm -rf "$UNINST_TMP" 2>/dev/null || true
     exec /bin/bash "$STAGE/uninstall.sh" "${ARGS[@]}"
 fi
 
@@ -495,6 +483,24 @@ remove "$R/Library/Application Support/AlwaysConnect-hysteria"
 remove "$R/Library/Application Support/AlwaysConnect-test-env"
 remove "$R/Library/Application Support/AlwaysConnect"
 remove "$R/Library/Logs/AlwaysConnect"
+# Clean any leftover private temp directories from earlier uninstall/reset runs.
+if [ $TESTING = 1 ]; then
+    TEMP_BASES=("$R/tmp")
+else
+    TEMP_BASES=(/private/var/root /private/tmp)
+fi
+for tb in "${TEMP_BASES[@]}"; do
+    [ -d "$tb" ] && [ ! -L "$tb" ] || continue
+    for stale_tmp in "$tb"/alwaysconnect-uninst.* "$tb"/alwaysconnect-reset.*; do
+        [ -d "$stale_tmp" ] && [ ! -L "$stale_tmp" ] || continue
+        [ -n "${UNINST_TMP:-}" ] && [ "$stale_tmp" = "$UNINST_TMP" ] && continue
+        if [ $TESTING = 0 ] && [ "$(/usr/bin/stat -f '%u' "$stale_tmp" 2>/dev/null)" != "$(id -u)" ]; then
+            continue
+        fi
+        say "remove $stale_tmp"
+        if [ $DRY = 1 ]; then echo "  [dry-run] rm -rf $stale_tmp"; else /bin/rm -rf "$stale_tmp"; fi
+    done
+done
 
 # ---- 4 the user's files
 if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then

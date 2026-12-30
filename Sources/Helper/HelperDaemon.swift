@@ -536,6 +536,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// generation, so a superseded start never runs.
     var stoppingEngine: CLIOrchestrator?
     var stoppingDeadline: Date?
+    var stopTimeout: TimeInterval = 5
     var startGeneration = 0
 
     private func startEngine(
@@ -786,7 +787,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let generation = startGeneration
         let finishStop: (CLIOrchestrator) -> Void = { [weak self] stopping in
             guard let self else { return }
-            self.stoppingDeadline = Date().addingTimeInterval(5)
+            let timeout = self.stopTimeout
+            self.stoppingDeadline = Date().addingTimeInterval(timeout)
             stopping.stop { [weak self] in
                 guard let self else { return }
                 self.queue.async {
@@ -799,12 +801,19 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 }
             }
             // Bound the idle guard even if a wedged engine never invokes stopped (§145.1).
-            self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 guard let self, self.stoppingEngine === stopping else { return }
-                Self.log("disconnect: stopping engine did not finish within 5 s; releasing idle guard")
+                Self.log("disconnect: stopping engine did not finish within \(Int(timeout)) s; forcing child stop and local network restore")
+                guard self.startGeneration == generation else {
+                    self.stoppingEngine = nil
+                    self.stoppingDeadline = nil
+                    stopping.killChild()
+                    return
+                }
+                _ = self.forceStopAndRestoreLocalNetwork(
+                    engines: [stopping], reason: reason, proxyOnlyActive: self.proxyOnly != nil)
                 self.stoppingEngine = nil
                 self.stoppingDeadline = nil
-                guard self.startGeneration == generation else { return }
                 self.publishManualStop()
             }
         }
@@ -831,8 +840,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     private func publishManualStop() {
         reconcileProxyOnly()
+        let recoveryUnconfirmed = CLIOrchestrator.localNetworkHeldLocked()
         lastStateCode = SessionDriverClient.State.disconnected.rawValue
-        lastDetail = ""
+        lastDetail = recoveryUnconfirmed ? "本地网络恢复未确认，可点「恢复网络」" : ""
         lastReasonCode = 1
         lastRetryCount = 0
         push(state: lastStateCode, detail: lastDetail)
@@ -892,10 +902,13 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 // login/adoption holder first, then release under the locked
                 // view so a mid-load set can never survive (DESIGN §144).
                 NetworkGuard.shared.supersedeOwnHolders()
-                if NetworkGuard.shared.isHoldingLocked {
+                if CLIOrchestrator.localNetworkHeldLocked() {
                     CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: NetworkGuard.Reason.user,
                                                                      proxyOnlyActive: self.proxyOnly != nil)
                 }
+                // Also reset login_deadline_needs_recovery and flush any partial
+                // pre-login PF/token left behind after a failed cold login.
+                _ = NetworkGuard.shared.disableDropProtectionAndRelease(reason: NetworkGuard.Reason.user)
                 self.reconcileProxyOnly()
             }
             if changed && self.engine == nil { ac_reroute_drop_protection_changed() }

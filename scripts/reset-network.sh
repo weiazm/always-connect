@@ -127,22 +127,39 @@ run_bounded() {
 # Diskless bounded capture via an anonymous kernel pipe (< <(...)) + read -t 1.
 # Used whenever RESET_TMP cannot be created (e.g. disk full) so recovery stays
 # strictly bounded and never blocks on wait or an open pipe from a hung child.
+# The child PID is kept private inside watch_diskless_child (never emitted onto
+# the child's stdout stream, preventing output/PID interleaving, §145.4).
+watch_diskless_child() {
+    local limit=$1 p=$2 rc=0 sub_start=$SECONDS w=""
+    (
+        sleep "$limit" &
+        sp=$!
+        trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
+        wait "$sp" 2>/dev/null || true
+        kill -TERM "$p" 2>/dev/null || true
+        sleep 0.1
+        kill -KILL "$p" 2>/dev/null || true
+    ) </dev/null >/dev/null 2>&1 &
+    w=$!
+    wait "$p" 2>/dev/null || rc=$?
+    kill -TERM "$w" 2>/dev/null || true
+    wait "$w" 2>/dev/null || true
+    if [ $(( SECONDS - sub_start )) -ge "$limit" ] && [ "$rc" -ge 128 ]; then
+        rc=124
+    fi
+    printf '\n__AC_RC__=%s\n' "$rc"
+}
 capture_pipe_read() {
-    local limit=$1 line="" cpid="" out="" rc=124 got_rc=0 start=$SECONDS
+    local limit=$1 line="" out="" rc=124 got_rc=0 start=$SECONDS
+    local hard_limit=$(( limit + 1 ))
     while :; do
-        if [ $(( SECONDS - start )) -ge "$limit" ]; then
-            if [ -n "$cpid" ]; then
-                kill -TERM "$cpid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$cpid" 2>/dev/null || true
-            fi
+        if [ $(( SECONDS - start )) -ge "$hard_limit" ]; then
             exec 3<&-
             CAP_OUT=$out
             return 124
         fi
         if IFS= read -r -t 1 line <&3; then
             case "$line" in
-                __AC_PID__=*) cpid=${line#__AC_PID__=} ;;
                 __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
                 *)
                     if [ -n "$line" ]; then
@@ -153,32 +170,12 @@ ${line}"; else out=$line; fi
             esac
         else
             # In macOS bash 3.2, `read -t 1` returns 1 for both timeout and EOF.
-            # Keep waiting until `__AC_RC__` arrives, the child exits, or limit expires.
+            # Keep waiting until `__AC_RC__` arrives or hard_limit expires.
             [ "$got_rc" = 1 ] && break
-            if [ $(( SECONDS - start )) -ge "$limit" ]; then
-                if [ -n "$cpid" ]; then
-                    kill -TERM "$cpid" 2>/dev/null || true
-                    sleep 0.1
-                    kill -KILL "$cpid" 2>/dev/null || true
-                fi
+            if [ $(( SECONDS - start )) -ge "$hard_limit" ]; then
                 exec 3<&-
                 CAP_OUT=$out
                 return 124
-            fi
-            if [ -n "$cpid" ] && ! kill -0 "$cpid" 2>/dev/null; then
-                # Child exited; drain one final short read for __AC_RC__ then stop.
-                while IFS= read -r -t 1 line <&3; do
-                    case "$line" in
-                        __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
-                        *)
-                            if [ -n "$line" ]; then
-                                if [ -n "$out" ]; then out="${out}
-${line}"; else out=$line; fi
-                            fi
-                            ;;
-                    esac
-                done
-                break
             fi
         fi
     done
@@ -232,19 +229,13 @@ capture_bounded() {
     if [ -n "$stdin_body" ]; then
         exec 3< <(
             "$@" < <(printf '%s' "$stdin_body") 2>/dev/null &
-            p=$!
-            printf '__AC_PID__=%s\n' "$p"
-            wait "$p" 2>/dev/null
-            printf '\n__AC_RC__=%s\n' "$?"
-        ) 2>/dev/null
+            watch_diskless_child "$limit" "$!"
+        ) 2>/dev/null || return 124
     else
         exec 3< <(
             "$@" </dev/null 2>/dev/null &
-            p=$!
-            printf '__AC_PID__=%s\n' "$p"
-            wait "$p" 2>/dev/null
-            printf '\n__AC_RC__=%s\n' "$?"
-        ) 2>/dev/null
+            watch_diskless_child "$limit" "$!"
+        ) 2>/dev/null || return 124
     fi
     capture_pipe_read "$limit"
 }
@@ -283,11 +274,8 @@ capture_err_bounded() {
     fi
     exec 3< <(
         "$@" </dev/null 2>&1 >/dev/null &
-        p=$!
-        printf '__AC_PID__=%s\n' "$p"
-        wait "$p" 2>/dev/null
-        printf '\n__AC_RC__=%s\n' "$?"
-    ) 2>/dev/null
+        watch_diskless_child "$limit" "$!"
+    ) 2>/dev/null || return 124
     capture_pipe_read "$limit"
 }
 run() {
@@ -763,10 +751,6 @@ else
     USE_FALLBACK=1
 fi
 
-DEF_IF=""
-if capture_bounded "$CMD_TIMEOUT" def "" route -n get default; then
-    DEF_IF=$(printf '%s\n' "$CAP_OUT" | awk '/interface:/{print $2}')
-fi
 set_default_route() {
     local if_list="" i gw=""
     if capture_bounded "$CMD_TIMEOUT" iflist "" ifconfig -l; then
@@ -791,6 +775,12 @@ if [ "$USE_FALLBACK" = 1 ]; then
     if [ -f "$SUPPORT/route-state" ] && [ -x "$SUPPORT/alwaysconnect-vpnc.sh" ]; then
         say "undo the legacy route journal"
         run env ALWAYSCONNECT_ROUTE_STATE_PATH="$SUPPORT/route-state" "$SUPPORT/alwaysconnect-vpnc.sh" restore || { SCOPED_PENDING=1; note_failed "旧连接脚本恢复"; }
+    fi
+    # Sample the default route AFTER fallback cleanup so the decision reflects
+    # the post-cleanup table rather than a stale pre-cleanup tunnel route.
+    DEF_IF=""
+    if capture_bounded "$CMD_TIMEOUT" def "" route -n get default; then
+        DEF_IF=$(printf '%s\n' "$CAP_OUT" | awk '/interface:/{print $2}')
     fi
     case "$DEF_IF" in
         en[0-9]*|bridge*) say "default route via $DEF_IF (local network)";;

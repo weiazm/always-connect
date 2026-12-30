@@ -423,6 +423,9 @@ for script_path in "$ROOT/scripts/reset-network.sh" "$ROOT/scripts/uninstall.sh"
     fi
     grep -q 'base=/private/var/root' "$script_path" || { echo "FAIL missing root-private tmp base in $script_path"; exit 1; }
     grep -q 'if \[ "\$(id -u)" != 0 \]; then' "$script_path" || { echo "FAIL root must ignore timeout env var in $script_path"; exit 1; }
+    if grep -q '__AC_PID__' "$script_path"; then
+        echo "FAIL diskless capture must not mix child PID into stdout stream: $script_path"; exit 1
+    fi
 done
 python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
 from pathlib import Path
@@ -505,6 +508,29 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
     fi
     elapsed=$(( $(date +%s) - t0 ))
     [ "$elapsed" -le 4 ] || { echo "FAIL diskless capture_err_bounded took ${elapsed}s (>4s)"; exit 1; }
+    # Review #6a: fast non-newline output (e.g. curl -w '%{http_code}' -> "200")
+    # must NEVER interleave with PID control lines in diskless pipe mode.
+    for iter in $(seq 1 20); do
+        if ! capture_bounded 2 no-nl "" /bin/sh -c 'printf "200"'; then
+            echo "FAIL diskless non-newline capture exited non-zero on iter $iter (CAP_OUT=[$CAP_OUT])"; exit 1
+        fi
+        [ "$CAP_OUT" = "200" ] || { echo "FAIL diskless non-newline output corrupted on iter $iter: [$CAP_OUT]"; exit 1; }
+    done
 )
+# Review #6b: DEF_IF must be sampled AFTER fallback ledger/route cleanup (not before USE_FALLBACK=1).
+python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+fb_pos = s.index('if [ "$USE_FALLBACK" = 1 ]; then')
+restore_pos = s.index('restore_ledger_without_helper "$SUPPORT/route-ledger"', fb_pos)
+def_pos = s.index('route -n get default', fb_pos)
+case_pos = s.index('case "$DEF_IF" in', fb_pos)
+assert fb_pos < restore_pos < def_pos < case_pos, (
+    f"DEF_IF must be sampled after fallback restore: fb={fb_pos} restore={restore_pos} def={def_pos} case={case_pos}"
+)
+before_fb = s[:fb_pos]
+assert 'route -n get default' not in before_fb, "stale DEF_IF sampled before USE_FALLBACK=1 block"
+PY
 bash -n "$ROOT/scripts/reset-network.sh"
 echo 'PASS emergency recovery: process order, journal ownership, failure handling, root-private tmp, diskless bounded timeouts and shared PF preservation (stubbed)'

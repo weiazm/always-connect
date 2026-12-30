@@ -18,6 +18,7 @@ def declaration(prefix):
 
 members = [
     'enum State: Int', 'var awaitsCode: Bool', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'var showsConnected: Bool',
+    'var localNetworkRecoveryUnconfirmed: Bool',
     'var certificateProtectionText: String', 'func showGatewayRejection()',
     'func observeRelayTrust(', 'func confirmRelayRecovery()',
     'func updateNetworkHeld(', 'var cutOff: Bool',

@@ -82,8 +82,9 @@ extension HelperClient {
         switch yourTurn {
         case .phone: return .phone
         case .code, .certificate: return .code
-        // Logged in is not enough for the green lock (§134.5).
-        case nil where cutOff: return .alert
+        // Logged in is not enough for the green lock (§134.5); unconfirmed
+        // local-network recovery after disconnect also surfaces the alert badge.
+        case nil where cutOff || localNetworkRecoveryUnconfirmed: return .alert
         case nil: return GlobeIcon.badge(for: panelConnectionState, held: networkHeld, certificateRejected: gatewayTrustFailed)
         }
     }
@@ -103,11 +104,15 @@ struct PanelStatusHeader: View {
         let turn = client.yourTurn
         look = turn == .code ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "输入验证码")
             : turn == .certificate ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "等你允许使用证书")
+            : client.localNetworkRecoveryUnconfirmed
+                ? StatusLook(symbol: "exclamationmark.triangle.fill", color: .systemRed, headline: "本地网络恢复未确认")
             : StatusLook.of(displayState, held: client.networkHeld, hasCredentials: displayState != .disconnected || client.hasCredentials,
                              onDemand: client.onDemandPaused, certificateRejected: certificateRejected,
                              pendingLogin: client.loginProtectionNotice != nil, cutOff: client.cutOff)
         badge = client.statusBadge
-        self.subtitle = certificateRejected ? client.certificateProtectionText : turn != nil ? "" : (progress ??
+        self.subtitle = certificateRejected ? client.certificateProtectionText
+            : client.localNetworkRecoveryUnconfirmed ? client.detail
+            : turn != nil ? "" : (progress ??
             (client.state == .disconnected && displayState == .connecting ? client.stateLine : subtitle()))
     }
 
