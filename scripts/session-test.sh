@@ -25,7 +25,7 @@ SCENARIOS=("$@")
     own-protection-off own-protection-toggle own-reconnect-cause own-login-challenge egress-drop-dependency egress-on-while-connected direct-login-split-and-egress egress-after-late-protection proxy-only-egress-lifecycle
     proxy-only-warning-lifecycle own-disconnect-proxy-handover
     grace-expiry grace-cancelled quit-no-relaunch restart-same-boot restart-other-boot legacy-pf-state
-    own-lan-direct own-replace update-after-disconnect sigterm-releases-network sigterm-update-keeps-hold orphan-sweep journal-at-start direct-routes-journal
+    own-lan-direct own-replace own-replace-mid-load update-after-disconnect sigterm-releases-network sigterm-update-keeps-hold orphan-sweep journal-at-start direct-routes-journal
     takeover-adopted takeover-replace old-cisco-hold-takeover protection-off-adopted held-allow-update
     status-reads-never-wait-for-slow-pfctl drop-protection-off-flushes-before-egress-restart
     direct-table direct-before-hold direct-adopt old-record)
@@ -38,8 +38,10 @@ scenario() {
     chmod +x "$T/pfctl" "$T/openconnect"
     {
         echo "== $s"
+        local sleep_on_load=""
+        [ "$s" = "own-replace-mid-load" ] && sleep_on_load="0.3"
         if ! ALWAYSCONNECT_TEST_ROOT="$T" ALWAYSCONNECT_NO_ROUTES=1 ALWAYSCONNECT_TEST_GRACE=2 FAKE_UP_SECONDS=600 \
-            "$WORK/harness" "$s" 2> "$T/stderr.log"; then
+            FAKE_PFCTL_SLEEP_ON_LOAD="$sleep_on_load" "$WORK/harness" "$s" 2> "$T/stderr.log"; then
             touch "$T/failed"; echo "  pfctl calls:"; sed 's/^/    /' "$T/pfctl.log" 2>/dev/null || true
             tail -5 "$T/stderr.log" | sed 's/^/    stderr: /'
         fi

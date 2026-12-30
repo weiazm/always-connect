@@ -7218,6 +7218,26 @@ expect = [
 refs = ["DESIGN §21.23", "L21"]
 
 [[case]]
+id = "DROP-17"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh own-replace own-replace-mid-load"
+timeout_sec = 180
+title = "换服务器赶上旧引擎首次装载防火墙时不出现断线保护空窗"
+run = ["scripts/session-test.sh own-replace own-replace-mid-load"]
+expect = [
+  "旧引擎仍在首次 pfctl 装载期间被新连接替换时，supersedeOwnHolders 仍会串行递增代次，交接全程 0 次中途 -F rules / -X，仅保持 1 次 -E 引用，最终由新引擎 own:3 持有",
+]
+refs = ["DESIGN §一百四十三"]
+notes = "2026-12-30 PR #239 CI 首轮暴露 own-replace 偶发失败（本机 30 次串行复现 8/30、高并发 13/30）：HelperDaemon.startEngine 原以 isHolding 为守卫导致旧引擎首次 pfctl 未发布快照前被跳过 supersede，退出时直接清空防火墙规则。"
+
+[[case]]
 id = "OBS-00"
 feature = "network-incidents"
 type = "functional"

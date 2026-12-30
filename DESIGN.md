@@ -7909,3 +7909,17 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - CI harness：`scripts/update-check-test.sh`（本地假列表整环：首次取到、304 复用、编辑后 ETag 变化刷新、跨 5 版本含无说明中间版、旧 3 元素 `updateFound` 兼容）与 `scripts/connections-ui-test.sh`（文案、小屏高度约束及离屏渲染 12 张浅/深色截图）。
 - 签名虚拟机实测：`UPD-01`（CLI 跨版本返回与预发布去重）与 `UPD-07`（真实菜单栏面板 OCR 看到跨版本范围、前 3 条标题与「另有 1 项」）。
 - 需实测：发布 0.7.35 后在真实 Mac 上对照真实 GitHub Releases 列表核对面板、设置页和点击「查看」打开的页面（见 `I19`）。
+
+## 一百四十三、换服务器或替换连接时消除断线保护交接空窗（2026-12-30）
+
+### 143.1 现象与根因
+- PR #239 首轮 CI 的 `macos-harness` 出现 `session-test` 中 `own-replace` 失败：`FAIL the new engine holds (own:2)`（期望 `own:3`），日志中两次装载之间出现了 `-F rules`、`-F Tables`、`-X 10001`、再 `-E` 重新装载的序列；本机对修复前代码做 30 次串行 + 30 次 10 并发复现测试，空闲 8/30、高负载 13/30 稳定复现同样的空窗。
+- 根因在 `Sources/Helper/HelperDaemon.swift` 的 `startEngine`：替换正在运行的引擎时，原代码用 `if stoppingEngine != nil, dropProtection, NetworkGuard.shared.isHolding` 决定是否调用 `supersedeOwnHolders()`。`isHolding` 读取的是无锁快照 `snapshot.record.is_some()`，而旧引擎在 `NetworkGuard::apply_locked` 中先执行 `pfctl -E` 与 `pfctl -a ... -f -`，返回后才在 `record_applied` 发布快照。若替换请求恰好落在旧引擎首次装载 PF 尚未发布快照（或首连仍在启动中）的窗口，`isHolding` 返回 `false` 而跳过 `supersedeOwnHolders()`；随后旧引擎完成首次装载并响应 `stop()`，拿着未被标记过期的 `own:1` 调用 `guard.release(Some("own:1"))`，直接清空防火墙规则并释放 PF 引用，造成直到新引擎重新 `-E` 装载规则之前整机失去断线保护的真实空窗。
+
+### 143.2 修复
+- `HelperDaemon.startEngine` 去掉 `, NetworkGuard.shared.isHolding` 守卫：只要 `stoppingEngine != nil && dropProtection`，一律无条件调用 `NetworkGuard.shared.supersedeOwnHolders()`。
+- `supersede_own_holders()` 会获取 `NetworkGuard` 内部的 `state` 互斥锁，与旧引擎正在进行的 `apply_locked` 严格串行：若旧引擎先完成首次装载，代次紧接着被递增，其随后的 `release("own:1")` 因过期被忽略，原有 PF 引用与规则全程不断；若交接先于首次装载拿到锁，旧引擎随后的 `apply` 与 `release` 均因过期被忽略，由新引擎接管。
+
+### 143.3 验证级别
+- 回归用例（`DROP-17`，`core/scripts/SessionHarness.swift`）：加固 `own-replace` 校验交接全程 0 次中途 `-F rules`/`-X` 且仅 1 次 `-E`；新增 `own-replace-mid-load`（`FAKE_PFCTL_SLEEP_ON_LOAD=0.3` 确定性命中首次装载未发布快照窗口）。修复前 `own-replace-mid-load` 必现空窗失败；修复后通过，且修复后对 `own-replace` 做 30 次空闲 + 30 次并发复测 60/60 零空窗通过。
+- 签名虚拟机实测（macOS 27.3.1）：复跑 `DROP-03`、`DROP-09`、`DROP-16` 与 `OWN-TUN-11`（连着时换服务器）。
