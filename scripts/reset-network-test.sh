@@ -396,8 +396,118 @@ assert_process_calls() {
 assert_process_calls graceful 0 0 0 $'bootout\ndaemon-exited\nkill-app-41\nclear-network\nkill-app-42\nbootstrap'
 assert_process_calls force 0 0 1 $'bootout\nforce-daemon\ndaemon-exited\nkill-app-41\nclear-network'
 assert_process_calls stuck 0 0 0 $'bootout\nforce-daemon\nclear-network'
-assert_process_calls force 0 1 0 $'term\nforce-daemon\ndaemon-exited\nclear-network'
+assert_process_calls force 0 1 0 $'bootout\nforce-daemon\ndaemon-exited\nclear-network\nbootstrap'
 assert_process_calls preview 1 0 0 'clear-network'
+
+# R2-12A/B (DESIGN §152.1): in --from-app mode, launchd must NOT respawn the
+# daemon via KeepAlive.Crashed (on kill -9) or MachServices (from panel polling)
+# during cleanup or before the Final safety pass; and after cleanup finishes
+# (even if a cleanup step failed or bootstrap hits a transient error), the
+# service must be re-registered idle so future connections keep working.
+cat > "$WORK/from-app-race-harness.sh" <<'SH'
+#!/bin/bash
+set -u
+WORK=$1; RACE_MODE=$2
+LABEL=com.alwaysconnect.app.helper
+SUPPORT="$WORK/support"
+ANCHOR=com.apple/300.AlwaysConnect
+PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy
+PLIST="$WORK/daemon.plist"
+DRY=0; FROM_APP=1; KEEP_UNLOADED=0; CLEANUP_ONLY=0
+FAILED_STEPS=""; CAP_OUT=""
+mkdir -p "$SUPPORT"
+printf '{"bootSession":"b1"}\n' > "$SUPPORT/guard.json"
+job=1; daemon=1; anchor_blocked=1; respawn_count=0; bootstrap_fails=${BOOTSTRAP_FAILS:-0}
+record() { printf '%s\n' "$*" >> "$WORK/race-calls"; }
+say() { :; }
+note_failed() { FAILED_STEPS="${FAILED_STEPS:+$FAILED_STEPS、}$1"; }
+sleep() { :; }
+capture_bounded() {
+    shift 3
+    if [ "$1" = pfctl ] && [ "${4:-}" = -s ]; then
+        CAP_OUT=$([ "$anchor_blocked" = 1 ] && printf 'block drop out quick all' || true)
+        return 0
+    fi
+    if [ "$1" = pgrep ]; then
+        local rc=0
+        CAP_OUT=$("$@" 2>/dev/null) || rc=$?
+        return "$rc"
+    fi
+    CAP_OUT=""; return 0
+}
+capture_err_bounded() { shift 2; CAP_OUT=""; return 0; }
+clear_our_anchor() { anchor_blocked=0; record clear-anchor; return 0; }
+launchctl() {
+    case "$1" in
+        print) [ "$job" = 1 ] ;;
+        bootout) job=0; record bootout ;;
+        kill)
+            record term
+            if [ "$RACE_MODE" = panel-poll ]; then daemon=0; fi ;;
+        bootstrap)
+            record bootstrap
+            if [ "$bootstrap_fails" -gt 0 ]; then
+                bootstrap_fails=$((bootstrap_fails - 1))
+                return 37
+            fi
+            job=1
+            # Once re-bootstrapped while the panel is open, an immediate XPC poll
+            # may wake the idle daemon; that must happen AFTER Final safety pass.
+            if [ "$RACE_MODE" = panel-poll-after-reload ]; then daemon=1; fi
+            return 0 ;;
+        *) return 99 ;;
+    esac
+}
+pgrep() {
+    if [ "$1" = '-u' ] && [ "$2" = 0 ] && [ "$3" = '-fx' ]; then
+        [ "$daemon" = 1 ] && { echo 31; return 0; }
+        return 1
+    fi
+    return 1
+}
+kill() {
+    if [ "$2" = 31 ]; then
+        record force-daemon
+        daemon=0
+        # Real launchd KeepAlive.Crashed=true respawns immediately if still loaded.
+        if [ "$job" = 1 ]; then
+            daemon=1
+            respawn_count=$((respawn_count + 1))
+            record crashed-respawn
+            # Real adopt_at_start() reloads PF if guard.json is still on disk!
+            [ -f "$SUPPORT/guard.json" ] && { anchor_blocked=1; record adopt-reloaded-pf; }
+        fi
+    fi
+}
+pfctl() { :; }
+run() { "$@"; }
+
+source "$WORK/stop.sh"
+# Simulate Step 2 clearing PF & guard.json, and panel 2s MachServices poll during cleanup.
+rm -f "$SUPPORT/guard.json"
+clear_our_anchor
+ANCHOR_CONFIRMED=1
+if [ "$RACE_MODE" = panel-poll ] && [ "$job" = 1 ]; then
+    daemon=1
+    respawn_count=$((respawn_count + 1))
+    record mach-poll-respawn
+fi
+if [ "$RACE_MODE" = cleanup-failed ]; then
+    ROUTE_PENDING=1
+    ANCHOR_CONFIRMED=0
+fi
+source "$WORK/restart.sh"
+
+[ "$respawn_count" = 0 ] || { echo "FAIL daemon respawned during --from-app recovery ($RACE_MODE: count=$respawn_count)"; exit 1; }
+[ "$PROCESSES_CONFIRMED" = 1 ] || { echo "FAIL PROCESSES_CONFIRMED=$PROCESSES_CONFIRMED ($RACE_MODE)"; exit 1; }
+[ "$ANCHOR_CONFIRMED" = 1 ] || { echo "FAIL ANCHOR_CONFIRMED=$ANCHOR_CONFIRMED ($RACE_MODE)"; exit 1; }
+[ "$job" = 1 ] || { echo "FAIL service left unloaded after recovery ($RACE_MODE)"; exit 1; }
+SH
+for race_mode in keepalive-crash panel-poll panel-poll-after-reload cleanup-failed; do
+    : > "$WORK/race-calls"
+    BOOTSTRAP_FAILS=$([ "$race_mode" = cleanup-failed ] && echo 1 || echo 0) \
+        bash "$WORK/from-app-race-harness.sh" "$WORK" "$race_mode"
+done
 
 daemon_pattern=$(sed -n "s/^DAEMON_PATTERN='\(.*\)'$/\1/p" "$WORK/stop.sh")
 [ -n "$daemon_pattern" ]

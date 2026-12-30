@@ -630,7 +630,7 @@ processes_absent() {
 }
 
 daemon_quiescent() {
-    processes_absent daemon_pids && { [ "$FROM_APP" = 1 ] || ! daemon_registered; }
+    processes_absent daemon_pids && ! daemon_registered
 }
 
 wait_for_stop() {
@@ -645,14 +645,14 @@ wait_for_stop() {
 stop_background_service() {
     local p pids status=0
     if daemon_registered; then
-        if [ "$FROM_APP" = 0 ]; then
-            say "unload the background service"
-            run launchctl bootout "system/$LABEL"
-            UNLOADED=1
-        else
-            say "stop the background service"
-            run launchctl kill SIGTERM "system/$LABEL"
-        fi
+        # Unload for both standalone and --from-app recovery (DESIGN §152.1):
+        # launchctl bootout never marks the service disabled, prevents
+        # KeepAlive.Crashed or panel MachServices polling from respawning
+        # the daemon mid-cleanup, and reload_background_service loads it
+        # back idle after the final safety pass.
+        say "unload the background service"
+        run launchctl bootout "system/$LABEL"
+        UNLOADED=1
     fi
     if [ "$DRY" = 0 ] && wait_for_stop daemon_quiescent; then return 0; fi
     pids=$(daemon_pids) || status=$?
@@ -906,16 +906,11 @@ if [ "$FROM_APP" = 0 ] && [ "$DRY" = 0 ]; then
     fi
 fi
 
-# The background service back in place, idle: nothing is held any more,
-# so it starts only when the App asks and exits again without it.
-if [ "$UNLOADED" = 1 ] && [ "$KEEP_UNLOADED" = 0 ] && [ "$PROCESSES_CONFIRMED" = 1 ] && [ -f "$PLIST" ]; then
-    say "load the background service again (idle)"
-    run launchctl bootstrap system "$PLIST" || note_failed "重新登记空闲后台服务"
-fi
-
 # Final safety pass: if any AlwaysConnect process survived earlier stop steps
 # (or timed out), it may have reloaded our PF anchor after Step 2. Report any
 # surviving processes explicitly and re-check / re-flush our PF anchor (§145.4).
+# Run BEFORE reloading the background service so --from-app panel polling
+# cannot wake a fresh daemon and trigger a false surviving-process failure (§152.1).
 if [ "$DRY" = 0 ] && declare -F clear_our_anchor >/dev/null 2>&1; then
     SURVIVING_PROCS=""
     add_surviving() {
@@ -969,6 +964,33 @@ if [ "$DRY" = 0 ] && declare -F clear_our_anchor >/dev/null 2>&1; then
         run pfctl -a "$PROXY_ANCHOR" -F rules || true
     fi
 fi
+
+# The background service back in place, idle: nothing is held any more,
+# so it starts only when the App asks and exits again without it.
+# Runs AFTER the final safety pass with bounded retries on transient bootout
+# teardown errors so the service is never left unloaded (§152.1).
+reload_background_service() {
+    [ "$UNLOADED" = 1 ] && [ "$KEEP_UNLOADED" = 0 ] && [ "$DRY" = 0 ] && [ -f "$PLIST" ] || return 0
+    if [ "$PROCESSES_CONFIRMED" != 1 ]; then
+        [ "$FROM_APP" = 1 ] && processes_absent daemon_pids || return 0
+    fi
+    say "load the background service again (idle)"
+    local attempt
+    for attempt in 1 2 3; do
+        if daemon_registered; then
+            UNLOADED=0
+            return 0
+        fi
+        if run launchctl bootstrap system "$PLIST"; then
+            UNLOADED=0
+            return 0
+        fi
+        [ "$attempt" -lt 3 ] && sleep 0.5
+    done
+    note_failed "重新登记空闲后台服务"
+    return 1
+}
+reload_background_service || true
 
 # 6 verify
 [ -n "${FAILED_STEPS:-}" ] && say "以下步骤未能完成或已超时：$FAILED_STEPS"
