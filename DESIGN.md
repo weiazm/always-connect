@@ -8592,14 +8592,18 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 159.2 做法
 - `core/src/pf_verify/states.rs` 新增 `BlockingPolicy::for_tunnel(physical_interface, verified_gateways, lan_networks, direct_ips)`：保留 `lo0`、`utun*`、已核验网关（不限端口）、物理口允许的局域网/直连网段与当前有效的 `<ac_direct>` 地址，拒绝端口 53 与其余公网物理口状态；浮动/转换/有歧义表仍按 §94.2 回退整表 `flush_states`。
-- `core/src/network_guard/state_cleanup.rs` 与 `core/src/network_guard.rs`：
-  - `Guard::apply` 在首次进入已确认的阻塞态（`!was_blocking`）或收紧允许名单/网关/关停 `<ac_direct>` 时调用 `clear_blocking_states_locked`，稳态重复加载不扫描状态表（零常驻开销）。
-  - `Guard::audit_pf` 恢复阻塞锚点、`Guard::update_held_allow_networks` 收缩阻塞态网段、`Guard::take_over_for_own` 接管/收紧阻塞态、`Guard::set_direct_blocked(true)` 关停 `<ac_direct>` 时同步执行 `clear_blocking_states_locked`；无法全部确认清净时保留拦截规则并沿用 `OLD_STATE_NOTICE`。
+- `core/src/network_guard.rs` 与 `core/src/network_guard/state_cleanup.rs` 在 `State` 中统一维护单一标志 `states_cleared: bool`（不再由各调用方分散判断，R5-1）：
+  - **统一置假**：解除封网（`release_locked`）、装载连接态规则（`connected == true`）、接管上次记录（`adopt_at_start`、`take_over_held_set`）、外部停用/丢失锚点（`audit_pf`、`confirm_active` 失败）、放行名单/网关/`negotiated_flow`/直连表收紧（含 `block_direct: false -> true`、`direct_table: true -> false`、`remove_direct`、`flush_direct`）均将 `states_cleared` 置为 `false`。
+  - **统一清理**：任何一次封网规则成功装载确认后（统一收口在 `apply_locked`、`adopt_at_start`、`verify_login_locked` / `apply_deadline_rules`），只要 `states_cleared == false` 就执行一次 `ensure_blocking_states_cleared_locked`；清净才置 `true`，清不净保持 `false` 并保留 `OLD_STATE_NOTICE`（供下次封网装载自动重试）。`verify_login_locked` 复用同一标志避免重复扫描；稳态重复装载保持 `true` 不扫描，零额外常驻开销。
 
 ### 159.3 验证级别
 - Rust 单元测试（先证修复前失败、再证修复后通过）：
   - `pf_verify::tests::tunnel_blocking_policy_preserves_tunnels_gateway_lan_direct_and_kills_public_and_dns`
   - `network_guard::tests::apply_entering_blocking_clears_preexisting_physical_states_and_keeps_allowed_ones`
   - `network_guard::tests::audit_pf_restoring_blocking_anchor_clears_floating_states_via_fallback`
+  - `network_guard::tests::r5_1_adopt_at_start_clears_preexisting_states_and_retries_if_unconfirmed`
+  - `network_guard::tests::r5_1_install_login_empty_gateway_fallback_clears_preexisting_states`
+  - `network_guard::tests::r5_1_clearing_direct_table_while_blocking_kills_former_direct_state`
+  - `network_guard::tests::r5_1_every_blocking_load_entry_point_is_registered_and_clears_old_states`（源码静态扫描硬编码全部 15 个封网装载入口防遗漏，并逐一实测装完后 `states_cleared == true` 且旧状态已清）
 - 静态门禁（`arch-guard-check.py`、`ffi-abi-check.py`、`feature-coverage-check-test.sh`）与 Rust 单元测试通过；虚拟机 `ENV-06` 复跑待集成后执行。
 - 注：本次未在 `ENV-06` 既有产物中看到当时来宾的 `pfctl -vv -s states` 快照与两包原始头部（临时抓包文件已按脱敏约定销毁），因此尚无法事后确认 macOS 27.3.1 来宾里最初是哪条系统锚点建立了该状态；若复跑仍出现非零禁止包，需在测试观察器中补充无地址/无载荷的 `pfctl -s states` 接口计数与 TCP 标志统计进一步取证。

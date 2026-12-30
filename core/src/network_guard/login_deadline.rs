@@ -250,6 +250,7 @@ impl Guard {
         let mut inputs = inputs.clone();
         inputs.lan_closed = state.login.lan_closed;
         let rules = text(false, &inputs).ok_or("登录保护规则无效")?;
+        Self::prepare_state_cleanup_for_load(state, false, &inputs);
         let deadline = Instant::now() + PF_LOAD_LIMIT;
         state.pf.acquire_enable_before(deadline).map_err(|()| LOAD_FAILED)?;
         let candidate = super::Record {
