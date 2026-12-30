@@ -733,6 +733,8 @@ jobs:
           ALWAYSCONNECT_TEST_OPENCONNECT=/tmp/oc-bundle/bin/openconnect scripts/relay-test.sh "$HELPER"
       - name: Connections settings scroll and resize (sample data)
         run: scripts/connections-ui-test.sh
+      - name: Four-surface display consistency across all 12 states (C-15, DESIGN §146.5)
+        run: scripts/display-consistency-test.sh
       - name: Certificate relay harness (mock gateway demanding a client certificate)
         # Sources/App/CertificateRelay.swift with test certificates only
         # (DESIGN.md §二十三): CSTP reassembly, one TLS record per packet

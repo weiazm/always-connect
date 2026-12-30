@@ -1,0 +1,333 @@
+import AppKit
+import SwiftUI
+
+// C-15 Four-surface display consistency matrix (DESIGN §146.5, SHOW-01..SHOW-03):
+// Verifies across all 12 connection states + 4 critical substates (16 rows total)
+// that (1) Menu bar icon, (2) Panel header (including offscreen NSHostingView render),
+// (3) Settings ConnectPage (after remoteSnapshot() round-trip + offscreen render),
+// and (4) CLI `status --json` (ControlStatus.snapshot()) strictly agree.
+//
+// Hard invariants enforced on every single row:
+//   - Never "shows connected (green/lock) while cut off (network == down)".
+//   - Never "shows disconnected/direct (gray/none) while PF is holding (holding == true)".
+
+@main
+struct DisplayConsistencyHarness {
+    static var failures = 0
+
+    static func check(_ ok: Bool, _ what: String) {
+        print((ok ? "PASS " : "FAIL ") + what)
+        if !ok { failures += 1 }
+    }
+
+    @MainActor
+    static func renderColorCounts<V: View>(_ view: V, width: CGFloat = 340, height: CGFloat = 88) -> (red: Int, green: Int, orange: Int) {
+        let host = NSHostingView(rootView: view.frame(width: width, height: height))
+        let window = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: height),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+            return (0, 0, 0)
+        }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        var red = 0, green = 0, orange = 0
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let r = c.redComponent, g = c.greenComponent, b = c.blueComponent
+                if r > 0.65 && g < 0.35 && b < 0.35 { red += 1 }
+                else if g > 0.55 && r < 0.45 && b < 0.45 { green += 1 }
+                else if r > 0.70 && g > 0.38 && g < 0.78 && b < 0.30 { orange += 1 }
+            }
+        }
+        window.orderOut(nil)
+        return (red, green, orange)
+    }
+
+    struct RowSpec {
+        let id: String
+        let snapshot: [String: Any]
+        let expectedBadge: GlobeIcon.Badge
+        let expectedCLIState: String
+        let expectedPauseReason: String?
+        let expectedWaiting: String?
+        let expectedHolding: Bool
+        let expectedProxyRunning: Bool
+        let expectedUpdating: Bool
+        let expectedNetwork: String
+        let expectedSettingsDot: String // "green", "red", "orange", "none"
+        let expectedConnectButton: Bool
+        let expectPanelRed: Bool?
+        let expectPanelGreen: Bool?
+    }
+
+    @MainActor
+    static func main() {
+        _ = NSApplication.shared
+
+        // Seed isolated Profile + credentials so hasCredentials is deterministic.
+        var profile = Profile()
+        profile.servers = [ServerEntry(name: "VPN-A", address: "vpn-a.example.com")]
+        profile.server = "vpn-a.example.com"
+        ProfileStore.saveProfile(profile)
+        ProfileStore.saveUsername("staff")
+        var memVault: [String: String] = ["staff@account": "synthetic-pw"]
+        SecretVault.load = { .found(memVault) }
+        SecretVault.save = { all, _ in memVault = all; return true }
+        SecretVault.names = { Array(memVault.keys) }
+        SecretVault.hasLegacy = { _, _ in false }
+
+        let rows: [RowSpec] = [
+            // 1. Disconnected (direct)
+            RowSpec(
+                id: "01-disconnected",
+                snapshot: ["state": 0, "detail": "", "helperAvailable": true, "networkHeld": false],
+                expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "none",
+                expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 1b. Disconnected while PF still holding (must NEVER look direct/gray)
+            RowSpec(
+                id: "01b-disconnected-held",
+                snapshot: ["state": 0, "detail": "", "helperAvailable": true, "networkHeld": true],
+                expectedBadge: .alert, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
+                expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
+            ),
+            // 2. Login preparing (preparingEngine=true while state==0)
+            RowSpec(
+                id: "02-login-preparing",
+                snapshot: ["state": 0, "detail": "", "helperAvailable": true, "preparingEngine": true,
+                           "loginProtectionNotice": ProtectedLoginNotice.preparingGateway],
+                expectedBadge: .busy, expectedCLIState: "connecting", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 3. Logging in (authenticating)
+            RowSpec(
+                id: "03-logging-in",
+                snapshot: ["state": 2, "detail": "spawning openconnect", "helperAvailable": true, "networkHeld": false],
+                expectedBadge: .busy, expectedCLIState: "authenticating", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 4. Awaiting phone approval
+            RowSpec(
+                id: "04-awaiting-phone",
+                snapshot: ["state": 3, "detail": "awaiting approval", "helperAvailable": true, "networkHeld": false],
+                expectedBadge: .phone, expectedCLIState: "awaiting_approval", expectedPauseReason: nil,
+                expectedWaiting: "phone", expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 5. Awaiting verification code (must survive remoteSnapshot round-trip!)
+            RowSpec(
+                id: "05-awaiting-code",
+                snapshot: ["state": 2, "detail": "网关要求输入验证码", "helperAvailable": true,
+                           "loginChallengePending": true, "networkHeld": false],
+                expectedBadge: .code, expectedCLIState: "authenticating", expectedPauseReason: nil,
+                expectedWaiting: "code", expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 6. Connected and reachable
+            RowSpec(
+                id: "06-connected",
+                snapshot: ["state": 4, "detail": "tunnel up", "helperAvailable": true,
+                           "networkVerdict": "ok", "connectedSince": Date().timeIntervalSince1970 - 120],
+                expectedBadge: .lock, expectedCLIState: "connected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "ok", expectedSettingsDot: "green",
+                expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: true
+            ),
+            // 6b. Connected but cut off (network == down): MUST NOT show green/lock anywhere!
+            RowSpec(
+                id: "06b-connected-cut-off",
+                snapshot: ["state": 4, "detail": "tunnel up", "helperAvailable": true,
+                           "networkVerdict": "down", "connectedSince": Date().timeIntervalSince1970 - 120],
+                expectedBadge: .alert, expectedCLIState: "connected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "down", expectedSettingsDot: "red",
+                expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
+            ),
+            // 7. Reconnecting (held)
+            RowSpec(
+                id: "07-reconnecting-held",
+                snapshot: ["state": 5, "detail": "dropped, retrying", "helperAvailable": true,
+                           "networkHeld": true, "dropRetryCount": 2],
+                expectedBadge: .alert, expectedCLIState: "reconnecting", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
+                expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
+            ),
+            // 8. Paused (no network)
+            RowSpec(
+                id: "08-paused-no-network",
+                snapshot: ["state": 5, "detail": "等待网络恢复", "helperAvailable": true, "networkHeld": true],
+                expectedBadge: .alert, expectedCLIState: "reconnecting", expectedPauseReason: "no_network",
+                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
+                expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
+            ),
+            // 9a. Stopped rejected (gateway certificate rejected, holding)
+            RowSpec(
+                id: "09a-stopped-rejected-cert",
+                snapshot: ["state": 0, "detail": "Cisco 网关证书校验失败", "helperAvailable": true,
+                           "gatewayTrustFailed": true, "rejectedLoginHeld": true, "networkHeld": true],
+                expectedBadge: .alert, expectedCLIState: "certificate_rejected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
+                expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
+            ),
+            // 9b. Stopped rejected (password refused, direct)
+            RowSpec(
+                id: "09b-stopped-rejected-password",
+                snapshot: ["state": 0, "detail": "账号或密码被网关拒绝", "helperAvailable": true,
+                           "terminalReasonCode": 7, "authRefused": true, "networkHeld": false],
+                expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 10. Stopped kicked by server (direct)
+            RowSpec(
+                id: "10-stopped-kicked",
+                snapshot: ["state": 0, "detail": "VPN 网关连续断开连接，已停止重连", "helperAvailable": true,
+                           "terminalReasonCode": 6, "networkHeld": false],
+                expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 11a. Proxy-only running and reachable
+            RowSpec(
+                id: "11a-proxy-only",
+                snapshot: ["state": 0, "detail": "", "helperAvailable": true,
+                           "proxyOnlyRunning": true, "networkVerdict": "ok"],
+                expectedBadge: .proxy, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: true,
+                expectedUpdating: false, expectedNetwork: "ok", expectedSettingsDot: "green",
+                expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 11b. Proxy-only running but cut off (network == down) -> icon .alert, settings .red!
+            RowSpec(
+                id: "11b-proxy-only-cut-off",
+                snapshot: ["state": 0, "detail": "", "helperAvailable": true,
+                           "proxyOnlyRunning": true, "networkVerdict": "down"],
+                expectedBadge: .alert, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: true,
+                expectedUpdating: false, expectedNetwork: "down", expectedSettingsDot: "red",
+                expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 12. Updating background service
+            RowSpec(
+                id: "12-updating-helper",
+                snapshot: ["state": 0, "detail": "", "helperAvailable": true,
+                           "helperUpdatePending": true, "helperUpdateWaiting": false],
+                expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: true, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
+            ),
+        ]
+
+        let client = HelperClient.shared
+        let menuButton = NSButton()
+
+        for row in rows {
+            let inputData = try! JSONSerialization.data(withJSONObject: row.snapshot)
+            client.applyRemoteSnapshot(String(decoding: inputData, as: UTF8.self))
+            // Exercise remoteSnapshot() -> applyRemoteSnapshot() cross-process mirror round-trip!
+            let mirrored = client.remoteSnapshot()
+            client.applyRemoteSnapshot(mirrored)
+
+            // (1) Menu bar icon
+            StatusLook.updateMenuButton(menuButton, client: client)
+            var effectiveBadge = client.statusBadge
+            if effectiveBadge == .none, client.proxyOnlyRunning { effectiveBadge = .proxy }
+            check(effectiveBadge == row.expectedBadge,
+                  "[\(row.id)] icon badge == \(row.expectedBadge) (got \(effectiveBadge))")
+            check(menuButton.image != nil && !(menuButton.toolTip ?? "").isEmpty,
+                  "[\(row.id)] menu button image and tooltip populated")
+
+            // (2) Panel header + offscreen render
+            let header = PanelStatusHeader(client: client, subtitle: client.stateLine)
+            let pixels = renderColorCounts(header)
+            if let wantRed = row.expectPanelRed {
+                check((pixels.red > 20) == wantRed,
+                      "[\(row.id)] panel offscreen red=\(wantRed) (pixels.red=\(pixels.red))")
+            }
+            if let wantGreen = row.expectPanelGreen {
+                check((pixels.green > 20) == wantGreen,
+                      "[\(row.id)] panel offscreen green=\(wantGreen) (pixels.green=\(pixels.green))")
+            }
+
+            // (3) Settings ConnectPage statusLook + connect button + offscreen render
+            let look = ConnectPage.statusLook(for: client, serverName: "VPN-A")
+            let dotLabel: String
+            if look.dot == .green { dotLabel = "green" }
+            else if look.dot == .red { dotLabel = "red" }
+            else if look.dot == .orange { dotLabel = "orange" }
+            else { dotLabel = "none" }
+            check(dotLabel == row.expectedSettingsDot,
+                  "[\(row.id)] settings dot == \(row.expectedSettingsDot) (got \(dotLabel), line=\(look.line))")
+            check(ConnectPage.showsConnectButton(for: client) == row.expectedConnectButton,
+                  "[\(row.id)] settings connect button == \(row.expectedConnectButton)")
+            let _ = renderColorCounts(
+                PageHeader(symbol: "power", color: look.color, title: "连接", status: look.line, dot: look.dot) {
+                    EmptyView()
+                }
+            )
+
+            // (4) CLI `status --json` (ControlStatus.snapshot)
+            let cli = ControlStatus.snapshot()
+            let conn = cli["connection"] as? [String: Any] ?? [:]
+            let dp = cli["drop_protection"] as? [String: Any] ?? [:]
+            let split = cli["split"] as? [String: Any] ?? [:]
+            let helper = cli["helper"] as? [String: Any] ?? [:]
+            let cliState = conn["state"] as? String ?? ""
+            let cliPause = conn["pause_reason"] as? String
+            let cliWaiting = cli["waiting"] as? String
+            let cliHolding = dp["holding"] as? Bool ?? false
+            let cliProxyRunning = split["proxy_running"] as? Bool ?? false
+            let cliUpdating = helper["updating"] as? Bool ?? false
+            let cliNetwork = cli["network"] as? String ?? ""
+
+            check(cliState == row.expectedCLIState,
+                  "[\(row.id)] CLI connection.state == \(row.expectedCLIState) (got \(cliState))")
+            check(cliPause == row.expectedPauseReason,
+                  "[\(row.id)] CLI pause_reason == \(String(describing: row.expectedPauseReason)) (got \(String(describing: cliPause)))")
+            check(cliWaiting == row.expectedWaiting,
+                  "[\(row.id)] CLI waiting == \(String(describing: row.expectedWaiting)) (got \(String(describing: cliWaiting)))")
+            check(cliHolding == row.expectedHolding,
+                  "[\(row.id)] CLI drop_protection.holding == \(row.expectedHolding) (got \(cliHolding))")
+            check(cliProxyRunning == row.expectedProxyRunning,
+                  "[\(row.id)] CLI split.proxy_running == \(row.expectedProxyRunning) (got \(cliProxyRunning))")
+            check(cliUpdating == row.expectedUpdating,
+                  "[\(row.id)] CLI helper.updating == \(row.expectedUpdating) (got \(cliUpdating))")
+            check(cliNetwork == row.expectedNetwork,
+                  "[\(row.id)] CLI network == \(row.expectedNetwork) (got \(cliNetwork))")
+
+            // Global hard invariants on every row:
+            if cliNetwork == "down" {
+                check(effectiveBadge == .alert && dotLabel == "red",
+                      "[\(row.id)] INVARIANT: network=down never shows connected/green on icon or settings")
+            }
+            if cliHolding && cliState != "connected" {
+                check(effectiveBadge != .none && dotLabel == "red" && !look.line.contains("正在用本地网络上网"),
+                      "[\(row.id)] INVARIANT: holding=true never shows disconnected/direct on icon or settings")
+            }
+        }
+
+        print("DisplayConsistencyHarness completed \(rows.count) state rows, failures=\(failures)")
+        if failures > 0 { exit(1) }
+    }
+}

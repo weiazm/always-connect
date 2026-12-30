@@ -27,7 +27,7 @@ pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
 PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
-list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
+list-rules config-share secret-vault geo-update neighbors connections connections-ui display-consistency uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery update-check install-script
 install-policy dns-forwarder dns-picker rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
@@ -172,6 +172,7 @@ check_geo-update() { "$REPO/scripts/geo-update-test.sh" > "$WORK/ac-geo-update.l
 check_neighbors() { "$REPO/scripts/neighbors-test.sh" > "$WORK/ac-neighbors.log" 2>&1 && pass neighbors || { fail neighbors; grep FAIL "$WORK/ac-neighbors.log" || true; }; }
 check_connections() { "$REPO/scripts/connections-test.sh" > "$WORK/ac-connections.log" 2>&1 && pass connections || { fail connections; grep FAIL "$WORK/ac-connections.log" || true; }; }
 check_connections-ui() { "$REPO/scripts/connections-ui-test.sh" && pass connections-ui || fail connections-ui; }
+check_display-consistency() { "$REPO/scripts/display-consistency-test.sh" && pass display-consistency || fail display-consistency; }
 check_uninstall() { "$REPO/scripts/uninstall-test.sh" > "$WORK/ac-uninstall.log" 2>&1 && pass uninstall || { fail uninstall; grep FAIL "$WORK/ac-uninstall.log" || true; }; }
 check_privileged-bundle() { "$REPO/scripts/privileged-bundle-test.sh" && pass privileged-bundle || fail privileged-bundle; }
 check_service-swap() { "$REPO/scripts/service-swap-test.sh" > "$WORK/ac-service-swap.log" 2>&1 && pass service-swap || { fail service-swap; grep FAIL "$WORK/ac-service-swap.log" || true; }; }

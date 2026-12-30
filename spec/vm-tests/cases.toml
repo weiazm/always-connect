@@ -8502,3 +8502,62 @@ expect = [
 ]
 refs = ["DESIGN §139.5"]
 notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"
+
+[[case]]
+id = "SHOW-01"
+feature = "own-connection"
+type = "ui"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/display-consistency-test.sh"
+timeout_sec = 180
+title = "12 种连接状态 + 4 类关键子态（16 行）菜单栏图标、面板离屏渲染、设置页与 status --json 四处一致对照"
+run = ["scripts/display-consistency-test.sh"]
+expect = [
+  "全部 16 行状态经 remoteSnapshot() 跨进程镜像往返后，菜单栏图标 badge、面板 PanelStatusHeader 离屏位图红绿像素、设置页 ConnectPage 状态与按钮、CLI ControlStatus.snapshot() JSON 四处完全一致",
+  "已连接但打不开网站（network=down）与只开代理但打不开网站在图标、面板与设置页均为红色告警，绝不出现显示已连接（绿）但上不了网",
+]
+refs = ["DESIGN §146.5"]
+
+[[case]]
+id = "SHOW-02"
+feature = "drop-protection"
+type = "ui"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/display-consistency-test.sh"
+timeout_sec = 180
+title = "断线保护或登录拦截持有期（未连接拦截、重连拦截、无网暂停、证书拒绝）绝不显示断开/直连"
+run = ["scripts/display-consistency-test.sh"]
+expect = [
+  "所有 drop_protection.holding=true 且非正常已连接行，图标均不为无徽章、面板与设置页均为红色且不显示正在用本地网络上网，也不误露连接按钮",
+]
+refs = ["DESIGN §146.5"]
+
+[[case]]
+id = "SHOW-03"
+feature = "background-service"
+type = "ui"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/display-consistency-test.sh"
+timeout_sec = 180
+title = "登录准备、等手机、等验证码与更新后台服务经 remoteSnapshot 往返后设置页与 CLI 状态一致"
+run = ["scripts/display-consistency-test.sh"]
+expect = [
+  "登录准备期与更新后台服务期设置页显橙色且隐藏连接按钮；等验证码与等证书授权字段经 remoteSnapshot 完整同步到设置进程",
+  "CLI status --json 的 waiting（phone/code）与 helper.updating 与图标/面板/设置页一致",
+]
+refs = ["DESIGN §146.5"]

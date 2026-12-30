@@ -1,0 +1,26 @@
+#!/bin/bash
+# C-15 Four-surface display consistency matrix (DESIGN.md §146.5):
+# Verifies Menu bar icon, Panel header (offscreen NSHostingView), Settings
+# ConnectPage (after remoteSnapshot round-trip + offscreen render), and CLI
+# `status --json` across all 12 connection states + 4 critical substates.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+cd "$ROOT"
+(cd core && cargo build --release --quiet)
+sed "s/group\.com\.alwaysconnect\.app/com.example.$(basename "$WORK")/g" Sources/Shared/Models.swift > "$WORK/Models.swift"
+sed 's|"/opt/cisco/|"/nonexistent/display-consistency-test/|g' Sources/App/CiscoProfiles.swift > "$WORK/CiscoProfiles.swift"
+SOURCES=("$WORK/Models.swift" "$WORK/CiscoProfiles.swift")
+for file in Sources/App/*.swift Sources/Shared/*.swift; do
+    case "$file" in
+        */AlwaysConnectApp.swift|*/Models.swift|*/CiscoProfiles.swift) ;;
+        *) SOURCES+=("$file") ;;
+    esac
+done
+swiftc -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name DisplayConsistencyHarness "${SOURCES[@]}" \
+    core/scripts/DisplayConsistencyHarness.swift core/target/release/libalwaysconnect_core.a \
+    -o "$WORK/DisplayConsistencyHarness" > "$WORK/swift.log" 2>&1 || { cat "$WORK/swift.log"; exit 1; }
+ALWAYSCONNECT_GEODATA="$ROOT/core/scripts/fixtures/geodata" ALWAYSCONNECT_GEO_DIR="$WORK/geo" \
+    "$WORK/DisplayConsistencyHarness"
