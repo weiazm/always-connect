@@ -402,4 +402,49 @@ mod tests {
         ]);
         assert!(sanitized(&injected).is_empty());
     }
+
+    #[test]
+    fn persisted_file_events_jsonl_seven_faults() {
+        use std::os::unix::fs::PermissionsExt;
+        let non_root = unsafe { libc::geteuid() != 0 };
+        let at = MAX_AGE;
+        let valid_line = serde_json::to_string(&Entry {
+            at, code: Code::LoginStart, attempt: Some(1), detail: None, index: None, count: 1,
+        }).unwrap();
+
+        // 1-5: corrupt, truncated, empty, legacy/minimal (missing optional fields), future unknown field.
+        let cases: &[(&str, String, usize)] = &[
+            ("corrupt", format!("not-json\n{valid_line}\n"), 1),
+            ("truncated", format!("{valid_line}\n{{\"at\":{at},\"code\":\"login"), 1),
+            ("empty", String::new(), 0),
+            ("legacy", format!("{{\"at\":{at},\"code\":\"login-start\",\"count\":1}}\n{{\"at\":{at},\"code\":\"login-start\"}}\n"), 1),
+            ("future", format!("{valid_line}\n{{\"at\":{at},\"code\":\"login-start\",\"count\":1,\"futureExtra\":1}}\n"), 1),
+        ];
+        for (name, content, expected) in cases {
+            let entries = decode(content.as_bytes(), at);
+            assert_eq!(entries.len(), *expected, "events.jsonl {name} fault");
+        }
+
+        // 6: read-only directory returns Err cleanly without panic.
+        if non_root {
+            let ro = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(ro.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            let res = write(ro.path(), [Entry {
+                at, code: Code::LoginStart, attempt: Some(2), detail: None, index: None, count: 1,
+            }], at);
+            assert!(res.is_err(), "read-only events dir must return error");
+            let _ = std::fs::set_permissions(ro.path(), std::fs::Permissions::from_mode(0o700));
+        }
+
+        // 7: power-loss half-written tmp beside valid events.jsonl does not disturb writes/reads.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        write(dir.path(), [Entry {
+            at, code: Code::LoginStart, attempt: Some(3), detail: None, index: None, count: 1,
+        }], at).unwrap();
+        std::fs::write(dir.path().join(".events.jsonl.tmp.999"), b"{\"at\":").unwrap();
+        let store = Store::open_history(dir.path()).unwrap();
+        let raw = store.read(FILE, MAX_BYTES).unwrap();
+        assert_eq!(decode(&raw, at).len(), 1);
+    }
 }

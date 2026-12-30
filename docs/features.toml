@@ -32,6 +32,7 @@
 "111" = "来宾 DNS 夹具的首次启动等待与失败记录，属于仓库测试。"
 "118" = "低版本 macOS 界面布局、长服务器名截断与分组表单脚注对齐兼容修复，属于现有界面的兼容性修复。"
 "141" = "提前排查 F-01～F-06 的来宾回归用例与随机组合演练 CHAOS-01，属于仓库测试。"
+"146" = "乙批测试覆盖（C-04 状态×事件矩阵、C-05 落盘文件、C-06 升级兼容、C-07 边界输入、C-15 显示一致），属于仓库测试与门禁。"
 
 [[feature]]
 id = "network-incidents"
@@ -75,7 +76,7 @@ diagnostics_bundle = "connection"
 share = "general.drop_protection"
 uninstall = "恢复网络，清除防火墙锚点及持有记录"
 cli = ["drop-protection.set"]
-tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "scripts/on-demand-test.sh", "core/src/network_check.rs", "core/src/network_guard.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs"]
+tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "scripts/on-demand-test.sh", "scripts/persisted-files-test.sh", "core/src/persisted_files_tests.rs", "core/src/network_check.rs", "core/src/network_guard.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs"]
 mac_proof = "H8"
 
 [[feature]]

@@ -7972,3 +7972,12 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+## 一百四十六、乙批测试覆盖：状态×事件表、落盘文件、升级、边界输入与显示一致（2026-12-30）
+
+### 146.2 C-05 落盘文件七种故障矩阵（`FILE-01`～`FILE-05`）
+
+- **全量覆盖对象与七类故障**：按 `spec/test-coverage.md` C-05，对后台服务与 App 落盘的 `guard.json`（含遗留 `pf-state.json`、`proxy-pf-token`）、`last-release.json`、`route-ledger`（含遗留 `route-state`、`direct-routes`）、`proxy-routes`、`session.json`（Rust 引擎与 Swift `CookieStore`）、`login-gateway-cache.json`、`network-fallback/pending/deadline.json`（含遗留 `host-network.json`）、`events.jsonl`、`incidents/rate.json` 与快照、`service-update.pending`、`GeoData/{geosite.txt, version}`、`appSettings`、`profile`、`rules`、`dropHistory`、`alwaysconnect-vpnc.sh`，统一以表驱动注入 7 种故障：损坏、半截、空文件、旧格式、未来版本、无写权限（`0500` 只读目录）、写到一半断电（残留 `.tmp`）。
+- **验证不变量**：损坏/半截/空 `guard.json` 启动自动清空 pf 不将用户困在断网；同开机有效/未来版/带残留 `.tmp` 的 `guard.json` 正常接管不漏；无写权限时 pf 仍在内存强制生效，设置备份不可写时拒绝覆盖原数据；缓存与 `vpnc-script` 损坏后自动安全重建。
+- **实现与接入**：Rust 侧位于 `core/src/persisted_files_tests.rs` 及 `network_fallback.rs` / `event_history.rs` / `network_snapshot/store.rs` 单测；Swift 侧位于 `core/scripts/PersistedFilesTest.swift` + `scripts/persisted-files-test.sh`，接入 `scripts/local-checks.sh` 与 CI，登记为 `FILE-01`～`FILE-05`。
+- **验证级别**：Rust 单测（Linux + macOS CI）与 Swift CI harness（隔离 `UserDefaults` 与 `mktemp` 目录，不触碰真实系统配置与网络）。

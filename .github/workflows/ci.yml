@@ -674,6 +674,8 @@ jobs:
         run: scripts/on-demand-test.sh
       - name: Egress notification actions and recovery (mock settings and delivery)
         run: scripts/egress-notification-test.sh
+      - name: Persisted-file seven-fault matrix (C-05, DESIGN §146.2)
+        run: scripts/persisted-files-test.sh
 
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.

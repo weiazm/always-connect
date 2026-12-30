@@ -84,3 +84,6 @@ pub fn reset_child_signals(cmd: &mut std::process::Command) {
 }
 
 pub mod on_demand;
+
+#[cfg(test)]
+mod persisted_files_tests;
