@@ -22,6 +22,7 @@ TIERS = ("smoke", "p0", "full")
 DELEGATED_MOCKS = {
     "scripts/proxy-redirect-test.sh": "ci",
     "scripts/socks5-interop-test.sh": "ci",
+    "scripts/ci-macos-e2e-runner.sh": "ci",
     "scripts/split-test.sh": "real-mac",
 }
 

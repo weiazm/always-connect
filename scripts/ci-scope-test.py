@@ -35,6 +35,7 @@ CASES = [
      {"Sources/Helper/NetworkFallback.swift": ['+@_silgen_name("ac_x") func ac_x()']},
      {"code": True, "intel": True}),
     ("bundled binaries", "pull_request", ["scripts/bundle-openconnect.sh"], {}, {"code": True, "intel": True}),
+    ("real macOS runner E2E script", "pull_request", ["scripts/ci-macos-e2e-runner.sh"], {}, {"code": True, "intel": True}),
     ("a new version runs what its release needs", "pull_request", ["Sources/App/Info.plist"], {}, {"code": True, "intel": True}),
 ]
 
