@@ -212,9 +212,9 @@ def case_env_03(scratch)
         check(vm_proxy_https(scratch, PROXY_HOST, baseline_proxy_ip.to_s).zero?, 'Baseline proxy HTTPS failed')
         observed[:baseline_proxy_ip] = baseline_proxy_ip.to_s
 
-        # Change 1: .2 -> .10 (with zero-leak packet capture inside 40s window)
+        # Change 1: .2 -> .10 -> .2 (with zero-leak packet capture + settle after rollback)
         observed[:change_1_leak_check] = connected_without_leaks(session) do
-          VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['10']) do |lease|
+          step1 = VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['10']) do |lease|
             settled_s = connected_settled(session, seconds: 45)
             env_verify_tunnel_dns(session, observed, 'change1')
             check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 1st same-network IP change')
@@ -228,17 +228,16 @@ def case_env_03(scratch)
                   "Unexpected status after 1st IP change: #{st.slice('connection', 'last_error').inspect}")
             { step: 1, dhcp_change: lease.applied, settled_s: settled_s, proxy_ip: after_ip.to_s }
           end
+          # Change 2: .10 -> .2 (DHCP restore) must settle before positive-control ping
+          settled_restore_s = connected_settled(session, seconds: 45)
+          env_verify_tunnel_dns(session, observed, 'change2')
+          check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 2nd IP change (DHCP restore)')
+          step1.merge(restore_settled_s: settled_restore_s)
         end
 
-        # Change 2: .10 -> .2 (DHCP restore)
-        settled_restore_s = connected_settled(session, seconds: 45)
-        env_verify_tunnel_dns(session, observed, 'change2')
-        check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 2nd IP change (DHCP restore)')
-        observed[:change_2_restore] = { step: 2, action: 'dhcp-restore', settled_s: settled_restore_s }
-
-        # Change 3: .2 -> .11 (second independent zero-leak packet capture)
+        # Change 3: .2 -> .11 -> .2 (second independent zero-leak packet capture + settle after rollback)
         observed[:change_3_leak_check] = connected_without_leaks(session) do
-          VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['11']) do |lease|
+          step3 = VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['11']) do |lease|
             settled_s = connected_settled(session, seconds: 45)
             env_verify_tunnel_dns(session, observed, 'change3')
             check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 3rd same-network IP change')
@@ -252,6 +251,7 @@ def case_env_03(scratch)
                   "Unexpected status after 3rd IP change: #{st.slice('connection', 'last_error').inspect}")
             { step: 3, dhcp_change: lease.applied, settled_s: settled_s, proxy_ip: after_ip.to_s }
           end
+          step3.merge(restore_settled_s: connected_settled(session, seconds: 45))
         end
       ensure
         vm_proxy_off rescue nil
@@ -585,6 +585,7 @@ def case_env_10(scratch)
         cli('wait', '--until', 'connected', '--timeout', '35')
         observed[:awaiting_approval] = { dhcp_change: lease.applied }
       end
+      connected_settled(session, seconds: 45)
     end
     connected_case(scratch, id, before_connect: before_connect, during_login: during_login) do |session|
       begin
@@ -616,7 +617,7 @@ def case_env_10(scratch)
             own_tun_events(session.directory, 'tunnel-dropped').any?
           end
           connected_wait_for_hold
-          VMFaults.with_fault('dhcp-renew-ip', seconds: 75, parameters: ['16']) do |lease|
+          step4 = VMFaults.with_fault('dhcp-renew-ip', seconds: 75, parameters: ['16']) do |lease|
             FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
             reconnected_s = begin
               connected_again(session, before)
@@ -627,20 +628,21 @@ def case_env_10(scratch)
             check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after reconnecting IP change')
             { dhcp_change: lease.applied, reconnected_s: reconnected_s }
           end
+          step4.merge(restore_settled_s: connected_settled(session, seconds: 45))
         end
-        connected_settled(session, seconds: 45)
 
         # 5. Offline ~22s then return with new IP on same router: zero-leak & automatic recovery.
         observed[:offline_then_new_ip] = connected_without_leaks(session) do
           VMFaults.with_fault('no-address', seconds: 45) do
             sleep(22)
           end
-          VMFaults.with_fault('dhcp-renew-ip', seconds: 75, parameters: ['17']) do |lease|
+          step5 = VMFaults.with_fault('dhcp-renew-ip', seconds: 75, parameters: ['17']) do |lease|
             settled_s = connected_settled(session, seconds: 45)
             env_verify_tunnel_dns(session, observed, 'offline_new_ip')
             check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after offline return with new IP')
             { dhcp_change: lease.applied, settled_s: settled_s }
           end
+          step5.merge(restore_settled_s: connected_settled(session, seconds: 45))
         end
 
         observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
