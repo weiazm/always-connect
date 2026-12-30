@@ -1547,6 +1547,30 @@ struct SessionHarness {
             check(status(session) == 4, "connection remains connected after off->on")
             check(disconnect(session), "disconnect replied")
             assertReleased(scenario)
+        case "disconnect-stuck-engine-becomes-idle":
+            // §145.1: when a disconnecting engine's child ignores SIGTERM (or
+            // stalls during stop), isIdle must hold while stopping finishes but
+            // must be bounded (<= 5 s) so the background service can always exit.
+            setenv("FAKE_PRECONNECT", "blocked", 1)
+            defer { unsetenv("FAKE_PRECONNECT") }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "stuck child spawned and ignoring SIGTERM")
+            check(!session.isIdle, "daemon is not idle while engine runs")
+            let t0 = Date()
+            check(disconnect(session), "disconnect replied")
+            check(!NetworkGuard.shared.isHoldingLocked && Date().timeIntervalSince(t0) < 2.0,
+                  "disconnect released PF immediately")
+            check(!session.isIdle, "isIdle waits while stoppingEngine winds down")
+            check(waitFor(6.5) { session.isIdle && status(session) == 0 },
+                  "isIdle becomes true and state reaches disconnected within bounded stop window")
+            let elapsed = Date().timeIntervalSince(t0)
+            check(elapsed < 6.5, "stuck stopping engine cleared within 6.5s (\(String(format: "%.3f", elapsed))s)")
+            if let text = try? String(contentsOf: marker, encoding: .utf8),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                check(kill(pid, 0) == -1 && errno == ESRCH, "stuck child was force-killed and reaped")
+            }
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1

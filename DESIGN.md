@@ -7980,11 +7980,11 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **修复（`Sources/Helper/HelperDaemon.swift`）**：
   - `releaseEverythingLocked` 立即将活跃引擎移交 `stoppingEngine` 并清空 `engine = nil`、`activeParameters = nil`，在 `supersedeOwnHolders()` / `release()` 之前以 `startGeneration` 守卫登记 `stopping.stop(completion:)`；
   - 回调内先按对象引用清 `stoppingEngine = nil`，再校验 `self.startGeneration == generation` 决定是否 `publishManualStop()`；
-  - `isIdle` 增加 `stoppingEngine == nil` 守卫，避免后台服务在旧引擎退出收尾完成前提前空闲自退。
+  - `isIdle` 增加 `stoppingEngine == nil` 守卫并以 5 秒 `stoppingDeadline` + 超时回调兜底，避免后台服务在旧引擎正常退出前自退，同时保证即使旧引擎卡死不退出，`isIdle` 也会在 5 秒上限后恢复为真、后台服务能够退出。
 - **四条保证**：
   1. 断开后马上以相同或不同参数连接，均经 `startEngine` 等旧引擎退出后只登录一次（不多触发手机确认）；
   2. 旧引擎迟到的 `onState` / `onTerminal` / `publishManualStop` 被对象引用与 `startGeneration` 拦截，绝不覆盖新连接状态；
   3. 连续点击「断开 → 连接 → 断开」，被覆盖的中间连接返回 `false` 且不拉起新登录，最终收敛为断开并在 5 秒内恢复直连；
-  4. 断开后 5 秒内恢复直连不变。
+  4. 断开后 5 秒内恢复直连不变，且旧引擎卡死时 5 秒上限兜底恢复 `isIdle`。
 - **额外规则一致性校验**：已连接且开启断线保护时连续点击「关 → 开」，在 1 秒内恢复完整拦截规则且规则全文与关闭前完全一致（含 `<ac_direct>`、放行网段、隧道口与 `block drop out quick all`）。
-- **验证级别**：Swift 整环（`scripts/session-test.sh` 登记为 `OVL-01`、`OVL-02`：`disconnect-reconnect-same-server`、`disconnect-reconnect-switch-server`、`disconnect-connect-disconnect`、`drop-off-on-restores-identical-rules`），经 GitHub CI macOS 整环验证。
+- **验证级别**：Swift 整环（`scripts/session-test.sh` 登记为 `OVL-01`、`OVL-02`：`disconnect-reconnect-same-server`、`disconnect-reconnect-switch-server`、`disconnect-connect-disconnect`、`disconnect-stuck-engine-becomes-idle`、`drop-off-on-restores-identical-rules`），经 GitHub CI macOS 整环验证。
