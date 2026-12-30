@@ -704,8 +704,9 @@ def _handle_route_helper(root: Path, args: list[str], fake_success: bool) -> int
     action = args[1]
     route_bin = str(root / "route")
     scutil_bin = str(root / "scutil")
-    ledger = root / "support" / "route-ledger"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
+    # Keep route-helper's fake state separate from Rust route_owner's `support/route-ledger`
+    # so `restoreLocalNetworkWithoutEngine` does not unlink our JSON ledger as a foreign boot file.
+    ledger = root / "fake-route-ledger.json"
     if fake_success:
         if action in ("connect", "follow"):
             sys.stdout.write("en0 192.0.2.1\n")
@@ -719,13 +720,14 @@ def _handle_route_helper(root: Path, args: list[str], fake_success: bool) -> int
         if len(args) < 5:
             return 2
         gw, tun, ip = args[2], args[3], args[4]
+        # Persist intent before mutating routes so crash-restart restore always finds it.
+        _write_json(ledger, {"gateway": gw, "tunnel": tun, "ip": ip, "phys": "en0", "physgw": "192.0.2.1"})
         if run_cmd([route_bin, "-n", "add", "-host", gw, "192.0.2.1"]) != 0:
             # Already exists on reconnect: change instead.
             if run_cmd([route_bin, "-n", "change", "-host", gw, "192.0.2.1"]) != 0:
                 return 1
         if run_cmd([route_bin, "-n", "change", "default", "-interface", tun]) != 0:
             return 1
-        _write_json(ledger, {"gateway": gw, "tunnel": tun, "ip": ip, "phys": "en0", "physgw": "192.0.2.1"})
         sys.stdout.write("en0 192.0.2.1\n")
         return 0
 
@@ -739,15 +741,18 @@ def _handle_route_helper(root: Path, args: list[str], fake_success: bool) -> int
     if action == "restore":
         saved = _read_json(ledger, None)
         ok = True
+        tun = (saved or {}).get("tunnel", "utun99")
+        physgw = (saved or {}).get("physgw", "192.0.2.1")
         if saved:
-            if run_cmd([route_bin, "-n", "change", "default", saved.get("physgw", "192.0.2.1")]) != 0:
+            if run_cmd([route_bin, "-n", "change", "default", physgw]) != 0:
                 ok = False
             if saved.get("gateway"):
                 run_cmd([route_bin, "-n", "delete", "-host", saved["gateway"]])
-            tun = saved.get("tunnel", "utun99")
-            run_cmd([scutil_bin], f"open\nremove State:/Network/Service/{tun}/IPv4\nremove State:/Network/Service/{tun}/DNS\nclose\n")
-            if ok and ledger.exists():
-                ledger.unlink()
+        sc_rc = run_cmd([scutil_bin], f"open\nremove State:/Network/Service/{tun}/IPv4\nremove State:/Network/Service/{tun}/DNS\nclose\n")
+        if sc_rc != 0:
+            ok = False
+        if ok and ledger.exists():
+            ledger.unlink()
         return 0 if ok else 1
 
     return 2
