@@ -120,6 +120,23 @@ require 'json'
 require 'socket'
 require 'tmpdir'
 
+module Open3
+  StatusStub = Struct.new(:ok) {{ def success?; ok; end }}
+  def self.capture3(*args)
+    if args[0] == '/usr/bin/defaults' && args[1] == 'read'
+      $defaults_user ? ["#{{$defaults_user}}\n", '', StatusStub.new(true)] : ['', '', StatusStub.new(false)]
+    elsif args[0] == '/usr/bin/defaults' && args[1] == 'write'
+      $defaults_user = args[-1]
+      ['', '', StatusStub.new(true)]
+    elsif args[0] == '/usr/bin/defaults' && args[1] == 'delete'
+      $defaults_user = nil
+      ['', '', StatusStub.new(true)]
+    else
+      ['', '', StatusStub.new(true)]
+    end
+  end
+end
+
 CLI = '/fake/alwaysconnect'
 PROXY_HOST = 'proxy.example'
 PROXY_RULE = 'full:proxy.example'
@@ -353,8 +370,10 @@ cases.each do |cid|
   FileUtils.mkdir_p(scratch)
   res = send("case_#{{cid.downcase.tr('-', '_')}}".to_sym, scratch)
   raise "#{{cid}} left proxy_on=true" if $proxy_on
+  raise "#{{cid}} left egress_on=true" if $egress_on
+  raise "#{{cid}} left state=#{{$state}} instead of disconnected" unless $state == 'disconnected'
   raise "#{{cid}} did not return Hash" unless res.is_a?(Hash)
-  results[cid] = {{ keys: res.keys.map(&:to_s).sort, proxy_clean: !$proxy_on }}
+  results[cid] = {{ keys: res.keys.map(&:to_s).sort, proxy_clean: !$proxy_on, egress_clean: !$egress_on, disconnected: $state == 'disconnected' }}
 end
 puts JSON.generate(results)
 """

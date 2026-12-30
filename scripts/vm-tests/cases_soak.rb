@@ -190,7 +190,11 @@ def soak_execute(scratch, id:, default_cycles:, limits:)
         end
       ensure
         cli('egress', 'set', 'off') rescue nil
+        vm_egress_set_rules rescue nil
         vm_proxy_off rescue nil
+        cli('drop-protection', 'on') rescue nil
+        cli('disconnect') rescue nil
+        cli('wait', '--until', 'disconnected', '--timeout', '10') rescue nil
       end
       observed[:cycles_completed] = cycles
       observed[:elapsed_seconds] = (lifecycle_now - started).round(2)

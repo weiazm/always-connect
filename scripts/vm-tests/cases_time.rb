@@ -39,10 +39,13 @@ def case_time_01(scratch)
           before = connected_counts(session.directory)
           observed[:reconnect_leak_check] = connected_without_leaks(session) do
             FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
-            wait_until(12, 'Staged gateway did not drop tunnel during backward clock jump') do
-              own_tun_events(session.directory, 'tunnel-dropped').any?
+            begin
+              wait_until(12, 'Staged gateway did not drop tunnel during backward clock jump') do
+                own_tun_events(session.directory, 'tunnel-dropped').any?
+              end
+            ensure
+              FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
             end
-            FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
             connected_wait_for_hold
             { reconnected_s: connected_again(session, before) }
           end
@@ -114,32 +117,36 @@ def case_time_03(scratch)
   with_proxy_fixture(scratch) do
     before_connect = ->(session) { File.write(File.join(session.directory, 'session-timeout'), "8\n") }
     connected_case(scratch, id, before_connect: before_connect) do |session|
-      before_logins = connected_counts(session.directory).fetch('login-complete')
-      before_connects = connected_counts(session.directory).fetch('connected')
-      observed[:initial_counts] = { logins: before_logins, connects: before_connects }
+      begin
+        before_logins = connected_counts(session.directory).fetch('login-complete')
+        before_connects = connected_counts(session.directory).fetch('connected')
+        observed[:initial_counts] = { logins: before_logins, connects: before_connects }
 
-      observed[:reauth_leak_check] = connected_without_leaks(session) do
-        wait_until(20, 'Staged gateway did not fire session-timeout') do
-          own_tun_events(session.directory, 'session-timeout').any?
+        observed[:reauth_leak_check] = connected_without_leaks(session) do
+          wait_until(20, 'Staged gateway did not fire session-timeout') do
+            own_tun_events(session.directory, 'session-timeout').any?
+          end
+          # Remove the short timeout so the fresh post-timeout session stays up.
+          FileUtils.rm_f(File.join(session.directory, 'session-timeout'))
+          started = lifecycle_now
+          wait_until(45, 'App did not re-authenticate and reconnect after gateway session timeout') do
+            own_tun_events(session.directory, 'login-complete').size > before_logins &&
+              own_tun_events(session.directory, 'connected').size > before_connects &&
+              connected_state == 'connected'
+          end
+          { reauth_seconds: (lifecycle_now - started).round(2) }
         end
-        # Remove the short timeout so the fresh post-timeout session stays up.
-        FileUtils.rm_f(File.join(session.directory, 'session-timeout'))
-        started = lifecycle_now
-        wait_until(45, 'App did not re-authenticate and reconnect after gateway session timeout') do
-          own_tun_events(session.directory, 'login-complete').size > before_logins &&
-            own_tun_events(session.directory, 'connected').size > before_connects &&
-            connected_state == 'connected'
-        end
-        { reauth_seconds: (lifecycle_now - started).round(2) }
+        observed[:reauth_seconds] = observed.dig(:reauth_leak_check, :reauth_seconds)
+
+        own_tun_dns(session.directory, session.options)
+        check(chaos_tunnel_web_ok?(session), 'Tunnel site failed after session-timeout re-authentication')
+        observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'TIME-03 post-timeout')
+        observed[:final_counts] = connected_counts(session.directory)
+        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+        observed
+      ensure
+        FileUtils.rm_f(File.join(session.directory, 'session-timeout')) rescue nil
       end
-      observed[:reauth_seconds] = observed.dig(:reauth_leak_check, :reauth_seconds)
-
-      own_tun_dns(session.directory, session.options)
-      check(chaos_tunnel_web_ok?(session), 'Tunnel site failed after session-timeout re-authentication')
-      observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'TIME-03 post-timeout')
-      observed[:final_counts] = connected_counts(session.directory)
-      observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
-      observed
     end
   end
 rescue StandardError => error
@@ -168,10 +175,13 @@ def case_time_04(scratch)
 
     observed[:expiry_leak_check] = connected_without_leaks(session) do
       FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
-      wait_until(12, 'Staged gateway did not drop tunnel after client certificate expired') do
-        own_tun_events(session.directory, 'tunnel-dropped').any?
+      begin
+        wait_until(12, 'Staged gateway did not drop tunnel after client certificate expired') do
+          own_tun_events(session.directory, 'tunnel-dropped').any?
+        end
+      ensure
+        FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
       end
-      FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
 
       expired_status = wait_until(35, 'App did not report client certificate expiry while holding drop protection') do
         st = cli_json('status')
