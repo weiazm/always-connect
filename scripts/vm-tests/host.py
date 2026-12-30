@@ -444,7 +444,7 @@ class Guest:
             backup = log.with_name(f"{log.stem}-before-power-cut{log.suffix}")
             backup.write_text(log.read_text(errors="replace"))
         cmd = [
-            *(arg for arg in self.vm_launch_spec["cmd"] if not arg.startswith("--net-fd=")),
+            *(arg for arg in self.vm_launch_spec["cmd"] if not str(arg).startswith("--net-fd=")),
             *network.tart_arguments(),
         ]
         with log.open("w") as stream:
