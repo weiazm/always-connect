@@ -343,7 +343,7 @@ struct SessionHarness {
             setenv("FAKE_SIGNAL_LOG", signalLog.path, 1)
             setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
             setenv("FAKE_REJECT_COOKIE_FILE", rejectCookie.path, 1)
-            setenv("FAKE_UP_SECONDS", "2", 1)
+            setenv("FAKE_UP_SECONDS", "4", 1)
             let server = "vpn.example.test"
             let support = CLIOrchestrator.defaultSupportDir
             try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -735,7 +735,7 @@ struct SessionHarness {
             // 断线保护关 (DESIGN.md §26.19): the own connection loads no pf
             // set, and a drop (the stand-in exits after 2 s up) leaves
             // nothing held while the engine reconnects.
-            setenv("FAKE_UP_SECONDS", "2", 1)
+            setenv("FAKE_UP_SECONDS", "4", 1)
             check(sync { reply in session.setDropProtection(false, withReply: reply) } == true,
                   "drop protection set off")
             check(connect(session) == true, "own connection accepted")
@@ -759,7 +759,7 @@ struct SessionHarness {
             // spec/vm-tests/cases.toml OWN-06; seen on a real Mac 2026-12-14
             // with nothing saying why).
             let cause = "CSTP Dead Peer Detection detected dead peer!"
-            setenv("FAKE_UP_SECONDS", "2", 1)
+            setenv("FAKE_UP_SECONDS", "4", 1)
             setenv("FAKE_INTERNAL_RECONNECT", "1", 1)
             setenv("FAKE_RECONNECT_CAUSE", cause, 1)
             check(connect(session) == true, "own connection accepted")
@@ -1449,7 +1449,7 @@ struct SessionHarness {
                 return text.split(separator: "\n").map(String.init)
             }
             setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
-            setenv("FAKE_STOP_DELAY", "0.45", 1)
+            setenv("FAKE_STOP_DELAY", "1.5", 1)
             defer {
                 unsetenv("FAKE_CREDENTIAL_LOG")
                 unsetenv("FAKE_STOP_DELAY")
