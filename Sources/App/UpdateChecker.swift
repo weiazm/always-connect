@@ -5,17 +5,17 @@ import Foundation
 func ac_update_decide(_ current: UnsafePointer<CChar>, _ releases: UnsafePointer<CChar>,
                       _ skipped: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
-/// Update check (DESIGN.md §三十三, user 2026-11-06: "联动到 github 的
+/// Update check (DESIGN.md §三十三, §一百四十二, user 2026-11-06: "联动到 github 的
 /// release 版本上，如果有新版就提示用户更新，手动即可").
 ///
 /// A thin shell: one GET of the GitHub releases list, handed to the Rust
 /// core (`ac_update_decide`) together with this App's version; the core
-/// parses, compares and picks. No timer: the App asks `checkIfDue()` 30 s
-/// after launch and on every panel open, which sends a request at most
-/// once a day (once an hour after a failed one). Nothing is downloaded
-/// until the user clicks "更新" (DESIGN.md §35.4): then install.sh, the
-/// same script as the one-line install, does the download, the checks
-/// and the swap, and this App quits the normal way.
+/// parses, compares, summarizes release highlights and picks. No timer: the
+/// App asks `checkIfDue()` 30 s after launch and on every panel open, which
+/// sends a request at most once a day (once an hour after a failed one).
+/// Nothing is downloaded until the user clicks "更新" (DESIGN.md §35.4):
+/// then install.sh, the same script as the one-line install, does the
+/// download, the checks and the swap, and this App quits the normal way.
 ///
 /// What it found lives in the App's own preferences, so the settings
 /// process (its "检查更新" button runs the same code) and the menu-bar App
@@ -23,11 +23,37 @@ func ac_update_decide(_ current: UnsafePointer<CChar>, _ releases: UnsafePointer
 final class UpdateChecker: ObservableObject {
     static let shared = UpdateChecker()
 
+    struct ReleaseGroup: Equatable, Codable {
+        var version: String
+        var items: [String]
+        var total: Int
+    }
+
     struct Available: Equatable {
         var version: String
         var tag: String
         var url: URL
         var prerelease: Bool
+        var versionCount: Int = 1
+        var fromVersion: String? = nil
+        var truncated: Bool = false
+        var panelItems: [String] = []
+        var panelMore: Int = 0
+        var groups: [ReleaseGroup] = []
+        var olderVersions: Int = 0
+
+        var isMultiVersion: Bool { versionCount > 1 || truncated }
+        var hasNotes: Bool { !panelItems.isEmpty || !groups.isEmpty }
+    }
+
+    private struct StoredSummary: Codable {
+        var versionCount: Int
+        var fromVersion: String?
+        var truncated: Bool
+        var panelItems: [String]
+        var panelMore: Int
+        var groups: [ReleaseGroup]
+        var olderVersions: Int
     }
 
     enum Outcome: Equatable {
@@ -82,7 +108,8 @@ final class UpdateChecker: ObservableObject {
         static let lastAttempt = "updateLastAttempt"
         static let lastSuccess = "updateLastSuccess"
         static let lastFailed = "updateLastFailed"
-        static let found = "updateFound"          // [tag, url, prerelease] of the last newer one
+        /// `[tag, url, prerelease]` (legacy) or `[tag, url, prerelease, summaryJSON]`.
+        static let found = "updateFound"
         static let skipped = "updateSkippedVersion"
         /// The releases list's ETag: an unchanged list answers 304, which
         /// GitHub does not count against its hourly limit.
@@ -130,8 +157,10 @@ final class UpdateChecker: ObservableObject {
 
     static let panelInterval: TimeInterval = 30
 
-    /// This App's version and the skipped one: a stored answer holds only for both.
-    private static var etagContext: String { currentVersion + "|" + (store.string(forKey: Key.skipped) ?? "") }
+    /// Format version + this App's version + skipped version: a stored answer
+    /// holds only while all three match (bumping `v2` refreshes legacy caches
+    /// that did not store release highlights).
+    private static var etagContext: String { "v2|" + currentVersion + "|" + (store.string(forKey: Key.skipped) ?? "") }
 
     /// One request now (the "检查更新" button, or a due check).
     func check(done: @escaping (Outcome) -> Void) {
@@ -424,7 +453,21 @@ final class UpdateChecker: ObservableObject {
         switch outcome {
         case .newer(let update):
             defaults.set(Date().timeIntervalSince1970, forKey: Key.lastSuccess)
-            defaults.set([update.tag, update.url.absoluteString, update.prerelease ? "1" : "0"], forKey: Key.found)
+            let summary = StoredSummary(
+                versionCount: update.versionCount,
+                fromVersion: update.fromVersion,
+                truncated: update.truncated,
+                panelItems: update.panelItems,
+                panelMore: update.panelMore,
+                groups: update.groups,
+                olderVersions: update.olderVersions
+            )
+            var stored = [update.tag, update.url.absoluteString, update.prerelease ? "1" : "0"]
+            if let data = try? JSONEncoder().encode(summary),
+               let encoded = String(data: data, encoding: .utf8) {
+                stored.append(encoded)
+            }
+            defaults.set(stored, forKey: Key.found)
         case .skipped, .current:
             defaults.set(Date().timeIntervalSince1970, forKey: Key.lastSuccess)
             defaults.removeObject(forKey: Key.found)
@@ -436,14 +479,26 @@ final class UpdateChecker: ObservableObject {
 
     /// The stored find, run through the core again with this App's
     /// version and the skip: after the user installed it, or skipped it
-    /// (in either process), it no longer shows.
+    /// (in either process), it no longer shows. Legacy 3-element entries
+    /// (without release highlights) are still read normally.
     func reload() {
         var shown: Available?
-        if let found = defaults.stringArray(forKey: Key.found), found.count == 3 {
+        if let found = defaults.stringArray(forKey: Key.found), found.count == 3 || found.count == 4 {
             let release: [String: Any] = ["tag_name": found[0], "html_url": found[1],
                                           "draft": false, "prerelease": found[2] == "1"]
             if let data = try? JSONSerialization.data(withJSONObject: [release]),
-               case .newer(let update) = Self.decide(body: String(decoding: data, as: UTF8.self)) {
+               case .newer(var update) = Self.decide(body: String(decoding: data, as: UTF8.self)) {
+                if found.count == 4,
+                   let summaryData = found[3].data(using: .utf8),
+                   let summary = try? JSONDecoder().decode(StoredSummary.self, from: summaryData) {
+                    update.versionCount = max(1, summary.versionCount)
+                    update.fromVersion = summary.fromVersion
+                    update.truncated = summary.truncated
+                    update.panelItems = summary.panelItems
+                    update.panelMore = max(0, summary.panelMore)
+                    update.groups = summary.groups
+                    update.olderVersions = max(0, summary.olderVersions)
+                }
                 shown = update
             }
         }
@@ -468,8 +523,26 @@ final class UpdateChecker: ObservableObject {
         case "newer":
             guard let version = object["version"] as? String, let tag = object["tag"] as? String,
                   let url = (object["url"] as? String).flatMap(URL.init(string:)) else { return .unreadable }
-            return .newer(Available(version: version, tag: tag, url: url,
-                                    prerelease: (object["prerelease"] as? Bool) ?? false))
+            let rawGroups = (object["groups"] as? [[String: Any]]) ?? []
+            let groups: [ReleaseGroup] = rawGroups.compactMap { entry in
+                guard let v = entry["version"] as? String,
+                      let items = entry["items"] as? [String] else { return nil }
+                let total = (entry["total"] as? Int) ?? items.count
+                return ReleaseGroup(version: v, items: items, total: total)
+            }
+            return .newer(Available(
+                version: version,
+                tag: tag,
+                url: url,
+                prerelease: (object["prerelease"] as? Bool) ?? false,
+                versionCount: max(1, (object["version_count"] as? Int) ?? 1),
+                fromVersion: object["from_version"] as? String,
+                truncated: (object["truncated"] as? Bool) ?? false,
+                panelItems: (object["panel_items"] as? [String]) ?? [],
+                panelMore: max(0, (object["panel_more"] as? Int) ?? 0),
+                groups: groups,
+                olderVersions: max(0, (object["older_versions"] as? Int) ?? 0)
+            ))
         case "skipped": return .skipped((object["version"] as? String) ?? "")
         case "current": return .current
         default: return .unreadable

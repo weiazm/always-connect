@@ -842,8 +842,9 @@ struct SessionHarness {
             NetworkGuard.shared.adoptAtStart()
             check(!FileManager.default.fileExists(atPath: legacy.path), "older build's pf-state removed")
             check(!NetworkGuard.shared.isHolding && loads() == 0, "nothing held or loaded")
-        case "own-replace":
-            // F4: a replaced engine must not release its successor's set.
+        case "own-replace", "own-replace-mid-load":
+            // F4 (§30.1, §143): a replaced engine must not release its successor's set,
+            // even when replacement arrives mid-pfctl-load before snapshot.record is published.
             check(connect(session) == true, "first own connection accepted")
             check(waitFor(10) { loads() >= 1 }, "first tunnel up")
             let r: Bool? = sync { reply in
@@ -854,14 +855,19 @@ struct SessionHarness {
             check(waitFor(10) { loads() >= 2 }, "second tunnel up")
             sleep(3)
             check(NetworkGuard.shared.isHolding, "still holding after the old engine wound down")
+            let duringHandover = pfLog()
+            let earlyFlushes = duringHandover.filter { $0.contains("-F rules") || $0.hasPrefix("-X ") }
+            let handoverEnables = duringHandover.filter { $0 == "-E" }.count
+            check(earlyFlushes.isEmpty, "no unprotected flush or release during handover (\(earlyFlushes))")
+            check(handoverEnables == 1, "single pf enable reference kept across handover (\(handoverEnables) -E)")
             // The handover makes the first engine stale before the second
-            // exists (§30.1), so the newest holder is own:3, not own:2.
+            // exists (§30.1, §143), so the newest holder is own:3, not own:2.
             check(NetworkGuard.shared.holder == "own:3", "the new engine holds (\(NetworkGuard.shared.holder ?? "-"))")
             check(disconnect(session), "disconnect replied")
             _ = waitFor(15) {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
             }
-            assertReleased("own-replace")
+            assertReleased(scenario)
         case "orphan-sweep":
             // F6: a crashed run's openconnect / routing core is ended at start.
             // One process each (no child that could outlive it and hold

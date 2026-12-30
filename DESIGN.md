@@ -7881,3 +7881,45 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
     - `seed=777`：先失败 2 次（step 1 开着断线保护切开代理后未等 §93.1 合并刷新即判失败），加限等待后通过（57.2s），收紧至 2 秒上限后单槽复测再次通过（57.1s，step 1 `toggle_proxy` 实际等待 `0.846s`）。
     - `seed=9999`：先失败 2 次（step 9 `second-interface` 在隧道默认路由下误跑直连 HTTPS 探活导致 `curl` 退出码 6），修完测试脚本后通过（52.2s）。
   - **发版后全量回归（241 条，双槽）及后续单槽定性**：初轮 235/241 通过（227 一次通过、8 条重试通过：其中 `IMM-04` 首轮 20 次写入全部成功但双槽竞争耗时 `5252ms` 超 5 秒 252ms，`DNS-12` 首轮未命中域 HTTPS 记录返回空，`PRX-10`/`PRX-11`/`PRX-16`/`UI-07` 为小屏 OCR/点击时序抖动，`PUB-04` 为公网实测 `one.one.one.one` TYPE65 记录实时变化，`SEC-05` 为 `reset-network` 短生命周期子进程在 `kill -STOP` 前已退出）；初轮未通过项经修复脚本与单槽复验后：`OWN-TUN-24` 连过 3/3（均 `network=ok`）、`DROP-13` 1/1 通过（`disconnect_wait_s=0.162s`，不再触发管理员授权框）、`CFG-12` 1/1 通过、`HY-02` 单槽 1/1 通过（停服 30 秒后 `123ms` 恢复，证实原双槽退出码 5 超时系资源竞争而非卡死）、`NQ-03` 单槽 1/1 通过；仅 `DROP-01` 因宿主机拦公网 UDP 53 仍未验证。
+
+## 一百四十二、更新提示里显示新版本改了什么（2026-12-30，用户："补充一个 我觉得更新的界面上最好能简单提示出新版本的改动内容"、"跨多个版本更新怎么办"）
+
+### 142.1 需求与原则
+- 在菜单栏面板和设置 → 通用 → 关于 AlwaysConnect 的更新提示下方，简要列出新版本的改动标题，而不是整篇搬进界面；同时保持命令行 `app.update.check` 与界面一致，返回同一份结构化改动清单。
+- 不新增网络请求、计时器或下载源：直接复用既有 GitHub releases 列表响应里每个版本自带的 `body` 字段。
+- 外部内容按纯文本处理：解析、跨版本合并、净化与长度/条数/总量限制全部在 Rust `core/src/update_check.rs` 完成，Swift 只负责展示（并使用 `Text(verbatim:)` 杜绝富文本或链接渲染）。
+- 取不到就不显示：发布说明为空、格式不符或刚发布还没写好时，界面与之前完全一致，不显示空行、报错或自动生成的英文 `What's Changed`。
+
+### 142.2 解析、安全净化与跨版本合并（`core/src/update_check.rs`）
+- **提取规则**：只解析第一个标题为「主要变化」或「亮点变化」的 Markdown 小节，遇到下一个标题行立即停止；在小节内只取顶层列表项（前导空格不超过 1 个、以 `- ` 或 `* ` 开头）开头 `**...**` 里的加粗标题，忽略其余正文和 `## What's Changed`。
+- **净化与限界**：去掉 Markdown 链接/图片目标地址（仅留文字）、尖括号 URL 与 HTML 标签、反引号与强调标记、控制字符及双向文字控制符（Bidi override/isolate 与零宽字符），折叠空白并去掉尾冒号；单条展示上限 40 字符（超出加 `…`），单版最多计 20 条，设置页最多存 3 组、每组最多 5 条、总字符上限 800 字符。
+- **跨版本范围**：更新仍是一步到最新版。汇总范围包含「当前版本之后、到目标版本为止」的所有非草稿正式版本（之前点过「跳过」的中间版本同样计入，因为其改动会一并安装）；预发布版本仅在目标本身是预发布、或范围内不存在对应正式版时才保留，避免同一批改动出现两遍。中间某个版本无可解析说明时直接略过该组，其余照常显示。
+- **分页截断保护**：只有列表中存在任意非草稿版本 `<= 当前版本` 时才视为覆盖到当前版本；若列表未覆盖当前版本且包含多个新版或达到单页 20 条上限（`truncated = true`），绝不报假的版本总数或剩余项数，也不为此多发请求。
+- **查看地址**：只跨一个版本时 `url` 仍指向该版本的 `/releases/tag/<tag>`；跨多个版本或列表截断时，由已校验 `https://github.com/` 开头的 `html_url` 推导出仓库发布列表页 `https://github.com/<owner>/<repo>/releases`（仍受前缀校验约束），面板「查看」与设置「打开发布页」统一使用该地址。
+
+### 142.3 缓存、304 复用与界面呈现（`UpdateChecker.swift`、`UpdateViews.swift`、`ActionDispatcher.swift`）
+- **偏好与兼容**：`updateFound` 扩展为 4 元素字符串数组 `[tag, url, prerelease, summaryJSON]`，仅保存已净化、有界的摘要（约 1–2 KB）；`reload()` 兼容旧版 3 元素格式，先经 Rust `ac_update_decide` 核验版本、跳过状态与地址前缀再恢复摘要。`etagContext` 带 `v2|` 前缀，升级过渡时自动刷新旧版无摘要的 ETag 缓存；列表未变返回 304 时从偏好恢复同一份清单，发布说明被编辑导致 ETag 变化时重新拉取并刷新。
+- **面板（`UpdateBanner`）**：跨版本时先用一行小字写「包含 X～Y 共 N 个版本的改动」（截断时写「包含多个版本的改动」）；随后灰色小字最多列 3 条单行截断标题（先取最新版，不足 3 条往前补）；所有版本合计还有更多时末行写「另有 N 项，点「查看」看全部」（截断时写「更早的改动见发布页」）。开始下载后自动收起，给下载进度让位。面板中间区可滚动，小屏幕上不超出屏幕且不挤掉底部「恢复网络」；面板关闭即释放，常驻开销不变。
+- **设置（`UpdateRows`）**：单版本最多列 5 条，超出时写「另有 N 项，点「更多 → 打开发布页」看全部」；跨版本按版本从新到旧分组，最多 3 组、每组最多 5 条，更早的写「更早的 N 个版本见发布页」（截断时写「更早的改动见发布页」）。
+- **命令行（`app.update.check`）**：JSON 返回附带 `url`、`version_count`、`from_version`、`truncated`、`panel_items`、`panel_more`、`groups`、`older_versions`；非 `--json` 文本模式按同口径分行输出。
+- **发版说明防错检查**：新增 `core/examples/check-release-notes.rs`，复用同一个 `check_release_notes` 解析函数打印界面将显示的标题，0 条或超过建议上限 28 字符时返回非 0（已写入 `AGENTS.md`）。
+
+### 142.4 验证级别
+- Rust 单测（`core/src/update_check_tests.rs`、`core/src/control/mod.rs`）：以 0.7.30～0.7.34 真实发布说明为夹具，另覆盖空正文、无标题、纯 `What's Changed`、超长截断、控制字符与 Bidi 字符、恶意链接、跨 2/5 版本、含跳过/无说明/预发布去重、当前版本不在列表、跨版本列表页 URL、CLI 文本渲染及 `check-release-notes` 示例。
+- CI harness：`scripts/update-check-test.sh`（本地假列表整环：首次取到、304 复用、编辑后 ETag 变化刷新、跨 5 版本含无说明中间版、旧 3 元素 `updateFound` 兼容）与 `scripts/connections-ui-test.sh`（文案、小屏高度约束及离屏渲染 12 张浅/深色截图）。
+- 签名虚拟机实测：`UPD-01`（CLI 跨版本返回与预发布去重）与 `UPD-07`（真实菜单栏面板 OCR 看到跨版本范围、前 3 条标题与「另有 1 项」）。
+- 需实测：发布 0.7.35 后在真实 Mac 上对照真实 GitHub Releases 列表核对面板、设置页和点击「查看」打开的页面（见 `I19`）。
+
+## 一百四十三、换服务器或替换连接时消除断线保护交接空窗（2026-12-30）
+
+### 143.1 现象与根因
+- PR #239 首轮 CI 的 `macos-harness` 出现 `session-test` 中 `own-replace` 失败：`FAIL the new engine holds (own:2)`（期望 `own:3`），日志中两次装载之间出现了 `-F rules`、`-F Tables`、`-X 10001`、再 `-E` 重新装载的序列；本机对修复前代码做 30 次串行 + 30 次 10 并发复现测试，空闲 8/30、高负载 13/30 稳定复现同样的空窗。
+- 根因在 `Sources/Helper/HelperDaemon.swift` 的 `startEngine`：替换正在运行的引擎时，原代码用 `if stoppingEngine != nil, dropProtection, NetworkGuard.shared.isHolding` 决定是否调用 `supersedeOwnHolders()`。`isHolding` 读取的是无锁快照 `snapshot.record.is_some()`，而旧引擎在 `NetworkGuard::apply_locked` 中先执行 `pfctl -E` 与 `pfctl -a ... -f -`，返回后才在 `record_applied` 发布快照。若替换请求恰好落在旧引擎首次装载 PF 尚未发布快照（或首连仍在启动中）的窗口，`isHolding` 返回 `false` 而跳过 `supersedeOwnHolders()`；随后旧引擎完成首次装载并响应 `stop()`，拿着未被标记过期的 `own:1` 调用 `guard.release(Some("own:1"))`，直接清空防火墙规则并释放 PF 引用，造成直到新引擎重新 `-E` 装载规则之前整机失去断线保护的真实空窗。
+
+### 143.2 修复
+- `HelperDaemon.startEngine` 去掉 `, NetworkGuard.shared.isHolding` 守卫：只要 `stoppingEngine != nil && dropProtection`，一律无条件调用 `NetworkGuard.shared.supersedeOwnHolders()`。
+- `supersede_own_holders()` 会获取 `NetworkGuard` 内部的 `state` 互斥锁，与旧引擎正在进行的 `apply_locked` 严格串行：若旧引擎先完成首次装载，代次紧接着被递增，其随后的 `release("own:1")` 因过期被忽略，原有 PF 引用与规则全程不断；若交接先于首次装载拿到锁，旧引擎随后的 `apply` 与 `release` 均因过期被忽略，由新引擎接管。
+
+### 143.3 验证级别
+- 回归用例（`DROP-17`，`core/scripts/SessionHarness.swift`）：加固 `own-replace` 校验交接全程 0 次中途 `-F rules`/`-X` 且仅 1 次 `-E`；新增 `own-replace-mid-load`（`FAKE_PFCTL_SLEEP_ON_LOAD=0.3` 确定性命中首次装载未发布快照窗口）。修复前 `own-replace-mid-load` 必现空窗失败；修复后通过，且修复后对 `own-replace` 做 30 次空闲 + 30 次并发复测 60/60 零空窗通过。
+- 签名虚拟机实测（macOS 27.3.1，宿主机网络前后一致、残留克隆 0）：`DROP-03`、`DROP-09`、`DROP-16` 与 `OWN-TUN-11`（连着时换服务器）均一次通过（1/1）。

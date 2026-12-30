@@ -557,10 +557,12 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
         engine = nil
         activeParameters = nil
-        if stoppingEngine != nil, dropProtection, NetworkGuard.shared.isHolding {
-            // Fail-closed handover (§30.1): the outgoing engine's release
-            // is ignored from here, the new one takes the set over at its
-            // start. Before, the network was open for the whole new login.
+        if stoppingEngine != nil, dropProtection {
+            // Fail-closed handover (§30.1, §143): always supersede before stopping
+            // even if the outgoing engine's first pf load has not yet published
+            // snapshot.record. supersedeOwnHolders() acquires NetworkGuard's state
+            // lock, serializing with any in-flight apply_locked so the outgoing
+            // engine cannot flush PF during shutdown and open a leak window.
             NetworkGuard.shared.supersedeOwnHolders()
         }
         if let stopping = stoppingEngine {

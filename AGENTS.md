@@ -49,6 +49,9 @@ scripts/alwaysconnect run -- <命令> # 测试前保存设置并登记断网兜�
   后台服务只接受与它同一张证书签名的 App（DESIGN §36.3），ad-hoc 构建连不上后台服务；install.sh 的 RELEASE_SIGNER 就是这张证书。
 - 安装与更新：没有开发者签名与公证，README 的主路径是一行命令 `install.sh`（curl 下载不带隔离标记）；
   App 的 [更新] 用同一个脚本（DESIGN §三十五）。改 install.sh 必须跑 `scripts/install-test.sh`。
+  发版写完发布说明后，必须运行 `cargo run --manifest-path core/Cargo.toml --example check-release-notes -- <说明文件>`（传 `-` 可读标准输入），
+  用 App 同一个 Rust 解析函数核对界面会显示的标题（DESIGN §一百四十二）；「### 主要变化」下每条用 `- **一句话标题**：详细说明`，
+  标题要让普通用户看得懂，写「以前怎样、现在怎样」里最关键的一句，不写内部术语，单条不超过 28 字（0 条或超长即报错）。
 - 界面截图：离屏渲染（NSHostingView + CALayer），无需屏幕录制权限；强调色按钮在离屏下显示为灰。
 
 ## 验证级别（汇报时必须分清，不许混着说）

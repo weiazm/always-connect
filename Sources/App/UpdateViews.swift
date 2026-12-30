@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The update notice in the menu-bar panel (UI-DESIGN.md §四, DESIGN.md
-/// §三十三): only while a newer release is known; nothing otherwise.
+/// §三十三, §一百四十二): only while a newer release is known; nothing otherwise.
 /// One click on 更新 starts it (user, 2026-11-26: "我点了更新为什么下面
 /// 还要再点一遍"); what happens is said before the click, in the tooltip
 /// and the line under it.
@@ -9,9 +9,19 @@ struct UpdateBanner: View {
     @ObservedObject var updates = UpdateChecker.shared
     /// Close the panel (the browser takes the focus anyway).
     var onOpen: () -> Void = {}
+    /// Optional sample overrides for offscreen preview renders only.
+    var previewUpdate: UpdateChecker.Available? = nil
+    var previewInstalling: Bool? = nil
+    var previewInstallStep: UpdateChecker.InstallStep? = nil
+
+    private var shownUpdate: UpdateChecker.Available? { previewUpdate ?? updates.available }
+    private var isInstalling: Bool { previewInstalling ?? updates.installing }
+    private var shownStep: UpdateChecker.InstallStep? {
+        previewInstalling != nil ? previewInstallStep : updates.installStep
+    }
 
     var body: some View {
-        if let update = updates.available {
+        if let update = shownUpdate {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Label("有新版本 \(update.version)\(update.prerelease ? "（预发布）" : "")",
@@ -19,7 +29,7 @@ struct UpdateBanner: View {
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
                     Spacer()
-                    if !updates.installing {
+                    if !isInstalling {
                         Button("跳过") { ActionDispatcher.ui("app.update.skip") }
                             .buttonStyle(.borderless)
                             .font(.caption)
@@ -30,15 +40,68 @@ struct UpdateBanner: View {
                         }
                         .buttonStyle(.borderless)
                         .font(.caption)
-                        .help("在浏览器里打开这个版本的发布页")
+                        .help(update.isMultiVersion ? "在浏览器里打开全部版本的发布列表" : "在浏览器里打开这个版本的发布页")
                         Button("更新") { ActionDispatcher.ui("app.update.install") }
                             .font(.caption)
                             .help(UpdateSteps.what)
                     }
                 }
-                UpdateProgress(update: update)
+                if !isInstalling, !update.panelItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        if let spanLine = Self.spanLine(for: update) {
+                            Text(verbatim: spanLine)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.bottom, 1)
+                        }
+                        ForEach(Array(update.panelItems.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text("•")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary.opacity(0.75))
+                                Text(verbatim: item)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        if let moreLine = Self.moreLine(for: update) {
+                            Text(verbatim: moreLine)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.top, 1)
+                        }
+                    }
+                    .padding(.leading, 18)
+                }
+                UpdateProgress(updates: updates, update: update,
+                               previewInstalling: previewInstalling,
+                               previewInstallStep: shownStep)
             }
         }
+    }
+
+    static func spanLine(for update: UpdateChecker.Available) -> String? {
+        guard update.isMultiVersion else { return nil }
+        if !update.truncated, let from = update.fromVersion {
+            return "包含 \(from)～\(update.version) 共 \(update.versionCount) 个版本的改动"
+        }
+        return "包含多个版本的改动"
+    }
+
+    static func moreLine(for update: UpdateChecker.Available) -> String? {
+        if update.truncated {
+            return "更早的改动见发布页"
+        }
+        if update.panelMore > 0 {
+            return "另有 \(update.panelMore) 项，点「查看」看全部"
+        }
+        return nil
     }
 }
 
@@ -47,18 +110,25 @@ struct UpdateBanner: View {
 struct UpdateProgress: View {
     @ObservedObject var updates = UpdateChecker.shared
     let update: UpdateChecker.Available
+    var previewInstalling: Bool? = nil
+    var previewInstallStep: UpdateChecker.InstallStep? = nil
+
+    private var isInstalling: Bool { previewInstalling ?? updates.installing }
+    private var step: UpdateChecker.InstallStep? {
+        previewInstalling != nil ? previewInstallStep : updates.installStep
+    }
 
     var body: some View {
-        if updates.installing {
+        if isInstalling {
             VStack(alignment: .leading, spacing: 4) {
-                if case .downloading(let done, let total) = updates.installStep, total > 0 {
+                if case .downloading(let done, let total) = step, total > 0 {
                     ProgressView(value: Double(min(done, total)), total: Double(total))
                         .progressViewStyle(.linear)
                         .controlSize(.small)
                 }
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(Self.stepText(updates.installStep, version: update.version))
+                    Text(Self.stepText(step, version: update.version))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -97,18 +167,24 @@ enum UpdateSteps {
     static let what = "下载并校验新版，然后自动退出、换上新版并重新打开；Cisco 断开几秒后自动重连。"
 }
 
-/// Settings → 通用 → 关于 AlwaysConnect (UI-DESIGN.md §六, §69.14): this
+/// Settings → 通用 → 关于 AlwaysConnect (UI-DESIGN.md §六, §69.14, §142): this
 /// version with a button that checks now, and what it found; 更新 starts
 /// at once. Rows only: the card is AboutSection's.
 struct UpdateRows: View {
     @ObservedObject private var updates = UpdateChecker.shared
     @State private var message: String?
     @State private var startedFromSettings = false
+    /// Optional sample overrides for offscreen preview renders only.
+    var previewCurrentVersion: String? = nil
+    var previewUpdate: UpdateChecker.Available? = nil
+
+    private var shownUpdate: UpdateChecker.Available? { previewUpdate ?? updates.available }
+    private var displayedVersion: String { previewCurrentVersion ?? UpdateChecker.currentVersion }
 
     var body: some View {
         LabeledContent {
             HStack(spacing: 8) {
-                Text(UpdateChecker.currentVersion)
+                Text(displayedVersion)
                     .foregroundStyle(.secondary)
                 Button(updates.checking ? "正在检查…" : "检查更新") { checkNow() }
                     .disabled(updates.checking || updates.installing)
@@ -116,7 +192,7 @@ struct UpdateRows: View {
         } label: {
             IconLabel(title: "当前版本", subtitle: schedule, symbol: "arrow.down.circle.fill", color: SettingsTone.account)
         }
-        if let update = updates.available {
+        if let update = shownUpdate {
             LabeledContent {
                 HStack(spacing: 8) {
                     Menu("更多") {
@@ -137,6 +213,9 @@ struct UpdateRows: View {
             } label: {
                 IconLabel(title: "有新版本 \(update.version)\(update.prerelease ? "（预发布）" : "")",
                           subtitle: UpdateSteps.what, symbol: "sparkles", color: SettingsTone.account)
+            }
+            if !update.groups.isEmpty {
+                UpdateNotesSection(update: update)
             }
             if startedFromSettings && !updates.installing {
                 Text("正在更新：下载并校验好后会自动退出并打开新版；出了问题会在菜单栏面板里说明。")
@@ -180,5 +259,59 @@ struct UpdateRows: View {
             updates.reload()
             message = reply.result["message"] as? String ?? reply.message
         }
+    }
+}
+
+/// Release highlights shown inside Settings → 通用 → 关于 AlwaysConnect (§142).
+private struct UpdateNotesSection: View {
+    let update: UpdateChecker.Available
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let spanLine = UpdateBanner.spanLine(for: update) {
+                Text(verbatim: spanLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(update.groups.enumerated()), id: \.offset) { _, group in
+                VStack(alignment: .leading, spacing: 3) {
+                    if update.isMultiVersion {
+                        Text(verbatim: group.version)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    ForEach(Array(group.items.enumerated()), id: \.offset) { _, item in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("•")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary.opacity(0.75))
+                            Text(verbatim: item)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if group.total > group.items.count {
+                        Text(verbatim: update.isMultiVersion
+                             ? "另有 \(group.total - group.items.count) 项见发布页"
+                             : "另有 \(group.total - group.items.count) 项，点「更多 → 打开发布页」看全部")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 11)
+                    }
+                }
+            }
+            if update.truncated {
+                Text("更早的改动见发布页")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if update.olderVersions > 0 {
+                Text("更早的 \(update.olderVersions) 个版本见发布页")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, 32)
+        .padding(.vertical, 2)
     }
 }

@@ -505,3 +505,41 @@ def case_nq_03(guest, output):
         _phase(guest, output, "recovered", seconds=70)
         observe("recovered", _healthy_card, 35)
         return {**_guest_result(output, 60), "card": evidence}
+
+
+def case_upd_07(guest, output):
+    """The menu-bar panel shows the cross-version update highlights in the signed guest."""
+    ui = FlowUI(guest, output)
+    with _observe_ui(guest, output, ui):
+        _phase(guest, output, "notes_ready", seconds=90)
+        ui.answer_network_prompt()
+        ui.panel()
+
+        def matches(rows):
+            joined = "".join(_normalize(row["text"]) for row in rows)
+            needed = (
+                "有新版本",
+                "99.0.0",
+                "包含98.0.0",
+                "共2个版本",
+                "改动",
+                "双网卡切换更稳",
+                "更新提示列出主要变化",
+                "连接断开更快恢复直连",
+                "另有1项",
+            )
+            if not all(term in joined for term in needed):
+                return None
+            _require("预发布重复项不应显示" not in joined,
+                     "Deduped pre-release highlight appeared in the panel")
+            return joined
+
+        panel_text = ui.expect(
+            "The update banner did not display the expected release highlights",
+            matches,
+            seconds=20,
+            read=ui.panel_rows,
+        )
+        ui.shot("update-notes-panel")
+        _ack(output, "notes_ready")
+        return {**_guest_result(output, 60), "panel_text": panel_text, "stop_clone": True}

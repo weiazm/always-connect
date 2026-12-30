@@ -9,17 +9,22 @@ VM_GEO_LIST = 'vm-update'.freeze
 VM_GEO_DOWNLOAD = "/download/#{VM_GEO_NEW_TAG}/dlc.dat".freeze
 
 def update_feed_payload(base)
-  release = lambda do |version, draft: false, prerelease: false|
+  release = lambda do |version, draft: false, prerelease: false, body: ''|
     archive = "AlwaysConnect-#{version}-macos-arm64.zip"
     assets = [archive, "#{archive}.sha256"].map do |name|
       { name: name, size: 1, browser_download_url: "#{base}/assets/#{name}" }
     end
-    { tag_name: "v#{version}", draft: draft, prerelease: prerelease, assets: assets,
+    { tag_name: "v#{version}", draft: draft, prerelease: prerelease, assets: assets, body: body,
       html_url: "https://github.com/example/alwaysconnect/releases/tag/v#{version}" }
   end
-  JSON.generate([release.call('999.0.0', draft: true),
-                 release.call('98.0.0-beta.1', prerelease: true),
-                 release.call('0.1.0'), release.call(VM_APP_RELEASE)])
+  notes_latest = "### 主要变化\n- **双网卡切换更稳**：测试说明\n- **更新提示列出主要变化**：测试说明\n"
+  notes_prev = "### 主要变化\n- **连接断开更快恢复直连**：测试说明\n- **日志里说清断开原因**：测试说明\n"
+  notes_pre = "### 主要变化\n- **预发布重复项不应显示**：测试说明\n"
+  JSON.generate([release.call('999.0.0', draft: true, body: notes_pre),
+                 release.call('98.0.0-beta.1', prerelease: true, body: notes_pre),
+                 release.call('98.0.0', body: notes_prev),
+                 release.call('0.1.0'),
+                 release.call(VM_APP_RELEASE, body: notes_latest)])
 end
 
 def geo_fixture_varint(value)

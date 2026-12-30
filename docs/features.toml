@@ -66,7 +66,7 @@ mac_proof = "I1"
 [[feature]]
 id = "drop-protection"
 title = "断线保护"
-design = ["21.6", "25", "68", "68.5", "94", "95.9", "102.1", "103", "110", "125", "125.1", "125.15", "138.1"]
+design = ["21.6", "25", "68", "68.5", "94", "95.9", "102.1", "103", "110", "125", "125.1", "125.15", "138.1", "143"]
 settings = "连接页断线保护"
 panel = "断线保护开关及重连时后台服务报告的封网状态"
 panel_status = ["protectsDrops", "networkHeld", "pfWarning", "oldStateNotice"]
@@ -231,16 +231,16 @@ mac_proof = "I12"
 [[feature]]
 id = "app-update"
 title = "检查和安装 App 更新"
-design = ["33", "35", "69.16", "79", "125.10"]
-settings = "通用页版本和检查更新"
-panel = "更新提示和入口"
+design = ["33", "35", "69.16", "79", "125.10", "142"]
+settings = "通用页版本、检查更新与新版本主要变化分组列表"
+panel = "更新提示、新版本主要变化摘要与入口"
 panel_status = "none: 更新提示来自更新检查，与后台服务的运行状态无关"
 checkup = "none: 版本更新在通用页检查，体检面向当前运行状态"
 diagnostics_bundle = "app"
 share = "none: 安装版本由正在运行的 App 决定"
 uninstall = "删掉 App 及其缓存，保留卸载选项所选择的数据"
 cli = ["app.update.check", "app.update.install", "app.update.skip"]
-tests = ["scripts/update-check-test.sh", "scripts/install-test.sh", "scripts/uninstall-test.sh"]
+tests = ["core/src/update_check.rs", "scripts/update-check-test.sh", "scripts/connections-ui-test.sh", "scripts/install-test.sh", "scripts/uninstall-test.sh"]
 mac_proof = "I19"
 
 [[feature]]

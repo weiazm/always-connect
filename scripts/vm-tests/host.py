@@ -96,7 +96,7 @@ ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "DIAG-11",
                   "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-03",
                   "PRX-26", "PRX-27", "PRX-28"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
-GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01"}
+GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01", "UPD-07"}
 
 
 class GuestNetworkUnavailable(RuntimeError):

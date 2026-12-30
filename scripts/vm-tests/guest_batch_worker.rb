@@ -23,7 +23,7 @@ class GuestBatchWorker
     HY-02 HY-04 HY-05 IMM-01 IMM-03 IMM-04 IMM-09 OWN-TUN-01 OWN-TUN-02
     PRX-01 PRX-02 PRX-06 PRX-07 PRX-09 PRX-14 PRX-22 PRX-23 RCV-01 RCV-03
     RUN-01 RUN-08
-    SVC-01 UNI-02 UPD-01 UPD-02
+    SVC-01 UNI-02 UPD-01 UPD-02 UPD-07
   ].freeze
 
   class ProtocolError < StandardError; end

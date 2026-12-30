@@ -371,7 +371,10 @@ struct PanelView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            UpdateBanner(onOpen: onClose)
+            UpdateBanner(onOpen: onClose,
+                         previewUpdate: preview?.update,
+                         previewInstalling: preview?.updateInstalling,
+                         previewInstallStep: preview?.updateInstallStep)
         }
     }
 
@@ -1136,6 +1139,9 @@ struct PanelPreview {
     var speed: PanelSpeed.Totals
     var quality: NetVerdict?
     var connectionMoved = false
+    var update: UpdateChecker.Available? = nil
+    var updateInstalling: Bool? = nil
+    var updateInstallStep: UpdateChecker.InstallStep? = nil
 }
 
 /// One of Cisco's options in the panel's list (design C): icon, name, the
