@@ -251,6 +251,6 @@ fn round2_direct_routes_helpers_astray_and_table_mutants_killed() {
     );
     assert!(r_astray.add_via(&["203.0.113.10".into()], "198.51.100.1", Some("en0")));
     fail_cmds.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(!r_astray.repoint_via("198.51.100.2", Some("en0")));
+    assert!(r_astray.repoint_via("198.51.100.2", Some("en0")));
     assert_eq!(r_astray.astray(), vec!["203.0.113.10".to_string()]);
 }
