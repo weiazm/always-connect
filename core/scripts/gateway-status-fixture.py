@@ -23,7 +23,8 @@ members = [
     'func updateNetworkHeld(', 'var cutOff: Bool',
 ]
 status_source = (repo / 'Sources/App/ControlStatus.swift').read_text()
-holding = re.search(r'"drop_protection": \["on": [^,]+, "holding": ([^\]]+)\]', status_source)[1]
+m = re.search(r'"drop_protection": \["on": [^,]+, "holding": ([^\]]+)\]', status_source)
+holding = m[1] if m else re.search(r'let holding = ([^\n]+)', status_source)[1]
 output.write_text('''import Foundation
 enum Observability {
     enum Event { case certificateRejected }
@@ -64,6 +65,7 @@ final class HelperClient {
     var authRefused = false
     var dropRetryCount = 0
     var networkHeld = false
+    var pfConfirmed = true
     private var holdReadVersion: UInt64 = 0
     var loginGatewayReadiness = GatewayReadiness.idle
     var networkHoldReplies: [(Bool?) -> Void] = []

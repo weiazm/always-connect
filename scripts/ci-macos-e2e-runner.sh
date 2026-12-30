@@ -82,7 +82,14 @@ rm -f "$W/sign.key" "$W/sign.p12"
 
 # 2. Build and sign full App bundle with bundled openconnect & proxy-engine.
 SIGN_IDENTITY="$CERT_NAME" "$ROOT/scripts/build-local.sh"
-"$ROOT/scripts/check-app-bundle.sh" "$ROOT/.local-build/AlwaysConnect.app" "$ARCH"
+BUNDLE_CHECK_EXTRA=()
+OS_MAJOR=$(printf '%s' "$OS_VER" | cut -d. -f1)
+if [ "${OS_MAJOR:-15}" -gt 15 ] 2>/dev/null; then
+    # Newer macOS runners pour host-OS Homebrew openconnect bottles (e.g. minos 26.0);
+    # release packages still build on macOS 15 and check every Mach-O against 15.0.
+    BUNDLE_CHECK_EXTRA=(--allow-host-openconnect-minos)
+fi
+"$ROOT/scripts/check-app-bundle.sh" "$ROOT/.local-build/AlwaysConnect.app" "$ARCH" "${BUNDLE_CHECK_EXTRA[@]}"
 lipo -archs "$ROOT/.local-build/AlwaysConnect.app/Contents/MacOS/AlwaysConnect" | grep -qw "$ARCH"
 lipo -archs "$ROOT/.local-build/AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy" | grep -qw "$ARCH"
 echo "PASS [1/7] signed bundle built and verified for $ARCH on macOS $OS_VER"
