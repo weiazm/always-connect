@@ -362,13 +362,14 @@ impl Rig {
 
     fn connect_address(&self, meant: SocketAddrV4) -> io::Result<TcpStream> {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        // Set SO_RCVTIMEO before connect(): on macOS, calling setsockopt after
+        // a refused peer has already reset/closed the socket returns EINVAL.
+        socket.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).unwrap();
         let local = socket.local_addr().unwrap().as_socket().unwrap().port();
         self.meant.lock().unwrap().insert(local, meant);
         socket.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.listener.port())).into())?;
-        let stream: TcpStream = socket.into();
-        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-        Ok(stream)
+        Ok(socket.into())
     }
 
     fn udp(&self, meant: SocketAddrV4) -> UdpSocket {
@@ -819,10 +820,12 @@ fn changed_rules_missing_proxies_and_unknown_addresses_are_refused() {
     // An address we never handed out.
     probe(Ipv4Addr::new(198, 19, 200, 1));
     // Not a redirected connection at all.
-    let stray = TcpStream::connect(("127.0.0.1", r.listener.port())).map(|stream| {
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        stream
-    });
+    let stray = (|| -> io::Result<TcpStream> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, r.listener.port())).into())?;
+        Ok(socket.into())
+    })();
     refused(stray);
     assert_eq!(site.accepted.load(Ordering::SeqCst), 0);
     assert!(proxy.asked.try_recv().is_err());
