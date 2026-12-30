@@ -42,9 +42,21 @@ extension HelperClient {
         preparingEngine = false
         if !loginIntentActive { prepareGatewayWhileDirect() }
         if (pendingProtectedStart != nil || retryWasPending) && loginIntentActive && state == .disconnected {
+            let hadArmedDeadline = pendingProtectedStart != nil
             pendingProtectedStart = nil
             loginIntentActive = false
-            loginProtectionNotice = "服务器已切换，本次登录已取消。请先恢复直连。"
+            if hadArmedDeadline {
+                // Cancel the Helper's armed 2.5 s login deadline (pendingLogin) so it
+                // cannot fire and block the network after switching servers (DESIGN §155).
+                disconnect { [weak self] released in
+                    guard let self else { return }
+                    if !released {
+                        self.loginProtectionNotice = "服务器已切换，本次登录已取消。请先恢复直连。"
+                    }
+                }
+            } else {
+                loginProtectionNotice = "服务器已切换，本次登录已取消。请先恢复直连。"
+            }
             return
         }
         guard state != .disconnected || networkHeld else { return }
@@ -265,7 +277,11 @@ extension HelperClient {
             return
         }
         ask({ $0.setDropProtection(on, withReply: $1) }) { answer in
-            self.helperIgnoresDropSetting = answer == nil && !on
+            // Only an outdated helper ignores drop protection; a 3 s timeout on a
+            // matching helper is transient and must not lock the UI into the
+            // outdated-helper warning (DESIGN §155).
+            self.helperIgnoresDropSetting = false
+            if answer == nil { self.refreshHeld() }
             completion?()
         }
     }

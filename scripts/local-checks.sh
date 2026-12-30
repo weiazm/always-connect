@@ -29,7 +29,7 @@ PARALLEL="ffi-abi arch-guard feature-coverage test-cases test-matrix state-matri
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui display-consistency uninstall
 privileged-bundle service-swap network-fallback sleep-wake connection-check quit settings-transport settings-recovery persisted-files upgrade-migration update-check env-isolation install-script
-install-policy dns-forwarder dns-picker credential-input helper-update-race rust-notices app-notices"
+install-policy dns-forwarder dns-picker credential-input helper-update-race round2-app-fixes rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
@@ -44,6 +44,7 @@ check_proxy-engine() {
 check_dns-picker() { "$REPO/scripts/dns-picker-test.sh" && pass dns-picker || fail dns-picker; }
 check_credential-input() { "$REPO/scripts/credential-input-test.sh" && pass credential-input || fail credential-input; }
 check_helper-update-race() { "$REPO/scripts/helper-update-race-test.sh" && pass helper-update-race || fail helper-update-race; }
+check_round2-app-fixes() { "$REPO/scripts/round2-app-fixes-test.sh" && pass round2-app-fixes || fail round2-app-fixes; }
 check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
 check_arch-guard() {
