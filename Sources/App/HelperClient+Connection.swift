@@ -555,9 +555,11 @@ extension HelperClient {
         guard HelperInstaller.installedHelperMatchesBundle else {
             resetGatewayPreparation()
             loginIntentActive = false
-            loginProtectionNotice = (networkHeld || state != .disconnected)
-                ? "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。"
-                : "请更新后台服务。网络拦截尚未确认，已停止登录。"
+            if networkHeld || state != .disconnected {
+                loginProtectionNotice = "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。"
+            } else {
+                loginProtectionNotice = "请更新后台服务。网络拦截尚未确认，已停止登录。"
+            }
             return false
         }
         // The service uses the current static networks when it installs
