@@ -284,7 +284,9 @@ def case_flt_05(guest, output):
         pf_load = (
             "set -e\n"
             f"tok=$(/sbin/pfctl -E 2>&1 | sed -n 's/.*Token : \\([0-9]*\\).*/\\1/p' | head -n 1)\n"
-            f"printf 'pass out quick on lo0 all\\nblock drop out quick all\\n' | /sbin/pfctl -a {anchor} -f -\n"
+            # Allow loopback and RFC1918 LAN (matching core/src/pf.rs) so the guest's
+            # gvproxy SSH link survives while all public egress is blocked by kernel PF.
+            f"printf 'pass out quick on lo0 all\\npass out quick to {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} no state\\nblock drop out quick all\\n' | /sbin/pfctl -a {anchor} -f -\n"
             f"mkdir -p '{SUPPORT}'\n"
             f"printf '{{\"bootSession\":\"B\",\"token\":\"%s\",\"holder\":\"own:1\",\"connected\":false}}\\n' \"$tok\" > '{SUPPORT}/guard.json'\n"
             f"mkdir -p '{hang_bin}' && chmod 700 '{hang_bin}'\n"
