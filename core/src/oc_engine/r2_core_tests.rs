@@ -863,7 +863,7 @@ fn round2_process_spawn_next_and_handle_line_killed() {
     std::fs::write(&roots_pem, "").unwrap();
     std::fs::write(&custom_ca, "").unwrap();
     let script = format!(
-        "#!/bin/sh\nIFS= read -r _cred\nprintf '%s\\n' \"$@\" > '{}'\nsleep 0.2\n",
+        "#!/bin/sh\nIFS= read -r _cred\nprintf '%s\\n' \"$@\" > '{0}.tmp.$$' && mv '{0}.tmp.$$' '{0}'\nsleep 0.2\n",
         args_out.display()
     );
     let pf_script = format!(
