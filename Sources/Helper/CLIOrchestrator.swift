@@ -229,6 +229,10 @@ final class CLIOrchestrator {
     /// Daemon shutdown: SIGHUP (no log-off), SIGKILL after 2 s.
     func killChild() { ac_oc_kill_child(handle) }
 
+    func notifyNetworkChanged() { ac_oc_network_changed(handle) }
+
+    func notifySystemWake() { ac_oc_woke(handle) }
+
     func updateDirectRules(_ text: String) {
         ac_oc_update_direct_domains(handle, text)
     }
