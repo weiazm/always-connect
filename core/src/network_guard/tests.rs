@@ -2292,3 +2292,178 @@ fn r4_3_initial_load_and_unload_failure_writes_boot_tagged_release_token() {
     );
     assert!(!dir.path().join("pf-release-token").exists());
 }
+
+/// ENV-06: Turning on drop protection while already connected (or shrinking
+/// allowed networks while blocking) calls `Guard::apply()` /
+/// `update_held_allow_networks()`, not `install_and_verify_login()`. Any
+/// pre-existing PF state on the physical interface would otherwise bypass
+/// `block drop out quick all` in XNU `pf_test_state_tcp()` (allowing both
+/// teardown packets and live user data to leak).
+#[test]
+fn apply_entering_blocking_clears_preexisting_physical_states_and_keeps_allowed_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let states_file = dir.path().join("states.txt");
+    let calls_file = dir.path().join("calls.log");
+    let initial_states = concat!(
+        "en0 tcp 192.168.127.2:51000 -> 203.0.113.55:443       ESTABLISHED:ESTABLISHED\n",
+        "   age 00:00:12, expires in 23:59:48, 10:10 pkts, 1200:2400 bytes\n",
+        "   id: 0000000000000101 creatorid: 00000001\n",
+        "en1 tcp 192.168.127.3:51001 -> 192.168.127.254:59200       ESTABLISHED:ESTABLISHED\n",
+        "   age 00:00:10, expires in 23:59:50, 20:20 pkts, 2000:3000 bytes\n",
+        "   id: 0000000000000102 creatorid: 00000001\n",
+        "en1 tcp 192.168.127.4:51002 -> 192.168.127.1:80       ESTABLISHED:ESTABLISHED\n",
+        "   age 00:00:08, expires in 23:59:52, 4:4 pkts, 400:400 bytes\n",
+        "   id: 0000000000000103 creatorid: 00000001\n",
+        "utun4 tcp 198.18.200.2:51003 -> 203.0.113.88:443       ESTABLISHED:ESTABLISHED\n",
+        "   age 00:00:06, expires in 23:59:54, 5:5 pkts, 500:500 bytes\n",
+        "   id: 0000000000000104 creatorid: 00000001\n",
+        "en1 tcp 192.168.127.5:51004 -> 198.51.100.9:443       ESTABLISHED:ESTABLISHED\n",
+        "   age 00:00:05, expires in 23:59:55, 5:5 pkts, 500:500 bytes\n",
+        "   id: 0000000000000105 creatorid: 00000001\n",
+        "lo0 tcp 127.0.0.1:51005 -> 127.0.0.1:59200       ESTABLISHED:ESTABLISHED\n",
+        "   age 00:00:04, expires in 23:59:56, 5:5 pkts, 500:500 bytes\n",
+        "   id: 0000000000000106 creatorid: 00000001\n",
+    );
+    std::fs::write(&states_file, initial_states).unwrap();
+
+    let extra = r#"
+printf '%s\n' "$*" >> "$d/calls.log"
+case "$*" in
+    '-vv -s states')
+        [ -f "$d/states.txt" ] && cat "$d/states.txt"
+        exit 0 ;;
+    '-i en0 -k 192.168.127.2 -k 203.0.113.55')
+        /usr/bin/awk 'BEGIN{skip=0} /^en0 tcp 192\.168\.127\.2:51000 -> 203\.0\.113\.55:443/{skip=3} skip>0{skip--; next} {print}' "$d/states.txt" > "$d/states.tmp" && mv "$d/states.tmp" "$d/states.txt"
+        echo 'killed 1 states from 1 sources and 1 destinations' >&2
+        exit 0 ;;
+    '-i en1 -k 192.168.127.4 -k 192.168.127.1')
+        /usr/bin/awk 'BEGIN{skip=0} /^en1 tcp 192\.168\.127\.4:51002 -> 192\.168\.127\.1:80/{skip=3} skip>0{skip--; next} {print}' "$d/states.txt" > "$d/states.tmp" && mv "$d/states.tmp" "$d/states.txt"
+        echo 'killed 1 states from 1 sources and 1 destinations' >&2
+        exit 0 ;;
+esac
+"#;
+    let tool = write_pfctl_stub(dir.path(), extra);
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    assert!(guard.add_direct(&["198.51.100.9".into()]));
+
+    let inputs = Inputs {
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["192.168.127.254".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.127.0/24".into()],
+        direct_table: true,
+        strict_dns: true,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+
+    let calls = std::fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        calls.contains("-i en0 -k 192.168.127.2 -k 203.0.113.55"),
+        "entering blocking mode via Guard::apply must kill pre-existing forbidden physical state; calls:\n{calls}"
+    );
+    for kept in ["192.168.127.254", "192.168.127.1", "203.0.113.88", "198.51.100.9", "127.0.0.1"] {
+        assert!(
+            !calls.contains(&format!("-k {kept}")),
+            "allowed state {kept} must be preserved; calls:\n{calls}"
+        );
+    }
+    assert_eq!(guard.old_state_notice(), None);
+
+    // Repeating apply with the same blocking allowlist must not re-scan states.
+    let state_reads_before = calls.lines().filter(|l| *l == "-vv -s states").count();
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    let calls_after_noop = std::fs::read_to_string(&calls_file).unwrap();
+    let state_reads_after = calls_after_noop.lines().filter(|l| *l == "-vv -s states").count();
+    assert_eq!(
+        state_reads_after, state_reads_before,
+        "steady-state reload without tightening must not re-scan PF states"
+    );
+
+    // Removing the LAN from allow_networks while blocking must kill the newly disallowed LAN state.
+    assert!(!guard.update_held_allow_networks(&[]));
+    let calls_after_shrink = std::fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        calls_after_shrink.contains("-i en1 -k 192.168.127.4 -k 192.168.127.1"),
+        "shrinking allow_networks while blocking must kill newly disallowed state; calls:\n{calls_after_shrink}"
+    );
+}
+
+#[test]
+fn audit_pf_restoring_blocking_anchor_clears_floating_states_via_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let states_file = dir.path().join("states.txt");
+    let calls_file = dir.path().join("calls.log");
+    let floating_state = concat!(
+        "ALL tcp 192.168.127.2:52000 -> 203.0.113.55:443       ESTABLISHED:ESTABLISHED\n",
+        "   age 00:00:20, expires in 23:59:40, 2:2 pkts, 120:120 bytes\n",
+        "   id: 0000000000000201 creatorid: 00000001\n",
+    );
+    std::fs::write(&states_file, "").unwrap();
+    std::fs::write(dir.path().join("enabled"), "1").unwrap();
+
+    let tool = dir.path().join("pfctl-stub");
+    std::fs::write(
+        &tool,
+        r#"#!/bin/sh
+d=$(dirname "$0")
+printf '%s\n' "$*" >> "$d/calls.log"
+case "$*" in
+    -E)
+        echo 1 > "$d/enabled"
+        echo "Token : 77" >&2 ;;
+    '-s info')
+        if [ -f "$d/enabled" ]; then echo 'Status: Enabled'; else echo 'Status: Disabled'; fi ;;
+    '-a com.apple/300.AlwaysConnect -s rules')
+        [ -f "$d/rules" ] && cat "$d/rules" ;;
+    *" -f -")
+        cat > "$d/rules" ;;
+    '-vv -s states')
+        [ -f "$d/states.txt" ] && cat "$d/states.txt" ;;
+    '-i ALL -k 0.0.0.0/0')
+        : > "$d/states.txt"
+        echo 'killed 1 states from 1 sources and 0 destinations' >&2 ;;
+    '-i ALL -k ::/0')
+        echo 'killed 0 states from 0 sources and 0 destinations' >&2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["192.168.127.254".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.127.0/24".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+
+    // Simulate external `pfctl -d` plus a floating state created while PF was bypassed.
+    std::fs::remove_file(dir.path().join("enabled")).unwrap();
+    std::fs::write(&states_file, floating_state).unwrap();
+
+    assert_eq!(guard.audit_pf(&holder), None);
+    let calls = std::fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        calls.contains("-i ALL -k 0.0.0.0/0"),
+        "audit_pf restoring blocking rules must flush floating states via fallback; calls:\n{calls}"
+    );
+    assert_eq!(guard.old_state_notice(), None);
+}
