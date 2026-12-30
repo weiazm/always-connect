@@ -14,7 +14,7 @@ from ui_flow_cases import FlowUI
 CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 31)) | {"DNS-07", "DNS-08", "DNS-09"}
 # These log in to a gateway that asks for no client certificate: openconnect
 # goes there itself, without the App's certificate relay.
-NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24"})
+NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24", "MIG-05"})
 FAULT_WORKER = "/private/var/root/alwaysconnect-vm-tests/faults.rb"
 
 

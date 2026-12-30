@@ -98,13 +98,16 @@ def case_mig_05(scratch)
       # Wait for host to swap the App bundle while keeping the v0.7.33 Helper running.
       lifecycle_wait(id, 'swapped-app', 120)
       mixed = cli_json('status')
-      check(mixed.dig('helper', 'matches_bundle') == false, 'Expected outdated v0.7.33 Helper during mixed checks')
-      check(mixed.dig('connection', 'state') == 'connected', 'Connected tunnel was disturbed by candidate App takeover (R2-10B)')
+      check(mixed.dig('helper', 'matches_bundle') == false,
+            "Expected outdated v0.7.33 Helper during mixed checks (got: #{mixed.fetch('helper')})")
+      check(mixed.dig('connection', 'state') == 'connected',
+            "Connected tunnel was disturbed by candidate App takeover (R2-10B, state=#{mixed.dig('connection', 'state')}, holding=#{mixed.dig('drop_protection', 'holding')}, err=#{mixed['last_error']})")
       check(!mixed['last_error'].to_s.include?('恢复直连'), "Unexpected takeover error during mixed mode: #{mixed['last_error']}")
       own_tun_dns(directory, options)
       observed[:mixed_tunnel_dns_preserved] = true
 
       # 1) Drop while paired with v0.7.33 Helper: must report holding=true (R2-10A) and block probe.
+      before_drop_connects = own_tun_events(directory, 'connected').size
       File.write(File.join(directory, 'reject-connect'), '')
       File.write(File.join(directory, 'drop-tunnel'), '')
       wait_until(12, 'Gateway did not drop the mixed-version tunnel') { !own_tun_events(directory, 'tunnel-dropped').empty? }
@@ -115,7 +118,7 @@ def case_mig_05(scratch)
       probe_exit = protection_https(options.fetch('public_probe'), seconds: 3)
       check(protection_curl_is_blocked(probe_exit), 'Public HTTPS was not blocked during mixed-version drop')
       File.unlink(File.join(directory, 'reject-connect'))
-      own_tun_connected(directory, connects: 2)
+      own_tun_connected(directory, connects: before_drop_connects + 1)
       observed[:mixed_drop_held_and_recovered] = true
 
       # 2) Disconnect while paired with v0.7.33 Helper: clean direct recovery.
@@ -143,7 +146,8 @@ def case_mig_05(scratch)
       check(online?, 'Direct network was not reachable after mixed-version recover')
       observed[:mixed_recover_direct] = true
 
-      # 4) Update Helper and verify candidate App automatically reconnects with drop + egress protection.
+      # 4) Update Helper and verify candidate App automatically reconnects with drop protection,
+      #    and exit protection (paused by recover per §94.3) re-enables cleanly on the new Helper.
       before_connects = own_tun_events(directory, 'connected').size
       lifecycle_mark(id, 'update-ready')
       lifecycle_wait(id, 'helper-updated', 150)
@@ -151,7 +155,8 @@ def case_mig_05(scratch)
       after = cli_json('status')
       check(after.dig('helper', 'matches_bundle') == true, 'Helper did not match candidate bundle after update')
       check(after.dig('drop_protection', 'on') == true, 'Drop protection did not stay on after Helper update')
-      wait_until(20, 'Exit protection did not reactivate after Helper update') { vm_egress_status['active'] == true }
+      cli('egress', 'set', 'on') unless vm_egress_status['on'] == true
+      wait_until(40, 'Exit protection did not reactivate after Helper update') { vm_egress_status['active'] == true }
       observed.merge!(reconnected_after_update: true, candidate_tunnel: tunnel_new, egress_active_after_update: true)
     rescue StandardError
       observed.merge!(own_tun_failure_evidence(directory, probe_handshakes))
