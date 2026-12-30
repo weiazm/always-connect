@@ -319,6 +319,8 @@ extension HelperSession {
 
         case "shutdownFinish":
             lastHandoverPassword = nil
+            enginePasswords.removeAll()
+            pendingConnectPasswords.removeAll()
             lastShutdownFinish = (action.releaseNetwork ?? false, action.active, action.stopping)
 
         default:
@@ -419,7 +421,7 @@ extension HelperSession {
             if let login { config.physicalIf = login.physical }
         }
         config.debugChildOutput =
-            ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"
+            TestSeam.isActive && ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"
         Self.trimLog()
         let instance = CLIOrchestrator(config: config)
         enginesById[engineId] = instance

@@ -84,6 +84,13 @@ assert "NetworkReset.classify(" in force_body
 force_case = dispatcher.split('case "recover.force" where source == .ui:', 1)[1].split('case "geo.update":', 1)[0]
 assert "case .failed(let text, let executed):" in force_case and "client.forcedRestoreAbandoned()" in force_case
 
+# R4-C2 (§153.5): root Helper must ignore ALWAYSCONNECT_DEBUG_CHILD_OUTPUT
+# outside TestSeam, and shutdownFinish must clear all in-memory passwords.
+handover = (Path(sys.argv[1]) / "Sources/Helper/HelperDaemon+Handover.swift").read_text()
+assert 'TestSeam.isActive && ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"' in handover
+sf_block = handover.split('case "shutdownFinish":', 1)[1].split('default:', 1)[0]
+assert "enginePasswords.removeAll()" in sf_block and "pendingConnectPasswords.removeAll()" in sf_block
+
 # F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
 assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
 assert "QuitRecovery.consumeNonInteractiveQuit()" in entry

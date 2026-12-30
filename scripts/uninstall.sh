@@ -62,9 +62,13 @@ done
 # user's home from ALWAYSCONNECT_UNINSTALL_HOME, and commands that would
 # touch the real Mac (launchctl, pfctl, defaults, security, the network
 # reset) written to $R/commands.log instead of run.
-R=${ALWAYSCONNECT_UNINSTALL_ROOT:-}
+# Root never honors test-seam environment variables (R4-C1, §153.5).
+R=""
 TESTING=0
-[ -n "$R" ] && TESTING=1
+if [ "$(id -u)" != 0 ] && [ -n "${ALWAYSCONNECT_UNINSTALL_ROOT:-}" ]; then
+    R=$ALWAYSCONNECT_UNINSTALL_ROOT
+    TESTING=1
+fi
 
 if [ $TESTING = 0 ] && [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then
     echo "需要管理员权限，请输入这台电脑的开机密码："
