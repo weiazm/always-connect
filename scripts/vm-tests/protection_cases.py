@@ -1,11 +1,11 @@
 """Host orchestration for guarded protection checks in a disposable guest."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import json
 import subprocess
 import sys
 import time
+import uuid
 
 from lifecycle_cases import (
     APP_EXEC, FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SUPPORT, _await_file,
@@ -359,7 +359,7 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
   evidence
 end
 
-def capture_packets(directory, account, route, case_id)
+def capture_packets(directory, account, route, case_id, stop_requested)
   fixed_window = %w[DROP-02 DROP-05].include?(case_id)
   limit = if CONNECTED.match?(case_id)
             150
@@ -384,7 +384,7 @@ def capture_packets(directory, account, route, case_id)
       answer(directory, 'capture-start', account, { capture_started: true, gateway: route.fetch(:gateway) })
       until fixed_window ? now - begin_at >= 30 : File.file?(File.join(directory, 'capture-stop.request'))
         raise 'The capture exceeded its time or packet bound' if now - begin_at >= limit || !reader.alive? || !packets.alive?
-        raise 'The test stopped before capture finished' if File.file?(File.join(directory, 'observer-stop'))
+        raise 'The test stopped before capture finished' if stop_requested.call
         sleep 0.05
       end
       duration = now - begin_at
@@ -410,6 +410,62 @@ def capture_packets(directory, account, route, case_id)
       capture.flush
       evidence = capture_evidence(capture.path, route, captured.to_i, drops, duration)
       answer(directory, 'capture-result', account, evidence)
+    end
+  end
+end
+
+def capture_dns_probe(directory, account, route, index, stop_requested)
+  guard!(account, 15)
+  dns_filter = "ip and dst host #{NEW_DNS} and (udp or tcp) and dst port 53"
+  ping_filter = "icmp and dst host #{route.fetch(:gateway)} and icmp[0] = 8"
+  outgoing = "ether src #{route.fetch(:mac)} and ((#{dns_filter}) or (#{ping_filter}))"
+  Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, '--immediate-mode', '-n', '-U', '-s', '128',
+               '-i', route.fetch(:interface), '-w', '-', outgoing) do |input, output, errors, reader|
+    input.close
+    output.binmode
+    packets = Thread.new { output.read(1_048_577) }
+    begin
+      wait_for(5, 'tcpdump did not report listening on the NAT interface') do
+        IO.select([errors], nil, nil, 0) && errors.gets.to_s.start_with?("tcpdump: listening on #{route.fetch(:interface)},")
+      end
+      begin_at = now
+      answer(directory, "dns-capture-start-#{index}", account,
+             { capture_started: true, gateway: route.fetch(:gateway),
+               interface: route.fetch(:interface), dns_target: NEW_DNS })
+      stop_req = File.join(directory, "dns-capture-stop-#{index}.request")
+      until File.file?(stop_req)
+        raise 'The DNS capture exceeded its time or packet bound' if now - begin_at >= 20 || !reader.alive? || !packets.alive?
+        raise 'The test stopped before DNS capture finished' if stop_requested.call
+        sleep 0.05
+      end
+      duration = now - begin_at
+    ensure
+      Process.kill('INT', reader.pid) if reader.alive?
+      unless reader.join(4)
+        Process.kill('KILL', reader.pid) if reader.alive?
+        reader.join
+        raise 'tcpdump did not exit after DNS capture'
+      end
+    end
+    pcap = packets.value
+    stats = errors.read
+    captured = stats[/^([0-9]+) packets? captured$/, 1]
+    drops = stats.scan(/^([0-9]+) packets? dropped by /).flatten.map(&:to_i)
+    raise 'tcpdump lost packets, failed, or exceeded its data bound' unless reader.value.success? &&
+      captured && !drops.empty? && drops.all?(&:zero?) && pcap && pcap.bytesize <= 1_048_576
+    Tempfile.create(['alwaysconnect-dns-probe-', '.pcap'], '/private/var/root') do |capture|
+      capture.binmode
+      capture.write(pcap)
+      capture.flush
+      total = packet_count(capture.path)
+      raise 'The DNS capture packet count disagreed with tcpdump' unless total == captured.to_i
+      answer(directory, "dns-capture-result-#{index}", account, {
+        duration_seconds: duration.round(2),
+        outbound_packets: total,
+        dns_packets: packet_count(capture.path, dns_filter),
+        gateway_ping_packets: packet_count(capture.path, ping_filter),
+        kernel_drops: drops.sum
+      })
     end
   end
 end
@@ -457,6 +513,8 @@ def fallback_link_down(account, directory)
 end
 
 case_id = ARGV.fetch(0)
+guest_stop = ARGV[1]
+raise 'Invalid guest stop path' if guest_stop && !guest_stop.match?(/\A\/private\/var\/root\/alwaysconnect-observer-[0-9a-f]{12}\.stop\z/)
 raise 'Expected a registered protection case' unless %w[
   DROP-01 DROP-02 DROP-03 DROP-05 DROP-06 DROP-07 DROP-08 DROP-09 DROP-10 DROP-11 DROP-16
   DIAG-06 OWN-03 OFF-01 FB-06
@@ -485,9 +543,17 @@ if case_id == 'FB-06'
     answer(directory, 'fallback-link', account, { error: error.message })
   end
 end
-at_exit { put_app_back }
+at_exit do
+  begin
+    File.unlink(guest_stop) if guest_stop && File.file?(guest_stop)
+  rescue StandardError
+    nil
+  end
+  put_app_back
+end
+stop_requested = -> { (guest_stop && File.file?(guest_stop)) || File.file?(File.join(directory, 'observer-stop')) }
 wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its deadline') do
-  break if File.file?(File.join(directory, 'observer-stop'))
+  break if stop_requested.call
 
   Dir.children(directory).grep(/\.request\z/).sort.each do |file|
     name = file.delete_suffix('.request')
@@ -637,10 +703,24 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
           (%w[DROP-02 DROP-05 DROP-06 DROP-07 DROP-16].include?(case_id) || CONNECTED.match?(case_id))
         route ||= network
         worker = Thread.new do
-          capture_packets(directory, account, route, case_id)
+          capture_packets(directory, account, route, case_id, stop_requested)
         rescue StandardError => error
           answer(directory, File.file?(File.join(directory, 'capture-start.reply')) ? 'capture-result' : 'capture-start',
                  account, { error: error.message })
+        end
+      when /\Adns-capture-start-([0-2])\z/
+        raise 'Unexpected DNS capture request' unless case_id == 'DROP-01'
+        if worker
+          raise 'Previous guest capture worker did not finish' unless worker.join(7)
+          worker = nil
+        end
+        index = Regexp.last_match(1)
+        route ||= network
+        worker = Thread.new do
+          capture_dns_probe(directory, account, route, index, stop_requested)
+        rescue StandardError => error
+          reply_name = File.file?(File.join(directory, "dns-capture-start-#{index}.reply")) ? "dns-capture-result-#{index}" : "dns-capture-start-#{index}"
+          answer(directory, reply_name, account, { error: error.message })
         end
       when 'ipv6-up'
         raise 'Unexpected IPv6 request' unless CONNECTED.match?(case_id)
@@ -686,27 +766,56 @@ def _panel_caption(rows, holding):
 @contextmanager
 def root_observer(guest, output, case_id):
     """Run the case's guest-root half: firewall reads, the en0 capture and the kills."""
-    observer_timeout = 510 if case_id == "CHAOS-01" else 310
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=observer_timeout)
-        try:
-            def ready():
-                if observer.done():
-                    raise RuntimeError("The guest root observer exited before the protection test started")
-                return (output / "observer.reply").is_file()
+    host = _host()
+    guest_stop = f"/private/var/root/alwaysconnect-observer-{uuid.uuid4().hex[:12]}.stop"
+    proc = subprocess.Popen(
+        guest.root_args("/usr/bin/ruby", "-e", _OBSERVER, case_id, guest_stop, dedicated=True),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    with suppress(BrokenPipeError, OSError):
+        proc.stdin.write(host.password() + "\n")
+        proc.stdin.close()
+    try:
+        def ready():
+            if proc.poll() is not None:
+                _, stderr = proc.communicate(timeout=2)
+                detail = (stderr or "").strip().splitlines()[-1:]
+                suffix = f": {detail[0][:160]}" if detail else f" (exit {proc.returncode})"
+                raise RuntimeError(f"The guest root observer exited before the protection test started{suffix}")
+            return (output / "observer.reply").is_file()
 
-            _host().await_condition(18, "The guest root observer did not start", ready)
-            yield
-        finally:
-            (output / "observer-stop").touch()
-            primary = sys.exc_info()[0]
+        host.await_condition(18, "The guest root observer did not start", ready)
+        yield
+    finally:
+        (output / "observer-stop").touch()
+        # Signal stop on guest-local APFS as well: host-created files on
+        # VirtioFS can stay hidden behind the guest's negative dentry cache.
+        with suppress(OSError, subprocess.SubprocessError):
+            guest.root("/usr/bin/touch", guest_stop, timeout=6)
+        primary = sys.exc_info()[0]
+        stderr = ""
+        timed_out = False
+        try:
+            _, stderr = proc.communicate(timeout=14)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            with suppress(ProcessLookupError):
+                proc.terminate()
             try:
-                observer.result(timeout=14)
-            except (subprocess.SubprocessError, TimeoutError) as error:
-                finished = (output / "observer-finished.reply").is_file()
-                disconnected = isinstance(error, subprocess.CalledProcessError) and error.returncode == 255
-                if primary is None and not (finished and disconnected):
-                    raise RuntimeError("The guest root observer did not exit cleanly") from error
+                _, stderr = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    _, stderr = proc.communicate(timeout=3)
+        finished = (output / "observer-finished.reply").is_file()
+        disconnected = not timed_out and proc.returncode == 255
+        if primary is None and (timed_out or (proc.returncode != 0 and not (finished and disconnected))):
+            lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+            reason = "timeout" if timed_out else f"exit {proc.returncode}"
+            if lines:
+                reason = f"{reason}: {lines[-1][:160]}"
+            raise RuntimeError(f"The guest root observer did not exit cleanly ({reason})")
 
 
 def _run(guest, output, case_id):

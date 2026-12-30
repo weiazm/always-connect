@@ -500,16 +500,22 @@ class Gateway(http.server.ThreadingHTTPServer):
                 reply = self.control_dir / f"{stem}.jsonl"
                 try:
                     tmp.write_text(payload, encoding="utf-8")
+                    # Remove the request marker before exposing the reply so the
+                    # guest never races with host cleanup on VirtioFS.
+                    try:
+                        Path(entry.path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     tmp.replace(reply)
                 except OSError:
                     try:
                         tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
-                try:
-                    Path(entry.path).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    try:
+                        Path(entry.path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
             self._stop_snapshots.wait(0.01)
 
 
