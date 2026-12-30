@@ -681,7 +681,7 @@ fn invalidate_blocks_in_flight_checked_releases() {
 
     g.invalidate();
     let out = g.drain();
-    assert!(out.iter().any(|o| matches!(o, Out::ToMac(_))), "invalidate must emit RST for queued release: {out:?}");
+    assert!(out.iter().any(|o| matches!(o, Out::ToHost(_))), "invalidate must emit RST for queued release: {out:?}");
     assert!(!out.iter().any(|o| matches!(o, Out::SendChecked(_) | Out::ToTunnel(_))));
 
     // A stale send_checked callback for that release_id must be a silent no-op.
@@ -702,11 +702,11 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     let [Out::SendChecked(rid)] = g.drain().as_slice() else { panic!("expected SendChecked") };
     g.send_checked(*rid, now, |_| false);
     let out = g.drain();
-    assert!(out.iter().any(|o| matches!(o, Out::ToMac(_))), "enqueue failure must RST flow: {out:?}");
+    assert!(out.iter().any(|o| matches!(o, Out::ToHost(_))), "enqueue failure must RST flow: {out:?}");
     // Subsequent payload on the blocked flow stays blocked (Consumed + RST).
     let followup = tcp4(MAC, 47101, SITE, 443, 1200, 5001, PA, b"after");
     assert_eq!(g.outbound(&followup, now), Step::Consumed);
-    assert!(g.drain().iter().any(|o| matches!(o, Out::ToMac(_))));
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToHost(_))));
 
     // 2. Evidence ages past EVIDENCE_AGE_MS before send_checked -> retries once,
     // and if the retry's evidence is also stale it fails closed (blocks).
@@ -724,7 +724,7 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     // Second stale Allow on an already-retried check must block immediately.
     g.verdict(1, req2, Verdict::Allow { evidence_at_ms: issued_at }, now);
     let blocked_out = g.drain();
-    assert!(blocked_out.iter().any(|o| matches!(o, Out::ToMac(_))), "second stale verdict must RST: {blocked_out:?}");
+    assert!(blocked_out.iter().any(|o| matches!(o, Out::ToHost(_))), "second stale verdict must RST: {blocked_out:?}");
 
     // 3. Clock unavailable (None) during send_checked -> fails closed (blocks).
     let mut g = gate();
@@ -735,7 +735,7 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     CLOCK.set(None);
     g.send_checked(*rid, now, |_| panic!("missing clock must fail closed"));
     let out = g.drain();
-    assert!(out.iter().any(|o| matches!(o, Out::ToMac(_))), "missing clock must RST flow: {out:?}");
+    assert!(out.iter().any(|o| matches!(o, Out::ToHost(_))), "missing clock must RST flow: {out:?}");
     CLOCK.set(Some(10_000));
 }
 
@@ -748,7 +748,7 @@ fn oversized_initial_packet_blocks_and_pure_ack_stays_ordered_behind_held_data()
     let big = vec![0x16u8; 64];
     let (step, _) = connect_and_send(&mut g, 47201, SITE, &big, now);
     assert_eq!(step, Step::Consumed);
-    assert!(g.drain().iter().any(|o| matches!(o, Out::ToMac(_))), "oversized initial packet must RST");
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToHost(_))), "oversized initial packet must RST");
 
     // 2. Pure ACK arriving while ClientHello is held stays queued behind held data
     // and is released in order when verdict arrives.

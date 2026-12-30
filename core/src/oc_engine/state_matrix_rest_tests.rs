@@ -155,7 +155,7 @@ fn rest_sleep_wake_dark_wake_and_clock_jump_matrix() {
                 "{{\"cookie\":\"clock-jump-cookie\",\"gateway\":\"https://vpn.example\",\"saved_at\":{jumped_unix}}}"
             );
             let _ = std::fs::write(h.dir.join("session.json"), jumped_json);
-            h.engine.send(Event::Fire(999));
+            h.engine.send(Event::Fire { timer: Timer::ApprovalProbe, token: 999 });
             h.engine.send(Event::OfflineDeadline(999));
             h.engine.send(Event::Woke);
             h.barrier();
