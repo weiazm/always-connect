@@ -120,6 +120,23 @@ require 'json'
 require 'socket'
 require 'tmpdir'
 
+module Open3
+  StatusStub = Struct.new(:ok) {{ def success?; ok; end }}
+  def self.capture3(*args)
+    if args[0] == '/usr/bin/defaults' && args[1] == 'read'
+      $defaults_user ? ["#{{$defaults_user}}\n", '', StatusStub.new(true)] : ['', '', StatusStub.new(false)]
+    elsif args[0] == '/usr/bin/defaults' && args[1] == 'write'
+      $defaults_user = args[-1]
+      ['', '', StatusStub.new(true)]
+    elsif args[0] == '/usr/bin/defaults' && args[1] == 'delete'
+      $defaults_user = nil
+      ['', '', StatusStub.new(true)]
+    else
+      ['', '', StatusStub.new(true)]
+    end
+  end
+end
+
 CLI = '/fake/alwaysconnect'
 PROXY_HOST = 'proxy.example'
 PROXY_RULE = 'full:proxy.example'
@@ -315,17 +332,23 @@ def cli_json(*args)
     }}
   when 'logs'
     kw = $active_faults.include?('ipv6-only') ? 'IPv4 DNS' : '别的 VPN'
-    {{ 'result' => {{ 'lines' => ["proxy only: paused (#{{kw}})"] }} }}
+    lines = ["proxy only: paused (#{{kw}})"]
+    if $egress_on && $active_faults.any? {{ |f| %w[ipv6-only other-vpn].include?(f) }}
+      lines << "proxy only: engaged for exit protection (当前网络存在 #{{kw}} 限制，出口保护开着，网站暂时打不开)"
+    end
+    {{ 'result' => {{ 'lines' => lines }} }}
   when 'checkup'
+    # Match ControlStatus.swift: CLI checkup returns id/passed/informational/warning only (no detail).
     items = []
     if $active_faults.include?('ipv6-only') && $egress_on
-      items << {{ 'id' => 'proxy.dns', 'detail' => '当前网络没有可用的 IPv4 DNS，出口保护开着' }}
+      items << {{ 'id' => 'proxy.dns', 'passed' => false, 'informational' => false, 'warning' => false }}
     elsif $active_faults.include?('other-vpn')
-      items << {{ 'id' => 'connection.neighbors', 'warning' => true, 'detail' => '检测到别的 VPN' }}
-      items << {{ 'id' => 'proxy.dns', 'detail' => '别的 VPN 正在接管网络，出口保护仍生效中' }} if $egress_on
+      items << {{ 'id' => 'connection.neighbors', 'passed' => false, 'informational' => false, 'warning' => true }}
+      items << {{ 'id' => 'proxy.dns', 'passed' => false, 'informational' => false, 'warning' => false }} if $egress_on
     elsif $active_faults.include?('system-pac')
       $pac_checks += 1
-      items << {{ 'id' => 'connection.neighbors', 'warning' => ($pac_checks > 1), 'detail' => '系统代理已开（自动配置脚本）' }}
+      dead = $pac_checks > 1
+      items << {{ 'id' => 'connection.neighbors', 'passed' => false, 'informational' => !dead, 'warning' => dead }}
     end
     {{ 'result' => {{ 'items' => items }} }}
   else
@@ -353,8 +376,10 @@ cases.each do |cid|
   FileUtils.mkdir_p(scratch)
   res = send("case_#{{cid.downcase.tr('-', '_')}}".to_sym, scratch)
   raise "#{{cid}} left proxy_on=true" if $proxy_on
+  raise "#{{cid}} left egress_on=true" if $egress_on
+  raise "#{{cid}} left state=#{{$state}} instead of disconnected" unless $state == 'disconnected'
   raise "#{{cid}} did not return Hash" unless res.is_a?(Hash)
-  results[cid] = {{ keys: res.keys.map(&:to_s).sort, proxy_clean: !$proxy_on }}
+  results[cid] = {{ keys: res.keys.map(&:to_s).sort, proxy_clean: !$proxy_on, egress_clean: !$egress_on, disconnected: $state == 'disconnected' }}
 end
 puts JSON.generate(results)
 """

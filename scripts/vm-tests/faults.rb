@@ -1790,7 +1790,10 @@ module VMFaults
         end
         { system_pac_restored: true }
       end
-      off_pac = -> { execute('undo:pac-off', DNS, '-setautoproxystate', service, 'off') }
+      off_pac = lambda do
+        execute('undo:pac-off', DNS, '-setautoproxystate', service, 'off')
+        capture(DNS, '-setautoproxyurl', service, '')
+      end
       change('set-pac-url', off_pac, DNS, '-setautoproxyurl', service, url)
       execute('apply:pac-on', DNS, '-setautoproxystate', service, 'on')
       @observe = lambda do
