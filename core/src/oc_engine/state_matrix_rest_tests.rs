@@ -133,8 +133,33 @@ fn rest_sleep_wake_dark_wake_and_clock_jump_matrix() {
             );
         }
 
-        // (c) sys.clock_jump_forward_back: monotonic Instant timers survive +24h/-24h wall-clock
-        // drift in guard.json / session.json without deadlock (V4) or premature pf drop (V1).
+        // (c) sys.clock_jump_forward_back: jump persisted wall-clock timestamps +24h / -24h
+        // and deliver stale timer & wake events; monotonic Instant timers must neither
+        // deadlock (V4) nor drop pf prematurely (V1), and SessionRecord stays clock-independent.
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+        for jumped_unix in [now_secs.saturating_add(86_400), now_secs.saturating_sub(86_400)] {
+            let rec = crate::session::SessionRecord {
+                cookie: "clock-jump-cookie".into(),
+                gateway: "https://vpn.example".into(),
+                server_fingerprint: "pin-sha256:test".into(),
+                saved_at_unix: jumped_unix,
+            };
+            assert!(
+                rec.usable_for("https://vpn.example"),
+                "{state:?} + clock_jump({jumped_unix}): SessionRecord remains valid regardless of wall-clock jump"
+            );
+            let jumped_json = format!(
+                "{{\"cookie\":\"clock-jump-cookie\",\"gateway\":\"https://vpn.example\",\"saved_at\":{jumped_unix}}}"
+            );
+            let _ = std::fs::write(h.dir.join("session.json"), jumped_json);
+            h.engine.send(Event::Fire(999));
+            h.engine.send(Event::OfflineDeadline(999));
+            h.engine.send(Event::Woke);
+            h.barrier();
+        }
         let t0 = std::time::Instant::now();
         let _info = h.engine.info();
         assert!(
@@ -149,7 +174,7 @@ fn rest_sleep_wake_dark_wake_and_clock_jump_matrix() {
         if expect_held {
             assert!(
                 h.guard.is_holding_locked(),
-                "{state:?} + clock_jump: V1 pf stays held across clock jump"
+                "{state:?} + clock_jump: V1 pf stays held across +/-24h clock jump"
             );
         }
 
