@@ -8513,10 +8513,10 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:python3 scripts/ocserv-parity-test.py --mode mock-only"
+entry = "mock:scripts/ocserv-parity-test.py"
 timeout_sec = 180
 title = "真实 ocserv 与模拟 CSTP 网关协议逐项对比（Linux CI 对照 + 模拟契约）"
-run = ["python3 scripts/ocserv-parity-test.py --mode mock-only", "python3 scripts/mock-cstp-gateway-test.py"]
+run = ["scripts/ocserv-parity-test.py", "scripts/mock-cstp-gateway-test.py"]
 expect = [
   "Linux CI rust-linux 使用同一份真实 openconnect 对照真实 ocserv 与 mock_cstp_gateway.py：表单、错密码、Set-Cookie、伪造 Cookie 401、CSTP CONNECT 响应头、SIGTERM 主动注销作废 Cookie 全部一致",
   "模拟网关额外覆盖 REKEY 应答、X-CSTP-Session-Timeout 到期断开及服务端带原因主动踢下线",

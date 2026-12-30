@@ -140,19 +140,17 @@ def extract_connect_headers(dump_text):
     for raw in dump_text.splitlines():
         line = raw.strip()
         if line.startswith("> ") or line.startswith("< "):
-            line = line[2:]
-        if re.match(r"^HTTP/1\.[01]\s+200\s+CONNECTED", line, re.IGNORECASE):
+            line = line[2:].strip()
+        if re.search(r"HTTP/1\.[01]\s+200\s+CONNECTED", line, re.IGNORECASE):
             in_connect_reply = True
             headers = {}
             continue
         if in_connect_reply:
-            if not line or line.startswith("CSTP ") or line.startswith("Got ") or line.startswith("Connected "):
-                if headers:
-                    break
-                continue
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
+            m = re.match(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.*)$", line)
+            if m:
+                headers[m.group(1).lower()] = m.group(2).strip()
+            elif headers and (not line or line.startswith(("CSTP ", "DTLS ", "Got ", "Connected ", "Set ", "Session "))):
+                break
     return headers
 
 
