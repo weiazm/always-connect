@@ -8450,3 +8450,9 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - **这 60 秒是否漏流量**：常规连接态规则底部仍是 `block drop out quick all`（自建连接 `allow_direct_egress_when_connected == false`），因此只要 PF 原先处于启用且已装载连接态规则，走 VPN 的普通流量不会经物理口漏出；但**(1)** 分流开启时旧锚点里仍保留 `<ac_direct>` 直连表、本地 DNS 53 放行与全端口网关放行，未收紧为登录期规则；**(2)** 若此前 PF 被外部关掉（`pfctl -d`）、前一次装载已失败导致锚点为空、或物理网卡已切换，则这 60 秒内保护处于未确认/未生效状态，**可能出现全量漏流**。
 - **做法**：在 `require_login_hold`（`core/src/oc_engine/lifecycle/process.rs`）内部统一维护 `c.pf_needs_load`（失败或缺少网关地址时置 `true`，装载并验证成功或断线保护在锁内被关掉时清 `false` 并刷新 `last_pf_audit`），一次性覆盖所有 6 处调用，触发 `schedule_repair` 以 1 s → 2 s → 4 s 退避立即重试，不再苦等 60 秒巡检。
 - **验证级别**：Rust 核心单测（`oc_engine::r2_core_tests::require_login_hold_failure_marks_pf_needs_load_and_schedules_repair`），注入 `pfctl` 故障并保持网络事实不变且距 60 秒巡检尚远，验证失败立刻置 `pf_needs_load = true` 与排程修复，故障解除后数秒内自动补装，修复前确认失败、修复后通过。
+
+### 154.3 503 重登上限触发密码兜底时遵守 `Retry-After`（低项 2）
+
+- **现象与原因**：`child_exited`（`core/src/oc_engine/lifecycle.rs`）在连续暂时性错误达到 5 次 / 3 分钟上限、首次切往 `force_password_once` 时直接调用 `self.spawn_next(c)`，未遵守该次 503 响应里的 `Retry-After` 延迟。
+- **做法**：当 `retry_after_delay` 大于 0 时改走 `self.respawn_after(c, delay)`（沿用 §151 的 60 秒上限与含睡眠时钟唤醒重算），无 `Retry-After` 时仍立即 `spawn_next(c)`。
+- **验证级别**：Rust 整环单测（`oc_engine::transient_gateway_tests::transient_cap_password_fallback_respects_retry_after`），修复前确认未等待即发出第 3 次尝试而失败、修复后按 45 秒 `Retry-After` 排程并在到时后用密码发起重试通过。
