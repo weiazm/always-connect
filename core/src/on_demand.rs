@@ -998,7 +998,7 @@ mod security_review_tests {
         assert_eq!(validation(&bad_url_disc)["weak"], true);
 
         // 3. transition: repeated disconnect keeps resume=true once active, connect resumes when paused or auto_connect (kills 206:26, 214:53,66).
-        let e1 = transition(&Transition {
+        let e1 = transition(Transition {
             state: Runtime { resume: true, ..Default::default() },
             event: "decision".into(),
             action: "disconnect".into(),
@@ -1009,7 +1009,7 @@ mod security_review_tests {
         assert!(e1.state.resume, "disconnect while already inactive must preserve resume=true (|= not &=)");
         assert_eq!(e1.effect, "disconnect");
         // Connect while NOT paused: needs rule_id.is_some() && !active && auto_connect.
-        let e_already_active = transition(&Transition {
+        let e_already_active = transition(Transition {
             state: Runtime::default(),
             event: "decision".into(),
             action: "connect".into(),
@@ -1018,7 +1018,7 @@ mod security_review_tests {
             auto_connect: true,
         });
         assert_eq!(e_already_active.effect, "none", "already active must not emit connect");
-        let e_no_auto = transition(&Transition {
+        let e_no_auto = transition(Transition {
             state: Runtime::default(),
             event: "decision".into(),
             action: "connect".into(),
@@ -1027,7 +1027,7 @@ mod security_review_tests {
             auto_connect: false,
         });
         assert_eq!(e_no_auto.effect, "none", "auto_connect=false must not emit connect when not paused");
-        let e_auto = transition(&Transition {
+        let e_auto = transition(Transition {
             state: Runtime::default(),
             event: "decision".into(),
             action: "connect".into(),

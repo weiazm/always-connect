@@ -662,7 +662,7 @@ fn round2_login_cache_boundaries_and_fs_hardening_mutants_killed() {
     assert!(lookup(&dir_fifo.0, HOST, 443).is_empty());
     let fifo_dir_handle = open_private_directory(&dir_fifo.0).unwrap();
     assert_eq!(
-        read_cache(&fifo_dir_handle).unwrap_err().kind(),
+        read_cache(&fifo_dir_handle).err().expect("FIFO cache file must fail").kind(),
         io::ErrorKind::PermissionDenied,
         "FIFO cache file must fail with PermissionDenied (not WouldBlock)"
     );

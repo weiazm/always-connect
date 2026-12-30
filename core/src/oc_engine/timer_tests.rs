@@ -330,7 +330,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
 
     // 2. WorkerExitGuard only clears active_gen when my_gen matches.
     {
-        let sched = TimerScheduler::new();
+        let sched = TimerScheduler::default();
         {
             let mut st = sched.inner.state.lock().unwrap();
             st.active_gen = Some(1);
@@ -362,7 +362,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
 
     // 3. Drop shuts down a live TimerScheduler worker even without explicit shutdown().
     {
-        let sched = TimerScheduler::new();
+        let sched = TimerScheduler::default();
         let inner = Arc::clone(&sched.inner);
         sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn);
         assert_eq!(sched.live_worker_count(), 1);
@@ -379,7 +379,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
 
     // 4. Spawn failure clears active_gen so a subsequent schedule can spawn a worker when recovered.
     {
-        let sched = TimerScheduler::new();
+        let sched = TimerScheduler::default();
         sched.set_fail_spawn_for_test(true);
         sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn);
         {
@@ -389,7 +389,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
             assert_eq!(st.live_workers, 0);
         }
         sched.set_fail_spawn_for_test(false);
-        sched.schedule(&engine.shared, TimerKey::Named(Timer::ConnectHook), 3600.0, Event::Timer(Timer::ConnectHook, 1));
+        sched.schedule(&engine.shared, TimerKey::Named(Timer::ConnectHook), 3600.0, Event::Respawn);
         assert_eq!(sched.live_worker_count(), 1, "subsequent schedule after recovery must spawn worker");
         assert_eq!(sched.pending_count(), 2);
 
