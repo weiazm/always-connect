@@ -226,7 +226,6 @@ fn cloexec(fd: i32) -> io::Result<()> {
         Ok(())
     }
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn raw_socket(domain: i32, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
     creation(|| {
         let fd = unsafe { libc::socket(domain, kind, protocol) };

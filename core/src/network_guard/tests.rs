@@ -1250,8 +1250,8 @@ fn guard_helpers_snapshots_and_locked_decisions_cover_all_boundaries() {
     let disabled_tool = write_pfctl_stub(disabled_dir.path(), "if [ \"$*\" = \"-s info\" ]; then echo \"Status: Disabled\"; exit 0; fi\n");
     let pf_en = Pfctl { path: Some(enabled_tool.to_string_lossy().into_owned()), token: None, bounded_load_attempts: 0, audit_child_timed_out: std::cell::Cell::new(false) };
     let pf_dis = Pfctl { path: Some(disabled_tool.to_string_lossy().into_owned()), token: None, bounded_load_attempts: 0, audit_child_timed_out: std::cell::Cell::new(false) };
-    assert!(pf_en.is_enabled_before(Instant::now() + Duration::from_secs(2)));
-    assert!(!pf_dis.is_enabled_before(Instant::now() + Duration::from_secs(2)));
+    assert_eq!(pf_en.pf_status_before(Instant::now() + Duration::from_secs(2)), PfStatus::Enabled);
+    assert_eq!(pf_dis.pf_status_before(Instant::now() + Duration::from_secs(2)), PfStatus::Disabled);
 
     // 2. Snapshot readers when idle vs connected vs blocking, plus wrong-holder release guard.
     let guard = Arc::new(Guard::new(Settings {
