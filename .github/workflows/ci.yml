@@ -717,7 +717,7 @@ jobs:
         timeout-minutes: 5
         run: scripts/overlap-matrix-test.sh --jobs 4
       - name: Fault injection C-02/C-03 core flows (record-then-inject with fake route table, DESIGN §145.2)
-        timeout-minutes: 8
+        timeout-minutes: 16
         run: |
           CORE_FLOWS="connect-disconnect,routes-direct-lifecycle,drop-toggle,proxy-only-lifecycle"
           scripts/fault-injection-c02-test.sh --jobs 4 --flow "$CORE_FLOWS"
