@@ -270,11 +270,13 @@ fn stop_aborts_inflight_network_change_and_signals_child_immediately() {
     let support = dir.path().to_path_buf();
     let script = support.join("fake-oc.sh");
     let got_term = support.join("got-term");
+    // POSIX /bin/sh defers traps until a foreground child exits; backgrounding
+    // sleep and waiting lets SIGTERM interrupt wait immediately (<5 ms).
     std::fs::write(&script, format!(
         "#!/bin/sh\n\
-         trap 'echo term > \"{}\"; exit 0' TERM\n\
+         trap 'echo term > \"{}\"; kill $! 2>/dev/null || true; exit 0' TERM\n\
          echo 'AC_HOOK connect tun=utun9 gateway=192.0.2.10 phys=en0 physgw=192.0.2.1'\n\
-         while :; do sleep 1; done\n",
+         while :; do sleep 60 & wait $!; done\n",
         got_term.display()
     )).unwrap();
     use std::os::unix::fs::PermissionsExt;
