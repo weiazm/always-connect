@@ -543,9 +543,10 @@ struct StateMatrixHarness {
             while :; do sleep 0.05; done
             """)
             setenv("ALWAYSCONNECT_APPROVAL_QUIET_SECS", "0.1", 1)
-            let hPhone = NetworkGuard.shared.newOwnHolder()
-            _ = NetworkGuard.shared.installLogin(holder: hPhone, physical: "en0",
-                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            let phonePrepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(phonePrepared == true, "quit-release: awaiting_phone beginProtectedLogin accepted")
             check(connect(session) == true, "quit-release: awaiting_phone connect accepted")
             check(waitFor(8) { status(session).0 == 3 }, "quit-release: reached awaiting_phone")
             session.shutdown(releaseNetwork: true)
@@ -562,9 +563,10 @@ struct StateMatrixHarness {
             printf 'Response:' >&2
             while :; do sleep 0.05; done
             """)
-            let hCode = NetworkGuard.shared.newOwnHolder()
-            _ = NetworkGuard.shared.installLogin(holder: hCode, physical: "en0",
-                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            let codePrepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(codePrepared == true, "quit-release: awaiting_code beginProtectedLogin accepted")
             check(connect(session) == true, "quit-release: awaiting_code connect accepted")
             check(waitFor(8) {
                 (sync { reply in session.getLoginChallenge { p, _ in reply(p) } }) == true
@@ -582,9 +584,10 @@ struct StateMatrixHarness {
             printf 'Login failed.\\n' >&2
             exit 1
             """)
-            let hRej = NetworkGuard.shared.newOwnHolder()
-            _ = NetworkGuard.shared.installLogin(holder: hRej, physical: "en0",
-                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            let rejPrepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(rejPrepared == true, "quit-release: stopped_rejected beginProtectedLogin accepted")
             check(connect(session) == true, "quit-release: stopped_rejected connect accepted")
             check(waitFor(8) { status(session).0 == 0 && sessionInfo(session).0 == 7 },
                   "quit-release: reached stopped_rejected")
@@ -603,9 +606,10 @@ struct StateMatrixHarness {
             echo 'AC_HOOK disconnect-held'
             exit 1
             """)
-            let hKick = NetworkGuard.shared.newOwnHolder()
-            _ = NetworkGuard.shared.installLogin(holder: hKick, physical: "en0",
-                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            let kickPrepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(kickPrepared == true, "quit-release: stopped_kicked beginProtectedLogin accepted")
             check(connect(session) == true, "quit-release: stopped_kicked connect accepted")
             check(waitFor(15) { status(session).0 == 0 && sessionInfo(session).0 == 6 },
                   "quit-release: reached stopped_kicked")

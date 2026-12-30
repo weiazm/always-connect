@@ -264,8 +264,12 @@ mkdir "$LOGS" || exit 1
 STARTED=$(date +%s)
 if [ "$JOBS" -gt 1 ]; then
   # shellcheck disable=SC2086
-  printf '%s\n' $PARALLEL | xargs -P "$JOBS" -I{} sh -c '"$1" --one "$2" "$3" > "$3/logs/$2.log" 2>&1' _ "$0" {} "$WORK"
-  for name in $SERIAL; do "check_$name" > "$LOGS/$name.log" 2>&1; done
+  printf '%s\n' $PARALLEL | xargs -P "$JOBS" -I{} sh -c 't0=$(date +%s); "$1" --one "$2" "$3" > "$3/logs/$2.log" 2>&1; [ "${GITHUB_ACTIONS:-}" = true ] && echo "  [parallel] $2 ($(( $(date +%s) - t0 ))s)" >&2; true' _ "$0" {} "$WORK"
+  for name in $SERIAL; do
+    t0=$(date +%s)
+    "check_$name" > "$LOGS/$name.log" 2>&1
+    [ "${GITHUB_ACTIONS:-}" = true ] && echo "  [serial] $name ($(( $(date +%s) - t0 ))s)" >&2 || true
+  done
 else
   for name in $PARALLEL $SERIAL; do "check_$name" > "$LOGS/$name.log" 2>&1; done
 fi

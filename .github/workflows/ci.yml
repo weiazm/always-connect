@@ -839,9 +839,9 @@ jobs:
         working-directory: core
         run: cargo test
       - name: Build the x86_64 App and run every local check
-        # Checks run side by side, one worker per core (DESIGN §八十二); the
-        # serial run took 13.5 minutes of a 23-minute job.
-        timeout-minutes: 45
+        # Checks run side by side, one worker per core (DESIGN §八十二); Intel
+        # now runs 70+ harnesses including C-04/C-05/C-06/SIM-01/SIM-02/proxy-engine.
+        timeout-minutes: 85
         run: scripts/build-local.sh --tests
       - name: Every program and library is x86_64, self-contained, GnuTLS with DTLS
         run: scripts/check-app-bundle.sh .local-build/AlwaysConnect.app x86_64
