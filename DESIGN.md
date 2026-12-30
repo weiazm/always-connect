@@ -8462,3 +8462,9 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与原因**：`NetworkGuard::adopt_at_start`（`core/src/network_guard.rs`）接管带 `login_port` 的 `guard.json` 时，直接重建 `Inputs::login(...)`，内部走 `LoginNetworks::default().on(physical)`（`lan_closed = false`），导致用户先前关掉「本地局域网直连」后，后台服务崩溃/升级重启接管时重新把局域网网段放开，且新进程的 `state.login.lan_closed` 也回到 `false`。
 - **做法**：在 `Inputs` 持久化可选字段 `lan_closed`（`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`，兼容旧版 `guard.json`），`apply_locked` 写入当前 `s.login.lan_closed`；`adopt_at_start` 同时结合 `saved.inputs.lan_closed` 与 `lan_left_out`（兼容无该字段的旧版记录）恢复 `s.login.lan_closed`，接管纯登录态时保留原 `allow_networks`，由分流隧道降级为登录态时用恢复后的 `s.login.on(...)` 计算，不再放开局域网。
 - **验证级别**：Rust 核心单测（`network_guard::tests::adopt_at_start_preserves_closed_lan_for_login_hold`），修复前确认重启接管后规则从 10 条变成 11 条（重新加入局域网放行）且 `is_lan_closed_locked()` 归假而失败，修复后重启接管及后续 `install_login` 均保持局域网关闭通过。
+
+### 154.5 断线保护和按需都关着时，开机无网等联网后自动续连（低项 6）
+
+- **用户预期确认**：用户已显式开启「启动时自动连接」（`autoConnectOnLaunch == true`），其余两条开机无网路径（断线保护开着时的 `ProtectedLoginRetry`，以及断线保护关着但进到 `oc_engine` 后的 `offline::Action::Resume`）都会在 Wi-Fi 连上后自动发起连接；仅当「断线保护关 + 按需连接关 + 尚未进引擎（如证书中继首次解析失败）」时，开机时网卡尚未就绪会直接失败停在断开态，联网后不再自动连，属于状态衔接缺口而非预期。
+- **做法**：在 `HelperClient+Connection.swift` 的 `startStoredConnection` 无断线保护分支，仅对自动启动（`start == .automatic`）且当前无物理网络（`PhysicalNetwork.current() == nil`）复用既有的 Rust `ProtectedLoginRetryMachine`（`requireDropProtection: false`），不装 PF 拦截、状态显示「等待网络恢复」，等 `NWPathMonitor` 回调 `protectedLoginPathChanged()` 发现物理网络就绪后立即进入正常直连登录；用户主动断开、切服或 `onDemand` 不允许连接（含密码被拒暂停自动连接）时均会取消等待，手动点击离线启动不进入无限等待。
+- **验证级别**：Swift/Rust 生产接线测试（`scripts/on-demand-test.sh` 经 `core/scripts/on-demand-wiring.py` 提取生产 `startStoredConnection` / `scheduleProtectedLoginRetry` / `protectedLoginPathChanged`），修复前确认失败、修复后覆盖无保护开机无网等待→联网后仅启动 1 次以及用户手动断开取消等待，全部通过。

@@ -297,6 +297,8 @@ final class Client {
     var starts = 0
     var oldStateNotice: String?
     var lastError: String?
+    var detail = ""
+    func scheduleDeferredHelperUpdateCheck() {}
     struct AppliedCredentials: Equatable {
         let server: String
         let group: String
@@ -888,6 +890,49 @@ final class ViewLifecycle {
         tick()
         check(stoppedLaunch.starts == 0 && !stoppedLaunch.proxy.held && !stoppedLaunch.protectedLoginRetryPending,
               "disconnect cancels a waiting launch, including late network and timer callbacks")
+        // Low item 6 (DESIGN §154.5): drop protection OFF + on-demand OFF +
+        // auto-connect at launch while offline must wait for the physical
+        // network without holding PF, then connect once network returns; user
+        // disconnect cancels the wait.
+        ProfileStore.settings.isDropProtectionOn = false
+        let directOffline = Client()
+        directOffline.onDemand.configure(enabled: false, rules: [])
+        directOffline.exerciseCommonLogin = true
+        PhysicalNetwork.available = false
+        DispatchQueue.main.timers = []
+        directOffline.onDemand.holdLaunch()
+        directOffline.onDemand.launchFinished(true)
+        check(directOffline.starts == 0 && !directOffline.networkHeld && !directOffline.proxy.held
+              && directOffline.protectedLoginRetryPending && directOffline.holdReplies.isEmpty,
+              "unprotected offline launch waits for physical network without holding PF")
+        for _ in 0..<2 { tick() }
+        check(directOffline.starts == 0 && directOffline.protectedLoginRetryPending,
+              "unprotected offline launch stays waiting while still offline")
+        PhysicalNetwork.available = true
+        directOffline.protectedLoginPathChanged()
+        check(directOffline.holdReplies.count == 1 && !directOffline.protectedLoginRetryPending,
+              "network return wakes unprotected launch into normal direct preparation")
+        directOffline.holdReplies.removeFirst()(false)
+        directOffline.loginPreparation.phase = .ready
+        directOffline.loginPreparation.landing = nil
+        directOffline.loginPreparation.done?()
+        tick()
+        check(directOffline.starts == 1 && !directOffline.networkHeld,
+              "unprotected offline launch connects once network returns")
+        let directCancelled = Client()
+        directCancelled.onDemand.configure(enabled: false, rules: [])
+        directCancelled.exerciseCommonLogin = true
+        PhysicalNetwork.available = false
+        DispatchQueue.main.timers = []
+        directCancelled.onDemand.holdLaunch()
+        directCancelled.onDemand.launchFinished(true)
+        directCancelled.disconnectByUser()
+        PhysicalNetwork.available = true
+        directCancelled.protectedLoginPathChanged()
+        tick()
+        check(directCancelled.starts == 0 && !directCancelled.protectedLoginRetryPending,
+              "disconnect cancels waiting unprotected launch")
+        ProfileStore.settings.isDropProtectionOn = true
         let manualOffline = Client()
         manualOffline.exerciseCommonLogin = true
         PhysicalNetwork.available = false
