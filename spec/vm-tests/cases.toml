@@ -9049,11 +9049,53 @@ cuts_network = false
 requires = []
 entry = "mock:scripts/state-matrix-check.py"
 timeout_sec = 60
-title = "C-04 状态 × 事件矩阵（67 入口 × 12 状态 = 804 格）零空格与引用存在性校验"
+title = "C-04 状态 × 事件矩阵（67 入口 × 12 状态 = 804 格）零空格与零待补校验"
 run = ["scripts/state-matrix-check.py"]
 expect = [
   "12 种状态与全部 24 个生产 oc_engine::Event 变体均登记在 spec/test-matrix-c04.toml",
-  "804 个格子无一空格，全部用例/单测/脚本引用真实存在，不适用格均具具体理由且不含敷衍措辞",
+  "804 个格子零空格、零待补，全部用例/单测/脚本引用真实存在，不适用格均具具体理由且不含敷衍措辞",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-09"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::state_matrix_rest_tests"
+timeout_sec = 180
+title = "全状态 × 电源睡眠/暗唤醒/时钟跳变、DHCP/DNS 变化、PF 外部关闭、后台崩溃、他 VPN 抢路由、注销关机与 run 回滚"
+run = ["cd core && cargo test oc_engine::state_matrix_rest_tests"]
+expect = [
+  "12 状态在合盖、唤醒、暗唤醒与时钟前跳/回拨下不产生断线保护空窗且不多发手机确认或重发被拒密码（V1/V4/V5/V6）",
+  "DHCP 换网段、DNS 变化、外部 pfctl -d、后台崩溃同开机接管与他 VPN 抢默认路由均保持故障关闭且不盲删对方路由（V1/V3/V7）",
+  "注销与关机重启后绝不残留封网（last_release=reboot），alwaysconnect run 保存/回滚快照不破坏活跃会话（V1/V2/V4）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-10"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/state-matrix-rest-test.sh"
+timeout_sec = 180
+title = "全状态 × 只开代理连接/换服、重连退回手机批准/拒绝、恢复网络、多用户切换、App 崩溃宽限、救急脚本与卸载"
+run = ["scripts/state-matrix-rest-test.sh"]
+expect = [
+  "只开代理态连接/换服不误触发登录；重连退回手机批准或拒绝均不产生断线保护空窗且拒绝后不死循环（V1/V4/V5/V7）",
+  "8 状态恢复网络、11 状态快速切用户拒他 UID、9 状态 App 崩溃宽限期保持/到期释放均成立（V1/V2/V7）",
+  "9 状态救急脚本 reset-network.sh 与 10 状态卸载 uninstall.sh 均完整释放 pf/路由/残留且不碰第三方 Cisco（V2）",
 ]
 refs = ["DESIGN §146.1"]
 

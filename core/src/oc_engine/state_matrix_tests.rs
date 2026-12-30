@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc::Receiver;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EngineState {
+pub(super) enum EngineState {
     LoggingIn,
     AwaitingPhone,
     AwaitingCode,
@@ -27,7 +27,7 @@ enum EngineState {
     StoppedKicked,
 }
 
-const ALL_STATES: &[EngineState] = &[
+pub(super) const ALL_STATES: &[EngineState] = &[
     EngineState::LoggingIn,
     EngineState::AwaitingPhone,
     EngineState::AwaitingCode,
@@ -79,22 +79,22 @@ const NON_DESTRUCTIVE_EVENTS: &[NonDestructiveEvent] = &[
     NonDestructiveEvent::OfflineDeadlineStale,
 ];
 
-struct MatrixHarness {
-    engine: Engine,
-    guard: Arc<Guard>,
-    dir: PathBuf,
-    pf_log: PathBuf,
-    spawn_log: PathBuf,
-    signal_log: PathBuf,
-    states: Arc<Mutex<Vec<(i32, String)>>>,
-    terminal: Receiver<i32>,
-    stopped: Arc<AtomicU64>,
-    net_available: Arc<AtomicBool>,
+pub(super) struct MatrixHarness {
+    pub(super) engine: Engine,
+    pub(super) guard: Arc<Guard>,
+    pub(super) dir: PathBuf,
+    pub(super) pf_log: PathBuf,
+    pub(super) spawn_log: PathBuf,
+    pub(super) signal_log: PathBuf,
+    pub(super) states: Arc<Mutex<Vec<(i32, String)>>>,
+    pub(super) terminal: Receiver<i32>,
+    pub(super) stopped: Arc<AtomicU64>,
+    pub(super) net_available: Arc<AtomicBool>,
 }
 
-const WAIT: Duration = Duration::from_secs(25);
+pub(super) const WAIT: Duration = Duration::from_secs(25);
 
-fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while !check() {
         if Instant::now() >= deadline {
@@ -121,7 +121,7 @@ fn shared_script_template(name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn install_exec_from_template(name: &str, body: &str, dest: &Path) {
+pub(super) fn install_exec_from_template(name: &str, body: &str, dest: &Path) {
     static INIT_LOCK: Mutex<()> = Mutex::new(());
     let tpl = {
         let _g = INIT_LOCK.lock().unwrap();
@@ -133,7 +133,7 @@ fn install_exec_from_template(name: &str, body: &str, dest: &Path) {
     }
 }
 
-fn fake_pfctl_template_body() -> &'static str {
+pub(super) fn fake_pfctl_template_body() -> &'static str {
     "#!/bin/sh\n\
      D=$(dirname \"$0\")\n\
      echo \"$*\" >> \"$D/pfctl.log\"\n\
@@ -269,7 +269,7 @@ fn script_template_for_state(state: EngineState) -> (&'static str, &'static str)
 }
 
 impl MatrixHarness {
-    fn enter(tag: &str, state: EngineState, drop_protection: bool) -> Self {
+    pub(super) fn enter(tag: &str, state: EngineState, drop_protection: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "ac-state-matrix-{tag}-{}-{}",
@@ -372,25 +372,25 @@ impl MatrixHarness {
         h
     }
 
-    fn barrier(&self) {
+    pub(super) fn barrier(&self) {
         let (tx, rx) = mpsc::channel();
         self.engine.send(Event::Barrier(tx));
         rx.recv_timeout(WAIT).expect("engine thread barrier (V4 no deadlock)");
     }
 
-    fn spawn_count(&self) -> usize {
+    pub(super) fn spawn_count(&self) -> usize {
         std::fs::read_to_string(&self.spawn_log)
             .map(|s| s.lines().count())
             .unwrap_or(0)
     }
 
-    fn pf_flushes(&self) -> usize {
+    pub(super) fn pf_flushes(&self) -> usize {
         std::fs::read_to_string(&self.pf_log)
             .map(|s| s.lines().filter(|l| l.contains("-F rules")).count())
             .unwrap_or(0)
     }
 
-    fn signals(&self) -> Vec<String> {
+    pub(super) fn signals(&self) -> Vec<String> {
         std::fs::read_to_string(&self.signal_log)
             .map(|s| s.lines().map(str::to_owned).collect())
             .unwrap_or_default()
@@ -477,7 +477,7 @@ impl MatrixHarness {
         }
     }
 
-    fn cleanup(self) {
+    pub(super) fn cleanup(self) {
         self.engine.stop(false, true);
         let _ = wait_for(Duration::from_secs(5), || {
             self.stopped.load(Ordering::SeqCst) >= 1 && self.engine.shared.core.lock().unwrap().finished
