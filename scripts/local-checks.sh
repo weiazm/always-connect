@@ -25,7 +25,7 @@ trap 'exit 143' TERM
 pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
-PARALLEL="ffi-abi arch-guard feature-coverage test-cases test-matrix vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
+PARALLEL="ffi-abi arch-guard feature-coverage test-cases test-matrix state-matrix-check vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery update-check install-script
@@ -34,7 +34,7 @@ install-policy dns-forwarder dns-picker rust-notices app-notices"
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session helper-uid relay approval-wait control proxy-engine"
+session state-matrix helper-uid relay approval-wait control proxy-engine"
 
 check_proxy-engine() {
   PROXY_ENGINE_RUN_TESTS=1 "$REPO/scripts/proxy-engine-interop-test.sh" > "$WORK/ac-proxy-engine.log" 2>&1 \
@@ -53,6 +53,7 @@ check_test-matrix() {
     python3 -I "$REPO/scripts/test-matrix-check.py" --summary &&
         python3 -I "$REPO/scripts/test-matrix-check-test.py" && pass test-matrix || fail test-matrix
 }
+check_state-matrix-check() { python3 -I "$REPO/scripts/state-matrix-check.py" && pass state-matrix-check || fail state-matrix-check; }
 check_mock-cstp-gateway() {
     python3 -I "$REPO/scripts/mock-cstp-gateway-test.py" && pass mock-cstp-gateway || fail mock-cstp-gateway
 }
@@ -189,6 +190,7 @@ check_install-script() { "$REPO/scripts/install-test.sh" > "$WORK/ac-install.log
 check_install-policy() { "$REPO/scripts/install-policy-test.sh" && pass install-policy || fail install-policy; }
 # 4d4 background-service lifecycle: disconnect / release paths (§二十五)
 check_session() { "$REPO/scripts/session-test.sh" > "$WORK/ac-session.log" 2>&1 && pass session || { fail session; grep -E "^FAIL|^==" "$WORK/ac-session.log" || true; }; }
+check_state-matrix() { "$REPO/scripts/state-matrix-test.sh" > "$WORK/ac-state-matrix.log" 2>&1 && pass state-matrix || { fail state-matrix; grep -E "^FAIL|^==" "$WORK/ac-state-matrix.log" || true; }; }
 check_helper-uid() { "$REPO/scripts/helper-uid-test.sh" && pass helper-uid || fail helper-uid; }
 # 4f DNS forwarder for the domain split (DESIGN.md §26.4), loopback fake upstreams
 check_dns-forwarder() { "$REPO/scripts/dns-forwarder-test.sh" > "$WORK/ac-dns-forwarder.log" 2>&1 && pass dns-forwarder || { fail dns-forwarder; grep -E "^FAIL" "$WORK/ac-dns-forwarder.log"; }; }

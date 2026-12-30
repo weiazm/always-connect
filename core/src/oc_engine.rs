@@ -1209,3 +1209,5 @@ mod recovery_tests;
 mod storm_tests;
 #[cfg(test)]
 mod egress_tests;
+#[cfg(test)]
+mod state_matrix_tests;

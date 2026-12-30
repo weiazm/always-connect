@@ -99,6 +99,8 @@ jobs:
         run: |
           python3 -I scripts/test-matrix-check.py --summary
           python3 -I scripts/test-matrix-check-test.py
+      - name: State x event coverage matrix check (C-04)
+        run: python3 -I scripts/state-matrix-check.py --stats
       - name: Regression selection, scheduled patrol, supervisor and guest worker (offline)
         run: |
           python3 -B -m unittest discover -s scripts/vm-tests -p 'test_*.py'
@@ -596,6 +598,8 @@ jobs:
       - name: Timing and concurrency session scenarios x10 (C-13, DESIGN §147.3)
         timeout-minutes: 5
         run: scripts/timing-stress-test.sh --mode swift --runs 10
+      - name: State x event orchestration matrix (C-04, DESIGN §146.1)
+        run: scripts/state-matrix-test.sh
       - name: Save the Cargo cache (macos-debug)
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v6
