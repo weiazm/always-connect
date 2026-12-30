@@ -16,8 +16,10 @@ def method(s,signature):
     return s[start:end]
 source='\n'.join(path.read_text() for path in sorted((root/'Sources/App').glob('HelperClient*.swift')))
 resolve=method(source,'func resolveGatewayIPv4(')
+ask_outcome=method(source,'enum AskOutcome<Value>')
 ask=method(source,'func ask<Value>(')
-ask=ask.replace('DispatchQueue.main.asyncAfter(deadline: .now() + limit)','Clock.after(Int(limit))').replace('DispatchQueue.main.async','Clock.enqueue')
+ask_detailed=method(source,'func askDetailed<Value>(')
+ask_detailed=ask_detailed.replace('DispatchQueue.main.asyncAfter(deadline: .now() + limit)','Clock.after(Int(limit))').replace('DispatchQueue.main.async','Clock.enqueue')
 prepare=method((root/'Sources/App/CertificateRelay.swift').read_text(),'func prepare(prefer:')
 daemon=method((root/'Sources/Helper/HelperDaemon.swift').read_text(),'func resolveGatewayIPv4(').replace('DispatchQueue.global(qos: .utility).async','Clock.enqueue')
 assert 'known: authorisedAddresses ?? memory.addresses, resolved: addresses)' in source
@@ -44,8 +46,8 @@ final class Client {
     let proxy = Proxy()
     var held: Bool? = nil
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { completion(held) }
-    func ensureConnection(_ body: (Proxy) -> Void) { body(proxy) }
-'''+resolve+'\n'+ask+'''
+    func ensureConnection(onError: (() -> Void)? = nil, _ body: (Proxy) -> Void) { body(proxy) }
+'''+resolve+'\n'+ask_outcome+'\n'+ask+'\n'+ask_detailed+'''
 }
 final class Relay {
     enum RelayError: Error { case unsupportedSystem, unresolved }

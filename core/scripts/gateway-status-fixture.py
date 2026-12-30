@@ -21,7 +21,7 @@ members = [
     'var localNetworkRecoveryUnconfirmed: Bool',
     'var certificateProtectionText: String', 'func showGatewayRejection()',
     'func observeRelayTrust(', 'func confirmRelayRecovery()',
-    'func updateNetworkHeld(', 'var cutOff: Bool',
+    'func updateNetworkHeld(', 'func applyAuthoritativeNetworkHeld(', 'var cutOff: Bool',
 ]
 status_source = (repo / 'Sources/App/ControlStatus.swift').read_text()
 m = re.search(r'"drop_protection": \["on": [^,]+, "holding": ([^\]]+)\]', status_source)
@@ -56,6 +56,7 @@ final class Service {
     }
 }
 enum Reachability { enum Verdict { case unknown, ok, down } }
+enum AppRole { static let isSettings = false }
 final class HelperClient {
     enum GatewayReadiness: Equatable { case idle, ready, networkUnknown }
     let service = Service()
@@ -100,6 +101,13 @@ final class HelperClient {
     func updateReachability(unproven: Bool = false) {}
     var pfConfirmedRefreshCount = 0
     func refreshPfConfirmed() { pfConfirmedRefreshCount += 1 }
+    var serviceSyncInFlight = false
+    struct ServiceSyncStub { var active = false; func noteSynced() {} }
+    let serviceSync = ServiceSyncStub()
+    var endingApp = false
+    var resettingNetwork = false
+    func updateHoldReminder() {}
+    func syncStateAfterServiceRestart(resetConnection: Bool, pushRules: Bool, delayed: Bool = false) {}
     func egressRPC(_ call: (Service, @escaping (Bool) -> Void) -> Void, completion: @escaping (Bool?) -> Void) {
         guard HelperInstaller.installedHelperMatchesBundle else { completion(nil); return }
         call(service) { completion($0) }
