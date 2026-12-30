@@ -162,6 +162,23 @@ printf 'boot boot-1\n198.19.128.0/17 127.0.0.1\n' > "$WORK/proxy-routes"
 retire_direct_routes "$WORK/proxy-routes" boot-1 1 '127.0.0.1'
 grep -qx '/sbin/route -n delete -net 198.19.128.0/17' "$WORK/direct-calls"
 [ ! -e "$WORK/proxy-routes" ]
+# §148.6: 4-column direct ledger rows (dst gw iface local_ip) and retire/install
+# 5-column rows must still parse the gateway cleanly and delete owned routes.
+: > "$WORK/direct-calls"
+: > "$WORK/retired-targets"
+direct_route_table() {
+  printf 'Destination Gateway Flags Netif Expire\n'
+  grep -Fxq '203.0.113.9' "$WORK/retired-targets" || printf '203.0.113.9 192.168.1.1 UGHS en0\n'
+  grep -Fxq '203.0.113.10' "$WORK/retired-targets" || printf '203.0.113.10 192.168.1.1 UGHS en0\n'
+}
+printf 'boot boot-1\n203.0.113.9 192.168.1.1 en0 192.168.1.10\nretire 203.0.113.10 192.168.1.1 en0 192.168.1.10\n' > "$WORK/direct-v4"
+if retire_direct_routes "$WORK/direct-v4" boot-1 1 ''; then echo '4-column retire row was dropped while kernel row still existed'; exit 1; fi
+grep -qx '/sbin/route -n delete -host 203.0.113.9' "$WORK/direct-calls"
+! grep -q '203.0.113.9 ' "$WORK/direct-v4"
+grep -qx 'retire 203.0.113.10 192.168.1.1' "$WORK/direct-v4"
+direct_route_table() { printf 'Destination Gateway Flags Netif Expire\n'; }
+retire_direct_routes "$WORK/direct-v4" boot-1 1 ''
+[ ! -e "$WORK/direct-v4" ]
 grep -q 'PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy' "$ROOT/scripts/reset-network.sh"
 grep -q 'pfctl -a "$PROXY_ANCHOR" -F nat' "$ROOT/scripts/reset-network.sh"
 grep -q 'proxy-routes proxy-pf-token' "$ROOT/scripts/reset-network.sh"

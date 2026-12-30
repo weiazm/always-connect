@@ -130,12 +130,18 @@ retire_direct_routes() {
     intents=$(printf '%s\n' "$original" | /usr/bin/awk '$1=="boot"{next} $1=="tunnel"||$1=="retire"||$1=="install"{print;next} NF>=2{print "retire " $0}')
     [ "$DRY" = 1 ] || write_direct_journal "$journal" "$saved_boot" "$intents" || return 1
     pending="";retired=0
-    while read -r first second third; do
+    while read -r first second third fourth rest; do
         [ "$first" = boot ] && continue
         [ -n "$first" ] || continue
         if [ "$first" = tunnel ]; then
-            [ "$DRY" = 1 ] || pending="$pending$first $second $third
+            if [ "$DRY" = 0 ]; then
+                tunnel_line="$first"
+                for tok in "$second" "$third" "$fourth" "$rest"; do
+                    [ -n "$tok" ] && tunnel_line="$tunnel_line $tok"
+                done
+                pending="$pending$tunnel_line
 "
+            fi
             continue
         fi
         kind=active;ip=$first;gw=$second

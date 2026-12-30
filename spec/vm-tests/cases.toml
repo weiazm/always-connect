@@ -9771,6 +9771,35 @@ expect = [
 ]
 refs = ["DESIGN §148"]
 
+[[case]]
+id = "ENV-10"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_10"
+timeout_sec = 450
+title = "同网换 IPv4 全状态回归：只开代理、等手机确认、断线保护关、掉线重连中与断网后带新 IP 返回均重建路由并恢复"
+actions = ["connect", "disconnect", "drop-protection.set", "split.proxy.set", "status"]
+steps = [
+  "只开代理模式下触发同网换 IP，核对代理 DNS 与 HTTPS 正常",
+  "在网关暂停批准（hold-approval）进入等待确认期间触发同网换 IP，撤销暂停后验证建隧与隧道访问成功",
+  "关掉断线保护后在已连接态触发同网换 IP，验证隧道恢复且不误开 PF 拦网",
+  "触发隧道掉线进入重连状态后同网换 IP 再放行网关，验证零泄漏自动重连恢复",
+  "断网约 22 秒后带着新 IP 回到同一路由器，验证断线保护零泄漏且自动恢复隧道，断开 5 秒内恢复直连",
+]
+expect = [
+  "全部状态下静态路由按（网卡、路由器、本机地址）身份与内核 rt_ifa 核验重建，不再出现 EADDRNOTAVAIL 死循环",
+  "断线保护开着时间隙全程零泄漏；关着时不误开启拦网；断开 5 秒内恢复直连",
+]
+refs = ["DESIGN §148.6"]
+notes = "ENV-03 实跑复现：同网换 IP 后 macOS 内核保留静态主机路由旧 rt_ifa，导致网关连接反复报 POSIXErrorCode 49 (Can't assign requested address) 且 path check 仅看路由表误报「通」；本用例覆盖同网换 IP 的其余全部运行状态"
+
 # ───────────────────────── C-09 时间与过期（DESIGN §148） ─────────────────────────
 
 [[case]]

@@ -45,7 +45,7 @@ APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
 # cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-0[1-8]|TIME-0[1-4]|SOAK-0[12])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|10)|TIME-0[1-4]|SOAK-0[12])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -647,6 +647,7 @@ stop_requested = -> { (guest_stop && File.file?(guest_stop)) || File.file?(File.
 observer_limit = case case_id
                  when 'SOAK-02' then 3600
                  when 'SOAK-01' then 600
+                 when 'ENV-10' then 490
                  when 'CHAOS-01' then 490
                  else 300
                  end

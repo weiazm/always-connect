@@ -644,6 +644,8 @@ module VMFaults
         verify(@parameters.length <= 3, 'sleep-wake accepts at most mode, cycles and step_seconds')
       when 'second-interface'
         verify(@parameters.length <= 3, 'second-interface accepts at most mode, dns and rank')
+      when 'dhcp-renew-ip'
+        verify(@parameters.length <= 1, 'dhcp-renew-ip accepts at most one host offset')
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
       end
@@ -1674,7 +1676,9 @@ module VMFaults
       orig_dns = configured_resolver_values(service, 'dnsservers')
       effective_dns = orig_dns.empty? ? [@gateway] : orig_dns
       subnet = guest_subnet
-      new_ip = IPAddr.new(subnet.to_range.first.to_i + 10, Socket::AF_INET).to_s
+      offset = (@parameters.first || '10').to_i
+      verify(offset.between?(3, 200), "dhcp-renew-ip offset out of range: #{@parameters.first.inspect}")
+      new_ip = IPAddr.new(subnet.to_range.first.to_i + offset, Socket::AF_INET).to_s
       verify(subnet.include?(IPAddr.new(new_ip)) && ![@address, @gateway].include?(new_ip),
              'Cannot pick an alternate IPv4 in the guest subnet')
       mask_hex = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]

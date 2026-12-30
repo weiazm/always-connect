@@ -14,6 +14,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) mod local_addr;
 pub(crate) mod proxy;
 
 pub(crate) const LEDGER: &str = "route-ledger";
@@ -127,6 +128,10 @@ pub(crate) fn observed_gateway_is_owned(rows: &[String], dest: &str, interface: 
 struct Physical {
     interface: String,
     router: Ipv4Addr,
+    /// Local IPv4 assigned to `interface` when the route was installed (§149).
+    /// Absent in legacy ledgers; `None` triggers one reconciliation refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<Ipv4Addr>,
 }
 
 impl Physical {
@@ -141,7 +146,25 @@ impl Physical {
         Some(Self {
             interface: interface.into(),
             router,
+            local: None,
         })
+    }
+
+    fn with_local(mut self, local: Option<Ipv4Addr>) -> Self {
+        self.local = local;
+        self
+    }
+
+    /// Identity check for ledger ownership: `(interface, router, local)`.
+    /// Legacy records with `local: None` fail this check once and are refreshed.
+    fn identity_matches(&self, current: &Self) -> bool {
+        self.interface == current.interface
+            && self.router == current.router
+            && match (self.local, current.local) {
+                (Some(saved), Some(now)) => saved == now,
+                (None, Some(_)) => false,
+                (_, None) => true,
+            }
     }
 
     fn matches(&self, route: DefaultRoute<'_>) -> bool {
@@ -262,6 +285,11 @@ trait Kernel {
     fn physical(&self, table: &Table<'_>, preferred: Option<&Physical>) -> Option<Physical>;
     fn route(&self, args: &[&str]) -> bool;
     fn remove_dns(&self, tunnel: &str) -> bool;
+    fn local_ipv4(&self, _interface: &str, _router: Option<Ipv4Addr>) -> Option<Ipv4Addr> { None }
+    fn allow_refresh(&self) -> bool { true }
+    fn route_ifa_health(&self, _dst: Ipv4Addr, _expected_local: Option<Ipv4Addr>, _interface: &str) -> local_addr::RouteIfaHealth {
+        local_addr::RouteIfaHealth::Healthy
+    }
 }
 
 struct System;
@@ -317,10 +345,22 @@ impl Kernel for System {
         choose_physical(table, preferred, &attached, configured, |services, keep| {
             crate::physical_path::current(services, keep)
         })
+        .map(|path| {
+            let local = local_addr::interface_ipv4(&path.interface);
+            path.with_local(local)
+        })
     }
 
     fn route(&self, args: &[&str]) -> bool {
         direct_routes::route_in_scope(args, crate::network_log::RouteScope::Owner) == 0
+    }
+
+    fn local_ipv4(&self, interface: &str, router: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        local_addr::interface_ipv4_for_router(interface, router)
+    }
+    fn allow_refresh(&self) -> bool { local_addr::try_acquire_gateway_refresh() }
+    fn route_ifa_health(&self, dst: Ipv4Addr, expected_local: Option<Ipv4Addr>, interface: &str) -> local_addr::RouteIfaHealth {
+        local_addr::check_route_ifa(dst, expected_local, interface)
     }
 
     fn remove_dns(&self, tunnel: &str) -> bool {
@@ -549,37 +589,71 @@ impl<K: Kernel> RouteOwner<'_, K> {
         let Some(gateway) = session.gateway else {
             return Ok(());
         };
-        self.retire_astray(session, gateway, path)?;
-        enum Change {
-            Borrow,
-            Retain,
-            Add,
-            Move,
-        }
+        let path = if path.local.is_some() {
+            path.clone()
+        } else {
+            path.clone().with_local(self.kernel.local_ipv4(&path.interface, Some(path.router)))
+        };
+        self.retire_astray(session, gateway, &path)?;
+        let health = self.kernel.route_ifa_health(gateway, path.local, &path.interface);
+        enum Change { Borrow, Retain, Add, Move, Refresh }
         let operation = self.table(|table| {
-            let Some(row) = table.host_signature(gateway)? else {
-                return Some(Change::Add);
-            };
-            let owned = row.flags.contains('S')
-                && session.gateway_owners.iter().any(|old| old.matches(row));
+            let Some(row) = table.host_signature(gateway)? else { return Some(Change::Add); };
+            let owned = row.flags.contains('S') && session.gateway_owners.iter().any(|old| old.matches(row));
+            let identity_ok = session.gateway_owners.iter().any(|old| old.identity_matches(&path));
             if path.matches(row) && row.flags.contains('U') {
-                return Some(if owned {
-                    Change::Retain
-                } else {
-                    Change::Borrow
-                });
+                if owned {
+                    return Some(if identity_ok && !health.needs_refresh() { Change::Retain } else { Change::Refresh });
+                }
+                return Some(if !health.needs_refresh() { Change::Borrow } else { Change::Refresh });
             }
-            if owned || table.stranded(&gateway.to_string(), &direct_routes::attached_networks()) {
-                return Some(Change::Move);
-            }
+            if owned || table.stranded(&gateway.to_string(), &direct_routes::attached_networks()) { return Some(Change::Move); }
             None
         })?;
         session.physical = Some(path.clone());
+        let gw_text = gateway.to_string();
+        let router_text = path.router.to_string();
+        let local_text = path.local.map(|ip| ip.to_string());
+        let visible_ok = || {
+            self.table(|table| {
+                table.host_signature(gateway).map(|row| row.is_some_and(|row| path.matches(row) && row.flags.contains('U')))
+            })
+        };
         match operation {
             Change::Borrow => session.gateway_owners.clear(),
             Change::Retain => session.gateway_owners = vec![path.clone()],
+            Change::Refresh => {
+                if !self.kernel.allow_refresh() {
+                    crate::network_guard::log("[route] gateway refresh throttled; keeping current owner until cooldown");
+                    return self.save(Some(session));
+                }
+                if !session.gateway_owners.contains(&path) { session.gateway_owners.push(path.clone()); }
+                self.save(Some(session))?;
+                // Prefer in-place `-ifa` replacement so there is no gap; only
+                // fall back to delete+add if the kernel keeps the stale `rt_ifa`.
+                let mut acknowledged = if let Some(ref local) = local_text {
+                    self.kernel.route(&["-n", "change", "-host", &gw_text, &router_text, "-ifa", local])
+                } else {
+                    self.kernel.route(&["-n", "change", "-host", &gw_text, &router_text])
+                };
+                let refreshed_in_place = visible_ok()?
+                    && !self.kernel.route_ifa_health(gateway, path.local, &path.interface).needs_refresh();
+                if !refreshed_in_place {
+                    let _ = self.kernel.route(&["-n", "delete", "-host", &gw_text]);
+                    acknowledged = if let Some(ref local) = local_text {
+                        self.kernel.route(&["-n", "add", "-host", &gw_text, &router_text, "-ifa", local])
+                    } else {
+                        self.kernel.route(&["-n", "add", "-host", &gw_text, &router_text])
+                    };
+                    if !visible_ok()? || self.kernel.route_ifa_health(gateway, path.local, &path.interface).needs_refresh() {
+                        self.retire_astray(session, gateway, &path)?;
+                        return Err(invalid());
+                    }
+                }
+                session.gateway_owners = if acknowledged { vec![path.clone()] } else { Vec::new() };
+            }
             Change::Add | Change::Move => {
-                if !session.gateway_owners.contains(path) {
+                if !session.gateway_owners.contains(&path) {
                     session.gateway_owners.push(path.clone());
                 }
                 self.save(Some(session))?;
@@ -588,20 +662,14 @@ impl<K: Kernel> RouteOwner<'_, K> {
                 } else {
                     "change"
                 };
-                let acknowledged = self.kernel.route(&[
-                    "-n",
-                    verb,
-                    "-host",
-                    &gateway.to_string(),
-                    &path.router.to_string(),
-                ]);
-                let visible = self.table(|table| {
-                    table.host_signature(gateway).map(|row| {
-                        row.is_some_and(|row| path.matches(row) && row.flags.contains('U'))
-                    })
-                })?;
-                if !visible {
-                    self.retire_astray(session, gateway, path)?;
+                let acknowledged = if let Some(ref local) = local_text {
+                    self.kernel
+                        .route(&["-n", verb, "-host", &gw_text, &router_text, "-ifa", local])
+                } else {
+                    self.kernel.route(&["-n", verb, "-host", &gw_text, &router_text])
+                };
+                if !visible_ok()? {
+                    self.retire_astray(session, gateway, &path)?;
                     return Err(invalid());
                 }
                 session.gateway_owners = if acknowledged {
@@ -1037,6 +1105,13 @@ pub(crate) fn command(dir: &Path, boot: &str, action: &str, args: &str) -> Optio
 
 /// Repair dead routes once per observed failure. Entries in the ledger are
 /// moved by their owners, so this repair cannot leave their signatures stale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PathCheckOutcome {
+    pub healthy: bool,
+    pub repaired: usize,
+    pub failed: usize,
+}
+
 pub(crate) fn check_paths(
     direct: &direct_routes::DirectRoutes,
     support: &Path,
@@ -1046,7 +1121,7 @@ pub(crate) fn check_paths(
     interface: &str,
     reason: &str,
     sweep: bool,
-) {
+) -> PathCheckOutcome {
     use crate::route_health::Fix;
 
     let owner = RouteOwner {
@@ -1055,43 +1130,60 @@ pub(crate) fn check_paths(
         kernel: &System,
     };
     let targets: std::collections::HashSet<_> = direct.tracked_targets().into_iter().collect();
-    let Ok(lock) = lock(support) else { return };
+    let Ok(lock) = lock(support) else {
+        return PathCheckOutcome { healthy: false, repaired: 0, failed: 1 };
+    };
     let output = direct.kernel_table();
     let Some(table) = output.ok.then(|| Table::parse(&output.text)).flatten() else {
         crate::network_guard::log(&format!("path check ({reason}): routing table unreadable"));
-        return;
+        return PathCheckOutcome { healthy: false, repaired: 0, failed: 1 };
     };
     let attached = direct.kernel_attached();
-    let check = crate::route_health::plan(
+    let check = crate::route_health::plan_with_health(
         &table,
         critical,
         &attached,
         router,
         &|prefix| targets.contains(prefix),
         sweep,
+        &|ip| direct.kernel_route_ifa_stale(ip, interface),
     );
     let mut repaired = 0;
     let mut failed = 0;
     let mut direct_moves = 0;
+    let local_ip = direct.kernel_local_ip(interface, router);
     for fix in &check.fixes {
         let done = match fix {
-            Fix::Change { prefix, router } if prefix == "default" => {
+            Fix::Change { prefix, router } | Fix::Refresh { prefix, router } if prefix == "default" => {
                 direct.kernel_command(&["-n", "change", "default", router])
             }
-            Fix::Change { prefix, router } => {
+            Fix::Change { prefix, router } | Fix::Refresh { prefix, router } => {
                 let gateway = prefix.parse::<Ipv4Addr>().ok();
+                let is_refresh = matches!(fix, Fix::Refresh { .. });
                 match owner.saved() {
                     Ok(Some(mut session)) if session.gateway == gateway => {
                         Physical::parse(interface, router)
+                            .map(|p| p.with_local(local_ip))
                             .is_some_and(|path| owner.pin_gateway(&mut session, &path).is_ok())
                     }
-                    Ok(_) => direct.kernel_command(&[
-                        "-n",
-                        "change",
-                        direct_routes::kind(prefix),
-                        prefix,
-                        router,
-                    ]),
+                    Ok(_) => {
+                        let kind = direct_routes::kind(prefix);
+                        let local_s = local_ip.map(|ip| ip.to_string());
+                        let mut ok = if let Some(ref lip) = local_s {
+                            direct.kernel_command(&["-n", "change", kind, prefix, router, "-ifa", lip])
+                        } else {
+                            direct.kernel_command(&["-n", "change", kind, prefix, router])
+                        };
+                        if is_refresh && gateway.is_some_and(|ip| direct.kernel_route_ifa_stale(ip, interface)) {
+                            let _ = direct.kernel_command(&["-n", "delete", kind, prefix]);
+                            ok = if let Some(ref lip) = local_s {
+                                direct.kernel_command(&["-n", "add", kind, prefix, router, "-ifa", lip])
+                            } else {
+                                direct.kernel_command(&["-n", "add", kind, prefix, router])
+                            };
+                        }
+                        ok
+                    }
                     Err(_) => false,
                 }
             }
@@ -1117,7 +1209,20 @@ pub(crate) fn check_paths(
             failed += direct_moves;
         }
     }
-    if !check.fixes.is_empty() || sweep || reason == "换网" {
+    let still_unhealthy = if check.has_unhealthy_critical || repaired > 0 {
+        let after = direct.kernel_table();
+        match after.ok.then(|| Table::parse(&after.text)).flatten() {
+            Some(after_table) => crate::route_health::plan_with_health(
+                &after_table, critical, &attached, router, &|prefix| targets.contains(prefix),
+                false, &|ip| direct.kernel_route_ifa_stale(ip, interface),
+            ).has_unhealthy_critical,
+            None => true,
+        }
+    } else {
+        false
+    };
+    let healthy = failed == 0 && !still_unhealthy;
+    if !check.fixes.is_empty() || sweep || reason == "换网" || !healthy {
         let outcome = if check.fixes.is_empty() {
             String::new()
         } else {
@@ -1130,6 +1235,7 @@ pub(crate) fn check_paths(
         };
         crate::network_guard::log(&format!("path check ({reason}): {summary}{outcome}"));
     }
+    PathCheckOutcome { healthy, repaired, failed }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

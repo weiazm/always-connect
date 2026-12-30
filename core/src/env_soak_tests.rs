@@ -48,6 +48,7 @@ fn env_ipv6_only_nat64_and_hotspot_and_other_vpn_and_sharing() {
         gateway: None,
         dns: vec!["64:ff9b::1".into(), "2001:db8:5::53".into()],
         default_interface: Some("en0".into()),
+        local_ip: None,
     };
     let issue = check_dns_takeover(&ipv6_only).unwrap_err();
     assert_eq!(issue, TakeoverIssue::NoIpv4Dns);
@@ -84,6 +85,7 @@ fn env_ipv6_only_nat64_and_hotspot_and_other_vpn_and_sharing() {
         gateway: Some("192.168.127.1".into()),
         dns: vec!["192.168.127.1".into()],
         default_interface: Some("utun9".into()),
+        local_ip: None,
     };
     let vpn_issue = check_dns_takeover(&foreign_vpn).unwrap_err();
     assert_eq!(vpn_issue, TakeoverIssue::OtherVpn);

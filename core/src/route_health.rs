@@ -32,6 +32,9 @@ impl Role {
 pub(crate) enum Fix {
     /// Moved to the current router: the default route, a VPN gateway's host route.
     Change { prefix: String, router: String },
+    /// Same `(interface, router)` in the table, but kernel `rt_ifa` is stale or
+    /// returns `EADDRNOTAVAIL`: try in-place `-ifa` refresh, else delete + add.
+    Refresh { prefix: String, router: String },
     /// Tracked by the journal: its own repoint moves it (DirectRoutes).
     Ours(String),
     /// Anyone else's dead route: deleted, the destination falls back to a live route.
@@ -43,15 +46,23 @@ pub(crate) struct Check {
     pub fixes: Vec<Fix>,
     /// One line for the log: roles and counts, never addresses.
     pub summary: String,
+    /// True when at least one critical destination has a dead, stale-ifa, or missing route.
+    pub has_unhealthy_critical: bool,
 }
 
-fn fix_for(hop: &Hop, gateways: &[Ipv4Addr], router: Option<&str>, ours: &dyn Fn(&str) -> bool) -> Option<Fix> {
+fn fix_for(hop: &Hop, gateways: &[Ipv4Addr], router: Option<&str>, ours: &dyn Fn(&str) -> bool, refresh: bool) -> Option<Fix> {
     let prefix = hop.prefix.clone();
     if ours(&prefix) { return Some(Fix::Ours(prefix)); }
     let gateway_host = prefix.parse::<Ipv4Addr>().is_ok_and(|ip| gateways.contains(&ip));
     if hop.is_default() || gateway_host {
         // Without a live router there is nothing better to point it at.
-        return router.map(|router| Fix::Change { prefix, router: router.to_owned() });
+        return router.map(|router| {
+            if refresh {
+                Fix::Refresh { prefix, router: router.to_owned() }
+            } else {
+                Fix::Change { prefix, router: router.to_owned() }
+            }
+        });
     }
     Some(Fix::Delete(prefix))
 }
@@ -59,8 +70,21 @@ fn fix_for(hop: &Hop, gateways: &[Ipv4Addr], router: Option<&str>, ours: &dyn Fn
 /// `router` is the current physical router, only when it is itself on an
 /// attached network. `sweep` also repairs dead routes no critical
 /// destination uses (the escalation after an unreachable gateway).
+#[cfg(test)]
 pub(crate) fn plan(table: &Table, critical: &[(Role, Ipv4Addr)], attached: &[(u32, u32)], router: Option<&str>,
                    ours: &dyn Fn(&str) -> bool, sweep: bool) -> Check {
+    plan_with_health(table, critical, attached, router, ours, sweep, &|_| false)
+}
+
+pub(crate) fn plan_with_health(
+    table: &Table,
+    critical: &[(Role, Ipv4Addr)],
+    attached: &[(u32, u32)],
+    router: Option<&str>,
+    ours: &dyn Fn(&str) -> bool,
+    sweep: bool,
+    stale_ifa: &dyn Fn(Ipv4Addr) -> bool,
+) -> Check {
     let router = router.filter(|r| r.parse::<Ipv4Addr>().is_ok_and(|ip| {
         let ip = u32::from(ip);
         attached.iter().any(|&(lo, hi)| lo <= ip && ip <= hi)
@@ -70,21 +94,35 @@ pub(crate) fn plan(table: &Table, critical: &[(Role, Ipv4Addr)], attached: &[(u3
     let add = |fix: Option<Fix>, fixes: &mut Vec<Fix>| if let Some(fix) = fix { if !fixes.contains(&fix) { fixes.push(fix); } };
     let mut parts = Vec::new();
     let mut on_path: Vec<String> = Vec::new();
+    let mut has_unhealthy_critical = false;
     for role in [Role::Gateway, Role::Dns, Role::Proxy] {
-        let (mut live, mut dead, mut unknown, mut missing) = (0, 0, 0, 0);
+        let (mut live, mut dead, mut stale_src, mut unknown, mut missing) = (0, 0, 0, 0, 0);
         for (_, ip) in critical.iter().filter(|(r, _)| *r == role) {
             match table.effective(*ip) {
                 None => unknown += 1,
-                Some(None) => missing += 1,
+                Some(None) => {
+                    missing += 1;
+                    has_unhealthy_critical = true;
+                }
                 Some(Some(hop)) if hop.dead(attached) => {
-                    dead += 1; on_path.push(hop.prefix.clone()); add(fix_for(&hop, &gateways, router, ours), &mut fixes);
+                    dead += 1;
+                    has_unhealthy_critical = true;
+                    on_path.push(hop.prefix.clone());
+                    add(fix_for(&hop, &gateways, router, ours, false), &mut fixes);
+                }
+                Some(Some(hop)) if stale_ifa(*ip) => {
+                    stale_src += 1;
+                    has_unhealthy_critical = true;
+                    on_path.push(hop.prefix.clone());
+                    add(fix_for(&hop, &gateways, router, ours, true), &mut fixes);
                 }
                 Some(Some(_)) => live += 1,
             }
         }
-        if live + dead + unknown + missing == 0 { continue; }
+        if live + dead + stale_src + unknown + missing == 0 { continue; }
         let mut text = format!("{} {live} 通", role.label());
         if dead > 0 { text.push_str(&format!("、{dead} 条挂在失效下一跳上")); }
+        if stale_src > 0 { text.push_str(&format!("、{stale_src} 条源地址失效")); }
         if missing > 0 { text.push_str(&format!("、{missing} 无路由")); }
         if unknown > 0 { text.push_str(&format!("、{unknown} 未确认")); }
         parts.push(text);
@@ -94,16 +132,16 @@ pub(crate) fn plan(table: &Table, critical: &[(Role, Ipv4Addr)], attached: &[(u3
         if hop.is_default() && hop.dead(attached) {
             parts.push("默认路由挂在失效下一跳上".into());
             on_path.push(hop.prefix.clone());
-            add(fix_for(&hop, &gateways, router, ours), &mut fixes);
+            add(fix_for(&hop, &gateways, router, ours, false), &mut fixes);
         }
     }
     let dead = table.dead_routes(attached);
     if sweep {
-        for hop in &dead { add(fix_for(hop, &gateways, router, ours), &mut fixes); }
+        for hop in &dead { add(fix_for(hop, &gateways, router, ours, false), &mut fixes); }
     }
     let others = dead.iter().filter(|hop| !on_path.contains(&hop.prefix)).count();
     if others > 0 { parts.push(format!("另有 {others} 条无关的失效路由{}", if sweep { "" } else { "（未改）" })); }
-    Check { fixes, summary: parts.join("；") }
+    Check { fixes, summary: parts.join("；"), has_unhealthy_critical }
 }
 
 /// A TCP connection to the gateway bound to the physical interface:

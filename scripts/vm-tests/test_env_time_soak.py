@@ -39,6 +39,7 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
 
     def test_soak_cycles_parsing(self):
         self.assertEqual(env_time_soak_cases.soak_cycles(20, {}), 20)
+        self.assertIn("ENV-10", env_time_soak_cases.CSTP_CASES)
         self.assertEqual(env_time_soak_cases.soak_cycles(200, {"ALWAYSCONNECT_SOAK_CYCLES": "50"}), 50)
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "0"})
@@ -49,7 +50,7 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
         proc = subprocess.run(["/usr/bin/ruby", "-c"], input=protection_cases._OBSERVER,
                               text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("ENV-0[1-8]", protection_cases._OBSERVER)
+        self.assertIn("ENV-(?:0[1-8]|10)", protection_cases._OBSERVER)
         self.assertIn("TIME-0[1-4]", protection_cases._OBSERVER)
         self.assertIn("SOAK-0[12]", protection_cases._OBSERVER)
         self.assertIn("overlap-sample", protection_cases._OBSERVER)
@@ -122,6 +123,7 @@ require 'tmpdir'
 CLI = '/fake/alwaysconnect'
 PROXY_HOST = 'proxy.example'
 PROXY_RULE = 'full:proxy.example'
+OWN_TUN_NAME = 'corp-tunnel.example'
 OWN_TUN_ANSWER = '198.18.200.20'
 PROTECTION_TARGET = '192.0.2.29'
 SYNTHETIC = IPAddr.new('198.19.128.0/17')
@@ -210,7 +212,8 @@ def vm_egress_set_rules(*_rules); end
 def vm_proxy_on; $proxy_on = true; end
 def vm_proxy_off; $proxy_on = false; end
 def vm_proxy_https(_scratch, _host, _ip); 0; end
-def system_ipv4(_host); [IPAddr.new('198.19.128.1')]; end
+def system_ipv4(host); host == OWN_TUN_NAME ? [IPAddr.new(OWN_TUN_ANSWER)] : [IPAddr.new('198.19.128.1')]; end
+def vm_dns_events(_dir, _name); []; end
 def command(*args)
   if args[0] == '/sbin/ifconfig' && args[1] == 'bridge1'
     'bridge1: flags=8863 inet 192.168.127.242 netmask 0xfffffff0'
@@ -226,6 +229,8 @@ def own_tun_connected(_dir, connects: 1); $connected_count = connects; 'utun4'; 
 def own_tun_events(dir, name)
   if name == 'tunnel-dropped' && File.file?(File.join(dir, 'drop-tunnel'))
     [{{ 'event' => name }}]
+  elsif name == 'approval-pending' && File.file?(File.join(dir, 'hold-approval'))
+    [{{ 'event' => name }}]
   elsif name == 'session-timeout' && File.file?(File.join(dir, 'session-timeout'))
     $login_count += 1
     $connected_count += 1
@@ -234,6 +239,8 @@ def own_tun_events(dir, name)
     Array.new($login_count) {{ {{ 'event' => name }} }}
   elsif name == 'connected'
     Array.new($connected_count) {{ {{ 'event' => name }} }}
+  elsif name == 'dns'
+    Array.new($dns_count || 0) {{ {{ 'event' => 'dns', 'name' => OWN_TUN_NAME }} }}
   else
     []
   end
@@ -244,7 +251,7 @@ end
 def connected_state; $state; end
 def connected_wait_for_hold; end
 def connected_again(_session, _before); $connected_count += 1; 1.25; end
-def connected_settled(_session, seconds: 45); 0.4; end
+def connected_settled(_session, seconds: 45); $dns_count = ($dns_count || 0) + 1; 0.4; end
 def chaos_tunnel_web_ok?(_session); true; end
 def chaos_disconnect_within_limit(_session, _id, _seq, dns_down: false)
   $state = 'disconnected'
@@ -258,7 +265,7 @@ def connected_timed_capture(*args, limit:)
     {{ ok: true, exit: 0, seconds: 0.02, out: JSON.generate(cli_json('status')) }}
   end
 end
-def connected_case(_scratch, id, before_connect: nil)
+def connected_case(_scratch, id, before_connect: nil, during_login: nil)
   raise 'ENV-04 must enter connected_case before second-interface fault' if id == 'ENV-04' && $active_faults.include?('second-interface')
   dir = File.join({tmp!r}, 'cstp-' + id)
   FileUtils.mkdir_p(dir)
@@ -266,9 +273,11 @@ def connected_case(_scratch, id, before_connect: nil)
   $holding = false
   $login_count = 1
   $connected_count = 1
-  opts = {{ 'client_cert_expires_epoch' => (Time.now.to_f - 1.0) }}
+  opts = {{ 'client_cert_expires_epoch' => (Time.now.to_f - 1.0), 'physical_dns' => dir }}
   session = SessionStub.new(id: id, directory: dir, options: opts, address: '203.0.113.1')
   before_connect&.call(session)
+  $events << 'approval-pending' if File.exist?(File.join(dir, 'hold-approval'))
+  during_login&.call(session)
   res = yield(session)
   raise "connected_case block for #{{id}} must return Hash, got #{{res.class}}" unless res.is_a?(Hash)
   res
@@ -327,7 +336,7 @@ end
 File.write(File.join(lifecycle_case_dir('SOAK-01'), 'soak-config.json'), JSON.generate(cycles: 4))
 File.write(File.join(lifecycle_case_dir('SOAK-02'), 'soak-config.json'), JSON.generate(cycles: 4))
 
-cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
+cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
 results = {{}}
 cases.each do |cid|
   $current_case = cid
@@ -352,7 +361,7 @@ puts JSON.generate(results)
             proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
             out = json.loads(proc.stdout)
-            self.assertEqual(len(out), 14)
+            self.assertEqual(len(out), 15)
             for cid, info in out.items():
                 self.assertTrue(info["proxy_clean"], f"{cid} left proxy on")
 

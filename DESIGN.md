@@ -8179,6 +8179,21 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 离线单元测试与整环模拟（已在本机通过）：`scripts/vm-tests/test_chaos_drill.py`（17 项，含重叠规划与 PF 空窗断言）、`scripts/vm-tests/test_env_time_soak.py`（5 项，含 35 秒短有效期证书真实签发与 V8 7 项阈值告警）、`scripts/vm-tests/test_faults_used.py`、`scripts/mock-cstp-gateway-test.py`（14 项，含 `mtu-cap` 与 `session-timeout`）、`scripts/neighbors-test.sh`（11 项，含 PAC 活/死/远端分类）、Rust `env_soak_tests`（`ENV-09` 含 `NetworkGuard` 拦网与解封闭环、`TIME-05` 10 轮暗唤醒闸门与出口保护闭环、`SOAK-03` 300 轮 FD 零泄漏）与 `network_fallback`（墙钟回拨与 10 轮暗唤醒）、`scripts/test-cases-check.py`、`scripts/feature-coverage-check-test.sh`、`scripts/arch-guard-check.py`。
 - 签名来宾实测（`ENV-01`–`ENV-08`、`TIME-01`–`TIME-04`、`SOAK-01`、`CHAOS-01 --chaos-overlap`）：待 0.7.36 虚拟机批次空闲后执行并回写结果。
 
+### 148.6 同网络更换本机 IPv4 导致静态路由源地址失效（rt_ifa 老化）与全链路重建
+
+- **现象与根因（来宾实测复现）**：
+  - 在一次性 macOS 来宾实跑 `ENV-03`（同一物理口 `en0`、同一路由器 `192.168.127.1`，仅通过 DHCP 续租将本机 IPv4 从 `192.168.127.2` 换为 `192.168.127.10`）时，连续 2 次均复现严重故障：
+    1. 静态路由（VPN 网关主机路由、分流直连、代理服务器、本机 DNS 主机路由）在 macOS XNU 内核里缓存了创建时的源接口地址 `rt_ifa = 192.168.127.2`；地址变更后，路由表的出口网关和网卡名未变，但发包被内核立刻拒绝并返回 `POSIXErrorCode 49 (EADDRNOTAVAIL: Can't assign requested address)`。
+    2. 旧版路由台账 `Physical { interface, router }` 与 `DirectRoutes` 行只记录 `(网关, 网卡)`，未包含本机 IPv4；`route_owner::pin_gateway` 判定 `Change::Retain` 直接跳过，`DirectRoutes::drift` 未发现失效；`oc_engine` 与 `proxy_only` 仅对比 `(gateway, interface)` 未触发重建。
+    3. 旧版 `path check`（`route_health::plan`）只看 `netstat -rn` 即报「VPN 网关 1 通」并误报「网络已更新，继续使用当前 VPN」，而后台证书转接每 5 秒撞一次 `EADDRNOTAVAIL` 陷入死循环。
+- **修复设计（全在 Rust `core/`，不新增 Swift 常驻逻辑与 FFI 签名）**：
+  1. **路由身份纳入本机 IPv4、多地址选同网段与旧台账/救急脚本兼容（`route_owner.rs`、`direct_routes.rs`、`reset-network.sh`）**：`Physical` 新增 `#[serde(default)] pub local: Option<Ipv4Addr>`，优先选与路由器同网段的本机地址（确定性排序，避免别名顺序变化反复重建）；`DirectRoutes` 台账扩展为 `dst gateway interface local_ip`（向后兼容旧 2 列行，缺 `local_ip` 按「需要核对」重建一次不报错），同步修正 `scripts/reset-network.sh` 的 4/5 列行解析并补测 `reset-network-test.sh`。
+  2. **一次 `NET_RT_DUMP` 批量核对 + 关键地址 `EADDRNOTAVAIL` 探测（`local_addr.rs`、`route_health.rs`）**：大名单直连路由的 `drift` / `repoint_entries` 通过单次 `sysctl(NET_RT_DUMP)` 读出整张内核路由表并在内存中 O(1) 核对 `RTA_IFA`（零逐条套接字，1000 条核对毫秒级；源地址只要仍属该网卡即判健康）；零发包 UDP `connect(2)` 仅对网关/本地 DNS/代理服务器等关键地址执行。`path check` 遇失效报「`N` 条源地址失效」，修复后必须重新读表复核再决定 `healthy`；连续 3 次修不好时停止死等并报用户可理解的提示（「当前网络路由未能自动修复，可重新连接或点击恢复网络」）。
+  3. **优先原地替换、`needs_refresh` 判定与删加间隙边界**：`pin_gateway` 仅对 `needs_refresh()`（`StaleIfa`/`AddrNotAvailable`）触发 `Change::Refresh`，断网 `Unreachable` 不重写路由，并纳入共享 `RouteRefreshBudget`（60 秒最多 4 次）。优先 `route -n change ... -ifa <new_ip>`，复核仍老化才回落 `delete + add`。断线保护开着时 PF 规则全程不动、间隙零泄漏；关着时毫秒级间隙走当前默认路由，不额外开启拦网。
+  4. **只开代理限流后冷却补做与已建立连接重连（`proxy_only.rs`、`ffi/proxy.rs`）**：`ProxyOnly` 限流时保存最新 `pending_ip_refresh` 并经一次性冷却线程在窗口结束后自动补做最后一次新 IP（stop 时通过 `Weak` 立即退出）；两端同网换 IP 均重置代理死上游并调用 `reroute::request(NETWORK)`。
+- **验证级别**：
+  - **离线单元测试与脚本级断言**：`route_owner::local_addr::tests`（含 1000 条直连 `drift` 耗时基准、多地址同网段优选与别名健康、断网 `Unreachable` 不重写与网关限流、`check_paths` 复核、`ProxyOnly` 冷却自动补做）、`oc_engine::local_ip_tests`（全状态矩阵与连续失败上限提示）、`scripts/reset-network-test.sh`（新 4 列台账救急回收）。
+  - **签名来宾实测（`v0.7.33` 对照 `ENV-03`、修复版 `ENV-03`/`ENV-10` 与 `OWN-TUN-12/25/28/29`、`PRX-26/27` 回归）**：构建新包后执行并回写结果。
 
 ## 一百四十九、去真机化闭环验证（2026-12-30）
 
