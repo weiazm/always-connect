@@ -430,7 +430,22 @@ def own_tun_exercise(id, scratch, proxy:)
       check(observed[:baseline_probe_packets].positive?, 'Packet observer missed the direct HTTPS control')
     end
     exercise = lambda do |_ports = nil|
+      proxy_utun_before = nil
+      proxy_addr_before = nil
       begin
+        if proxy
+          # Folded from IMM-08: verify proxy-only -> tunnel -> proxy-only handoff preserves proxy utun.
+          observed[:phase] = 'proxy-only-before-handoff'
+          vm_proxy_on
+          proxy_addr_before = wait_until(12, 'Proxy-only did not assign synthetic IP before tunnel handoff') do
+            system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+          end
+          proxy_utun_before = wait_until(8, 'Proxy utun missing before tunnel handoff') do
+            vm_proxy_route_tun(proxy_addr_before)
+          end
+          body1, _, st1 = proxy_curl(scratch)
+          check(st1.success? && body1.strip == PROXY_ORIGIN, 'Proxy-only HTTPS failed before tunnel handoff')
+        end
         observed[:phase] = 'handshake-preflight'
         own_tun_preflight(directory, options, observed)
         observed[:phase] = 'initial-connect'
@@ -445,11 +460,26 @@ def own_tun_exercise(id, scratch, proxy:)
         check(checks.all? { |name| rows.dig(name, 'passed') == true }, 'Tunnel route or DNS path failed checkup')
         observed[:checkup] = checks
         if proxy
+          proxy_utun_during = wait_until(8, 'Proxy utun route lost after connecting tunnel') do
+            vm_proxy_route_tun(proxy_addr_before)
+          end
+          check(proxy_utun_during == proxy_utun_before,
+                "Proxy utun changed across proxy->tunnel handoff (#{proxy_utun_before} -> #{proxy_utun_during})")
           observed[:phase] = 'protected-reconnect'
-          vm_proxy_on
           cli('drop-protection', 'on')
           check(proxy_checkup.dig('protection.rules', 'passed') == true, 'Protection was not active before injection')
           observed.merge!(own_tun_drop(directory, options, scratch, tunnel))
+          observed[:phase] = 'tunnel-to-proxy-only-handoff'
+          cli('disconnect')
+          cli('wait', '--until', 'disconnected', '--timeout', '20')
+          proxy_utun_after = wait_until(8, 'Proxy utun lost after disconnecting tunnel') do
+            vm_proxy_route_tun(proxy_addr_before)
+          end
+          check(proxy_utun_after == proxy_utun_before,
+                "Proxy utun changed across tunnel->proxy handoff (#{proxy_utun_before} -> #{proxy_utun_after})")
+          body3, _, st3 = proxy_curl(scratch)
+          check(st3.success? && body3.strip == PROXY_ORIGIN, 'Proxy HTTPS failed after returning to proxy-only')
+          observed[:proxy_handoff_preserved] = true
         end
       rescue StandardError
         observed.merge!(own_tun_failure_evidence(directory, probe_handshakes))

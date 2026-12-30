@@ -168,6 +168,24 @@ struct DropHistoryTest {
         check(darkHistory.count == 2 && darkHistory.last!.sleepSince == nil && darkHistory.last!.durationSeconds >= 0,
               "clock rollback drop stays separate and non-negative (dur=\(darkHistory.last?.durationSeconds ?? -1))")
 
+        // 12 SLP-01 regression (DESIGN §125.5): control `drops` payload exposes each record's id
+        // so `drops delete <id>` can delete a single listed record while retaining siblings.
+        var list = [r1!, r2!, r3b]
+        let payloads = list.map { $0.controlPayload(redactedReason: $0.failureReason) }
+        let listedIds = payloads.compactMap { $0["id"] as? String }
+        check(listedIds.count == 3 && listedIds == list.map(\.id.uuidString),
+              "drops control payload exposes every record's UUID id (got \(listedIds))")
+        let targetId = UUID(uuidString: listedIds[1])
+        check(targetId == r2!.id, "listed id parses back as the exact DropRecord UUID")
+        check(UUID(uuidString: "not-a-uuid") == nil, "invalid UUID rejected for drops delete")
+        list.removeAll { $0.id == targetId }
+        check(list.map(\.id) == [r1!.id, r3b.id], "deleting by listed id removes only that record")
+        let missingId = UUID()
+        list.removeAll { $0.id == missingId }
+        check(list.count == 2, "deleting a non-existent UUID leaves existing records intact")
+        list.removeAll()
+        check(list.isEmpty, "drops clear leaves an empty list")
+
         print("FAILURES=\(failures)")
         exit(failures == 0 ? 0 : 1)
     }

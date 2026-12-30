@@ -218,23 +218,39 @@ def case_drop_01(scratch)
       Open3.capture3('/usr/bin/dig', '-4', '+time=1', '+tries=2', "@#{server}", 'example.org')
     end
     check(before_dns.fetch('dns_packets').positive?, 'Direct UDP/53 probe packets did not leave the guest interface before holding')
-    protection_hold
-    anchor = protection_block_rules(id, 'held-0')
-    https = protection_https(address)
-    check(protection_curl_is_blocked(https), 'Public HTTPS did not fail at transport while holding')
-    dns_exit, held_dns = protection_dns_probe_capture(id, 1) do |server|
-      protection_no_dns(server)
+    # Open a pre-existing non-loopback TCP stream before holding (folded from DROP-04 / DESIGN §94.2).
+    pre_tcp = TCPSocket.new(address.to_s, 443)
+    begin
+      protection_hold
+      anchor = protection_block_rules(id, 'held-0')
+      pre_tcp_blocked = false
+      begin
+        pre_tcp.write_nonblock("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+        ready = IO.select([pre_tcp], nil, nil, 2)
+        pre_tcp_blocked = ready.nil? || pre_tcp.read_nonblock(64).empty?
+      rescue StandardError
+        pre_tcp_blocked = true
+      end
+      check(pre_tcp_blocked, 'Pre-existing TCP stream kept flowing after drop protection held')
+      https = protection_https(address)
+      check(protection_curl_is_blocked(https), 'Public HTTPS did not fail at transport while holding')
+      dns_exit, held_dns = protection_dns_probe_capture(id, 1) do |server|
+        protection_no_dns(server)
+      end
+      check(held_dns.fetch('dns_packets').zero?, 'UDP/53 packets left the guest interface while holding')
+      check(lifecycle_status.fetch(:holding) == true, 'The hold ended during the denial probes')
+      recovered = protection_release(id, 0, address, 'disconnect')
+      _, after_dns = protection_dns_probe_capture(id, 2) do |server|
+        Open3.capture3('/usr/bin/dig', '-4', '+time=1', '+tries=2', "@#{server}", 'example.org')
+      end
+      check(after_dns.fetch('dns_packets').positive?, 'Direct UDP/53 probe packets did not resume leaving the guest interface after disconnect')
+      { holding: true, pre_existing_tcp_blocked: pre_tcp_blocked,
+        anchor_rules: anchor.fetch('rules'), block_rules: anchor.fetch('block_rules'),
+        dns_before_hold: before_dns, dns_while_holding: held_dns, dns_after_disconnect: after_dns,
+        held_https_exit: https, held_dns_exit: dns_exit, disconnect: recovered }
+    ensure
+      pre_tcp.close rescue nil
     end
-    check(held_dns.fetch('dns_packets').zero?, 'UDP/53 packets left the guest interface while holding')
-    check(lifecycle_status.fetch(:holding) == true, 'The hold ended during the denial probes')
-    recovered = protection_release(id, 0, address, 'disconnect')
-    _, after_dns = protection_dns_probe_capture(id, 2) do |server|
-      Open3.capture3('/usr/bin/dig', '-4', '+time=1', '+tries=2', "@#{server}", 'example.org')
-    end
-    check(after_dns.fetch('dns_packets').positive?, 'Direct UDP/53 probe packets did not resume leaving the guest interface after disconnect')
-    { holding: true, anchor_rules: anchor.fetch('rules'), block_rules: anchor.fetch('block_rules'),
-      dns_before_hold: before_dns, dns_while_holding: held_dns, dns_after_disconnect: after_dns,
-      held_https_exit: https, held_dns_exit: dns_exit, disconnect: recovered }
   end
 end
 

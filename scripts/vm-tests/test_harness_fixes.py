@@ -154,14 +154,33 @@ class RootObserverTests(unittest.TestCase):
 
 
 class Drop01PacketCaptureTests(unittest.TestCase):
-    def _run_drop_01_ruby(self, before_pkts, held_pkts, after_pkts, *, ping_pkts=2, drops=0):
+    def _run_drop_01_ruby(self, before_pkts, held_pkts, after_pkts, *, ping_pkts=2, drops=0, tcp_blocked=True):
         ruby = f"""
 require 'json'
 require 'open3'
+require 'socket'
 module VMFaults
   class Error < StandardError
     def initialize(status, message, **data)
       super(message)
+    end
+  end
+end
+class FakeTcp
+  def write_nonblock(_data); raise Errno::EPIPE if {str(tcp_blocked).lower()}; 10; end
+  def read_nonblock(_n); 'HTTP/1.1 200 OK'; end
+  def close; nil; end
+end
+class TCPSocket
+  class << self
+    def new(*_args); FakeTcp.new; end
+  end
+end
+class IO
+  class << self
+    alias orig_select select
+    def select(r, *_rest)
+      r && r.first.is_a?(FakeTcp) ? r : orig_select(r, *_rest)
     end
   end
 end
@@ -212,6 +231,7 @@ puts JSON.generate(res)
         self.assertNotEqual(self._run_drop_01_ruby(2, 0, 0).returncode, 0)
         self.assertNotEqual(self._run_drop_01_ruby(2, 0, 2, ping_pkts=0).returncode, 0)
         self.assertNotEqual(self._run_drop_01_ruby(2, 0, 2, drops=1).returncode, 0)
+        self.assertNotEqual(self._run_drop_01_ruby(2, 0, 2, tcp_blocked=False).returncode, 0)
 
 
     def test_cfg12_select_dns_replacement_retries_click_without_reopen(self):

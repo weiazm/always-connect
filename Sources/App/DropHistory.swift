@@ -220,6 +220,31 @@ extension DropRecord {
         }
         return record
     }
+
+    /// Control-channel JSON dictionary for `drops` (DESIGN §21.22, §125.5).
+    /// Exposes `id` so `drops delete <id>` can target a listed record.
+    func controlPayload(redactedReason: String?) -> [String: Any] {
+        let null = NSNull()
+        func ms(_ value: Date?) -> Any {
+            guard let seconds = value?.timeIntervalSince1970,
+                  seconds.isFinite, seconds >= 0, seconds < Double(Int64.max) / 1000 else { return null }
+            return Int64(seconds * 1000)
+        }
+        return [
+            "id": id.uuidString,
+            "dropped_at": ms(droppedAt),
+            "latest_drop_at": ms(latestDropAt),
+            "ended_at": ms(recoveredAt),
+            "duration_seconds": durationSeconds.isFinite ? durationSeconds : 0,
+            "outcome": resolvedOutcome.rawValue,
+            "engine": engine == "cisco" || engine == "own" ? (engine as Any? ?? null) : null,
+            "retries": retries as Any? ?? null,
+            "approvals": approvals as Any? ?? null,
+            "sleep": isSleepRecord,
+            "sleep_drops": sleepDropCount,
+            "reason": redactedReason ?? null,
+        ]
+    }
 }
 
 // MARK: - Episode tracking

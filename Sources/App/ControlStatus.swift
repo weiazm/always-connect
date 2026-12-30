@@ -310,21 +310,7 @@ enum ControlStatus {
     }
 
     private static func drop(_ item: DropRecord) -> [String: Any] {
-        [
-            // What `drops delete` asks for.
-            "id": item.id.uuidString,
-            "dropped_at": date(item.droppedAt),
-            "latest_drop_at": date(item.latestDropAt),
-            "ended_at": date(item.recoveredAt),
-            "duration_seconds": item.durationSeconds.isFinite ? item.durationSeconds : 0,
-            "outcome": item.resolvedOutcome.rawValue,
-            "engine": item.engine == "cisco" || item.engine == "own" ? (item.engine as Any? ?? null) : null,
-            "retries": item.retries as Any? ?? null,
-            "approvals": item.approvals as Any? ?? null,
-            "sleep": item.isSleepRecord,
-            "sleep_drops": item.sleepDropCount,
-            "reason": redactedDetail(item.failureReason),
-        ]
+        item.controlPayload(redactedReason: redactedDetail(item.failureReason) as? String)
     }
 
     private static func split(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {

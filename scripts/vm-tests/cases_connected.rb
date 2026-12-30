@@ -276,10 +276,27 @@ def case_own_tun_07(scratch)
           'The public site did not use the VPN before it was listed')
     connected_with_router_dns(session) do
       cli('config', 'set', 'split.direct.rules', JSON.generate(["full:#{PROBE_HOST}"]))
+      cli('config', 'set', 'split.direct.exceptions', JSON.generate([]))
       cli('split', 'direct', 'on')
       first = connected_listed_site(session, 'first use')
       own_tun_dns(session.directory, session.options)
+      # Folded from TDNS-03: physical DNS must never see tunnel-domain lookups.
+      phys_hits = vm_dns_events(session.options.fetch('physical_dns'), OWN_TUN_NAME).size
+      check(phys_hits.zero?, "Physical DNS received #{phys_hits} tunnel-domain lookups")
       site = system_ipv4(PROBE_HOST).first.to_s
+      stream = public_net_stream(PROBE_HOST, site)
+
+      # Folded from SPD-03: adding a split direct exception immediately cuts the direct stream
+      # and routes the site back into the tunnel; clearing restores direct.
+      cli('config', 'set', 'split.direct.exceptions', JSON.generate(["full:#{PROBE_HOST}"]))
+      exc_ended = public_net_stream_state(stream, 6)
+      check(%i[reset eof].include?(exc_ended), 'Direct connection survived adding a split exception')
+      wait_until(8, 'Site did not return to tunnel after split exception') do
+        own_tun_route(site).last == session.tunnel
+      end
+      stream.close rescue nil
+      cli('config', 'set', 'split.direct.exceptions', JSON.generate([]))
+      connected_listed_site(session, 'after removing exception')
       stream = public_net_stream(PROBE_HOST, site)
 
       cli('split', 'direct', 'off')
@@ -291,7 +308,8 @@ def case_own_tun_07(scratch)
       check(protection_https(IPAddr.new(site), seconds: 3) != 0, 'The site still opened outside the VPN')
 
       cli('split', 'direct', 'on')
-      { listed_after: first.fetch(:seconds), old_connection: ended.to_s,
+      { listed_after: first.fetch(:seconds), exception_cut: exc_ended.to_s,
+        physical_dns_tunnel_queries: phys_hits, old_connection: ended.to_s,
         listed_again_after: connected_listed_site(session, 'switched back on').fetch(:seconds) }
     end
   ensure

@@ -1040,4 +1040,23 @@ mod tests {
             assert!(validate_wire(&bad).is_err(), "invalid run timeout must be rejected: {bad}");
         }
     }
+
+    #[test]
+    fn drops_commands_parse_and_render_record_ids() {
+        let id = "A43E7072-94C8-4420-845B-79A4AA141177";
+        let del = parse_argv(&["drops".into(), "delete".into(), id.into()]).unwrap();
+        assert_eq!(del.action, "drops.delete");
+        assert_eq!(del.args["id"], id);
+        assert!(parse_argv(&["drops".into(), "delete".into()]).is_err(), "missing id must fail usage");
+        assert_eq!(parse_argv(&["drops".into(), "clear".into()]).unwrap().action, "drops.clear");
+
+        let reply = json!({
+            "ok": true,
+            "result": {
+                "drops": [{"id": id, "outcome": "recovered", "duration_seconds": 12}]
+            }
+        });
+        assert!(render("drops", &reply, true).contains(id));
+        assert!(render("drops", &reply, false).contains(id));
+    }
 }

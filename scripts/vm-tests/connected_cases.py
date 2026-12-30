@@ -127,6 +127,14 @@ def case_own_tun_15(guest, output):
 
 def case_own_tun_16(guest, output):
     host = _host()
+    focus = {}
+
+    def frontmost_app():
+        return guest.graphical_call(
+            "/usr/bin/osascript", "-e",
+            'tell application "System Events" to get name of first application process whose frontmost is true',
+            timeout=10,
+        ).stdout.strip()
 
     def bubble():
         connection, secret = guest.console()
@@ -140,31 +148,31 @@ def case_own_tun_16(guest, output):
         _require(marker.is_file(), f"The guest stopped before {name}")
 
     def watch(guest, output):
-        # Merged from APR-03: bringing another app to front before the approval
-        # bubble appears proves the bubble does not steal foreground focus.
+        # Folded from APR-03: verify waiting-for-phone approval bubble does not steal focus from TextEdit.
         guest.graphical_call("/usr/bin/open", "-a", "TextEdit", timeout=10)
-        reached("waiting-for-phone", 140)
-        host.await_condition(20, "No bubble asked to approve the login on the phone", bubble)
-        frontmost = guest.graphical_call(
-            "/usr/bin/osascript", "-e",
-            'tell application "System Events" to get name of first application process whose frontmost is true',
-            timeout=10,
-        ).stdout.strip()
-        _require(frontmost != "AlwaysConnect",
-                 f"Approval bubble stole foreground focus from TextEdit -> {frontmost}")
-        (output / "bubble-seen").touch()
-        reached("approved", 60)
-        host.await_condition(20, "The bubble stayed after the login was approved", lambda: not bubble())
-        (output / "bubble-gone").touch()
-        reached("no-phone-needed", 60)
-        (output / "watching").touch()
-        while not (output / "connected-without-phone").is_file():
-            _require(not (output / "exit-code").is_file(), "The guest stopped before the second login")
-            _require(not bubble(), "A login that needed no phone showed the approval bubble")
-        _require(not bubble(), "A login that needed no phone showed the approval bubble")
-        (output / "no-bubble").touch()
+        host.await_condition(12, "TextEdit did not become frontmost", lambda: frontmost_app() == "TextEdit")
+        focus["before"] = frontmost_app()
+        try:
+            reached("waiting-for-phone", 140)
+            host.await_condition(20, "No bubble asked to approve the login on the phone", bubble)
+            focus["during"] = frontmost_app()
+            _require(focus["during"] != "AlwaysConnect",
+                     f"Approval bubble stole foreground focus from {focus['before']} -> {focus['during']}")
+            (output / "bubble-seen").touch()
+            reached("approved", 60)
+            host.await_condition(20, "The bubble stayed after the login was approved", lambda: not bubble())
+            (output / "bubble-gone").touch()
+            reached("no-phone-needed", 60)
+            (output / "watching").touch()
+            while not (output / "connected-without-phone").is_file():
+                _require(not (output / "exit-code").is_file(), "The guest stopped before the second login")
+                _require(not bubble(), "A login that needed no phone showed the approval bubble")
+            (output / "no-bubble").touch()
+        finally:
+            guest.graphical_call("/usr/bin/osascript", "-e", 'tell application "TextEdit" to quit saving no', timeout=8)
 
-    return _run(guest, output, "OWN-TUN-16", during=watch)
+    observed = _run(guest, output, "OWN-TUN-16", during=watch)
+    return {**observed, "focus": focus}
 
 
 def case_own_tun_17(guest, output):

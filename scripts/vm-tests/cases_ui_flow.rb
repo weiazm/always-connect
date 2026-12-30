@@ -97,7 +97,11 @@ def case_nq_03(scratch)
       fault.applied
     end
     ui_flow_stage(id, 'recovered', {}, 60)
-    { router_rtt_ms: slowed.values_at('baseline_rtt_ms', 'average_rtt_ms') }
+    # Folded from NQ-02: helper log must not report multicast addresses as unreachable site failures.
+    helper_log = own_helper_log.last(120).join("\n")
+    false_positive = helper_log.include?('224.0.0.') || helper_log.include?('239.255.255.')
+    check(!false_positive, 'Helper log reported multicast addresses as unreachable site failures')
+    { router_rtt_ms: slowed.values_at('baseline_rtt_ms', 'average_rtt_ms'), multicast_false_positive: false }
   end
 end
 
