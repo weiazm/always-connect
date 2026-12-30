@@ -7227,10 +7227,10 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:scripts/session-test.sh own-replace own-replace-mid-load"
+entry = "mock:scripts/session-test.sh own-replace-mid-load"
 timeout_sec = 180
 title = "换服务器赶上旧引擎首次装载防火墙时不出现断线保护空窗"
-run = ["scripts/session-test.sh own-replace own-replace-mid-load"]
+run = ["scripts/session-test.sh own-replace-mid-load", "scripts/session-test.sh own-replace"]
 expect = [
   "旧引擎仍在首次 pfctl 装载期间被新连接替换时，supersedeOwnHolders 仍会串行递增代次，交接全程 0 次中途 -F rules / -X，仅保持 1 次 -E 引用，最终由新引擎 own:3 持有",
 ]

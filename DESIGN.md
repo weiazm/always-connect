@@ -7922,4 +7922,4 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 143.3 验证级别
 - 回归用例（`DROP-17`，`core/scripts/SessionHarness.swift`）：加固 `own-replace` 校验交接全程 0 次中途 `-F rules`/`-X` 且仅 1 次 `-E`；新增 `own-replace-mid-load`（`FAKE_PFCTL_SLEEP_ON_LOAD=0.3` 确定性命中首次装载未发布快照窗口）。修复前 `own-replace-mid-load` 必现空窗失败；修复后通过，且修复后对 `own-replace` 做 30 次空闲 + 30 次并发复测 60/60 零空窗通过。
-- 签名虚拟机实测（macOS 27.3.1）：复跑 `DROP-03`、`DROP-09`、`DROP-16` 与 `OWN-TUN-11`（连着时换服务器）。
+- 签名虚拟机实测（macOS 27.3.1，宿主机网络前后一致、残留克隆 0）：`DROP-03`、`DROP-09`、`DROP-16` 与 `OWN-TUN-11`（连着时换服务器）均一次通过（1/1）。
