@@ -324,7 +324,7 @@ impl Kernel for System {
     }
 
     fn remove_dns(&self, tunnel: &str) -> bool {
-        let mut command = std::process::Command::new("/usr/sbin/scutil");
+        let mut command = std::process::Command::new(crate::child_io::system_tool("/usr/sbin/scutil"));
         let input = format!("open\nremove State:/Network/Service/{tunnel}/IPv4\nremove State:/Network/Service/{tunnel}/DNS\nclose\n");
         crate::child_io::run_bounded(&mut command, Some(input.as_bytes()), Duration::from_secs(2))
             .is_ok_and(|out| out.status.success())

@@ -208,7 +208,7 @@ pub(crate) fn route(args: &[&str]) -> i32 {
 }
 
 pub(crate) fn route_in_scope(args: &[&str], scope: crate::network_log::RouteScope) -> i32 {
-    let mut command = Command::new("/sbin/route");
+    let mut command = Command::new(crate::child_io::system_tool("/sbin/route"));
     command.args(args).env("LC_ALL", "C");
     let output = crate::child_io::run_bounded(&mut command, None, std::time::Duration::from_secs(2));
     let accepted = output.as_ref().is_ok_and(|o| acknowledged(args, o.status.success(), &o.stdout, &o.stderr));

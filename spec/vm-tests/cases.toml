@@ -7339,6 +7339,66 @@ refs = ["DESIGN §一百四十五"]
 notes = "核验断线保护快速关→开不只看 isHoldingLocked，还逐字比对恢复后的 PF 规则全文（含 <ac_direct>、放行网段、隧道口与 block drop out quick all）与关闭前完全一致，且在 1 秒内完成。"
 
 [[case]]
+id = "OVL-03"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/overlap-matrix-test.sh"
+timeout_sec = 300
+title = "慢 pfctl 重叠矩阵（10 阶段 × 19 操作 = 190 组合）"
+run = ["scripts/overlap-matrix-test.sh"]
+expect = [
+  "190 组合全部满足 V1（全程无拦截空档）、V2（断开/关保护 5 秒内恢复直连且无幽灵重装）、V3（收敛到最后一次操作）、V4（status 1 秒内响应无死锁）",
+]
+refs = ["DESIGN §一百四十五"]
+notes = "C-01 防火墙慢 pfctl 重叠矩阵；去掉 §144 修复在 v0.7.35 上稳定抓出 5 条红灯，去掉 §144.4 / §145.1 修复分别稳定抓出 queued-reload x drop-off 与 disconnect-slow-flush x connect-same。"
+
+[[case]]
+id = "FLT-01"
+feature = "split-direct"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/fault-injection-c02-test.sh"
+timeout_sec = 300
+title = "C-02 外部命令逐次注入失败、卡死与假成功（含假路由表）"
+run = ["scripts/fault-injection-c02-test.sh"]
+expect = [
+  "先录制 connect-disconnect / routes-direct-lifecycle / drop-toggle 外部命令轨迹，再对每一次 pfctl / route / netstat / scutil / ifconfig / openconnect / route-helper 调用逐一注入 fail / hang / fake_success，无死锁且恢复后满足 V2 干净释放",
+]
+refs = ["DESIGN §一百四十五"]
+notes = "通过 --features test-stubs 与 ac_test_set_tool_root 显式启用 core/scripts/fault-stubs 统一命令替身与有状态假 IPv4 路由表（正式包不含该入口）。"
+
+[[case]]
+id = "FLT-02"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/fault-injection-c03-test.sh"
+timeout_sec = 300
+title = "C-03 每步外部命令前后强杀后台服务后重启接管与恢复"
+run = ["scripts/fault-injection-c03-test.sh"]
+expect = [
+  "在每一次外部命令调用前后分别 SIGKILL 后台服务测试进程，重启后存在有效 guard.json 时必须接管不漏，且用户断开后 5 秒内恢复直连、满足 V2 干净释放",
+]
+refs = ["DESIGN §一百四十五"]
+notes = "使用统一替身 kill_before / kill_after 注入点驱动真实 SIGKILL，随后在同一隔离目录启动新进程执行 adoptAtStart 与 DirectRoutes.undoAtStart(noRoutes: false) 核验。"
+
+[[case]]
 id = "OBS-00"
 feature = "network-incidents"
 type = "functional"
