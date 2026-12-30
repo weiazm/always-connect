@@ -271,7 +271,7 @@ prepare_network_fallback() {
         local app
         app=$(cd "$(dirname "$src")/../../.." && pwd -P)
         ditto "$app" "$fallback_stage/AlwaysConnect.app"
-        codesign --verify --strict --deep -R='certificate leaf exists' "$fallback_stage/AlwaysConnect.app"
+        codesign --verify --strict --deep -R='certificate leaf[subject.CN] exists' "$fallback_stage/AlwaysConnect.app"
         src="$fallback_stage/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
     fi
     local resources
