@@ -1769,12 +1769,19 @@ esac
     }
     assert!(!guard.gateway_lookup_context_locked().is_blocked());
 
-    // 10. refresh_bootstrap_dns: login_port=None, tunnel_if="", strict_dns=false, direct_table=true must reload.
+    // 10. refresh_bootstrap_dns:
+    // (a) login_port=Some(443) + tunnel_if="utun4" returns true (kills 959:48 && -> ||);
+    // (b) login_port=None + tunnel_if="utun4" + strict_dns=false + direct_table=true reloads (kills 960:48 || -> &&).
     let loads = || std::fs::read_to_string(dir.path().join("loads")).unwrap_or_default().lines().count();
     let h2 = guard.new_own_holder();
+    assert_eq!(guard.apply(&h2, false, &split_tunnel), None);
+    let before_split_dns = loads();
+    assert!(guard.refresh_bootstrap_dns("en0", &["192.168.1.9".into()]));
+    assert_eq!(loads(), before_split_dns);
+
     let direct_only = Inputs {
         physical_if: "en0".into(),
-        tunnel_if: String::new(),
+        tunnel_if: "utun4".into(),
         gateway_ips: vec!["198.51.100.7".into()],
         local_dns_servers: vec!["192.168.1.1".into()],
         strict_dns: false,
@@ -1788,8 +1795,7 @@ esac
     assert!(loads() > before_refresh, "blocking hold with direct_table=true & strict_dns=false must reload DNS");
 
     // 11. apply_locked staging checks (658:35, 660:65, 660:86).
-    let mut staged_base = direct_only.clone();
-    staged_base.tunnel_if = "utun4".into();
+    let staged_base = direct_only.clone();
     let table_ops = || std::fs::read_to_string(&log).unwrap_or_default().matches("-t direct_ips -T").count();
     let before_bd_loads = loads();
     let before_bd_table = table_ops();
@@ -1817,20 +1823,14 @@ esac
     assert_eq!(guard.audit_pf(&h2), None);
     assert_eq!(enables(), e_before, "Enabled pf with cleared anchor must keep existing token without -E");
 
-    let empty_rules_inputs = Inputs {
-        physical_if: "en0".into(),
-        tunnel_if: "utun4".into(),
-        gateway_ips: vec!["198.51.100.7".into()],
-        strict_dns: false,
-        direct_table: false,
-        ..Inputs::default()
-    };
-    assert_eq!(guard.apply(&h2, true, &empty_rules_inputs), None);
+    // When expected_active == false (text() returns None) and anchor is empty, audit_pf treats loaded=true (kills 614:43 || -> &&).
     let l_empty = loads();
+    { guard.state.lock().unwrap().record.as_mut().unwrap().inputs.gateway_ips.clear(); }
     std::fs::write(&flag_empty_sr, "").unwrap();
     assert_eq!(guard.audit_pf(&h2), None);
     std::fs::remove_file(&flag_empty_sr).unwrap();
     assert_eq!(loads(), l_empty, "no active rules + empty anchor must not trigger spurious reload");
+    { guard.state.lock().unwrap().record.as_mut().unwrap().inputs.gateway_ips = vec!["198.51.100.7".into()]; }
 
     // 13. release_locked 1159:31 & 1159:34:
     // (a) held in memory with guard.json missing on disk still releases and writes release.json;
@@ -1863,7 +1863,7 @@ esac
         &h3,
         "en0",
         443,
-        login_deadline::uptime_ns().unwrap() + Duration::from_secs(3).as_nanos() as u64,
+        login_deadline::uptime_ns().unwrap() + Duration::from_secs(2).as_nanos() as u64,
     );
     assert_ne!(deadline_tok, 0);
     assert!(guard.has_pending_login_deadline_snapshot());
