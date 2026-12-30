@@ -8,7 +8,7 @@ from lifecycle_cases import _file_absent, _guest_result, _host, _launch
 from protection_cases import root_observer
 
 
-ENV_CASES = frozenset(f"ENV-{number:02d}" for number in range(1, 9))
+ENV_CASES = frozenset(f"ENV-{number:02d}" for number in range(1, 9)) | frozenset({"ENV-10"})
 TIME_CASES = frozenset(f"TIME-{number:02d}" for number in range(1, 5))
 SOAK_CASES = frozenset({"SOAK-01", "SOAK-02"})
 CASES = ENV_CASES | TIME_CASES | SOAK_CASES

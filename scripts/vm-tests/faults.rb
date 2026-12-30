@@ -634,6 +634,8 @@ module VMFaults
         verify(@parameters.length == 1, "#{@name} requires one argument")
       when 'second-interface'
         verify(@parameters.length <= 3, 'second-interface accepts at most mode, dns and rank')
+      when 'dhcp-renew-ip'
+        verify(@parameters.length <= 1, 'dhcp-renew-ip accepts at most one host offset')
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
       end

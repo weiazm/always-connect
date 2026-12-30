@@ -39,6 +39,7 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
 
     def test_soak_cycles_parsing(self):
         self.assertEqual(env_time_soak_cases.soak_cycles(20, {}), 20)
+        self.assertIn("ENV-10", env_time_soak_cases.CSTP_CASES)
         self.assertEqual(env_time_soak_cases.soak_cycles(200, {"ALWAYSCONNECT_SOAK_CYCLES": "50"}), 50)
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "0"})
