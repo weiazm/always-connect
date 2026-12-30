@@ -4,6 +4,64 @@ import Foundation
 extension HelperClient {
     // MARK: - Service installation and updates
 
+    private var helperUpdateSnapshot: HelperUpdateCoordinator.Snapshot {
+        HelperUpdateCoordinator.Snapshot(
+            stateCode: state.rawValue,
+            preparingEngine: preparingEngine,
+            hasPendingProtectedStart: pendingProtectedStart != nil,
+            protectedLoginRetryPending: protectedLoginRetryPending,
+            loginChallengePending: loginChallengePending,
+            awaitingCertificatePermission: awaitingCertificatePermission
+        )
+    }
+
+    func scheduleDeferredHelperUpdateCheck() {
+        guard helperUpdateCoordinator.isWaiting else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.resumeDeferredHelperUpdateIfReady(force: false)
+        }
+    }
+
+    private func resumeDeferredHelperUpdateIfReady(generation: UInt64? = nil, force: Bool) {
+        guard let activeGen = helperUpdateCoordinator.tryResume(
+            generation: generation,
+            snapshot: helperUpdateSnapshot,
+            force: force
+        ) else { return }
+        performHelperInstall(generation: activeGen)
+    }
+
+    private func performHelperInstall(generation: UInt64, prompt overridePrompt: String? = nil) {
+        helperUpdateWaiting = false
+        helperUpdatePending = true
+        let wasActive = state != .disconnected
+        // No disconnect: that would log the session off. The old service
+        // ends openconnect without logging off (SIGHUP), and the usual
+        // recovery after a service restart (recoverAfterInterruption)
+        // connects again with the saved cookie, no phone approval.
+        let prompt = overridePrompt ?? (HelperInstaller.installedHelperOutdated
+            ? "AlwaysConnect 要更新后台服务（断线时封网用）。" : HelperInstaller.installPrompt)
+        HelperInstaller.install(prompt: prompt) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let callbacks = self.helperUpdateCoordinator.finish(generation: generation)
+                self.helperUpdateWaiting = self.helperUpdateCoordinator.isWaiting
+                self.helperUpdatePending = self.helperUpdateCoordinator.isPending
+                if case .success = result, wasActive, !self.awaitingRestartRecovery {
+                    // The interruption may not have reached this App (the
+                    // replacement fell between two messages): the install
+                    // itself starts the recovery (§30.4).
+                    self.scheduleRestartRecovery(wasActive: true)
+                } else if !self.awaitingRestartRecovery {
+                    self.refreshStatus()
+                }
+                for callback in callbacks {
+                    callback(result)
+                }
+            }
+        }
+    }
+
     /// Install or update the background service from any state
     /// (§26.14, user: "程序应该能兼容各种情况"). Replacing the service
     /// restarts it, which would take a running tunnel down uncleanly; so
@@ -16,39 +74,31 @@ extension HelperClient {
             completion(.failure(HelperInstaller.InstallError.usedByAnotherAccount))
             return
         }
-        // A login waiting for the phone is let finish first: replacing
-        // the service would throw that approval away (§26.17, the user
-        // got two approval pushes). At most 2 minutes, once (§30.4).
-        let loggingIn: Set<State> = [.connecting, .authenticating, .awaitingApproval]
-        if !waited, loggingIn.contains(state) {
+        // A login preparing, waiting for the phone, waiting for a 2FA code
+        // (including during reconnect), or awaiting certificate permission is
+        // let finish first (§26.17, §147.2). Only one update runs at a time;
+        // concurrent callers join it and deferred updates auto-resume once
+        // state settles (at most 2 minutes backstop, §30.4).
+        let snap = waited
+            ? HelperUpdateCoordinator.Snapshot(
+                stateCode: State.disconnected.rawValue,
+                preparingEngine: false,
+                hasPendingProtectedStart: false,
+                protectedLoginRetryPending: false,
+                loginChallengePending: false,
+                awaitingCertificatePermission: false
+            )
+            : helperUpdateSnapshot
+        switch helperUpdateCoordinator.request(snapshot: snap, completion: completion) {
+        case .joinedInFlight:
+            helperUpdateWaiting = helperUpdateCoordinator.isWaiting
+            helperUpdatePending = helperUpdateCoordinator.isPending
+        case .deferWait(let generation):
             helperUpdateWaiting = true
             helperUpdatePending = true
-            whenSettled(tries: 240) { self.installHelper(waited: true, completion: completion) }
-            return
-        }
-        helperUpdateWaiting = false
-        helperUpdatePending = true
-        let wasActive = state != .disconnected
-        // No disconnect: that would log the session off. The old service
-        // ends openconnect without logging off (SIGHUP), and the usual
-        // recovery after a service restart (recoverAfterInterruption)
-        // connects again with the saved cookie, no phone approval.
-        let prompt = HelperInstaller.installedHelperOutdated
-            ? "AlwaysConnect 要更新后台服务（断线时封网用）。" : HelperInstaller.installPrompt
-        HelperInstaller.install(prompt: prompt) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.helperUpdatePending = false
-                if case .success = result, wasActive, !self.awaitingRestartRecovery {
-                    // The interruption may not have reached this App (the
-                    // replacement fell between two messages): the install
-                    // itself starts the recovery (§30.4).
-                    self.scheduleRestartRecovery(wasActive: true)
-                } else if !self.awaitingRestartRecovery {
-                    self.refreshStatus()
-                }
-                completion(result)
-            }
+            whenSettled(generation: generation, tries: 240)
+        case .startNow(let generation):
+            performHelperInstall(generation: generation)
         }
     }
 
@@ -70,18 +120,32 @@ extension HelperClient {
                 self.finishLaunchConnection(connect)
                 return
             }
-            self.helperUpdatePending = true
-            HelperInstaller.install(prompt: HelperInstaller.updatePrompt) { [weak self] result in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.helperUpdatePending = false
-                    self.refreshStatus()
-                    guard case .success = result else { self.finishLaunchConnection(connect); return }
-                    // Connect only once the new service answers (§69.10).
-                    self.waitUntilServiceAnswers(deadline: Date().addingTimeInterval(10)) { [weak self] _ in
-                        self?.finishLaunchConnection(connect)
-                    }
+            let launchSnap = HelperUpdateCoordinator.Snapshot(
+                stateCode: State.disconnected.rawValue,
+                preparingEngine: false,
+                hasPendingProtectedStart: false,
+                protectedLoginRetryPending: false,
+                loginChallengePending: false,
+                awaitingCertificatePermission: false
+            )
+            let onDone: (Result<Void, Error>) -> Void = { [weak self] result in
+                guard let self else { return }
+                guard case .success = result else { self.finishLaunchConnection(connect); return }
+                // Connect only once the new service answers (§69.10).
+                self.waitUntilServiceAnswers(deadline: Date().addingTimeInterval(10)) { [weak self] _ in
+                    self?.finishLaunchConnection(connect)
                 }
+            }
+            switch self.helperUpdateCoordinator.request(snapshot: launchSnap, completion: onDone) {
+            case .joinedInFlight:
+                self.helperUpdateWaiting = self.helperUpdateCoordinator.isWaiting
+                self.helperUpdatePending = self.helperUpdateCoordinator.isPending
+            case .startNow(let generation):
+                self.performHelperInstall(generation: generation, prompt: HelperInstaller.updatePrompt)
+            case .deferWait(let generation):
+                self.helperUpdateWaiting = true
+                self.helperUpdatePending = true
+                self.whenSettled(generation: generation, tries: 240)
             }
         }
     }
@@ -115,15 +179,19 @@ extension HelperClient {
         }
     }
 
-    private func whenSettled(tries: Int, _ body: @escaping () -> Void) {
+    private func whenSettled(generation: UInt64, tries: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self else { return }
-            let loggingIn: Set<State> = [.connecting, .authenticating, .awaitingApproval]
-            if loggingIn.contains(self.state), tries > 0 {
-                self.whenSettled(tries: tries - 1, body)
+            guard let self, self.helperUpdateCoordinator.isWaiting,
+                  self.helperUpdateCoordinator.generation == generation else { return }
+            if !self.helperUpdateSnapshot.shouldDefer {
+                self.resumeDeferredHelperUpdateIfReady(generation: generation, force: false)
                 return
             }
-            body()
+            if tries > 0 {
+                self.whenSettled(generation: generation, tries: tries - 1)
+                return
+            }
+            self.resumeDeferredHelperUpdateIfReady(generation: generation, force: true)
         }
     }
 
