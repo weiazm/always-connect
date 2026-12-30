@@ -763,4 +763,12 @@ fn non_transient_pauses_never_retry_and_cancel_pending_resume_retry() {
     // Recovering later starts fresh at 1s.
     assert_eq!(session.update_network_at(online, now), Some(Duration::from_secs(1)));
     session.stop();
+
+    // Direct classification boundary for transient vs non-transient pause reasons
+    // (kills `is_transient_resume_failure -> true`).
+    assert!(is_transient_resume_failure(DNS_FAILED));
+    assert!(is_transient_resume_failure(PORT_BUSY));
+    assert!(!is_transient_resume_failure(PAUSED_OTHER_VPN));
+    assert!(!is_transient_resume_failure(PAUSED_LOOPBACK_DNS));
+    assert!(!is_transient_resume_failure(PAUSED_NO_IPV4_DNS));
 }
