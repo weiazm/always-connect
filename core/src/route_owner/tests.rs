@@ -924,7 +924,7 @@ fn round2_route_owner_check_paths_and_high_risk_mutants_killed() {
         &dir_cp.0,
         "B1",
         &[
-            (Role::Dns, Ipv4Addr::new(192, 0, 2, 53)),
+            (Role::Gateway, Ipv4Addr::new(192, 0, 2, 53)),
             (Role::Proxy, Ipv4Addr::new(203, 0, 113, 88)),
         ],
         Some("198.51.100.1"),
