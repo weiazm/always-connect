@@ -116,6 +116,8 @@ jobs:
         run: |
           python3 -I scripts/arch-guard-check.py
           python3 -I scripts/arch-guard-check-test.py
+      - name: Unified fault-injection stubs and fake route table
+        run: python3 -I core/scripts/fault-stubs/test_fault_stubs.py
 
   rust-linux:
     needs: [reuse, changes]
@@ -674,6 +676,14 @@ jobs:
         run: scripts/on-demand-test.sh
       - name: Egress notification actions and recovery (mock settings and delivery)
         run: scripts/egress-notification-test.sh
+      - name: Slow-pfctl overlap matrix (190 combinations, DESIGN §145)
+        timeout-minutes: 5
+        run: scripts/overlap-matrix-test.sh --jobs 4
+      - name: Fault injection C-02/C-03 (record-then-inject with fake route table, DESIGN §145.2)
+        timeout-minutes: 8
+        run: |
+          scripts/fault-injection-c02-test.sh --jobs 4
+          scripts/fault-injection-c03-test.sh --jobs 4 --no-build
 
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.

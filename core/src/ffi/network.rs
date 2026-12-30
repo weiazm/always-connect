@@ -330,6 +330,16 @@ pub extern "C" fn ac_guard_enable_drop_protection() {
     }
 }
 
+/// Test-only explicit opt-in for stand-in system tools (DESIGN §145.2).
+/// Compiled ONLY when `--features test-stubs` is passed by a test harness;
+/// absent from all production App, Helper and CLI binaries.
+#[cfg(feature = "test-stubs")]
+#[no_mangle]
+pub extern "C" fn ac_test_set_tool_root(path: *const c_char) -> u32 {
+    let root = c_str(path).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+    u32::from(crate::child_io::set_test_tool_root(root))
+}
+
 #[no_mangle]
 pub extern "C" fn ac_guard_is_holding_locked() -> bool {
     guard().is_some_and(|g| g.is_holding_locked())

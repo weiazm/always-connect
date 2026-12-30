@@ -7988,3 +7988,12 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   4. 断开后 5 秒内恢复直连不变，且旧引擎卡死时 5 秒上限兜底恢复 `isIdle`。
 - **额外规则一致性校验**：已连接且开启断线保护时连续点击「关 → 开」，在 1 秒内恢复完整拦截规则且规则全文与关闭前完全一致（含 `<ac_direct>`、放行网段、隧道口与 `block drop out quick all`）。
 - **验证级别**：Swift 整环（`scripts/session-test.sh` 登记为 `OVL-01`、`OVL-02`：`disconnect-reconnect-same-server`、`disconnect-reconnect-switch-server`、`disconnect-connect-disconnect`、`disconnect-stuck-engine-becomes-idle`、`drop-off-on-restores-identical-rules`），经 GitHub CI macOS 整环验证。
+
+### 145.2 统一可控命令替身与有状态假路由表（甲批公共基础）
+- **定位（`spec/test-coverage.md` §四.1）**：集中建设可复用的命令替身目录 `core/scripts/fault-stubs/`（供甲/乙/丙/丁批共用），覆盖 `pfctl`、`route`、`netstat`、`scutil`、`ifconfig`、`openconnect`、`managed-proxy`、`route-helper` 八个命令入口，支持先录下正常流程的外部命令轨迹（`stub-trace.jsonl`），再自动展开为对每一次调用逐个注入 `slow` / `fail` / `hang` / `fake_success` / `kill_before` / `kill_after` 六种故障。
+- **有状态假 IPv4 路由表**：`route` 与 `netstat` 经文件锁共享 `fake-routes.json`，支持 Darwin `route(8)` 精确回执与 `File exists` / `not in table` 报错、`route -n get [-ifscope]` 最长前缀匹配及 `netstat -rn -f inet` 输出；`fake_success` 模式返回合法回执且不改表，用以验证读回核验与漂移修复。
+- **严格测试编译隔离（守住正式 App / 后台服务 / CLI 边界 §36.3）**：
+  - `core/Cargo.toml` 新增默认关闭的 `test-stubs` feature；正式构建（不带 `--features test-stubs`）中 `child_io::system_tool(default_path)` 直接编译为 `PathBuf::from(default_path)`，不读取任何环境变量，不导出 `ac_test_set_tool_root`；
+  - 仅在 `#[cfg(any(test, feature = "test-stubs"))]` 下，由测试程序显式调用 `set_test_tool_root` / `ac_test_set_tool_root`（同时仍校验非 root）打开替身目录；`Sources/App/`、`Sources/Helper/`、命令行入口均不出现调用或开关；
+  - `scripts/arch-guard-check.py` 强制禁止正式 App/Helper/CLI 和 `child_io.rs` 引用 `ac_test_set_tool_root` / `test-stubs` / `ALWAYSCONNECT_TEST_ROOT`；`scripts/package-release.sh` 在打包产物中核验正式二进制不含 `ac_test_set_tool_root` / `test-stubs` 符号且不响应 `ALWAYSCONNECT_TEST_ROOT`。
+- **验证级别**：`python3 -I core/scripts/fault-stubs/test_fault_stubs.py`（7 项自测，接入 CI `checks`）、Rust 单测 `child_io::tests::system_tool_ignores_override_as_root_and_resolves_non_root_executable`、`scripts/arch-guard-check-test.py`；正式打包产物核验待 0.7.36 打标签解除本机编译限流后在真实打包产物上实测一次。
