@@ -126,7 +126,8 @@ run_profile html-200-portal 2 --html-status 200 & pids+=("$!")
     cat > "$W/kick-hook.sh" <<'HOOK'
 #!/bin/sh
 echo "AC_HOOK connect tun=utun9 gateway=127.0.0.1"
-sleep 20
+exec >/dev/null 2>&1
+exec cat >/dev/null
 HOOK
     chmod +x "$W/kick-hook.sh"
     cat > "$W/oc-script-tun-wrapper.sh" <<WRAP
@@ -159,16 +160,16 @@ for pid in "${pids[@]}"; do wait "$pid" || setup_failed=1; done
 
 # Assertions: documented profiles.
 check "banner-ok: misleading banner keywords do not trigger rejection" "$(hasnt 'TERMINAL credentials-rejected' banner-ok)"
-check "banner-ok: auth completes and captures cookie" "$(grep -q mockcookie123 "$W/banner-ok/session.json" 2>/dev/null && echo yes || echo no)"
+check "banner-ok: auth completes and captures cookie" "$(has 'attempt 2, credential cookie' banner-ok)"
 
 check "cert-expired: stops immediately as auth-failure" "$(has 'TERMINAL auth-failure' cert-expired)"
 check "cert-expired: not misclassified as missing login group" "$(hasnt '网关没有这个登录组' cert-expired)"
 check "cert-expired: no second try" "$(hasnt 'attempt 2' cert-expired)"
 
-check "groups-ok: matching group authenticates without error" "$(grep -q mockcookie123 "$W/groups-ok/session.json" 2>/dev/null && echo yes || echo no)"
+check "groups-ok: matching group authenticates without error" "$(has 'attempt 2, credential cookie' groups-ok)"
 check "groups-ok: never shows approval wait or question" "$(grep -qE 'awaiting-approval|^QUESTION' "$W/groups-ok.out" && echo no || echo yes)"
 
-check "redirect-302: follows redirect and captures cookie" "$(grep -q mockcookie123 "$W/redirect-302/session.json" 2>/dev/null && echo yes || echo no)"
+check "redirect-302: follows redirect and captures cookie" "$(has 'attempt 2, credential cookie' redirect-302)"
 
 # Assertions: unknown / unrecognized gateway variants.
 check "unknown-en-instant: stops immediately as credentials-rejected" "$(has 'TERMINAL credentials-rejected' unknown-en-instant)"
