@@ -8313,7 +8313,7 @@ title = "重连遇 HTTP 503/502/504/429/500/未知码保留会话与 Retry-After
 run = [
   "cd core && cargo test oc_engine::transient_gateway_tests",
   "cd core && cargo test oc_engine::hand_back",
-  "python3 scripts/mock-cstp-gateway-test.py",
+  "scripts/mock-cstp-gateway-test.py",
 ]
 expect = [
   "503/502/504/429/500 与未知状态码保留 session.json 重试并在界面显示「VPN 服务器暂时不可用，正在重试」，多次 503 后恢复登录次数为 0",
