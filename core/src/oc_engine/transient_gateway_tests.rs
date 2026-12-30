@@ -69,6 +69,7 @@ impl ProbeHarness {
         guard.owner_attached();
         let details = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&details);
+        let approval_marker = dir.join("entered-approval");
         let (stopped_tx, stopped) = mpsc::channel();
         let mut config = Config {
             no_routes: true,
@@ -94,6 +95,9 @@ impl ProbeHarness {
             Hooks {
                 state: Box::new(move |code, detail| {
                     seen.lock().unwrap().push((code, detail.to_owned()));
+                    if code == 3 {
+                        let _ = std::fs::write(&approval_marker, "1");
+                    }
                 }),
                 terminal: Box::new(|_| {}),
                 network_available: Box::new(|| true),
@@ -555,7 +559,11 @@ if [ "$fed" = "password" ]; then
     # Simulate phone confirmation wait (enters state 3 AwaitingApproval once),
     # then auth POST succeeds issuing SESSION2, then CSTP CONNECT gets 503.
     printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$cred"
-    sleep 0.12
+    w=0
+    while [ ! -f "$D/entered-approval" ] && [ "$w" -lt 250 ]; do
+        sleep 0.02
+        w=$((w + 1))
+    done
     echo 'Got HTTP response: HTTP/1.1 200 OK'
     echo '> CONNECT /CSCOSSLC/tunnel HTTP/1.1'
     echo '> Cookie: webvpn=SESSION2'
@@ -761,7 +769,11 @@ case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
 echo "$fed $cred" >> "$D/starts.log"
 if [ "$fed" = "password" ]; then
     printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$cred"
-    sleep 0.12
+    w=0
+    while [ ! -f "$D/entered-approval" ] && [ "$w" -lt 250 ]; do
+        sleep 0.02
+        w=$((w + 1))
+    done
     echo '< Retry-After: 1'
     echo 'Got HTTP response: HTTP/1.1 503 Service Unavailable' >&2
     exit 1
