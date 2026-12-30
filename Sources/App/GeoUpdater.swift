@@ -37,13 +37,14 @@ final class GeoUpdater: ObservableObject {
     @Published private(set) var lastError: String?
 
     /// The publisher's repository; ALWAYSCONNECT_GEO_FEED replaces both
-    /// addresses' common start for the local harness (scripts/geo-update-test.sh).
+    /// addresses' common start only when test overrides are authorized
+    /// (DESIGN.md §149).
     private static var api: String {
-        (ProcessInfo.processInfo.environment["ALWAYSCONNECT_GEO_FEED"].map { $0 + "/api" })
+        (TestEnvOverrides.value("ALWAYSCONNECT_GEO_FEED").map { $0 + "/api" })
             ?? "https://api.github.com/repos/v2fly/domain-list-community/releases/latest"
     }
     private static func download(_ tag: String, _ file: String) -> URL? {
-        let base = ProcessInfo.processInfo.environment["ALWAYSCONNECT_GEO_FEED"].map { $0 + "/download" }
+        let base = TestEnvOverrides.value("ALWAYSCONNECT_GEO_FEED").map { $0 + "/download" }
             ?? "https://github.com/v2fly/domain-list-community/releases/download"
         return URL(string: "\(base)/\(tag)/\(file)")
     }
@@ -203,11 +204,11 @@ final class GeoUpdater: ObservableObject {
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.timeoutIntervalForRequest = 30
-        return URLSession(configuration: configuration)
+        return URLSession(configuration: configuration, delegate: FeedRedirectGuard.shared, delegateQueue: nil)
     }
 
     private static func fetch(_ session: URLSession, _ url: URL?, _ done: @escaping (Data?) -> Void) {
-        guard let url, url.scheme == "https" || ProcessInfo.processInfo.environment["ALWAYSCONNECT_GEO_FEED"] != nil else {
+        guard let url, TestEnvOverrides.isAllowedFeedURL(url) else {
             done(nil)
             return
         }

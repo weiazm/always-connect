@@ -93,7 +93,8 @@ for bundled in app.rglob("*"):
         if any(marker in contents for marker in markers):
             sys.exit(f"Build-machine path found in {bundled.relative_to(app)}; not packaging")
 # Production App, Helper and Gate binaries must never carry test-stub tool hooks
-# (DESIGN §145.2), and the non-root App binary must not reference ALWAYSCONNECT_TEST_ROOT.
+# (DESIGN §145.2) or compiled-out test env hooks (DESIGN §150), and the non-root
+# App binary must not reference ALWAYSCONNECT_TEST_ROOT.
 for rel in (
     "Contents/MacOS/AlwaysConnect",
     "Contents/Library/LaunchDaemons/AlwaysConnectHelper",
@@ -105,6 +106,9 @@ for rel in (
     raw = target.read_bytes()
     if b"ac_test_set_tool_root" in raw:
         sys.exit(f"Test-stub symbol ac_test_set_tool_root found in {rel}; not packaging")
+    for forbidden in (b"ALWAYSCONNECT_TEST_PROXY_ENGINE", b"ALWAYSCONNECT_RELAY_LOG"):
+        if forbidden in raw:
+            sys.exit(f"Forbidden test env string {forbidden.decode()} found in {rel}; not packaging")
 app_bin = app / "Contents/MacOS/AlwaysConnect"
 if b"ALWAYSCONNECT_TEST_ROOT" in app_bin.read_bytes():
     sys.exit("ALWAYSCONNECT_TEST_ROOT found in production App binary; not packaging")

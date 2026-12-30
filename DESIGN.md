@@ -8206,3 +8206,31 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **Linux CI 对照实测（`SIM-01`）**：GitHub `rust-linux` 实测通过（14/14 协议项一致，已知差异 1 项：`bogus_cookie_status` `ocserv=None` vs `mock=401`）。
 - **GitHub 机器实测（`HWR-01`～`03`）**：`macos-15-e2e` 在实机上捕获并证实修复 `dev-helper.sh` 真缺陷；全套 `macos-15-e2e` / `macos-15-intel-e2e` / `macos-26-e2e` 随集成线程合入主干统一运行验证。
 - **模拟整环与本机构建（`SIM-01`～`06`）**、**虚拟机实测**：见本批最终实测汇总（待本轮执行完成后回填实测数据）。
+
+## 一百五十、正式 App 测试环境变量隔离与更新脚本环境白名单（2026-12-30）
+
+### 149.1 风险与边界
+- 非 root 正式 App 若响应测试用环境变量，普通进程或启动环境即可篡改清单源、更新源、清单目录、中继日志路径甚至执行指定代理程序；同时 `UpdateChecker.scriptEnvironment` 此前直接拷贝整个 `ProcessInfo.processInfo.environment` 传给内置 `install.sh`，会把 `ALWAYSCONNECT_RELEASE_SIGNER`、`ALWAYSCONNECT_DOWNLOAD_PREFIX` 等测试变量透传进去，削弱正式发布包的签名校验和下载源限制。
+
+### 149.2 隔离机制
+- **编译期彻底移除（不进正式产物）**：
+  - `ALWAYSCONNECT_TEST_PROXY_ENGINE`（`core/src/split_proxy/managed/process.rs` 与 `Sources/Helper/HelperDaemon.swift`）与 `ALWAYSCONNECT_RELAY_LOG`（`core/src/relay_log.rs`）分别门控在 Rust `#[cfg(any(test, feature = "test-stubs"))]` 与 Swift `#if ALWAYSCONNECT_TEST_ENV` 下；正式 App、Helper、CLI 均不开启这两项开关。
+  - `scripts/relay-test.sh` 使用独立目录 `core/target-test-stubs` 编译 `--features test-stubs`，不污染 `core/target/release`。
+- **root 拥有标记文件（仅供签名来宾虚拟机夹具）**：
+  - 其余 4 个非执行类覆盖变量（`ALWAYSCONNECT_GEO_FEED`、`ALWAYSCONNECT_UPDATE_URL`、`ALWAYSCONNECT_GEO_DIR`、`ALWAYSCONNECT_GEODATA`）统一经 `Sources/Shared/TestEnvOverrides.swift` 调用 Rust 核心 `core/src/test_env.rs`（`ac_test_env_overrides_allowed`）判定：
+    - 本机自编 Swift 夹具（`geo-update-test.sh`、`config-share-test.sh`、`connections-ui-test.sh`、`list-rules-test.sh`、`update-check-test.sh`、`install-test.sh`）编译时传 `-D ALWAYSCONNECT_TEST_ENV`，不依赖标记文件；
+    - 正式构建仅当 `/Library/Application Support/AlwaysConnect-test-env` 通过严格校验时才放行：逐级 `lstat` 父链（非符号链接、`uid == 0`、无组/他写位 `0o022`），对标记文件 `open(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)` + `fstat` 校验常规文件、`uid == 0`、`gid == 0`、无特殊位与组/他写位（`(mode & 0o7022) == 0`）且内容精确匹配 `alwaysconnect-test-env-v1\n`。
+    - 仅虚拟机夹具（`scripts/vm-tests/host.py` / `lifecycle_cases.py`）在运行 `GEO-01`、`GEO-02`、`UPD-01`、`UPD-07` 时由来宾 root 临时创建并在结束时删除；安装脚本与 App 绝不创建它。
+    - `scripts/uninstall.sh`（及 `scripts/uninstall-test.sh`）一并清理该标记文件。
+- **HTTPS 强制与 `127.0.0.1` 窄口**：
+  - `GeoUpdater` 与 `UpdateChecker` 正式路径仅接受 `https`（含 `FeedRedirectGuard` 拦截降级重定向）；仅当测试覆盖被授权时额外允许精确 `host == "127.0.0.1"` 且无 `user`/`password` 的 `http`，仍拒绝 `localhost`、其他主机和 `file://`。
+- **`install.sh` 环境白名单**：
+  - `TestEnvOverrides.installScriptEnvironment` 改为白名单，仅传递 `PATH`、`HOME`、`USER`、`LOGNAME`、`TMPDIR`、`SHELL`、`LANG`、`LC_ALL`、`LC_CTYPE` 及经 `isAllowedFeedURL` 校验后的 `ALWAYSCONNECT_RELEASES_API`；正式构建绝不透传 `ALWAYSCONNECT_RELEASE_SIGNER`、`ALWAYSCONNECT_DOWNLOAD_PREFIX`、`ALWAYSCONNECT_INSTALL_NO_OPEN` 或任意外部环境变量。
+- **架构门禁与发布包静态扫描**：
+  - `scripts/arch-guard-check.py` 强制禁止 `Sources/App/` 直接读 `ProcessInfo.processInfo.environment`，强制登记 `Sources/App/`、`Sources/Shared/`、`core/src/` 中所有 `ALWAYSCONNECT_*` 字面量及用途，并禁止 `project.yml`、`scripts/build-local.sh`、`scripts/package-release.sh` 开启 `test-stubs` 或 `ALWAYSCONNECT_TEST_ENV`。
+  - `scripts/package-release.sh` 静态扫描正式打包的 App、Helper、CLI 二进制，禁止出现 `ALWAYSCONNECT_TEST_PROXY_ENGINE` 与 `ALWAYSCONNECT_RELAY_LOG`。
+
+### 149.3 验证级别
+- Rust 单测（`core/src/test_env.rs`）：覆盖常规文件 `0644`/`0444`、缺失、目录、符号链接、父目录符号链接、组/他可写权限、错属主/属组、错内容与正式路径默认关闭。
+- 脚本与编译验证：`scripts/env-isolation-test.sh`（无测试开关正式编译产物 + `-D ALWAYSCONNECT_TEST_ENV` 对照）、`scripts/arch-guard-check-test.py`、`scripts/uninstall-test.sh`、`scripts/geo-update-test.sh`、`scripts/update-check-test.sh`、`scripts/install-test.sh`、`scripts/list-rules-test.sh`、`scripts/config-share-test.sh`、`scripts/relay-test.sh`。
+- 签名虚拟机双向端到端用例（待集成后虚拟机实测）：无标记 `SEC-09` 验证正式签名包零请求/零落盘/零执行；同产物挂标记运行 `GEO-01`、`GEO-02`、`UPD-01`、`UPD-07`。

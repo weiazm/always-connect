@@ -37,12 +37,14 @@ fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
 ssl() { /usr/bin/openssl "$@" >/dev/null 2>&1; }
 
 # The relay's plaintext side and DTLS channel are Rust (§32.7); their
-# unit checks are cargo tests (core/src/relay.rs).
-(cd "$ROOT/core" && cargo build --release --quiet)
+# unit checks are cargo tests (core/src/relay.rs). Build with --features
+# test-stubs into an isolated target dir so ALWAYSCONNECT_RELAY_LOG is
+# enabled here without polluting core/target/release (DESIGN §149).
+(cd "$ROOT/core" && CARGO_TARGET_DIR="$ROOT/core/target-test-stubs" cargo build --release --features test-stubs --quiet)
 swiftc -parse-as-library -module-name RelayHarness \
     "$ROOT/Sources/App/CertificateRelay.swift" "$ROOT/Sources/Shared/GatewayAddress.swift" \
     "$ROOT/Sources/Shared/Observability.swift" "$ROOT/Sources/Shared/PhysicalConnectivity.swift" \
-    "$ROOT/core/scripts/RelayHarness.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" \
+    "$ROOT/core/scripts/RelayHarness.swift" "$ROOT/core/target-test-stubs/release/libalwaysconnect_core.a" \
     -o "$W/RelayHarness" 2>&1 | grep -v -e warning -e "built for newer" || true
 [ -x "$W/RelayHarness" ] || { echo "FAIL relay harness build"; exit 1; }
 

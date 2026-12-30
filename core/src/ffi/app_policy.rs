@@ -168,3 +168,11 @@ pub extern "C" fn ac_protected_login_retry_pending(
     unsafe { state.as_ref() }
         .is_some_and(crate::protected_login::ProtectedLoginRetry::pending) as u32
 }
+
+/// Returns 1 if non-root test environment overrides are allowed (either compiled
+/// with `test-stubs` or authorized by the root-owned marker at
+/// `/Library/Application Support/AlwaysConnect-test-env`), else 0 (DESIGN §149).
+#[no_mangle]
+pub extern "C" fn ac_test_env_overrides_allowed() -> u32 {
+    u32::from(crate::test_env::overrides_allowed())
+}

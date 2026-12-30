@@ -12,7 +12,7 @@ if [[ ${1:-} == --proxy-interop ]]; then
     shift
 fi
 (cd "$ROOT/core" && cargo build --locked --release --quiet)
-swiftc -O -parse-as-library "$ROOT/Sources/App/ListRules.swift" "$ROOT/Sources/App/DirectSites.swift" "$ROOT/Sources/App/ProxyRoutes.swift" "$ROOT/Sources/App/KeychainStore.swift" \
+swiftc -O -D ALWAYSCONNECT_TEST_ENV -parse-as-library "$ROOT/Sources/App/ListRules.swift" "$ROOT/Sources/App/DirectSites.swift" "$ROOT/Sources/App/ProxyRoutes.swift" "$ROOT/Sources/App/KeychainStore.swift" \
     "$ROOT/Sources/App/OnDemand.swift" "$ROOT/Sources/App/ProfileStore.swift" "$ROOT/Sources/App/DropHistory.swift" "$ROOT/Sources/App/CiscoProfiles.swift" "$ROOT"/Sources/Shared/*.swift \
     "$ROOT/core/scripts/$MAIN.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$WORK/test" 2>&1 | awk '!/built for newer/'

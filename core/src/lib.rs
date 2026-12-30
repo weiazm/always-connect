@@ -54,6 +54,7 @@ pub mod session;
 pub mod split_policy;
 pub mod split_proxy;
 pub mod state_machine;
+pub mod test_env;
 pub mod traffic;
 pub mod tun;
 pub mod geodata;

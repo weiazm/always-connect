@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 default = []
 # Enables the libopenconnect FFI binding (needs libopenconnect-dev at build time).
 openconnect = []
-# Test-only stand-in tool directory (DESIGN §145.2). Never enabled in production
+# Test-only stand-in hooks (DESIGN §145.2, §150). Never enabled in production
 # App, Helper, CLI or release builds (enforced by arch-guard-check.py & package-release.sh).
 test-stubs = []
 

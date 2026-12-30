@@ -97,10 +97,42 @@ CSTP_FIXTURE_PASSWORD = "synthetic-cstp-fixture"
 CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "DIAG-11",
-                  "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-03",
+                  "SEC-06", "SEC-09", "CFG-12", "DNS-21", "DNS-23", "UI-03",
                   "PRX-26", "PRX-27", "PRX-28"}
 UI_DIAGNOSTIC_REPORTS = ("panel-diagnostics.txt", "settings-before-checkup-diagnostics.txt", "checkup-diagnostics.txt")
 GRAPHICAL_UPDATE_CASES = {"GEO-01", "GEO-02", "UPD-01", "UPD-07"}
+TEST_ENV_MARKER_PATH = "/Library/Application Support/AlwaysConnect-test-env"
+TEST_ENV_MARKER_MAGIC = "alwaysconnect-test-env-v1\n"
+
+
+@contextmanager
+def test_env_marker(guest):
+    """Create the root-owned test-env marker only for VM fixture update cases (DESIGN §149)."""
+    script = (
+        "import os, tempfile\n"
+        "target = %r\n"
+        "parent = os.path.dirname(target)\n"
+        "fd, tmp = tempfile.mkstemp(prefix='.ac-test-env-', dir=parent)\n"
+        "try:\n"
+        "    os.write(fd, %r)\n"
+        "    os.fsync(fd)\n"
+        "    os.close(fd)\n"
+        "    os.chown(tmp, 0, 0)\n"
+        "    os.chmod(tmp, 0o644)\n"
+        "    os.replace(tmp, target)\n"
+        "except Exception:\n"
+        "    try:\n"
+        "        os.unlink(tmp)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    raise\n"
+    ) % (TEST_ENV_MARKER_PATH, TEST_ENV_MARKER_MAGIC.encode("ascii"))
+    guest.root("/usr/bin/python3", "-I", "-c", script)
+    try:
+        yield
+    finally:
+        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            guest.root("/bin/rm", "-f", TEST_ENV_MARKER_PATH)
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -2829,6 +2861,8 @@ def run_case(guest, output, case_id, dns_control=None):
             cleanup.enter_context(direct_origin(guest, case_id))
         if case_id in OWN_TUN_CASES:
             cleanup.enter_context(own_tunnel_fixture(guest, case_dir, case_id))
+        if case_id in GRAPHICAL_UPDATE_CASES:
+            cleanup.enter_context(test_env_marker(guest))
         arguments = (case_id, dns_control) if dns_control else (case_id,)
         if case_id == "PRX-09":
             injection_error = launch_proxy_startup(guest, case_dir, arguments)
@@ -2839,7 +2873,7 @@ def run_case(guest, output, case_id, dns_control=None):
                 return {**evidence, "evidence": [str(path.relative_to(WORK))]}
         else:
             launch_detached(guest, "case", f"{case_id}/result.json", *arguments,
-                            graphical=case_id in GUI_KEYCHAIN_CASES or case_id in GRAPHICAL_UPDATE_CASES)
+                            graphical=case_id in GUI_KEYCHAIN_CASES or case_id in GRAPHICAL_UPDATE_CASES or case_id == "SEC-09")
         try:
             wait_for_guest_case(guest, case_id, case_dir / "exit-code")
         finally:
@@ -2850,7 +2884,7 @@ def run_case(guest, output, case_id, dns_control=None):
     if not path.is_file():
         raise RuntimeError(f"{case_id} runner exited {status} without evidence")
     evidence = json.loads(path.read_text())
-    if case_id in GRAPHICAL_UPDATE_CASES:
+    if case_id in GRAPHICAL_UPDATE_CASES or case_id == "SEC-09":
         # These cases reopen the signed App with private catalogue or feed settings.
         # Later cases use a clean clone with production defaults.
         evidence["stop_clone"] = True

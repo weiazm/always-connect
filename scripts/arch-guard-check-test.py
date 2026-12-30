@@ -238,7 +238,7 @@ let timer = Timer.publish(every: period(tolerance: 1), /* tolerance: 0.4 */ on: 
     def test_production_code_cannot_use_test_tool_stubs(self):
         cases = (
             ("Sources/App/Leak.swift", '@_silgen_name("ac_test_set_tool_root") func x(_ p: UnsafePointer<CChar>) -> UInt32\n', "production App"),
-            ("Sources/App/LeakEnv.swift", 'let r = ProcessInfo.processInfo.environment["ALWAYSCONNECT_TEST_ROOT"]\n', "production App"),
+            ("Sources/App/LeakEnv.swift", 'let r = TestEnvOverrides.value("ALWAYSCONNECT_TEST_ROOT")\n', "production App"),
             ("Sources/Helper/Leak.swift", '@_silgen_name("ac_test_set_tool_root") func x(_ p: UnsafePointer<CChar>) -> UInt32\n', "production Helper"),
             ("core/src/control/leak.rs", 'fn f() { let _ = crate::child_io::set_test_tool_root(None); }\n', "CLI control code"),
             ("core/src/child_io.rs", 'fn f() { let _ = std::env::var_os("ALWAYSCONNECT_TEST_ROOT"); }\n', "child_io must not read ALWAYSCONNECT_TEST_ROOT"),
@@ -252,6 +252,26 @@ let timer = Timer.publish(every: period(tolerance: 1), /* tolerance: 0.4 */ on: 
         self.put("project.yml", "run: cargo build --release --features test-stubs\n")
         errors = guard.check(self.root)
         self.assertTrue(any("production build must not enable test-stubs" in e for e in errors), errors)
+
+    def test_unregistered_alwaysconnect_env_var_and_direct_app_env_read_fail(self):
+        self.put("Sources/App/Sneaky.swift", 'let x = TestEnvOverrides.value("ALWAYSCONNECT_SNEAKY_BACKDOOR")\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("ALWAYSCONNECT_SNEAKY_BACKDOOR" in e for e in errors), errors)
+
+        self.put("Sources/App/Sneaky.swift", 'let x = ProcessInfo.processInfo.environment["HOME"]\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("ProcessInfo.processInfo.environment" in e for e in errors), errors)
+
+        self.put("Sources/App/Sneaky.swift", "")
+        self.put("core/src/sneaky.rs", 'fn f() { let _ = std::env::var("ALWAYSCONNECT_UNREGISTERED"); }\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("ALWAYSCONNECT_UNREGISTERED" in e for e in errors), errors)
+
+    def test_production_build_configs_cannot_enable_test_env_flags(self):
+        self.put("scripts/build-local.sh", "cargo build --release --features test-stubs\nswiftc -D ALWAYSCONNECT_TEST_ENV\n")
+        errors = guard.check(self.root)
+        self.assertTrue(any("test-stubs" in e for e in errors), errors)
+        self.assertTrue(any("ALWAYSCONNECT_TEST_ENV" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

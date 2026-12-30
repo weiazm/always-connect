@@ -81,7 +81,48 @@ RESTRICTED = [
     ("core/src/child_io.rs", re.compile(r'\bALWAYSCONNECT_TEST_ROOT\b'),
      {},
      "child_io must not read ALWAYSCONNECT_TEST_ROOT from env; use explicit test-stubs opt-in (DESIGN §145.2)"),
+    ("Sources/App/", re.compile(r'\bProcessInfo\s*\.\s*processInfo\s*\.\s*environment\b'),
+     {},
+     "production App code must not read ProcessInfo.processInfo.environment directly; use TestEnvOverrides (DESIGN §150)"),
 ]
+# Every ALWAYSCONNECT_* literal in non-test Sources/App/, Sources/Shared/, and
+# core/src/ must be registered here with its exact purpose so new test env vars
+# cannot silently activate in production binaries (DESIGN §149).
+ALWAYSCONNECT_ENV_LITERAL = re.compile(r'"(ALWAYSCONNECT_[A-Z0-9_]+)"')
+REGISTERED_APP_CORE_ENV_VARS = {
+    ("Sources/App/GeoUpdater.swift", "ALWAYSCONNECT_GEO_FEED"):
+        "site-list feed override, gated by TestEnvOverrides (root marker or -D ALWAYSCONNECT_TEST_ENV)",
+    ("Sources/App/HelperInstaller.swift", "ALWAYSCONNECT_SERVICE_UPDATE"):
+        "key read from root-owned launchd plist EnvironmentVariables, not process env",
+    ("Sources/App/ListRules.swift", "ALWAYSCONNECT_GEO_DIR"):
+        "site-list download dir override, gated by TestEnvOverrides",
+    ("Sources/App/ListRules.swift", "ALWAYSCONNECT_GEODATA"):
+        "bundled geodata dir override, gated by TestEnvOverrides",
+    ("Sources/App/UpdateChecker.swift", "ALWAYSCONNECT_UPDATE_URL"):
+        "release feed override, gated by TestEnvOverrides",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_RELEASES_API"):
+        "explicitly passed to bundled install.sh from validated feedURL",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_RELEASE_SIGNER"):
+        "passed to install.sh only under -D ALWAYSCONNECT_TEST_ENV",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_DOWNLOAD_PREFIX"):
+        "passed to install.sh only under -D ALWAYSCONNECT_TEST_ENV",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_INSTALL_NO_OPEN"):
+        "passed to install.sh only under -D ALWAYSCONNECT_TEST_ENV",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_MANUAL_DISCONNECT"):
+        "cleared from child vpnc-script environment before spawning openconnect",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_MANUAL_FLAG_PATH"):
+        "passed to child vpnc-script environment",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_GATEWAY_IP"):
+        "passed to child vpnc-script environment",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_DNS_FIRST"):
+        "passed to child vpnc-script environment",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_NO_ROUTES"):
+        "passed to child vpnc-script environment in non-root harness mode",
+    ("core/src/relay_log.rs", "ALWAYSCONNECT_RELAY_LOG"):
+        "relay log redirect, compiled only under #[cfg(any(test, feature = \"test-stubs\"))]",
+    ("core/src/split_proxy/managed/process.rs", "ALWAYSCONNECT_TEST_PROXY_ENGINE"):
+        "proxy engine override, compiled only under #[cfg(any(test, feature = \"test-stubs\"))]",
+}
 CODE_LITERAL = re.compile(
     r'//[^\n]*|/\*|\b[bc]?r(?P<rust_hash>\#*)".*?"(?P=rust_hash)'
     r'|(?P<swift_hash>\#+)(?:""".*?"""|"[^\n]*?")(?P=swift_hash)'
@@ -179,6 +220,15 @@ def check_sources(sources, harnesses, previous):
             if path.startswith(prefix):
                 for found in list(pattern.finditer(code))[allowed.get(path, 0):]:
                     errors.append(f"{path}:{code.count(chr(10), 0, found.start()) + 1}: {reason}")
+        if path.startswith(("Sources/App/", "Sources/Shared/", "core/src/")):
+            for env_match in ALWAYSCONNECT_ENV_LITERAL.finditer(code):
+                var_name = env_match.group(1)
+                if (path, var_name) not in REGISTERED_APP_CORE_ENV_VARS:
+                    line = code.count("\n", 0, env_match.start()) + 1
+                    errors.append(
+                        f"{path}:{line}: unregistered ALWAYSCONNECT_* env var {var_name}; "
+                        "register purpose in scripts/arch-guard-check.py and ensure production isolation (DESIGN §149)"
+                    )
         if path.endswith(".rs"):
             continue
 
@@ -365,7 +415,7 @@ def read_baseline(root, ref):
 
 
 def check_production_build_configs(root):
-    """Production build definitions must never enable the test-stubs Cargo feature."""
+    """Production build definitions must never enable test-stubs or ALWAYSCONNECT_TEST_ENV."""
     errors = []
     for rel in ("project.yml", "scripts/build-local.sh", "scripts/package-release.sh"):
         path = root / rel
@@ -377,6 +427,8 @@ def check_production_build_configs(root):
                 continue
             if re.search(r'--features\b[^\n]*\btest-stubs\b', line):
                 errors.append(f"{rel}:{idx}: production build must not enable test-stubs feature (DESIGN §145.2)")
+            if re.search(r'(?:-D\s*ALWAYSCONNECT_TEST_ENV\b|\bALWAYSCONNECT_TEST_ENV\b)', line):
+                errors.append(f"{rel}:{idx}: production build must not enable ALWAYSCONNECT_TEST_ENV (DESIGN §150)")
     return errors
 
 

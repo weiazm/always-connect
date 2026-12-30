@@ -655,6 +655,8 @@ jobs:
         # Sources/App/UpdateChecker.swift + core update_check (DESIGN.md
         # §三十三). The real GitHub answer and the panel notice are Mac proof.
         run: scripts/update-check-test.sh
+      - name: Production test-env isolation and install.sh env whitelist
+        run: scripts/env-isolation-test.sh
       - name: Private descriptor creation and explicit child IO
         run: scripts/private-descriptors-test.sh
       - name: Diagnostics file names no VPN (DESIGN.md §36.3)

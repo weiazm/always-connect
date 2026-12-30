@@ -43,6 +43,7 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         // the engine that ran them is gone, nothing will ever stop them.
         Self.endOwnProcesses(includeChildren: false)
         ac_managed_proxy_clean_legacy()
+        #if ALWAYSCONNECT_TEST_ENV
         if TestSeam.isActive, let testBin = ProcessInfo.processInfo.environment["ALWAYSCONNECT_TEST_PROXY_ENGINE"], !testBin.isEmpty {
             ac_managed_proxy_set_binary(testBin, nil, true)
         } else {
@@ -53,6 +54,14 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
                 return ClientRequirement.verifiesProxyEngine(atPath: String(cString: path))
             }, false)
         }
+        #else
+        // The signature is checked when the engine is first about to run
+        // (and again if the file changes), not on every service start.
+        ac_managed_proxy_set_binary(ClientRequirement.proxyEnginePath, { path in
+            guard let path else { return false }
+            return ClientRequirement.verifiesProxyEngine(atPath: String(cString: path))
+        }, false)
+        #endif
         // The network gate (DESIGN.md §25.2): adopt a hold from this
         // boot (blocking set, grace clock running until an App is
         // back), drop one from an earlier boot. A hold that outlives

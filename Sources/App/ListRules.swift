@@ -205,22 +205,22 @@ enum GeoData {
 
     /// Where the download goes; uninstall removes the folder with the rest (§31).
     static var updateDirectory: URL {
-        if let dir = ProcessInfo.processInfo.environment["ALWAYSCONNECT_GEO_DIR"] {
-            return URL(fileURLWithPath: dir)  // the harness never touches the user's copy
+        if let dir = TestEnvOverrides.value("ALWAYSCONNECT_GEO_DIR") {
+            return URL(fileURLWithPath: dir)  // authorized test override only (§149)
         }
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/AlwaysConnect/GeoData")
     }
 
     static var siteListFile: URL {
-        if let dir = ProcessInfo.processInfo.environment["ALWAYSCONNECT_GEODATA"] {
+        if let dir = TestEnvOverrides.value("ALWAYSCONNECT_GEODATA") {
             return URL(fileURLWithPath: dir).appendingPathComponent("geosite.txt")
         }
         return updateDirectory.appendingPathComponent("geosite.txt")
     }
 
     private static var geoipFile: String {
-        if let dir = ProcessInfo.processInfo.environment["ALWAYSCONNECT_GEODATA"] {
+        if let dir = TestEnvOverrides.value("ALWAYSCONNECT_GEODATA") {
             return URL(fileURLWithPath: dir).appendingPathComponent("geoip-cn.txt").path
         }
         return (Bundle.main.url(forResource: "geoip-cn", withExtension: "txt")

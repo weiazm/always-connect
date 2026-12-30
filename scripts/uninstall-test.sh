@@ -56,6 +56,7 @@ setup() {
         "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria" \
         "$R/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
         "$R/Library/Application Support/AlwaysConnect-hysteria/run-abc/config.json" \
+        "$R/Library/Application Support/AlwaysConnect-test-env" \
         "$S/login-gateway-cache.json" "$S/.login-gateway-cache.interrupted" \
         "$S/route-ledger" "$S/route-ledger.retire-crash" "$S/direct-routes.pending.crash" "$S/direct-routes.retire-crash" "$S/guard.json" "$S/pf-release-token" "$S/route-state" "$S/session.json" "$S/relay/client.key" \
         "$R/Library/Logs/AlwaysConnect/helper.log" \
@@ -95,6 +96,7 @@ system_and_user_files_gone() {
     gone "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria"
     gone "$R/Library/Application Support/AlwaysConnect-hysteria-client"
     gone "$R/Library/Application Support/AlwaysConnect-hysteria"
+    gone "$R/Library/Application Support/AlwaysConnect-test-env"
     gone "$S/login-gateway-cache.json"
     gone "$S/.login-gateway-cache.interrupted"
     gone "$S/network-fallback/reset-network.sh"

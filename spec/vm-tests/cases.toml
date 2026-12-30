@@ -6722,6 +6722,29 @@ priority = "P1"
 title = "多用户与提权的真机复核"
 refs = ["I26", "I27", "I30"]
 
+[[case]]
+id = "SEC-09"
+feature = "process-boundary"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "update-geo"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["console", "graphical"]
+entry = "ruby:cases_update_check:case_sec_09"
+timeout_sec = 180
+harness = "batch"
+title = "正式签名 App 无 root 标记时忽略全部测试环境变量"
+steps = [
+  "确认 /Library/Application Support/AlwaysConnect-test-env 不存在，带全部 6 个测试环境变量及更新签名/下载前缀覆盖变量重启正式签名 App，分别执行 app update check 与 geo update",
+]
+expect = [
+  "本机假更新/清单服务器收到 0 次请求，陷阱清单目录未写入任何文件，陷阱 relay.log 未创建，陷阱代理可执行文件未被执行",
+]
+refs = ["DESIGN §一百五十"]
+notes = "2026-12-30 加固回归：确认正式签名 App 在无 root 标记时完全忽略 ALWAYSCONNECT_GEO_FEED、ALWAYSCONNECT_UPDATE_URL、ALWAYSCONNECT_GEO_DIR、ALWAYSCONNECT_GEODATA、ALWAYSCONNECT_RELAY_LOG、ALWAYSCONNECT_TEST_PROXY_ENGINE 及 ALWAYSCONNECT_RELEASE_SIGNER/DOWNLOAD_PREFIX/INSTALL_NO_OPEN；同一份产物挂上 root 标记后由 GEO-01/GEO-02/UPD-01/UPD-07 照常验证。"
+
 # ───────────────────────── 跨功能的复杂情况 ─────────────────────────
 method = "vm"
 group = "service-security"
