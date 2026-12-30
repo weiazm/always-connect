@@ -125,6 +125,31 @@ grep -q "CLIENT_CERT_EXPIRED 公司登录证书已于 .* 过期" "$W/relay-4485.
     pass "expired client certificate TLS rejection surfaces dated expiry notice" ||
     { fail "expired client certificate TLS rejection did not emit CLIENT_CERT_EXPIRED notice"; cat "$W/relay-4485.out"; }
 
+# Normal carried connections that never reported expiry must NOT emit CLIENT_CERT_EXPIRED cleared
+# (otherwise a carried auth-rejection HTTP reply would wipe "账号或密码被拒绝").
+! grep -q "^CLIENT_CERT_EXPIRED " "$W/relay-4461.out" && ! grep -q "^CLIENT_CERT_EXPIRED " "$W/relay-4467.out" &&
+    pass "normal carried connections never emit spurious CLIENT_CERT_EXPIRED clear" ||
+    { fail "normal carried connection emitted spurious CLIENT_CERT_EXPIRED"; cat "$W/relay-4461.out" "$W/relay-4467.out"; }
+
+# 3c-expired-then-renewed: once expired notice is reported, switching to a valid renewal
+# clears it exactly once and subsequent carried connections emit nothing more.
+rm -f "$D/company.p12.renew-now"
+start_relay 4487 4488 untrusted.p12 company.p12 expired-then-renewed
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4487 4488 "$D" untrusted >/dev/null 2>&1 || true
+sleep 0.3
+touch "$D/company.p12.renew-now"
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4487 4488 "$D" company || FAILS=$((FAILS + 1))
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4487 4488 "$D" company || FAILS=$((FAILS + 1))
+sleep 0.2
+EXPIRED_LINES=$(grep -c "^CLIENT_CERT_EXPIRED 公司登录证书已于 " "$W/relay-4487.out" || true)
+CLEARED_LINES=$(grep -c "^CLIENT_CERT_EXPIRED cleared$" "$W/relay-4487.out" || true)
+if [ "$EXPIRED_LINES" -ge 1 ] && [ "$CLEARED_LINES" -eq 1 ]; then
+    pass "expired notice clears exactly once after switching to a valid certificate"
+else
+    fail "expected expired>=1 and cleared==1, got expired=$EXPIRED_LINES cleared=$CLEARED_LINES"
+    cat "$W/relay-4487.out"
+fi
+
 # 3d (F-08): refused or reset gateway handshakes also count toward §30.6 failover;
 # rejected gateway certificates never do.
 start_relay 4469 4470

@@ -163,6 +163,16 @@ final class CertificateRelay {
     private let isPresent: ((String) -> Bool)?
     private var reportedNoRenewal = false
     private var clientExpiredMessage: String?
+    private var notifiedClientCertExpired = false
+
+    /// Clears `lastError` on `incoming == nil` only when still showing the
+    /// exact expired-cert notice, never wiping password/approval errors.
+    static func applyClientCertificateExpiredNotice(currentLastError: String?, activeNotice: inout String?, incoming: String?) -> String? {
+        if let incoming { activeNotice = incoming; return incoming }
+        let previous = activeNotice
+        activeNotice = nil
+        return (previous != nil && currentLastError == previous) ? nil : currentLastError
+    }
     private let upstreamPort: UInt16
     private let anchor: SecCertificate?
     private let queue = DispatchQueue(label: "com.alwaysconnect.app.relay")
@@ -627,8 +637,9 @@ final class CertificateRelay {
             clientDigest = fresh.digest
             setActiveIdentity(digest: fresh.digest, issuer: fresh.issuerDigest, subject: fresh.subjectDigest)
             reportedNoRenewal = false
-            if clientExpiredMessage != nil {
-                clientExpiredMessage = nil
+            clientExpiredMessage = nil
+            if notifiedClientCertExpired {
+                notifiedClientCertExpired = false
                 onClientCertificateExpired?(nil)
             }
             RelayLog.write(removed
@@ -724,6 +735,7 @@ final class CertificateRelay {
         }
         pair.onClientCertificateRejected = { [weak self] in
             guard let self, let message = self.clientExpiredMessage else { return }
+            self.notifiedClientCertExpired = true
             self.onClientCertificateExpired?(message)
         }
         pair.onClose = { [weak self] outcome in
@@ -732,7 +744,10 @@ final class CertificateRelay {
             switch outcome {
             case .carried:
                 self.silentHandshakes = 0
-                if self.clientExpiredMessage == nil { self.onClientCertificateExpired?(nil) }
+                if self.clientExpiredMessage == nil, self.notifiedClientCertExpired {
+                    self.notifiedClientCertExpired = false
+                    self.onClientCertificateExpired?(nil)
+                }
             case .gatewaySilent:
                 // openconnect was there, the gateway never answered: three
                 // in a row (about a minute) and this address is given up.
@@ -1223,16 +1238,12 @@ private final class Pair {
     }
 
     static func isClientCertificateRejectedError(_ error: NWError) -> Bool {
-        if case .tls(let status) = error {
-            return [
-                errSSLPeerCertExpired,
-                errSSLCertExpired,
-                errSSLPeerBadCert,
-                errSSLPeerAccessDenied,
-                errSSLPeerUnknownCA,
-            ].contains(status)
+        switch error {
+        case .tls(let s):
+            return [errSSLPeerCertExpired, errSSLCertExpired, errSSLPeerBadCert, errSSLPeerAccessDenied, errSSLPeerUnknownCA, errSSLClosedAbort, errSSLClosedNoNotify].contains(s)
+        case .posix(let c): return c == .ECONNRESET || c == .EPIPE
+        default: return false
         }
-        return false
     }
 
     private func handshakeTimeout() {

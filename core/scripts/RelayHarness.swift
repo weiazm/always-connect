@@ -113,6 +113,20 @@ struct RelayHarness {
         check("manual choice always overrides last successful issuer+subject",
               CertificateRelay.decideLoginIdentity(choice: "wifi-newer", valid: [wifiNewer, vpnOld],
                                                    all: [wifiNewer, vpnOld], preferred: lastSuccess, now: now) == .use("wifi-newer"))
+        // TIME-04 notice guard: clearing expired notice never wipes password/approval errors.
+        var activeExpired: String? = nil
+        let pwdDenied = "账号或密码被拒绝"
+        check("password rejection survives nil expired-cert clear",
+              CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: pwdDenied, activeNotice: &activeExpired, incoming: nil) == pwdDenied)
+        let expiredNotice = "公司登录证书已于 2026-12-01 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"
+        let shown = CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: nil, activeNotice: &activeExpired, incoming: expiredNotice)
+        check("expired-cert notice sets lastError", shown == expiredNotice && activeExpired == expiredNotice)
+        check("expired-cert clear does not wipe newer password rejection",
+              CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: pwdDenied, activeNotice: &activeExpired, incoming: nil) == pwdDenied)
+        _ = CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: nil, activeNotice: &activeExpired, incoming: expiredNotice)
+        check("expired-cert clear removes active expired-cert notice after renewal",
+              CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: expiredNotice, activeNotice: &activeExpired, incoming: nil) == nil
+                && activeExpired == nil)
         print("framing FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
@@ -140,10 +154,21 @@ struct RelayHarness {
         let removedMode = a.count >= 8 && a[7] == "removed"
         let mode = a.count >= 8 ? a[7] : ""
         let expiredNoRenewalMode = mode == "expired-no-renewal"
+        let expiredThenRenewedMode = mode == "expired-then-renewed"
         let keyModes = ["key-prompt", "slow-no-prompt", "dead-after-cert", "prompt-dismissed-dead", "path-events"]
         let isKeyMode = keyModes.contains(mode)
         if expiredNoRenewalMode {
             renewal = { nil }
+        } else if expiredThenRenewedMode {
+            guard a.count >= 7, let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
+            else { fputs("renewal import failed\n", stderr); exit(2) }
+            let flagPath = a[6] + ".renew-now"
+            renewal = {
+                guard FileManager.default.fileExists(atPath: flagPath) else { return nil }
+                return CertificateRelay.ClientIdentity(identity: fresh, name: "renewal",
+                                                       expires: Date(timeIntervalSinceNow: 86_400), issued: Date(),
+                                                       selfSigned: false, digest: "renewal")
+            }
         } else if a.count >= 7 && !isKeyMode {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
             else { fputs("renewal import failed\n", stderr); exit(2) }
@@ -154,7 +179,7 @@ struct RelayHarness {
             }
         }
         let relay = CertificateRelay(host: "localhost", port: listen, identity: first,
-                                     expires: (renewal == nil || removedMode) && !expiredNoRenewalMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
+                                     expires: (renewal == nil || removedMode) && !expiredNoRenewalMode && !expiredThenRenewedMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
                                      digest: "initial-digest",
                                      renewal: renewal,
                                      isPresent: removedMode ? { $0 != "initial-digest" } : { _ in true },

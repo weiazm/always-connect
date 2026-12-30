@@ -972,11 +972,11 @@ extension HelperClient {
                         relay.onClientCertificateExpired = { [weak self] message in
                             DispatchQueue.main.async {
                                 guard let self, generation == self.relayGeneration else { return }
-                                if let message {
-                                    self.lastError = message
-                                } else if let current = self.lastError, Self.ownLoginError(current) != nil {
-                                    self.lastError = nil
-                                }
+                                self.lastError = CertificateRelay.applyClientCertificateExpiredNotice(
+                                    currentLastError: self.lastError,
+                                    activeNotice: &self.activeExpiredCertificateNotice,
+                                    incoming: message
+                                )
                             }
                         }
                         DispatchQueue.main.async {

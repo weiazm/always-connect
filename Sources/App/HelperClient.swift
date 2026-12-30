@@ -34,6 +34,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published private(set) var state: State = .disconnected
     @Published var detail: String = ""
     @Published var lastError: String?
+    var activeExpiredCertificateNotice: String?
     /// The connection stopped itself after its self-check found no
     /// usable network (§26.11); shown on the panel until the next connect.
     @Published var autoStopNotice: String?
@@ -376,6 +377,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     }
 
     func clearOwnLoginError() {
+        activeExpiredCertificateNotice = nil
         if lastError.flatMap(Self.ownLoginError) != nil { lastError = nil }
     }
 
