@@ -96,8 +96,9 @@ struct ManagerInner {
     doubted: HashMap<usize, Instant>,
     /// Trojan per-node tunnel preference deadline (60s after a tunnel success).
     tunnel_until: HashMap<usize, Instant>,
-    /// Whether the active session allows Trojan via-own-tunnel retry.
-    allow_vpn_tunnel: bool,
+    /// Active own-connection VPN tunnel interface for via-Cisco retry, supplied
+    /// directly by `oc_engine` (never reads a stale NetworkGuard snapshot, §144).
+    vpn_tunnel_if: Option<String>,
     backoff_step: usize,
     idle_watcher_active: bool,
     idle_notify_epoch: u64,
@@ -130,7 +131,7 @@ impl Default for ManagerInner {
             known_ips: HashMap::new(),
             doubted: HashMap::new(),
             tunnel_until: HashMap::new(),
-            allow_vpn_tunnel: false,
+            vpn_tunnel_if: None,
             backoff_step: 0,
             idle_watcher_active: false,
             idle_notify_epoch: 0,
@@ -186,20 +187,17 @@ pub(crate) fn resolve_host_ipv4(host: &str, resolver: Option<&HostResolver>) -> 
 }
 
 /// Returns the active own-connection VPN tunnel interface name (never the proxy
-/// utun, never official Cisco, never in proxy-only mode).
+/// utun, never official Cisco, never in proxy-only mode). Supplied directly by
+/// `oc_engine` on `sync_on_path` so proxy forwarding neither reads a stale
+/// NetworkGuard snapshot nor waits behind slow `pfctl` (§144).
 fn active_vpn_tunnel_if(inner: &ManagerInner) -> Option<String> {
     #[cfg(test)]
     if let Some(iface) = &inner.test_tunnel_if {
         return (!iface.is_empty()).then(|| iface.clone());
     }
-    let _ = inner;
-    let held = crate::network_guard::shared()
-        .and_then(|guard| guard.held())
-        .map(|(_, inputs)| inputs.tunnel_if)
-        .filter(|name| !name.is_empty());
-    let name = held.or_else(|| crate::connections::route_interface("192.0.2.1"))?;
-    if name.starts_with("utun") && !crate::split_proxy::tunnel::is_proxy_interface(&name) {
-        Some(name)
+    let name = inner.vpn_tunnel_if.as_deref()?;
+    if name.starts_with("utun") && !crate::split_proxy::tunnel::is_proxy_interface(name) {
+        Some(name.to_owned())
     } else {
         None
     }
@@ -224,13 +222,13 @@ impl ManagedManager {
         routing: Arc<Routing>,
         resolver: Option<HostResolver>,
         physical_path: Option<(&str, &str)>,
-        allow_vpn_tunnel: bool,
+        vpn_tunnel_if: Option<&str>,
     ) {
         let mut state = self.inner.lock().unwrap();
         state.handover_token = state.handover_token.wrapping_add(1);
         state.routing = Some(routing.clone());
         state.resolver = resolver.clone();
-        state.allow_vpn_tunnel = allow_vpn_tunnel;
+        state.vpn_tunnel_if = vpn_tunnel_if.filter(|name| !name.is_empty()).map(str::to_owned);
 
         let next_path = physical_path.map(|(iface, gw)| (iface.to_owned(), gw.to_owned()));
         let path_changed = state.last_path.is_some() && next_path.is_some() && state.last_path != next_path;
@@ -242,7 +240,7 @@ impl ManagedManager {
         if specs.is_empty() {
             if path_changed {
                 routing.clear_failover();
-            } else if !allow_vpn_tunnel {
+            } else if state.vpn_tunnel_if.is_none() {
                 routing.clear_tunnel_failover();
             }
             state.specs.clear();
@@ -327,7 +325,7 @@ impl ManagedManager {
         // position so reordering proxies or resuming a handover reuses the
         // running process without restarting. Any removed/changed node is
         // revoked immediately so a failed restart can never serve old credentials.
-        let tunnel_if = allow_vpn_tunnel.then(|| active_vpn_tunnel_if(&state)).flatten();
+        let tunnel_if = active_vpn_tunnel_if(&state);
         if tunnel_if.is_none() {
             state.tunnel_until.clear();
             routing.clear_tunnel_failover();
@@ -496,10 +494,7 @@ impl ManagedManager {
                 };
                 let specs = state.specs.clone();
                 let resolver = state.resolver.clone();
-                let tunnel_if = state
-                    .allow_vpn_tunnel
-                    .then(|| active_vpn_tunnel_if(&state))
-                    .flatten();
+                let tunnel_if = active_vpn_tunnel_if(&state);
                 state.reconciling_rev = Some(rev);
                 drop(state);
                 self.spawn_reconcile(rev, specs, routing, resolver, tunnel_if);
@@ -661,9 +656,6 @@ impl ManagedManager {
     /// fallback is permitted (never in proxy-only mode or when disconnected).
     pub fn active_tunnel_interface(&self) -> Option<String> {
         let state = self.inner.lock().unwrap();
-        if !state.allow_vpn_tunnel {
-            return None;
-        }
         active_vpn_tunnel_if(&state)
     }
 
@@ -765,6 +757,16 @@ impl ManagedManager {
             state.specs.len()
         };
         (running, nodes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated_for_test() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ManagerInner::default())),
+            ready_cv: Arc::new(Condvar::new()),
+            idle_cv: Arc::new(Condvar::new()),
+            next_gen: AtomicU64::new(1),
+        }
     }
 
     #[cfg(test)]
@@ -1307,10 +1309,7 @@ fn reconcile_worker(
                 }
                 let secs = BACKOFF_SECS[state.backoff_step.min(BACKOFF_SECS.len() - 1)];
                 state.backoff_step = (state.backoff_step + 1).min(BACKOFF_SECS.len() - 1);
-                let cur_tunnel_if = state
-                    .allow_vpn_tunnel
-                    .then(|| active_vpn_tunnel_if(&state))
-                    .flatten();
+                let cur_tunnel_if = active_vpn_tunnel_if(&state);
                 (
                     state.desired_rev,
                     Duration::from_secs(secs),

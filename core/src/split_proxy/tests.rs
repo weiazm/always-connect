@@ -1437,14 +1437,14 @@ fn interop_with_managed_proxy_engine() {
     let manager = managed::shared();
 
     // Waiting for network path -> fail closed and reports waiting.
-    manager.sync_on_path(spec_map.clone(), routing.clone(), None, None, false);
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, None, None);
     let waiting = managed::probe_saved("00000000-0000-0000-0000-000000000000", probe_site, None);
     assert!(waiting.text.contains("本地网络"), "unexpected waiting text: {waiting:?}");
     assert!(manager.running_socks_for(&hy2_spec).is_none());
 
     // Register specs on path -> starts in zero-child Standby until first use.
     let path = Some(("wifi", "router-a"));
-    manager.sync_on_path(spec_map.clone(), routing.clone(), None, path, false);
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, path, None);
     assert_eq!(manager.running_process_count(), 0, "unused managed engine must stay in Standby");
     let (_ent, _warm_guard) = manager
         .ensure_ready_for(0, Duration::from_secs(12))
@@ -1484,15 +1484,15 @@ fn interop_with_managed_proxy_engine() {
 
     // Handover on same network reuses the same process & entrance; physical loss retires it.
     let before_socks = manager.running_socks_for(&hy2_spec).unwrap();
-    manager.sync_on_path(spec_map.clone(), routing.clone(), None, None, false);
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, None, None);
     assert!(manager.running_socks_for(&hy2_spec).is_none());
-    manager.sync_on_path(spec_map.clone(), routing.clone(), None, path, false);
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, path, None);
     assert_eq!(manager.running_socks_for(&hy2_spec).unwrap(), before_socks);
 
     manager.physical_network_lost(&routing);
     assert!(manager.running_socks_for(&hy2_spec).is_none());
     assert_eq!(manager.running_process_count(), 0);
-    manager.sync_on_path(spec_map.clone(), routing.clone(), None, Some(("wifi", "router-b")), false);
+    manager.sync_on_path(spec_map.clone(), routing.clone(), None, Some(("wifi", "router-b")), None);
     assert_eq!(manager.running_process_count(), 0, "post-loss sync starts in Standby");
     let (rep_ent, _rep_guard) = manager
         .ensure_ready_for(2, Duration::from_secs(10))
@@ -1505,7 +1505,7 @@ fn interop_with_managed_proxy_engine() {
     // 2b. A cable plugged in or pulled (§135.2): from one path straight to
     // the next, with a connection still open. The nodes were taken out and
     // never came back: the addresses had not changed.
-    manager.sync_on_path(spec_map, routing.clone(), None, Some(("cable", "router-b")), false);
+    manager.sync_on_path(spec_map, routing.clone(), None, Some(("cable", "router-b")), None);
     let (moved, moved_guard) = manager
         .ensure_ready_for(2, Duration::from_secs(12))
         .expect("the nodes did not come back on the next card");
@@ -1540,7 +1540,7 @@ fn interop_with_managed_proxy_engine() {
         ];
         let iso_refs: Vec<&str> = iso_lines.iter().map(String::as_str).collect();
         let iso_relay = rig(&list(&iso_refs));
-        manager.sync_on_path(isolated_map.clone(), iso_relay.routing.clone(), None, path, false);
+        manager.sync_on_path(isolated_map.clone(), iso_relay.routing.clone(), None, path, None);
         let deadline = Instant::now() + Duration::from_secs(10);
         while manager.running_socks_for(&trojan_spec).is_none() {
             let _ = manager.ensure_ready_for(0, Duration::from_secs(10));
@@ -1560,7 +1560,7 @@ fn interop_with_managed_proxy_engine() {
             std::thread::sleep(Duration::from_millis(10));
         }
         isolated_map.insert(2, ss_spec.clone());
-        manager.sync_on_path(isolated_map, iso_relay.routing.clone(), None, path, false);
+        manager.sync_on_path(isolated_map, iso_relay.routing.clone(), None, path, None);
         let deadline = Instant::now() + Duration::from_secs(10);
         while manager.running_socks_for(&ss_spec).is_none() {
             assert!(Instant::now() < deadline, "new generation did not add ss2022 node");
@@ -1574,7 +1574,7 @@ fn interop_with_managed_proxy_engine() {
         let mut ordered_a = std::collections::BTreeMap::new();
         ordered_a.insert(0, trojan_spec.clone());
         ordered_a.insert(1, ss_spec.clone());
-        manager.sync_on_path(ordered_a, iso_relay.routing.clone(), None, path, false);
+        manager.sync_on_path(ordered_a, iso_relay.routing.clone(), None, path, None);
         let deadline = Instant::now() + Duration::from_secs(10);
         while manager.running_socks_for(&trojan_spec).is_none() || manager.running_socks_for(&ss_spec).is_none() {
             assert!(Instant::now() < deadline, "ordered_a did not become ready");
@@ -1584,7 +1584,7 @@ fn interop_with_managed_proxy_engine() {
         let mut ordered_b = std::collections::BTreeMap::new();
         ordered_b.insert(0, ss_spec.clone());
         ordered_b.insert(1, trojan_spec.clone());
-        manager.sync_on_path(ordered_b.clone(), iso_relay.routing.clone(), None, path, false);
+        manager.sync_on_path(ordered_b.clone(), iso_relay.routing.clone(), None, path, None);
         assert_eq!(
             manager.running_pid(),
             Some(pid_before_reorder),
@@ -1601,8 +1601,8 @@ fn interop_with_managed_proxy_engine() {
         ];
         let post_refs: Vec<&str> = post_handover_lines.iter().map(String::as_str).collect();
         let post_relay = rig(&list(&post_refs));
-        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, None, false);
-        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, path, false);
+        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, None, None);
+        manager.sync_on_path(ordered_b.clone(), post_relay.routing.clone(), None, path, None);
         assert_eq!(
             manager.running_pid(),
             Some(pid_before_reorder),
@@ -1691,7 +1691,7 @@ fn verify_a_node_finds_its_server_again(routing: &Arc<Routing>) {
         sni: Some("node.example".into()), pin_sha256: None, via_cisco: false,
     });
     let specs = std::collections::BTreeMap::from([(0, node)]);
-    manager.sync_on_path(specs, routing.clone(), Some(resolver), Some(("wifi", "router-d")), false);
+    manager.sync_on_path(specs, routing.clone(), Some(resolver), Some(("wifi", "router-d")), None);
     let failed = manager.ensure_ready_for(0, Duration::from_secs(5)).err();
     assert_eq!(failed.as_deref(), Some("解析不了代理服务器地址"));
     assert!(routing.acquire_stream_endpoint(0).is_err(), "not every connection may ask again");
@@ -1714,6 +1714,19 @@ fn verify_a_node_finds_its_server_again(routing: &Arc<Routing>) {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(manager.ensure_ready_for(0, Duration::from_secs(5)).unwrap().0.server_ip, second);
+}
+
+#[test]
+fn managed_active_tunnel_interface_comes_from_sync_on_path() {
+    let routing = Routing::new(Table::default());
+    let manager = managed::ManagedManager::isolated_for_test();
+    assert_eq!(manager.active_tunnel_interface(), None);
+    manager.sync_on_path(std::collections::BTreeMap::new(), routing.clone(), None, Some(("en0", "192.168.1.1")), Some("utun9"));
+    assert_eq!(manager.active_tunnel_interface().as_deref(), Some("utun9"));
+    manager.sync_on_path(std::collections::BTreeMap::new(), routing.clone(), None, Some(("en0", "192.168.1.1")), Some("en0"));
+    assert_eq!(manager.active_tunnel_interface(), None, "non-utun interface must be ignored");
+    manager.sync_on_path(std::collections::BTreeMap::new(), routing, None, Some(("en0", "192.168.1.1")), None);
+    assert_eq!(manager.active_tunnel_interface(), None);
 }
 
 fn verify_trojan_classified_tunnel_retry(origin: &Origin) {

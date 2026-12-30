@@ -51,7 +51,7 @@ struct SessionHarness {
         firewall.supersedeOwnHolders()
         return firewall.installLogin(holder: firewall.newOwnHolder(), physical: "en0",
                                      gateways: ["198.51.100.7"], port: 443, verify: true) == nil
-            && firewall.isHolding
+            && firewall.isHoldingLocked
     }
 
     static func status(_ s: HelperSession) -> Int {
@@ -73,7 +73,7 @@ struct SessionHarness {
         let releases = log.filter { $0.hasPrefix("-X ") }.count
         check(enables + adoptedReferences == releases,
               "\(label): pf enable references given back (\(enables) -E + \(adoptedReferences) adopted, \(releases) -X)")
-        check(!CLIOrchestrator.localNetworkHeld(), "\(label): no held state on disk")
+        check(!CLIOrchestrator.localNetworkHeldLocked(), "\(label): no held state on disk")
         let count = loads()
         sleep(3) // past the engine's retries and the 2 s grace period
         check(loads() == count, "\(label): nothing loads pf again afterwards")
@@ -190,20 +190,20 @@ struct SessionHarness {
                     }
                 }
             }
-            check(expire() == ProtectedLoginNotice.requestExpired && !firewall.isHolding
-                  && !firewall.hasPendingLoginDeadline, "expired XPC leaves a direct network untouched")
+            check(expire() == ProtectedLoginNotice.requestExpired && !firewall.isHoldingLocked
+                  && !firewall.hasPendingLoginDeadlineLocked, "expired XPC leaves a direct network untouched")
             let ticket = open()?.0 ?? 0
-            check(ticket != 0 && !firewall.isHolding && firewall.hasPendingLoginDeadline,
+            check(ticket != 0 && !firewall.isHoldingLocked && firewall.hasPendingLoginDeadlineLocked,
                   "empty cache grants a bounded lookup")
-            check(finish(ticket, peer) == true && firewall.held?.inputs.gatewayIps == [peer],
+            check(finish(ticket, peer) == true && firewall.heldLocked?.inputs.gatewayIps == [peer],
                   "only a current result can open the verified carrier")
             check(expire() == ProtectedLoginNotice.requestExpired
-                  && firewall.held?.inputs.gatewayIps == [peer], "expired XPC leaves the current hold untouched")
-            check(disconnect(session) && !firewall.isHolding, "explicit release clears the session")
+                  && firewall.heldLocked?.inputs.gatewayIps == [peer], "expired XPC leaves the current hold untouched")
+            check(disconnect(session) && !firewall.isHoldingLocked, "explicit release clears the session")
             let failed = open()?.0 ?? 0
-            check(failed != 0 && finish(failed, "") == false && firewall.held?.inputs.gatewayIps.isEmpty == true,
+            check(failed != 0 && finish(failed, "") == false && firewall.heldLocked?.inputs.gatewayIps.isEmpty == true,
                   "failed TLS leaves an empty-gateway hold")
-            check(open()?.0 == 0 && firewall.isHolding, "an existing hold never grants a new lookup")
+            check(open()?.0 == 0 && firewall.isHoldingLocked, "an existing hold never grants a new lookup")
             check(disconnect(session), "released the failure hold")
             let started = DispatchTime.now()
             let abandoned = open()?.0 ?? 0
@@ -215,19 +215,19 @@ struct SessionHarness {
             check(installed && elapsed <= 3000, "stub received the blocking rule within three seconds (\(elapsed) ms)")
             check(abandoned != 0 && waitFor(3) { firewall.loginDeadlineStatus(abandoned) == .timedOutBlocked },
                   "the service blocks even if the App never returns a TLS result")
-            check(finish(abandoned, peer) == false && firewall.held?.inputs.gatewayIps.isEmpty == true,
+            check(finish(abandoned, peer) == false && firewall.heldLocked?.inputs.gatewayIps.isEmpty == true,
                   "late success cannot widen the timed-out hold")
             check(disconnect(session), "released the expired hold")
             let cancelled = open()?.0 ?? 0
-            check(cancelled != 0 && disconnect(session) && finish(cancelled, peer) == false && !firewall.isHolding,
+            check(cancelled != 0 && disconnect(session) && finish(cancelled, peer) == false && !firewall.isHoldingLocked,
                   "manual release rejects the previous ticket")
             let disabled = open()?.0 ?? 0
             let off: Bool? = sync { session.setDropProtection(false, withReply: $0) }
-            check(disabled != 0 && off == true && finish(disabled, peer) == false && !firewall.isHolding,
+            check(disabled != 0 && off == true && finish(disabled, peer) == false && !firewall.isHoldingLocked,
                   "turning off protection cancels an uninstalled deadline")
             try! Data("block drop out quick all\n".utf8).write(to: ruleFile)
             let unknown = open()
-            check(unknown?.0 == 0 && unknown?.1 == false && firewall.isHolding,
+            check(unknown?.0 == 0 && unknown?.1 == false && firewall.isHoldingLocked,
                   "unaccounted anchor content refuses direct preparation")
             check(disconnect(session), "unconfirmed direct path released manually")
             let target = GatewayAddress(server)!
@@ -235,14 +235,14 @@ struct SessionHarness {
             try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
             check(LoginGatewayCache.rememberConnected(in: support, target: target, peer: peer), "fixture peer saved")
             let cached = open()
-            check(cached?.0 == 0 && cached?.1 == true && firewall.isHolding && !firewall.hasPendingLoginDeadline,
+            check(cached?.0 == 0 && cached?.1 == true && firewall.isHoldingLocked && !firewall.hasPendingLoginDeadlineLocked,
                   "a cached connection applies protection immediately without a lookup window")
             check(disconnect(session), "cached session released")
             let file = support.appendingPathComponent("login-gateway-cache.json")
             try! FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
             let unreadable: Int? = sync { session.getLoginGatewayReadiness(server, withReply: $0) }
             let refused = open()
-            check(unreadable == -1 && refused?.0 == 0 && refused?.1 == false && firewall.isHolding,
+            check(unreadable == -1 && refused?.0 == 0 && refused?.1 == false && firewall.isHoldingLocked,
                   "an unsafe cache reports unknown and never authorizes a direct lookup")
             check(disconnect(session), "unreadable cache hold released")
         case "cached-protected-login":
@@ -270,7 +270,7 @@ struct SessionHarness {
                     reply(ok ? addresses : [])
                 }
             }
-            check(peers == ["198.51.100.7"] && NetworkGuard.shared.held?.inputs.gatewayIps == peers,
+            check(peers == ["198.51.100.7"] && NetworkGuard.shared.heldLocked?.inputs.gatewayIps == peers,
                   "immediate connection with no candidate installs the strict rule for the saved peer")
             check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
                   "cached peer reaches the mock tunnel through the normal login entry")
@@ -308,7 +308,7 @@ struct SessionHarness {
             }, "engine attempted login through the dead cached peer")
             usleep(400_000)
             check(disconnect(session), "manual disconnect after unreachable login")
-            check(waitFor(10) { status(session) == SessionDriverClient.State.disconnected.rawValue && !NetworkGuard.shared.isHolding },
+            check(waitFor(10) { status(session) == SessionDriverClient.State.disconnected.rawValue && !NetworkGuard.shared.isHoldingLocked },
                   "network released after unreachable cached login")
             check(LoginGatewayCache.lookup(in: support, target: target).isEmpty,
                   "unreachable cached peer is dropped after login fails to reach gateway")
@@ -413,16 +413,16 @@ struct SessionHarness {
             check(connect(session) == true && waitFor(12) { status(session) == SessionDriverClient.State.connected.rawValue },
                   "own tunnel up")
             let tunnelSet = { () -> Bool in
-                let held = NetworkGuard.shared.held?.inputs
+                let held = NetworkGuard.shared.heldLocked?.inputs
                 return held?.tunnelIf.isEmpty == false && held?.loginPort != nil
             }
             check(waitFor(10) { tunnelSet() && lastRules().contains("to \(proxy) no state") },
-                  "tunnel set keeps the login port and passes the proxy server (\(NetworkGuard.shared.held?.inputs.allowNetworks ?? []))")
+                  "tunnel set keeps the login port and passes the proxy server (\(NetworkGuard.shared.heldLocked?.inputs.allowNetworks ?? []))")
             let before = lastRules()
             check(sync { session.setDirectRuleText(rules + "\nfull:new.example", withReply: $0) } == true,
                   "new split rules while connected")
             _ = waitFor(2) { lastRules() != before }
-            let after = NetworkGuard.shared.held?.inputs.allowNetworks ?? []
+            let after = NetworkGuard.shared.heldLocked?.inputs.allowNetworks ?? []
             check(after.contains(proxy) && after.contains(written) && lastRules().contains("to \(proxy) no state")
                   && lastRules().contains("to \(written) no state"),
                   "proxy server and written network still pass after new split rules (\(after))")
@@ -435,11 +435,11 @@ struct SessionHarness {
                 sync { reply in session.beginProtectedLogin(server, candidate: candidate) { ok, _, _ in reply(ok) } }
             }
             check(prepare("") == false, "a numeric target alone never authorizes a carrier")
-            let held = NetworkGuard.shared.held?.inputs
+            let held = NetworkGuard.shared.heldLocked?.inputs
             check(held?.loginPort == 8443 && held?.gatewayIps.isEmpty == true, "empty-address policy stays installed (port \(held?.loginPort ?? 0), addresses \(held?.gatewayIps.count ?? -1))")
             check(connect(session) == false, "failed preparation cannot be followed by an unprotected login")
             check(prepare("198.51.100.7") == true, "a previously verified candidate may be used")
-            check(disconnect(session) && !NetworkGuard.shared.isHolding, "manual disconnect releases the pre-login hold")
+            check(disconnect(session) && !NetworkGuard.shared.isHoldingLocked, "manual disconnect releases the pre-login hold")
         case "egress-drop-dependency":
             let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true,
                 sites: ["site.example"], expect: ["ZZ"])
@@ -556,7 +556,7 @@ struct SessionHarness {
             func adoptHold() {
                 writeOwnRecord(connected: false)
                 NetworkGuard.shared.adoptAtStart()
-                check(CLIOrchestrator.localNetworkHeld(), "restored hold is present")
+                check(CLIOrchestrator.localNetworkHeldLocked(), "restored hold is present")
             }
             func checkBlocked() {
                 let result = proxyOnly(true)
@@ -606,7 +606,7 @@ struct SessionHarness {
             check(waitFor(1) { FileManager.default.fileExists(atPath: signalLog.path) }, "child is still finishing logout")
             check(status(session) == connected, "disconnect is not published while logout is running")
             check(waitFor(12) { status(session) == disconnected }, "disconnect is published after cleanup")
-            check(!CLIOrchestrator.localNetworkHeld(), "the first disconnected state has no hold")
+            check(!CLIOrchestrator.localNetworkHeldLocked(), "the first disconnected state has no hold")
             check(proxyRunning(), "the first disconnected state sees proxy-only ready")
             let detail: String? = sync { reply in session.getStatus { _, detail in reply(detail) } }
             check(detail == "", "normal disconnect carries no error detail")
@@ -631,16 +631,16 @@ struct SessionHarness {
             let accepted: Bool? = sync { reply in
                 session.beginProtectedLogin("vpn.example.test", candidate: "") { ok, _, _ in reply(ok) }
             }
-            check(accepted == false && firewall.isHolding, "missing trusted peer leaves a held login")
+            check(accepted == false && firewall.isHoldingLocked, "missing trusted peer leaves a held login")
             assertProtection(session, "protected_login", held: true, rules: true)
             check(lastRules().contains("to 198.51.100.0/24 no state"), "first hold includes the saved direct network")
-            let holder = firewall.held?.holder
+            let holder = firewall.heldLocked?.holder
             let changed: Bool? = sync { session.setDirectDomains(["directnet:203.0.113.0/24", "except:ipcidr:203.0.113.128/25"], withReply: $0) }
             check(changed == true && lastRules().contains("to 203.0.113.0/25 no state")
                   && !lastRules().contains("198.51.100.0/24"), "legacy rules call updates the active anchor immediately")
             let cleared: Bool? = sync { session.setDirectRuleText("", withReply: $0) }
             check(cleared == true && !lastRules().contains("203.0.113.")
-                  && firewall.held?.holder == holder, "turning direct split off removes its network and keeps the login hold")
+                  && firewall.heldLocked?.holder == holder, "turning direct split off removes its network and keeps the login hold")
             check(disconnect(session), "disconnect replied")
             assertReleased("held-login-network-update")
         case "preconnect-stop", "preconnect-error":
@@ -660,7 +660,7 @@ struct SessionHarness {
             check(waitFor(4) {
                 status(session) == 0
                     && sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } == 1
-                    && !NetworkGuard.shared.isHolding
+                    && !NetworkGuard.shared.isHoldingLocked
             }, "manual stop reaches disconnected and direct within four seconds")
             if let text = try? String(contentsOf: marker, encoding: .utf8),
                let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
@@ -710,7 +710,7 @@ struct SessionHarness {
             check(waitFor(10) { status(session) == 4 }, "own tunnel up")
             session.shutdown(releaseNetwork: true)
             assertReleased("sigterm-releases-network")
-            check(!CLIOrchestrator.localNetworkHeld(), "sigterm-releases-network: no held state on disk")
+            check(!CLIOrchestrator.localNetworkHeldLocked(), "sigterm-releases-network: no held state on disk")
         case "sigterm-update-keeps-hold":
             // F-31 (DESIGN §140.1): SIGTERM during our own service update keeps the
             // network held for the replacement service to adopt.
@@ -719,7 +719,7 @@ struct SessionHarness {
             // Drop into blocking hold, then simulate update shutdown.
             setenv("FAKE_UP_SECONDS", "600", 1)
             session.shutdown(releaseNetwork: false)
-            check(NetworkGuard.shared.isHolding, "sigterm-update-keeps-hold: pf stays held across update")
+            check(NetworkGuard.shared.isHoldingLocked, "sigterm-update-keeps-hold: pf stays held across update")
             // Clean up for harness exit.
             NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
         case "own-protection-off":
@@ -738,12 +738,12 @@ struct SessionHarness {
                 return sawDrop && state == 4
             }, "dropped and reconnected")
             check(loads() == 0, "no pf set loaded, connected or dropped (\(loads()) loads)")
-            check(!NetworkGuard.shared.isHolding, "nothing held")
+            check(!NetworkGuard.shared.isHoldingLocked, "nothing held")
             check(disconnect(session), "disconnect replied")
             _ = waitFor(15) {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
             }
-            check(!CLIOrchestrator.localNetworkHeld(), "own-protection-off: no held state on disk")
+            check(!CLIOrchestrator.localNetworkHeldLocked(), "own-protection-off: no held state on disk")
         case "own-reconnect-cause":
             // A tunnel that reconnects inside openconnect leaves openconnect's
             // own reason in the service log, once per minute (DESIGN §114,
@@ -776,14 +776,14 @@ struct SessionHarness {
             // The switch flipped in a running own connection: off lets go
             // of the set at once, on loads it again (§26.19).
             check(connect(session) == true, "own connection accepted")
-            check(waitFor(10) { loads() >= 1 && NetworkGuard.shared.isHolding }, "own tunnel up, pf loaded")
+            check(waitFor(10) { loads() >= 1 && NetworkGuard.shared.isHoldingLocked }, "own tunnel up, pf loaded")
             check(sync { reply in session.setDropProtection(false, withReply: reply) } == true,
                   "drop protection set off")
-            check(waitFor(5) { !NetworkGuard.shared.isHolding }, "set released when switched off")
+            check(waitFor(5) { !NetworkGuard.shared.isHoldingLocked }, "set released when switched off")
             let before = loads()
             check(sync { reply in session.setDropProtection(true, withReply: reply) } == true,
                   "drop protection set on")
-            check(waitFor(5) { loads() > before && NetworkGuard.shared.isHolding }, "set loaded again when switched on")
+            check(waitFor(5) { loads() > before && NetworkGuard.shared.isHoldingLocked }, "set loaded again when switched on")
             check(disconnect(session), "disconnect replied")
             _ = waitFor(15) {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
@@ -795,8 +795,8 @@ struct SessionHarness {
             check(arm(), "login hold armed")
             session.harnessOwner(attached: false)
             check(relaunches() == 1, "App relaunch attempted once")
-            check(NetworkGuard.shared.isHolding, "still holding within the grace period")
-            check(waitFor(5) { !NetworkGuard.shared.isHolding }, "released after the grace period")
+            check(NetworkGuard.shared.isHoldingLocked, "still holding within the grace period")
+            check(waitFor(5) { !NetworkGuard.shared.isHoldingLocked }, "released after the grace period")
             check(lastRelease() == NetworkGuard.Reason.appGone, "release reason recorded: app-gone (\(lastRelease()))")
             assertReleased("grace-expiry")
         case "grace-cancelled":
@@ -805,7 +805,7 @@ struct SessionHarness {
             usleep(500_000)
             session.harnessOwner(attached: true, appPath: app)
             sleep(3)
-            check(NetworkGuard.shared.isHolding, "App back within the grace period: still holding")
+            check(NetworkGuard.shared.isHoldingLocked, "App back within the grace period: still holding")
             check(lastRelease().isEmpty, "no release recorded")
             check(disconnect(session), "disconnect replied")
             assertReleased("grace-cancelled")
@@ -821,16 +821,16 @@ struct SessionHarness {
             // adopted pf reference when the grace period ends.
             writeGuard(boot: BootSession.id ?? "", token: "10042", connected: true)
             NetworkGuard.shared.adoptAtStart()
-            check(NetworkGuard.shared.isHolding, "adopted the hold")
+            check(NetworkGuard.shared.isHoldingLocked, "adopted the hold")
             check(loads() == 1, "blocking set loaded in place of the connected set")
-            check(waitFor(5) { !NetworkGuard.shared.isHolding }, "released after the grace period with no App")
+            check(waitFor(5) { !NetworkGuard.shared.isHoldingLocked }, "released after the grace period with no App")
             check(pfLog().contains("-X 10042"), "adopted pf reference given back")
             check(lastRelease() == NetworkGuard.Reason.appGone, "release reason: app-gone")
             assertReleased("restart-same-boot", adoptedReferences: 1)
         case "restart-other-boot":
             writeGuard(boot: "00000000-0000-0000-0000-000000000000", token: "10042", connected: false)
             NetworkGuard.shared.adoptAtStart()
-            check(!NetworkGuard.shared.isHolding, "record from another boot not adopted")
+            check(!NetworkGuard.shared.isHoldingLocked, "record from another boot not adopted")
             check(loads() == 0, "nothing loaded at boot")
             check(!FileManager.default.fileExists(atPath: guardFile.path), "record removed")
             check(lastRelease() == NetworkGuard.Reason.reboot, "release reason: reboot")
@@ -841,7 +841,7 @@ struct SessionHarness {
             try! Data("{}".utf8).write(to: legacy)
             NetworkGuard.shared.adoptAtStart()
             check(!FileManager.default.fileExists(atPath: legacy.path), "older build's pf-state removed")
-            check(!NetworkGuard.shared.isHolding && loads() == 0, "nothing held or loaded")
+            check(!NetworkGuard.shared.isHoldingLocked && loads() == 0, "nothing held or loaded")
         case "own-replace", "own-replace-mid-load":
             // F4 (§30.1, §143): a replaced engine must not release its successor's set,
             // even when replacement arrives mid-pfctl-load before snapshot.record is published.
@@ -854,7 +854,7 @@ struct SessionHarness {
             check(r == true, "second connection replaces the first")
             check(waitFor(10) { loads() >= 2 }, "second tunnel up")
             sleep(3)
-            check(NetworkGuard.shared.isHolding, "still holding after the old engine wound down")
+            check(NetworkGuard.shared.isHoldingLocked, "still holding after the old engine wound down")
             let duringHandover = pfLog()
             let earlyFlushes = duringHandover.filter { $0.contains("-F rules") || $0.hasPrefix("-X ") }
             let handoverEnables = duringHandover.filter { $0 == "-E" }.count
@@ -862,7 +862,7 @@ struct SessionHarness {
             check(handoverEnables == 1, "single pf enable reference kept across handover (\(handoverEnables) -E)")
             // The handover makes the first engine stale before the second
             // exists (§30.1, §143), so the newest holder is own:3, not own:2.
-            check(NetworkGuard.shared.holder == "own:3", "the new engine holds (\(NetworkGuard.shared.holder ?? "-"))")
+            check(NetworkGuard.shared.holderLocked == "own:3", "the new engine holds (\(NetworkGuard.shared.holderLocked ?? "-"))")
             check(disconnect(session), "disconnect replied")
             _ = waitFor(15) {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
@@ -975,11 +975,11 @@ struct SessionHarness {
             check(NetworkGuard.shared.addDirect(["203.0.113.20"]), "re-adding a known address succeeds")
             check(tableOps().count == before, "...without another pfctl call")
             check(!NetworkGuard.shared.addDirect(["203.0.113.21", "not-an-ip"]), "an invalid entry fails the call")
-            check(!NetworkGuard.shared.directAddresses.contains("203.0.113.21"), "...and adds nothing")
+            check(!NetworkGuard.shared.directAddressesLocked.contains("203.0.113.21"), "...and adds nothing")
             NetworkGuard.shared.removeDirect(["203.0.113.20"])
             check(tableOps().last == "-a com.apple/300.AlwaysConnect -t ac_direct -T delete 203.0.113.20",
                   "pf table delete issued")
-            check(NetworkGuard.shared.directAddresses == ["2001:db8::5"], "table contents tracked")
+            check(NetworkGuard.shared.directAddressesLocked == ["2001:db8::5"], "table contents tracked")
             // Reload with bypasses inactive, replace the complete persistent
             // table, then enable bypasses. Never grant a partial old table.
             var moved = inputs
@@ -994,7 +994,7 @@ struct SessionHarness {
             check(saved.contains("2001:db8::5") && saved.contains("10.0.0.1"), "table and DNS servers in guard.json")
             NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
             check(pfLog().contains("-a com.apple/300.AlwaysConnect -F Tables"), "release empties the anchor's tables")
-            check(NetworkGuard.shared.directAddresses.isEmpty, "table forgotten on release")
+            check(NetworkGuard.shared.directAddressesLocked.isEmpty, "table forgotten on release")
             assertReleased("direct-table")
         case "direct-before-hold":
             // Added while nothing is held: kept, loaded with the next set.
@@ -1023,12 +1023,12 @@ struct SessionHarness {
                                                      withIntermediateDirectories: true)
             try! JSONEncoder().encode(record).write(to: guardFile)
             NetworkGuard.shared.adoptAtStart()
-            check(NetworkGuard.shared.isHolding, "adopted")
+            check(NetworkGuard.shared.isHoldingLocked, "adopted")
             check(pfLog().contains("-a com.apple/300.AlwaysConnect -t ac_direct -T add 203.0.113.30"),
                   "direct table re-added after the restart")
-            check(NetworkGuard.shared.directAddresses == ["203.0.113.30"], "contents known again")
+            check(NetworkGuard.shared.directAddressesLocked == ["203.0.113.30"], "contents known again")
             check(!lastRules().contains("pass out quick to <ac_direct>"), "restart retains base protection without stale bypasses")
-            check(waitFor(5) { !NetworkGuard.shared.isHolding }, "released after the grace period")
+            check(waitFor(5) { !NetworkGuard.shared.isHoldingLocked }, "released after the grace period")
             assertReleased("direct-adopt", adoptedReferences: 1)
         case "old-record":
             // A guard.json from before plan v2 (no localDNSServers,
@@ -1037,8 +1037,8 @@ struct SessionHarness {
             // App it ends after the grace period like any other.
             writeCiscoClientRecord(connected: false, token: "10088")
             NetworkGuard.shared.adoptAtStart()
-            check(NetworkGuard.shared.isHolding, "older record adopted")
-            check(waitFor(5) { !NetworkGuard.shared.isHolding }, "released after the grace period")
+            check(NetworkGuard.shared.isHoldingLocked, "older record adopted")
+            check(waitFor(5) { !NetworkGuard.shared.isHoldingLocked }, "released after the grace period")
             assertReleased("old-record", adoptedReferences: 1)
         case "old-cisco-hold-takeover":
             // §124, spec/vm-tests/cases.toml OWN-10: the App was updated
@@ -1047,13 +1047,13 @@ struct SessionHarness {
             // takes it over without a gap, and disconnecting ends it.
             writeCiscoClientRecord(connected: true, token: "10099")
             NetworkGuard.shared.adoptAtStart()
-            check(NetworkGuard.shared.isHolding && lastRules().contains("block drop out quick all"),
+            check(NetworkGuard.shared.isHoldingLocked && lastRules().contains("block drop out quick all"),
                   "the old version's hold blocks after the service swap")
             check(prepareRelay(session, gateway: "198.51.100.9"), "relay prepared")
             check(connect(session) == true, "own connection accepted")
             check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue }, "own tunnel up")
-            check(NetworkGuard.shared.holder?.hasPrefix("own:") == true,
-                  "the new engine holds the network (\(NetworkGuard.shared.holder ?? "-"))")
+            check(NetworkGuard.shared.holderLocked?.hasPrefix("own:") == true,
+                  "the new engine holds the network (\(NetworkGuard.shared.holderLocked ?? "-"))")
             check(!pfLog().contains("-a com.apple/300.AlwaysConnect -F rules"), "never released in between")
             check(disconnect(session), "disconnect replied")
             _ = waitFor(15) {
@@ -1067,7 +1067,7 @@ struct SessionHarness {
             // set over before its login, letting the new address through.
             writeOwnRecord(connected: true)
             NetworkGuard.shared.adoptAtStart()
-            check(NetworkGuard.shared.holder == "own:9", "adopted the old engine's set")
+            check(NetworkGuard.shared.holderLocked == "own:9", "adopted the old engine's set")
             assertProtection(session, "engine_less_hold", held: true, rules: true)
             check(lastRules().contains("198.51.100.7"), "adopted set passes the old gateway")
             // The App supplies the currently detected LAN. An old journal
@@ -1077,7 +1077,7 @@ struct SessionHarness {
             check(prepareRelay(session, gateway: "198.51.100.9"), "relay prepared with another gateway address")
             setenv("FAKE_CONNECT_DELAY", "3", 1)
             check(connect(session) == true, "reconnect accepted")
-            check(waitFor(2) { NetworkGuard.shared.holder == "own:1" }, "new engine holds the set before its login")
+            check(waitFor(2) { NetworkGuard.shared.holderLocked == "own:1" }, "new engine holds the set before its login")
             let rules = lastRules()
             check(rules.contains("198.51.100.9") && !rules.contains("198.51.100.7"),
                   "the held set now passes the new gateway address only")
@@ -1123,10 +1123,10 @@ struct SessionHarness {
             // of a set the restarted service adopted.
             writeOwnRecord(connected: false)
             NetworkGuard.shared.adoptAtStart()
-            check(NetworkGuard.shared.isHolding, "adopted")
+            check(NetworkGuard.shared.isHoldingLocked, "adopted")
             let r: Bool? = sync { reply in session.setDropProtection(false, withReply: reply) }
             check(r == true, "switch-off replied")
-            check(!NetworkGuard.shared.isHolding, "the adopted set is gone")
+            check(!NetworkGuard.shared.isHoldingLocked, "the adopted set is gone")
             assertReleased("protection-off-adopted", adoptedReferences: 1)
         case "own-login-challenge":
             // §126: gateway asks for a one-time code after the password;
@@ -1180,7 +1180,7 @@ struct SessionHarness {
             check(r == true, "update accepted with no engine")
             check(lastRules().contains("172.31.0.0/16") && !lastRules().contains("192.168.1.0/24"),
                   "the held set passes the new LAN instead of the old one")
-            check(NetworkGuard.shared.isHolding, "still held")
+            check(NetworkGuard.shared.isHoldingLocked, "still held")
             check(disconnect(session), "disconnect replied")
             assertReleased("held-allow-update", adoptedReferences: 1)
         case "status-reads-never-wait-for-slow-pfctl":
@@ -1188,7 +1188,7 @@ struct SessionHarness {
             // read snapshot without waiting behind HelperSession.queue or a 4s pfctl.
             writeOwnRecord(connected: false)
             NetworkGuard.shared.adoptAtStart()
-            check(NetworkGuard.shared.isHolding, "adopted hold before slow pfctl")
+            check(NetworkGuard.shared.isHoldingLocked, "adopted hold before slow pfctl")
             setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "4", 1)
             defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
             let updateDone = DispatchSemaphore(value: 0)
@@ -1230,16 +1230,110 @@ struct SessionHarness {
             check(connect(session) == true && waitFor(10) { status(session) == 4 }, "own tunnel up")
             let json = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
             check(sync { reply in session.setEgressProtection(json, withReply: reply) } == true, "egress enabled while connected")
-            check(NetworkGuard.shared.isBlockingOwn, "PF holds while restarting for egress")
+            check(NetworkGuard.shared.isBlockingOwnSnapshot, "PF holds while restarting for egress")
             check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop protection turned off")
             let ownHeldAfter: Bool? = sync { session.getOwnProtectionHeld(withReply: $0) }
             let loadedAfter = (try? String(contentsOf: root.appendingPathComponent("current.rules"), encoding: .utf8)) ?? ""
-            check(ownHeldAfter == false && !NetworkGuard.shared.isBlockingOwn && !NetworkGuard.shared.isHolding,
+            check(ownHeldAfter == false && !NetworkGuard.shared.isBlockingOwnSnapshot && !NetworkGuard.shared.isHoldingLocked,
                   "PF hold cleared immediately when setDropProtection(false) replied (ownHeld=\(String(describing: ownHeldAfter)))")
             check(!loadedAfter.contains("block drop out quick all"),
                   "blocking rule flushed before setDropProtection(false) replied")
             check(disconnect(session), "disconnect replied")
             assertReleased("drop-protection-off-flushes-before-egress-restart")
+        case "drop-protection-off-mid-load":
+            // HelperDaemon.swift:836: turning drop protection off with no engine
+            // while a first PF load (adoptAtStart / installLogin) is mid-pfctl.
+            setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.6", 1)
+            defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
+            let h = NetworkGuard.shared.newOwnHolder()
+            let loadDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = NetworkGuard.shared.installLogin(holder: h, physical: "en0", gateways: ["198.51.100.7"], port: 443, verify: false)
+                loadDone.signal()
+            }
+            usleep(150_000)
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "setDropProtection(false) replied")
+            check(loadDone.wait(timeout: .now() + 5) == .success, "in-flight load finished")
+            let rulesAfter = (try? String(contentsOf: root.appendingPathComponent("current.rules"), encoding: .utf8)) ?? ""
+            check(!NetworkGuard.shared.isHoldingLocked && !rulesAfter.contains("block drop out quick all"),
+                  "PF hold must be cleared after setDropProtection(false) during mid-load (isHolding=\(NetworkGuard.shared.isHoldingLocked))")
+        case "proxy-only-mid-load":
+            // HelperDaemon.swift:395 & 108 (oc_engine.rs:511): setProxyOnly(true)
+            // and isIdle/localNetworkHeld while first PF load is mid-pfctl.
+            setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.6", 1)
+            defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
+            let h = NetworkGuard.shared.newOwnHolder()
+            let loadDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = NetworkGuard.shared.installLogin(holder: h, physical: "en0", gateways: ["198.51.100.7"], port: 443, verify: false)
+                loadDone.signal()
+            }
+            usleep(150_000)
+            let proxyResult: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, err in reply((ok, err)) } }
+            check(loadDone.wait(timeout: .now() + 5) == .success, "in-flight load finished")
+            check(proxyResult?.0 == false && (proxyResult?.1.contains("恢复网络") ?? false),
+                  "setProxyOnly(true) must be rejected while PF load is in flight (got \(String(describing: proxyResult)))")
+            unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+        case "resolve-gateway-mid-load":
+            // HelperDaemon.swift:1242: resolveGatewayIPv4 during slow installLogin
+            // must wait for the in-flight login hold and refuse direct DNS lookup.
+            setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.6", 1)
+            defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
+            let h = NetworkGuard.shared.newOwnHolder()
+            let loadDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = NetworkGuard.shared.installLogin(holder: h, physical: "en0", gateways: ["198.51.100.7"], port: 443, verify: false)
+                loadDone.signal()
+            }
+            usleep(150_000)
+            let started = Date()
+            let ips: [String]? = sync { session.resolveGatewayIPv4("localhost", withReply: $0) }
+            let elapsed = Date().timeIntervalSince(started)
+            check(loadDone.wait(timeout: .now() + 5) == .success, "in-flight load finished")
+            // On v0.7.35 it returns immediately or resolves via lease without waiting for installLogin!
+            check(ips == [] && elapsed >= 0.35,
+                  "resolveGatewayIPv4 must wait for in-flight login hold and return [] (ips=\(String(describing: ips)), elapsed=\(String(format: "%.3f", elapsed))s)")
+            unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+        case "update-allow-networks-mid-load":
+            // HelperDaemon.swift:1011: updateHeldAllowNetworks during slow installLogin
+            // must wait for state.lock() and return loginHeld == true (skipping DNS flush).
+            setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.6", 1)
+            defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
+            let h = NetworkGuard.shared.newOwnHolder()
+            let loadDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = NetworkGuard.shared.installLogin(holder: h, physical: "en0", gateways: ["198.51.100.7"], port: 443, verify: false)
+                loadDone.signal()
+            }
+            usleep(150_000)
+            let loginHeld = NetworkGuard.shared.updateHeldAllowNetworks(["10.0.0.0/8"])
+            check(loadDone.wait(timeout: .now() + 5) == .success, "in-flight load finished")
+            check(loginHeld, "updateHeldAllowNetworks during mid-load login hold must return loginHeld=true")
+            check(sync { session.updateAllowNetworks(["10.0.0.0/8"], withReply: $0) } == true, "updateAllowNetworks replied")
+            unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+        case "owner-gone-mid-load":
+            // HelperDaemon.swift:352: App crashes while first PF load is in flight
+            // with activeParameters == nil && pendingLogin == nil.
+            setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.6", 1)
+            defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
+            let fakeApp = root.appendingPathComponent("AlwaysConnect.app")
+            try? FileManager.default.createDirectory(at: fakeApp, withIntermediateDirectories: true)
+            session.harnessOwner(attached: true, appPath: fakeApp.path)
+            let h = NetworkGuard.shared.newOwnHolder()
+            let loadDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = NetworkGuard.shared.installLogin(holder: h, physical: "en0", gateways: ["198.51.100.7"], port: 443, verify: false)
+                loadDone.signal()
+            }
+            usleep(150_000)
+            session.harnessOwner(attached: false)
+            check(loadDone.wait(timeout: .now() + 5) == .success, "in-flight load finished")
+            check(relaunches() == 1, "ownerGone during mid-load must relaunch App (relaunches=\(relaunches()))")
+            unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
         default:
             print("unknown scenario \(scenario)")
             failures += 1

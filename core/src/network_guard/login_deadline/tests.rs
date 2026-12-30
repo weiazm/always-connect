@@ -135,7 +135,7 @@ esac
         let rules = self.read("rules");
         assert!(rules.ends_with("block drop out quick all\n"));
         assert!(!rules.contains(GATEWAY));
-        let (_, inputs) = self.guard.held().unwrap();
+        let (_, inputs) = self.guard.held_locked().unwrap();
         assert!(inputs.gateway_ips.is_empty());
         assert!(inputs.tunnel_if.is_empty());
     }
@@ -167,7 +167,7 @@ fn finish_blocks_and_clears_old_state_before_admitting_the_candidate() {
         fixture.guard.login_deadline_status(token),
         LoginDeadlineStatus::Pending
     );
-    assert!(!fixture.guard.is_holding());
+    assert!(!fixture.guard.is_holding_locked());
     assert_eq!(fixture.finish(token), Ok(()));
     assert_eq!(
         fixture.guard.login_deadline_status(token),
@@ -257,12 +257,12 @@ fn rule_install_timeout_is_bounded_and_a_later_recovery_can_rearm() {
     fixture.write("stall-load", "");
     let token = fixture.arm_new(CUTOFF);
     assert_ne!(token, 0);
-    fixture.until(|| !fixture.guard.has_pending_login_deadline());
+    fixture.until(|| !fixture.guard.has_pending_login_deadline_locked());
     assert_eq!(
         fixture.guard.login_deadline_status(token),
         LoginDeadlineStatus::ProtectionUnconfirmed
     );
-    assert!(!fixture.guard.is_holding());
+    assert!(!fixture.guard.is_holding_locked());
     assert!(fixture.finish(token).is_err());
     // Count attempts in the parent. The deadline can expire before a
     // load is launched or before the child gets to log its arguments.

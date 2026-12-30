@@ -51,7 +51,7 @@ pub fn sync_with_egress(
     physical_path: Option<(&str, &str)>,
     change: Option<&'static str>,
     direct: &[String],
-    allow_vpn_tunnel: bool,
+    vpn_tunnel_if: Option<&str>,
 ) -> bool {
     if table.is_empty() && !local_egress {
         if let Some(gate) = egress.as_ref() {
@@ -132,7 +132,7 @@ pub fn sync_with_egress(
         state.routing.clone(),
         Some(resolver),
         physical_path,
-        allow_vpn_tunnel,
+        vpn_tunnel_if,
     );
     ready
 }

@@ -58,7 +58,7 @@ use std::process::Command;
         guard.install_login(&engine.holder(), &base).unwrap();
         let flow = crate::relay::DatagramFlow { interface: "en99".into(), listener: 50001,
             source: "192.0.2.11:50002".parse().unwrap(), peer: "198.51.100.7:443".parse().unwrap() };
-        let rules = || network_guard::text(false, &guard.held().unwrap().1).unwrap();
+        let rules = || network_guard::text(false, &guard.held_locked().unwrap().1).unwrap();
         let original = rules();
         let mut sleeper = crate::child_io::spawn(Command::new("/bin/sleep").arg("5")).unwrap();
         {
@@ -91,7 +91,7 @@ use std::process::Command;
             let extra = "pass out quick on en99 inet proto udp from 192.0.2.11 port 50002 to 198.51.100.7 port 443 no state\n";
             assert!(rules().contains(extra));
             assert_eq!(rules().replace(extra, ""), original);
-            let wire = serde_json::to_vec(&guard.held().unwrap().1).unwrap();
+            let wire = serde_json::to_vec(&guard.held_locked().unwrap().1).unwrap();
             assert!(serde_json::from_slice::<Inputs>(&wire).unwrap().negotiated_flow.is_none());
 
             let mut previous = flow.clone();
@@ -178,7 +178,7 @@ use std::process::Command;
             engine.shared.spawn_next(&mut core);
             assert_eq!(core.attempts, 0, "offline queued respawns must not spawn");
             assert!(!core.stop_requested, "offline is not a manual release");
-            assert_eq!(guard.held().unwrap().1, inputs);
+            assert_eq!(guard.held_locked().unwrap().1, inputs);
             assert!(!dir.join("last-release.json").exists());
             let record: network_guard::Record =
                 serde_json::from_slice(&std::fs::read(dir.join("guard.json")).unwrap()).unwrap();
@@ -344,10 +344,10 @@ esac
         c.config.login_gateways = vec!["192.0.2.23".into()];
         for hook in ["connect tun=utun5 gateway=192.0.2.23 lanex=172.31.240.0/20", "attempt-reconnect"] {
             engine.shared.handle_hook(&mut c, hook);
-            assert!(c.pf_error.is_none() && guard.is_blocking_own());
-            assert!(guard.expected_rules().unwrap().contains("to 172.31.240.0/20 no state"), "{hook}");
+            assert!(c.pf_error.is_none() && guard.is_blocking_own_snapshot());
+            assert!(guard.expected_rules_snapshot().unwrap().contains("to 172.31.240.0/20 no state"), "{hook}");
         }
-        assert!(guard.held_record().unwrap().inputs.tunnel_if.is_empty(), "the login set is in force");
+        assert!(guard.held_record_snapshot().unwrap().inputs.tunnel_if.is_empty(), "the login set is in force");
         drop(c);
         drop(engine);
         let _ = std::fs::remove_dir_all(support);
@@ -372,10 +372,10 @@ esac
             engine.shared.handle_hook(&mut c, "attempt-reconnect");
             assert!(c.forwarder.is_some() && c.pf_error.is_none());
         }
-        assert!(guard.is_blocking_own());
+        assert!(guard.is_blocking_own_snapshot());
         let check = |altered: bool| engine.run_network_check_with(|expected| {
             assert!(expected.tunnel.is_none() && !expected.split);
-            assert_eq!(expected.rules, guard.expected_rules());
+            assert_eq!(expected.rules, guard.expected_rules_snapshot());
             network_check::run_with(expected, |program, args| {
                 assert_eq!(program, "/sbin/pfctl");
                 if altered && args == ["-a", crate::pf::ANCHOR, "-s", "rules"] {
@@ -393,7 +393,7 @@ esac
         assert!(rows.as_array().unwrap().iter().any(|row| row["id"] == "protection.rules" && row["passed"] == false));
 
         let rows = engine.run_network_check_with(|_| {
-            let record = guard.held_record().unwrap();
+            let record = guard.held_record_snapshot().unwrap();
             let mut inputs = record.inputs;
             inputs.allow_networks.push("198.51.100.0/24".into());
             assert!(guard.apply(&record.holder, false, &inputs).is_none());
@@ -404,7 +404,7 @@ esac
         let rows = engine.run_network_check_with(|_| {
             let mut c = engine.shared.core.lock().unwrap();
             engine.shared.update_drop_protection(&mut c, false);
-            assert!(!guard.is_blocking_own());
+            assert!(!guard.is_blocking_own_snapshot());
             let last = engine.shared.last_report.lock().unwrap();
             assert_eq!(last.as_ref().map(|(code, _, holding)| (*code, *holding)), Some((5, false)));
             vec![network_check::Item::new("protection.rules", "fixture", true, "old pass")]
@@ -412,12 +412,12 @@ esac
         assert!(rows.contains("已变化") && !rows.contains("old pass"));
         let mut c = engine.shared.core.lock().unwrap();
         engine.shared.update_drop_protection(&mut c, true);
-        assert!(guard.is_blocking_own());
+        assert!(guard.is_blocking_own_snapshot());
         engine.shared.handle_hook(&mut c, "reconnect tun=utun5 dns=192.0.2.53");
         drop(c);
         assert_eq!(engine.check_expected().unwrap().0.tunnel.as_deref(), Some("utun5"));
-        assert_eq!(guard.held_record().unwrap().inputs.tunnel_if, "utun5");
-        assert!(guard.expected_rules().unwrap().contains("pass out quick on utun5 all"));
+        assert_eq!(guard.held_record_snapshot().unwrap().inputs.tunnel_if, "utun5");
+        assert!(guard.expected_rules_snapshot().unwrap().contains("pass out quick on utun5 all"));
         assert_eq!(engine.shared.last_report.lock().unwrap().as_ref().map(|(code, _, held)| (*code, *held)), Some((4, false)));
         let rows = engine.run_network_check_with(|expected| network_check::run_with(expected, |program, args| {
             if program != "/sbin/pfctl" { return Output::default(); }
@@ -430,7 +430,7 @@ esac
         let (sent, done) = mpsc::channel();
         engine.send(Event::Barrier(sent));
         done.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(!guard.is_holding());
+        assert!(!guard.is_holding_locked());
         assert!(engine.check_expected().unwrap().0.rules.is_none());
         drop(engine);
         std::fs::remove_dir_all(support).unwrap();
@@ -464,7 +464,7 @@ exit 1
             c.config.direct_domains = None;
             engine.shared.spawn_next(&mut c);
             assert!(c.child.is_none() && c.pf_error.is_some());
-            assert!(guard.is_holding() && !support.join("at-login").exists());
+            assert!(guard.is_holding_locked() && !support.join("at-login").exists());
             std::fs::remove_file(support.join("disabled")).unwrap();
             c.config.max_attempts = Some(1);
             engine.shared.spawn_next(&mut c);
@@ -482,13 +482,13 @@ exit 1
         assert!(std::fs::read_to_string(support.join("login-args")).unwrap().contains("--resolve=gateway.example:192.0.2.23"));
         assert!(engine.record_gateway_rejection(7));
         assert!(!engine.verified_tunnel(7));
-        assert_eq!(guard.expected_rules().unwrap(), anchor);
+        assert_eq!(guard.expected_rules_snapshot().unwrap(), anchor);
         engine.stop(false, false);
         for _ in 0..150 {
-            if !guard.is_holding() { break; }
+            if !guard.is_holding_locked() { break; }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!guard.is_holding());
+        assert!(!guard.is_holding_locked());
         std::fs::remove_dir_all(support).unwrap();
     }
 
@@ -507,14 +507,14 @@ exit 1
             engine.shared.spawn_next(&mut c);
             assert!(c.child.is_none() && c.pf_needs_load && c.pf_error.is_some());
             assert_eq!(c.attempts, 0);
-            assert!(guard.held().is_some());
+            assert!(guard.held_locked().is_some());
 
             std::fs::remove_file(tool.with_extension("fail")).unwrap();
             // A zero test attempt limit lets us observe recovery without a child.
             c.config.max_attempts = Some(0);
             engine.shared.spawn_next(&mut c);
             assert!(!c.pf_needs_load && c.finished);
-            assert_eq!(guard.holder().as_deref(), Some(engine.shared.holder.as_str()));
+            assert_eq!(guard.holder_locked().as_deref(), Some(engine.shared.holder.as_str()));
             c.stop_requested = true;
         }
         std::fs::remove_dir_all(support).unwrap();
@@ -535,7 +535,7 @@ exit 1
             engine.shared.spawn_next(&mut c);
             assert!(c.finished && c.child.is_none());
             assert_eq!(c.last_terminal, Some(Terminal::AttemptsExhausted));
-            assert!(guard.held().is_some());
+            assert!(guard.held_locked().is_some());
         }
         std::fs::remove_dir_all(support).unwrap();
     }
@@ -549,7 +549,7 @@ exit 1
             c.forwarder=None;
             c.tunnel_dns=vec!["10.1.1.1".into()];
             engine.shared.load_pf(&mut c,Some("utun5".into()),vec!["198.51.100.1".into()],true);
-            guard.expected_rules().unwrap()
+            guard.expected_rules_snapshot().unwrap()
         };
         assert!(rules.ends_with("block drop out quick all\n"),
             "a failed optional forwarder must not open unlisted physical TCP/UDP");
@@ -567,9 +567,9 @@ exit 1
         assert!(guard.add_direct(&["203.0.113.9".into()]));
         let engine=recovery_engine(&support,guard.clone());
         let enabled={let mut c=engine.shared.core.lock().unwrap();engine.shared.take_over_held_set(&mut c);
-            assert!(guard.held().unwrap().1.allow_networks.is_empty(),"empty current list must also revoke old static exceptions");
-            guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>")};
-        eprintln!("R3 takeover: old IPs={:?}; new empty list; dynamic pass={enabled}",guard.direct_addresses());
+            assert!(guard.held_locked().unwrap().1.allow_networks.is_empty(),"empty current list must also revoke old static exceptions");
+            guard.expected_rules_snapshot().unwrap().contains("pass out quick to <ac_direct>")};
+        eprintln!("R3 takeover: old IPs={:?}; new empty list; dynamic pass={enabled}",guard.direct_addresses_locked());
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);
         std::fs::remove_dir_all(&support).unwrap();
         assert!(!enabled,"replacement has not reconciled its empty policy, but old dynamic bypass was reenabled");
@@ -583,17 +583,17 @@ exit 1
             let mut c=engine.shared.core.lock().unwrap();c.physical_gateway=Some("192.168.1.1".into());
             c.forwarder=Some(Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST,0),53,Duration::from_millis(10),vec![],Upstreams{tunnel:vec![],local:vec![],physical_if:None,tunnel_if:None},None));
             engine.shared.load_pf(&mut c,Some("utun5".into()),vec!["198.51.100.1".into()],false);
-            assert!(c.last_pf.is_some() && c.pf_error.is_some() && !guard.is_holding());
+            assert!(c.last_pf.is_some() && c.pf_error.is_some() && !guard.is_holding_locked());
             std::fs::remove_file(tool.with_extension("fail")).unwrap();
             engine.shared.refresh_network(&mut c);
-            assert!(guard.is_holding(),"unchanged network refresh alone must retry the mandatory load");
-            eprintln!("R3 base retry: holding={}; split_needs_sync={}; error={:?}",guard.is_holding(),c.split_needs_sync,c.pf_error);
-            guard.is_holding()
+            assert!(guard.is_holding_locked(),"unchanged network refresh alone must retry the mandatory load");
+            eprintln!("R3 base retry: holding={}; split_needs_sync={}; error={:?}",guard.is_holding_locked(),c.split_needs_sync,c.pf_error);
+            guard.is_holding_locked()
         };
         let epoch=engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
         let accepted=dns_event(&engine,epoch,"vpn.example",false);
         eprintln!("R3 actual DNS queue reply accepted={accepted}");
-        { let mut c=engine.shared.core.lock().unwrap();engine.shared.load_pf(&mut c,Some("utun5".into()),vec!["198.51.100.1".into()],false);assert!(guard.is_holding(),"positive control: kernel stub has recovered"); }
+        { let mut c=engine.shared.core.lock().unwrap();engine.shared.load_pf(&mut c,Some("utun5".into()),vec!["198.51.100.1".into()],false);assert!(guard.is_holding_locked(),"positive control: kernel stub has recovered"); }
         eprintln!("R3 positive control: explicit load_pf succeeds after fault removed");
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);
         std::fs::remove_dir_all(&support).unwrap();
@@ -612,8 +612,8 @@ exit 1
             engine.shared.load_pf(&mut c,Some("utun5".into()),vec!["198.51.100.1".into()],false);
             assert!(c.pf_needs_load);c.forwarder.as_ref().unwrap().epoch()};
         std::fs::remove_file(tool.with_extension("fail")).unwrap();
-        assert!(dns_event(&engine,epoch,"vpn.example",false));assert!(guard.is_holding());
-        {let mut c=engine.shared.core.lock().unwrap();assert!(!c.pf_needs_load);engine.shared.update_drop_protection(&mut c,false);engine.shared.refresh_network(&mut c);assert!(!guard.is_holding());}
+        assert!(dns_event(&engine,epoch,"vpn.example",false));assert!(guard.is_holding_locked());
+        {let mut c=engine.shared.core.lock().unwrap();assert!(!c.pf_needs_load);engine.shared.update_drop_protection(&mut c,false);engine.shared.refresh_network(&mut c);assert!(!guard.is_holding_locked());}
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
     }
 
@@ -658,7 +658,7 @@ exit 1
         assert!(!dns_event(&engine,epoch,"bad.direct.example",true));
         let answered=commit(&engine,dns_forwarder::Observation{epoch,name:"good.direct.example".into(),entry:Some("direct.example".into()),addresses:vec![Ipv4Addr::new(203,0,113,10)],direct:vec![Ipv4Addr::new(203,0,113,10)]});
         assert!(answered);
-        assert_eq!(engine.shared.guard.direct_addresses(),vec!["203.0.113.10"]);
+        assert_eq!(engine.shared.guard.direct_addresses_locked(),vec!["203.0.113.10"]);
         assert_eq!(engine.shared.routes.addresses(),vec!["203.0.113.10"]);
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
     }
@@ -682,11 +682,11 @@ exit 1
         std::fs::create_dir_all(&support).unwrap();
         for row in ["install 203.0.113.9 192.168.1.1","retire 203.0.113.9 192.168.1.1","203.0.113.9 192.168.1.1"] {
             std::fs::write(support.join(crate::route_owner::LEDGER),format!("boot B1\n{row}\n")).unwrap();
-            assert!(!local_network_held(&support),"a cleanup-only host route journal is not a blocking policy");
+            assert!(!local_network_held_locked(&support),"a cleanup-only host route journal is not a blocking policy");
             assert!(support.join(crate::route_owner::LEDGER).exists(),"diagnostic ownership evidence must remain intact");
         }
         std::fs::write(route_state_path(&support),"AC_BOOT=B1\n").unwrap();
-        assert!(local_network_held(&support),"the default-route/DNS journal still indicates unrestored network state");
+        assert!(local_network_held_locked(&support),"the default-route/DNS journal still indicates unrestored network state");
         std::fs::remove_dir_all(support).unwrap();
     }
 
@@ -699,7 +699,7 @@ exit 1
         direct_routes::set_test_journal_write_budget(&engine.shared.routes,None);
         {let mut c=engine.shared.core.lock().unwrap();for retry in c.direct_retries.values_mut(){retry.until=Instant::now()-Duration::from_secs(1);}}
         assert!(!granted,"kernel success alone cannot override a failed route transaction");
-        assert!(engine.shared.guard.direct_addresses().is_empty());
+        assert!(engine.shared.guard.direct_addresses_locked().is_empty());
         assert!(dns_event(&engine,epoch,"direct.example",true),"after metadata recovery the same query can become direct");
         engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();
     }
@@ -806,7 +806,7 @@ exit 0
             c.tunnel_if = Some("utun5".into());
             c.tunnel_dns = vec!["10.1.1.1".into()];
             engine.shared.load_pf(&mut c, Some("utun5".into()), vec!["198.51.100.1".into()], false);
-            let rules = guard.expected_rules().unwrap();
+            let rules = guard.expected_rules_snapshot().unwrap();
             assert!(rules.contains("table <ac_direct> persist"), "direct table declared without relay");
             assert!(rules.contains("pass out quick to <ac_direct> no state"), "direct table armed without relay");
             engine.shared.refresh_network(&mut c);
@@ -926,7 +926,7 @@ esac
             c.physical_gateway = Some("192.168.1.1".into());
             engine.shared.load_pf(&mut c, Some("utun5".into()), vec!["198.51.100.1".into()], false);
             assert!(dir.path().join("enabled").exists());
-            assert_eq!(guard.held_record().unwrap().token.as_deref(), Some("2001"));
+            assert_eq!(guard.held_record_snapshot().unwrap().token.as_deref(), Some("2001"));
             // Another program turns pf off while connected.
             std::fs::remove_file(dir.path().join("enabled")).unwrap();
             std::fs::write(dir.path().join("rules"), "").unwrap();
@@ -934,10 +934,348 @@ esac
             c.last_pf_audit = Instant::now() - Duration::from_secs(61);
             engine.shared.refresh_network(&mut c);
             assert!(dir.path().join("enabled").exists(), "minute audit must restore pf");
-            assert_eq!(guard.held_record().unwrap().token.as_deref(), Some("2002"));
+            assert_eq!(guard.held_record_snapshot().unwrap().token.as_deref(), Some("2002"));
             assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().contains("block drop out quick all"));
         }
         engine.stop(false, false);
         drop(engine);
+        guard.release(None, network_guard::reason::USER);
+    }
+
+    fn write_gated_pfctl_stub(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let pfctl = dir.join("pfctl-gated");
+        let arm = dir.join("slow-once");
+        let started = dir.join("pf-started");
+        let release = dir.join("pf-release");
+        let body = format!(
+            r#"#!/bin/sh
+d=$(dirname "$0")
+case "$*" in
+    -E)
+        echo "Token : 42" >&2 ;;
+    '-s info')
+        echo 'Status: Enabled' ;;
+    '-a com.apple/300.AlwaysConnect -s rules')
+        if [ -f "$d/rules" ]; then cat "$d/rules"; else echo "block drop out quick all"; fi ;;
+    *'-f -')
+        cat > "$d/rules"
+        if [ -f "{arm}" ]; then
+            rm -f "{arm}"
+            : > "{started}"
+            i=0
+            while [ ! -f "{release}" ] && [ "$i" -lt 200 ]; do
+                sleep 0.02
+                i=$((i + 1))
+            done
+        fi ;;
+    *'-F rules')
+        : > "$d/rules" ;;
+esac
+"#,
+            arm = arm.display(),
+            started = started.display(),
+            release = release.display(),
+        );
+        std::fs::write(&pfctl, body).unwrap();
+        std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (pfctl, arm, started, release)
+    }
+
+    fn test_engine_with_guard(dir: &std::path::Path, guard: Arc<Guard>, drop_protection: bool, relay_gw: Option<&str>) -> Engine {
+        Engine::new(
+            Config {
+                no_routes: true,
+                test_active: true,
+                support_dir: dir.to_string_lossy().into(),
+                boot_session: "B1".into(),
+                script_path: "/usr/bin/true".into(),
+                physical_if: "en0".into(),
+                drop_protection,
+                relay: relay_gw.map(|gw| RelayConfig {
+                    gateway_ip: gw.into(),
+                    arguments: Vec::new(),
+                }),
+                ..Config::default()
+            },
+            Hooks {
+                state: Box::new(|_, _| {}),
+                terminal: Box::new(|_| {}),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| Some(("192.168.1.1".into(), "en0".into()))),
+                local_dns: Box::new(|_| vec![]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| false),
+                stopped: Box::new(|| {}),
+            },
+            guard,
+        )
+    }
+
+    fn wait_file(path: &std::path::Path) {
+        let start = Instant::now();
+        while !path.exists() {
+            assert!(start.elapsed() < Duration::from_secs(3), "timed out waiting for {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn take_over_held_set_mid_load_releases_when_drop_protection_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pfctl, arm, started, release) = write_gated_pfctl_stub(dir.path());
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let engine = test_engine_with_guard(dir.path(), Arc::clone(&guard), false, None);
+        // Write a same-boot saved hold and start adopt_at_start() mid-pfctl-load
+        // so snapshot.record is still None when take_over_held_set runs.
+        let saved = network_guard::Record {
+            boot_session: "B1".into(),
+            token: Some("42".into()),
+            holder: "own:0".into(),
+            connected: true,
+            inputs: network_guard::Inputs {
+                tunnel_if: "utun5".into(),
+                gateway_ips: vec!["192.0.2.1".into()],
+                physical_if: "en0".into(),
+                allow_networks: vec!["192.168.0.0/16".into()],
+                ..network_guard::Inputs::default()
+            },
+            direct: None,
+        };
+        std::fs::write(dir.path().join("guard.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        std::fs::write(&arm, "").unwrap();
+        let g1 = Arc::clone(&guard);
+        let t1 = std::thread::spawn(move || g1.adopt_at_start());
+        wait_file(&started);
+
+        let g_rel = release.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = std::fs::write(&g_rel, "");
+        });
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            engine.shared.take_over_held_set(&mut c);
+        }
+        t1.join().unwrap();
+        let _ = unblocker.join();
+        assert!(!guard.is_holding_locked(), "drop_protection=false must release a hold that was mid-load");
+        let rules = std::fs::read_to_string(dir.path().join("rules")).unwrap_or_default();
+        assert!(!rules.contains("block drop out quick all"), "PF rules must be flushed when drop_protection=false");
+        engine.stop(false, false);
+    }
+
+    #[test]
+    fn take_over_held_set_mid_load_updates_holder_and_gateway_when_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pfctl, arm, started, release) = write_gated_pfctl_stub(dir.path());
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let engine = test_engine_with_guard(dir.path(), Arc::clone(&guard), true, Some("198.51.100.9"));
+        let saved = network_guard::Record {
+            boot_session: "B1".into(),
+            token: Some("42".into()),
+            holder: "own:0".into(),
+            connected: true,
+            inputs: network_guard::Inputs {
+                tunnel_if: "utun5".into(),
+                gateway_ips: vec!["192.0.2.1".into()],
+                physical_if: "en0".into(),
+                allow_networks: vec!["192.168.0.0/16".into()],
+                ..network_guard::Inputs::default()
+            },
+            direct: None,
+        };
+        std::fs::write(dir.path().join("guard.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        std::fs::write(&arm, "").unwrap();
+        let g1 = Arc::clone(&guard);
+        let t1 = std::thread::spawn(move || g1.adopt_at_start());
+        wait_file(&started);
+
+        let g_rel = release.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = std::fs::write(&g_rel, "");
+        });
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            engine.shared.take_over_held_set(&mut c);
+        }
+        t1.join().unwrap();
+        let _ = unblocker.join();
+        let (holder, inputs) = guard.held_locked().expect("hold must remain active");
+        assert_eq!(holder, engine.shared.holder, "new engine must take over holder from mid-load hold");
+        assert_eq!(inputs.gateway_ips, vec!["198.51.100.9"], "new engine gateway must be allowed in PF");
+        engine.stop(false, false);
+        guard.release(None, network_guard::reason::USER);
+    }
+
+    #[test]
+    fn suspend_dynamic_direct_mid_rearm_does_not_leave_direct_table_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pfctl, arm, started, release) = write_gated_pfctl_stub(dir.path());
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let engine = test_engine_with_guard(dir.path(), Arc::clone(&guard), true, None);
+        let holder = engine.shared.holder.clone();
+        let base_blocked = network_guard::Inputs {
+            tunnel_if: "utun5".into(),
+            gateway_ips: vec!["192.0.2.1".into()],
+            physical_if: "en0".into(),
+            allow_networks: vec!["192.168.0.0/16".into()],
+            direct_table: true,
+            strict_dns: true,
+            block_direct: true,
+            ..network_guard::Inputs::default()
+        };
+        assert_eq!(guard.apply(&holder, false, &base_blocked), None);
+
+        // Concurrent rearm (block_direct = false) is mid-pfctl-load; snapshot
+        // still shows block_direct = true.
+        let mut rearming = base_blocked.clone();
+        rearming.block_direct = false;
+        std::fs::write(&arm, "").unwrap();
+        let g1 = Arc::clone(&guard);
+        let h1 = holder.clone();
+        let t1 = std::thread::spawn(move || g1.apply(&h1, false, &rearming));
+        wait_file(&started);
+
+        let g_rel = release.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = std::fs::write(&g_rel, "");
+        });
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.last_pf = Some(("utun5".into(), vec!["192.0.2.1".into()]));
+            assert!(engine.shared.suspend_dynamic_direct(&mut c));
+        }
+        let _ = t1.join().unwrap();
+        let _ = unblocker.join();
+        let (_, final_inputs) = guard.held_locked().unwrap();
+        assert!(final_inputs.block_direct, "suspend_dynamic_direct must close <ac_direct> even when rearm was mid-load (traffic leak)");
+        engine.stop(false, false);
+        guard.release(None, network_guard::reason::USER);
+    }
+
+    #[test]
+    fn rearm_direct_after_sync_does_not_overwrite_concurrent_allow_network_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pfctl, arm, started, release) = write_gated_pfctl_stub(dir.path());
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let engine = test_engine_with_guard(dir.path(), Arc::clone(&guard), true, None);
+        let holder = engine.shared.holder.clone();
+        let base_blocked = network_guard::Inputs {
+            tunnel_if: "utun5".into(),
+            gateway_ips: vec!["192.0.2.1".into()],
+            physical_if: "en0".into(),
+            allow_networks: vec!["192.168.0.0/16".into()],
+            direct_table: true,
+            strict_dns: true,
+            block_direct: true,
+            ..network_guard::Inputs::default()
+        };
+        assert_eq!(guard.apply(&holder, false, &base_blocked), None);
+
+        // Concurrent allowlist removal (removing 192.168.0.0/16) is mid-pfctl-load;
+        // snapshot still has 192.168.0.0/16.
+        std::fs::write(&arm, "").unwrap();
+        let g1 = Arc::clone(&guard);
+        let t1 = std::thread::spawn(move || g1.update_held_allow_networks(&[]));
+        wait_file(&started);
+
+        let g_rel = release.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = std::fs::write(&g_rel, "");
+        });
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.last_pf = Some(("utun5".into(), vec!["192.0.2.1".into()]));
+            assert!(engine.shared.rearm_direct_after_sync(&mut c));
+        }
+        let _ = t1.join();
+        let _ = unblocker.join();
+        let (_, final_inputs) = guard.held_locked().unwrap();
+        assert!(!final_inputs.block_direct, "direct table should be rearmed");
+        assert!(final_inputs.allow_networks.is_empty(),
+            "rearm_direct_after_sync must not overwrite concurrent allow_networks removal with stale snapshot: {:?}",
+            final_inputs.allow_networks);
+        engine.stop(false, false);
+        guard.release(None, network_guard::reason::USER);
+    }
+
+    #[test]
+    fn rearm_direct_after_sync_mid_suspend_does_not_stay_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pfctl, arm, started, release) = write_gated_pfctl_stub(dir.path());
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let engine = test_engine_with_guard(dir.path(), Arc::clone(&guard), true, None);
+        let holder = engine.shared.holder.clone();
+        let open = network_guard::Inputs {
+            tunnel_if: "utun5".into(),
+            gateway_ips: vec!["192.0.2.1".into()],
+            physical_if: "en0".into(),
+            allow_networks: vec![],
+            direct_table: true,
+            strict_dns: true,
+            block_direct: false,
+            ..network_guard::Inputs::default()
+        };
+        assert_eq!(guard.apply(&holder, false, &open), None);
+
+        // Concurrent suspend (block_direct = true) is mid-pfctl-load; snapshot
+        // still shows block_direct = false.
+        let mut suspending = open.clone();
+        suspending.block_direct = true;
+        std::fs::write(&arm, "").unwrap();
+        let g1 = Arc::clone(&guard);
+        let h1 = holder.clone();
+        let t1 = std::thread::spawn(move || g1.apply(&h1, false, &suspending));
+        wait_file(&started);
+
+        let g_rel = release.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = std::fs::write(&g_rel, "");
+        });
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.last_pf = Some(("utun5".into(), vec!["192.0.2.1".into()]));
+            assert!(engine.shared.rearm_direct_after_sync(&mut c));
+        }
+        let _ = t1.join().unwrap();
+        let _ = unblocker.join();
+        let (_, final_inputs) = guard.held_locked().unwrap();
+        assert!(!final_inputs.block_direct, "rearm_direct_after_sync must reopen <ac_direct> even when suspend was mid-load");
+        engine.stop(false, false);
         guard.release(None, network_guard::reason::USER);
     }

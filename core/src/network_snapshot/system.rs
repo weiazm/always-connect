@@ -303,7 +303,7 @@ pub(super) fn collect(support: &Path, output: &mut String) {
 
 fn collect_paths(support: &Path, output: &mut String) {
     let guard = crate::network_guard::shared();
-    let held = guard.as_ref().and_then(|guard| guard.held());
+    let held = guard.as_ref().and_then(|guard| guard.held_snapshot());
     let inputs = held.as_ref().map(|held| &held.1);
     let proxy = crate::split_proxy::tunnel::active_name();
     let _ = writeln!(output, "proxy-tun={}", proxy.as_deref().unwrap_or("-"));
@@ -380,7 +380,7 @@ fn firewall_reads() -> [crate::network_check::Output; 4] {
 }
 
 fn append_firewall([rules, interfaces, info, anchors]: [crate::network_check::Output; 4], output: &mut String) {
-    let held = crate::network_guard::shared().and_then(|guard| guard.held());
+    let held = crate::network_guard::shared().and_then(|guard| guard.held_snapshot());
     let inputs = held.as_ref().map(|held| &held.1);
     let status = info.text.lines().find_map(|line| line.strip_prefix("Status:")).and_then(|line| line.split_whitespace().next()).unwrap_or("unknown");
     let kind = if !rules.ok { "unavailable" } else if rules.text.trim().is_empty() { "empty" }

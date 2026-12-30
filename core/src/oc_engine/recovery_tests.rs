@@ -172,7 +172,7 @@ fn double_flap_consumes_exit_intent_and_processes_new_child_output() {
     let new_generation = core.generation;
     let hook_fired = core.hook_fired;
     let stale_on_new_child = core.resume_after_exit;
-    let held = f.engine.shared.guard.held().is_some();
+    let held = f.engine.shared.guard.held_locked().is_some();
     drop(core);
     // Cleanup also runs on any assertion failure, including negative controls.
     drop(f);
@@ -224,18 +224,18 @@ fn paused_split_recovery_preserves_blocking_until_restoration() {
         // Reinstall an upstream split base, as a route/PF retry would do.
         assert!(shared.guard.apply(&shared.holder, false, &inputs).is_none());
         assert!(shared.rearm_direct_after_sync(&mut c));
-        let blocked = shared.guard.held().unwrap().1.block_direct;
+        let blocked = shared.guard.held_locked().unwrap().1.block_direct;
         shared.spawn_next(&mut c);
         let no_spawn = c.attempts == 0;
         c.network.observe(true);
         assert!(shared.rearm_direct_after_sync(&mut c));
-        let rearmed = !shared.guard.held().unwrap().1.block_direct;
+        let rearmed = !shared.guard.held_locked().unwrap().1.block_direct;
         shared.guard.own_engine_started(&shared.holder);
-        assert!(shared.guard.bootstrap_context().is_some());
+        assert!(shared.guard.gateway_lookup_context_locked().context.is_some());
         shared.finish_terminal(&mut c, Terminal::AuthFailure, "fixture terminal");
         c.network.paused = true;
         let terminal_retired =
-            shared.guard.bootstrap_context().is_none() && c.network.observe(true).is_empty();
+            shared.guard.gateway_lookup_context_locked().context.is_none() && c.network.observe(true).is_empty();
         (blocked, rearmed, no_spawn, terminal_retired)
     };
     drop(f);
@@ -410,7 +410,7 @@ fi
     f.barrier();
     let (paused_after_exit, attempts_offline, protected) = {
         let c = f.engine.shared.core.lock().unwrap();
-        (c.network.paused, c.attempts, f.engine.shared.guard.held().is_some())
+        (c.network.paused, c.attempts, f.engine.shared.guard.held_locked().is_some())
     };
     // Restoration resumes exactly once.
     f.network(true, None);
@@ -459,7 +459,7 @@ fn cancelled_child_cannot_rearm_bypasses_or_ack_current_epoch_dns() {
         shared.rearm_direct_after_sync(&mut c);
         (
             c.forwarder.as_ref().unwrap().epoch(),
-            shared.guard.held().unwrap().1.block_direct,
+            shared.guard.held_locked().unwrap().1.block_direct,
         )
     };
     f.barrier();
@@ -555,8 +555,8 @@ fn suspended_rule_events_retire_routes_without_adding_optional_bypasses() {
         result
     };
     let routes = shared.routes.addresses();
-    let direct = shared.guard.direct_addresses();
-    let blocked = shared.guard.held().unwrap().1.block_direct;
+    let direct = shared.guard.direct_addresses_locked();
+    let blocked = shared.guard.held_locked().unwrap().1.block_direct;
     drop(f);
     assert!(paused && pending && attempts == 0);
     assert!(routes.is_empty() && direct.is_empty(),
@@ -814,11 +814,11 @@ fn drop_protection_keeps_the_dead_tunnel_until_it_is_switched_off() {
     f.engine.start();
     assert!(wait_until(|| f.engine.shared.core.lock().unwrap().tunnel_retrying));
     std::thread::sleep(Duration::from_millis(400));
-    let held = (f.lines("signals").len(), f.engine.shared.guard.held().is_some());
+    let held = (f.lines("signals").len(), f.engine.shared.guard.held_locked().is_some());
     f.engine.update_drop_protection(false);
     let given_back = wait_until(|| f.lines("signals") == ["HUP"]);
     let resumed = wait_until(|| f.lines("starts").len() >= 2);
-    let released = f.engine.shared.guard.held().is_none();
+    let released = f.engine.shared.guard.held_locked().is_none();
     drop(f);
     assert_eq!(held, (0, true), "protection on: the network stays closed while openconnect retries");
     assert!(given_back && resumed && released, "switching protection off did not end the dead tunnel");

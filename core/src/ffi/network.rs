@@ -289,8 +289,8 @@ pub extern "C" fn ac_guard_login_deadline_error(token: u64) -> *mut c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_has_pending_login_deadline() -> bool {
-    guard().is_some_and(|g| g.has_pending_login_deadline())
+pub extern "C" fn ac_guard_has_pending_login_deadline_locked() -> bool {
+    guard().is_some_and(|g| g.has_pending_login_deadline_locked())
 }
 
 #[no_mangle]
@@ -319,28 +319,28 @@ pub extern "C" fn ac_guard_release(holder: *const c_char, reason: *const c_char)
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_is_holding() -> bool {
-    guard().is_some_and(|g| g.is_holding())
+pub extern "C" fn ac_guard_is_holding_locked() -> bool {
+    guard().is_some_and(|g| g.is_holding_locked())
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_is_blocking_own() -> bool {
-    guard().is_some_and(|g| g.is_blocking_own())
+pub extern "C" fn ac_guard_is_blocking_own_snapshot() -> bool {
+    guard().is_some_and(|g| g.is_blocking_own_snapshot())
 }
 
 /// {"holder":..,"inputs":{..}} or null.
 #[no_mangle]
-pub extern "C" fn ac_guard_held() -> *mut c_char {
+pub extern "C" fn ac_guard_held_locked() -> *mut c_char {
     guard()
-        .and_then(|g| g.held())
+        .and_then(|g| g.held_locked())
         .and_then(|(holder, inputs)| serde_json::to_string(&serde_json::json!({"holder": holder, "inputs": inputs})).ok())
         .map(owned)
         .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_holder() -> *mut c_char {
-    guard().and_then(|g| g.holder()).map(owned).unwrap_or(std::ptr::null_mut())
+pub extern "C" fn ac_guard_holder_locked() -> *mut c_char {
+    guard().and_then(|g| g.holder_locked()).map(owned).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -351,10 +351,8 @@ pub extern "C" fn ac_guard_supersede_own_holders() {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_update_held_allow_networks(networks: *const c_char) {
-    if let Some(g) = guard() {
-        g.update_held_allow_networks(&c_list(networks, ','));
-    }
+pub extern "C" fn ac_guard_update_held_allow_networks(networks: *const c_char) -> bool {
+    guard().is_some_and(|g| g.update_held_allow_networks(&c_list(networks, ',')))
 }
 
 #[no_mangle]
@@ -383,8 +381,8 @@ pub extern "C" fn ac_guard_flush_direct() {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_direct_addresses() -> *mut c_char {
-    guard().map(|g| owned(g.direct_addresses().join(","))).unwrap_or(std::ptr::null_mut())
+pub extern "C" fn ac_guard_direct_addresses_locked() -> *mut c_char {
+    guard().map(|g| owned(g.direct_addresses_locked().join(","))).unwrap_or(std::ptr::null_mut())
 }
 
 /// {"reason":..,"at":"<ISO 8601>"} or null.
@@ -405,12 +403,10 @@ pub extern "C" fn ac_guard_owner_attached() {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_guard_owner_lost(session_active: u32) {
+pub extern "C" fn ac_guard_owner_lost(session_active: u32) -> bool {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let session_active = session_active != 0;
-    if let Some(g) = guard() {
-        g.owner_lost(session_active);
-    }
+    guard().is_some_and(|g| g.owner_lost(session_active))
 }
 
 #[no_mangle]

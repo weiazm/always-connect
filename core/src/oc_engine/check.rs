@@ -18,7 +18,7 @@ pub(super) struct CheckSessionKey {
 impl CheckSessionKey {
     fn capture(core: &Core, guard: &Guard) -> Self {
         let tunnel = core.tunnel_if.clone().filter(|_| !core.tunnel_retrying && !core.recovery_suspended());
-        let hold = guard.held_record().filter(|record| {
+        let hold = guard.held_record_snapshot().filter(|record| {
             record.blocks_own() && (tunnel.is_none() || record.inputs.tunnel_if.is_empty())
         });
         Self {
@@ -106,7 +106,7 @@ impl Shared {
             dns: key.dns.clone(),
             split: key.split,
             protection: key.protection,
-            rules: self.guard.expected_rules(), direct: self.guard.direct_addresses(),
+            rules: self.guard.expected_rules_snapshot(), direct: self.guard.direct_addresses_snapshot(),
             routes, error: c.pf_error.clone(),
             route_error: c.route_error.clone().or_else(||c.network_routes_error.clone()),
             attached: direct_routes::attached_networks(),

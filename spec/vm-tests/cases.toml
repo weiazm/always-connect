@@ -7235,7 +7235,35 @@ expect = [
   "旧引擎仍在首次 pfctl 装载期间被新连接替换时，supersedeOwnHolders 仍会串行递增代次，交接全程 0 次中途 -F rules / -X，仅保持 1 次 -E 引用，最终由新引擎 own:3 持有",
 ]
 refs = ["DESIGN §一百四十三"]
-notes = "2026-12-30 PR #239 CI 首轮暴露 own-replace 偶发失败（本机 30 次串行复现 8/30、高并发 13/30）：HelperDaemon.startEngine 原以 isHolding 为守卫导致旧引擎首次 pfctl 未发布快照前被跳过 supersede，退出时直接清空防火墙规则。"
+notes = "2026-12-30 PR #239 CI 首轮暴露 own-replace 偶发失败（本机 30 次串行复现 8/30、高并发 13/30，v0.7.33 对照 30/30 + 10/10 零空窗证实为 0.7.34 提交 1a370500 引入）：HelperDaemon.startEngine 原以 isHolding 为守卫导致旧引擎首次 pfctl 未发布快照前被跳过 supersede，退出时直接清空防火墙规则。"
+
+[[case]]
+id = "DROP-18"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh drop-protection-off-mid-load"
+timeout_sec = 180
+title = "防火墙装载期间所有决策入口按持锁真相执行且不阻塞只读状态查询"
+run = [
+  "scripts/session-test.sh drop-protection-off-mid-load",
+  "scripts/session-test.sh proxy-only-mid-load",
+  "scripts/session-test.sh resolve-gateway-mid-load",
+  "scripts/session-test.sh update-allow-networks-mid-load",
+  "scripts/session-test.sh owner-gone-mid-load",
+  "scripts/session-test.sh status-reads-never-wait-for-slow-pfctl",
+]
+expect = [
+  "无引擎关断线保护、只开代理启动、登录拦网期间解析网关、更新放行网段与 App 崩溃拉起在慢 pfctl 装载期间均等待持锁真相，不出现漏放直连解析、误启只开代理或关断线保护后仍拦截",
+  "8 个只读状态 XPC 仍走快照，在 4 秒慢 pfctl 期间于 0.8 秒内返回",
+]
+refs = ["DESIGN §一百四十四"]
+notes = "2026-12-30 排查 0.7.34 提交 1a370500 的通用根因：逐处审计发现 8 个决策点在慢 pfctl 期间读旧快照会导致真实漏流量（suspend_dynamic_direct / rearm_direct_after_sync / resolveGatewayIPv4）或断网（setDropProtection(false) / take_over_held_set / reconcileProxyOnly），在 v0.7.35 上全部红灯复现；通用分离快照读与持锁决策/原子操作并加架构门禁拦截。"
 
 [[case]]
 id = "OBS-00"

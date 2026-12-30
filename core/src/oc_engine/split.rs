@@ -208,10 +208,10 @@ impl Shared {
             .map(|gateway| (c.config.physical_if.as_str(), gateway));
         let mut direct = c.direct_networks();
         direct.extend(self.routes.addresses());
-        let allow_vpn_tunnel = c.tunnel_if.is_some() && !c.recovery_suspended();
+        let vpn_tunnel_if = (!c.recovery_suspended()).then(|| c.tunnel_if.as_deref()).flatten();
         let redirected = crate::split_proxy::redirect::sync_with_egress(
             &mut c.proxy, table, forwarder, &self.proxy_routes, c.config.no_routes, gate, false, path,
-            change, &direct, allow_vpn_tunnel);
+            change, &direct, vpn_tunnel_if);
         if !redirected {
             c.last_error = Some(PROXY_START_ERROR.into());
             self.report(c, PROXY_START_ERROR);
@@ -264,16 +264,17 @@ impl Shared {
 
     pub(super) fn suspend_dynamic_direct(&self, c: &mut Core) -> bool {
         if !c.config.drop_protection || c.stop_requested { return true; }
-        let Some((holder, mut inputs)) = self.guard.held() else { return c.last_pf.is_none(); };
-        if holder != self.holder { c.pf_needs_load=true; return false; }
-        if !inputs.direct_table || inputs.block_direct { return true; }
-        inputs.block_direct = true;
-        if let Some(error) = self.guard.apply(&self.holder, false, &inputs) {
-            c.pf_needs_load=true;
-            c.pf_error = Some(error.clone()); self.report(c, &error);
-            return false;
+        match self.guard.set_direct_blocked(&self.holder, true) {
+            network_guard::DirectToggleOutcome::NoRecord => c.last_pf.is_none(),
+            network_guard::DirectToggleOutcome::OtherHolder => { c.pf_needs_load = true; false }
+            network_guard::DirectToggleOutcome::NoChange | network_guard::DirectToggleOutcome::Applied(None) => true,
+            network_guard::DirectToggleOutcome::Applied(Some(error)) => {
+                c.pf_needs_load = true;
+                c.pf_error = Some(error.clone());
+                self.report(c, &error);
+                false
+            }
         }
-        true
     }
 
     pub(super) fn try_sync_split_routes(&self, c: &mut Core) -> SplitSync {
@@ -299,7 +300,7 @@ impl Shared {
         let intended=desired.clone();
         let now=Instant::now();
         let attempting:HashSet<Ipv4Addr>=intended.iter().filter_map(|ip|ip.parse().ok()).filter(|ip|c.direct_retry_ready(ip,now)).collect();
-        let actual: HashSet<_> = self.guard.direct_addresses().into_iter().collect();
+        let actual: HashSet<_> = self.guard.direct_addresses_locked().into_iter().collect();
         let gone: Vec<_> = actual.difference(&desired).cloned().collect();
         // Close the firewall exception before removing its route; never grant
         // an exception until the corresponding route is installed.
@@ -340,7 +341,7 @@ impl Shared {
             // A command may mutate the kernel and then report failure. First
             // disable the table, then rearm through an exact full replacement.
             if !self.suspend_dynamic_direct(c) {return SplitSync::Blocked;}
-            let known:HashSet<_>=self.guard.direct_addresses().into_iter().collect();
+            let known:HashSet<_>=self.guard.direct_addresses_locked().into_iter().collect();
             desired.retain(|address|known.contains(address));
             additions_ok=false;
         }
@@ -1023,7 +1024,7 @@ impl Shared {
         let connected=c.last_allow_direct_egress&&!own_dns&&!c.recovery_suspended();
         let mut tunnel_dns_servers = c.tunnel_dns.clone();
         if let Some(forwarder) = &c.forwarder { tunnel_dns_servers.extend(forwarder.plain_tunnel_dns()); }
-        let allow_networks = c.pf_allow_networks(!self.guard.is_lan_closed(), &direct_routes::local_vm_networks());
+        let allow_networks = c.pf_allow_networks(!self.guard.is_lan_closed_locked(), &direct_routes::local_vm_networks());
         let inputs=Inputs {tunnel_if:tun,gateway_ips,physical_if:c.config.physical_if.clone(),allow_networks,local_dns_servers:c.local_dns.clone(),tunnel_dns_servers,direct_table:split,strict_dns:own_dns,block_direct:split,login_port:c.config.login_port,..Inputs::default()};
         // The base guard is mandatory. Optional routing, journaling and table
         // failures may disable bypasses, never the physical blocking policy.
@@ -1040,11 +1041,17 @@ impl Shared {
         // Route/PF cleanup may converge while offline; only restoration may
         // reopen optional bypasses. Mandatory base protection still retries.
         if c.recovery_suspended() {return true;}
-        let Some((holder,mut inputs))=self.guard.held() else {return c.last_pf.is_none();};
-        if holder!=self.holder || !inputs.direct_table || !inputs.block_direct {return true;}
-        inputs.block_direct=false;
-        if let Some(error)=self.guard.apply(&self.holder,false,&inputs) {c.pf_error=Some(error.clone());self.report(c,&error);return false;}
-        true
+        match self.guard.set_direct_blocked(&self.holder, false) {
+            network_guard::DirectToggleOutcome::NoRecord => c.last_pf.is_none(),
+            network_guard::DirectToggleOutcome::OtherHolder
+            | network_guard::DirectToggleOutcome::NoChange
+            | network_guard::DirectToggleOutcome::Applied(None) => true,
+            network_guard::DirectToggleOutcome::Applied(Some(error)) => {
+                c.pf_error = Some(error.clone());
+                self.report(c, &error);
+                false
+            }
+        }
     }
 
     pub(super) fn remember_tunnel(&self, c: &mut Core) {

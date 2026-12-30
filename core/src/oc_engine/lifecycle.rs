@@ -361,10 +361,11 @@ impl Shared {
         let access = if c.stop_requested || c.finished || c.recovery_suspended() || c.forwarder.is_none() { Access::Closed }
             else if c.pf_needs_load { Access::Unknown } else { Access::Open };
         let parsed = |list: Vec<String>| list.iter().filter_map(|ip| ip.parse::<Ipv4Addr>().ok()).collect::<HashSet<_>>();
-        let in_force = !c.config.drop_protection || self.guard.dynamic_direct_enabled(&self.holder);
+        let (dynamic_enabled, guard_direct) = self.guard.direct_gate_state_locked(&self.holder);
+        let in_force = !c.config.drop_protection || dynamic_enabled;
         let granted = if in_force { parsed(c.split_addresses.iter().cloned().collect()) } else { HashSet::new() };
         let mut live = parsed(self.routes.tracked_targets());
-        live.extend(parsed(self.guard.direct_addresses()));
+        live.extend(parsed(guard_direct));
         self.gate.settle(access, granted, live);
     }
 
@@ -463,7 +464,7 @@ impl Shared {
     pub(super) fn reject_certificate(self: &Arc<Self>, c: &mut Core, incident: u64, direct: bool) -> bool {
         c.cstp_dns = Default::default();
         self.retire_datagram(c);
-        if c.stop_requested || self.guard.was_superseded(&self.holder) { return false; }
+        if c.stop_requested || self.guard.was_superseded_locked(&self.holder) { return false; }
         if c.finished {
             // The TLS refusal and child exit can arrive in either order.
             // A terminal engine can attest only to its still-installed hold.
@@ -509,7 +510,7 @@ impl Shared {
             None => detail,
         };
         let code = state_code(state);
-        let holding = !matches!(state, SessionStatus::Connected | SessionStatus::Disconnected) && self.guard.is_blocking_own();
+        let holding = !matches!(state, SessionStatus::Connected | SessionStatus::Disconnected) && self.guard.is_blocking_own_snapshot();
         crate::network_snapshot::engine_state(code);
         {
             let mut last = self.last_report.lock().unwrap();
@@ -563,30 +564,27 @@ impl Shared {
     /// at once, blocking as before, with this session's gateway let
     /// through. With drop protection off the set goes.
     pub(super) fn take_over_held_set(self: &Arc<Self>, c: &mut Core) {
-        let Some((held_by, mut inputs)) = self.guard.held() else { return };
-        if !c.config.drop_protection {
-            self.guard.release(None, network_guard::reason::USER);
-            network_guard::log(&format!("engine start: 断线保护 off, released the set left by {held_by}"));
-            return;
+        let relay_gateway = c.config.relay.as_ref().map(|relay| relay.gateway_ip.as_str());
+        let allow_networks = c.direct_networks();
+        match self.guard.take_over_held_set(&self.holder, c.config.drop_protection, relay_gateway, allow_networks) {
+            network_guard::TakeOverOutcome::None => {}
+            network_guard::TakeOverOutcome::Released { prior_holder } => {
+                network_guard::log(&format!("engine start: 断线保护 off, released the set left by {prior_holder}"));
+            }
+            network_guard::TakeOverOutcome::TakenOver { prior_holder, tunnel_if, gateway_ips, error } => {
+                c.last_pf = Some((tunnel_if, gateway_ips));
+                c.last_allow_direct_egress = false;
+                if let Some(problem) = error {
+                    c.pf_needs_load = true;
+                    c.pf_error = Some(problem);
+                    network_guard::log("engine start: taking over the held set failed");
+                    return;
+                }
+                c.pf_needs_load = false;
+                c.in_drop_episode = true;
+                network_guard::log(&format!("engine start: took over the set held by {prior_holder}"));
+            }
         }
-        if let Some(relay) = &c.config.relay {
-            inputs.gateway_ips = vec![relay.gateway_ip.clone()];
-        }
-        inputs.allow_networks = c.direct_networks();
-        // This session has not reconciled the previous engine's DNS policy.
-        // Preserve its base guard, never re-enable its dynamic bypasses.
-        inputs.block_direct = inputs.direct_table;
-        c.last_pf = Some((inputs.tunnel_if.clone(), inputs.gateway_ips.clone()));
-        c.last_allow_direct_egress = false;
-        c.pf_needs_load = true;
-        if let Some(problem) = self.guard.apply(&self.holder, false, &inputs) {
-            c.pf_error = Some(problem);
-            network_guard::log("engine start: taking over the held set failed");
-            return;
-        }
-        c.pf_needs_load = false;
-        c.in_drop_episode = true;
-        network_guard::log(&format!("engine start: took over the set held by {held_by}"));
     }
 
     fn stop(self: &Arc<Self>, c: &mut Core, keep_session: bool, notify: bool) {
@@ -1204,7 +1202,7 @@ impl Shared {
         // Idempotent restore (a child stopped between retries never ran
         // the script's manual path).
         let restored = self.restore_tunnel_routes(c);
-        self.guard.release(Some(&self.holder), network_guard::reason::USER);
+        let still_holding = self.guard.release(Some(&self.holder), network_guard::reason::USER);
         // Disconnected means the local network works: nothing dead in front
         // of DNS or the default route (§81).
         if check_paths { self.check_paths(c, "断开", false); }
@@ -1213,7 +1211,7 @@ impl Shared {
         c.pf_needs_load = false;
         c.last_error = None;
         self.remove_manual_flag(c);
-        let detail = if restored && !self.guard.is_holding() {
+        let detail = if restored && !still_holding {
             ""
         } else {
             "本地网络恢复未确认，可点「恢复网络」"

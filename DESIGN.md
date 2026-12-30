@@ -7914,7 +7914,8 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 143.1 现象与根因
 - PR #239 首轮 CI 的 `macos-harness` 出现 `session-test` 中 `own-replace` 失败：`FAIL the new engine holds (own:2)`（期望 `own:3`），日志中两次装载之间出现了 `-F rules`、`-F Tables`、`-X 10001`、再 `-E` 重新装载的序列；本机对修复前代码做 30 次串行 + 30 次 10 并发复现测试，空闲 8/30、高负载 13/30 稳定复现同样的空窗。
-- 根因在 `Sources/Helper/HelperDaemon.swift` 的 `startEngine`：替换正在运行的引擎时，原代码用 `if stoppingEngine != nil, dropProtection, NetworkGuard.shared.isHolding` 决定是否调用 `supersedeOwnHolders()`。`isHolding` 读取的是无锁快照 `snapshot.record.is_some()`，而旧引擎在 `NetworkGuard::apply_locked` 中先执行 `pfctl -E` 与 `pfctl -a ... -f -`，返回后才在 `record_applied` 发布快照。若替换请求恰好落在旧引擎首次装载 PF 尚未发布快照（或首连仍在启动中）的窗口，`isHolding` 返回 `false` 而跳过 `supersedeOwnHolders()`；随后旧引擎完成首次装载并响应 `stop()`，拿着未被标记过期的 `own:1` 调用 `guard.release(Some("own:1"))`，直接清空防火墙规则并释放 PF 引用，造成直到新引擎重新 `-E` 装载规则之前整机失去断线保护的真实空窗。
+- 经在 `v0.7.33` 上对照实测（`own-replace` 30 次串行 30/30、`own-replace-mid-load` 10 次 10/10 全部 `holder=own:3`、0 空窗、1 次 `-E`），确认该空窗由 **0.7.34**（提交 `1a370500`）引入：`v0.7.33` 的 `NetworkGuard::is_holding()` 读取 `self.state.lock()` 会等在途 `pfctl` 完成；`0.7.34` 为避免只读 XPC 被慢 `pfctl` 阻塞，将其一并改成了读无锁快照 `snapshot.record.is_some()`。
+- 具体触发路径在 `Sources/Helper/HelperDaemon.swift` 的 `startEngine`：替换正在运行的引擎时，原代码用 `if stoppingEngine != nil, dropProtection, NetworkGuard.shared.isHolding` 决定是否调用 `supersedeOwnHolders()`。旧引擎在 `NetworkGuard::apply_locked` 中先执行 `pfctl -E` 与 `pfctl -a ... -f -`，返回后才在 `record_applied` 发布快照。若替换请求恰好落在旧引擎首次装载 PF 尚未发布快照的窗口，`isHolding` 返回 `false` 而跳过 `supersedeOwnHolders()`；随后旧引擎完成首次装载并响应 `stop()`，拿着未被标记过期的 `own:1` 调用 `guard.release(Some("own:1"))`，直接清空防火墙规则并释放 PF 引用，造成直到新引擎重新 `-E` 装载规则之前整机失去断线保护的真实空窗。
 
 ### 143.2 修复
 - `HelperDaemon.startEngine` 去掉 `, NetworkGuard.shared.isHolding` 守卫：只要 `stoppingEngine != nil && dropProtection`，一律无条件调用 `NetworkGuard.shared.supersedeOwnHolders()`。
@@ -7923,3 +7924,41 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 143.3 验证级别
 - 回归用例（`DROP-17`，`core/scripts/SessionHarness.swift`）：加固 `own-replace` 校验交接全程 0 次中途 `-F rules`/`-X` 且仅 1 次 `-E`；新增 `own-replace-mid-load`（`FAKE_PFCTL_SLEEP_ON_LOAD=0.3` 确定性命中首次装载未发布快照窗口）。修复前 `own-replace-mid-load` 必现空窗失败；修复后通过，且修复后对 `own-replace` 做 30 次空闲 + 30 次并发复测 60/60 零空窗通过。
 - 签名虚拟机实测（macOS 27.3.1，宿主机网络前后一致、残留克隆 0）：`DROP-03`、`DROP-09`、`DROP-16` 与 `OWN-TUN-11`（连着时换服务器）均一次通过（1/1）。
+
+## 一百四十四、网络闸门快照读与持锁决策分离及架构门禁（2026-12-30）
+
+### 144.1 根因与逐处审计
+- 0.7.34 提交 `1a370500` 为解决只读状态 XPC 被慢 `pfctl` 堵住（§141），把 `NetworkGuard` 的全部只读接口（`is_holding`、`is_blocking_own`、`held`、`held_record`、`holder`、`was_superseded`、`is_lan_closed`、`has_pending_login_deadline`、`bootstrap_context`、`direct_addresses`、`dynamic_direct_enabled` 等）统一改成读 `self.snapshot`。只给界面、状态 XPC 与诊断使用的读取走快照完全正确；但拿结果做控制决策或在读取后再调用 `apply`/`release` 的代码在 `pfctl` 装载期间会读到旧状态，并在 0.7.35 上复现出真实漏流量与断网：
+  - **真实漏流量（已在 v0.7.35 复现红灯）**：
+    - `oc_engine/split.rs` `suspend_dynamic_direct`：在并发 `rearm`（正把 `block_direct` 改为 `false`）装载期间读到旧快照 `block_direct == true` 而提前返回，装载结束后 `<ac_direct>` 保持放行，导致掉线/暂停分流时直连地址泄漏；
+    - `oc_engine/split.rs` `rearm_direct_after_sync`：先读旧快照 `inputs` 再 `apply`，若并发 `update_held_allow_networks` 正在移除局域网或放行网段，旧快照会把已移除的网段重新写回 PF 并放开；
+    - `HelperDaemon.swift` `resolveGatewayIPv4`：在 `installLogin` 首次装载期间读到旧快照 `held == nil`，未能拒绝直连网关 DNS 解析而发出直连查询。
+  - **真实断网 / 多拦 / 冲突（已在 v0.7.35 复现红灯）**：
+    - `HelperDaemon.swift` `setDropProtection(false)`（无引擎分支）：在 `adoptAtStart` / `installLogin` 装载期间读到 `isHolding == false`，跳过释放，导致用户关掉断线保护后整机仍被 PF 拦死；
+    - `oc_engine/lifecycle.rs` `take_over_held_set`：在已有拦截装载期间读到 `held() == None` 直接返回；断线保护关着时不释放旧拦截（整机断网），开着时不接管 `holder` 与新网关 IP（新引擎连不上）；
+    - `oc_engine/split.rs` `rearm_direct_after_sync`：在并发 `suspend` 装载期间读到旧快照 `block_direct == false` 而提前返回，导致恢复后 `<ac_direct>` 持续被拦（多拦）；
+    - `HelperDaemon.swift` `reconcileProxyOnly` 与 `isFullyIdle`（经 `oc_engine::local_network_held`）：首次装载期间读到 `false`，导致在正在装载的 PF 拦截之上误启只开代理，或后台服务误判空闲提前退出。
+  - **其他决策点与非决策只读点**：
+    - `HelperDaemon.swift` `ownerGone`（紧跟在 `ownerLost` 之后，`ownerLost` 先持 `state.lock()` 故单测未重现失败，但仍存在解锁到读快照的极窄窗口）、`updateAllowNetworks`（非 root 夹具 `reroute` 未启用，改在 Rust 单测复现锁前快照读错 `login_held`）、`isIdle`、`requestProtectedLogin`、`oc_engine/lifecycle.rs` `finish_manual_stop` / `settle_gate` / `reject_certificate`、`oc_engine/split.rs` `apply_base_pf` / `try_sync_split_routes`、`oc_engine/lifecycle/process.rs` `spawn_next`、`oc_engine.rs` `has_verified_tunnel` 统一改为持锁读取或单锁原子操作；
+    - `split_proxy/managed.rs` `active_vpn_tunnel_if` 原在持有 `ManagedManager.inner` 锁时读 `guard.held()` 快照（慢装载期间可能拿到旧 `utun`），且处于代理转发热路径不可阻塞等 `pfctl`；改为由 `oc_engine/split.rs` 在 `sync_with_egress` / `sync_on_path` 直接传入 `vpn_tunnel_if: Option<&str>`，彻底消除对 `NetworkGuard` 的快照与锁依赖；
+    - 纯界面 / 只读 XPC / 诊断留证点（`HelperDaemon+ReadSnapshot.swift` `getNetworkHeld` / `getOwnProtectionHeld`、`oc_engine/lifecycle.rs` `report` 去重键、`oc_engine/check.rs`、`ffi/diagnostics.rs`、`network_events.rs`、`network_snapshot/system.rs`、`dns_forwarder/candidate.rs`）不改 PF 或路由且不得被慢 `pfctl` 阻塞，保留走快照。
+
+### 144.2 通用做法与锁顺序
+- **显式分离命名**：Rust 侧所有读 `self.snapshot` 的方法统一命名为 `*_snapshot`（`is_holding_snapshot`、`is_blocking_own_snapshot`、`held_snapshot`、`held_record_snapshot`、`expected_rules_snapshot`、`direct_addresses_snapshot`、`excludes_tunnel_dns_snapshot`、`has_pending_login_deadline_snapshot`、`local_network_held_snapshot`），并从 `Snapshot` 移除不再需要的 `own_generation`、`active_own`、`lan_closed` 字段；决策读取统一命名为 `*_locked`（`is_holding_locked`、`held_locked`、`holder_locked`、`direct_addresses_locked`、`has_pending_login_deadline_locked`、`was_superseded_locked`、`is_lan_closed_locked`、`local_network_held_locked`）。Swift 侧仅暴露两个只读 XPC 快照入口（`isBlockingOwnSnapshot`、`localNetworkHeldSnapshot`），其余一律为 `*Locked` 或原子操作。
+- **判断与动作合并为单锁原子操作**：
+  - `Guard::take_over_held_set`：单次 `state.lock()` 内完成检查与释放或接管装载；
+  - `Guard::set_direct_blocked`：单次 `state.lock()` 内完成 `holder`/`direct_table`/`block_direct` 检查并基于最新 `state.record.inputs` 更新装载；
+  - `Guard::release -> bool`：在已持有的 `state.lock()` 退出前直接返回 `still_holding`，`finish_manual_stop` 零额外加锁、不增加断开耗时；
+  - `Guard::owner_lost -> bool`：在 `state.lock()` 内返回 `s.record.is_some() || session_active`，`ownerGone` 直接据此决定是否拉起 App；
+  - `Guard::update_held_allow_networks -> bool`：在 `state.lock()` 内返回是否处于 `login_port` 拦截；
+  - `Guard::gateway_lookup_context_locked`：单次 `state.lock()` 内原子判定是否处于登录拦网并读取引导上下文，`resolveGatewayIPv4` 放到 `.utility` 并发队列执行不堵 XPC 队列；
+  - `Guard::direct_gate_state_locked`：单次 `state.lock()` 为 `settle_gate` 同步返回 `(dynamic_direct_enabled, direct_addresses)`；
+  - `HelperDaemon.setDropProtection(false)`（无引擎）：先 `supersedeOwnHolders()` 串行在途装载并作废旧登录票据，再按 `isHoldingLocked` 释放。
+- **锁顺序与无阻塞保证**：`oc_engine::Core` / `HelperSession.queue` → `NetworkGuard::state` 严格单向，`NetworkGuard` 回调均异步派发，无 AB-BA 死锁；8 个只读状态 XPC 继续全走快照，不被慢 `pfctl` 阻塞；`ManagedManager` 不再触碰 `NetworkGuard`。
+- **架构门禁（`scripts/arch-guard-check.py`）**：新增三条 `RESTRICTED` 规则，按文件与精确次数白名单锁定 Rust `*_snapshot`、`local_network_held_snapshot` 与 Swift `*Snapshot` 的全部允许位置，禁止任何决策代码新增快照读取（附单元测试 `test_decision_code_cannot_read_guard_snapshots`）。
+
+### 144.3 验证级别
+- Rust 单测（`core/src/oc_engine/tests/session_and_policy_tests.rs`、`core/src/network_guard/tests.rs`、`core/src/split_proxy/tests.rs`）：5 条 `oc_engine` 中段装载用例修复前在 v0.7.35 上 5/5 失败红灯，修复后全部通过；另含 `decision_ops_wait_for_slow_pfctl_and_return_locked_truth`、`status_reads_do_not_wait_for_slow_pfctl`、`managed_active_tunnel_interface_comes_from_sync_on_path`。
+- Swift 整环（`scripts/session-test.sh`，登记为 `DROP-18`）：`drop-protection-off-mid-load`、`proxy-only-mid-load`、`resolve-gateway-mid-load` 修复前在 v0.7.35 上 3/3 失败红灯，修复后与 `update-allow-networks-mid-load`、`owner-gone-mid-load`、`status-reads-never-wait-for-slow-pfctl` 及全套 51 项全部通过。
+- 架构门禁与 FFI ABI 检查：`scripts/arch-guard-check.py`、`scripts/arch-guard-check-test.py`、`scripts/ffi-abi-check.py` 通过。
+- 签名虚拟机回归：全部 `DROP-*`、全部 `OWN-TUN-*` 与 `CHAOS-01` 六个种子（插电运行，结果记录于本次合并与验证回报）。

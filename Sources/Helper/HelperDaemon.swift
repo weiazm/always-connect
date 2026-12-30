@@ -105,7 +105,7 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     }
 
     private var isFullyIdle: Bool {
-        session.isIdle && !CLIOrchestrator.localNetworkHeld()
+        session.isIdle && !CLIOrchestrator.localNetworkHeldLocked()
     }
 
     /// Exposed for the grace path; idempotent while a check runs.
@@ -289,7 +289,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     /// No App attached and no session running or retrying.
     var isIdle: Bool {
-        queue.sync { clients.isEmpty && activeParameters == nil && !NetworkGuard.shared.hasPendingLoginDeadline && proxyOnly == nil }
+        queue.sync { clients.isEmpty && activeParameters == nil && !NetworkGuard.shared.hasPendingLoginDeadlineLocked && proxyOnly == nil }
     }
 
     func addClient(_ connection: NSXPCConnection) {
@@ -348,8 +348,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         // briefly re-created a hold (it is released by the engine's own
         // wind-down).
         let sessionActive = (activeParameters != nil || pendingLogin != nil) && !userReleased
-        NetworkGuard.shared.ownerLost(sessionActive: sessionActive)
-        if !userReleased, NetworkGuard.shared.isHolding || sessionActive {
+        let shouldRelaunch = NetworkGuard.shared.ownerLost(sessionActive: sessionActive)
+        if !userReleased, shouldRelaunch {
             relauncher.relaunch()
         } else if proxyOnly != nil {
             // A quit turns the proxies off first: still running means the
@@ -392,7 +392,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let engineActive = engine != nil || stoppingEngine != nil
         let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive)
         if run, proxyOnly == nil {
-            guard !CLIOrchestrator.localNetworkHeld() else {
+            guard !CLIOrchestrator.localNetworkHeldLocked() else {
                 cancelProxyOnlyRetry()
                 proxyOnlyState = .failed("本地网络恢复未确认，可点「恢复网络」")
                 return
@@ -833,13 +833,16 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                     NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
                 }
                 engine.updateDropProtection(on)
-            } else if !on, NetworkGuard.shared.isHolding {
-                // Switched off with no engine to ask: a set a restarted
-                // service adopted or a refused login left (§30.1) goes
-                // now, as the switch promises.
-                CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: NetworkGuard.Reason.user,
-                                                                 proxyOnlyActive: self.proxyOnly != nil)
-                self.reconcileProxyOnly()
+            } else if !on {
+                // Switched off with no engine to ask: supersede any in-flight
+                // login/adoption holder first, then release under the locked
+                // view so a mid-load set can never survive (DESIGN §144).
+                NetworkGuard.shared.supersedeOwnHolders()
+                if NetworkGuard.shared.isHoldingLocked {
+                    CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: NetworkGuard.Reason.user,
+                                                                     proxyOnlyActive: self.proxyOnly != nil)
+                    self.reconcileProxyOnly()
+                }
             }
             if changed && self.engine == nil { ac_reroute_drop_protection_changed() }
             reply(true)
@@ -1008,11 +1011,11 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func updateAllowNetworks(_ networks: [String], withReply reply: @escaping (Bool) -> Void) {
         queue.async {
             let valid = networks.map { $0.trimmingCharacters(in: .whitespaces) }.filter { isValidCIDR($0) }
-            let changed = self.allowNetworks != valid, loginHeld = NetworkGuard.shared.held?.inputs.loginPort != nil
+            let changed = self.allowNetworks != valid
             self.allowNetworks = valid
             guard let engine = self.engine else {
                 // Held with no engine (a refused login, §30.1): skip DNS flush while pre-login pf blocks port 53.
-                NetworkGuard.shared.updateHeldAllowNetworks(valid)
+                let loginHeld = NetworkGuard.shared.updateHeldAllowNetworks(valid)
                 if changed && !loginHeld { ac_reroute_drop_protection_changed() }
                 reply(true)
                 return
@@ -1127,7 +1130,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             guard DispatchTime.now().uptimeNanoseconds < deadline else { reply(0, false, [], ProtectedLoginNotice.requestExpired); return }
             let firewall = NetworkGuard.shared
             let canPrepare = allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
-                && self.activeParameters == nil && !firewall.isHolding
+                && self.activeParameters == nil && !firewall.isHoldingLocked
             let target = GatewayAddress(server)
             let holder = self.startLoginHolder()
             func protect(blockOnly: Bool, notice: String = ProtectedLoginNotice.noTrustedAddress) {
@@ -1157,7 +1160,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             }
             self.pendingLogin = (ticket, target, physical)
             // The anchor audit may have consumed the remainder of the budget.
-            guard DispatchTime.now().uptimeNanoseconds < deadline, !firewall.isHolding else {
+            guard DispatchTime.now().uptimeNanoseconds < deadline, !firewall.isHoldingLocked else {
                 self.finishPendingLogin(ticket, candidate: "", emptyNotice: ProtectedLoginNotice.preparationUnavailable) {
                     reply(0, $0, $1, $2)
                 }
@@ -1239,13 +1242,12 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     func resolveGatewayIPv4(_ host: String, withReply reply: @escaping ([String]) -> Void) {
-        if let held = NetworkGuard.shared.held, held.inputs.loginPort != nil && held.inputs.tunnelIf.isEmpty {
-            reply([]); return
-        }
-        guard let lease = GatewayLookupLease() else { reply([]); return }
         DispatchQueue.global(qos: .utility).async {
+            guard case .allowed(let context) = NetworkGuard.shared.gatewayLookupContextLocked() else {
+                reply([]); return
+            }
+            guard let lease = GatewayLookupLease() else { reply([]); return }
             withExtendedLifetime(lease) {
-                let context = NetworkGuard.shared.gatewayBootstrapContext
                 guard ac_gateway_active(lease.handle),
                       let network = PhysicalNetwork.current(on: context?.physicalIf ?? "") else { reply([]); return }
                 let servers = context?.localDNSServers ?? LocalDNS.servers(for: network.interface)

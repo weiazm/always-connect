@@ -120,7 +120,7 @@ impl Shared {
         if c.physical_gateway.is_some() && c.last_path_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
             self.check_paths(c, "重试前", false);
         }
-        if self.guard.was_superseded(&self.holder) {
+        if self.guard.was_superseded_locked(&self.holder) {
             // A delayed backoff timer may outlive the handover to another engine.
             return;
         }

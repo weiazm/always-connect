@@ -122,7 +122,7 @@ impl CandidateJob {
                         upstreams
                             .tunnel_if
                             .as_deref()
-                            .is_some_and(|iface| guard.excludes_tunnel_dns(iface, *ip))
+                            .is_some_and(|iface| guard.excludes_tunnel_dns_snapshot(iface, *ip))
                     });
                     if excluded {
                         return Sample {

@@ -24,7 +24,7 @@ impl ManagedManager {
                 let mut state = manager.inner.lock().unwrap();
                 if state.desired_rev != rev || state.reconciling_rev.is_some() || !state.path_ready { return; }
                 let Some(routing) = state.routing.clone() else { return; };
-                let tunnel_if = state.allow_vpn_tunnel.then(|| active_vpn_tunnel_if(&state)).flatten();
+                let tunnel_if = active_vpn_tunnel_if(&state);
                 state.reconciling_rev = Some(rev);
                 (state.specs.clone(), routing, state.resolver.clone(), tunnel_if)
             };

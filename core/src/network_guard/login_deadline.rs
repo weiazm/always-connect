@@ -360,8 +360,13 @@ impl Guard {
         }
     }
 
-    pub fn has_pending_login_deadline(&self) -> bool {
+    pub fn has_pending_login_deadline_snapshot(&self) -> bool {
         self.snapshot.lock().unwrap().has_pending_login_deadline
+    }
+
+    pub fn has_pending_login_deadline_locked(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        self.has_pending_deadline_locked(&state)
     }
 
     pub(super) fn has_pending_deadline_locked(&self, state: &State) -> bool {

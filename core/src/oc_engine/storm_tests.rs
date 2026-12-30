@@ -391,7 +391,7 @@ fn stop_aborts_inflight_network_change_and_signals_child_immediately() {
     }
     let loads_after = std::fs::read_to_string(&pf_count_file).unwrap_or_default().lines().count();
     assert_eq!(loads_after, loads_before, "follow_network must not reload PF after stop");
-    assert!(!guard.is_holding(), "PF must remain released after stop");
+    assert!(!guard.is_holding_locked(), "PF must remain released after stop");
     drop(engine);
 }
 

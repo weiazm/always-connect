@@ -40,6 +40,30 @@ RESTRICTED = [
     ("Sources/App/", re.compile(r'\bensureConnection\s*(?:\(\s*)?\{'),
      {"Sources/App/HelperClient.swift": 1, "Sources/App/HelperClient+SplitProxy.swift": 1},
      "ask the background service through HelperClient.ask, which always ends (DESIGN §134.4)"),
+    # NetworkGuard snapshot readers are strictly for read-only UI / status XPC /
+    # diagnostics; decision code must use *_locked or atomic Guard ops (DESIGN §144).
+    ("core/src/", re.compile(r'\.\s*(?:is_holding|is_blocking_own|held|held_record|expected_rules|holder|direct_addresses|excludes_tunnel_dns|has_pending_login_deadline)_snapshot\s*\('),
+     {
+         "core/src/dns_forwarder/candidate.rs": 1,
+         "core/src/ffi/diagnostics.rs": 1,
+         "core/src/ffi/network.rs": 1,
+         "core/src/network_events.rs": 1,
+         "core/src/network_snapshot/system.rs": 2,
+         "core/src/oc_engine.rs": 1,
+         "core/src/oc_engine/check.rs": 3,
+         "core/src/oc_engine/lifecycle.rs": 1,
+     },
+     "decision code must not read NetworkGuard snapshots; use *_locked or an atomic Guard operation (DESIGN §144)"),
+    ("core/src/", re.compile(r'\blocal_network_held_snapshot\b'),
+     {"core/src/oc_engine.rs": 1, "core/src/ffi/oc.rs": 1},
+     "decision code must call local_network_held_locked, not local_network_held_snapshot (DESIGN §144)"),
+    ("Sources/Helper/", re.compile(r'\b(?:isHoldingSnapshot|isBlockingOwnSnapshot|heldSnapshot|holderSnapshot|directAddressesSnapshot|localNetworkHeldSnapshot)\b'),
+     {
+         "Sources/Helper/CLIOrchestrator.swift": 1,
+         "Sources/Helper/HelperDaemon+ReadSnapshot.swift": 2,
+         "Sources/Helper/NetworkGuard.swift": 1,
+     },
+     "Helper decision code must not read NetworkGuard snapshots; use *Locked or an atomic Guard operation (DESIGN §144)"),
 ]
 CODE_LITERAL = re.compile(
     r'//[^\n]*|/\*|\b[bc]?r(?P<rust_hash>\#*)".*?"(?P=rust_hash)'
