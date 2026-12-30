@@ -8331,3 +8331,20 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - `scripts/vm-tests/mock_cstp_gateway.py` 拆分两种控制文件：`reject-session` 返回 HTTP **401** 并记 `session-rejected` + `connect-rejected`；`reject-connect` / `unavailable-connect` 返回 HTTP **503**（文件写入内容时附带 `Retry-After` 头）并记 `connect-rejected`。
 - `OWN-TUN-09`（`scripts/vm-tests/cases_connected.rb`）同步改为两段验证：先用 `reject-session`（401）断言重连 `logins: 1`，再用 `reject-connect`（503）断言保留会话 `logins: 0`。
 - 自动化单测与整环回归（`DROP-22`）：`core/src/oc_engine/hand_back.rs` 单测 + `core/src/oc_engine/transient_gateway_tests.rs` 整环（覆盖 401/403/500/502/503 带与不带 `Retry-After`/504/429/未知码 520/无响应断开、503 恢复 0 次登录、持续 503 达 5 次与时间窗上限仅重登 1 次、上限重登拿回新会话后建隧道又连遇 503 绝不二次要手机确认、断线保护全程不漏与随时断开、手动重登不受影响）及 `scripts/mock-cstp-gateway-test.py`；提交 `c21bec52` 保留未修复代码上的复现用例。待本机负载回落或集成 CI 跑通 Rust 单测与虚拟机 `OWN-TUN-09`。
+
+## 一百五十二、消除只开代理出口保护竞态误拒与控制通道拒绝误报（2026-12-30）
+
+### 152.1 只开代理启用出口保护后的并发误拒（`PRX-20` 根因修复）
+- **现象与根因**：在只开代理模式下启用出口保护后，首次访问受保护 HTTPS 网站偶发被立即重置（`curl 35`）。查清非测试服务端未就绪，而是产品内两处并发竞态：
+  1. App 端 `HelperClient.applyEgress` 在 `setEgressProtection` 返回成功后异步触发 `syncProxyOnly()` → `setDirectRuleText`，即使规则未变，`ProxyOnly::update_rules` 仍无条件调用 `sync_all(None)`，后者无条件调用 `ctl.update(cfg)` 递增 `epoch` 并作废正在进行中的首条 `probe_via_relay`（返回 `"block"` 导致 TCP RST）；修改无关分流规则也会触发同一无谓作废。
+  2. `Routing::set_egress` 每次同步都先执行 `prev.set_relay_opener(None)` 再重新写入 `g.set_relay_opener(Some(opener))`，即使新旧为同一个 `Controller` 也会短时清空 `relay_opener`，并发到达的 `check_connection` 见到 `None` 即立即拒绝（TCP RST）。
+- **修复契约**：
+  - `ProxyOnly::update_rules` 仅在「规则列表未变化且当前无重定向错误（`self.error.is_none()`）」时直接返回；上次重定向失败（`REDIRECT_FAILED`）时再次推送相同规则仍会重试 `sync_all(None)` 恢复。
+  - `ProxyOnly::sync_all` 改为调用 `Controller::update_if_changed`，仅在出口保护配置实际变化时刷新 `epoch` 与缓存（换网仍走 `ctl.invalidate()`，代理变更仍走 `reconcile_proxies`）。
+  - `Routing::set_egress` 先在新 `RelayGate` 安装 `relay_opener` 并替换 `self.egress`，仅当旧控制器与新控制器不是同一实例（`!RelayGate::same_controller`）时才清空旧 `relay_opener`，彻底消除并发空窗。
+- **验证级别**：Rust 确定性并发单测（`core/src/split_proxy/tests/foresight_tests.rs`：`proxy_only_noop_and_unrelated_rule_updates_do_not_abort_inflight_egress_probe`、`set_egress_reattaching_same_controller_never_drops_relay_opener`；`core/src/proxy_only.rs`：`update_rules_with_same_lines_retries_after_redirect_error`），修复前均稳定复现失败、修复后稳定通过；待集成后经虚拟机 `PRX-20`（无重试）复验。
+
+### 152.2 控制通道被立即拒绝时消除 `ac_control_connect` 的 `EINVAL` 误报（`SEC-01` 根因修复）
+- **现象与根因**：`SEC-01` 连续 20 次以未签名客户端连控制套接字时，第 13 次偶发返回 `unavailable`（「菜单栏 App 未运行，或控制通道不可用」）而非 `rejected`，但 App 与控制服务并未退出或重启。`ControlClient.swift:170` 已对对端挂断后的 `setsockopt` `EINVAL` 做了容忍，但 `core/src/control/socket.rs` 的 `connect()` 在 `connect_timeout()` 之后调用 `socket.set_write_timeout(Some(5s))?`；当服务端在 `acceptReady()` 里校验签名失败并立即写回拒绝报文后挂断时，macOS 对已挂断 Unix 套接字的 `setsockopt(SO_SNDTIMEO)` 返回 `EINVAL`（`os error 22`），导致 `ac_control_connect` 返回 `-EINVAL`，上层误判为「App 未运行」。
+- **修复契约**：在 `connect()` 中将 `socket.set_write_timeout(Some(5s))?` 移到 `socket.connect_timeout(...)` 之前，确保无论服务端多快拒绝并挂断，客户端都能拿到有效描述符并读出缓冲区里的 `rejected` 报文。
+- **验证级别**：Rust 确定性并发单测（`core/src/control/socket.rs::tests::connect_survives_immediate_peer_rejection_and_hangup`），修复前稳定在 300 次内复现 `os error 22 (EINVAL)` 失败，修复后连续 5×500=2500 次全过。
