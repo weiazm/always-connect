@@ -70,7 +70,7 @@ ssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost -keyout untrusted.key -out untrusted.pem
 issue company clientAuth
 issue stranger clientAuth
-for who in company stranger; do
+for who in company stranger untrusted; do
     ssl pkcs12 -export -inkey "$who.key" -in "$who.pem" -out "$who.p12" -passout pass:test \
         -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
 done
@@ -115,6 +115,15 @@ start_relay 4473 4474 stranger.p12 company.p12 removed
 python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4473 4474 "$D" company || FAILS=$((FAILS + 1))
 grep -q "client certificate removed: switched" "$W/relay.log" &&
     pass "relay log records switch after certificate removal" || fail "relay log: no removal switch recorded"
+
+# 3c-expired-no-renewal (TIME-04): an expired certificate with no valid renewal
+# rejected at the TLS layer surfaces the dated expiry notice to the App.
+start_relay 4485 4486 untrusted.p12 untrusted.p12 expired-no-renewal
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4485 4486 "$D" untrusted >/dev/null 2>&1 || true
+sleep 0.2
+grep -q "CLIENT_CERT_EXPIRED 公司登录证书已于 .* 过期" "$W/relay-4485.out" &&
+    pass "expired client certificate TLS rejection surfaces dated expiry notice" ||
+    { fail "expired client certificate TLS rejection did not emit CLIENT_CERT_EXPIRED notice"; cat "$W/relay-4485.out"; }
 
 # 3d (F-08): refused or reset gateway handshakes also count toward §30.6 failover;
 # rejected gateway certificates never do.

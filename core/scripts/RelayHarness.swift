@@ -139,9 +139,12 @@ struct RelayHarness {
         var renewal: (() -> CertificateRelay.ClientIdentity?)?
         let removedMode = a.count >= 8 && a[7] == "removed"
         let mode = a.count >= 8 ? a[7] : ""
+        let expiredNoRenewalMode = mode == "expired-no-renewal"
         let keyModes = ["key-prompt", "slow-no-prompt", "dead-after-cert", "prompt-dismissed-dead", "path-events"]
         let isKeyMode = keyModes.contains(mode)
-        if a.count >= 7 && !isKeyMode {
+        if expiredNoRenewalMode {
+            renewal = { nil }
+        } else if a.count >= 7 && !isKeyMode {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
             else { fputs("renewal import failed\n", stderr); exit(2) }
             renewal = {
@@ -151,7 +154,7 @@ struct RelayHarness {
             }
         }
         let relay = CertificateRelay(host: "localhost", port: listen, identity: first,
-                                     expires: renewal == nil || removedMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
+                                     expires: (renewal == nil || removedMode) && !expiredNoRenewalMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
                                      digest: "initial-digest",
                                      renewal: renewal,
                                      isPresent: removedMode ? { $0 != "initial-digest" } : { _ in true },
@@ -239,6 +242,10 @@ struct RelayHarness {
         }
         relay.onGatewayTrustChanged = { trusted in
             print("GATEWAY_TRUST \(trusted ? "accepted" : "rejected")")
+            fflush(stdout)
+        }
+        relay.onClientCertificateExpired = { message in
+            print("CLIENT_CERT_EXPIRED \(message ?? "cleared")")
             fflush(stdout)
         }
         relay.onGatewayUnreachable = { ip in

@@ -940,6 +940,7 @@ impl ProxyOnly {
 
     /// Applies the latest deferred local IP change once the cooldown window has
     /// elapsed. Returns `Some(remaining)` if still inside cooldown.
+    #[cfg(test)]
     pub(crate) fn flush_pending_ip_refresh(&mut self, now: std::time::Instant) -> Option<Duration> {
         let pending = self.pending_ip_refresh.take()?;
         self.update_network_at(pending, now)

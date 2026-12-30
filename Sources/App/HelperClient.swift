@@ -371,7 +371,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
     }
 
-    private static func ownLoginError(_ detail: String) -> String? {
+    static func ownLoginError(_ detail: String) -> String? {
         ControlWire.owned(ac_control_status_label("own_login_failure", detail))
     }
 

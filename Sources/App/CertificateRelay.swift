@@ -85,6 +85,10 @@ final class CertificateRelay {
     /// Called on the relay queue when waiting for the user to approve
     /// using the client certificate's private key in the keychain (F-16).
     var onKeyPermissionChanged: ((Bool) -> Void)?
+    /// Called on the relay queue when the gateway rejects an expired client
+    /// certificate at the TLS layer with no valid renewal in the keychain
+    /// (TIME-04), or with `nil` once a valid certificate is active again.
+    var onClientCertificateExpired: ((String?) -> Void)?
     /// Handshake budgets (overridable in the relay harness to test F-16 quickly).
     var gatewaySilentTimeout: TimeInterval = 10
     var handshakeMaxTimeout: TimeInterval = 20
@@ -158,6 +162,7 @@ final class CertificateRelay {
     private let renewal: (() -> ClientIdentity?)?
     private let isPresent: ((String) -> Bool)?
     private var reportedNoRenewal = false
+    private var clientExpiredMessage: String?
     private let upstreamPort: UInt16
     private let anchor: SecCertificate?
     private let queue = DispatchQueue(label: "com.alwaysconnect.app.relay")
@@ -598,24 +603,47 @@ final class CertificateRelay {
     /// With the automatic choice, an expired or removed identity is swapped
     /// for the best valid candidate in the keychain at the next connection.
     private func identityForNextConnection() -> SecIdentity {
-        guard let renewal else { return clientIdentity }
         let expired = clientExpires.map { $0 <= Date() } ?? false
+        guard let renewal else {
+            if expired, let expires = clientExpires {
+                clientExpiredMessage = Self.expiredMessage(expires: expires, manual: true)
+                if !reportedNoRenewal {
+                    reportedNoRenewal = true
+                    RelayLog.write("manual client certificate expired")
+                }
+            } else {
+                clientExpiredMessage = nil
+            }
+            return clientIdentity
+        }
         let removed = !expired && !clientDigest.isEmpty && (isPresent.map { !$0(clientDigest) } ?? false)
-        guard expired || removed else { return clientIdentity }
+        guard expired || removed else {
+            clientExpiredMessage = nil
+            return clientIdentity
+        }
         if let fresh = renewal(), (fresh.expires ?? .distantFuture) > Date() {
             clientIdentity = fresh.identity
             clientExpires = fresh.expires
             clientDigest = fresh.digest
             setActiveIdentity(digest: fresh.digest, issuer: fresh.issuerDigest, subject: fresh.subjectDigest)
             reportedNoRenewal = false
+            if clientExpiredMessage != nil {
+                clientExpiredMessage = nil
+                onClientCertificateExpired?(nil)
+            }
             RelayLog.write(removed
                 ? "client certificate removed: switched to another valid one in the keychain"
                 : "client certificate expired: switched to the newest valid one in the keychain")
-        } else if !reportedNoRenewal {
-            reportedNoRenewal = true
-            RelayLog.write(removed
-                ? "client certificate removed and the keychain has no valid one"
-                : "client certificate expired and the keychain has no valid one")
+        } else {
+            if expired, let expires = clientExpires {
+                clientExpiredMessage = Self.expiredMessage(expires: expires, manual: false)
+            }
+            if !reportedNoRenewal {
+                reportedNoRenewal = true
+                RelayLog.write(removed
+                    ? "client certificate removed and the keychain has no valid one"
+                    : "client certificate expired and the keychain has no valid one")
+            }
         }
         return clientIdentity
     }
@@ -694,11 +722,17 @@ final class CertificateRelay {
             let after = self.keyPermissionPairs > 0
             if before != after { self.onKeyPermissionChanged?(after) }
         }
+        pair.onClientCertificateRejected = { [weak self] in
+            guard let self, let message = self.clientExpiredMessage else { return }
+            self.onClientCertificateExpired?(message)
+        }
         pair.onClose = { [weak self] outcome in
             guard let self else { return }
             self.pairs.removeValue(forKey: key)
             switch outcome {
-            case .carried: self.silentHandshakes = 0
+            case .carried:
+                self.silentHandshakes = 0
+                if self.clientExpiredMessage == nil { self.onClientCertificateExpired?(nil) }
             case .gatewaySilent:
                 // openconnect was there, the gateway never answered: three
                 // in a row (about a minute) and this address is given up.
@@ -860,6 +894,7 @@ private final class Pair {
     var onClose: ((Outcome) -> Void)?
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
     var onKeyPermissionChanged: ((Bool) -> Void)?
+    var onClientCertificateRejected: (() -> Void)?
     private let gatewaySilentTimeout: TimeInterval
     private let handshakeMaxTimeout: TimeInterval
     private let keyPermissionTimeout: TimeInterval
@@ -1181,7 +1216,23 @@ private final class Pair {
                 break
             }
         }
+        if Self.isClientCertificateRejectedError(error) {
+            onClientCertificateRejected?()
+        }
         onGatewayNetworkFailure?(detail)
+    }
+
+    static func isClientCertificateRejectedError(_ error: NWError) -> Bool {
+        if case .tls(let status) = error {
+            return [
+                errSSLPeerCertExpired,
+                errSSLCertExpired,
+                errSSLPeerBadCert,
+                errSSLPeerAccessDenied,
+                errSSLPeerUnknownCA,
+            ].contains(status)
+        }
+        return false
     }
 
     private func handshakeTimeout() {
@@ -1194,7 +1245,13 @@ private final class Pair {
         let fromClient = source === incoming
         source.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, end, error in
             guard let self, !self.closed else { return }
-            if let error { self.close("receive from \(self.side(fromClient)): \(error)"); return }
+            if let error {
+                if !fromClient, Self.isClientCertificateRejectedError(error) {
+                    self.onClientCertificateRejected?()
+                }
+                self.close("receive from \(self.side(fromClient)): \(error)")
+                return
+            }
             var batch = Data()
             var count = 0
             if let data, !data.isEmpty {
