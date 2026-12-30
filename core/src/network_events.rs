@@ -73,7 +73,7 @@ mod events {
                     "router-arp-failure" => Some(Reason::RouterArpFailure),
                     "address-conflict" => Some(Reason::AddressConflict),
                     "addr-deleted" if crate::split_proxy::tunnel::active_name().as_deref() != Some(&event.interface)
-                        && !crate::network_guard::shared().and_then(|guard| guard.held())
+                        && !crate::network_guard::shared().and_then(|guard| guard.held_snapshot())
                             .is_some_and(|(_, inputs)| inputs.tunnel_if == event.interface) => Some(Reason::AddressDeleted),
                     _ => None,
                 };

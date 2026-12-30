@@ -243,6 +243,7 @@ impl Guard {
         holder: &str,
         inputs: &Inputs,
     ) -> Result<(), String> {
+        crate::dns_forwarder::GatewayPermit::invalidate_all();
         state.login_deadline_needs_recovery = true;
         let rules = text(false, inputs).ok_or("登录保护规则无效")?;
         state
@@ -360,8 +361,13 @@ impl Guard {
         }
     }
 
-    pub fn has_pending_login_deadline(&self) -> bool {
+    pub fn has_pending_login_deadline_snapshot(&self) -> bool {
         self.snapshot.lock().unwrap().has_pending_login_deadline
+    }
+
+    pub fn has_pending_login_deadline_locked(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        self.has_pending_deadline_locked(&state)
     }
 
     pub(super) fn has_pending_deadline_locked(&self, state: &State) -> bool {

@@ -46,12 +46,12 @@ extension HelperSession {
 
     func getNetworkHeld(withReply reply: @escaping (Bool) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            reply(CLIOrchestrator.localNetworkHeld())
+            reply(CLIOrchestrator.localNetworkHeldSnapshot())
         }
     }
 
     func getOwnProtectionHeld(withReply reply: @escaping (Bool) -> Void) {
-        reply(NetworkGuard.shared.isBlockingOwn)
+        reply(NetworkGuard.shared.isBlockingOwnSnapshot)
     }
 
     func getEgressStatus(withReply reply: @escaping (String) -> Void) {

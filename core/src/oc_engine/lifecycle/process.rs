@@ -91,11 +91,19 @@ impl Shared {
     pub(in crate::oc_engine) fn require_login_hold(&self, c: &mut Core) -> bool {
         let Some(port) = c.config.login_port.filter(|_| c.config.drop_protection) else { return true; };
         let inputs = Inputs::login(&c.config.physical_if, c.config.login_gateways.clone(), port);
-        let applied = self.guard.install_login(&self.holder, &inputs).and_then(|()| self.guard.verify_login(&self.holder));
-        if let Err(error) = applied {
-            c.pf_error = Some(error.clone());
-            self.report(c, &error);
-            return false;
+        match self.guard.install_and_verify_login(&self.holder, &inputs) {
+            Ok(false) => {
+                // Drop protection was turned off under the guard lock (§144.4):
+                // skip without setting pf_error or triggering retries.
+                c.pf_error = None;
+                return true;
+            }
+            Ok(true) => {}
+            Err(error) => {
+                c.pf_error = Some(error.clone());
+                self.report(c, &error);
+                return false;
+            }
         }
         c.pf_error = None;
         // Login goes ahead even when old connections were not all cleared;
@@ -120,7 +128,7 @@ impl Shared {
         if c.physical_gateway.is_some() && c.last_path_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
             self.check_paths(c, "重试前", false);
         }
-        if self.guard.was_superseded(&self.holder) {
+        if self.guard.was_superseded_locked(&self.holder) {
             // A delayed backoff timer may outlive the handover to another engine.
             return;
         }

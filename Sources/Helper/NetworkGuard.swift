@@ -115,7 +115,7 @@ final class NetworkGuard {
         Self.take(ac_guard_login_deadline_error(token))
     }
 
-    var hasPendingLoginDeadline: Bool { ac_guard_has_pending_login_deadline() }
+    var hasPendingLoginDeadlineLocked: Bool { ac_guard_has_pending_login_deadline_locked() }
 
     /// Cancel the matching deadline without changing any installed rules.
     func cancelLoginDeadline(_ token: UInt64) { ac_guard_cancel_login_deadline(token) }
@@ -123,24 +123,58 @@ final class NetworkGuard {
     /// Let go of `holder`'s set; nil = whatever is held.
     func release(holder: String?, reason: String) { ac_guard_release(holder, reason) }
 
-    var isHolding: Bool { ac_guard_is_holding() }
-    var isBlockingOwn: Bool { ac_guard_is_blocking_own() }
+    /// Atomically suppress PF loads for current own holders and release any
+    /// active hold under the same state lock (DESIGN §144.4).
+    @discardableResult
+    func disableDropProtectionAndRelease(reason: String) -> Bool {
+        ac_guard_disable_drop_protection_and_release(reason)
+    }
 
-    var held: (holder: String, inputs: Inputs)? {
+    /// Re-allow PF loads for active own holders under the state lock (DESIGN §144.4).
+    func enableDropProtection() { ac_guard_enable_drop_protection() }
+
+    /// Non-blocking snapshot for read-only status XPC only (DESIGN §141, §144).
+    var isBlockingOwnSnapshot: Bool { ac_guard_is_blocking_own_snapshot() }
+
+    /// Authoritative locked readers for Helper decisions (DESIGN §144).
+    var isHoldingLocked: Bool { ac_guard_is_holding_locked() }
+
+    var heldLocked: (holder: String, inputs: Inputs)? {
         struct Held: Decodable { var holder: String; var inputs: Inputs }
-        guard let json = Self.take(ac_guard_held()),
+        guard let json = Self.take(ac_guard_held_locked()),
               let held = try? JSONDecoder().decode(Held.self, from: Data(json.utf8)) else { return nil }
         return (held.holder, held.inputs)
     }
 
-    var gatewayBootstrapContext: Inputs? {
-        guard let json = Self.take(ac_gateway_context()) else { return nil }
-        return try? JSONDecoder().decode(Inputs.self, from: Data(json.utf8))
+    enum GatewayLookupContext: Equatable {
+        case blocked
+        case allowed(Inputs?)
+    }
+
+    /// Decode Rust's locked gateway-lookup response. Missing JSON, decode
+    /// errors and unknown statuses fail closed (`.blocked`); only an explicit
+    /// `"disabled"` (guard not initialized) or `"allowed"` permits lookup (§144).
+    static func decodeGatewayLookupContext(_ json: String?) -> GatewayLookupContext {
+        struct Payload: Decodable { var status: String; var context: Inputs? }
+        guard let json,
+              let payload = try? JSONDecoder().decode(Payload.self, from: Data(json.utf8)) else {
+            return .blocked
+        }
+        switch payload.status {
+        case "disabled": return .allowed(nil)
+        case "allowed": return .allowed(payload.context)
+        default: return .blocked
+        }
+    }
+
+    func gatewayLookupContextLocked() -> GatewayLookupContext {
+        Self.decodeGatewayLookupContext(Self.take(ac_gateway_lookup_context_locked()))
     }
 
     func supersedeOwnHolders() { ac_guard_supersede_own_holders() }
 
-    func updateHeldAllowNetworks(_ networks: [String]) {
+    @discardableResult
+    func updateHeldAllowNetworks(_ networks: [String]) -> Bool {
         ac_guard_update_held_allow_networks(networks.joined(separator: ","))
     }
 
@@ -158,8 +192,8 @@ final class NetworkGuard {
 
     func flushDirect() { ac_guard_flush_direct() }
 
-    var directAddresses: [String] {
-        (Self.take(ac_guard_direct_addresses()) ?? "").split(separator: ",").map(String.init)
+    var directAddressesLocked: [String] {
+        (Self.take(ac_guard_direct_addresses_locked()) ?? "").split(separator: ",").map(String.init)
     }
 
     /// IPv4 or IPv6 literal (inet_pton), the only gateway form pf accepts.
@@ -169,7 +203,7 @@ final class NetworkGuard {
         return inet_pton(AF_INET, value, &v4) == 1 || inet_pton(AF_INET6, value, &v6) == 1
     }
 
-    var holder: String? { Self.take(ac_guard_holder()) }
+    var holderLocked: String? { Self.take(ac_guard_holder_locked()) }
 
     /// JSON string value of the old-connection notice (§94.2), if any.
     var oldStateNoticeJSON: String? { Self.take(ac_guard_old_state_notice_json()) }
@@ -183,7 +217,8 @@ final class NetworkGuard {
 
     func ownerAttached() { ac_guard_owner_attached() }
 
-    func ownerLost(sessionActive: Bool = false) { ac_guard_owner_lost(sessionActive) }
+    @discardableResult
+    func ownerLost(sessionActive: Bool = false) -> Bool { ac_guard_owner_lost(sessionActive) }
 
     func adoptAtStart() { ac_guard_adopt_at_start() }
 
@@ -251,31 +286,33 @@ func ac_guard_arm_login_deadline(_ holder: UnsafePointer<CChar>, _ physical: Uns
 func ac_guard_finish_login_deadline(_ token: UInt64, _ gateways: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_login_deadline_status") func ac_guard_login_deadline_status(_ token: UInt64) -> Int32
 @_silgen_name("ac_guard_login_deadline_error") func ac_guard_login_deadline_error(_ token: UInt64) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_guard_has_pending_login_deadline") func ac_guard_has_pending_login_deadline() -> Bool
+@_silgen_name("ac_guard_has_pending_login_deadline_locked") func ac_guard_has_pending_login_deadline_locked() -> Bool
 @_silgen_name("ac_guard_cancel_login_deadline") func ac_guard_cancel_login_deadline(_ token: UInt64)
 @_silgen_name("ac_guard_apply")
 private func ac_guard_apply_c32(_ holder: UnsafePointer<CChar>, _ connected: UInt32, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { ac_guard_apply_c32(holder, connected ? 1 : 0, inputs) }
 @_silgen_name("ac_guard_release") func ac_guard_release(_ holder: UnsafePointer<CChar>?, _ reason: UnsafePointer<CChar>)
-@_silgen_name("ac_guard_is_holding") func ac_guard_is_holding() -> Bool
-@_silgen_name("ac_guard_is_blocking_own") func ac_guard_is_blocking_own() -> Bool
-@_silgen_name("ac_guard_held") func ac_guard_held() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_gateway_context") func ac_gateway_context() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_guard_holder") func ac_guard_holder() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_guard_disable_drop_protection_and_release") func ac_guard_disable_drop_protection_and_release(_ reason: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ac_guard_enable_drop_protection") func ac_guard_enable_drop_protection()
+@_silgen_name("ac_guard_is_holding_locked") func ac_guard_is_holding_locked() -> Bool
+@_silgen_name("ac_guard_is_blocking_own_snapshot") func ac_guard_is_blocking_own_snapshot() -> Bool
+@_silgen_name("ac_guard_held_locked") func ac_guard_held_locked() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_gateway_lookup_context_locked") func ac_gateway_lookup_context_locked() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_guard_holder_locked") func ac_guard_holder_locked() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_supersede_own_holders") func ac_guard_supersede_own_holders()
-@_silgen_name("ac_guard_update_held_allow_networks") func ac_guard_update_held_allow_networks(_ n: UnsafePointer<CChar>)
+@_silgen_name("ac_guard_update_held_allow_networks") func ac_guard_update_held_allow_networks(_ n: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_guard_update_login_networks")
 private func ac_guard_update_login_networks(_ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_add_direct") func ac_guard_add_direct(_ ips: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_guard_remove_direct") func ac_guard_remove_direct(_ ips: UnsafePointer<CChar>)
 @_silgen_name("ac_guard_flush_direct") func ac_guard_flush_direct()
-@_silgen_name("ac_guard_direct_addresses") func ac_guard_direct_addresses() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("ac_guard_direct_addresses_locked") func ac_guard_direct_addresses_locked() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_last_release") func ac_guard_last_release() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_owner_attached") func ac_guard_owner_attached()
-@_silgen_name("ac_guard_owner_lost") private func ac_guard_owner_lost_c32(_ sessionActive: UInt32)
+@_silgen_name("ac_guard_owner_lost") private func ac_guard_owner_lost_c32(_ sessionActive: UInt32) -> Bool
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-func ac_guard_owner_lost(_ sessionActive: Bool) { ac_guard_owner_lost_c32(sessionActive ? 1 : 0) }
+func ac_guard_owner_lost(_ sessionActive: Bool) -> Bool { ac_guard_owner_lost_c32(sessionActive ? 1 : 0) }
 @_silgen_name("ac_guard_adopt_at_start") func ac_guard_adopt_at_start()
 @_silgen_name("ac_guard_text")
 private func ac_guard_text_c32(_ connected: UInt32, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

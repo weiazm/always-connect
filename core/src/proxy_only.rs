@@ -611,7 +611,7 @@ impl ProxyOnly {
         let ok = redirect::sync_with_egress(
             &mut self.session, table, &self.forwarder, &self.routes, self.no_routes, gate, local_egress,
             self.network.interface.as_deref().map(|interface| (interface, self.network.gateway.as_deref().unwrap_or(""))),
-            change, &[], false);
+            change, &[], None);
         self.error = (!ok).then_some(REDIRECT_FAILED);
         self.publish_view();
         if !ok { network_guard::log(REDIRECT_FAILED); }

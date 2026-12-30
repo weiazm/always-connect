@@ -503,12 +503,17 @@ fn route_state_path(support: &Path) -> PathBuf {
     support.join("route-state")
 }
 
-/// "The local network is still held closed": the gate holds a set, or
-/// the tunnel section records route changes that still need restoring.
-pub fn local_network_held(support: &Path) -> bool {
+/// Non-blocking snapshot for read-only status XPC (§141, §144).
+pub fn local_network_held_snapshot(support: &Path) -> bool {
+    network_guard::shared().is_some_and(|g| g.is_holding_snapshot()) || crate::route_owner::held(support)
+}
+
+/// Authoritative locked check for Helper decisions (idle exit, proxy-only
+/// start): waits for any in-flight `pfctl` load (§144).
+pub fn local_network_held_locked(support: &Path) -> bool {
     // Direct host-route cleanup does not close the physical default path.
     // Keep that journal for diagnosis without stranding UI or idle shutdown.
-    network_guard::shared().is_some_and(|g| g.is_holding()) || crate::route_owner::held(support)
+    network_guard::shared().is_some_and(|g| g.is_holding_locked()) || crate::route_owner::held(support)
 }
 
 /// Release with no engine running (§20.4, §25.2, §30.1): the gate, the
@@ -816,6 +821,10 @@ pub struct Shared {
     /// Set atomically by Engine::stop so an in-flight network refresh aborts
     /// before touching routes or PF again (§141).
     stopping: AtomicBool,
+    /// Latest requested drop-protection toggle so rapid off->on / on->off->on
+    /// sequences skip stale intermediate events (§144.4).
+    drop_protection_epoch: AtomicU64,
+    drop_protection_desired: AtomicBool,
     manual_flag_path: PathBuf,
     timer_seq: AtomicU64,
     /// The last state and detail handed to the service: an unchanged one is
@@ -850,6 +859,7 @@ impl Engine {
         let protected_sites = egress_active(&config)
             .then(|| Arc::new(config.egress.as_ref().expect("active").protected_sites()));
         let key_permission_waiting = Arc::new(AtomicBool::new(false));
+        let drop_protection_initial = config.drop_protection;
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 respawn_waiting: false,
@@ -967,6 +977,8 @@ impl Engine {
             gate: direct_gate::DirectGate::default(),
             child_pid: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            drop_protection_epoch: AtomicU64::new(0),
+            drop_protection_desired: AtomicBool::new(drop_protection_initial),
             manual_flag_path: support.join("manual-disconnect"),
             timer_seq: AtomicU64::new(0),
             last_report: Mutex::new(None),
@@ -1094,6 +1106,8 @@ impl Engine {
         self.send(Event::DirectDomains(d));
     }
     pub fn update_drop_protection(&self, on: bool) {
+        self.shared.drop_protection_desired.store(on, Ordering::SeqCst);
+        self.shared.drop_protection_epoch.fetch_add(1, Ordering::SeqCst);
         self.send(Event::DropProtection(on));
     }
     pub fn update_allow_networks(&self, n: Vec<String>) {
@@ -1135,7 +1149,7 @@ impl Engine {
     }
 
     pub fn verified_tunnel(&self, incident: u64) -> bool {
-        self.info().verified_incident == Some(incident) && !self.shared.guard.was_superseded(&self.shared.holder)
+        self.info().verified_incident == Some(incident) && !self.shared.guard.was_superseded_locked(&self.shared.holder)
     }
 
     pub fn set_key_permission_waiting(&self, waiting: bool) {

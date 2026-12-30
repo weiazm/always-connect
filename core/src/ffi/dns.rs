@@ -159,9 +159,11 @@ pub extern "C" fn ac_gateway_system_bootstrap(held:i32)->bool {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_gateway_context() -> *mut c_char {
-    crate::network_guard::shared().and_then(|guard|guard.bootstrap_context())
-        .and_then(|context|serde_json::to_string(&context).ok()).map(owned).unwrap_or(std::ptr::null_mut())
+pub extern "C" fn ac_gateway_lookup_context_locked() -> *mut c_char {
+    let value = crate::network_guard::shared()
+        .map(|guard| guard.gateway_lookup_context_locked())
+        .unwrap_or_else(crate::network_guard::GatewayLookupContext::disabled);
+    serde_json::to_string(&value).ok().map(owned).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]

@@ -274,11 +274,11 @@ fn queued_rule_removal_revokes_route_pf_and_rejects_late_reply() {
     let epoch = engine.shared.core.lock().unwrap().forwarder.as_ref().unwrap().epoch();
     assert!(dns_event(&engine, epoch, "direct.example", true));
     assert_eq!(engine.shared.routes.addresses(), vec!["203.0.113.9"]);
-    assert_eq!(engine.shared.guard.direct_addresses(), vec!["203.0.113.9"]);
+    assert_eq!(engine.shared.guard.direct_addresses_locked(), vec!["203.0.113.9"]);
     engine.update_direct_domains(vec![]);
     assert!(!dns_event(&engine, epoch, "direct.example", true), "old query must stay invalid after removal");
     assert!(engine.shared.routes.addresses().is_empty());
-    assert!(engine.shared.guard.direct_addresses().is_empty());
+    assert!(engine.shared.guard.direct_addresses_locked().is_empty());
     assert!(!std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap().contains("203.0.113.9"));
     engine.stop(false, false);
     assert!(!dns_event(&engine, epoch, "direct.example", true));
@@ -391,7 +391,7 @@ fn socket_late_answers_cannot_restore_revoked_routes_or_cross_dns_sessions() {
                 assert_eq!(dns_forwarder::ipv4_answers(&request(client_tcp, &query, Duration::from_secs(3)).unwrap()),
                     vec![Ipv4Addr::new(203, 0, 113, 9)]);
                 assert_eq!(engine.shared.routes.addresses(), vec!["203.0.113.9"]);
-                assert_eq!(engine.shared.guard.direct_addresses(), vec!["203.0.113.9"]);
+                assert_eq!(engine.shared.guard.direct_addresses_locked(), vec!["203.0.113.9"]);
                 let pending_query = query.clone();
                 let pending = std::thread::spawn(move || request(client_tcp, &pending_query, Duration::from_millis(400)));
                 seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -407,7 +407,7 @@ fn socket_late_answers_cannot_restore_revoked_routes_or_cross_dns_sessions() {
                 release_tx.send(()).unwrap();
                 let late = pending.join().unwrap();
                 let stale_route = engine.shared.routes.addresses().contains(&"203.0.113.19".into());
-                let stale_permit = engine.shared.guard.direct_addresses().contains(&"203.0.113.19".into());
+                let stale_permit = engine.shared.guard.direct_addresses_locked().contains(&"203.0.113.19".into());
                 let journal = std::fs::read_to_string(support.join(crate::route_owner::LEDGER)).unwrap();
                 let withdrawn = !engine.shared.routes.addresses().contains(&"203.0.113.9".into());
                 let fresh = request(client_tcp, &query, Duration::from_secs(3));
@@ -434,7 +434,7 @@ fn vpn_observation_revokes_shared_ip_before_ack_and_protection_rearm() {
     assert!(dns_event(&engine, epoch, "direct.example", true));
     assert!(dns_event(&engine, epoch, "vpn.example", false));
     assert!(engine.shared.routes.addresses().is_empty());
-    assert!(engine.shared.guard.direct_addresses().is_empty());
+    assert!(engine.shared.guard.direct_addresses_locked().is_empty());
     // Reconciliation after a guard release cannot resurrect stale IPs.
     engine.shared.guard.release(Some(&engine.holder()), network_guard::reason::USER);
     {
@@ -676,7 +676,7 @@ fn sinkhole_and_local_dns_answers_cannot_install_routes_or_poison_other_names() 
         let ip=ip.parse().unwrap();
         let answered=commit(&engine,dns_forwarder::Observation { epoch,name:"direct.example".into(),entry:Some("direct.example".into()),addresses:vec![ip],direct:vec![ip] });
         assert!(answered);
-        assert!(engine.shared.routes.addresses().is_empty()); assert!(engine.shared.guard.direct_addresses().is_empty());
+        assert!(engine.shared.routes.addresses().is_empty()); assert!(engine.shared.guard.direct_addresses_locked().is_empty());
         assert!(dns_event(&engine,epoch,"vpn.example",false));
     }
     engine.stop(false,false); assert!(!dns_event(&engine,0,"old.example",true));
@@ -855,29 +855,29 @@ fn optional_route_failure_keeps_initial_and_reenabled_base_protection() {
     {
         let mut c=engine.shared.core.lock().unwrap();
         engine.shared.handle_hook(&mut c,"connect tun=lo0 gateway=198.51.100.1 phys=en0 physgw=192.168.1.1");
-        assert!(engine.shared.guard.is_holding(),"optional failure must not skip base PF");
+        assert!(engine.shared.guard.is_holding_locked(),"optional failure must not skip base PF");
         assert!(c.last_pf.is_some());
-        assert!(engine.shared.guard.direct_addresses().is_empty(),"failed optional installs must grant no dynamic address");
+        assert!(engine.shared.guard.direct_addresses_locked().is_empty(),"failed optional installs must grant no dynamic address");
         assert!(c.route_error.as_deref().unwrap().contains("直连路由安装失败"));
         assert!(c.pf_error.is_none(),"a route failure is not a firewall failure (§80)");
-        engine.shared.update_drop_protection(&mut c,false);assert!(!engine.shared.guard.is_holding());
-        engine.shared.update_drop_protection(&mut c,true);assert!(engine.shared.guard.is_holding());
+        engine.shared.update_drop_protection(&mut c,false);assert!(!engine.shared.guard.is_holding_locked());
+        engine.shared.update_drop_protection(&mut c,true);assert!(engine.shared.guard.is_holding_locked());
         engine.shared.gate.forget();
         engine.shared.load_pf(&mut c,Some("lo0".into()),vec!["198.51.100.1".into()],false);
-        assert!(engine.shared.guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
+        assert!(engine.shared.guard.expected_rules_snapshot().unwrap().contains("pass out quick to <ac_direct>"));
         assert!(engine.shared.guard.add_direct(&["203.0.113.9".into()]));
         let failure=tool.with_extension("fail");std::fs::write(&failure,"").unwrap();
         assert!(!engine.shared.sync_split_routes(&mut c));
-        assert!(engine.shared.guard.is_holding());
-        assert!(!engine.shared.guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>"),"table revocation failure must disable dynamic bypasses");
+        assert!(engine.shared.guard.is_holding_locked());
+        assert!(!engine.shared.guard.expected_rules_snapshot().unwrap().contains("pass out quick to <ac_direct>"),"table revocation failure must disable dynamic bypasses");
         std::fs::remove_file(failure).unwrap();
         assert!(engine.shared.sync_split_routes(&mut c));assert!(c.pf_error.is_none());
         // Table replacement failure while enabling exceptions also keeps
         // the already-loaded conservative base set in force.
         let failure=tool.with_extension("fail");std::fs::write(&failure,"").unwrap();
-        let (_,inputs)=engine.shared.guard.held().unwrap();
+        let (_,inputs)=engine.shared.guard.held_locked().unwrap();
         assert!(engine.shared.guard.apply(&engine.holder(),false,&inputs).is_some());
-        assert!(!engine.shared.guard.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
+        assert!(!engine.shared.guard.expected_rules_snapshot().unwrap().contains("pass out quick to <ac_direct>"));
         std::fs::remove_file(failure).unwrap();
     }
     engine.stop(false,false);assert!(!dns_event(&engine,0,"barrier.example",false));drop(engine);std::fs::remove_dir_all(support).unwrap();

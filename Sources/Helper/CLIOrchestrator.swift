@@ -316,9 +316,16 @@ final class CLIOrchestrator {
         CookieStore.defaultFileURL.deletingLastPathComponent()
     }
 
-    static func localNetworkHeld() -> Bool {
+    /// Non-blocking snapshot for read-only status XPC only (DESIGN §141, §144).
+    static func localNetworkHeldSnapshot() -> Bool {
         _ = NetworkGuard.shared
-        return ac_oc_local_network_held(defaultSupportDir.path)
+        return ac_oc_local_network_held_snapshot(defaultSupportDir.path)
+    }
+
+    /// Authoritative locked check for Helper decisions (DESIGN §144).
+    static func localNetworkHeldLocked() -> Bool {
+        _ = NetworkGuard.shared
+        return ac_oc_local_network_held_locked(defaultSupportDir.path)
     }
 
     /// Daemon start (§26.3): "none", "dropped" or "restored".
@@ -394,8 +401,10 @@ func ac_egress_config_valid(_ json: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_oc_connections_json")
 func ac_oc_connections_json(_ e: OpaquePointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_oc_redact") func ac_oc_redact(_ line: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_oc_local_network_held")
-private func ac_oc_local_network_held(_ support: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ac_oc_local_network_held_snapshot")
+private func ac_oc_local_network_held_snapshot(_ support: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ac_oc_local_network_held_locked")
+private func ac_oc_local_network_held_locked(_ support: UnsafePointer<CChar>) -> Bool
 
 @_silgen_name("ac_oc_undo_journal_at_start")
 private func ac_oc_undo_journal_at_start_c32(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32) -> UnsafeMutablePointer<CChar>?

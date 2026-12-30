@@ -123,6 +123,24 @@ ls -d /tmp/alwaysconnect-product-output.*
         self.assertEqual([error.split(": ")[0] for error in errors], [
             "core/src/oc_engine/check.rs:2", "core/src/oc_engine/lifecycle.rs:2", "core/src/path.rs:1", "Sources/App/Panel.swift:2"])
 
+    def test_decision_code_cannot_read_guard_snapshots(self):
+        self.put("Sources/Helper/HelperDaemon+ReadSnapshot.swift",
+                 "let a = CLIOrchestrator.localNetworkHeldSnapshot()\nlet b = NetworkGuard.shared.isBlockingOwnSnapshot\n")
+        self.put("core/src/network_events.rs", "let _ = guard.held_snapshot();\n")
+        self.assertEqual(guard.check(self.root), [])
+        self.put("Sources/Helper/HelperDaemon.swift", "let x = NetworkGuard.shared.isBlockingOwnSnapshot\nlet y = CLIOrchestrator.localNetworkHeldSnapshot()\n")
+        self.put("core/src/oc_engine/split.rs", "let _ = self.guard.held_snapshot();\n")
+        self.put("core/src/oc_engine/lifecycle.rs", "let a = self.guard.is_blocking_own_snapshot();\nlet b = self.guard.is_holding_snapshot();\n")
+        self.put("core/src/split_proxy/managed.rs", "let _ = crate::oc_engine::local_network_held_snapshot(p);\n")
+        errors = guard.check(self.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "core/src/oc_engine/lifecycle.rs:2",
+            "core/src/oc_engine/split.rs:1",
+            "core/src/split_proxy/managed.rs:1",
+            "Sources/Helper/HelperDaemon.swift:1",
+            "Sources/Helper/HelperDaemon.swift:2",
+        ])
+
     def test_general_limit_accepts_1400_and_rejects_1401(self):
         self.put("Sources/App/Large.swift", "//\n" * 1400)
         self.put("core/src/large.rs", "//\n" * 1401)

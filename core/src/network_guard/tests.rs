@@ -40,10 +40,10 @@ fn new_split_rules_keep_the_tunnel_set_allowlist() {
         strict_dns: true, login_port: Some(443), ..Inputs::default() };
     assert_eq!(guard.apply(&holder, false, &tunnel), None);
     let loaded = count();
-    let original = guard.held_record().unwrap();
+    let original = guard.held_record_snapshot().unwrap();
     assert!(rules().contains("to 198.51.100.7/32 no state"));
     assert_eq!(guard.update_login_networks("directnet:203.0.113.0/24"), None);
-    assert_eq!(guard.held_record(), Some(original));
+    assert_eq!(guard.held_record_snapshot(), Some(original));
     assert_eq!(count(), loaded);
     assert!(rules().contains("to 198.51.100.7/32 no state"));
     assert!(rules().contains("to 192.168.0.0/16 no state"));
@@ -62,12 +62,12 @@ fn held_login_networks_load_once_per_change_and_preserve_the_login() {
     let holder = guard.new_own_holder();
     let inputs = Inputs::login("en0", vec!["192.0.2.1".into()], 443);
     guard.install_login(&holder, &inputs).unwrap();
-    let original = guard.held_record().unwrap();
+    let original = guard.held_record_snapshot().unwrap();
     assert!(rules().contains("to 198.51.100.0/24 no state"));
     let updated = "directnet:203.0.113.0/24\nexcept:ipcidr:203.0.113.128/25\n\
                    directnet:1.2.3.4/33\ndirectnet:::1/128\nipcidr:192.0.2.0/24";
     assert_eq!(guard.update_login_networks(updated), None);
-    let after = guard.held_record().unwrap();
+    let after = guard.held_record_snapshot().unwrap();
     assert_eq!(after, Record {
         inputs: Inputs { allow_networks: LoginNetworks { rules: vec!["203.0.113.0/25".into()], ..Default::default() }.on("en0"), ..original.inputs.clone() },
         ..original
@@ -84,13 +84,13 @@ fn held_login_networks_load_once_per_change_and_preserve_the_login() {
 
     // 本地局域网直连 off: only the rules' own networks stay open.
     assert_eq!(guard.update_login_networks("directnet:198.51.100.0/24"), None);
-    let open = guard.held_record().unwrap().inputs.allow_networks;
+    let open = guard.held_record_snapshot().unwrap().inputs.allow_networks;
     guard.close_lan(true);
-    assert_eq!(guard.held_record().unwrap().inputs.allow_networks, ["198.51.100.0/24"]);
+    assert_eq!(guard.held_record_snapshot().unwrap().inputs.allow_networks, ["198.51.100.0/24"]);
     guard.install_login(&holder, &inputs).unwrap();
-    assert_eq!(guard.held_record().unwrap().inputs.allow_networks, ["198.51.100.0/24"], "the next login opened it again");
+    assert_eq!(guard.held_record_snapshot().unwrap().inputs.allow_networks, ["198.51.100.0/24"], "the next login opened it again");
     guard.close_lan(false);
-    assert_eq!(guard.held_record().unwrap().inputs.allow_networks, open);
+    assert_eq!(guard.held_record_snapshot().unwrap().inputs.allow_networks, open);
 
     // What the gateway left out follows the same switch, in this connection only.
     let modem = "to 172.31.240.0/20 no state";
@@ -161,15 +161,15 @@ fn failed_table_removal_is_not_reported_as_clean() {
     assert!(guard.apply(&holder, false, &inputs).is_none());
     assert!(guard.add_direct(&["203.0.113.9".into()]));
     assert!(guard.refresh_bootstrap_dns("en5", &["192.168.2.1".into()]));
-    let (_, refreshed) = guard.held().unwrap();
+    let (_, refreshed) = guard.held_locked().unwrap();
     assert_eq!(refreshed.physical_if, "en5");
     assert_eq!(refreshed.local_dns_servers, vec!["192.168.2.1"]);
-    assert_eq!(guard.direct_addresses(), vec!["203.0.113.9"]);
+    assert_eq!(guard.direct_addresses_locked(), vec!["203.0.113.9"]);
     assert!(!guard.remove_direct(&["203.0.113.9".into()]));
-    assert_eq!(guard.direct_addresses(), vec!["203.0.113.9"]);
+    assert_eq!(guard.direct_addresses_locked(), vec!["203.0.113.9"]);
     std::fs::write(dir.path().join("allow-delete"), "").unwrap();
     assert!(guard.remove_direct(&["203.0.113.9".into()]));
-    assert!(guard.direct_addresses().is_empty());
+    assert!(guard.direct_addresses_locked().is_empty());
 }
 
 #[test]
@@ -181,9 +181,9 @@ fn service_restart_keeps_base_protection_without_replaying_dynamic_bypasses() {
     let inputs = Inputs { tunnel_if: "utun5".into(), gateway_ips: vec!["198.51.100.1".into()], physical_if: "en0".into(), allow_networks: vec![], local_dns_servers: vec![], tunnel_dns_servers: vec![], direct_table: true, strict_dns: true, block_direct: false, ..Inputs::default() };
     assert!(guard.apply(&holder, false, &inputs).is_none()); assert!(guard.add_direct(&["203.0.113.9".into()]));
     let recovered = Arc::new(Guard::new(settings())); recovered.adopt_at_start(); recovered.owner_attached();
-    assert!(recovered.is_holding()); assert!(recovered.held().unwrap().1.block_direct);
-    assert!(!recovered.expected_rules().unwrap().contains("pass out quick to <ac_direct>"));
-    assert_eq!(recovered.direct_addresses(), vec!["203.0.113.9"]);
+    assert!(recovered.is_holding_locked()); assert!(recovered.held_locked().unwrap().1.block_direct);
+    assert!(!recovered.expected_rules_snapshot().unwrap().contains("pass out quick to <ac_direct>"));
+    assert_eq!(recovered.direct_addresses_locked(), vec!["203.0.113.9"]);
     recovered.release(None, reason::USER);
 }
 
@@ -206,21 +206,21 @@ fn a_hold_left_by_the_retired_native_engine_is_adopted_and_can_always_be_release
     };
     // Fail closed first: no tunnel of the old client, no open DNS, TCP to the gateway only.
     let guard = start();
-    assert!(guard.is_holding() && guard.is_blocking_own());
+    assert!(guard.is_holding_locked() && guard.is_blocking_own_snapshot());
     assert!(rules().contains("proto tcp to 198.51.100.7 port 443 no state"));
     assert!(rules().ends_with("block drop out quick all\n") && !rules().contains("utun9"));
     // The user's "restore the direct network" lets go of it.
     guard.release(None, reason::USER);
-    assert!(!guard.is_holding() && rules().is_empty());
+    assert!(!guard.is_holding_locked() && rules().is_empty());
     assert!(!dir.path().join("guard.json").exists());
     // A new connection takes it over and can release it as its own.
     let guard = start();
     let holder = guard.new_own_holder();
     guard.install_login(&holder, &Inputs::login("en0", vec!["192.0.2.1".into()], 443)).unwrap();
-    assert_eq!(guard.holder().as_deref(), Some(holder.as_str()));
+    assert_eq!(guard.holder_locked().as_deref(), Some(holder.as_str()));
     assert!(!rules().contains("198.51.100.7"));
     guard.release(Some(&holder), reason::USER);
-    assert!(!guard.is_holding() && rules().is_empty());
+    assert!(!guard.is_holding_locked() && rules().is_empty());
 }
 
 #[test]
@@ -266,7 +266,7 @@ exit 0
     assert_eq!(std::fs::read_to_string(dir.path().join("table")).unwrap(), "203.0.113.9\n", "final rule reload must not leave an empty table");
     std::fs::write(dir.path().join("fail-final"), "").unwrap();
     assert!(guard.apply(&holder, false, &inputs).is_some());
-    assert!(guard.held().unwrap().1.block_direct, "failure after activation must return to the conservative base");
+    assert!(guard.held_locked().unwrap().1.block_direct, "failure after activation must return to the conservative base");
     assert!(!std::fs::read_to_string(dir.path().join("rules")).unwrap().contains("pass out quick to <ac_direct>"));
     guard.release(None, reason::USER);
 }
@@ -279,7 +279,7 @@ fn gateway_bootstrap_does_not_replace_an_active_engines_physical_dns() {
     let engine = crate::oc_engine::Engine::new(crate::oc_engine::Config { no_routes: true, test_active: true, support_dir: dir.path().to_string_lossy().into(), script_path: "/usr/bin/true".into(), ..Default::default() }, crate::oc_engine::Hooks { state: Box::new(|_, _| {}), terminal: Box::new(|_| {}), network_available: Box::new(|| true), physical_network: Box::new(|_| None), local_dns: Box::new(|_| vec![]), system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| false), stopped: Box::new(|| {}) }, guard.clone());
     let holder = engine.holder(); let inputs = Inputs { tunnel_if: "utun5".into(), physical_if: "en7".into(), gateway_ips: vec!["198.51.100.1".into()], local_dns_servers: vec!["192.168.7.1".into()], strict_dns: true, ..Default::default() };
     assert!(guard.apply(&holder, false, &inputs).is_none());
-    let changed = guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]); let held = guard.held().unwrap().1;
+    let changed = guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]); let held = guard.held_locked().unwrap().1;
     engine.stop(false, false); drop(engine); guard.release(None, reason::USER);
     assert!(!changed, "a resolver call cannot override the active engine's physical path"); assert_eq!(held.physical_if, "en7"); assert_eq!(held.local_dns_servers, vec!["192.168.7.1"]);
 }
@@ -320,7 +320,7 @@ esac
         allow_networks: vec!["192.168.1.0/24".into()], direct_table: true, strict_dns: true, ..Inputs::default() };
     assert!(guard.add_direct(&["203.0.113.9".into()]));
     assert_eq!(guard.apply(&holder, false, &inputs), None);
-    assert_eq!(guard.held_record().unwrap().token.as_deref(), Some("1001"));
+    assert_eq!(guard.held_record_snapshot().unwrap().token.as_deref(), Some("1001"));
 
     // Simulate external `pfctl -d`: pf disabled, anchor cleared.
     std::fs::remove_file(dir.path().join("enabled")).unwrap();
@@ -329,7 +329,7 @@ esac
     // Next apply drops stale token 1001, runs -E again, reloads anchor, confirms active.
     assert_eq!(guard.apply(&holder, false, &inputs), None);
     assert!(dir.path().join("enabled").exists(), "pf must be re-enabled");
-    assert_eq!(guard.held_record().unwrap().token.as_deref(), Some("1002"));
+    assert_eq!(guard.held_record_snapshot().unwrap().token.as_deref(), Some("1002"));
     assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().contains("block drop out quick all"));
 
     // If -E leaves pf disabled, load must fail instead of reporting success.
@@ -420,11 +420,11 @@ esac"#,
 
     // While pfctl holds Guard::state, status reads must finish well under 0.5 s.
     let read_start = Instant::now();
-    assert!(guard.is_holding());
-    assert!(guard.is_blocking_own());
-    assert!(guard.held().is_some());
-    assert!(!guard.has_pending_login_deadline());
-    let _ = guard.direct_addresses();
+    assert!(guard.is_holding_snapshot());
+    assert!(guard.is_blocking_own_snapshot());
+    assert!(guard.held_snapshot().is_some());
+    assert!(!guard.has_pending_login_deadline_snapshot());
+    let _ = guard.direct_addresses_snapshot();
     let elapsed = read_start.elapsed();
     let _ = std::fs::write(&release, "");
     assert_eq!(worker.join().unwrap(), None);
@@ -433,4 +433,176 @@ esac"#,
         "status reads waited {:?} behind slow pfctl",
         elapsed
     );
+}
+
+#[test]
+fn decision_ops_wait_for_slow_pfctl_and_return_locked_truth() {
+    // Regression (§144): decision operations (is_holding_locked, owner_lost,
+    // update_held_allow_networks, gateway_lookup_context_locked, release) must
+    // serialize on Guard::state rather than reading stale pre-load snapshots.
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("pf-started");
+    let release_gate = dir.path().join("pf-release");
+    let extra = format!(
+        r#"case "$*" in
+    *" -f -")
+        if [ -f "$d/slow-once" ]; then
+            rm -f "$d/slow-once"
+            : > "{}"
+            i=0
+            while [ ! -f "{}" ] && [ "$i" -lt 200 ]; do
+                sleep 0.02
+                i=$((i + 1))
+            done
+        fi ;;
+    *"-F rules")
+        if [ -f "$d/fail-unload" ]; then exit 1; fi ;;
+esac"#,
+        started.display(),
+        release_gate.display(),
+    );
+    let tool = write_pfctl_stub(dir.path(), &extra);
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+
+    // 1. Mid-first-load: snapshot still says not holding, while locked readers
+    //    and atomic ops wait and observe the committed login hold.
+    std::fs::write(dir.path().join("slow-once"), "").unwrap();
+    let g1 = Arc::clone(&guard);
+    let h1 = holder.clone();
+    let t1 = std::thread::spawn(move || g1.install_login(&h1, &login));
+    let wait_start = Instant::now();
+    while !started.exists() {
+        assert!(wait_start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!guard.is_holding_snapshot(), "snapshot is still empty mid-first-load");
+
+    let rel = release_gate.clone();
+    let unblocker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = std::fs::write(&rel, "");
+    });
+    // update_held_allow_networks must return login_held = true under state.lock().
+    assert!(guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
+    assert!(guard.gateway_lookup_context_locked().is_blocked());
+    assert!(guard.is_holding_locked());
+    assert!(guard.owner_lost(false), "owner_lost must report held=true under lock");
+    assert_eq!(t1.join().unwrap(), Ok(()));
+    let _ = unblocker.join();
+
+    // 2. release() returns exact still_holding under the same lock.
+    std::fs::write(dir.path().join("fail-unload"), "").unwrap();
+    assert!(guard.release(Some(&holder), reason::USER), "failed pfctl -F must report still_holding=true");
+    std::fs::remove_file(dir.path().join("fail-unload")).unwrap();
+    assert!(!guard.release(Some(&holder), reason::USER), "successful pfctl -F must report still_holding=false");
+}
+
+#[test]
+fn install_login_invalidates_existing_gateway_permits() {
+    // Regression (§144): a GatewayPermit claimed before install_login starts
+    // must become inactive as soon as install_login runs, and refresh_bootstrap_dns
+    // must reject pre-login holds so a racing lookup can never send DNS packets.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let permit = crate::dns_forwarder::GatewayPermit::claim().expect("permit claimed");
+    assert!(permit.active(), "permit starts active before pre-login block");
+    let holder = guard.new_own_holder();
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    assert_eq!(guard.install_login(&holder, &login), Ok(()));
+    assert!(!permit.active(), "install_login must invalidate previously claimed gateway permits");
+    assert!(crate::dns_forwarder::resolve_gateway_with(&permit, "203.0.113.1", &[], "lo0").is_empty());
+    assert!(!guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]),
+        "refresh_bootstrap_dns must reject pre-login holds");
+    assert!(!guard.release(Some(&holder), reason::USER));
+}
+
+#[test]
+fn disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores() {
+    // Regression (§144.4): turning drop protection off while an engine holds or
+    // is about to load PF must atomically mark the current holder suppressed
+    // and release PF under the same state lock. Subsequent queued loads for
+    // that holder become silent no-ops (no pfctl, no guard.json, no error),
+    // crash recovery sees no saved hold, and re-enabling or starting a new
+    // protected login restores normal PF loading.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let tool = write_pfctl_stub(dir.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\n", log.display()));
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let mut inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        direct_table: true,
+        strict_dns: true,
+        block_direct: false,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(guard.is_holding_locked());
+    assert!(dir.path().join("guard.json").exists());
+
+    // Single-lock suppress + release.
+    assert!(!guard.disable_drop_protection_and_release(reason::USER));
+    assert!(!guard.is_holding_locked());
+    assert!(!dir.path().join("guard.json").exists());
+    let log_after_disable = std::fs::read_to_string(&log).unwrap();
+
+    // Queued engine loads for the same holder must not touch pfctl, must not
+    // recreate guard.json, and must not return an error.
+    inputs.allow_networks = vec!["10.0.0.0/8".into()];
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(matches!(guard.set_direct_blocked(&holder, true), DirectToggleOutcome::NoChange));
+    assert_eq!(guard.audit_pf(&holder), None);
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    assert_eq!(guard.install_and_verify_login(&holder, &login), Ok(false));
+    assert!(!guard.is_holding_locked());
+    assert!(!dir.path().join("guard.json").exists());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), log_after_disable,
+        "suppressed holder must not invoke pfctl after disable_drop_protection_and_release");
+
+    // Simulate background-service crash + restart adoption: must not adopt any hold.
+    let restarted = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    restarted.adopt_at_start();
+    assert!(!restarted.is_holding_locked(), "crash restart after drop-protection off must not adopt a ghost hold");
+
+    // Legitimate entry 1: re-enabling drop protection restores PF loading for the same holder.
+    guard.enable_drop_protection();
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(guard.is_holding_locked());
+    assert!(!guard.disable_drop_protection_and_release(reason::USER));
+
+    // Legitimate entry 2: a fresh protected login holder (own:2 > suppressed own:1)
+    // is never blocked by an earlier engine's drop-off suppression.
+    let next_holder = guard.new_own_holder();
+    assert_eq!(guard.install_login(&next_holder, &login), Ok(()));
+    assert!(guard.is_holding_locked());
+    assert!(!guard.release(None, reason::USER));
 }

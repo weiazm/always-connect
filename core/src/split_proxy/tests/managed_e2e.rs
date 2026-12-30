@@ -8,7 +8,7 @@ fn start(lines: &[String], expected: usize) -> Rig {
     assert_eq!(specs.len(), expected, "managed rules lost during parsing");
     let manager = managed::shared();
     manager.stop_all();
-    manager.sync_on_path(specs, relay.routing.clone(), None, Some(("wifi", "router")), false);
+    manager.sync_on_path(specs, relay.routing.clone(), None, Some(("wifi", "router")), None);
     // Cold start with zero traffic must stay in zero-child Standby.
     assert_eq!(manager.running_process_count(), 0, "unused managed proxy must not eagerly spawn");
     relay
@@ -239,7 +239,7 @@ pub(super) fn check_routes(_manifest: &str, _wire: Vec<String>, origin: &Origin,
         let new_table = Table::parse(&rotated);
         let new_specs = new_table.active_managed_specs();
         swap_relay.routing.set_table(new_table);
-        manager.sync_on_path(new_specs, swap_relay.routing.clone(), None, Some(("wifi", "router")), false);
+        manager.sync_on_path(new_specs, swap_relay.routing.clone(), None, Some(("wifi", "router")), None);
         let cut = swap_relay.listener.reroute(&swap_relay.routing, false);
         assert!(cut >= 1, "reroute must cut established stream when same index changes credentials");
         let _ = target_old.write_all(b"after-rotate");
@@ -269,14 +269,14 @@ pub(super) fn check_routes(_manifest: &str, _wire: Vec<String>, origin: &Origin,
         let new_table = Table::parse(&rotated);
         let new_specs = new_table.active_managed_specs();
         cold_swap.routing.set_table(new_table);
-        manager.sync_on_path(new_specs, cold_swap.routing.clone(), None, Some(("wifi", "router")), false);
+        manager.sync_on_path(new_specs, cold_swap.routing.clone(), None, Some(("wifi", "router")), None);
         assert_eq!(manager.running_process_count(), 0);
         assert_closed(&cold_swap, "node0.interop.example", origin);
         manager.stop_all();
         let restored_table = Table::parse(&lines);
         let restored_specs = restored_table.active_managed_specs();
         cold_swap.routing.set_table(restored_table);
-        manager.sync_on_path(restored_specs, cold_swap.routing.clone(), None, Some(("wifi", "router")), false);
+        manager.sync_on_path(restored_specs, cold_swap.routing.clone(), None, Some(("wifi", "router")), None);
         assert_eq!(manager.running_process_count(), 0);
         round_trip(&mut cold_swap.open("node0.interop.example", port), "");
         manager.stop_all();

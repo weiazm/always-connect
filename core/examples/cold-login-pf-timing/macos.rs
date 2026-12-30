@@ -705,7 +705,7 @@ fn stop_guard(guard: &Arc<Guard>, holder: &str, ticket: u64) -> Result<LoginDead
     // reload the anchor after the holder's normal release.
     guard.cancel_login_deadline(ticket);
     guard.release(Some(holder), reason::USER);
-    if guard.is_holding() || guard.has_pending_login_deadline() {
+    if guard.is_holding_locked() || guard.has_pending_login_deadline_locked() {
         return Err("guard_release_unconfirmed");
     }
     Ok(status)

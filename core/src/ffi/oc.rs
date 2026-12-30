@@ -225,8 +225,13 @@ pub extern "C" fn ac_oc_redact(line: *const c_char) -> *mut c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn ac_oc_local_network_held(support: *const c_char) -> bool {
-    c_str(support).is_some_and(|d| oc_engine::local_network_held(std::path::Path::new(&d)))
+pub extern "C" fn ac_oc_local_network_held_snapshot(support: *const c_char) -> bool {
+    c_str(support).is_some_and(|d| oc_engine::local_network_held_snapshot(std::path::Path::new(&d)))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_oc_local_network_held_locked(support: *const c_char) -> bool {
+    c_str(support).is_some_and(|d| oc_engine::local_network_held_locked(std::path::Path::new(&d)))
 }
 #[no_mangle]
 pub extern "C" fn ac_oc_undo_journal_at_start(support: *const c_char, boot: *const c_char,

@@ -67,7 +67,7 @@ pub extern "C" fn ac_lan_network_check() -> *mut c_char {
 pub extern "C" fn ac_network_check_without_engine() -> *mut c_char {
     use crate::network_check;
     let guard = crate::network_guard::shared();
-    let snapshot = || guard.as_ref().and_then(|g| g.held_record());
+    let snapshot = || guard.as_ref().and_then(|g| g.held_record_snapshot());
     let before = snapshot();
     let mut rows = if let Some(expected) = before.as_ref().and_then(network_check::held_own_expected) {
         network_check::run(&expected)

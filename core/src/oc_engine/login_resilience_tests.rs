@@ -937,10 +937,10 @@ exit 1
         }
         assert_eq!(terminal.recv_timeout(WAIT).ok(), Some(Terminal::ServerDisconnected as i32));
         if drop_protection {
-            assert!(guard.is_holding() && guard.is_blocking_own(),
+            assert!(guard.is_holding_locked() && guard.is_blocking_own_snapshot(),
                 "drop protection ON must keep pf blocking after ServerDisconnected");
         } else {
-            assert!(!guard.is_holding(),
+            assert!(!guard.is_holding_locked(),
                 "drop protection OFF must release pf to direct network after ServerDisconnected");
             assert!(engine.shared.core.lock().unwrap().forwarder.is_none(),
                 "drop protection OFF must stop split forwarder on ServerDisconnected");
