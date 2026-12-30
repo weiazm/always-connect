@@ -1588,11 +1588,10 @@ struct SessionHarness {
                 let held = sync { session.getNetworkHeld(withReply: $0) } == true
                 let ownHeld = sync { session.getOwnProtectionHeld(withReply: $0) } == true
                 let splitJSON = sync { session.getSplitStatus(withReply: $0) } ?? ""
-                return held && ownHeld && splitJSON.contains("\"pfConfirmed\":false")
-            }, "unconfirmed PF hold stays visible in getNetworkHeld/getOwnProtectionHeld while pfConfirmed=false")
-            let splitJSON = sync { session.getSplitStatus(withReply: $0) } ?? ""
-            check(splitJSON.contains("断线保护状态未确认"),
-                  "split status reports unconfirmed pfError (got: \(splitJSON))")
+                return held && ownHeld
+                    && splitJSON.contains("\"pfConfirmed\":false")
+                    && splitJSON.contains("断线保护状态未确认")
+            }, "unconfirmed PF hold stays visible in getNetworkHeld/getOwnProtectionHeld while pfConfirmed=false and pfError reports unconfirmed")
             let t0 = Date()
             check(disconnect(session), "disconnect replied while pfctl -s info still failing")
             let elapsed = Date().timeIntervalSince(t0)
