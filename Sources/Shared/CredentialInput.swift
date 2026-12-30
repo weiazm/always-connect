@@ -21,7 +21,23 @@ enum CredentialInput {
         value.unicodeScalars.contains { $0 == "\n" || $0 == "\r" || $0 == "\0" }
     }
 
-    static func sanitizePassword(_ raw: String) -> Result<String, String> {
+    enum ValidationResult: Equatable {
+        case success(String)
+        case failure(String)
+
+        struct ValidationError: Error {
+            let message: String
+        }
+
+        func get() throws -> String {
+            switch self {
+            case .success(let value): return value
+            case .failure(let message): throw ValidationError(message: message)
+            }
+        }
+    }
+
+    static func sanitizePassword(_ raw: String) -> ValidationResult {
         let stripped = stripTrailingLineBreaks(raw)
         if containsForbiddenLineChars(stripped) {
             return .failure("密码中间不能包含换行符或空字符，请重新输入。")
@@ -29,7 +45,7 @@ enum CredentialInput {
         return .success(stripped)
     }
 
-    static func sanitizeSingleLine(_ raw: String, fieldLabel: String) -> Result<String, String> {
+    static func sanitizeSingleLine(_ raw: String, fieldLabel: String) -> ValidationResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if containsForbiddenLineChars(trimmed) {
             return .failure("\(fieldLabel)不能包含换行符或空字符，请重新填写。")

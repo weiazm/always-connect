@@ -8804,6 +8804,7 @@ expect = [
 ]
 refs = ["DESIGN §147.4"]
 
+[[case]]
 id = "STA-01"
 feature = "own-connection"
 type = "complex"
@@ -8963,6 +8964,7 @@ expect = [
 ]
 refs = ["DESIGN §146.1"]
 
+[[case]]
 id = "FILE-01"
 feature = "drop-protection"
 type = "fault"
@@ -9062,6 +9064,7 @@ expect = [
 ]
 refs = ["DESIGN §146.2"]
 
+[[case]]
 id = "MIG-01"
 feature = "app-update"
 type = "regression"
@@ -9140,6 +9143,7 @@ expect = [
 ]
 refs = ["DESIGN §146.3"]
 
+[[case]]
 id = "EDGE-01"
 feature = "own-connection"
 type = "edge"
@@ -9219,6 +9223,7 @@ expect = [
 ]
 refs = ["DESIGN §146.4"]
 
+[[case]]
 id = "EDGE-05"
 feature = "own-connection"
 type = "regression"
@@ -9244,6 +9249,7 @@ expect = [
 refs = ["DESIGN §146.6"]
 notes = "C-07 边界输入审计发现：含换行的密码写入 openconnect 开放 stdin 后，换行后字节可被当作二次验证码提交；单行脱敏无法遮蔽跨行 XML 密码"
 
+[[case]]
 id = "SVC-23"
 feature = "background-service"
 type = "regression"
@@ -9265,6 +9271,7 @@ expect = [
 refs = ["DESIGN §146.7"]
 notes = "C-04 状态矩阵审计发现：installHelper 此前仅等待 connecting/authenticating/awaitingApproval，未覆盖登录准备与重连等验证码，且缺少并发互斥"
 
+[[case]]
 id = "EDGE-06"
 feature = "split-direct"
 type = "regression"
@@ -9289,6 +9296,7 @@ expect = [
 refs = ["DESIGN §146.8"]
 notes = "C-07 边界输入审计发现：用户填写中文或国际化域名规则此前被拒或悄然无法命中 DNS 线上的 Punycode 查询"
 
+[[case]]
 id = "SHOW-01"
 feature = "own-connection"
 type = "ui"
@@ -9785,6 +9793,7 @@ expect = [
 ]
 refs = ["DESIGN §148"]
 
+[[case]]
 id = "SIM-01"
 feature = "own-connection"
 type = "functional"

@@ -298,14 +298,16 @@ def extract_external_commands(root):
     commands = set()
     errors = []
 
-    cmd_new_re = re.compile(r"\bCommand::new\s*\(\s*([^)]+?)\s*\)")
+    cmd_new_re = re.compile(r"\bCommand::new\s*\(\s*((?:(?:crate::child_io::)?system_tool\s*\([^)]*\)|[^)]+?))\s*\)")
     rust_helper_call_re = re.compile(
         r'\b(?:system_command|read_command|read_bounded|get|read)\s*\(\s*"(/(?:sbin|usr/sbin|usr/bin|bin)/[^"]+)"'
     )
     for rel, code in iter_production_rust(root):
         for match in cmd_new_re.finditer(code):
             arg = match.group(1).strip()
-            lit = re.fullmatch(r'"([^"]+)"', arg)
+            lit = re.fullmatch(r'"([^"]+)"', arg) or re.fullmatch(
+                r'(?:crate::child_io::)?system_tool\s*\(\s*"([^"]+)"\s*\)', arg
+            )
             if lit:
                 commands.add(Path(lit.group(1)).name)
                 continue

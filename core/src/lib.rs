@@ -89,6 +89,9 @@ pub mod on_demand;
 
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
 mod persisted_files_tests;
+#[cfg(test)]
 mod boundary_input_tests;
+#[cfg(test)]
 mod env_soak_tests;
