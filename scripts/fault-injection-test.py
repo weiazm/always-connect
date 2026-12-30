@@ -34,7 +34,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core" / "scripts" / "fault-stubs"))
 import driver  # noqa: E402
 
-FLOWS = ("connect-disconnect", "routes-direct-lifecycle", "drop-toggle", "proxy-only-lifecycle")
+FLOWS = (
+    "connect-disconnect",
+    "routes-direct-lifecycle",
+    "drop-toggle",
+    "proxy-only-lifecycle",
+    "drop-reconnect-on",
+    "drop-reconnect-off",
+    "switch-server",
+    "prelogin-approval-and-challenge",
+    "egress-lifecycle",
+    "split-direct-and-proxy-change",
+    "sleep-wake",
+    "service-update-and-sigterm",
+    "recover-quit-and-run-fallback",
+    "external-pf-tamper",
+)
+
+# Flow #6: recordable now; full fault injection waits for Batch 丁 route fix merge.
+PENDING_ROUTE_FIX_FLOWS = ("network-change-and-reip",)
+ALL_FLOWS = FLOWS + PENDING_ROUTE_FIX_FLOWS
 
 # C-01 non-pfctl slow-command overlap matrix (60 cells):
 #   (phase, fault_tool, fault_op, actions)
@@ -233,13 +252,20 @@ def execute_disk_crash_case(harness: Path, work: Path, filename: str, stage: str
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("c01", "c02", "c03", "all"), default="all")
-    parser.add_argument("--flow", choices=FLOWS, default=None)
+    parser.add_argument("--flow", choices=ALL_FLOWS, default=None)
+    parser.add_argument("--include-pending-route-fix", action="store_true")
+    parser.add_argument("--record-only", action="store_true", help="Record baseline command counts only")
     parser.add_argument("--shard", default=None, help="K/N shard selector (1-based)")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("FAULT_JOBS", "2")))
     parser.add_argument("--no-build", action="store_true")
     args = parser.parse_args()
 
-    selected_flows = (args.flow,) if args.flow else FLOWS
+    if args.flow:
+        selected_flows: tuple[str, ...] = (args.flow,)
+    elif args.record_only or args.include_pending_route_fix:
+        selected_flows = ALL_FLOWS
+    else:
+        selected_flows = FLOWS
     modes: tuple[str, ...]
     if args.mode == "c01":
         modes = ()
@@ -250,10 +276,22 @@ def main() -> int:
     else:
         modes = ("fail", "hang", "fake_success", "kill_before", "kill_after")
 
-    work = Path(tempfile.mkdtemp(prefix="ac-fault-inj-"))
+    # Keep Unix socket paths (`egress.sock`) well below macOS's 104-byte sun_path limit.
+    work = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="fi-"))
     try:
         harness = build_harness(work, args.no_build)
         tasks: list[tuple[str, Any]] = []
+
+        if args.record_only:
+            total_calls = 0
+            for flow in selected_flows:
+                trace = record_flow(harness, work, flow)
+                counts = Counter(e["tool"] for e in trace)
+                total_calls += len(trace)
+                tag = " [pending Batch 丁 route fix]" if flow in PENDING_ROUTE_FIX_FLOWS else ""
+                print(f"recorded {flow}{tag}: {len(trace)} external command calls {dict(counts)}", flush=True)
+            print(f"record-only summary: flows={len(selected_flows)} total_recorded_calls={total_calls}")
+            return 0
 
         if args.mode in ("c01", "all"):
             for phase, tool, op, actions in C01_MATRIX:

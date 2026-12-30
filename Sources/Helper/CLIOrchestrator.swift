@@ -123,6 +123,7 @@ final class CLIOrchestrator {
         if let cafile = config.cafile { json["cafile"] = cafile }
         if let max = config.maxAttempts { json["maxAttempts"] = max }
         if let tool = TestSeam.tool("openconnect") { json["testOpenconnect"] = tool }
+        if let gate = TestSeam.tool("gate") { json["testGate"] = gate }
         if let target = config.loginTarget {
             json["loginHost"] = target.host
             json["loginPort"] = Int(target.port)
