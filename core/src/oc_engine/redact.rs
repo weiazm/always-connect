@@ -255,6 +255,80 @@ mod tests {
     }
 
     #[test]
+    fn redaction_covers_unprefixed_multiline_case_attrs_unknown_fields_and_truncated_output() {
+        // 1. Multiline continuation WITHOUT `> ` prefix on `<auth>` and subsequent lines,
+        //    plus arbitrary unknown field names, uppercase/mixed-case tags, attributes,
+        //    and truncated unclosed lines (review-a #4).
+        let mut r = StreamRedactor::default();
+        let lines = [
+            "> <config-auth client=\"vpn\" type=\"auth-reply\">",
+            "<AUTH id=\"reply\" type=\"2fa\">",
+            "  <Username>staff</Username>",
+            "  <answer>NO_PREFIX_OTP</answer>",
+            "  <CustomSecret foo=\"bar\">CUSTOM_SECRET_1",
+            "CUSTOM_SECRET_2</customsecret>",
+            "  <PASSWORD id=\"pw1\">UPPER_PW_PART1",
+            "UPPER_PW_PART2</PASSWORD>",
+            "  <HalfField attr=\"1\">TRUNCATED_TAIL_SECRET",
+        ];
+        let joined: String = lines.iter().map(|l| format!("{}\n", r.redact_line(l))).collect();
+        for leak in [
+            "NO_PREFIX_OTP",
+            "CUSTOM_SECRET_1",
+            "CUSTOM_SECRET_2",
+            "UPPER_PW_PART1",
+            "UPPER_PW_PART2",
+            "TRUNCATED_TAIL_SECRET",
+        ] {
+            assert!(!joined.contains(leak), "stream leaked {leak} in:\n{joined}");
+        }
+        assert!(joined.contains("<Username>staff</Username>"), "username should stay readable:\n{joined}");
+
+        // 2. Single-string redact without `> ` prefix, with attributes, mixed case,
+        //    unknown field names, and truncated output.
+        let single_cases = [
+            (
+                "<auth type=\"x\"><username>staff</username><TokenCode id=\"1\">TOK_999</TokenCode></auth>",
+                &["TOK_999"][..],
+                Some("<username>staff</username>"),
+            ),
+            (
+                "<PASSWORD attr=\"a\">PW_ATTR_CASE</password>",
+                &["PW_ATTR_CASE"][..],
+                None,
+            ),
+            (
+                "<AUTH><Passcode>HALF_UNCLOSED_VAL",
+                &["HALF_UNCLOSED_VAL"][..],
+                None,
+            ),
+            (
+                "<password id=\"p\">HALF_PW_ATTR",
+                &["HALF_PW_ATTR"][..],
+                None,
+            ),
+        ];
+        for (input, leaks, keep) in single_cases {
+            let out = redact_single(input);
+            for leak in leaks {
+                assert!(!out.contains(leak), "redact_single leaked {leak} in: {out}");
+            }
+            if let Some(k) = keep {
+                assert!(out.contains(k), "redact_single must keep {k} in: {out}");
+            }
+        }
+
+        // 3. Incoming gateway response (`< ` prefix) keeps user-facing <message> readable.
+        let mut r_in = StreamRedactor::default();
+        let incoming = "< <config-auth><auth id=\"challenge\"><message>Enter your 6-digit code</message></auth></config-auth>";
+        let out_in = r_in.redact_line(incoming);
+        assert!(
+            out_in.contains("Enter your 6-digit code"),
+            "incoming gateway message must remain readable: {out_in}"
+        );
+    }
+
+    #[test]
     fn engine_stops_without_spawning_on_newline_or_nul_credentials() {
         let cases = [
             ("pw-lf", "staff", "Staff", "good\n999999", LOGIN_PASSWORD_INVALID),
