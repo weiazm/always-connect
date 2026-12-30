@@ -1425,6 +1425,11 @@ fn normal_disconnect_restores_routes_even_when_guard_holds_earlier_prelogin_reco
         let mut c = engine.shared.core.lock().unwrap();
         engine.shared.finish_manual_stop(&mut c);
     }
+    // RouteOwner::restore invokes macOS `/usr/sbin/netstat -rn -f inet`, so
+    // only macOS can confirm route-ledger removal; manual-disconnect removal
+    // still proves across all platforms that finish_manual_stop was not
+    // skipped by the earlier pre-login record.
+    #[cfg(target_os = "macos")]
     assert!(
         !ledger.exists(),
         "normal disconnect with earlier pre-login record must restore/remove route-ledger"
@@ -1444,6 +1449,7 @@ fn normal_disconnect_restores_routes_even_when_guard_holds_earlier_prelogin_reco
         engine.shared.holder
     );
     std::fs::write(&ledger, ledger_body).unwrap();
+    std::fs::write(&manual_flag, "1").unwrap();
     {
         let mut c = engine.shared.core.lock().unwrap();
         engine.shared.finish_manual_stop(&mut c);
@@ -1451,6 +1457,10 @@ fn normal_disconnect_restores_routes_even_when_guard_holds_earlier_prelogin_reco
     assert!(
         ledger.exists(),
         "late finish_manual_stop after strictly newer owner took over must not touch route-ledger"
+    );
+    assert!(
+        manual_flag.exists(),
+        "late finish_manual_stop after strictly newer owner took over must not remove manual-disconnect flag"
     );
     drop(engine);
     let _ = std::fs::remove_dir_all(&support);
