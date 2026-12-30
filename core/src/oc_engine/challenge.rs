@@ -340,17 +340,11 @@ fn sent_fields(line: &str) -> Vec<(&str, std::ops::Range<usize>)> {
 }
 
 /// A login request with every value but the user name masked: a code can
-/// travel in a field of any name.
+/// travel in a field of any name, case, or attribute set (review-a #4).
 pub(super) fn mask_request(line: &str) -> String {
-    let mut out = line.to_string();
-    if line.starts_with("> ") {
-        for (name, value) in sent_fields(line).into_iter().rev() {
-            if name != "username" {
-                out.replace_range(value, "***");
-            }
-        }
-    }
-    out
+    let mut in_auth = false;
+    let mut in_secret_tag = None;
+    redact::scan_and_mask_xml(line, &mut in_auth, &mut in_secret_tag)
 }
 
 /// A one-line answer the gateway form can take.
