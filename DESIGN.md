@@ -1669,7 +1669,7 @@ reconnect 上报）；引擎整环（假 openconnect 模拟一次内部重连：
 - 用户断开后、openconnect 注销的几秒里，迟到的连上通知 / 网络跟随 / 名单更新不再重新加载封网；在途的名单 DNS 答复不再在清理之后补加直连路由。
 - 后台服务启动时清扫上一次崩溃留下的 openconnect 改用 SIGHUP（SIGTERM 会注销会话，App 恢复时要重新手机批准）。
 - 引擎替换的兜底等待由 10 秒改为 20 秒：旧引擎的路由恢复不应落在新会话的路由上。
-- 紧急恢复脚本（含桌面双击版）先移除后台服务的 launchd 注册，确认后台服务进程退出后再结束 App。签名来宾 RCV-02 复现了网页恢复后 App 被重新拉起。旧脚本在 `bootout` 返回后就结束 App，后台服务仍可能在退出途中收到 XPC 断开并尝试恢复会话。现在脚本有界等待，超时只强制结束匹配的 root 后台服务进程，再核对注册与进程。清理网络后，在重新注册空闲服务前扫掉迟到的 App 启动。后台服务未确认退出时继续清理网络，并以失败回执提示停止未确认。面板发起的恢复保留 App 和后台服务注册。
+- 紧急恢复脚本（含桌面双击版）先移除后台服务的 launchd 注册，确认后台服务进程退出后再结束 App。签名来宾 RCV-02 复现了网页恢复后 App 被重新拉起。旧脚本在 `bootout` 返回后就结束 App，后台服务仍可能在退出途中收到 XPC 断开并尝试恢复会话。现在脚本有界等待，超时只强制结束匹配的 root 后台服务进程，再核对注册与进程。清理网络后，在重新注册空闲服务前扫掉迟到的 App 启动。后台服务未确认退出时继续清理网络，并以失败回执提示停止未确认。面板发起的恢复保留 App，但恢复期间同样先 `bootout` 卸下后台服务注册、确认退出并完成清理与最终复核后再重新登记空闲服务（见 §153.1）。
 - 默认路由修复遍历所有 en* 接口。
 验证级别：脚本桩覆盖后台服务延迟退出、强制结束、仍无法退出、迟到启动、面板恢复和只读预览。修复后的签名来宾进程、路由、DNS 与 HTTPS 状态待 RCV-02 复验。
 
@@ -8352,3 +8352,17 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与根因**：`SEC-01` 连续 20 次以未签名客户端连控制套接字时，第 13 次偶发返回 `unavailable`（「菜单栏 App 未运行，或控制通道不可用」）而非 `rejected`，但 App 与控制服务并未退出或重启。`ControlClient.swift:170` 已对对端挂断后的 `setsockopt` `EINVAL` 做了容忍，但 `core/src/control/socket.rs` 的 `connect()` 在 `connect_timeout()` 之后调用 `socket.set_write_timeout(Some(5s))?`；当服务端在 `acceptReady()` 里校验签名失败并立即写回拒绝报文后挂断时，macOS 对已挂断 Unix 套接字的 `setsockopt(SO_SNDTIMEO)` 返回 `EINVAL`（`os error 22`），导致 `ac_control_connect` 返回 `-EINVAL`，上层误判为「App 未运行」。
 - **修复契约**：在 `connect()` 中将 `socket.set_write_timeout(Some(5s))?` 移到 `socket.connect_timeout(...)` 之前，确保无论服务端多快拒绝并挂断，客户端都能拿到有效描述符并读出缓冲区里的 `rejected` 报文。
 - **验证级别**：Rust 确定性并发单测（`core/src/control/socket.rs::tests::connect_survives_immediate_peer_rejection_and_hangup`），修复前稳定在 300 次内复现 `os error 22 (EINVAL)` 失败，修复后连续 5×500=2500 次全过。
+
+## 一百五十三、第二轮交叉审查修复：恢复网络启停、退出收尾与多版本救急（2026-12-30）
+
+对应 `review2-b` 的 R2-12A/B、R2-12C、R2-11A/B/C 与低项 4。
+
+### 153.1 面板「恢复网络」期间后台服务被 launchd 重新拉起（R2-12A/B）
+- **现象与原因**：`reset-network.sh --from-app`（面板「恢复网络」、「强制恢复网络」与 `dev-helper.sh recover` 共用）原只发 `launchctl kill SIGTERM` 与 `kill -9`，未先 `launchctl bootout`。恢复期间面板 2 秒轮询（`MachServices`）或 `kill -9` 触发 `KeepAlive.Crashed` 会立刻由 `launchd` 拉起新后台服务：不仅让结束前的最终复核（§145.4）误报「没能确认 AlwaysConnect 已停止」，若拉起抢在删 `guard.json` 之前还会执行 `adopt_at_start()` 把封网规则重新装回。同时原先 `launchctl bootstrap` 排在最终复核之前，重登记后立即被面板唤醒也会撞上同一误报。
+- **做法**：
+  - `stop_background_service` 与 `daemon_quiescent` 对 `--from-app` 与独立脚本统一先 `launchctl bootout system/com.alwaysconnect.app.helper`（绝不调 `launchctl disable`）并等待进程与登记均退出，再对残留进程 `kill -9`。恢复全程 `KeepAlive.Crashed` 与 `MachServices` 均无法拉起新服务。
+  - 将空闲重登记移到最终安全复核（确认无残留进程、`guard.json` 已删、PF 锚点已空）之后，由 `reload_background_service` 执行并最多重试 3 次（规避 `bootout` 尚未完全释放域时的瞬态退出码 37）；在 `--from-app` 下即便前面的步骤报错，只要没有残留后台服务进程仍会重新登记空闲服务，不留「服务永久停用」状态。救急脚本仍不依赖 App 与网络。
+  - 中断兜底：在 `EXIT` 清理 `on_recovery_exit` 中补上同等条件的空闲重登记（已 `bootout`、非 `--keep-unloaded`、无残留后台服务进程且尚未执行过重登记），并接管 `HUP`、`INT`、`TERM` 走同一出口，同时继续清理临时目录，避免脚本中途被中断后服务一直未登记到下次重启。
+  - 残留进程提示：后台服务始终无法结束导致暂未重新登记时，`# 6 verify` 在普通恢复、清理检查和网页仍打不开三种回执中均明确提示下一步「请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）」。
+  - 面板与防重连：`HelperClient.resettingNetwork` 改为 `@Published`（同步进设置进程快照）；恢复期间 `PanelView` 在 `!manager.helperAvailable` 分支优先显示「正在恢复网络…」，不闪出「后台服务未运行：断线时无法封网 · 安装后台服务」，`HelperClient` 跳过 `refreshStatus()` 与 `probeHelperUnavailable`，且 `helperTransportLost` 传入 `resetting: resettingNetwork` 由 Rust 状态机（`core/src/on_demand/runtime.rs`）抑制 `recover_service`，不会自动重连 VPN。
+- **验证级别**：脚本级（`scripts/reset-network-test.sh` 的 `from-app-race-harness.sh`、`interrupt-harness.sh` 与 `# 6 verify` 断言覆盖 4 种竞争、TERM/HUP/INT/异常退出中断兜底及残留进程重启提示；`scripts/helper-installer-test.sh` 覆盖面板状态与防自动重连接线；去掉修复前均确认失败）。真机/虚拟机全链路待集成后回归。
