@@ -72,6 +72,14 @@ daemon_shutdown = (Path(sys.argv[1]) / "Sources/Helper/HelperDaemon+Shutdown.swi
 assert "CLIOrchestrator.idleExitStep(" in daemon_shutdown
 assert "var isFullyIdle" not in daemon and "stepIdleExit(" in daemon
 
+# Low item 4 (§153.4): both recovery entry points pass preferInstalled based on
+# installedHelperMatchesBundle so an upgraded App with an older background
+# service does not reuse the older installed reset-network.sh.
+net_reset = (app / "NetworkReset.swift").read_text()
+assert "preferInstalled: HelperInstaller.installedHelperMatchesBundle" in net_reset
+force_body = installer.split("static func forceRecover", 1)[1].split("\n    }", 1)[0]
+assert "preferInstalled: installedHelperMatchesBundle" in force_body
+
 # F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
 assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
 assert "QuitRecovery.consumeNonInteractiveQuit()" in entry

@@ -45,13 +45,26 @@ import Foundation
         precondition(leafPin == "certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"")
         precondition(RootBootstrap.leafPinRequirement(from: "identifier \"com.alwaysconnect.app\"") == nil)
         let recover = PrivilegedBundle.recoverBootstrap(bundle: bundle, requirement: requirement, arguments: ["--from-app"])
-        let checkInstalled = recover.range(of: "exec /bin/bash \"$installed\" '--from-app'")!
-        let fallbackCopy = recover.range(of: "/usr/bin/ditto ")!
         let verifyHelper = recover.range(of: "/usr/bin/codesign --verify --strict -R='certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"' \"$helper\"")!
-        precondition(verifyHelper.lowerBound < checkInstalled.lowerBound && checkInstalled.lowerBound < fallbackCopy.lowerBound)
+        let checkInstalled = recover.range(of: "exec /bin/bash \"$installed\" '--from-app'")!
+        let tailInstalled = recover.range(of: "\nrun_verified_installed\n")!
+        let tailSnapshot = recover.range(of: "\nrun_verified_snapshot", range: tailInstalled.upperBound..<recover.endIndex)!
+        precondition(verifyHelper.lowerBound < checkInstalled.lowerBound && tailInstalled.lowerBound < tailSnapshot.lowerBound)
+        // §153.4 (low item 4): when the installed helper is older than the running
+        // App, prefer the verified bundled snapshot first and fall back to the
+        // installed root-private copy only when snapshot creation/bundle lookup fails (rc == 2).
+        let recoverNewer = PrivilegedBundle.recoverBootstrap(
+            bundle: bundle, requirement: requirement, arguments: ["--from-app"], preferInstalled: false)
+        let newerSnap = recoverNewer.range(of: "\nrun_verified_snapshot || snap_rc=$?\n")!
+        let newerFallback = recoverNewer.range(of: "if [ \"$snap_rc\" -eq 2 ]; then\n    run_verified_installed\n")!
+        precondition(newerSnap.lowerBound < newerFallback.lowerBound)
+        precondition(recoverNewer.contains("echo 'App 副本签名校验失败或签名证书不符，已停止。请重新下载可信版本。' >&2\n        exit 1"))
         if CommandLine.arguments.count > 4 {
             try recover.write(to: URL(fileURLWithPath: CommandLine.arguments[4]), atomically: true, encoding: .utf8)
         }
-        print("PASS copy/verify/execute ordering, private staging, recover fast-path, shell and AppleScript quoting")
+        if CommandLine.arguments.count > 5 {
+            try recoverNewer.write(to: URL(fileURLWithPath: CommandLine.arguments[5]), atomically: true, encoding: .utf8)
+        }
+        print("PASS copy/verify/execute ordering, private staging, recover fast-path & upgrade preference, shell and AppleScript quoting")
     }
 }

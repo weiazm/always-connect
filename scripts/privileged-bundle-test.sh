@@ -7,10 +7,11 @@ trap 'rm -rf "$WORK"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
 swiftc -O -parse-as-library "$ROOT/Sources/Shared/PrivatePipe.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" "$ROOT/Sources/App/AppIdentity.swift" "$ROOT/Sources/App/AdminScript.swift" \
     "$ROOT/Sources/Shared/RootBootstrap.swift" "$ROOT/Sources/App/PrivilegedBundle.swift" "$ROOT/core/scripts/PrivilegedBundleTest.swift" -o "$WORK/test"
-"$WORK/test" "$WORK/bootstrap.sh" "$WORK/update.sh" "$WORK/version-check.sh" "$WORK/recover.sh"
+"$WORK/test" "$WORK/bootstrap.sh" "$WORK/update.sh" "$WORK/version-check.sh" "$WORK/recover.sh" "$WORK/recover-newer.sh"
 bash -n "$WORK/bootstrap.sh"
 bash -n "$WORK/update.sh"
 bash -n "$WORK/recover.sh"
+bash -n "$WORK/recover-newer.sh"
 echo 'PASS bootstrap and recover shell syntax (not executed)'
 # The service's own update (§69.11) refuses older versions: run only the
 # version check, on a fake snapshot, never the bootstrap.

@@ -15,7 +15,8 @@ enum NetworkReset {
     static func run(cleanupOnly: Bool = false, completion: @escaping (Outcome) -> Void) {
         let arguments = cleanupOnly ? ["--from-app", "--cleanup-only"] : ["--from-app"]
         PrivilegedBundle.runRecover(arguments: arguments,
-                                    prompt: "AlwaysConnect 要把网络恢复到直连：断开 Cisco，清除它改过的路由、DNS 和防火墙设置。") { result in
+                                    prompt: "AlwaysConnect 要把网络恢复到直连：断开 Cisco，清除它改过的路由、DNS 和防火墙设置。",
+                                    preferInstalled: HelperInstaller.installedHelperMatchesBundle) { result in
             if let code = result.errorNumber {
                 if code == -128 {
                     completion(.cancelled)
