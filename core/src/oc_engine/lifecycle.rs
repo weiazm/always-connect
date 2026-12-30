@@ -234,6 +234,7 @@ impl Shared {
             }
             Event::Woke => {
                 self.egress_invalidate();
+                if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
                 self.recheck_deadlines(c, true);
             }
             Event::NetworkChanged => {
