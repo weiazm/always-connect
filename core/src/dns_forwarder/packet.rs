@@ -485,7 +485,8 @@ pub(super) fn answer_ttl(answer: &[u8]) -> Option<u32> {
 
 pub(crate) fn needs_fallback(query: &[u8], reply: Option<&[u8]>) -> bool {
     let Some(reply) = reply else { return true };
-    reply[3] & 0x0f == 3 || (question(query).is_some_and(|q| q.qtype == TYPE_A)
+    let Some(&flags) = reply.get(3) else { return true };
+    flags & 0x0f == 3 || (question(query).is_some_and(|q| q.qtype == TYPE_A)
         && answer_addresses(reply, query).is_none_or(|addresses| addresses.is_empty()))
 }
 

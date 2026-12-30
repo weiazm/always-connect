@@ -245,6 +245,10 @@ fn ordered_direct_then_vpn_tunnel_then_next_proxy_e2e() {
     round_trip(&mut r.open("c.hop.example", 443), "");
     assert_eq!(p2_tunnel.asked.recv_timeout(Duration::from_secs(3)).unwrap(), "c.hop.example:443");
     assert!(p2_hits.load(Ordering::SeqCst) >= 1, "proxy 2 direct tried before proxy 2 tunnel");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !r.routing.using_tunnel(2) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert!(r.routing.using_tunnel(2), "proxy 2 should report using_tunnel");
 }
 

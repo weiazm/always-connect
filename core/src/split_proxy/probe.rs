@@ -95,7 +95,8 @@ fn lookup(server: &Server, site: &str, dns: &DnsConfig) -> Result<Target, String
         }
     }
     let reply = reply.ok_or("DNS 没有回应")?;
-    match reply[3] & 0x0f {
+    let flags = *reply.get(3).ok_or("DNS 查询失败")?;
+    match flags & 0x0f {
         0 => {}
         3 => return Err("域名不存在".into()),
         _ => return Err("DNS 查询失败".into()),
