@@ -319,6 +319,19 @@ class RegressionCliTests(unittest.TestCase):
         self.assertTrue(all(item["overlap"] for item in long_plan))
         self.assertEqual(len(chaos_cases.chaos_seed_plan({})), 1)
 
+        # --exclude filters specified case IDs and rejects unknown IDs.
+        args = self.args()
+        args.tier = "release"
+        args.exclude = ["PRX-01"]
+        rows, details = regression_cli._run_selection(self.work, data, args)
+        self.assertEqual([r["id"] for r in rows], ["CLI-01", "CHAOS-01"])
+        self.assertEqual(details.get("excluded"), ["PRX-01"])
+        args_bad = self.args()
+        args_bad.tier = "release"
+        args_bad.exclude = ["NOPE-99"]
+        with self.assertRaises(ValueError):
+            regression_cli._run_selection(self.work, data, args_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

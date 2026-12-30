@@ -749,7 +749,7 @@ def stage_proxy_test_server(inputs, *, output=None, cache_dir=None):
     return staged
 
 
-def stage_inputs(reuse_app=False, *, output=None):
+def stage_inputs(reuse_app=False, *, output=None, app_zip=None):
     sha = source_sha()
     paths = (*APP_BUILD_PATHS, "spec/vm-tests", "docs/cli-actions.txt")
     status = command("git", "status", "--porcelain", "--untracked-files=all", "--", *paths,
@@ -757,7 +757,12 @@ def stage_inputs(reuse_app=False, *, output=None):
     if status:
         raise RuntimeError("Commit the App sources and test scripts before staging a signed candidate")
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/console-ocr.swift", "-o", OCR)
-    cached = reusable_app_archive(sha) if reuse_app else None
+    if app_zip is not None:
+        cached = Path(app_zip).expanduser().resolve()
+        if not cached.is_file():
+            raise RuntimeError(f"Prebuilt App archive does not exist: {cached}")
+    else:
+        cached = reusable_app_archive(sha) if reuse_app else None
     if cached is None:
         # The installer keeps the App's file modes. Build with the modes a
         # release has, not this process's private umask.
@@ -3308,6 +3313,8 @@ def main():
     parser.add_argument("--regression-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-app", action="store_true",
                         help="stage only: reuse a signed archive if the App build inputs are unchanged")
+    parser.add_argument("--app-zip", type=Path, default=None,
+                        help="stage only: stage a prebuilt verified signed AlwaysConnect.zip archive")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--chaos-seed", type=int, default=None,
                         help="CHAOS-01: deterministic integer seed for randomized action sequence")
@@ -3345,8 +3352,8 @@ def main():
         os.environ["ALWAYSCONNECT_CHAOS_OVERLAP_RATE"] = str(args.chaos_overlap_rate)
     if args.soak_cycles is not None:
         os.environ["ALWAYSCONNECT_SOAK_CYCLES"] = str(args.soak_cycles)
-    if args.reuse_app and args.action != "stage":
-        parser.error("--reuse-app only applies to stage")
+    if (args.reuse_app or args.app_zip is not None) and args.action != "stage":
+        parser.error("--reuse-app/--app-zip only apply to stage")
     regression_cli.validate(parser, args)
     if args.regression_worker and (args.action != "_batch-worker" or args.case):
         parser.error("Expected a regression batch worker")
@@ -3406,7 +3413,7 @@ def main():
             return int(bool(reclaimed["test_clones"]))
         if args.action == "stage":
             with batch.lock(WORK / "automation.slot-1.lock"), batch.lock(WORK / "automation.slot-2.lock"):
-                stage_inputs(args.reuse_app)
+                stage_inputs(args.reuse_app, app_zip=args.app_zip)
             return 0
         if args.action == "batch":
             return batch.launch(host, args.groups, args.slots, case_id=args.case)
