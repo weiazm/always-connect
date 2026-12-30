@@ -173,12 +173,12 @@ fn boundary_input_idn_and_punycode() {
     // 1. Punycode domains are accepted and matched consistently across SplitRules, egress, config_share.
     let puny = "xn--bcher-kva.example";
     let puny_upper = "XN--BCHER-KVA.EXAMPLE";
-    let rules = dns_forwarder::rules::SplitRules::new(&[puny]);
+    let rules = dns_forwarder::SplitRules::new(&[puny]);
     assert!(rules.matches(puny).is_some(), "Punycode exact domain matches");
     assert!(rules.matches(&format!("sub.{puny}")).is_some(), "Punycode subdomain matches");
     assert!(rules.matches(puny_upper).is_some(), "Punycode match is case-insensitive");
     assert!(egress_control::valid_rule(puny, false), "egress accepts Punycode rule");
-    assert!(config_share::schema::rule_ok(puny).is_ok(), "config_share accepts Punycode rule");
+    assert!(config_share::rule_ok(puny).is_ok(), "config_share accepts Punycode rule");
 
     // 2. Non-ASCII Unicode domain labels are rejected safely without panic by domain validators.
     for unicode_host in ["bücher.example", "测试.example", "sub.🚀.example"] {
@@ -187,7 +187,7 @@ fn boundary_input_idn_and_punycode() {
             "egress rejects non-ASCII domain {unicode_host}"
         );
         assert!(
-            config_share::schema::rule_ok(unicode_host).is_err(),
+            config_share::rule_ok(unicode_host).is_err(),
             "config_share rejects non-ASCII domain {unicode_host}"
         );
     }
@@ -198,7 +198,7 @@ fn boundary_input_idn_and_punycode() {
         "[file]\nkind = \"alwaysconnect-share\"\nformat = 2\n\n\
          [split.direct]\nrules = [\"{puny}\", \"测试.example\"]\n"
     );
-    let parsed = config_share::schema::parse(&share_toml).expect("share with Punycode + Unicode parses");
+    let parsed = config_share::parse(&share_toml).expect("share with Punycode + Unicode parses");
     let direct_rules = &parsed.direct.as_ref().unwrap().rules;
     assert!(direct_rules.contains(&puny.to_string()), "Punycode kept in share rules");
     assert!(!direct_rules.contains(&"测试.example".to_string()), "non-ASCII domain not silently kept as domain rule");
@@ -223,7 +223,7 @@ fn boundary_input_ten_thousand_rules_and_huge_single_lines() {
     let count = 12_000usize;
     let lines: Vec<String> = (0..count).map(|i| format!("site-{i:05}.example")).collect();
     let t0 = Instant::now();
-    let rules = dns_forwarder::rules::SplitRules::new(&lines);
+    let rules = dns_forwarder::SplitRules::new(&lines);
     for i in (0..count).step_by(12) {
         assert!(rules.matches(&format!("www.site-{i:05}.example")).is_some());
     }
@@ -276,14 +276,14 @@ fn boundary_input_ten_thousand_rules_and_huge_single_lines() {
     // 4. 64KB+ single-line inputs across parsers must never panic or stack-overflow.
     let huge_64k = "a".repeat(70_000);
     let huge_domain = format!("{huge_64k}.example");
-    let single_rule = dns_forwarder::rules::SplitRules::new(&[huge_domain.as_str()]);
+    let single_rule = dns_forwarder::SplitRules::new(&[huge_domain.as_str()]);
     assert!(single_rule.matches("normal.example").is_none());
     assert!(!egress_control::valid_rule(&huge_domain, false));
-    assert!(config_share::schema::rule_ok(&huge_domain).is_err());
+    assert!(config_share::rule_ok(&huge_domain).is_err());
 
     // Oversized config_share (> 1 MiB) is rejected cleanly.
     let over_mib = format!("[file]\nkind = \"alwaysconnect-share\"\nformat = 2\n# {}\n", "x".repeat(1_100_000));
-    assert!(config_share::schema::parse(&over_mib).is_err(), ">1 MiB share file must be rejected");
+    assert!(config_share::parse(&over_mib).is_err(), ">1 MiB share file must be rejected");
 
     // 64KB single line through redact() and cisco_import::parse_profile() must not panic.
     let huge_pw_line = format!("<password>{huge_64k}</password>");
