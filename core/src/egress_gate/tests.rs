@@ -1030,16 +1030,23 @@ fn round2_egress_gate_remaining_mutants_killed() {
     assert!(g_tick.groups.contains_key(&2) && g_tick.groups[&2].recent.contains_key(&tgt2));
     g_tick.tick(now + g_tick.cfg.reuse);
     assert!(!g_tick.groups.contains_key(&2), "group with neither pending nor recent must be removed");
-    // Pass flow retained at idle - 1ms and evicted at exact idle; holding flow retained even past idle.
+    // Pass flow retained at idle - 1ms and evicted at exact idle; holding flow (without expiring pending check) retained even past idle.
     let k_pass = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51201, dst: IpAddr::V4(OTHER.into()), dport: 443 };
     g_tick.flows.insert(k_pass, Flow { state: State::Pass, last_seen: now });
-    let k_hold = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51200, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    let k_hold_idle = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51202, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    g_tick.flows.insert(k_hold_idle, Flow {
+        state: State::Holding(Box::new(Held {
+            packets: vec![], bytes: 0, stream: vec![], next: 1, since: now, checking: true,
+            client_isn: 0, last: ClientSeg { seq: 1, ack: 1, has_ack: true, syn: false, len: 0 },
+        })),
+        last_seen: now,
+    });
+    g_tick.verdict(1, r_tick, Verdict::Allow { evidence_at_ms: 30_000 }, now);
     g_tick.tick(now + g_tick.cfg.idle - Duration::from_millis(1));
     assert!(g_tick.flows.contains_key(&k_pass), "pass flow below idle must stay");
-    g_tick.verdict(1, r_tick, Verdict::Allow { evidence_at_ms: 30_000 }, now);
     g_tick.tick(now + g_tick.cfg.idle);
     assert!(!g_tick.flows.contains_key(&k_pass), "pass flow at exact idle must be evicted");
-    assert!(g_tick.flows.contains_key(&k_hold), "holding flow must not be evicted by idle timeout");
+    assert!(g_tick.flows.contains_key(&k_hold_idle), "holding flow must not be evicted by idle timeout");
 
     // 5. Gate::outbound_tcp 600-654 & after_hold 682:34:
     // (a) SYN without ACK on full table -> RST has seq=0, ack=isn+1 (kills 600:72 & -> |/^).

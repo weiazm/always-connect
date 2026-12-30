@@ -451,15 +451,8 @@ fn verify_login_install_and_verify_and_deadline_accessors_cover_all_guards() {
     let started = Instant::now();
     let err = fixture.guard.finish_login_deadline(t_retry, Vec::new());
     assert!(err.is_err());
-    // First load fails and triggers retry_block; second load succeeds after RETRY_DELAY (~250ms).
-    fixture.until(|| {
-        matches!(
-            fixture.guard.login_deadline_status(t_retry),
-            LoginDeadlineStatus::Finished
-                | LoginDeadlineStatus::TimedOutBlocked
-                | LoginDeadlineStatus::ProtectionUnconfirmed
-        )
-    });
+    // First load fails and triggers retry_block; wait until retry transitions to Done (not Retrying).
+    fixture.until(|| !fixture.guard.has_pending_login_deadline_snapshot());
     assert!(
         started.elapsed() >= RETRY_DELAY / 2,
         "retry_block must wait RETRY_DELAY before retrying, elapsed={:?}",

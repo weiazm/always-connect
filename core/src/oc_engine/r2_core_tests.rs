@@ -292,6 +292,7 @@ fn round2_lifecycle_mutants_killed() {
         // 3. publish verified_incident (132:93): drop_protection=false & pf_needs_load=true still publishes verified_incident.
         let alive = Arc::new(AtomicBool::new(true));
         c.child = Some(Child { pid: 999_998, generation: 1, alive: alive.clone() });
+        c.tunnel_if = Some("utun5".into());
         c.hook_fired = true;
         c.finished = false;
         c.direct_certificate_error = None;

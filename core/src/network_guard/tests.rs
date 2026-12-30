@@ -1645,8 +1645,10 @@ esac
         login_port: Some(443),
         ..Inputs::default()
     };
-    let rendered_conn = text(true, &conn_empty_tun).expect("connected rules");
-    assert!(!rendered_conn.contains("port 443"), "connected=true must not use login-only rules: {rendered_conn}");
+    assert!(
+        text(true, &conn_empty_tun).is_none(),
+        "connected=true with empty tunnel_if must not fall into login-only rules"
+    );
 
     // 2. ConfirmError::log_reason & Guard::release_detail exact mappings.
     assert_eq!(pfctl::ConfirmError::Disabled.log_reason(), "pf is not enabled after load");
