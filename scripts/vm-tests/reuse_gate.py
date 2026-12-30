@@ -29,6 +29,10 @@ printf '%s' '{_SEPARATOR}'
 /sbin/ifconfig en0
 printf '%s' '{_SEPARATOR}'
 printf '%s\\n' 'show {_PROXY_DNS_KEY}' quit | /usr/sbin/scutil
+printf '%s' '{_SEPARATOR}'
+/usr/sbin/scutil --dns
+printf '%s' '{_SEPARATOR}'
+printf 'list State:/Network/Service/.*AlwaysConnect.*\\nquit\\n' | /usr/sbin/scutil
 """
 
 _ANCHORS = """
@@ -80,6 +84,8 @@ class Baseline:
     _status: str
     _routes: str
     _aliases: str
+    _dns: str
+    _dns_summary: tuple
     _config: str
     _app_version: str
 
@@ -184,16 +190,130 @@ def _aliases(text, interface):
     return sorted(rows)
 
 
+def _classify_ip(value):
+    try:
+        addr = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return "other"
+    if addr.is_loopback:
+        return "loopback"
+    if addr.is_link_local:
+        return "link-local"
+    if addr.is_private:
+        return f"private-v{addr.version}"
+    if addr.is_global:
+        return f"global-v{addr.version}"
+    return f"special-v{addr.version}"
+
+
+def parse_unicast_dns(scutil_dns):
+    """Return sorted unicast resolvers from `scutil --dns`, ignoring mDNS blocks."""
+    resolvers = []
+    section = "main"
+    current = None
+    for raw in scutil_dns.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("DNS configuration (for scoped queries)"):
+            section = "scoped"
+            continue
+        if line.startswith("resolver #"):
+            if current is not None:
+                resolvers.append(current)
+            current = {
+                "section": section,
+                "domain": None,
+                "search": [],
+                "nameservers": [],
+                "if_index": None,
+                "mdns": False,
+            }
+            continue
+        if current is None:
+            continue
+        if line.startswith("options") and ":" in line and "mdns" in line.split(":", 1)[1].split():
+            current["mdns"] = True
+        elif line.startswith("domain") and ":" in line:
+            current["domain"] = line.split(":", 1)[1].strip()
+        elif line.startswith("search domain[") and ":" in line:
+            current["search"].append(line.split(":", 1)[1].strip())
+        elif line.startswith("nameserver[") and ":" in line:
+            current["nameservers"].append(line.split(":", 1)[1].strip())
+        elif line.startswith("if_index") and ":" in line:
+            current["if_index"] = line.split(":", 1)[1].strip()
+    if current is not None:
+        resolvers.append(current)
+    unicast = [item for item in resolvers if not item["mdns"]]
+    return sorted(
+        (item["section"], item["domain"] or "", tuple(item["search"]),
+         tuple(item["nameservers"]), item["if_index"] or "")
+        for item in unicast
+    )
+
+
+def unicast_dns_fingerprint(scutil_dns):
+    """Hash unicast resolvers from `scutil --dns`, or return None if unavailable."""
+    unicast = parse_unicast_dns(scutil_dns)
+    return _fingerprint(unicast) if unicast else None
+
+
+def _redact_dns_summary(unicast):
+    """Redacted structural summary of unicast resolvers (no domains or raw IPs)."""
+    summary = []
+    for section, domain, search, nameservers, if_index in unicast:
+        iface = re.search(r"\((en\d+|utun\d+|lo\d+)\)", if_index)
+        iface_tag = iface[1] if iface else ("if" if if_index else "none")
+        ns_kinds = tuple(_classify_ip(ns) for ns in nameservers)
+        summary.append(
+            f"{section}:{iface_tag}:dom={int(bool(domain))}:search={len(search)}:ns=[{','.join(ns_kinds)}]"
+        )
+    return tuple(sorted(summary))
+
+
+def _dns_diff_summary(before_summary, after_summary):
+    before_counts = {}
+    for entry in before_summary:
+        before_counts[entry] = before_counts.get(entry, 0) + 1
+    after_counts = {}
+    for entry in after_summary:
+        after_counts[entry] = after_counts.get(entry, 0) + 1
+    added = []
+    removed = []
+    for key in sorted(set(before_counts) | set(after_counts)):
+        delta = after_counts.get(key, 0) - before_counts.get(key, 0)
+        if delta > 0:
+            added.extend([key] * delta)
+        elif delta < 0:
+            removed.extend([key] * (-delta))
+    parts = []
+    if removed:
+        parts.append("removed=" + ";".join(removed[:4]))
+    if added:
+        parts.append("added=" + ";".join(added[:4]))
+    return ", ".join(parts) if parts else "values changed with identical structure"
+
+
+def _dns_fingerprint(scutil_dns, ac_services):
+    _check("AlwaysConnect" not in ac_services, "AlwaysConnect DNS registration remains")
+    unicast = parse_unicast_dns(scutil_dns)
+    _check(bool(unicast), "Guest DNS state unavailable")
+    return _fingerprint(unicast), _redact_dns_summary(unicast)
+
+
 def _network(guest):
-    ipv4, ipv6, lo0, en0, proxy_dns = _call(guest, "/bin/sh", "-ec", _NETWORK).split(_SEPARATOR)
+    parts = _call(guest, "/bin/sh", "-ec", _NETWORK).split(_SEPARATOR)
+    _check(len(parts) == 7, "Guest network state unavailable")
+    ipv4, ipv6, lo0, en0, proxy_dns, scutil_dns, ac_services = parts
     _check(proxy_dns.strip() == "No such key", "Proxy DNS registration remains")
+    dns, dns_summary = _dns_fingerprint(scutil_dns, ac_services)
     routes = _stable_routes(ipv4), _stable_routes(ipv6)
     _check(not any(re.fullmatch(r"198\.19\.128(?:\.0)?/17", dst) for dst, _, _, _ in routes[0]),
            "Synthetic proxy route remains")
     defaults = {(gateway, interface) for dst, gateway, flags, interface in routes[0]
                 if dst == "default" and "U" in flags and re.fullmatch(r"en[0-9]+", interface)}
     _check(bool(defaults), "Direct IPv4 route unavailable")
-    return _fingerprint(routes), _fingerprint((_aliases(lo0, "lo0"), _aliases(en0, "en0"))), defaults
+    return _fingerprint(routes), _fingerprint((_aliases(lo0, "lo0"), _aliases(en0, "en0"))), dns, dns_summary, defaults
 
 
 def _config_digest(guest):
@@ -246,13 +366,16 @@ def _inspect(host, guest, before=None):
                     host.PROTECTION_ANCHOR, _PROXY_ANCHOR).stdout
     _check(anchors in ("present", "absent"), "Project PF anchors unavailable")
     _check(anchors == "absent", "Project PF rules remain")
-    routes, aliases, defaults = _read("Guest network state unavailable", _network, guest)
+    routes, aliases, dns, dns_summary, defaults = _read("Guest network state unavailable", _network, guest)
     _check(before is None or routes == before._routes, "Guest routes changed")
     _check(before is None or aliases == before._aliases, "Guest interface aliases changed")
+    if before is not None and dns != before._dns:
+        diff = _dns_diff_summary(before._dns_summary, dns_summary)
+        raise ReuseGateError(f"Guest DNS state changed ({diff})")
     config = _read("Private config comparison unavailable", _config_digest, guest)
     _check(before is None or config == before._config, "Private config changed")
     _read("Direct TLS probe failed", _direct_tls, host, guest, defaults)
-    return Baseline(identity, app, status, routes, aliases, config, version)
+    return Baseline(identity, app, status, routes, aliases, dns, dns_summary, config, version)
 
 
 def snapshot(host, guest) -> Baseline:

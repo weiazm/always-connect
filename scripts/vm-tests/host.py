@@ -1112,6 +1112,8 @@ def probe_guest_https(guest, name, *, use_system_dns=False):
 @contextmanager
 def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None, loopback=False):
     """Supply a deterministic physical DNS peer inside the disposable guest."""
+    import reuse_gate
+
     hosts = [GUEST_PROBE_HOST]
     if product_probe:
         hosts.append(FALLBACK_PROBE_HOST)
@@ -1119,7 +1121,11 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
         baseline, active_control_dir = guest.dns_fixture
         if not all(name in baseline for name in hosts) or (control_dir and control_dir != active_control_dir):
             raise RuntimeError("The active guest DNS fixture does not cover the nested case")
-        yield baseline
+        guest._dns_fixture_depth = getattr(guest, "_dns_fixture_depth", 1) + 1
+        try:
+            yield baseline
+        finally:
+            guest._dns_fixture_depth = max(1, getattr(guest, "_dns_fixture_depth", 2) - 1)
         return
     address = "127.0.0.1" if loopback else str(ipaddress.IPv4Address(guest.call(
         "/usr/sbin/ipconfig", "getifaddr", "en0", capture_output=True, timeout=8).stdout.strip()))
@@ -1136,6 +1142,11 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
     service = service[1]
     original = guest.root("/usr/sbin/networksetup", "-getdnsservers", service).stdout.split()
     original = [item for item in original if re.fullmatch(r"[0-9a-fA-F:.]+", item) and ("." in item or ":" in item)]
+    before_dns = None
+    with suppress(subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        before_dns = reuse_gate.unicast_dns_fingerprint(
+            guest.call("/usr/sbin/scutil", "--dns", capture_output=True, timeout=6).stdout
+        )
     with launch_dns_peer(guest, DNS_JOB, address, baseline, control_dir):
         await_dns_peer(guest, address, DNS_JOB)
         guest.root("/usr/sbin/networksetup", "-setdnsservers", service, address)
@@ -1150,10 +1161,55 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
 
             await_condition(20, "The guest system resolver did not adopt the test DNS peer", resolver_ready)
             guest.dns_fixture = (baseline, control_dir)
+            guest._dns_fixture_target = (service, address)
+            guest._dns_fixture_depth = 1
             yield baseline
         finally:
             guest.dns_fixture = None
+            guest._dns_fixture_target = None
+            guest._dns_fixture_depth = 0
             guest.root("/usr/sbin/networksetup", "-setdnsservers", service, *(original or ["Empty"]))
+
+            def dns_restored():
+                try:
+                    out = guest.call("/usr/sbin/scutil", "--dns", capture_output=True, timeout=6).stdout
+                    if before_dns is not None:
+                        return reuse_gate.unicast_dns_fingerprint(out) == before_dns
+                    if not original and f"nameserver[0] : {address}" in out:
+                        return False
+                    return "nameserver[0]" in out
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    return False
+
+            with suppress(RuntimeError):
+                await_condition(12, "Guest DNS did not settle back to pre-fixture unicast state", dns_restored)
+
+
+def ensure_test_dns_active(guest, *, only_if_nested=True):
+    """Re-apply the active test_dns server on en0 after a link-down/DHCP fault.
+
+    When `only_if_nested` is true (default), skip re-applying if the caller is
+    about to exit the outermost `test_dns` context immediately — avoiding a
+    redundant `setdnsservers <ip>` followed milliseconds later by `Empty` (OFF-01).
+    """
+    if only_if_nested and getattr(guest, "_dns_fixture_depth", 0) <= 1:
+        return
+    target = getattr(guest, "_dns_fixture_target", None)
+    if not target or not getattr(guest, "dns_fixture", None):
+        return
+    service, address = target
+    guest.root("/usr/sbin/networksetup", "-setdnsservers", service, address)
+
+    def resolver_ready():
+        try:
+            received = guest.call("/usr/bin/dscacheutil", "-q", "host", "-a", "name", "example.com",
+                                  capture_output=True, timeout=6).stdout
+            return "ip_address: 203.0.113.32" in received
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+
+    with suppress(RuntimeError):
+        await_condition(12, "Guest resolver did not re-adopt test_dns after link-down", resolver_ready)
 
 
 def smoke(guest, output):

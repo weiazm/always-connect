@@ -39,6 +39,25 @@ EN0 = """en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
     inet 10.0.0.2 netmask 0xffffff00 broadcast 10.0.0.255
     inet6 fe80::1234%en0 prefixlen 64 secured scopeid 0x4
 """
+SCUTIL_DNS = """DNS configuration
+
+resolver #1
+  nameserver[0] : 192.168.127.1
+  if_index : 4 (en0)
+  flags    : Request A records
+
+resolver #2
+  domain   : local
+  options  : mdns
+  flags    : Request A records
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  nameserver[0] : 192.168.127.1
+  if_index : 4 (en0)
+  flags    : Scoped, Request A records
+"""
 
 
 def reply(stdout):
@@ -72,6 +91,8 @@ class Guest:
         self.lo0 = LO0
         self.en0 = EN0
         self.proxy_dns = "No such key"
+        self.scutil_dns = SCUTIL_DNS
+        self.ac_services = ""
         self.digest = "b" * 64
         self.tls = "200 0 1.1.1.1"
         self.tls_route = "gateway: 10.0.0.1\ninterface: en0\n"
@@ -92,7 +113,10 @@ class Guest:
                 raise self.status
             return reply(json.dumps(self.status))
         if args == ("/bin/sh", "-ec", reuse_gate._NETWORK):
-            return reply(reuse_gate._SEPARATOR.join((self.routes, IPV6_ROUTES, self.lo0, self.en0, self.proxy_dns)))
+            return reply(reuse_gate._SEPARATOR.join((
+                self.routes, IPV6_ROUTES, self.lo0, self.en0, self.proxy_dns,
+                self.scutil_dns, self.ac_services,
+            )))
         if args == ("/usr/bin/ruby", "-e", reuse_gate._CONFIG_DIGEST, self.cli):
             return reply(self.digest)
         if args[0] == "/usr/bin/curl":
@@ -235,6 +259,30 @@ class ReuseGateTests(unittest.TestCase):
     def test_curl_failure_preserves_exit_code_without_private_details(self):
         self.guest.tls = subprocess.CalledProcessError(28, [PRIVATE], stderr=PRIVATE)
         self.assert_rejected("Direct TLS probe exited 28", without_tls=False)
+
+    def test_dns_drift_is_reported_with_redacted_structure_and_ignores_mdns(self):
+        # Transient mDNS block additions must not fail reuse_gate.
+        self.guest.scutil_dns = SCUTIL_DNS + "\nresolver #3\n  domain : 254.169.in-addr.arpa\n  options : mdns\n"
+        self.assertEqual(self.verdict(), {"ok": True, "errors": []})
+        self.guest.commands.clear()
+
+        # Residual AlwaysConnect DNS service key is rejected explicitly.
+        self.guest.ac_services = "subKey [0] = State:/Network/Service/AlwaysConnect/DNS\n"
+        self.assert_rejected("AlwaysConnect DNS registration remains")
+        self.guest.ac_services = ""
+
+        # Unicast DNS drift includes redacted structural diff without leaking raw domain/IP.
+        self.guest.scutil_dns = SCUTIL_DNS + (
+            f"\nresolver #4\n  domain : {PRIVATE}\n  nameserver[0] : 10.99.88.77\n  if_index : 5 (en1)\n"
+        )
+        result = self.verdict()
+        self.assertIs(result["ok"], False)
+        self.assertEqual(len(result["errors"]), 1)
+        err = result["errors"][0]
+        self.assertTrue(err.startswith("Guest DNS state changed ("), err)
+        self.assertIn("added=scoped:en1:dom=1:search=0:ns=[private-v4]", err)
+        self.assertNotIn(PRIVATE, err)
+        self.assertNotIn("10.99.88.77", err)
 
 
 if __name__ == "__main__":

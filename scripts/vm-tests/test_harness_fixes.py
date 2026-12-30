@@ -214,5 +214,51 @@ puts JSON.generate(res)
         self.assertNotEqual(self._run_drop_01_ruby(2, 0, 2, drops=1).returncode, 0)
 
 
+    def test_cfg12_select_dns_replacement_retries_click_without_reopen(self):
+        from contextlib import contextmanager
+        import sharing_cases
+
+        clicks = []
+        moves = []
+        t = [0.0]
+
+        class Screen:
+            def move(self, x, y):
+                moves.append((x, y))
+
+        class FakeUI:
+            def click(self, point):
+                clicks.append(point)
+
+            @contextmanager
+            def connect(self):
+                yield Screen()
+
+            def capture_badge(self, _path):
+                # First click swallowed by focus; second click turns badge green.
+                green = 200 if len(clicks) >= 2 else 0
+                return ({"x": 0.72, "y": 0.37}, green, b"frame")
+
+        class FakeHost:
+            def await_condition(self, _timeout, message, predicate):
+                for _ in range(10):
+                    val = predicate()
+                    if val:
+                        return val
+                    t[0] += 1.0
+                raise RuntimeError(message)
+
+        with unittest.mock.patch.object(sharing_cases, "_switch_center_beside", return_value={"x": 0.76, "y": 0.37}):
+            out = sharing_cases._select_dns_replacement(
+                FakeHost(), FakeUI(), None, {"x": 0.72, "y": 0.37}, b"frame",
+                timeout=12, retry_interval=1.5, max_retries=3, monotonic=lambda: t[0],
+            )
+        self.assertEqual(out[1], 200)
+        self.assertEqual(len(clicks), 2)
+        self.assertEqual(moves, [(60, 1000), (60, 1000)])
+        src = (Path(__file__).parent / "sharing_cases.py").read_text()
+        self.assertNotIn('"/usr/bin/open", "-a"', src)
+
+
 if __name__ == "__main__":
     unittest.main()
