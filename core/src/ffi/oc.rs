@@ -267,6 +267,21 @@ pub extern "C" fn ac_oc_undo_journal_at_start(support: *const c_char, boot: *con
     owned(crate::route_owner::restore_at_start(std::path::Path::new(&dir), c_str(boot).as_deref(), test_active))
 }
 #[no_mangle]
+pub extern "C" fn ac_oc_was_abandoned(e: *const crate::oc_engine::Engine) -> u32 {
+    unsafe { e.as_ref() }.is_some_and(|e| e.was_abandoned()) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn ac_oc_restore_routes_keeping_guard(support: *const c_char, boot: *const c_char,
+                                                     test_active: u32, proxy_only_active: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let test_active = test_active != 0;
+    if let Some(dir) = c_str(support) {
+        oc_engine::restore_routes_keeping_guard(std::path::Path::new(&dir), c_str(boot).as_deref(), test_active, proxy_only_active != 0);
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn ac_oc_restore_without_engine(reason: *const c_char, support: *const c_char,
                                                    boot: *const c_char, test_active: u32, proxy_only_active: u32) {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).

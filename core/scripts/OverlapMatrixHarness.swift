@@ -575,7 +575,7 @@ struct OverlapMatrixHarness {
             // Wait for the requested connection (exact target server + live tunnel) to converge.
             let reached = waitFor(12) {
                 let (currentEngine, hasTunnel, activeServer) = session.queue.sync {
-                    (session.engine.map(ObjectIdentifier.init), session.engine?.tunnelInterface != nil, session.activeParameters?.first)
+                    (session.engine.map(ObjectIdentifier.init), session.engine?.tunnelInterface != nil, session.activeServer)
                 }
                 let engineMatches = !expectsNewEngine || (currentEngine != nil && currentEngine != engineBeforeAction)
                 return engineMatches && hasTunnel && activeServer == expectedServer

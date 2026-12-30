@@ -526,6 +526,23 @@ pub fn local_network_held_locked(support: &Path) -> bool {
     network_guard::shared().is_some_and(|g| g.is_holding_locked()) || crate::route_owner::held(support)
 }
 
+/// Restore routes, tunnel DNS and proxy redirect left by a wedged/killed
+/// session WITHOUT releasing PF / NetworkGuard, so drop protection stays armed
+/// across an abandoned-engine handover (DESIGN §156, R2-9A).
+pub fn restore_routes_keeping_guard(support: &Path, boot: Option<&str>, test_active: bool, proxy_only_active: bool) {
+    let result = crate::route_owner::restore_at_start(support, boot, test_active);
+    if result != "none" {
+        network_guard::log(&format!("route journal on handover: {result}"));
+    }
+    // A running proxy-only session owns this route and redirect now.
+    if proxy_only_active { return; }
+    crate::split_proxy::redirect::release_handover();
+    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
+    if proxied != "none" {
+        network_guard::log(&format!("proxy route on handover: {proxied}"));
+    }
+}
+
 /// Bounded retries when PF is already clear and only `route-ledger` remains
 /// after the last App leaves (DESIGN §153.3, R2-11A).
 pub const IDLE_LEDGER_RETRY_LIMIT: u32 = 3;
@@ -571,17 +588,7 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     if let Some(g) = network_guard::shared() {
         g.release(None, reason);
     }
-    let result = crate::route_owner::restore_at_start(support, boot, test_active);
-    if result != "none" {
-        network_guard::log(&format!("route journal on release: {result}"));
-    }
-    // A running proxy-only session owns this route and redirect now.
-    if proxy_only_active { return; }
-    crate::split_proxy::redirect::release_handover();
-    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
-    if proxied != "none" {
-        network_guard::log(&format!("proxy route on release: {proxied}"));
-    }
+    restore_routes_keeping_guard(support, boot, test_active, proxy_only_active);
 }
 
 fn state_code(s: SessionStatus) -> i32 {
@@ -1237,6 +1244,12 @@ impl Engine {
         if alive.load(Ordering::SeqCst) {
             Self::kill_child_group(pid);
         }
+    }
+
+    /// True once `kill_child()` marked a stopping engine as abandoned so its
+    /// late `finish_manual_stop` skips route/DNS cleanup (DESIGN §156, R2-9A).
+    pub fn was_abandoned(&self) -> bool {
+        self.shared.abandoned.load(Ordering::SeqCst)
     }
 
     pub(super) fn should_kill_process_group(pid: i32) -> bool {

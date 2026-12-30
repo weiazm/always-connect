@@ -61,18 +61,44 @@ case "${FAKE_PRECONNECT:-}" in
     trap '' TERM
     printf '%s\n' "$$" > "$(dirname "$0")/preconnect.pid"
     while :; do sleep 0.05; done ;;
+  blocked-slow-hup)
+    trap '' TERM
+    trap 'sleep 0.5; exit 129' HUP
+    printf '%s\n' "$$" > "$(dirname "$0")/preconnect.pid"
+    while :; do sleep 0.05; done ;;
   blocked-late-disconnect)
     if [ ! -f "$(dirname "$0")/preconnect.pid" ]; then
+      echo "Cookie: webvpn=fakecookie42; webvpncontext=x"
+      export TUNDEV=utun99 VPNGATEWAY=198.51.100.7 INTERNAL_IP4_ADDRESS=10.9.0.2
+      reason=connect /bin/sh -c "$script" || exit 1
       trap '' TERM
-      trap 'sleep 0.35; rm -f "$(dirname "$0")/new-session-routes" "$(dirname "$0")/new-session-dns"; echo "late-disconnect" >> "$(dirname "$0")/order.log"; exit 129' HUP
+      trap 'sleep 0.25; rm -f "$(dirname "$0")/new-session-routes" "$(dirname "$0")/new-session-dns"; echo "late-disconnect" >> "$(dirname "$0")/order.log"; exit 129' HUP
       printf '%s\n' "$$" > "$(dirname "$0")/preconnect.pid"
       while :; do sleep 0.05; done
+    elif [ -n "${FAKE_CHECK_NO_LEDGER_ON_SECOND:-}" ]; then
+      if [ -f "$FAKE_CHECK_NO_LEDGER_ON_SECOND" ]; then
+        echo "ledger-present" > "$(dirname "$0")/ledger-at-start.log"
+      else
+        echo "ledger-clean" > "$(dirname "$0")/ledger-at-start.log"
+      fi
     fi ;;
 esac
 # FAKE_SIGNAL_LOG: record how the engine ended this process (HUP keeps
 # the session, TERM logs it off, DESIGN.md §30.1).
 if [ -n "${FAKE_SIGNAL_LOG:-}" ]; then
   trap 'echo HUP >> "$FAKE_SIGNAL_LOG"; exit 129' HUP
+fi
+# FAKE_APPROVAL_GATE_FILE: simulate phone approval wait on password logins
+# (emits password POST, waits silently until gate file exists so ApprovalProbe
+# transitions to awaitingApproval, then emits 200 OK and connects).
+if [ "$using_cookie" = "0" ] && [ -n "${FAKE_APPROVAL_GATE_FILE:-}" ]; then
+  printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$credential"
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  while [ ! -f "$FAKE_APPROVAL_GATE_FILE" ]; do
+    sleep 0.05
+  done
+  printf 'Got HTTP response: HTTP/1.1 200 OK\n'
 fi
 # FAKE_CONNECT_DELAY: a login that takes a while (what happens before
 # the tunnel is up).

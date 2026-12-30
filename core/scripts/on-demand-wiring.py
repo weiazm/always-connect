@@ -346,6 +346,7 @@ final class Client {
     var statusReadVersion: UInt64 = 0
     var holdReadVersion: UInt64 = 0
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
+    var isDisconnecting: Bool { state == .disconnected && detail == "正在断开…" }
     var splitActivity: String?
     var switchIsOn: Bool { proxy.code != 0 || proxy.held }
     let proxy = Proxy()

@@ -71,6 +71,8 @@ struct StatusLook {
         case .phone, nil:
             if client.localNetworkRecoveryUnconfirmed {
                 look = StatusLook(symbol: "exclamationmark.triangle.fill", color: .systemRed, headline: "本地网络恢复未确认")
+            } else if client.isDisconnecting {
+                look = StatusLook(symbol: "shield.slash", color: .secondaryLabelColor, headline: "正在断开…")
             } else {
                 look = StatusLook.of(
                     displayState,
@@ -90,6 +92,8 @@ struct StatusLook {
         let cliState: String
         if certificateRejected {
             cliState = "certificate_rejected"
+        } else if client.isDisconnecting {
+            cliState = "disconnecting"
         } else {
             switch displayState {
             case .disconnected: cliState = "disconnected"

@@ -8428,6 +8428,35 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **Swift 整环与单元测试**：`scripts/session-test.sh` 新增 `drop-on-mid-connect-no-relay-starts-new-engine`（R2-8A）与 `drop-off-on-with-egress-keeps-session-cookie`（R2-8B），均先证红灯后与 6 条交接/重连回归共 8/8 绿灯；`scripts/gateway-status-test.sh`（R2-10A/7A 红→绿）与新增 `scripts/round2-app-fixes-test.sh`（R2-8D/8E、低项 1/5 红→绿，及 R2-5A/5B、R2-8C、R2-10C 全绿，已接入 `scripts/local-checks.sh`）。
 - **虚拟机回归用例（已编写并登记，待虚拟机队列执行）**：`MIG-05`（`scripts/vm-tests/service_cases.py:case_mig_05` + `scripts/vm-tests/cases_service.rb:case_mig_05` + `spec/vm-tests/cases.toml`），安装 `v0.7.33` 并开启断线保护与出口保护连上隧道，保留旧后台服务替换候选版 App，依次验证混用期隧道 DNS 保留、掉线封网持锁、断开、恢复网络，再更新后台服务并确认自动重新接上。
 
+## 一百五十六、连接/断开/强停编排迁入 Rust 纯状态机与穷举模型检验（2026-12-30）
+
+### 156.1 背景与统一事务模型（根除 R3-1、R3-2、R2-9A/9B、SH-1～SH-4）
+- 连续三轮交叉审查均在 `HelperDaemon` 的断开、重连、超时强停回调交错中暴露竞态（R2-9A/9B、R3-1、R3-2）：根本原因是 Swift 侧分散维护了 `stoppingEngine`、`stoppingParameters`、`stoppingDeadline`、`stoppingTimeoutGeneration`、`startGeneration`、`activeParameters` 六组可变变量，靠各异步回调自行记住检查顺序。
+- 按「常驻逻辑用 Rust，Swift 只做系统外壳」硬规则，新增纯状态机 `core/src/session_handover.rs`（`SessionHandover`），经 3 个 §79.5 合规 C ABI 入口（`core/src/ffi/handover.rs`：`ac_handover_new`、`ac_handover_free`、`ac_handover_step`）与 `Sources/Helper/HelperDaemon+Handover.swift` 接入，`HelperDaemon.swift` 与 `HelperDaemon+Shutdown.swift` 删除上述全部 6 组旧变量，Swift 只把事件送入 Rust 并按返回 `Action` 列表顺序执行。
+- **核心不变量与事务机制**：
+  - 每个引擎实例分配单调 `EngineId`，每次停止分配唯一事务号 `StopTxId`，每次外部 `connect` 请求分配 `ConnectReqId`。
+  - 任意时刻最多一个 `active` 与一个 `stopping`，两者互斥，绝不并发存在两个活 `openconnect`。
+  - 停止期间的新指令（`Connect` / `Disconnect` / `StartLoginHolder`）只更新当前 `StoppingTx.intent`（被取代的 `ConnectReqId` 立即回复 `false`，保证每个连接请求恰好回复一次），不覆写 `tx`、`kill_in_flight` 或 `abandoned`；第一条匹配当前 `(tx, engine)` 的结束回调（`EngineStopped` 或 `ForceKillDone`）原子消费事务并执行清理或启动，非当前 `tx` 的迟到回调一律返回空动作、不碰任何共享状态和网络（根除 R3-1、R3-2）。
+  - **强停后先还原路由再启新引擎且不撤 PF（R2-9A/9B）**：旧引擎被 `killChild()` 标为 `abandoned`（或被 `StartLoginHolder` 抬高 `own:<gen>`）后，其迟到的 `finish_manual_stop` 会跳过路由清理；状态机在发出 `StartNewEngine` 之前先发 `RestoreRoutesKeepingGuard`（`ac_oc_restore_routes_keeping_guard`），清理 `route-ledger`、隧道 DNS 与代理转发接管而不触碰 `NetworkGuard` PF。
+  - **凭据隔离与脱敏**：`ConnectParams` 中的 `password_tag` 仅保存本进程随机 32 字节盐的 SHA-256 摘要（且 `fmt::Debug` 显式脱敏为 `<redacted>`），绝不跨 FFI 传明文密码也不打印日志；明文密码仅留在 Swift 内存按请求/引擎编号存放，引擎停止、终态、启动失败或关停时立即清除。
+
+### 156.2 过渡态显示（R2-9C）、等手机确认不重发密码（R2-6A）与边界收口（SH-1～SH-4）
+- **断开 0–5 秒过渡态（R2-9C）**：用户断开进入停止事务时，状态机立即发出 `PublishState(Disconnecting)`（Helper 推 `state=0, detail="正在断开…"`，保持 `reasonCode=0` 使 `whenOwnEngineStopped` 继续等待登出）；App 侧 `HelperClient.isDisconnecting` 使 `switchIsOn == false`、`showsConnected == false`（CLI `alwaysconnect connect` 不再被吞，面板不再误显绿盾「已连接」），期间 `updateNetworkHeld` 仅查 PF 持锁（不因旧 `route-ledger` 尚未卸完误判封网），四端统一显示「正在断开…」，CLI `status --json` 输出 `connection.state = "disconnecting"`，`wait --until disconnected` / `direct` 持续等待至 `ManualStop` 收尾完成（同步登记于 `docs/cli-control-plan.md §3.8`）。
+- **等手机确认时改保护设置（R2-6A）**：在 `Connecting / Authenticating / AwaitingApproval` 阶段关出口保护，或开着出口保护时关断线保护，状态机不终止等待中的登录、不重发密码、不多弹手机确认；关断线保护立即发出 `DisableDropProtectionAndReleaseGuard` 放开网络，同时立即下发 `UpdateEngineEgress` / `UpdateEngineDropProtection`，待登录成功到达 `Connected`（会话 Cookie 已写入 `session.json`）后自动发起 `keep_session = true` 同登录无缝重启切回普通隧道；相反，等手机确认时**开**出口保护（当前引擎无闸门）仍立即重启先拦住，不放松保护。
+- **交接期断开清会话（SH-1）**：无论处于活跃态、同账号交接（`keep_session = true`）还是空闲态，`Event::Disconnect` 与断开事务收尾均发出 `Action::ClearSavedSession` 删除 `session.json`，同时 `core/src/oc_engine/lifecycle/process.rs` 在 `c.stop_requested || self.stopping` 为真时不再写回 Cookie，确保断开后磁盘上不残留会话凭据。
+- **`StartLoginHolder` 预登录失败无后续 `connect` 的最终状态与用户出路（SH-2）**：若无证书连接正在运行（`active = Some(eng1)`）时打开断线保护触发 `StartLoginHolder`，状态机立即将已失效归属的旧引擎 `eng1` 移入 `StoppingTx(IdleKeepingGuard, login_holder_interleaved: true)` 停掉并推 `ConnectingRestart`（保留 `handover_login` 以兼容随后的同账号 R2-8A/8B 连接）。若预登录准备随后失败（如无网关缓存，`installProtectedLogin` 失败且不再发 `connect`）：
+  - 旧引擎退出后状态机执行 `RestoreRoutesKeepingGuard`（清理旧路由、**不撤预登录 PF**，保持故障关闭零漏流量），并推 `PublishState(StoppedHolding)`（`state=0, detail=""`），最终收敛到「无活引擎、无脏路由、PF 拦截保持、界面与封网一致显示未连接仍处暂停或登录保护提示（绝不显示已连接）」的确定态；
+  - 用户随时可点面板「断开 / 恢复直连」或执行 `alwaysconnect disconnect`（触发 `Event::Disconnect` → `RestoreAllAndReleaseGuard` + `ManualStop`）一键回到直连网络，不会被困住。
+- **启动失败恢复只开代理与 SIGTERM 收尾（SH-3、SH-4、Shutdown）**：`StartEngineFailed` 清除 `active` 后补发 `ReconcileProxyOnly` 与 `StoppedHolding`，确保被交接暂停的只开代理自动恢复且界面不卡死；`SetDropProtection(false)` 同步复位 `login_hold_superseded`；`shutdown(releaseNetwork:)` 经 `Event::Shutdown` 原子取出在途引擎并取消待回复连接，避免 SIGTERM 与断开收尾事务互相打架。
+
+### 156.3 验证级别
+- **Rust 穷举模型检验与单测**（`core/src/session_handover/tests.rs` + `core/src/control/mod.rs`，18/18 全绿，0.39 s）：
+  - `exhaustive_unpruned_all_7_event_sequences`：零剪枝穷举 15,951 条完整 7 事件序列（按先强停与先正常停两种异步排空序共 31,902 次终态校验），5 条核心不变量 0 违背；
+  - `exhaustive_all_event_interleavings_depth_7`：将 `Connect(A/B)`、`Disconnect(User/AppGone)`、`StartLoginHolder`、`SetDropProtection`、`SetEgressActive`、`Connected`、`EngineTerminal`、`StartEngineFailed`、`WaitTimeout`、`EngineStopped`、`ForceKillDone` 全量交叉穷举，遍历 49,258 个状态（28,006 叶子），去掉豁免条件并新增「断开后磁盘无会话」与「界面状态与封网一致」两条不变量，0 违背；
+  - `exhaustive_policy_toggles_and_approval_wait_depth_7`：遍历 3,642 个策略切换与审批等待态，0 违背；
+  - 另含 15 条定向单测覆盖 R3-1a/b、R3-2/2b、R2-8a/b、R2-9a/c、R2-6a、SH-1～SH-4、`Shutdown` 与 `ConnectParams` 脱敏 `Debug`。
+- **模拟整环与四端一致验证**：`scripts/display-consistency-test.sh`（21 行状态含 `01e-disconnecting`，0 失败）与 `scripts/session-test.sh` 全量整环（含新增 `disconnect-pushes-disconnecting-immediately`、`double-disconnect-during-kill-restores-and-notifies`、`replace-timeout-kill-then-disconnect-completes`、`r2-6a-approval-toggle`、`sigterm-during-disconnecting-releases-cleanly`、`sh1-handover-disconnect`、`sh3-start-fail-proxy`、`disconnect-reconnect-stuck-engine-restores-routes-keeping-guard`、`replace-stuck-engine-kills-child-before-new-start`）。
+
 ## 一百五十八、引擎单定时线程调度与休眠线程收口（SOAK-01 线程泄漏与起线程失败防丢重连，2026-12-30）
 
 ### 158.1 现象、根因核实与原有时间语义

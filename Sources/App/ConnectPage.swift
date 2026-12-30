@@ -100,6 +100,9 @@ struct ConnectPage: View {
             return (p.stateLine, .orange, .orange)
         }
         if manager.panelConnectionState == .disconnected {
+            if manager.isDisconnecting {
+                return ("正在断开…", SettingsTone.neutral, nil)
+            }
             if manager.proxyOnlyRunning {
                 return manager.cutOff
                     ? ("只开分流代理 · 上不了网", .red, .red)

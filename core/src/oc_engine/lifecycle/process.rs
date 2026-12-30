@@ -623,8 +623,11 @@ impl Shared {
             }
         }
         if let Some(cookie) = capture_cookie(line) {
-            cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
-            c.captured_cookie_in_attempt = true;
+            // SH-1: do not write session.json back while a stop/disconnect is already in flight.
+            if !c.stop_requested && !self.stopping.load(Ordering::SeqCst) {
+                cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
+                c.captured_cookie_in_attempt = true;
+            }
             return;
         }
         if Self::carries_login_input(c, line) {

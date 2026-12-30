@@ -11,13 +11,14 @@ mod diagnostics;
 mod dns;
 mod dns_picker;
 mod engine;
+mod handover;
 mod network;
 mod oc;
 mod proxy;
 mod relay;
 
 pub use self::{
-    app_policy::*, cisco_import::*, diagnostics::*, dns::*, dns_picker::*, engine::*, network::*, oc::*, proxy::*,
+    app_policy::*, cisco_import::*, diagnostics::*, dns::*, dns_picker::*, engine::*, handover::*, network::*, oc::*, proxy::*,
     relay::*,
 };
 
