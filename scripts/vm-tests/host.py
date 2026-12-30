@@ -1222,26 +1222,6 @@ def ensure_test_dns_active(guest, *, only_if_nested=True):
         await_condition(12, "Guest resolver did not re-adopt test_dns after link-down", resolver_ready)
 
 
-def ensure_test_dns_active(guest):
-    """Re-apply the active test_dns server on en0 after a link-down/DHCP fault."""
-    target = getattr(guest, "_dns_fixture_target", None)
-    if not target or not getattr(guest, "dns_fixture", None):
-        return
-    service, address = target
-    guest.root("/usr/sbin/networksetup", "-setdnsservers", service, address)
-
-    def resolver_ready():
-        try:
-            received = guest.call("/usr/bin/dscacheutil", "-q", "host", "-a", "name", "example.com",
-                                  capture_output=True, timeout=6).stdout
-            return "ip_address: 203.0.113.32" in received
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            return False
-
-    with suppress(RuntimeError):
-        await_condition(12, "Guest resolver did not re-adopt test_dns after link-down", resolver_ready)
-
-
 def smoke(guest, output):
     with test_dns(guest):
         smoke_with_dns(guest, output)
