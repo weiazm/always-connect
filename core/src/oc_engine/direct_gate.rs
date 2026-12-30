@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(gate.ledger().hits, vec!["direct.example".to_string(), "other.example".to_string()]);
 
         let r0 = gate.begin();
-        let rules = dns_forwarder::SplitRules::new(&[]);
+        let rules = dns_forwarder::SplitRules::new::<&str>(&[]);
         gate.revalidate(&rules);
         let r1 = gate.begin();
         gate.revalidate(&rules);
