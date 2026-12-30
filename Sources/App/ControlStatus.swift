@@ -21,18 +21,8 @@ enum ControlStatus {
         let manager = HelperClient.shared
         let settings = ProfileStore.loadAppSettings()
         let profile = ProfileStore.loadProfile()
-        let state: String
-        if manager.gatewayTrustFailed { state = "certificate_rejected" }
-        else {
-            switch manager.panelConnectionState {
-            case .disconnected: state = "disconnected"
-            case .connecting: state = "connecting"
-            case .authenticating: state = "authenticating"
-            case .awaitingApproval: state = "awaiting_approval"
-            case .connected: state = "connected"
-            case .reconnecting: state = "reconnecting"
-            }
-        }
+        let p = StatusLook.presentation(for: manager)
+        let state = p.cliState
 
         let pauseReason: String? = (state == "reconnecting" && manager.detail == "等待网络恢复") ? "no_network" : nil
         let waiting = ControlPrompt.waiting
@@ -41,9 +31,9 @@ enum ControlStatus {
                 : (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil))
         let installed = manager.helperAvailable || HelperInstaller.isInstalled
         let helperMatches = HelperInstaller.installedHelperMatchesBundle
-        let holding = manager.networkHeld || manager.rejectedLoginHeld
+        let holding = StatusLook.presentation(for: manager).holding
         var dropProtection: [String: Any] = ["on": manager.protectsDrops, "holding": holding]
-        if holding && !manager.pfConfirmed { dropProtection["confirmed"] = false }
+        if holding && !p.pfConfirmed { dropProtection["confirmed"] = false }
         return [
             "version": version,
             "connection": [

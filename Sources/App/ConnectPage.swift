@@ -79,6 +79,7 @@ struct ConnectPage: View {
     /// red when cut off / held / reconnecting / certificate-rejected, orange
     /// when preparing / logging in / updating / stopped, neutral only when idle.
     static func statusLook(for manager: HelperClient, serverName: String) -> (line: String, color: Color, dot: Color?) {
+        let p = StatusLook.presentation(for: manager)
         if manager.showsConnected {
             if manager.cutOff {
                 return ("Cisco 连着，但上不了网 · 请重新连接", .red, .red)
@@ -86,9 +87,8 @@ struct ConnectPage: View {
             let since = manager.connectedSince.map { " · " + PanelView.duration(Date().timeIntervalSince($0)) } ?? ""
             return ("已连接 \(serverName)\(since)", SettingsTone.vpn, .green)
         }
-        if manager.gatewayTrustFailed || manager.panelConnectionState == .reconnecting
-            || manager.networkHeld || manager.rejectedLoginHeld {
-            return (manager.stateLine, .red, .red)
+        if manager.gatewayTrustFailed || manager.panelConnectionState == .reconnecting || p.holding {
+            return (p.stateLine, .red, .red)
         }
         if manager.helperUpdatePending {
             let line = manager.helperUpdateWaiting ? "等待登录完成后更新后台服务…" : "正在更新后台服务…"
@@ -96,7 +96,7 @@ struct ConnectPage: View {
         }
         if manager.loginStopped || manager.stoppedLogin != nil || manager.serverDisconnectedStop
             || manager.authRefused || manager.terminalReasonCode == 7 {
-            return (manager.stateLine, .orange, .orange)
+            return (p.stateLine, .orange, .orange)
         }
         if manager.panelConnectionState == .disconnected {
             if manager.proxyOnlyRunning {
@@ -107,7 +107,7 @@ struct ConnectPage: View {
             return (manager.hasCredentials ? "没有连接 · 正在用本地网络上网" : "先在「账号」页填服务器、账号和密码",
                     SettingsTone.neutral, nil)
         }
-        return (manager.stateLine, .orange, .orange)
+        return (p.stateLine, .orange, .orange)
     }
 
     private var serverName: String {
