@@ -189,15 +189,17 @@ else
     sys pfctl -a "$ANCHOR" -F all
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F nat
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F rules
-    PROXY_TOKEN_FILE="$R/Library/Application Support/AlwaysConnect/proxy-pf-token"
-    if [ -f "$PROXY_TOKEN_FILE" ] && [ ! -L "$PROXY_TOKEN_FILE" ]; then
-        PROXY_TOKEN=""
-        IFS= read -r PROXY_TOKEN < "$PROXY_TOKEN_FILE" || true
-        case "$PROXY_TOKEN" in
-            ''|*[!0-9]*) ;;
-            *) sys pfctl -X "$PROXY_TOKEN" || NET_OK=0 ;;
-        esac
-    fi
+    for TOKEN_FILE in "$R/Library/Application Support/AlwaysConnect/proxy-pf-token" \
+                      "$R/Library/Application Support/AlwaysConnect/pf-release-token"; do
+        if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
+            PF_TOK=""
+            IFS= read -r PF_TOK < "$TOKEN_FILE" || true
+            case "$PF_TOK" in
+                ''|*[!0-9]*) ;;
+                *) sys pfctl -X "$PF_TOK" || NET_OK=0 ;;
+            esac
+        fi
+    done
     # The proxy-only DNS entry (DESIGN.md §69.20).
     if [ $TESTING = 1 ] || [ $DRY = 1 ]; then sys scutil remove State:/Network/Service/AlwaysConnect-Proxy/DNS
     else printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' | scutil >/dev/null 2>&1; fi

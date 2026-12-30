@@ -82,6 +82,9 @@ extension HelperSession {
             if let notice = NetworkGuard.shared.oldStateNoticeJSON, status.last == "}" {
                 status = status == "{}" ? "{\"oldStateNotice\":\(notice)}" : "\(status.dropLast()),\"oldStateNotice\":\(notice)}"
             }
+            if !NetworkGuard.shared.isConfirmedSnapshot, status.last == "}" {
+                status = status == "{}" ? "{\"pfConfirmed\":false}" : "\(status.dropLast()),\"pfConfirmed\":false}"
+            }
             guard let version, status.last == "}" else { reply(status); return }
             // Rust supplies a JSON object, including {} when no engine is running.
             reply(status == "{}" ? "{\(version)}" : "\(status.dropLast()),\(version)}")

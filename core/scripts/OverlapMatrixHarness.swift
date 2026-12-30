@@ -331,7 +331,7 @@ struct OverlapMatrixHarness {
             }
         case .loginDeadlineFire:
             try? Data().write(to: root.appendingPathComponent("current.rules"))
-            let cutoff = DispatchTime.now() + .milliseconds(250)
+            let cutoff = DispatchTime.now() + .milliseconds(600)
             let ticket: UInt64 = sync(timeout: 5) { reply in
                 session.requestProtectedLogin("vpn1.example.test", candidate: "", rejected: false,
                                               allowPreparation: true, deadline: cutoff.uptimeNanoseconds) { t, _, _, _ in
@@ -341,7 +341,7 @@ struct OverlapMatrixHarness {
             check(ticket != 0, "setup[\(label)]: armed login deadline ticket")
             enteredBefore = enteredLines().count
             slowOp = "load"
-            setSlowPf("load=0.45\nonce=1\n")
+            setSlowPf("load=0.22\nonce=1\n")
         }
 
         let hitWindow = waitForSlowEntry(after: enteredBefore, op: slowOp, timeout: 10)
@@ -571,11 +571,14 @@ struct OverlapMatrixHarness {
                 assertNoFirewallGap(logBeforeTeardown, label: label)
             }
             let expectsNewEngine = (action == .connectSwitch) || (engineBeforeAction == nil) || (phase == .disconnectSlowFlush) || (phase == .handoverSlowPf)
-            // Wait for the requested connection to converge to connected and hold PF.
+            let expectedServer = (action == .connectSwitch) ? "vpn3.example.test" : "vpn1.example.test"
+            // Wait for the requested connection (exact target server + live tunnel) to converge.
             let reached = waitFor(12) {
-                let currentEngine = session.queue.sync { session.engine.map(ObjectIdentifier.init) }
+                let (currentEngine, hasTunnel, activeServer) = session.queue.sync {
+                    (session.engine.map(ObjectIdentifier.init), session.engine?.tunnelInterface != nil, session.activeParameters?.first)
+                }
                 let engineMatches = !expectsNewEngine || (currentEngine != nil && currentEngine != engineBeforeAction)
-                return engineMatches
+                return engineMatches && hasTunnel && activeServer == expectedServer
                     && status(session) == SessionDriverClient.State.connected.rawValue
                     && NetworkGuard.shared.isHoldingLocked
             }

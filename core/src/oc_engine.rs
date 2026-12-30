@@ -607,10 +607,10 @@ struct NetworkFacts { path: Option<(String, String)>, dns: Vec<String>, tunnel_p
 
 /// The one place that says when unfinished work is tried again.
 #[derive(Default)]
-struct Repair { failures: u32, next: Option<Instant> }
+pub(crate) struct Repair { failures: u32, next: Option<Instant> }
 impl Repair {
     /// 1, 2, 4 … 60 s after the n-th try in a row that left something open.
-    fn pause(failures: u32) -> Duration {
+    pub(crate) fn pause(failures: u32) -> Duration {
         Duration::from_secs(1u64.checked_shl(failures.saturating_sub(1)).unwrap_or(60).clamp(1, 60))
     }
 }

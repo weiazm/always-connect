@@ -7996,7 +7996,20 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - `core/Cargo.toml` 新增默认关闭的 `test-stubs` feature；正式构建（不带 `--features test-stubs`）中 `child_io::system_tool(default_path)` 直接编译为 `PathBuf::from(default_path)`，不读取任何环境变量，不导出 `ac_test_set_tool_root`；
   - 仅在 `#[cfg(any(test, feature = "test-stubs"))]` 下，由测试程序显式调用 `set_test_tool_root` / `ac_test_set_tool_root`（同时仍校验非 root）打开替身目录；`Sources/App/`、`Sources/Helper/`、命令行入口均不出现调用或开关；
   - `scripts/arch-guard-check.py` 强制禁止正式 App/Helper/CLI 和 `child_io.rs` 引用 `ac_test_set_tool_root` / `test-stubs` / `ALWAYSCONNECT_TEST_ROOT`；`scripts/package-release.sh` 在打包产物中核验正式二进制不含 `ac_test_set_tool_root` / `test-stubs` 符号且不响应 `ALWAYSCONNECT_TEST_ROOT`。
-- **验证级别**：`python3 -I core/scripts/fault-stubs/test_fault_stubs.py`（7 项自测，接入 CI `checks`）、Rust 单测 `child_io::tests::system_tool_ignores_override_as_root_and_resolves_non_root_executable`、`scripts/arch-guard-check-test.py`；正式打包产物核验待 0.7.36 打标签解除本机编译限流后在真实打包产物上实测一次。
+- **验证级别**：`python3 -I core/scripts/fault-stubs/test_fault_stubs.py`（7 项自测，接入 CI `checks`）、Rust 单测 `child_io::tests::system_tool_ignores_override_as_root_and_resolves_non_root_executable`、`scripts/arch-guard-check-test.py`；并在正式构建产物核验不含 `ac_test_set_tool_root` / `ALWAYSCONNECT_TEST_ROOT` 且不响应环境变量。
+
+### 145.3 C-02 / C-03 逐次注入发现并修复的 `NetworkGuard` 故障与强杀缺陷
+- **缺陷 1（#B，C-03 强杀防漏、释放防反封与原子落盘；v0.7.33 已有老问题）**：
+  - **装载先落盘再装规则**：原 `apply_locked` 先执行 `pfctl -E` + `pfctl -f -` 装载规则、完成后才写 `guard.json`，在 `pfctl -f -` 前后被 `SIGKILL` 会导致重启走 `startup-no-record` **直接清空拦网规则（漏流量）**并泄漏 PF 开启令牌。改为 `load_and_persist` 在 `acquire_enable()` 拿到令牌后、执行 `pfctl -f -` **之前**用原子写盘（临时文件 `guard.json.tmp` + `chmod 0600` + `rename`，不做 `sync_all`/目录同步以避免持锁期间拖慢断开与改规则；断电重启后旧开机记录本就作废）先落盘 `guard.json`；若 `pfctl -f -` 自身失败则回滚 `guard.json`——有旧记录时把 `prior.token` 更新为当前 `s.pf.token` 再写回（防止 `acquire_enable` 刚换的新令牌丢失），无旧记录则删除并归还令牌。
+  - **落盘失败不放弃拦网**：磁盘满或权限受限导致 `guard.json` 写失败时，仍照常执行 `pfctl -f -` 装载拦截规则，不因写盘失败放弃保护；同时经 `old_state_notice` 向面板和状态接口展示提示（`PERSIST_NOTICE`），下次落盘成功或释放后自动清除。
+  - **释放先作废记录再清规则**：原 `release_locked` 先执行 `pfctl -F rules` 再删 `guard.json`，在两者之间被 `SIGKILL` 会导致重启把用户已放开的网络重新封上。改为先删除 `guard.json` 再执行 `pfctl -F rules`，两步之间任何一刻被杀重启后均走 `startup-no-record` 保持放开；若进程存活且 `pfctl -F rules` 失败，则重落盘 `guard.json` 维持真实拦截状态并由宽限期继续重试。
+  - **重启接管一律全量装载并受宽限期约束**：`adopt_at_start` 对非登录持锁改为无条件按 `guard.json` 全量重新装载拦截规则（覆盖「落了盘、规则还没装」以及「换服务器 / 改放行网段重装写完新记录、新规则未装」时被杀的场景，不留空锚点也不留旧新混合规则），并统一启动 2 分钟宽限期，不困住用户；半截/损坏的 `guard.json` 仍删除并走 `startup-no-record` 放开。
+- **缺陷 2（#A，C-02 `pfctl -s info` 三态、持有与确认分离及退避重试）**：原 `is_enabled()` 将命令失败/超时与明确的 `Status: Disabled` 混同为 `false`，导致瞬时失败清空令牌并泄漏；改为三态 `PfStatus::{Enabled, Disabled, Unknown}`（并拆分 `core/src/network_guard/pfctl.rs`），仅明确 `Status: Disabled` 时丢弃旧令牌。将「有没有拦着」与「拦截是否确认生效」拆成两个字段：
+  - `is_holding_snapshot` / `is_blocking_own_snapshot` 仍看 `record`（宁可多报），保证规则已装但状态读不到时，面板的一键恢复直连出口、`status` 的 `drop_protection.holding`、`wait --until direct` 与 `run` 兜底全部照常生效，不把断着的网络当成已直连；
+  - 新增 `is_confirmed_snapshot`（经 `ac_guard_is_confirmed_snapshot` 写入 `getSplitStatus` 的 `"pfConfirmed":false` 与 `ControlStatus` 的 `drop_protection.confirmed = false`），未确认时界面与命令行写「正在确认断线保护」而不是「网络已拦截」，并提示 `UNCONFIRMED_ERROR`（`断线保护状态未确认，正在重试确认`）；引擎按 `Repair::pause`（1s → 2s → 4s → 8s → 16s → 32s → 60s 上限）退避重试（`audit_pf` 失败亦置 `pf_needs_load`），不每秒空转。
+- **缺陷 3（#C，C-02 `pfctl -X` 归还失败保留令牌且不重复 `-E`）**：`release_enable_timeout` 仅在 `pfctl -X` 成功时清空 `self.token`；保留旧令牌后下次 `acquire_enable` 直接复用（`Enabled | Unknown` 不再重复调用 `pfctl -E` 丢掉旧令牌），后续释放可干净 `-X` 归还。
+- **剩余已知物理边界（接受）**：`pfctl -E` 自身返回令牌前的 `kill_after` 与 `pfctl -X` 的 `fake_success`（macOS `pfctl` 无列举活跃令牌接口）属操作系统 CLI 原子性边界，不影响断线保护不漏与直连恢复。
+- **验证级别**：Rust 单测 9 项 + `control::tests::status_rendering_and_wait_use_the_same_fields` + Swift 整环 `session-test.sh unconfirmed-pf-still-holds-and-recovers` + `v0.7.33` 对照实测 + `scripts/fault-injection-test.py` 全量 C-01（190 + 60 组）/ C-02 / C-03 整环复跑。
 
 ## 一百四十六、乙批测试覆盖：状态×事件表、落盘文件、升级、边界输入与显示一致（2026-12-30）
 

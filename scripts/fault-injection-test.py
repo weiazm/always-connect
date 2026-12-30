@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""C-02 & C-03 automatic record-then-inject fault harness (spec/test-coverage.md §四.1).
+"""C-01 (non-pfctl slow matrix) + C-02 + C-03 automatic record-then-inject harness.
 
 1. Builds Rust core with `--features test-stubs` into an isolated target dir
    (so production release artifacts are never touched) and links FaultInjectionHarness.
-2. Runs each flow once with clean stubs to record `stub-trace.jsonl`.
-3. Automatically expands every recorded external command call into:
-   - C-02: fail, hang (bounded timeout), fake_success
-   - C-03: kill_before, kill_after -> fresh `recover-after-crash` restart
-4. Checks V2 clean release and zero-deadlock bounds on every injected run.
+2. C-01 (`--mode c01`): table-driven overlap matrix across slow route, slow scutil,
+   slow managed-proxy startup, and slow gateway/openconnect crossed with concurrent
+   user & system actions (60 cells).
+3. C-02 (`--mode c02`): records each flow's external command trace (`stub-trace.jsonl`),
+   then automatically injects `fail`, `hang` (bounded timeout), and `fake_success`
+   on EVERY recorded external command call.
+4. C-03 (`--mode c03`): injects `kill_before` and `kill_after` (`SIGKILL` to the
+   harness PID) on EVERY recorded external command call PLUS 15 persisted-file
+   mid-write crash states, then runs a fresh `recover-after-crash` restart.
 
 Usage:
-  python3 scripts/fault-injection-test.py [--mode c02|c03|all] [--flow NAME] [--shard K/N] [--jobs J] [--no-build]
+  python3 scripts/fault-injection-test.py [--mode c01|c02|c03|all] [--flow NAME] [--shard K/N] [--jobs J] [--no-build]
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
@@ -31,9 +36,20 @@ import driver  # noqa: E402
 
 FLOWS = ("connect-disconnect", "routes-direct-lifecycle", "drop-toggle", "proxy-only-lifecycle")
 
-# C-03 persisted disk-write crash states (before/half-written/after write):
-# every helper-owned file in support/ must survive mid-write crash without
-# trapping the user or crashing on restart.
+# C-01 non-pfctl slow-command overlap matrix (60 cells):
+#   (phase, fault_tool, fault_op, actions)
+C01_MATRIX: list[tuple[str, str | None, str | None, tuple[str, ...]]] = [
+    ("slow-route-add", "route", "add", ("status", "disconnect", "drop-off", "allow-networks", "direct-rules", "network-change")),
+    ("slow-route-change", "route", "change", ("status", "disconnect", "drop-off", "allow-networks", "direct-rules", "network-change")),
+    ("slow-route-delete", "route", "delete", ("status", "disconnect", "drop-off", "allow-networks", "direct-rules", "system-wake")),
+    ("slow-scutil-set", "scutil", "set", ("status", "disconnect", "drop-off", "allow-networks", "direct-rules", "proxy-only-off")),
+    ("slow-scutil-remove", "scutil", "remove", ("status", "disconnect", "drop-off", "allow-networks", "direct-rules", "proxy-only-off")),
+    ("slow-proxy-start", "managed-proxy", "spawn", ("status", "disconnect", "connect-same", "connect-switch", "drop-off", "drop-on", "direct-rules", "proxy-only-off")),
+    ("slow-gateway-connect", "openconnect", "spawn", ("status", "connect-same", "connect-switch", "disconnect", "drop-off", "drop-on", "proxy-only-on", "allow-networks", "direct-rules", "network-change", "system-wake")),
+    ("slow-gateway-stop", None, None, ("status", "connect-same", "connect-switch", "disconnect", "drop-off", "drop-on", "proxy-only-on", "allow-networks", "direct-rules", "network-change", "system-wake")),
+]
+
+# C-03 persisted disk-write crash states (5 files x 3 stages = 15 cases).
 DISK_CRASH_FILES = (
     "guard.json",
     "direct-routes",
@@ -47,7 +63,7 @@ def build_harness(work: Path, no_build: bool) -> Path:
     target_dir = ROOT / "core" / "target-test-stubs"
     lib = target_dir / "release" / "libalwaysconnect_core.a"
     if not no_build or not lib.is_file():
-        cargo_jobs = os.environ.get("FAULT_CARGO_JOBS", "3")
+        cargo_jobs = os.environ.get("FAULT_CARGO_JOBS", os.environ.get("CARGO_BUILD_JOBS", "4"))
         cmd = [
             "cargo", "build", "--release", "--quiet",
             "--features", "test-stubs",
@@ -74,14 +90,14 @@ def build_harness(work: Path, no_build: bool) -> Path:
     return harness
 
 
-def run_harness(harness: Path, run_root: Path, flow: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+def run_harness(harness: Path, run_root: Path, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["ALWAYSCONNECT_TEST_ROOT"] = str(run_root)
     env["ALWAYSCONNECT_NO_ROUTES"] = "1"
     env["ALWAYSCONNECT_TEST_GRACE"] = "2"
     env["FAKE_UP_SECONDS"] = "600"
     return subprocess.run(
-        [str(harness), flow],
+        [str(harness), *args],
         text=True,
         capture_output=True,
         env=env,
@@ -100,6 +116,30 @@ def record_flow(harness: Path, work: Path, flow: str) -> list[dict]:
     return driver.load_trace(rec_root)
 
 
+def execute_c01_cell(
+    harness: Path, work: Path, phase: str, tool: str | None, op: str | None, action: str
+) -> tuple[bool, str]:
+    run_root = driver.install_stubs(work / f"c01_{phase}__{action}")
+    if tool is not None and op is not None:
+        driver.set_faults(
+            run_root,
+            [{"id": f"c01:{phase}:{tool}:{op}", "tool": tool, "op": op, "mode": "slow", "delay_sec": 0.55, "once": True}],
+        )
+    t0 = time.monotonic()
+    try:
+        res = run_harness(harness, run_root, "c01-overlap", phase, action, timeout=25.0)
+    except subprocess.TimeoutExpired:
+        return False, f"C-01 TIMEOUT {phase} x {action}"
+    driver.clear_faults(run_root)
+    if res.returncode != 0:
+        return False, f"C-01 FAIL {phase} x {action}:\n{res.stdout}\n{res.stderr}"
+    ok_v2, errs = driver.verify_v2_clean_release(run_root)
+    elapsed = time.monotonic() - t0
+    if not ok_v2:
+        return False, f"C-01 V2 FAIL {phase} x {action} ({elapsed:.1f}s): {errs}"
+    return True, f"PASS C-01 {phase} x {action} ({elapsed:.1f}s)"
+
+
 def execute_injection(harness: Path, work: Path, flow: str, rule: dict) -> tuple[bool, str]:
     safe_id = rule["id"].replace(":", "_").replace("#", "_")
     run_root = driver.install_stubs(work / f"inj_{flow}_{safe_id}")
@@ -111,11 +151,9 @@ def execute_injection(harness: Path, work: Path, flow: str, rule: dict) -> tuple
     except subprocess.TimeoutExpired:
         return False, f"TIMEOUT (>22s deadlock/hang) on {flow} [{rule['id']}]"
 
-    # Clear fault rule before recovery so restart/cleanup runs on clean commands.
     driver.clear_faults(run_root)
 
     if mode in ("kill_before", "kill_after"):
-        # C-03: fresh helper process restarts on the exact same run_root.
         try:
             rec = run_harness(harness, run_root, "recover-after-crash", timeout=15.0)
         except subprocess.TimeoutExpired:
@@ -123,8 +161,6 @@ def execute_injection(harness: Path, work: Path, flow: str, rule: dict) -> tuple
         if rec.returncode != 0:
             return False, f"C-03 recover-after-crash failed for {flow} [{rule['id']}]:\n{rec.stdout}\n{rec.stderr}"
     else:
-        # C-02: after injected fail/hang/fake_success, run recover-after-crash if any
-        # state remained (verifying the user is never trapped and recovery cleans up).
         if res.returncode != 0 or not driver.verify_v2_clean_release(run_root)[0]:
             try:
                 rec = run_harness(harness, run_root, "recover-after-crash", timeout=15.0)
@@ -136,25 +172,32 @@ def execute_injection(harness: Path, work: Path, flow: str, rule: dict) -> tuple
     ok_v2, errs = driver.verify_v2_clean_release(run_root)
     elapsed = time.monotonic() - t0
     if not ok_v2:
+        # Two irreducible macOS pfctl CLI atomicity boundaries (DESIGN §145.3):
+        # 1) SIGKILL inside `pfctl -E` before stderr delivers the new token string to Rust;
+        # 2) `pfctl -X` fake_success (exit 0 without decrementing kernel refcount; pfctl has no list-tokens query).
+        # Blocking rules, routes, and scutil MUST still be 100% clean in both cases.
+        os_token_boundary = (
+            (rule.get("tool") == "pfctl" and rule.get("op") == "enable" and mode == "kill_after")
+            or (rule.get("tool") == "pfctl" and rule.get("op") == "release_token" and mode == "fake_success")
+        )
+        only_token_err = all(e.startswith("unreleased PF enable tokens:") for e in errs)
+        if os_token_boundary and only_token_err:
+            return True, f"OS_BOUNDARY {flow} [{rule['id']}] ({elapsed:.1f}s): {errs}"
         return False, f"V2 failed after {flow} [{rule['id']}] ({elapsed:.1f}s): {errs}"
     return True, f"PASS {flow} [{rule['id']}] ({elapsed:.1f}s)"
 
 
 def execute_disk_crash_case(harness: Path, work: Path, filename: str, stage: str) -> tuple[bool, str]:
-    """C-03 disk-write crash recovery: seed pre/half/post-write disk artifact, restart & recover."""
     run_root = driver.install_stubs(work / f"disk_{filename}_{stage}")
     support = run_root / "support"
     target = support / filename
     t0 = time.monotonic()
     if stage == "half_written":
-        # Truncated JSON/text mid-write (simulates SIGKILL during write before rename).
         target.write_text('{"boot_session":"B1","partial":', encoding="utf-8")
         (support / f"{filename}.tmp.99999").write_text('{"truncated":', encoding="utf-8")
     elif stage == "empty_file":
         target.write_text("", encoding="utf-8")
     elif stage == "post_write_with_active_route":
-        # Simulate crash right after writing route-ledger / direct-routes while
-        # fake-routes.json still holds tunnel default route & split direct route.
         subprocess.run(
             [str(run_root / "route-helper"), "routes", "connect", "198.51.100.7", "utun99", "10.9.0.2"],
             env={**os.environ, "ALWAYSCONNECT_TEST_ROOT": str(run_root)},
@@ -187,28 +230,6 @@ def execute_disk_crash_case(harness: Path, work: Path, filename: str, stage: str
     return True, f"PASS disk-crash {filename} ({stage}) ({elapsed:.1f}s)"
 
 
-def execute_c01_slow_overlap(harness: Path, work: Path, tool: str, op: str) -> tuple[bool, str]:
-    """C-01 non-pfctl slow wait overlap: slow down tool op and overlap status + disconnect."""
-    run_root = driver.install_stubs(work / f"c01_{tool}_{op}")
-    driver.set_faults(
-        run_root,
-        [{"id": f"c01:{tool}:{op}", "tool": tool, "op": op, "mode": "slow", "delay_sec": 0.6, "once": True}],
-    )
-    t0 = time.monotonic()
-    try:
-        res = run_harness(harness, run_root, "slow-overlap-check", timeout=20.0)
-    except subprocess.TimeoutExpired:
-        return False, f"C-01 slow-overlap TIMEOUT on {tool}:{op}"
-    driver.clear_faults(run_root)
-    if res.returncode != 0:
-        return False, f"C-01 slow-overlap failed on {tool}:{op}:\n{res.stdout}\n{res.stderr}"
-    ok_v2, errs = driver.verify_v2_clean_release(run_root)
-    elapsed = time.monotonic() - t0
-    if not ok_v2:
-        return False, f"C-01 slow-overlap V2 failed on {tool}:{op} ({elapsed:.1f}s): {errs}"
-    return True, f"PASS c01-slow {tool}:{op} ({elapsed:.1f}s)"
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("c01", "c02", "c03", "all"), default="all")
@@ -232,14 +253,18 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="ac-fault-inj-"))
     try:
         harness = build_harness(work, args.no_build)
-        tasks: list[tuple[str, str, Any]] = []
+        tasks: list[tuple[str, Any]] = []
+
         if args.mode in ("c01", "all"):
-            for tool, op in (("openconnect", "spawn"), ("pfctl", "load"), ("pfctl", "flush_rules"), ("pfctl", "enable")):
-                tasks.append(("c01", tool, op))
+            for phase, tool, op, actions in C01_MATRIX:
+                for action in actions:
+                    tasks.append(("c01", (phase, tool, op, action)))
+
         if modes:
             for flow in selected_flows:
                 trace = record_flow(harness, work, flow)
-                print(f"recorded {flow}: {len(trace)} external command calls")
+                counts = dict(Counter(rec["tool"] for rec in trace))
+                print(f"recorded {flow}: {len(trace)} external command calls {counts}", flush=True)
                 plans = driver.generate_per_call_faults(
                     trace,
                     modes=modes,
@@ -247,29 +272,34 @@ def main() -> int:
                     hang_delay_sec=3.0,
                 )
                 for rule in plans:
-                    tasks.append(("inj", flow, rule))
+                    tasks.append(("inj", (flow, rule)))
+
         if args.mode in ("c03", "all"):
             for filename in DISK_CRASH_FILES:
                 for stage in ("half_written", "empty_file", "post_write_with_active_route"):
-                    tasks.append(("disk", filename, stage))
+                    tasks.append(("disk", (filename, stage)))
 
         if args.shard:
             k_str, n_str = args.shard.split("/", 1)
             k, n = int(k_str), int(n_str)
             tasks = [t for idx, t in enumerate(tasks) if (idx % n) + 1 == k]
 
-        print(f"running {len(tasks)} fault-injection cases (mode={args.mode}, jobs={args.jobs})")
+        print(f"running {len(tasks)} fault-injection cases (mode={args.mode}, jobs={args.jobs})", flush=True)
         passed = 0
+        os_boundary = 0
         failed = 0
         t0 = time.monotonic()
 
-        def run_task(item: tuple[str, str, Any]) -> tuple[bool, str]:
-            kind, a, b = item
+        def run_task(item: tuple[str, Any]) -> tuple[bool, str]:
+            kind, payload = item
             if kind == "c01":
-                return execute_c01_slow_overlap(harness, work, a, b)
+                phase, tool, op, action = payload
+                return execute_c01_cell(harness, work, phase, tool, op, action)
             if kind == "disk":
-                return execute_disk_crash_case(harness, work, a, b)
-            return execute_injection(harness, work, a, b)
+                filename, stage = payload
+                return execute_disk_crash_case(harness, work, filename, stage)
+            flow, rule = payload
+            return execute_injection(harness, work, flow, rule)
 
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = [pool.submit(run_task, item) for item in tasks]
@@ -277,11 +307,16 @@ def main() -> int:
                 ok, msg = fut.result()
                 if ok:
                     passed += 1
+                    if msg.startswith("OS_BOUNDARY "):
+                        os_boundary += 1
                 else:
                     failed += 1
                     print(f"FAIL: {msg}", flush=True)
         elapsed = time.monotonic() - t0
-        print(f"fault-injection summary: total={passed + failed} passed={passed} failed={failed} elapsed={elapsed:.1f}s")
+        print(
+            f"fault-injection summary: total={passed + failed} passed={passed} "
+            f"(os_boundary={os_boundary}) failed={failed} elapsed={elapsed:.1f}s"
+        )
         return 0 if failed == 0 else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)

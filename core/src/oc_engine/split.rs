@@ -123,7 +123,7 @@ impl Core {
     }
 
     fn pf_audit_due(&self) -> bool {
-        self.config.drop_protection && !self.stop_requested
+        self.config.drop_protection && !self.stop_requested && !self.pf_needs_load
             && self.last_pf_audit.elapsed() >= Duration::from_secs(60)
     }
 
@@ -1157,10 +1157,15 @@ impl Shared {
         } else if !c.route_audit_due() && !c.pf_audit_due() { return; }
         // Watcher/fallback events are protection retry opportunities even
         // without fresh physical facts. Optional work has its own gates.
-        if c.pf_needs_load { self.apply_base_pf(c); }
+        let mut tried_pf = false;
+        if c.pf_needs_load {
+            tried_pf = true;
+            self.apply_base_pf(c);
+        }
         if c.pf_audit_due() {
             c.last_pf_audit = Instant::now();
             if let Some(error) = self.guard.audit_pf(&self.holder) {
+                c.pf_needs_load = true;
                 c.pf_error = Some(error.clone());
                 self.report(c, &error);
             }
@@ -1200,7 +1205,7 @@ impl Shared {
             if let Some((tun, gateways)) = c.last_pf.clone() {
                 self.load_pf(c, Some(tun), gateways, c.last_allow_direct_egress);
             }
-        } else if c.pf_needs_load {
+        } else if c.pf_needs_load && !tried_pf {
             self.apply_base_pf(c);
         }
         if c.split_needs_sync {self.sync_split_routes(c);}

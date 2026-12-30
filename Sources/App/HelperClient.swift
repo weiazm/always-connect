@@ -130,6 +130,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The protection rules are not in force: shown in red on the
     /// panel. Nil when pf is applied or nothing needs it.
     @Published var pfWarning: String?
+    /// False only when a protection hold is recorded while `pfctl -s info`
+    /// could not confirm PF status (`PfStatus::Unknown`, §145.3): UI/CLI show
+    /// "正在确认" instead of "已拦住", while keeping `networkHeld` and the
+    /// restore-direct escape hatch available.
+    @Published var pfConfirmed = true
     /// Old connections the pre-login cleanup could not clear; login went
     /// ahead under the strict block (§94.2). Reported by the service.
     @Published var oldStateNotice: String?
@@ -208,7 +213,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         case .disconnected:
             if authRefused && !networkHeld { return "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复" }
             if onDemandPaused && !networkHeld { return "已断开 · 按需连接（规则：\(onDemandRuleName ?? "未命名")）" }
-            if networkHeld { return "未连接，网络仍处暂停（断开即恢复直连）" }
+            if networkHeld {
+                return pfConfirmed ? "未连接，网络仍处暂停（断开即恢复直连）" : "未连接，正在确认断线保护（点断开恢复直连）"
+            }
             return cutOff ? "代理开着，但上不了网" : "未连接（直连网络）"
         case .connecting: return "连接中…"
         case .authenticating:
@@ -222,7 +229,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         case .reconnecting:
             if detail == "等待网络恢复" { return detail }
             let progress = dropRetryCount > 0 ? "连接重试 \(dropRetryCount) 轮" : "正在重连"
-            if networkHeld { return "网络已拦截 · " + progress }
+            if networkHeld {
+                return (pfConfirmed ? "网络已拦截 · " : "正在确认断线保护 · ") + progress
+            }
             if !protectsDrops {
                 return "断线保护已关，流量走本地网络 · " + progress
             }
@@ -783,7 +792,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "state": state.rawValue, "detail": detail, "helperAvailable": helperAvailable,
             "terminalReasonCode": terminalReasonCode, "dropRetryCount": dropRetryCount,
             "preparingEngine": state == .disconnected && panelConnectionState == .connecting,
-            "networkHeld": networkHeld, "helperUnresponsive": helperUnresponsive,
+            "networkHeld": networkHeld, "pfConfirmed": pfConfirmed, "helperUnresponsive": helperUnresponsive,
             "onDemandPaused": onDemandPaused, "onDemandRuleName": onDemandRuleName ?? "",
             "authRefused": authRefused,
             "loginChallengePending": loginChallengePending,
@@ -818,6 +827,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         terminalReasonCode = json["terminalReasonCode"] as? Int ?? 0
         dropRetryCount = json["dropRetryCount"] as? Int ?? 0
         networkHeld = json["networkHeld"] as? Bool ?? false
+        pfConfirmed = json["pfConfirmed"] as? Bool ?? true
         helperUnresponsive = json["helperUnresponsive"] as? Bool ?? false
         onDemandPaused = json["onDemandPaused"] as? Bool ?? false
         onDemandRuleName = json["onDemandRuleName"] as? String

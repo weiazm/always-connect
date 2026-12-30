@@ -408,6 +408,7 @@ extension HelperClient {
             completion(released)
         }
         pfWarning = nil
+        pfConfirmed = true
         oldStateNotice = nil
         let relay = takeRelay()
         ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { (answer: Bool?) in

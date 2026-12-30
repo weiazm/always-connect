@@ -350,6 +350,11 @@ pub extern "C" fn ac_guard_is_blocking_own_snapshot() -> bool {
     guard().is_some_and(|g| g.is_blocking_own_snapshot())
 }
 
+#[no_mangle]
+pub extern "C" fn ac_guard_is_confirmed_snapshot() -> bool {
+    guard().map_or(true, |g| g.is_confirmed_snapshot())
+}
+
 /// {"holder":..,"inputs":{..}} or null.
 #[no_mangle]
 pub extern "C" fn ac_guard_held_locked() -> *mut c_char {

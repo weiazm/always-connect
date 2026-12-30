@@ -473,7 +473,11 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
             _ => "连接状态未知",
         };
         let holding = if status["drop_protection"]["holding"] == true {
-            " · 网络已拦截"
+            if status["drop_protection"]["confirmed"] == false {
+                " · 正在确认断线保护"
+            } else {
+                " · 网络已拦截"
+            }
         } else {
             ""
         };
@@ -763,6 +767,13 @@ mod tests {
         assert_eq!(
             render("status", &response, false),
             "Cisco · 已断开 · 网络已拦截"
+        );
+        let unconfirmed = json!({"connection":{"engine":"own","state":"reconnecting"},"drop_protection":{"on":true,"holding":true,"confirmed":false}});
+        assert!(matches_wait(&unconfirmed, "holding"));
+        assert!(!matches_wait(&unconfirmed, "direct"));
+        assert_eq!(
+            render("status", &json!({"ok":true,"result":unconfirmed}), false),
+            "Cisco · 正在重连 · 正在确认断线保护"
         );
         let cut_off = json!({"ok":true,"result":{"connection":{"state":"connected"},"network":"down"}});
         assert_eq!(render("status", &cut_off, false), "Cisco · 已连接 · 上不了网");

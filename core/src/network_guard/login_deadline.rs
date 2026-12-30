@@ -250,8 +250,13 @@ impl Guard {
             .pf
             .load_before(&rules, inputs, Instant::now() + PF_LOAD_LIMIT)
             .map_err(|()| LOAD_FAILED)?;
-        self.record_applied(state, holder, false, inputs);
-        self.verify_login_locked(state, holder, Instant::now() + PF_VERIFY_LIMIT)
+        self.record_applied(state, holder, false, inputs, false);
+        let res = self.verify_login_locked(state, holder, Instant::now() + PF_VERIFY_LIMIT);
+        if res.is_ok() {
+            state.confirmed = true;
+            self.publish_snapshot(state);
+        }
+        res
     }
 
     fn block_for_deadline(
