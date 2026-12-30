@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // C-15 Four-surface display consistency matrix (DESIGN §146.5, SHOW-01..SHOW-03):
@@ -21,7 +22,9 @@ struct DisplayConsistencyHarness {
     }
 
     @MainActor
-    static func renderColorCounts<V: View>(_ view: V, width: CGFloat = 340, height: CGFloat = 88) -> (red: Int, green: Int, orange: Int) {
+    static func renderColorCounts<V: View>(
+        _ view: V, width: CGFloat = 340, height: CGFloat = 88, savePNG: URL? = nil
+    ) -> (red: Int, green: Int, orange: Int) {
         let host = NSHostingView(rootView: view.frame(width: width, height: height))
         let window = NSWindow(
             contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: height),
@@ -34,6 +37,9 @@ struct DisplayConsistencyHarness {
             return (0, 0, 0)
         }
         host.cacheDisplay(in: host.bounds, to: rep)
+        if let url = savePNG, let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: url)
+        }
         var red = 0, green = 0, orange = 0
         for y in 0..<rep.pixelsHigh {
             for x in 0..<rep.pixelsWide {
@@ -116,6 +122,16 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 2, "detail": "spawning openconnect", "helperAvailable": true, "networkHeld": false],
                 expectedBadge: .busy, expectedCLIState: "authenticating", expectedPauseReason: nil,
                 expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
+                expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
+            ),
+            // 3b. Awaiting keychain certificate permission (must survive remoteSnapshot round-trip!)
+            RowSpec(
+                id: "03b-awaiting-cert-permission",
+                snapshot: ["state": 1, "detail": "", "helperAvailable": true,
+                           "awaitingCertificatePermission": true, "networkHeld": false],
+                expectedBadge: .code, expectedCLIState: "connecting", expectedPauseReason: nil,
+                expectedWaiting: "keychain", expectedHolding: false, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -239,6 +255,19 @@ struct DisplayConsistencyHarness {
             ),
         ]
 
+        let dumpDir: URL? = {
+            let args = CommandLine.arguments
+            if let idx = args.firstIndex(of: "--dump-screenshots"), idx + 1 < args.count {
+                let url = URL(fileURLWithPath: args[idx + 1], isDirectory: true)
+                try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                return url
+            }
+            return nil
+        }()
+        let screenshotRows: Set<String> = [
+            "02-login-preparing", "03b-awaiting-cert-permission", "06b-connected-cut-off",
+        ]
+
         let client = HelperClient.shared
         let menuButton = NSButton()
 
@@ -260,7 +289,8 @@ struct DisplayConsistencyHarness {
 
             // (2) Panel header + offscreen render
             let header = PanelStatusHeader(client: client, subtitle: client.stateLine)
-            let pixels = renderColorCounts(header)
+            let panelPNG = screenshotRows.contains(row.id) ? dumpDir?.appendingPathComponent("\(row.id)-panel.png") : nil
+            let pixels = renderColorCounts(header, savePNG: panelPNG)
             if let wantRed = row.expectPanelRed {
                 check((pixels.red > 20) == wantRed,
                       "[\(row.id)] panel offscreen red=\(wantRed) (pixels.red=\(pixels.red))")
@@ -281,10 +311,12 @@ struct DisplayConsistencyHarness {
                   "[\(row.id)] settings dot == \(row.expectedSettingsDot) (got \(dotLabel), line=\(look.line))")
             check(ConnectPage.showsConnectButton(for: client) == row.expectedConnectButton,
                   "[\(row.id)] settings connect button == \(row.expectedConnectButton)")
+            let settingsPNG = screenshotRows.contains(row.id) ? dumpDir?.appendingPathComponent("\(row.id)-settings.png") : nil
             let _ = renderColorCounts(
                 PageHeader(symbol: "power", color: look.color, title: "连接", status: look.line, dot: look.dot) {
                     EmptyView()
-                }
+                },
+                savePNG: settingsPNG
             )
 
             // (4) CLI `status --json` (ControlStatus.snapshot)
@@ -327,7 +359,33 @@ struct DisplayConsistencyHarness {
             }
         }
 
-        print("DisplayConsistencyHarness completed \(rows.count) state rows, failures=\(failures)")
+        // Notification:ControlPrompt.changed -> ControlStatus.observe() + snapshot()["waiting"]
+        client.applyRemoteSnapshot("{\"state\":0,\"detail\":\"\",\"helperAvailable\":true}")
+        var observedChanges = 0
+        let cancellable = ControlStatus.observe().sink { _ in observedChanges += 1 }
+        var promptNotes = 0
+        let noteToken = NotificationCenter.default.addObserver(
+            forName: ControlPrompt.changed, object: nil, queue: nil
+        ) { _ in promptNotes += 1 }
+        let endKeychain = ControlPrompt.begin("keychain")
+        check((ControlStatus.snapshot()["waiting"] as? String) == "keychain" && observedChanges == 1 && promptNotes == 1,
+              "[ControlPrompt.changed] keychain prompt notifies ControlStatus.observe() and sets waiting=keychain")
+        let endAdmin = ControlPrompt.begin("admin")
+        check((ControlStatus.snapshot()["waiting"] as? String) == "admin" && observedChanges == 2 && promptNotes == 2,
+              "[ControlPrompt.changed] admin prompt takes priority over keychain and notifies observe()")
+        endAdmin()
+        check((ControlStatus.snapshot()["waiting"] as? String) == "keychain" && observedChanges == 3 && promptNotes == 3,
+              "[ControlPrompt.changed] ending admin restores waiting=keychain and notifies observe()")
+        endKeychain()
+        check(ControlStatus.snapshot()["waiting"] is NSNull && observedChanges == 4 && promptNotes == 4,
+              "[ControlPrompt.changed] ending keychain clears waiting to null and notifies observe()")
+        let duringWaiting = ControlPrompt.during("keychain") { ControlStatus.snapshot()["waiting"] as? String }
+        check(duringWaiting == "keychain" && ControlStatus.snapshot()["waiting"] is NSNull && promptNotes == 6,
+              "[ControlPrompt.changed] ControlPrompt.during brackets waiting state and posts start/end notifications")
+        NotificationCenter.default.removeObserver(noteToken)
+        cancellable.cancel()
+
+        print("DisplayConsistencyHarness completed \(rows.count) state rows + ControlPrompt.changed, failures=\(failures)")
         if failures > 0 { exit(1) }
     }
 }
