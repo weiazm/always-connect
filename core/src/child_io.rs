@@ -38,6 +38,30 @@ pub(crate) fn status(command: &mut Command) -> io::Result<std::process::ExitStat
 #[cfg(any(test, feature = "test-stubs"))]
 static TEST_TOOL_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) static TEST_TOOL_SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestToolGuard {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestToolGuard {
+    pub(crate) fn install(root: std::path::PathBuf) -> Self {
+        let serial = TEST_TOOL_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(set_test_tool_root(Some(root)));
+        Self { _serial: serial }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestToolGuard {
+    fn drop(&mut self) {
+        let _ = set_test_tool_root(None);
+    }
+}
+
 #[cfg(any(test, feature = "test-stubs"))]
 fn resolve_system_tool_with(
     default_path: &str,
@@ -527,6 +551,7 @@ mod tests {
     #[test]
     fn system_tool_ignores_override_as_root_and_resolves_non_root_executable() {
         use std::os::unix::fs::PermissionsExt;
+        let _serial = TEST_TOOL_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("route");
         std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();

@@ -468,3 +468,149 @@ fn cache_validation_usable_address_redirect_authority_and_file_size_bounds() {
     write_raw(&format!("{exact} "));
     assert!(checked_lookup(&dir.0, HOST, 443).is_err(), "MAX_FILE_BYTES + 1 must be rejected");
 }
+
+#[test]
+fn recent_addresses_filters_fresh_and_caps_at_twelve() {
+    let missing = Scratch::new();
+    let absent = missing.0.join("does-not-exist");
+    assert!(recent_addresses(&absent).is_empty());
+
+    let dir = Scratch::new();
+    let g1: Vec<String> = (1..=8).map(|i| format!("192.0.2.{i}")).collect();
+    let g1_ref: Vec<&str> = g1.iter().map(String::as_str).collect();
+    remember_all(&dir.0, "gw1.example", 443, &g1_ref).unwrap();
+
+    let g2: Vec<String> = (1..=8).map(|i| format!("198.51.100.{i}")).collect();
+    let g2_ref: Vec<&str> = g2.iter().map(String::as_str).collect();
+    remember_all(&dir.0, "gw2.example", 443, &g2_ref).unwrap();
+
+    let recent = recent_addresses(&dir.0);
+    assert_eq!(recent.len(), 12, "recent_addresses must cap at 12 peers");
+    assert_eq!(recent[0], "198.51.100.1".parse::<IpAddr>().unwrap());
+    assert_eq!(recent[7], "198.51.100.8".parse::<IpAddr>().unwrap());
+    assert_eq!(recent[8], "192.0.2.1".parse::<IpAddr>().unwrap());
+    assert_eq!(recent[11], "192.0.2.4".parse::<IpAddr>().unwrap());
+
+    // Stale peers must be excluded while fresh peers remain.
+    let now = unix_time().unwrap();
+    let expired = now.saturating_sub(ADDRESS_TTL.as_secs() + 10);
+    let raw = format!(
+        r#"{{"version":1,"gateways":[{{"gateway":{{"host":"{HOST}","port":443}},"peers":[{{"address":"192.0.2.50","used_at":{now}}},{{"address":"192.0.2.51","used_at":{expired}}}]}}]}}"#
+    );
+    let path = dir.0.join(FILE.to_str().unwrap());
+    fs::write(&path, raw).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        recent_addresses(&dir.0),
+        vec!["192.0.2.50".parse::<IpAddr>().unwrap()]
+    );
+}
+
+#[test]
+fn parse_https_redirect_and_preparation_guards_reject_unsafe_redirects_and_stale_probes() {
+    let cur443 = Gateway::new(HOST, 443).unwrap();
+    let cur8443 = Gateway::new(HOST, 8443).unwrap();
+    assert_eq!(cur443.server_string(), HOST);
+    assert_eq!(cur8443.server_string(), format!("{HOST}:8443"));
+    assert_eq!(
+        Gateway::new("[2001:db8::2]", 8443).unwrap().server_string(),
+        "[2001:db8::2]:8443"
+    );
+
+    // Valid 302 CRLF redirect on same port.
+    assert_eq!(
+        parse_https_redirect(
+            b"HTTP/1.1 302 Found\r\nLocation: https://gw2.example/login?x=1\r\n\r\n",
+            &cur443
+        ),
+        Gateway::new("gw2.example", 443)
+    );
+    // Valid 307 LF-only IPv6 redirect on matching non-443 port.
+    assert_eq!(
+        parse_https_redirect(
+            b"HTTP/1.0 307 Temporary Redirect\nlocation: HTTPS://[2001:db8::9]:8443/next\n\n",
+            &cur8443
+        ),
+        Gateway::new("[2001:db8::9]", 8443)
+    );
+    // Header block without blank line still parses valid redirect.
+    assert_eq!(
+        parse_https_redirect(
+            b"HTTP/1.1 302 Found\r\nLocation: https://gw2.example/without-blank\r\n",
+            &cur443
+        ),
+        Gateway::new("gw2.example", 443)
+    );
+    // Unsafe / invalid redirects must all be rejected.
+    for bad in [
+        &b"HTTP/1.1 302 Found\r\nLocation: http://gw2.example/login\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://gw2.example:8443/login\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://vpn.example/login\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://user@gw2.example/login\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nLocation: https://gw2.example/login\r\n\r\n"[..],
+        &b"HTTP/2 302 Found\r\nLocation: https://gw2.example/login\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://gw 2.example/\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://2001:db8::9:443/\r\n\r\n"[..],
+    ] {
+        assert_eq!(
+            parse_https_redirect(bad, &cur443),
+            None,
+            "must reject: {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    // usable_address rejections and IPv4-mapped IPv6 canonicalization.
+    for bad_ip in ["255.255.255.255", "0.0.0.0", "224.0.0.1", "fe80::1", "::", "ff02::1"] {
+        assert_eq!(parse_address(bad_ip), None, "{bad_ip} must be rejected");
+    }
+    assert_eq!(
+        parse_address("::ffff:192.0.2.1"),
+        Some("192.0.2.1".parse::<IpAddr>().unwrap())
+    );
+
+    // Preparation state machine transitions and guards.
+    let mut prep = Preparation::default();
+    let t0 = Instant::now();
+    assert_eq!(prep.begin(cur443.clone(), t0), None, "Suspended must refuse begin");
+    assert_eq!(prep.status(&cur443, t0), PreparationStatus::Idle);
+
+    prep.confirm_direct();
+    let req1 = prep.begin(cur443.clone(), t0).expect("Direct allows begin");
+    assert_eq!(prep.status(&cur443, t0), PreparationStatus::Preparing);
+    assert_eq!(prep.status(&cur443, t0 + PROBE_BUDGET), PreparationStatus::TimedOut);
+    assert_eq!(prep.begin(cur443.clone(), t0 + Duration::from_millis(100)), None, "in-flight duplicate rejected");
+
+    // Stale request id is ignored.
+    prep.finish(req1 + 99, Some(PreparedGateway::CertificateRejected), t0);
+    assert_eq!(prep.status(&cur443, t0), PreparationStatus::Preparing);
+
+    let ip1: IpAddr = FIRST.parse().unwrap();
+    let ip2: IpAddr = SECOND.parse().unwrap();
+    let redir = PreparedGateway::Redirect {
+        ip: ip1,
+        extras: vec![ip1, ip2],
+        landing: Gateway::new("gw2.example", 443).unwrap(),
+    };
+    assert_eq!(redir.peers(), vec![ip1, ip2]);
+    prep.finish(req1, Some(redir), t0 + Duration::from_millis(100));
+    assert_eq!(prep.status(&cur443, t0 + Duration::from_millis(100)), PreparationStatus::Ready);
+    assert_eq!(prep.status(&cur443, t0 + PREPARATION_TTL + Duration::from_secs(1)), PreparationStatus::Idle);
+    // Active fresh usable result suppresses duplicate begin.
+    assert_eq!(prep.begin(cur443.clone(), t0 + Duration::from_millis(200)), None);
+    // Wrong target consumes state and returns None.
+    assert_eq!(prep.take_for_intent(Some(&cur8443), t0 + Duration::from_millis(200)), None);
+    assert_eq!(prep.status(&cur443, t0 + Duration::from_millis(200)), PreparationStatus::Idle);
+
+    // Non-usable failure statuses map accurately.
+    for (res, expected) in [
+        (Some(PreparedGateway::CertificateRejected), PreparationStatus::CertificateRejected),
+        (Some(PreparedGateway::DnsFailed), PreparationStatus::DnsFailed),
+        (Some(PreparedGateway::TimedOut), PreparationStatus::TimedOut),
+        (None, PreparationStatus::Unavailable),
+    ] {
+        let req = prep.begin(cur443.clone(), t0).unwrap();
+        prep.finish(req, res, t0);
+        assert_eq!(prep.status(&cur443, t0), expected);
+    }
+}

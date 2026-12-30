@@ -277,7 +277,7 @@ pub fn lookup(dir: &Path, host: &str, port: u16) -> Vec<String> {
     checked_lookup(dir, host, port).unwrap_or_default()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn recent_addresses(dir: &Path) -> Vec<IpAddr> {
     let Ok(now) = unix_time() else { return Vec::new() };
     let Ok(cache) = open_private_directory(dir).and_then(|dir| read_cache(&dir)) else { return Vec::new() };
