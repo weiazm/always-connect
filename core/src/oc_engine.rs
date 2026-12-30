@@ -30,8 +30,9 @@
 //! only for that (challenge.rs).
 //!
 //! One event thread owns the state; openconnect's two output pipes have
-//! reader threads, its exit a waiter thread; timers are short sleeping
-//! threads that post an event. Idle between sessions it wakes for nothing
+//! reader threads, its exit a waiter thread; a single timer scheduler thread
+//! per engine (with engine-loop fallback on spawn failure, §158) posts
+//! scheduled events in deadline order and exits immediately on engine stop. Idle between sessions it wakes for nothing
 //! but routing changes (the physical-network follow of a split session).
 
 use crate::dns_forwarder::{self, Forwarder, Upstreams};
@@ -57,6 +58,7 @@ mod inbox;
 mod lifecycle;
 mod redact;
 mod split;
+mod timer;
 
 // MARK: - Configuration and hooks
 
@@ -856,6 +858,7 @@ pub struct Shared {
     proxy_routes: DirectRoutes,
     holder: String,
     inbox: inbox::Inbox,
+    timers: timer::TimerScheduler,
     /// Where DNS answers meet the direct routes, without this thread.
     gate: direct_gate::DirectGate,
     /// The running child, for stop/kill_child from another thread (§141).
@@ -1034,6 +1037,7 @@ impl Engine {
             proxy_routes,
             holder,
             inbox: inbox::Inbox::default(),
+            timers: timer::TimerScheduler::default(),
             gate: direct_gate::DirectGate::default(),
             child_pid: OrderedMutex::new(LockRank::OcEngineChildPid, None),
             stopping: AtomicBool::new(false),

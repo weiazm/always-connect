@@ -99,6 +99,20 @@ struct Round2AppFixesHarness {
             check(cFail.loginProtectionNotice?.contains("请先恢复直连") == true,
                   "Low-1: unconfirmed deadline cancel surfaces restore-direct notice")
 
+            // When networkHeld == true AND pendingProtectedStart != nil (e.g. re-clicking connect
+            // while already blocked after a drop or 2FA failure), switchServer MUST stay fail-closed:
+            // never call disconnect(), and keep the restore-direct prompt.
+            let cHeld = resetEnv()
+            cHeld.state = .disconnected
+            cHeld.networkHeld = true
+            cHeld.loginIntentActive = true
+            cHeld.pendingProtectedStart = 77
+            cHeld.switchServer(to: "vpn-b.example")
+            check(cHeld.disconnectCalls.isEmpty,
+                  "Low-1 fail-closed: switchServer while networkHeld=true must NOT call disconnect() (calls=\(cHeld.disconnectCalls.count))")
+            check(cHeld.loginProtectionNotice == "服务器已切换，本次登录已取消。请先恢复直连。",
+                  "Low-1 fail-closed: switchServer while networkHeld=true keeps restore-direct notice (got: \(cHeld.loginProtectionNotice ?? "nil"))")
+
             // When retryWasPending (already blocked in retry, no pendingProtectedStart), keep fail-closed hold.
             let cRetry = resetEnv()
             cRetry.state = .disconnected

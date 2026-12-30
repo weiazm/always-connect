@@ -535,23 +535,21 @@ impl Routing {
         }
     }
 
-    /// Attach or detach the exit-protection gate for this relay (§71).
+    /// Attach or detach the exit-protection gate for this relay (§71, §152).
     pub fn set_egress(self: &Arc<Self>, gate: Option<crate::egress_control::RelayGate>, local_egress: bool) {
-        if let Some(prev) = self.egress.read().unwrap().as_ref() {
-            prev.set_relay_opener(None);
-        }
         self.local_egress.store(local_egress, Ordering::Release);
         if let Some(ref g) = gate {
             let weak = Arc::downgrade(self);
             let opener: crate::egress_control::RelayOpener = Arc::new(move |path, host, peer_ip| {
-                let Some(routing) = weak.upgrade() else {
-                    return Err("代理转发已停止".into());
-                };
+                let Some(routing) = weak.upgrade() else { return Err("代理转发已停止".into()); };
                 routing.open_for_probe(path, host, peer_ip)
             });
             g.set_relay_opener(Some(opener));
         }
-        *self.egress.write().unwrap() = gate;
+        let previous = std::mem::replace(&mut *self.egress.write().unwrap(), gate.clone());
+        if let Some(prev) = previous.filter(|p| !gate.as_ref().is_some_and(|g| p.same_controller(g))) {
+            prev.set_relay_opener(None);
+        }
     }
 
     pub fn local_egress_active(&self) -> bool {

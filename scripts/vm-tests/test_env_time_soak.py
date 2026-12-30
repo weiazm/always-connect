@@ -66,7 +66,7 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
                               text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("ENV-(?:0[1-8]|1[01])", protection_cases._OBSERVER)
-        self.assertIn("TIME-0[1-4]", protection_cases._OBSERVER)
+        self.assertIn("TIME-0[1-5]", protection_cases._OBSERVER)
         self.assertIn("SOAK-0[12]", protection_cases._OBSERVER)
         self.assertIn("overlap-sample", protection_cases._OBSERVER)
         self.assertIn("soak-metrics-", protection_cases._OBSERVER)
@@ -216,6 +216,10 @@ def lifecycle_case_dir(id)
   d = File.join({tmp!r}, 'case-' + id)
   FileUtils.mkdir_p(d)
   d
+end
+def vm_request_host_pause(_dir, seconds:, cycles: 1, awake_between: 1.0, timeout: 180)
+  $events << "host-pause:#{{cycles}}x#{{seconds}}"
+  {{ 'cycles' => cycles, 'seconds' => seconds, 'awake_between' => awake_between }}
 end
 def protection_message(id, name, seconds: 8)
   $events << "observer:#{{id}}:#{{name}}"
@@ -380,7 +384,7 @@ end
 File.write(File.join(lifecycle_case_dir('SOAK-01'), 'soak-config.json'), JSON.generate(cycles: 4))
 File.write(File.join(lifecycle_case_dir('SOAK-02'), 'soak-config.json'), JSON.generate(cycles: 4))
 
-cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 ENV-11 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
+cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 ENV-11 TIME-01 TIME-02 TIME-03 TIME-04 TIME-05 SOAK-01 SOAK-02]
 results = {{}}
 cases.each do |cid|
   $current_case = cid
@@ -407,7 +411,7 @@ puts JSON.generate(results)
             proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
             out = json.loads(proc.stdout)
-            self.assertEqual(len(out), 16)
+            self.assertEqual(len(out), 17)
             for cid, info in out.items():
                 self.assertTrue(info["proxy_clean"], f"{cid} left proxy on")
 

@@ -114,6 +114,35 @@ note_failed() {
             ;;
     esac
 }
+collect_tree_pids() {
+    local root_pid=$1 ps_table="" queue=" $1 " visited="" cur="" children="" child=""
+    ps_table=$(/bin/ps -axo pid=,ppid= 2>/dev/null || true)
+    while :; do
+        cur=""
+        for p in $queue; do cur=$p; break; done
+        [ -n "$cur" ] || break
+        queue=${queue#" $cur "}
+        case " $visited " in *" $cur "*) continue ;; esac
+        visited="$visited $cur"
+        children=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v pp="$cur" '$2 == pp { print $1 }' 2>/dev/null || true)
+        for child in $children; do
+            case "$child" in ''|*[!0-9]*) ;; *) queue="$queue $child " ;; esac
+        done
+    done
+    printf '%s' "$visited"
+}
+terminate_tree() {
+    local root_pid=$1 first="" second="" all="" p=""
+    first=$(collect_tree_pids "$root_pid")
+    for p in $first; do kill -TERM "$p" 2>/dev/null || true; done
+    sleep 0.1
+    second=$(collect_tree_pids "$root_pid")
+    all="$first"
+    for p in $second; do
+        case " $all " in *" $p "*) ;; *) all="$all $p" ;; esac
+    done
+    for p in $all; do kill -KILL "$p" 2>/dev/null || true; done
+}
 run_bounded() {
     local limit=$1; shift
     local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
@@ -127,9 +156,7 @@ run_bounded() {
             continue
         fi
         if [ "$waited" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+            terminate_tree "$pid"
             return 124
         fi
         sleep 0.1
@@ -145,9 +172,8 @@ watch_diskless_child() {
         sp=$!
         trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
         wait "$sp" 2>/dev/null || true
-        kill -TERM "$p" 2>/dev/null || true
-        sleep 0.1
-        kill -KILL "$p" 2>/dev/null || true
+        trap '' TERM
+        terminate_tree "$p"
     ) </dev/null >/dev/null 2>&1 &
     w=$!
     wait "$p" 2>/dev/null || rc=$?
@@ -160,7 +186,7 @@ watch_diskless_child() {
 }
 capture_pipe_read() {
     local limit=$1 line="" out="" rc=124 got_rc=0 start=$SECONDS
-    local hard_limit=$(( limit + 1 ))
+    local hard_limit=$(( limit + 2 ))
     while :; do
         if [ $(( SECONDS - start )) -ge "$hard_limit" ]; then
             exec 3<&-
@@ -220,9 +246,8 @@ capture_bounded() {
                 continue
             fi
             if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
                 return 124
             fi
             sleep 0.1
@@ -266,9 +291,8 @@ capture_err_bounded() {
                 continue
             fi
             if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
                 return 124
             fi
             sleep 0.1
@@ -417,15 +441,21 @@ else
     sys pfctl -a "$ANCHOR" -F all || sys pfctl -a "$ANCHOR" -F rules || { NET_OK=0; note_failed "清空防火墙规则"; }
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F nat || note_failed "清空旧代理 NAT 规则"
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F rules || note_failed "清空旧代理过滤规则"
+    PF_CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)
     for TOKEN_FILE in "$R/Library/Application Support/AlwaysConnect/proxy-pf-token" \
                       "$R/Library/Application Support/AlwaysConnect/pf-release-token"; do
         if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
-            PF_TOK=""
-            IFS= read -r PF_TOK < "$TOKEN_FILE" || true
-            case "$PF_TOK" in
-                ''|*[!0-9]*) ;;
-                *) sys pfctl -X "$PF_TOK" || { NET_OK=0; note_failed "归还防火墙引用"; } ;;
+            PF_TOK=""; PF_TOK_META=""; PF_TOK_USE=1
+            { IFS= read -r PF_TOK || true; IFS= read -r PF_TOK_META || true; } < "$TOKEN_FILE"
+            case "$PF_TOK_META" in
+                boot=*) [ -n "$PF_CUR_BOOT" ] && [ "${PF_TOK_META#boot=}" = "$PF_CUR_BOOT" ] || PF_TOK_USE=0 ;;
             esac
+            if [ "$PF_TOK_USE" = 1 ]; then
+                case "$PF_TOK" in
+                    ''|*[!0-9]*) ;;
+                    *) sys pfctl -X "$PF_TOK" || { NET_OK=0; note_failed "归还防火墙引用"; } ;;
+                esac
+            fi
         fi
     done
     # The proxy-only DNS entry (DESIGN.md §69.20).

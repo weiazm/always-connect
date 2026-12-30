@@ -313,6 +313,20 @@ if PROCESSES_CONFIRMED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WOR
     echo 'FAIL a working page hid a process stop failure'; exit 1
 fi
 grep -q '没能确认 AlwaysConnect 已停止' "$WORK/verify-output"
+# Surviving daemon after bootout: service is intentionally not re-registered,
+# so user-facing output must explicitly advise restarting the Mac (§153.1).
+if PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+    echo 'FAIL surviving unloaded daemon reported success'; exit 1
+fi
+grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+    echo 'FAIL surviving daemon did not explain restart next step'; cat "$WORK/verify-output"; exit 1
+}
+if CLEANUP_ONLY=1 PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+    echo 'FAIL cleanup-only accepted surviving unloaded daemon'; exit 1
+fi
+grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+    echo 'FAIL cleanup-only surviving daemon did not explain restart next step'; cat "$WORK/verify-output"; exit 1
+}
 
 : > "$WORK/probe-calls"
 CLEANUP_ONLY=1 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 1 > "$WORK/verify-output"
@@ -396,8 +410,210 @@ assert_process_calls() {
 assert_process_calls graceful 0 0 0 $'bootout\ndaemon-exited\nkill-app-41\nclear-network\nkill-app-42\nbootstrap'
 assert_process_calls force 0 0 1 $'bootout\nforce-daemon\ndaemon-exited\nkill-app-41\nclear-network'
 assert_process_calls stuck 0 0 0 $'bootout\nforce-daemon\nclear-network'
-assert_process_calls force 0 1 0 $'term\nforce-daemon\ndaemon-exited\nclear-network'
+assert_process_calls force 0 1 0 $'bootout\nforce-daemon\ndaemon-exited\nclear-network\nbootstrap'
 assert_process_calls preview 1 0 0 'clear-network'
+
+# R2-12A/B (DESIGN §153.1): in --from-app mode, launchd must NOT respawn the
+# daemon via KeepAlive.Crashed (on kill -9) or MachServices (from panel polling)
+# during cleanup or before the Final safety pass; and after cleanup finishes
+# (even if a cleanup step failed or bootstrap hits a transient error), the
+# service must be re-registered idle so future connections keep working.
+cat > "$WORK/from-app-race-harness.sh" <<'SH'
+#!/bin/bash
+set -u
+WORK=$1; RACE_MODE=$2
+LABEL=com.alwaysconnect.app.helper
+SUPPORT="$WORK/support"
+ANCHOR=com.apple/300.AlwaysConnect
+PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy
+PLIST="$WORK/daemon.plist"
+DRY=0; FROM_APP=1; KEEP_UNLOADED=0; CLEANUP_ONLY=0
+FAILED_STEPS=""; CAP_OUT=""
+mkdir -p "$SUPPORT"
+printf '{"bootSession":"b1"}\n' > "$SUPPORT/guard.json"
+job=1; daemon=1; anchor_blocked=1; respawn_count=0; bootstrap_fails=${BOOTSTRAP_FAILS:-0}
+record() { printf '%s\n' "$*" >> "$WORK/race-calls"; }
+say() { :; }
+note_failed() { FAILED_STEPS="${FAILED_STEPS:+$FAILED_STEPS、}$1"; }
+sleep() { :; }
+capture_bounded() {
+    shift 3
+    if [ "$1" = pfctl ] && [ "${4:-}" = -s ]; then
+        CAP_OUT=$([ "$anchor_blocked" = 1 ] && printf 'block drop out quick all' || true)
+        return 0
+    fi
+    if [ "$1" = pgrep ]; then
+        local rc=0
+        CAP_OUT=$("$@" 2>/dev/null) || rc=$?
+        return "$rc"
+    fi
+    CAP_OUT=""; return 0
+}
+capture_err_bounded() { shift 2; CAP_OUT=""; return 0; }
+clear_our_anchor() { anchor_blocked=0; record clear-anchor; return 0; }
+launchctl() {
+    case "$1" in
+        print) [ "$job" = 1 ] ;;
+        bootout) job=0; record bootout ;;
+        kill)
+            record term
+            if [ "$RACE_MODE" = panel-poll ]; then daemon=0; fi ;;
+        bootstrap)
+            record bootstrap
+            if [ "$bootstrap_fails" -gt 0 ]; then
+                bootstrap_fails=$((bootstrap_fails - 1))
+                return 37
+            fi
+            job=1
+            # Once re-bootstrapped while the panel is open, an immediate XPC poll
+            # may wake the idle daemon; that must happen AFTER Final safety pass.
+            if [ "$RACE_MODE" = panel-poll-after-reload ]; then daemon=1; fi
+            return 0 ;;
+        *) return 99 ;;
+    esac
+}
+pgrep() {
+    if [ "$1" = '-u' ] && [ "$2" = 0 ] && [ "$3" = '-fx' ]; then
+        [ "$daemon" = 1 ] && { echo 31; return 0; }
+        return 1
+    fi
+    return 1
+}
+kill() {
+    if [ "$2" = 31 ]; then
+        record force-daemon
+        daemon=0
+        # Real launchd KeepAlive.Crashed=true respawns immediately if still loaded.
+        if [ "$job" = 1 ]; then
+            daemon=1
+            respawn_count=$((respawn_count + 1))
+            record crashed-respawn
+            # Real adopt_at_start() reloads PF if guard.json is still on disk!
+            [ -f "$SUPPORT/guard.json" ] && { anchor_blocked=1; record adopt-reloaded-pf; }
+        fi
+    fi
+}
+pfctl() { :; }
+run() { "$@"; }
+
+source "$WORK/stop.sh"
+# Simulate Step 2 clearing PF & guard.json, and panel 2s MachServices poll during cleanup.
+rm -f "$SUPPORT/guard.json"
+clear_our_anchor
+ANCHOR_CONFIRMED=1
+if [ "$RACE_MODE" = panel-poll ] && [ "$job" = 1 ]; then
+    daemon=1
+    respawn_count=$((respawn_count + 1))
+    record mach-poll-respawn
+fi
+if [ "$RACE_MODE" = cleanup-failed ]; then
+    ROUTE_PENDING=1
+    ANCHOR_CONFIRMED=0
+fi
+source "$WORK/restart.sh"
+
+[ "$respawn_count" = 0 ] || { echo "FAIL daemon respawned during --from-app recovery ($RACE_MODE: count=$respawn_count)"; exit 1; }
+[ "$PROCESSES_CONFIRMED" = 1 ] || { echo "FAIL PROCESSES_CONFIRMED=$PROCESSES_CONFIRMED ($RACE_MODE)"; exit 1; }
+[ "$ANCHOR_CONFIRMED" = 1 ] || { echo "FAIL ANCHOR_CONFIRMED=$ANCHOR_CONFIRMED ($RACE_MODE)"; exit 1; }
+[ "$job" = 1 ] || { echo "FAIL service left unloaded after recovery ($RACE_MODE)"; exit 1; }
+SH
+for race_mode in keepalive-crash panel-poll panel-poll-after-reload cleanup-failed; do
+    : > "$WORK/race-calls"
+    BOOTSTRAP_FAILS=$([ "$race_mode" = cleanup-failed ] && echo 1 || echo 0) \
+        bash "$WORK/from-app-race-harness.sh" "$WORK" "$race_mode"
+done
+
+# R2-12A/B follow-up (§153.1): if reset-network.sh is interrupted by TERM,
+# HUP, INT during launchctl bootout or after bootout / on abnormal exit before
+# normal reload, the EXIT trap must re-register the idle service (unless
+# --keep-unloaded or the daemon process is still surviving).
+sed "s|^PLIST=.*|PLIST=\"$WORK/daemon.plist\"|" "$WORK/stop.sh" > "$WORK/stop-interrupt.sh"
+cat > "$WORK/interrupt-harness.sh" <<'SH'
+#!/bin/bash
+set -u
+WORK=$1; SIGNAL_MODE=$2; KEEP_UNLOADED=$3; DAEMON_STUCK=$4; WHEN=${5:-after}
+LABEL=com.alwaysconnect.app.helper
+DRY=0; FROM_APP=1
+job=1; daemon=1
+RESET_TMP="$WORK/fake-reset-tmp"
+mkdir -p "$RESET_TMP"
+record() { printf '%s\n' "$*" >> "$WORK/interrupt-calls"; }
+say() { :; }
+sleep() { :; }
+launchctl() {
+    case "$1" in
+        print) [ "$job" = 1 ] ;;
+        bootout)
+            job=0; record bootout
+            if [ "$WHEN" = during-bootout ]; then
+                [ "$DAEMON_STUCK" = 1 ] || daemon=0
+                command kill -"$SIGNAL_MODE" $$
+            fi ;;
+        bootstrap) job=1; record bootstrap ;;
+        *) return 99 ;;
+    esac
+}
+pgrep() {
+    if [ "$1" = '-u' ] && [ "$2" = 0 ] && [ "$3" = '-fx' ]; then
+        [ "$daemon" = 1 ] && { echo 31; return 0; }
+        return 1
+    fi
+    return 1
+}
+kill() {
+    if [ "$2" = 31 ]; then
+        record force-daemon
+        [ "$DAEMON_STUCK" = 1 ] || daemon=0
+        return 0
+    fi
+    command kill "$@"
+}
+run() { "$@"; }
+
+source "$WORK/stop-interrupt.sh"
+case "$SIGNAL_MODE" in
+    TERM) command kill -TERM $$ ;;
+    HUP) command kill -HUP $$ ;;
+    INT) command kill -INT $$ ;;
+    ABNORMAL) exit 1 ;;
+esac
+SH
+run_interrupt_case() {
+    python3 -c 'import signal, subprocess, sys
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, signal.SIG_DFL)
+sys.exit(subprocess.call(sys.argv[1:]))' bash "$WORK/interrupt-harness.sh" "$@"
+}
+for sig in TERM HUP INT; do
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" 0 0 during-bootout || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $sig during-bootout exited 0"; exit 1; }
+    grep -qx 'bootout' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig during-bootout did not bootout"; exit 1; }
+    grep -qx 'bootstrap' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig during-bootout left service unloaded"; cat "$WORK/interrupt-calls"; exit 1; }
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $sig during-bootout leaked RESET_TMP"; exit 1; }
+done
+for sig in TERM HUP INT ABNORMAL; do
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" 0 0 after || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $sig exited 0"; exit 1; }
+    grep -qx 'bootout' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig did not bootout"; exit 1; }
+    grep -qx 'bootstrap' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig left service unloaded"; cat "$WORK/interrupt-calls"; exit 1; }
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $sig leaked RESET_TMP"; exit 1; }
+done
+# Interrupted with --keep-unloaded or a surviving daemon must NOT re-register.
+for case in "TERM:1:0:during-bootout" "TERM:0:1:during-bootout" "TERM:1:0:after" "TERM:0:1:after"; do
+    IFS=: read -r sig keep stuck when <<< "$case"
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" "$keep" "$stuck" "$when" || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $case exited 0"; exit 1; }
+    if grep -qx 'bootstrap' "$WORK/interrupt-calls"; then
+        echo "FAIL interrupt $case unexpectedly re-registered service"; cat "$WORK/interrupt-calls"; exit 1
+    fi
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $case leaked RESET_TMP"; exit 1; }
+done
 
 daemon_pattern=$(sed -n "s/^DAEMON_PATTERN='\(.*\)'$/\1/p" "$WORK/stop.sh")
 [ -n "$daemon_pattern" ]
@@ -532,5 +748,58 @@ assert fb_pos < restore_pos < def_pos < case_pos, (
 before_fb = s[:fb_pos]
 assert 'route -n get default' not in before_fb, "stale DEF_IF sampled before USE_FALLBACK=1 block"
 PY
+# R2-1A follow-up: pf-release-token boot-id check in reset-network.sh (stale boot skips pfctl -X,
+# current boot and legacy single-line still call pfctl -X, and all cases delete the file).
+python3 - "$ROOT/scripts/reset-network.sh" "$WORK/pf-token-section.sh" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+start = s.index('# 2 CRITICAL FIRST:')
+end = s.index('# 3 routes:')
+Path(sys.argv[2]).write_text(s[start:end])
+PY
+(
+    set -eu
+    CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+    run_pf_case() {
+        local label=$1 content=$2 expect_x=$3
+        local dir="$WORK/pf-tok-$label"
+        mkdir -p "$dir"
+        printf '%b' "$content" > "$dir/pf-release-token"
+        local calls="$dir/calls.log"
+        : > "$calls"
+        (
+            set +e; set -u
+            SUPPORT="$dir"; DRY=0; CMD_TIMEOUT=4; CAP_OUT=""; PROXY_ANCHOR="com.apple/301.AlwaysConnectProxy"
+            FAILED_STEPS=""
+            say() { :; }
+            note_failed() { FAILED_STEPS="${FAILED_STEPS}${FAILED_STEPS:+、}$1"; }
+            clear_our_anchor() { return 0; }
+            capture_bounded() { return 1; }
+            run() {
+                if [ "$1" = "rm" ]; then rm -f "$3"; return 0; fi
+                printf '%s\n' "$*" >> "$calls"
+                if [ "$1" = "pfctl" ] && [ "$2" = "-X" ] && [ "$3" = "55555" ]; then
+                    return 1
+                fi
+                return 0
+            }
+            source "$WORK/pf-token-section.sh"
+            [ ! -e "$dir/pf-release-token" ] || { echo "FAIL $label: pf-release-token not removed"; exit 1; }
+            if [ -n "$expect_x" ]; then
+                grep -Fxq "pfctl -X $expect_x" "$calls" || { echo "FAIL $label: expected pfctl -X $expect_x, got: $(cat "$calls")"; exit 1; }
+                [ -z "$FAILED_STEPS" ] || { echo "FAIL $label: unexpected failure: $FAILED_STEPS"; exit 1; }
+            else
+                if grep -Fq "pfctl -X" "$calls"; then
+                    echo "FAIL $label: stale-boot pf-release-token must NOT invoke pfctl -X (got: $(cat "$calls"))"; exit 1
+                fi
+                [ -z "$FAILED_STEPS" ] || { echo "FAIL $label: stale-boot must not fail: $FAILED_STEPS"; exit 1; }
+            fi
+        )
+    }
+    run_pf_case stale "55555\nboot=00000000-0000-0000-0000-000000000000\n" ""
+    run_pf_case current "66666\nboot=${CUR_BOOT}\n" "66666"
+    run_pf_case legacy "77777\n" "77777"
+)
 bash -n "$ROOT/scripts/reset-network.sh"
 echo 'PASS emergency recovery: process order, journal ownership, failure handling, root-private tmp, diskless bounded timeouts and shared PF preservation (stubbed)'

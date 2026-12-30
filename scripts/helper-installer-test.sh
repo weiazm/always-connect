@@ -26,6 +26,28 @@ assert "另一个账号正在使用" in another_branch and "安装后台服务" 
 install_body = service_admin.split("func installHelper", 1)[1].split("\n    }", 1)[0]
 assert "probeUnavailableReason(connectionRefused: helperConnectionRefused) == .usedByAnotherAccount" in install_body
 
+# R2-12A/B follow-up (§153.1): during network reset (while the daemon is unloaded),
+# the panel must show "正在恢复网络" rather than flashing "后台服务未运行 / 安装后台服务",
+# HelperClient must publish resettingNetwork, skip XPC polling/probing while resetting,
+# and pass resetting: resettingNetwork to onDemandDisconnect.transportLost so VPN never auto-reconnects.
+assert "@Published var resettingNetwork = false" in client
+assert '"resettingNetwork": resettingNetwork' in client
+unavail_block = panel.split("if !manager.helperAvailable, preview == nil {", 1)[1].split("if manager.helperAvailable, helperOutdated {", 1)[0]
+reset_pos = unavail_block.index("manager.resettingNetwork || resettingNetwork")
+not_running_pos = unavail_block.index("后台服务未运行")
+assert reset_pos < not_running_pos, "panel must guard resettingNetwork before showing helper-not-running"
+reset_branch = unavail_block[reset_pos:not_running_pos]
+assert "正在恢复网络" in reset_branch and "安装后台服务" not in reset_branch
+refresh_body = client.split("func refreshStatus() {", 1)[1].split("\n    }", 1)[0]
+assert "if resettingNetwork { return }" in refresh_body
+assert "guard !self.resettingNetwork else { return }" in refresh_body
+loss_body = client.split("private func helperTransportLost(invalidated: Bool) {", 1)[1].split("\n    }", 1)[0]
+assert "if !resettingNetwork {" in loss_body and "probeHelperUnavailable(connectionRefused: invalidated)" in loss_body
+assert "onDemandDisconnect.transportLost(active: state != .disconnected, resetting: resettingNetwork," in loss_body
+runtime_rs = (Path(sys.argv[1]) / "core/src/on_demand/runtime.rs").read_text()
+tl_block = runtime_rs.split('"transport_lost" => {', 1)[1].split('"suspend" => {', 1)[0]
+assert '!event["resetting"].as_bool().unwrap_or(false)' in tl_block
+
 # F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
 assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
 assert "QuitRecovery.consumeNonInteractiveQuit()" in entry
