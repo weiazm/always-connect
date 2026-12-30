@@ -8031,6 +8031,35 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **命令行与控制套接字边界（`EDGE-04`）**：`core/src/control/mod.rs` 新增 `boundary_input_cli_and_wire_edges`，验证超 1 MiB 线消息、原始多行帧、`\0` / `\u0000` 空字节、200 层深嵌套 JSON 均安全拒绝，64KB 合法参数及含换行/引号/中文/表情的 CLI 参数单行 JSON 转义无损通过。
 - **验证级别**：Rust 单测（Linux + macOS CI，不触碰真实网络与系统状态）。同时记录待父线程评估的产品边界隐患（见汇报）：密码含 `\n` 经 openconnect stdin 可能残留给后续表单、跨行 `<password>` 的单行 `redact` 漏脱敏、以及 `oc_engine` 子进程无换行超长单行缓冲上限。
 
+### 146.5 C-15 四处显示一致性矩阵与缺陷修复（`SHOW-01`～`SHOW-03`）
+
+- **查出并修复的 3 处显示不一致缺陷**：
+  1. `Sources/App/ConnectPage.swift` 原仅按 `showsConnected` 返回绿色「已连接」，未检查 `cutOff`（导致连着但打不开网站时设置页仍显示绿色已连接），且按 `manager.state == .disconnected` 而非 `panelConnectionState` 判定（导致登录准备期误显示「没有连接」并露出「连接」按钮，被拒/被踢/只开代理/更新后台服务也未区分）。现抽为 `ConnectPage.statusLook(for:serverName:)` 与 `showsConnectButton(for:)`，严格与图标、面板和 CLI 对齐；
+  2. `Sources/App/HelperClient.swift` `remoteSnapshot()` / `applyRemoteSnapshot()` 原漏传 `loginChallengePending`、`awaitingCertificatePermission`、`helperUpdateWaiting`，导致独立设置进程看不到等验证码/等证书/等更新状态，现已补齐；
+  3. `Sources/App/AlwaysConnectApp.swift` 菜单栏图标订阅原未监听 `$loginChallengePending`、`$awaitingCertificatePermission`、`$helperUpdatePending`、`$dropRetryCount`、`$authRefused`、`$rejectedLoginHeld`，现已补齐。
+- **12 种状态 + 4 类关键子态（16 行）四处对照表**（由 `core/scripts/DisplayConsistencyHarness.swift` + `scripts/display-consistency-test.sh` 离屏渲染与跨进程 `remoteSnapshot()` 往返逐行断言）：
+
+| 状态行 | 菜单栏图标 | 面板头颜色 | 设置页连接页（点色 / 连接按钮） | CLI `status --json` 核心字段 |
+|---|---|---|---|---|
+| 1. 未连接（直连） | `.none` | 灰 | 无点 / 显示连接 | `state="disconnected"`, `holding=false` |
+| 1b. 未连接但仍在拦截 | `.alert` | 红 | 红点 / 隐藏连接 | `state="disconnected"`, `holding=true` |
+| 2. 登录准备 | `.busy` | 橙 | 橙点 / 隐藏连接 | `state="connecting"`, `holding=false` |
+| 3. 登录中 | `.busy` | 橙 | 橙点 / 隐藏连接 | `state="authenticating"` |
+| 4. 等手机 | `.phone` | 橙 | 橙点 / 隐藏连接 | `state="awaiting_approval"`, `waiting="phone"` |
+| 5. 等验证码 | `.code` | 橙 | 橙点 / 隐藏连接 | `state="authenticating"`, `waiting="code"` |
+| 6. 已连接且可上网 | `.lock` | 绿 | 绿点 / 隐藏连接 | `state="connected"`, `network="ok"` |
+| 6b. 已连接但上不了网 | `.alert` | 红 | 红点 / 隐藏连接 | `state="connected"`, `network="down"` |
+| 7. 掉线重连（拦截中） | `.alert` | 红 | 红点 / 隐藏连接 | `state="reconnecting"`, `holding=true` |
+| 8. 无网暂停 | `.alert` | 红 | 红点 / 隐藏连接 | `state="reconnecting"`, `pause_reason="no_network"`, `holding=true` |
+| 9a. 被拒停下（证书拒绝） | `.alert` | 红 | 红点 / 隐藏连接 | `state="certificate_rejected"`, `holding=true` |
+| 9b. 被拒停下（密码被拒） | `.none` | 灰/橙 | 橙点 / 显示连接 | `state="disconnected"`, `holding=false` |
+| 10. 被踢停下 | `.none` | 灰/橙 | 橙点 / 显示连接 | `state="disconnected"`, `holding=false` |
+| 11a. 只开代理且正常 | `.proxy` | 灰（Cisco 未连） | 绿点 / 显示连接 | `state="disconnected"`, `proxy_running=true`, `network="ok"` |
+| 11b. 只开代理但上不了网 | `.alert` | 灰（Cisco 未连） | 红点 / 显示连接 | `state="disconnected"`, `proxy_running=true`, `network="down"` |
+| 12. 正在更新后台服务 | `.none` | 灰+横幅 | 橙点 / 隐藏连接 | `state="disconnected"`, `helper.updating=true` |
+
+- **验证级别**：SwiftUI `NSHostingView` 离屏位图像素断言 + `remoteSnapshot()` 跨进程镜像往返 + `ControlStatus.snapshot()` JSON 断言（CI `macos-openconnect` 运行）。真机屏幕外观与动态交互见 `docs/mac-proof-checklist.md`。
+
 ### 146.6 密码换行防注入与跨行脱敏（`EDGE-05`）
 
 - **修复前各入口现状核查**：

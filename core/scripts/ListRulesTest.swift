@@ -561,7 +561,7 @@ struct ListRulesTest {
               && crossDraft.obfsPasswordStamp == nil && crossDraft.uuidStamp != nil && crossDraft.passwordStamp != nil)
         ProxyPasswords.delete(for: crossDraft)
 
-        // IDN rules (DESIGN §147.3): UI keeps readable Unicode text; invalid/overlong IDN and
+        // IDN rules (DESIGN §146.8): UI keeps readable Unicode text; invalid/overlong IDN and
         // non-ASCII keywords fail immediately with clear Chinese feedback.
         check("IDN bare domain preserved for UI display",
               ListRule.parse("例子.测试") == .domain("例子.测试")

@@ -1,4 +1,4 @@
-//! Pure-Rust RFC 3492 Punycode / IDN normalization for domain rules (DESIGN.md §147.3).
+//! Pure-Rust RFC 3492 Punycode / IDN normalization for domain rules (DESIGN.md §146.8).
 //!
 //! Zero external crate dependencies. Converts internationalized domain names
 //! (e.g. `例子.测试`, `münchen.de`) into wire-format ASCII Punycode labels

@@ -786,7 +786,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "networkHeld": networkHeld, "helperUnresponsive": helperUnresponsive,
             "onDemandPaused": onDemandPaused, "onDemandRuleName": onDemandRuleName ?? "",
             "authRefused": authRefused,
-            "helperUpdatePending": helperUpdatePending, "drops": dropHistory.count,
+            "loginChallengePending": loginChallengePending,
+            "awaitingCertificatePermission": awaitingCertificatePermission,
+            "helperUpdatePending": helperUpdatePending,
+            "helperUpdateWaiting": helperUpdateWaiting,
+            "drops": dropHistory.count,
             "proxyOnlyRunning": proxyOnlyRunning, "proxyOnlyError": proxyOnlyError ?? "",
             "lastDropId": lastDrop?.id.uuidString ?? "", "lastDropSignature": Self.dropSignature(lastDrop),
         ]
@@ -818,7 +822,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         onDemandPaused = json["onDemandPaused"] as? Bool ?? false
         onDemandRuleName = json["onDemandRuleName"] as? String
         authRefused = json["authRefused"] as? Bool ?? false
+        loginChallengePending = json["loginChallengePending"] as? Bool ?? false
+        awaitingCertificatePermission = json["awaitingCertificatePermission"] as? Bool ?? false
         helperUpdatePending = json["helperUpdatePending"] as? Bool ?? false
+        helperUpdateWaiting = json["helperUpdateWaiting"] as? Bool ?? false
         proxyOnlyRunning = json["proxyOnlyRunning"] as? Bool ?? false
         proxyOnlyError = (json["proxyOnlyError"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         splitWarning = json["splitWarning"] as? String
