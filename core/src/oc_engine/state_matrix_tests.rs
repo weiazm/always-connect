@@ -150,7 +150,7 @@ pub(super) fn fake_pfctl_template_body() -> &'static str {
        '-s Interfaces -v') echo 'en0' ;;\n\
        '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n\
        *'-s rules') cat \"$D/current.rules\" 2>/dev/null || true ;;\n\
-       *'-F rules') : > \"$D/current.rules\" ;;\n\
+       *300.AlwaysConnect*'-F rules') : > \"$D/current.rules\" ;;\n\
        *'-f -') cat > \"$D/current.rules.tmp.$$\" && mv -f \"$D/current.rules.tmp.$$\" \"$D/current.rules\" ;;\n\
      esac\n"
 }
@@ -392,7 +392,7 @@ impl MatrixHarness {
 
     pub(super) fn pf_flushes(&self) -> usize {
         std::fs::read_to_string(&self.pf_log)
-            .map(|s| s.lines().filter(|l| l.contains("-F rules")).count())
+            .map(|s| s.lines().filter(|l| l.contains("com.apple/300.AlwaysConnect") && l.contains("-F rules")).count())
             .unwrap_or(0)
     }
 

@@ -344,14 +344,14 @@ mod tests {
             &oc,
             "#!/bin/sh\n\
              read -r _ || true\n\
-             printf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth>\\n'\n\
+             printf '> <config-auth><auth>\\n'\n\
              printf '> <username>staff</username>\\n'\n\
              printf '> <password>SECRET_LINE_1\\n'\n\
              printf 'SECRET_LINE_2\\n'\n\
              printf 'SECRET_LINE_3</password>\\n'\n\
              printf '> </auth></config-auth>\\n'\n\
+             printf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><username>staff</username><password>SINGLE_LINE_SECRET</password></auth></config-auth>\\n'\n\
              printf 'Got HTTP response: HTTP/1.1 200 OK\\n'\n\
-             printf '< <config-auth client=\"vpn\" type=\"auth-request\"><auth id=\"main\"><error>Login failed.</error></auth></config-auth>\\n'\n\
              printf 'Login failed.\\n' >&2\n\
              exit 1\n",
         )
@@ -396,7 +396,7 @@ mod tests {
         engine.start();
         let _ = term_rx.recv_timeout(Duration::from_secs(5)).expect("engine must finish");
         let tail_joined = engine.shared.core.lock().unwrap().tail.join("\n");
-        for leak in ["SECRET_LINE_1", "SECRET_LINE_2", "SECRET_LINE_3"] {
+        for leak in ["SECRET_LINE_1", "SECRET_LINE_2", "SECRET_LINE_3", "SINGLE_LINE_SECRET"] {
             assert!(!tail_joined.contains(leak), "engine tail leaked {leak}:\n{tail_joined}");
         }
         assert!(tail_joined.contains("<password>***"));
