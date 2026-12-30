@@ -228,6 +228,28 @@ gone "$S/proxy-pf-token"
 no_stage_left
 rm -rf "$R"
 
+echo "== 7 stale alwaysconnect-uninst.* cleanup and no temp dir leak across exec"
+setup
+STALE_ROOT="$R/tmp"
+mkdir -p "$STALE_ROOT/alwaysconnect-uninst.STALE1" "$STALE_ROOT/alwaysconnect-uninst.STALE2"
+bash "$UNINSTALL" >/dev/null 2>&1
+gone "$STALE_ROOT/alwaysconnect-uninst.STALE1"
+gone "$STALE_ROOT/alwaysconnect-uninst.STALE2"
+no_stage_left
+python3 - "$UNINSTALL" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+exec_pos = s.index('exec /bin/bash "$STAGE/uninstall.sh"')
+mk_pos = s.index('UNINST_TMP=$(make_private_tmp')
+if mk_pos < exec_pos:
+    between = s[mk_pos:exec_pos]
+    assert 'FINISH' in s[max(0, mk_pos - 120):mk_pos] or 'rm -rf "$UNINST_TMP"' in between, (
+        "UNINST_TMP created before exec without FINISH=1 guard or pre-exec cleanup"
+    )
+PY
+rm -rf "$R"
+
 echo
 [ $FAILS = 0 ] && { echo "uninstall-test: all passed"; exit 0; }
 echo "uninstall-test: $FAILS failure(s)"; exit 1
