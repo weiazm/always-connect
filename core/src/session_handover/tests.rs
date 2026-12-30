@@ -1348,3 +1348,136 @@ fn start_login_holder_stops_proxy_only_before_pre_login_pf() {
         "R4-B3: StartLoginHolder must stop proxy-only before arming pre-login PF: {actions:?}"
     );
 }
+
+#[test]
+fn closing_session_handover_mutants_killed() {
+    // 1. EnginePhase::from_code (0..=5 + out-of-range) & is_awaiting_login.
+    assert_eq!(EnginePhase::from_code(0), Some(EnginePhase::Disconnected));
+    assert_eq!(EnginePhase::from_code(1), Some(EnginePhase::Connecting));
+    assert_eq!(EnginePhase::from_code(2), Some(EnginePhase::Authenticating));
+    assert_eq!(EnginePhase::from_code(3), Some(EnginePhase::AwaitingApproval));
+    assert_eq!(EnginePhase::from_code(4), Some(EnginePhase::Connected));
+    assert_eq!(EnginePhase::from_code(5), Some(EnginePhase::Reconnecting));
+    assert_eq!(EnginePhase::from_code(-1), None);
+    assert_eq!(EnginePhase::from_code(6), None);
+    assert!(EnginePhase::Connecting.is_awaiting_login());
+    assert!(EnginePhase::Authenticating.is_awaiting_login());
+    assert!(EnginePhase::AwaitingApproval.is_awaiting_login());
+    assert!(!EnginePhase::Disconnected.is_awaiting_login());
+    assert!(!EnginePhase::Connected.is_awaiting_login());
+    assert!(!EnginePhase::Reconnecting.is_awaiting_login());
+
+    // 2. Getters: engine_active, is_idle, egress_active, user_released + alloc_tx monotonicity.
+    let mut sm = SessionHandover::new(true, true);
+    assert!(!sm.engine_active());
+    assert!(sm.is_idle());
+    assert!(sm.egress_active());
+    assert!(!sm.user_released());
+
+    sm.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    let e1 = sm.active_engine().unwrap();
+    assert!(sm.engine_active());
+    assert!(!sm.is_idle());
+
+    // Disconnect via User -> user_released becomes true, does NOT emit StopAllProxies, allocates tx1.
+    let disc1 = sm.handle(Event::Disconnect { reason: DisconnectReason::User });
+    assert!(sm.user_released());
+    assert!(!disc1.contains(&Action::StopAllProxies));
+    assert!(sm.engine_active(), "stopping engine keeps engine_active() true");
+    assert!(!sm.is_idle(), "stopping engine keeps is_idle() false");
+    let tx1 = disc1.iter().find_map(|a| match a { Action::StopEngine { tx, .. } => Some(*tx), _ => None }).unwrap();
+
+    // 3. on_wait_timeout wrong tx ignored; second timeout while kill_in_flight ignored.
+    assert!(sm.handle(Event::WaitTimeout { tx: StopTxId(tx1.0 + 99) }).is_empty());
+    let fk = sm.handle(Event::WaitTimeout { tx: tx1 });
+    assert_eq!(fk, vec![Action::ForceKillEngine { tx: tx1, engine: e1 }]);
+    assert!(sm.handle(Event::WaitTimeout { tx: tx1 }).is_empty(), "duplicate WaitTimeout must be ignored");
+
+    // 4. on_stop_finished matching tx with wrong engine must be ignored.
+    assert!(sm.handle(Event::EngineStopped {
+        tx: tx1,
+        engine: EngineId(e1.0 + 99),
+        engine_was_abandoned: false,
+    }).is_empty());
+    sm.handle(Event::ForceKillDone { tx: tx1, engine: e1 });
+    assert!(sm.is_idle());
+    assert!(!sm.engine_active());
+
+    // 5. Second stop transaction proves alloc_tx increments (tx2 > tx1, kills += -> *=).
+    // Disconnect via AppGone emits StopAllProxies and does NOT set user_released.
+    let mut sm2 = SessionHandover::new(true, false);
+    assert!(!sm2.egress_active());
+    sm2.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    let e2a = sm2.active_engine().unwrap();
+    let d_app = sm2.handle(Event::Disconnect { reason: DisconnectReason::AppGone });
+    assert!(d_app.contains(&Action::StopAllProxies));
+    assert!(!sm2.user_released());
+    let tx_a = d_app.iter().find_map(|a| match a { Action::StopEngine { tx, .. } => Some(*tx), _ => None }).unwrap();
+    sm2.handle(Event::EngineStopped { tx: tx_a, engine: e2a, engine_was_abandoned: false });
+    sm2.handle(Event::Connect { req: ConnectReqId(2), params: params("vpn-a") });
+    let e2b = sm2.active_engine().unwrap();
+    let d2 = sm2.handle(Event::Disconnect { reason: DisconnectReason::User });
+    let tx_b = d2.iter().find_map(|a| match a { Action::StopEngine { tx, .. } => Some(*tx), _ => None }).unwrap();
+    assert!(tx_b.0 > tx_a.0, "second stop tx must be strictly greater: {tx_a:?} -> {tx_b:?}");
+    sm2.handle(Event::EngineStopped { tx: tx_b, engine: e2b, engine_was_abandoned: false });
+
+    // 6. begin_start while stopping: switching to a DIFFERENT server must NOT emit PrepareRestart (kills 468:43 !=),
+    // and normal stop with engine_was_abandoned=true MUST emit RestoreRoutesKeepingGuard (kills 667:32 &&).
+    let mut sm3 = SessionHandover::new(true, false);
+    sm3.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    let e3 = sm3.active_engine().unwrap();
+    let mut p_same_srv = params("vpn-a");
+    p_same_srv.password_tag = "p2".into();
+    let ho = sm3.handle(Event::Connect { req: ConnectReqId(2), params: p_same_srv });
+    let tx3 = ho.iter().find_map(|a| match a { Action::StopEngine { tx, .. } => Some(*tx), _ => None }).unwrap();
+    let switch_srv = sm3.handle(Event::Connect { req: ConnectReqId(3), params: params("vpn-b") });
+    assert!(
+        !switch_srv.iter().any(|a| matches!(a, Action::PrepareRestart { .. })),
+        "switching to a different server while stopping must not emit PrepareRestart: {switch_srv:?}"
+    );
+    let fin3 = sm3.handle(Event::EngineStopped { tx: tx3, engine: e3, engine_was_abandoned: true });
+    assert!(
+        fin3.contains(&Action::RestoreRoutesKeepingGuard),
+        "abandoned_signal=true on clean stop must emit RestoreRoutesKeepingGuard: {fin3:?}"
+    );
+
+    // 7. on_set_drop_protection(false) boundaries:
+    // (a) idle & already OFF (changed == false) -> must NOT emit RerouteDropProtectionChanged (kills 737:44 ==).
+    let mut sm4 = SessionHandover::new(false, false);
+    let off_noop = sm4.handle(Event::SetDropProtection { on: false });
+    assert!(!off_noop.contains(&Action::RerouteDropProtectionChanged));
+    // (b) idle & gated (was_gated == true) -> must NOT emit duplicate SupersedeGuard / DisableDropProtectionAndReleaseGuard (kills 796:16).
+    let mut sm5 = SessionHandover::new(true, true);
+    let off_idle_gated = sm5.handle(Event::SetDropProtection { on: false });
+    assert_eq!(
+        off_idle_gated.iter().filter(|a| matches!(a, Action::SupersedeGuard)).count(),
+        1,
+        "gated idle drop-off must supersede guard once: {off_idle_gated:?}"
+    );
+    assert_eq!(
+        off_idle_gated.iter().filter(|a| matches!(a, Action::DisableDropProtectionAndReleaseGuard)).count(),
+        1,
+        "gated idle drop-off must disable guard once: {off_idle_gated:?}"
+    );
+    assert!(off_idle_gated.contains(&Action::RerouteDropProtectionChanged));
+    // (c) stopping & gated (was_gated == true) -> must NOT emit duplicate DisableDropProtectionAndReleaseGuard (kills 787:16).
+    let mut sm6 = SessionHandover::new(true, true);
+    sm6.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    sm6.handle(Event::Disconnect { reason: DisconnectReason::User });
+    let off_stop_gated = sm6.handle(Event::SetDropProtection { on: false });
+    assert_eq!(
+        off_stop_gated.iter().filter(|a| matches!(a, Action::DisableDropProtectionAndReleaseGuard)).count(),
+        1,
+        "gated stopping drop-off must disable guard once: {off_stop_gated:?}"
+    );
+
+    // 8. on_set_egress_active with mode_changed == false while active & egress ON emits disabled: false (kills 842:27).
+    let mut sm7 = SessionHandover::new(true, true);
+    sm7.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    let e7 = sm7.active_engine().unwrap();
+    let keep_on = sm7.handle(Event::SetEgressActive { active: true });
+    assert!(
+        keep_on.contains(&Action::UpdateEngineEgress { engine: e7, disabled: false }),
+        "redundant SetEgressActive(true) must pass disabled=false: {keep_on:?}"
+    );
+}
