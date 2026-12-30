@@ -482,3 +482,285 @@ fn update_rules_with_same_lines_retries_after_redirect_error() {
     assert!(after["dnsNotice"].is_null(), "expected REDIRECT_FAILED notice cleared: {after}");
     session.stop();
 }
+
+#[test]
+fn transient_dns_failure_on_resume_retries_on_same_network_with_capped_backoff() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dns_ok = Arc::new(AtomicBool::new(false));
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let ok_flag = Arc::clone(&dns_ok);
+    let calls_flag = Arc::clone(&dns_calls);
+    let writer: DnsWriter = Arc::new(move |on| {
+        if on {
+            calls_flag.fetch_add(1, Ordering::SeqCst);
+            ok_flag.load(Ordering::SeqCst)
+        } else {
+            true
+        }
+    });
+    let net = |dns: &[&str]| Network {
+        interface: Some("en0".into()),
+        gateway: Some("192.0.2.1".into()),
+        dns: dns.iter().map(|s| (*s).into()).collect(),
+        default_interface: Some("en0".into()),
+        local_ip: Some("192.0.2.10".into()),
+    };
+    let offline = net(&[]);
+    let online = net(&["192.0.2.53"]);
+    let status = |s: &ProxyOnly| -> serde_json::Value { serde_json::from_str(&s.status_json()).unwrap() };
+
+    let mut session = ProxyOnly::start_inner(
+        vec!["proxy:0 socks5 192.0.2.5 1080".into(), "via:0:proxied.example".into()],
+        offline.clone(),
+        dir.path(),
+        "B1".into(),
+        0,
+        true,
+        None,
+        None,
+        writer,
+        false,
+    )
+    .expect("starts paused offline");
+    assert_eq!(status(&session)["proxyOnly"], false);
+    assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+
+    // Network recovers while scutil/DNS write fails transiently: must return
+    // progressive capped backoff (1, 2, 5, 10, 30, 30s) and retry even when
+    // the network does not change at all.
+    let now = std::time::Instant::now();
+    for (idx, expected_secs) in [1u64, 2, 5, 10, 30, 30].into_iter().enumerate() {
+        let wait = session.update_network_at(online.clone(), now);
+        assert_eq!(
+            wait,
+            Some(Duration::from_secs(expected_secs)),
+            "attempt {} should back off {}s",
+            idx + 1,
+            expected_secs
+        );
+        assert_eq!(status(&session)["proxyOnly"], false);
+        assert_eq!(status(&session)["proxyOnlyPaused"], DNS_FAILED);
+        assert_eq!(dns_calls.load(Ordering::SeqCst), idx + 1);
+    }
+
+    // DNS write recovers without any network change: next retry activates and resets backoff.
+    dns_ok.store(true, Ordering::SeqCst);
+    assert_eq!(session.update_network_at(online.clone(), now), None);
+    assert_eq!(status(&session)["proxyOnly"], true);
+    assert!(status(&session)["proxyOnlyPaused"].is_null());
+
+    // Subsequent pause -> transient failure must restart backoff at 1s (not 30s).
+    assert_eq!(session.update_network_at(offline, now), None);
+    assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+    dns_ok.store(false, Ordering::SeqCst);
+    assert_eq!(
+        session.update_network_at(online, now),
+        Some(Duration::from_secs(1)),
+        "backoff must reset after a successful resume"
+    );
+    session.stop();
+}
+
+#[test]
+fn transient_port_busy_on_resume_retries_and_recovers_when_port_frees() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = UdpSocket::bind("127.0.0.1:0").expect("bind blocker port");
+    let busy_port = blocker.local_addr().unwrap().port();
+    let net = |dns: &[&str]| Network {
+        interface: Some("en0".into()),
+        gateway: Some("192.0.2.1".into()),
+        dns: dns.iter().map(|s| (*s).into()).collect(),
+        default_interface: Some("en0".into()),
+        local_ip: Some("192.0.2.10".into()),
+    };
+    let online = net(&["192.0.2.53"]);
+    let status = |s: &ProxyOnly| -> serde_json::Value { serde_json::from_str(&s.status_json()).unwrap() };
+
+    let mut session = ProxyOnly::start_inner(
+        vec!["proxy:0 socks5 192.0.2.5 1080".into(), "via:0:proxied.example".into()],
+        net(&[]),
+        dir.path(),
+        "B1".into(),
+        busy_port,
+        true,
+        None,
+        None,
+        Arc::new(|_| true),
+        false,
+    )
+    .expect("starts paused offline without binding busy_port");
+    assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+
+    let now = std::time::Instant::now();
+    assert_eq!(session.update_network_at(online.clone(), now), Some(Duration::from_secs(1)));
+    assert_eq!(status(&session)["proxyOnly"], false);
+    assert_eq!(status(&session)["proxyOnlyPaused"], PORT_BUSY);
+
+    assert_eq!(session.update_network_at(online.clone(), now), Some(Duration::from_secs(2)));
+    assert_eq!(status(&session)["proxyOnlyPaused"], PORT_BUSY);
+
+    // Port frees with no network change: next retry binds and resumes.
+    drop(blocker);
+    assert_eq!(session.update_network_at(online, now), None);
+    assert_eq!(status(&session)["proxyOnly"], true);
+    assert!(status(&session)["proxyOnlyPaused"].is_null());
+    session.stop();
+}
+
+#[test]
+fn egress_holding_deferred_retries_with_backoff_and_stops_when_egress_disabled() {
+    use crate::egress_control::Group;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dns_ok = Arc::new(AtomicBool::new(false));
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let ok_flag = Arc::clone(&dns_ok);
+    let calls_flag = Arc::clone(&dns_calls);
+    let writer: DnsWriter = Arc::new(move |on| {
+        if on {
+            calls_flag.fetch_add(1, Ordering::SeqCst);
+            ok_flag.load(Ordering::SeqCst)
+        } else {
+            true
+        }
+    });
+    let active_egress = EgressConfig {
+        enabled: true,
+        groups: vec![Group {
+            id: 1,
+            name: "Strict".into(),
+            enabled: true,
+            sites: vec!["protected.example".into()],
+            exceptions: None,
+            expect: vec!["ZZ".into()],
+            unverified: Default::default(),
+            matches: None,
+            exception_matches: None,
+            dns: None,
+        }],
+        prefetch: None,
+        half_life: None,
+        steer: None,
+        local_policy: Some(LocalPolicy::Block),
+    };
+    let disabled_egress = EgressConfig { enabled: false, ..active_egress.clone() };
+    let offline = Network {
+        interface: Some("en0".into()),
+        gateway: Some("192.0.2.1".into()),
+        dns: vec![],
+        default_interface: Some("en0".into()),
+        local_ip: None,
+    };
+    let status = |s: &ProxyOnly| -> serde_json::Value { serde_json::from_str(&s.status_json()).unwrap() };
+
+    let mut session = ProxyOnly::start_inner(
+        vec![],
+        offline.clone(),
+        dir.path(),
+        "B1".into(),
+        0,
+        true,
+        None,
+        None,
+        writer,
+        false,
+    )
+    .expect("starts paused offline");
+
+    // User enables exit protection while offline and scutil fails transiently -> holding deferred.
+    session.update_egress(Some(active_egress.clone()));
+    assert_eq!(status(&session)["proxyOnly"], false);
+    assert_eq!(status(&session)["proxyOnlyPaused"], DNS_FAILED);
+
+    // Same offline network retries holding activation with backoff.
+    let now = std::time::Instant::now();
+    let w1 = session.update_network_at(offline.clone(), now);
+    assert!(w1.is_some(), "holding deferred must schedule retry on same network");
+    let w2 = session.update_network_at(offline.clone(), now);
+    assert!(w2 > w1, "holding deferred retry delay must grow: w1={w1:?}, w2={w2:?}");
+
+    // DNS write recovers with no network change -> enters holding mode cleanly.
+    dns_ok.store(true, Ordering::SeqCst);
+    assert_eq!(session.update_network_at(offline.clone(), now), None);
+    assert_eq!(status(&session)["proxyOnly"], true);
+    assert_eq!(status(&session)["dnsNotice"], HOLDING_NO_IPV4_DNS);
+
+    // Turn off egress while offline -> returns to non-transient pause, no retry spin.
+    session.update_egress(Some(disabled_egress.clone()));
+    assert_eq!(status(&session)["proxyOnly"], false);
+    assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+    let calls_before = dns_calls.load(Ordering::SeqCst);
+    assert_eq!(session.update_network_at(offline.clone(), now), None);
+    assert_eq!(dns_calls.load(Ordering::SeqCst), calls_before);
+
+    // Re-enter holding deferred, then disable egress before recovery -> must cancel retry and not spin.
+    dns_ok.store(false, Ordering::SeqCst);
+    session.update_egress(Some(active_egress));
+    assert_eq!(status(&session)["proxyOnlyPaused"], DNS_FAILED);
+    session.update_egress(Some(disabled_egress));
+    assert_eq!(status(&session)["proxyOnlyPaused"], PAUSED_NO_IPV4_DNS);
+    let calls_after_disable = dns_calls.load(Ordering::SeqCst);
+    assert_eq!(session.update_network_at(offline, now), None);
+    assert_eq!(dns_calls.load(Ordering::SeqCst), calls_after_disable);
+    session.stop();
+}
+
+#[test]
+fn non_transient_pauses_never_retry_and_cancel_pending_resume_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let calls_flag = Arc::clone(&dns_calls);
+    let writer: DnsWriter = Arc::new(move |on| {
+        if on { calls_flag.fetch_add(1, Ordering::SeqCst); }
+        false
+    });
+    let net = |dns: &[&str], def: &str| Network {
+        interface: Some("en0".into()),
+        gateway: Some("192.0.2.1".into()),
+        dns: dns.iter().map(|s| (*s).into()).collect(),
+        default_interface: Some(def.into()),
+        local_ip: None,
+    };
+    let no_dns = net(&[], "en0");
+    let loopback = net(&["127.0.0.1"], "en0");
+    let other_vpn = net(&["192.0.2.53"], "utun9");
+    let online = net(&["192.0.2.53"], "en0");
+    let now = std::time::Instant::now();
+
+    let mut session = ProxyOnly::start_inner(
+        vec![],
+        no_dns.clone(),
+        dir.path(),
+        "B1".into(),
+        0,
+        true,
+        None,
+        None,
+        writer,
+        false,
+    )
+    .expect("starts paused");
+
+    // Genuine pause conditions never schedule retries or invoke dns_writer.
+    for unsuitable in [&no_dns, &loopback, &other_vpn, &other_vpn, &loopback, &no_dns] {
+        assert_eq!(session.update_network_at((*unsuitable).clone(), now), None);
+    }
+    assert_eq!(dns_calls.load(Ordering::SeqCst), 0);
+
+    // Enter transient failure, then another VPN takes over: retry stops and backoff resets.
+    assert_eq!(session.update_network_at(online.clone(), now), Some(Duration::from_secs(1)));
+    assert_eq!(session.update_network_at(online.clone(), now), Some(Duration::from_secs(2)));
+    assert_eq!(session.update_network_at(other_vpn.clone(), now), None);
+    let calls_at_vpn = dns_calls.load(Ordering::SeqCst);
+    assert_eq!(session.update_network_at(other_vpn, now), None);
+    assert_eq!(dns_calls.load(Ordering::SeqCst), calls_at_vpn, "must not spin while another VPN owns default route");
+
+    // Recovering later starts fresh at 1s.
+    assert_eq!(session.update_network_at(online, now), Some(Duration::from_secs(1)));
+    session.stop();
+}
