@@ -219,6 +219,9 @@ struct State {
     /// False mid-first-load or when `pfctl -s info` is unreadable (`Unknown`),
     /// so UI/status never report "已拦住" without confirmation (§145.3).
     confirmed: bool,
+    /// True only once pre-existing PF states have been cleanly cleared for the
+    /// currently loaded blocking ruleset (§159).
+    states_cleared: bool,
     login: LoginNetworks,
     own_generation: u64,
     /// Own holders `own:<g>` with `g <= suppressed_own_generation` are blocked
@@ -293,6 +296,7 @@ impl Guard {
             state: OrderedMutex::new(LockRank::NetworkGuardState, State {
                 record: None,
                 confirmed: false,
+                states_cleared: false,
                 login: LoginNetworks::default(),
                 own_generation: 0,
                 suppressed_own_generation: 0,
@@ -446,7 +450,7 @@ impl Guard {
         next.allow_networks = state.login.on(&inputs.physical_if);
         next.login_generation = state.own_generation;
         if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
-        self.verify_login_locked(&state, holder, Instant::now() + Duration::from_secs(2))?;
+        self.verify_login_locked(&mut state, holder, Instant::now() + Duration::from_secs(2))?;
         Ok(true)
     }
 
@@ -503,15 +507,11 @@ impl Guard {
         if let Some(error) = self.apply_locked(state, &holder, false, &next) {
             return Some(error);
         }
-        let error = if removed {
-            // Existing PF states can outlive a rules reload. Keep states
-            // still allowed by the new policy and never flush them all here.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let policy = crate::pf_verify::BlockingPolicy::new(&next.physical_if, &next.gateway_ips,
-                next.login_port.unwrap(), &next.allow_networks);
-            policy.and_then(|policy| crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)))
-                .err().map(|_| "放行规则已更新，旧连接清理未确认".to_owned())
-        } else { None };
+        let error = if removed && !state.states_cleared {
+            Some("放行规则已更新，旧连接清理未确认".to_owned())
+        } else {
+            None
+        };
         drop(guarded);
         crate::reroute::request(crate::reroute::RULES);
         error
@@ -532,47 +532,28 @@ impl Guard {
     }
 
     pub fn verify_login(&self, holder: &str) -> Result<(), String> {
-        let state = self.state.lock().unwrap();
-        self.verify_login_locked(&state, holder, Instant::now() + Duration::from_secs(2))
+        let mut state = self.state.lock().unwrap();
+        self.verify_login_locked(&mut state, holder, Instant::now() + Duration::from_secs(2))
     }
 
-    fn verify_login_locked(&self, state: &State, holder: &str, deadline: Instant) -> Result<(), String> {
+    fn verify_login_locked(&self, state: &mut State, holder: &str, deadline: Instant) -> Result<(), String> {
         let record = state.record.as_ref().ok_or("登录保护未装载")?;
-        let inputs = &record.inputs;
+        let inputs = record.inputs.clone();
         if record.holder != holder || record.connected || inputs.login_port.is_none()
-            || !inputs.tunnel_if.is_empty() || Self::is_stale(&state, holder) {
+            || !inputs.tunnel_if.is_empty() || Self::is_stale(state, holder) {
             return Err("登录保护已变化".into());
         }
-        let rules = text(false, inputs).ok_or("登录保护规则无效")?;
+        let rules = text(false, &inputs).ok_or("登录保护规则无效")?;
         let path = self.settings.pfctl.as_deref().ok_or("系统防火墙不可用")?;
         crate::network_check::confirm_login_rules(path, &rules)?;
         crate::pf_verify::verify_rule_chain(|args| state.pf.audit(args, deadline))
             .map_err(|_| "防火墙调用顺序未确认，已停止登录")?;
-        let policy = crate::pf_verify::BlockingPolicy::new(&inputs.physical_if, &inputs.gateway_ips,
+        let _ = crate::pf_verify::BlockingPolicy::new(&inputs.physical_if, &inputs.gateway_ips,
             inputs.login_port.unwrap(), &inputs.allow_networks).map_err(|_| "登录保护规则无效")?;
-        // Exact cleanup first: it keeps allowed LAN and gateway states. When
-        // it cannot finish (unfamiliar rows such as a VM's NAT, ambiguous
-        // address pairs, a short deadline), clear the whole table outside
-        // loopback. If even that is unconfirmed, the strict rules stay
-        // loaded and login goes ahead with a notice: stopping here left the
-        // network blocked with no login at all (§94.1).
-        let notice = match crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)) {
-            Ok(()) => None,
-            Err(exact) => {
-                let flush_deadline = Instant::now() + OLD_STATE_FLUSH_LIMIT;
-                match crate::pf_verify::flush_states(|args| state.pf.audit(args, flush_deadline)) {
-                    Ok(()) => {
-                        log(&format!("guard: old connections cleared as a whole ({exact:?})"));
-                        None
-                    }
-                    Err(flush) => {
-                        log(&format!("guard: old connections not all cleared ({exact:?}, {flush:?}); login continues"));
-                        Some(OLD_STATE_NOTICE.to_owned())
-                    }
-                }
-            }
-        };
-        *self.old_state_notice.lock().unwrap() = notice;
+        // Unified state cleanup (§94.2, §159): skips if `apply_locked` already
+        // cleared states for this blocking set; otherwise clears (with
+        // whole-table fallback) and sets `states_cleared` only when clean.
+        self.ensure_blocking_states_cleared_locked(state, &inputs, deadline);
         Ok(())
     }
 
@@ -620,11 +601,8 @@ impl Guard {
         if status == PfStatus::Disabled {
             state.pf.token = None;
         }
-        let error = self.apply_locked(&mut state, &record.holder, record.connected, &record.inputs);
-        if error.is_none() && !record.connected {
-            self.clear_blocking_states_locked(&state, &record.inputs);
-        }
-        error
+        state.states_cleared = false;
+        self.apply_locked(&mut state, &record.holder, record.connected, &record.inputs)
     }
 
     /// Load the connected or blocking set for `holder`. None on success
@@ -635,13 +613,7 @@ impl Guard {
             return None;
         }
         self.clear_login_deadline(&mut s);
-        let was_blocking = s.record.as_ref().is_some_and(|r| !r.connected) && s.confirmed;
-        let shrank = s.record.as_ref().is_some_and(|r| !r.connected && Self::allowlist_shrank(&r.inputs, inputs));
-        let error = self.apply_locked(&mut s, holder, connected, inputs);
-        if error.is_none() && !connected && (!was_blocking || shrank) {
-            self.clear_blocking_states_locked(&s, inputs);
-        }
-        error
+        self.apply_locked(&mut s, holder, connected, inputs)
     }
 
     pub(crate) fn refresh_proxy_interface(self: &Arc<Self>) -> bool {
@@ -656,6 +628,7 @@ impl Guard {
         inputs.lan_closed = s.login.lan_closed;
         let inputs = &inputs;
         let Some(anchor)=text(connected,inputs) else {return Some("pf 兜底未生效：规则生成被拒".into())};
+        Self::prepare_state_cleanup_for_load(s, connected, inputs);
         if inputs.direct_table && !inputs.block_direct {
             let mut base=inputs.clone();base.block_direct=true;
             let staged=s.record.as_ref().is_some_and(|r|r.holder==holder&&r.connected==connected&&r.inputs==base);
@@ -681,6 +654,7 @@ impl Guard {
             Err(unconfirmed) => {
                 log(&format!("guard: {}", unconfirmed.log_reason()));
                 s.confirmed = false;
+                s.states_cleared = false;
                 if s.pf.token.is_none() {
                     if let Some(record) = s.record.as_mut() { record.token = None; }
                     let _ = self.persist(s);
@@ -695,15 +669,22 @@ impl Guard {
             let all:Vec<_>=s.direct.iter().cloned().collect();
             let op=if all.is_empty(){"flush"}else{"replace"};
             if s.pf.table(op,&all).is_err() {
+                s.states_cleared = false;
                 let mut base=inputs.clone();base.block_direct=true;
                 if let Some(rules)=text(connected,&base) {
                     if s.pf.load(&rules,connected,&base).is_ok() {
                         let confirmed = s.pf.confirm_active(&rules).is_ok();
                         self.record_applied(s,holder,connected,&base,confirmed);
+                        if !connected && confirmed {
+                            self.ensure_blocking_states_cleared_default(s, &base);
+                        }
                     }
                 }
                 return Some("直连表重载未确认；已尝试保留基础保护".into());
             }
+        }
+        if !connected {
+            self.ensure_blocking_states_cleared_default(s, inputs);
         }
         None
     }
@@ -852,6 +833,11 @@ impl Guard {
         self.state.lock().unwrap().direct.contains(address)
     }
 
+    #[cfg(test)]
+    pub(crate) fn states_cleared_for_test(&self) -> bool {
+        self.state.lock().unwrap().states_cleared
+    }
+
     /// Atomically inspect and either release (drop protection off) or take over
     /// (drop protection on) any already-held set under a single state lock (§144).
     pub(crate) fn take_over_held_set(
@@ -883,12 +869,8 @@ impl Guard {
         inputs.block_direct = inputs.direct_table;
         let tunnel_if = inputs.tunnel_if.clone();
         let gateway_ips = inputs.gateway_ips.clone();
-        let was_blocking = !current.connected && s.confirmed;
-        let shrank = !current.connected && Self::allowlist_shrank(&current.inputs, &inputs);
+        s.states_cleared = false;
         let error = self.apply_locked(&mut s, holder, false, &inputs);
-        if error.is_none() && (!was_blocking || shrank) {
-            self.clear_blocking_states_locked(&s, &inputs);
-        }
         TakeOverOutcome::TakenOver { prior_holder, tunnel_if, gateway_ips, error }
     }
 
@@ -909,11 +891,7 @@ impl Guard {
         let mut inputs = record.inputs.clone();
         inputs.block_direct = block_direct;
         self.clear_login_deadline(&mut s);
-        let error = self.apply_locked(&mut s, holder, false, &inputs);
-        if error.is_none() && block_direct {
-            self.clear_blocking_states_locked(&s, &inputs);
-        }
-        DirectToggleOutcome::Applied(error)
+        DirectToggleOutcome::Applied(self.apply_locked(&mut s, holder, false, &inputs))
     }
 
     /// An engine is being replaced while a set is held (§30.1): every own
@@ -965,12 +943,8 @@ impl Guard {
         if login_held || current.inputs.allow_networks == networks {
             return login_held;
         }
-        let shrank = !current.connected
-            && current.inputs.allow_networks.iter().any(|net| !networks.iter().any(|next| next == net));
         current.inputs.allow_networks = networks.to_vec();
-        if self.apply_locked(&mut s, &current.holder, current.connected, &current.inputs).is_none() && shrank {
-            self.clear_blocking_states_locked(&s, &current.inputs);
-        }
+        let _ = self.apply_locked(&mut s, &current.holder, current.connected, &current.inputs);
         false
     }
 
@@ -1025,6 +999,7 @@ impl Guard {
         for g in &gone {
             s.direct.remove(g);
         }
+        s.states_cleared = false;
         let all: Vec<String> = s.direct.iter().cloned().collect();
         if let Some(r) = s.record.as_mut() {
             r.direct = Some(all);
@@ -1038,6 +1013,9 @@ impl Guard {
         let mut s = self.state.lock().unwrap();
         if s.record.as_ref().is_some_and(|r| r.inputs.direct_table) {
             let _ = s.pf.table("flush", &[]);
+        }
+        if !s.direct.is_empty() {
+            s.states_cleared = false;
         }
         s.direct.clear();
         if let Some(r) = s.record.as_mut() {
@@ -1174,8 +1152,13 @@ impl Guard {
         }
         saved.token = s.pf.token.clone();
         let holder = saved.holder.clone();
+        let adopted_inputs = saved.inputs.clone();
         s.record = Some(saved);
         s.confirmed = confirmed;
+        s.states_cleared = false;
+        if confirmed {
+            self.ensure_blocking_states_cleared_default(&mut s, &adopted_inputs);
+        }
         self.publish_snapshot(&s);
         let _ = self.persist(&s);
         self.start_grace(&mut s);
@@ -1230,6 +1213,7 @@ impl Guard {
         }
         s.record = None;
         s.confirmed = false;
+        s.states_cleared = false;
         s.login_deadline_needs_recovery = false;
         s.direct.clear();
         self.clear_persist_notice();

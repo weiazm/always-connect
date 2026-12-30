@@ -2467,3 +2467,523 @@ esac
     );
     assert_eq!(guard.old_state_notice(), None);
 }
+
+fn state_cleanup_stub(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    let states_file = dir.join("states.txt");
+    let calls_file = dir.join("calls.log");
+    let extra = r#"
+printf '%s\n' "$*" >> "$d/calls.log"
+case "$*" in
+    '-s rules')
+        echo 'anchor "com.apple/300.AlwaysConnect" all'
+        exit 0 ;;
+    '-a com.apple/300.AlwaysConnect -s Anchors')
+        exit 0 ;;
+    '-vv -s states')
+        if [ -f "$d/fail-states" ]; then exit 1; fi
+        [ -f "$d/states.txt" ] && cat "$d/states.txt"
+        exit 0 ;;
+    '-i en0 -k '*)
+        if [ -f "$d/fail-states" ]; then exit 1; fi
+        args="$*"
+        target="${args##*-k }"
+        if [ "$target" = "0.0.0.0/0" ]; then
+            /usr/bin/awk 'BEGIN{skip=0} /^en0 /{skip=3} skip>0{skip--; next} {print}' "$d/states.txt" > "$d/states.tmp" && mv "$d/states.tmp" "$d/states.txt"
+            echo 'killed 1 states from 1 sources and 0 destinations' >&2
+        elif [ "$target" = "::/0" ]; then
+            echo 'killed 0 states from 0 sources and 0 destinations' >&2
+        else
+            /usr/bin/awk -v ip="$target" 'BEGIN{skip=0} /^en0 / && index($0, " -> " ip ":") > 0 {skip=3} skip>0{skip--; next} {print}' "$d/states.txt" > "$d/states.tmp" && mv "$d/states.tmp" "$d/states.txt"
+            echo 'killed 1 states from 1 sources and 1 destinations' >&2
+        fi
+        exit 0 ;;
+    '-k 0.0.0.0/0'|'-k ::/0')
+        if [ -f "$d/fail-states" ]; then exit 1; fi
+        : > "$d/states.txt"
+        echo 'killed 1 states from 1 sources and 0 destinations' >&2
+        exit 0 ;;
+esac
+"#;
+    let tool = write_pfctl_stub(dir, extra);
+    (tool, states_file, calls_file)
+}
+
+fn forbidden_en0_state(remote: &str) -> String {
+    format!(
+        "en0 tcp 192.168.127.2:53000 -> {remote}:443       ESTABLISHED:ESTABLISHED\n\
+         \x20  age 00:00:15, expires in 23:59:45, 4:4 pkts, 400:800 bytes\n\
+         \x20  id: 0000000000000301 creatorid: 00000001\n"
+    )
+}
+
+/// R5-1 (Path A): Service restart adopting a saved hold (`adopt_at_start`) must
+/// clear pre-existing physical states; and if that cleanup fails once, a later
+/// `apply` / `take_over_held_set` must still retry instead of skipping because
+/// `confirmed == true`.
+#[test]
+fn r5_1_adopt_at_start_clears_preexisting_states_and_retries_if_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, states_file, calls_file) = state_cleanup_stub(dir.path());
+    let settings = || Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("SAME_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    };
+
+    // Persist a connected-mode record (as before SIGKILL).
+    let g1 = Arc::new(Guard::new(settings()));
+    g1.owner_attached();
+    let h1 = g1.new_own_holder();
+    let conn_inputs = Inputs {
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["192.168.127.254".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.127.0/24".into()],
+        direct_table: true,
+        strict_dns: true,
+        ..Inputs::default()
+    };
+    assert_eq!(g1.apply(&h1, true, &conn_inputs), None);
+
+    // Restart with a pre-existing forbidden state on en0: adopt_at_start must clear it.
+    std::fs::write(&states_file, forbidden_en0_state("203.0.113.55")).unwrap();
+    std::fs::write(&calls_file, "").unwrap();
+    let g2 = Arc::new(Guard::new(settings()));
+    g2.adopt_at_start();
+    let calls = std::fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        calls.contains("-i en0 -k 192.168.127.2 -k 203.0.113.55"),
+        "adopt_at_start must clear pre-existing physical state; calls:\n{calls}"
+    );
+    assert!(std::fs::read_to_string(&states_file).unwrap().trim().is_empty());
+    assert_eq!(g2.old_state_notice(), None);
+
+    // Second restart where state cleanup fails during adopt_at_start: flag must
+    // stay false with OLD_STATE_NOTICE so the next blocking load retries and clears it.
+    std::fs::write(&states_file, forbidden_en0_state("203.0.113.66")).unwrap();
+    std::fs::write(dir.path().join("fail-states"), "").unwrap();
+    let g3 = Arc::new(Guard::new(settings()));
+    g3.adopt_at_start();
+    assert_eq!(g3.old_state_notice().as_deref(), Some(OLD_STATE_NOTICE));
+    std::fs::remove_file(dir.path().join("fail-states")).unwrap();
+    std::fs::write(&calls_file, "").unwrap();
+    g3.owner_attached();
+    let h3 = g3.new_own_holder();
+    let mut block_inputs = conn_inputs.clone();
+    block_inputs.block_direct = true;
+    assert_eq!(g3.apply(&h3, false, &block_inputs), None);
+    let retry_calls = std::fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        retry_calls.contains("-i en0 -k 192.168.127.2 -k 203.0.113.66"),
+        "after unconfirmed adopt_at_start cleanup, next blocking apply must retry; calls:\n{retry_calls}"
+    );
+    assert_eq!(g3.old_state_notice(), None);
+}
+
+/// R5-1 (Path B): Login fallback installing empty-gateway protection via
+/// `install_login` (without `verify_login`) must still clear pre-existing states.
+#[test]
+fn r5_1_install_login_empty_gateway_fallback_clears_preexisting_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, states_file, calls_file) = state_cleanup_stub(dir.path());
+    std::fs::write(&states_file, forbidden_en0_state("203.0.113.77")).unwrap();
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let empty_login = Inputs::login("en0", vec![], 443);
+    assert_eq!(guard.install_login(&holder, &empty_login), Ok(()));
+    let calls = std::fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        calls.contains("-i en0 -k 192.168.127.2 -k 203.0.113.77"),
+        "install_login (verify: false) empty-gateway fallback must clear pre-existing state; calls:\n{calls}"
+    );
+    assert!(std::fs::read_to_string(&states_file).unwrap().trim().is_empty());
+}
+
+/// R5-1 (Path C): Clearing split direct rules while blocking (`direct_table: true -> false`
+/// with `block_direct` still `false`) removes `<ac_direct>` pass rules and must
+/// invalidate the cleared flag so former direct-site states are killed.
+#[test]
+fn r5_1_clearing_direct_table_while_blocking_kills_former_direct_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, states_file, calls_file) = state_cleanup_stub(dir.path());
+    std::fs::write(&states_file, forbidden_en0_state("198.51.100.9")).unwrap();
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    assert!(guard.add_direct(&["198.51.100.9".into()]));
+
+    let with_direct = Inputs {
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["192.168.127.254".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.127.0/24".into()],
+        direct_table: true,
+        strict_dns: true,
+        block_direct: false,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &with_direct), None);
+    // 198.51.100.9 was allowed via <ac_direct>, so its state is still present.
+    assert!(std::fs::read_to_string(&states_file).unwrap().contains("198.51.100.9"));
+
+    // Now user clears all split direct rules: direct_table becomes false while block_direct stays false.
+    std::fs::write(&calls_file, "").unwrap();
+    let without_direct = Inputs {
+        direct_table: false,
+        block_direct: false,
+        ..with_direct
+    };
+    assert_eq!(guard.apply(&holder, false, &without_direct), None);
+    let calls = std::fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        calls.contains("-i en0 -k 192.168.127.2 -k 198.51.100.9"),
+        "turning direct_table true -> false while blocking must kill former direct state; calls:\n{calls}"
+    );
+    assert!(std::fs::read_to_string(&states_file).unwrap().trim().is_empty());
+    assert!(guard.states_cleared_for_test());
+}
+
+/// R5-1 exhaustiveness guard: hardcodes every function in `network_guard` that
+/// loads PF rules (`apply_locked` / `pf.load*`), fails if any new load entry
+/// point is added without registration, and exercises every single one to prove
+/// `states_cleared == true` and pre-existing physical states are actually killed.
+#[test]
+fn r5_1_every_blocking_load_entry_point_is_registered_and_clears_old_states() {
+    const BLOCKING_ENTRY_POINTS: &[&str] = &[
+        "adopt_at_start",
+        "allow_login_flow",
+        "apply",
+        "apply_deadline_rules",
+        "audit_pf",
+        "expire_login_flow",
+        "install_and_verify_login",
+        "install_login",
+        "login_networks_changed",
+        "owner_lost",
+        "refresh_bootstrap_dns",
+        "refresh_proxy_interface",
+        "set_direct_blocked",
+        "take_over_held_set",
+        "update_held_allow_networks",
+    ];
+    const INTERNAL_LOAD_HELPERS: &[&str] = &["apply_locked", "load_and_persist"];
+
+    // 1. Source scan: every non-test function in network_guard that loads PF rules
+    //    must be in BLOCKING_ENTRY_POINTS (or INTERNAL_LOAD_HELPERS).
+    let sources = [
+        include_str!("../network_guard.rs"),
+        include_str!("login_flow.rs"),
+        include_str!("login_deadline.rs"),
+    ];
+    let mut found = BTreeSet::new();
+    for src in sources {
+        let mut current_fn: Option<String> = None;
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if let Some(after_fn) = trimmed
+                .strip_prefix("pub fn ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+                .or_else(|| trimmed.strip_prefix("pub(super) fn "))
+                .or_else(|| trimmed.strip_prefix("fn "))
+            {
+                let name = after_fn
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                if !name.is_empty() {
+                    current_fn = Some(name);
+                }
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let calls_load = trimmed.contains("apply_locked(")
+                || trimmed.contains(".pf.load(")
+                || trimmed.contains(".pf.load_rules_only(")
+                || trimmed.contains(".pf.load_rules_before(");
+            if calls_load {
+                if let Some(name) = current_fn.as_deref() {
+                    if !INTERNAL_LOAD_HELPERS.contains(&name) {
+                        found.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let expected: BTreeSet<String> = BLOCKING_ENTRY_POINTS.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(
+        found, expected,
+        "network_guard PF load entry points changed; update BLOCKING_ENTRY_POINTS and cover the new entry point here"
+    );
+
+    // 2. Exercise every single entry point in BLOCKING_ENTRY_POINTS and verify
+    //    `states_cleared == true` and pre-existing physical state was killed.
+    let mut exercised: BTreeSet<&'static str> = BTreeSet::new();
+    let new_fixture = || {
+        let dir = tempfile::tempdir().unwrap();
+        let (tool, states_file, calls_file) = state_cleanup_stub(dir.path());
+        let mk_settings = || Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("BOOT_EXHAUSTIVE".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(tool.to_string_lossy().into_owned()),
+        };
+        let guard = Arc::new(Guard::new(mk_settings()));
+        guard.owner_attached();
+        let settings = mk_settings();
+        (dir, settings, guard, states_file, calls_file)
+    };
+    let assert_cleared = |guard: &Guard, states_file: &Path, entry: &str| {
+        assert!(
+            guard.states_cleared_for_test(),
+            "{entry}: states_cleared must be true after blocking load"
+        );
+        assert!(
+            std::fs::read_to_string(states_file).unwrap_or_default().trim().is_empty(),
+            "{entry}: pre-existing forbidden physical state must be killed"
+        );
+    };
+    let tunnel_inputs = Inputs {
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["192.168.127.254".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.127.0/24".into()],
+        direct_table: true,
+        strict_dns: true,
+        ..Inputs::default()
+    };
+    let login_inputs = Inputs::login("en0", vec!["192.168.127.254".into()], 443);
+
+    // (1) apply (blocking) + steady-state zero-scan + connected/release reset
+    {
+        let (_dir, _s, guard, states_file, calls_file) = new_fixture();
+        let holder = guard.new_own_holder();
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.10")).unwrap();
+        assert_eq!(guard.apply(&holder, false, &tunnel_inputs), None);
+        assert_cleared(&guard, &states_file, "apply");
+        exercised.insert("apply");
+
+        // Steady-state reload must not scan states again.
+        std::fs::write(&calls_file, "").unwrap();
+        assert_eq!(guard.apply(&holder, false, &tunnel_inputs), None);
+        let noop_calls = std::fs::read_to_string(&calls_file).unwrap();
+        assert!(
+            !noop_calls.contains("-vv -s states"),
+            "steady-state apply must not scan states:\n{noop_calls}"
+        );
+
+        // Connected mode resets states_cleared to false; release also resets it.
+        assert_eq!(guard.apply(&holder, true, &tunnel_inputs), None);
+        assert!(!guard.states_cleared_for_test());
+        assert_eq!(guard.apply(&holder, false, &tunnel_inputs), None);
+        assert!(guard.states_cleared_for_test());
+        guard.release(Some(&holder), reason::USER);
+        assert!(!guard.states_cleared_for_test());
+    }
+
+    // (2) install_login (verify: false)
+    {
+        let (_dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.11")).unwrap();
+        assert_eq!(guard.install_login(&holder, &login_inputs), Ok(()));
+        assert_cleared(&guard, &states_file, "install_login");
+        exercised.insert("install_login");
+    }
+
+    // (3) install_and_verify_login (and verify no duplicate -vv -s states scan!)
+    {
+        let (_dir, _s, guard, states_file, calls_file) = new_fixture();
+        let holder = guard.new_own_holder();
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.12")).unwrap();
+        assert_eq!(guard.install_and_verify_login(&holder, &login_inputs), Ok(true));
+        assert_cleared(&guard, &states_file, "install_and_verify_login");
+        // Clean path: clear_states reads before, rechecks before kill, reads after = 3 reads;
+        // verify_login_locked sees states_cleared == true and does 0 extra reads.
+        let calls = std::fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(
+            calls.lines().filter(|l| *l == "-vv -s states").count(),
+            3,
+            "install_and_verify_login must not re-scan states in verify_login_locked; calls:\n{calls}"
+        );
+        exercised.insert("install_and_verify_login");
+    }
+
+    // (4) login_networks_changed (via update_login_networks shrinking allowlist)
+    {
+        let (_dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        assert_eq!(guard.update_login_networks("directnet:203.0.113.0/24"), None);
+        assert_eq!(guard.install_login(&holder, &login_inputs), Ok(()));
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.13")).unwrap();
+        assert_eq!(guard.update_login_networks(""), None);
+        assert_cleared(&guard, &states_file, "login_networks_changed");
+        exercised.insert("login_networks_changed");
+    }
+
+    // (5) audit_pf (after external pfctl -d)
+    {
+        let (dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        assert_eq!(guard.apply(&holder, false, &tunnel_inputs), None);
+        // Empty anchor simulates external flush -> audit_pf resets flag and clears.
+        std::fs::write(dir.path().join("rules"), "").unwrap();
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.14")).unwrap();
+        assert_eq!(guard.audit_pf(&holder), None);
+        assert_cleared(&guard, &states_file, "audit_pf");
+        exercised.insert("audit_pf");
+    }
+
+    // (6) refresh_proxy_interface (retrying when prior cleanup left states_cleared = false)
+    {
+        let (dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        std::fs::write(dir.path().join("fail-states"), "").unwrap();
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.15")).unwrap();
+        assert_eq!(guard.apply(&holder, false, &tunnel_inputs), None);
+        assert!(!guard.states_cleared_for_test());
+        std::fs::remove_file(dir.path().join("fail-states")).unwrap();
+        assert!(guard.refresh_proxy_interface());
+        assert_cleared(&guard, &states_file, "refresh_proxy_interface");
+        exercised.insert("refresh_proxy_interface");
+    }
+
+    // (7) take_over_held_set (always resets flag and clears on takeover)
+    {
+        let (_dir, _s, guard, states_file, _calls) = new_fixture();
+        let h1 = guard.new_own_holder();
+        assert_eq!(guard.apply(&h1, false, &tunnel_inputs), None);
+        assert!(guard.states_cleared_for_test());
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.16")).unwrap();
+        let h2 = guard.new_own_holder();
+        assert!(matches!(
+            guard.take_over_held_set(&h2, true, Some("192.168.127.254"), vec!["192.168.127.0/24".into()]),
+            TakeOverOutcome::TakenOver { error: None, .. }
+        ));
+        assert_cleared(&guard, &states_file, "take_over_held_set");
+        exercised.insert("take_over_held_set");
+    }
+
+    // (8) set_direct_blocked (closing <ac_direct>)
+    {
+        let (_dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        assert!(guard.add_direct(&["203.0.113.17".into()]));
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.17")).unwrap();
+        assert_eq!(guard.apply(&holder, false, &tunnel_inputs), None);
+        assert!(std::fs::read_to_string(&states_file).unwrap().contains("203.0.113.17"));
+        assert!(matches!(
+            guard.set_direct_blocked(&holder, true),
+            DirectToggleOutcome::Applied(None)
+        ));
+        assert_cleared(&guard, &states_file, "set_direct_blocked");
+        exercised.insert("set_direct_blocked");
+    }
+
+    // (9) update_held_allow_networks (shrinking allow_networks)
+    {
+        let (_dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        let mut wide = tunnel_inputs.clone();
+        wide.allow_networks = vec!["192.168.127.0/24".into(), "203.0.113.0/24".into()];
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.18")).unwrap();
+        assert_eq!(guard.apply(&holder, false, &wide), None);
+        assert!(!guard.update_held_allow_networks(&["192.168.127.0/24".into()]));
+        assert_cleared(&guard, &states_file, "update_held_allow_networks");
+        exercised.insert("update_held_allow_networks");
+    }
+
+    // (10) refresh_bootstrap_dns (retrying when prior cleanup left states_cleared = false)
+    {
+        let (dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        std::fs::write(dir.path().join("fail-states"), "").unwrap();
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.19")).unwrap();
+        assert_eq!(guard.apply(&holder, false, &tunnel_inputs), None);
+        assert!(!guard.states_cleared_for_test());
+        std::fs::remove_file(dir.path().join("fail-states")).unwrap();
+        assert!(guard.refresh_bootstrap_dns("en0", &["192.168.127.1".into()]));
+        assert_cleared(&guard, &states_file, "refresh_bootstrap_dns");
+        exercised.insert("refresh_bootstrap_dns");
+    }
+
+    // (11) allow_login_flow, (12) expire_login_flow, (13) owner_lost
+    {
+        let (dir, _s, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        let flow = crate::relay::DatagramFlow {
+            listener: 45030,
+            source: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 168, 127, 2), 54325),
+            peer: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 168, 127, 254), 443),
+            interface: "en0".into(),
+        };
+        std::fs::write(dir.path().join("fail-states"), "").unwrap();
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.20")).unwrap();
+        assert_eq!(guard.install_login(&holder, &login_inputs), Ok(()));
+        assert!(!guard.states_cleared_for_test());
+        std::fs::remove_file(dir.path().join("fail-states")).unwrap();
+        assert!(guard.allow_login_flow(&holder, &flow));
+        assert_cleared(&guard, &states_file, "allow_login_flow");
+        exercised.insert("allow_login_flow");
+
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.21")).unwrap();
+        assert!(guard.expire_login_flow(&holder, &flow));
+        assert_cleared(&guard, &states_file, "expire_login_flow");
+        exercised.insert("expire_login_flow");
+
+        assert!(guard.allow_login_flow(&holder, &flow));
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.22")).unwrap();
+        assert!(guard.owner_lost(true));
+        assert_cleared(&guard, &states_file, "owner_lost");
+        exercised.insert("owner_lost");
+        guard.release(None, reason::USER);
+    }
+
+    // (14) adopt_at_start (both tunnel and login records)
+    {
+        let (_dir, settings, guard, states_file, _calls) = new_fixture();
+        let holder = guard.new_own_holder();
+        assert_eq!(guard.apply(&holder, true, &tunnel_inputs), None);
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.23")).unwrap();
+        let restarted = Arc::new(Guard::new(settings));
+        restarted.adopt_at_start();
+        assert_cleared(&restarted, &states_file, "adopt_at_start");
+        exercised.insert("adopt_at_start");
+        restarted.release(None, reason::USER);
+    }
+
+    // (15) apply_deadline_rules (via arm_login_deadline + finish_login_deadline)
+    {
+        let (dir, _s, guard, states_file, _calls) = new_fixture();
+        // arm_login_deadline requires the anchor to start empty.
+        std::fs::write(dir.path().join("rules"), "").unwrap();
+        let holder = guard.new_own_holder();
+        let cutoff = login_deadline::uptime_ns().unwrap() + 2_000_000_000;
+        let token = guard.arm_login_deadline(&holder, "en0", 443, cutoff);
+        assert_ne!(token, 0);
+        std::fs::write(&states_file, forbidden_en0_state("203.0.113.24")).unwrap();
+        assert_eq!(
+            guard.finish_login_deadline(token, vec!["192.168.127.254".into()]),
+            Ok(())
+        );
+        assert_cleared(&guard, &states_file, "apply_deadline_rules");
+        exercised.insert("apply_deadline_rules");
+        guard.release(None, reason::USER);
+    }
+
+    let expected_static: BTreeSet<&'static str> = BLOCKING_ENTRY_POINTS.iter().copied().collect();
+    assert_eq!(exercised, expected_static);
+}
