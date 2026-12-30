@@ -98,9 +98,10 @@ extension ActionDispatcher {
             settings.onDemandEnabled = config.enabled
             settings.onDemandRules = config.rules
         case "cisco.group":
-            guard value.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
-            let changed = profile.group != value
-            profile.group = value
+            let cleanedGroup = CredentialInput.stripTrailingLineBreaks(value)
+            guard cleanedGroup.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
+            let changed = profile.group != cleanedGroup
+            profile.group = cleanedGroup
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
             if changed { HelperClient.shared.credentialsChanged() }
         case "cisco.server":
@@ -505,29 +506,46 @@ extension ActionDispatcher {
     static func saveCredentialsFromUI(server: String, group: String, username: String, password: String) -> Reply {
         // The credential form owns the Keychain write. This entry is
         // called in-process and has no JSON or command-line representation.
-        let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanServer: String
+        switch CredentialInput.sanitizeSingleLine(server, fieldLabel: "服务器地址") {
+        case .success(let v): cleanServer = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
+        let cleanGroup: String
+        switch CredentialInput.sanitizeSingleLine(group, fieldLabel: "登录组") {
+        case .success(let v): cleanGroup = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
+        let cleanUser: String
+        switch CredentialInput.sanitizeSingleLine(username, fieldLabel: "用户名") {
+        case .success(let v): cleanUser = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
+        let cleanPassword: String
+        switch CredentialInput.sanitizePassword(password) {
+        case .success(let v): cleanPassword = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
         guard !cleanServer.isEmpty else {
             return .failure("failed", "请先添加并选择一台服务器")
         }
         guard !cleanUser.isEmpty else {
             return .failure("failed", "请填写用户名")
         }
-        if password.isEmpty && !HelperClient.shared.hasCredentials {
+        if cleanPassword.isEmpty && !HelperClient.shared.hasCredentials {
             return .failure("failed", "请填写密码")
         }
         let oldProfile = ProfileStore.loadProfile()
         let oldUser = ProfileStore.loadUsername() ?? ""
         let profileChanged = oldProfile.server != cleanServer || oldProfile.group != cleanGroup || oldUser != cleanUser
-        if !profileChanged && password.isEmpty {
+        if !profileChanged && cleanPassword.isEmpty {
             return .success()
         }
         let saved: Bool
-        if password.isEmpty {
+        if cleanPassword.isEmpty {
             saved = true
         } else {
-            saved = KeychainStore.save(server: KeychainStore.accountKey, username: cleanUser, password: password)
+            saved = KeychainStore.save(server: KeychainStore.accountKey, username: cleanUser, password: cleanPassword)
         }
         guard saved else {
             NSLog("AlwaysConnect: action=credentials.save source=ui result=failed")

@@ -528,6 +528,8 @@ jobs:
         run: scripts/dns-forwarder-test.sh
       - name: DNS picker roles and measurements
         run: scripts/dns-picker-test.sh
+      - name: Credential input line-break sanitization
+        run: scripts/credential-input-test.sh
 
   # Script harnesses that build what they need themselves (cargo +
   # swiftc); split from `macos` so the slow ones run in parallel.

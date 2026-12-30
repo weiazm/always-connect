@@ -191,6 +191,8 @@ impl Shared {
         c.gave_back_in_login = false;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
+        c.out_redactor.reset();
+        c.err_redactor.reset();
         c.tunnel_lease = None;
         c.tunnel_if = None;
         self.update_forwarder(c);
@@ -198,6 +200,17 @@ impl Shared {
             c.episode_retries += 1;
         }
         let cookie = cookie_load(&c.config.cookie_store_path, &c.config.server);
+        if let Err(detail) = super::redact::validate_login_inputs(
+            &c.config.username,
+            &c.config.group,
+            cookie.is_none().then_some(c.config.password.as_str()),
+        ) {
+            self.stop_split(c);
+            c.last_error = Some(detail.into());
+            c.driver.on_manual_disconnect();
+            self.finish_terminal(c, Terminal::AuthFailure, detail);
+            return;
+        }
         let root = unsafe { libc::geteuid() } == 0;
         let Some(executable) = Self::executable(&c.config, root, || {
             verify_openconnect_bundle(&*self.hooks.verify_bundled_code)
@@ -483,7 +496,11 @@ impl Shared {
             return;
         }
         if !c.hook_fired { c.note_gateway_answer(line); }
-        let redacted = redact(line);
+        let redacted = if stdout {
+            c.out_redactor.redact_line(line)
+        } else {
+            c.err_redactor.redact_line(line)
+        };
         if cstp_dns::transport_event(line) {
             let now = Instant::now();
             if cstp_dns::log_transport_event(&c.transport_logged, &redacted, now) {

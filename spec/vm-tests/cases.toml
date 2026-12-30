@@ -9218,3 +9218,28 @@ expect = [
   "64KB 合法参数与含换行/引号/中文/表情的 CLI 参数经单行 JSON 转义无损通过协议校验",
 ]
 refs = ["DESIGN §146.4"]
+
+id = "EDGE-05"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::redact"
+timeout_sec = 180
+title = "密码与凭据防换行注入、保留密码前后空格与多行 XML 脱敏不漏任何片段"
+run = [
+  "cd core && cargo test oc_engine::redact",
+  "cd core && cargo test config_share::tests",
+  "scripts/credential-input-test.sh",
+]
+expect = [
+  "保存与导入仅去除密码末尾换行并保留前后空格，密码/用户名/登录组中间含 \\r/\\n/\\0 时当场报错拒绝",
+  "引擎在启动 openconnect 前拦截含 \\r/\\n/\\0 的旧钥匙串密码、用户名或登录组，零启动、不重试、报明确原因",
+  "跨多行拆分的 <password> 与 <auth> 输出逐行掩码，日志 tail 与导出诊断包中均不出现任何明文片段",
+]
+refs = ["DESIGN §146.6"]
+notes = "C-07 边界输入审计发现：含换行的密码写入 openconnect 开放 stdin 后，换行后字节可被当作二次验证码提交；单行脱敏无法遮蔽跨行 XML 密码"

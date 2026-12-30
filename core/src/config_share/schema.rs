@@ -217,9 +217,21 @@ pub(super) fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Resu
     if let Some(cisco) = table.get("cisco") {
         let cisco = cisco.as_table().ok_or("[cisco] 写法不对。")?;
         if reject_unknown_fields { check_fields(cisco.keys(), "cisco", &["group", "selected", "server"])?; }
+        let single_line = |key: &str, label: &str, f: &mut ShareFile| -> Option<String> {
+            let raw = cisco.get(key).and_then(|v| v.as_str())?;
+            let cleaned = raw.trim_end_matches(['\r', '\n']).trim();
+            if cleaned.is_empty() {
+                return None;
+            }
+            if cleaned.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                f.skip(format!("{label}包含换行符或空字符，已跳过"));
+                return None;
+            }
+            Some(short(cleaned))
+        };
         let mut c = FileCisco {
-            group: cisco.get("group").and_then(|v| v.as_str()).map(short).filter(|s| !s.is_empty()),
-            selected: cisco.get("selected").and_then(|v| v.as_str()).map(short).filter(|s| !s.is_empty()),
+            group: single_line("group", "Cisco 登录组", &mut f),
+            selected: single_line("selected", "Cisco 默认服务器", &mut f),
             servers: Vec::new(),
         };
         let servers = tables(cisco.get("server"), "cisco.server", reject_unknown_fields)?;
