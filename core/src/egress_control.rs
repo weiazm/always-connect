@@ -770,6 +770,10 @@ impl RelayGate {
         self.shared.state.lock().ok().map(|s| s.config.local_policy()).unwrap_or_default()
     }
 
+    pub(crate) fn same_controller(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     pub fn set_relay_opener(&self, opener: Option<RelayOpener>) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.relay_opener = opener;
@@ -1052,6 +1056,17 @@ impl Controller {
     /// no longer release packets.
     pub fn update(&self, cfg: EgressConfig) {
         let mut state = self.shared.state.lock().expect("controller");
+        state.replace_config(cfg, &self.shared.marker);
+        self.shared.bell.0.notify_one();
+    }
+
+    /// Update rules only when the configuration actually changed (§152),
+    /// preserving in-flight relay probes during unrelated rule syncs.
+    pub fn update_if_changed(&self, cfg: EgressConfig) {
+        let mut state = self.shared.state.lock().expect("controller");
+        if state.config == cfg {
+            return;
+        }
         state.replace_config(cfg, &self.shared.marker);
         self.shared.bell.0.notify_one();
     }

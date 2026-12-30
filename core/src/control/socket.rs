@@ -52,7 +52,7 @@ fn connect(address: &SockAddr) -> io::Result<Socket> {
     let socket = open_socket()?;
     // Set SO_SNDTIMEO before connect(): on macOS, setsockopt after a peer
     // immediately rejects and hangs up returns EINVAL even though the
-    // rejection line is buffered to read (DESIGN §152.3).
+    // rejection line is buffered to read (DESIGN §152.2).
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     socket.connect_timeout(address, Duration::from_secs(2))?;
     Ok(socket)
