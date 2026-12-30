@@ -357,6 +357,16 @@ def chaos_tunnel_web_ok?(session)
   res[:ok] && res[:out].include?('alwaysconnect-cstp-origin')
 end
 
+# gvproxy's SECOND_ROUTER (192.168.127.253) forwards IP/HTTPS traffic (verified
+# in faults.rb second_interface via --resolve) but does not serve DNS on port 53,
+# and bridge1's /25 subnet cannot reach en0's .1 DNS when promoted to primary.
+# While disconnected on that fixture topology, verify direct IP/HTTPS via
+# protection_https(session.address) instead of system-DNS-dependent `online?`.
+def chaos_direct_dns_unavailable?(expected)
+  expected[:dns_down] == true ||
+    (expected[:second_net] == true && expected[:second_mode] == 'other-router' && expected[:second_rank] == 'primary')
+end
+
 def chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
   started = lifecycle_now
   cmd = connected_timed_capture(CLI, 'disconnect', limit: 12)
@@ -624,7 +634,7 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
       }
     end
     anchor = protection_anchor(id, "sample-#{sample_seq.call}")
-    direct_ok = expected[:dns_down] ? protection_https(session.address, seconds: 4).zero? : online?
+    direct_ok = chaos_direct_dns_unavailable?(expected) ? protection_https(session.address, seconds: 4).zero? : online?
     unless anchor.fetch('block_rules').zero? && direct_ok
       return {
         ok: false,
@@ -778,6 +788,7 @@ def case_chaos_01(scratch)
       total_route_changes = 0
       executed = []
       failure = nil
+      last_expected = nil
       stopped_for_budget = false
       overlapped_steps = 0
 
@@ -791,6 +802,7 @@ def case_chaos_01(scratch)
           action = item.fetch(:action)
           params = item.fetch(:params)
           expected = item.fetch(:expected)
+          last_expected = expected
           overlap_next = item[:overlap_next] == true
           overlap_delay_s = item[:overlap_delay_s].to_f
 
@@ -889,7 +901,9 @@ def case_chaos_01(scratch)
                 cmd = connected_timed_capture(CLI, 'disconnect', limit: 12)
                 check(cmd[:ok], "Overlapped disconnect command failed (timed_out=#{cmd[:timed_out]}, exit=#{cmd[:exit]})")
               else
-                disconnect_result = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
+                disconnect_result = chaos_disconnect_within_limit(
+                  session, id, sample_seq, dns_down: chaos_direct_dns_unavailable?(expected)
+                )
               end
             when 'connect'
               if overlap_next
@@ -977,7 +991,8 @@ def case_chaos_01(scratch)
         # Final disconnect invariant check if the drill completed without failure.
         if failure.nil? && connected_state != 'disconnected'
           FileUtils.rm_f(dns_mute)
-          final_disc = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
+          final_dns_down = last_expected ? chaos_direct_dns_unavailable?(last_expected) : false
+          final_disc = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: final_dns_down)
           unless final_disc[:ok]
             failure = chaos_build_failure(
               seed: seed, max_steps: max_steps, skip_steps: skip_steps,
