@@ -661,11 +661,14 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "split.direct_table",
         "split.direct_routes",
         "proxy.tun",
+        "proxy.dns",
         "proxy.health",
         "egress.state",
         "dns.custom",
         "dns.company",
         "dns.forwarder",
+        "dns.system_routing",
+        "dns.lan_overlap",
         "probe.control",
         "probe.dns",
         "probe.physical",
@@ -709,6 +712,9 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         Some("其他 VPN 隧道兼容") => "protection.peer_tunnels",
         Some("实际直连放行名单一致") => "split.direct_table",
         Some("实际直连路由与当前网关一致") => "split.direct_routes",
+        Some("分流代理域名接管") => "proxy.dns",
+        Some("系统实际经过本机域名转发") => "dns.system_routing",
+        Some("局域网与公司内网网段检查") => "dns.lan_overlap",
         Some("主动探测") => "probe.unavailable",
         Some("主动探测：普通程序经 VPN 上网") => "probe.control",
         Some("主动探测：DNS 不能绕过本机转发器") => "probe.dns",
@@ -1079,12 +1085,15 @@ mod tests {
             {"id":"dns.custom","passed":true,"warning":true},
             {"id":"egress.state","passed":false,"informational":true},
             {"id":"proxy.health","passed":false},
+            {"id":"proxy.dns","passed":false},
+            {"id":"dns.system_routing","passed":false},
+            {"id":"dns.lan_overlap","passed":false},
             {"id":"dns.UNKNOWN_CANARY","item":"pf 已开启","passed":true},
             {"item":"默认路由指向隧道","passed":true},
         ]});
         let mut text = String::new();
         checkup(&data, &mut text);
-        assert_eq!(text, "- dns.custom：通过\n- dns.custom：留意\n- egress.state：信息\n- proxy.health：失败\n- unknown：通过\n- connection.default_route：通过\n");
+        assert_eq!(text, "- dns.custom：通过\n- dns.custom：留意\n- egress.state：信息\n- proxy.health：失败\n- proxy.dns：失败\n- dns.system_routing：失败\n- dns.lan_overlap：失败\n- unknown：通过\n- connection.default_route：通过\n");
     }
 
     #[test]
