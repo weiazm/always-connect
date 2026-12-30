@@ -320,6 +320,17 @@ impl SessionHandover {
         self.active.is_some() || self.stopping.is_some()
     }
 
+    /// True while an engine is active OR a stopping transaction intends to
+    /// launch a new connection (used by `ownerGone` so an App crash during
+    /// handover still arms the orphan grace timer even with drop protection off).
+    pub fn has_session_intent(&self) -> bool {
+        self.active.is_some()
+            || self
+                .stopping
+                .as_ref()
+                .is_some_and(|s| matches!(s.intent, StopIntent::Connect { .. }))
+    }
+
     pub fn is_idle(&self) -> bool {
         self.active.is_none() && self.stopping.is_none()
     }
@@ -464,6 +475,7 @@ impl SessionHandover {
             if self.drop_protection {
                 actions.push(Action::SupersedeGuard);
             }
+            actions.push(Action::PublishState(StateNotice::ConnectingRestart));
             return;
         }
 

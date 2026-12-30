@@ -158,6 +158,7 @@ struct WireState {
     active_engine: Option<u64>,
     stopping_engine: Option<u64>,
     engine_active: bool,
+    has_session_intent: bool,
     is_idle: bool,
     drop_protection: bool,
     egress_active: bool,
@@ -258,6 +259,7 @@ fn snapshot_state(sm: &SessionHandover) -> WireState {
         active_engine: sm.active_engine().map(|e| e.0),
         stopping_engine: sm.stopping_engine().map(|e| e.0),
         engine_active: sm.engine_active(),
+        has_session_intent: sm.has_session_intent(),
         is_idle: sm.is_idle(),
         drop_protection: sm.drop_protection(),
         egress_active: sm.egress_active(),
@@ -292,70 +294,73 @@ pub extern "C" fn ac_handover_step(
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return std::ptr::null_mut();
     };
-    let actions = if let Some(text) = c_str(event_json) {
-        if let Ok(wire) = serde_json::from_str::<WireEvent>(&text) {
-            let event = match wire {
-                WireEvent::Connect {
-                    req,
-                    server,
-                    group,
-                    username,
-                    password_tag,
-                    relay_gateway_ip,
-                    relay_server_pin,
-                } => Some(Event::Connect {
-                    req: ConnectReqId(req),
-                    params: ConnectParams {
-                        server,
-                        group,
-                        username,
-                        password_tag,
-                        relay_gateway_ip,
-                        relay_server_pin,
-                    },
-                }),
-                WireEvent::Disconnect { reason } => {
-                    Some(Event::Disconnect { reason: reason_from_u32(reason) })
-                }
-                WireEvent::StartLoginHolder => Some(Event::StartLoginHolder),
-                WireEvent::LoginPreparationFailed => Some(Event::LoginPreparationFailed),
-                WireEvent::Shutdown { release_network } => Some(Event::Shutdown { release_network }),
-                WireEvent::EngineStopped { tx, engine, engine_was_abandoned } => {
-                    Some(Event::EngineStopped {
-                        tx: StopTxId(tx),
-                        engine: EngineId(engine),
-                        engine_was_abandoned,
-                    })
-                }
-                WireEvent::WaitTimeout { tx } => Some(Event::WaitTimeout { tx: StopTxId(tx) }),
-                WireEvent::ForceKillDone { tx, engine } => Some(Event::ForceKillDone {
-                    tx: StopTxId(tx),
-                    engine: EngineId(engine),
-                }),
-                WireEvent::EngineStateChanged { engine, phase } => {
-                    EnginePhase::from_code(phase)
-                        .map(|phase| Event::EngineStateChanged { engine: EngineId(engine), phase })
-                }
-                WireEvent::EngineTerminal { engine } => {
-                    Some(Event::EngineTerminal { engine: EngineId(engine) })
-                }
-                WireEvent::StartEngineFailed { engine } => {
-                    Some(Event::StartEngineFailed { engine: EngineId(engine) })
-                }
-                WireEvent::SetDropProtection { on } => Some(Event::SetDropProtection { on }),
-                WireEvent::SetEgressActive { active } => Some(Event::SetEgressActive { active }),
-            };
-            event.map(|e| h.sm.handle(e)).unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
+    let Some(text) = c_str(event_json) else {
+        return std::ptr::null_mut();
     };
+    let Ok(wire) = serde_json::from_str::<WireEvent>(&text) else {
+        return std::ptr::null_mut();
+    };
+    let Some(event) = (match wire {
+        WireEvent::Connect {
+            req,
+            server,
+            group,
+            username,
+            password_tag,
+            relay_gateway_ip,
+            relay_server_pin,
+        } => Some(Event::Connect {
+            req: ConnectReqId(req),
+            params: ConnectParams {
+                server,
+                group,
+                username,
+                password_tag,
+                relay_gateway_ip,
+                relay_server_pin,
+            },
+        }),
+        WireEvent::Disconnect { reason } => {
+            Some(Event::Disconnect { reason: reason_from_u32(reason) })
+        }
+        WireEvent::StartLoginHolder => Some(Event::StartLoginHolder),
+        WireEvent::LoginPreparationFailed => Some(Event::LoginPreparationFailed),
+        WireEvent::Shutdown { release_network } => Some(Event::Shutdown { release_network }),
+        WireEvent::EngineStopped { tx, engine, engine_was_abandoned } => {
+            Some(Event::EngineStopped {
+                tx: StopTxId(tx),
+                engine: EngineId(engine),
+                engine_was_abandoned,
+            })
+        }
+        WireEvent::WaitTimeout { tx } => Some(Event::WaitTimeout { tx: StopTxId(tx) }),
+        WireEvent::ForceKillDone { tx, engine } => Some(Event::ForceKillDone {
+            tx: StopTxId(tx),
+            engine: EngineId(engine),
+        }),
+        WireEvent::EngineStateChanged { engine, phase } => {
+            EnginePhase::from_code(phase)
+                .map(|phase| Event::EngineStateChanged { engine: EngineId(engine), phase })
+        }
+        WireEvent::EngineTerminal { engine } => {
+            Some(Event::EngineTerminal { engine: EngineId(engine) })
+        }
+        WireEvent::StartEngineFailed { engine } => {
+            Some(Event::StartEngineFailed { engine: EngineId(engine) })
+        }
+        WireEvent::SetDropProtection { on } => Some(Event::SetDropProtection { on }),
+        WireEvent::SetEgressActive { active } => Some(Event::SetEgressActive { active }),
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let actions = h.sm.handle(event);
 
     let response = WireStepResponse {
         actions: actions.into_iter().map(to_wire_action).collect(),
         state: snapshot_state(&h.sm),
     };
-    owned(serde_json::to_string(&response).unwrap_or_else(|_| "{}".into()))
+    match serde_json::to_string(&response) {
+        Ok(json) => owned(json),
+        Err(_) => std::ptr::null_mut(),
+    }
 }

@@ -399,6 +399,16 @@ impl SimWorld {
                 self.trace
             );
         }
+        // Invariant 7: whenever the user's latest op is Connect, UI must NEVER
+        // remain on "正在断开…" (Disconnecting), including during Case 2 handover.
+        if matches!(self.last_user_op, Some(LastUserOp::Connect(_))) {
+            assert_ne!(
+                self.ui_state,
+                UiState::Disconnecting,
+                "UI stuck on Disconnecting after Connect! trace={:?}",
+                self.trace
+            );
+        }
     }
 
     /// Drain all remaining in-flight async callbacks (in both kill-first and
@@ -1274,4 +1284,27 @@ fn connect_params_debug_redacts_password_tag() {
     let rendered = format!("{p:?}");
     assert!(!rendered.contains("super-secret-tag-12345"), "Debug must redact password_tag: {rendered}");
     assert!(rendered.contains("<redacted>"));
+}
+
+#[test]
+fn connect_during_disconnecting_publishes_connecting_restart_and_sets_session_intent() {
+    let mut w = SimWorld::new(false, false);
+    w.user_connect(params("vpn-a"));
+    assert!(w.sm.has_session_intent());
+    w.user_disconnect();
+    assert_eq!(w.ui_state, UiState::Disconnecting);
+    assert!(!w.sm.has_session_intent(), "disconnect intent must not count as active session intent");
+    // While engine 1 is still stopping (Case 2), user clicks Connect again.
+    let (_, reconnect) = w.user_connect(params("vpn-b"));
+    assert!(
+        reconnect.contains(&Action::PublishState(StateNotice::ConnectingRestart)),
+        "Case 2 Connect must publish ConnectingRestart so UI leaves Disconnecting: {reconnect:?}"
+    );
+    assert_eq!(w.ui_state, UiState::Connecting);
+    assert!(w.sm.active_engine().is_none());
+    assert!(
+        w.sm.has_session_intent(),
+        "stopping tx with Connect intent must keep has_session_intent=true for ownerGone grace"
+    );
+    w.drain_and_assert_final(false);
 }

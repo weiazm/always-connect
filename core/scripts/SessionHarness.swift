@@ -2182,6 +2182,104 @@ struct SessionHarness {
             check(waitFor(3) { proxyRunning() }, "SH-3: proxy-only restarted after StartEngineFailed")
             _ = sync { reply in session.setProxyOnly(false) { running, _ in reply(running) } }
             assertReleased(scenario)
+        case "handover-reentrant-order":
+            // Review #1/#2/#4:
+            // (1) Re-entrant stepHandover (missing engine in StopEngine synchronously
+            //     enqueuing engineStopped) MUST queue FIFO and run AFTER outer actions
+            //     finish, so ManualStop runs after Disconnecting and UI is not left on "正在断开…".
+            // (2) Malformed connect event rejected by Rust MUST reply false and clear pending password.
+            // (4) lastHandoverPassword MUST be cleared on ManualStop, StoppedHolding, and Shutdown.
+            setenv("FAKE_UP_SECONDS", "60", 1)
+            defer { unsetenv("FAKE_UP_SECONDS") }
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "connected")
+            session.queue.sync {
+                if let activeId = session.handoverState.activeEngine,
+                   let eng = session.enginesById.removeValue(forKey: activeId) {
+                    eng.killChild()
+                }
+                session.lastHandoverPassword = "stale-handover-secret"
+            }
+            check(disconnect(session), "disconnect replied")
+            check(status(session) == SessionDriverClient.State.disconnected.rawValue, "state is disconnected")
+            check(statusDetail(session).isEmpty,
+                  "re-entrant engineStopped ran AFTER Disconnecting (detail='\(statusDetail(session))')")
+            check(session.isIdle, "session idle after re-entrant stop")
+            let pwAfterManualStop: String? = session.queue.sync { session.lastHandoverPassword }
+            check(pwAfterManualStop == nil, "lastHandoverPassword cleared on ManualStop")
+
+            // (4b) StoppedHolding and Shutdown also clear lastHandoverPassword.
+            let pwAfterHolding: String? = session.queue.sync {
+                session.lastHandoverPassword = "holding-secret"
+                session.publishStoppedHolding()
+                return session.lastHandoverPassword
+            }
+            check(pwAfterHolding == nil, "lastHandoverPassword cleared on StoppedHolding")
+
+            // (2) Rejected connect event replies false and clears pendingConnectPasswords.
+            var fallbackReply: Bool?
+            let fallbackPendingCleared: Bool = session.queue.sync {
+                let badReq: UInt64 = 99_999
+                session.connectReplies[badReq] = { ok in fallbackReply = ok }
+                session.pendingConnectPasswords[badReq] = "never-leave-this"
+                session.stepHandover(["type": "connect", "req": badReq])
+                return session.pendingConnectPasswords[badReq] == nil
+                    && session.connectReplies[badReq] == nil
+            }
+            check(fallbackReply == false, "malformed connect event replied false")
+            check(fallbackPendingCleared, "malformed connect event cleared pending password and reply")
+            assertReleased(scenario)
+        case "owner-gone-during-connect-handover-arms-grace":
+            // Review #3 & #5:
+            // (3) Connect during stopping (Case 2) immediately publishes ConnectingRestart
+            //     so UI does not remain on "正在断开…".
+            // (5) Even with dropProtection=false, an App crash while stopping with
+            //     Connect intent MUST count as sessionActive so grace period arms and
+            //     ends the newly spawned orphan engine after grace expires.
+            setenv("FAKE_STOP_DELAY", "0.8", 1)
+            setenv("FAKE_UP_SECONDS", "60", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop off")
+            check(connect(session) == true, "first connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "first connected")
+            check(disconnect(session), "disconnect starts stopping")
+            check(statusDetail(session) == "正在断开…", "entered disconnecting state")
+
+            // Case 2: connect to another server while engine 1 is still stopping.
+            let secondReplySem = DispatchSemaphore(value: 0)
+            var secondReply: Bool?
+            session.connect(server: "vpn-b.example.test", group: "", username: "u", password: "p") { ok in
+                secondReply = ok
+                secondReplySem.signal()
+            }
+            // Wait until Case 2 updated state on queue (before 0.8s stop completes).
+            let midHandover = waitFor(0.6) {
+                session.queue.sync {
+                    session.handoverState.activeEngine == nil
+                        && session.handoverState.stoppingEngine != nil
+                        && session.handoverState.hasSessionIntent
+                }
+            }
+            check(midHandover, "entered mid-handover with activeEngine=nil, hasSessionIntent=true")
+            check(status(session) == SessionDriverClient.State.connecting.rawValue
+                  && statusDetail(session) != "正在断开…",
+                  "Case 2 connect immediately left Disconnecting (state=\(status(session)) detail='\(statusDetail(session))')")
+
+            // App crashes right here during handover while dropProtection is OFF.
+            session.harnessOwner(attached: false)
+            check(relaunches() == 1, "App crash during connect handover triggered relaunch")
+            check(secondReplySem.wait(timeout: .now() + 5) == .success && secondReply == true,
+                  "second engine started after handover")
+            // Grace period (2s) must expire with no App back and stop the orphan second engine
+            // (well before FAKE_UP_SECONDS=60; with dropProtection=false there is no PF record
+            // so lastRelease is empty, while grace invokes releaseEverything -> ManualStop).
+            check(waitFor(5) {
+                session.isIdle && status(session) == SessionDriverClient.State.disconnected.rawValue
+            }, "grace period ended orphan engine spawned after handover (idle=\(session.isIdle) state=\(status(session)))")
+            let info: (Int, Int)? = sync { reply in session.getSessionInfo { reason, retries in reply((reason, retries)) } }
+            check(info?.0 == 1, "orphan engine ended via grace disconnect (reasonCode=\(info?.0 ?? -1))")
+            check(!NetworkGuard.shared.isHoldingLocked && !CLIOrchestrator.localNetworkHeldLocked(),
+                  "no held state after grace expiry")
         default:
             print("unknown scenario \(scenario)")
             failures += 1

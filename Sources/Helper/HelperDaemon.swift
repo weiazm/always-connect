@@ -201,6 +201,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// transitions (DESIGN §156). Swift keeps no generation or stopping flags.
     let handover: OpaquePointer
     var handoverState = HandoverState()
+    var handoverDispatching = false
+    var handoverEventQueue: [[String: Any]] = []
     var enginesById: [UInt64: CLIOrchestrator] = [:]
     let passwordSalt: [UInt8]
     var nextConnectReq: UInt64 = 1
@@ -374,7 +376,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         // leaving is expected: no relaunch, even if a late engine event
         // briefly re-created a hold (it is released by the engine's own
         // wind-down).
-        let sessionActive = (handoverState.activeEngine != nil || pendingLogin != nil) && !userReleased
+        let sessionActive = (handoverState.hasSessionIntent || pendingLogin != nil) && !userReleased
         let shouldRelaunch = NetworkGuard.shared.ownerLost(sessionActive: sessionActive)
         if !userReleased, shouldRelaunch {
             relauncher.relaunch()
@@ -573,6 +575,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     func publishManualStop() {
+        lastHandoverPassword = nil
         reconcileProxyOnly()
         let recoveryUnconfirmed = CLIOrchestrator.localNetworkHeldLocked()
         lastStateCode = SessionDriverClient.State.disconnected.rawValue
@@ -838,6 +841,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                                        reply: (Bool, [String], String) -> Void) {
         func reject(_ message: String) {
             Self.log("protected login paused: " + message)
+            self.lastHandoverPassword = nil
             self.stepHandover(["type": "loginPreparationFailed"])
             reply(false, [], message)
         }

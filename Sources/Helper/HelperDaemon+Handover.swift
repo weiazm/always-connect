@@ -15,6 +15,7 @@ extension HelperSession {
         var activeEngine: UInt64?
         var stoppingEngine: UInt64?
         var engineActive: Bool = false
+        var hasSessionIntent: Bool = false
         var isIdle: Bool = true
         var dropProtection: Bool = true
         var egressActive: Bool = false
@@ -99,12 +100,48 @@ extension HelperSession {
 
     /// On `queue`: feed one event into the Rust state machine, update the
     /// read-only state snapshot, and execute returned actions in order.
+    /// Re-entrant calls made while executing an action batch are queued FIFO
+    /// and drained strictly after the current batch finishes so inner actions
+    /// (e.g. `ManualStop`) can never be overwritten by outer ones (`Disconnecting`).
     @discardableResult
     func stepHandover(_ event: [String: Any]) -> [HandoverAction] {
-        guard let data = try? JSONSerialization.data(withJSONObject: event),
-              let json = String(data: data, encoding: .utf8),
-              let raw = NetworkGuard.take(ac_handover_step(handover, json)),
-              let response = try? JSONDecoder().decode(HandoverStepResponse.self, from: Data(raw.utf8)) else {
+        if handoverDispatching {
+            handoverEventQueue.append(event)
+            return []
+        }
+        handoverDispatching = true
+        defer { handoverDispatching = false }
+        let firstActions = runOneHandoverStep(event)
+        while !handoverEventQueue.isEmpty {
+            let next = handoverEventQueue.removeFirst()
+            _ = runOneHandoverStep(next)
+        }
+        return firstActions
+    }
+
+    private func failConnectIfNeeded(_ event: [String: Any], detail: String) {
+        let type = (event["type"] as? String) ?? "unknown"
+        Self.log("handover: \(detail) (event=\(type))")
+        if type == "connect", let req = event["req"] as? UInt64 {
+            pendingConnectPasswords.removeValue(forKey: req)
+            let reply = connectReplies.removeValue(forKey: req)
+            reply?(false)
+        }
+    }
+
+    private func runOneHandoverStep(_ event: [String: Any]) -> [HandoverAction] {
+        guard JSONSerialization.isValidJSONObject(event),
+              let data = try? JSONSerialization.data(withJSONObject: event),
+              let json = String(data: data, encoding: .utf8) else {
+            failConnectIfNeeded(event, detail: "failed to encode event JSON")
+            return []
+        }
+        guard let raw = NetworkGuard.take(ac_handover_step(handover, json)) else {
+            failConnectIfNeeded(event, detail: "Rust handover rejected event")
+            return []
+        }
+        guard let response = try? JSONDecoder().decode(HandoverStepResponse.self, from: Data(raw.utf8)) else {
+            failConnectIfNeeded(event, detail: "failed to decode Rust handover response")
             return []
         }
         handoverState = response.state
@@ -133,6 +170,7 @@ extension HelperSession {
             if let server = action.server { prepareRestart(server: server) }
 
         case "clearSavedSession":
+            lastHandoverPassword = nil
             CookieStore(fileURL: CookieStore.defaultFileURL).clear()
 
         case "enableDropProtection":
@@ -145,6 +183,7 @@ extension HelperSession {
             _ = NetworkGuard.shared.disableDropProtectionAndRelease(reason: NetworkGuard.Reason.user)
 
         case "supersedeAndReleaseGuard":
+            lastHandoverPassword = nil
             let reason = Self.disconnectReasonString(action.reason)
             NetworkGuard.shared.supersedeOwnHolders()
             NetworkGuard.shared.release(holder: nil, reason: reason)
@@ -203,6 +242,7 @@ extension HelperSession {
             CLIOrchestrator.restoreRoutesKeepingGuard(proxyOnlyActive: proxyOnly != nil)
 
         case "restoreAllAndReleaseGuard":
+            lastHandoverPassword = nil
             let reason = Self.disconnectReasonString(action.reason)
             CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: reason, proxyOnlyActive: proxyOnly != nil)
             NetworkGuard.shared.release(holder: nil, reason: reason)
@@ -278,6 +318,7 @@ extension HelperSession {
             ac_reroute_drop_protection_changed()
 
         case "shutdownFinish":
+            lastHandoverPassword = nil
             lastShutdownFinish = (action.releaseNetwork ?? false, action.active, action.stopping)
 
         default:
@@ -313,6 +354,7 @@ extension HelperSession {
     }
 
     func publishStoppedHolding() {
+        lastHandoverPassword = nil
         lastStateCode = SessionDriverClient.State.disconnected.rawValue
         lastDetail = ""
         lastReasonCode = 0

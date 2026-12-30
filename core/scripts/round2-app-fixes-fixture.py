@@ -124,6 +124,9 @@ final class HelperClient {
     var protectedLoginRetryPending: Bool = false
     var loginProtectionNotice: String?
     var helperIgnoresDropSetting: Bool = false
+    var protectsDrops: Bool {
+        ProfileStore.loadAppSettings().isDropProtectionOn || helperIgnoresDropSetting
+    }
     var egressSavePending: Bool = false
     var restartSessionGeneration: UInt64 = 0
 
