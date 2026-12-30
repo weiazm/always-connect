@@ -50,8 +50,11 @@ fn open_socket() -> io::Result<Socket> {
 
 fn connect(address: &SockAddr) -> io::Result<Socket> {
     let socket = open_socket()?;
-    socket.connect_timeout(address, Duration::from_secs(2))?;
+    // Set SO_SNDTIMEO before connect(): on macOS, setsockopt after a peer
+    // immediately rejects and hangs up returns EINVAL even though the
+    // rejection line is buffered to read (DESIGN §152.3).
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    socket.connect_timeout(address, Duration::from_secs(2))?;
     Ok(socket)
 }
 
@@ -238,5 +241,57 @@ pub extern "C" fn ac_control_export_file(
     match result {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => output(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn connect_survives_immediate_peer_rejection_and_hangup() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("control.sock");
+        let listener = listen(&sock_path).unwrap();
+        let _ = listener.socket.set_nonblocking(false);
+        let addr = address(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.socket.accept() {
+                    Ok((peer, _)) => {
+                        let mut stream = UnixStream::from(peer);
+                        let _ = stream.write_all(b"{\"ok\":false,\"error\":{\"code\":\"rejected\"}}\n");
+                        drop(stream);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        for i in 0..500 {
+            let sock = connect(&addr).unwrap_or_else(|e| {
+                panic!("attempt {i}: connect failed on immediate peer rejection: {e} (raw={:?})", e.raw_os_error())
+            });
+            let mut stream = UnixStream::from(sock);
+            let mut line = String::new();
+            stream.read_to_string(&mut line).unwrap();
+            assert!(
+                line.contains("\"rejected\""),
+                "attempt {i}: expected rejection reply, got {line:?}"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = connect(&addr);
+        let _ = server.join();
     }
 }
