@@ -47,6 +47,21 @@ pub const HOLDING_OTHER_VPN: &str = "别的 VPN 正在接管网络，出口保�
 pub const HOLDING_LOOPBACK_DNS: &str = "系统 DNS 指向本机程序，出口保护开着，网站暂时打不开。改回网络 DNS，或先关掉出口保护";
 pub const HOLDING_NO_IPV4_DNS: &str = "当前网络没有可用的 IPv4 DNS，出口保护开着，网站暂时打不开。换一个网络，或先关掉出口保护";
 
+/// Progressive retry delays when a paused proxy-only session fails to resume
+/// for a transient reason (`DNS_FAILED` / `PORT_BUSY`), driven by the caller's
+/// cancellable serial-queue timer (DESIGN §157.1).
+const RESUME_RETRY_BACKOFF: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
+fn is_transient_resume_failure(reason: &'static str) -> bool {
+    reason == DNS_FAILED || reason == PORT_BUSY
+}
+
 /// Reason why proxy-only mode should not take over ordinary system DNS
 /// (DESIGN §138, F-20).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +271,7 @@ pub struct ProxyOnly {
     egress_probe: Option<ProbeHook>,
     egress: Option<Arc<Controller>>,
     addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
+    resume_failures: u32,
     view: StatusView,
 }
 
@@ -324,6 +340,7 @@ impl ProxyOnly {
             error: None,
             egress_cfg, egress_probe, egress: None,
             addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
+            resume_failures: 0,
             view,
         };
         match takeover {
@@ -403,6 +420,30 @@ impl ProxyOnly {
         self.egress_cfg.as_ref().is_some_and(EgressConfig::active)
     }
 
+    fn is_resume_retry_pending(&self) -> bool {
+        self.paused_reason.is_some_and(is_transient_resume_failure)
+    }
+
+    fn next_resume_retry_delay(&mut self) -> Duration {
+        let index = (self.resume_failures as usize).min(RESUME_RETRY_BACKOFF.len() - 1);
+        self.resume_failures = self.resume_failures.saturating_add(1);
+        RESUME_RETRY_BACKOFF[index]
+    }
+
+    fn record_deferred_resume(&mut self, action: &str, reason: &'static str) -> Option<Duration> {
+        if is_transient_resume_failure(reason) {
+            let delay = self.next_resume_retry_delay();
+            network_guard::log(&format!(
+                "proxy only: {action} ({reason}), retry in {}s",
+                delay.as_secs()
+            ));
+            Some(delay)
+        } else {
+            network_guard::log(&format!("proxy only: {action} ({reason})"));
+            None
+        }
+    }
+
     fn holding_upstreams(&self, issue: TakeoverIssue) -> Vec<String> {
         match issue {
             // Keep pre-F-20 behavior when another VPN is active alongside
@@ -440,6 +481,7 @@ impl ProxyOnly {
         }
         self.dns_registered = true;
         self.paused_reason = None;
+        self.resume_failures = 0;
         self.publish_view();
         if !self.no_routes {
             self.reroute = Some(self.forwarder.register_reroute(false));
@@ -485,8 +527,10 @@ impl ProxyOnly {
     }
 
     /// Update exit-protection configuration in place (§71).
-    pub fn update_egress(&mut self, cfg: Option<EgressConfig>) {
-        if self.egress_cfg == cfg { return; }
+    /// Returns a retry delay when engaging exit protection from a paused state
+    /// fails transiently (`DNS_FAILED` / `PORT_BUSY`).
+    pub fn update_egress(&mut self, cfg: Option<EgressConfig>) -> Option<Duration> {
+        if self.egress_cfg == cfg { return None; }
         self.egress_cfg = cfg;
         #[cfg(test)]
         let allow_loopback = self.allow_loopback_upstream;
@@ -494,14 +538,22 @@ impl ProxyOnly {
         let allow_loopback = false;
         let takeover = Self::evaluate_takeover(&self.network, allow_loopback);
         if self.paused_reason.is_some() {
-            if !self.has_active_egress() { return; }
+            if !self.has_active_egress() {
+                if let Err(issue) = takeover {
+                    self.takeover_notice = None;
+                    self.resume_failures = 0;
+                    self.paused_reason = Some(issue.paused_message());
+                    self.publish_view();
+                }
+                return None;
+            }
             match takeover {
                 Ok(usable_dns) => {
                     self.takeover_notice = None;
                     if let Err(reason) = self.activate(usable_dns, Some(crate::reroute::PROTECTION), false) {
                         self.paused_reason = Some(reason);
                         self.publish_view();
-                        network_guard::log(&format!("proxy only: failed to engage for exit protection ({reason})"));
+                        return self.record_deferred_resume("failed to engage for exit protection", reason);
                     }
                 }
                 Err(issue) => {
@@ -517,22 +569,24 @@ impl ProxyOnly {
                             self.takeover_notice = None;
                             self.paused_reason = Some(reason);
                             self.publish_view();
-                            network_guard::log(&format!("proxy only: failed to engage for exit protection ({reason})"));
+                            return self.record_deferred_resume("failed to engage for exit protection", reason);
                         }
                     }
                 }
             }
-            return;
+            return None;
         }
         if !self.has_active_egress() {
             if let Err(issue) = takeover {
                 self.takeover_notice = None;
+                self.resume_failures = 0;
                 self.pause_active(issue.paused_message(), true);
-                return;
+                return None;
             }
         }
         self.sync_all(Some(crate::reroute::PROTECTION));
         self.request_reroute(crate::reroute::PROTECTION);
+        None
     }
 
     fn apply_active_network_update(&mut self, dns: Vec<String>, run_self_probe: bool, local_ip_changed: bool) {
@@ -581,12 +635,13 @@ impl ProxyOnly {
         let _ = self.update_network_at(network, std::time::Instant::now());
     }
 
-    /// Like `update_network`, returning `Some(cooldown)` when a rapid same-network
-    /// local IP change was throttled so the caller (`ProxyOnlySession` on
-    /// `HelperSession.queue`) schedules one cancellable retry after the cooldown
-    /// expires and re-reads the current network (DESIGN §157.1).
+    /// Like `update_network`, returning `Some(delay)` when a rapid same-network
+    /// local IP change was throttled OR a transient resume failure (`DNS_FAILED`
+    /// / `PORT_BUSY`) deferred activation, so the caller (`ProxyOnlySession` on
+    /// `HelperSession.queue`) schedules one cancellable retry and re-reads the
+    /// current network (DESIGN §157.1).
     pub(crate) fn update_network_at(&mut self, network: Network, now: std::time::Instant) -> Option<Duration> {
-        if network == self.network {
+        if network == self.network && !self.is_resume_retry_pending() {
             return None;
         }
         let only_local_ip_changed = network.interface == self.network.interface
@@ -596,7 +651,10 @@ impl ProxyOnly {
             && self.network.local_ip.is_some()
             && network.local_ip.is_some()
             && network.local_ip != self.network.local_ip;
-        if only_local_ip_changed && !self.addr_refresh_budget.try_acquire(now) {
+        if self.paused_reason.is_none()
+            && only_local_ip_changed
+            && !self.addr_refresh_budget.try_acquire(now)
+        {
             let wait = self.addr_refresh_budget.cooldown(now)
                 .unwrap_or(Duration::from_secs(5))
                 .max(Duration::from_millis(50));
@@ -606,11 +664,10 @@ impl ProxyOnly {
             ));
             return Some(wait);
         }
-        self.apply_network_change(network);
-        None
+        self.apply_network_change(network)
     }
 
-    fn apply_network_change(&mut self, network: Network) {
+    fn apply_network_change(&mut self, network: Network) -> Option<Duration> {
         let local_ip_changed = self.network.local_ip.is_some()
             && network.local_ip.is_some()
             && self.network.local_ip != network.local_ip;
@@ -630,24 +687,25 @@ impl ProxyOnly {
                             Ok(()) => {
                                 self.publish_view();
                                 network_guard::log(&format!("proxy only: holding exit protection ({notice})"));
+                                return None;
                             }
                             Err(reason) => {
                                 self.takeover_notice = None;
                                 self.paused_reason = Some(reason);
                                 self.publish_view();
-                                network_guard::log(&format!("proxy only: holding deferred ({reason})"));
+                                return self.record_deferred_resume("holding deferred", reason);
                             }
                         }
-                        return;
                     }
                     if self.takeover_notice != Some(notice) {
                         network_guard::log(&format!("proxy only: holding exit protection ({notice})"));
                     }
                     self.takeover_notice = Some(notice);
                     self.apply_active_network_update(holding_dns, false, local_ip_changed);
-                    return;
+                    return None;
                 }
                 self.takeover_notice = None;
+                self.resume_failures = 0;
                 let reason = issue.paused_message();
                 if self.paused_reason.is_none() {
                     self.pause_active(reason, true);
@@ -658,6 +716,7 @@ impl ProxyOnly {
                     self.paused_reason = Some(reason);
                     self.publish_view();
                 }
+                None
             }
             Ok(usable_dns) => {
                 self.takeover_notice = None;
@@ -666,16 +725,17 @@ impl ProxyOnly {
                         Ok(()) => {
                             self.publish_view();
                             network_guard::log("proxy only: resumed after network change");
+                            return None;
                         }
                         Err(reason) => {
                             self.paused_reason = Some(reason);
                             self.publish_view();
-                            network_guard::log(&format!("proxy only: resume deferred ({reason})"));
+                            return self.record_deferred_resume("resume deferred", reason);
                         }
                     }
-                    return;
                 }
                 self.apply_active_network_update(usable_dns, true, local_ip_changed);
+                None
             }
         }
     }
@@ -756,6 +816,7 @@ impl ProxyOnly {
     /// Stops proxy-only; when `handover` is true, keeps managed Hysteria2
     /// clients alive for the incoming own-connection split session.
     pub fn stop_with_handover(&mut self, handover: bool) {
+        self.resume_failures = 0;
         if self.dns_registered {
             if !(self.dns_writer)(false) { network_guard::log("proxy only: DNS entry removal not confirmed"); }
             self.dns_registered = false;

@@ -236,25 +236,30 @@ pub extern "C" fn ac_proxy_only_update_rules(handle: *mut ProxyOnlyHandle, rules
     handle.session.lock().unwrap().update_rules(rule_lines(c_str(rules)));
 }
 
-#[no_mangle]
-pub extern "C" fn ac_proxy_only_update_egress(handle: *mut ProxyOnlyHandle, json: *const c_char) {
-    let Some(handle) = (unsafe { handle.as_ref() }) else { return };
-    let cfg = c_str(json).and_then(|s| serde_json::from_str::<crate::egress_control::EgressConfig>(&s).ok());
-    handle.session.lock().unwrap().update_egress(cfg);
+fn proxy_retry_ms(delay: Option<std::time::Duration>) -> u32 {
+    match delay {
+        Some(wait) => wait.as_millis().clamp(1, u32::MAX as u128) as u32,
+        None => 0,
+    }
 }
 
-/// Applies a network change, returning `0` when applied (or unchanged) or the
-/// remaining cooldown in milliseconds (`> 0`) when a rapid same-network local
-/// IP change was throttled so the caller can schedule one cancellable retry on
-/// its serial queue (DESIGN §157.1).
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_update_egress(handle: *mut ProxyOnlyHandle, json: *const c_char) -> u32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
+    let cfg = c_str(json).and_then(|s| serde_json::from_str::<crate::egress_control::EgressConfig>(&s).ok());
+    proxy_retry_ms(handle.session.lock().unwrap().update_egress(cfg))
+}
+
+/// Applies a network change, returning `0` when applied (or unchanged) or a
+/// retry delay in milliseconds (`> 0`) when either a rapid same-network local
+/// IP change hit cooldown or a transient resume failure (`DNS_FAILED` /
+/// `PORT_BUSY`) deferred activation, so the caller schedules one cancellable
+/// retry on its serial queue (DESIGN §157.1).
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, network: *const c_char) -> u32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
     let net = proxy_network(c_str(network));
-    match handle.session.lock().unwrap().update_network_at(net, std::time::Instant::now()) {
-        Some(wait) => wait.as_millis().clamp(1, u32::MAX as u128) as u32,
-        None => 0,
-    }
+    proxy_retry_ms(handle.session.lock().unwrap().update_network_at(net, std::time::Instant::now()))
 }
 
 #[no_mangle]
