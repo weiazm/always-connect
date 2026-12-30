@@ -8680,9 +8680,10 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 0.7.33 对照：`v0.7.33` 的 `networkResetFinished()` 与 `updateNetworkHeld` 同样存在旧连接未作废和单次 3 秒超时放弃的缺口，但 0.7.33 在弹密码框前已提前 `disconnect()`，正常路径不会带着 `networkHeld == true` 进 `networkResetFinished()`；0.7.36 的 R2-12C（§153.2）把清理推迟到密码确认之后，使该缺陷成为必现第一类问题。同样的问题也影响 `forcedRestoreDone()`、升级/安装后台服务（`performHelperInstall`）、`finishNetworkResetAfterRefresh()` 与崩溃重启后的 `getNetworkHeld` 偶发漏答。
 
 ### 162.2 做法
-- **作废旧连接与 XPC 快速失败**（`Sources/App/HelperClient.swift`）：
+- **作废旧连接、区分超时与传输出错及重试节流**（`Sources/App/HelperClient.swift`、`HelperClient+ServiceAdmin.swift`、`HelperClient+Connection.swift`）：
   - 新增 `HelperClient.resetConnection()`：清除旧 `NSXPCConnection` 的 `interruptionHandler` / `invalidationHandler` 并 `invalidate()` 后置空 `connection`，避免向已 `bootout` 的旧 Mach 端口发请求或触发虚假断连事件。
-  - `HelperClient.ask(within:)` 经 `ensureConnection(onError:)` 使用 `remoteObjectProxyWithErrorHandler`，遇传输错误立刻结束并返回 `nil`，不再白等 3 秒或 15 秒超时。
+  - `HelperClient.askDetailed(within:)` 经 `ensureConnection(onError:)` 使用 `remoteObjectProxyWithErrorHandler`，明确区分 `.value`、`.timedOut` 与 `.transportError`；**仅在明确知道服务刚被 `bootout`/重装或收到 `.transportError` 时才调用 `resetConnection()`**，服务只是高负载慢答（`.timedOut`）时绝不作废活跃连接，避免后台服务触发 `removeClient` / `ownerGone()` 误停只开代理或撤掉已协商 DTLS 通道。
+  - `waitUntilServiceAnswers` 在 `.timedOut` 与 `.transportError` 时统一间隔至少 `0.5 s` 再重问（旧服务答复仍为 `1.0 s`），避免服务未登记时 `errorHandler` 立即返回造成主线程空转；并已全量审计 `Sources/App/` 全部 `ask` 调用点确认无其他零延迟自重试循环。
 - **Rust 有界状态同步状态机**（`core/src/service_sync.rs`、`core/src/ffi/app_policy.rs`、`Sources/App/ServiceSync.swift`）：
   - 重试代次、间隔与上限全部收口在 Rust `ServiceSync`（初始立即试一次，失败后按 `0.5s, 1s, 1s, 1.5s, 2s, 3s, 3s, 5s, 5s` 最多重读 9 次、总计 ~22 秒，任一次确认 `(status, networkHeld)` 或外部权威读回即刻停止；遇新一轮恢复或退出立即取消）。
 - **统一全部「后台服务重启后状态读回」入口，绝不在未确认清网时虚报直连**（`Sources/App/HelperClient+ServiceAdmin.swift`、`HelperClient+Connection.swift`、`ActionDispatcher.swift`）：

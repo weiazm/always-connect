@@ -800,6 +800,22 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         ask(call, completion: completion)
     }
 
+    /// Distinguishes a live-but-slow background service (`.timedOut`) from a
+    /// broken or refused XPC connection (`.transportError`, DESIGN §162).
+    /// Callers MUST NOT call `resetConnection()` on `.timedOut`, because
+    /// tearing down a live connection fires `removeClient` / `ownerGone()` on
+    /// the Helper and drops proxy-only or active DTLS channels.
+    enum AskOutcome<Value> {
+        case value(Value)
+        case timedOut
+        case transportError
+
+        var value: Value? {
+            if case .value(let v) = self { return v }
+            return nil
+        }
+    }
+
     /// Every request to the background service ends exactly once, on the
     /// main queue: with its answer, or with nil after `limit` seconds
     /// (§134.4). What has to be cleaned up afterwards goes into `completion`,
@@ -808,15 +824,23 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     func ask<Value>(within limit: TimeInterval = 3,
                     _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
                     completion: @escaping (Value?) -> Void) {
+        askDetailed(within: limit, call) { outcome in
+            completion(outcome.value)
+        }
+    }
+
+    func askDetailed<Value>(within limit: TimeInterval = 3,
+                            _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
+                            completion: @escaping (AskOutcome<Value>) -> Void) {
         var pending = true
-        func finish(_ result: Value?) {
+        func finish(_ result: AskOutcome<Value>) {
             guard pending else { return }
             pending = false
             completion(result)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { finish(nil) }
-        ensureConnection(onError: { DispatchQueue.main.async { finish(nil) } }) { proxy in
-            call(proxy) { result in DispatchQueue.main.async { finish(result) } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { finish(.timedOut) }
+        ensureConnection(onError: { DispatchQueue.main.async { finish(.transportError) } }) { proxy in
+            call(proxy) { result in DispatchQueue.main.async { finish(.value(result)) } }
         }
     }
 

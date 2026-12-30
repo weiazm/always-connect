@@ -32,6 +32,7 @@ members = [
     declaration(client_src, 'func finishNetworkResetAfterRefresh('),
     declaration(client_src, 'func networkResetFinished('),
     declaration(client_src, 'private func performHelperInstall('),
+    declaration(client_src, 'func waitUntilServiceAnswers(', optional=True),
     declaration(client_src, 'func scheduleRestartRecovery(wasActive: Bool, attempt: Int = 0)'),
     declaration(client_src, 'private func recoverAfterInterruption(wasActive: Bool)'),
 ]
@@ -39,6 +40,7 @@ members = [
 has_service_sync = (repo / 'Sources/App/ServiceSync.swift').is_file()
 has_reset_conn = 'func resetConnection()' in client_src
 has_confirmed_cleared = 'confirmedCleared: Bool' in declaration(client_src, 'func networkResetFinished(')
+has_ask_detailed = 'func askDetailed<' in client_src
 
 body = '''import Foundation
 
@@ -109,10 +111,18 @@ final class HelperUpdateCoordinatorStub {
 final class FakeXPCConnection {
     var interruptionHandler: (() -> Void)?
     var invalidationHandler: (() -> Void)?
+    var onInvalidate: (() -> Void)?
     var invalidated = false
     let stale: Bool
-    init(stale: Bool) { self.stale = stale }
-    func invalidate() { invalidated = true }
+    init(stale: Bool, onInvalidate: (() -> Void)? = nil) {
+        self.stale = stale
+        self.onInvalidate = onInvalidate
+    }
+    func invalidate() {
+        guard !invalidated else { return }
+        invalidated = true
+        onInvalidate?()
+    }
 }
 
 final class ProxyStub {
@@ -132,6 +142,22 @@ final class ProxyStub {
 }
 
 final class HelperClient {
+    enum AskOutcome<Value> {
+        case value(Value)
+        case timedOut
+        case transportError
+
+        var value: Value? {
+            if case .value(let v) = self { return v }
+            return nil
+        }
+    }
+
+    struct ServiceMark: Equatable {
+        let losses: Int
+        func replaced(_ old: ServiceMark) -> Bool { losses > old.losses }
+    }
+
     enum State: Int {
         case disconnected = 0, connecting = 1, authenticating = 2, awaitingApproval = 3, connected = 4, reconnecting = 5
     }
@@ -184,8 +210,12 @@ final class HelperClient {
     var pushDirectDomainsCalls = 0
     var probeUnavailableCalls = 0
     var scheduledDelays: [(TimeInterval, () -> Void)] = []
-    var statusResponses: [(Int, String)?] = []
-    var heldResponses: [Bool?] = []
+    var statusResponses: [AskOutcome<(Int, String)>] = []
+    var heldResponses: [AskOutcome<Bool>] = []
+    var serviceMark = ServiceMark(losses: 0)
+    var nowDate = Date(timeIntervalSince1970: 1_000)
+
+    func currentDate() -> Date { nowDate }
 
     func takeRelay() -> RelayStub? { nil }
     func cancelProtectedLoginRetry() {}
@@ -234,6 +264,14 @@ final class HelperClient {
     func ask<Value>(within limit: TimeInterval = 3,
                     _ call: @escaping (ProxyStub, @escaping (Value) -> Void) -> Void,
                     completion: @escaping (Value?) -> Void) {
+        askDetailed(within: limit, call) { outcome in
+            completion(outcome.value)
+        }
+    }
+
+    func askDetailed<Value>(within limit: TimeInterval = 3,
+                            _ call: @escaping (ProxyStub, @escaping (Value) -> Void) -> Void,
+                            completion: @escaping (AskOutcome<Value>) -> Void) {
         // Simulate macOS NSXPCConnection behavior after `launchctl bootout` + `bootstrap`:
         // Sending on a pre-bootout connection fails asynchronously via invalidationHandler
         // (queued onto main queue AFTER the current turn's refreshStatus + refreshHeld),
@@ -247,20 +285,26 @@ final class HelperClient {
                 self.helperAvailable = false
                 self.helperConnectionRefused = true
             }
-            completion(nil)
+            completion(.transportError)
             return
         }
         if connection == nil {
             connection = FakeXPCConnection(stale: false)
         }
+        var completed = false
+        func finish(_ outcome: AskOutcome<Value>) {
+            guard !completed else { return }
+            completed = true
+            completion(outcome)
+        }
         proxy.onGetStatus = { [weak self] reply in
             guard let self else { return }
             self.statusCalls += 1
             if !self.statusResponses.isEmpty {
-                if let next = self.statusResponses.removeFirst() {
-                    reply(next.0, next.1)
-                } else {
-                    completion(nil)
+                switch self.statusResponses.removeFirst() {
+                case .value(let next): reply(next.0, next.1)
+                case .timedOut: finish(.timedOut)
+                case .transportError: finish(.transportError)
                 }
             } else {
                 reply(0, "")
@@ -270,21 +314,18 @@ final class HelperClient {
             guard let self else { return }
             self.heldCalls += 1
             if !self.heldResponses.isEmpty {
-                if let next = self.heldResponses.removeFirst() {
-                    reply(next)
-                } else {
-                    completion(nil)
+                switch self.heldResponses.removeFirst() {
+                case .value(let next): reply(next)
+                case .timedOut: finish(.timedOut)
+                case .transportError: finish(.transportError)
                 }
             } else {
                 reply(false)
             }
         }
         proxy.onGetOwnProtectionHeld = proxy.onGetNetworkHeld
-        var completed = false
         call(proxy) { val in
-            guard !completed else { return }
-            completed = true
-            completion(val)
+            finish(.value(val))
         }
     }
 
@@ -323,10 +364,22 @@ if has_reset_conn:
         1,
     )
 
-# Replace real DispatchQueue.main.asyncAfter inside attemptServiceSync so harness drives retries deterministically.
+# Replace real DispatchQueue.main.asyncAfter inside attemptServiceSync and waitUntilServiceAnswers so harness drives retries deterministically.
 body = body.replace(
     'DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)',
     'self.scheduleServiceSync(after: delay) { item.perform() }',
+)
+body = body.replace(
+    'if Date() >= deadline { completion(false); return }',
+    'if self.currentDate() >= deadline { completion(false); return }',
+)
+body = body.replace(
+    'DispatchQueue.main.asyncAfter(deadline: .now() + (answer == nil ? 0 : 1)) {',
+    'self.scheduleServiceSync(after: (answer == nil ? 0 : 1)) {',
+)
+body = body.replace(
+    'DispatchQueue.main.asyncAfter(deadline: .now() + nextDelay) {',
+    'self.scheduleServiceSync(after: nextDelay) {',
 )
 
 output.write_text(body)

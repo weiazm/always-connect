@@ -1340,7 +1340,6 @@ extension HelperClient {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, generation == self.restartRecoveryGeneration, !self.resettingNetwork else { return }
             if attempt > 0, !self.restartRecoveryPending { return }
-            if attempt > 0 { self.resetConnection() }
             self.recoverAfterInterruption(wasActive: wasActive)
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                 guard let self, generation == self.restartRecoveryGeneration,
@@ -1358,9 +1357,11 @@ extension HelperClient {
     }
 
     private func recoverAfterInterruption(wasActive: Bool) {
-        ask({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
+        askDetailed({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (outcome: AskOutcome<(Int, String)>) in
+            guard let self else { return }
+            if case .transportError = outcome { self.resetConnection() }
             // Silent: the caller asks again (scheduleRestartRecovery).
-            guard let self, let (stateCode, detail) = status else { return }
+            guard case .value(let (stateCode, detail)) = outcome else { return }
             guard !self.resettingNetwork else { return }
             self.onDemand.serviceRecovered { [weak self] in
                 guard let self else { return }

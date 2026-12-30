@@ -29,7 +29,7 @@ def block(text, marker):
 
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'enum AskOutcome<Value>', 'func ask<Value>(', 'func askDetailed<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone(', 'func disconnectByUser()',
@@ -265,7 +265,7 @@ final class Proxy {
     func getStatus(_ reply: @escaping (Int, String) -> Void) {
         enqueue { self.calls.append("status"); if !self.dropsStatus { reply(self.code, "") } else { self.delayedStatus.append { reply(self.code, "") } } }
     }
-    func getNetworkHeld(_ reply: @escaping (Bool) -> Void) {
+    func getNetworkHeld(withReply reply: @escaping (Bool) -> Void) {
         enqueue { self.calls.append("held"); reply(self.held) }
     }
     var ownHoldReplies: [(Bool) -> Void] = []

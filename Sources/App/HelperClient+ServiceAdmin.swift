@@ -159,13 +159,24 @@ extension HelperClient {
     /// login prepared in that gap was lost with it (the new service then
     /// refused the connect: 2026-11-26, twice).
     func waitUntilServiceAnswers(deadline: Date, replacing old: ServiceMark? = nil, completion: @escaping (Bool) -> Void) {
-        ask(within: 1, { proxy, done in proxy.getStatus { _, _ in done(true) } }) { [weak self] (answer: Bool?) in
+        askDetailed(within: 1, { proxy, done in proxy.getStatus { _, _ in done(true) } }) { [weak self] (outcome: AskOutcome<Bool>) in
             guard let self else { return }
-            if answer != nil, old.map({ self.serviceMark.replaced($0) }) ?? true { completion(true); return }
+            let nextDelay: TimeInterval
+            switch outcome {
+            case .value:
+                if old.map({ self.serviceMark.replaced($0) }) ?? true { completion(true); return }
+                // The old one answers at once: ask again in a second.
+                nextDelay = 1.0
+            case .timedOut:
+                // Busy service: keep the live connection intact so we never trigger ownerGone (§162).
+                nextDelay = 0.5
+            case .transportError:
+                self.resetConnection()
+                // Pace immediate XPC transport errors (e.g. unregistered service) so main never spins (§162).
+                nextDelay = 0.5
+            }
             if Date() >= deadline { completion(false); return }
-            if answer == nil { self.resetConnection() }
-            // The old one answers at once: ask again in a second.
-            DispatchQueue.main.asyncAfter(deadline: .now() + (answer == nil ? 0 : 1)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + nextDelay) {
                 self.waitUntilServiceAnswers(deadline: deadline, replacing: old, completion: completion)
             }
         }
@@ -408,13 +419,23 @@ extension HelperClient {
                 }
             }
         }
-        ask(within: 3, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (st: (Int, String)?) in
+        askDetailed(within: 3, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (outcome: AskOutcome<(Int, String)>) in
             guard let self, !self.endingApp, !self.resettingNetwork, self.serviceSync.active else { return }
-            guard let (stateCode, detail) = st else {
-                // Discard any stale pre-bootout connection before the next retry.
+            let stateCode: Int
+            let detail: String
+            switch outcome {
+            case .transportError:
+                // Only tear down the XPC connection on an actual transport error;
+                // a 3 s timeout on a busy Helper must keep the live connection intact (§162).
                 self.resetConnection()
                 finishAttempt(false, false, pushRules)
                 return
+            case .timedOut:
+                finishAttempt(false, false, pushRules)
+                return
+            case .value(let pair):
+                stateCode = pair.0
+                detail = pair.1
             }
             self.markHelperReachable()
             self.onDemandDisconnect.recheck()
@@ -428,20 +449,24 @@ extension HelperClient {
                 finishAttempt(true, true, false)
                 return
             }
-            let onHeld: (Bool?) -> Void = { [weak self] held in
+            let onHeld: (AskOutcome<Bool>) -> Void = { [weak self] heldOutcome in
                 guard let self, !self.endingApp, !self.resettingNetwork, self.serviceSync.active else { return }
-                guard let held else {
+                switch heldOutcome {
+                case .transportError:
+                    self.resetConnection()
                     finishAttempt(true, false, false)
-                    return
+                case .timedOut:
+                    finishAttempt(true, false, false)
+                case .value(let held):
+                    self.holdReadVersion &+= 1
+                    self.applyAuthoritativeNetworkHeld(held, for: self.state)
+                    finishAttempt(true, true, false)
                 }
-                self.holdReadVersion &+= 1
-                self.applyAuthoritativeNetworkHeld(held, for: self.state)
-                finishAttempt(true, true, false)
             }
             if phase == .disconnected || !HelperInstaller.installedHelperMatchesBundle {
-                self.fetchNetworkHeld(completion: onHeld)
+                self.askDetailed(within: 3, { $0.getNetworkHeld(withReply: $1) }, completion: onHeld)
             } else {
-                self.egressRPC({ $0.getOwnProtectionHeld(withReply: $1) }, completion: onHeld)
+                self.askDetailed(within: 3, { $0.getOwnProtectionHeld(withReply: $1) }, completion: onHeld)
             }
         }
     }
