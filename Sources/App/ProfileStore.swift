@@ -379,7 +379,7 @@ enum ProfileStore {
     /// is unreadable (e.g. an unknown enum value from a newer version, §139 F-29).
     static func decodeAppSettings(from data: Data) -> AppSettingsLoad {
         if let strict = try? JSONDecoder().decode(AppSettings.self, from: data) {
-            return AppSettingsLoad(settings: strict, unreadable: false, salvagedAny: false)
+            return AppSettingsLoad(settings: strict.normalizingStoredRules(), unreadable: false, salvagedAny: false)
         }
         guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return AppSettingsLoad(settings: AppSettings(), unreadable: true, salvagedAny: false)
@@ -437,7 +437,7 @@ enum ProfileStore {
         if let raw = dict["egressProtection"], let egress = salvageEgressProtection(raw) {
             s.egressProtection = egress; salvaged += 1
         }
-        return AppSettingsLoad(settings: s, unreadable: true, salvagedAny: salvaged > 0)
+        return AppSettingsLoad(settings: s.normalizingStoredRules(), unreadable: true, salvagedAny: salvaged > 0)
     }
 
     @discardableResult
@@ -672,6 +672,42 @@ struct AppSettings: Codable, Equatable {
         var next = self
         next.connectionMode = "own"
         if !DirectSites.sites(self).isEmpty { next.directPaused = true }
+        return next
+    }
+
+    /// Normalizes all persisted domain rules to Unicode NFC on load (§146.8) so
+    /// legacy NFD entries match browser/DNS Punycode consistently.
+    func normalizingStoredRules() -> AppSettings {
+        var next = self
+        next.directCustom = directCustom?.map(ListRule.normalizeRuleText)
+        next.directSites = directSites?.map { site in
+            DirectSite(
+                name: ListRule.normalizeRuleText(site.name),
+                domains: site.domains.map(ListRule.normalizeRuleText)
+            )
+        }
+        next.directExceptions = directExceptions?.map(ListRule.normalizeRuleText)
+        next.proxyRoutes = proxyRoutes?.map { route in
+            var route = route
+            route.sites = route.sites.map(ListRule.normalizeRuleText)
+            route.exceptions = route.exceptions?.map(ListRule.normalizeRuleText)
+            return route
+        }
+        if var tdns = tunnelDNS {
+            tdns.rules = tdns.rules.map(ListRule.normalizeRuleText)
+            next.tunnelDNS = tdns
+        }
+        if var egress = egressProtection {
+            egress.groups = egress.groups.map { group in
+                var group = group
+                group.sites = group.sites.map(ListRule.normalizeRuleText)
+                group.exceptions = group.exceptions?.map(ListRule.normalizeRuleText)
+                group.matches = group.matches?.map(ListRule.normalizeRuleText)
+                group.exceptionMatches = group.exceptionMatches?.map(ListRule.normalizeRuleText)
+                return group
+            }
+            next.egressProtection = egress
+        }
         return next
     }
 }

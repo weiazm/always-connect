@@ -32,6 +32,8 @@ struct CredentialInputTest {
         // 3. Single-line fields (username, group, server) trim outer whitespace and reject internal breaks/NUL.
         check((try? CredentialInput.sanitizeSingleLine("  staff \n", fieldLabel: "用户名").get()) == "staff",
               "single-line trims outer whitespace/newline")
+        check((try? CredentialInput.sanitizeSingleLine("  StaffGroup \r\n", fieldLabel: "登录组").get()) == "StaffGroup",
+              "group trims outer whitespace/newline consistently across UI and CLI")
         check((try? CredentialInput.sanitizeSingleLine("", fieldLabel: "登录组").get()) == "",
               "empty group remains allowed")
         for bad in ["user\nevil", "user\revil", "user\0evil"] {

@@ -35,8 +35,27 @@ enum ListRule: Equatable {
         parse(input, allowSingleLabelSuffix: false)
     }
 
+    /// Canonical Unicode NFC normalization for pasted, CLI, imported, or stored rule lines
+    /// (DESIGN.md §146.8). Leaves `regexp:` rules intact so custom regexes are not rewritten.
+    static func normalizeRuleText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("regexp:") { return raw }
+        return raw.precomposedStringWithCanonicalMapping
+    }
+
+    static func containsCombiningMark(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF, 0xFE20...0xFE2F:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     static func parse(_ input: String, allowSingleLabelSuffix: Bool) -> ListRule? {
-        var s = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = normalizeRuleText(input).trimmingCharacters(in: .whitespacesAndNewlines)
         // A pasted Clash/Surge line is only an input: it is stored and shown
         // in this syntax (user, 2026-11-24: "保存时做格式归一化，转成 v2fly 格式").
         if let converted = fromRuleLine(s) { s = converted }
@@ -128,6 +147,10 @@ enum ListRule: Equatable {
         if lower.hasPrefix("regexp:") { return "正则表达式写得不对" }
         if lower.hasPrefix("keyword:"), !lower.unicodeScalars.allSatisfy(\.isASCII) {
             return "关键词只支持 ASCII 或 xn-- 编码；中文域名请直接写完整域名（如 例子.测试）"
+        }
+        let nfc = normalizeRuleText(input)
+        if !lower.hasPrefix("regexp:"), containsCombiningMark(nfc) {
+            return "域名包含未标准化的组合音标，请改用标准字符（NFC）或重新输入"
         }
         if !lower.unicodeScalars.allSatisfy(\.isASCII) {
             return "国际化域名无法转为 Punycode（单段过长或含不支持的字符）"

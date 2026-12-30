@@ -15,6 +15,25 @@ const INITIAL_N: u32 = 128;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_HOST_LEN: usize = 253;
 
+/// User-facing error when Rust core encounters unnormalized combining diacritics
+/// (callers at UI / CLI / share-import / settings-load boundaries must normalize to NFC first).
+pub const COMBINING_MARK_ERROR: &str = "域名包含未标准化的组合音标，请改用标准字符（NFC）或重新输入";
+
+pub fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+pub fn has_combining_marks(s: &str) -> bool {
+    s.chars().any(is_combining_mark)
+}
+
 fn adapt(mut delta: u32, numpoints: u32, first_time: bool) -> u32 {
     delta = if first_time { delta / DAMP } else { delta / 2 };
     delta += delta / numpoints;
@@ -66,7 +85,9 @@ pub fn label_to_ascii(raw: &str) -> Result<String, &'static str> {
                 return Err("国际化域名包含非法标点字符");
             }
             out.push(ch);
-        } else if !(ch.is_alphanumeric() || matches!(ch, '\u{0300}'..='\u{036F}')) {
+        } else if is_combining_mark(ch) {
+            return Err(COMBINING_MARK_ERROR);
+        } else if !ch.is_alphanumeric() {
             return Err("国际化域名包含非法符号或表情字符");
         }
         codepoints.push(ch as u32);
@@ -252,5 +273,72 @@ mod tests {
         }];
         let (dir, _) = rules::resolve("app", "xn--i8s.xn--fsqu00a.xn--0zwm56d", "1.2.3.4", &list, DefaultMode::Secure);
         assert_eq!(dir, Direction::Direct);
+    }
+
+    #[test]
+    fn rejects_unnormalized_combining_marks_with_clear_error_while_accepting_nfc() {
+        // NFC precomposed European IDN labels encode to standard RFC 3492 Punycode.
+        for (nfc, expected) in [
+            ("m\u{00FC}nchen.de", "xn--mnchen-3ya.de"),
+            ("\u{00E9}cole.fr", "xn--cole-9oa.fr"),
+            ("ma\u{00F1}ana.com", "xn--maana-pta.com"),
+        ] {
+            assert_eq!(host_to_ascii(nfc).unwrap(), expected, "NFC host {nfc:?}");
+            assert!(egress_control::valid_rule(nfc, false), "NFC valid_rule {nfc:?}");
+            assert!(config_share::rule_ok(nfc).is_ok(), "NFC rule_ok {nfc:?}");
+        }
+
+        // NFD decomposed / unnormalized combining marks MUST be rejected by core with
+        // an understandable message mentioning combining diacritics (DESIGN §146.8).
+        for nfd in [
+            "mu\u{0308}nchen.de",
+            "e\u{0301}cole.fr",
+            "man\u{0303}ana.com",
+            "sub.mu\u{0308}nchen.de",
+            "z\u{0308}.example",
+            "a\u{1AB0}.example",
+            "a\u{1DC0}.example",
+            "a\u{20D0}.example",
+            "a\u{FE20}.example",
+        ] {
+            let err = host_to_ascii(nfd).expect_err(&format!("core must reject unnormalized {nfd:?}"));
+            assert!(err.contains("组合音标"), "unexpected error for {nfd:?}: {err}");
+            assert!(!egress_control::valid_rule(nfd, false), "valid_rule must reject {nfd:?}");
+            assert!(!egress_control::valid_rule(&format!("full:{nfd}"), false), "full: must reject {nfd:?}");
+            assert!(!egress_control::valid_rule(&format!("domain:{nfd}"), false), "domain: must reject {nfd:?}");
+            let share_err = config_share::rule_ok(nfd).expect_err(&format!("config_share::rule_ok must reject {nfd:?}"));
+            assert!(share_err.contains("组合音标"), "config_share::rule_ok error for {nfd:?}: {share_err}");
+            let full_err = config_share::rule_ok(&format!("full:{nfd}")).expect_err("full: rule_ok must reject NFD");
+            assert!(full_err.contains("组合音标"), "full: rule_ok error: {full_err}");
+        }
+
+        // Unnormalized tunnel_dns rules must also be rejected by TunnelConfig::valid().
+        let bad_tunnel: crate::rule_dns::TunnelConfig = serde_json::from_str(
+            r#"{"dns":{"primary":"1.1.1.1","doh":false},"rules":["mu\u0308nchen.de"]}"#,
+        )
+        .unwrap();
+        assert!(!bad_tunnel.valid(), "TunnelConfig must reject unnormalized NFD rule");
+
+        // Direct Rust config_share::parse on unnormalized TOML skips the NFD rule with a clear reason.
+        let toml = concat!(
+            "[file]\n",
+            "kind = \"alwaysconnect-share\"\n",
+            "format = 2\n",
+            "[split.direct]\n",
+            "rules = [\"mu\u{0308}nchen.de\", \"m\u{00FC}nchen.de\"]\n",
+            "[tunnel_dns]\n",
+            "rules = [\"e\u{0301}cole.fr\", \"\u{00E9}cole.fr\"]\n",
+            "[tunnel_dns.dns]\n",
+            "primary = \"1.1.1.1\"\n",
+            "doh = false\n",
+        );
+        let parsed = config_share::parse(toml).unwrap();
+        assert_eq!(parsed.direct.as_ref().unwrap().rules, vec!["m\u{00FC}nchen.de"]);
+        assert_eq!(parsed.tunnel_dns.as_ref().unwrap().rules, vec!["\u{00E9}cole.fr"]);
+        assert!(
+            parsed.skipped.iter().filter(|s| s.contains("组合音标")).count() >= 2,
+            "expected combining-mark skip reasons, got: {:?}",
+            parsed.skipped
+        );
     }
 }
