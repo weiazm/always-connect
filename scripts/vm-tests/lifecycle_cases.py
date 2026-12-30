@@ -267,7 +267,7 @@ def _seeded_hold_account(guest):
     had_vault = guest.graphical_call(
         "/bin/sh", "-c",
         '/usr/bin/security find-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 && printf yes || printf no',
-        capture_output=True, timeout=8,
+        timeout=8,
     ).stdout.strip() == "yes"
     _seed_hold_account(guest)
     try:
@@ -294,7 +294,7 @@ def _saved_guest_config(guest):
     prev_user = guest.graphical_call(
         "/bin/sh", "-c",
         '/usr/bin/defaults read group.com.alwaysconnect.app username 2>/dev/null || printf "__UNSET__"',
-        capture_output=True, timeout=8,
+        timeout=8,
     ).stdout.strip()
     try:
         yield
