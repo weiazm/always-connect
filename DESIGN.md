@@ -8533,13 +8533,14 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ## 一百五十七、第二轮交叉审查与来宾实测补强：只开代理锁外刷新、唤醒与换 IP 托管代理、证书过期 TLS 提示（2026-12-30）
 
-### 157.1 只开代理延迟刷新锁外执行与进程级归属保护（`review2-a` #3）
-- **问题**：`core/src/ffi/proxy.rs` 延迟重试线程原在持 `ProxyOnlyEngine` 锁期间同步调用 `routes.repoint_via`（`/sbin/route`，上限 2s）与 `dns_writer`（`/usr/sbin/scutil`，上限 2s），用户点断开或切连接会在串行 `HelperSession.queue` 上等锁超时。此外，若断开后不再等在途线程，旧线程 2 秒后回来回滚若直接删全局 `AlwaysConnect-Proxy` DNS 键或 `routes.remove_all()`，会误删立刻重开的只开代理或接手的自建连接。
+### 157.1 只开代理换 IP 冷却后补刷改由单队列可取消任务驱动（`review4-a` 简化替代原后台重试线程）
+- **问题**：此前为只开代理同网段连续换 IP 节流后的补刷单独开了 `ac-proxy-ip-retry` 后台线程，又引入锁外 `DeferredIpRefreshJob/Result`、`rollback` 与进程级 `PROCESS_OWNER` 归属表；多轮交叉审查（`review2-a` #3、`review4-a` R4-1/R4-2）持续在该线程与主流程并行写 DNS/路由的窗口里发现竞态（锁外回滚误删活会话 `AlwaysConnect-Proxy/DNS` 造成漏流量、改规则递增 `generation` 永久丢弃在途 IP 更新）。
 - **契约**：
-  1. 锁内通过 `ProxyOnly::take_deferred_ip_refresh` 只取出任务、当前代次与进程级归属号 `owner_id`，释放 `ProxyOnlyEngine` 后在锁外执行外部命令，回来重新加锁核对 `stopped` 与 `generation`：未停止且代次未变才调 `commit_deferred_ip_refresh` 落账，否则锁外回滚。
-  2. `ac_proxy_only_stop_handover` 在线程空闲等待时立即唤醒并 `join`；在线程已进入锁外外部命令时立刻返回（`< 1s`），由线程结束后核对状态自行回滚。
-  3. 进程级 `PROCESS_OWNER`（`LockRank::ProxyOnlyOwner = 15`，按支持目录索引）记录当前归属为 `ProxyOnly(id)` 或 `OwnVpn(id)`。新只开代理启动或自建连接 `Engine::new` 启动时先拿这把小锁换号（若旧回滚正在执行则等其结束再换号，防止交错）；旧线程回滚前在同一把锁内核对归属号——已换给新只开代理时两项都不动，已换给自建连接时绝不删共享路由（仅在旧线程刚抢写了 `AlwaysConnect-Proxy` DNS 键时清理该键）。
-- **验证级别**：Rust 单元测试（`core/src/ffi/proxy_tests.rs` 6/6 通过，含 2s 阻塞命令下 `< 1s` 断开且 0 残留路由/DNS、慢 DNS 写入回滚、同句柄换代不覆盖、停后立即重开只开代理不被误删、停后自建连接接手不被误删；去掉修复均先证 RED）。
+  1. **去掉 `ac-proxy-ip-retry` 后台线程**，同时删除 `DeferredIpRefreshJob/Result`、`rollback`、`PROCESS_OWNER` 归属表、`generation` / `in_flight_job` 及 `LockRank::ProxyOnlyOwner`。
+  2. Rust `ac_proxy_only_update_network`（返回 `u32`，遵循 §79.5）遇到冷却期时**不起线程、不留待办**，直接返回剩余冷却毫秒数（`> 0`）；未受节流时直接完成更新并返回 `0`。
+  3. Swift `ProxyOnlySession.networkChanged()` 运行在串行 `HelperSession.queue` 上：收到 `waitMs > 0` 时安排一条可取消的 `DispatchWorkItem`，到期后仍在 `HelperSession.queue` 上重新读取当前最新网络并再次调用 `ac_proxy_only_update_network`；每次 `networkChanged()`、`stop(handover:)` 或换会话都会先取消旧任务。所有规则、出口保护、换网与停止均在同一串行队列上依次执行，彻底消除并发回滚竞态且零额外常驻线程；状态读取仍走不加锁的 `StatusView` 快照（§141）。
+  4. **最坏情况下断开耗时**：单次 `update_network` 内的外部命令均有硬上限（`scutil` 写 DNS 上限 2 秒，§141；`routes.repoint_via` 单条路由命令上限 2 秒；正常仅换 IP 且 DNS 已注册时不调 `scutil`）。若用户在冷却到期补刷刚开始执行的瞬间点断开或切 Cisco，`disconnect` 在 `HelperSession.queue` 上排在本次 `update_network` 之后，与平时收到系统换网回调时点断开完全一致：最坏约多等本次单次刷新完成（常规 ~2 秒，极端含 DNS 写 + 路由重指约 ≤ 4 秒），随后进入标准断开收尾（`stopTimeout` 上限 5 秒，总计仍在可接受范围内）。
+- **验证级别**：Rust 单元测试（`core/src/ffi/proxy_tests.rs` 覆盖冷却期内连换多次 IP 最终生效且线程数不增、冷却期内改规则/切出口保护不丢更新且不误删 DNS、冷却期内停止/停后立即重开/移交 Cisco 均无残留且不误删新会话 DNS 与路由；`core/src/route_owner/local_addr_tests.rs`）与 `scripts/session-test.sh` 整环验证。
 
 ### 157.2 只开代理换 IP 通知托管代理与监听唤醒（`review2-b` R2-2A）
 - **问题**：只开代理同网卡同网关仅换本机 IPv4 时未通知托管代理（`sing-box`），且 `ManagedManager` 的 `last_path` 不含本机地址，旧源 IP 套接字会卡到超时；`ProxyOnlySession` 未挂 `SystemWakeMonitor`，唤醒后若网段/IP/网关/DNS 恰好相同不会失效出口保护缓存。

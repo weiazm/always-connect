@@ -2225,3 +2225,70 @@ fn adopt_at_start_preserves_closed_lan_for_login_hold() {
     );
     guard2.release(None, reason::USER);
 }
+
+/// R4-3 (review4-a): When an initial PF load fails AND rollback unload/-X also
+/// fails, `load_and_persist` MUST write `pf-release-token` via `write_release_token`
+/// (with `boot=<uuid>` on line 2) so a reboot drops the expired token instead of
+/// poisoning `s.pf.token` in `adopt_at_start`.
+#[test]
+fn r4_3_initial_load_and_unload_failure_writes_boot_tagged_release_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.log");
+    let tool = dir.path().join("pfctl");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  '-E') echo 'Token : 99999' >&2; exit 0 ;;\n  '-a com.apple/300.AlwaysConnect -o none -f -') exit 1 ;;\n  '-a com.apple/300.AlwaysConnect -F rules') exit 1 ;;\n  '-X 99999') exit 1 ;;\n  *) exit 0 ;;\nesac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let guard1 = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("BOOT_OLD".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    let holder = guard1.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        ..Inputs::default()
+    };
+    let err = guard1.apply(&holder, false, &inputs);
+    assert!(err.is_some(), "initial load must report failure");
+
+    let token_raw = std::fs::read_to_string(dir.path().join("pf-release-token"))
+        .expect("pf-release-token written when -X failed");
+    assert!(
+        token_raw.contains("boot=BOOT_OLD"),
+        "R4-3: load_and_persist must record boot=<uuid> in pf-release-token, got: {token_raw:?}"
+    );
+
+    // After reboot, adopt_at_start MUST drop the stale token instead of passing it to -X.
+    let log2 = dir.path().join("calls2.log");
+    let tool2 = dir.path().join("pfctl2");
+    std::fs::write(
+        &tool2,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", log2.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let guard2 = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("BOOT_NEW".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool2.to_string_lossy().into_owned()),
+    }));
+    guard2.adopt_at_start();
+    let calls2 = std::fs::read_to_string(&log2).unwrap_or_default();
+    assert!(
+        !calls2.contains("-X 99999"),
+        "R4-3: reboot must not pass previous boot's token to pfctl -X: {calls2}"
+    );
+    assert!(!dir.path().join("pf-release-token").exists());
+}

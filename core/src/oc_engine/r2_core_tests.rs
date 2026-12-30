@@ -983,3 +983,80 @@ fn round2_process_spawn_next_and_handle_line_killed() {
 
     engine.stop(false, false);
 }
+
+/// R4-6 (review4-a): Re-enabling drop protection on an active pre-tunnel engine
+/// (`last_pf == None`, e.g. during phone approval wait after an off->on toggle)
+/// MUST re-install the pre-login PF hold instead of leaving PF open until the
+/// tunnel connects.
+#[test]
+fn r4_6_drop_protection_re_enabled_during_pre_tunnel_login_reinstalls_login_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let pfctl = dir.path().join("pfctl");
+    let rules_file = dir.path().join("rules");
+    std::fs::write(
+        &pfctl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  '-E') echo 'Token : 88' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n  '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n  '-a com.apple/300.AlwaysConnect -o none -f -') cat > '{}' ;;\n  '-a com.apple/300.AlwaysConnect -s rules') cat '{}' 2>/dev/null || true ;;\n  '-a com.apple/300.AlwaysConnect -F rules') : > '{}' ;;\n  '-vv -s states') ;;\n  *) ;;\nesac\nexit 0\n",
+            rules_file.display(),
+            rules_file.display(),
+            rules_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let guard = Arc::new(network_guard::Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_path_buf(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(pfctl.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+
+    let cfg = Config {
+        no_routes: true,
+        test_active: true,
+        support_dir: dir.path().to_string_lossy().into_owned(),
+        boot_session: "B1".into(),
+        physical_if: "en0".into(),
+        drop_protection: true,
+        login_port: Some(443),
+        login_gateways: vec!["198.51.100.7".into()],
+        script_path: "/usr/bin/true".into(),
+        ..Config::default()
+    };
+    let engine = Engine::new(
+        cfg,
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        Arc::clone(&guard),
+    );
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        assert!(c.last_pf.is_none(), "pre-tunnel engine has no tunnel last_pf yet");
+        assert!(engine.shared.require_login_hold(&mut c), "initial pre-login hold installed");
+        assert!(guard.is_holding_locked());
+
+        // Simulate drop protection toggled OFF then ON during pre-tunnel approval wait.
+        guard.disable_drop_protection_and_release(network_guard::reason::USER);
+        engine.shared.update_drop_protection(&mut c, false);
+        assert!(!guard.is_holding_locked(), "PF released when drop protection turned off");
+
+        guard.enable_drop_protection();
+        engine.shared.update_drop_protection(&mut c, true);
+        assert!(
+            guard.is_holding_locked(),
+            "R4-6: re-enabling drop protection pre-tunnel MUST immediately re-install login PF hold"
+        );
+    }
+    guard.release(None, network_guard::reason::USER);
+    engine.stop(false, false);
+}

@@ -732,7 +732,7 @@ impl Guard {
                 if s.pf.token.is_none() {
                     let _ = std::fs::remove_file(self.release_token_path());
                 } else if let Some(token) = s.pf.token.as_deref() {
-                    let _ = self.atomic_write(&self.release_token_path(), token.as_bytes(), Some(0o600));
+                    let _ = self.write_release_token(token);
                 }
             }
             return result;

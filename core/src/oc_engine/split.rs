@@ -406,10 +406,12 @@ impl Shared {
         }
         c.config.drop_protection = on;
         if on {
-            if let Some((tun, gws)) = c.last_pf.clone() {
-                if !c.stop_requested {
+            if !c.stop_requested {
+                if let Some((tun, gws)) = c.last_pf.clone() {
                     let allow = if c.in_drop_episode { false } else { c.last_allow_direct_egress };
                     self.load_pf(c, Some(tun), gws, allow);
+                } else if c.config.login_port.is_some() && !c.config.login_gateways.is_empty() {
+                    let _ = self.require_login_hold(c);
                 }
             }
         } else {

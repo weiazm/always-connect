@@ -21,11 +21,10 @@ use crate::dns_forwarder::{Forwarder, Inner as ForwarderInner, SplitRules, Upstr
 use crate::egress_control::{Controller, EgressConfig, LocalPolicy, Observation, ProbeHook};
 use crate::network_guard;
 use crate::split_proxy::{redirect, tunnel, RedirectSession, Routing, Table};
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::Duration;
@@ -162,144 +161,7 @@ fn upstreams(interface: Option<&str>, dns: Vec<String>) -> Upstreams {
     Upstreams { tunnel: dns.clone(), local: dns, physical_if: iface.clone(), tunnel_if: iface }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProcessOwner {
-    ProxyOnly(u64),
-    OwnVpn(u64),
-}
-
-struct OwnerTable {
-    next_id: u64,
-    current: HashMap<PathBuf, ProcessOwner>,
-}
-
-/// Process-wide ownership table for ProxyOnly's global DNS key and shared
-/// `proxy-routes` ledger, keyed by support directory (single entry in
-/// production; isolated per tempdir in parallel tests). Every new ProxyOnly
-/// session or own-VPN engine claims a fresh ID under this lock before writing
-/// DNS/routes, and a late-returning deferred worker checks its ID under the
-/// same lock before rolling back so it never deletes a newer session's state
-/// or interleaves with its startup writes.
-static PROCESS_OWNER: OnceLock<crate::lock_order::OrderedMutex<OwnerTable>> = OnceLock::new();
-
-fn process_owner_lock() -> &'static crate::lock_order::OrderedMutex<OwnerTable> {
-    PROCESS_OWNER.get_or_init(|| {
-        crate::lock_order::OrderedMutex::new(
-            crate::lock_order::LockRank::ProxyOnlyOwner,
-            OwnerTable {
-                next_id: 0,
-                current: HashMap::new(),
-            },
-        )
-    })
-}
-
-fn claim_for_proxy_only(support: &Path) -> u64 {
-    let mut table = process_owner_lock().lock().unwrap();
-    table.next_id = table.next_id.wrapping_add(1).max(1);
-    let id = table.next_id;
-    table.current.insert(support.to_path_buf(), ProcessOwner::ProxyOnly(id));
-    id
-}
-
-pub(crate) fn claim_for_own_vpn(support: &Path) -> u64 {
-    let mut table = process_owner_lock().lock().unwrap();
-    table.next_id = table.next_id.wrapping_add(1).max(1);
-    let id = table.next_id;
-    table.current.insert(support.to_path_buf(), ProcessOwner::OwnVpn(id));
-    id
-}
-
 pub(crate) type DnsWriter = Arc<dyn Fn(bool) -> bool + Send + Sync>;
-
-pub(crate) struct DeferredIpRefreshJob {
-    pub(crate) generation: u64,
-    owner_id: u64,
-    support_dir: PathBuf,
-    pub(crate) network: Network,
-    routes: Arc<DirectRoutes>,
-    dns_writer: DnsWriter,
-    route_target: Option<(String, String)>,
-    dns_action: Option<bool>,
-}
-
-pub(crate) struct DeferredIpRefreshResult {
-    pub(crate) generation: u64,
-    owner_id: u64,
-    support_dir: PathBuf,
-    pub(crate) network: Network,
-    routes: Arc<DirectRoutes>,
-    dns_writer: DnsWriter,
-    did_repoint: bool,
-    wrote_dns: Option<(bool, bool)>,
-}
-
-pub(crate) enum TakeDeferredRefresh {
-    None,
-    Wait(Duration),
-    Run(DeferredIpRefreshJob),
-}
-
-impl DeferredIpRefreshJob {
-    /// Runs blocking external route/DNS commands completely outside the
-    /// `ProxyOnlyEngine` mutex so disconnect/switch never stalls behind them.
-    pub(crate) fn execute(self) -> DeferredIpRefreshResult {
-        let mut did_repoint = false;
-        if let Some((gw, iface)) = &self.route_target {
-            let _ = self.routes.repoint_via(gw, Some(iface));
-            did_repoint = true;
-        }
-        let wrote_dns = self.dns_action.map(|on| (on, (self.dns_writer)(on)));
-        DeferredIpRefreshResult {
-            generation: self.generation,
-            owner_id: self.owner_id,
-            support_dir: self.support_dir,
-            network: self.network,
-            routes: self.routes,
-            dns_writer: self.dns_writer,
-            did_repoint,
-            wrote_dns,
-        }
-    }
-}
-
-impl DeferredIpRefreshResult {
-    /// Undoes external route/DNS writes performed by a job that was stopped or
-    /// superseded before it could commit, without clobbering a newer ProxyOnly
-    /// session or an own-VPN engine that has since claimed process ownership.
-    pub(crate) fn rollback(self, stopped: bool, handover: bool, current_dns_registered: bool) {
-        let table = process_owner_lock().lock().unwrap();
-        let owner = table.current.get(&self.support_dir).copied();
-        if stopped {
-            match owner {
-                Some(ProcessOwner::ProxyOnly(current)) if current == self.owner_id => {
-                    if !handover && self.did_repoint {
-                        let _ = self.routes.remove_all();
-                    }
-                    if self.wrote_dns.is_some_and(|(on, _)| on) {
-                        let _ = (self.dns_writer)(false);
-                    }
-                }
-                Some(ProcessOwner::OwnVpn(_)) => {
-                    // Own VPN now owns shared `proxy-routes`: never touch
-                    // routes; only clean a stale AlwaysConnect-Proxy DNS write.
-                    if self.wrote_dns.is_some_and(|(on, _)| on) {
-                        let _ = (self.dns_writer)(false);
-                    }
-                }
-                _ => {
-                    // A newer ProxyOnly session owns the global DNS key and
-                    // routes now: leave both untouched.
-                }
-            }
-        } else if owner == Some(ProcessOwner::ProxyOnly(self.owner_id))
-            && self.wrote_dns.is_some_and(|(on, _)| on)
-            && !current_dns_registered
-        {
-            let _ = (self.dns_writer)(false);
-        }
-    }
-}
 
 struct StatusSnapshot {
     paused_reason: Option<&'static str>,
@@ -375,12 +237,10 @@ impl StatusView {
 }
 
 pub struct ProxyOnly {
-    owner_id: u64,
-    support_dir: PathBuf,
     forwarder: Forwarder,
     reroute: Option<crate::reroute::Registration>,
     session: Option<RedirectSession>,
-    routes: Arc<DirectRoutes>,
+    routes: DirectRoutes,
     network: Network,
     lines: Vec<String>,
     listen: u16,
@@ -396,7 +256,6 @@ pub struct ProxyOnly {
     egress_probe: Option<ProbeHook>,
     egress: Option<Arc<Controller>>,
     addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
-    pending_ip_refresh: Option<Network>,
     view: StatusView,
 }
 
@@ -455,12 +314,9 @@ impl ProxyOnly {
             proxy_tun: None,
             egress: None,
         })));
-        let owner_id = claim_for_proxy_only(support);
         let mut me = ProxyOnly {
-            owner_id,
-            support_dir: support.to_path_buf(),
             forwarder, session: None, reroute: None,
-            routes: Arc::new(DirectRoutes::new(support.join(ROUTES), boot, no_routes)),
+            routes: DirectRoutes::new(support.join(ROUTES), boot, no_routes),
             network, lines, listen, no_routes,
             dns_registered: false, paused_reason: None, takeover_notice: None, dns_writer,
             #[cfg(test)]
@@ -468,7 +324,6 @@ impl ProxyOnly {
             error: None,
             egress_cfg, egress_probe, egress: None,
             addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
-            pending_ip_refresh: None,
             view,
         };
         match takeover {
@@ -523,15 +378,6 @@ impl ProxyOnly {
         self.addr_refresh_budget = crate::route_owner::local_addr::RouteRefreshBudget::default();
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_pending_ip_refresh_for_test(&mut self, network: Network) {
-        self.pending_ip_refresh = Some(network);
-    }
-
-    pub(crate) fn dns_registered(&self) -> bool {
-        self.dns_registered
-    }
-
     pub fn status_view(&self) -> StatusView {
         self.view.clone()
     }
@@ -576,16 +422,6 @@ impl ProxyOnly {
     }
 
     fn activate(&mut self, usable_dns: Vec<String>, change: Option<&'static str>, initial: bool) -> Result<(), &'static str> {
-        self.activate_with_dns_result(usable_dns, change, initial, None)
-    }
-
-    fn activate_with_dns_result(
-        &mut self,
-        usable_dns: Vec<String>,
-        change: Option<&'static str>,
-        initial: bool,
-        pre_written_dns_ok: Option<bool>,
-    ) -> Result<(), &'static str> {
         if !initial {
             self.forwarder = Forwarder::new(
                 SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.listen),
@@ -598,11 +434,7 @@ impl ProxyOnly {
         }
         self.forwarder.start().map_err(|_| PORT_BUSY)?;
         self.sync_all(change);
-        let dns_ok = match pre_written_dns_ok {
-            Some(ok) => ok,
-            None => (self.dns_writer)(true),
-        };
-        if !dns_ok {
+        if !(self.dns_writer)(true) {
             self.pause_active(DNS_FAILED, false);
             return Err(DNS_FAILED);
         }
@@ -620,12 +452,8 @@ impl ProxyOnly {
     }
 
     fn pause_active(&mut self, reason: &'static str, announce_reroute: bool) {
-        self.pause_active_with_dns(reason, announce_reroute, false);
-    }
-
-    fn pause_active_with_dns(&mut self, reason: &'static str, announce_reroute: bool, dns_already_removed: bool) {
         if self.dns_registered {
-            if !dns_already_removed && !(self.dns_writer)(false) {
+            if !(self.dns_writer)(false) {
                 network_guard::log("proxy only: DNS entry removal not confirmed while pausing");
             }
             self.dns_registered = false;
@@ -711,10 +539,6 @@ impl ProxyOnly {
         if let (Some(iface), Some(gw)) = (self.network.interface.as_deref(), self.network.gateway.as_deref()) {
             let _ = self.routes.repoint_via(gw, Some(iface));
         }
-        self.apply_active_network_state(dns, run_self_probe, local_ip_changed);
-    }
-
-    fn apply_active_network_state(&mut self, dns: Vec<String>, run_self_probe: bool, local_ip_changed: bool) {
         self.forwarder.set_upstreams(upstreams(self.network.interface.as_deref(), dns));
         if let Some(ctl) = &self.egress {
             ctl.invalidate();
@@ -752,168 +576,17 @@ impl ProxyOnly {
         }
     }
 
-    /// Takes the pending deferred IP refresh and packages its blocking route /
-    /// DNS external commands into a job to execute outside `ProxyOnlyEngine`.
-    pub(crate) fn take_deferred_ip_refresh(&mut self, generation: u64, now: std::time::Instant) -> TakeDeferredRefresh {
-        let Some(pending) = self.pending_ip_refresh.take() else {
-            return TakeDeferredRefresh::None;
-        };
-        if pending == self.network {
-            return TakeDeferredRefresh::None;
-        }
-        let only_local_ip_changed = pending.interface == self.network.interface
-            && pending.gateway == self.network.gateway
-            && pending.dns == self.network.dns
-            && pending.default_interface == self.network.default_interface
-            && self.network.local_ip.is_some()
-            && pending.local_ip.is_some()
-            && pending.local_ip != self.network.local_ip;
-        if only_local_ip_changed && !self.addr_refresh_budget.try_acquire(now) {
-            let wait = self.addr_refresh_budget.cooldown(now)
-                .unwrap_or(Duration::from_secs(5))
-                .max(Duration::from_millis(50));
-            self.pending_ip_refresh = Some(pending);
-            return TakeDeferredRefresh::Wait(wait);
-        }
-        #[cfg(test)]
-        let allow_loopback = self.allow_loopback_upstream;
-        #[cfg(not(test))]
-        let allow_loopback = false;
-        let takeover = Self::evaluate_takeover(&pending, allow_loopback);
-        let (route_target, dns_action) = match takeover {
-            Ok(_) => {
-                if self.paused_reason.is_some() {
-                    (None, Some(true))
-                } else {
-                    let target = pending
-                        .interface
-                        .as_deref()
-                        .zip(pending.gateway.as_deref())
-                        .map(|(iface, gw)| (gw.to_owned(), iface.to_owned()));
-                    (target, None)
-                }
-            }
-            Err(_) if self.has_active_egress() => {
-                if self.paused_reason.is_some() {
-                    (None, Some(true))
-                } else {
-                    let target = pending
-                        .interface
-                        .as_deref()
-                        .zip(pending.gateway.as_deref())
-                        .map(|(iface, gw)| (gw.to_owned(), iface.to_owned()));
-                    (target, None)
-                }
-            }
-            Err(_) => (None, self.dns_registered.then_some(false)),
-        };
-        TakeDeferredRefresh::Run(DeferredIpRefreshJob {
-            generation,
-            owner_id: self.owner_id,
-            support_dir: self.support_dir.clone(),
-            network: pending,
-            routes: Arc::clone(&self.routes),
-            dns_writer: Arc::clone(&self.dns_writer),
-            route_target,
-            dns_action,
-        })
-    }
-
-    /// Commits a completed deferred IP-refresh job under lock once the caller
-    /// has confirmed the session is still alive and on the same generation.
-    pub(crate) fn commit_deferred_ip_refresh(&mut self, result: DeferredIpRefreshResult) {
-        let local_ip_changed = self.network.local_ip.is_some()
-            && result.network.local_ip.is_some()
-            && self.network.local_ip != result.network.local_ip;
-        self.network = result.network;
-        #[cfg(test)]
-        let allow_loopback = self.allow_loopback_upstream;
-        #[cfg(not(test))]
-        let allow_loopback = false;
-        let pre_dns_ok = result.wrote_dns.and_then(|(on, ok)| on.then_some(ok));
-        let dns_already_removed = result.wrote_dns.is_some_and(|(on, _)| !on);
-        match Self::evaluate_takeover(&self.network, allow_loopback) {
-            Err(issue) => {
-                if self.has_active_egress() {
-                    let notice = issue.egress_holding_message();
-                    let holding_dns = self.holding_upstreams(issue);
-                    if self.paused_reason.is_some() {
-                        self.takeover_notice = Some(notice);
-                        match self.activate_with_dns_result(
-                            holding_dns,
-                            Some(crate::reroute::NETWORK),
-                            false,
-                            pre_dns_ok,
-                        ) {
-                            Ok(()) => {
-                                self.publish_view();
-                                network_guard::log(&format!("proxy only: holding exit protection ({notice})"));
-                            }
-                            Err(reason) => {
-                                self.takeover_notice = None;
-                                self.paused_reason = Some(reason);
-                                self.publish_view();
-                                network_guard::log(&format!("proxy only: holding deferred ({reason})"));
-                            }
-                        }
-                        return;
-                    }
-                    if self.takeover_notice != Some(notice) {
-                        network_guard::log(&format!("proxy only: holding exit protection ({notice})"));
-                    }
-                    self.takeover_notice = Some(notice);
-                    self.apply_active_network_state(holding_dns, false, local_ip_changed);
-                    return;
-                }
-                self.takeover_notice = None;
-                let reason = issue.paused_message();
-                if self.paused_reason.is_none() {
-                    self.pause_active_with_dns(reason, true, dns_already_removed);
-                } else {
-                    if self.paused_reason != Some(reason) {
-                        network_guard::log(&format!("proxy only: still paused ({reason})"));
-                    }
-                    self.paused_reason = Some(reason);
-                    self.publish_view();
-                }
-            }
-            Ok(usable_dns) => {
-                self.takeover_notice = None;
-                if self.paused_reason.is_some() {
-                    match self.activate_with_dns_result(
-                        usable_dns,
-                        Some(crate::reroute::NETWORK),
-                        false,
-                        pre_dns_ok,
-                    ) {
-                        Ok(()) => {
-                            self.publish_view();
-                            network_guard::log("proxy only: resumed after network change");
-                        }
-                        Err(reason) => {
-                            self.paused_reason = Some(reason);
-                            self.publish_view();
-                            network_guard::log(&format!("proxy only: resume deferred ({reason})"));
-                        }
-                    }
-                    return;
-                }
-                self.apply_active_network_state(usable_dns, true, local_ip_changed);
-            }
-        }
-    }
-
     /// The Mac moved to another network, changed local IPv4, or its DNS servers changed.
     pub fn update_network(&mut self, network: Network) {
         let _ = self.update_network_at(network, std::time::Instant::now());
     }
 
     /// Like `update_network`, returning `Some(cooldown)` when a rapid same-network
-    /// local IP change was throttled and saved in `pending_ip_refresh` so the caller
-    /// can schedule one deferred retry after the cooldown expires.
+    /// local IP change was throttled so the caller (`ProxyOnlySession` on
+    /// `HelperSession.queue`) schedules one cancellable retry after the cooldown
+    /// expires and re-reads the current network (DESIGN §157.1).
     pub(crate) fn update_network_at(&mut self, network: Network, now: std::time::Instant) -> Option<Duration> {
         if network == self.network {
-            self.pending_ip_refresh = None;
             return None;
         }
         let only_local_ip_changed = network.interface == self.network.interface
@@ -927,24 +600,14 @@ impl ProxyOnly {
             let wait = self.addr_refresh_budget.cooldown(now)
                 .unwrap_or(Duration::from_secs(5))
                 .max(Duration::from_millis(50));
-            self.pending_ip_refresh = Some(network);
             network_guard::log(&format!(
-                "proxy only: address-change refresh throttled, deferred {:.1}s",
+                "proxy only: address-change refresh throttled, retry in {:.1}s",
                 wait.as_secs_f64()
             ));
             return Some(wait);
         }
-        self.pending_ip_refresh = None;
         self.apply_network_change(network);
         None
-    }
-
-    /// Applies the latest deferred local IP change once the cooldown window has
-    /// elapsed. Returns `Some(remaining)` if still inside cooldown.
-    #[cfg(test)]
-    pub(crate) fn flush_pending_ip_refresh(&mut self, now: std::time::Instant) -> Option<Duration> {
-        let pending = self.pending_ip_refresh.take()?;
-        self.update_network_at(pending, now)
     }
 
     fn apply_network_change(&mut self, network: Network) {
