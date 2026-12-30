@@ -626,8 +626,10 @@ struct OverlapMatrixHarness {
                 check(actionProxyResult?.0 == false,
                       "inv3[\(label)]: setProxyOnly(true) rejected while held/active (got \(String(describing: actionProxyResult)))")
                 if phase == .loginHold || phase == .adoptAtStart || phase == .loginDeadlineFire {
-                    check(actionProxyResult?.1.contains("恢复网络") == true,
-                          "inv3[\(label)]: engine-less hold reports recovery notice (got \(String(describing: actionProxyResult)))")
+                    // R4-B3: active PF hold reports "网络已拦截，只开代理已暂停"
+                    // rather than misreporting unconfirmed local network recovery.
+                    check(actionProxyResult?.1 == "网络已拦截，只开代理已暂停",
+                          "inv3[\(label)]: engine-less hold reports PF-held pause notice (got \(String(describing: actionProxyResult)))")
                 }
             }
             let stopStart = Date()

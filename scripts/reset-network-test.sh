@@ -761,13 +761,21 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         }
         t0=$(date +%s)
         rc=0
-        capture_bounded 1 dstate-hang "" /bin/bash -c "printf '%s\n' \$\$ > '$WORK/dstate.pid'; printf '%s\n' \$PPID > '$WORK/dstate.ppid'; sleep 20" || rc=$?
+        capture_bounded 1 dstate-hang "" /bin/bash -c "printf '%s\n' \$\$ > '$WORK/dstate.pid'; printf '%s\n' \$PPID > '$WORK/dstate.ppid'; exec /bin/sleep 20" || rc=$?
         elapsed=$(( $(date +%s) - t0 ))
         dpid=$(cat "$WORK/dstate.pid" 2>/dev/null || true)
         sub_pid=$(cat "$WORK/dstate.ppid" 2>/dev/null || true)
-        sleep 0.3
+        # Allow watch_diskless_child's terminate_tree (2x ps+awk+0.1s) to finish
+        # on slow runners while dpid stays alive for 20s; a blocked wait would
+        # remain alive far past 3s.
         sub_alive=0
-        [ -n "$sub_pid" ] && command kill -0 "$sub_pid" 2>/dev/null && sub_alive=1
+        if [ -n "$sub_pid" ]; then
+            for _ in $(seq 1 30); do
+                command kill -0 "$sub_pid" 2>/dev/null || break
+                /bin/sleep 0.1
+            done
+            command kill -0 "$sub_pid" 2>/dev/null && sub_alive=1
+        fi
         [ -n "$dpid" ] && command kill -KILL "$dpid" 2>/dev/null || true
         [ "$rc" = 124 ] || { echo "FAIL diskless D-state expected rc=124, got $rc"; exit 1; }
         [ "$elapsed" -le 3 ] || { echo "FAIL diskless D-state took ${elapsed}s (>3s)"; exit 1; }
