@@ -805,3 +805,64 @@ exit 1
     assert_eq!(phone_episodes, 1, "phone confirmation must be requested at most once");
     hb.stop_and_cleanup();
 }
+
+/// 12. `Retry-After` takes max(backoff, retry_after) and preserves the 60s cap:
+/// a small `Retry-After: 1` must NEVER shorten exponential backoff, while a
+/// large `Retry-After: 120` extends delay up to the 60s cap (review-a #3).
+#[test]
+fn retry_after_never_shortens_exponential_backoff_and_keeps_60s_cap() {
+    let wait_respawn_ms = |h: &ProbeHarness, attempt: u32| -> u64 {
+        assert!(
+            wait_for(WAIT, || {
+                let c = h.engine.shared.core.lock().unwrap();
+                c.attempts == attempt && c.respawn_waiting && c.respawn_deadline_ms.is_some()
+            }),
+            "attempt {attempt} did not enter respawn backoff"
+        );
+        let c = h.engine.shared.core.lock().unwrap();
+        c.respawn_deadline_ms.unwrap().saturating_sub(h.engine.shared.now_ms())
+    };
+
+    // Part A: repeated 503 with tiny `Retry-After: 1` must STILL grow with
+    // SessionDriver's exponential backoff (attempt 3 backoff ~4s, >= 3000ms).
+    let script_small = r#"#!/bin/sh
+read -r _
+echo '< Retry-After: 1'
+echo 'VPN service unavailable; reason: busy' >&2
+exit 1
+"#;
+    let h1 = ProbeHarness::new("ra-no-shorten", script_small, |c| {
+        c.test_transient_max_attempts = Some(10);
+    });
+    h1.seed_session("SESSION1");
+    h1.engine.start();
+    let _d1 = wait_respawn_ms(&h1, 1);
+    assert!(h1.engine.retry_now());
+    let _d2 = wait_respawn_ms(&h1, 2);
+    assert!(h1.engine.retry_now());
+    let d3 = wait_respawn_ms(&h1, 3);
+    assert!(
+        d3 >= 3_000,
+        "Retry-After: 1 must NOT shorten 3rd exponential backoff (~4s), got {d3} ms"
+    );
+    h1.stop_and_cleanup();
+
+    // Part B: large `Retry-After: 120` extends delay over ~1s backoff, capped at 60s.
+    let script_large = r#"#!/bin/sh
+read -r _
+echo '< Retry-After: 120'
+echo 'VPN service unavailable; reason: maintenance' >&2
+exit 1
+"#;
+    let h2 = ProbeHarness::new("ra-60s-cap", script_large, |c| {
+        c.test_transient_max_attempts = Some(10);
+    });
+    h2.seed_session("SESSION1");
+    h2.engine.start();
+    let d_large = wait_respawn_ms(&h2, 1);
+    assert!(
+        (55_000..=61_000).contains(&d_large),
+        "Retry-After: 120 must take max with backoff and clamp at 60s cap, got {d_large} ms"
+    );
+    h2.stop_and_cleanup();
+}
