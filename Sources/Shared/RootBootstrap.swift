@@ -18,6 +18,10 @@ enum RootBootstrap {
     static let installedFallbackDirPath = "/Library/Application Support/AlwaysConnect/network-fallback"
     static let installedResetScriptPath = "/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh"
     static let installedHelperBinaryPath = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
+    /// Fixed line emitted right before executing `reset-network.sh` so the App
+    /// only treats recovery as having run (and persists paused proxy/egress
+    /// settings) once authorization and root verification actually succeeded (§153.2).
+    static let recoverExecutionMarker = "AC_RESET_STARTED=1"
 
     /// Extracts the `certificate leaf = H"..."` clause from an App requirement
     /// so root can verify the installed Helper binary (which carries the same
@@ -106,7 +110,8 @@ enum RootBootstrap {
                [ "$(/usr/bin/stat -f %u "$helper" 2>/dev/null)" = 0 ] &&
                [ "$((8#$(/usr/bin/stat -f %Lp "$helper" 2>/dev/null) & 8#022))" = 0 ] &&
                /usr/bin/codesign --verify --strict -R=\(shellQuoted(leafPin)) "$helper" 2>/dev/null; then
-                exec /bin/bash "$installed" \(args)
+                printf '%s\\n' \(shellQuoted(recoverExecutionMarker))
+                exec /bin/bash "$installed" \(args) 2>&1
             fi
         }
         run_verified_snapshot() {
@@ -161,7 +166,8 @@ enum RootBootstrap {
                 echo 'App 副本签名校验失败或签名证书不符，已停止。请重新下载可信版本。' >&2
                 exit 1
             }
-            /bin/bash "$app/Contents/Resources/reset-network.sh" \(args)
+            printf '%s\\n' \(shellQuoted(recoverExecutionMarker))
+            /bin/bash "$app/Contents/Resources/reset-network.sh" \(args) 2>&1
         }
         \(dispatch)
         """

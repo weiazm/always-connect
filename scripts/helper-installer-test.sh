@@ -77,8 +77,12 @@ assert "var isFullyIdle" not in daemon and "stepIdleExit(" in daemon
 # service does not reuse the older installed reset-network.sh.
 net_reset = (app / "NetworkReset.swift").read_text()
 assert "preferInstalled: HelperInstaller.installedHelperMatchesBundle" in net_reset
+assert "NetworkReset.classify(" in installer and "RootBootstrap.recoverExecutionMarker" in net_reset
 force_body = installer.split("static func forceRecover", 1)[1].split("\n    }", 1)[0]
 assert "preferInstalled: installedHelperMatchesBundle" in force_body
+assert "NetworkReset.classify(" in force_body
+force_case = dispatcher.split('case "recover.force" where source == .ui:', 1)[1].split('case "geo.update":', 1)[0]
+assert "case .failed(let text, let executed):" in force_case and "client.forcedRestoreAbandoned()" in force_case
 
 # F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
 assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
@@ -393,3 +397,68 @@ SWIFT
 swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
     "$ROOT/Sources/App/QuitRecovery.swift" "$WORK/QuitPhaseTest.swift" -o "$WORK/quit-phase-test"
 "$WORK/quit-phase-test"
+
+# R2-12C follow-up (§153.2): verify NetworkReset.classify uses the fixed
+# execution marker AC_RESET_STARTED=1 for both normal recover and forceRecover.
+cat > "$WORK/NetworkResetClassifyTest.swift" <<'SWIFT'
+import Foundation
+
+enum AdminScript {
+    struct Result {
+        var output: String
+        var errorNumber: Int?
+        var errorMessage: String?
+    }
+}
+enum HelperInstaller { static var installedHelperMatchesBundle = true }
+enum PrivilegedBundle {
+    static let unsignedMessage = "unsigned"
+    static func runRecover(arguments: [String], prompt: String, preferInstalled: Bool = true,
+                           completion: @escaping (AdminScript.Result) -> Void) {}
+}
+
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else { fatalError(message) }
+}
+
+@main
+struct NetworkResetClassifyTest {
+    static func main() {
+        // 1. User cancelled (-128) -> .cancelled.
+        expect(NetworkReset.classify(.init(output: "", errorNumber: -128, errorMessage: "User canceled.")) == .cancelled,
+               "-128 must classify as cancelled")
+        // 2. Non--128 authorization error (no marker) -> failed(executed: false) with real reason.
+        expect(NetworkReset.classify(.init(output: "", errorNumber: -60005, errorMessage: "系统授权服务暂时不可用"))
+               == .failed("系统授权服务暂时不可用", executed: false),
+               "system auth error without marker must be treated as not executed and keep real reason")
+        // 3. RootBootstrap signature verification failure (no marker) -> failed(executed: false).
+        expect(NetworkReset.classify(.init(output: "", errorNumber: 1, errorMessage: "App 副本签名校验失败或签名证书不符"))
+               == .failed("App 副本签名校验失败或签名证书不符", executed: false),
+               "verification failure without marker must not wipe settings")
+        // 4. Executed script that exited non-zero (CR-separated osascript errorMessage) -> failed(executed: true) with clean verdict.
+        let execFail = "AC_RESET_STARTED=1\r• empty our pf anchor\r== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑。\r   当前默认路由：en0"
+        expect(NetworkReset.classify(.init(output: "", errorNumber: 1, errorMessage: execFail))
+               == .failed("没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑。", executed: true),
+               "executed script failure must classify executed=true and extract clean verdict without marker")
+        // 5. Executed script that exited non-zero without "== " line -> executed=true, marker stripped.
+        expect(NetworkReset.classify(.init(output: "", errorNumber: 1, errorMessage: "AC_RESET_STARTED=1\r某种底层错误"))
+               == .failed("某种底层错误", executed: true),
+               "executed failure without verdict line must strip execution marker")
+        // 6. Executed script that succeeded -> restored with clean verdict.
+        let execOk = "AC_RESET_STARTED=1\r• done\r== 网络已恢复：默认路由 en0，网页可以打开。"
+        expect(NetworkReset.classify(.init(output: execOk, errorNumber: nil, errorMessage: nil))
+               == .restored("网络已恢复：默认路由 en0，网页可以打开。"),
+               "executed success must classify as restored")
+        // 7. Exit 0 without marker -> not executed (fail closed, keep settings).
+        expect(NetworkReset.classify(.init(output: "", errorNumber: nil, errorMessage: nil))
+               == .failed("未能确认恢复脚本已执行", executed: false),
+               "exit 0 without execution marker must be treated as not executed")
+        print("PASS NetworkReset.classify fixed execution marker (R2-12C)")
+    }
+}
+SWIFT
+swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
+    "$ROOT/Sources/Shared/RootBootstrap.swift" \
+    "$ROOT/Sources/App/NetworkReset.swift" \
+    "$WORK/NetworkResetClassifyTest.swift" -o "$WORK/net-reset-classify-test"
+"$WORK/net-reset-classify-test"

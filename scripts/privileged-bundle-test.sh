@@ -102,36 +102,45 @@ for old, new in [
     s = s.replace(old, new)
 Path(sys.argv[2]).write_text(s)
 PY
-# 1..5: readlink, chown, chmod, find, codesign failures must fail closed and execute nothing.
+# 1..5: readlink, chown, chmod, find, codesign failures must fail closed,
+# execute nothing, and NEVER emit the execution marker AC_RESET_STARTED=1.
 for fail in readlink chown chmod find codesign; do
     : > "$SIM/ran.log"
     rc=0
-    SIM_LOG="$SIM/ran.log" FAIL_CMD="$fail" /bin/bash "$SIM/recover-sim-stubbed.sh" >/dev/null 2>&1 || rc=$?
+    out=$(SIM_LOG="$SIM/ran.log" FAIL_CMD="$fail" /bin/bash "$SIM/recover-sim-stubbed.sh" 2>&1) || rc=$?
     [ "$rc" -ne 0 ] || { echo "FAIL recover-newer succeeded when $fail failed"; exit 1; }
     [ ! -s "$SIM/ran.log" ] || { echo "FAIL recover-newer executed $(cat "$SIM/ran.log") when $fail failed"; exit 1; }
+    if printf '%s\n' "$out" | grep -qx 'AC_RESET_STARTED=1'; then
+        echo "FAIL recover-newer emitted AC_RESET_STARTED=1 when $fail failed"; exit 1
+    fi
 done
-# 6: bundled script exiting 2 must propagate 2 and NEVER fall back to old installed script.
+# 6: bundled script exiting 2 must emit AC_RESET_STARTED=1, propagate 2, and
+# NEVER fall back to the old installed script.
 : > "$SIM/ran.log"
 rc=0
-SIM_LOG="$SIM/ran.log" BUNDLED_RC=2 /bin/bash "$SIM/recover-sim-stubbed.sh" >/dev/null 2>&1 || rc=$?
+out=$(SIM_LOG="$SIM/ran.log" BUNDLED_RC=2 /bin/bash "$SIM/recover-sim-stubbed.sh" 2>&1) || rc=$?
 [ "$rc" -eq 2 ] || { echo "FAIL bundled exit 2 returned $rc"; exit 1; }
 [ "$(cat "$SIM/ran.log")" = "bundled" ] || { echo "FAIL bundled exit 2 ran: $(cat "$SIM/ran.log")"; exit 1; }
-# 7..8: full-disk snapshot failures (ditto / mktemp) fall back to verified installed script.
+printf '%s\n' "$out" | grep -qx 'AC_RESET_STARTED=1' || { echo "FAIL bundled exit 2 missing AC_RESET_STARTED=1"; exit 1; }
+# 7..8: full-disk snapshot failures (ditto / mktemp) fall back to verified installed script with marker.
 for fail in ditto mktemp; do
     : > "$SIM/ran.log"
-    SIM_LOG="$SIM/ran.log" FAIL_CMD="$fail" /bin/bash "$SIM/recover-sim-stubbed.sh" >/dev/null 2>&1
+    out=$(SIM_LOG="$SIM/ran.log" FAIL_CMD="$fail" /bin/bash "$SIM/recover-sim-stubbed.sh" 2>&1)
     [ "$(cat "$SIM/ran.log")" = "installed" ] || { echo "FAIL $fail did not fall back to installed: $(cat "$SIM/ran.log")"; exit 1; }
+    printf '%s\n' "$out" | grep -qx 'AC_RESET_STARTED=1' || { echo "FAIL $fail fallback missing AC_RESET_STARTED=1"; exit 1; }
 done
-# 9: missing/moved bundle falls back to verified installed script.
+# 9: missing/moved bundle falls back to verified installed script with marker.
 mv "$SIM/App.app" "$SIM/Moved.app"
 : > "$SIM/ran.log"
-SIM_LOG="$SIM/ran.log" /bin/bash "$SIM/recover-sim-stubbed.sh" >/dev/null 2>&1
+out=$(SIM_LOG="$SIM/ran.log" /bin/bash "$SIM/recover-sim-stubbed.sh" 2>&1)
 [ "$(cat "$SIM/ran.log")" = "installed" ] || { echo "FAIL moved bundle did not fall back to installed: $(cat "$SIM/ran.log")"; exit 1; }
+printf '%s\n' "$out" | grep -qx 'AC_RESET_STARTED=1' || { echo "FAIL moved bundle fallback missing AC_RESET_STARTED=1"; exit 1; }
 mv "$SIM/Moved.app" "$SIM/App.app"
-# 10: happy path runs the newer bundled script, not the old installed copy.
+# 10: happy path runs the newer bundled script with marker, not the old installed copy.
 : > "$SIM/ran.log"
-SIM_LOG="$SIM/ran.log" /bin/bash "$SIM/recover-sim-stubbed.sh" >/dev/null 2>&1
+out=$(SIM_LOG="$SIM/ran.log" /bin/bash "$SIM/recover-sim-stubbed.sh" 2>&1)
 [ "$(cat "$SIM/ran.log")" = "bundled" ] || { echo "FAIL happy path ran: $(cat "$SIM/ran.log")"; exit 1; }
+printf '%s\n' "$out" | grep -qx 'AC_RESET_STARTED=1' || { echo "FAIL happy path missing AC_RESET_STARTED=1"; exit 1; }
 echo 'PASS recover-newer fails closed on readlink/chown/chmod/find/codesign and only falls back on full-disk or moved App'
 # The service's own update (§69.11) refuses older versions: run only the
 # version check, on a fake snapshot, never the bootstrap.
