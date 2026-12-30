@@ -287,9 +287,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         log("log trimmed: was \(size) bytes, kept the last \(kept.count)")
     }
 
-    /// No App attached and no session running or retrying.
+    /// No App attached and no session running or retrying. A wedged stopping
+    /// engine cannot keep the daemon alive forever: `stoppingDeadline` bounds
+    /// the idle guard (§145.1).
     var isIdle: Bool {
-        queue.sync { clients.isEmpty && activeParameters == nil && !NetworkGuard.shared.hasPendingLoginDeadlineLocked && proxyOnly == nil }
+        queue.sync {
+            let stoppingActive = stoppingEngine != nil && (stoppingDeadline.map { Date() < $0 } ?? true)
+            return clients.isEmpty && activeParameters == nil && !stoppingActive
+                && !NetworkGuard.shared.hasPendingLoginDeadlineLocked && proxyOnly == nil
+        }
     }
 
     func addClient(_ connection: NSXPCConnection) {
@@ -520,6 +526,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// the start that waits: a later connect or a disconnect bumps the
     /// generation, so a superseded start never runs.
     var stoppingEngine: CLIOrchestrator?
+    var stoppingDeadline: Date?
     var startGeneration = 0
 
     private func startEngine(
@@ -572,7 +579,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.queue.async {
                     guard !started else { return }
                     started = true
-                    if self.stoppingEngine === stopping { self.stoppingEngine = nil }
+                    if self.stoppingEngine === stopping {
+                        self.stoppingEngine = nil
+                        self.stoppingDeadline = nil
+                    }
                     guard generation == self.startGeneration else { reply(false); return }
                     self.startEngineNow(server: server, group: group, username: username,
                                         password: password, parameters: parameters, reply: reply)
@@ -754,25 +764,52 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         loginTracker.forgetUnreachableCachedPeer(in: CLIOrchestrator.defaultSupportDir)
         relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
-        // Supersede before releasing so an engine mid-network-change cannot
-        // re-install PF rules after disconnect flushed them (§141).
-        if let engine, activeParameters != nil {
-            engine.stop()
+        // Hand off the active engine to stoppingEngine immediately so an
+        // immediate reconnect with the same or different parameters is never
+        // swallowed by activeParameters deduplication, while late callbacks
+        // from the outgoing engine cannot clobber the new session (§145.1).
+        let outgoing = (activeParameters != nil) ? engine : nil
+        if let outgoing {
+            stoppingEngine = outgoing
+            engine = nil
+            activeParameters = nil
         }
-        NetworkGuard.shared.supersedeOwnHolders()
-        NetworkGuard.shared.release(holder: nil, reason: reason)
-        if engine != nil && activeParameters != nil {
-            // Stop already signaled above; openconnect's exit restores routes.
-        } else if let stoppingEngine {
-            let generation = startGeneration
-            stoppingEngine.stop { [weak self] in
+        let generation = startGeneration
+        let finishStop: (CLIOrchestrator) -> Void = { [weak self] stopping in
+            guard let self else { return }
+            self.stoppingDeadline = Date().addingTimeInterval(5)
+            stopping.stop { [weak self] in
                 guard let self else { return }
                 self.queue.async {
+                    if self.stoppingEngine === stopping {
+                        self.stoppingEngine = nil
+                        self.stoppingDeadline = nil
+                    }
                     guard self.startGeneration == generation else { return }
-                    self.stoppingEngine = nil
                     self.publishManualStop()
                 }
             }
+            // Bound the idle guard even if a wedged engine never invokes stopped (§145.1).
+            self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.stoppingEngine === stopping else { return }
+                Self.log("disconnect: stopping engine did not finish within 5 s; releasing idle guard")
+                self.stoppingEngine = nil
+                self.stoppingDeadline = nil
+                guard self.startGeneration == generation else { return }
+                self.publishManualStop()
+            }
+        }
+        // Signal stop and supersede before releasing so an engine mid-network-
+        // change cannot re-install PF rules after disconnect flushed them (§141).
+        if let outgoing {
+            finishStop(outgoing)
+        }
+        NetworkGuard.shared.supersedeOwnHolders()
+        NetworkGuard.shared.release(holder: nil, reason: reason)
+        if outgoing != nil {
+            // Stop and manual-stop callback already armed above; openconnect's exit restores routes.
+        } else if let stopping = stoppingEngine {
+            finishStop(stopping)
         } else {
             engine = nil
             activeParameters = nil

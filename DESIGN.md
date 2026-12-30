@@ -7973,6 +7973,31 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
 
+## 一百四十五、操作重叠与断开收尾交接（2026-12-30）
+
+### 145.1 断开收尾移交 `stoppingEngine` 防止立即重连被吞与旧回调覆盖
+- **现象与根因**：慢 `pfctl` 重叠矩阵（`disconnect-slow-flush x connect-same`，v0.7.33 对照亦复现）发现：`HelperSession.releaseEverythingLocked` 向活跃引擎发 `engine.stop()` 并释放 PF 后立即回复 `disconnect`，但未把 `self.engine` / `self.activeParameters` 清空或移交 `stoppingEngine`（等到异步 `onTerminal` 才清）。在旧引擎退出或慢 `pfctl -F` 收尾窗口内，若用户立即用相同参数发起 `connect()`，会命中 `self.activeParameters == parameters` 去重并静默返回 `true`；随后旧引擎 `onTerminal` 把会话置回 `disconnected`，用户最后一次「连接」被丢弃。
+- **修复（`Sources/Helper/HelperDaemon.swift`）**：
+  - `releaseEverythingLocked` 立即将活跃引擎移交 `stoppingEngine` 并清空 `engine = nil`、`activeParameters = nil`，在 `supersedeOwnHolders()` / `release()` 之前以 `startGeneration` 守卫登记 `stopping.stop(completion:)`；
+  - 回调内先按对象引用清 `stoppingEngine = nil`，再校验 `self.startGeneration == generation` 决定是否 `publishManualStop()`；
+  - `isIdle` 增加 `stoppingEngine == nil` 守卫并以 5 秒 `stoppingDeadline` + 超时回调兜底，避免后台服务在旧引擎正常退出前自退，同时保证即使旧引擎卡死不退出，`isIdle` 也会在 5 秒上限后恢复为真、后台服务能够退出。
+- **四条保证**：
+  1. 断开后马上以相同或不同参数连接，均经 `startEngine` 等旧引擎退出后只登录一次（不多触发手机确认）；
+  2. 旧引擎迟到的 `onState` / `onTerminal` / `publishManualStop` 被对象引用与 `startGeneration` 拦截，绝不覆盖新连接状态；
+  3. 连续点击「断开 → 连接 → 断开」，被覆盖的中间连接返回 `false` 且不拉起新登录，最终收敛为断开并在 5 秒内恢复直连；
+  4. 断开后 5 秒内恢复直连不变，且旧引擎卡死时 5 秒上限兜底恢复 `isIdle`。
+- **额外规则一致性校验**：已连接且开启断线保护时连续点击「关 → 开」，在 1 秒内恢复完整拦截规则且规则全文与关闭前完全一致（含 `<ac_direct>`、放行网段、隧道口与 `block drop out quick all`）。
+- **验证级别**：Swift 整环（`scripts/session-test.sh` 登记为 `OVL-01`、`OVL-02`：`disconnect-reconnect-same-server`、`disconnect-reconnect-switch-server`、`disconnect-connect-disconnect`、`disconnect-stuck-engine-becomes-idle`、`drop-off-on-restores-identical-rules`），经 GitHub CI macOS 整环验证。
+
+### 145.2 统一可控命令替身与有状态假路由表（甲批公共基础）
+- **定位（`spec/test-coverage.md` §四.1）**：集中建设可复用的命令替身目录 `core/scripts/fault-stubs/`（供甲/乙/丙/丁批共用），覆盖 `pfctl`、`route`、`netstat`、`scutil`、`ifconfig`、`openconnect`、`managed-proxy`、`route-helper` 八个命令入口，支持先录下正常流程的外部命令轨迹（`stub-trace.jsonl`），再自动展开为对每一次调用逐个注入 `slow` / `fail` / `hang` / `fake_success` / `kill_before` / `kill_after` 六种故障。
+- **有状态假 IPv4 路由表**：`route` 与 `netstat` 经文件锁共享 `fake-routes.json`，支持 Darwin `route(8)` 精确回执与 `File exists` / `not in table` 报错、`route -n get [-ifscope]` 最长前缀匹配及 `netstat -rn -f inet` 输出；`fake_success` 模式返回合法回执且不改表，用以验证读回核验与漂移修复。
+- **严格测试编译隔离（守住正式 App / 后台服务 / CLI 边界 §36.3）**：
+  - `core/Cargo.toml` 新增默认关闭的 `test-stubs` feature；正式构建（不带 `--features test-stubs`）中 `child_io::system_tool(default_path)` 直接编译为 `PathBuf::from(default_path)`，不读取任何环境变量，不导出 `ac_test_set_tool_root`；
+  - 仅在 `#[cfg(any(test, feature = "test-stubs"))]` 下，由测试程序显式调用 `set_test_tool_root` / `ac_test_set_tool_root`（同时仍校验非 root）打开替身目录；`Sources/App/`、`Sources/Helper/`、命令行入口均不出现调用或开关；
+  - `scripts/arch-guard-check.py` 强制禁止正式 App/Helper/CLI 和 `child_io.rs` 引用 `ac_test_set_tool_root` / `test-stubs` / `ALWAYSCONNECT_TEST_ROOT`；`scripts/package-release.sh` 在打包产物中核验正式二进制不含 `ac_test_set_tool_root` / `test-stubs` 符号且不响应 `ALWAYSCONNECT_TEST_ROOT`。
+- **验证级别**：`python3 -I core/scripts/fault-stubs/test_fault_stubs.py`（7 项自测，接入 CI `checks`）、Rust 单测 `child_io::tests::system_tool_ignores_override_as_root_and_resolves_non_root_executable`、`scripts/arch-guard-check-test.py`；正式打包产物核验待 0.7.36 打标签解除本机编译限流后在真实打包产物上实测一次。
+
 ## 一百四十七、测试覆盖登记检查、并发检查、测试有效性与畸形输入验证（2026-12-30）
 
 ### 147.1 测试覆盖登记检查（`spec/test-matrix.toml`、`scripts/test-matrix-check.py`）

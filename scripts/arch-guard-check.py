@@ -26,7 +26,7 @@ FFI_EXPORT = re.compile(
 SILGEN = re.compile(
     r'@_silgen_name\s*\(\s*"(\w+)"\s*\)\s*(?:(?:private|fileprivate|internal|public|package)\s+)?func\s+\w+\s*\('
 )
-TEST_CFG = r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]'
+TEST_CFG = r'#\s*\[\s*cfg\s*\(\s*(?:test|feature\s*=\s*"test-stubs")\s*\)\s*\]'
 TEST_MODULE = re.compile(TEST_CFG + r'(?:\s*#\s*\[[^\[\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{')
 APP_TIMER = re.compile(r'\bTimer\s*\.\s*publish\s*\(')
 HELPER_TIMER = re.compile(r'\b(?:DispatchSource\s*\.\s*makeTimerSource|Timer\s*\.\s*(?:scheduledTimer|publish))\b')
@@ -64,6 +64,23 @@ RESTRICTED = [
          "Sources/Helper/NetworkGuard.swift": 1,
      },
      "Helper decision code must not read NetworkGuard snapshots; use *Locked or an atomic Guard operation (DESIGN §144)"),
+    # Test-only stand-in tool root (DESIGN §145.2) must never appear in production
+    # App, Helper, CLI control code, or read ALWAYSCONNECT_TEST_ROOT from child_io.
+    ("Sources/App/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_TEST_ROOT|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "production App must not call or enable test tool stubs (DESIGN §145.2)"),
+    ("Sources/Helper/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "production Helper must not call or enable test-stubs tool overrides (DESIGN §145.2)"),
+    ("core/src/control/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_TEST_ROOT|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "CLI control code must not call or enable test tool stubs (DESIGN §145.2)"),
+    ("core/src/bin/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_TEST_ROOT|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "CLI binaries must not call or enable test tool stubs (DESIGN §145.2)"),
+    ("core/src/child_io.rs", re.compile(r'\bALWAYSCONNECT_TEST_ROOT\b'),
+     {},
+     "child_io must not read ALWAYSCONNECT_TEST_ROOT from env; use explicit test-stubs opt-in (DESIGN §145.2)"),
 ]
 CODE_LITERAL = re.compile(
     r'//[^\n]*|/\*|\b[bc]?r(?P<rust_hash>\#*)".*?"(?P=rust_hash)'
@@ -347,11 +364,32 @@ def read_baseline(root, ref):
         }
 
 
+def check_production_build_configs(root):
+    """Production build definitions must never enable the test-stubs Cargo feature."""
+    errors = []
+    for rel in ("project.yml", "scripts/build-local.sh", "scripts/package-release.sh"):
+        path = root / rel
+        if not path.is_file():
+            continue
+        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if re.search(r'--features\b[^\n]*\btest-stubs\b', line):
+                errors.append(f"{rel}:{idx}: production build must not enable test-stubs feature (DESIGN §145.2)")
+    return errors
+
+
 def check(root, previous=None):
     sources = read_sources(root)
     harnesses = [path.read_text(encoding="utf-8") for path in sorted((root / "core/scripts").rglob("*.swift"))]
     local = (root / "scripts/local-checks.sh").read_text(encoding="utf-8")
-    return check_sources(sources, harnesses, previous) + check_test_wiring(root, local) + list(check_tmp_files(root))
+    return (
+        check_sources(sources, harnesses, previous)
+        + check_test_wiring(root, local)
+        + list(check_tmp_files(root))
+        + check_production_build_configs(root)
+    )
 
 
 def main():

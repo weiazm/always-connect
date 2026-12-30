@@ -136,7 +136,7 @@ pub fn dns_script(on: bool) -> String {
 /// Applies `dns_script`; true when scutil accepted it. Bounded to 2 s so a
 /// slow configd never stalls status or disconnect (§141).
 pub fn set_dns(on: bool) -> bool {
-    let mut command = Command::new("/usr/sbin/scutil");
+    let mut command = Command::new(crate::child_io::system_tool("/usr/sbin/scutil"));
     crate::child_io::run_bounded(&mut command, Some(dns_script(on).as_bytes()), Duration::from_secs(2))
         .is_ok_and(|out| out.status.success())
 }

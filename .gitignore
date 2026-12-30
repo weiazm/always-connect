@@ -1,4 +1,5 @@
 core/target/
+core/target-test-stubs/
 AlwaysConnect.xcodeproj/
 xcuserdata/
 .local-build/

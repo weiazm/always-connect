@@ -58,3 +58,47 @@
 ## 随机组合演练
 
 单条用例只测想得到的场景。另做一套演练：来宾里随机排列插拔网卡、换路由器、DNS 变化、重启或停住后台服务、开关代理和保护、连接与断开，每一步之后检查同一组不变量：状态 1 秒内有回答；该通的通、该拦的拦；没有路由反复改写；随时能断开并恢复直连。种子固定可复现，失败时给出最短的事件序列。
+
+## 内部时序：操作做到一半时，另一个操作或故障插进来（2026-12-30 新增）
+
+前面 F-01～F-35 全是外部环境变化，没有覆盖「自己的一个操作正在等外部命令或网络，另一个用户操作、系统事件或进程崩溃插进来」。0.7.34 引入的断线保护空窗与并发漏流量/断网（DESIGN §143、§144）正是这一类。以下按模块列出所有会改防火墙、路由、DNS 或引擎状态的入口，以及每个入口中会阻塞等待外部命令或网络的位置（具体覆盖方案与验收见 [test-coverage.md](test-coverage.md) 甲批 C-01～C-03、DESIGN §145）。
+
+### 1. 防火墙（`NetworkGuard`、`HelperSession`、`oc_engine`）
+
+| 编号 | 状态变更入口 | 涉及的锁/队列 | 等待外部命令或网络的位置 |
+|---|---|---|---|
+| T-01 | `beginProtectedLogin` / `installProtectedLogin` | `HelperSession.queue` → `NetworkGuard::state` | `pfctl -E`、`-o none -f -`（两次：空网关与实网关）、`-s info`、`-s rules`、`-vv -s states`（及回退 `-F states`） |
+| T-02 | `requestProtectedLogin` / `armLoginDeadline` / `finishProtectedLogin` | `HelperSession.queue` → `NetworkGuard::state` + `ac-login-deadline` 线程 | `pfctl -s rules`/`-s Anchors` 审计、超时线程与 `finish` 竞争 `pfctl -E`/`-f -`/验证/清状态 |
+| T-03 | `connect` / `startEngine`（首次、换服务器、改凭据、出口重启） | `HelperSession.queue` → `NetworkGuard::state` + `oc_engine` 线程 | 等 `stoppingEngine.stop()`（最慢 5 s 兜底）、新引擎 `take_over_held_set` / `load_pf` 调 `pfctl -E`/`-f -`/`-T replace` |
+| T-04 | `disconnect` / `releaseEverythingLocked` / `onGraceExpired` | `HelperSession.queue` → `NetworkGuard::state` | `engine.stop()`、`pfctl -F rules`/`-F Tables`/`-X <token>`、`restore_tunnel`（`route`/`scutil`） |
+| T-05 | `setDropProtection(on/off)` | `HelperSession.queue` → `NetworkGuard::state` → `oc_engine` 队列 | `pfctl -F rules`/`-F Tables`/`-X`、`restore_tunnel`、`restartForEgressChange`、`engine` 异步 `load_pf` |
+| T-06 | `setEgressProtection` / `applyEgressConfiguration` | `HelperSession.queue` → `oc_engine` 队列 | 开关切换触发同登录重启交接；规则更新触发 `sync_split_routes` + `sync_proxy` + `reroute` |
+| T-07 | `updateAllowNetworks` / `setDirectRuleText` | `HelperSession.queue` → `NetworkGuard::state` / `oc_engine` 队列 | `update_login_networks` / `update_held_allow_networks` 调 `pfctl -f -`、`-vv -s states`；引擎内 `load_pf`、`add_direct`/`remove_direct`、改直连路由 |
+| T-08 | `ownerGone`（正常退出 vs App 崩溃） | `HelperSession.queue` → `NetworkGuard::state` + `ac-guard-grace` 线程 | `owner_lost` 撤 `negotiated_flow`（`pfctl -f -`）、2 分钟宽限到期后释放 PF 与路由、`relauncher` 拉起 App |
+| T-09 | `HelperDaemon.start` → `adoptAtStart` / `undoJournalAtStart` | 启动路径 → `NetworkGuard::state` + `route-ledger` `flock` | 清旧代理锚点 `pfctl -F nat/rules/-X`、装载接管封网 `pfctl -f -`、`-T add`、回放或丢弃路由台账 |
+| T-10 | `HelperSession.shutdown(releaseNetwork:)`（升级 vs 停服） | `HelperSession.queue` → `NetworkGuard::state` | 等 `engine`/`stoppingEngine` 退出（最多 10 s）、`pfctl -F rules`/`-F Tables`/`-X`、`restore_tunnel` |
+| T-11 | 引擎内部 PF 变更（`handle_hook`、`child_exited`、`suspend_offline`、`reject_certificate`、`recover_lost_gate`、`audit_pf`、`allow_login_flow`/`expire_login_flow`、`try_sync_split_routes`） | `oc_engine::Core` → `NetworkGuard::state` | 两段式 `apply_locked`（base 规则 → `-T replace/flush` → full 规则 → `-s info`/`-s rules` → `-T replace/flush`）、`set_direct_blocked`、`add_direct`/`remove_direct` |
+
+### 2. 路由与隧道网卡（`route_owner`、`direct_routes`、`VpncScript`、`split_proxy::tunnel`）
+
+| 编号 | 状态变更入口 | 涉及的锁/文件 | 等待外部命令或网络的位置 |
+|---|---|---|---|
+| T-12 | `vpnc-script connect` / `attempt-reconnect` / `disconnect` / `restore` | `route-ledger` `flock` | `ifconfig <utun> up`、`Helper routes connect/follow/restore`（`netstat`/路由表读 + `/sbin/route add/change/delete` + 写 `route-ledger`）、`scutil` 写/删 `<utun>` DNS 与 IPv4 |
+| T-13 | `oc_engine` `refresh_network` / `repoint_routes` / `route_networks_direct` / `try_sync_split_routes` / `check_paths` | `oc_engine::Core` + `direct-routes` / `route-ledger` `flock` | `/sbin/route -n add/change/delete -host/-net`（2 s 上限）、`follow_gateway`、写盘 `direct-routes` 意图与确认行 |
+| T-14 | `split_proxy::tunnel::Supervisor`（启停、重建、换网、规则变更） | `Supervisor` 状态锁 + 代理路由台账 | 创建并 `ifconfig utunN up`、`/sbin/route` 装/删代理网段与防环路直连路由、回环自检探测 |
+
+### 3. DNS 与地址解析（`dns_forwarder`、`proxy_only`、`resolveGatewayIPv4`）
+
+| 编号 | 状态变更入口 | 涉及的锁/队列 | 等待外部命令或网络的位置 |
+|---|---|---|---|
+| T-15 | `setProxyOnly` / `ProxyOnly::start/update/network_changed/stop` | `HelperSession.queue` + `ProxyOnly` 互斥锁 | `/usr/sbin/scutil` 写/删 `State:/Network/Service/AlwaysConnect-Proxy/DNS`（2 s 上限）、绑定本地 53 端口、同步代理网卡 |
+| T-16 | `Forwarder` 上游/规则更新与 `ac-dns-self-probe` 自检 | `Forwarder::inner.settings` 与 `self_probe.state`（§141 禁止嵌套） | 向本地/隧道 DNS 发 UDP/TCP 查询、触发 `reroute` 刷新系统 DNS 缓存 |
+| T-17 | `HelperSession.resolveGatewayIPv4` | `GatewayLookupLease` + `NetworkGuard::state` | 持租约检查登录拦截后向上游 DNS 发网络查询（并发 `install_login` 必须作废在途租约） |
+
+### 4. 托管代理、出口保护与登录进程（`split_proxy::managed`、`egress_control`、`oc_engine`）
+
+| 编号 | 状态变更入口 | 涉及的锁/线程 | 等待外部命令或网络的位置 |
+|---|---|---|---|
+| T-18 | `ManagedManager::sync_on_path` / `ensure_ready` / `begin_handover` / `stop_all` / 空闲回收 | `ManagedManager.inner` + `ready_cv` / `idle_cv` | 验签并启动 `alwaysconnect-proxy`（写 stdin 配置）、等本地 SOCKS5 监听就绪、代理域名解析、排空旧代连接 |
+| T-19 | `egress_control::Controller` / `recheckEgressFailures` / `allowEgressCountry` | `Controller` 锁 + 探测线程 | 启停 `alwaysconnect-gate`、经 Unix socket 握手、向探测站发 TLS/HTTPS 请求 |
+| T-20 | `oc_engine` 登录与重连（`spawn_next`、`stop`、`Woke`、`NetworkChanged`、`Availability`） | `oc_engine::Core` + `ac-stop-kill` + `ac-path-probe` | 验签启动 `openconnect`、等网关 TLS/表单/手机确认/二次验证码、等 `AC_HOOK connect`、`SIGTERM`/`SIGHUP` 后 1–3 s 杀进程组、网关与门户探测 |

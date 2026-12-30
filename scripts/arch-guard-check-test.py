@@ -235,6 +235,24 @@ let timer = Timer.publish(every: period(tolerance: 1), /* tolerance: 0.4 */ on: 
                 self.assertIn("fixed temporary path", errors[0])
                 self.put(path, before)
 
+    def test_production_code_cannot_use_test_tool_stubs(self):
+        cases = (
+            ("Sources/App/Leak.swift", '@_silgen_name("ac_test_set_tool_root") func x(_ p: UnsafePointer<CChar>) -> UInt32\n', "production App"),
+            ("Sources/App/LeakEnv.swift", 'let r = ProcessInfo.processInfo.environment["ALWAYSCONNECT_TEST_ROOT"]\n', "production App"),
+            ("Sources/Helper/Leak.swift", '@_silgen_name("ac_test_set_tool_root") func x(_ p: UnsafePointer<CChar>) -> UInt32\n', "production Helper"),
+            ("core/src/control/leak.rs", 'fn f() { let _ = crate::child_io::set_test_tool_root(None); }\n', "CLI control code"),
+            ("core/src/child_io.rs", 'fn f() { let _ = std::env::var_os("ALWAYSCONNECT_TEST_ROOT"); }\n', "child_io must not read ALWAYSCONNECT_TEST_ROOT"),
+        )
+        for path, source, expected in cases:
+            with self.subTest(path=path):
+                self.put(path, source)
+                errors = guard.check(self.root)
+                self.assertTrue(any(expected in e for e in errors), f"expected {expected!r} in {errors}")
+                (self.root / path).unlink()
+        self.put("project.yml", "run: cargo build --release --features test-stubs\n")
+        errors = guard.check(self.root)
+        self.assertTrue(any("production build must not enable test-stubs" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -755,7 +755,7 @@ pub(crate) fn read_routes(limit: Duration) -> Output {
 }
 
 fn read_bounded(path: &str, args: &[String], limit: Duration, cap: usize) -> Output {
-    read_bounded_command(Command::new(path).args(args), limit, cap)
+    read_bounded_command(Command::new(crate::child_io::system_tool(path)).args(args), limit, cap)
 }
 
 pub(crate) fn read_bounded_command(command: &mut Command, limit: Duration, cap: usize) -> Output {
