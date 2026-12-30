@@ -8456,3 +8456,9 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与原因**：`child_exited`（`core/src/oc_engine/lifecycle.rs`）在连续暂时性错误达到 5 次 / 3 分钟上限、首次切往 `force_password_once` 时直接调用 `self.spawn_next(c)`，未遵守该次 503 响应里的 `Retry-After` 延迟。
 - **做法**：当 `retry_after_delay` 大于 0 时改走 `self.respawn_after(c, delay)`（沿用 §151 的 60 秒上限与含睡眠时钟唤醒重算），无 `Retry-After` 时仍立即 `spawn_next(c)`。
 - **验证级别**：Rust 整环单测（`oc_engine::transient_gateway_tests::transient_cap_password_fallback_respects_retry_after`），修复前确认未等待即发出第 3 次尝试而失败、修复后按 45 秒 `Retry-After` 排程并在到时后用密码发起重试通过。
+
+### 154.4 后台服务重启接管登录期保护时保留「关掉局域网直连」（低项 3）
+
+- **现象与原因**：`NetworkGuard::adopt_at_start`（`core/src/network_guard.rs`）接管带 `login_port` 的 `guard.json` 时，直接重建 `Inputs::login(...)`，内部走 `LoginNetworks::default().on(physical)`（`lan_closed = false`），导致用户先前关掉「本地局域网直连」后，后台服务崩溃/升级重启接管时重新把局域网网段放开，且新进程的 `state.login.lan_closed` 也回到 `false`。
+- **做法**：在 `Inputs` 持久化可选字段 `lan_closed`（`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`，兼容旧版 `guard.json`），`apply_locked` 写入当前 `s.login.lan_closed`；`adopt_at_start` 同时结合 `saved.inputs.lan_closed` 与 `lan_left_out`（兼容无该字段的旧版记录）恢复 `s.login.lan_closed`，接管纯登录态时保留原 `allow_networks`，由分流隧道降级为登录态时用恢复后的 `s.login.on(...)` 计算，不再放开局域网。
+- **验证级别**：Rust 核心单测（`network_guard::tests::adopt_at_start_preserves_closed_lan_for_login_hold`），修复前确认重启接管后规则从 10 条变成 11 条（重新加入局域网放行）且 `is_lan_closed_locked()` 归假而失败，修复后重启接管及后续 `install_login` 均保持局域网关闭通过。

@@ -81,6 +81,9 @@ pub struct Inputs {
     pub negotiated_flow: Option<crate::relay::DatagramFlow>,
     #[serde(default)]
     pub login_generation: u64,
+    /// True when 本地局域网直连 was turned off while this policy was persisted (§154.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_closed: bool,
 }
 
 impl Inputs {
@@ -634,6 +637,9 @@ impl Guard {
 
     fn apply_locked(self:&Arc<Self>,s:&mut State,holder:&str,connected:bool,inputs:&Inputs)->Option<String> {
         if connected { self.clear_old_state_notice(); }
+        let mut inputs = inputs.clone();
+        inputs.lan_closed = s.login.lan_closed;
+        let inputs = &inputs;
         let Some(anchor)=text(connected,inputs) else {return Some("pf 兜底未生效：规则生成被拒".into())};
         if inputs.direct_table && !inputs.block_direct {
             let mut base=inputs.clone();base.block_direct=true;
@@ -1113,9 +1119,16 @@ impl Guard {
         // the complete blocking rules from `saved` so crashes right after
         // writing guard.json (initial load or server/allowlist reload) install
         // the exact new blocking policy rather than an empty or stale anchor (§145.3).
+        let lan_closed = saved.inputs.lan_closed
+            || (!saved.inputs.physical_if.is_empty()
+                && lan_left_out(&saved.inputs.allow_networks, &own_lan_addresses()).unwrap_or(false));
+        s.login.lan_closed = lan_closed;
         let confirmed = if let Some(port) = saved.inputs.login_port {
             s.own_generation = s.own_generation.max(saved.inputs.login_generation);
+            let preserved_allow = saved.inputs.tunnel_if.is_empty().then(|| saved.inputs.allow_networks.clone());
             saved.inputs = Inputs::login(&saved.inputs.physical_if, saved.inputs.gateway_ips.clone(), port);
+            saved.inputs.allow_networks = preserved_allow.unwrap_or_else(|| s.login.on(&saved.inputs.physical_if));
+            saved.inputs.lan_closed = lan_closed;
             saved.inputs.login_generation = s.own_generation;
             saved.connected = false;
             saved.direct = None;
