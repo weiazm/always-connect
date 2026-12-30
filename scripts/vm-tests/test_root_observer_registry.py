@@ -99,6 +99,31 @@ class RootObserverRegistryTests(unittest.TestCase):
         check_all = _extract_observer_checker()
         self.assertEqual(check_all({"MIG-99", "MIG-05"}), ["MIG-99"])
 
+    def test_every_literal_protection_request_name_is_handled(self):
+        src = protection_cases._OBSERVER
+        case_block = src.split("case name\n", 1)[1].split("\n    rescue StandardError", 1)[0]
+        whens = re.findall(r"^      when\s+(.+)$", case_block, re.M)
+        self.assertTrue(whens, "Could not locate when branches in protection_cases._OBSERVER")
+        literals = []
+        for path in sorted(VM_TESTS_DIR.glob("cases_*.rb")):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"protection_request\(\s*[^,]+,\s*'([^']+)'", text):
+                literals.append((path.name, match.group(1)))
+        self.assertTrue(literals)
+        ruby_lines = ["ARGV.each do |name|", "  handled = case name"]
+        for clause in whens:
+            ruby_lines.append(f"  when {clause} then true")
+        ruby_lines.extend(["  else false", "  end", "  puts name unless handled", "end"])
+        unique_names = sorted({name for _, name in literals})
+        res = subprocess.run(["ruby", "-e", "\n".join(ruby_lines), *unique_names],
+                             capture_output=True, text=True, check=True)
+        unhandled = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        self.assertEqual(unhandled, [], f"Unhandled protection_request literal names: {unhandled}")
+        # Negative check: released-after-panel-reset (the OWN-TUN-31 bug) must be caught.
+        neg = subprocess.run(["ruby", "-e", "\n".join(ruby_lines), "released-after-panel-reset"],
+                             capture_output=True, text=True, check=True)
+        self.assertEqual(neg.stdout.strip(), "released-after-panel-reset")
+
 
 if __name__ == "__main__":
     unittest.main()

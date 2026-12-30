@@ -1509,7 +1509,7 @@ def case_own_tun_31(scratch)
       helper_log_lines = lines.size
       true
     end
-    released = protection_request(session.id, 'released-after-panel-reset', seconds: 8)
+    released = protection_request(session.id, 'released-0', seconds: 8)
     check(released.fetch('rules').zero?, 'Protection rules remained after panel network reset')
     check(protection_https(session.address).zero?, 'Direct HTTPS failed after panel network reset')
     sleep 6
