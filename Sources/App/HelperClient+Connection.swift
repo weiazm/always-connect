@@ -555,7 +555,9 @@ extension HelperClient {
         guard HelperInstaller.installedHelperMatchesBundle else {
             resetGatewayPreparation()
             loginIntentActive = false
-            loginProtectionNotice = "请更新后台服务。网络拦截尚未确认，已停止登录。"
+            loginProtectionNotice = (networkHeld || state != .disconnected)
+                ? "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。"
+                : "请更新后台服务。网络拦截尚未确认，已停止登录。"
             return false
         }
         // The service uses the current static networks when it installs
@@ -1142,10 +1144,15 @@ extension HelperClient {
     func resumeOwnSessionIfOrphaned(stateCode: Int) {
         guard stateCode != State.disconnected.rawValue,
               relay == nil, retiringRelay == nil,
-              ProfileStore.loadAppSettings().clientCertificate != "none",
-              !(stateCode == State.connected.rawValue && protectsDrops && !HelperInstaller.installedHelperMatchesBundle),
-              sessions.claimOrphaned()
+              ProfileStore.loadAppSettings().clientCertificate != "none"
         else { return }
+        if protectsDrops && !HelperInstaller.installedHelperMatchesBundle {
+            if stateCode != State.connected.rawValue {
+                loginProtectionNotice = "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。"
+            }
+            return
+        }
+        guard sessions.claimOrphaned() else { return }
         _ = connectWithStoredCredentials()
     }
 

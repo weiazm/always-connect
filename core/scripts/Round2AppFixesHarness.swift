@@ -195,6 +195,37 @@ struct Round2AppFixesHarness {
                   "R2-10C: matching Helper syncs normally while connected")
         }
 
+        // 7. MIG-07 (R2-10B): abnormal cert-relay App swap while old Helper stays in .reconnecting.
+        // Candidate App must NOT call connectWithStoredCredentials() against the outdated Helper
+        // (which would stamp the contradictory "网络拦截尚未确认" notice), and must surface a truthful
+        // update-Helper notice instead; when already connected it must stay silent and not disturb.
+        do {
+            let c = resetEnv()
+            HelperInstaller.installedHelperOutdated = true
+            c.state = .reconnecting
+            c.resumeOwnSessionIfOrphaned(stateCode: HelperClient.State.reconnecting.rawValue)
+            check(c.connectCalls.isEmpty,
+                  "MIG-07: outdated Helper in .reconnecting skips orphaned reconnect attempt (calls=\(c.connectCalls.count))")
+            check(c.loginProtectionNotice?.contains("更新后台服务") == true
+                  && c.loginProtectionNotice?.contains("网络仍处拦截") == true
+                  && c.loginProtectionNotice?.contains("尚未确认") != true,
+                  "MIG-07: outdated Helper in .reconnecting shows truthful held-network update notice (got: \(c.loginProtectionNotice ?? "nil"))")
+
+            let cConn = resetEnv()
+            HelperInstaller.installedHelperOutdated = true
+            cConn.state = .connected
+            cConn.resumeOwnSessionIfOrphaned(stateCode: HelperClient.State.connected.rawValue)
+            check(cConn.connectCalls.isEmpty && cConn.loginProtectionNotice == nil,
+                  "MIG-07: outdated Helper in .connected leaves live tunnel undisturbed with no false notice")
+
+            let cMatch = resetEnv()
+            HelperInstaller.installedHelperOutdated = false
+            cMatch.state = .reconnecting
+            cMatch.resumeOwnSessionIfOrphaned(stateCode: HelperClient.State.reconnecting.rawValue)
+            check(cMatch.connectCalls == [false],
+                  "MIG-07: matching Helper in .reconnecting still resumes orphaned cert-relay session")
+        }
+
         if failures == 0 {
             print("ALL PASS (round2-app-fixes)")
         } else {

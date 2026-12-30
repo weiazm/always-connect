@@ -26,6 +26,7 @@ client_members = [
     declaration(client_src, 'func switchServer(to target: String)'),
     declaration(client_src, 'private func restartSession(at target: String)'),
     declaration(client_src, 'func pushDropProtection(completion: (() -> Void)? = nil)'),
+    declaration(client_src, 'func resumeOwnSessionIfOrphaned(stateCode: Int)'),
     declaration(client_src, 'func syncProxyOnly()'),
     declaration(client_src, 'private func sendEgressDetailed(', optional=True),
     declaration(client_src, 'func sendEgress(_ config: EgressProtection,'),
@@ -52,6 +53,7 @@ struct EgressProtection: Equatable, Codable {
 struct AppSettings {
     var isDropProtectionOn: Bool = true
     var egressProtection: EgressProtection?
+    var clientCertificate: String? = "cert-sha256"
 }
 
 struct Profile {
@@ -75,7 +77,13 @@ enum HelperInstaller {
 final class Sessions {
     enum Reason { case serverChanged, manualStop, disconnect }
     var invalidated: [Reason] = []
+    var claimedOrphan = false
     func invalidate(_ r: Reason) { invalidated.append(r) }
+    func claimOrphaned() -> Bool {
+        guard !claimedOrphan else { return false }
+        claimedOrphan = true
+        return true
+    }
 }
 
 final class OnDemand {
@@ -124,6 +132,9 @@ final class HelperClient {
     var protectedLoginRetryPending: Bool = false
     var loginProtectionNotice: String?
     var helperIgnoresDropSetting: Bool = false
+    var protectsDrops: Bool { ProfileStore.loadAppSettings().isDropProtectionOn || helperIgnoresDropSetting }
+    var relay: AnyObject?
+    var retiringRelay: AnyObject?
     var egressSavePending: Bool = false
     var restartSessionGeneration: UInt64 = 0
 
