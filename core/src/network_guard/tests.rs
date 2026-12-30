@@ -1700,8 +1700,8 @@ esac
         "登录保护规则无效"
     );
 
-    // 6. note_allow_networks + is_lan_closed_locked.
-    assert_eq!(guard.note_allow_networks(&[]), None);
+    // 6. note_allow_networks + is_lan_closed_locked (explicit own_lans so macOS host IPs don't skew).
+    assert_eq!(guard.note_allow_networks_with_own(&[], &[]), None);
     assert!(!guard.is_lan_closed_locked());
     assert_eq!(guard.note_allow_networks_with_own(&[], &[0xC0A8_0105]), None);
     assert!(guard.is_lan_closed_locked());
@@ -2045,10 +2045,10 @@ fn release_unload_and_repersist_both_fail_keeps_release_token() {
         dir.path().join("pf-release-token").is_file(),
         "pf-release-token must be kept when both unload and guard.json re-persist fail"
     );
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("pf-release-token")).unwrap().trim(),
-        "42"
-    );
+    let raw_tok = std::fs::read_to_string(dir.path().join("pf-release-token")).unwrap();
+    let mut tok_lines = raw_tok.lines();
+    assert_eq!(tok_lines.next(), Some("42"));
+    assert_eq!(tok_lines.next(), Some("boot=B1"));
 }
 
 #[test]
@@ -2085,4 +2085,143 @@ fn adopt_at_start_different_boot_clears_stale_release_token() {
         !dir.path().join("pf-release-token").exists(),
         "reboot cleanup must also remove stale pf-release-token from the earlier boot"
     );
+}
+
+#[test]
+fn adopt_at_start_stale_boot_release_token_without_guard_json_is_dropped_and_reacquires_pf() {
+    // Round-2 review R2-1A: if the Mac rebooted right after guard.json was
+    // removed mid-release (leaving only pf-release-token), the old boot's
+    // token is invalid in the new kernel. adopt_at_start must drop it without
+    // poisoning s.pf.token so the first apply on the new boot still calls
+    // `pfctl -E` even when PF is already enabled externally.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let fail_x = dir.path().join("fail-x");
+    let fail_flush = dir.path().join("fail-flush");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *\"-F rules\"*) [ -f '{}' ] && exit 1 ;;\n\
+               *\"-X 42\"*) [ -f '{}' ] && exit 1 ;;\n\
+               *\"-s info\"*) echo 'Status: Enabled'; exit 0 ;;\n\
+             esac\n",
+            log.display(),
+            fail_flush.display(),
+            fail_x.display()
+        ),
+    );
+    // Boot 1 ("OLD_BOOT"): load PF, then fail mid-release after guard.json removal
+    // so only pf-release-token remains on disk across power loss.
+    let guard_old = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("OLD_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard_old.owner_attached();
+    let h1 = guard_old.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(guard_old.apply(&h1, false, &inputs), None);
+    std::fs::write(&fail_flush, "").unwrap();
+    std::fs::create_dir(dir.path().join("guard.json.tmp")).unwrap();
+    assert!(guard_old.release(None, reason::USER));
+    assert!(!dir.path().join("guard.json").exists());
+    assert!(dir.path().join("pf-release-token").is_file());
+    let _ = std::fs::remove_file(&fail_flush);
+    let _ = std::fs::remove_dir(dir.path().join("guard.json.tmp"));
+    let _ = std::fs::write(&log, "");
+    // Boot 2 ("NEW_BOOT"): old boot's token 42 is invalid (`pfctl -X 42` fails)
+    // and another service already has PF enabled.
+    std::fs::write(&fail_x, "").unwrap();
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("NEW_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.adopt_at_start();
+    assert!(
+        !dir.path().join("pf-release-token").exists(),
+        "stale-boot pf-release-token must be removed even when guard.json is absent"
+    );
+    let after_adopt = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !after_adopt.contains("-X 42"),
+        "stale-boot token must not be passed to pfctl -X: {after_adopt}"
+    );
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("-E"),
+        "first load on new boot must still acquire a kernel PF token via pfctl -E: {logged}"
+    );
+}
+
+#[test]
+fn adopt_at_start_preserves_closed_lan_for_login_hold() {
+    // Low item 3 (DESIGN §154.4): Restarting the helper during login protection
+    // (or downgrading a split hold with login_port) must preserve `lan_closed`
+    // and never re-open LAN direct rules via `Inputs::login(...)`.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    // Pick an attached private-LAN interface if this host has one so the test
+    // exercises real `own_networks(physical)` re-injection as well as `lan_closed`.
+    let attached = crate::direct_routes::attached_interfaces();
+    let real_lan_if = attached
+        .iter()
+        .find_map(|(iface, (lo, hi))| {
+            let (first, last) = (std::net::Ipv4Addr::from(*lo), std::net::Ipv4Addr::from(*hi));
+            let prefix = (*lo ^ *hi).leading_zeros();
+            (first.is_private() && last.is_private() && prefix >= 8).then(|| iface.clone())
+        })
+        .unwrap_or_else(|| "en0".into());
+
+    let guard1 = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("SAME_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard1.close_lan(true);
+    let holder1 = guard1.new_own_holder();
+    let login_inputs = Inputs::login(&real_lan_if, vec!["198.51.100.7".into()], 443);
+    guard1.install_login(&holder1, &login_inputs).unwrap();
+    assert!(guard1.held_locked().unwrap().1.allow_networks.is_empty());
+
+    // Simulate helper restart on the same boot.
+    let guard2 = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("SAME_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard2.adopt_at_start();
+    assert!(
+        guard2.is_lan_closed_locked(),
+        "adopt_at_start must restore lan_closed = true so subsequent login holds also keep LAN closed"
+    );
+    let adopted = guard2.held_locked().unwrap().1;
+    assert!(
+        adopted.allow_networks.is_empty(),
+        "adopt_at_start must not re-add default LAN networks when LAN direct was off: {:?}",
+        adopted.allow_networks
+    );
+    // A subsequent login hold before the App re-pushes settings must keep LAN closed too.
+    let holder2 = guard2.new_own_holder();
+    guard2.install_login(&holder2, &login_inputs).unwrap();
+    assert!(
+        guard2.held_locked().unwrap().1.allow_networks.is_empty(),
+        "follow-up install_login after adopt_at_start must keep LAN closed"
+    );
+    guard2.release(None, reason::USER);
 }

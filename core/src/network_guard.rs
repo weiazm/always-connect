@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod login_deadline;
+mod login_flow;
 mod login_networks;
 mod pfctl;
 pub use login_deadline::LoginDeadlineStatus;
@@ -80,6 +81,9 @@ pub struct Inputs {
     pub negotiated_flow: Option<crate::relay::DatagramFlow>,
     #[serde(default)]
     pub login_generation: u64,
+    /// True when 本地局域网直连 was turned off while this policy was persisted (§154.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_closed: bool,
 }
 
 impl Inputs {
@@ -224,6 +228,7 @@ struct State {
     /// Grace clock: Some(generation) while one runs.
     grace: Option<u64>,
     grace_generation: u64,
+    dtls_flow_generation: u64,
     login_deadline: Option<LoginDeadline>,
     login_deadline_needs_recovery: bool,
     direct: BTreeSet<String>,
@@ -247,6 +252,7 @@ pub struct Guard {
     snapshot: OrderedMutex<Snapshot>,
     grace_wake: OrderedCondvar,
     login_wake: OrderedCondvar,
+    dtls_wake: OrderedCondvar,
     on_grace_expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Set when old connections could not all be cleared before a login
     /// that went ahead anyway (§94.2); shown on the panel until the next
@@ -293,6 +299,7 @@ impl Guard {
                 owner_present: false,
                 grace: None,
                 grace_generation: 0,
+                dtls_flow_generation: 0,
                 login_deadline: None,
                 login_deadline_needs_recovery: false,
                 direct: BTreeSet::new(),
@@ -301,6 +308,7 @@ impl Guard {
             snapshot: OrderedMutex::new(LockRank::NetworkGuardSnapshot, Snapshot::default()),
             grace_wake: OrderedCondvar::new(),
             login_wake: OrderedCondvar::new(),
+            dtls_wake: OrderedCondvar::new(),
             old_state_notice: Mutex::new(None),
             persist_notice: Mutex::new(None),
             on_grace_expired: Mutex::new(None),
@@ -535,45 +543,6 @@ impl Guard {
         self.snapshot.lock().unwrap().record.clone()
     }
 
-    /// Only amend the narrow login policy of this exact engine. Returning to
-    /// TCP-only must never overwrite a newer normal tunnel or another owner.
-    pub(crate) fn allow_login_flow(self: &Arc<Self>, holder: &str, flow: &crate::relay::DatagramFlow) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let Some(record) = state.record.as_ref() else { return false; };
-        if !state.owner_present || record.holder != holder || Self::is_stale(&state, holder)
-            || Self::is_suppressed(&state, holder) || record.connected ||
-            !record.inputs.tunnel_if.is_empty() || record.inputs.login_port.is_none() {
-            return false;
-        }
-        if record.inputs.negotiated_flow.as_ref() == Some(flow) { return true; }
-        let mut next = record.inputs.clone();
-        next.negotiated_flow = Some(flow.clone());
-        if text(false, &next).is_none() { return false; }
-        // Arm the expiry before loading the rule. It also works while the
-        // engine queue is busy. A failed withdrawal is retried while the
-        // exact socket and owner still hold the login policy.
-        let guard = Arc::downgrade(self);
-        let expiry_holder = holder.to_owned();
-        let flow = flow.clone();
-        if std::thread::Builder::new().name("ac-dtls-bootstrap".into()).stack_size(64 * 1024).spawn(move || {
-            std::thread::sleep(Duration::from_secs(15));
-            while let Some(guard) = guard.upgrade() {
-                if guard.expire_login_flow(&expiry_holder, &flow) { break; }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }).is_err() { return false; }
-        self.apply_locked(&mut state, holder, false, &next).is_none()
-    }
-
-    pub(crate) fn expire_login_flow(self: &Arc<Self>, holder: &str, flow: &crate::relay::DatagramFlow) -> bool {
-        let mut s = self.state.lock().unwrap();
-        let Some(record) = s.record.as_ref() else { return true; };
-        if record.holder != holder || record.inputs.negotiated_flow.as_ref() != Some(flow) { return true; }
-        let mut inputs = record.inputs.clone();
-        inputs.negotiated_flow = None;
-        self.apply_locked(&mut s, holder, false, &inputs).is_none()
-    }
-
     pub fn verify_login(&self, holder: &str) -> Result<(), String> {
         let state = self.state.lock().unwrap();
         self.verify_login_locked(&state, holder, Instant::now() + Duration::from_secs(2))
@@ -685,6 +654,9 @@ impl Guard {
 
     fn apply_locked(self:&Arc<Self>,s:&mut State,holder:&str,connected:bool,inputs:&Inputs)->Option<String> {
         if connected { self.clear_old_state_notice(); }
+        let mut inputs = inputs.clone();
+        inputs.lan_closed = s.login.lan_closed;
+        let inputs = &inputs;
         let Some(anchor)=text(connected,inputs) else {return Some("pf 兜底未生效：规则生成被拒".into())};
         if inputs.direct_table && !inputs.block_direct {
             let mut base=inputs.clone();base.block_direct=true;
@@ -706,6 +678,7 @@ impl Guard {
             Ok(()) => {
                 s.confirmed = true;
                 self.publish_snapshot(s);
+                self.dtls_wake.notify_all();
             }
             Err(unconfirmed) => {
                 log(&format!("guard: {}", unconfirmed.log_reason()));
@@ -1125,14 +1098,22 @@ impl Guard {
         let saved: Option<Record> = std::fs::read(self.record_path()).ok().and_then(|d| serde_json::from_slice(&d).ok());
         let Some(mut saved) = saved else {
             let _ = std::fs::remove_file(self.record_path());
+            let mut stale_boot_token = false;
             if s.pf.token.is_none() {
-                s.pf.token = self.read_release_token();
+                match self.read_release_token_state() {
+                    ReleaseToken::Current(token) => s.pf.token = Some(token),
+                    ReleaseToken::StaleBoot => {
+                        stale_boot_token = true;
+                        let _ = std::fs::remove_file(self.release_token_path());
+                    }
+                    ReleaseToken::Empty => {}
+                }
             }
             // No record, nothing may be held: a crash between a load and
             // its record (or mid-release after guard.json removal) must not
             // leave an invisible block or leaked PF enable token.
             let _ = s.pf.unload("startup-no-record");
-            if s.pf.token.is_none() {
+            if s.pf.token.is_none() && !stale_boot_token {
                 let _ = std::fs::remove_file(self.release_token_path());
             }
             return;
@@ -1156,10 +1137,10 @@ impl Guard {
         // the complete blocking rules from `saved` so crashes right after
         // writing guard.json (initial load or server/allowlist reload) install
         // the exact new blocking policy rather than an empty or stale anchor (§145.3).
-        let confirmed = if let Some(port) = saved.inputs.login_port {
+        let confirmed = if let Some(mut next) = s.login.adopt(&saved.inputs, saved.inputs.login_port) {
             s.own_generation = s.own_generation.max(saved.inputs.login_generation);
-            saved.inputs = Inputs::login(&saved.inputs.physical_if, saved.inputs.gateway_ips.clone(), port);
-            saved.inputs.login_generation = s.own_generation;
+            next.login_generation = s.own_generation;
+            saved.inputs = next;
             saved.connected = false;
             saved.direct = None;
             s.direct.clear();
@@ -1196,7 +1177,9 @@ impl Guard {
         self.clear_login_deadline(s);
         s.grace = None;
         s.grace_generation += 1;
+        s.dtls_flow_generation = s.dtls_flow_generation.wrapping_add(1);
         self.grace_wake.notify_all();
+        self.dtls_wake.notify_all();
         if s.record.is_none() && !self.record_path().exists() {
             // Nothing recorded; still make sure our anchor is empty and any
             // deferred release token is returned.
@@ -1214,7 +1197,7 @@ impl Guard {
         // `pfctl -X` keeps the network open on restart AND still returns the
         // kernel PF token without leaking it.
         if let Some(token) = s.pf.token.as_deref() {
-            let _ = self.atomic_write(&self.release_token_path(), token.as_bytes(), Some(0o600));
+            let _ = self.write_release_token(token);
         }
         let _ = std::fs::remove_file(self.record_path());
         if s.pf.unload(why).is_err() {
@@ -1328,10 +1311,43 @@ impl Guard {
         self.persist_record(record)
     }
 
+    fn write_release_token(&self, token: &str) -> std::io::Result<()> {
+        // Line 1 stays a bare decimal token so shell recovery scripts
+        // (`reset-network.sh`, `uninstall.sh`) can read it with `IFS= read -r`;
+        // optional line 2 records `boot=<uuid>` so `adopt_at_start` drops
+        // expired tokens from an earlier boot without poisoning `s.pf.token` (R2-1A).
+        let body = match self.settings.boot.as_deref() {
+            Some(boot) if !boot.is_empty() => format!("{token}\nboot={boot}\n"),
+            _ => format!("{token}\n"),
+        };
+        self.atomic_write(&self.release_token_path(), body.as_bytes(), Some(0o600))
+    }
+
+    fn read_release_token_state(&self) -> ReleaseToken {
+        let Ok(raw) = std::fs::read_to_string(self.release_token_path()) else {
+            return ReleaseToken::Empty;
+        };
+        let mut lines = raw.lines();
+        let token = lines.next().unwrap_or("").trim();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return ReleaseToken::Empty;
+        }
+        if let Some(boot_line) = lines.next().map(str::trim) {
+            if let Some(saved_boot) = boot_line.strip_prefix("boot=") {
+                if !matches!(self.settings.boot.as_deref(), Some(cur) if cur == saved_boot) {
+                    return ReleaseToken::StaleBoot;
+                }
+            }
+        }
+        ReleaseToken::Current(token.to_owned())
+    }
+
+    #[cfg(test)]
     fn read_release_token(&self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.release_token_path()).ok()?;
-        let token = raw.trim();
-        (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit())).then(|| token.to_owned())
+        match self.read_release_token_state() {
+            ReleaseToken::Current(token) => Some(token),
+            ReleaseToken::Empty | ReleaseToken::StaleBoot => None,
+        }
     }
 
     fn write_release(&self, why: &str) {
@@ -1340,6 +1356,13 @@ impl Guard {
         let Ok(data) = serde_json::to_vec(&release) else { return };
         let _ = self.atomic_write(&self.release_path(), &data, None);
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseToken {
+    Empty,
+    Current(String),
+    StaleBoot,
 }
 
 #[cfg(test)]

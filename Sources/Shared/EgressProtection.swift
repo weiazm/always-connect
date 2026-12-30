@@ -47,9 +47,15 @@ struct TunnelDNSSettings: Codable, Equatable {
     var dns: DNSOverride
     var rules: [String]
 
+    private static func normalizeRule(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("regexp:") { return raw }
+        return raw.precomposedStringWithCanonicalMapping
+    }
+
     init(dns: DNSOverride, rules: [String]) {
         self.dns = dns
-        self.rules = rules
+        self.rules = rules.map(Self.normalizeRule)
     }
 
     private enum LegacyKeys: String, CodingKey { case companyDomains }
@@ -58,12 +64,13 @@ struct TunnelDNSSettings: Codable, Equatable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         dns = try values.decode(DNSOverride.self, forKey: .dns)
         if let rules = try values.decodeIfPresent([String].self, forKey: .rules) {
-            self.rules = rules
+            self.rules = rules.map(Self.normalizeRule)
         } else {
             let legacy = try decoder.container(keyedBy: LegacyKeys.self)
             let suffixes = try legacy.decodeIfPresent([String].self, forKey: .companyDomains) ?? []
             rules = suffixes.map {
-                let suffix = $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                let suffix = $0.precomposedStringWithCanonicalMapping
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
                 return suffix.contains(".") ? suffix : "domain:" + suffix
             }
         }

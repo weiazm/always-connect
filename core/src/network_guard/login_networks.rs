@@ -32,6 +32,20 @@ impl LoginNetworks {
         }
         networks.into_iter().collect()
     }
+
+    /// Restore `lan_closed` from a persisted record and preserve its login
+    /// allowlist (or recompute via `self.on` when downgrading a tunnel hold).
+    pub(super) fn adopt(&mut self, saved: &super::Inputs, port: Option<u16>) -> Option<super::Inputs> {
+        let lan_closed = saved.lan_closed
+            || (!saved.physical_if.is_empty() && lan_left_out(&saved.allow_networks, &own_lan_addresses()).unwrap_or(false));
+        self.lan_closed = lan_closed;
+        let port = port?;
+        let preserved = saved.tunnel_if.is_empty().then(|| saved.allow_networks.clone());
+        let mut next = super::Inputs::login(&saved.physical_if, saved.gateway_ips.clone(), port);
+        next.allow_networks = preserved.unwrap_or_else(|| self.on(&saved.physical_if));
+        next.lan_closed = lan_closed;
+        Some(next)
+    }
 }
 
 pub(super) fn own_networks_from<'a>(

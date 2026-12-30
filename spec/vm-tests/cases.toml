@@ -856,6 +856,33 @@ refs = ["DESIGN §135.4", "DESIGN §141"]
 notes = "提前排查 F-06：连接 Cisco 后主服务切到 utun，网卡上的系统代理不再出现在全局 scutil --proxy 中；验证连着 Cisco 时不断开不误报，并在系统代理真正生效的只开分流代理场景下验证体检与面板提醒"
 
 [[case]]
+id = "OWN-TUN-31"
+feature = "network-recovery"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_31"
+timeout_sec = 280
+harness = "batch"
+title = "连着模拟网关且开着断线保护时，从面板点「恢复网络」成功、不闪「安装后台服务」、不自动重连，且恢复后再连成功"
+steps = [
+  "连接模拟 CSTP 网关并开启断线保护，确认隧道与隧道 DNS 就绪",
+  "打开菜单栏面板点「恢复网络」并确认，在系统对话框输入管理员密码，恢复期间持续观察面板",
+  "确认收到 restore-complete 且无 restore-failed、直连 HTTPS 恢复、防火墙规则为空且后台服务重新就绪，静置 6 秒确认未自动重连",
+  "再次执行连接，确认重新连上模拟网关且隧道 DNS 正常",
+]
+expect = [
+  "面板点「恢复网络」以成功结束（restore-complete，无误报失败），恢复窗口期间面板未出现「安装后台服务」或「后台服务未运行」",
+  "恢复后回到直连且未自动重连 VPN，重登记后的空闲后台服务可再次成功建立隧道",
+]
+refs = ["DESIGN §153.1"]
+notes = "第二轮交叉审查 R2-12A/B：reset-network.sh --from-app 未先 bootout 时，面板轮询或 kill -9 触发 KeepAlive.Crashed 会拉起新后台服务导致最终复核误报失败甚至重装封网；本用例在真虚拟机验证端到端恢复与再连"
+
+[[case]]
 id = "CHAOS-01"
 feature = "route-ownership"
 type = "fault"
@@ -9173,6 +9200,34 @@ expect = [
 refs = ["DESIGN §146.3"]
 
 [[case]]
+id = "MIG-05"
+feature = "app-update"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "update-geo"
+isolation = "fresh-base"
+cuts_network = true
+requires = ["console", "own_cstp"]
+entry = "py:service_cases:case_mig_05"
+timeout_sec = 480
+harness = "batch"
+title = "连着 VPN 且开着断线保护与出口保护从 v0.7.33 换新 App（先不更新后台服务），验证掉线、断开、恢复网络与更新后自动接上"
+actions = ["app.update.install", "helper.install", "disconnect", "recover"]
+steps = [
+  "全新来宾安装 v0.7.33 及配套后台服务，配置自建隧道、断线保护与出口保护并连上 VPN",
+  "保持 v0.7.33 后台服务与活隧道不断，替换 AlwaysConnect.app 为候选版并取消首次自动更新后台服务弹窗",
+  "在新 App 配旧 v0.7.33 后台服务状态下依次验证：活隧道与隧道 DNS 未被破坏、主动掉线时断线保护持锁封网且状态如实显示、手动断开恢复直连、执行恢复网络保持直连",
+  "随后重新打开候选版 App 同意更新后台服务，验证后台服务换版为候选版且自动重新连上 VPN、断线保护与出口保护恢复生效",
+]
+expect = [
+  "换新 App 但未更新后台服务期间，不误接管或破坏已连接的隧道与隧道 DNS（R2-10B/C），掉线时 drop_protection.holding 如实回落 getNetworkHeld 为 true 且外网探测被拦（R2-10A）",
+  "混用期手动断开与恢复网络均干净恢复直连不困住用户；更新后台服务后 helper.matches_bundle 为 true、服务 PID 切换且自动连回 VPN 并恢复断线保护与出口保护",
+]
+refs = ["DESIGN §155"]
+notes = "第二轮用户操作路径对照审查（v0.7.33 → v0.7.36）新增的真实升级混用期虚拟机回归用例，覆盖 R2-10A/B/C。"
+
+[[case]]
 id = "EDGE-01"
 feature = "own-connection"
 type = "edge"
@@ -9787,24 +9842,27 @@ id = "TIME-05"
 feature = "network-recovery"
 type = "fault"
 priority = "P1"
-method = "mock"
-group = "host-mock"
-isolation = "shared"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+isolation = "fresh-clone"
 cuts_network = false
-requires = []
-entry = "mock:cd core && cargo test network_fallback"
-timeout_sec = 120
-title = "时钟回拨与连续 10 次暗唤醒下兜底租约、网络闸门与出口保护不误重置、不漏且可解封"
-run = [
-  "cd core && cargo test network_fallback",
-  "cd core && cargo test env_soak_tests",
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_time_05"
+timeout_sec = 360
+title = "真实来宾连续 10 轮暗唤醒与断线期暗唤醒下不误重置、断线保护零泄漏且 5 秒恢复直连"
+actions = ["connect", "disconnect", "status"]
+steps = [
+  "在签名来宾内连接模拟 CSTP 网关并开启断线保护",
+  "经宿主机 SIGSTOP/SIGCONT 连续执行 10 轮 2 秒冻结/1 秒清醒的暗唤醒周期，核对 status ≤ 1 秒响应、未触发误断开且隧道与 DNS 恢复正常",
+  "掉线并拒连使断线保护持锁拦截，再经历 2 轮暗唤醒核对 PF 拦截零泄漏，解除后隧道恢复且手动断开 5 秒内恢复直连",
 ]
 expect = [
-  "墙钟回拨 1 小时后兜底租约仍按清醒单调时间到期，不被推迟 1 小时",
-  "连续 10 轮睡眠-短暂暗唤醒（无物理网）期间绝不误触发 reset-network，断线保护全程无空档、出口保护缓存失效重建，断开立即解封不困住用户",
+  "真实签名来宾经宿主机 SIGSTOP/SIGCONT 连续 10 轮暗唤醒期间绝不误触发 reset-network、status 1 秒内响应且隧道与 DNS 恢复正常",
+  "掉线拦截期间再经历多轮暗唤醒，断线保护全程零泄漏，解除拦截后隧道恢复且手动断开 5 秒内恢复直连",
 ]
-refs = ["DESIGN §148"]
-notes = "离线闭环覆盖连续暗唤醒下的兜底时钟、网络闸门与出口保护；来宾真实睡眠唤醒通知夹具由专责线程交付后可直接复用接入"
+refs = ["DESIGN §148", "DESIGN §149"]
+notes = "已接入 Guest.pause / sleep_fixture.py 在真实签名来宾跑完 10 轮暗唤醒与断线期暗唤醒，同时保留离线 network_fallback / env_soak_tests 时钟回拨单测"
 
 # ───────────────────────── C-10 长时间运行资源稳定（DESIGN §148） ─────────────────────────
 
@@ -9877,6 +9935,29 @@ expect = [
   "预热 10 轮后连续运行 300 轮核心对象创建、上游更新与停止，打开文件句柄增长 <= 4",
 ]
 refs = ["DESIGN §148"]
+
+[[case]]
+id = "SOAK-04"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::timer"
+timeout_sec = 60
+title = "引擎单定时线程调度：千次设取消不增线程、停引擎即退出、起线程失败不丢重连、触发顺序一致"
+run = ["cd core && cargo test oc_engine::timer"]
+expect = [
+  "连续设置和取消 1000 次定时后仅起 1 个定时线程且进程线程数不增长",
+  "含长定时（3600s）的引擎停止后定时线程立即退出归零",
+  "注入定时线程创建失败后重连仍通过主循环 Inbox::recv_until 正常触发",
+  "乱序与同截止时间定时严格按 (due, seq) 顺序触发且已取消项不触发",
+]
+refs = ["DESIGN §158"]
+notes = "复现并根治 SOAK-01 20 轮连接断开后后台服务线程从 30 涨至 59/61 的定时线程堆积缺陷，以及 spawn 失败静默丢重连的隐患"
 
 [[case]]
 id = "SIM-01"

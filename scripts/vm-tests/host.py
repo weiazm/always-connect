@@ -89,7 +89,7 @@ HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "TRJ-03", "
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
 CSTP_KEY_CASES = (OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | env_time_soak_cases.CSTP_CASES
                   | no_real_mac_cases.TUNNEL_CASES
-                  | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"})
+                  | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07", "MIG-05"})
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_SECOND_NAME = "vm-cstp-b.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
@@ -2984,7 +2984,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     if not pending:
         return report
     fault_case_ids = {"DNS-17", "EGR-14", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "PRX-14",
-                      "PUB-06", "UPD-02", "TRJ-03", "NQ-02", "SYS-02", "LAN-03", "SLP-03"}
+                      "PUB-06", "UPD-02", "TRJ-03", "NQ-02", "SYS-02", "LAN-03", "SLP-03", "TIME-05"}
     # A fresh-base case may consume the guest (uninstall, recovery), so it
     # never shares its clone with the cases after it. Smoke deliberately
     # runs on one clone and orders such cases last.
@@ -3103,7 +3103,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                                     for case_id in selected),
                        record_boot=record_boot,
                        install_app=not (len(selected) == 1 and selected[0] in
-                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03", "UPD-05", "PERF-01"}))
+                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03", "UPD-05", "MIG-05", "PERF-01"}))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             # The worker log keeps where clone setup or teardown failed.

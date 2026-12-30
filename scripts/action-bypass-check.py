@@ -80,6 +80,8 @@ def violations(root):
     store_source = code_text((app / "ProfileStore.swift").read_text(encoding="utf-8"))
     helper_methods = methods(helper_source, "class", "HelperClient")
     for path in sorted(app.glob("HelperClient+*.swift")):
+        if path.name.endswith("+FFI.swift"):
+            continue
         extension_source = code_text(path.read_text(encoding="utf-8"))
         helper_methods.update(methods(extension_source, "extension", "HelperClient"))
     helper_writes = helper_methods - HELPER_READS

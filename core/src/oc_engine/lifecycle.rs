@@ -149,25 +149,40 @@ impl Shared {
     pub(super) fn timer(self: &Arc<Self>, c: &mut Core, timer: Timer, after: f64) {
         let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
         c.tokens[timer as usize] = token;
-        self.after(after, Event::Fire { timer, token });
+        self.timers.schedule(
+            self,
+            timer::TimerKey::Named(timer),
+            after,
+            Event::Fire { timer, token },
+        );
     }
 
-    pub(super) fn cancel(c: &mut Core, timer: Timer) {
+    pub(super) fn cancel(&self, c: &mut Core, timer: Timer) {
         c.tokens[timer as usize] = 0;
+        self.timers.cancel(timer::TimerKey::Named(timer), &self.inbox);
     }
 
     pub(super) fn after(self: &Arc<Self>, secs: f64, event: Event) {
-        let engine = Arc::downgrade(self);
-        let _ = std::thread::Builder::new().name("ac-engine-timer".into()).stack_size(32 * 1024).spawn(move || {
-            std::thread::sleep(Duration::from_secs_f64(secs.max(0.0)));
-            if let Some(engine) = engine.upgrade() { engine.send(event); }
-        });
+        let key = match &event {
+            Event::OfflineDeadline(_) => timer::TimerKey::OfflineDeadline,
+            Event::NetWatch { .. } => timer::TimerKey::NetWatch,
+            Event::StopKill { pid, generation } => timer::TimerKey::StopKill {
+                pid: *pid,
+                generation: *generation,
+            },
+            _ => self.timers.next_once_key(),
+        };
+        self.timers.schedule(self, key, secs, event);
     }
 
     pub(super) fn run(self: Arc<Self>) {
         let mut last_notice = None;
         loop {
-            let (event, waited) = self.inbox.recv();
+            self.timers.deliver_due_fallback(&self.inbox);
+            let deadline = self.timers.fallback_next_due();
+            let Some((event, waited)) = self.inbox.recv_until(deadline) else {
+                continue;
+            };
             // The thread has fallen behind: said once a minute, so that the
             // next such incident can be read from the log (§134.3).
             if waited > Duration::from_secs(2) && last_notice.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(60)) {
@@ -189,6 +204,7 @@ impl Shared {
             self.publish(&c);
             self.settle_gate(&c);
             if c.released && c.finished && !c.child_alive() {
+                self.timers.shutdown();
                 return;
             }
         }
@@ -344,6 +360,7 @@ impl Shared {
                     c.respawn_epoch += 1;
                     c.respawn_waiting = false;
                     c.respawn_deadline_ms = None;
+                    self.timers.cancel(timer::TimerKey::Respawn, &self.inbox);
                     self.report(c, "retry requested by the user");
                     self.spawn_next(c);
                 }
@@ -429,6 +446,7 @@ impl Shared {
         c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
         c.respawn_waiting = false;
         c.respawn_deadline_ms = None;
+        self.timers.cancel(timer::TimerKey::Respawn, &self.inbox);
         c.cstp_dns.retire_listener();
         self.retire_datagram(c);
         // Preserve the guard and its owner. A normal (non-manual)
@@ -444,10 +462,10 @@ impl Shared {
             }
         }
         c.driver.on_drop(false);
-        Self::cancel(c, Timer::ApprovalTimeout);
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ConnectHook);
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
         c.credential_sent_awake_ms = None;
@@ -607,11 +625,12 @@ impl Shared {
         c.approval_unanswered_armed = false;
         c.credential_sent_awake_ms = None;
         c.connect_hook_deadline_ms = None;
-        Self::cancel(c, Timer::ApprovalTimeout);
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
-        Self::cancel(c, Timer::ConnectHook);
-        Self::cancel(c, Timer::ForceKill);
+        self.cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ForceKill);
+        self.timers.cancel_all(&self.inbox);
         self.close_login_input(c);
         c.driver.on_manual_disconnect();
         self.publish(c);
@@ -641,6 +660,7 @@ impl Shared {
         c.in_drop_episode = false;
         self.report(c, detail);
         self.publish(c);
+        self.timers.stop_worker(&self.inbox);
         (self.hooks.terminal)(reason as i32);
         c.finished = true;
     }
@@ -713,9 +733,9 @@ impl Shared {
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
         c.credential_sent_awake_ms = None;
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalTimeout);
-        Self::cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalUnanswered);
         crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
         network_guard::log("[engine] no gateway reply after password within limit; expiring approval");
         self.close_login_input(c);
@@ -741,7 +761,7 @@ impl Shared {
         }
         c.connect_hook_timed_out = true;
         c.connect_hook_deadline_ms = None;
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ConnectHook);
         c.connect_hook_timeouts = c.connect_hook_timeouts.saturating_add(1);
         let detail = if c.connect_hook_timeouts >= 2 { LOGIN_CONFIG_REPEATED } else { LOGIN_CONFIG_TIMEOUT };
         c.last_error = Some(detail.to_owned());
@@ -770,7 +790,7 @@ impl Shared {
         if let Some(deadline) = c.approval_probe_deadline_ms {
             if now >= deadline {
                 c.approval_probe_deadline_ms = None;
-                Self::cancel(c, Timer::ApprovalProbe);
+                self.cancel(c, Timer::ApprovalProbe);
                 if c.credential_sent_at_ms.is_some() && c.child_alive() {
                     self.handle_approval_signal(c);
                 }
@@ -790,7 +810,7 @@ impl Shared {
         if let Some(deadline) = c.challenge.deadline_ms {
             if now >= deadline {
                 c.challenge.deadline_ms = None;
-                Self::cancel(c, Timer::Challenge);
+                self.cancel(c, Timer::Challenge);
                 self.challenge_timer(c);
             } else if woke {
                 let left = deadline.saturating_sub(now) as f64 / 1000.0;
@@ -803,6 +823,7 @@ impl Shared {
                     c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
                     c.respawn_waiting = false;
                     c.respawn_deadline_ms = None;
+                    self.timers.cancel(timer::TimerKey::Respawn, &self.inbox);
                     self.spawn_next(c);
                 } else if woke {
                     c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
@@ -824,13 +845,12 @@ impl Shared {
         c.respawn_waiting = true;
         c.respawn_deadline_ms = Some(deadline_ms);
         let epoch = c.respawn_epoch;
-        let weak = Arc::downgrade(self);
-        let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
-            std::thread::sleep(Duration::from_secs_f64(delay.max(0.0)));
-            if let Some(me) = weak.upgrade() {
-                me.send(Event::Respawn(epoch));
-            }
-        });
+        self.timers.schedule(
+            self,
+            timer::TimerKey::Respawn,
+            delay,
+            Event::Respawn(epoch),
+        );
     }
 
     // MARK: Approval wait (§30.9, §136.1)
@@ -868,8 +888,8 @@ impl Shared {
         c.credential_sent_awake_ms = None;
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
         let detail = if c.cstp_dns.accepted().is_some() { TUNNEL_NEGOTIATED } else { "approval answered" };
         self.leave_approval_wait(c, detail);
     }
@@ -880,7 +900,7 @@ impl Shared {
         if c.driver.state != SessionStatus::AwaitingApproval {
             return;
         }
-        Self::cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalTimeout);
         c.driver.on_approval_timeout();
         self.report(c, detail);
     }
@@ -924,10 +944,10 @@ impl Shared {
         }
         c.child = None;
         *self.child_pid.lock().unwrap() = None;
-        Self::cancel(c, Timer::ForceKill);
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ForceKill);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ConnectHook);
         if c.approval_probe_deadline_ms.is_some_and(|deadline| exit_real >= deadline) {
             c.approval_waited = true;
         }
@@ -1066,7 +1086,11 @@ impl Shared {
                         if !c.cookie_fallback_used {
                             c.force_password_once = true;
                             c.transient_password_in_flight = true;
-                            self.spawn_next(c);
+                            if let Some(delay) = retry_after_delay.filter(|d| *d > 0.0) {
+                                self.respawn_after(c, delay);
+                            } else {
+                                self.spawn_next(c);
+                            }
                             return;
                         }
                     } else {

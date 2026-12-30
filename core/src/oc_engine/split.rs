@@ -5,6 +5,8 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 impl Core {
     pub(super) fn request_reroute(&self, reason: &'static str) {
+        #[cfg(test)]
+        self.reroute_log.lock().unwrap().push(reason);
         if !self.config.no_routes && !self.config.test_active {
             crate::reroute::request(reason);
         }
@@ -807,6 +809,7 @@ impl Shared {
     /// OpenConnect keeps the script-tun device and does not call either
     /// reconnect hook. The old device alone is no proof of a live transport.
     pub(super) fn begin_script_tun_reconnect(&self, c: &mut Core) {
+        let _ = self.settle_tunnel_stability(c);
         self.retire_datagram(c);
         c.cstp_dns = Default::default();
         c.tunnel_retrying = true;
@@ -820,6 +823,7 @@ impl Shared {
             self.sync_proxy(c);
         }
         self.report(c, "隧道断了，正在重连…");
+        c.request_reroute(crate::reroute::CONNECTION);
     }
 
     pub(super) fn finish_script_tun_reconnect(&self, c: &mut Core) {
@@ -833,6 +837,21 @@ impl Shared {
         } else {
             self.update_forwarder(c);
         }
+        if c.tunnel_if.is_some() {
+            let _ = self.settle_tunnel_stability(c);
+            c.cookie_fallback_used = false;
+            c.force_password_once = false;
+            c.transient_password_in_flight = false;
+            c.captured_cookie_in_attempt = false;
+            c.transient_password_attempted_at = None;
+            c.silent_since = None;
+            c.transient_since = None;
+            c.transient_attempts = 0;
+            c.tunnel_connected_at_ms = Some(self.now_ms());
+            c.server_disconnected = false;
+            c.server_disconnect_reason = None;
+            c.request_reroute(crate::reroute::CONNECTION);
+        }
         let detail = if c.tunnel_if.is_some() { "tunnel up" } else { TUNNEL_NEGOTIATED };
         self.report(c, c.problem().unwrap_or(detail));
     }
@@ -843,7 +862,7 @@ impl Shared {
         let pairs: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
         match event {
             "connect" => {
-                Self::cancel(c, Timer::ConnectHook);
+                self.cancel(c, Timer::ConnectHook);
                 c.connect_hook_deadline_ms = None;
                 if self.lost_routes_in_login(c) { return; }
                 let hook_start = Instant::now();
@@ -927,8 +946,8 @@ impl Shared {
                 c.tunnel_if = tun.clone();
                 self.remember_tunnel(c);
                 self.update_forwarder(c);
-                Self::cancel(c, Timer::ApprovalTimeout);
-                Self::cancel(c, Timer::ApprovalUnanswered);
+                self.cancel(c, Timer::ApprovalTimeout);
+                self.cancel(c, Timer::ApprovalUnanswered);
                 c.approval_probe_deadline_ms = None;
                 c.approval_unanswered_armed = false;
                 c.credential_sent_awake_ms = None;

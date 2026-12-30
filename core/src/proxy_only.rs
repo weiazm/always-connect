@@ -645,6 +645,7 @@ impl ProxyOnly {
 
     /// New rules from the App (the split list with the proxies in it).
     pub fn update_rules(&mut self, lines: Vec<String>) {
+        if self.lines == lines && self.error.is_none() { return; }
         let change = (self.lines != lines).then_some(crate::reroute::RULES);
         self.lines = lines;
         if self.paused_reason.is_some() { return; }
@@ -1030,7 +1031,7 @@ impl ProxyOnly {
             .is_some_and(|e| e.local_policy() != LocalPolicy::Bypass);
         match active_egress {
             Some(cfg) => match &self.egress {
-                Some(ctl) => ctl.update(cfg),
+                Some(ctl) => ctl.update_if_changed(cfg),
                 None => {
                     let hook = self.egress_probe.clone()
                         .unwrap_or_else(|| Arc::new(|_: &crate::egress_control::ProbeRequest, _| None));

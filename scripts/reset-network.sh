@@ -630,7 +630,7 @@ processes_absent() {
 }
 
 daemon_quiescent() {
-    processes_absent daemon_pids && { [ "$FROM_APP" = 1 ] || ! daemon_registered; }
+    processes_absent daemon_pids && ! daemon_registered
 }
 
 wait_for_stop() {
@@ -645,14 +645,16 @@ wait_for_stop() {
 stop_background_service() {
     local p pids status=0
     if daemon_registered; then
-        if [ "$FROM_APP" = 0 ]; then
-            say "unload the background service"
-            run launchctl bootout "system/$LABEL"
-            UNLOADED=1
-        else
-            say "stop the background service"
-            run launchctl kill SIGTERM "system/$LABEL"
-        fi
+        # Unload for both standalone and --from-app recovery (DESIGN §153.1):
+        # launchctl bootout never marks the service disabled, prevents
+        # KeepAlive.Crashed or panel MachServices polling from respawning
+        # the daemon mid-cleanup, and reload_background_service loads it
+        # back idle after the final safety pass (or on EXIT/HUP/INT/TERM).
+        say "unload the background service"
+        # Mark before bootout so a signal arriving while bootout is running
+        # still triggers reload_background_service in on_recovery_exit (§153.1).
+        UNLOADED=1
+        run launchctl bootout "system/$LABEL"
     fi
     if [ "$DRY" = 0 ] && wait_for_stop daemon_quiescent; then return 0; fi
     pids=$(daemon_pids) || status=$?
@@ -662,6 +664,42 @@ stop_background_service() {
         run kill -9 "$p"
     done
     [ "$DRY" = 1 ] || wait_for_stop daemon_quiescent
+}
+
+reload_background_service() {
+    [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ] && [ "${DRY:-0}" = 0 ] && [ -f "${PLIST:-}" ] || return 0
+    if ! processes_absent daemon_pids; then
+        return 0
+    fi
+    if [ "${PROCESSES_CONFIRMED:-1}" != 1 ] && [ "${FROM_APP:-0}" = 0 ]; then
+        return 0
+    fi
+    RELOAD_ATTEMPTED=1
+    say "load the background service again (idle)"
+    local attempt
+    for attempt in 1 2 3; do
+        if daemon_registered; then
+            UNLOADED=0
+            return 0
+        fi
+        if run launchctl bootstrap system "$PLIST"; then
+            UNLOADED=0
+            return 0
+        fi
+        [ "$attempt" -lt 3 ] && sleep 0.5
+    done
+    if declare -F note_failed >/dev/null 2>&1; then
+        note_failed "重新登记空闲后台服务"
+    fi
+    return 1
+}
+
+on_recovery_exit() {
+    trap '' HUP INT TERM
+    if [ "${RELOAD_ATTEMPTED:-0}" = 0 ]; then
+        reload_background_service || true
+    fi
+    [ -n "${RESET_TMP:-}" ] && /bin/rm -rf "$RESET_TMP"
 }
 
 stop_recovery_app() {
@@ -680,6 +718,13 @@ stop_recovery_app() {
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 UNLOADED=0
 PROCESSES_CONFIRMED=1
+RELOAD_ATTEMPTED=0
+if [ "$DRY" = 0 ]; then
+    trap on_recovery_exit EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 if stop_background_service; then
     if [ "$FROM_APP" = 0 ]; then
         stop_recovery_app || PROCESSES_CONFIRMED=0
@@ -717,7 +762,20 @@ if [ -f "$SUPPORT/guard.json" ]; then
         TOKEN=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$SUPPORT/guard.json" 2>/dev/null | head -n 1 || true)
     fi
 fi
-[ -n "$TOKEN" ] || TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/pf-release-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
+if [ -z "$TOKEN" ] && [ -f "$SUPPORT/pf-release-token" ] && [ ! -L "$SUPPORT/pf-release-token" ]; then
+    TOKEN_LINE1=""; TOKEN_LINE2=""
+    { IFS= read -r TOKEN_LINE1 || true; IFS= read -r TOKEN_LINE2 || true; } < "$SUPPORT/pf-release-token" 2>/dev/null || true
+    case "$TOKEN_LINE2" in
+        boot=*)
+            PF_CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)
+            [ -n "$PF_CUR_BOOT" ] && [ "${TOKEN_LINE2#boot=}" = "$PF_CUR_BOOT" ] \
+                && TOKEN=$(printf '%s' "$TOKEN_LINE1" | /usr/bin/tr -cd '0-9' || true)
+            ;;
+        *)
+            TOKEN=$(printf '%s' "$TOKEN_LINE1" | /usr/bin/tr -cd '0-9' || true)
+            ;;
+    esac
+fi
 PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
 for f in guard.json pf-release-token pf-state.json; do
     [ -e "$SUPPORT/$f" ] && { say "forget held state $f"; run rm -f "$SUPPORT/$f" || note_failed "删除 $f"; }
@@ -906,16 +964,11 @@ if [ "$FROM_APP" = 0 ] && [ "$DRY" = 0 ]; then
     fi
 fi
 
-# The background service back in place, idle: nothing is held any more,
-# so it starts only when the App asks and exits again without it.
-if [ "$UNLOADED" = 1 ] && [ "$KEEP_UNLOADED" = 0 ] && [ "$PROCESSES_CONFIRMED" = 1 ] && [ -f "$PLIST" ]; then
-    say "load the background service again (idle)"
-    run launchctl bootstrap system "$PLIST" || note_failed "重新登记空闲后台服务"
-fi
-
 # Final safety pass: if any AlwaysConnect process survived earlier stop steps
 # (or timed out), it may have reloaded our PF anchor after Step 2. Report any
 # surviving processes explicitly and re-check / re-flush our PF anchor (§145.4).
+# Run BEFORE reloading the background service so --from-app panel polling
+# cannot wake a fresh daemon and trigger a false surviving-process failure (§153.1).
 if [ "$DRY" = 0 ] && declare -F clear_our_anchor >/dev/null 2>&1; then
     SURVIVING_PROCS=""
     add_surviving() {
@@ -970,6 +1023,12 @@ if [ "$DRY" = 0 ] && declare -F clear_our_anchor >/dev/null 2>&1; then
     fi
 fi
 
+# The background service back in place, idle: nothing is held any more,
+# so it starts only when the App asks and exits again without it.
+# Runs AFTER the final safety pass with bounded retries on transient bootout
+# teardown errors so the service is never left unloaded (§153.1).
+reload_background_service || true
+
 # 6 verify
 [ -n "${FAILED_STEPS:-}" ] && say "以下步骤未能完成或已超时：$FAILED_STEPS"
 [ $DRY = 1 ] && { echo "== dry-run done, nothing changed"; exit 0; }
@@ -979,14 +1038,22 @@ if [ "$CLEANUP_ONLY" = 1 ]; then
         echo "== AlwaysConnect 网络状态已清理，正在核对网页连通性。"
         exit 0
     fi
-    echo "== 未能确认 AlwaysConnect 网络状态已清理。"
+    if [ "$PROCESSES_CONFIRMED" = 0 ] && [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
+        echo "== 未能确认 AlwaysConnect 网络状态已清理：残留的后台服务未能停止，后台服务暂未重新登记，请重启电脑（本程序开机时不会封网）。"
+    else
+        echo "== 未能确认 AlwaysConnect 网络状态已清理。"
+    fi
     exit 1
 fi
 sleep 2
 if webok; then
     if [ "$FROM_APP" = 0 ] && ! processes_absent app_pids; then PROCESSES_CONFIRMED=0; fi
     if [ "$PROCESSES_CONFIRMED" = 0 ]; then
-        echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止。若再次断网，请重试恢复网络或重启电脑。"
+        if [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
+            echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止，后台服务暂未重新登记。请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）。"
+        else
+            echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止。若再次断网，请重试恢复网络或重启电脑。"
+        fi
         exit 1
     fi
     # Success also needs our anchor confirmed clear: a working page alone
@@ -1013,6 +1080,9 @@ if [ "${ANCHOR_CONFIRMED:-0}" = 1 ]; then
     echo "== AlwaysConnect 的设置已清除，但网页仍打不开：请检查 Wi-Fi 或网线；仍不行就重启电脑（本程序开机时不会封网）。"
 else
     echo "== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑（本程序开机时不会封网）。"
+fi
+if [ "$PROCESSES_CONFIRMED" = 0 ] && [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
+    echo "   残留的后台服务未能停止，后台服务暂未重新登记；请重启电脑，重启后后台服务会恢复正常。"
 fi
 echo "   系统和其他 VPN 的过滤规则保持不变。"
 def_now=""

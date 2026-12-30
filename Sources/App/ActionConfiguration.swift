@@ -98,8 +98,8 @@ extension ActionDispatcher {
             settings.onDemandEnabled = config.enabled
             settings.onDemandRules = config.rules
         case "cisco.group":
-            let cleanedGroup = CredentialInput.stripTrailingLineBreaks(value)
-            guard cleanedGroup.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
+            guard case .success(let cleanedGroup) = CredentialInput.sanitizeSingleLine(value, fieldLabel: "登录组"),
+                  cleanedGroup.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
             let changed = profile.group != cleanedGroup
             profile.group = cleanedGroup
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
@@ -171,12 +171,20 @@ extension ActionDispatcher {
             settings.directExceptions = rules.isEmpty ? nil : rules
         case "local.direct_sites" where source == .ui:
             guard let sites = decode([DirectSite].self, value) else { finish(invalid); return }
-            settings.directSites = sites
+            settings.directSites = sites.map {
+                DirectSite(name: ListRule.normalizeRuleText($0.name),
+                           domains: $0.domains.map(ListRule.normalizeRuleText))
+            }
             settings.directGroups = nil
             settings.directCustom = nil
         case "local.proxy_routes" where source == .ui:
             guard let routes = decode([ProxyRoute].self, value) else { finish(invalid); return }
-            settings.proxyRoutes = routes
+            settings.proxyRoutes = routes.map { route in
+                var route = route
+                route.sites = route.sites.map(ListRule.normalizeRuleText)
+                route.exceptions = route.exceptions?.map(ListRule.normalizeRuleText)
+                return route
+            }
         case "proxy.cisco", "proxy.rules", "proxy.exceptions", "proxy.fallback", "proxy.dns", "local.proxy_enabled", "local.proxy_order":
             guard editProxies(key, value: value, settings: &settings) else { finish(invalid); return }
         case "tunnel_dns", "tunnel_dns.dns", "tunnel_dns.rules":
@@ -474,11 +482,18 @@ extension ActionDispatcher {
         }
     }
 
+    static func egressSaveFailureMessage(retryHint: Bool = false) -> String {
+        if HelperInstaller.installedHelperOutdated {
+            return "后台服务还是旧版本，请先更新后台服务后再修改出口保护。"
+        }
+        return retryHint ? "出口保护没有改成，请在出口保护页重试。" : "出口保护没有改成。"
+    }
+
     static func saveEgress(_ config: EgressProtection, previous: EgressProtection?,
                            finish: @escaping (Reply) -> Void) {
         HelperClient.shared.saveEgress(config, replacing: previous) { ok in
             if ok { notifyPreferencesChanged() }
-            finish(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+            finish(ok ? .success() : .failure("failed", egressSaveFailureMessage()))
         }
     }
 
@@ -642,7 +657,7 @@ extension ActionDispatcher {
         let beforeSettings = ProfileStore.loadAppSettings()
         let beforeProfile = ProfileStore.loadProfile()
         // A snapshot from before §124 may still name the retired connection method.
-        var next = snapshot.settings.movedToOwnConnection()
+        var next = snapshot.settings.movedToOwnConnection().normalizingStoredRules()
         next.clientCertificate = beforeSettings.clientCertificate
         next.proxyRoutes = snapshot.settings.proxyRoutes?.map { route in
             var route = route
@@ -703,7 +718,7 @@ extension ActionDispatcher {
         }
         if writeEgressNow { complete(.success()); return }
         client.restoreEgress(next.egressProtection, replacing: beforeEgress) { ok in
-            complete(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+            complete(ok ? .success() : .failure("failed", egressSaveFailureMessage()))
         }
     }
 }

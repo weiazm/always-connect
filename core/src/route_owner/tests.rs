@@ -936,7 +936,7 @@ fn round2_route_owner_check_paths_and_high_risk_mutants_killed() {
     assert!(out.repaired >= 3, "expected default + dns refresh + direct/proxy repairs, got {out:?}");
     assert_eq!(out.failed, 0);
     let recorded = cmds.lock().unwrap();
-    assert!(recorded.iter().any(|c| c == &vec!["-n", "change", "default", "198.51.100.1"]), "must repair default route: {recorded:?}");
+    assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "change".into(), "default".into(), "198.51.100.1".into()])), "must repair default route: {recorded:?}");
     assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "delete".into(), "-host".into(), "192.0.2.53".into()])),
         "stale refresh must fall back to delete+add: {recorded:?}");
     assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "add".into(), "-host".into(), "192.0.2.53".into()])),

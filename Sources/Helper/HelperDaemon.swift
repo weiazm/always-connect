@@ -23,7 +23,7 @@ import Security
 /// signed with scripts/dev-signing-identity.sh's identity.
 final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     private let listener: NSXPCListener
-    private let session = HelperSession()
+    let session = HelperSession()
     private let clientUID = ClientUIDPolicy()
 
     init(machServiceName: String = AlwaysConnectHelperMachService) {
@@ -95,8 +95,10 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     private var idleTimer: DispatchSourceTimer?
     private var quickTimer: DispatchSourceTimer?
     private let idleQueue = DispatchQueue(label: "com.alwaysconnect.helper.idle")
-    private var idleChecks = 0
-    private var quickChecks = 0
+    private var idleChecks: UInt32 = 0
+    private var idleLedgerRetries: UInt32 = 0
+    private var quickChecks: UInt32 = 0
+    private var quickLedgerRetries: UInt32 = 0
 
     private func startIdleExit() {
         session.onLastClientGone = { [weak self] in self?.startQuickIdleExit() }
@@ -106,15 +108,10 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
             guard let self else { return }
             ac_network_events_flush(0)
             HelperSession.trimLog()
-            self.idleChecks = self.isFullyIdle ? self.idleChecks + 1 : 0
-            if self.idleChecks >= 2 { self.exitIdle() }
+            self.stepIdleExit(checks: &self.idleChecks, retries: &self.idleLedgerRetries, allowLedgerRetry: true)
         }
         timer.resume()
         idleTimer = timer
-    }
-
-    private var isFullyIdle: Bool {
-        session.isIdle && !CLIOrchestrator.localNetworkHeldLocked()
     }
 
     /// Exposed for the grace path; idempotent while a check runs.
@@ -127,14 +124,17 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         idleQueue.async {
             guard self.quickTimer == nil else { return }
             self.quickChecks = 0
+            self.quickLedgerRetries = 0
             var ticks = 0
             let timer = DispatchSource.makeTimerSource(queue: self.idleQueue)
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
                 ticks += 1
-                self.quickChecks = self.isFullyIdle ? self.quickChecks + 1 : 0
-                if self.quickChecks >= 2 { self.exitIdle() }
+                self.stepIdleExit(
+                    checks: &self.quickChecks, retries: &self.quickLedgerRetries,
+                    allowLedgerRetry: ticks % 5 == 0
+                )
                 if ticks >= 60 {
                     self.quickTimer?.cancel()
                     self.quickTimer = nil
@@ -143,15 +143,6 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
             timer.resume()
             self.quickTimer = timer
         }
-    }
-
-    private func exitIdle() {
-        HelperSession.log("idle, exiting")
-        ac_managed_proxy_stop_all()
-        Self.endOwnProcesses()
-        ac_network_events_flush(1)
-        Observability.flush()
-        exit(0)
     }
 
     // MARK: - NSXPCListenerDelegate
@@ -521,7 +512,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             // gateway address) must restart the engine too.
             let parameters = [server, group, username, password,
                               self.relay?.gatewayIp ?? "", self.relay?.serverPin ?? ""]
-            if self.activeParameters == parameters {
+            if self.activeParameters == parameters && self.preparedLogin == nil && self.pendingLogin == nil {
                 reply(true)
                 return
             }
@@ -536,6 +527,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// the start that waits: a later connect or a disconnect bumps the
     /// generation, so a superseded start never runs.
     var stoppingEngine: CLIOrchestrator?
+    var stoppingParameters: [String]?
     var stoppingDeadline: Date?
     var stopTimeout: TimeInterval = 5
     var startGeneration = 0
@@ -562,8 +554,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         var sameServer = false
         if let previous = engine, let running = activeParameters {
             stoppingEngine = previous
+            stoppingParameters = running
             // Same server, group and user: only the password or App's relay changed
             // (e.g. password/certificate update, reopened App, or another gateway IP).
+            sameLogin = Array(running.prefix(3)) == Array(parameters.prefix(3))
+            sameServer = running.first == parameters.first
+        } else if stoppingEngine != nil, let running = stoppingParameters {
+            // A second handover arrived while the previous engine is still winding down
+            // (e.g. rapid drop/egress toggle after restartForEgressChange): keep comparing
+            // against the outgoing handover's parameters so same-login does not wipe session.json.
             sameLogin = Array(running.prefix(3)) == Array(parameters.prefix(3))
             sameServer = running.first == parameters.first
         }
@@ -592,6 +591,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                     started = true
                     if self.stoppingEngine === stopping {
                         self.stoppingEngine = nil
+                        self.stoppingParameters = nil
                         self.stoppingDeadline = nil
                     }
                     guard generation == self.startGeneration else { reply(false); return }
@@ -791,6 +791,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let outgoing = (activeParameters != nil) ? engine : nil
         if let outgoing {
             stoppingEngine = outgoing
+            stoppingParameters = nil
             engine = nil
             activeParameters = nil
         }
@@ -804,6 +805,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.queue.async {
                     if self.stoppingEngine === stopping {
                         self.stoppingEngine = nil
+                        self.stoppingParameters = nil
                         self.stoppingDeadline = nil
                     }
                     guard self.startGeneration == generation else { return }
@@ -1360,39 +1362,3 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         proxy.statusChanged(state: state, detail: detail)
     }
 }
-
-@_silgen_name("ac_resolve_gateway")
-func ac_resolve_gateway(_ lease: OpaquePointer, _ host: UnsafePointer<CChar>, _ servers: UnsafePointer<CChar>, _ interface: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-
-
-private final class GatewayLookupLease: @unchecked Sendable {
-    let handle: OpaquePointer
-    init?() { guard let handle = ac_gateway_claim() else { return nil }; self.handle = handle }
-    deinit { ac_gateway_free(handle) }
-}
-@_silgen_name("ac_gateway_claim") func ac_gateway_claim() -> OpaquePointer?
-@_silgen_name("ac_gateway_active") func ac_gateway_active(_ lease: OpaquePointer) -> Bool
-@_silgen_name("ac_gateway_free") func ac_gateway_free(_ lease: OpaquePointer)
-
-@_silgen_name("ac_login_direct_interface") private func ac_login_direct_interface() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_managed_proxy_set_binary") private func ac_managed_proxy_set_binary_c32(_ path: UnsafePointer<CChar>, _ verifier: (@convention(c) (UnsafePointer<CChar>?) -> Bool)?, _ testMode: UInt32)
-/// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
-private func ac_managed_proxy_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@convention(c) (UnsafePointer<CChar>?) -> Bool)?, _ testMode: Bool) { ac_managed_proxy_set_binary_c32(path, verifier, testMode ? 1 : 0) }
-@_silgen_name("ac_managed_proxy_stop_all") private func ac_managed_proxy_stop_all()
-@_silgen_name("ac_managed_proxy_clean_legacy") private func ac_managed_proxy_clean_legacy()
-@_silgen_name("ac_managed_proxy_probe") private func ac_managed_proxy_probe(_ server: UnsafePointer<CChar>, _ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("ac_network_check_without_engine")
-private func ac_network_check_without_engine() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_proxy_only_network_check_run")
-private func ac_proxy_only_network_check_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("ac_proxy_only_connections_run")
-private func ac_proxy_only_connections_run(_ job: OpaquePointer) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("ac_reroute_enable")
-private func ac_reroute_enable(_ uid: UInt32)
-@_silgen_name("ac_reroute_status")
-func ac_reroute_status() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_reroute_drop_protection_changed")
-private func ac_reroute_drop_protection_changed()

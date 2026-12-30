@@ -95,10 +95,13 @@ struct StateMatrixRestHarness {
     static func main() {
         let scenario = CommandLine.arguments.dropFirst().first ?? ""
         let session = HelperSession()
+        let graceLock = NSLock()
         var graceFires = 0
         NetworkGuard.shared.onGraceExpired = {
-            graceFires += 1
             session.shutdown(releaseNetwork: true)
+            graceLock.lock()
+            graceFires += 1
+            graceLock.unlock()
         }
         NetworkGuard.shared.ownerAttached()
         let spawns = root.appendingPathComponent("spawns.log").path
@@ -288,10 +291,16 @@ struct StateMatrixRestHarness {
                     check(NetworkGuard.shared.isHoldingLocked && pfFlushes() == flushesBefore,
                           "app-crash[\(st)]: V1 relaunched App cancels grace expiry without flush")
                     // Second App crash without relaunch -> grace expires (1s) and releases pf (V2).
+                    graceLock.lock()
                     let firesBefore = graceFires
+                    graceLock.unlock()
                     _ = NetworkGuard.shared.ownerLost(sessionActive: true)
-                    check(waitFor(5) { !NetworkGuard.shared.isHoldingLocked && graceFires > firesBefore },
-                          "app-crash[\(st)]: V2 grace expiry releases pf so Mac is never stranded")
+                    check(waitFor(5) {
+                        graceLock.lock()
+                        let fired = graceFires > firesBefore
+                        graceLock.unlock()
+                        return !NetworkGuard.shared.isHoldingLocked && fired
+                    }, "app-crash[\(st)]: V2 grace expiry releases pf so Mac is never stranded")
                 } else {
                     _ = NetworkGuard.shared.ownerLost(sessionActive: false)
                     check(!NetworkGuard.shared.isHoldingLocked,

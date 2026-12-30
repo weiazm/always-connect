@@ -9,6 +9,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
+export TMPDIR="$WORK/tmp"
+mkdir -p "$TMPDIR"
 SERVER=""
 # shellcheck source=scripts/lib-test-identity.sh
 . "$ROOT/scripts/lib-test-identity.sh"

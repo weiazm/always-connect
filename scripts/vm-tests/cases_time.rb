@@ -228,4 +228,61 @@ rescue StandardError => error
   raise foresight_wrap_failure(observed, error, attach_evidence: true)
 end
 
-public :case_time_01, :case_time_02, :case_time_03, :case_time_04
+# TIME-05 (C-09, vm): 10 consecutive real host-side SIGSTOP/SIGCONT dark-wake
+# cycles inside the signed macOS guest (connected + holding while offline),
+# verifying no spurious network reset, continuous drop-protection hold with zero
+# leaks across dark wakes, tunnel recovery, and clean manual disconnect <= 5s.
+def case_time_05(scratch)
+  id = 'TIME-05'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  connected_case(scratch, id) do |session|
+    case_dir = lifecycle_case_dir(id)
+    # 1. Ten consecutive short sleep / dark-wake cycles while connected.
+    dark_wakes = vm_request_host_pause(case_dir, seconds: 2, cycles: 10, awake_between: 1.0, timeout: 180)
+    observed[:connected_dark_wakes] = dark_wakes
+    check(dark_wakes.fetch('cycles') == 10, "Expected 10 dark-wake cycles, got #{dark_wakes.inspect}")
+
+    st = connected_timed_capture(CLI, '--json', 'status', limit: 1.0)
+    check(st.fetch(:ok), "status exceeded 1s after 10 dark-wake cycles: #{st.inspect}")
+    parsed = JSON.parse(st.fetch(:out))
+    check(parsed.dig('drop_protection', 'on') == true, 'Drop protection turned off unexpectedly during 10 dark wakes')
+    check(parsed.dig('connection', 'state') != 'disconnected', 'App disconnected unexpectedly during 10 dark wakes')
+
+    wait_until(35, 'Tunnel did not remain or recover connected after 10 dark wakes') do
+      connected_state == 'connected' && own_tun_interface
+    end
+    own_tun_dns(session.directory, session.options)
+    observed[:recovered_after_10_dark_wakes] = true
+
+    # 2. Drop tunnel + reject reconnect -> hold closed across dark wakes with zero leaks, then recover.
+    reject = File.join(session.directory, 'reject-connect')
+    drop = File.join(session.directory, 'drop-tunnel')
+    observed[:offline_dark_wake_hold] = connected_without_leaks(session) do
+      FileUtils.touch([reject, drop])
+      begin
+        connected_wait_for_hold
+        offline_wakes = vm_request_host_pause(case_dir, seconds: 2, cycles: 2, awake_between: 1.0, timeout: 60)
+        anchor = protection_anchor(id, 'sample-1')
+        probe_exit = protection_https(session.address, seconds: 3)
+        check(anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit),
+              "Traffic leaked across offline dark wakes: anchor=#{anchor.inspect}, probe_exit=#{probe_exit}")
+        { offline_wakes: offline_wakes, block_rules: anchor.fetch('block_rules'), probe_exit: probe_exit }
+      ensure
+        FileUtils.rm_f([reject, drop])
+      end
+    end
+
+    wait_until(35, 'Tunnel did not recover after offline dark-wake hold released') do
+      connected_state == 'connected' && own_tun_interface
+    end
+    own_tun_dns(session.directory, session.options)
+    observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+    observed
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
+public :case_time_01, :case_time_02, :case_time_03, :case_time_04, :case_time_05

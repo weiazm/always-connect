@@ -3,6 +3,33 @@ import AppKit
 /// Coordinates graceful quit with forced-recovery fallback when the background
 /// service does not respond while the network is still held (DESIGN §140.1).
 enum QuitRecovery {
+    /// Re-entrancy guard for `applicationShouldTerminate:` (DESIGN §153.3, R2-11B).
+    /// Keeps `.awaitingForcedRecovery` active while the modal alert and admin
+    /// password prompt are open so a second ⌘Q neither re-enters quit nor
+    /// immediately terminates the App mid-recovery.
+    enum Phase: Equatable {
+        case idle
+        case shuttingDown
+        case awaitingForcedRecovery
+        case exiting
+    }
+
+    static func shouldTerminateDecision(phase: inout Phase, systemQuit: Bool) -> NSApplication.TerminateReply {
+        if systemQuit {
+            phase = .exiting
+            return .terminateNow
+        }
+        switch phase {
+        case .idle:
+            phase = .shuttingDown
+            return .terminateLater
+        case .shuttingDown, .awaitingForcedRecovery:
+            return .terminateCancel
+        case .exiting:
+            return .terminateNow
+        }
+    }
+
     /// Four-char codes for `kAEQuitReason` ('why?') delivered by loginwindow on
     /// macOS shutdown, restart, and user logout (before `willPowerOffNotification`).
     private static let quitReasonKeyword: AEKeyword = 0x7768_793f // 'why?'

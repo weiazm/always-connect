@@ -30,8 +30,9 @@
 //! only for that (challenge.rs).
 //!
 //! One event thread owns the state; openconnect's two output pipes have
-//! reader threads, its exit a waiter thread; timers are short sleeping
-//! threads that post an event. Idle between sessions it wakes for nothing
+//! reader threads, its exit a waiter thread; a single timer scheduler thread
+//! per engine (with engine-loop fallback on spawn failure, §158) posts
+//! scheduled events in deadline order and exits immediately on engine stop. Idle between sessions it wakes for nothing
 //! but routing changes (the physical-network follow of a split session).
 
 use crate::dns_forwarder::{self, Forwarder, Upstreams};
@@ -57,6 +58,7 @@ mod inbox;
 mod lifecycle;
 mod redact;
 mod split;
+mod timer;
 
 // MARK: - Configuration and hooks
 
@@ -524,6 +526,44 @@ pub fn local_network_held_locked(support: &Path) -> bool {
     network_guard::shared().is_some_and(|g| g.is_holding_locked()) || crate::route_owner::held(support)
 }
 
+/// Bounded retries when PF is already clear and only `route-ledger` remains
+/// after the last App leaves (DESIGN §153.3, R2-11A).
+pub const IDLE_LEDGER_RETRY_LIMIT: u32 = 3;
+
+/// Decide one background-service idle-exit tick:
+/// - `0`: wait (counters updated)
+/// - `1`: exit cleanly (normal idle reached >= 2 ticks)
+/// - `2`: retry `undoJournalAtStart` (PF clear, only route-ledger remains)
+/// - `3`: exit keeping route-ledger on disk after `IDLE_LEDGER_RETRY_LIMIT` retries
+pub fn idle_exit_step(
+    session_idle: bool,
+    pf_held: bool,
+    ledger_held: bool,
+    idle_checks: &mut u32,
+    ledger_retries: &mut u32,
+    allow_ledger_retry: bool,
+) -> u32 {
+    if !session_idle || pf_held {
+        *idle_checks = 0;
+        *ledger_retries = 0;
+        return 0;
+    }
+    if !ledger_held {
+        *ledger_retries = 0;
+        *idle_checks = idle_checks.saturating_add(1);
+        return if *idle_checks >= 2 { 1 } else { 0 };
+    }
+    *idle_checks = 0;
+    if !allow_ledger_retry {
+        return 0;
+    }
+    if *ledger_retries < IDLE_LEDGER_RETRY_LIMIT {
+        *ledger_retries += 1;
+        return 2;
+    }
+    3
+}
+
 /// Release with no engine running (§20.4, §25.2, §30.1): the gate, the
 /// split's routes of the session that left the set, and — only when an
 /// own session changed routes — the script's restore.
@@ -783,6 +823,8 @@ struct Core {
     physical_local_ip: Option<std::net::Ipv4Addr>,
     addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
     stale_route_failures: u8,
+    #[cfg(test)]
+    pub(super) reroute_log: Arc<Mutex<Vec<&'static str>>>,
     local_dns: Vec<String>,
     routed_networks: HashSet<String>,
     network_routes_error: Option<String>,
@@ -849,6 +891,7 @@ pub struct Shared {
     proxy_routes: DirectRoutes,
     holder: String,
     inbox: inbox::Inbox,
+    timers: timer::TimerScheduler,
     /// Where DNS answers meet the direct routes, without this thread.
     gate: direct_gate::DirectGate,
     /// The running child, for stop/kill_child from another thread (§141).
@@ -978,6 +1021,8 @@ impl Engine {
                 physical_local_ip: None,
                 addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
                 stale_route_failures: 0,
+                #[cfg(test)]
+                reroute_log: Arc::new(Mutex::new(Vec::new())),
                 local_dns: Vec::new(),
                 routed_networks: HashSet::new(),
                 network_routes_error: None,
@@ -1028,6 +1073,7 @@ impl Engine {
             proxy_routes,
             holder,
             inbox: inbox::Inbox::default(),
+            timers: timer::TimerScheduler::default(),
             gate: direct_gate::DirectGate::default(),
             child_pid: OrderedMutex::new(LockRank::OcEngineChildPid, None),
             stopping: AtomicBool::new(false),
