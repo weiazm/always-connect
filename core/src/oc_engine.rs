@@ -117,7 +117,13 @@ pub struct Config {
     pub(crate) test_transient_window: Option<Duration>,
     #[cfg(test)]
     #[serde(skip)]
+    pub(crate) test_transient_password_cooldown: Option<Duration>,
+    #[cfg(test)]
+    #[serde(skip)]
     pub(crate) test_retry_after_cap: Option<f64>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_backoff_cap: Option<f64>,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,
@@ -703,6 +709,18 @@ struct Core {
     transport_error: Option<&'static str>,
     fed: Credential,
     cookie_fallback_used: bool,
+    /// One-shot override: run the next spawn with password while keeping the
+    /// old `session.json` intact on disk until a fresh cookie is actually saved.
+    force_password_once: bool,
+    /// True while the current password attempt was initiated as a transient-503
+    /// probe (so if login itself returns 503 we preserve the old session and
+    /// enforce the 10-minute cooldown).
+    transient_password_in_flight: bool,
+    /// True if `capture_cookie` saved a fresh cookie during the current attempt.
+    captured_cookie_in_attempt: bool,
+    /// Timestamp of the last transient-503 password probe whose login endpoint
+    /// itself returned a transient error (enforces 10-minute cooldown).
+    transient_password_attempted_at: Option<Instant>,
     /// Classification of the gateway's answer on this attempt (§125.1, §151).
     gateway_reply: hand_back::GatewayReply,
     /// Optional Retry-After delay (seconds, already capped) observed in this attempt (§151).
@@ -908,6 +926,10 @@ impl Engine {
                 transport_error: None,
                 fed: Credential::Password,
                 cookie_fallback_used: false,
+                force_password_once: false,
+                transient_password_in_flight: false,
+                captured_cookie_in_attempt: false,
+                transient_password_attempted_at: None,
                 gateway_reply: hand_back::GatewayReply::None,
                 gateway_retry_after: None,
                 silent_since: None,

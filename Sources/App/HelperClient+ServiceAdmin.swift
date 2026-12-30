@@ -68,7 +68,7 @@ extension HelperClient {
     /// a session that is up is ended first, the service replaced, and
     /// the session connected again, whether or not the install went
     /// through (a cancelled password prompt must not leave the VPN off).
-    func installHelper(waited: Bool = false, completion: @escaping (Result<Void, Error>) -> Void) {
+    func installHelper(completion: @escaping (Result<Void, Error>) -> Void) {
         if !helperAvailable
             && HelperInstaller.probeUnavailableReason(connectionRefused: helperConnectionRefused) == .usedByAnotherAccount {
             completion(.failure(HelperInstaller.InstallError.usedByAnotherAccount))
@@ -79,17 +79,7 @@ extension HelperClient {
         // let finish first (§26.17, §146.7). Only one update runs at a time;
         // concurrent callers join it and deferred updates auto-resume once
         // state settles (at most 2 minutes backstop, §30.4).
-        let snap = waited
-            ? HelperUpdateCoordinator.Snapshot(
-                stateCode: State.disconnected.rawValue,
-                preparingEngine: false,
-                hasPendingProtectedStart: false,
-                protectedLoginRetryPending: false,
-                loginChallengePending: false,
-                awaitingCertificatePermission: false
-            )
-            : helperUpdateSnapshot
-        switch helperUpdateCoordinator.request(snapshot: snap, completion: completion) {
+        switch helperUpdateCoordinator.request(snapshot: helperUpdateSnapshot, completion: completion) {
         case .joinedInFlight:
             helperUpdateWaiting = helperUpdateCoordinator.isWaiting
             helperUpdatePending = helperUpdateCoordinator.isPending
@@ -120,14 +110,6 @@ extension HelperClient {
                 self.finishLaunchConnection(connect)
                 return
             }
-            let launchSnap = HelperUpdateCoordinator.Snapshot(
-                stateCode: State.disconnected.rawValue,
-                preparingEngine: false,
-                hasPendingProtectedStart: false,
-                protectedLoginRetryPending: false,
-                loginChallengePending: false,
-                awaitingCertificatePermission: false
-            )
             let onDone: (Result<Void, Error>) -> Void = { [weak self] result in
                 guard let self else { return }
                 guard case .success = result else { self.finishLaunchConnection(connect); return }
@@ -136,7 +118,7 @@ extension HelperClient {
                     self?.finishLaunchConnection(connect)
                 }
             }
-            switch self.helperUpdateCoordinator.request(snapshot: launchSnap, completion: onDone) {
+            switch self.helperUpdateCoordinator.request(snapshot: self.helperUpdateSnapshot, completion: onDone) {
             case .joinedInFlight:
                 self.helperUpdateWaiting = self.helperUpdateCoordinator.isWaiting
                 self.helperUpdatePending = self.helperUpdateCoordinator.isPending

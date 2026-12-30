@@ -16,6 +16,9 @@ const SILENT_GATEWAY: Duration = Duration::from_secs(300);
 /// before trying one password re-login (whichever of count or window arrives first).
 pub(super) const TRANSIENT_MAX_ATTEMPTS: u32 = 5;
 pub(super) const TRANSIENT_WINDOW: Duration = Duration::from_secs(180);
+/// Minimum interval between password re-login probes when the login endpoint
+/// itself also returns a transient error (review-a #1, DESIGN §151).
+pub(super) const TRANSIENT_PASSWORD_COOLDOWN: Duration = Duration::from_secs(600);
 /// Upper bound on server-supplied `Retry-After` delays (seconds).
 pub(super) const RETRY_AFTER_CAP_SECS: f64 = 60.0;
 
@@ -201,6 +204,12 @@ impl Core {
         TRANSIENT_WINDOW
     }
 
+    fn transient_password_cooldown(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(cooldown) = self.config.test_transient_password_cooldown { return cooldown; }
+        TRANSIENT_PASSWORD_COOLDOWN
+    }
+
     fn retry_after_cap(&self) -> f64 {
         #[cfg(test)]
         if let Some(cap) = self.config.test_retry_after_cap { return cap; }
@@ -243,7 +252,10 @@ impl Core {
                 let since = *self.transient_since.get_or_insert_with(Instant::now);
                 let exhausted = self.transient_attempts >= self.transient_max_attempts()
                     || since.elapsed() >= self.transient_window();
-                if exhausted && !self.cookie_fallback_used {
+                let cooldown_ok = self
+                    .transient_password_attempted_at
+                    .map_or(true, |t| t.elapsed() >= self.transient_password_cooldown());
+                if exhausted && !self.cookie_fallback_used && cooldown_ok {
                     self.transient_attempts = 0;
                     self.transient_since = None;
                     CookieOutcome::DropForRelogin { server_unavailable: true }

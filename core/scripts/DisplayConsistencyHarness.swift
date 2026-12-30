@@ -70,6 +70,7 @@ struct DisplayConsistencyHarness {
         let expectedPauseReason: String?
         let expectedWaiting: String?
         let expectedHolding: Bool
+        let expectedPFConfirmed: Bool
         let expectedProxyRunning: Bool
         let expectedUpdating: Bool
         let expectedNetwork: String
@@ -101,7 +102,7 @@ struct DisplayConsistencyHarness {
                 id: "01-disconnected",
                 snapshot: ["state": 0, "detail": "", "helperAvailable": true, "networkHeld": false],
                 expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "none",
                 expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -110,7 +111,16 @@ struct DisplayConsistencyHarness {
                 id: "01b-disconnected-held",
                 snapshot: ["state": 0, "detail": "", "helperAvailable": true, "networkHeld": true],
                 expectedBadge: .alert, expectedCLIState: "disconnected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: true, expectedPFConfirmed: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
+                expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
+            ),
+            // 1c. Disconnected while PF holding but confirmation failed (review-a #5)
+            RowSpec(
+                id: "01c-disconnected-held-unconfirmed",
+                snapshot: ["state": 0, "detail": "", "helperAvailable": true, "networkHeld": true, "pfConfirmed": false],
+                expectedBadge: .alert, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: true, expectedPFConfirmed: false, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
                 expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
             ),
@@ -120,7 +130,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 0, "detail": "", "helperAvailable": true, "preparingEngine": true,
                            "loginProtectionNotice": ProtectedLoginNotice.preparingGateway],
                 expectedBadge: .busy, expectedCLIState: "connecting", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -129,7 +139,7 @@ struct DisplayConsistencyHarness {
                 id: "03-logging-in",
                 snapshot: ["state": 2, "detail": "spawning openconnect", "helperAvailable": true, "networkHeld": false],
                 expectedBadge: .busy, expectedCLIState: "authenticating", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -139,7 +149,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 1, "detail": "", "helperAvailable": true,
                            "awaitingCertificatePermission": true, "networkHeld": false],
                 expectedBadge: .code, expectedCLIState: "connecting", expectedPauseReason: nil,
-                expectedWaiting: "keychain", expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: "keychain", expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -148,7 +158,7 @@ struct DisplayConsistencyHarness {
                 id: "04-awaiting-phone",
                 snapshot: ["state": 3, "detail": "awaiting approval", "helperAvailable": true, "networkHeld": false],
                 expectedBadge: .phone, expectedCLIState: "awaiting_approval", expectedPauseReason: nil,
-                expectedWaiting: "phone", expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: "phone", expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -158,7 +168,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 2, "detail": "网关要求输入验证码", "helperAvailable": true,
                            "loginChallengePending": true, "networkHeld": false],
                 expectedBadge: .code, expectedCLIState: "connecting", expectedPauseReason: nil,
-                expectedWaiting: "code", expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: "code", expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -168,7 +178,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 4, "detail": "tunnel up", "helperAvailable": true,
                            "networkVerdict": "ok", "connectedSince": Date().timeIntervalSince1970 - 120],
                 expectedBadge: .lock, expectedCLIState: "connected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "ok", expectedSettingsDot: "green",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: true
             ),
@@ -178,7 +188,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 4, "detail": "tunnel up", "helperAvailable": true,
                            "networkVerdict": "down", "connectedSince": Date().timeIntervalSince1970 - 120],
                 expectedBadge: .alert, expectedCLIState: "connected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "down", expectedSettingsDot: "red",
                 expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
             ),
@@ -188,7 +198,17 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 5, "detail": "dropped, retrying", "helperAvailable": true,
                            "networkHeld": true, "dropRetryCount": 2],
                 expectedBadge: .alert, expectedCLIState: "reconnecting", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: true, expectedPFConfirmed: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
+                expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
+            ),
+            // 7b. Reconnecting while PF holding but confirmation failed (review-a #5)
+            RowSpec(
+                id: "07b-reconnecting-held-unconfirmed",
+                snapshot: ["state": 5, "detail": "dropped, retrying", "helperAvailable": true,
+                           "networkHeld": true, "pfConfirmed": false, "dropRetryCount": 2],
+                expectedBadge: .alert, expectedCLIState: "reconnecting", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: true, expectedPFConfirmed: false, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
                 expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
             ),
@@ -197,7 +217,7 @@ struct DisplayConsistencyHarness {
                 id: "08-paused-no-network",
                 snapshot: ["state": 5, "detail": "等待网络恢复", "helperAvailable": true, "networkHeld": true],
                 expectedBadge: .alert, expectedCLIState: "reconnecting", expectedPauseReason: "no_network",
-                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: true, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
                 expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
             ),
@@ -207,7 +227,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 0, "detail": "Cisco 网关证书校验失败", "helperAvailable": true,
                            "gatewayTrustFailed": true, "rejectedLoginHeld": true, "networkHeld": true],
                 expectedBadge: .alert, expectedCLIState: "certificate_rejected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: true, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: true, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
                 expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
             ),
@@ -217,7 +237,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 0, "detail": "账号或密码被网关拒绝", "helperAvailable": true,
                            "terminalReasonCode": 7, "authRefused": true, "networkHeld": false],
                 expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -227,7 +247,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 0, "detail": "VPN 网关连续断开连接，已停止重连", "helperAvailable": true,
                            "terminalReasonCode": 6, "networkHeld": false],
                 expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -237,7 +257,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 0, "detail": "", "helperAvailable": true,
                            "proxyOnlyRunning": true, "networkVerdict": "ok"],
                 expectedBadge: .proxy, expectedCLIState: "disconnected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: true,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: true,
                 expectedUpdating: false, expectedNetwork: "ok", expectedSettingsDot: "green",
                 expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -247,7 +267,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 0, "detail": "", "helperAvailable": true,
                            "proxyOnlyRunning": true, "networkVerdict": "down"],
                 expectedBadge: .alert, expectedCLIState: "disconnected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: true,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: true,
                 expectedUpdating: false, expectedNetwork: "down", expectedSettingsDot: "red",
                 expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -257,7 +277,7 @@ struct DisplayConsistencyHarness {
                 snapshot: ["state": 0, "detail": "", "helperAvailable": true,
                            "helperUpdatePending": true, "helperUpdateWaiting": false],
                 expectedBadge: .none, expectedCLIState: "disconnected", expectedPauseReason: nil,
-                expectedWaiting: nil, expectedHolding: false, expectedProxyRunning: false,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
                 expectedUpdating: true, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
             ),
@@ -337,6 +357,7 @@ struct DisplayConsistencyHarness {
             let cliPause = conn["pause_reason"] as? String
             let cliWaiting = cli["waiting"] as? String
             let cliHolding = dp["holding"] as? Bool ?? false
+            let cliPFConfirmed = dp["confirmed"] as? Bool ?? true
             let cliProxyRunning = split["proxy_running"] as? Bool ?? false
             let cliUpdating = helper["updating"] as? Bool ?? false
             let cliNetwork = cli["network"] as? String ?? ""
@@ -349,6 +370,8 @@ struct DisplayConsistencyHarness {
                   "[\(row.id)] CLI waiting == \(String(describing: row.expectedWaiting)) (got \(String(describing: cliWaiting)))")
             check(cliHolding == row.expectedHolding,
                   "[\(row.id)] CLI drop_protection.holding == \(row.expectedHolding) (got \(cliHolding))")
+            check(cliPFConfirmed == row.expectedPFConfirmed,
+                  "[\(row.id)] CLI drop_protection.confirmed == \(row.expectedPFConfirmed) (got \(cliPFConfirmed))")
             check(cliProxyRunning == row.expectedProxyRunning,
                   "[\(row.id)] CLI split.proxy_running == \(row.expectedProxyRunning) (got \(cliProxyRunning))")
             check(cliUpdating == row.expectedUpdating,
@@ -364,6 +387,15 @@ struct DisplayConsistencyHarness {
             if cliHolding && cliState != "connected" {
                 check(effectiveBadge != .none && dotLabel == "red" && !look.line.contains("正在用本地网络上网"),
                       "[\(row.id)] INVARIANT: holding=true never shows disconnected/direct on icon or settings")
+            }
+            if cliHolding && !cliPFConfirmed {
+                let tooltip = menuButton.toolTip ?? ""
+                check(tooltip.contains("正在确认断线保护") && !tooltip.contains("网络仍处暂停") && !tooltip.contains("网络已拦截"),
+                      "[\(row.id)] INVARIANT: unconfirmed PF menu tooltip says 正在确认断线保护 (got \(tooltip))")
+                check(header.look.headline.contains("正在确认断线保护") && !header.look.headline.contains("网络仍处暂停") && !header.look.headline.contains("网络已拦截"),
+                      "[\(row.id)] INVARIANT: unconfirmed PF panel headline says 正在确认断线保护 (got \(header.look.headline))")
+                check(look.line.contains("正在确认断线保护") && !look.line.contains("网络仍处暂停") && !look.line.contains("网络已拦截"),
+                      "[\(row.id)] INVARIANT: unconfirmed PF settings line says 正在确认断线保护 (got \(look.line))")
             }
         }
 

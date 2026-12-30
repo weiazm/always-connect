@@ -131,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    HelperClient.shared.$dropRetryCount.map { _ in () },
                    HelperClient.shared.$authRefused.map { _ in () },
                    HelperClient.shared.$rejectedLoginHeld.map { _ in () })
+            .merge(with: HelperClient.shared.$pfConfirmed.map { _ in () })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.updateStatusIcon() }
             .store(in: &cancellables)
