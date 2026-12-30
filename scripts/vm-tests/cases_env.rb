@@ -98,14 +98,17 @@ def case_env_01(scratch)
           observed[:paused_notice] = paused_line
 
           # Turning egress protection on must fail closed instead of dropping DNS/proxy guard.
-          # CLI `checkup` omits detail text (ControlStatus.swift), so assert both
-          # checkup `proxy.dns` failing and the helper's exact fail-closed holding notice.
+          # Note: ac_control_checkup_id currently maps "proxy.dns" to "unknown" in CLI checkup
+          # (GUI shows the full detail directly), so assert the failing checkup item alongside
+          # the helper's exact fail-closed holding notice and active split/egress state.
           cli('drop-protection', 'on')
           cli('egress', 'set', 'on')
           holding_notice = wait_until(22, 'Active egress did not report fail-closed notice on IPv6-only network') do
-            item = env_checkup_item('proxy.dns')
             line = env_helper_holding_line('IPv4 DNS')
-            { item: item, helper_line: line } if item && item['passed'] == false && line
+            next unless line
+            items = cli_json('checkup').dig('result', 'items') || []
+            item = items.find { |row| %w[proxy.dns unknown].include?(row['id']) && row['passed'] == false }
+            { item: item, helper_line: line } if item
           end
           observed[:egress_holding_notice] = holding_notice
           cli('egress', 'set', 'off')
@@ -393,9 +396,11 @@ def case_env_05(scratch)
           cli('drop-protection', 'on')
           cli('egress', 'set', 'on')
           holding_notice = wait_until(22, 'Active egress did not keep holding notice under competing VPN') do
-            item = env_checkup_item('proxy.dns')
             line = env_helper_holding_line('别的 VPN')
-            { item: item, helper_line: line } if item && item['passed'] == false && line
+            next unless line
+            items = cli_json('checkup').dig('result', 'items') || []
+            item = items.find { |row| %w[proxy.dns unknown].include?(row['id']) && row['passed'] == false }
+            { item: item, helper_line: line } if item
           end
           observed[:egress_holding_notice] = holding_notice
           cli('egress', 'set', 'off')

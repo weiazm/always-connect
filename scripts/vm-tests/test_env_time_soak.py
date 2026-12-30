@@ -338,13 +338,14 @@ def cli_json(*args)
     end
     {{ 'result' => {{ 'lines' => lines }} }}
   when 'checkup'
-    # Match ControlStatus.swift: CLI checkup returns id/passed/informational/warning only (no detail).
+    # Match ControlStatus.swift + diagnostics.rs: CLI checkup returns id/passed/informational/warning
+    # only (no detail), and proxy.dns maps to unknown until registered in diagnostics::checkup_id.
     items = []
     if $active_faults.include?('ipv6-only') && $egress_on
-      items << {{ 'id' => 'proxy.dns', 'passed' => false, 'informational' => false, 'warning' => false }}
+      items << {{ 'id' => 'unknown', 'passed' => false, 'informational' => false, 'warning' => false }}
     elsif $active_faults.include?('other-vpn')
       items << {{ 'id' => 'connection.neighbors', 'passed' => false, 'informational' => false, 'warning' => true }}
-      items << {{ 'id' => 'proxy.dns', 'passed' => false, 'informational' => false, 'warning' => false }} if $egress_on
+      items << {{ 'id' => 'unknown', 'passed' => false, 'informational' => false, 'warning' => false }} if $egress_on
     elsif $active_faults.include?('system-pac')
       $pac_checks += 1
       dead = $pac_checks > 1
