@@ -1104,5 +1104,54 @@ mod tests {
             local_vm_networks_from(&entries, &routed),
             vec!["10.211.55.0/24", "192.168.64.0/24", "172.16.88.0/24", "198.19.249.0/24"]
         );
+        // Zero mask is skipped, /8 private mask is capped to /16, duplicate CIDRs collapse.
+        let edge = vec![
+            ("bridge104".into(), ip("10.20.30.1"), ip("0.0.0.0")),
+            ("bridge105".into(), ip("10.20.30.1"), ip("255.0.0.0")),
+            ("bridge106".into(), ip("10.20.40.1"), ip("255.255.0.0")),
+            ("bridge107".into(), ip("127.0.0.1"), ip("255.0.0.0")),
+        ];
+        assert_eq!(local_vm_networks_from(&edge, &HashSet::new()), vec!["10.20.0.0/16"]);
+    }
+
+    #[test]
+    fn route_acknowledgement_enforces_exact_darwin_format() {
+        assert!(acknowledged(
+            &["-n", "change", "default", "192.168.1.1"],
+            true,
+            b"change net default: gateway 192.168.1.1\n",
+            b"",
+        ));
+        assert!(acknowledged(
+            &["-n", "add", "-net", "10.0.0.0/8", "-interface", "utun5", "-proto1"],
+            true,
+            b"add net 10.0.0.0: gateway utun5\n",
+            b"",
+        ));
+        assert!(acknowledged(
+            &["-n", "delete", "-host", "198.51.100.7"],
+            true,
+            b"delete host 198.51.100.7\n",
+            b"",
+        ));
+        // Non-empty stderr, non-zero exit, unknown flag, or mismatched output must be rejected.
+        assert!(!acknowledged(
+            &["-n", "add", "-host", "198.51.100.7", "192.168.1.1"],
+            true,
+            b"add host 198.51.100.7: gateway 192.168.1.1\n",
+            b"route: writing to routing socket: File exists\n",
+        ));
+        assert!(!acknowledged(
+            &["-n", "add", "-net", "10.0.0.0/8", "-interface", "utun5", "-badflag"],
+            true,
+            b"add net 10.0.0.0/8: gateway utun5\n",
+            b"",
+        ));
+        assert!(!acknowledged(
+            &["-n", "flush"],
+            true,
+            b"flush\n",
+            b"",
+        ));
     }
 }

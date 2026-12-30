@@ -662,3 +662,159 @@ fn multi_segment_probe_hello_passes_while_protected_client_hello_waits() {
     g.verdict(1, req_id, allow(), now);
     assert_eq!(drain(&mut g), vec![Out::ToTunnel(held_pkt)]);
 }
+
+#[test]
+fn invalidate_blocks_in_flight_checked_releases() {
+    // A flow that already received Allow and queued Out::SendChecked must be
+    // blocked (with a RST to Mac) if invalidate() fires before send_checked commits.
+    let mut g = gate();
+    let now = Instant::now();
+    let (step, _pkt) = connect_and_send(&mut g, 47001, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    assert_eq!(step, Step::Consumed);
+    let req_id = request_for(&g.drain(), 1);
+    g.verdict(1, req_id, allow(), now);
+    let pending = g.drain();
+    let release_id = match pending.as_slice() {
+        [Out::SendChecked(id)] => *id,
+        other => panic!("expected single SendChecked, got {other:?}"),
+    };
+
+    g.invalidate();
+    let out = g.drain();
+    assert!(out.iter().any(|o| matches!(o, Out::ToMac(_))), "invalidate must emit RST for queued release: {out:?}");
+    assert!(!out.iter().any(|o| matches!(o, Out::SendChecked(_) | Out::ToTunnel(_))));
+
+    // A stale send_checked callback for that release_id must be a silent no-op.
+    let mut called = false;
+    g.send_checked(release_id, now, |_| { called = true; true });
+    assert!(!called, "invalidated release token must never forward packets");
+}
+
+#[test]
+fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
+    let now = Instant::now();
+
+    // 1. Enqueue failure (send returns false) -> flow transitions to Blocked with RST.
+    let mut g = gate();
+    connect_and_send(&mut g, 47101, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let req_id = request_for(&g.drain(), 1);
+    g.verdict(1, req_id, allow(), now);
+    let [Out::SendChecked(rid)] = g.drain().as_slice() else { panic!("expected SendChecked") };
+    g.send_checked(*rid, now, |_| false);
+    let out = g.drain();
+    assert!(out.iter().any(|o| matches!(o, Out::ToMac(_))), "enqueue failure must RST flow: {out:?}");
+    // Subsequent payload on the blocked flow stays blocked (Consumed + RST).
+    let followup = tcp4(MAC, 47101, SITE, 443, 1200, 5001, PA, b"after");
+    assert_eq!(g.outbound(&followup, now), Step::Consumed);
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToMac(_))));
+
+    // 2. Evidence ages past EVIDENCE_AGE_MS before send_checked -> retries once,
+    // and if the retry's evidence is also stale it fails closed (blocks).
+    let mut g = gate();
+    connect_and_send(&mut g, 47102, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let req1 = request_for(&g.drain(), 1);
+    let issued_at = CLOCK.get().unwrap();
+    g.verdict(1, req1, Verdict::Allow { evidence_at_ms: issued_at }, now);
+    let [Out::SendChecked(rid)] = g.drain().as_slice() else { panic!("expected SendChecked") };
+    CLOCK.set(Some(issued_at + EVIDENCE_AGE_MS + 1));
+    g.send_checked(*rid, now, |_| panic!("stale evidence must not send"));
+    let retry_out = g.drain();
+    let req2 = request_for(&retry_out, 1);
+    assert_ne!(req1, req2);
+    // Second stale Allow on an already-retried check must block immediately.
+    g.verdict(1, req2, Verdict::Allow { evidence_at_ms: issued_at }, now);
+    let blocked_out = g.drain();
+    assert!(blocked_out.iter().any(|o| matches!(o, Out::ToMac(_))), "second stale verdict must RST: {blocked_out:?}");
+
+    // 3. Clock unavailable (None) during send_checked -> fails closed (blocks).
+    let mut g = gate();
+    connect_and_send(&mut g, 47103, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let req = request_for(&g.drain(), 1);
+    g.verdict(1, req, allow(), now);
+    let [Out::SendChecked(rid)] = g.drain().as_slice() else { panic!("expected SendChecked") };
+    CLOCK.set(None);
+    g.send_checked(*rid, now, |_| panic!("missing clock must fail closed"));
+    let out = g.drain();
+    assert!(out.iter().any(|o| matches!(o, Out::ToMac(_))), "missing clock must RST flow: {out:?}");
+    CLOCK.set(Some(10_000));
+}
+
+#[test]
+fn oversized_initial_packet_blocks_and_pure_ack_stays_ordered_behind_held_data() {
+    let now = Instant::now();
+
+    // 1. Initial data packet larger than max_held_bytes -> immediate Blocked + RST.
+    let mut g = gate_with(GateConfig { max_held_bytes: 32, ..GateConfig::default() });
+    let big = vec![0x16u8; 64];
+    let (step, _) = connect_and_send(&mut g, 47201, SITE, &big, now);
+    assert_eq!(step, Step::Consumed);
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToMac(_))), "oversized initial packet must RST");
+
+    // 2. Pure ACK arriving while ClientHello is held stays queued behind held data
+    // and is released in order when verdict arrives.
+    let mut g = gate();
+    let ch = hello(Some("protected.example"), &[], false, 0);
+    let split = ch.len() / 2;
+    assert_eq!(g.outbound(&tcp4(MAC, 47202, SITE, 443, 1000, 0, SYN, &[]), now), Step::Forward);
+    let p1 = tcp4(MAC, 47202, SITE, 443, 1001, 5001, ACK, &ch[..split]);
+    let pure_ack = tcp4(MAC, 47202, SITE, 443, 1001 + split as u32, 5002, ACK, &[]);
+    let p2 = tcp4(MAC, 47202, SITE, 443, 1001 + split as u32, 5002, PA, &ch[split..]);
+    assert_eq!(g.outbound(&p1, now), Step::Consumed);
+    assert_eq!(g.outbound(&pure_ack, now), Step::Consumed);
+    assert_eq!(g.outbound(&p2, now), Step::Consumed);
+    let req = request_for(&drain(&mut g), 1);
+    g.verdict(1, req, allow(), now);
+    assert_eq!(drain(&mut g), vec![Out::ToTunnel(p1), Out::ToTunnel(pure_ack), Out::ToTunnel(p2)]);
+}
+
+#[test]
+fn parse_ip_and_client_hello_cover_fragments_ipv6_ext_and_oversized_records() {
+    let mut g = gate();
+    let now = Instant::now();
+
+    // 1. IPv4 fragmented packet (MF/offset bits set) parses as L4::Other and forwards.
+    let mut frag4 = tcp4(MAC, 47301, SITE, 443, 1, 0, SYN, &[]);
+    frag4[6] = 0x20; // MF flag
+    assert_eq!(g.outbound(&frag4, now), Step::Forward);
+
+    // 2. IPv6 with Hop-by-Hop (0) -> Fragment (44) extension headers parses as L4::Other.
+    let mut v6_frag = vec![0u8; 40 + 8 + 8];
+    v6_frag[0] = 0x60;
+    v6_frag[4..6].copy_from_slice(&16u16.to_be_bytes());
+    v6_frag[6] = 0; // Hop-by-Hop
+    v6_frag[7] = 64;
+    v6_frag[23] = 1;
+    v6_frag[39] = 2;
+    v6_frag[40] = 44; // Next header = Fragment
+    v6_frag[41] = 0;  // 8-byte extension header
+    assert_eq!(g.outbound(&v6_frag, now), Step::Forward);
+
+    // 3. IPv6 with truncated extension header returns None (forwards).
+    let mut v6_short = vec![0u8; 44];
+    v6_short[0] = 0x60;
+    v6_short[4..6].copy_from_slice(&4u16.to_be_bytes());
+    v6_short[6] = 0;
+    assert_eq!(g.outbound(&v6_short, now), Step::Forward);
+
+    // 4. Truncated TCP and UDP payloads return None (forward).
+    let mut short_tcp = vec![0u8; 30];
+    short_tcp[0] = 0x45;
+    short_tcp[2..4].copy_from_slice(&30u16.to_be_bytes());
+    short_tcp[9] = 6;
+    assert_eq!(g.outbound(&short_tcp, now), Step::Forward);
+
+    let mut short_udp = vec![0u8; 24];
+    short_udp[0] = 0x45;
+    short_udp[2..4].copy_from_slice(&24u16.to_be_bytes());
+    short_udp[9] = 17;
+    assert_eq!(g.outbound(&short_udp, now), Step::Forward);
+
+    // 5. Fragmented TLS records exceeding MAX_HELLO + 5 terminate as Hello::Other.
+    let mut records = Vec::new();
+    // Handshake header claiming a 16 KiB ClientHello split across 1-byte records.
+    records.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x3f, 0xf0]);
+    while records.len() < MAX_HELLO + 64 {
+        records.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x00]);
+    }
+    assert_eq!(client_hello(&records), Hello::Other);
+}
