@@ -45,7 +45,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use crate::lock_order::{LockRank, OrderedMutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) mod challenge;
@@ -805,7 +806,7 @@ struct Core {
 }
 
 pub struct Shared {
-    core: Mutex<Core>,
+    core: OrderedMutex<Core>,
     hooks: Hooks,
     guard: Arc<Guard>,
     routes: DirectRoutes,
@@ -817,7 +818,7 @@ pub struct Shared {
     /// Where DNS answers meet the direct routes, without this thread.
     gate: direct_gate::DirectGate,
     /// The running child, for stop/kill_child from another thread (§141).
-    child_pid: Mutex<Option<LiveChild>>,
+    child_pid: OrderedMutex<Option<LiveChild>>,
     /// Set atomically by Engine::stop so an in-flight network refresh aborts
     /// before touching routes or PF again (§141).
     stopping: AtomicBool,
@@ -829,13 +830,13 @@ pub struct Shared {
     timer_seq: AtomicU64,
     /// The last state and detail handed to the service: an unchanged one is
     /// not handed again (§80; a stuck retry once wrote ~5 lines a second).
-    last_report: Mutex<Option<(i32, String, bool)>>,
+    last_report: OrderedMutex<Option<(i32, String, bool)>>,
     /// What the service reads, published before every callback: the
     /// callbacks may read it, and must never wait for the core.
-    info: Mutex<Info>,
+    info: OrderedMutex<Info>,
     /// The gate's controller while egress protection runs (§66.5), outside
     /// the core so status and set-up probes never wait for it.
-    egress: Mutex<Option<crate::egress_control::Controller>>,
+    egress: OrderedMutex<Option<crate::egress_control::Controller>>,
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
     key_permission_waiting: Arc<AtomicBool>,
     #[cfg(test)]
@@ -861,7 +862,7 @@ impl Engine {
         let key_permission_waiting = Arc::new(AtomicBool::new(false));
         let drop_protection_initial = config.drop_protection;
         let shared = Arc::new(Shared {
-            core: Mutex::new(Core {
+            core: OrderedMutex::new(LockRank::OcEngineCore, Core {
                 respawn_waiting: false,
                 respawn_deadline_ms: None,
                 respawn_epoch: 0,
@@ -975,15 +976,15 @@ impl Engine {
             holder,
             inbox: inbox::Inbox::default(),
             gate: direct_gate::DirectGate::default(),
-            child_pid: Mutex::new(None),
+            child_pid: OrderedMutex::new(LockRank::OcEngineChildPid, None),
             stopping: AtomicBool::new(false),
             drop_protection_epoch: AtomicU64::new(0),
             drop_protection_desired: AtomicBool::new(drop_protection_initial),
             manual_flag_path: support.join("manual-disconnect"),
             timer_seq: AtomicU64::new(0),
-            last_report: Mutex::new(None),
-            info: Mutex::new(Info::default()),
-            egress: Mutex::new(None),
+            last_report: OrderedMutex::new(LockRank::OcEngineLastReport, None),
+            info: OrderedMutex::new(LockRank::OcEngineInfo, Info::default()),
+            egress: OrderedMutex::new(LockRank::OcEngineEgress, None),
             egress_probe: Mutex::new(None),
             key_permission_waiting,
             #[cfg(test)]
@@ -1182,6 +1183,20 @@ impl Drop for Engine {
         // progress above all) and ends once the session is over.
         self.send(Event::Release);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fuzz_gateway_reply(xml: &str, line: &str) {
+    let mut login = Vec::new();
+    let _ = challenge::read_form(xml, false, &mut login);
+    let _ = challenge::read_form(xml, true, &mut login);
+    let _ = challenge::tag_text(xml, "message");
+    let _ = challenge::tag_text(xml, "error");
+    let masked = challenge::mask_request(line);
+    assert!(masked.len() <= line.len().saturating_add(64));
+    let _ = cstp_dns::is_retry_wait(line);
+    let _ = cstp_dns::transport_event(line);
+    let _ = cstp_dns::server_disconnect(line);
 }
 
 #[cfg(test)]
