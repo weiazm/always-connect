@@ -279,7 +279,7 @@ for name in $PARALLEL $SERIAL; do
   if [ -f "$LOGS/$name.log" ]; then cat "$LOGS/$name.log"; else echo "FAIL $name (did not run)"; fi
 done > "$LOGS/all.txt"
 cat "$LOGS/all.txt"
-FAILS=$(grep -c "^FAIL" "$LOGS/all.txt" || true)
+FAILS=$(grep -c "^FAIL " "$LOGS/all.txt" || true)
 echo "checks ran with $JOBS worker(s) in $(( $(date +%s) - STARTED ))s"
 echo "FAILS=$FAILS"
 [ "$FAILS" -eq 0 ]

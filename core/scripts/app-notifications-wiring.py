@@ -68,10 +68,12 @@ def main() -> None:
     app_src = (root / "Sources/App/AlwaysConnectApp.swift").read_text()
     power_off_stmt = block(app_src, "powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(")
     term_fn = block(app_src, "func applicationShouldTerminate(")
-    suppress_marker = "let suppressRecoveryPrompt = systemPoweringOff"
+    is_system_marker = "let isSystemQuit = systemPoweringOff"
+    suppress_marker = "let suppressRecoveryPrompt = isSystemQuit"
     shutdown_marker = "QuitRecovery.shutdown {"
-    assert suppress_marker in term_fn and shutdown_marker in term_fn
-    suppress_block = term_fn[term_fn.index(suppress_marker) : term_fn.index("// The 15 s cap")]
+    assert is_system_marker in term_fn and suppress_marker in term_fn and shutdown_marker in term_fn
+    is_system_line = [ln.strip() for ln in term_fn.splitlines() if is_system_marker in ln][0]
+    suppress_block = is_system_line + "\n        " + term_fn[term_fn.index(suppress_marker) : term_fn.index("// The 15 s cap")]
     shutdown_block = block(term_fn, shutdown_marker).replace("NSApp.reply(", "fakeNSApp.reply(")
 
     quit_src = (root / "Sources/App/QuitRecovery.swift").read_text()
@@ -239,6 +241,12 @@ final class FakeNSApp {{
 let fakeNSApp = FakeNSApp()
 
 enum QuitRecovery {{
+    enum Phase: Equatable {{
+        case idle
+        case shuttingDown
+        case awaitingForcedRecovery
+        case exiting
+    }}
     private static let systemQuitReasons: Set<OSType> = [
         0x7368_7574,
         0x7265_7374,
@@ -280,7 +288,8 @@ final class PowerOffQuitHarness {{
     var powerOffObserver: NSObjectProtocol?
     var systemPoweringOff = false
     var statusItem: FakeStatusItem? = FakeStatusItem()
-    var quitting = true
+    var quitPhase: QuitRecovery.Phase = .shuttingDown
+    var quitting: Bool {{ quitPhase != .idle }}
     var replyCount = 0
 
     func installObserver() {{
@@ -295,7 +304,7 @@ final class PowerOffQuitHarness {{
     }}
 
     func simulateTerminate() {{
-        quitting = true
+        quitPhase = .shuttingDown
         statusItem?.isVisible = false
         let cap = FakeTimer()
         let reply: () -> Void = {{ self.replyCount += 1 }}
