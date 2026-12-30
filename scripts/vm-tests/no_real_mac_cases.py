@@ -183,8 +183,8 @@ def case_cimp_02(guest, output):
 
 def case_key_02(guest, output):
     """Global hotkey configuration, accessibility prompt resilience, and shortcut dispatch."""
-    guest.call(guest.cli, "config", "set", "general.hotkey_enabled", "on", timeout=12)
-    enabled = json.loads(guest.call(guest.cli, "--json", "config", "get", "general.hotkey_enabled",
+    guest.call(guest.cli, "config", "set", "local.global_hotkey_enabled", "on", timeout=12)
+    enabled = json.loads(guest.call(guest.cli, "--json", "config", "get", "local.global_hotkey_enabled",
                                     capture_output=True, timeout=10).stdout)["result"]["value"]
     _require(enabled is True, "Failed to enable hotkey preference")
     pid_before = _app_pid(guest)
@@ -194,7 +194,7 @@ def case_key_02(guest, output):
         Console(connection, secret).macro("<cmd-down><shift-down>v<shift-up><cmd-up><wait1s>")
     pid_after = _app_pid(guest)
     _require(pid_before is not None and pid_after == pid_before, "App exited when hotkey was pressed")
-    guest.call(guest.cli, "config", "set", "general.hotkey_enabled", "off", timeout=12)
+    guest.call(guest.cli, "config", "set", "local.global_hotkey_enabled", "off", timeout=12)
     return {"hotkey_toggled": True, "app_survived_without_ax_crash": True}
 
 

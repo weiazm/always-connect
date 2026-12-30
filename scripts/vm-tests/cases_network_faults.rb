@@ -118,7 +118,7 @@ def case_egr_14(scratch)
           blocked_path = blocked_status.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }
           # Force a fresh recheck if cached decision predated the country flip.
           if blocked_path.fetch('state') == 'ok'
-            cli_json('egress', 'recheck')
+            cli('egress', 'recheck', initial.fetch('rule').to_s)
             blocked_status = wait_until(20, 'Exit protection did not detect the new country after router switch') do
               result = cli_json('egress', 'status').fetch('result')
               row = result.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }
@@ -139,7 +139,7 @@ def case_egr_14(scratch)
         end
         router_phase[:restored] = fault.restore
       end
-      cli_json('egress', 'recheck')
+      cli('egress', 'recheck', initial.fetch('rule').to_s)
       recovered = wait_until(25, 'Exit protection did not return to ok after restoring router and country') do
         result = cli_json('egress', 'status').fetch('result')
         row = result.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }

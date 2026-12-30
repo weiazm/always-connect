@@ -41,7 +41,7 @@ end
 def case_tdns_03(scratch)
   connected_case(scratch, 'TDNS-03') do |session|
     rules = [OWN_TUN_NAME, "full:#{OWN_TUN_NAME}", 'keyword:corp-tunnel', 'regexp:^corp-tunnel\\.example$']
-    cli('config', 'set', 'dns.tunnel.rules', JSON.generate(rules))
+    cli('config', 'set', 'tunnel_dns.rules', JSON.generate(rules))
     own_tun_dns(session.directory, session.options)
     # Verify physical DNS never sees any tunnel-targeted name.
     phys_hits = vm_dns_events(session.options.fetch('physical_dns'), OWN_TUN_NAME).size
@@ -57,8 +57,8 @@ def case_egr_19(scratch)
   connected_case(scratch, 'EGR-19') do |session|
     rules = [{ name: 'VM tunnel exit', rules: [PROXY_RULE], countries: [SMOKE_TRACE_COUNTRY],
                exceptions: [], enabled: true }]
-    cli('config', 'set', 'egress.rules', JSON.generate(rules))
-    cli('egress', 'on')
+    cli('config', 'set', 'egress.rule', JSON.generate(rules))
+    cli('egress', 'set', 'on')
     wait_until(20, 'Egress protection did not activate inside the tunnel') do
       st = cli_json('egress', 'status').fetch('result')
       st['on'] == true && st['active'] == true
@@ -76,7 +76,7 @@ def case_egr_19(scratch)
       cli_json('status').dig('drop_protection', 'on') == false
     end
     after_off = cli_json('egress', 'status').fetch('result')
-    cli('egress', 'off')
+    cli('egress', 'set', 'off')
     { anchor_rules_after_gate_kill: anchor.fetch('rules'), egress_after_drop_off: after_off }
   end
 end
@@ -281,28 +281,26 @@ end
 
 # APR-03: Waiting-for-phone approval bubble must not steal foreground focus from another app.
 def case_apr_03(scratch)
-  directory = own_tun_dir('APR-03')
-  case_dir = lifecycle_case_dir('APR-03')
-  own_tun_gateway(directory) do |endpoint, options, _probe_handshakes|
-    own_tun_configure(scratch, endpoint)
-    File.write(File.join(directory, 'hold-auth'), "hold\n")
-    begin
-      cli('connect')
-      wait_until(25, 'App did not enter awaiting approval') do
-        cli_json('status').dig('connection', 'state') == 'awaiting_approval'
-      end
-      File.write(File.join(case_dir, 'waiting-for-phone'), "waiting\n")
-      wait_until(35, 'Host did not finish checking focus preservation') do
-        File.file?(File.join(case_dir, 'focus-checked'))
-      end
-      File.unlink(File.join(directory, 'hold-auth')) if File.exist?(File.join(directory, 'hold-auth'))
-      own_tun_connected(directory)
-      { bubble_triggered: true, connected_after_approval: true }
-    ensure
-      File.unlink(File.join(directory, 'hold-auth')) if File.exist?(File.join(directory, 'hold-auth'))
-      cli('disconnect') rescue nil
-      cli('wait', '--until', 'direct', '--timeout', '20') rescue nil
+  id = 'APR-03'
+  case_dir = lifecycle_case_dir(id)
+  prepare = ->(session) { FileUtils.touch(File.join(session.directory, 'hold-approval')) }
+  approve = lambda do |session|
+    wait_until(40, 'The gateway never received the password') do
+      own_tun_events(session.directory, 'approval-pending').any?
     end
+    wait_until(12, 'App did not enter awaiting approval') do
+      status = cli_json('status')
+      status.dig('connection', 'state') == 'awaiting_approval' && status['waiting'] == 'phone'
+    end
+    File.write(File.join(case_dir, 'waiting-for-phone'), "waiting\n")
+    wait_until(35, 'Host did not finish checking focus preservation') do
+      File.file?(File.join(case_dir, 'focus-checked'))
+    end
+    File.unlink(File.join(session.directory, 'hold-approval'))
+  end
+  connected_case(scratch, id, before_connect: prepare, during_login: approve) do |session|
+    counts = connected_counts(session.directory)
+    { bubble_triggered: true, connected_after_approval: true, logins: counts.fetch('login-complete') }
   end
 end
 
