@@ -298,6 +298,9 @@ final class Client {
     var oldStateNotice: String?
     var lastError: String?
     var detail = ""
+    var restartSessionGeneration: UInt64 = 0
+    var pfConfirmed = true
+    func refreshPfConfirmed() {}
     func scheduleDeferredHelperUpdateCheck() {}
     struct AppliedCredentials: Equatable {
         let server: String
@@ -894,8 +897,8 @@ final class ViewLifecycle {
         // auto-connect at launch while offline must wait for the physical
         // network without holding PF, then connect once network returns; user
         // disconnect cancels the wait.
-        ProfileStore.settings.isDropProtectionOn = false
         let directOffline = Client()
+        ProfileStore.settings.isDropProtectionOn = false
         directOffline.onDemand.configure(enabled: false, rules: [])
         directOffline.exerciseCommonLogin = true
         PhysicalNetwork.available = false
@@ -920,6 +923,7 @@ final class ViewLifecycle {
         check(directOffline.starts == 1 && !directOffline.networkHeld,
               "unprotected offline launch connects once network returns")
         let directCancelled = Client()
+        ProfileStore.settings.isDropProtectionOn = false
         directCancelled.onDemand.configure(enabled: false, rules: [])
         directCancelled.exerciseCommonLogin = true
         PhysicalNetwork.available = false
