@@ -6,6 +6,7 @@
 Prints GitHub step outputs:
   code=true|false   anything besides documentation changed
   intel=true|false  something the x86_64 job checks that arm64 does not
+  os_e2e=true|false install/bundle/daemon/version changes that need real macOS 15/Intel/26 runner E2E
 
 Pushes to main and manual runs always get the whole set: main's run after a
 merge is the full gate, and releases require it. When the diff cannot be
@@ -39,6 +40,22 @@ INTEL_PREFIXES = (
     "Sources/App/Info.plist",
 )
 
+# Real macOS 15 / Intel / 26 full install-tunnel-pf-uninstall runners are scarce:
+# on PRs, run them only when install/bundle/daemon/uninstall/runner or release
+# version files change; pushes to main and workflow_dispatch run the full matrix.
+OS_E2E_PREFIXES = (
+    "scripts/ci-macos-e2e-runner.sh",
+    "scripts/dev-helper.sh",
+    "scripts/uninstall.sh",
+    "scripts/reset-network.sh",
+    "scripts/build-local.sh",
+    "scripts/bundle-",
+    "scripts/install-openconnect.sh",
+    "scripts/check-app-bundle.sh",
+    "scripts/release-keychain",
+    "Sources/App/Info.plist",
+)
+
 
 def is_doc(path):
     if path in NOT_DOCS:
@@ -53,12 +70,17 @@ def is_intel(path, added_lines):
     return path.endswith(".swift") and any("_silgen_name" in line for line in added_lines)
 
 
+def is_os_e2e(path):
+    return path.startswith(OS_E2E_PREFIXES)
+
+
 def scope(event, files, diff_lines):
     if event != "pull_request" or files is None:
-        return {"code": True, "intel": True}
+        return {"code": True, "intel": True, "os_e2e": True}
     code = any(not is_doc(path) for path in files)
     intel = code and any(is_intel(path, diff_lines.get(path, ())) for path in files)
-    return {"code": code, "intel": intel}
+    os_e2e = code and any(is_os_e2e(path) for path in files)
+    return {"code": code, "intel": intel, "os_e2e": os_e2e}
 
 
 def changed(base, head):

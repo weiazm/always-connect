@@ -63,6 +63,7 @@ jobs:
     outputs:
       code: ${{ steps.scope.outputs.code }}
       intel: ${{ steps.scope.outputs.intel }}
+      os_e2e: ${{ steps.scope.outputs.os_e2e }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -829,7 +830,7 @@ jobs:
   # self-signed certificate created and destroyed within the job.
   macos-15-e2e:
     needs: [reuse, changes]
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.os_e2e == 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -847,7 +848,7 @@ jobs:
 
   macos-15-intel-e2e:
     needs: [reuse, changes]
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.os_e2e == 'true' }}
     runs-on: macos-15-intel
     timeout-minutes: 90
     env:
@@ -870,7 +871,7 @@ jobs:
 
   macos-26-e2e:
     needs: [reuse, changes]
-    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.os_e2e == 'true' }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:
