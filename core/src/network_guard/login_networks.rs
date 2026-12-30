@@ -40,9 +40,9 @@ pub(super) fn own_networks_from<'a>(
 ) -> impl Iterator<Item = String> + 'a {
     attached
         .iter()
-        .filter_map(move |(interface, &(lo, hi))| {
-            let (first, last) = (Ipv4Addr::from(lo), Ipv4Addr::from(hi));
-            let prefix = (lo ^ hi).leading_zeros();
+        .filter_map(move |(interface, (lo, hi))| {
+            let (first, last) = (Ipv4Addr::from(*lo), Ipv4Addr::from(*hi));
+            let prefix = (*lo ^ *hi).leading_zeros();
             (interface == physical && first.is_private() && last.is_private() && prefix >= 8)
                 .then(|| format!("{first}/{prefix}"))
         })

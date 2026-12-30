@@ -455,7 +455,9 @@ fn verify_login_install_and_verify_and_deadline_accessors_cover_all_guards() {
     fixture.until(|| {
         matches!(
             fixture.guard.login_deadline_status(t_retry),
-            LoginDeadlineStatus::Blocked | LoginDeadlineStatus::ProtectionUnconfirmed
+            LoginDeadlineStatus::Finished
+                | LoginDeadlineStatus::TimedOutBlocked
+                | LoginDeadlineStatus::ProtectionUnconfirmed
         )
     });
     assert!(

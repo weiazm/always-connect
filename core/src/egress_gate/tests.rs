@@ -1097,22 +1097,24 @@ fn round2_egress_gate_remaining_mutants_killed() {
 
     // 6. Gate::wait_for_check 719:39, 721:56, 721:112: reuse exact boundary + EVIDENCE_AGE_MS exact boundary on cached Allow.
     let mut g_wc = gate();
+    let wc_reuse = g_wc.cfg.reuse;
     CLOCK.set(Some(50_000));
     let tgt_wc = CheckTarget { host: "protected.example".into(), destination: SocketAddr::new(IpAddr::V4(SITE.into()), 443) };
     g_wc.cache(1, &tgt_wc, Cached::Allowed(50_000), now);
     // At reuse - 1ms and evidence_age == EVIDENCE_AGE_MS - 1 -> SendChecked (cache hit).
     CLOCK.set(Some(50_000 + EVIDENCE_AGE_MS - 1));
-    connect_and_send(&mut g_wc, 51400, SITE, &hello(Some("protected.example"), &[], false, 0), now + g_wc.cfg.reuse - Duration::from_millis(1));
+    connect_and_send(&mut g_wc, 51400, SITE, &hello(Some("protected.example"), &[], false, 0), now + wc_reuse - Duration::from_millis(1));
     assert!(g_wc.drain().iter().any(|o| matches!(o, Out::SendChecked(_))));
     // At reuse - 1ms and evidence_age == EVIDENCE_AGE_MS -> cache stale, emits fresh Check (kills 721:56 & 721:112!).
     CLOCK.set(Some(50_000 + EVIDENCE_AGE_MS));
-    connect_and_send(&mut g_wc, 51401, SITE, &hello(Some("protected.example"), &[], false, 0), now + g_wc.cfg.reuse - Duration::from_millis(1));
+    connect_and_send(&mut g_wc, 51401, SITE, &hello(Some("protected.example"), &[], false, 0), now + wc_reuse - Duration::from_millis(1));
     assert!(g_wc.drain().iter().any(|o| matches!(o, Out::Check { .. })));
     // Fresh evidence_age but at exact now + reuse -> cache expired, emits fresh Check (kills 719:39!).
     let mut g_wc2 = gate();
+    let wc2_reuse = g_wc2.cfg.reuse;
     CLOCK.set(Some(50_000));
     g_wc2.cache(1, &tgt_wc, Cached::Allowed(50_000), now);
-    connect_and_send(&mut g_wc2, 51402, SITE, &hello(Some("protected.example"), &[], false, 0), now + g_wc2.cfg.reuse);
+    connect_and_send(&mut g_wc2, 51402, SITE, &hello(Some("protected.example"), &[], false, 0), now + wc2_reuse);
     assert!(g_wc2.drain().iter().any(|o| matches!(o, Out::Check { .. })));
 
     // 7. Gate::evict 809:37: max_flows=16 evicts exactly 16/8 = 2 flows (not 1 and not 16).
