@@ -121,7 +121,7 @@ sudo /Applications/AlwaysConnect.app/Contents/Resources/dev-helper.sh install \
     /Applications/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper
 
 [ -x "$HELPER_BIN" ] && [ -x "$OC_BIN" ] && [ -x "$PROXY_BIN" ] && [ -f "$PLIST" ]
-[ -f "$FALLBACK_PLIST" ] && [ -x "$FALLBACK_RESET" ]
+[ -f "$FALLBACK_PLIST" ] && sudo test -x "$FALLBACK_RESET"
 sudo launchctl print system/com.alwaysconnect.app.helper >/dev/null
 sudo launchctl print system/com.alwaysconnect.app.network-fallback >/dev/null
 APP_HASH=$(shasum -a 256 /Applications/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper | awk '{print $1}')
@@ -300,7 +300,7 @@ echo "PASS [6/7] installed proxy-engine real utun + exit protection ($ARCH)"
 sudo /bin/bash /Applications/AlwaysConnect.app/Contents/Resources/uninstall.sh
 for gone in /Applications/AlwaysConnect.app "$HELPER_BIN" /Library/PrivilegedHelperTools/AlwaysConnect-openconnect \
             "/Library/Application Support/AlwaysConnect-proxy-engine" "$PLIST" "$FALLBACK_PLIST" "$FALLBACK_RESET"; do
-    [ ! -e "$gone" ] || { echo "FAIL uninstall left behind: $gone" >&2; exit 1; }
+    ! sudo test -e "$gone" || { echo "FAIL uninstall left behind: $gone" >&2; exit 1; }
 done
 if sudo launchctl print system/com.alwaysconnect.app.helper >/dev/null 2>&1; then
     echo "FAIL LaunchDaemon still loaded after uninstall" >&2

@@ -88,6 +88,8 @@ FORBIDDEN_EXCUSE_SUBSTRINGS = (
 RUST_DYNAMIC_COMMANDS = {
     ("core/src/network_guard.rs", "self.path"): "pfctl",
     ("core/src/network_guard.rs", "path"): "pfctl",
+    ("core/src/network_guard/pfctl.rs", "self.path"): "pfctl",
+    ("core/src/network_guard/pfctl.rs", "path"): "pfctl",
     ("core/src/oc_engine/lifecycle/process.rs", "&executable"): "openconnect",
     ("core/src/split_proxy/managed/process.rs", "bin"): "alwaysconnect-proxy",
     ("core/src/bin/alwaysconnect-gate.rs", "path"): "vpnc-script",

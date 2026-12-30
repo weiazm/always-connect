@@ -1593,8 +1593,20 @@ struct SessionHarness {
             let startedProbe: (UInt64, String)? = sync { reply in
                 session.startProxyProbe("not-a-valid-proxy-line", rules: "") { ticket, err in reply((ticket, err)) }
             }
-            check(startedProbe != nil && (startedProbe!.0 == 0 || !startedProbe!.1.isEmpty),
-                  "startProxyProbe handled invalid line cleanly")
+            check(startedProbe != nil && startedProbe!.0 > 0 && startedProbe!.1.isEmpty,
+                  "startProxyProbe issued ticket for async probe (\(String(describing: startedProbe)))")
+            var probeJSON = ""
+            if let ticket = startedProbe?.0, ticket > 0 {
+                let finished = waitFor(5) {
+                    guard let res: (Bool, String) = sync({ reply in
+                        session.getProxyProbeResult(ticket) { done, json in reply((done, json)) }
+                    }), res.0 else { return false }
+                    probeJSON = res.1
+                    return true
+                }
+                check(finished && probeJSON.contains("\"fail\""),
+                      "getProxyProbeResult reported invalid line failure (\(probeJSON))")
+            }
 
             // CookieStore session.json corruption/truncation/valid round-trip.
             let cookieFile = root.appendingPathComponent("support/session.json")
@@ -1610,8 +1622,8 @@ struct SessionHarness {
             cookieStore.clear()
             check(cookieStore.load() == nil, "CookieStore clear removes session.json")
 
-            // Start an active session with a relay pin so relay-gated XPC methods run end-to-end.
-            let relayPin = "pin-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            // Start an active session with a valid base64 SHA-256 relay pin so relay-gated XPC methods run end-to-end.
+            let relayPin = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             let relayCert = sync { reply in
                 session.prepareRelay(gatewayIp: "198.51.100.7", serverPin: relayPin, withReply: reply)
             }

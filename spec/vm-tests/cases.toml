@@ -6719,7 +6719,17 @@ id = "SEC-08"
 feature = "process-boundary"
 type = "security"
 priority = "P1"
+method = "vm"
+group = "service-security"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_sec_08"
+isolation = "fresh-clone"
+cuts_network = false
+requires = []
+timeout_sec = 210
 title = "多用户与提权的真机复核"
+steps = ["在来宾创建第二标准账户验证隔离边界，篡改复制出的 App 副本核对 strict codesign 拒绝，并验证退出 App 无残留进程"]
+expect = ["第二账户无法接管控制权，篡改副本验签失败，退出后无残留进程"]
 refs = ["I26", "I27", "I30"]
 
 [[case]]
@@ -6746,16 +6756,6 @@ refs = ["DESIGN §一百五十"]
 notes = "2026-12-30 加固回归：确认正式签名 App 在无 root 标记时完全忽略 ALWAYSCONNECT_GEO_FEED、ALWAYSCONNECT_UPDATE_URL、ALWAYSCONNECT_GEO_DIR、ALWAYSCONNECT_GEODATA、ALWAYSCONNECT_RELAY_LOG、ALWAYSCONNECT_TEST_PROXY_ENGINE 及 ALWAYSCONNECT_RELEASE_SIGNER/DOWNLOAD_PREFIX/INSTALL_NO_OPEN；同一份产物挂上 root 标记后由 GEO-01/GEO-02/UPD-01/UPD-07 照常验证。"
 
 # ───────────────────────── 跨功能的复杂情况 ─────────────────────────
-method = "vm"
-group = "service-security"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_sec_08"
-isolation = "fresh-clone"
-cuts_network = false
-requires = []
-timeout_sec = 210
-steps = ["在来宾创建第二标准账户验证隔离边界，篡改复制出的 App 副本核对 strict codesign 拒绝，并验证退出 App 无残留进程"]
-expect = ["第二账户无法接管控制权，篡改副本验签失败，退出后无残留进程"]
 
 [[case]]
 id = "EGR-21"
@@ -9542,7 +9542,7 @@ id = "ENV-01"
 feature = "drop-protection"
 type = "complex"
 priority = "P1"
-method = "vm-approx"
+method = "vm"
 group = "network-faults"
 harness = "batch"
 isolation = "fresh-clone"
@@ -9621,7 +9621,7 @@ id = "ENV-04"
 feature = "own-connection"
 type = "complex"
 priority = "P1"
-method = "vm-approx"
+method = "vm"
 group = "network-faults"
 harness = "batch"
 isolation = "fresh-clone"
@@ -9700,7 +9700,7 @@ id = "ENV-07"
 feature = "lan"
 type = "complex"
 priority = "P1"
-method = "vm-approx"
+method = "vm"
 group = "network-faults"
 harness = "batch"
 isolation = "fresh-clone"
