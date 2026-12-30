@@ -11,7 +11,8 @@ from uuid import uuid4
 from console import png
 from lifecycle_cases import (
     HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid,
-    _observe_detached_case, _open_panel, _panel_state, _require, _seed_hold_account,
+    _observe_detached_case, _open_panel, _panel_state, _require,
+    _saved_guest_config, _seed_hold_account,
 )
 from protection_cases import _panel_caption
 from service_cases import _status
@@ -291,16 +292,17 @@ def _ui_report(output, evidence):
 
 @contextmanager
 def _observe_ui(guest, output, ui, *, prepared=False):
-    if not prepared:
-        ui.prepare()
-    with _observe_detached_case(guest, output, output.name):
-        try:
-            yield
-        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-            with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-                with ui.screen() as screen:
-                    (output / "quality-ui.png").write_bytes(screen.screenshot())
-            raise
+    with _saved_guest_config(guest):
+        if not prepared:
+            ui.prepare()
+        with _observe_detached_case(guest, output, output.name):
+            try:
+                yield
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                    with ui.screen() as screen:
+                        (output / "quality-ui.png").write_bytes(screen.screenshot())
+                raise
 
 
 def _neighboring_caption(rows, title, captions):
@@ -624,21 +626,22 @@ def _scroll_to_speeds(ui):
 
 def case_svc_08(guest, output):
     """The split page names what is really missing after a service install."""
-    ui = GuestUI(guest)
-    ui.prepare()
-    component = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
-    guest.root("/bin/test", "-x", f"{component}/bin/openconnect")
-    _require(_status(guest)["helper"]["installed"], "The background service was not installed")
-    ui.settings("分流")
-    read_page = lambda: ui.rows(region=ui.settings_bounds)
-    # No login certificate in this guest: that is the one thing to report.
-    ui.text("钥匙串里没有找到公司发的证书", read=read_page)
-    _require(not any(word in _normalize(row["text"]) for row in read_page() for word in ("还没装上", "还没安装")),
-             "Settings reported the installed background service as missing")
-    evidence = {"component_mode": guest.root("/usr/bin/stat", "-f", "%Lp", component).stdout.strip(),
-                "reported": "certificate"}
-    _ui_report(output, evidence)
-    return evidence
+    with _saved_guest_config(guest):
+        ui = GuestUI(guest)
+        ui.prepare()
+        component = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
+        guest.root("/bin/test", "-x", f"{component}/bin/openconnect")
+        _require(_status(guest)["helper"]["installed"], "The background service was not installed")
+        ui.settings("分流")
+        read_page = lambda: ui.rows(region=ui.settings_bounds)
+        # No login certificate in this guest: that is the one thing to report.
+        ui.text("钥匙串里没有找到公司发的证书", read=read_page)
+        _require(not any(word in _normalize(row["text"]) for row in read_page() for word in ("还没装上", "还没安装")),
+                 "Settings reported the installed background service as missing")
+        evidence = {"component_mode": guest.root("/usr/bin/stat", "-f", "%Lp", component).stdout.strip(),
+                    "reported": "certificate"}
+        _ui_report(output, evidence)
+        return evidence
 
 
 def _rule_editor_point(pixels, width, height, row_y, left, right):

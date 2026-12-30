@@ -1005,6 +1005,8 @@ def _run(guest, output, case_id):
             finally:
                 if case_id in ("DROP-05", "DROP-06", "OFF-01", "FB-06"):
                     guest.connect(same_boot=True)
+                if case_id in ("DROP-05", "DROP-06", "OFF-01"):
+                    host.ensure_test_dns_active(guest)
             if case_id == "FB-06":
                 observed.update(_fb_06_verdict(guest, output, since, observed))
             host.await_condition(5, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))

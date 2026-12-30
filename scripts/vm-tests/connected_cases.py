@@ -416,7 +416,7 @@ def case_own_tun_30(guest, output):
     def watch(guest, output):
         screen.reached("proxy-warning-ready", 210)
         screen.ui.panel()
-        screen.says("系统设置里的代理", "没有在运行", seconds=25)
+        screen.says("系统设置里", "代理", "没有在运行", seconds=25)
         screen.ui.shot("panel-proxy-warning")
         (output / "panel-verified").touch()
 

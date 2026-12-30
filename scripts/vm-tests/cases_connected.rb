@@ -187,7 +187,7 @@ def case_own_tun_03(scratch)
         check(after_short.fetch('login-complete') == before_short.fetch('login-complete'),
               "Short cut unexpectedly re-logged in (#{before_short['login-complete']} -> #{after_short['login-complete']})")
         own_tun_dns(session.directory, session.options)
-        check(protection_https(session.address, seconds: 6).zero?,
+        check(chaos_tunnel_web_ok?(session),
               'Web access through the tunnel failed after short cut recovery')
         { pair_stayed_open: true, reconnected: false, relogged_in: false, web_ok: true }
       else

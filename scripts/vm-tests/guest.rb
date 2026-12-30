@@ -503,6 +503,14 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
               # A partial observation cannot replace the cleanup failure.
             end
             raise
+          ensure
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+            while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+              _, _, st = Open3.capture3('/bin/launchctl', 'print', 'system/com.alwaysconnect.app.network-fallback')
+              break unless st.success?
+
+              sleep 0.15
+            end
           end
           result = JSON.parse(File.read(evidence))
         else

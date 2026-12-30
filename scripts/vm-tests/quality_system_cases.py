@@ -2,7 +2,10 @@
 
 import json
 
-from lifecycle_cases import APP_EXEC, _guest_result, _host, _observe_detached_case, _require, _seed_hold_account
+from lifecycle_cases import (
+    APP_EXEC, _guest_result, _host, _observe_detached_case, _require,
+    _saved_guest_config, _seeded_hold_account,
+)
 from service_cases import _app_control_available, _bundle_installer, _open, _release, _version, _lower_release
 
 
@@ -32,18 +35,12 @@ def _seed_account(guest):
 
 
 def case_od_02(guest, output):
-    _seed_hold_account(guest)
-    guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
-                         "username", "-string", "vm-fixture")
-    try:
+    with _saved_guest_config(guest), _seeded_hold_account(guest):
+        guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
+                             "username", "-string", "vm-fixture")
         with _observe_detached_case(guest, output, "OD-02"):
             _host().wait_for_guest_case(guest, "OD-02", output / "exit-code", timeout=135)
             return _guest_result(output, 5)
-    finally:
-        guest.graphical_call("/bin/sh", "-c",
-                             '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true')
-        guest.graphical_call("/bin/sh", "-c",
-                             '/usr/bin/defaults delete group.com.alwaysconnect.app username >/dev/null 2>&1 || true')
 
 
 def _run_perf_comparison(guest, output, case="PERF-01"):

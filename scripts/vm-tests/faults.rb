@@ -2170,6 +2170,15 @@ def vm_fault_run(scratch, expected: 0, seconds: 125, offline: 30)
     ensure
       input.close unless input.closed?
       stderr.join
+      # Wait briefly for launchd to finish disarming the network-fallback job
+      # after `alwaysconnect run` exits so reuse_gate does not race its teardown.
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        _, _, st = Open3.capture3('/bin/launchctl', 'print', 'system/com.alwaysconnect.app.network-fallback')
+        break unless st.success?
+
+        sleep 0.15
+      end
     end
   end
 end

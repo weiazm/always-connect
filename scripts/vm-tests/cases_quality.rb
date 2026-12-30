@@ -218,7 +218,7 @@ def case_drop_13(scratch)
 end
 
 def case_prx_16(scratch)
-  case_prx_13(scratch) do |phase, evidence|
+  prx_13_exercise(scratch) do |phase, evidence|
     quality_stage('PRX-16', phase, evidence)
   end
 end

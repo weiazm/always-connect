@@ -264,6 +264,11 @@ def _seed_hold_account(guest):
 
 @contextmanager
 def _seeded_hold_account(guest):
+    had_vault = guest.graphical_call(
+        "/bin/sh", "-c",
+        '/usr/bin/security find-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 && printf yes || printf no',
+        capture_output=True, timeout=8,
+    ).stdout.strip() == "yes"
     _seed_hold_account(guest)
     try:
         yield
@@ -272,6 +277,41 @@ def _seeded_hold_account(guest):
             "/bin/sh", "-c",
             '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true',
         )
+        if not had_vault:
+            guest.graphical_call(
+                "/bin/sh", "-c",
+                '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 || true',
+            )
+
+
+@contextmanager
+def _saved_guest_config(guest):
+    """Snapshot and restore private App settings + group username around UI/fixture cases."""
+    snap_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-cfg-save.XXXXXXXX",
+                          capture_output=True, timeout=8).stdout.strip()
+    snap = f"{snap_dir}/settings.json"
+    guest.call(guest.cli, "config", "export", snap, "--snapshot", timeout=12)
+    prev_user = guest.graphical_call(
+        "/bin/sh", "-c",
+        '/usr/bin/defaults read group.com.alwaysconnect.app username 2>/dev/null || printf "__UNSET__"',
+        capture_output=True, timeout=8,
+    ).stdout.strip()
+    try:
+        yield
+    finally:
+        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            guest.call(guest.cli, "config", "import", snap, "--snapshot", timeout=12)
+        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            if prev_user == "__UNSET__":
+                guest.graphical_call(
+                    "/bin/sh", "-c",
+                    '/usr/bin/defaults delete group.com.alwaysconnect.app username >/dev/null 2>&1 || true',
+                )
+            else:
+                guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
+                                     "username", "-string", prev_user)
+        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            guest.call("/bin/rm", "-rf", snap_dir, timeout=8)
 
 
 # Start this observer over SSH before arming the hold. It checks the firewall

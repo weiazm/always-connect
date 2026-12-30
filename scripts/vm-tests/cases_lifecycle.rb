@@ -103,6 +103,11 @@ end
 
 def lifecycle_fixture_https(scratch, host, address)
   body, _, status = proxy_curl(scratch, '--ipv4', '--resolve', "#{host}:443:#{address}", host: host)
+  if !status.success? && status.exitstatus == 35
+    # Brief retry if the newly started proxy/fixture closes the very first TLS handshake.
+    sleep 0.6
+    body, _, status = proxy_curl(scratch, '--ipv4', '--resolve', "#{host}:443:#{address}", host: host)
+  end
   check(status.success? && body.strip == PROXY_ORIGIN, "The HTTPS fixture did not answer (curl #{status.exitstatus})")
   status.exitstatus
 end
