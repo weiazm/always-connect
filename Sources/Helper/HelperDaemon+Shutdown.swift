@@ -29,102 +29,39 @@ extension HelperSession {
         return !CLIOrchestrator.localNetworkHeldLocked()
     }
 
-    /// On `queue`: wait for an outgoing engine to stop before starting a
-    /// replacement. On timeout, finishes `killChild()` off `queue`, restores
-    /// leftover routes/DNS WITHOUT dropping PF (drop protection), then starts
-    /// the replacement if `generation` is still current (§30.3, §156, R2-9A/B).
-    func waitForStoppingEngineBeforeStart(
-        stopping: CLIOrchestrator,
-        sameLogin: Bool,
-        generation: Int,
-        start: @escaping (Bool) -> Void
-    ) {
-        stoppingTimeoutGeneration += 1
-        let stopTimeoutGen = stoppingTimeoutGeneration
-        let wait = stoppingDeadline.map { max(0.05, min(stopTimeout, $0.timeIntervalSinceNow)) } ?? stopTimeout
-        stoppingDeadline = Date().addingTimeInterval(wait)
-        var started = false
-        let begin: (Bool) -> Void = { [weak self] forced in
-            guard let self else { return }
-            self.queue.async {
-                guard !started else { return }
-                started = true
-                if self.stoppingEngine === stopping {
-                    self.stoppingEngine = nil
-                    self.stoppingParameters = nil
-                    self.stoppingDeadline = nil
-                }
-                if forced || stopping.wasAbandoned {
-                    CLIOrchestrator.restoreRoutesKeepingGuard(proxyOnlyActive: self.proxyOnly != nil)
-                }
-                guard generation == self.startGeneration else { start(false); return }
-                start(true)
-            }
-        }
-        stopping.stop(keepSession: sameLogin, completion: { begin(false) })
-        queue.asyncAfter(deadline: .now() + wait) { [weak self] in
-            guard let self, !started, self.stoppingTimeoutGeneration == stopTimeoutGen else { return }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                stopping.killChild()
-                guard let self else { return }
-                self.queue.async { begin(true) }
-            }
-        }
-    }
-
-    /// On `queue`: disconnect 5 s timeout fallback. Runs the blocking
-    /// SIGHUP->SIGKILL wait off `queue` so XPC status/connect/disconnect calls
-    /// stay responsive, then re-checks `startGeneration` before restoring routes/PF.
-    func forceStopAfterDisconnectTimeout(
-        stopping: CLIOrchestrator,
-        generation: Int,
-        stopTimeoutGeneration: Int,
-        reason: String
-    ) {
-        guard stoppingEngine === stopping,
-              stoppingTimeoutGeneration == stopTimeoutGeneration else { return }
-        Self.log("disconnect: stopping engine did not finish within \(Int(stopTimeout)) s; forcing child stop and local network restore")
-        if startGeneration != generation {
-            stoppingDeadline = Date().addingTimeInterval(3)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                stopping.killChild()
-                guard let self else { return }
-                self.queue.async {
-                    guard self.stoppingTimeoutGeneration == stopTimeoutGeneration else { return }
-                    if self.stoppingEngine === stopping {
-                        self.stoppingEngine = nil
-                        self.stoppingParameters = nil
-                        self.stoppingDeadline = nil
-                    }
-                    CLIOrchestrator.restoreRoutesKeepingGuard(proxyOnlyActive: self.proxyOnly != nil)
-                }
-            }
-            return
-        }
-        stoppingDeadline = Date().addingTimeInterval(3)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            stopping.killChild()
-            guard let self else { return }
-            self.queue.async {
-                if self.stoppingEngine === stopping {
-                    self.stoppingEngine = nil
-                    self.stoppingParameters = nil
-                    self.stoppingDeadline = nil
-                }
-                guard self.startGeneration == generation else { return }
-                CLIOrchestrator.restoreLocalNetworkWithoutEngine(
-                    reason: reason, proxyOnlyActive: self.proxyOnly != nil)
-                NetworkGuard.shared.release(holder: nil, reason: reason)
-                self.publishManualStop()
-            }
-        }
-    }
-
+    /// Shutdown on launchd SIGTERM: atomically drains active/stopping engines
+    /// through the Rust handover state machine so late timeout/stop callbacks
+    /// cannot race with daemon exit (DESIGN §140.1, §156).
     func shutdown(releaseNetwork: Bool = false) {
-        if !releaseNetwork {
-            let (current, winding) = queue.sync { () -> (CLIOrchestrator?, [CLIOrchestrator]) in
-                (engine, [engine, stoppingEngine].compactMap { $0 }.filter { $0.stopRequested })
+        let (current, stopping, allEngines): (CLIOrchestrator?, CLIOrchestrator?, [CLIOrchestrator]) = queue.sync {
+            if releaseNetwork {
+                proxyOnlyOrphan?.cancel()
+                proxyOnlyOrphan = nil
+                proxyOnlyWanted = false
+                stopProxyOnly(handover: false)
+                pendingLogin = nil
+                preparedLogin = nil
+                relay = nil
+                NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)
             }
+            lastShutdownFinish = nil
+            stepHandover(["type": "shutdown", "releaseNetwork": releaseNetwork])
+            let activeObj = lastShutdownFinish?.active.flatMap { enginesById[$0] }
+            let stoppingObj = lastShutdownFinish?.stopping.flatMap { enginesById[$0] }
+            lastShutdownFinish = nil
+            enginesById.removeAll()
+            enginePasswords.removeAll()
+            pendingConnectPasswords.removeAll()
+            lastHandoverPassword = nil
+            var list: [CLIOrchestrator] = []
+            if let activeObj { list.append(activeObj) }
+            if let stoppingObj, stoppingObj !== activeObj { list.append(stoppingObj) }
+            publishReadSnapshot()
+            return (activeObj, stoppingObj, list)
+        }
+
+        if !releaseNetwork {
+            let winding = [current, stopping].compactMap { $0 }.filter { $0.stopRequested }
             if !winding.isEmpty {
                 let group = DispatchGroup()
                 for engine in winding {
@@ -140,37 +77,20 @@ extension HelperSession {
             return
         }
 
-        let engines: [CLIOrchestrator] = queue.sync {
-            proxyOnlyOrphan?.cancel()
-            proxyOnlyOrphan = nil
-            proxyOnlyWanted = false
-            stopProxyOnly(handover: false)
-            pendingLogin = nil
-            startGeneration += 1
-            preparedLogin = nil
-            relay = nil
-            userReleased = true
-            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)
-            var list: [CLIOrchestrator] = []
-            if let current = engine { list.append(current) }
-            if let stopping = stoppingEngine, stopping !== engine { list.append(stopping) }
-            engine = nil
-            activeParameters = nil
-            stoppingEngine = nil
-            stoppingParameters = nil
-            stoppingDeadline = nil
-            return list
-        }
-        if !engines.isEmpty {
+        if !allEngines.isEmpty {
             let group = DispatchGroup()
-            for item in engines {
+            for item in allEngines {
                 group.enter()
                 item.stop(keepSession: false, completion: { group.leave() })
             }
             if group.wait(timeout: .now() + 10) == .timedOut {
                 Self.log("shutdown: the connection did not finish releasing within 10 s")
                 _ = forceStopAndRestoreLocalNetwork(
-                    engines: engines, reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
+                    engines: allEngines, reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
+            } else if allEngines.contains(where: { $0.wasAbandoned }) {
+                CLIOrchestrator.restoreLocalNetworkWithoutEngine(
+                    reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
+                NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)
             } else {
                 // Guarantee pf is released even if a late engine event re-applied a hold.
                 NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.serviceStopped)

@@ -463,6 +463,7 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
         let pause_reason = status["connection"]["pause_reason"].as_str();
         let state = match status["connection"]["state"].as_str() {
             Some("connected") => "已连接",
+            Some("disconnecting") => "正在断开",
             Some("disconnected") => "已断开",
             Some("connecting") => "连接中",
             Some("authenticating") => "正在登录",
@@ -763,6 +764,13 @@ mod tests {
         assert!(matches_wait(&status, "holding"));
         assert!(matches_wait(&status, "disconnected"));
         assert!(!matches_wait(&status, "direct"));
+        let disconnecting = json!({"connection":{"engine":"own","state":"disconnecting"},"drop_protection":{"holding":false}});
+        assert!(!matches_wait(&disconnecting, "disconnected"));
+        assert!(!matches_wait(&disconnecting, "direct"));
+        assert_eq!(
+            render("status", &json!({"ok":true,"result":disconnecting}), false),
+            "Cisco · 正在断开"
+        );
         let response = json!({"ok":true,"result":status});
         assert_eq!(
             render("status", &response, false),

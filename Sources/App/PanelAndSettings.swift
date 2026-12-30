@@ -601,7 +601,7 @@ struct PanelView: View {
             if manager.loginStopped { return (header.subtitle, .orange) }
             let tint: Color = red && manager.panelConnectionState != .connecting ? .red : (manager.panelConnectionState == .disconnected ? .secondary : .orange)
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
-                return (manager.hasCredentials ? "Cisco 未连接" : header.subtitle, tint)
+                return (manager.isDisconnecting ? "正在断开…" : (manager.hasCredentials ? "Cisco 未连接" : header.subtitle), tint)
             }
             return (StatusLook.line(header.look.headline, header.subtitle), tint)
         }()

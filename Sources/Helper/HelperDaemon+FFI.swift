@@ -34,3 +34,10 @@ func ac_reroute_enable(_ uid: UInt32)
 func ac_reroute_status() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_reroute_drop_protection_changed")
 func ac_reroute_drop_protection_changed()
+
+@_silgen_name("ac_handover_new")
+func ac_handover_new(_ dropProtection: UInt32, _ egressActive: UInt32) -> OpaquePointer?
+@_silgen_name("ac_handover_free")
+func ac_handover_free(_ handle: OpaquePointer)
+@_silgen_name("ac_handover_step")
+func ac_handover_step(_ handle: OpaquePointer, _ eventJSON: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

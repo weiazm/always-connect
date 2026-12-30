@@ -134,6 +134,17 @@ struct DisplayConsistencyHarness {
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
                 expectedConnectButton: true, expectPanelRed: true, expectPanelGreen: false
             ),
+            // 1e. Disconnecting (0-5 s teardown after user disconnect, R2-9C):
+            //     must NOT show connected/green, switchIsOn must be false so CLI
+            //     `connect` is never swallowed, and CLI reports "disconnecting".
+            RowSpec(
+                id: "01e-disconnecting",
+                snapshot: ["state": 0, "detail": "正在断开…", "helperAvailable": true, "networkHeld": false],
+                expectedBadge: .none, expectedCLIState: "disconnecting", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "none",
+                expectedConnectButton: true, expectPanelRed: false, expectPanelGreen: false
+            ),
             // 2. Login preparing (preparingEngine=true while state==0)
             RowSpec(
                 id: "02-login-preparing",
@@ -411,6 +422,13 @@ struct DisplayConsistencyHarness {
                 let cliLastError = cli["last_error"] as? String ?? ""
                 check(cliLastError.contains("本地网络恢复未确认"),
                       "[\(row.id)] INVARIANT: CLI last_error surfaces unconfirmed recovery (got \(cliLastError))")
+            }
+            if row.id == "01e-disconnecting" {
+                let tooltip = menuButton.toolTip ?? ""
+                check(!client.switchIsOn && !client.showsConnected,
+                      "[\(row.id)] INVARIANT: disconnecting keeps switchIsOn=false and showsConnected=false so CLI connect is never swallowed")
+                check(tooltip.contains("正在断开") && header.look.headline.contains("正在断开") && look.line.contains("正在断开"),
+                      "[\(row.id)] INVARIANT: all surfaces show 正在断开… (tooltip=\(tooltip), panel=\(header.look.headline), settings=\(look.line))")
             }
         }
 

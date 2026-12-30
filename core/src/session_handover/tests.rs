@@ -40,9 +40,13 @@ struct SimWorld {
     pending_kills: Vec<(StopTxId, EngineId)>,
     /// Count of `ReplyConnect` observations per issued `ConnectReqId`.
     replies: BTreeMap<ConnectReqId, usize>,
-    /// Last published UI state.
+    /// Last published UI state notice.
     published: Option<StateNotice>,
-    /// Last user intent (`None`, `Some(LastUserOp::Connect(p))`, `Some(LastUserOp::Disconnect)`).
+    /// Effective UI state seen by user (drives UI ↔ PF consistency invariant).
+    ui_state: UiState,
+    /// Whether standalone proxy-only was reconciled after an engine ended/failed.
+    proxy_only_reconciled: bool,
+    /// Last user intent.
     last_user_op: Option<LastUserOp>,
     /// Number of password-carrying `StartNewEngine` spawns where `session.json` was absent.
     password_spawns: usize,
@@ -54,11 +58,21 @@ struct SimWorld {
     trace: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiState {
+    Disconnected,
+    Disconnecting,
+    Connecting,
+    AwaitingApproval,
+    Connected,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LastUserOp {
     Connect(ConnectParams),
     Disconnect,
     LoginHolder,
+    EngineEnded,
 }
 
 impl SimWorld {
@@ -76,6 +90,8 @@ impl SimWorld {
             pending_kills: Vec::new(),
             replies: BTreeMap::new(),
             published: None,
+            ui_state: UiState::Disconnected,
+            proxy_only_reconciled: true,
             last_user_op: None,
             password_spawns: 0,
             has_saved_cookie: false,
@@ -95,10 +111,39 @@ impl SimWorld {
     }
 
     fn user_disconnect(&mut self) -> Vec<Action> {
+        self.user_disconnect_with(DisconnectReason::User)
+    }
+
+    fn user_disconnect_with(&mut self, reason: DisconnectReason) -> Vec<Action> {
         self.user_allowed_pf_release = true;
         self.last_user_op = Some(LastUserOp::Disconnect);
-        self.trace.push("Disconnect(User)".into());
-        self.apply(Event::Disconnect { reason: DisconnectReason::User })
+        self.trace.push(format!("Disconnect({reason:?})"));
+        self.apply(Event::Disconnect { reason })
+    }
+
+    fn engine_terminal(&mut self, engine: EngineId) -> Vec<Action> {
+        self.live_children.remove(&engine);
+        let superseded = self.superseded_engines.remove(&engine);
+        if !superseded && self.dirty_routes_owner == Some(engine) {
+            self.dirty_routes_owner = None;
+        }
+        if self.sm.active_engine() == Some(engine) {
+            self.last_user_op = Some(LastUserOp::EngineEnded);
+        }
+        self.trace.push(format!("EngineTerminal(eng={})", engine.0));
+        self.apply(Event::EngineTerminal { engine })
+    }
+
+    fn start_engine_failed(&mut self, engine: EngineId) -> Vec<Action> {
+        self.live_children.remove(&engine);
+        if self.dirty_routes_owner == Some(engine) {
+            self.dirty_routes_owner = None;
+        }
+        if self.sm.active_engine() == Some(engine) {
+            self.last_user_op = Some(LastUserOp::EngineEnded);
+        }
+        self.trace.push(format!("StartEngineFailed(eng={})", engine.0));
+        self.apply(Event::StartEngineFailed { engine })
     }
 
     fn start_login_holder(&mut self) -> Vec<Action> {
@@ -152,6 +197,9 @@ impl SimWorld {
     fn set_drop_protection(&mut self, on: bool) -> Vec<Action> {
         if !on {
             self.user_allowed_pf_release = true;
+            if self.last_user_op == Some(LastUserOp::LoginHolder) {
+                self.last_user_op = Some(LastUserOp::EngineEnded);
+            }
         }
         self.trace.push(format!("SetDropProtection({on})"));
         self.apply(Event::SetDropProtection { on })
@@ -289,16 +337,34 @@ impl SimWorld {
             }
             Action::PublishState(notice) => {
                 self.published = Some(*notice);
+                self.ui_state = match notice {
+                    StateNotice::Disconnecting => UiState::Disconnecting,
+                    StateNotice::ManualStop | StateNotice::StoppedHolding => UiState::Disconnected,
+                    StateNotice::ConnectingRestart => UiState::Connecting,
+                };
             }
-            Action::ForwardEngineState { phase: EnginePhase::Connected, .. } => {
-                // Normal connected transition; not a StateNotice override.
+            Action::ForwardEngineState { phase, .. } => {
+                self.ui_state = match phase {
+                    EnginePhase::Disconnected => UiState::Disconnected,
+                    EnginePhase::Connecting | EnginePhase::Authenticating | EnginePhase::Reconnecting => {
+                        UiState::Connecting
+                    }
+                    EnginePhase::AwaitingApproval => UiState::AwaitingApproval,
+                    EnginePhase::Connected => UiState::Connected,
+                };
             }
-            Action::StopProxyOnly { .. }
+            Action::ForwardEngineTerminal { .. } => {
+                self.ui_state = UiState::Disconnected;
+            }
+            Action::StopProxyOnly { .. } => {
+                self.proxy_only_reconciled = false;
+            }
+            Action::ReconcileProxyOnly => {
+                self.proxy_only_reconciled = true;
+            }
+            Action::ShutdownFinish { .. }
             | Action::StopAllProxies
             | Action::PrepareRestart { .. }
-            | Action::ReconcileProxyOnly
-            | Action::ForwardEngineState { .. }
-            | Action::ForwardEngineTerminal { .. }
             | Action::UpdateEngineDropProtection { .. }
             | Action::UpdateEngineEgress { .. }
             | Action::RerouteDropProtectionChanged => {}
@@ -313,6 +379,16 @@ impl SimWorld {
             self.live_children,
             self.trace
         );
+        // Invariant 6 (UI ↔ PF/engine consistency): UI must NEVER display "Connected"
+        // when no active engine is running (e.g. while blocked by pre-login PF, SH-2).
+        if self.ui_state == UiState::Connected {
+            assert!(
+                self.sm.active_engine().is_some() && self.live_children.len() == 1,
+                "UI shows Connected while no active engine is running (pf_held={})! trace={:?}",
+                self.pf_held,
+                self.trace
+            );
+        }
         // Invariant 5 (intermediate): no connect request is EVER replied to more than once.
         for (req, count) in &self.replies {
             assert!(
@@ -361,9 +437,14 @@ impl SimWorld {
 
         match &w.last_user_op {
             Some(LastUserOp::Disconnect) => {
-                // Invariant 3: final op is Disconnect -> direct network + ManualStop + idle.
+                // Invariant 3: final op is Disconnect -> direct network + no saved cookie + ManualStop + idle.
                 assert!(w.live_children.is_empty(), "child still alive after disconnect: {:?}", w.trace);
                 assert!(!w.pf_held, "PF still held after disconnect: {:?}", w.trace);
+                assert!(
+                    !w.has_saved_cookie,
+                    "SH-1: saved session cookie still on disk after disconnect: {:?}",
+                    w.trace
+                );
                 assert!(
                     w.dirty_routes_owner.is_none(),
                     "dirty routes left after disconnect: {:?}",
@@ -375,6 +456,7 @@ impl SimWorld {
                     "UI did not receive ManualStop after disconnect: {:?}",
                     w.trace
                 );
+                assert_eq!(w.ui_state, UiState::Disconnected, "UI not Disconnected after disconnect: {:?}", w.trace);
                 assert!(w.sm.is_idle(), "machine not idle after disconnect: {:?}", w.trace);
             }
             Some(LastUserOp::Connect(expected_params)) => {
@@ -403,17 +485,42 @@ impl SimWorld {
                 }
             }
             Some(LastUserOp::LoginHolder) => {
-                // Pre-login holder armed without a subsequent Connect or Disconnect:
-                // PF must stay held, and any prior stopping engine's routes must be
-                // restored once it finishes stopping.
-                assert!(w.pf_held, "PF must remain held under LoginHolder: {:?}", w.trace);
-                if w.sm.active_engine().is_none() {
-                    assert!(
-                        w.dirty_routes_owner.is_none(),
-                        "stale routes left under LoginHolder: {:?}",
-                        w.trace
-                    );
+                // SH-2 (NO exemption!): pre-login holder armed without a follow-up Connect ->
+                // any prior active engine must have been stopped, routes restored, PF matches
+                // drop_protection (held unless user turned drop protection off), and UI must
+                // NEVER show Connected.
+                assert!(
+                    w.sm.active_engine().is_none() && w.live_children.is_empty(),
+                    "SH-2: prior engine still active under LoginHolder without Connect: {:?}",
+                    w.trace
+                );
+                if w.sm.drop_protection() {
+                    assert!(w.pf_held, "PF must remain held under LoginHolder: {:?}", w.trace);
+                } else {
+                    assert!(!w.pf_held, "PF must be released once drop_protection turned off: {:?}", w.trace);
                 }
+                assert!(
+                    w.dirty_routes_owner.is_none(),
+                    "stale routes left under LoginHolder: {:?}",
+                    w.trace
+                );
+                assert_ne!(
+                    w.ui_state,
+                    UiState::Connected,
+                    "SH-2: UI shows Connected while PF holds pre-login block: {:?}",
+                    w.trace
+                );
+            }
+            Some(LastUserOp::EngineEnded) => {
+                // SH-3: after EngineTerminal or StartEngineFailed with no follow-up Connect,
+                // proxy-only must have been reconciled and UI must not claim Connected.
+                assert!(w.sm.is_idle(), "machine not idle after engine ended: {:?}", w.trace);
+                assert!(
+                    w.proxy_only_reconciled,
+                    "SH-3: proxy-only not reconciled after engine failed/terminated: {:?}",
+                    w.trace
+                );
+                assert_ne!(w.ui_state, UiState::Connected, "trace={:?}", w.trace);
             }
             None => {}
         }
@@ -450,8 +557,11 @@ struct CanonicalKey {
     stale_stops: usize,
     cur_kills: usize,
     stale_kills: usize,
-    last_user_op: u8, // 0=none, 1=connectA, 2=connectB, 3=disconnect
+    last_user_op: u8, // 0=none, 1=connectA, 2=connectB, 3=disconnect, 4=loginHolder, 5=ended
     published: u8,
+    ui_state: u8,
+    has_saved_cookie: bool,
+    proxy_only_reconciled: bool,
 }
 
 fn server_tag(s: &str) -> u8 {
@@ -521,13 +631,18 @@ impl SimWorld {
                 Some(LastUserOp::Connect(p)) => server_tag(&p.server),
                 Some(LastUserOp::Disconnect) => 3,
                 Some(LastUserOp::LoginHolder) => 4,
+                Some(LastUserOp::EngineEnded) => 5,
             },
             published: match self.published {
                 None => 0,
                 Some(StateNotice::Disconnecting) => 1,
                 Some(StateNotice::ManualStop) => 2,
                 Some(StateNotice::ConnectingRestart) => 3,
+                Some(StateNotice::StoppedHolding) => 4,
             },
+            ui_state: self.ui_state as u8,
+            has_saved_cookie: self.has_saved_cookie,
+            proxy_only_reconciled: self.proxy_only_reconciled,
         }
     }
 }
@@ -548,7 +663,7 @@ fn exhaustive_all_event_interleavings_depth_7() {
         // Memoize (canonical_key, remaining_depth) so we explore every distinct
         // state with at least `remaining` steps left without redundant repeats.
         let mut best_rem: BTreeMap<CanonicalKey, usize> = BTreeMap::new();
-        let mut stack: Vec<(SimWorld, usize)> = vec![(SimWorld::new(drop_protection, false), 9)];
+        let mut stack: Vec<(SimWorld, usize)> = vec![(SimWorld::new(drop_protection, false), 7)];
 
         while let Some((world, rem)) = stack.pop() {
             visited_total += 1;
@@ -580,28 +695,63 @@ fn exhaustive_all_event_interleavings_depth_7() {
             next.user_disconnect();
             stack.push((next, rem - 1));
 
-            // 4. StartLoginHolder (only when drop_protection is on)
-            if drop_protection {
+            // 4. StartLoginHolder (both when drop_protection on or off)
+            let mut next = world.clone();
+            next.start_login_holder();
+            stack.push((next, rem - 1));
+
+            // 5. Disconnect(AppGone)
+            let mut next = world.clone();
+            next.user_disconnect_with(DisconnectReason::AppGone);
+            stack.push((next, rem - 1));
+
+            // 6. Active engine events: Connected, EngineTerminal, StartEngineFailed
+            if let Some(active) = &world.sm.active {
+                let eng = active.engine;
+                if active.phase != EnginePhase::Connected {
+                    let mut next = world.clone();
+                    next.engine_phase(eng, EnginePhase::Connected);
+                    stack.push((next, rem - 1));
+                }
                 let mut next = world.clone();
-                next.start_login_holder();
+                next.engine_terminal(eng);
+                stack.push((next, rem - 1));
+                let mut next = world.clone();
+                next.start_engine_failed(eng);
                 stack.push((next, rem - 1));
             }
 
-            // 5. Every pending WaitTimeout (including stale ones!)
+            // 7. Policy toggles crossed with handover (SetDropProtection, SetEgressActive)
+            for on in [false, true] {
+                if world.sm.drop_protection() != on {
+                    let mut next = world.clone();
+                    next.set_drop_protection(on);
+                    stack.push((next, rem - 1));
+                }
+            }
+            for eg in [false, true] {
+                if world.sm.egress_active() != eg && (!eg || world.sm.drop_protection()) {
+                    let mut next = world.clone();
+                    next.set_egress_active(eg);
+                    stack.push((next, rem - 1));
+                }
+            }
+
+            // 8. Every pending WaitTimeout (including stale ones!)
             for i in 0..world.pending_timeouts.len() {
                 let mut next = world.clone();
                 next.fire_timeout(i);
                 stack.push((next, rem - 1));
             }
 
-            // 6. Every pending EngineStopped (including stale/late ones!)
+            // 9. Every pending EngineStopped (including stale/late ones!)
             for i in 0..world.pending_stops.len() {
                 let mut next = world.clone();
                 next.fire_engine_stopped(i);
                 stack.push((next, rem - 1));
             }
 
-            // 7. Every pending ForceKillDone (including stale/late ones!)
+            // 10. Every pending ForceKillDone (including stale/late ones!)
             for i in 0..world.pending_kills.len() {
                 let mut next = world.clone();
                 next.fire_force_kill_done(i);
@@ -976,17 +1126,22 @@ fn r2_6a_egress_on_during_approval_protects_immediately() {
 
 #[test]
 fn r2_8a_and_r2_8b_preserved_in_state_machine() {
-    // R2-8A + superseded route cleanup: StartLoginHolder disables dedup AND
-    // forces route restore before E2 starts because E1's finish_manual_stop
-    // sees a strictly newer own:<gen> holder and skips route cleanup!
+    // R2-8A + SH-2: StartLoginHolder immediately moves the prior active engine
+    // into Stopping(IdleKeepingGuard, login_holder_interleaved=true), so:
+    // - a follow-up Connect replaces it cleanly (no dedup) and restores routes keeping PF;
+    // - if no Connect follows, the prior engine stops cleanly and UI never shows Connected.
     let mut w = SimWorld::new(false, false);
     w.user_connect(params("vpn-a"));
     let e1 = w.sm.active_engine().unwrap();
-    w.start_login_holder();
+    let holder_actions = w.start_login_holder();
+    assert!(
+        holder_actions.iter().any(|a| matches!(a, Action::StopEngine { engine, .. } if *engine == e1)),
+        "SH-2: StartLoginHolder must immediately stop prior active engine"
+    );
     let (_, actions) = w.user_connect(params("vpn-a"));
     assert!(
-        actions.iter().any(|a| matches!(a, Action::StopEngine { engine, .. } if *engine == e1)),
-        "R2-8A: Connect after StartLoginHolder must replace old engine, not dedup"
+        !actions.iter().any(|a| matches!(a, Action::ReplyConnect { ok: true, .. })),
+        "R2-8A: Connect after StartLoginHolder must NOT dedup"
     );
     let stop_done = w.fire_engine_stopped(0);
     assert!(
@@ -1011,4 +1166,112 @@ fn r2_8a_and_r2_8b_preserved_in_state_machine() {
         "R2-8B: same-login reconnect during handover must NOT clear session.json"
     );
     assert!(w2.has_saved_cookie);
+}
+
+#[test]
+fn start_engine_failed_reconciles_proxy_only() {
+    let mut sm = SessionHandover::new(false, false);
+    let actions = sm.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    assert!(actions.contains(&Action::StopProxyOnly { handover: true }));
+    let engine = sm.active_engine().expect("allocated engine");
+    let fail_actions = sm.handle(Event::StartEngineFailed { engine });
+    assert!(sm.is_idle());
+    assert!(
+        fail_actions.contains(&Action::ReconcileProxyOnly),
+        "StartEngineFailed must reconcile proxy-only so standalone proxy restarts: {fail_actions:?}"
+    );
+}
+
+#[test]
+fn login_preparation_failed_stops_superseded_active_engine_keeping_pf() {
+    let mut w = SimWorld::new(false, false);
+    w.user_connect(params("vpn-a"));
+    let e1 = w.sm.active_engine().unwrap();
+    w.engine_phase(e1, EnginePhase::Connected);
+    assert_eq!(w.ui_state, UiState::Connected);
+    // SH-2: StartLoginHolder moves E1 to Stopping immediately and drops UI off Connected.
+    let holder = w.start_login_holder();
+    assert!(
+        holder.iter().any(|a| matches!(a, Action::StopEngine { engine, .. } if *engine == e1)),
+        "StartLoginHolder must stop prior active engine: {holder:?}"
+    );
+    assert_ne!(w.ui_state, UiState::Connected);
+    assert!(w.pf_held);
+    // Preparation fails -> LoginPreparationFailed is safe & idempotent.
+    let _ = w.apply(Event::LoginPreparationFailed);
+    let done = w.fire_engine_stopped(0);
+    assert!(done.contains(&Action::RestoreRoutesKeepingGuard));
+    assert!(done.contains(&Action::PublishState(StateNotice::StoppedHolding)));
+    assert_eq!(w.ui_state, UiState::Disconnected);
+    assert!(w.pf_held, "pre-login PF hold must remain armed (fail-closed) after preparation failure");
+    assert!(w.sm.is_idle());
+    // User always has the Disconnect escape hatch to restore direct network.
+    w.user_disconnect();
+    w.drain_and_assert_final(true);
+}
+
+#[test]
+fn sh1_disconnect_during_same_login_handover_clears_saved_cookie() {
+    let mut w = SimWorld::new(true, true);
+    w.user_connect(params("vpn-a"));
+    let e1 = w.sm.active_engine().unwrap();
+    w.engine_phase(e1, EnginePhase::Connected);
+    assert!(w.has_saved_cookie);
+    // Turning egress off starts same-login handover (StopEngine keep_session=true).
+    w.set_egress_active(false);
+    assert!(w.has_saved_cookie);
+    // User clicks Disconnect before E1 finishes exiting -> MUST clear session.json!
+    let disc = w.user_disconnect();
+    assert!(disc.contains(&Action::ClearSavedSession));
+    assert!(!w.has_saved_cookie);
+    let done = w.fire_engine_stopped(0);
+    assert!(done.contains(&Action::ClearSavedSession));
+    w.drain_and_assert_final(true);
+}
+
+#[test]
+fn sh4_set_drop_protection_off_clears_login_hold_superseded() {
+    let mut sm = SessionHandover::new(true, false);
+    sm.handle(Event::StartLoginHolder);
+    sm.handle(Event::SetDropProtection { on: false });
+    let c1 = sm.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    assert!(c1.iter().any(|a| matches!(a, Action::StartNewEngine { .. })));
+    // Second identical Connect should now deduplicate cleanly because login_hold_superseded was cleared.
+    let c2 = sm.handle(Event::Connect { req: ConnectReqId(2), params: params("vpn-a") });
+    assert_eq!(c2, vec![Action::ReplyConnect { req: ConnectReqId(2), ok: true }]);
+}
+
+#[test]
+fn shutdown_during_disconnecting_cancels_stopping_tx_and_ignores_late_callbacks() {
+    let mut sm = SessionHandover::new(true, false);
+    sm.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    let e1 = sm.active_engine().unwrap();
+    sm.handle(Event::Disconnect { reason: DisconnectReason::User });
+    let tx = sm.stopping_tx().unwrap();
+    let shut = sm.handle(Event::Shutdown { release_network: true });
+    assert!(sm.is_idle());
+    assert!(shut.contains(&Action::ShutdownFinish {
+        release_network: true,
+        active: None,
+        stopping: Some(e1),
+    }));
+    // Any late callback from the in-flight tx is ignored cleanly.
+    assert!(sm.handle(Event::WaitTimeout { tx }).is_empty());
+    assert!(sm.handle(Event::EngineStopped { tx, engine: e1, engine_was_abandoned: false }).is_empty());
+    assert!(sm.handle(Event::ForceKillDone { tx, engine: e1 }).is_empty());
+}
+
+#[test]
+fn connect_params_debug_redacts_password_tag() {
+    let p = ConnectParams {
+        server: "vpn.example".into(),
+        group: "Staff".into(),
+        username: "u".into(),
+        password_tag: "super-secret-tag-12345".into(),
+        relay_gateway_ip: String::new(),
+        relay_server_pin: String::new(),
+    };
+    let rendered = format!("{p:?}");
+    assert!(!rendered.contains("super-secret-tag-12345"), "Debug must redact password_tag: {rendered}");
+    assert!(rendered.contains("<redacted>"));
 }

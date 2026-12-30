@@ -336,7 +336,7 @@ fn worker_loop(my_gen: u64, inner: Arc<TimerInner>, weak: Weak<Shared>) {
                 return;
             }
             let Some(earliest) = st.entries.iter().map(|e| e.due).min() else {
-                let _ = inner.wake.wait(st).unwrap();
+                drop(inner.wake.wait(st).unwrap());
                 continue;
             };
             let now = Instant::now();

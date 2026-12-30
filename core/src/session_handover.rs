@@ -40,7 +40,9 @@ pub struct LoginKey {
 }
 
 /// Full connection parameters used for connect deduplication and restart.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// `password_tag` is an opaque per-process salted digest (never the raw password)
+/// and is redacted even in `Debug` output so secrets never reach logs.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ConnectParams {
     pub server: String,
     pub group: String,
@@ -48,6 +50,19 @@ pub struct ConnectParams {
     pub password_tag: String,
     pub relay_gateway_ip: String,
     pub relay_server_pin: String,
+}
+
+impl std::fmt::Debug for ConnectParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectParams")
+            .field("server", &self.server)
+            .field("group", &self.group)
+            .field("username", &self.username)
+            .field("password_tag", &"<redacted>")
+            .field("relay_gateway_ip", &self.relay_gateway_ip)
+            .field("relay_server_pin", &self.relay_server_pin)
+            .finish()
+    }
 }
 
 impl ConnectParams {
@@ -108,6 +123,9 @@ pub enum StateNotice {
     ManualStop,
     /// Reconnecting with the same login after an egress/drop mode change.
     ConnectingRestart,
+    /// Outgoing engine stopped under a pre-login PF hold with no follow-up connect
+    /// (SH-2): UI must move to disconnected (with PF held), never stay "connected".
+    StoppedHolding,
 }
 
 /// Inputs fed into [`SessionHandover::handle`].
@@ -121,6 +139,15 @@ pub enum Event {
     /// active-parameter dedup and prevents an in-flight disconnect from dropping
     /// the new pre-login PF hold.
     StartLoginHolder,
+    /// `installProtectedLogin` failed after `StartLoginHolder` armed pre-login
+    /// PF (no `connect` will follow): stop any superseded active engine so it
+    /// does not retry forever behind the pre-login PF block while keeping PF
+    /// armed (DESIGN §156).
+    LoginPreparationFailed,
+    /// Daemon received SIGTERM (`shutdown(releaseNetwork:)`). Atomically hands
+    /// out any active/stopping engine IDs and cancels pending connects so late
+    /// callbacks cannot race with shutdown.
+    Shutdown { release_network: bool },
     /// `stopping.stop` normal completion callback for transaction `tx`.
     EngineStopped { tx: StopTxId, engine: EngineId, engine_was_abandoned: bool },
     /// Bounded `stopTimeout` timer fired for transaction `tx`.
@@ -196,6 +223,13 @@ pub enum Action {
     RerouteDropProtectionChanged,
     /// Restore local routes when drop protection is turned off with no engine running.
     RestoreWithoutEngineIfHeld,
+    /// Daemon SIGTERM shutdown handover: Swift winds down `active`/`stopping`
+    /// according to `release_network` while the state machine is now cleared.
+    ShutdownFinish {
+        release_network: bool,
+        active: Option<EngineId>,
+        stopping: Option<EngineId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,6 +358,8 @@ impl SessionHandover {
             Event::Connect { req, params } => self.on_connect(Some(req), params, &mut actions),
             Event::Disconnect { reason } => self.on_disconnect(reason, &mut actions),
             Event::StartLoginHolder => self.on_start_login_holder(&mut actions),
+            Event::LoginPreparationFailed => self.on_login_preparation_failed(&mut actions),
+            Event::Shutdown { release_network } => self.on_shutdown(release_network, &mut actions),
             Event::EngineStopped { tx, engine, engine_was_abandoned } => {
                 self.on_stop_finished(tx, engine, engine_was_abandoned, &mut actions);
             }
@@ -335,7 +371,7 @@ impl SessionHandover {
                 self.on_engine_state(engine, phase, &mut actions);
             }
             Event::EngineTerminal { engine } => self.on_engine_terminal(engine, &mut actions),
-            Event::StartEngineFailed { engine } => self.on_start_failed(engine),
+            Event::StartEngineFailed { engine } => self.on_start_failed(engine, &mut actions),
             Event::SetDropProtection { on } => self.on_set_drop_protection(on, &mut actions),
             Event::SetEgressActive { active } => self.on_set_egress_active(active, &mut actions),
         }
@@ -399,6 +435,7 @@ impl SessionHandover {
             });
             actions.push(Action::StopEngine { tx, engine: prev.engine, keep_session: same_login });
             actions.push(Action::ArmStopTimeout { tx });
+            actions.push(Action::PublishState(StateNotice::ConnectingRestart));
             return;
         }
 
@@ -475,6 +512,7 @@ impl SessionHandover {
                 login_holder_interleaved: was_superseded,
                 intent: StopIntent::Disconnect { reason },
             });
+            actions.push(Action::ClearSavedSession);
             actions.push(Action::StopEngine { tx, engine: prev.engine, keep_session: false });
             actions.push(Action::ArmStopTimeout { tx });
             actions.push(Action::SupersedeAndReleaseGuard { reason });
@@ -489,12 +527,17 @@ impl SessionHandover {
             if let StopIntent::Connect { req: Some(old_req), .. } = old_intent {
                 actions.push(Action::ReplyConnect { req: old_req, ok: false });
             }
+            // SH-1: an in-flight same-login handover may have signaled SIGHUP
+            // (keep_session=true); clear session.json immediately AND again on
+            // stop completion so no saved cookie survives user/app-gone disconnect.
+            actions.push(Action::ClearSavedSession);
             actions.push(Action::SupersedeAndReleaseGuard { reason });
             actions.push(Action::PublishState(StateNotice::Disconnecting));
             return;
         }
 
-        // No engine running or stopping: release guard, restore routes/DNS, publish ManualStop.
+        // No engine running or stopping: release guard, clear saved session, restore routes/DNS.
+        actions.push(Action::ClearSavedSession);
         actions.push(Action::SupersedeAndReleaseGuard { reason });
         actions.push(Action::RestoreAllAndReleaseGuard { reason });
         actions.push(Action::ReconcileProxyOnly);
@@ -507,6 +550,28 @@ impl SessionHandover {
         self.drop_protection = true;
         actions.push(Action::EnableDropProtection);
         actions.push(Action::SupersedeGuard);
+        // SH-2: if an engine is currently active while a new pre-login holder
+        // takes over PF, immediately move it into a stopping transaction so it
+        // cannot stay active or report "Connected" behind a pre-login PF block
+        // if preparation fails (no follow-up Connect). Preserve handover_login
+        // so a follow-up same-login Connect still keeps session.json (R2-8A/8B).
+        if let Some(prev) = self.active.take() {
+            debug_assert!(self.stopping.is_none());
+            let tx = self.alloc_tx();
+            self.stopping = Some(StoppingTx {
+                tx,
+                engine: prev.engine,
+                handover_login: Some(prev.params.login_key()),
+                kill_in_flight: false,
+                abandoned: false,
+                login_holder_interleaved: true,
+                intent: StopIntent::IdleKeepingGuard,
+            });
+            actions.push(Action::StopEngine { tx, engine: prev.engine, keep_session: true });
+            actions.push(Action::ArmStopTimeout { tx });
+            actions.push(Action::PublishState(StateNotice::ConnectingRestart));
+            return;
+        }
         if let Some(stopping) = self.stopping.as_mut() {
             stopping.login_holder_interleaved = true;
             let old_intent = std::mem::replace(&mut stopping.intent, StopIntent::IdleKeepingGuard);
@@ -514,6 +579,48 @@ impl SessionHandover {
                 actions.push(Action::ReplyConnect { req: old_req, ok: false });
             }
         }
+    }
+
+    fn on_login_preparation_failed(&mut self, actions: &mut Vec<Action>) {
+        if !self.login_hold_superseded {
+            return;
+        }
+        // Keep `login_hold_superseded = true` if no active engine needed stopping,
+        // or stop the superseded active engine so it cannot spin behind pre-login PF.
+        if let Some(prev) = self.active.take() {
+            debug_assert!(self.stopping.is_none());
+            let tx = self.alloc_tx();
+            self.stopping = Some(StoppingTx {
+                tx,
+                engine: prev.engine,
+                handover_login: None,
+                kill_in_flight: false,
+                abandoned: false,
+                login_holder_interleaved: true,
+                intent: StopIntent::IdleKeepingGuard,
+            });
+            actions.push(Action::StopEngine { tx, engine: prev.engine, keep_session: false });
+            actions.push(Action::ArmStopTimeout { tx });
+        }
+    }
+
+    fn on_shutdown(&mut self, release_network: bool, actions: &mut Vec<Action>) {
+        let active = self.active.take().map(|a| a.engine);
+        let stopping = self.stopping.take();
+        if let Some(ref s) = stopping {
+            if let StopIntent::Connect { req: Some(old_req), .. } = s.intent {
+                actions.push(Action::ReplyConnect { req: old_req, ok: false });
+            }
+        }
+        self.login_hold_superseded = false;
+        if release_network {
+            self.user_released = true;
+        }
+        actions.push(Action::ShutdownFinish {
+            release_network,
+            active,
+            stopping: stopping.map(|s| s.engine),
+        });
     }
 
     fn on_wait_timeout(&mut self, tx: StopTxId, actions: &mut Vec<Action>) {
@@ -547,8 +654,10 @@ impl SessionHandover {
             stopping.abandoned || abandoned_signal || stopping.login_holder_interleaved;
         match stopping.intent {
             StopIntent::Disconnect { reason } => {
-                // Always run idempotent route/DNS + guard cleanup once the outgoing
-                // engine is gone (especially critical if abandoned or superseded, R3-2).
+                // Always clear any cookie (in case the outgoing engine exited via
+                // an earlier keep_session=true SIGHUP, SH-1) and run idempotent
+                // route/DNS + guard cleanup once the outgoing engine is gone (R3-2).
+                actions.push(Action::ClearSavedSession);
                 actions.push(Action::RestoreAllAndReleaseGuard { reason });
                 actions.push(Action::ReconcileProxyOnly);
                 actions.push(Action::PublishState(StateNotice::ManualStop));
@@ -568,6 +677,7 @@ impl SessionHandover {
                     actions.push(Action::RestoreRoutesKeepingGuard);
                 }
                 actions.push(Action::ReconcileProxyOnly);
+                actions.push(Action::PublishState(StateNotice::StoppedHolding));
             }
         }
     }
@@ -585,7 +695,6 @@ impl SessionHandover {
         if phase == EnginePhase::Connected && active.egress_gate_active != desired_gate {
             let params = active.params.clone();
             self.begin_start(None, params, actions);
-            actions.push(Action::PublishState(StateNotice::ConnectingRestart));
             return;
         }
         actions.push(Action::ForwardEngineState { engine, phase });
@@ -596,13 +705,18 @@ impl SessionHandover {
             return;
         }
         self.active = None;
+        if self.login_hold_superseded {
+            actions.push(Action::RestoreRoutesKeepingGuard);
+        }
         actions.push(Action::ReconcileProxyOnly);
         actions.push(Action::ForwardEngineTerminal { engine });
     }
 
-    fn on_start_failed(&mut self, engine: EngineId) {
+    fn on_start_failed(&mut self, engine: EngineId, actions: &mut Vec<Action>) {
         if self.active.as_ref().is_some_and(|a| a.engine == engine) {
             self.active = None;
+            actions.push(Action::ReconcileProxyOnly);
+            actions.push(Action::PublishState(StateNotice::StoppedHolding));
         }
     }
 
@@ -618,8 +732,10 @@ impl SessionHandover {
             return;
         }
 
-        // Turning drop protection OFF also turns egress protection OFF.
+        // Turning drop protection OFF also turns egress protection OFF and
+        // clears any stale pre-login superseded flag (SH-4).
         self.egress_active = false;
+        self.login_hold_superseded = false;
         if was_gated {
             actions.push(Action::DisableDropProtectionAndReleaseGuard);
             actions.push(Action::SupersedeGuard);
@@ -642,7 +758,6 @@ impl SessionHandover {
                     return;
                 }
                 self.begin_start(None, active.params, actions);
-                actions.push(Action::PublishState(StateNotice::ConnectingRestart));
                 return;
             }
         }
@@ -701,7 +816,6 @@ impl SessionHandover {
                 // unless the active engine already matches the desired mode.
                 if active.egress_gate_active != self.desired_egress_gate() {
                     self.begin_start(None, active.params, actions);
-                    actions.push(Action::PublishState(StateNotice::ConnectingRestart));
                     actions.push(Action::ReconcileProxyOnly);
                     return;
                 }

@@ -47,6 +47,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var localNetworkRecoveryUnconfirmed: Bool {
         state == .disconnected && detail.contains("本地网络恢复未确认")
     }
+    /// Helper accepted disconnect and released PF while openconnect unwinds
+    /// routes/logout (0–5 s, DESIGN §156, R2-9C).
+    var isDisconnecting: Bool {
+        state == .disconnected && detail == "正在断开…"
+    }
     var certificateProtectionText: String {
         if detail.contains("这个 Wi-Fi 要先在网页上登录") { return detail }
         if !protectsDrops { return "断线保护已关闭。请联系 IT 管理员。" }
@@ -216,6 +221,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         switch state {
         case .disconnected:
             if localNetworkRecoveryUnconfirmed { return detail }
+            if isDisconnecting { return "正在断开…" }
             if authRefused && !networkHeld { return "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复" }
             if onDemandPaused && !networkHeld { return "已断开 · 按需连接（规则：\(onDemandRuleName ?? "未命名")）" }
             if networkHeld {
@@ -545,7 +551,18 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             }
         }
         if phase == .disconnected {
-            fetchNetworkHeld(completion: apply)
+            if isDisconnecting {
+                // During 0-5 s disconnect teardown PF is already released while
+                // openconnect finishes unwinding route-ledger: query PF hold only
+                // so transient route-ledger does not flip switchIsOn=true (R2-9C).
+                if HelperInstaller.installedHelperMatchesBundle {
+                    egressRPC({ $0.getOwnProtectionHeld(withReply: $1) }, completion: apply)
+                } else {
+                    apply(false)
+                }
+            } else {
+                fetchNetworkHeld(completion: apply)
+            }
         } else if phase == .connected {
             networkHeld = false
             if !pfConfirmed { pfConfirmed = true }
@@ -630,6 +647,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             revalidatedRelayPin = ""
             loginProtectionNotice = nil
         }
+        let wasDisconnecting = isDisconnecting
         updateOwnLoginError(state: parsed, detail: detail)
         if parsed != .disconnected && preparingEngine { preparingEngine = false }
         // The detail first: "disconnected" next to the previous detail read
@@ -641,7 +659,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if parsed == .disconnected { stopUnconfirmed = false }  // Its answer may have come too late to count.
         if parsed != .disconnected && old == .disconnected { watchLogin("started") }
         // Cisco on or off: the proxies run by themselves or not (§69.20).
-        if (parsed == .disconnected) != (old == .disconnected), !AppRole.isSettings {
+        // Also re-sync once the 0-5 s disconnecting phase finishes so proxy-only starts right away.
+        if ((parsed == .disconnected) != (old == .disconnected) || (wasDisconnecting && !isDisconnecting)), !AppRole.isSettings {
             proxyOnlyRunning = false
             proxyOnlyError = nil
             syncProxyOnly()
@@ -705,8 +724,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         updateReachability()
         if parsed == .disconnected {
-            retiringRelay?.stop()
-            retiringRelay = nil
+            if !isDisconnecting {
+                retiringRelay?.stop()
+                retiringRelay = nil
+            }
             sessionProven = false
             connectedSince = nil
         }
@@ -728,7 +749,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 self.dropRetryCount = retries
             }
         }
-        if parsed == .disconnected, old != .disconnected {
+        if parsed == .disconnected, !isDisconnecting, (old != .disconnected || wasDisconnecting) {
             if detail == "网关拒绝了客户端证书，请检查证书是否已过期或联系管理员更新",
                let dated = CertificateRelay.expiredDetailAfterGatewayRefusal(choice: ProfileStore.loadAppSettings().clientCertificate) {
                 self.detail = dated
