@@ -14,7 +14,7 @@
    mid-write crash states, then runs a fresh `recover-after-crash` restart.
 
 Usage:
-  python3 scripts/fault-injection-test.py [--mode c01|c02|c03|all] [--flow NAME] [--shard K/N] [--jobs J] [--no-build]
+  python3 scripts/fault-injection-test.py [--mode c01|c02|c03|all] [--profile full|ci] [--flow NAME] [--shard K/N] [--jobs J] [--no-build]
 """
 from __future__ import annotations
 
@@ -249,9 +249,24 @@ def execute_disk_crash_case(harness: Path, work: Path, filename: str, stage: str
     return True, f"PASS disk-crash {filename} ({stage}) ({elapsed:.1f}s)"
 
 
+def _select_ci_rules(plans: list[dict]) -> list[dict]:
+    """Keep first and last occurrence of each (tool, op, mode) in a flow for fast CI coverage."""
+    grouped: dict[tuple[str, str, str], list[dict]] = {}
+    for rule in plans:
+        key = (str(rule.get("tool")), str(rule.get("op")), str(rule.get("mode")))
+        grouped.setdefault(key, []).append(rule)
+    selected: list[dict] = []
+    for bucket in grouped.values():
+        selected.append(bucket[0])
+        if len(bucket) > 1:
+            selected.append(bucket[-1])
+    return selected
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("c01", "c02", "c03", "c02c03", "all"), default="all")
+    parser.add_argument("--profile", choices=("full", "ci"), default="full")
     parser.add_argument("--flow", default=None, help="Flow name or comma-separated list of flows")
     parser.add_argument("--skip-disk", action="store_true", help="Skip the 15 shared disk-crash cases")
     parser.add_argument("--include-pending-route-fix", action="store_true")
@@ -299,8 +314,11 @@ def main() -> int:
             return 0
 
         if args.mode in ("c01", "all"):
+            ci_actions = {"status", "disconnect", "drop-off", "network-change"}
             for phase, tool, op, actions in C01_MATRIX:
                 for action in actions:
+                    if args.profile == "ci" and action not in ci_actions:
+                        continue
                     tasks.append(("c01", (phase, tool, op, action)))
 
         if modes:
@@ -314,6 +332,8 @@ def main() -> int:
                     slow_delay_sec=0.35,
                     hang_delay_sec=3.0,
                 )
+                if args.profile == "ci":
+                    plans = _select_ci_rules(plans)
                 for rule in plans:
                     tasks.append(("inj", (flow, rule)))
 
@@ -327,7 +347,7 @@ def main() -> int:
             k, n = int(k_str), int(n_str)
             tasks = [t for idx, t in enumerate(tasks) if (idx % n) + 1 == k]
 
-        print(f"running {len(tasks)} fault-injection cases (mode={args.mode}, jobs={args.jobs})", flush=True)
+        print(f"running {len(tasks)} fault-injection cases (mode={args.mode}, profile={args.profile}, jobs={args.jobs})", flush=True)
         passed = 0
         os_boundary = 0
         failed = 0

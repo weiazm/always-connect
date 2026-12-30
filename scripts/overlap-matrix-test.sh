@@ -3,9 +3,10 @@
 # Exercises HelperSession + NetworkGuard + CLIOrchestrator with controllable
 # slow pfctl windows crossed with user & system actions.
 # Usage:
-#   scripts/overlap-matrix-test.sh [--shard K/N] [--phase P] [--action A] [--jobs J] [--repeat R] [--list]
+#   scripts/overlap-matrix-test.sh [--profile full|ci] [--shard K/N] [--phase P] [--action A] [--jobs J] [--repeat R] [--list]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+PROFILE="full"
 SHARD=""
 FILTER_PHASE=""
 FILTER_ACTION=""
@@ -16,6 +17,7 @@ NO_BUILD=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --profile) PROFILE="$2"; shift 2 ;;
         --shard) SHARD="$2"; shift 2 ;;
         --phase) FILTER_PHASE="$2"; shift 2 ;;
         --action) FILTER_ACTION="$2"; shift 2 ;;
@@ -26,6 +28,10 @@ while [ $# -gt 0 ]; do
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
+case "$PROFILE" in
+    full|ci) ;;
+    *) echo "Unknown profile: $PROFILE (expected full or ci)" >&2; exit 2 ;;
+esac
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -54,6 +60,37 @@ while IFS= read -r line; do
     if [ -n "$FILTER_ACTION" ] && [ "$a" != "$FILTER_ACTION" ]; then continue; fi
     ALL_CELLS+=("$line")
 done < <("$WORK/harness" --list)
+
+if [ "$PROFILE" = "ci" ] && [ -z "$FILTER_PHASE" ] && [ -z "$FILTER_ACTION" ]; then
+    # Representative CI subset: keep every high-risk disconnect/drop/network-change/status
+    # action across every phase, plus round-robin coverage so every action appears at least once.
+    CI_CELLS=()
+    while IFS= read -r line; do
+        [ -n "$line" ] && CI_CELLS+=("$line")
+    done < <(printf '%s\n' "${ALL_CELLS[@]}" | python3 -c '
+import sys
+cells = [line.strip().split(" ", 1) for line in sys.stdin if line.strip()]
+priority_actions = {"status", "disconnect", "drop-off", "connect-switch", "network-change"}
+chosen = []
+seen = set()
+covered_actions = set()
+for p, a in cells:
+    if a in priority_actions:
+        chosen.append((p, a))
+        seen.add((p, a))
+        covered_actions.add(a)
+for idx, (p, a) in enumerate(cells):
+    if (p, a) in seen:
+        continue
+    if a not in covered_actions:
+        chosen.append((p, a))
+        seen.add((p, a))
+        covered_actions.add(a)
+for p, a in chosen:
+    print(f"{p} {a}")
+')
+    ALL_CELLS=("${CI_CELLS[@]}")
+fi
 
 CELLS=()
 if [ -n "$SHARD" ]; then

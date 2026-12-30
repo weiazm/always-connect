@@ -962,8 +962,16 @@ def _run(guest, output, case_id):
                 guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
                                      "-a", "vault", "-w", json.dumps({account_key: "synthetic-vm-password"}),
                                      "-G", json.dumps([account_key]), "-T", APP_EXEC)
+                fixtures.callback(
+                    guest.graphical_call, "/bin/sh", "-c",
+                    '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 || true',
+                )
             elif case_id != "FB-06":
                 _seed_hold_account(guest)
+                fixtures.callback(
+                    guest.graphical_call, "/bin/sh", "-c",
+                    '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true',
+                )
             if case_id in ("DROP-06", "DROP-07", "OFF-01") and _file_absent(
                     guest, "/private/var/root/alwaysconnect-vm-tests/faults.rb"):
                 phase = "private fault worker setup"

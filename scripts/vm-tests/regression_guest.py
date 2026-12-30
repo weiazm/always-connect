@@ -9,6 +9,7 @@ import uuid
 
 import batch
 import host_connectivity
+import regression_plan
 import reuse_gate
 
 
@@ -24,14 +25,15 @@ def _case_row(row):
 @contextmanager
 def prepare_fixtures(host, guest, rows):
     requirements = {item for row in rows for item in row["requires"]}
+    own_dns = regression_plan.self_managed_dns(rows)
     with ExitStack() as stack:
         dns_dir = None
-        if "dns_control" in requirements:
+        if not own_dns and "dns_control" in requirements:
             dns_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
                                  capture_output=True, timeout=8).stdout.strip()
             if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_dir):
                 raise RuntimeError("Expected a private guest DNS control directory")
-        if requirements & {"dns", "dns_control", "product_probe"}:
+        if not own_dns and (requirements & {"dns", "dns_control", "product_probe"}):
             stack.enter_context(host.test_dns(guest, product_probe="product_probe" in requirements, control_dir=dns_dir))
         if "tls_cert" in requirements:
             host.trust_fixture_certificate(guest)
@@ -183,6 +185,16 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
             if outage is not None:
                 attempt = host_connectivity.annotate_host_offline(attempt, outage)
         item["attempts"].append(attempt)
+        if evidence.get("dirty_cleanup"):
+            # Do not hide a dirty guest behind clone swapping or retry:
+            # fail the offending case immediately and record the exact residue.
+            item["status"] = "fail"
+            item["dirty_cleanup"] = True
+            item["dirty_errors"] = list(gate.get("errors") or [])
+            item["notes"] = evidence.get("notes")
+            item.pop("env_reason", None)
+            checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
+            return
         action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
         if action == "retry_host_offline":
             retry.append((row, True))
@@ -211,11 +223,23 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
                 # host, so an interrupted worker never skips a pending case.
                 reusable = can_reset and evidence["status"] != "not-run"
                 gate = reuse_gate.verify(host, guest, baseline) if reusable else {"ok": False, "errors": []}
+                if evidence["status"] == "pass" and reusable and not gate["ok"]:
+                    errors = list(gate.get("errors") or ["reuse gate failed"])
+                    evidence = {
+                        **evidence,
+                        "status": "fail",
+                        "dirty_cleanup": True,
+                        "notes": f"Guest state not clean after pass: {'; '.join(errors)}",
+                    }
                 record(guest, row, evidence, gate)
                 queue.pop(0)
                 if cancelled():
                     return "cancelled"
-                return "continue" if gate["ok"] else "taint"
+                # Any non-pass (or dirty cleanup) retires this clone so
+                # subsequent cases in the group start on a clean guest.
+                if evidence["status"] != "pass" or not gate["ok"]:
+                    return "taint"
+                return "continue"
 
             while queue:
                 if cancelled():

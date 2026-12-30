@@ -279,5 +279,46 @@ class RegressionCliTests(unittest.TestCase):
             self.assertNotIn("skipped", log_text.lower())
 
 
+    def test_tiers_fast_release_long_and_order_seed(self):
+        import chaos_cases
+
+        data = {
+            "groups": {
+                "smoke": {"method": "vm", "order": 1},
+                "proxy": {"method": "vm", "order": 2},
+                "soak": {"method": "vm", "order": 2},
+            },
+            "case": [
+                {"id": "CLI-01", "group": "smoke", "feature": "cli", "priority": "P0",
+                 "harness": "batch", "method": "vm", "tier": "fast", "isolation": "shared", "requires": [], "timeout_sec": 60},
+                {"id": "PRX-01", "group": "proxy", "feature": "proxy", "priority": "P0",
+                 "harness": "batch", "method": "vm", "tier": "release", "isolation": "shared", "requires": [], "timeout_sec": 60},
+                {"id": "CHAOS-01", "group": "proxy", "feature": "proxy", "priority": "P0",
+                 "harness": "batch", "method": "vm", "tier": "release", "isolation": "fresh-clone", "requires": ["own_cstp"], "timeout_sec": 480},
+                {"id": "SOAK-01", "group": "soak", "feature": "proxy", "priority": "P1",
+                 "harness": "batch", "method": "vm", "tier": "long", "isolation": "fresh-clone", "requires": [], "timeout_sec": 600},
+            ],
+        }
+        for tier, expected in (
+            ("fast", ["CLI-01"]),
+            ("release", ["CLI-01", "PRX-01", "CHAOS-01"]),
+            ("long", ["CHAOS-01", "SOAK-01"]),
+            ("full", ["CLI-01", "PRX-01", "CHAOS-01", "SOAK-01"]),
+        ):
+            args = self.args()
+            args.tier = tier
+            args.order_seed = None
+            rows, details = regression_cli._run_selection(self.work, data, args)
+            self.assertEqual([r["id"] for r in rows], expected, f"tier={tier}")
+            if tier == "release":
+                self.assertIsInstance(details.get("order_seed"), int)
+
+        self.assertEqual(len(chaos_cases.chaos_seed_plan({"ALWAYSCONNECT_CHAOS_TIER": "release"})), 6)
+        long_plan = chaos_cases.chaos_seed_plan({"ALWAYSCONNECT_CHAOS_TIER": "long"})
+        self.assertEqual(len(long_plan), 20)
+        self.assertTrue(all(item["overlap"] for item in long_plan))
+        self.assertEqual(len(chaos_cases.chaos_seed_plan({})), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

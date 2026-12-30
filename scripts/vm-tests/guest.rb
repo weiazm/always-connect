@@ -619,6 +619,15 @@ when 'cstp-select-identity'
               '-data', JSON.generate(settings).unpack1('H*'))
     end
   end
+when 'cstp-restore-settings'
+  path = ARGV.fetch(0)
+  check(ARGV.size == 1 && File.file?(path), 'Expected a saved settings snapshot file')
+  settings = JSON.parse(File.read(path)).fetch('settings')
+  reopen_app do
+    command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'appSettings',
+            '-data', JSON.generate(settings).unpack1('H*'))
+  end
+  cli('config', 'import', path, '--snapshot')
 when 'reopen-ui'
   reopen_app do
     command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-ui')

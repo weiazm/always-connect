@@ -64,6 +64,55 @@ class RegressionGuestTests(unittest.TestCase):
         self.assertEqual(self.checkpoints, [("DNS-01",), ("PRX-01",)])
         self.assertEqual(report["cases"]["PRX-01"]["status"], "flaky")
 
+    def test_dirty_cleanup_after_pass_fails_offending_case_and_rotates_clone(self):
+        report = self._shared_run(
+            [{"ok": False, "errors": ["Project PF rules remain"]}, {"ok": True}],
+            {"PRX-01": iter(["pass"]), "DNS-01": iter(["pass"])},
+        )
+        self.assertEqual(self.boots, ["guest-1", "guest-2"])
+        self.assertEqual(report["cases"]["PRX-01"]["status"], "fail")
+        self.assertIs(report["cases"]["PRX-01"]["dirty_cleanup"], True)
+        self.assertEqual(report["cases"]["PRX-01"]["dirty_errors"], ["Project PF rules remain"])
+        self.assertIn("Project PF rules remain", report["cases"]["PRX-01"]["notes"])
+        self.assertEqual(report["cases"]["DNS-01"]["status"], "pass")
+
+    def test_product_failure_always_taints_clone_for_following_cases(self):
+        report = self._shared_run(
+            [{"ok": True}, {"ok": True}, {"ok": True}],
+            {"PRX-01": iter(["fail", "pass"]), "DNS-01": iter(["pass"])},
+        )
+        self.assertEqual(self.boots, ["guest-1", "guest-2", "guest-3"])
+        self.assertEqual(report["cases"]["DNS-01"]["status"], "pass")
+        self.assertEqual(report["cases"]["PRX-01"]["status"], "flaky")
+
+    def test_plan_order_seed_shuffles_reusable_units_deterministically(self):
+        rows = [row(f"PRX-{i:02d}", required=["tls_cert"]) for i in range(1, 9)]
+        _, a1, _ = waves(rows, order_seed=42)
+        _, a2, _ = waves(rows, order_seed=42)
+        _, b1, _ = waves(rows, order_seed=99)
+        order_a1 = [item["id"] for unit in a1 for item in unit.rows]
+        order_a2 = [item["id"] for unit in a2 for item in unit.rows]
+        order_b1 = [item["id"] for unit in b1 for item in unit.rows]
+        self.assertEqual(order_a1, order_a2)
+        self.assertEqual(set(order_a1), {f"PRX-{i:02d}" for i in range(1, 9)})
+        self.assertNotEqual(order_a1, order_b1)
+
+    def test_plan_separates_own_cstp_and_public_net_from_outer_dns(self):
+        rows = [
+            row("OWN-TUN-01", group="own-tunnel", required=["own_cstp"]),
+            row("OWN-TUN-02", group="own-tunnel", required=["own_cstp"]),
+            row("PUB-01", group="public-net", required=["public_net"]),
+            row("PRX-01", group="proxy", required=["dns"]),
+        ]
+        _, parallel, _ = waves(rows)
+        by_bucket = {unit.name: [r["id"] for r in unit.rows] for unit in parallel}
+        self.assertIn("guest-own-cstp-shared", by_bucket)
+        self.assertIn("guest-public-net-shared", by_bucket)
+        self.assertIn("guest-control-dns-shared", by_bucket)
+        self.assertTrue(regression_plan.self_managed_dns(rows[:2]))
+        self.assertTrue(regression_plan.self_managed_dns([rows[2]]))
+        self.assertFalse(regression_plan.self_managed_dns([rows[3]]))
+
     def test_cancelled_unit_stops_before_the_next_case_and_clone(self):
         ran = []
 

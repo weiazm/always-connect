@@ -12,6 +12,8 @@ CASES = frozenset({"CHAOS-01"})
 DEFAULT_SEED = 20261229
 DEFAULT_TOTAL_STEPS = 14
 DEFAULT_OVERLAP_RATE = 0.5
+RELEASE_SEEDS = (20261229, 20261230, 20261231, 20270101, 20270102, 20270103)
+LONG_OVERLAP_SEEDS = tuple(20270201 + offset for offset in range(20))
 
 
 def parse_overlap_flag(raw):
@@ -92,17 +94,75 @@ def chaos_parameters(env=None):
     }
 
 
+def chaos_seed_plan(env=None):
+    """Return list of chaos_parameters dicts for single-seed, release (6), or long (20 overlap) runs."""
+    source = os.environ if env is None else env
+    raw_seeds = source.get("ALWAYSCONNECT_CHAOS_SEEDS", "").strip()
+    if raw_seeds:
+        seeds = []
+        for token in raw_seeds.split(","):
+            item = token.strip()
+            if not item:
+                raise ValueError(f"Empty seed in ALWAYSCONNECT_CHAOS_SEEDS: {raw_seeds!r}")
+            seeds.append(int(item, 10))
+        base = chaos_parameters(source)
+        return [{**base, "seed": seed} for seed in seeds]
+    if source.get("ALWAYSCONNECT_CHAOS_SEED", "").strip():
+        return [chaos_parameters(source)]
+    tier = source.get("ALWAYSCONNECT_CHAOS_TIER", "").strip().lower()
+    if tier == "release":
+        base = chaos_parameters(source)
+        return [{**base, "seed": seed} for seed in RELEASE_SEEDS]
+    if tier == "long":
+        base = chaos_parameters(source)
+        rate = base["overlap_rate"] if base["overlap"] else DEFAULT_OVERLAP_RATE
+        return [{**base, "seed": seed, "overlap": True, "overlap_rate": rate} for seed in LONG_OVERLAP_SEEDS]
+    return [chaos_parameters(source)]
+
+
 def case_chaos_01(guest, output):
     host = _host()
-    config = chaos_parameters()
-    batch.write_report(output / "chaos-config.json", config)
+    plans = chaos_seed_plan()
     if _file_absent(guest, connected_cases.FAULT_WORKER):
         host.provision_fault_worker(guest)
     host.trust_fixture_certificate(guest)
-    with host.own_tunnel_fixture(guest, output, "CHAOS-01"), root_observer(guest, output, "CHAOS-01"):
-        _launch(guest, output, "CHAOS-01")
-        try:
-            host.wait_for_guest_case(guest, "CHAOS-01", output / "exit-code", timeout=475)
-        finally:
-            guest.connect(same_boot=True)
-        return _guest_result(output, 5)
+    if len(plans) == 1:
+        config = plans[0]
+        batch.write_report(output / "chaos-config.json", config)
+        with host.own_tunnel_fixture(guest, output, "CHAOS-01"), root_observer(guest, output, "CHAOS-01"):
+            _launch(guest, output, "CHAOS-01")
+            try:
+                host.wait_for_guest_case(guest, "CHAOS-01", output / "exit-code", timeout=475)
+            finally:
+                guest.connect(same_boot=True)
+            return _guest_result(output, 5)
+
+    seed_results = []
+    for index, config in enumerate(plans, 1):
+        seed_dir = output / f"seed-{config['seed']}"
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        for stale in ("result.json", "exit-code", "heartbeat", "observer-stop",
+                      "observer-finished.reply", "root-observer.json"):
+            (output / stale).unlink(missing_ok=True)
+        batch.write_report(output / "chaos-config.json", config)
+        batch.write_report(seed_dir / "chaos-config.json", config)
+        with host.own_tunnel_fixture(guest, output, "CHAOS-01"), root_observer(guest, output, "CHAOS-01"):
+            _launch(guest, output, "CHAOS-01")
+            try:
+                host.wait_for_guest_case(guest, "CHAOS-01", output / "exit-code", timeout=475)
+            finally:
+                guest.connect(same_boot=True)
+            observed = _guest_result(output, 5)
+            batch.write_report(seed_dir / "observed.json", observed)
+            seed_results.append({
+                "index": index,
+                "seed": config["seed"],
+                "overlap": config["overlap"],
+                "steps_completed": observed.get("steps_completed"),
+            })
+    return {
+        "seeds_total": len(plans),
+        "seeds_passed": len(seed_results),
+        "overlap": any(item["overlap"] for item in plans),
+        "seeds": seed_results,
+    }

@@ -1574,6 +1574,14 @@ def own_tunnel_fixture(guest, output, case_id, *, client_valid_seconds=None):
         cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
+        cfg_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-cstp-cfg.XXXXXXXX",
+                             capture_output=True, timeout=8).stdout.strip()
+        if not re.fullmatch(r"/tmp/alwaysconnect-cstp-cfg\.[A-Za-z0-9]{8}", cfg_dir):
+            raise RuntimeError("Expected a dedicated guest settings snapshot directory")
+        cfg_snapshot = f"{cfg_dir}/settings.json"
+        cleanup.callback(guest.call, "/bin/rm", "-rf", cfg_dir, timeout=8)
+        guest.call(guest.cli, "config", "export", cfg_snapshot, "--snapshot", timeout=12)
+        cleanup.callback(guest.graphical_call, *guest.runner, "cstp-restore-settings", cfg_snapshot, timeout=60)
         guest.call(guest.cli, "config", "set", "general.auto_connect_on_launch", "off", timeout=12)
         vault = {account: CSTP_FIXTURE_PASSWORD}
         if case_id == "SEC-06":
@@ -1590,6 +1598,7 @@ def own_tunnel_fixture(guest, output, case_id, *, client_valid_seconds=None):
         if case_id in connected_cases.NO_CERTIFICATE_CASES:
             (local / "no-client-certificate").touch()
             trust_fixture_gateway_in_service(guest, f"{remote}/ca.pem")
+            cleanup.callback(guest.root, "/bin/rm", "-f", f"{protection_cases.SUPPORT}/system-roots.pem")
             identity = "none"
         else:
             certificate_der = subprocess.run(
@@ -2897,19 +2906,28 @@ def run_case(guest, output, case_id, dns_control=None):
     network_permission = (prepare_idle_checkup(guest)
                           if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") or case_id in OWN_TUN_CASES
                           else None)
-    if case_id in ("OBS-02", "OBS-06", "OBS-07", "OBS-09"):
-        try:
-            lifecycle_cases._seed_hold_account(guest)
-            if case_id in ("OBS-02", "OBS-07"):
-                # A protected login needs a gateway address it has seen before.
-                startup_cases.seed_gateway_cache(guest, "192.0.2.29")
-            if case_id in ("OBS-06", "OBS-07", "OBS-09"):
-                guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
-                                     "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
-                                     "-T", batch.APP_EXECUTABLE)
-        except subprocess.CalledProcessError as error:
-            return {"status": "blocked", "notes": f"The guest login fixture could not be prepared (exit {error.returncode})"}
     with ExitStack() as cleanup:
+        if case_id in ("OBS-02", "OBS-06", "OBS-07", "OBS-09"):
+            try:
+                lifecycle_cases._seed_hold_account(guest)
+                cleanup.callback(
+                    guest.graphical_call, "/bin/sh", "-c",
+                    '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true',
+                )
+                if case_id in ("OBS-02", "OBS-07"):
+                    # A protected login needs a gateway address it has seen before.
+                    startup_cases.seed_gateway_cache(guest, "192.0.2.29")
+                    cleanup.callback(guest.root, "/bin/rm", "-f", f"{protection_cases.SUPPORT}/login-gateway-cache.json")
+                if case_id in ("OBS-06", "OBS-07", "OBS-09"):
+                    guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
+                                         "-a", "vault", "-w", json.dumps({"vm-fixture@account": "synthetic-vm-password"}),
+                                         "-T", batch.APP_EXECUTABLE)
+                    cleanup.callback(
+                        guest.graphical_call, "/bin/sh", "-c",
+                        '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 || true',
+                    )
+            except subprocess.CalledProcessError as error:
+                return {"status": "blocked", "notes": f"The guest login fixture could not be prepared (exit {error.returncode})"}
         if case_id == "TUN-09":
             cleanup.enter_context(legacy_proxy_route(guest))
         if case_id == "DIAG-12":

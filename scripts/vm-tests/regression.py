@@ -183,6 +183,12 @@ def _apply_report(state, report):
             row.update(status=status, sha=state["sha"], candidate=state["candidate"],
                        notes=incoming.get("notes"), attempts=deepcopy(incoming.get("attempts", [])),
                        observed=deepcopy(incoming.get("observed")), evidence=deepcopy(incoming.get("evidence", [])))
+            if incoming.get("dirty_cleanup"):
+                row["dirty_cleanup"] = True
+                row["dirty_errors"] = deepcopy(incoming.get("dirty_errors", []))
+            else:
+                row.pop("dirty_cleanup", None)
+                row.pop("dirty_errors", None)
             if incoming.get("env_reason"):
                 row["env_reason"] = incoming["env_reason"]
             else:
@@ -218,6 +224,8 @@ def _summarize(state):
         "pending_case_ids": _pending(state),
         "same_candidate_counts": {status: counts[status] for status in sorted(RESULTS)},
         "remaining_failure_ids": [case_id for case_id, row in rows.items() if row["status"] in FAILURES],
+        "dirty_cleanup_ids": [case_id for case_id, row in rows.items() if row.get("dirty_cleanup")],
+        "order_seed": state.get("options", {}).get("order_seed"),
         "missing_entrance_ids": [case_id for case_id, row in rows.items() if row["missing_entrance_reason"]],
         "slots": {"capacity": state["slots"], "last_vm_count": samples[-1]["count"] if samples else None,
                   "peak_vm_count": max((sample["count"] for sample in samples), default=None),
@@ -244,7 +252,10 @@ def machine_summary(state):
         "schema": 2, "sha": state["sha"], "candidate": state["candidate"], "phase": state["phase"],
         "run_id": f"{request['started_at']}-{request['sha'][:8]}",
         "gate_verdict": verdict, "duration_sec": round(duration.total_seconds(), 2),
-        "tier": state.get("options", {}).get("tier", "full"), "exit_code": state["exit_code"],
+        "tier": state.get("options", {}).get("tier", "full"),
+        "order_seed": summary.get("order_seed"),
+        "dirty_cleanup_ids": summary.get("dirty_cleanup_ids", []),
+        "exit_code": state["exit_code"],
         "selected": summary["selected"], "completed": summary["completed"], "pending": len(summary["pending_case_ids"]),
         "guest": summary["same_candidate_counts"], "host_mock": dict(outcomes),
         "real_mac_pending": state.get("real_mac_count"),
@@ -287,11 +298,15 @@ def _markdown(state):
     lines = [
         "# 虚拟机回归", "",
         f"候选 `{request['sha'][:12]}` · {phases[state['phase']]} · {verdict[short['gate_verdict']]}",
-        f"`{request['mode']}` · 本次触发后 {short['duration_sec']:.1f} 秒 · 真机待另验 {short['real_mac_pending'] or 0} 条。",
+        f"`{request['mode']}` · tier `{short['tier']}`"
+        + (f" · order_seed `{short['order_seed']}`" if short.get("order_seed") is not None else "")
+        + f" · 本次触发后 {short['duration_sec']:.1f} 秒 · 真机待另验 {short['real_mac_pending'] or 0} 条。",
         f"当前候选通过 **{counts['pass']}/{len(rows)}** 条来宾用例。",
         f"所选用例已出结果 **{summary['completed']}/{summary['selected']}**，本次启动时待跑 {len(state['case_ids'])} 条。",
         f"来宾槽位 {slots['capacity']}，观测峰值 {slots['peak_vm_count'] if slots['peak_vm_count'] is not None else '待采样'}。",
     ]
+    if summary.get("dirty_cleanup_ids"):
+        lines.append(f"收拾不干净的用例（已判定失败并换克隆）：{ids(summary['dirty_cleanup_ids'])}。")
     if request["no_op_reason"]:
         lines.append("本次未启动来宾。")
     if boots["started"]:

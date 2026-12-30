@@ -45,6 +45,7 @@ resolver #1
   nameserver[0] : 192.168.127.1
   if_index : 4 (en0)
   flags    : Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
 
 resolver #2
   domain   : local
@@ -58,6 +59,12 @@ resolver #1
   if_index : 4 (en0)
   flags    : Scoped, Request A records
 """
+PS_OUTPUT = """/sbin/launchd
+/Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect
+/Library/PrivilegedHelperTools/AlwaysConnectHelper
+"""
+KEYCHAIN_SEARCH = '    "/Users/vmtest/Library/Keychains/login.keychain-db"\n'
+KEYCHAIN_FILES = "login.keychain-db\n"
 
 
 def reply(stdout):
@@ -93,6 +100,10 @@ class Guest:
         self.proxy_dns = "No such key"
         self.scutil_dns = SCUTIL_DNS
         self.ac_services = ""
+        self.ps_output = PS_OUTPUT
+        self.keychain_search = KEYCHAIN_SEARCH
+        self.keychain_files = KEYCHAIN_FILES
+        self.keychain_items = ""
         self.digest = "b" * 64
         self.tls = "200 0 1.1.1.1"
         self.tls_route = "gateway: 10.0.0.1\ninterface: en0\n"
@@ -115,7 +126,11 @@ class Guest:
         if args == ("/bin/sh", "-ec", reuse_gate._NETWORK):
             return reply(reuse_gate._SEPARATOR.join((
                 self.routes, IPV6_ROUTES, self.lo0, self.en0, self.proxy_dns,
-                self.scutil_dns, self.ac_services,
+                self.scutil_dns, self.ac_services, self.ps_output,
+            )))
+        if args == ("/bin/sh", "-ec", reuse_gate._KEYCHAIN):
+            return reply(reuse_gate._SEPARATOR.join((
+                self.keychain_search, self.keychain_files, self.keychain_items,
             )))
         if args == ("/usr/bin/ruby", "-e", reuse_gate._CONFIG_DIGEST, self.cli):
             return reply(self.digest)
@@ -266,6 +281,11 @@ class ReuseGateTests(unittest.TestCase):
         self.assertEqual(self.verdict(), {"ok": True, "errors": []})
         self.guest.commands.clear()
 
+        # Dynamic reachability bit changes without resolver changes stay clean.
+        self.guest.scutil_dns = SCUTIL_DNS.replace("0x00020002", "0x00000002")
+        self.assertEqual(self.verdict(), {"ok": True, "errors": []})
+        self.guest.commands.clear()
+
         # Residual AlwaysConnect DNS service key is rejected explicitly.
         self.guest.ac_services = "subKey [0] = State:/Network/Service/AlwaysConnect/DNS\n"
         self.assert_rejected("AlwaysConnect DNS registration remains")
@@ -283,6 +303,25 @@ class ReuseGateTests(unittest.TestCase):
         self.assertIn("added=scoped:en1:dom=1:search=0:ns=[private-v4]", err)
         self.assertNotIn(PRIVATE, err)
         self.assertNotIn("10.99.88.77", err)
+
+    def test_rejects_residual_tunnel_proxy_gate_or_capture_processes(self):
+        for proc in ("/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect",
+                     "/Library/PrivilegedHelperTools/AlwaysConnect-proxy/bin/alwaysconnect-proxy",
+                     "/usr/sbin/tcpdump",
+                     "alwaysconnect-gate"):
+            with self.subTest(proc=proc):
+                self.guest.ps_output = PS_OUTPUT + proc + "\n"
+                self.assert_rejected("Residual tunnel or capture processes remain")
+
+    def test_rejects_leftover_cstp_keychain_or_changed_app_keychain_entries(self):
+        self.guest.keychain_files = KEYCHAIN_FILES + "cstp-0123456789.keychain-db\n"
+        self.assert_rejected("Temporary CSTP keychain remains")
+        self.guest.keychain_files = KEYCHAIN_FILES
+        self.guest.keychain_search = KEYCHAIN_SEARCH + '    "/Users/vmtest/Library/Keychains/cstp-0123456789.keychain-db"\n'
+        self.assert_rejected("Temporary CSTP keychain remains")
+        self.guest.keychain_search = KEYCHAIN_SEARCH
+        self.guest.keychain_items = '    "svce"<blob>="com.alwaysconnect.app"|    "acct"<blob>="vault"\n'
+        self.assert_rejected("Guest keychain state changed")
 
 
 if __name__ == "__main__":

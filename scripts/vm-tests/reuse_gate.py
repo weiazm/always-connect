@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
+from pathlib import Path
 import re
 import subprocess
 
@@ -18,6 +19,14 @@ _PROXY_ANCHOR = "com.apple/301.AlwaysConnectProxy"
 _PROXY_DNS_KEY = "State:/Network/Service/AlwaysConnect-Proxy/DNS"
 _SEPARATOR = "\n-- reuse gate --\n"
 _TIMEOUT = 8
+_FORBIDDEN_PROCESSES = frozenset({
+    "openconnect",
+    "alwaysconnect-proxy",
+    "sing-box",
+    "sing-box-test-server",
+    "alwaysconnect-gate",
+    "tcpdump",
+})
 
 _NETWORK = f"""
 /usr/sbin/netstat -rn -f inet
@@ -33,6 +42,20 @@ printf '%s' '{_SEPARATOR}'
 /usr/sbin/scutil --dns
 printf '%s' '{_SEPARATOR}'
 printf 'list State:/Network/Service/.*AlwaysConnect.*\\nquit\\n' | /usr/sbin/scutil
+printf '%s' '{_SEPARATOR}'
+/bin/ps -axo comm=
+"""
+
+_KEYCHAIN = f"""
+/usr/bin/security list-keychains -d user
+printf '%s' '{_SEPARATOR}'
+/bin/ls -1 "$HOME/Library/Keychains" 2>/dev/null || true
+printf '%s' '{_SEPARATOR}'
+/usr/bin/security dump-keychain login.keychain-db 2>/dev/null | /usr/bin/awk '
+  /^class: / {{ acct="" }}
+  /"acct"<blob>=/ {{ acct=$0 }}
+  /"svce"<blob>="com\\.alwaysconnect\\./ {{ print $0 "|" acct }}
+' | /usr/bin/sort
 """
 
 _ANCHORS = """
@@ -86,6 +109,7 @@ class Baseline:
     _aliases: str
     _dns: str
     _dns_summary: tuple
+    _keychain: str
     _config: str
     _app_version: str
 
@@ -301,11 +325,33 @@ def _dns_fingerprint(scutil_dns, ac_services):
     return _fingerprint(unicast), _redact_dns_summary(unicast)
 
 
+def _check_processes(ps_output):
+    for raw in ps_output.splitlines():
+        name = Path(raw.strip()).name
+        if name in _FORBIDDEN_PROCESSES:
+            raise ReuseGateError("Residual tunnel or capture processes remain")
+
+
+def _keychain(guest):
+    parts = _call(guest, "/bin/sh", "-ec", _KEYCHAIN).split(_SEPARATOR)
+    _check(len(parts) == 3, "Guest keychain state unavailable")
+    search_raw, files_raw, items_raw = parts
+    search_list = [line.strip() for line in search_raw.splitlines() if line.strip()]
+    files = [line.strip() for line in files_raw.splitlines() if line.strip()]
+    items = sorted(line.strip() for line in items_raw.splitlines() if line.strip())
+    _check(bool(search_list), "Guest keychain state unavailable")
+    _check(not any("cstp-" in entry for entry in search_list)
+           and not any(name.startswith("cstp-") for name in files),
+           "Temporary CSTP keychain remains")
+    return _fingerprint((search_list, items))
+
+
 def _network(guest):
     parts = _call(guest, "/bin/sh", "-ec", _NETWORK).split(_SEPARATOR)
-    _check(len(parts) == 7, "Guest network state unavailable")
-    ipv4, ipv6, lo0, en0, proxy_dns, scutil_dns, ac_services = parts
+    _check(len(parts) == 8, "Guest network state unavailable")
+    ipv4, ipv6, lo0, en0, proxy_dns, scutil_dns, ac_services, ps_output = parts
     _check(proxy_dns.strip() == "No such key", "Proxy DNS registration remains")
+    _check_processes(ps_output)
     dns, dns_summary = _dns_fingerprint(scutil_dns, ac_services)
     routes = _stable_routes(ipv4), _stable_routes(ipv6)
     _check(not any(re.fullmatch(r"198\.19\.128(?:\.0)?/17", dst) for dst, _, _, _ in routes[0]),
@@ -372,10 +418,12 @@ def _inspect(host, guest, before=None):
     if before is not None and dns != before._dns:
         diff = _dns_diff_summary(before._dns_summary, dns_summary)
         raise ReuseGateError(f"Guest DNS state changed ({diff})")
+    keychain = _read("Guest keychain state unavailable", _keychain, guest)
+    _check(before is None or keychain == before._keychain, "Guest keychain state changed")
     config = _read("Private config comparison unavailable", _config_digest, guest)
     _check(before is None or config == before._config, "Private config changed")
     _read("Direct TLS probe failed", _direct_tls, host, guest, defaults)
-    return Baseline(identity, app, status, routes, aliases, dns, dns_summary, config, version)
+    return Baseline(identity, app, status, routes, aliases, dns, dns_summary, keychain, config, version)
 
 
 def snapshot(host, guest) -> Baseline:
