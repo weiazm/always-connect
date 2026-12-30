@@ -1428,6 +1428,125 @@ struct SessionHarness {
                 }
                 assertReleased(scenario)
             }
+        case "disconnect-reconnect-same-server", "disconnect-reconnect-switch-server", "disconnect-connect-disconnect":
+            // §145.1: disconnecting while the old engine is still winding down
+            // must hand it off to stoppingEngine so an immediate same- or
+            // different-server reconnect logs in once and cannot be clobbered
+            // by late disconnected callbacks, while disconnect->connect->disconnect
+            // ends disconnected with direct network restored within 5 s.
+            let credLog = root.appendingPathComponent("creds.log")
+            let readCreds: () -> [String] = {
+                let text = (try? String(contentsOf: credLog, encoding: .utf8)) ?? ""
+                return text.split(separator: "\n").map(String.init)
+            }
+            setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
+            setenv("FAKE_STOP_DELAY", "0.45", 1)
+            defer {
+                unsetenv("FAKE_CREDENTIAL_LOG")
+                unsetenv("FAKE_STOP_DELAY")
+            }
+            let initialServer = scenario == "disconnect-reconnect-switch-server" ? "vpn-a.example.test" : "vpn.example.test"
+            let initialGroup = scenario == "disconnect-reconnect-same-server" ? "" : "GroupA"
+            check(sync { reply in
+                session.connect(server: initialServer, group: initialGroup, username: "u", password: "p", withReply: reply)
+            } == true, "initial connect accepted")
+            check(waitFor(10) { status(session) == 4 && NetworkGuard.shared.isHoldingLocked }, "initial session connected with PF held")
+            check(readCreds().count == 1, "initial session logged in once (got \(readCreds().count))")
+
+            let disconnectStart = Date()
+            check(disconnect(session), "first disconnect replied")
+            let disconnectElapsed = Date().timeIntervalSince(disconnectStart)
+            check(!NetworkGuard.shared.isHoldingLocked && disconnectElapsed < 5.0,
+                  "first disconnect released PF within 5s (\(String(format: "%.3f", disconnectElapsed))s)")
+
+            if scenario == "disconnect-connect-disconnect" {
+                final class ReplyBox {
+                    let lock = NSLock()
+                    var value: Bool?
+                }
+                let connectDone = DispatchSemaphore(value: 0)
+                let box = ReplyBox()
+                session.connect(server: initialServer, group: initialGroup, username: "u", password: "p") { ok in
+                    box.lock.lock(); box.value = ok; box.lock.unlock()
+                    connectDone.signal()
+                }
+                usleep(80_000)
+                check(disconnect(session), "second disconnect replied")
+                check(waitFor(5) {
+                    status(session) == 0 && !NetworkGuard.shared.isHoldingLocked && !CLIOrchestrator.localNetworkHeldLocked()
+                }, "disconnect->connect->disconnect ended disconnected with direct network")
+                let totalElapsed = Date().timeIntervalSince(disconnectStart)
+                check(totalElapsed < 5.0, "direct network restored within 5s (\(String(format: "%.3f", totalElapsed))s)")
+                let waited = connectDone.wait(timeout: .now() + 5) == .success
+                box.lock.lock(); let middleReply = box.value; box.lock.unlock()
+                check(waited && middleReply == false, "superseded connect replied false (waited=\(waited), reply=\(String(describing: middleReply)))")
+                usleep(800_000)
+                check(status(session) == 0 && !NetworkGuard.shared.isHoldingLocked,
+                      "stayed disconnected after wind-down (status=\(status(session)), holding=\(NetworkGuard.shared.isHoldingLocked))")
+                check(readCreds().count == 1, "superseded connect never spawned a second login (got \(readCreds()))")
+                assertReleased(scenario)
+            } else {
+                let nextServer = scenario == "disconnect-reconnect-switch-server" ? "vpn-b.example.test" : initialServer
+                let nextGroup = scenario == "disconnect-reconnect-switch-server" ? "GroupB" : initialGroup
+                check(sync { reply in
+                    session.connect(server: nextServer, group: nextGroup, username: "u", password: "p", withReply: reply)
+                } == true, "immediate reconnect accepted")
+                check(waitFor(10) { status(session) == 4 && NetworkGuard.shared.isHoldingLocked },
+                      "reconnected session reached connected with PF held")
+                // Wait past the old engine's FAKE_STOP_DELAY to confirm late
+                // disconnected callbacks never clobber the new connection.
+                usleep(800_000)
+                check(status(session) == 4 && NetworkGuard.shared.isHoldingLocked,
+                      "reconnected session stayed connected after old engine wind-down (status=\(status(session)), holding=\(NetworkGuard.shared.isHoldingLocked))")
+                let creds = readCreds()
+                let expected = ["0|\(initialGroup)|p", "0|\(nextGroup)|p"]
+                check(creds == expected, "logged in once for reconnect with no duplicate auth (got \(creds))")
+                check(disconnect(session), "final disconnect replied")
+                assertReleased(scenario)
+            }
+        case "drop-off-on-restores-identical-rules":
+            // §145.1: rapid off->on while connected with drop protection on must
+            // restore the complete blocking rule set within 1 s, matching the
+            // exact pre-toggle rule text rather than merely checking hold state.
+            let readRules: () -> String = {
+                ((try? String(contentsOf: root.appendingPathComponent("current.rules"), encoding: .utf8)) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            check(sync { session.setDirectRuleText("full:direct.example\ndirectnet:203.0.113.0/24", withReply: $0) } == true, "split rules set")
+            check(sync { session.updateAllowNetworks(["192.168.0.0/16", "198.51.100.9/32"], withReply: $0) } == true, "initial allowlist set")
+            check(connect(session) == true && waitFor(10) {
+                status(session) == 4 && NetworkGuard.shared.isHoldingLocked
+                    && readRules().contains("pass out quick to <ac_direct> no state")
+            }, "connected with complete split PF rules loaded")
+            let beforeRules = readRules()
+            check(beforeRules.contains("block drop out quick all")
+                    && beforeRules.contains("192.168.0.0/16")
+                    && beforeRules.contains("198.51.100.9/32")
+                    && beforeRules.contains("utun99")
+                    && beforeRules.contains("198.51.100.7")
+                    && beforeRules.contains("pass out quick to <ac_direct> no state"),
+                  "pre-toggle PF rules contain complete block, allowlist, tunnel and direct table rules")
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "off replied")
+            let reEnableStart = Date()
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "on replied")
+            var restored = false
+            let deadline = reEnableStart.addingTimeInterval(1.0)
+            while Date() < deadline {
+                if NetworkGuard.shared.isHoldingLocked && readRules() == beforeRules {
+                    restored = true
+                    break
+                }
+                usleep(20_000)
+            }
+            let elapsed = Date().timeIntervalSince(reEnableStart)
+            let afterRules = readRules()
+            check(restored && elapsed <= 1.0,
+                  "complete PF rules restored within 1s (\(String(format: "%.3f", elapsed))s)")
+            check(afterRules == beforeRules,
+                  "restored PF rules match pre-toggle rules verbatim")
+            check(status(session) == 4, "connection remains connected after off->on")
+            check(disconnect(session), "disconnect replied")
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1
