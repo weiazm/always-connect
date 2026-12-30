@@ -140,21 +140,14 @@ def case_upd_05(guest, output):
     guest.call(guest.cli, "drop-protection", "on", timeout=12)
     prev_pid = _job_pid(guest, HELPER)
     service_cases._bundle_installer(guest, guest.inputs, version)
-    guest.open_app()
-    host.await_condition(30, "Upgraded candidate did not start", lambda: service_cases._app_control_available(guest))
-    with suppress(RuntimeError):
-        host.await_condition(35, "Helper update prompt", guest.approve_helper_prompt)
-    host.await_condition(35, "Background service did not match upgraded candidate",
-                         lambda: service_cases._status(guest).get("helper", {}).get("matches_bundle") is True)
-    new_pid = _job_pid(guest, HELPER)
+    swap = service_cases._automatic_update(guest, version, output, previous_pid=prev_pid)
     _require(service_cases._version(guest) == version, "Upgraded bundle version mismatch")
     guest.call(guest.cli, "drop-protection", "off", timeout=12)
     _require(200 <= _https(guest) < 400, "Guest did not remain online after upgrade")
     return {
         "from_version": previous[1:],
         "to_version": version,
-        "helper_pid_before": prev_pid,
-        "helper_pid_after": new_pid,
+        "swap": swap,
         "direct_https_ok": True,
     }
 

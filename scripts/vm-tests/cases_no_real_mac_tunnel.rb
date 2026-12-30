@@ -55,12 +55,14 @@ end
 # turning drop protection off disables egress protection cleanly.
 def case_egr_19(scratch)
   connected_case(scratch, 'EGR-19') do |session|
-    rules = [{ name: 'VM tunnel exit', rules: [PROXY_RULE], countries: [SMOKE_TRACE_COUNTRY],
-               exceptions: [], enabled: true }]
-    cli('config', 'set', 'egress.rule', JSON.generate(rules))
-    cli('egress', 'set', 'on')
+    FileUtils.touch(File.join(session.directory, 'serve-doh'))
+    rule = vm_egress_fixture_rule('VM tunnel exit', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS)
+    before = connected_counts(session.directory)
+    vm_egress_set_rules(rule)
+    cli('egress', 'set', 'on') unless vm_egress_status['on'] == true
+    connected_again(session, before)
     wait_until(20, 'Egress protection did not activate inside the tunnel') do
-      st = cli_json('egress', 'status').fetch('result')
+      st = vm_egress_status
       st['on'] == true && st['active'] == true
     end
     # Signal host to kill alwaysconnect-gate and observe that PF stays fail-closed.
@@ -75,7 +77,7 @@ def case_egr_19(scratch)
     wait_until(15, 'Drop protection did not turn off') do
       cli_json('status').dig('drop_protection', 'on') == false
     end
-    after_off = cli_json('egress', 'status').fetch('result')
+    after_off = vm_egress_status
     cli('egress', 'set', 'off')
     { anchor_rules_after_gate_kill: anchor.fetch('rules'), egress_after_drop_off: after_off }
   end

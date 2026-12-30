@@ -7998,5 +7998,12 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 149.4 实测验证级别与记录
 - **Linux CI 对照实测（`SIM-01`）**：GitHub `rust-linux` 实测通过（14/14 协议项一致，已知差异 1 项：`bogus_cookie_status` `ocserv=None` vs `mock=401`）。
-- **GitHub 机器实测（`HWR-01`～`03`）**：`macos-15-e2e` 在实机上捕获并证实修复 `dev-helper.sh` 真缺陷；全套 `macos-15-e2e` / `macos-15-intel-e2e` / `macos-26-e2e` 随集成线程合入主干统一运行验证。
-- **模拟整环与本机构建（`SIM-01`～`06`）**、**虚拟机实测**：见本批最终实测汇总（待本轮执行完成后回填实测数据）。
+- **GitHub 机器实测（`HWR-01`～`03`）**：`macos-15-e2e` 在实机上捕获并证实修复 `dev-helper.sh` 非法 codesign 语法缺陷；含 ad-hoc 反例与手动 `sudo` 正例的完整 `macos-15-e2e` / `macos-15-intel-e2e` / `macos-26-e2e` 三平台闭环随集成线程推集成分支在 GitHub Actions 统一跑通。
+- **模拟整环与本机断言（已实跑）**：
+  - `scripts/build-local.sh`（签名 `AlwaysConnect Local Dev`）：通过；
+  - `SIM-01`（macOS `ocserv-parity-test.py --mode mock-only` + `mock-cstp-gateway-test.py` 13/13）：通过（同时修复 macOS `--script-tun` 子进程管道继承挂起）；
+  - `SIM-02`（`scripts/gateway-profiles-test.sh`）：26/26 项全部通过（含 10 个已实测与未知变体档案，0 凭据泄漏）；
+  - `SIM-03`（`network_guard::login_deadline` 11/11 + `oc_engine::tests::session_and_policy_tests` 34/34）：45/45 通过；
+  - `SIM-04`（`DropHistoryTest` 10 次暗唤醒折叠与时钟回拨 + `network-fallback-test.sh` 7/7 静态 `codesign -R` 经真实 `/usr/bin/csreq` 核对）：通过；
+  - 静态与回归元测试：`test-cases-check.py`（376 条用例，32 功能，41 CLI 动作，`real = 0`、`vm-approx = 0`）、`test-cases-check-test.py`、`feature-coverage-check-test.sh`（30/30）、`arch-guard-check.py` & `test`（13/13）、`release-ci-test.py`（20/20）、`ci-scope-test.py`（19/19）、`test_sleep_fixture.py`、`test_no_real_mac_registry.py`、`host.py regress --plan-only`（29 条新增/升级来宾用例调度）全部通过。
+- **尚未实跑（受 16:20 本机重活冻结令限制，待集成线程 CI / 轮到 `vm.lock` 时补齐）**：`SIM-04` 中 Rust `oc_engine::login_resilience_tests`、`SIM-05`、`SIM-06`、`OWN-05`（`relay-test.sh`）、`SGP-01`（`proxy-engine-interop-test.sh`），以及 29 条新增/升级来宾虚拟机用例（`HY-05`、`EGR-14`、24 条由 `real` 升级的 `vm` 用例、`SYS-01`、`SYS-02`、`PERF-01`）。
