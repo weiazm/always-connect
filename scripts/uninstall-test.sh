@@ -250,6 +250,68 @@ if mk_pos < exec_pos:
 PY
 rm -rf "$R"
 
+echo "== 8 capture_bounded timeout kills grandchildren and preserves partial output (file + diskless)"
+python3 - "$UNINSTALL" "$WORK" <<'PY'
+from pathlib import Path
+import os, signal, subprocess, sys, time
+
+uninstall = Path(sys.argv[1]).read_text()
+work = Path(sys.argv[2])
+# Extract helper functions from CMD_TIMEOUT through capture_err_bounded so we test the exact production shell code.
+start = uninstall.index("CMD_TIMEOUT=4")
+end = uninstall.index("# A command that changes the Mac")
+helpers = uninstall[start:end]
+
+mock_reset = work / "mock-reset-hang.sh"
+grand_pid_file = work / "grand.pid"
+mock_reset.write_text(
+    "#!/bin/bash\n"
+    "echo 'STEP_1_PF_CLEARED'\n"
+    "(trap '' TERM; sleep 60) </dev/null >/dev/null 2>&1 &\n"
+    f"echo $! > '{grand_pid_file}'\n"
+    "echo 'STEP_2_WAITING'\n"
+    "sleep 60\n"
+)
+os.chmod(mock_reset, 0o755)
+
+for mode in ("file", "diskless"):
+    if grand_pid_file.exists():
+        grand_pid_file.unlink()
+    tmp_dir = work / f"tmp-{mode}"
+    tmp_dir.mkdir(exist_ok=True)
+    tmp_assign = f"UNINST_TMP='{tmp_dir}'" if mode == "file" else "UNINST_TMP=''"
+    driver = (
+        "set -u\n"
+        "DRY=1; TESTING=1; FINISH=0\n"
+        + helpers + "\n"
+        + tmp_assign + "\n"
+        + f"rc=0; capture_bounded 2 reset '' /bin/bash '{mock_reset}' || rc=$?\n"
+        + "printf 'RC=%s\\nOUT=%s\\n' \"$rc\" \"$CAP_OUT\"\n"
+    )
+    t0 = time.monotonic()
+    res = subprocess.run(["/bin/bash", "-c", driver], capture_output=True, text=True, timeout=15)
+    elapsed = time.monotonic() - t0
+    out = res.stdout
+    gpid = int(grand_pid_file.read_text().strip()) if grand_pid_file.exists() else None
+    alive = False
+    if gpid:
+        time.sleep(0.2)
+        try:
+            os.kill(gpid, 0)
+            alive = True
+            os.kill(gpid, signal.SIGKILL)
+        except ProcessLookupError:
+            alive = False
+    assert "RC=124" in out, f"{mode}: expected RC=124, got {out!r} (stderr={res.stderr!r})"
+    assert elapsed < 8.0, f"{mode}: timeout took too long ({elapsed:.1f}s)"
+    assert "STEP_1_PF_CLEARED" in out and "STEP_2_WAITING" in out, (
+        f"{mode}: partial progress output was lost on timeout: {out!r}"
+    )
+    assert gpid is not None and not alive, f"{mode}: grandchild pid={gpid} survived timeout!"
+    print(f"  PASS {mode} mode: rc=124, partial output preserved, grandchild {gpid} killed ({elapsed:.1f}s)")
+PY
+[ $? -eq 0 ] && pass "timeout kills grandchildren and preserves partial output (file + diskless)" || fail "timeout grandchild/output check"
+
 echo
 [ $FAILS = 0 ] && { echo "uninstall-test: all passed"; exit 0; }
 echo "uninstall-test: $FAILS failure(s)"; exit 1

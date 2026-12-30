@@ -6,10 +6,11 @@ import batch
 import connected_cases
 from lifecycle_cases import _file_absent, _guest_result, _host, _launch, _seed_hold_account
 from protection_cases import root_observer
+import sleep_fixture
 
 
 ENV_CASES = frozenset(f"ENV-{number:02d}" for number in range(1, 9)) | frozenset({"ENV-10", "ENV-11"})
-TIME_CASES = frozenset(f"TIME-{number:02d}" for number in range(1, 5))
+TIME_CASES = frozenset(f"TIME-{number:02d}" for number in range(1, 6))
 SOAK_CASES = frozenset({"SOAK-01", "SOAK-02"})
 CASES = ENV_CASES | TIME_CASES | SOAK_CASES
 # ENV-01 and ENV-05 do not establish a CSTP tunnel; they run under root_observer +
@@ -121,6 +122,13 @@ def case_time_03(guest, output):
 
 def case_time_04(guest, output):
     return _run_env_or_time(guest, output, "TIME-04", client_valid_seconds=65, timeout=280)
+
+
+def case_time_05(guest, output):
+    def watch(guest, output):
+        sleep_fixture.watch_pause_requests(guest, output, timeout=340, approve_prompts=True)
+
+    return connected_cases._run(guest, output, "TIME-05", link_fault=True, during=watch, timeout=360)
 
 
 def _run_soak(guest, output, case_id, *, default_cycles, timeout):

@@ -114,6 +114,35 @@ note_failed() {
             ;;
     esac
 }
+collect_tree_pids() {
+    local root_pid=$1 ps_table="" queue=" $1 " visited="" cur="" children="" child=""
+    ps_table=$(/bin/ps -axo pid=,ppid= 2>/dev/null || true)
+    while :; do
+        cur=""
+        for p in $queue; do cur=$p; break; done
+        [ -n "$cur" ] || break
+        queue=${queue#" $cur "}
+        case " $visited " in *" $cur "*) continue ;; esac
+        visited="$visited $cur"
+        children=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v pp="$cur" '$2 == pp { print $1 }' 2>/dev/null || true)
+        for child in $children; do
+            case "$child" in ''|*[!0-9]*) ;; *) queue="$queue $child " ;; esac
+        done
+    done
+    printf '%s' "$visited"
+}
+terminate_tree() {
+    local root_pid=$1 first="" second="" all="" p=""
+    first=$(collect_tree_pids "$root_pid")
+    for p in $first; do kill -TERM "$p" 2>/dev/null || true; done
+    sleep 0.1
+    second=$(collect_tree_pids "$root_pid")
+    all="$first"
+    for p in $second; do
+        case " $all " in *" $p "*) ;; *) all="$all $p" ;; esac
+    done
+    for p in $all; do kill -KILL "$p" 2>/dev/null || true; done
+}
 run_bounded() {
     local limit=$1; shift
     local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
@@ -127,9 +156,7 @@ run_bounded() {
             continue
         fi
         if [ "$waited" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+            terminate_tree "$pid"
             return 124
         fi
         sleep 0.1
@@ -145,9 +172,8 @@ watch_diskless_child() {
         sp=$!
         trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
         wait "$sp" 2>/dev/null || true
-        kill -TERM "$p" 2>/dev/null || true
-        sleep 0.1
-        kill -KILL "$p" 2>/dev/null || true
+        trap '' TERM
+        terminate_tree "$p"
     ) </dev/null >/dev/null 2>&1 &
     w=$!
     wait "$p" 2>/dev/null || rc=$?
@@ -160,7 +186,7 @@ watch_diskless_child() {
 }
 capture_pipe_read() {
     local limit=$1 line="" out="" rc=124 got_rc=0 start=$SECONDS
-    local hard_limit=$(( limit + 1 ))
+    local hard_limit=$(( limit + 2 ))
     while :; do
         if [ $(( SECONDS - start )) -ge "$hard_limit" ]; then
             exec 3<&-
@@ -220,9 +246,8 @@ capture_bounded() {
                 continue
             fi
             if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
                 return 124
             fi
             sleep 0.1
@@ -266,9 +291,8 @@ capture_err_bounded() {
                 continue
             fi
             if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
                 return 124
             fi
             sleep 0.1
