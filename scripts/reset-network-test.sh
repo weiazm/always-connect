@@ -732,7 +732,156 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         fi
         [ "$CAP_OUT" = "200" ] || { echo "FAIL diskless non-newline output corrupted on iter $iter: [$CAP_OUT]"; exit 1; }
     done
+    # Review2-a #7: ultra-short diskless commands must leave ZERO orphan `sleep` processes.
+    for iter in $(seq 1 15); do
+        capture_bounded 17 short-noleak "" /bin/sh -c 'printf "200"'
+        [ "$CAP_OUT" = "200" ] || { echo "FAIL diskless short-noleak output got [$CAP_OUT]"; exit 1; }
+    done
+    orphan_sleeps=$(/bin/ps -axo pid=,command= 2>/dev/null | /usr/bin/awk '$2 ~ /(^|\/)sleep$/ && $3 == "17" { print $1 }' || true)
+    if [ -n "$orphan_sleeps" ]; then
+        kill -KILL $orphan_sleeps 2>/dev/null || true
+        echo "FAIL diskless ultra-short command left orphan sleep 17 process(es): $orphan_sleeps"; exit 1
+    fi
+    # Review2-a #7: unkillable (D-state) child must return 124 within hard_limit (limit+1)
+    # and leave ZERO orphan watch_diskless_child subshells.
+    (
+        rm -f "$WORK/dstate.pid" "$WORK/dstate.ppid"
+        kill() {
+            if [ "${1:-}" = "-0" ]; then
+                command kill "$@"
+                return $?
+            fi
+            if [ -f "$WORK/dstate.pid" ]; then
+                local dpid
+                dpid=$(cat "$WORK/dstate.pid" 2>/dev/null || true)
+                case " $* " in *" $dpid "*) return 0 ;; esac
+            fi
+            command kill "$@"
+        }
+        t0=$(date +%s)
+        rc=0
+        capture_bounded 1 dstate-hang "" /bin/bash -c "printf '%s\n' \$\$ > '$WORK/dstate.pid'; printf '%s\n' \$PPID > '$WORK/dstate.ppid'; sleep 20" || rc=$?
+        elapsed=$(( $(date +%s) - t0 ))
+        dpid=$(cat "$WORK/dstate.pid" 2>/dev/null || true)
+        sub_pid=$(cat "$WORK/dstate.ppid" 2>/dev/null || true)
+        sleep 0.3
+        sub_alive=0
+        [ -n "$sub_pid" ] && command kill -0 "$sub_pid" 2>/dev/null && sub_alive=1
+        [ -n "$dpid" ] && command kill -KILL "$dpid" 2>/dev/null || true
+        [ "$rc" = 124 ] || { echo "FAIL diskless D-state expected rc=124, got $rc"; exit 1; }
+        [ "$elapsed" -le 3 ] || { echo "FAIL diskless D-state took ${elapsed}s (>3s)"; exit 1; }
+        [ "$sub_alive" = 0 ] || { echo "FAIL diskless D-state left orphan subshell pid=$sub_pid"; exit 1; }
+    )
+    # Wall-clock ($SECONDS) ceiling under slow/loaded ticks: even when every 0.1s/0.02s
+    # sleep drifts to 0.5s on a busy Mac, all 4 bounded helpers must fire within <= 3s
+    # for limit=1 instead of drifting to 10*0.5=5s+.
+    (
+        RESET_TMP="$WORK"
+        sleep() {
+            case "${1:-}" in 0.1|0.05|0.04|0.02) /bin/sleep 0.5 ;; *) /bin/sleep "$@" ;; esac
+        }
+        for fn in run_bounded cap_file cap_err_file cap_diskless; do
+            t0=$SECONDS; rc=0
+            case "$fn" in
+                run_bounded) run_bounded 1 /bin/sleep 20 || rc=$? ;;
+                cap_file) capture_bounded 1 slow "" /bin/sleep 20 || rc=$? ;;
+                cap_err_file) capture_err_bounded 1 slowe /bin/sleep 20 || rc=$? ;;
+                cap_diskless) RESET_TMP=""; capture_bounded 1 slowd "" /bin/sleep 20 || rc=$? ;;
+            esac
+            dt=$(( SECONDS - t0 ))
+            [ "$rc" = 124 ] || { echo "FAIL slow-tick $fn expected rc=124, got $rc"; exit 1; }
+            [ "$dt" -le 3 ] || { echo "FAIL slow-tick $fn drifted to ${dt}s (>3s)"; exit 1; }
+        done
+    )
 )
+# Merged audit checks: single unified EXIT trap in reset-network.sh covering RESET_TMP,
+# service reload, and signal handling; plus reload still runs after bootout when daemon
+# stopped cleanly even if a later step timed out (PROCESSES_CONFIRMED=0, FROM_APP=0).
+python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
+from pathlib import Path
+import re, sys
+s = Path(sys.argv[1]).read_text()
+exit_traps = [
+    m.group(0) for m in re.finditer(r'(?m)^[^#\n]*\btrap[ \t]+[^\n]*\bEXIT\b', s)
+    if not re.search(r'\btrap[ \t]+-[ \t]+', m.group(0))
+]
+assert len(exit_traps) == 1 and 'on_recovery_exit' in exit_traps[0], (
+    f"reset-network.sh must register exactly one EXIT trap (on_recovery_exit), found: {exit_traps}"
+)
+PY
+(
+    set -u
+    LABEL=com.alwaysconnect.app.helper
+    PLIST="$WORK/daemon.plist"
+    DRY=0; FROM_APP=0; KEEP_UNLOADED=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
+    say() { :; }
+    sleep() { :; }
+    APP_ALIVE=0
+    pgrep() {
+        if [ "$*" = '-x AlwaysConnect' ]; then
+            [ "$APP_ALIVE" = 1 ] && { echo 41; return 0; }
+            return 1
+        fi
+        return 1
+    }
+    launchctl() {
+        case "$1" in
+            print) return 1 ;;
+            bootstrap) printf 'bootstrap\n' >> "$WORK/reload-after-timeout-calls"; return 0 ;;
+            *) return 99 ;;
+        esac
+    }
+    run() { "$@"; }
+    # Extract only helper function definitions from stop.sh (up to `# 1 Stop the daemon`).
+    sed '/^# 1 Stop the daemon/,$d' "$WORK/stop.sh" > "$WORK/stop-fns.sh"
+    source "$WORK/stop-fns.sh"
+    # Case 1: Only proxy engine / openconnect / gate survived (daemon + App both absent):
+    # reload_background_service MUST still re-register the idle daemon.
+    APP_ALIVE=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
+    reload_background_service
+    grep -qx 'bootstrap' "$WORK/reload-after-timeout-calls" || {
+        echo "FAIL reload_background_service skipped bootstrap when only proxy/helper child survived"; exit 1
+    }
+    [ "$UNLOADED" = 0 ] || { echo "FAIL UNLOADED not cleared after bootstrap"; exit 1; }
+    # Case 2 (RCV-02): Standalone recovery (FROM_APP=0) with surviving App process:
+    # MUST NOT re-register the daemon (otherwise the surviving App can immediately reconnect
+    # and re-arm PF), and verify output must advise restarting the Mac.
+    APP_ALIVE=1; FROM_APP=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
+    reload_background_service
+    if grep -qx 'bootstrap' "$WORK/reload-after-timeout-calls"; then
+        echo "FAIL reload_background_service bootstrapped daemon while App still survived in FROM_APP=0"; exit 1
+    fi
+    [ "$UNLOADED" = 1 ] || { echo "FAIL UNLOADED cleared despite skipped bootstrap"; exit 1; }
+    if PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 1 > "$WORK/verify-output"; then
+        echo "FAIL verify accepted surviving App with unloaded daemon"; exit 1
+    fi
+    grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+        echo "FAIL verify did not advise restart when App survived and daemon stayed unloaded"; cat "$WORK/verify-output"; exit 1
+    }
+    # wait_for_stop must honor wall-clock ceiling so a hung check does not loop 11 times.
+    hung_calls=0
+    hung_check() { hung_calls=$((hung_calls + 1)); SECONDS=$((SECONDS + 4)); return 1; }
+    if wait_for_stop hung_check; then echo "FAIL wait_for_stop succeeded on hung_check"; exit 1; fi
+    [ "$hung_calls" -le 2 ] || { echo "FAIL wait_for_stop looped $hung_calls times on hung check (>2)"; exit 1; }
+)
+# Review2-a #7: both scripts keep hard_limit=$(( limit + 1 )) (never relaxed) and
+# watch_diskless_child must not spawn a background `sleep` before installing trap.
+python3 - "$ROOT/scripts/reset-network.sh" "$ROOT/scripts/uninstall.sh" <<'PY'
+from pathlib import Path
+import sys
+for p in sys.argv[1:]:
+    s = Path(p).read_text()
+    assert 'local hard_limit=$(( limit + 1 ))' in s, f"hard_limit must be limit + 1 in {p}"
+    ws = s.index('watch_diskless_child() {')
+    we = s.index('\ncapture_pipe_read() {', ws)
+    body = s[ws:we]
+    assert 'sleep "$limit" &' not in body, f"watch_diskless_child must not spawn background sleep before trap in {p}"
+PY
+# Review2-a #9: reset-network.sh must record its owner PID inside RESET_TMP so uninstall.sh never deletes an active dir.
+grep -q 'owner.pid' "$ROOT/scripts/reset-network.sh" || { echo "FAIL reset-network.sh missing owner.pid in RESET_TMP"; exit 1; }
 # Review #6b: DEF_IF must be sampled AFTER fallback ledger/route cleanup (not before USE_FALLBACK=1).
 python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
 from pathlib import Path

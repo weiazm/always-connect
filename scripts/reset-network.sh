@@ -81,12 +81,13 @@ make_private_tmp() {
         /bin/rm -rf "$dir" 2>/dev/null || true
         return 1
     fi
+    # Record the owning reset-network.sh PID so concurrent uninstall.sh never deletes an active dir.
+    printf '%s\n' "$$" > "$dir/owner.pid" 2>/dev/null || true
     printf '%s\n' "$dir"
 }
 RESET_TMP=""
 if [ "$DRY" = 0 ]; then
     RESET_TMP=$(make_private_tmp || true)
-    [ -n "$RESET_TMP" ] && trap '/bin/rm -rf "$RESET_TMP"' EXIT
 fi
 note_failed() {
     case "、${FAILED_STEPS}、" in
@@ -100,23 +101,50 @@ note_failed() {
             ;;
     esac
 }
+collect_tree_pids() {
+    local root_pid=$1 ps_table="" queue=" $1 " visited="" cur="" children="" child=""
+    ps_table=$(/bin/ps -axo pid=,ppid= 2>/dev/null || true)
+    while :; do
+        cur=""
+        for p in $queue; do cur=$p; break; done
+        [ -n "$cur" ] || break
+        queue=${queue#" $cur "}
+        case " $visited " in *" $cur "*) continue ;; esac
+        visited="$visited $cur"
+        children=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v pp="$cur" '$2 == pp { print $1 }' 2>/dev/null || true)
+        for child in $children; do
+            case "$child" in ''|*[!0-9]*) ;; *) queue="$queue $child " ;; esac
+        done
+    done
+    printf '%s' "$visited"
+}
+terminate_tree() {
+    local root_pid=$1 first="" second="" all="" p=""
+    first=$(collect_tree_pids "$root_pid")
+    for p in $first; do kill -TERM "$p" 2>/dev/null || true; done
+    sleep 0.1
+    second=$(collect_tree_pids "$root_pid")
+    all="$first"
+    for p in $second; do
+        case " $all " in *" $p "*) ;; *) all="$all $p" ;; esac
+    done
+    for p in $all; do kill -KILL "$p" 2>/dev/null || true; done
+}
 run_bounded() {
     local limit=$1; shift
-    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 )) start=$SECONDS wall_limit=$(( limit + 1 ))
     "$@" </dev/null >/dev/null 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
-        if [ "$fast" -lt 5 ]; then
-            sleep 0.02
-            fast=$((fast + 1))
-            [ "$fast" -eq 5 ] && waited=$((waited + 1))
-            continue
-        fi
-        if [ "$waited" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+        if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
+            terminate_tree "$pid"
             return 124
+        fi
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.04
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 2))
+            continue
         fi
         sleep 0.1
         waited=$((waited + 1))
@@ -127,26 +155,39 @@ run_bounded() {
 # Diskless bounded capture via an anonymous kernel pipe (< <(...)) + read -t 1.
 # Used whenever RESET_TMP cannot be created (e.g. disk full) so recovery stays
 # strictly bounded and never blocks on wait or an open pipe from a hung child.
+# Single-command wall-clock ceiling (§145.4):
+#   - Direct polling inside this subshell (no background watchdog subshell and no
+#     background `sleep "$limit"`): ultra-short commands exit in <= 20 ms with zero
+#     orphan `sleep` processes.
+#   - Bounded by BOTH tick count (`max_ticks`) and wall-clock `$SECONDS`
+#     (`wall_limit = limit + 1`), whichever expires first, so CPU contention never
+#     stretches a 4 s limit into 10+ s.
+#   - On timeout, emit `__AC_RC__=124` and return immediately WITHOUT `wait "$p"`:
+#     even an unkillable D-state child leaves zero orphan subshells.
+#   - Outer capture_pipe_read enforces `hard_limit = limit + 1` s
+#     (default CMD_TIMEOUT=4 => <= 5 s per command; PF + route recovery <= 15 s).
 # The child PID is kept private inside watch_diskless_child (never emitted onto
 # the child's stdout stream, preventing output/PID interleaving, §145.4).
 watch_diskless_child() {
-    local limit=$1 p=$2 rc=0 sub_start=$SECONDS w=""
-    (
-        sleep "$limit" &
-        sp=$!
-        trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
-        wait "$sp" 2>/dev/null || true
-        kill -TERM "$p" 2>/dev/null || true
+    local limit=$1 p=$2 rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 - 1 )) start=$SECONDS wall_limit=$(( limit + 1 ))
+    [ "$limit" -ge 2 ] && max_ticks=$(( limit * 10 - 2 ))
+    [ "$max_ticks" -lt 1 ] && max_ticks=1
+    while kill -0 "$p" 2>/dev/null; do
+        if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
+            terminate_tree "$p"
+            printf '\n__AC_RC__=124\n'
+            return 0
+        fi
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.04
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 2))
+            continue
+        fi
         sleep 0.1
-        kill -KILL "$p" 2>/dev/null || true
-    ) </dev/null >/dev/null 2>&1 &
-    w=$!
+        waited=$((waited + 1))
+    done
     wait "$p" 2>/dev/null || rc=$?
-    kill -TERM "$w" 2>/dev/null || true
-    wait "$w" 2>/dev/null || true
-    if [ $(( SECONDS - sub_start )) -ge "$limit" ] && [ "$rc" -ge 128 ]; then
-        rc=124
-    fi
     printf '\n__AC_RC__=%s\n' "$rc"
 }
 capture_pipe_read() {
@@ -188,7 +229,7 @@ capture_bounded() {
     CAP_OUT=""
     if [ -n "${RESET_TMP:-}" ]; then
         local out_file="$RESET_TMP/$tag.out" in_file="$RESET_TMP/$tag.in"
-        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 )) start=$SECONDS wall_limit=$(( limit + 1 ))
         : > "$out_file" 2>/dev/null || {
             # Disk filled up after startup: fall through to diskless pipe mode.
             RESET_TMP=""
@@ -207,17 +248,16 @@ capture_bounded() {
         fi
         pid=$!
         while kill -0 "$pid" 2>/dev/null; do
-            if [ "$fast" -lt 5 ]; then
-                sleep 0.02
-                fast=$((fast + 1))
-                [ "$fast" -eq 5 ] && waited=$((waited + 1))
-                continue
-            fi
-            if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+            if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
                 return 124
+            fi
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.04
+                fast=$((fast + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 2))
+                continue
             fi
             sleep 0.1
             waited=$((waited + 1))
@@ -244,7 +284,7 @@ capture_err_bounded() {
     CAP_OUT=""
     if [ -n "${RESET_TMP:-}" ]; then
         local err_file="$RESET_TMP/$tag.err"
-        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 )) start=$SECONDS wall_limit=$(( limit + 1 ))
         : > "$err_file" 2>/dev/null || {
             RESET_TMP=""
             capture_err_bounded "$limit" "$tag" "$@"
@@ -253,17 +293,16 @@ capture_err_bounded() {
         "$@" </dev/null >/dev/null 2> "$err_file" &
         pid=$!
         while kill -0 "$pid" 2>/dev/null; do
-            if [ "$fast" -lt 5 ]; then
-                sleep 0.02
-                fast=$((fast + 1))
-                [ "$fast" -eq 5 ] && waited=$((waited + 1))
-                continue
-            fi
-            if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+            if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
                 return 124
+            fi
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.04
+                fast=$((fast + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 2))
+                continue
             fi
             sleep 0.1
             waited=$((waited + 1))
@@ -634,9 +673,9 @@ daemon_quiescent() {
 }
 
 wait_for_stop() {
-    local waits=10
+    local waits=10 start=$SECONDS
     until "$@"; do
-        [ "$waits" -gt 0 ] || return 1
+        [ "$waits" -gt 0 ] && [ $(( SECONDS - start )) -lt 3 ] || return 1
         sleep 0.2
         waits=$((waits - 1))
     done
@@ -656,7 +695,13 @@ stop_background_service() {
         UNLOADED=1
         run launchctl bootout "system/$LABEL"
     fi
-    if [ "$DRY" = 0 ] && wait_for_stop daemon_quiescent; then return 0; fi
+    if [ "$DRY" = 0 ]; then
+        if [ "$UNLOADED" = 1 ]; then
+            wait_for_stop daemon_quiescent && return 0
+        else
+            wait_for_stop processes_absent daemon_pids && return 0
+        fi
+    fi
     pids=$(daemon_pids) || status=$?
     [ "$status" -le 1 ] || return 1
     for p in $pids; do
@@ -671,21 +716,29 @@ reload_background_service() {
     if ! processes_absent daemon_pids; then
         return 0
     fi
-    if [ "${PROCESSES_CONFIRMED:-1}" != 1 ] && [ "${FROM_APP:-0}" = 0 ]; then
+    # Standalone recovery (FROM_APP=0) must also confirm no AlwaysConnect App
+    # remains before re-registering the daemon, otherwise the surviving App can
+    # immediately reconnect and re-arm PF (RCV-02). Surviving openconnect, gate,
+    # or proxy processes do not block re-registering the idle daemon.
+    if [ "${FROM_APP:-0}" = 0 ] && ! processes_absent app_pids; then
         return 0
     fi
     RELOAD_ATTEMPTED=1
     say "load the background service again (idle)"
-    local attempt
+    local attempt rc=0 start=$SECONDS
     for attempt in 1 2 3; do
         if daemon_registered; then
             UNLOADED=0
             return 0
         fi
-        if run launchctl bootstrap system "$PLIST"; then
+        rc=0
+        run launchctl bootstrap system "$PLIST" || rc=$?
+        if [ "$rc" = 0 ]; then
             UNLOADED=0
             return 0
         fi
+        [ "$rc" = 124 ] && break
+        [ $(( SECONDS - start )) -ge $(( ${CMD_TIMEOUT:-4} + 2 )) ] && break
         [ "$attempt" -lt 3 ] && sleep 0.5
     done
     if declare -F note_failed >/dev/null 2>&1; then
@@ -700,12 +753,14 @@ on_recovery_exit() {
         reload_background_service || true
     fi
     [ -n "${RESET_TMP:-}" ] && /bin/rm -rf "$RESET_TMP"
+    trap - HUP INT TERM EXIT
 }
 
 stop_recovery_app() {
     local p pids status=0
     pids=$(app_pids) || status=$?
     [ "$status" -le 1 ] || return 1
+    [ -n "$pids" ] || return 0
     for p in $pids; do
         say "stop AlwaysConnect App (pid $p)"
         run kill -9 "$p"
@@ -733,21 +788,10 @@ else
     PROCESSES_CONFIRMED=0
     say "could not confirm the background service stopped"
 fi
-for p in $(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true); do
-    say "stop our openconnect (pid $p)"; run kill -9 "$p" || note_failed "停止 openconnect"
-done
-for p in $(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true); do
-    say "stop our tunnel gate (pid $p)"; run kill -9 "$p" || note_failed "停止出口闸门"
-done
-for program in "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy" \
-               "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
-               "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"; do
-    for p in $(pgrep_bounded -f "^$program( |$)" || true); do
-        say "stop our managed proxy engine (pid $p)"; run kill -9 "$p" || note_failed "停止代理引擎"
-    done
-done
-for p in $(pgrep_bounded -f "^[^ ]*mihomo .*AlwaysConnect/core" || true); do
-    say "stop our routing core (pid $p)"; run kill -9 "$p" || note_failed "停止旧路由核"
+PROXY_ENGINE_PATTERN='^(/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria)( |$)'
+CHILD_PROC_PATTERN='^([^ ]*/openconnect .*alwaysconnect-vpnc\.sh|/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)|/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy( |$)|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria( |$)|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria( |$)|[^ ]*mihomo .*AlwaysConnect/core)'
+for p in $(pgrep_bounded -f "$CHILD_PROC_PATTERN" || true); do
+    say "stop our tunnel/proxy child process (pid $p)"; run kill -9 "$p" || note_failed "停止子进程"
 done
 [ $DRY = 1 ] || sleep 0.2
 
@@ -878,11 +922,13 @@ if [ "$USE_FALLBACK" = 1 ]; then
         done
     fi
 fi
+CORE_RT_TABLE=""
+if capture_bounded "$CMD_TIMEOUT" core-rt "" /usr/sbin/netstat -rn -f inet; then
+    CORE_RT_TABLE=$CAP_OUT
+fi
 for net in 0/1 128.0/1; do
     IF=""
-    if capture_bounded "$CMD_TIMEOUT" core-rt "" /usr/sbin/netstat -rn -f inet; then
-        IF=$(printf '%s\n' "$CAP_OUT" | awk -v n="$net" '$1==n{print $NF; exit}')
-    fi
+    [ -n "$CORE_RT_TABLE" ] && IF=$(printf '%s\n' "$CORE_RT_TABLE" | awk -v n="$net" '$1==n{print $NF; exit}')
     case "$IF" in
         utun23[0-9]|utun24[0-9])
             say "remove core route $net via $IF"
@@ -956,9 +1002,14 @@ run killall -HUP mDNSResponder || note_failed "通知 mDNSResponder"
 
 # Sweep a launch already handed off to LaunchServices before re-registering
 # the idle service. If the service stop failed, avoid another App exit callback.
+SWEEP_CLEAN=0
 if [ "$FROM_APP" = 0 ] && [ "$DRY" = 0 ]; then
     if daemon_quiescent; then
-        stop_recovery_app || PROCESSES_CONFIRMED=0
+        if stop_recovery_app; then
+            SWEEP_CLEAN=1
+        else
+            PROCESSES_CONFIRMED=0
+        fi
     else
         PROCESSES_CONFIRMED=0
     fi
@@ -978,22 +1029,27 @@ if [ "$DRY" = 0 ] && declare -F clear_our_anchor >/dev/null 2>&1; then
             SURVIVING_PROCS="$1"
         fi
     }
-    pids=$(daemon_pids || true)
-    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "后台服务(pid $pids)"; }
-    if [ "$FROM_APP" = 0 ]; then
-        pids=$(app_pids || true)
-        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "App(pid $pids)"; }
+    if [ "$SWEEP_CLEAN" = 0 ]; then
+        pids=$(daemon_pids || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "后台服务(pid $pids)"; }
+        if [ "$FROM_APP" = 0 ]; then
+            pids=$(app_pids || true)
+            [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "App(pid $pids)"; }
+        fi
     fi
-    pids=$(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true)
-    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "openconnect(pid $pids)"; }
-    pids=$(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true)
-    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "出口闸门(pid $pids)"; }
-    for program in "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy" \
-                   "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
-                   "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"; do
-        pids=$(pgrep_bounded -f "^$program( |$)" || true)
+    child_rc=0
+    pgrep_bounded -f "${CHILD_PROC_PATTERN:-^([^ ]*/openconnect .*alwaysconnect-vpnc\.sh|/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)|/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy( |$)|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria( |$)|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria( |$)|[^ ]*mihomo .*AlwaysConnect/core)}" >/dev/null 2>&1 || child_rc=$?
+    if [ "$child_rc" = 0 ]; then
+        pids=$(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "openconnect(pid $pids)"; }
+        pids=$(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "出口闸门(pid $pids)"; }
+        pids=$(pgrep_bounded -f "${PROXY_ENGINE_PATTERN:-^(/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria)( |$)}" || true)
         [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "代理引擎(pid $pids)"; }
-    done
+    elif [ "$child_rc" != 1 ]; then
+        PROCESSES_CONFIRMED=0
+        note_failed "检查残留子进程"
+    fi
     if [ -n "$SURVIVING_PROCS" ]; then
         say "以下进程未能停止（可能重新装回防火墙规则）：$SURVIVING_PROCS"
         note_failed "未停止进程($SURVIVING_PROCS)"
@@ -1082,7 +1138,7 @@ else
     echo "== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑（本程序开机时不会封网）。"
 fi
 if [ "$PROCESSES_CONFIRMED" = 0 ] && [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
-    echo "   残留的后台服务未能停止，后台服务暂未重新登记；请重启电脑，重启后后台服务会恢复正常。"
+    echo "   残留的后台服务或 App 未能停止，后台服务暂未重新登记；请重启电脑，重启后后台服务会恢复正常。"
 fi
 echo "   系统和其他 VPN 的过滤规则保持不变。"
 def_now=""
