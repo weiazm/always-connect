@@ -8016,6 +8016,13 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **实现与接入**：Rust 侧位于 `core/src/persisted_files_tests.rs` 及 `network_fallback.rs` / `event_history.rs` / `network_snapshot/store.rs` 单测；Swift 侧位于 `core/scripts/PersistedFilesTest.swift` + `scripts/persisted-files-test.sh`，接入 `scripts/local-checks.sh` 与 CI，登记为 `FILE-01`～`FILE-05`。
 - **验证级别**：Rust 单测（Linux + macOS CI）与 Swift CI harness（隔离 `UserDefaults` 与 `mktemp` 目录，不触碰真实系统配置与网络）。
 
+### 146.3 C-06 跨历史版本升级、新旧混用与降级拒绝（`MIG-01`～`MIG-04`）
+
+- **10 个历史正式版真实设置格式迁移（`MIG-01`）**：从 git 历史 tag 逐版提取持久化模型演进节点（`v0.2.0`、`v0.2.9`、`v0.3.0`、`v0.5.0`、`v0.6.11`、`v0.7.0`、`v0.7.21`、`v0.7.22`、`v0.7.24`、`v0.7.29`），在 `core/scripts/fixtures/settings-migrations/` 下建立 10 份真实格式夹具，由 `core/scripts/UpgradeMigrationTest.swift` + `scripts/upgrade-migration-test.sh` 验证无警告迁移（含旧 `directGroups`/`allowNetworks`、旧出口 `members`、旧无 `kind` 代理、旧 `companyFallback`/`companyDomains`、版本化托管代理向前防误拨编码、`cisco` 退场暂停直连，以及未知未来托管协议的故障关闭）。
+- **连着 VPN + 断线保护 + 出口保护升级与新旧混用（`MIG-02`、`MIG-03`）**：由 `core/scripts/UpgradeCompatHarness.swift` + `scripts/upgrade-compat-test.sh` 覆盖四组整环场景：①已连 VPN + 断线保护 + 出口保护开启时后台服务热升级（pf 零清空、openconnect 收 `SIGHUP` 不注销、`guard.json` 留盘）；②新版后台服务同开机启动无缝接管封网并重推出口与直连规则；③App 升级正常退出彻底释放 VPN、出口保护与 pf 恢复直连；④旧 App（仅 Phase 1 三方法与旧版 `setDirectDomains` / `beginProtectedLogin`，不订阅 `watchNames`）配新后台服务正常连接、保护不漏且干净断开。
+- **降级拒绝原样保留（`MIG-04`）**：串联 `scripts/install-test.sh`、`scripts/privileged-bundle-test.sh` 与 `scripts/upgrade-migration-test.sh`，验证 App 与后台服务默认拒绝降级且原包与设置均原样保留。
+- **验证级别**：Swift CI harness（隔离 `UserDefaults`、mock `pfctl` 与模拟 openconnect，不触碰真实网络与系统目录）；跨真实旧正式版签名包升级仍见 `UPD-03` / `SVC-02` / `SVC-07`。
+
 ## 一百四十七、测试覆盖登记检查、并发检查、测试有效性与畸形输入验证（2026-12-30）
 
 ### 147.1 测试覆盖登记检查（`spec/test-matrix.toml`、`scripts/test-matrix-check.py`）

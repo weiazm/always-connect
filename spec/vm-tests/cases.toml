@@ -9061,3 +9061,81 @@ expect = [
   "CookieStore 损坏自动重建且未来字段兼容；VpncScript 空/损坏/宽权限 0644 自动以 0700 重建，只读目录报明确错误",
 ]
 refs = ["DESIGN §146.2"]
+
+id = "MIG-01"
+feature = "app-update"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/upgrade-migration-test.sh"
+timeout_sec = 180
+title = "从 10 个历史正式版（v0.2.0～v0.7.29）真实设置格式升级与未来未知代理协议降级故障关闭"
+run = ["scripts/upgrade-migration-test.sh"]
+expect = [
+  "基于 git 历史模型生成的 10 份历史正式版设置夹具全部无警告迁移成功，旧直连/旧出口 members/旧 companyFallback/旧 companyDomains/无 kind 代理与版本化托管代理均精确保留",
+  "旧版读到未来未知 managedKind 时按故障关闭置空主机与端口并保留规则；降级前后的原设置不丢失",
+]
+refs = ["DESIGN §146.3"]
+
+[[case]]
+id = "MIG-02"
+feature = "background-service"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/upgrade-compat-test.sh"
+timeout_sec = 180
+title = "旧 App 配新后台服务与新 App 配旧后台服务混用期不漏、不断网且降级路径明确"
+run = ["scripts/upgrade-compat-test.sh"]
+expect = [
+  "旧 App 仅调用 Phase 1 三方法与旧版 setDirectDomains / beginProtectedLogin、不订阅 watchNames 时，新后台服务保持 pf 不漏并正常连断",
+  "新 App 遇旧后台服务时通过 installedHelperOutdated 与 3 秒超时门控回落旧接口并明确说明受限项",
+]
+refs = ["DESIGN §146.3"]
+
+[[case]]
+id = "MIG-03"
+feature = "background-service"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/upgrade-compat-test.sh"
+timeout_sec = 180
+title = "连着 VPN 且断线保护与出口保护同时开启时升级后台服务（零 pf 空档 + SIGHUP 保会话）与升级 App 正常释放"
+run = ["scripts/upgrade-compat-test.sh"]
+expect = [
+  "连着 VPN + 断线保护 + 出口保护时后台服务热升级全程 pf 零清空（V1）、向 openconnect 发 SIGHUP 保留会话不多要手机确认（V5），新服务同开机无缝接管封网并重推出口保护",
+  "App 升级正常退出时完整断开 VPN、出口保护与 pf，恢复直连不困住用户（V2）",
+]
+refs = ["DESIGN §146.3"]
+
+[[case]]
+id = "MIG-04"
+feature = "app-update"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/install-test.sh"
+timeout_sec = 180
+title = "默认降级（含正式版降预发布、版本/签名不符、旧版后台服务替换）被拒且原 App 与设置原样保留"
+run = ["scripts/install-test.sh", "scripts/privileged-bundle-test.sh", "scripts/upgrade-migration-test.sh"]
+expect = [
+  "install.sh 与 RootBootstrap.versionCheck 均默认拒绝降级、校验版本标签与签名证书一致，失败时原 App、后台服务与设置文件原样保留",
+]
+refs = ["DESIGN §146.3"]

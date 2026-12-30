@@ -1,0 +1,38 @@
+{
+  "profile": {
+    "server": "vpn-a.example.com",
+    "group": "Staff"
+  },
+  "appSettings": {
+    "dropProtection": true,
+    "connectionMode": "own",
+    "presetsDropped": true,
+    "networksMigrated": true,
+    "proxyRoutes": [
+      {
+        "id": "00000000-0000-0000-0000-000000007211",
+        "name": "PrimaryTrojan",
+        "kind": "trojan",
+        "host": "192.0.2.31",
+        "port": 443,
+        "sites": [
+          "trojan.example"
+        ],
+        "enabled": true,
+        "viaCisco": true,
+        "fallbackID": "00000000-0000-0000-0000-000000007212"
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000007212",
+        "name": "BackupSocks",
+        "kind": "socks5",
+        "host": "192.0.2.32",
+        "port": 1080,
+        "sites": [
+          "trojan.example"
+        ],
+        "enabled": true
+      }
+    ]
+  }
+}

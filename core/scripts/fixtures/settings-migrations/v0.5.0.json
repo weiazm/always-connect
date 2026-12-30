@@ -1,0 +1,49 @@
+{
+  "profile": {
+    "server": "vpn-a.example.com",
+    "group": "Staff"
+  },
+  "appSettings": {
+    "dropProtection": true,
+    "connectionMode": "own",
+    "presetsDropped": true,
+    "networksMigrated": true,
+    "proxyRoutes": [
+      {
+        "id": "00000000-0000-0000-0000-000000000500",
+        "name": "OldHy2",
+        "kind": "hysteria2",
+        "host": "192.0.2.20",
+        "port": 443,
+        "hysteriaPorts": "20000-20010",
+        "sites": [
+          "hy2.example"
+        ],
+        "exceptions": [
+          "direct-ex.example"
+        ],
+        "enabled": true
+      }
+    ],
+    "egressProtection": {
+      "enabled": true,
+      "groups": [
+        {
+          "id": 1,
+          "name": "V050Egress",
+          "enabled": true,
+          "sites": [
+            "guarded.example"
+          ],
+          "exceptions": [
+            "skip.guarded.example"
+          ],
+          "expect": [
+            "SG"
+          ],
+          "unverified": "block"
+        }
+      ]
+    }
+  }
+}
