@@ -964,7 +964,7 @@ fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
         &direct,
         dir.path(),
         "B1",
-        &[(Role::Direct, Ipv4Addr::new(203, 0, 113, 77))],
+        &[(Role::Proxy, Ipv4Addr::new(203, 0, 113, 77))],
         None,
         "en0",
         "换网",
