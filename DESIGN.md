@@ -8190,7 +8190,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 - `faults.rb` 放宽 `clock-jump` 支持负数回拨（`+-7200` 秒）并新增 `timezone` 时区切换；`mock_cstp_gateway.py` 新增 `session-timeout`（下发 `X-CSTP-Session-Timeout`，到期作废旧 cookie 并发送 CSTP `DISCONNECT`）；`host.py` 的 `stage_cstp_identities` 支持 `client_valid_seconds`（用 OpenSSL CA 签发短有效期客户端证书，在连着 VPN 期间真实过期）。
 - 来宾用例：`TIME-01`（时钟回拨 `-3600` 秒不断线且掉线仍按单调时钟秒级重连）、`TIME-02`（切换 `America/New_York` / `Asia/Tokyo` 时区）、`TIME-03`（网关会话上限被踢后零泄漏重新认证恢复）、`TIME-04`（客户端证书在连着期间过期，掉线重连时拦截不漏并明确报过期、可手动恢复直连）。
-- 反复暗唤醒闭环（`TIME-05`）：在离线 `network_fallback` 与 `env_soak_tests` 覆盖时钟回拨与 10 轮暗唤醒的同时，已正式接入 `Guest.pause` / `sleep_fixture.py` 升级为 `method = "vm"`（`scripts/vm-tests/env_time_soak_cases.py:case_time_05` + `cases_time.rb:case_time_05`），在真实签名来宾内执行连续 10 轮宿主机 `SIGSTOP/SIGCONT` 暗唤醒及掉线拦截期暗唤醒，验证不误重置网络、`status` ≤ 1 秒、断线保护全程零泄漏且 5 秒恢复直连。
+- 反复暗唤醒闭环（`TIME-05`）：在离线 `network_fallback` 与 `env_soak_tests` 覆盖时钟回拨与 10 轮暗唤醒的同时，已正式接入 `Guest.pause` / `sleep_fixture.py` 升级为 `method = "vm"`（`scripts/vm-tests/env_time_soak_cases.py:case_time_05` + `cases_time.rb:case_time_05`），并在真实签名来宾虚拟机单槽实跑 1 次即通过（`0057104f`，`diagnostic-d301682478.json`，来宾耗时 74.7 秒）：已连隧道下连续 10 轮 2s/1s 暗唤醒（宿主机 29.10s / 来宾墙钟跳变 30s）未误重置网络并恢复可达；掉线拦截期 2 轮暗唤醒（5.01s / 6s）9.13 秒抓包 `forbidden_packets = 0`、`new_dns_packets = 0`、`ipv6_probe_packets = 0`、`kernel_drops = 0`（19 次并发探测全拒）；断开 1.52 秒恢复直连。
 
 ### 148.4 C-10 长时间运行资源稳定（`SOAK-01`–`SOAK-03`）
 
