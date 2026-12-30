@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Validate the C-04 state x event coverage matrix (spec/test-matrix-c04.toml).
 
-Checks:
+Aligned with spec/test-matrix.toml (scripts/test-matrix-check.py) format:
   1. All 12 connection states from spec/test-coverage.md are present.
   2. Every production variant of core/src/oc_engine.rs `enum Event` is listed.
-  3. Every (entry, state) cell is non-empty: either valid case/test references
-     or "不适用：<concrete reason>" (no lazy excuses like "很少见").
-  4. Referenced cases.toml IDs, Rust #[test] functions, and Swift harness
-     scenarios actually exist in the repository.
+  3. Every (entry, state) cell is non-empty and one of:
+     - comma-separated valid case/test refs (CASE-ID, rust:<fn>, swift:<scenario>, script:<name>)
+     - "不适用：<concrete reason>" (>= 8 meaningful chars, no generic/lazy excuse)
+     - "待补：<batch 甲/乙/丙/丁>（<detail>）" (rejected with --strict)
+  4. Referenced cases.toml IDs, Rust #[test] functions, Swift harness scenarios,
+     and scripts actually exist in the repository.
 
 Usage:
-  python3 scripts/state-matrix-check.py [--stats]
+  python3 scripts/state-matrix-check.py [--stats] [--strict]
 """
 
 import argparse
@@ -39,7 +41,18 @@ REQUIRED_STATES = [
     "updating_helper",
 ]
 
+GENERIC_REASONS = {
+    "不需要", "不用测", "不用测试", "不适用", "无法测试", "测不了", "没法测",
+    "内部实现", "内部细节", "内部机制", "内部使用", "仅内部使用", "略", "暂无",
+    "无关", "不涉及", "无", "忽略", "跳过", "太难", "太难测", "暂不测", "不测",
+    "其他测试覆盖", "已间接覆盖", "间接覆盖", "已覆盖", "正常逻辑", "工具函数",
+    "n/a", "na", "none", "skip", "skipped", "internal", "notapplicable",
+    "toohard", "untestable", "unused", "trivial", "other", "misc", "todo", "tbd",
+}
+
 FORBIDDEN_EXCUSES = ("很少见", "不常见", "罕见", "几乎不会", "一般不会", "概率很低", "不太可能")
+BATCH_RE = re.compile(r"[甲乙丙丁]")
+MEANINGFUL_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 CASE_ID_RE = re.compile(r"^(?:[A-Z]+-)+[0-9]{2}$")
 RUST_TEST_RE = re.compile(r"#\[test\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(")
 SWIFT_CASE_RE = re.compile(r'case\s+"([a-zA-Z0-9_.-]+)"\s*:')
@@ -91,20 +104,32 @@ def collect_inventory():
     return case_ids, rust_tests, swift_scenarios, scripts
 
 
-def validate_cell(entry_id, state, value, inventory, errors):
+def validate_cell(entry_id, state, value, inventory, strict, errors):
     case_ids, rust_tests, swift_scenarios, scripts = inventory
     if not isinstance(value, str) or not value.strip():
         errors.append(f"{entry_id} × {state}: empty cell")
         return "empty"
     val = value.strip()
-    if val.startswith("不适用：") or val.startswith("不适用:"):
-        reason = val.split("：", 1)[1].strip() if "：" in val else val.split(":", 1)[1].strip()
-        if len(reason) < 8:
+    if val.startswith(("不适用：", "不适用:")):
+        reason = val[4:].strip()
+        meaningful = MEANINGFUL_CHAR_RE.findall(reason)
+        norm = re.sub(r"[\s。，、；：！？.,;:!?()（）「」『』]", "", reason).lower()
+        if len(meaningful) < 8:
             errors.append(f"{entry_id} × {state}: 不适用 reason too short ({reason!r})")
+        if norm in GENERIC_REASONS:
+            errors.append(f"{entry_id} × {state}: generic 不适用 reason ({reason!r})")
         for bad in FORBIDDEN_EXCUSES:
             if bad in reason:
                 errors.append(f"{entry_id} × {state}: forbidden lazy excuse {bad!r} in {reason!r}")
         return "na"
+
+    if val.startswith(("待补：", "待补:")):
+        detail = val[3:].strip()
+        if strict:
+            errors.append(f"{entry_id} × {state}: pending entry not allowed in --strict mode ({val!r})")
+        elif not detail or not BATCH_RE.search(detail):
+            errors.append(f"{entry_id} × {state}: '待补' must specify batch (甲/乙/丙/丁): {val!r}")
+        return "todo"
 
     refs = [r.strip() for r in val.split(",") if r.strip()]
     if not refs:
@@ -142,10 +167,14 @@ def validate_cell(entry_id, state, value, inventory, errors):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stats", action="store_true")
+    parser.add_argument("--strict", action="store_true", help="fail if any cell is still '待补'")
     args = parser.parse_args()
 
     data = tomllib.loads(MATRIX.read_text(encoding="utf-8"))
     errors = []
+
+    if data.get("schema") != 1:
+        errors.append(f"schema must be 1, got {data.get('schema')!r}")
 
     states = data.get("states", [])
     if states != REQUIRED_STATES:
@@ -164,8 +193,8 @@ def main():
             errors.append(f"missing oc_engine::Event variant in matrix: {expected_id}")
 
     inventory = collect_inventory()
-    counts = {"total": 0, "existing": 0, "new": 0, "na": 0, "empty": 0}
-    by_state = {s: {"existing": 0, "new": 0, "na": 0} for s in REQUIRED_STATES}
+    counts = {"total": 0, "existing": 0, "new": 0, "todo": 0, "na": 0, "empty": 0}
+    by_state = {s: {"existing": 0, "new": 0, "todo": 0, "na": 0} for s in REQUIRED_STATES}
 
     for entry in entries:
         eid = entry.get("id", "?")
@@ -175,7 +204,7 @@ def main():
             errors.append(f"{eid}: unknown state columns {sorted(extra)}")
         for s in REQUIRED_STATES:
             counts["total"] += 1
-            kind = validate_cell(eid, s, cells.get(s), inventory, errors)
+            kind = validate_cell(eid, s, cells.get(s), inventory, args.strict, errors)
             counts[kind] += 1
             if kind in by_state[s]:
                 by_state[s][kind] += 1
@@ -190,12 +219,16 @@ def main():
 
     print(
         f"state-matrix-check: OK ({len(entries)} entries x {len(REQUIRED_STATES)} states = "
-        f"{counts['total']} cells: {counts['existing']} existing, {counts['new']} new, {counts['na']} N/A, 0 empty)"
+        f"{counts['total']} cells: {counts['existing']} existing, {counts['new']} new, "
+        f"{counts['todo']} todo, {counts['na']} N/A, 0 empty)"
     )
     if args.stats:
         for s in REQUIRED_STATES:
             b = by_state[s]
-            print(f"  {s:20s}: existing={b['existing']:2d}, new={b['new']:2d}, na={b['na']:2d}")
+            print(
+                f"  {s:20s}: existing={b['existing']:2d}, new={b['new']:2d}, "
+                f"todo={b['todo']:2d}, na={b['na']:2d}"
+            )
     return 0
 
 
