@@ -8,7 +8,14 @@ require 'socket'
 
 # DROP-15: Kill openconnect under drop protection; verify zero physical leak & cookie recovery.
 def case_drop_15(scratch)
-  connected_case(scratch, 'DROP-15') do |session|
+  direct_packets = nil
+  prepare = lambda do |session|
+    direct_packets = own_tun_capture(session.directory, 'direct') do
+      check(protection_https(session.address, seconds: 5).zero?, 'Direct HTTPS control failed before DROP-15')
+    end
+    check(direct_packets.positive?, 'Packet observer missed the direct HTTPS baseline control')
+  end
+  connected_case(scratch, 'DROP-15', before_connect: prepare) do |session|
     before = connected_counts(session.directory)
     reject = File.join(session.directory, 'reject-connect')
     FileUtils.touch(reject)
@@ -28,7 +35,8 @@ def case_drop_15(scratch)
     end
     recovered_after = connected_again(session, before)
     own_tun_dns(session.directory, session.options)
-    { killed_openconnect: true, leaked_packets: 0, recovered_after_seconds: recovered_after }
+    { killed_openconnect: true, baseline_direct_packets: direct_packets,
+      leaked_packets: 0, recovered_after_seconds: recovered_after }
   end
 end
 
@@ -40,13 +48,14 @@ end
 # TDNS-03: Tunnel custom DNS rules (bare, full:, keyword:, regexp:) + gateway domain suffix.
 def case_tdns_03(scratch)
   connected_case(scratch, 'TDNS-03') do |session|
-    rules = [OWN_TUN_NAME, "full:#{OWN_TUN_NAME}", 'keyword:corp-tunnel', 'regexp:^corp-tunnel\\.example$']
-    cli('config', 'set', 'tunnel_dns.rules', JSON.generate(rules))
+    rules = [OWN_TUN_NAME, "full:#{OWN_TUN_NAME}", 'keyword:corp-tunnel', 'regexp:^corp-tunnel\.example$']
+    cli('config', 'set', 'tunnel_dns', JSON.generate(cli_case_dns('198.18.200.1', '', rules)))
     own_tun_dns(session.directory, session.options)
     # Verify physical DNS never sees any tunnel-targeted name.
     phys_hits = vm_dns_events(session.options.fetch('physical_dns'), OWN_TUN_NAME).size
     check(phys_hits.zero?, "Physical DNS received #{phys_hits} tunnel-domain lookups")
     check(proxy_checkup.dig('dns.company', 'passed') == true, 'Tunnel DNS checkup failed')
+    cli('config', 'set', 'tunnel_dns', 'null')
     { rules_verified: rules.size, physical_dns_queries: phys_hits, tunnel_dns_answer: OWN_TUN_ANSWER }
   end
 end
