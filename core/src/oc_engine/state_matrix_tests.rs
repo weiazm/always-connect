@@ -1075,12 +1075,12 @@ fn state_matrix_service_and_app_update_handoff_all_states_v1_v5() {
 
         // Replacement service starting in the same boot adopts guard.json with zero gap, then releases on disconnect.
         let pfctl = h.dir.join("pfctl");
-        let replacement = Guard::new(network_guard::Settings {
+        let replacement = Arc::new(Guard::new(network_guard::Settings {
             support_dir: h.dir.clone(),
             boot: Some("test-boot".into()),
             grace: Duration::from_secs(120),
             pfctl: Some(pfctl.to_string_lossy().into_owned()),
-        });
+        }));
         replacement.adopt_at_start();
         assert!(replacement.is_holding_locked(), "V1: replacement guard adopted hold from {state:?}");
         replacement.release(None, network_guard::reason::USER);
@@ -1200,7 +1200,7 @@ fn state_matrix_managed_proxy_teardown_and_paused_edges_v1_v2_v6() {
         assert!(h.guard.is_holding_locked());
 
         // Simulate managed proxy teardown / network-loss reset while engine holds drop protection.
-        let routing = crate::split_proxy::Routing::parse(&[]);
+        let routing = crate::split_proxy::Routing::new(crate::split_proxy::Table::parse::<&str>(&[]));
         crate::split_proxy::managed::shared().physical_network_lost(&routing);
         h.barrier();
 
