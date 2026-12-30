@@ -506,3 +506,177 @@ impl Core {
         self.challenge.pending.is_none() && !self.challenge.open()
     }
 }
+
+#[test]
+fn round2_challenge_remaining_mutants_killed() {
+    use std::process::{Command, Stdio};
+
+    // 1. decode_entities (279..282) & form_text identical error/message (213:41) & read_form multi-input after sent (198:39).
+    assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp;"), "<>\"'&");
+    assert_eq!(
+        form_text("<auth><error>Same notice</error><message>Same notice</message></auth>").as_deref(),
+        Some("Same notice")
+    );
+    let mut seen = vec![Input { name: "password".into(), label: "Password".into(), secret: true }];
+    let two_after_sent = read_form(
+        r#"<auth id="challenge"><message>Verify</message><input type="text" name="a" label="First:"/><input type="text" name="b" label="Second:"/></auth>"#,
+        true,
+        &mut seen,
+    );
+    assert_eq!(
+        two_after_sent,
+        Form::Questions(vec!["Verify\nFirst".into(), "Verify\nSecond".into()])
+    );
+    let one_after_sent = read_form(
+        r#"<auth id="challenge"><message>Verify</message><input type="text" name="a" label="First:"/></auth>"#,
+        true,
+        &mut seen,
+    );
+    assert_eq!(one_after_sent, Form::Questions(vec!["Verify".into()]));
+
+    // Helper Engine for direct Core/Shared state tests (no openconnect spawn needed).
+    let dir = tempfile::tempdir().unwrap();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(60),
+        pfctl: None,
+    }));
+    let engine = Engine::new(
+        Config {
+            no_routes: true,
+            test_active: true,
+            support_dir: dir.path().to_string_lossy().into_owned(),
+            boot_session: "B1".into(),
+            script_path: "/usr/bin/true".into(),
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        guard,
+    );
+
+    let spawn_cat = || {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        (child, stdin)
+    };
+
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        // 2. input_limit (573:9) & challenge_wait_secs (581:9) defaults when test overrides are None.
+        assert_eq!(c.input_limit(12.5), 12.5);
+        assert_eq!(c.challenge_wait_secs(), CHALLENGE_WAIT_SECS);
+
+        // 3. observe_auth_reply: multi-line accumulation (419:12), group_menu detection (426:38, 427:64),
+        // Form::Plain closes stdin only when sent == true (449:32).
+        let (mut cat1, stdin1) = spawn_cat();
+        c.challenge.stdin = Some(stdin1);
+        c.credential_sent_in_attempt = false;
+        engine.shared.observe_auth_reply(&mut c, "< <config-auth>");
+        engine.shared.observe_auth_reply(&mut c, "< <auth id=\"main\"><form><select name=\"group_list\"><option>Staff</option></select></form></auth></config-auth>");
+        assert!(c.challenge.group_menu, "group_list select before sent must set group_menu");
+        assert!(c.challenge.stdin.is_some(), "Form::Plain before sent must keep stdin open");
+
+        // Non-group_list select clears group_menu.
+        engine.shared.observe_auth_reply(&mut c, "< <config-auth><auth id=\"main\"><form><select name=\"realm\"><option>A</option></select></form></auth></config-auth>");
+        assert!(!c.challenge.group_menu);
+        assert!(c.challenge.stdin.is_some());
+
+        // After sent == true, Form::Plain closes stdin and does not set group_menu.
+        c.credential_sent_in_attempt = true;
+        engine.shared.observe_auth_reply(&mut c, "< <config-auth><auth id=\"main\"><form><select name=\"group_list\"><option>Staff</option></select></form></auth></config-auth>");
+        assert!(!c.challenge.group_menu);
+        assert!(c.challenge.stdin.is_none(), "Form::Plain after sent must close stdin");
+        let _ = cat1.wait();
+
+        // 4. observe_prompt (462:40, 471:19) & challenge_timer (534:58).
+        let (mut cat2, stdin2) = spawn_cat();
+        c.challenge.stdin = Some(stdin2);
+        c.challenge.pending = None;
+        c.challenge.prompt_check = false;
+        c.challenge.group_menu = false;
+        c.err_buffer.clear();
+        engine.shared.observe_prompt(&mut c);
+        assert!(!c.challenge.prompt_check, "empty err_buffer must not arm prompt_check");
+        c.err_buffer = "Prompt:".into();
+        c.challenge.pending = Some("Already asked".into());
+        engine.shared.observe_prompt(&mut c);
+        assert!(!c.challenge.prompt_check, "pending question must not arm prompt_check");
+        c.challenge.pending = None;
+        engine.shared.observe_prompt(&mut c);
+        assert!(c.challenge.prompt_check);
+        let tok1 = c.tokens[Timer::Challenge as usize];
+        assert_ne!(tok1, 0);
+        engine.shared.observe_prompt(&mut c);
+        assert_eq!(c.tokens[Timer::Challenge as usize], tok1, "second observe_prompt while prompt_check=true must not re-arm");
+
+        // challenge_timer when prompt_check=true and err_buffer empty keeps stdin open and re-arms.
+        c.err_buffer.clear();
+        engine.shared.challenge_timer(&mut c);
+        assert!(c.challenge.stdin.is_some());
+        assert!(!c.challenge.prompt_check);
+        // challenge_timer when prompt_check=true and err_buffer non-empty closes stdin.
+        c.challenge.prompt_check = true;
+        c.err_buffer = "Still waiting:".into();
+        engine.shared.challenge_timer(&mut c);
+        assert!(c.challenge.stdin.is_none());
+        let _ = cat2.wait();
+
+        // 5. carries_login_input (481..484).
+        c.challenge.login = vec![Input { name: "passcode".into(), label: String::new(), secret: true }];
+        c.challenge.answer_fields = vec!["username".into(), "otp".into()];
+        c.challenge.answered = false;
+        assert!(!Shared::carries_login_input(&c, "password=secret")); // missing "> "
+        assert!(Shared::carries_login_input(&c, "> <auth><password>s</password></auth>"));
+        assert!(Shared::carries_login_input(&c, "> <auth><passcode>s</passcode></auth>"));
+        assert!(!Shared::carries_login_input(&c, "> <auth><otp>123</otp></auth>"), "answered=false must return false for answer_fields");
+        c.challenge.answered = true;
+        assert!(Shared::carries_login_input(&c, "> <auth><otp>123</otp></auth>"));
+        assert!(!Shared::carries_login_input(&c, "> <auth><username>alice</username></auth>"), "username must never count as challenge answer");
+        assert!(!Shared::carries_login_input(&c, "> <auth><other>1</other></auth>"));
+
+        // 6. challenge_asked cancels ApprovalTimeout only when state == AwaitingApproval (489:27).
+        c.tokens[Timer::ApprovalTimeout as usize] = 42;
+        c.driver.state = SessionStatus::Connecting;
+        engine.shared.challenge_asked(&mut c, "Code?".into());
+        assert_eq!(c.tokens[Timer::ApprovalTimeout as usize], 42);
+        c.driver.state = SessionStatus::AwaitingApproval;
+        engine.shared.challenge_asked(&mut c, "Code2?".into());
+        assert_eq!(c.tokens[Timer::ApprovalTimeout as usize], 0);
+
+        // 7. answer_challenge guards in isolation (504:62).
+        let (mut cat3, stdin3) = spawn_cat();
+        let alive = Arc::new(AtomicBool::new(true));
+        c.child = Some(Child { pid: cat3.id() as i32, generation: 1, alive: alive.clone() });
+        c.challenge.stdin = Some(stdin3);
+        c.challenge.pending = None;
+        c.stop_requested = false;
+        assert!(!engine.shared.answer_challenge(&mut c, "123456"), "no pending must fail");
+        c.challenge.pending = Some("Code?".into());
+        c.stop_requested = true;
+        assert!(!engine.shared.answer_challenge(&mut c, "123456"), "stop_requested must fail");
+        c.stop_requested = false;
+        alive.store(false, Ordering::SeqCst);
+        assert!(!engine.shared.answer_challenge(&mut c, "123456"), "dead child must fail");
+        alive.store(true, Ordering::SeqCst);
+        assert!(engine.shared.answer_challenge(&mut c, "123456"), "all preconditions met must succeed");
+        c.challenge.stdin = None;
+        c.child = None;
+        let _ = cat3.wait();
+    }
+    engine.stop(false, false);
+}

@@ -20,7 +20,7 @@ impl Core {
         PathBuf::from(&self.config.support_dir)
     }
 
-    fn manual_flag_path(&self) -> PathBuf {
+    pub(super) fn manual_flag_path(&self) -> PathBuf {
         self.support().join("manual-disconnect")
     }
 
@@ -194,7 +194,7 @@ impl Shared {
         }
     }
 
-    fn handle(self: &Arc<Self>, c: &mut Core, event: Event) {
+    pub(super) fn handle(self: &Arc<Self>, c: &mut Core, event: Event) {
         match event {
             Event::Start => {
                 // A stop asked for meanwhile has gone ahead of it.
@@ -646,7 +646,7 @@ impl Shared {
 
     // MARK: Timers
 
-    fn fire(self: &Arc<Self>, c: &mut Core, timer: Timer) {
+    pub(super) fn fire(self: &Arc<Self>, c: &mut Core, timer: Timer) {
         match timer {
             Timer::ForceKill => {
                 if c.child_alive() {
@@ -683,7 +683,7 @@ impl Shared {
         }
     }
 
-    fn check_approval_unanswered(self: &Arc<Self>, c: &mut Core, rearm: bool) {
+    pub(super) fn check_approval_unanswered(self: &Arc<Self>, c: &mut Core, rearm: bool) {
         if !c.approval_unanswered_armed || c.stop_requested || !c.child_alive() || c.approval_unanswered_expired {
             return;
         }
@@ -704,7 +704,7 @@ impl Shared {
         }
     }
 
-    fn expire_unanswered_approval(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn expire_unanswered_approval(self: &Arc<Self>, c: &mut Core) {
         if c.credential_sent_at_ms.is_none() || c.stop_requested || !c.child_alive() || c.approval_unanswered_expired {
             return;
         }
@@ -734,7 +734,7 @@ impl Shared {
         self.timer(c, Timer::ConnectHook, limit);
     }
 
-    fn connect_hook_timed_out(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn connect_hook_timed_out(self: &Arc<Self>, c: &mut Core) {
         if c.hook_fired || c.stop_requested || c.recovery_suspended() || !c.child_alive() || c.connect_hook_timed_out {
             return;
         }
