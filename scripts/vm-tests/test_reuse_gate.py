@@ -104,6 +104,7 @@ class Guest:
         self.keychain_search = KEYCHAIN_SEARCH
         self.keychain_files = KEYCHAIN_FILES
         self.keychain_items = ""
+        self.keychain_cstp_system = ""
         self.digest = "b" * 64
         self.tls = "200 0 1.1.1.1"
         self.tls_route = "gateway: 10.0.0.1\ninterface: en0\n"
@@ -130,7 +131,7 @@ class Guest:
             )))
         if args == ("/bin/sh", "-ec", reuse_gate._KEYCHAIN):
             return reply(reuse_gate._SEPARATOR.join((
-                self.keychain_search, self.keychain_files, self.keychain_items,
+                self.keychain_search, self.keychain_files, self.keychain_items, self.keychain_cstp_system,
             )))
         if args == ("/usr/bin/ruby", "-e", reuse_gate._CONFIG_DIGEST, self.cli):
             return reply(self.digest)
@@ -322,6 +323,9 @@ class ReuseGateTests(unittest.TestCase):
         self.guest.keychain_search = KEYCHAIN_SEARCH
         self.guest.keychain_items = '    "svce"<blob>="com.alwaysconnect.app"|    "acct"<blob>="vault"\n'
         self.assert_rejected("Guest keychain state changed")
+        self.guest.keychain_items = ""
+        self.guest.keychain_cstp_system = "SHA-256 hash: " + "a" * 64 + "\n"
+        self.assert_rejected("Temporary CSTP CA remains in System.keychain")
 
 
 if __name__ == "__main__":

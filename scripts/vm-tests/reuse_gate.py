@@ -56,6 +56,8 @@ printf '%s' '{_SEPARATOR}'
   /"acct"<blob>=/ {{ acct=$0 }}
   /"svce"<blob>="com\\.alwaysconnect\\./ {{ print $0 "|" acct }}
 ' | /usr/bin/sort
+printf '%s' '{_SEPARATOR}'
+/usr/bin/security find-certificate -a -c "AlwaysConnect CSTP fixture CA" -Z /Library/Keychains/System.keychain 2>/dev/null || true
 """
 
 _ANCHORS = """
@@ -340,8 +342,8 @@ def _check_processes(ps_output):
 
 def _keychain(guest):
     parts = _call(guest, "/bin/sh", "-ec", _KEYCHAIN).split(_SEPARATOR)
-    _check(len(parts) == 3, "Guest keychain state unavailable")
-    search_raw, files_raw, items_raw = parts
+    _check(len(parts) == 4, "Guest keychain state unavailable")
+    search_raw, files_raw, items_raw, cstp_system_certs = parts
     search_list = [line.strip() for line in search_raw.splitlines() if line.strip()]
     files = [line.strip() for line in files_raw.splitlines() if line.strip()]
     items = sorted(line.strip() for line in items_raw.splitlines() if line.strip())
@@ -349,6 +351,7 @@ def _keychain(guest):
     _check(not any("cstp-" in entry for entry in search_list)
            and not any(name.startswith("cstp-") for name in files),
            "Temporary CSTP keychain remains")
+    _check(not cstp_system_certs.strip(), "Temporary CSTP CA remains in System.keychain")
     return _fingerprint((search_list, items))
 
 

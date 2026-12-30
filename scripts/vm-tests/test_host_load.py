@@ -51,10 +51,16 @@ class HostLoadTests(unittest.TestCase):
         self.assertEqual(monitor.snapshot()["wait_count"], 0)
         self.assertFalse(monitor.snapshot()["cumulative_wait_warning"])
 
-        # Only kernel critical pressure (level 4) triggers busy/spike.
+        # Normal 2-VM + background-compile load (36) must not self-throttle either.
+        normal_two_vm = dict(sample, load1=36.0)
+        self.assertFalse(monitor.is_busy(normal_two_vm))
+        self.assertFalse(monitor.is_spike(normal_two_vm))
+
+        # Only kernel critical pressure (level 4) or real overload (load1 >= 48) triggers busy/spike.
         critical = dict(sample, vm_pressure_level=4)
         self.assertTrue(monitor.is_busy(critical))
         self.assertTrue(monitor.is_spike(critical))
+        self.assertTrue(monitor.is_busy(dict(sample, load1=55.0)))
         self.assertEqual(host_load.parse_vm_pressure_level("4\n"), 4)
         self.assertEqual(host_load.parse_vm_pressure_level("2\n"), 2)
 
@@ -83,9 +89,9 @@ class HostLoadTests(unittest.TestCase):
 
     def test_wait_until_calm_tracks_wait_separately(self):
         samples = iter([
-            {"load1": 28.0, "vm_pressure_level": 1},
-            {"load1": 26.5, "vm_pressure_level": 2},
-            {"load1": 9.2, "vm_pressure_level": 2},
+            {"load1": 56.0, "vm_pressure_level": 1},
+            {"load1": 51.5, "vm_pressure_level": 2},
+            {"load1": 22.0, "vm_pressure_level": 2},
         ])
         sleeps = []
         logs = []
@@ -105,8 +111,8 @@ class HostLoadTests(unittest.TestCase):
         self.assertEqual(snap["wait_count"], 1)
         self.assertEqual(snap["waits"][0]["case_id"], "ENV-07")
         self.assertFalse(snap["waits"][0]["timed_out"])
-        self.assertEqual(snap["waits"][0]["initial_load1"], 28.0)
-        self.assertEqual(snap["waits"][0]["final_load1"], 9.2)
+        self.assertEqual(snap["waits"][0]["initial_load1"], 56.0)
+        self.assertEqual(snap["waits"][0]["final_load1"], 22.0)
         self.assertFalse(snap["cumulative_wait_warning"])
 
     def test_is_timeout_failure_distinguishes_timeout_from_leak_and_dirty(self):

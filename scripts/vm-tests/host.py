@@ -817,7 +817,7 @@ def stage_inputs(reuse_app=False, *, output=None, app_zip=None):
     with tempfile.TemporaryDirectory(prefix="alwaysconnect-fixture-tls-") as tls_dir:
         tls_path = Path(tls_dir)
         (tls_path / "index.txt").write_text("", encoding="utf-8")
-        (tls_path / "serial").write_text("01\n", encoding="utf-8")
+        (tls_path / "serial").write_text(f"0{uuid.uuid4().hex[:15]}\n", encoding="utf-8")
         tls_config = tls_path / "fixture-tls.cnf"
         tls_config.write_text(
             "[req]\ndistinguished_name = dn\nprompt = no\n"
@@ -1295,7 +1295,7 @@ def trust_fixture_certificate(guest, certificate=None):
         return
     certificate = certificate or f"{guest.inputs}/fixture-cert.pem"
     keychain = SYSTEM_KEYCHAIN
-    fixture_fingerprint(guest, certificate)
+    sha256 = fixture_fingerprint(guest, certificate)
     security = ("/bin/launchctl", "asuser", guest.graphical_uid(), "/usr/bin/security")
 
     def set_trust(*args):
@@ -1324,6 +1324,15 @@ def trust_fixture_certificate(guest, certificate=None):
                     task.terminate()
 
     set_trust("add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", keychain, certificate)
+    return sha256
+
+
+def delete_fixture_certificate(guest, sha256):
+    """Remove a temporary per-case fixture CA from System.keychain on teardown."""
+    if not sha256:
+        return
+    with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+        guest.root("/usr/bin/security", "delete-certificate", "-Z", sha256, SYSTEM_KEYCHAIN, timeout=12)
 
 
 def stage_cstp_identities(directory, address, *, client_valid_seconds=None):
@@ -1336,7 +1345,10 @@ def stage_cstp_identities(directory, address, *, client_valid_seconds=None):
     back_start = (now - timedelta(hours=24)).strftime("%y%m%d%H%M%SZ")
     fwd_end = (now + timedelta(hours=48)).strftime("%y%m%d%H%M%SZ")
     (directory / "index.txt").write_text("", encoding="utf-8")
-    (directory / "serial").write_text("01\n", encoding="utf-8")
+    # Use a unique random positive 64-bit hex serial per fixture so multiple CSTP
+    # runs on a shared clone (or multi-seed CHAOS-01) never collide on (Issuer, Serial)
+    # in macOS System.keychain.
+    (directory / "serial").write_text(f"0{uuid.uuid4().hex[:15]}\n", encoding="utf-8")
     ca_cfg = directory / "cstp-ca.cnf"
     ca_cfg.write_text(
         "[req]\ndistinguished_name=dn\nprompt=no\n"
@@ -1601,7 +1613,8 @@ def own_tunnel_fixture(guest, output, case_id, *, client_valid_seconds=None):
         cleanup.callback(guest.call, "/usr/bin/find", dns_dir, "-depth", "-delete", timeout=8)
         baseline = cleanup.enter_context(test_dns(guest, product_probe=True, control_dir=dns_dir, cstp_gateway=address))
         expires_epoch = stage_cstp_identities(local, address, client_valid_seconds=client_valid_seconds)
-        trust_fixture_certificate(guest, f"{remote}/ca.pem")
+        ca_sha256 = trust_fixture_certificate(guest, f"{remote}/ca.pem")
+        cleanup.callback(delete_fixture_certificate, guest, ca_sha256)
         cleanup.enter_context(cstp_guest_identity(guest, f"{remote}/client.p12"))
         account = "vm-cstp-fixture@account"
         service = "com.alwaysconnect.app"
