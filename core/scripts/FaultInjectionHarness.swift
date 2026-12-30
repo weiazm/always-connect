@@ -230,7 +230,7 @@ struct FaultInjectionHarness {
                 session.setProxyOnly(true) { ok, _ in reply(ok) }
             }
             let probeTicket: UInt64 = sync { reply in
-                session.startProxyProbe("proxy:0 trojan 198.51.100.8 443 auth=pw0 sni=primary.example",
+                session.startProxyProbe("trojan 198.51.100.8 443 auth=pw0 sni=primary.example",
                                         rules: managedRules) { ticket, _ in reply(ticket) }
             } ?? 0
             if probeTicket != 0 {
@@ -405,7 +405,7 @@ struct FaultInjectionHarness {
             }
             _ = sync { session.setDirectRuleText(rules2, withReply: $0) }
             let pTicket: UInt64 = sync { reply in
-                session.startProxyProbe("proxy:0 trojan 198.51.100.9 443 auth=pw2 sni=p2.example",
+                session.startProxyProbe("trojan 198.51.100.9 443 auth=pw2 sni=p2.example",
                                         rules: rules2) { t, _ in reply(t) }
             } ?? 0
             if pTicket != 0 {
@@ -606,7 +606,7 @@ struct FaultInjectionHarness {
                 _ = sync { session.setDirectRuleText(managedRules, withReply: $0) }
                 DispatchQueue.global(qos: .userInitiated).async {
                     let ticket: UInt64 = sync { reply in
-                        session.startProxyProbe("proxy:0 trojan 198.51.100.8 443 auth=pw0 sni=primary.example",
+                        session.startProxyProbe("trojan 198.51.100.8 443 auth=pw0 sni=primary.example",
                                                 rules: managedRules) { t, _ in reply(t) }
                     } ?? 0
                     if ticket != 0 {

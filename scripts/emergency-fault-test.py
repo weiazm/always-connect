@@ -266,7 +266,7 @@ def main() -> int:
 
         tasks: list[tuple[str, dict[str, Any]]] = []
         for name in selected:
-            for rule in driver.build_fault_plan(traces[name], modes=modes):
+            for rule in driver.generate_per_call_faults(traces[name], modes=modes):
                 tasks.append((name, rule))
         print(f"running {len(tasks)} emergency-script fault cases (modes={modes}, jobs={args.jobs})", flush=True)
         passed = 0

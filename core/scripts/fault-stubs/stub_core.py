@@ -995,7 +995,12 @@ def _handle_emergency_tool(root: Path, tool: str, args: list[str], fake_success:
         sys.stdout.write(res.stdout)
         sys.stderr.write(res.stderr)
         return res.returncode
-    if tool in ("launchctl", "dscacheutil", "killall", "pkill", "curl", "osascript"):
+    if tool == "launchctl":
+        # `launchctl print` exits non-zero when the daemon is not loaded.
+        if args and args[0] == "print":
+            return 1
+        return 0
+    if tool in ("dscacheutil", "killall", "pkill", "curl", "osascript"):
         return 0
     return 2
 
