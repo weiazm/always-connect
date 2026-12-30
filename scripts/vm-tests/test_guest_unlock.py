@@ -89,6 +89,24 @@ class GuestUnlockTest(unittest.TestCase):
               self.assertRaises(subprocess.TimeoutExpired)):
             console.run_ocr(["console-ocr", "frame.png"])
 
+    def test_dismisses_covering_local_network_prompt_before_password_prompt(self):
+        # UI-03 (06:34): macOS Local Network prompt overlaid the upper half of the
+        # administrator password dialog, hiding its header while leaving Password /
+        # Allow Access / Don't Allow visible below.
+        covered_rows = [{"text": text, "x": x, "y": y} for x, y, text in (
+            (0.49, 0.30, 'Allow "AlwaysConnect" to find'),
+            (0.49, 0.33, "devices on local networks?"),
+            (0.44, 0.44, "Don’t Allow"),
+            (0.56, 0.44, "Allow"),
+            (0.42, 0.52, "Password"),
+            (0.50, 0.58, "Allow Access"),
+            (0.50, 0.62, "Don't Allow"),
+        )]
+        approved, screen = self.approve(covered_rows, host.admin_access_prompt)
+        self.assertFalse(approved)
+        screen.macro.assert_not_called()
+        screen.click.assert_called_once_with(round(0.56 * 2048), round(0.44 * 1536))
+
     def test_ignores_desktop_text_without_the_lock_screen(self):
         screen = Mock(width=2000, height=1500)
         screen.text.return_value = [

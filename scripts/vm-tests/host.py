@@ -555,12 +555,32 @@ class Guest:
             "enter your password to allow this" in text or admin_access_prompt(text)
             or "后台服务" in text or "恢复到直连" in text))
 
+    @staticmethod
+    def _dismiss_local_network_prompt(screen, rows):
+        text = " ".join(row["text"] for row in rows).casefold()
+        if "alwaysconnect" not in text or not ("devices on local networks" in text or "本地网络" in text):
+            return False
+        denies = [row for row in rows if row["text"].strip().replace("’", "'") in {"Don't Allow", "不允许"}]
+        allow = next(
+            (row for deny in denies for row in rows
+             if row["text"].strip() in {"Allow", "允许"}
+             and abs(row["y"] - deny["y"]) < 0.04 and abs(row["x"] - deny["x"]) < 0.35),
+            None,
+        )
+        if allow is None:
+            return False
+        screen.click(round(allow["x"] * screen.width), round(allow["y"] * screen.height))
+        return True
+
     def approve_password_prompt(self, matches, *, submit=True, input_password=None,
                                 confirm_labels=("ok", "好", "update settings", "allow access"), require_button=False):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
+            if Guest._dismiss_local_network_prompt(screen, rows):
+                time.sleep(0.35)
+                return False
             text = " ".join(row["text"] for row in rows).casefold()
             field = next((row for row in rows
                           if row["text"].strip().rstrip(":：").casefold() in {"password", "密码"}
@@ -603,17 +623,7 @@ class Guest:
         with connection:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
-            text = " ".join(row["text"] for row in rows).casefold()
-            if "alwaysconnect" not in text or not ("devices on local networks" in text or "本地网络" in text):
-                return False
-            deny = next((row for row in rows
-                         if row["text"].strip().replace("’", "'") in {"Don't Allow", "不允许"}), None)
-            allow = next((row for row in rows if deny and row["text"].strip() in {"Allow", "允许"}
-                          and abs(row["y"] - deny["y"]) < 0.04 and abs(row["x"] - deny["x"]) < 0.35), None)
-            if allow is None:
-                return False
-            screen.click(round(allow["x"] * screen.width), round(allow["y"] * screen.height))
-            return True
+            return Guest._dismiss_local_network_prompt(screen, rows)
 
 
 APP_BUILD_PATHS = ("Sources", "core", "scripts", "project.yml", "install.sh", "third_party", "LICENSE",

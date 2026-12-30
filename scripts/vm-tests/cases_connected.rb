@@ -1494,11 +1494,20 @@ def case_own_tun_31(scratch)
     lifecycle_mark(session.id, 'reset-observed')
     lifecycle_wait(session.id, 'panel-verified', 30)
 
+    helper_log_lines = nil
     wait_until(15, 'Status did not settle to direct with available background service') do
       status = cli_json('status')
-      status.dig('connection', 'state') == 'disconnected' &&
-        status.dig('drop_protection', 'holding') == false &&
-        status.dig('helper', 'available') == true
+      next false unless status.dig('connection', 'state') == 'disconnected' &&
+                        status.dig('drop_protection', 'holding') == false &&
+                        status.dig('helper', 'installed') == true &&
+                        status.dig('helper', 'matches_bundle') == true &&
+                        status.dig('helper', 'updating') == false
+
+      lines = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines')
+      next false unless lines.is_a?(Array) && !lines.empty?
+
+      helper_log_lines = lines.size
+      true
     end
     released = protection_request(session.id, 'released-after-panel-reset', seconds: 8)
     check(released.fetch('rules').zero?, 'Protection rules remained after panel network reset')
@@ -1513,6 +1522,7 @@ def case_own_tun_31(scratch)
     {
       recovered_to_direct: true,
       auto_reconnected: false,
+      helper_log_lines: helper_log_lines,
       reconnected_after_reset: true,
       gateway_connects: connected_counts(session.directory).fetch('connected'),
     }
