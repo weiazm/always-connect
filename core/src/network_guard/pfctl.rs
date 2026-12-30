@@ -259,12 +259,7 @@ impl Pfctl {
         Ok(())
     }
 
-    pub(super) fn load_before(
-        &mut self,
-        anchor_text: &str,
-        inputs: &Inputs,
-        deadline: Instant,
-    ) -> Result<(), ()> {
+    pub(super) fn acquire_enable_before(&mut self, deadline: Instant) -> Result<(), ()> {
         #[cfg(test)]
         {
             self.bounded_load_attempts += 1;
@@ -281,11 +276,26 @@ impl Pfctl {
                 return Err(());
             }
         }
-        // Callers follow load_before with verify_login_locked, which confirms
+        Ok(())
+    }
+
+    pub(super) fn load_rules_before(
+        &mut self,
+        anchor_text: &str,
+        inputs: &Inputs,
+        deadline: Instant,
+    ) -> Result<(), ()> {
+        // Callers follow load_rules_before with verify_login_locked, which confirms
         // both `pfctl -s info` (Status: Enabled) and exact anchor readback.
         let result = self.audit_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text), deadline);
         crate::network_log::guard_load(anchor_text, false, inputs, result.is_ok());
         result.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_before(&mut self, anchor_text: &str, inputs: &Inputs, deadline: Instant) -> Result<(), ()> {
+        self.acquire_enable_before(deadline)?;
+        self.load_rules_before(anchor_text, inputs, deadline)
     }
 
     pub(super) fn unload(&mut self, why: &str) -> Result<(), String> {

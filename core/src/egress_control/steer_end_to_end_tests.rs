@@ -189,7 +189,17 @@ fn a_protected_name_past_a_wrong_exit_stays_steered_across_reconnects() {
     let mut gate = Gate::connect(&sock);
 
     // The user opened the main site earlier; its entry's exit is not known yet.
-    assert_eq!(resolve(port, "www.a.example").0, vec![RIGHT]);
+    // `steer()` uses `try_lock` so DNS never blocks; right after `Gate::connect`
+    // the controller may briefly hold `state` while processing `up` or starting
+    // the refresher, which would skip recording `RIGHT` (same invariant as
+    // `tests.rs` `a_sibling_name_is_steered_before_its_first_connection`).
+    let group = config().groups.into_iter().next().unwrap();
+    until("controller processed up and recorded www.a.example entry", || {
+        assert_eq!(resolve(port, "www.a.example").0, vec![RIGHT]);
+        let st = ctl.shared.state.lock().unwrap();
+        st.interface == "utun9"
+            && st.ledger.candidates(&group, "cdn.a.example", Instant::now()).contains(&RIGHT)
+    });
 
     // First visit to a sub-site: its only entry exits wrongly. The gate
     // resets that one connection (what looked like an SNI block).
@@ -203,11 +213,16 @@ fn a_protected_name_past_a_wrong_exit_stays_steered_across_reconnects() {
 
     // The tunnel reconnects: the gate program comes back, verdicts are
     // retired, the configuration is sent again (what each launch does).
+    let before_reconnect = probes.lock().unwrap().len();
     drop(gate);
     ctl.invalidate();
     ctl.update(config());
     let mut gate = Gate::connect(&sock);
-    assert_eq!(resolve(port, "cdn.a.example").0, vec![RIGHT], "the verified entry survives the reconnect");
+    until("the verified entry survives the reconnect", || {
+        let st_ready = ctl.shared.state.lock().unwrap().interface == "utun9";
+        st_ready && resolve(port, "cdn.a.example").0 == vec![RIGHT]
+    });
+    assert_eq!(probes.lock().unwrap().len(), before_reconnect, "surviving entry must not require re-probing");
     assert_eq!(gate.connect_to("cdn.a.example", RIGHT), "allow", "and the next connection is not reset");
 
     // A sibling name resolving to the same wrong entry is steered from its

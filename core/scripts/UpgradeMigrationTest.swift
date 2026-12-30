@@ -149,13 +149,27 @@ struct UpgradeMigrationTest {
             check(ProfileStore.unreadableSettingsNotice == nil, "\(ver): no warning after save")
         }
 
-        // Downgrade safety: unknown future managed protocol decodes fail-closed (empty host, port 0, unsupportedKind set).
+        // Downgrade safety: unknown future managed protocol sets unsupportedKind,
+        // fails closed (no proxy server dialed), and re-encodes with inert host="" / port=0
+        // while preserving managedHost/managedPort and rules for future re-upgrade.
         let futureManaged = Data("""
         {"id":"00000000-0000-0000-0000-000000009999","name":"FutureProto","kind":"unsupported","host":"","port":0,"managedKind":"quantum-vpn-v9","managedHost":"203.0.113.99","managedPort":9999,"sites":["future.example"],"enabled":true}
         """.utf8)
         let decodedFuture = try? JSONDecoder().decode(ProxyRoute.self, from: futureManaged)
-        check(decodedFuture?.unsupportedKind == "quantum-vpn-v9" && decodedFuture?.host == ""
-              && decodedFuture?.port == 0 && decodedFuture?.sites == ["future.example"],
+        let futureReencoded = decodedFuture.flatMap { try? JSONEncoder().encode($0) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        var futureSettings = AppSettings()
+        futureSettings.proxyRoutes = decodedFuture.map { [$0] }
+        check(decodedFuture?.unsupportedKind == "quantum-vpn-v9"
+              && decodedFuture?.sites == ["future.example"]
+              && futureSettings.proxyServerDirectRules.isEmpty
+              && futureSettings.proxyServerDirectNetworks.isEmpty
+              && futureReencoded?["kind"] as? String == "unsupported"
+              && futureReencoded?["host"] as? String == ""
+              && futureReencoded?["port"] as? Int == 0
+              && futureReencoded?["managedKind"] as? String == "quantum-vpn-v9"
+              && futureReencoded?["managedHost"] as? String == "203.0.113.99"
+              && futureReencoded?["managedPort"] as? Int == 9999,
               "downgrade-safe: unknown future managed proxy fails closed while preserving rules")
 
         if failures > 0 { exit(1) }

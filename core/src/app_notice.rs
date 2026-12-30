@@ -99,6 +99,16 @@ fn is_iso_date(text: &str) -> bool {
         && [0, 1, 2, 3, 5, 6, 8, 9].iter().all(|&i| b[i].is_ascii_digit())
 }
 
+/// True for the dated expired-client-certificate notices written by
+/// `CertificateRelay.expiredMessage` (F-11 / TIME-04).
+pub(crate) fn is_expired_client_cert_notice(text: &str) -> bool {
+    [EXPIRED_CORP_CERT, EXPIRED_MANUAL_CERT].iter().any(|(before, after)| {
+        text.strip_prefix(before)
+            .and_then(|rest| rest.strip_suffix(after))
+            .is_some_and(is_iso_date)
+    })
+}
+
 /// The sentence, when all of it is known. A known one around an unknown
 /// reason comes back without the reason.
 pub(crate) fn known(text: &str) -> Option<Cow<'static, str>> {
@@ -108,10 +118,8 @@ pub(crate) fn known(text: &str) -> Option<Cow<'static, str>> {
     if let Some(port) = text.strip_prefix(PORT_IN_USE.0).and_then(|rest| rest.strip_suffix(PORT_IN_USE.1)) {
         return port.parse::<u16>().is_ok().then(|| Cow::Owned(text.to_owned()));
     }
-    for (before, after) in [EXPIRED_CORP_CERT, EXPIRED_MANUAL_CERT] {
-        if let Some(date) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) {
-            return is_iso_date(date).then(|| Cow::Owned(text.to_owned()));
-        }
+    if is_expired_client_cert_notice(text) {
+        return Some(Cow::Owned(text.to_owned()));
     }
     if let Some(inner) = text.strip_suffix(HELD_DISCONNECT_SUFFIX) {
         if let Some(matched) = known(inner) {
@@ -212,8 +220,26 @@ mod tests {
         assert_eq!(detail(&json!("登录已暂停，保护未确认：登录保护规则未能装载")), "登录已暂停，保护未确认：登录保护规则未能装载");
         assert_eq!(detail(&json!("服务器地址无效 vpn.example")), "其他详情已省略");
         let expired = "公司登录证书已于 2026-12-01 过期，钥匙串里还没有新证书，请联系管理员更新后再连接";
+        let expired_manual = "设置里选的登录证书已于 2026-12-01 过期，请在账号设置里更换证书或联系管理员更新";
         assert_eq!(detail(&json!(expired)), expired);
         assert_eq!(detail(&json!(format!("{expired}{HELD_DISCONNECT_SUFFIX}"))), format!("{expired}{HELD_DISCONNECT_SUFFIX}"));
         assert_eq!(detail(&json!("公司登录证书已于 corp.example 过期，钥匙串里还没有新证书，请联系管理员更新后再连接")), "其他详情已省略");
+        assert!(is_expired_client_cert_notice(expired));
+        assert!(is_expired_client_cert_notice(expired_manual));
+        assert!(!is_expired_client_cert_notice("公司登录证书已于 corp.example 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"));
+        // Verify own_login_failure FFI allowlist keeps dated expired-cert notices
+        // across markHelperReachable() polls (TIME-04).
+        let take_label = |s: &str| -> Option<String> {
+            let kind = std::ffi::CString::new("own_login_failure").unwrap();
+            let text = std::ffi::CString::new(s).unwrap();
+            let ptr = crate::control::ac_control_status_label(kind.as_ptr(), text.as_ptr());
+            if ptr.is_null() { return None; }
+            let out = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            crate::ffi::ac_string_free(ptr);
+            Some(out)
+        };
+        assert_eq!(take_label(expired).as_deref(), Some(expired));
+        assert_eq!(take_label(expired_manual).as_deref(), Some(expired_manual));
+        assert_eq!(take_label("公司登录证书已于 corp.example 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"), None);
     }
 }

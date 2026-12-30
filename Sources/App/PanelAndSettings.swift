@@ -75,6 +75,7 @@ struct PanelView: View {
                 }
             }
             networkResetConfirm
+            quitConfirm
             Divider()
             // One quiet toolbar row: Settings (server, account, network),
             // diagnostics, the way back to the direct network (always
@@ -88,47 +89,34 @@ struct PanelView: View {
                     DiagnosticsExporter.export(manager: manager)
                 }
                 .help("导出诊断信息（不含密码与账号）")
-                PanelToolButton(title: resettingNetwork ? "恢复中…" : "恢复网络",
-                                symbol: "arrow.uturn.backward.circle") {
-                    showConfirmReset = true
-                }
-                .disabled(resettingNetwork)
+                PanelToolButton(title: (resettingNetwork || manager.resettingNetwork) ? "恢复中…" : "恢复网络",
+                                symbol: "arrow.uturn.backward.circle",
+                                action: tapReset)
+                .background(track("tool.恢复网络"))
+                .disabled(resettingNetwork || manager.resettingNetwork)
                 .help("上不了网、被 AlwaysConnect 卡住时：断开 Cisco，清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连")
                 Spacer(minLength: 0)
                 // Quit = VPN off, direct network, nothing of ours left
                 // running (DESIGN.md §21.5); confirm only when that
                 // actually ends a connection.
-                PanelToolButton(title: "退出", symbol: "power") {
-                    if manager.switchIsOn {
-                        showConfirmQuit = true
-                    } else {
-                        ActionDispatcher.ui("app.quit")
-                    }
-                }
+                PanelToolButton(title: "退出", symbol: "power", action: tapQuit)
+                .background(track("tool.退出"))
                 .help("断开 Cisco、恢复直连网络，并退出 AlwaysConnect")
             }
-            if showConfirmQuit {
-                HStack {
-                    Text("退出会断开 Cisco，网络恢复直连")
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("断开并退出") {
-                        showConfirmQuit = false
-                        ActionDispatcher.ui("app.quit")
-                    }
-                    Button("取消") { showConfirmQuit = false }
-                }
-            }
+            .background(track("toolbar"))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .frame(width: 340, alignment: .leading)
+        .coordinateSpace(name: "panel")
         .toggleStyle(.always)
         .onAppear {
             if let preview {
                 speed.showPreview(preview.speed)
                 if let sample = preview.quality { quality.showPreview(sample) }
+                preview.onActions?(["恢复网络": tapReset, "退出": tapQuit,
+                                    "取消退出": { showConfirmQuit = false },
+                                    "取消恢复": { showConfirmReset = false }])
                 return
             }
             settings = ProfileStore.loadAppSettings()
@@ -270,7 +258,7 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if manager.helperUnresponsive {
+            if manager.helperUnresponsive, !manager.resettingNetwork, !resettingNetwork {
                 // The restore got no answer (DESIGN.md §25.5): the way
                 // out that needs no background service at all.
                 VStack(alignment: .leading, spacing: 6) {
@@ -309,7 +297,12 @@ struct PanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !manager.helperAvailable, preview == nil {
-                if manager.helperUnavailableReason == .disabledInLoginItems {
+                if manager.resettingNetwork || resettingNetwork {
+                    Label("正在恢复网络…", systemImage: "arrow.uturn.backward.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if manager.helperUnavailableReason == .disabledInLoginItems {
                     HStack {
                         Text("后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动")
                             .font(.caption)
@@ -409,6 +402,22 @@ struct PanelView: View {
         return "正在直连：" + activity.entries.joined(separator: "、")
     }
 
+    private func tapReset() { showConfirmReset = true }
+    private func tapQuit() {
+        if manager.switchIsOn { showConfirmQuit = true } else { ActionDispatcher.ui("app.quit") }
+    }
+
+    @ViewBuilder private func track(_ id: String) -> some View {
+        if let onLayout = preview?.onLayout {
+            GeometryReader { proxy in
+                let rect = proxy.frame(in: .named("panel"))
+                Color.clear
+                    .onAppear { onLayout(id, rect) }
+                    .onChange(of: rect) { _, newRect in onLayout(id, newRect) }
+            }
+        }
+    }
+
     /// The way back when the Mac has no network because of us (DESIGN.md
     /// §24.6): always there, works offline, asks once for the Mac password.
     /// The button itself is in the bottom toolbar (§45.4); its confirm
@@ -419,9 +428,11 @@ struct PanelView: View {
                 Text("会断开 Cisco，并清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连。需要输入一次开机密码。")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
+                    .background(track("reset.text"))
                 HStack {
                     Spacer()
                     Button("取消") { showConfirmReset = false }
+                        .background(track("reset.取消"))
                     Button("恢复网络") {
                         showConfirmReset = false
                         resettingNetwork = true
@@ -433,6 +444,7 @@ struct PanelView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .background(track("reset.恢复网络"))
                 }
             }
         }
@@ -441,6 +453,30 @@ struct PanelView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Inline quit confirmation above the bottom divider so clicking 退出
+    /// while the toolbar height is locked never pushes the toolbar up or
+    /// places confirmation buttons under the cursor (DESIGN §152.3).
+    @ViewBuilder private var quitConfirm: some View {
+        if showConfirmQuit {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("退出会断开 Cisco，网络恢复直连")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background(track("quit.text"))
+                HStack {
+                    Spacer()
+                    Button("取消") { showConfirmQuit = false }
+                        .background(track("quit.取消"))
+                    Button("断开并退出") {
+                        showConfirmQuit = false
+                        ActionDispatcher.ui("app.quit")
+                    }
+                    .background(track("quit.断开并退出"))
+                }
+            }
         }
     }
 
@@ -565,7 +601,7 @@ struct PanelView: View {
             if manager.loginStopped { return (header.subtitle, .orange) }
             let tint: Color = red && manager.panelConnectionState != .connecting ? .red : (manager.panelConnectionState == .disconnected ? .secondary : .orange)
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
-                return (manager.hasCredentials ? "Cisco 未连接" : header.subtitle, tint)
+                return (manager.isDisconnecting ? "正在断开…" : (manager.hasCredentials ? "Cisco 未连接" : header.subtitle), tint)
             }
             return (StatusLook.line(header.look.headline, header.subtitle), tint)
         }()
@@ -991,9 +1027,17 @@ final class MenuPanel: NSPanel {
 
 /// Tells the panel when its SwiftUI content wants another size (a
 /// confirm row appeared), so the window follows with its top fixed.
+/// Also tracks when the pointer rests over the bottom toolbar band so
+/// async card/banner/error growth does not move the buttons under the cursor
+/// (DESIGN §152.3; zero timers).
 final class PanelHostingView<Content: View>: NSHostingView<Content> {
     var onResize: (() -> Void)?
+    var onToolbarHoverExit: (() -> Void)?
+    /// Test seam: overrides `window.mouseLocationOutsideOfEventStream` when set.
+    var mouseLocationOverride: (() -> NSPoint?)?
     private var pending = false
+    private var toolbarTracking: NSTrackingArea?
+    private(set) var pointerInToolbar = false
 
     override func invalidateIntrinsicContentSize() {
         super.invalidateIntrinsicContentSize()
@@ -1004,12 +1048,60 @@ final class PanelHostingView<Content: View>: NSHostingView<Content> {
             self?.onResize?()
         }
     }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateTrackingAreas()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        let wasInside = pointerInToolbar
+        if let toolbarTracking { removeTrackingArea(toolbarTracking) }
+        toolbarTracking = nil
+        guard bounds.width > 0, bounds.height > 0 else {
+            pointerInToolbar = false
+            if wasInside { onToolbarHoverExit?() }
+            return
+        }
+        let rect = PanelController.toolbarTrackingRect(in: bounds, isFlipped: isFlipped)
+        let windowPoint = mouseLocationOverride?() ?? window?.mouseLocationOutsideOfEventStream
+        let inside = windowPoint.map { rect.contains(convert($0, from: nil)) } ?? false
+        pointerInToolbar = inside
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways]
+        if inside { options.insert(.assumeInside) }
+        let area = NSTrackingArea(rect: rect, options: options, owner: self, userInfo: nil)
+        addTrackingArea(area)
+        toolbarTracking = area
+        if wasInside && !inside {
+            onToolbarHoverExit?()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        guard event.trackingArea === toolbarTracking else { return }
+        pointerInToolbar = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        guard event.trackingArea === toolbarTracking else { return }
+        pointerInToolbar = false
+        onToolbarHoverExit?()
+    }
 }
 
 final class PanelController: NSObject, NSWindowDelegate {
+    /// Height from the bottom edge of the panel covering the toolbar buttons
+    /// and bottom padding (16 pt padding + ~28 pt button row + 12 pt spacing).
+    static let toolbarBandHeight: CGFloat = 56
+
     private var panel: MenuPanel?
     private weak var anchor: NSStatusBarButton?
     private var outsideClicks: Any?
+    private var placed = false
+    private var deferredResize = false
     /// When a click elsewhere last closed the panel. A click on the icon counts
     /// as elsewhere and closes it first; the icon's own action follows within
     /// a moment and opened it again (§132).
@@ -1061,7 +1153,13 @@ final class PanelController: NSObject, NSWindowDelegate {
         host.sizingOptions = .intrinsicContentSize
         host.onResize = { [weak self, weak host] in
             guard let self, let host, let panel = self.panel else { return }
-            self.place(panel, size: host.fittingSize)
+            let hovering = host.pointerInToolbar || Self.toolbarFrame(in: panel.frame).contains(NSEvent.mouseLocation)
+            self.place(panel, size: host.fittingSize, pointerOverToolbar: hovering)
+        }
+        host.onToolbarHoverExit = { [weak self, weak host] in
+            guard let self, let host, let panel = self.panel, self.deferredResize else { return }
+            self.deferredResize = false
+            self.place(panel, size: host.fittingSize, pointerOverToolbar: false)
         }
         // A window kept inside the screen wins over the content's height.
         host.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(100), for: .vertical)
@@ -1077,8 +1175,10 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         self.panel = panel
         anchor = button
+        placed = false
+        deferredResize = false
         effect.layoutSubtreeIfNeeded()
-        place(panel, size: host.fittingSize)
+        place(panel, size: host.fittingSize, pointerOverToolbar: false)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         // A click anywhere else closes it, as a popover's would.
@@ -1093,14 +1193,50 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel?.close()
     }
 
-    private func place(_ panel: NSPanel, size: NSSize) {
+    private func place(_ panel: NSPanel, size: NSSize, pointerOverToolbar: Bool? = nil) {
         guard let button = anchor, let window = button.window else { return }
         let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
-        let frame = Self.frame(size: size, under: icon, in: (window.screen ?? NSScreen.main)?.visibleFrame ?? icon)
-        let old = panel.frame
-        guard abs(frame.minX - old.minX) > 0.5 || abs(frame.minY - old.minY) > 0.5
-                || abs(frame.width - old.width) > 0.5 || abs(frame.height - old.height) > 0.5 else { return }
-        panel.setFrame(frame, display: true)
+        let bounds = (window.screen ?? NSScreen.main)?.visibleFrame ?? icon
+        let hovering = placed && (pointerOverToolbar ?? Self.toolbarFrame(in: panel.frame).contains(NSEvent.mouseLocation))
+        if hovering {
+            deferredResize = true
+            return
+        }
+        deferredResize = false
+        let next = Self.nextFrame(size: size, current: panel.frame, placed: placed,
+                                  under: icon, in: bounds, pointerOverToolbar: false)
+        placed = true
+        if let next { panel.setFrame(next, display: true) }
+    }
+
+    /// Screen-space rectangle of the bottom toolbar band (bottom-left origin).
+    static func toolbarFrame(in panelFrame: NSRect) -> NSRect {
+        NSRect(x: panelFrame.minX,
+               y: panelFrame.minY,
+               width: panelFrame.width,
+               height: min(toolbarBandHeight, panelFrame.height))
+    }
+
+    /// View-space rectangle of the bottom toolbar band for `NSTrackingArea`.
+    static func toolbarTrackingRect(in bounds: NSRect, isFlipped: Bool) -> NSRect {
+        let band = min(toolbarBandHeight, bounds.height)
+        return isFlipped
+            ? NSRect(x: 0, y: bounds.height - band, width: bounds.width, height: band)
+            : NSRect(x: 0, y: 0, width: bounds.width, height: band)
+    }
+
+    /// Computes the next window frame, or nil when unchanged or deferred while
+    /// the pointer rests on the bottom toolbar (§152.3).
+    static func nextFrame(size: NSSize, current: NSRect, placed: Bool,
+                          under icon: NSRect, in bounds: NSRect,
+                          pointerOverToolbar: Bool) -> NSRect? {
+        if placed && pointerOverToolbar { return nil }
+        let frame = Self.frame(size: size, under: icon, in: bounds)
+        guard abs(frame.minX - current.minX) > 0.5 || abs(frame.minY - current.minY) > 0.5
+                || abs(frame.width - current.width) > 0.5 || abs(frame.height - current.height) > 0.5 else {
+            return nil
+        }
+        return frame
     }
 
     /// Under the menu-bar icon, top edge fixed (the panel grows and shrinks
@@ -1129,6 +1265,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard let closing = notification.object as? MenuPanel, closing === panel else { return }
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
+        placed = false
+        deferredResize = false
         closing.delegate = nil
         DispatchQueue.main.async { [weak self] in
             closing.contentView = nil
@@ -1153,6 +1291,8 @@ struct PanelPreview {
     var update: UpdateChecker.Available? = nil
     var updateInstalling: Bool? = nil
     var updateInstallStep: UpdateChecker.InstallStep? = nil
+    var onLayout: ((String, CGRect) -> Void)? = nil
+    var onActions: (([String: () -> Void]) -> Void)? = nil
 }
 
 /// One of Cisco's options in the panel's list (design C): icon, name, the

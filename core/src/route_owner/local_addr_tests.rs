@@ -377,10 +377,11 @@ fn proxy_only_same_network_ip_change_refreshes_and_throttles_flapping() {
         deferred = session.update_network_at(net(&format!("192.168.127.{i}")), t0 + Duration::from_secs(1));
     }
     assert!(deferred.is_some(), "5th+ change must return cooldown duration for deferred retry");
-    // Before cooldown elapses, flush stays deferred.
-    assert!(session.flush_pending_ip_refresh(t0 + Duration::from_secs(5)).is_some());
-    // After cooldown expires, flush applies the LAST IP (.19) so proxy-only never gets stuck.
-    assert!(session.flush_pending_ip_refresh(t0 + Duration::from_secs(62)).is_none());
+    // Before cooldown elapses, re-applying the latest IP stays throttled.
+    assert!(session.update_network_at(net("192.168.127.19"), t0 + Duration::from_secs(5)).is_some());
+    // After cooldown expires, re-applying the latest IP (.19) succeeds cleanly.
+    assert!(session.update_network_at(net("192.168.127.19"), t0 + Duration::from_secs(62)).is_none());
+    assert_eq!(session.network_for_test().local_ip.as_deref(), Some("192.168.127.19"));
     let st: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
     assert_eq!(st["proxyOnly"], true);
     session.stop();
@@ -760,4 +761,241 @@ fn round2_local_addr_cross_platform_mutants_killed() {
             (Ipv4Addr::new(192, 168, 1, 20), m24),
         ]
     );
+}
+
+fn push_sa_in(buf: &mut Vec<u8>, ip: Ipv4Addr) {
+    let mut sa = [0u8; 16];
+    sa[0] = 16;
+    sa[1] = DARWIN_AF_INET as u8;
+    sa[4..8].copy_from_slice(&ip.octets());
+    buf.extend_from_slice(&sa);
+}
+
+fn push_sa_netmask(buf: &mut Vec<u8>, octets: &[u8]) {
+    if octets.is_empty() {
+        // BSD len==0 default /0 netmask advances by 4 bytes.
+        buf.extend_from_slice(&[0u8; 4]);
+        return;
+    }
+    let len = 4 + octets.len();
+    let step = len.max(1).next_multiple_of(4);
+    let mut sa = vec![0u8; step];
+    sa[0] = len as u8;
+    sa[1] = DARWIN_AF_INET as u8;
+    sa[4..4 + octets.len()].copy_from_slice(octets);
+    buf.extend_from_slice(&sa);
+}
+
+fn push_sa_dl(buf: &mut Vec<u8>, name: &[u8]) {
+    let len = 8 + name.len();
+    let step = len.max(1).next_multiple_of(4);
+    let mut sa = vec![0u8; step];
+    sa[0] = len as u8;
+    sa[1] = DARWIN_AF_LINK as u8;
+    sa[5] = name.len() as u8;
+    sa[8..8 + name.len()].copy_from_slice(name);
+    buf.extend_from_slice(&sa);
+}
+
+fn encode_rt_msg(
+    flags: i32,
+    addrs: i32,
+    index: u16,
+    rtm_type: u8,
+    pid: i32,
+    seq: i32,
+    errno: i32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total = DARWIN_RT_MSGHDR_LEN + payload.len();
+    let mut hdr: DarwinRtMsghdr = unsafe { std::mem::zeroed() };
+    hdr.rtm_msglen = total as u16;
+    hdr.rtm_version = DARWIN_RTM_VERSION;
+    hdr.rtm_type = rtm_type;
+    hdr.rtm_index = index;
+    hdr.rtm_flags = flags;
+    hdr.rtm_addrs = addrs;
+    hdr.rtm_pid = pid;
+    hdr.rtm_seq = seq;
+    hdr.rtm_errno = errno;
+    let mut out = vec![0u8; total];
+    unsafe { std::ptr::write_unaligned(out.as_mut_ptr().cast::<DarwinRtMsghdr>(), hdr) };
+    out[DARWIN_RT_MSGHDR_LEN..].copy_from_slice(payload);
+    out
+}
+
+#[test]
+fn round2_darwin_rt_parsers_and_rtm_get_mutants_killed() {
+    // 1. parse_rt_addrs: full DST + truncated /24 NETMASK + AF_LINK IFP + IFA.
+    let mut payload = Vec::new();
+    push_sa_in(&mut payload, Ipv4Addr::new(198, 51, 100, 99));
+    push_sa_netmask(&mut payload, &[255, 255, 255]); // len=7, padded to 8
+    push_sa_dl(&mut payload, b"en0");
+    push_sa_in(&mut payload, IP_A);
+    let addrs = DARWIN_RTA_DST | DARWIN_RTA_NETMASK | DARWIN_RTA_IFP | DARWIN_RTA_IFA;
+    assert_eq!(
+        parse_rt_addrs(addrs, &payload),
+        (
+            Some(Ipv4Addr::new(198, 51, 100, 99)),
+            Some(24),
+            Some("en0".into()),
+            Some(IP_A),
+        )
+    );
+
+    // Non-contiguous netmask (255.0.255.0) rejected; len==0 netmask -> /0; invalid/empty IFP & 0.0.0.0 IFA rejected.
+    let mut bad_mask_payload = Vec::new();
+    push_sa_in(&mut bad_mask_payload, Ipv4Addr::new(10, 0, 0, 1));
+    push_sa_netmask(&mut bad_mask_payload, &[255, 0, 255, 0]);
+    push_sa_dl(&mut bad_mask_payload, b"en-bad!");
+    push_sa_in(&mut bad_mask_payload, Ipv4Addr::UNSPECIFIED);
+    assert_eq!(
+        parse_rt_addrs(addrs, &bad_mask_payload),
+        (Some(Ipv4Addr::new(10, 0, 0, 1)), None, None, None)
+    );
+
+    let mut default_payload = Vec::new();
+    push_sa_in(&mut default_payload, Ipv4Addr::new(0, 0, 0, 0));
+    push_sa_netmask(&mut default_payload, &[]);
+    push_sa_dl(&mut default_payload, b"");
+    push_sa_in(&mut default_payload, IP_B);
+    assert_eq!(
+        parse_rt_addrs(addrs, &default_payload),
+        (Some(Ipv4Addr::new(0, 0, 0, 0)), Some(0), None, Some(IP_B))
+    );
+
+    // Wrong address family for DST/IFP/IFA and truncated payload.
+    let mut wrong_fam = vec![0u8; 16];
+    wrong_fam[0] = 16;
+    wrong_fam[1] = DARWIN_AF_LINK as u8; // not AF_INET for DST
+    assert_eq!(parse_rt_addrs(DARWIN_RTA_DST, &wrong_fam), (None, None, None, None));
+    assert_eq!(parse_rt_addrs(DARWIN_RTA_DST, &[16, 2, 0]), (None, None, None, None));
+
+    // 2. parse_rt_dump_with: skips !RTF_UP and RTF_IFSCOPE, masks /24, handles RTF_HOST,
+    // handles /0 default, resolves missing RTA_IFP via if_index (and caches/handles empty).
+    let mut stream = Vec::new();
+    // Skipped: not RTF_UP.
+    stream.extend_from_slice(&encode_rt_msg(0, addrs, 4, DARWIN_RTM_GET, 0, 0, 0, &payload));
+    // Skipped: RTF_IFSCOPE.
+    stream.extend_from_slice(&encode_rt_msg(
+        DARWIN_RTF_UP | DARWIN_RTF_IFSCOPE,
+        addrs,
+        4,
+        DARWIN_RTM_GET,
+        0,
+        0,
+        0,
+        &payload,
+    ));
+    // Valid /24 network route with RTA_IFP = en0 (dst 198.51.100.99 masked to .0/24).
+    stream.extend_from_slice(&encode_rt_msg(DARWIN_RTF_UP, addrs, 4, DARWIN_RTM_GET, 0, 0, 0, &payload));
+    // Duplicate /24 with different IFA must NOT overwrite first (tests or_insert).
+    let mut dup_payload = Vec::new();
+    push_sa_in(&mut dup_payload, Ipv4Addr::new(198, 51, 100, 1));
+    push_sa_netmask(&mut dup_payload, &[255, 255, 255]);
+    push_sa_dl(&mut dup_payload, b"en1");
+    push_sa_in(&mut dup_payload, IP_C);
+    stream.extend_from_slice(&encode_rt_msg(DARWIN_RTF_UP, addrs, 5, DARWIN_RTM_GET, 0, 0, 0, &dup_payload));
+    // Valid RTF_HOST route without RTA_IFP -> resolves via index 7 -> "en7".
+    let mut host_payload = Vec::new();
+    push_sa_in(&mut host_payload, Ipv4Addr::new(203, 0, 113, 5));
+    push_sa_in(&mut host_payload, IP_B);
+    stream.extend_from_slice(&encode_rt_msg(
+        DARWIN_RTF_UP | DARWIN_RTF_HOST,
+        DARWIN_RTA_DST | DARWIN_RTA_IFA,
+        7,
+        DARWIN_RTM_GET,
+        0,
+        0,
+        0,
+        &host_payload,
+    ));
+    // Valid /0 default route with index 8 returning None -> iface None.
+    stream.extend_from_slice(&encode_rt_msg(DARWIN_RTF_UP, addrs, 8, DARWIN_RTM_GET, 0, 0, 0, &default_payload));
+    // Trailing truncated/invalid msglen stops cleanly.
+    let mut bad_len = encode_rt_msg(DARWIN_RTF_UP, 0, 0, DARWIN_RTM_GET, 0, 0, 0, &[]);
+    bad_len[0] = 4; // msglen < HEADER
+    bad_len[1] = 0;
+    stream.extend_from_slice(&bad_len);
+
+    let mut lookups = 0usize;
+    let snap = parse_rt_dump_with(&stream, |idx| {
+        lookups += 1;
+        if idx == 7 { Some("en7".into()) } else { None }
+    });
+    assert_eq!(lookups, 2);
+    assert_eq!(snap.get(&(Ipv4Addr::new(198, 51, 100, 0), 24)), Some(&(Some("en0".into()), IP_A)));
+    assert_eq!(snap.get(&(Ipv4Addr::new(203, 0, 113, 5), 32)), Some(&(Some("en7".into()), IP_B)));
+    assert_eq!(snap.get(&(Ipv4Addr::new(0, 0, 0, 0), 0)), Some(&(None, IP_B)));
+    assert_eq!(snap.len(), 3);
+
+    // 3. build_rtm_get_request & parse_rtm_get_reply.
+    let dst = Ipv4Addr::new(198, 51, 100, 42);
+    let req = build_rtm_get_request(dst, 1234, 10_005);
+    let hdr = unsafe { std::ptr::read_unaligned(req.as_ptr().cast::<DarwinRtMsghdr>()) };
+    assert_eq!(hdr.rtm_msglen as usize, req.len());
+    assert_eq!(hdr.rtm_version, DARWIN_RTM_VERSION);
+    assert_eq!(hdr.rtm_type, DARWIN_RTM_GET);
+    assert_eq!(hdr.rtm_addrs, DARWIN_RTA_DST | DARWIN_RTA_IFP);
+    assert_eq!(hdr.rtm_pid, 1234);
+    assert_eq!(hdr.rtm_seq, 10_005);
+    assert_eq!(req[DARWIN_RT_MSGHDR_LEN], 16);
+    assert_eq!(req[DARWIN_RT_MSGHDR_LEN + 1], DARWIN_AF_INET as u8);
+    assert_eq!(&req[DARWIN_RT_MSGHDR_LEN + 4..DARWIN_RT_MSGHDR_LEN + 8], &dst.octets());
+    assert_eq!(req[DARWIN_RT_MSGHDR_LEN + 16], 20);
+    assert_eq!(req[DARWIN_RT_MSGHDR_LEN + 17], DARWIN_AF_LINK as u8);
+
+    // Reply matching, filtering, and errno handling.
+    let ok_reply = encode_rt_msg(DARWIN_RTF_UP, addrs, 4, DARWIN_RTM_GET, 1234, 10_005, 0, &payload);
+    assert_eq!(
+        parse_rtm_get_reply(&ok_reply, 1234, 10_005),
+        Some(Some((Some("en0".into()), Some(IP_A))))
+    );
+    assert_eq!(parse_rtm_get_reply(&ok_reply[..DARWIN_RT_MSGHDR_LEN - 1], 1234, 10_005), None);
+    assert_eq!(parse_rtm_get_reply(&ok_reply, 9999, 10_005), None);
+    assert_eq!(parse_rtm_get_reply(&ok_reply, 1234, 10_006), None);
+    let wrong_type = encode_rt_msg(DARWIN_RTF_UP, addrs, 4, 1, 1234, 10_005, 0, &payload);
+    assert_eq!(parse_rtm_get_reply(&wrong_type, 1234, 10_005), None);
+    let err_reply = encode_rt_msg(DARWIN_RTF_UP, addrs, 4, DARWIN_RTM_GET, 1234, 10_005, 3, &payload);
+    assert_eq!(parse_rtm_get_reply(&err_reply, 1234, 10_005), Some(None));
+
+    // 4. evaluate_route_ifa_observation: same card stale -> StaleIfa; other card / empty live / matching live -> None.
+    assert_eq!(
+        evaluate_route_ifa_observation(Some((Some("en0".into()), Some(IP_A))), "en0", &[IP_B]),
+        Some(RouteIfaHealth::StaleIfa { observed: IP_A })
+    );
+    assert_eq!(
+        evaluate_route_ifa_observation(Some((None, Some(IP_A))), "en0", &[IP_B]),
+        Some(RouteIfaHealth::StaleIfa { observed: IP_A })
+    );
+    assert_eq!(
+        evaluate_route_ifa_observation(Some((Some("en1".into()), Some(IP_A))), "en0", &[IP_B]),
+        None
+    );
+    assert_eq!(
+        evaluate_route_ifa_observation(Some((Some("en0".into()), Some(IP_B))), "en0", &[IP_B]),
+        None
+    );
+    assert_eq!(
+        evaluate_route_ifa_observation(Some((Some("en0".into()), Some(IP_A))), "en0", &[]),
+        None
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_rt_wire_constants_match_libc() {
+    assert_eq!(DARWIN_RT_MSGHDR_LEN, std::mem::size_of::<libc::rt_msghdr>());
+    assert_eq!(DARWIN_AF_INET, libc::AF_INET);
+    assert_eq!(DARWIN_AF_LINK, libc::AF_LINK);
+    assert_eq!(DARWIN_RTAX_MAX, libc::RTAX_MAX as usize);
+    assert_eq!(DARWIN_RTA_DST, libc::RTA_DST);
+    assert_eq!(DARWIN_RTA_NETMASK, libc::RTA_NETMASK);
+    assert_eq!(DARWIN_RTA_IFP, libc::RTA_IFP);
+    assert_eq!(DARWIN_RTA_IFA, libc::RTA_IFA);
+    assert_eq!(DARWIN_RTM_VERSION, libc::RTM_VERSION as u8);
+    assert_eq!(DARWIN_RTM_GET, libc::RTM_GET as u8);
+    assert_eq!(DARWIN_RTF_UP, libc::RTF_UP);
+    assert_eq!(DARWIN_RTF_HOST, libc::RTF_HOST);
+    assert_eq!(DARWIN_RTF_IFSCOPE, libc::RTF_IFSCOPE);
 }

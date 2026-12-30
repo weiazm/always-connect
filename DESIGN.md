@@ -1669,7 +1669,7 @@ reconnect 上报）；引擎整环（假 openconnect 模拟一次内部重连：
 - 用户断开后、openconnect 注销的几秒里，迟到的连上通知 / 网络跟随 / 名单更新不再重新加载封网；在途的名单 DNS 答复不再在清理之后补加直连路由。
 - 后台服务启动时清扫上一次崩溃留下的 openconnect 改用 SIGHUP（SIGTERM 会注销会话，App 恢复时要重新手机批准）。
 - 引擎替换的兜底等待由 10 秒改为 20 秒：旧引擎的路由恢复不应落在新会话的路由上。
-- 紧急恢复脚本（含桌面双击版）先移除后台服务的 launchd 注册，确认后台服务进程退出后再结束 App。签名来宾 RCV-02 复现了网页恢复后 App 被重新拉起。旧脚本在 `bootout` 返回后就结束 App，后台服务仍可能在退出途中收到 XPC 断开并尝试恢复会话。现在脚本有界等待，超时只强制结束匹配的 root 后台服务进程，再核对注册与进程。清理网络后，在重新注册空闲服务前扫掉迟到的 App 启动。后台服务未确认退出时继续清理网络，并以失败回执提示停止未确认。面板发起的恢复保留 App 和后台服务注册。
+- 紧急恢复脚本（含桌面双击版）先移除后台服务的 launchd 注册，确认后台服务进程退出后再结束 App。签名来宾 RCV-02 复现了网页恢复后 App 被重新拉起。旧脚本在 `bootout` 返回后就结束 App，后台服务仍可能在退出途中收到 XPC 断开并尝试恢复会话。现在脚本有界等待，超时只强制结束匹配的 root 后台服务进程，再核对注册与进程。清理网络后，在重新注册空闲服务前扫掉迟到的 App 启动。后台服务未确认退出时继续清理网络，并以失败回执提示停止未确认。面板发起的恢复保留 App，但恢复期间同样先 `bootout` 卸下后台服务注册、确认退出并完成清理与最终复核后再重新登记空闲服务（见 §153.1）。
 - 默认路由修复遍历所有 en* 接口。
 验证级别：脚本桩覆盖后台服务延迟退出、强制结束、仍无法退出、迟到启动、面板恢复和只读预览。修复后的签名来宾进程、路由、DNS 与 HTTPS 状态待 RCV-02 复验。
 
@@ -8014,10 +8014,10 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 145.4 救急恢复与卸载脚本的纯 Shell 有界超时、优先恢复顺序、安全隔离与卸载防断网兜底
 - **现象与先证红灯**：对 `scripts/reset-network.sh`、`scripts/dev-helper.sh recover`、`scripts/uninstall.sh`（覆盖桌面双击副本、`dev-helper.sh recover`、`alwaysconnect run` 到期兜底与卸载四个入口）做逐次命令故障注入，修前代码在 `scutil` / `launchctl` 卡死时均无限挂死（`HANG (>8s)`），且旧版 `reset-network.sh` 先做 `scutil` / `dscacheutil` / 台账清理最后才清防火墙规则。
 - **修复（`scripts/reset-network.sh`、`scripts/uninstall.sh`）**：
-  1. **纯 Shell 有界超时（零 perl/python 依赖）与安全参数边界**：在两个脚本内提供 `run_bounded`、`capture_bounded`、`capture_err_bounded`（默认单条命令上限 `CMD_TIMEOUT=4s`）；**root 运行时完全忽略外部超时环境变量**，仅非 root 沙箱测试接受纯数字 `1..30` 校验（杜绝原始环境变量进入 `$(( ))` 算术展开）；超时后发 `SIGTERM`→`SIGKILL` 且**绝不调用 `wait` 死等子进程**，确保即使子进程卡在内核不可中断态（D-state）也不会拖死恢复流程；失败或超时的步骤经 `note_failed`（兼容 macOS `/bin/bash` 3.2 `set -u`）汇总打印。
-  2. **root 私有临时目录与磁盘满无盘管道限时回退**：两脚本绝不读取 `$TMPDIR`；root 仅在 `/private/var/root` 下创建临时目录（含 `uninstall.sh` 的 `STAGE`），设 `0700` 并经 `stat -f '%u'/'%Lp'` 与 `! -L` 校验属主和权限；`uninstall.sh` 仅在 `--finish` 阶段创建工作临时目录并在 `exec` 前清零，同时清理历史残留的 `alwaysconnect-uninst.*` / `alwaysconnect-reset.*`；当磁盘满导致 `mktemp` 或写盘失败时，所有捕获命令自动切换到匿名内核管道（`exec 3< <(...) 2>/dev/null` + `watch_diskless_child` 私有看门狗等待子进程退出后再写返回码，子进程 PID 不经标准输出传递，避免与无换行输出交错），不退回无时限命令也不依赖磁盘块。
+  1. **纯 Shell 有界超时（零 perl/python 依赖）与安全参数边界**：在两个脚本内提供 `run_bounded`、`capture_bounded`、`capture_err_bounded`（默认单条命令上限 `CMD_TIMEOUT=4s`）；**root 运行时完全忽略外部超时环境变量**，仅非 root 沙箱测试接受纯数字 `1..30` 校验（杜绝原始环境变量进入 `$(( ))` 算术展开）；四个轮询函数与 `watch_diskless_child` 均同时按步数计数（`max_ticks`）与 `$SECONDS` 墙钟上限（`wall_limit = limit + 1` s）双重判定、先到先算，避免高负载下每一拍变长把 4 秒上限拖成十几秒；超时后发 `SIGTERM`→`SIGKILL` 且**绝不调用 `wait` 死等子进程**，确保即使子进程卡在内核不可中断态（D-state）也不会拖死恢复流程；两脚本各自只登记唯一一个 `EXIT` 清理入口（`on_recovery_exit` / `on_uninstall_exit`，配合 `HUP`/`INT`/`TERM` 转发与清理末恢复信号），同时覆盖私有临时目录、卸载暂存目录与 `bootout` 后空闲后台服务的重新登记（`wait_for_stop` 与 `reload_background_service` 重试均受墙钟约束；独立救急 `FROM_APP=0` 须同时确认无残留后台服务与无残留 App 后才重新登记以防 RCV-02 再次封网，仅 `openconnect`/闸门/代理引擎残留或后续其他步骤超时不阻断重新登记）；失败或超时的步骤经 `note_failed`（兼容 macOS `/bin/bash` 3.2 `set -u`）汇总打印。
+  2. **root 私有临时目录、属主存活保护与磁盘满无盘管道限时回退**：两脚本绝不读取 `$TMPDIR`；root 仅在 `/private/var/root` 下创建临时目录（含 `uninstall.sh` 的 `STAGE`），设 `0700` 并经 `stat -f '%u'/'%Lp'` 与 `! -L` 校验属主和权限，同时在目录内写入 `owner.pid`（记录属主 `$$`）；`uninstall.sh` 将 `UNINST_TMP`、`TARGET_UID` 与 `USER_HOME`（`id -u` / `dscl`）延后至 `--finish` / `--dry-run` 阶段（避免 `FINISH=0` 预备阶段白起子 shell），清理历史残留的 `alwaysconnect-uninst.*` / `alwaysconnect-reset.*` 时不跟随软链接、且仅在确认属主进程已退出时删除（属主仍存活或 `owner.pid` 缺失/损坏且无法排除并发运行时一律保留）；当磁盘满导致 `mktemp` 或写盘失败时，所有捕获命令自动切换到匿名内核管道（`exec 3< <(...) 2>/dev/null` + `watch_diskless_child` 直接轮询，不另起后台看门狗子 shell 与后台 `sleep`，极短命令零孤儿 `sleep`，超时经 `terminate_tree` 杀进程树后立即输出 `__AC_RC__=124` 返回且绝不调用 `wait "$p"`，即使子进程卡在 D-state 也零孤儿 subshell；外层 `capture_pipe_read` 在两脚本中均严格维持 `hard_limit = limit + 1` s，单条默认上限 `CMD_TIMEOUT=4` s / 最坏 `<= 5` s，`uninstall.sh` 调 `reset-network.sh` 上限 `25` s / 最坏 `<= 26` s；子进程 PID 不经标准输出传递，避免与无换行输出交错），不退回无时限命令也不依赖磁盘块。
   3. **关键顺序前移与结束前二次清网**：`reset-network.sh` 调整为「先有界停掉本项目进程 → **立刻作废 `guard.json`、清空我们的 PF 锚点并归还令牌 → 立刻恢复默认路由与路由台账（回退路径在台账清理之后再采样 `DEF_IF`）** → 做 `scutil` 隧道/代理 DNS 清理、刷新 DNS 缓存、清理其余台账与重新登记空闲后台服务 → **结束前复核是否仍有未停掉的本项目进程并逐个报出名称与 PID，同时再次读回 PF 锚点，若发现被存活进程重新装回则再次清空**」，保证任何一条辅助命令卡死时用户都能在 15 秒内先恢复上网。
-  4. **卸载防断网兜底**：`uninstall.sh` 在删除 App 包和桌面「AlwaysConnect 恢复网络.command」之前，执行有界 `pfctl -a com.apple/300.AlwaysConnect -s rules` 复核（仍有规则或无法确认时重试一次 `-F all` / `-F rules`）；若仍无法确认拦截已清，**拒绝删除 App 与桌面恢复工具**并提示先恢复网络或重启电脑后非零退出，避免留下「App 没了但还在拦」的状态。
+  4. **卸载防断网兜底与超时子孙进程清理**：`uninstall.sh` 在删除 App 包和桌面「AlwaysConnect 恢复网络.command」之前，执行有界 `pfctl -a com.apple/300.AlwaysConnect -s rules` 复核（仍有规则或无法确认时重试一次 `-F all` / `-F rules`）；若仍无法确认拦截已清，**拒绝删除 App 与桌面恢复工具**并提示先恢复网络或重启电脑后非零退出，避免留下「App 没了但还在拦」的状态。两脚本的超时终止统一经 `collect_tree_pids` / `terminate_tree`（纯 Bash 3.2 + `/bin/ps` 递归发 `SIGTERM` 后合并首尾快照补发 `SIGKILL`），确保连同忽略 `SIGTERM` 的孙进程一起结束，并在文件与无盘两种模式下均保留超时前已输出的恢复进度（`uninstall-test.sh` 第 7～8 节与 `reset-network-test.sh` 覆盖）。
 - **验证级别**：`scripts/reset-network-test.sh`（忽略 `SIGTERM` 子进程超时返回 124、零 perl/python、禁 `$TMPDIR` 与 root 私有目录检查、恶意 `ALWAYSCONNECT_RESET_CMD_TIMEOUT` 算术注入负例、无盘管道限时模式、PF→路由→DNS 顺序与 Bash 3.2 `note_failed`）、`scripts/uninstall-test.sh`、`scripts/recovery-shortcut-test.sh`、`scripts/network-fallback-test.sh`、`scripts/emergency-fault-test.sh`（`FLT-04`：5 入口录制 + 全量 `fail`/`hang` 逐次注入 + 4 项卸载 PF 拦截兜底 + 磁盘满同时 `scutil` 卡死 + 存活后台服务重装 PF 复清）及来宾真内核用例 `FLT-05`（`scripts/vm-tests/release_recovery_cases.py`，交虚拟机批次执行）。
 
 ## 一百四十六、乙批测试覆盖：状态×事件表、落盘文件、升级、边界输入与显示一致（2026-12-30）
@@ -8194,7 +8194,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 - `faults.rb` 放宽 `clock-jump` 支持负数回拨（`+-7200` 秒）并新增 `timezone` 时区切换；`mock_cstp_gateway.py` 新增 `session-timeout`（下发 `X-CSTP-Session-Timeout`，到期作废旧 cookie 并发送 CSTP `DISCONNECT`）；`host.py` 的 `stage_cstp_identities` 支持 `client_valid_seconds`（用 OpenSSL CA 签发短有效期客户端证书，在连着 VPN 期间真实过期）。
 - 来宾用例：`TIME-01`（时钟回拨 `-3600` 秒不断线且掉线仍按单调时钟秒级重连）、`TIME-02`（切换 `America/New_York` / `Asia/Tokyo` 时区）、`TIME-03`（网关会话上限被踢后零泄漏重新认证恢复）、`TIME-04`（客户端证书在连着期间过期，掉线重连时拦截不漏并明确报过期、可手动恢复直连）。
-- 反复暗唤醒闭环（`TIME-05`）：在 `network_fallback` 与 `env_soak_tests` 中模拟连续 10 轮睡眠-短暂暗唤醒（无物理网），验证兜底租约不误触发 `reset-network`、墙钟回拨仍按清醒单调时间到期、网络闸门全程保持拦截零空窗、出口保护缓存失效重建、断开立即解封不困住用户；待专责线程交付来宾睡眠唤醒通知夹具后可直接对接实跑。
+- 反复暗唤醒闭环（`TIME-05`）：在离线 `network_fallback` 与 `env_soak_tests` 覆盖时钟回拨与 10 轮暗唤醒的同时，已正式接入 `Guest.pause` / `sleep_fixture.py` 升级为 `method = "vm"`（`scripts/vm-tests/env_time_soak_cases.py:case_time_05` + `cases_time.rb:case_time_05`），并在真实签名来宾虚拟机单槽实跑 1 次即通过（`0057104f`，`diagnostic-d301682478.json`，来宾耗时 74.7 秒）：已连隧道下连续 10 轮 2s/1s 暗唤醒（宿主机 29.10s / 来宾墙钟跳变 30s）未误重置网络并恢复可达；掉线拦截期 2 轮暗唤醒（5.01s / 6s）9.13 秒抓包 `forbidden_packets = 0`、`new_dns_packets = 0`、`ipv6_probe_packets = 0`、`kernel_drops = 0`（19 次并发探测全拒）；断开 1.52 秒恢复直连。
 
 ### 148.4 C-10 长时间运行资源稳定（`SOAK-01`–`SOAK-03`）
 
@@ -8336,6 +8336,78 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - `OWN-TUN-09`（`scripts/vm-tests/cases_connected.rb`）同步改为两段验证：先用 `reject-session`（401）断言重连 `logins: 1`，再用 `reject-connect`（503）断言保留会话 `logins: 0`。
 - 自动化单测与整环回归（`DROP-22`）：`core/src/oc_engine/hand_back.rs` 单测 + `core/src/oc_engine/transient_gateway_tests.rs` 整环（覆盖 401/403/500/502/503 带与不带 `Retry-After`/504/429/未知码 520/无响应断开、503 恢复 0 次登录、持续 503 达 5 次与时间窗上限仅重登 1 次、上限重登拿回新会话后建隧道又连遇 503 绝不二次要手机确认、断线保护全程不漏与随时断开、手动重登不受影响）及 `scripts/mock-cstp-gateway-test.py`；提交 `c21bec52` 保留未修复代码上的复现用例。待本机负载回落或集成 CI 跑通 Rust 单测与虚拟机 `OWN-TUN-09`。
 
+## 一百五十二、消除只开代理出口保护竞态误拒与控制通道拒绝误报（2026-12-30）
+
+### 152.1 只开代理启用出口保护后的并发误拒（`PRX-20` 根因修复）
+- **现象与根因**：在只开代理模式下启用出口保护后，首次访问受保护 HTTPS 网站偶发被立即重置（`curl 35`）。查清非测试服务端未就绪，而是产品内两处并发竞态：
+  1. App 端 `HelperClient.applyEgress` 在 `setEgressProtection` 返回成功后异步触发 `syncProxyOnly()` → `setDirectRuleText`，即使规则未变，`ProxyOnly::update_rules` 仍无条件调用 `sync_all(None)`，后者无条件调用 `ctl.update(cfg)` 递增 `epoch` 并作废正在进行中的首条 `probe_via_relay`（返回 `"block"` 导致 TCP RST）；修改无关分流规则也会触发同一无谓作废。
+  2. `Routing::set_egress` 每次同步都先执行 `prev.set_relay_opener(None)` 再重新写入 `g.set_relay_opener(Some(opener))`，即使新旧为同一个 `Controller` 也会短时清空 `relay_opener`，并发到达的 `check_connection` 见到 `None` 即立即拒绝（TCP RST）。
+- **修复契约**：
+  - `ProxyOnly::update_rules` 仅在「规则列表未变化且当前无重定向错误（`self.error.is_none()`）」时直接返回；上次重定向失败（`REDIRECT_FAILED`）时再次推送相同规则仍会重试 `sync_all(None)` 恢复。
+  - `ProxyOnly::sync_all` 改为调用 `Controller::update_if_changed`，仅在出口保护配置实际变化时刷新 `epoch` 与缓存（换网仍走 `ctl.invalidate()`，代理变更仍走 `reconcile_proxies`）。
+  - `Routing::set_egress` 先在新 `RelayGate` 安装 `relay_opener` 并替换 `self.egress`，仅当旧控制器与新控制器不是同一实例（`!RelayGate::same_controller`）时才清空旧 `relay_opener`，彻底消除并发空窗。
+- **验证级别**：Rust 确定性并发单测（`core/src/split_proxy/tests/foresight_tests.rs`：`proxy_only_noop_and_unrelated_rule_updates_do_not_abort_inflight_egress_probe`、`set_egress_reattaching_same_controller_never_drops_relay_opener`；`core/src/proxy_only.rs`：`update_rules_with_same_lines_retries_after_redirect_error`），修复前均稳定复现失败、修复后稳定通过；待集成后经虚拟机 `PRX-20`（无重试）复验。
+
+### 152.2 控制通道被立即拒绝时消除 `ac_control_connect` 的 `EINVAL` 误报（`SEC-01` 根因修复）
+- **现象与根因**：`SEC-01` 连续 20 次以未签名客户端连控制套接字时，第 13 次偶发返回 `unavailable`（「菜单栏 App 未运行，或控制通道不可用」）而非 `rejected`，但 App 与控制服务并未退出或重启。`ControlClient.swift:170` 已对对端挂断后的 `setsockopt` `EINVAL` 做了容忍，但 `core/src/control/socket.rs` 的 `connect()` 在 `connect_timeout()` 之后调用 `socket.set_write_timeout(Some(5s))?`；当服务端在 `acceptReady()` 里校验签名失败并立即写回拒绝报文后挂断时，macOS 对已挂断 Unix 套接字的 `setsockopt(SO_SNDTIMEO)` 返回 `EINVAL`（`os error 22`），导致 `ac_control_connect` 返回 `-EINVAL`，上层误判为「App 未运行」。
+- **修复契约**：在 `connect()` 中将 `socket.set_write_timeout(Some(5s))?` 移到 `socket.connect_timeout(...)` 之前，确保无论服务端多快拒绝并挂断，客户端都能拿到有效描述符并读出缓冲区里的 `rejected` 报文。
+- **验证级别**：Rust 确定性并发单测（`core/src/control/socket.rs::tests::connect_survives_immediate_peer_rejection_and_hangup`），修复前稳定在 300 次内复现 `os error 22 (EINVAL)` 失败，修复后连续 5×500=2500 次全过。
+
+### 152.3 鼠标在底部工具栏上时锁定面板窗口高度（`UI-07` 根因修复）
+- **实测测量**：打开菜单栏面板时，`PanelPathCard` 初始 `pending` 面板高 `502.0 pt`，`NetworkQuality` 首轮探测（最长 2.5 s，后每 2 s 复测）、更新提示或报错出现后，面板向下拉伸（2 行建议 `+34 pt`、`UI-07` 2 行建议 + 2 行提示 `+72 pt`、3 行建议 + 链接 + 2 行提示 `+87 pt`），把底部工具栏（「设置」「诊断包」「恢复网络」「退出」）在鼠标底下推走。
+- **修复契约**：
+  - 正常状态面板保持原有紧凑高度（`502 pt`，底部不预留空白）。
+  - 在 `PanelHostingView` 通过单个 AppKit `NSTrackingArea`（无计时器，绑定底部 `56 pt` 工具栏区域并在 `mouseEntered`/`mouseExited` 校验 `trackingArea === toolbarTracking`）配合 `PanelController.place` / `nextFrame`：鼠标位于底部工具栏上时，忽略增量 `setFrame` 并记 `deferredResize`，多出的网络卡、更新提示或报错内容留在上方 `ScrollView` 内，底部工具栏纵坐标位移为 `0.0 pt`；鼠标移出底部工具栏（含 `updateTrackingAreas()` 重算时 `pointerInToolbar` 从 `true` 变为 `false` 且不会触发 `mouseExited` 的情形）后立即按最新 `fittingSize` 调整窗口高度。
+  - 「退出」确认行与「恢复网络」确认行一致，放在底部分隔线上方、滚动区下方；鼠标停在工具栏上点击「退出」或「恢复网络」时，滚动区让出高度、工具栏纵坐标不变、确认文字与两个按钮完整可见且确认按钮绝不落到鼠标底下。
+- **验证级别**：Swift 离屏 `NSHostingView` 回归测试（`core/scripts/ConnectionsUITest.swift` / `scripts/connections-ui-test.sh`），覆盖正常态 `502 pt` 基线、鼠标在工具栏上时网络卡最长建议加提示 / 更新提示 / 报错三种变高场景（按钮纵坐标 0 pt 偏移且溢出留在滚动区）、鼠标停在工具栏上点击「退出」与「恢复网络」（工具栏纵坐标不变、确认文字与双按钮完整可见、鼠标位置下无确认按钮）、`updateTrackingAreas()` 从 `true -> false` 无 `mouseExited` 触发推迟高度恢复，及移出后恢复自然高度；并离屏输出 `normal.png`、`longest-notice.png`、`hovered-locked.png`、`quit-confirm.png` 供目检；待集成后经虚拟机 `UI-07`（先悬停按钮再读位置点击，无重试）复验。
+
+## 一百五十三、第二轮交叉审查修复：恢复网络启停、退出收尾与多版本救急（2026-12-30）
+
+对应 `review2-b` 的 R2-12A/B、R2-12C、R2-11A/B/C 与低项 4。
+
+### 153.1 面板「恢复网络」期间后台服务被 launchd 重新拉起（R2-12A/B）
+- **现象与原因**：`reset-network.sh --from-app`（面板「恢复网络」、「强制恢复网络」与 `dev-helper.sh recover` 共用）原只发 `launchctl kill SIGTERM` 与 `kill -9`，未先 `launchctl bootout`。恢复期间面板 2 秒轮询（`MachServices`）或 `kill -9` 触发 `KeepAlive.Crashed` 会立刻由 `launchd` 拉起新后台服务：不仅让结束前的最终复核（§145.4）误报「没能确认 AlwaysConnect 已停止」，若拉起抢在删 `guard.json` 之前还会执行 `adopt_at_start()` 把封网规则重新装回。同时原先 `launchctl bootstrap` 排在最终复核之前，重登记后立即被面板唤醒也会撞上同一误报。
+- **做法**：
+  - `stop_background_service` 与 `daemon_quiescent` 对 `--from-app` 与独立脚本统一先 `launchctl bootout system/com.alwaysconnect.app.helper`（绝不调 `launchctl disable`）并等待进程与登记均退出，再对残留进程 `kill -9`。恢复全程 `KeepAlive.Crashed` 与 `MachServices` 均无法拉起新服务。
+  - 将空闲重登记移到最终安全复核（确认无残留进程、`guard.json` 已删、PF 锚点已空）之后，由 `reload_background_service` 执行并最多重试 3 次（规避 `bootout` 尚未完全释放域时的瞬态退出码 37）；在 `--from-app` 下即便前面的步骤报错，只要没有残留后台服务进程仍会重新登记空闲服务，不留「服务永久停用」状态。救急脚本仍不依赖 App 与网络。
+  - 中断兜底：在 `EXIT` 清理 `on_recovery_exit` 中补上同等条件的空闲重登记（已 `bootout`、非 `--keep-unloaded`、无残留后台服务进程且尚未执行过重登记），并接管 `HUP`、`INT`、`TERM` 走同一出口，同时继续清理临时目录，避免脚本中途被中断后服务一直未登记到下次重启。
+  - 残留进程提示：后台服务始终无法结束导致暂未重新登记时，`# 6 verify` 在普通恢复、清理检查和网页仍打不开三种回执中均明确提示下一步「请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）」。
+  - 面板与防重连：`HelperClient.resettingNetwork` 改为 `@Published`（同步进设置进程快照）；恢复期间 `PanelView` 在 `!manager.helperAvailable` 分支优先显示「正在恢复网络…」，不闪出「后台服务未运行：断线时无法封网 · 安装后台服务」，`HelperClient` 跳过 `refreshStatus()` 与 `probeHelperUnavailable`，且 `helperTransportLost` 传入 `resetting: resettingNetwork` 由 Rust 状态机（`core/src/on_demand/runtime.rs`）抑制 `recover_service`，不会自动重连 VPN。
+- **验证级别**：脚本级（`scripts/reset-network-test.sh` 的 `from-app-race-harness.sh`、`interrupt-harness.sh` 与 `# 6 verify` 断言覆盖 4 种竞争、bootout 期间与之后 TERM/HUP/INT/异常退出中断兜底及残留进程重启提示；`scripts/helper-installer-test.sh` 覆盖面板状态与防自动重连接线；去掉修复前均确认失败）。已登记虚拟机回归用例 `OWN-TUN-31`（连模拟网关开断线保护 → 面板点「恢复网络」→ 核对不闪「安装后台服务」/不误报失败/不自动重连 → 再连成功），待虚拟机排队实跑。
+
+### 153.2 恢复网络延迟写盘与收尾状态补齐（R2-12C）
+- **现象与原因**：`ActionDispatcher` `"recover"` 原在弹管理员密码框之前就调用 `prepareForNetworkReset()` 写盘设置 `proxiesPaused = true`、`egressProtection.enabled = false` 并断开活跃连接；用户点取消密码框后，磁盘上的代理与出口保护仍保持关闭，没有恢复。同时 `networkResetFinished()` 未清 `helperUnresponsive` / `awaitingRestartRecovery`，`forcedRestoreDone()` 未调用 `pushDirectDomains()` / `refreshHeld()`。
+- **做法**：
+  - `prepareForNetworkReset()` 仅置 `resettingNetwork = true` 并暂停 `onDemandDisconnect`，不写盘、不停代理、不断开当前会话；`ActionDispatcher` 在 `NetworkReset.run` 返回之前不广播 `notifyPreferencesChanged()`。
+  - 用户取消密码框（或未签名构建未实际执行恢复脚本）时调用 `networkResetCancelled()`，仅清除 `resettingNetwork` 并恢复 `onDemandDisconnect`，磁盘设置与当前连接原样保留。
+  - 密码通过、脚本实际执行完毕（`.restored` 或已执行的 `.failed`）后，由 `networkResetFinished()` 写盘暂停代理与出口保护、清理本地中转与会话/恢复状态（含 `helperUnresponsive`、`awaitingRestartRecovery`、`proxyOnlyRunning`），并触发 `notifyPreferencesChanged()`、`refreshStatus()`、`refreshHeld()`、`pushDirectDomains()`。
+  - `forcedRestoreDone()` 补齐 `refreshHeld()` 与 `pushDirectDomains()`，确保强恢复重登记后台服务后规则同步到位。
+  - 恢复执行确认标记：`RootBootstrap.recoverScript` 仅在管理员授权与 root 验签全部通过、即将调用 `reset-network.sh`（并以 `2>&1` 合并输出避免 `osascript` 在非零退出时丢弃 stdout）前一刻输出固定行 `AC_RESET_STARTED=1`。`NetworkReset.classify`（由 `NetworkReset.run` 与 `HelperInstaller.forceRecover` 共用）见到该标记才判定脚本已执行；任何非 `-128` 的系统授权错误、未签名构建或验签失败均不含该标记，按取消处理（`networkResetCancelled()` / `forcedRestoreAbandoned()`）、原样保留磁盘代理与出口保护设置，并把真实错误原因展示给用户。
+- **验证级别**：生产 Swift 代码接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）、`NetworkReset.classify` 编译单测（`scripts/helper-installer-test.sh`）与 `RootBootstrap.recoverScript` 10 组执行标记行为断言（`scripts/privileged-bundle-test.sh`），去掉修复前均确认失败。
+
+### 153.3 退出台账空转、退出重入与断开态后台服务崩溃重试（R2-11A/B/C）
+- **R2-11A（退出时台账清理失败导致后台服务常驻空转）**：
+  - 原因：正常退出释放 PF 后，若 `route-ledger` 清理失败，`localNetworkHeldLocked()` 恒返回 `true` 且无人再试 `undoJournalAtStart()`，使 `isFullyIdle` 永为 `false`，后台服务每 15 秒空转直至重启。
+  - 做法：在 Rust `core/src/oc_engine.rs` 新增 `idle_exit_step`（经 `ac_oc_idle_exit_step` 暴露给 `HelperDaemon`）：有活跃会话或 PF 仍拦截（如 App 崩溃 120 秒宽限期）时绝不退出并清零计数；PF 已放开且仅剩 `route-ledger` 时，在快速退出（每 5 秒）与常驻空闲（每 15 秒）检查中最多重试 3 次 `undoJournalAtStart()`，若成功则立即走正常空闲退出，若 3 次后仍失败则保留磁盘台账供下次启动或恢复脚本处理并干净退出，不再永久空转。
+- **R2-11B（强制恢复密码框等待期间再次 ⌘Q 重入退出）**：
+  - 原因：弹出 `QuitRecovery` 强制恢复窗口前先将 `quitting` 复位为 `false`，选「强制恢复网络并退出」打开管理员密码框期间再按 ⌘Q 会重新进入 `applicationShouldTerminate:`。
+  - 做法：在 `QuitRecovery.Phase` 显式区分 `idle` / `shuttingDown` / `awaitingForcedRecovery` / `exiting`；在关闭中或等待强制恢复弹窗/密码框期间收到重复 ⌘Q 返回 `.terminateCancel`（既不重入也不误杀正在运行的恢复），仅在用户取消或恢复失败时回到 `idle`；系统关机/注销仍立即放行。
+- **R2-11C（断开状态下后台服务崩溃仅重试一次）**：
+  - 原因：`scheduleRestartRecovery(wasActive: false)` 原把 `awaitingRestartRecovery` 置为 `false`，导致第 0 次 2 秒尝试超时后第 1～5 次重试全部被 `guard self.awaitingRestartRecovery` 提前截断，未连 VPN（如仅开分流代理或断开封网态）时服务稍晚拉起就永远停在未连接。
+  - 做法：拆分 `restartRecoveryPending`（控制最多 6 次有界重试，收到应答或重试耗尽后清零）与 `awaitingRestartRecovery`（仅 `wasActive == true` 时屏蔽服务初连的 `disconnected` 推送）。断开态服务崩溃也会持续重试至服务应答，自动 `markHelperReachable()` 并 `pushDirectDomains()` 恢复分流代理/出口保护，且绝不自动连回 VPN。
+- **验证级别**：Rust 单测（`core/src/oc_engine/recovery_tests.rs::idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear`）、生产 Swift 接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）与 `QuitRecovery.Phase` 编译单测（`scripts/helper-installer-test.sh`），去掉修复前均确认失败。
+
+### 153.4 升级后未更新后台服务时不复用旧版救急脚本（低项 4）
+- **现象与原因**：`RootBootstrap.recoverScript` 为兼容磁盘满与移动 App（§140.3、§140.5）总是优先执行已装在 `/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh` 的 root 私有脚本；升级 App 后尚未更新后台服务时，该脚本仍是旧版本（缺少新版救急修复），而新 App 包内已有新版脚本。
+- **做法**：`RootBootstrap.recoverScript` 与 `PrivilegedBundle.runRecover` 新增 `preferInstalled: Bool = true`，由 `NetworkReset.run` 与 `HelperInstaller.forceRecover` 传入 `HelperInstaller.installedHelperMatchesBundle`。版本一致时保持原有零写入快路径；升级后版本不一致（`preferInstalled == false`）时优先创建并深验签新版 App 快照执行新版 `reset-network.sh`，不将 `run_verified_snapshot` 置于 `||` 左侧（避免 bash 禁用函数内 `set -e`），对 `find`、`readlink`、`chown`、`chmod`、`codesign` 每一步均显式 `|| { echo … >&2; exit 1; }` 故障关闭，仅在 App 已被移动或 `mktemp`/`ditto` 失败（如磁盘满）时通过变量 `SNAPSHOT_UNAVAILABLE=1`（不占用退出码）回退到已验签的 root 私有已装脚本。
+- **验证级别**：脚本与编译单测（`core/scripts/PrivilegedBundleTest.swift` / `scripts/privileged-bundle-test.sh` 验证两种顺序、`bash -n` 语法，并逐一注入 `readlink`/`chown`/`chmod`/`find`/`codesign` 失败、新版脚本退出码 2、磁盘满 `mktemp`/`ditto` 失败与移动 App 10 组行为断言；`scripts/helper-installer-test.sh` 验证两处调用方传参，去掉修复前确认失败）。
+
+### 153.5 终审提权与隐私边界收口（R4-C1、R4-C2、R4-C5）
+- `scripts/uninstall.sh`：root（`id -u == 0`）不再读取 `ALWAYSCONNECT_UNINSTALL_ROOT` / `ALWAYSCONNECT_UNINSTALL_HOME`，与 `ALWAYSCONNECT_RESET_CMD_TIMEOUT` 保持同一护栏（R4-C1）。
+- `Sources/Helper/HelperDaemon+Handover.swift`：`ALWAYSCONNECT_DEBUG_CHILD_OUTPUT` 限制为仅 `TestSeam.isActive`（非 root 测试模式）生效，且 `shutdownFinish` 同步清空 `enginePasswords` 与 `pendingConnectPasswords`（R4-C2）。
+- `scripts/dev-helper.sh`：手动 `sudo dev-helper.sh install`（无 `--verified-snapshot`）的快照在 `codesign --verify --strict --deep` 之前补齐外部符号链接拒止、`chown -R root:wheel` 与 `chmod -R go-w`（R4-C5）。
+- **验证级别**：脚本级与编译单测（`scripts/uninstall-test.sh`、`scripts/helper-installer-test.sh`、`scripts/network-fallback-test.sh` 与 `scripts/build-local.sh`，去掉修复前均确认失败）。
+
 ## 一百五十五、第二轮用户路径对照修复：新旧升级混用、断线保护/出口连点竞态与跨重启令牌（2026-12-30）
 
 第二轮按 12 条真实用户操作路径将集成代码与 `v0.7.33` 逐行对照审查后，本批收口下列 12 处产品缺陷与回归验证（含 `0.7.33 → 0.7.36` 混用期虚拟机用例 `MIG-05`）：
@@ -8361,3 +8433,134 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **Rust 单测**：`hand_back::tests`（4/4，先证 301 红灯后绿）与 `network_guard::tests`（33/33，先证跨重启 `pf-release-token` 红灯后绿）。
 - **Swift 整环与单元测试**：`scripts/session-test.sh` 新增 `drop-on-mid-connect-no-relay-starts-new-engine`（R2-8A）与 `drop-off-on-with-egress-keeps-session-cookie`（R2-8B），均先证红灯后与 6 条交接/重连回归共 8/8 绿灯；`scripts/gateway-status-test.sh`（R2-10A/7A 红→绿）与新增 `scripts/round2-app-fixes-test.sh`（R2-8D/8E、低项 1/5 红→绿，及 R2-5A/5B、R2-8C、R2-10C 全绿，已接入 `scripts/local-checks.sh`）。
 - **虚拟机回归用例（已编写并登记，待虚拟机队列执行）**：`MIG-05`（`scripts/vm-tests/service_cases.py:case_mig_05` + `scripts/vm-tests/cases_service.rb:case_mig_05` + `spec/vm-tests/cases.toml`），安装 `v0.7.33` 并开启断线保护与出口保护连上隧道，保留旧后台服务替换候选版 App，依次验证混用期隧道 DNS 保留、掉线封网持锁、断开、恢复网络，再更新后台服务并确认自动重新接上。
+
+## 一百五十六、连接/断开/强停编排迁入 Rust 纯状态机与穷举模型检验（2026-12-30）
+
+### 156.1 背景与统一事务模型（根除 R3-1、R3-2、R2-9A/9B、SH-1～SH-4）
+- 连续三轮交叉审查均在 `HelperDaemon` 的断开、重连、超时强停回调交错中暴露竞态（R2-9A/9B、R3-1、R3-2）：根本原因是 Swift 侧分散维护了 `stoppingEngine`、`stoppingParameters`、`stoppingDeadline`、`stoppingTimeoutGeneration`、`startGeneration`、`activeParameters` 六组可变变量，靠各异步回调自行记住检查顺序。
+- 按「常驻逻辑用 Rust，Swift 只做系统外壳」硬规则，新增纯状态机 `core/src/session_handover.rs`（`SessionHandover`），经 3 个 §79.5 合规 C ABI 入口（`core/src/ffi/handover.rs`：`ac_handover_new`、`ac_handover_free`、`ac_handover_step`）与 `Sources/Helper/HelperDaemon+Handover.swift` 接入，`HelperDaemon.swift` 与 `HelperDaemon+Shutdown.swift` 删除上述全部 6 组旧变量，Swift 只把事件送入 Rust 并按返回 `Action` 列表顺序执行。
+- **核心不变量与事务机制**：
+  - 每个引擎实例分配单调 `EngineId`，每次停止分配唯一事务号 `StopTxId`，每次外部 `connect` 请求分配 `ConnectReqId`。
+  - 任意时刻最多一个 `active` 与一个 `stopping`，两者互斥，绝不并发存在两个活 `openconnect`。
+  - 停止期间的新指令（`Connect` / `Disconnect` / `StartLoginHolder`）只更新当前 `StoppingTx.intent`（被取代的 `ConnectReqId` 立即回复 `false`，保证每个连接请求恰好回复一次），不覆写 `tx`、`kill_in_flight` 或 `abandoned`；第一条匹配当前 `(tx, engine)` 的结束回调（`EngineStopped` 或 `ForceKillDone`）原子消费事务并执行清理或启动，非当前 `tx` 的迟到回调一律返回空动作、不碰任何共享状态和网络（根除 R3-1、R3-2）。
+  - **强停后先还原路由再启新引擎且不撤 PF（R2-9A/9B）**：旧引擎被 `killChild()` 标为 `abandoned`（或被 `StartLoginHolder` 抬高 `own:<gen>`）后，其迟到的 `finish_manual_stop` 会跳过路由清理；状态机在发出 `StartNewEngine` 之前先发 `RestoreRoutesKeepingGuard`（`ac_oc_restore_routes_keeping_guard`），清理 `route-ledger`、隧道 DNS 与代理转发接管而不触碰 `NetworkGuard` PF。
+  - **凭据隔离与脱敏**：`ConnectParams` 中的 `password_tag` 仅保存本进程随机 32 字节盐的 SHA-256 摘要（且 `fmt::Debug` 显式脱敏为 `<redacted>`），绝不跨 FFI 传明文密码也不打印日志；明文密码仅留在 Swift 内存按请求/引擎编号存放，引擎停止、终态、启动失败或关停时立即清除。
+
+### 156.2 过渡态显示（R2-9C）、等手机确认不重发密码（R2-6A）与边界收口（SH-1～SH-4）
+- **断开 0–5 秒过渡态（R2-9C）**：用户断开进入停止事务时，状态机立即发出 `PublishState(Disconnecting)`（Helper 推 `state=0, detail="正在断开…"`，保持 `reasonCode=0` 使 `whenOwnEngineStopped` 继续等待登出）；App 侧 `HelperClient.isDisconnecting` 使 `switchIsOn == false`、`showsConnected == false`（CLI `alwaysconnect connect` 不再被吞，面板不再误显绿盾「已连接」），期间 `updateNetworkHeld` 仅查 PF 持锁（不因旧 `route-ledger` 尚未卸完误判封网），四端统一显示「正在断开…」，CLI `status --json` 输出 `connection.state = "disconnecting"`，`wait --until disconnected` / `direct` 持续等待至 `ManualStop` 收尾完成（同步登记于 `docs/cli-control-plan.md §3.8`）。
+- **等手机确认时改保护设置（R2-6A）**：在 `Connecting / Authenticating / AwaitingApproval` 阶段关出口保护，或开着出口保护时关断线保护，状态机不终止等待中的登录、不重发密码、不多弹手机确认；关断线保护立即发出 `DisableDropProtectionAndReleaseGuard` 放开网络，同时立即下发 `UpdateEngineEgress` / `UpdateEngineDropProtection`，待登录成功到达 `Connected`（会话 Cookie 已写入 `session.json`）后自动发起 `keep_session = true` 同登录无缝重启切回普通隧道；相反，等手机确认时**开**出口保护（当前引擎无闸门）仍立即重启先拦住，不放松保护。
+- **交接期断开清会话（SH-1）**：无论处于活跃态、同账号交接（`keep_session = true`）还是空闲态，`Event::Disconnect` 与断开事务收尾均发出 `Action::ClearSavedSession` 删除 `session.json`，同时 `core/src/oc_engine/lifecycle/process.rs` 在 `c.stop_requested || self.stopping` 为真时不再写回 Cookie，确保断开后磁盘上不残留会话凭据。
+- **`StartLoginHolder` 预登录失败无后续 `connect` 的最终状态与用户出路（SH-2）**：若无证书连接正在运行（`active = Some(eng1)`）时打开断线保护触发 `StartLoginHolder`，状态机立即将已失效归属的旧引擎 `eng1` 移入 `StoppingTx(IdleKeepingGuard, login_holder_interleaved: true)` 停掉并推 `ConnectingRestart`（保留 `handover_login` 以兼容随后的同账号 R2-8A/8B 连接）。若预登录准备随后失败（如无网关缓存，`installProtectedLogin` 失败且不再发 `connect`）：
+  - 旧引擎退出后状态机执行 `RestoreRoutesKeepingGuard`（清理旧路由、**不撤预登录 PF**，保持故障关闭零漏流量），并推 `PublishState(StoppedHolding)`（`state=0, detail=""`），最终收敛到「无活引擎、无脏路由、PF 拦截保持、界面与封网一致显示未连接仍处暂停或登录保护提示（绝不显示已连接）」的确定态；
+  - 用户随时可点面板「断开 / 恢复直连」或执行 `alwaysconnect disconnect`（触发 `Event::Disconnect` → `RestoreAllAndReleaseGuard` + `ManualStop`）一键回到直连网络，不会被困住。
+- **启动失败恢复只开代理与 SIGTERM 收尾（SH-3、SH-4、Shutdown）**：`StartEngineFailed` 清除 `active` 后补发 `ReconcileProxyOnly` 与 `StoppedHolding`，确保被交接暂停的只开代理自动恢复且界面不卡死；`SetDropProtection(false)` 同步复位 `login_hold_superseded`；`shutdown(releaseNetwork:)` 经 `Event::Shutdown` 原子取出在途引擎并取消待回复连接，避免 SIGTERM 与断开收尾事务互相打架。
+
+### 156.3 验证级别
+- **Rust 穷举模型检验与单测**（`core/src/session_handover/tests.rs` + `core/src/control/mod.rs`，18/18 全绿，0.39 s）：
+  - `exhaustive_unpruned_all_7_event_sequences`：零剪枝穷举 15,951 条完整 7 事件序列（按先强停与先正常停两种异步排空序共 31,902 次终态校验），5 条核心不变量 0 违背；
+  - `exhaustive_all_event_interleavings_depth_7`：将 `Connect(A/B)`、`Disconnect(User/AppGone)`、`StartLoginHolder`、`SetDropProtection`、`SetEgressActive`、`Connected`、`EngineTerminal`、`StartEngineFailed`、`WaitTimeout`、`EngineStopped`、`ForceKillDone` 全量交叉穷举，遍历 49,258 个状态（28,006 叶子），去掉豁免条件并新增「断开后磁盘无会话」与「界面状态与封网一致」两条不变量，0 违背；
+  - `exhaustive_policy_toggles_and_approval_wait_depth_7`：遍历 3,642 个策略切换与审批等待态，0 违背；
+  - 另含 15 条定向单测覆盖 R3-1a/b、R3-2/2b、R2-8a/b、R2-9a/c、R2-6a、SH-1～SH-4、`Shutdown` 与 `ConnectParams` 脱敏 `Debug`。
+- **模拟整环与四端一致验证**：`scripts/display-consistency-test.sh`（21 行状态含 `01e-disconnecting`，0 失败）与 `scripts/session-test.sh` 全量整环（含新增 `disconnect-pushes-disconnecting-immediately`、`double-disconnect-during-kill-restores-and-notifies`、`replace-timeout-kill-then-disconnect-completes`、`r2-6a-approval-toggle`、`sigterm-during-disconnecting-releases-cleanly`、`sh1-handover-disconnect`、`sh3-start-fail-proxy`、`disconnect-reconnect-stuck-engine-restores-routes-keeping-guard`、`replace-stuck-engine-kills-child-before-new-start`）。
+
+## 一百五十八、引擎单定时线程调度与休眠线程收口（SOAK-01 线程泄漏与起线程失败防丢重连，2026-12-30）
+
+### 158.1 现象、根因核实与原有时间语义
+- **现象**：`SOAK-01`（20 轮反复连接/断开，约 3 分钟）两次失败，后台服务线程数由 30 涨至 59、61。
+- **核实根因**：
+  1. `core/src/oc_engine/lifecycle.rs` 的 `Shared::after()` 与 `Shared::respawn_at()` 每次武装定时器均新起一个 OS 线程执行不可中断的 `std::thread::sleep(Duration)`；`Shared::cancel()` 仅将 `c.tokens[timer]` 清零，睡眠中的线程不会醒来退出。每轮连接会武装 `ApprovalUnanswered`（90–180s）、`ConnectHook`（45s）、`Challenge`（45–90s）、`ApprovalProbe`（3s）等，20 轮在 3 分钟内累积 30+ 个仍在死睡的过期定时线程（30 + 20 + ~10 = 60 左右，与实测完全吻合）。
+  2. `let _ = std::thread::Builder::new().spawn(...)` 静默吞掉起线程失败；一旦系统线程上限或内存压力导致 `respawn_at` 起线程失败，重连事件永久丢失，引擎停在断开态不再重连。
+- **原有时间语义（改造前后严格一致）**：
+  - 原 `std::thread::sleep(Duration)` 与 `Instant::now()` 在 macOS 均基于 `CLOCK_UPTIME_RAW`（系统休眠期间不走时）；改为 `Instant` 排期 + `Condvar::wait_timeout` 后，系统休眠期间同样不走时。
+  - 含休眠墙钟截止时间（`approval_probe_deadline_ms`、`connect_hook_deadline_ms`、`challenge.deadline_ms`、`respawn_deadline_ms`、`credential_sent_at_ms`）仍由 `self.now_ms()` 判定，清醒时长（`credential_sent_awake_ms`）仍由 `self.awake_ms()` 判定，唤醒或换网时仍经 `recheck_deadlines(c, woke)` 按墙钟与清醒钟补触发或重武装，行为完全不变。
+
+### 158.2 单定时线程调度器与起线程失败后路
+- 新增 `core/src/oc_engine/timer.rs`（`TimerScheduler`，新叶锁 `LockRank::OcEngineTimer = 99`，绝不在持锁时调用 `Inbox::send` 或 `Inbox::wake`）：
+  - **懒启动单线程**：引擎未设任何定时前占 0 线程；首次设定时起唯一一个 `"ac-engine-timer"` 线程，按 `(due, seq)` 升序触发（同截止时间按入队先后 FIFO）；队列为空时阻塞在 `Condvar::wait`（0 次 CPU 唤醒）。
+  - **即时取消与退出**：按 `TimerKey`（`Named(Timer)`、`Respawn`、`OfflineDeadline`、`NetWatch`、`StopKill`、`Once`）即时移除或覆盖并唤醒 `Condvar`；`stop()` 清空全部定时、`finish_terminal()` 停止定时线程、`Shared::run` 退出及 `Drop` 永久关闭调度器，定时线程毫秒级退出。
+  - **起线程失败后路**：若 `spawn` 返回 `Err`，记录日志 `[engine] timer thread spawn failed (...); falling back to engine loop timer wait`，保留队列条目并置 `fallback_active = true` 唤醒 `Inbox::wake()`；`Shared::run` 通过 `Inbox::recv_until(fallback_next_due())` 在既有的 `"ac-engine"` 线程上直接等到期并投递事件，保证重连与超时定时绝不丢失。
+
+### 158.3 常驻路径「起线程只为睡一会儿」全仓审计与一并收口
+- **已一并收口**：
+  1. `core/src/oc_engine/lifecycle.rs` `after()` / `respawn_at()` → 全部迁至 `TimerScheduler`。
+  2. `core/src/network_guard.rs` `allow_login_flow()`（`"ac-dtls-bootstrap"` 原不可中断睡 15s + 1s 轮询）→ 改用 `Guard.dtls_wake` 条件变量 + `dtls_flow_generation`，隧道连上、换流或释放时毫秒级唤醒退出。
+  3. `core/src/split_proxy/managed.rs` `sync_on_path()`（L285）与 `begin_handover()`（L574，`"ac-proxy-handover"` 原 100ms 轮询/死睡 15s `HANDOVER_GRACE`）→ 改用 `idle_cv.wait_timeout` 并在每次 `handover_token` 递增时 `idle_cv.notify_all()`，交接被取消或停止时零轮询即时退出。
+- **已逐项核查、无需改动（已有界或已改用条件变量）**：
+  - `core/src/ffi/proxy.rs`（`ProxyOnlyHandle`）：已用单 `OrderedMutex` + `OrderedCondvar` 并在 stop 时唤醒并 join。
+  - `core/src/network_guard.rs`（`"ac-guard-grace"`）与 `core/src/network_guard/login_deadline.rs`（`"ac-login-deadline"`）：均已用各自 `OrderedCondvar`（`grace_wake`/`login_wake`）且最多 1 个线程。
+  - `core/src/reroute.rs`（`"ac-reroute"`）：全局单工作线程（`running` 互斥，空闲退出，仅睡 ~250ms 防抖）。
+  - `core/src/oc_engine/lifecycle.rs` `signal_child_stop()`（`"ac-stop-kill"`）：每退出子进程至多 1 个、上限 1–3s 且每 50ms 查 `alive` 立即退，按 §141 刻意不拿 `Core` 锁。
+  - `Sources/App/*`：`Task.sleep` 属 Swift 结构化并发协程，不占 OS 线程。
+
+### 158.4 验证级别
+- **Rust 单测与 TSan（云端 Linux 实跑，登记为 `SOAK-04`）**：`core/src/oc_engine/timer_tests.rs` 覆盖 4 项回归：① 连续设置和取消 1000 次定时后 `worker_spawn_count == 1` 且进程线程数不增长；② 含 3600s 定时与重连定时的引擎停止后定时线程 2 秒内退出归零；③ 注入起线程失败后重连仍借主循环 `Inbox::recv_until` 正常触发；④ 乱序及同截止时间定时严格按 `(due, seq)` 触发且已取消项不触发（均已反证去掉修复必失败）。
+- **虚拟机实测**：`SOAK-01` 真实来宾 20 轮线程增长验收待合入集成分支后随虚拟机批次复跑。
+
+## 一百五十四、第二轮审查：重连收口、登录保护重试与开机离线续连（2026-12-30）
+
+承接第二轮用户路径交叉审查（`review2-b`）中的 R2-7C、R2-7D 及低项 2、3、6。
+
+### 154.1 `--script-tun` 同进程内部重连补齐稳定计时、连接时间与重连通知（R2-7C）
+
+- **现象与原因**：`--script-tun` 模式下 OpenConnect 进程内重连走 `begin_script_tun_reconnect` / `finish_script_tun_reconnect`（`core/src/oc_engine/split.rs`），此前只重装 PF 与直连路由，漏了结算旧隧道稳定时长（`settle_tunnel_stability`）、刷新新隧道建立时间（`tunnel_connected_at_ms`）、清除陈旧的 `server_disconnected` 标记以及发出 `reroute::CONNECTION`。
+- **做法**：在 `begin_script_tun_reconnect` 先结算旧隧道稳定计时并发出 `reroute::CONNECTION`；在 `finish_script_tun_reconnect` 隧道重新确认后（`c.tunnel_if.is_some()`）兜底结算稳定计时、复位暂时性网关错误与重登状态（`transient_attempts`、`transient_since`、`cookie_fallback_used`、`force_password_once`、`transient_password_in_flight`、`transient_password_attempted_at`、`silent_since`，与 `handle_hook("connect")` 对齐）、刷新 `c.tunnel_connected_at_ms = Some(self.now_ms())`、清零 `server_disconnected` / `server_disconnect_reason` 并发出 `reroute::CONNECTION`。
+- **验证级别**：Rust 核心单测（`oc_engine::r2_core_tests::script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes`），覆盖满 60 秒稳定重置与短于 60 秒不重置两条路径，修复前确认失败、修复后通过。
+
+### 154.2 重连途中登录期封网失败立即标记重装并启动 1 秒重试（R2-7D）
+
+- **现象与 60 秒窗口漏流核实**：`attempt-reconnect` / `reconnect`（路由未确认）/ `connect`（网关地址未获准）/ `reject_certificate` / `child_exited` 直接调用 `require_login_hold`；此前该函数失败只设 `pf_error` 而不设 `c.pf_needs_load = true`，导致 `schedule_repair` 认为无未完成工作而不排程 1 秒重试，拖到 60 秒巡检（`pf_audit_due`）才补救。
+  - **旧规则还在不在**：`pfctl -a com.apple/300.AlwaysConnect -f -` 原子替换失败时内核不清空已有锚点，`NetworkGuard::load_and_persist` 见 `s.record` 已有 `prior` 时仅回写 `prior` 而不卸载锚点（`core/src/network_guard.rs`）。因此只要此前 PF 处于启用且已成功装入连接态规则，旧连接态规则仍在内核里。
+  - **有没有流量能直接出去**：
+    1. **走 VPN 的普通流量**：自建连接 `allow_direct_egress_when_connected == false`，旧连接态规则底部依然是 `block drop out quick all`（`core/src/pf.rs` `generate_with_proxy`），因此只要旧规则仍在且 PF 开启，**普通流量不能经物理口直接出去**。
+    2. **分流直连表与网关端口（未收紧）**：开启分流时，旧连接态规则里仍挂着 `pass out quick on <phys> to <ac_direct>`（已解析的直连域名 IP）、对本地 DNS 的 53 端口放行与全端口网关放行，尚未收紧为登录期规则（登录期规则 `login_rules_with_proxy` 封全部 53 端口、移除 `<ac_direct>` 并仅放行网关 `port login_port`），所以这 60 秒内已入 `<ac_direct>` 的直连地址仍可直接出去。
+    3. **极端前提（PF 被外部关掉 / 上次已装载失败锚点为空 / 物理网卡已切换）**：若上述任一前提成立，这 60 秒内因无有效锚点保护，**所有流量都可能直接出去**。
+  - **证明方式**：
+    - 规则文本与回滚代码证据：`core/src/pf.rs`（`generate_with_proxy` 末尾 `block drop out quick all` 与 `login_rules_with_proxy` 差异）、`core/src/network_guard.rs`（`load_and_persist` 失败保留 `prior` 锚点不卸载）；
+    - 自动化用例证明：`oc_engine::r2_core_tests::require_login_hold_failure_marks_pf_needs_load_and_schedules_repair`（注入 `pfctl` 故障并保持网络事实不变且距 60 秒巡检尚远，修复前确认不设 `pf_needs_load`、不排程 1 秒重试；修复后立即置 `pf_needs_load = true`、故障恢复后约 1 秒自动重装登录期规则并经 `verify_login` 读回 `Status: Enabled` + 主规则锚点 + 锚点规则确认），并与 `network_guard::tests::external_pf_disable_is_detected_and_restored` / `crash_after_persist_before_pf_load_adopts_blocking_and_respects_grace` 互补覆盖。
+- **做法**：在 `require_login_hold`（`core/src/oc_engine/lifecycle/process.rs`）内部统一维护 `c.pf_needs_load`（失败或缺少网关地址时置 `true`，装载并验证成功或断线保护在锁内被关掉时清 `false` 并刷新 `last_pf_audit`），一次性覆盖所有 6 处调用，触发 `schedule_repair` 以 1 s → 2 s → 4 s 退避立即重试，不再苦等 60 秒巡检。
+
+### 154.3 503 重登上限触发密码兜底时遵守 `Retry-After`（低项 2）
+
+- **现象与原因**：`child_exited`（`core/src/oc_engine/lifecycle.rs`）在连续暂时性错误达到 5 次 / 3 分钟上限、首次切往 `force_password_once` 时直接调用 `self.spawn_next(c)`，未遵守该次 503 响应里的 `Retry-After` 延迟。
+- **做法**：当 `retry_after_delay` 大于 0 时改走 `self.respawn_after(c, delay)`（沿用 §151 的 60 秒上限与含睡眠时钟唤醒重算），无 `Retry-After` 时仍立即 `spawn_next(c)`。
+- **验证级别**：Rust 整环单测（`oc_engine::transient_gateway_tests::transient_cap_password_fallback_respects_retry_after`），修复前确认未等待即发出第 3 次尝试而失败、修复后按 45 秒 `Retry-After` 排程并在到时后用密码发起重试通过。
+
+### 154.4 后台服务重启接管登录期保护时保留「关掉局域网直连」（低项 3）
+
+- **现象与原因**：`NetworkGuard::adopt_at_start`（`core/src/network_guard.rs`）接管带 `login_port` 的 `guard.json` 时，直接重建 `Inputs::login(...)`，内部走 `LoginNetworks::default().on(physical)`（`lan_closed = false`），导致用户先前关掉「本地局域网直连」后，后台服务崩溃/升级重启接管时重新把局域网网段放开，且新进程的 `state.login.lan_closed` 也回到 `false`。
+- **做法**：在 `Inputs` 持久化可选字段 `lan_closed`（`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`，兼容旧版 `guard.json`），`apply_locked` 写入当前 `s.login.lan_closed`；`adopt_at_start` 同时结合 `saved.inputs.lan_closed` 与 `lan_left_out`（兼容无该字段的旧版记录）恢复 `s.login.lan_closed`，接管纯登录态时保留原 `allow_networks`，由分流隧道降级为登录态时用恢复后的 `s.login.on(...)` 计算，不再放开局域网。
+- **验证级别**：Rust 核心单测（`network_guard::tests::adopt_at_start_preserves_closed_lan_for_login_hold`），修复前确认重启接管后规则从 10 条变成 11 条（重新加入局域网放行）且 `is_lan_closed_locked()` 归假而失败，修复后重启接管及后续 `install_login` 均保持局域网关闭通过。
+
+### 154.5 断线保护和按需都关着时，开机无网等联网后自动续连（低项 6）
+
+- **用户预期确认**：用户已显式开启「启动时自动连接」（`autoConnectOnLaunch == true`），其余两条开机无网路径（断线保护开着时的 `ProtectedLoginRetry`，以及断线保护关着但进到 `oc_engine` 后的 `offline::Action::Resume`）都会在 Wi-Fi 连上后自动发起连接；仅当「断线保护关 + 按需连接关 + 尚未进引擎（如证书中继首次解析失败）」时，开机时网卡尚未就绪会直接失败停在断开态，联网后不再自动连，属于状态衔接缺口而非预期。
+- **做法**：在 `HelperClient+Connection.swift` 的 `startStoredConnection` 无断线保护分支，仅对自动启动（`start == .automatic`）且当前无物理网络（`PhysicalNetwork.current() == nil`）复用既有的 Rust `ProtectedLoginRetryMachine`（`requireDropProtection: false`），不装 PF 拦截、状态显示「等待网络恢复」，等 `NWPathMonitor` 回调 `protectedLoginPathChanged()` 发现物理网络就绪后立即进入正常直连登录；用户主动断开、切服或 `onDemand` 不允许连接（含密码被拒暂停自动连接）时均会取消等待，手动点击离线启动不进入无限等待。
+- **验证级别**：Swift/Rust 生产接线测试（`scripts/on-demand-test.sh` 经 `core/scripts/on-demand-wiring.py` 提取生产 `startStoredConnection` / `scheduleProtectedLoginRetry` / `protectedLoginPathChanged`），修复前确认失败、修复后覆盖无保护开机无网等待→联网后仅启动 1 次以及用户手动断开取消等待，全部通过。
+
+## 一百五十七、第二轮交叉审查与来宾实测补强：只开代理锁外刷新、唤醒与换 IP 托管代理、证书过期 TLS 提示（2026-12-30）
+
+### 157.1 只开代理换 IP 冷却后补刷改由单队列可取消任务驱动（`review4-a` 简化替代原后台重试线程）
+- **问题**：此前为只开代理同网段连续换 IP 节流后的补刷单独开了 `ac-proxy-ip-retry` 后台线程，又引入锁外 `DeferredIpRefreshJob/Result`、`rollback` 与进程级 `PROCESS_OWNER` 归属表；多轮交叉审查（`review2-a` #3、`review4-a` R4-1/R4-2）持续在该线程与主流程并行写 DNS/路由的窗口里发现竞态（锁外回滚误删活会话 `AlwaysConnect-Proxy/DNS` 造成漏流量、改规则递增 `generation` 永久丢弃在途 IP 更新）。
+- **契约**：
+  1. **去掉 `ac-proxy-ip-retry` 后台线程**，同时删除 `DeferredIpRefreshJob/Result`、`rollback`、`PROCESS_OWNER` 归属表、`generation` / `in_flight_job` 及 `LockRank::ProxyOnlyOwner`。
+  2. Rust `ac_proxy_only_update_network`（返回 `u32`，遵循 §79.5）遇到冷却期时**不起线程、不留待办**，直接返回剩余冷却毫秒数（`> 0`）；未受节流时直接完成更新并返回 `0`。
+  3. Swift `ProxyOnlySession.networkChanged()` 运行在串行 `HelperSession.queue` 上：收到 `waitMs > 0` 时安排一条可取消的 `DispatchWorkItem`，到期后仍在 `HelperSession.queue` 上重新读取当前最新网络并再次调用 `ac_proxy_only_update_network`；每次 `networkChanged()`、`stop(handover:)` 或换会话都会先取消旧任务。所有规则、出口保护、换网与停止均在同一串行队列上依次执行，彻底消除并发回滚竞态且零额外常驻线程；状态读取仍走不加锁的 `StatusView` 快照（§141）。
+  4. **最坏情况下断开耗时**：单次 `update_network` 内的外部命令均有硬上限（`scutil` 写 DNS 上限 2 秒，§141；`routes.repoint_via` 单条路由命令上限 2 秒；正常仅换 IP 且 DNS 已注册时不调 `scutil`）。若用户在冷却到期补刷刚开始执行的瞬间点断开或切 Cisco，`disconnect` 在 `HelperSession.queue` 上排在本次 `update_network` 之后，与平时收到系统换网回调时点断开完全一致：最坏约多等本次单次刷新完成（常规 ~2 秒，极端含 DNS 写 + 路由重指约 ≤ 4 秒），随后进入标准断开收尾（`stopTimeout` 上限 5 秒，总计仍在可接受范围内）。
+- **验证级别**：Rust 单元测试（`core/src/ffi/proxy_tests.rs` 覆盖冷却期内连换多次 IP 最终生效且线程数不增、冷却期内改规则/切出口保护不丢更新且不误删 DNS、冷却期内停止/停后立即重开/移交 Cisco 均无残留且不误删新会话 DNS 与路由；`core/src/route_owner/local_addr_tests.rs`）与 `scripts/session-test.sh` 整环验证。
+
+### 157.2 只开代理换 IP 通知托管代理与监听唤醒（`review2-b` R2-2A）
+- **问题**：只开代理同网卡同网关仅换本机 IPv4 时未通知托管代理（`sing-box`），且 `ManagedManager` 的 `last_path` 不含本机地址，旧源 IP 套接字会卡到超时；`ProxyOnlySession` 未挂 `SystemWakeMonitor`，唤醒后若网段/IP/网关/DNS 恰好相同不会失效出口保护缓存。
+- **契约**：
+  1. `ManagedManager::sync_on_path_with_local_ip` 将本机地址纳入路径比较，同网卡同网关换本机 IP 时视为 `path_changed` 撤销旧入口并重建；`ProxyOnly` 检测到 `local_ip_changed` 时额外调用 `managed::shared().physical_network_lost(&s.routing)` 与 `reset_dead_upstreams()`。
+  2. `ProxyOnlySession` 持有 `SystemWakeMonitor`（仅 IOKit 回调，0 轮询），收到唤醒后在服务队列调用 `ac_proxy_only_woke`（失效 `egress` 缓存、重置代理健康与死上游、触发 `reroute`）并补做 `networkChanged()`。
+- **验证级别**：Rust 单元测试（`sync_on_path_with_local_ip_revokes_live_entrance_when_same_network_local_ip_changes`、`proxy_only_wake_invalidates_egress_cache_even_when_network_is_unchanged` 全部通过）、`ffi-abi-check.py` 与 `arch-guard-check.py` 通过。
+
+### 157.3 自建连接接通记本机 IP、DHCP 瞬态保留与唤醒清死上游（`review2-b` R2-2B）
+- **问题**：`oc_engine` 中 `handle_hook("connect")` 未记录 `c.physical_local_ip`；DHCP 续租瞬间本机地址短暂为 `None` 时 `refresh_network` 将 `c.physical_local_ip` 覆盖成 `None`，新 IP 回来后 `same_net_ip_changed` 判 `false` 跳过刷新；`Event::Woke` 未调用 `proxy.reset_dead_upstreams()`。
+- **契约**：`handle_hook("connect")` 记录当前 `physical_local_ip`；同一 `(gateway, interface)` 下 `local_ip` 瞬态读不到时保留上次已知值（真正断网 `path == None` 仍清空）；`Event::Woke` 同步调用 `proxy.reset_dead_upstreams()`。
+- **验证级别**：Rust 单元测试（`oc_engine::local_ip_tests::connect_initializes_local_ip_dhcp_none_gap_preserves_it_and_wake_resets_dead_upstreams` 先证 RED 后证 GREEN）。
+
+### 157.4 连接中途客户端证书过期被 TLS 拒接时明确提示（`TIME-04` 实测发现）
+- **现象与根因**：来宾实测 `TIME-04` 发现客户端证书在连着期间过期、隧道断开重连时，网关在 TLS 握手层以 `-9828: certificate expired` 拒接，不会发 HTTP `<error id="86">`；`CertificateRelay` 只在日志写 `client certificate expired and the keychain has no valid one` 却未通知 `HelperClient`，导致 App 在断线保护封网下无限停在 `reconnecting` 且 `last_error` 为空。
+- **契约**：`CertificateRelay` 新增 `onClientCertificateExpired` 回调；当本地客户端证书已过期且钥匙串无有效新证书（自动选择与手动选择均覆盖）且网关在 TLS 层以证书过期/被拒错误断开时，向 `HelperClient` 推送带日期的过期文案（复用 `CertificateRelay.expiredMessage`），并通过 `app_notice::is_expired_client_cert_notice` 纳入 `own_login_failure` 白名单以防 `markHelperReachable()` 轮询清掉；断线保护保持不漏，手动断开或换入有效新证书建连后自动清除。
+- **验证级别**：Rust 单测（`app_notice::tests` 2/2 通过）与模拟整环（`scripts/relay-test.sh` 新增 `3c-expired-no-renewal` 通过，`relay FAILS=0`）；待在集成最终候选包上实跑虚拟机 `TIME-04` 闭环验收。

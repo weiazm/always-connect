@@ -313,6 +313,20 @@ if PROCESSES_CONFIRMED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WOR
     echo 'FAIL a working page hid a process stop failure'; exit 1
 fi
 grep -q '没能确认 AlwaysConnect 已停止' "$WORK/verify-output"
+# Surviving daemon after bootout: service is intentionally not re-registered,
+# so user-facing output must explicitly advise restarting the Mac (§153.1).
+if PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+    echo 'FAIL surviving unloaded daemon reported success'; exit 1
+fi
+grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+    echo 'FAIL surviving daemon did not explain restart next step'; cat "$WORK/verify-output"; exit 1
+}
+if CLEANUP_ONLY=1 PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 0 > "$WORK/verify-output"; then
+    echo 'FAIL cleanup-only accepted surviving unloaded daemon'; exit 1
+fi
+grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+    echo 'FAIL cleanup-only surviving daemon did not explain restart next step'; cat "$WORK/verify-output"; exit 1
+}
 
 : > "$WORK/probe-calls"
 CLEANUP_ONLY=1 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 1 > "$WORK/verify-output"
@@ -396,8 +410,210 @@ assert_process_calls() {
 assert_process_calls graceful 0 0 0 $'bootout\ndaemon-exited\nkill-app-41\nclear-network\nkill-app-42\nbootstrap'
 assert_process_calls force 0 0 1 $'bootout\nforce-daemon\ndaemon-exited\nkill-app-41\nclear-network'
 assert_process_calls stuck 0 0 0 $'bootout\nforce-daemon\nclear-network'
-assert_process_calls force 0 1 0 $'term\nforce-daemon\ndaemon-exited\nclear-network'
+assert_process_calls force 0 1 0 $'bootout\nforce-daemon\ndaemon-exited\nclear-network\nbootstrap'
 assert_process_calls preview 1 0 0 'clear-network'
+
+# R2-12A/B (DESIGN §153.1): in --from-app mode, launchd must NOT respawn the
+# daemon via KeepAlive.Crashed (on kill -9) or MachServices (from panel polling)
+# during cleanup or before the Final safety pass; and after cleanup finishes
+# (even if a cleanup step failed or bootstrap hits a transient error), the
+# service must be re-registered idle so future connections keep working.
+cat > "$WORK/from-app-race-harness.sh" <<'SH'
+#!/bin/bash
+set -u
+WORK=$1; RACE_MODE=$2
+LABEL=com.alwaysconnect.app.helper
+SUPPORT="$WORK/support"
+ANCHOR=com.apple/300.AlwaysConnect
+PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy
+PLIST="$WORK/daemon.plist"
+DRY=0; FROM_APP=1; KEEP_UNLOADED=0; CLEANUP_ONLY=0
+FAILED_STEPS=""; CAP_OUT=""
+mkdir -p "$SUPPORT"
+printf '{"bootSession":"b1"}\n' > "$SUPPORT/guard.json"
+job=1; daemon=1; anchor_blocked=1; respawn_count=0; bootstrap_fails=${BOOTSTRAP_FAILS:-0}
+record() { printf '%s\n' "$*" >> "$WORK/race-calls"; }
+say() { :; }
+note_failed() { FAILED_STEPS="${FAILED_STEPS:+$FAILED_STEPS、}$1"; }
+sleep() { :; }
+capture_bounded() {
+    shift 3
+    if [ "$1" = pfctl ] && [ "${4:-}" = -s ]; then
+        CAP_OUT=$([ "$anchor_blocked" = 1 ] && printf 'block drop out quick all' || true)
+        return 0
+    fi
+    if [ "$1" = pgrep ]; then
+        local rc=0
+        CAP_OUT=$("$@" 2>/dev/null) || rc=$?
+        return "$rc"
+    fi
+    CAP_OUT=""; return 0
+}
+capture_err_bounded() { shift 2; CAP_OUT=""; return 0; }
+clear_our_anchor() { anchor_blocked=0; record clear-anchor; return 0; }
+launchctl() {
+    case "$1" in
+        print) [ "$job" = 1 ] ;;
+        bootout) job=0; record bootout ;;
+        kill)
+            record term
+            if [ "$RACE_MODE" = panel-poll ]; then daemon=0; fi ;;
+        bootstrap)
+            record bootstrap
+            if [ "$bootstrap_fails" -gt 0 ]; then
+                bootstrap_fails=$((bootstrap_fails - 1))
+                return 37
+            fi
+            job=1
+            # Once re-bootstrapped while the panel is open, an immediate XPC poll
+            # may wake the idle daemon; that must happen AFTER Final safety pass.
+            if [ "$RACE_MODE" = panel-poll-after-reload ]; then daemon=1; fi
+            return 0 ;;
+        *) return 99 ;;
+    esac
+}
+pgrep() {
+    if [ "$1" = '-u' ] && [ "$2" = 0 ] && [ "$3" = '-fx' ]; then
+        [ "$daemon" = 1 ] && { echo 31; return 0; }
+        return 1
+    fi
+    return 1
+}
+kill() {
+    if [ "$2" = 31 ]; then
+        record force-daemon
+        daemon=0
+        # Real launchd KeepAlive.Crashed=true respawns immediately if still loaded.
+        if [ "$job" = 1 ]; then
+            daemon=1
+            respawn_count=$((respawn_count + 1))
+            record crashed-respawn
+            # Real adopt_at_start() reloads PF if guard.json is still on disk!
+            [ -f "$SUPPORT/guard.json" ] && { anchor_blocked=1; record adopt-reloaded-pf; }
+        fi
+    fi
+}
+pfctl() { :; }
+run() { "$@"; }
+
+source "$WORK/stop.sh"
+# Simulate Step 2 clearing PF & guard.json, and panel 2s MachServices poll during cleanup.
+rm -f "$SUPPORT/guard.json"
+clear_our_anchor
+ANCHOR_CONFIRMED=1
+if [ "$RACE_MODE" = panel-poll ] && [ "$job" = 1 ]; then
+    daemon=1
+    respawn_count=$((respawn_count + 1))
+    record mach-poll-respawn
+fi
+if [ "$RACE_MODE" = cleanup-failed ]; then
+    ROUTE_PENDING=1
+    ANCHOR_CONFIRMED=0
+fi
+source "$WORK/restart.sh"
+
+[ "$respawn_count" = 0 ] || { echo "FAIL daemon respawned during --from-app recovery ($RACE_MODE: count=$respawn_count)"; exit 1; }
+[ "$PROCESSES_CONFIRMED" = 1 ] || { echo "FAIL PROCESSES_CONFIRMED=$PROCESSES_CONFIRMED ($RACE_MODE)"; exit 1; }
+[ "$ANCHOR_CONFIRMED" = 1 ] || { echo "FAIL ANCHOR_CONFIRMED=$ANCHOR_CONFIRMED ($RACE_MODE)"; exit 1; }
+[ "$job" = 1 ] || { echo "FAIL service left unloaded after recovery ($RACE_MODE)"; exit 1; }
+SH
+for race_mode in keepalive-crash panel-poll panel-poll-after-reload cleanup-failed; do
+    : > "$WORK/race-calls"
+    BOOTSTRAP_FAILS=$([ "$race_mode" = cleanup-failed ] && echo 1 || echo 0) \
+        bash "$WORK/from-app-race-harness.sh" "$WORK" "$race_mode"
+done
+
+# R2-12A/B follow-up (§153.1): if reset-network.sh is interrupted by TERM,
+# HUP, INT during launchctl bootout or after bootout / on abnormal exit before
+# normal reload, the EXIT trap must re-register the idle service (unless
+# --keep-unloaded or the daemon process is still surviving).
+sed "s|^PLIST=.*|PLIST=\"$WORK/daemon.plist\"|" "$WORK/stop.sh" > "$WORK/stop-interrupt.sh"
+cat > "$WORK/interrupt-harness.sh" <<'SH'
+#!/bin/bash
+set -u
+WORK=$1; SIGNAL_MODE=$2; KEEP_UNLOADED=$3; DAEMON_STUCK=$4; WHEN=${5:-after}
+LABEL=com.alwaysconnect.app.helper
+DRY=0; FROM_APP=1
+job=1; daemon=1
+RESET_TMP="$WORK/fake-reset-tmp"
+mkdir -p "$RESET_TMP"
+record() { printf '%s\n' "$*" >> "$WORK/interrupt-calls"; }
+say() { :; }
+sleep() { :; }
+launchctl() {
+    case "$1" in
+        print) [ "$job" = 1 ] ;;
+        bootout)
+            job=0; record bootout
+            if [ "$WHEN" = during-bootout ]; then
+                [ "$DAEMON_STUCK" = 1 ] || daemon=0
+                command kill -"$SIGNAL_MODE" $$
+            fi ;;
+        bootstrap) job=1; record bootstrap ;;
+        *) return 99 ;;
+    esac
+}
+pgrep() {
+    if [ "$1" = '-u' ] && [ "$2" = 0 ] && [ "$3" = '-fx' ]; then
+        [ "$daemon" = 1 ] && { echo 31; return 0; }
+        return 1
+    fi
+    return 1
+}
+kill() {
+    if [ "$2" = 31 ]; then
+        record force-daemon
+        [ "$DAEMON_STUCK" = 1 ] || daemon=0
+        return 0
+    fi
+    command kill "$@"
+}
+run() { "$@"; }
+
+source "$WORK/stop-interrupt.sh"
+case "$SIGNAL_MODE" in
+    TERM) command kill -TERM $$ ;;
+    HUP) command kill -HUP $$ ;;
+    INT) command kill -INT $$ ;;
+    ABNORMAL) exit 1 ;;
+esac
+SH
+run_interrupt_case() {
+    python3 -c 'import signal, subprocess, sys
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, signal.SIG_DFL)
+sys.exit(subprocess.call(sys.argv[1:]))' bash "$WORK/interrupt-harness.sh" "$@"
+}
+for sig in TERM HUP INT; do
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" 0 0 during-bootout || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $sig during-bootout exited 0"; exit 1; }
+    grep -qx 'bootout' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig during-bootout did not bootout"; exit 1; }
+    grep -qx 'bootstrap' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig during-bootout left service unloaded"; cat "$WORK/interrupt-calls"; exit 1; }
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $sig during-bootout leaked RESET_TMP"; exit 1; }
+done
+for sig in TERM HUP INT ABNORMAL; do
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" 0 0 after || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $sig exited 0"; exit 1; }
+    grep -qx 'bootout' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig did not bootout"; exit 1; }
+    grep -qx 'bootstrap' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig left service unloaded"; cat "$WORK/interrupt-calls"; exit 1; }
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $sig leaked RESET_TMP"; exit 1; }
+done
+# Interrupted with --keep-unloaded or a surviving daemon must NOT re-register.
+for case in "TERM:1:0:during-bootout" "TERM:0:1:during-bootout" "TERM:1:0:after" "TERM:0:1:after"; do
+    IFS=: read -r sig keep stuck when <<< "$case"
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" "$keep" "$stuck" "$when" || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $case exited 0"; exit 1; }
+    if grep -qx 'bootstrap' "$WORK/interrupt-calls"; then
+        echo "FAIL interrupt $case unexpectedly re-registered service"; cat "$WORK/interrupt-calls"; exit 1
+    fi
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $case leaked RESET_TMP"; exit 1; }
+done
 
 daemon_pattern=$(sed -n "s/^DAEMON_PATTERN='\(.*\)'$/\1/p" "$WORK/stop.sh")
 [ -n "$daemon_pattern" ]
@@ -516,7 +732,156 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         fi
         [ "$CAP_OUT" = "200" ] || { echo "FAIL diskless non-newline output corrupted on iter $iter: [$CAP_OUT]"; exit 1; }
     done
+    # Review2-a #7: ultra-short diskless commands must leave ZERO orphan `sleep` processes.
+    for iter in $(seq 1 15); do
+        capture_bounded 17 short-noleak "" /bin/sh -c 'printf "200"'
+        [ "$CAP_OUT" = "200" ] || { echo "FAIL diskless short-noleak output got [$CAP_OUT]"; exit 1; }
+    done
+    orphan_sleeps=$(/bin/ps -axo pid=,command= 2>/dev/null | /usr/bin/awk '$2 ~ /(^|\/)sleep$/ && $3 == "17" { print $1 }' || true)
+    if [ -n "$orphan_sleeps" ]; then
+        kill -KILL $orphan_sleeps 2>/dev/null || true
+        echo "FAIL diskless ultra-short command left orphan sleep 17 process(es): $orphan_sleeps"; exit 1
+    fi
+    # Review2-a #7: unkillable (D-state) child must return 124 within hard_limit (limit+1)
+    # and leave ZERO orphan watch_diskless_child subshells.
+    (
+        rm -f "$WORK/dstate.pid" "$WORK/dstate.ppid"
+        kill() {
+            if [ "${1:-}" = "-0" ]; then
+                command kill "$@"
+                return $?
+            fi
+            if [ -f "$WORK/dstate.pid" ]; then
+                local dpid
+                dpid=$(cat "$WORK/dstate.pid" 2>/dev/null || true)
+                case " $* " in *" $dpid "*) return 0 ;; esac
+            fi
+            command kill "$@"
+        }
+        t0=$(date +%s)
+        rc=0
+        capture_bounded 1 dstate-hang "" /bin/bash -c "printf '%s\n' \$\$ > '$WORK/dstate.pid'; printf '%s\n' \$PPID > '$WORK/dstate.ppid'; sleep 20" || rc=$?
+        elapsed=$(( $(date +%s) - t0 ))
+        dpid=$(cat "$WORK/dstate.pid" 2>/dev/null || true)
+        sub_pid=$(cat "$WORK/dstate.ppid" 2>/dev/null || true)
+        sleep 0.3
+        sub_alive=0
+        [ -n "$sub_pid" ] && command kill -0 "$sub_pid" 2>/dev/null && sub_alive=1
+        [ -n "$dpid" ] && command kill -KILL "$dpid" 2>/dev/null || true
+        [ "$rc" = 124 ] || { echo "FAIL diskless D-state expected rc=124, got $rc"; exit 1; }
+        [ "$elapsed" -le 3 ] || { echo "FAIL diskless D-state took ${elapsed}s (>3s)"; exit 1; }
+        [ "$sub_alive" = 0 ] || { echo "FAIL diskless D-state left orphan subshell pid=$sub_pid"; exit 1; }
+    )
+    # Wall-clock ($SECONDS) ceiling under slow/loaded ticks: even when every 0.1s/0.02s
+    # sleep drifts to 0.5s on a busy Mac, all 4 bounded helpers must fire within <= 3s
+    # for limit=1 instead of drifting to 10*0.5=5s+.
+    (
+        RESET_TMP="$WORK"
+        sleep() {
+            case "${1:-}" in 0.1|0.05|0.04|0.02) /bin/sleep 0.5 ;; *) /bin/sleep "$@" ;; esac
+        }
+        for fn in run_bounded cap_file cap_err_file cap_diskless; do
+            t0=$SECONDS; rc=0
+            case "$fn" in
+                run_bounded) run_bounded 1 /bin/sleep 20 || rc=$? ;;
+                cap_file) capture_bounded 1 slow "" /bin/sleep 20 || rc=$? ;;
+                cap_err_file) capture_err_bounded 1 slowe /bin/sleep 20 || rc=$? ;;
+                cap_diskless) RESET_TMP=""; capture_bounded 1 slowd "" /bin/sleep 20 || rc=$? ;;
+            esac
+            dt=$(( SECONDS - t0 ))
+            [ "$rc" = 124 ] || { echo "FAIL slow-tick $fn expected rc=124, got $rc"; exit 1; }
+            [ "$dt" -le 3 ] || { echo "FAIL slow-tick $fn drifted to ${dt}s (>3s)"; exit 1; }
+        done
+    )
 )
+# Merged audit checks: single unified EXIT trap in reset-network.sh covering RESET_TMP,
+# service reload, and signal handling; plus reload still runs after bootout when daemon
+# stopped cleanly even if a later step timed out (PROCESSES_CONFIRMED=0, FROM_APP=0).
+python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
+from pathlib import Path
+import re, sys
+s = Path(sys.argv[1]).read_text()
+exit_traps = [
+    m.group(0) for m in re.finditer(r'(?m)^[^#\n]*\btrap[ \t]+[^\n]*\bEXIT\b', s)
+    if not re.search(r'\btrap[ \t]+-[ \t]+', m.group(0))
+]
+assert len(exit_traps) == 1 and 'on_recovery_exit' in exit_traps[0], (
+    f"reset-network.sh must register exactly one EXIT trap (on_recovery_exit), found: {exit_traps}"
+)
+PY
+(
+    set -u
+    LABEL=com.alwaysconnect.app.helper
+    PLIST="$WORK/daemon.plist"
+    DRY=0; FROM_APP=0; KEEP_UNLOADED=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
+    say() { :; }
+    sleep() { :; }
+    APP_ALIVE=0
+    pgrep() {
+        if [ "$*" = '-x AlwaysConnect' ]; then
+            [ "$APP_ALIVE" = 1 ] && { echo 41; return 0; }
+            return 1
+        fi
+        return 1
+    }
+    launchctl() {
+        case "$1" in
+            print) return 1 ;;
+            bootstrap) printf 'bootstrap\n' >> "$WORK/reload-after-timeout-calls"; return 0 ;;
+            *) return 99 ;;
+        esac
+    }
+    run() { "$@"; }
+    # Extract only helper function definitions from stop.sh (up to `# 1 Stop the daemon`).
+    sed '/^# 1 Stop the daemon/,$d' "$WORK/stop.sh" > "$WORK/stop-fns.sh"
+    source "$WORK/stop-fns.sh"
+    # Case 1: Only proxy engine / openconnect / gate survived (daemon + App both absent):
+    # reload_background_service MUST still re-register the idle daemon.
+    APP_ALIVE=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
+    reload_background_service
+    grep -qx 'bootstrap' "$WORK/reload-after-timeout-calls" || {
+        echo "FAIL reload_background_service skipped bootstrap when only proxy/helper child survived"; exit 1
+    }
+    [ "$UNLOADED" = 0 ] || { echo "FAIL UNLOADED not cleared after bootstrap"; exit 1; }
+    # Case 2 (RCV-02): Standalone recovery (FROM_APP=0) with surviving App process:
+    # MUST NOT re-register the daemon (otherwise the surviving App can immediately reconnect
+    # and re-arm PF), and verify output must advise restarting the Mac.
+    APP_ALIVE=1; FROM_APP=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
+    reload_background_service
+    if grep -qx 'bootstrap' "$WORK/reload-after-timeout-calls"; then
+        echo "FAIL reload_background_service bootstrapped daemon while App still survived in FROM_APP=0"; exit 1
+    fi
+    [ "$UNLOADED" = 1 ] || { echo "FAIL UNLOADED cleared despite skipped bootstrap"; exit 1; }
+    if PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 1 > "$WORK/verify-output"; then
+        echo "FAIL verify accepted surviving App with unloaded daemon"; exit 1
+    fi
+    grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+        echo "FAIL verify did not advise restart when App survived and daemon stayed unloaded"; cat "$WORK/verify-output"; exit 1
+    }
+    # wait_for_stop must honor wall-clock ceiling so a hung check does not loop 11 times.
+    hung_calls=0
+    hung_check() { hung_calls=$((hung_calls + 1)); SECONDS=$((SECONDS + 4)); return 1; }
+    if wait_for_stop hung_check; then echo "FAIL wait_for_stop succeeded on hung_check"; exit 1; fi
+    [ "$hung_calls" -le 2 ] || { echo "FAIL wait_for_stop looped $hung_calls times on hung check (>2)"; exit 1; }
+)
+# Review2-a #7: both scripts keep hard_limit=$(( limit + 1 )) (never relaxed) and
+# watch_diskless_child must not spawn a background `sleep` before installing trap.
+python3 - "$ROOT/scripts/reset-network.sh" "$ROOT/scripts/uninstall.sh" <<'PY'
+from pathlib import Path
+import sys
+for p in sys.argv[1:]:
+    s = Path(p).read_text()
+    assert 'local hard_limit=$(( limit + 1 ))' in s, f"hard_limit must be limit + 1 in {p}"
+    ws = s.index('watch_diskless_child() {')
+    we = s.index('\ncapture_pipe_read() {', ws)
+    body = s[ws:we]
+    assert 'sleep "$limit" &' not in body, f"watch_diskless_child must not spawn background sleep before trap in {p}"
+PY
+# Review2-a #9: reset-network.sh must record its owner PID inside RESET_TMP so uninstall.sh never deletes an active dir.
+grep -q 'owner.pid' "$ROOT/scripts/reset-network.sh" || { echo "FAIL reset-network.sh missing owner.pid in RESET_TMP"; exit 1; }
 # Review #6b: DEF_IF must be sampled AFTER fallback ledger/route cleanup (not before USE_FALLBACK=1).
 python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
 from pathlib import Path

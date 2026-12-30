@@ -51,6 +51,7 @@ mod route_owner;
 pub mod rule_dns;
 pub mod rules;
 pub mod session;
+pub mod session_handover;
 pub mod split_policy;
 pub mod split_proxy;
 pub mod state_machine;

@@ -45,7 +45,7 @@ APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
 # cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-4]|SOAK-0[12]|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|3[01])|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -577,7 +577,7 @@ def soak_process_metrics(pid)
     nil
   end
   idlew_per_s = begin
-    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/top', '-l', '2', '-s', '1',
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/top', '-l', '2', '-s', '1', '-d',
                                 '-pid', pid.to_s, '-stats', 'pid,idlew')
     if st.success?
       matches = out.scan(/^\s*#{pid}\s+(\d+)([+-])?\s*$/).map { |num, _| num.to_f }
@@ -587,6 +587,25 @@ def soak_process_metrics(pid)
     nil
   end
   { pid: pid, fds: fds, threads: threads, mem_mib: mem_mib, idlew_per_s: idlew_per_s }
+end
+
+def soak_helper_thread_sample(pid)
+  return {} unless pid && pid > 1
+
+  out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/sample', pid.to_s, '1', '-mayDie')
+  return {} unless st.success?
+
+  counts = Hash.new(0)
+  out.each_line do |line|
+    next unless (m = line.match(/^\s+\d+\s+Thread_\d+(?:[:\s]+(.*))?$/))
+
+    raw = (m[1] || '').sub(/\s+\((?:serial|concurrent)\)\s*$/, '').strip
+    name = raw.empty? ? 'unnamed' : raw
+    counts[name] += 1
+  end
+  counts.sort_by { |k, v| [-v, k] }.to_h
+rescue StandardError
+  {}
 end
 
 def soak_metrics(account)
@@ -627,6 +646,7 @@ def soak_metrics(account)
   end
   {
     helper: soak_process_metrics(hpid),
+    helper_thread_names: soak_helper_thread_sample(hpid),
     app: soak_process_metrics(apid),
     log_total_mib: (log_bytes.to_f / (1024.0 * 1024.0)).round(3),
     pf_rules_total: pf_main + pf_proxy,

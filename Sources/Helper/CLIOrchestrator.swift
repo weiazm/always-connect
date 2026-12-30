@@ -230,6 +230,9 @@ final class CLIOrchestrator {
     /// Daemon shutdown: SIGHUP (no log-off), SIGKILL after 2 s.
     func killChild() { ac_oc_kill_child(handle) }
 
+    /// True after `killChild()` marked a stopping engine as abandoned (DESIGN §156, R2-9A).
+    var wasAbandoned: Bool { ac_oc_was_abandoned(handle) != 0 }
+
     func notifyNetworkChanged() { ac_oc_network_changed(handle) }
 
     func notifySystemWake() { ac_oc_woke(handle) }
@@ -333,11 +336,45 @@ final class CLIOrchestrator {
         return ac_oc_local_network_held_locked(defaultSupportDir.path)
     }
 
+    enum IdleExitAction: UInt32 {
+        case wait = 0
+        case exitClean = 1
+        case retryLedger = 2
+        case exitWithPendingLedger = 3
+    }
+
+    /// Rust idle-exit step (DESIGN §153.3, R2-11A).
+    static func idleExitStep(
+        sessionIdle: Bool,
+        idleChecks: inout UInt32,
+        ledgerRetries: inout UInt32,
+        allowLedgerRetry: Bool,
+        supportDir: URL = defaultSupportDir
+    ) -> IdleExitAction {
+        _ = NetworkGuard.shared
+        let raw = ac_oc_idle_exit_step(
+            supportDir.path,
+            sessionIdle ? 1 : 0,
+            &idleChecks,
+            &ledgerRetries,
+            allowLedgerRetry ? 1 : 0
+        )
+        return IdleExitAction(rawValue: raw) ?? .wait
+    }
+
     /// Daemon start (§26.3): "none", "dropped" or "restored".
     @discardableResult
     static func undoJournalAtStart(supportDir: URL = defaultSupportDir) -> String {
         NetworkGuard.take(ac_oc_undo_journal_at_start(supportDir.path, BootSession.id ?? "",
                                                       TestSeam.isActive)) ?? "none"
+    }
+
+    /// Restore leftover routes and tunnel DNS after a force-killed engine
+    /// without releasing PF / drop protection (DESIGN §156, R2-9A).
+    static func restoreRoutesKeepingGuard(proxyOnlyActive: Bool) {
+        _ = NetworkGuard.shared
+        ac_oc_restore_routes_keeping_guard(defaultSupportDir.path, BootSession.id ?? "",
+                                           TestSeam.isActive ? 1 : 0, proxyOnlyActive ? 1 : 0)
     }
 
     /// Release with no engine running (§20.4, §25.2).
@@ -375,6 +412,7 @@ func ac_oc_new(_ config: UnsafePointer<CChar>, _ hooks: UnsafePointer<AcEngineHo
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_oc_stop(_ e: OpaquePointer, _ keepSession: Bool, _ notify: Bool) { ac_oc_stop_c32(e, keepSession ? 1 : 0, notify ? 1 : 0) }
 @_silgen_name("ac_oc_kill_child") func ac_oc_kill_child(_ e: OpaquePointer)
+@_silgen_name("ac_oc_was_abandoned") func ac_oc_was_abandoned(_ e: OpaquePointer) -> UInt32
 @_silgen_name("ac_oc_update_direct_domains") func ac_oc_update_direct_domains(_ e: OpaquePointer, _ d: UnsafePointer<CChar>)
 @_silgen_name("ac_oc_update_drop_protection") private func ac_oc_update_drop_protection_c32(_ e: OpaquePointer, _ on: UInt32)
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
@@ -410,11 +448,21 @@ func ac_oc_connections_json(_ e: OpaquePointer?) -> UnsafeMutablePointer<CChar>?
 private func ac_oc_local_network_held_snapshot(_ support: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_oc_local_network_held_locked")
 private func ac_oc_local_network_held_locked(_ support: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ac_oc_idle_exit_step")
+private func ac_oc_idle_exit_step(
+    _ support: UnsafePointer<CChar>,
+    _ sessionIdle: UInt32,
+    _ idleChecks: UnsafeMutablePointer<UInt32>,
+    _ ledgerRetries: UnsafeMutablePointer<UInt32>,
+    _ allowLedgerRetry: UInt32
+) -> UInt32
 
 @_silgen_name("ac_oc_undo_journal_at_start")
 private func ac_oc_undo_journal_at_start_c32(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32) -> UnsafeMutablePointer<CChar>?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_oc_undo_journal_at_start(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: Bool) -> UnsafeMutablePointer<CChar>? { ac_oc_undo_journal_at_start_c32(support, boot, testActive ? 1 : 0) }
+@_silgen_name("ac_oc_restore_routes_keeping_guard")
+private func ac_oc_restore_routes_keeping_guard(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32, _ proxyOnlyActive: UInt32)
 @_silgen_name("ac_oc_restore_without_engine")
 private func ac_oc_restore_without_engine(_ reason: UnsafePointer<CChar>, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32, _ proxyOnlyActive: UInt32)
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).

@@ -26,7 +26,9 @@ install() {
     done
     /usr/bin/install "${args[@]}"
 }
-chown() { [ "$1" = root:wheel ]; }
+chown() {
+    if [ "$1" = "-R" ]; then [ "$2" = "root:wheel" ]; else [ "$1" = "root:wheel" ]; fi
+}
 launchctl() {
     case "$1" in
         print) [ "$2" = "system/$FALLBACK_LABEL" ] && [ -f "$WORK/loaded" ] ;;
@@ -66,6 +68,17 @@ printf 'pending\n' > "$FALLBACK_DIR/pending/deadline.json"
 )
 [ "$(cat "$FALLBACK_DIR/pending/deadline.json")" = pending ]
 echo "PASS a verified update preserves the pending deadline"
+
+# R4-C5 (§153.5): manual prepare_network_fallback (without --verified-snapshot)
+# must reject symlinks escaping the copied snapshot before codesign runs.
+rm -f "$WORK/verified"
+ln -s /etc/hosts "$APP/Contents/Resources/escape-link"
+if ( prepare_network_fallback ) >/dev/null 2>&1; then
+    echo "FAIL manual prepare_network_fallback accepted an escaping symlink"; exit 1
+fi
+[ ! -e "$WORK/verified" ] || { echo "FAIL codesign ran despite escaping symlink"; exit 1; }
+rm -f "$APP/Contents/Resources/escape-link"
+echo "PASS manual prepare_network_fallback rejects escaping symlinks before codesign"
 
 # Verify every static codesign -R=... requirement expression in shell scripts
 # with real /usr/bin/csreq so stubbed tests can never mask invalid syntax again.

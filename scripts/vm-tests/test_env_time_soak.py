@@ -44,6 +44,20 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
         self.assertEqual(env_time_soak_cases.soak_cycles(200, {"ALWAYSCONNECT_SOAK_CYCLES": "50"}), 50)
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "0"})
+
+    def test_env_11_activates_split_dns_samples_around_fault_and_catches_route_log(self):
+        """Review2-a #2: ENV-11 must activate split DNS (so router enters local_dns),
+        sample across both IP change AND rollback, and catch `[route] delete direct-network` logs."""
+        src = (RUNNER / "cases_env.rb").read_text(encoding="utf-8")
+        body = src.split("def case_env_11(", 1)[1].split("\npublic :", 1)[0]
+        self.assertIn("split.direct.rules", body, "ENV-11 must configure direct split rule so manages_split_dns() is true")
+        self.assertIn("'split', 'direct', 'on'", body, "ENV-11 must enable direct split so router enters critical_paths local_dns")
+        # Sampler thread must start BEFORE with_fault('dhcp-renew-ip') so both .2->.12 and .12->.2 rollback are sampled.
+        sampler_pos = body.index("sampler = Thread.new")
+        dhcp_pos = body.index("VMFaults.with_fault('dhcp-renew-ip'")
+        self.assertLess(sampler_pos, dhcp_pos, "ENV-11 must start LAN route sampler before dhcp-renew-ip fault")
+        # Log check must catch network_log::route_result's real success format (`[route] delete direct-network`).
+        self.assertIn("delete direct-network", body, "ENV-11 log check must match network_log success line format")
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "abc"})
 
@@ -52,7 +66,7 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
                               text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("ENV-(?:0[1-8]|1[01])", protection_cases._OBSERVER)
-        self.assertIn("TIME-0[1-4]", protection_cases._OBSERVER)
+        self.assertIn("TIME-0[1-5]", protection_cases._OBSERVER)
         self.assertIn("SOAK-0[12]", protection_cases._OBSERVER)
         self.assertIn("overlap-sample", protection_cases._OBSERVER)
         self.assertIn("soak-metrics-", protection_cases._OBSERVER)
@@ -202,6 +216,10 @@ def lifecycle_case_dir(id)
   d = File.join({tmp!r}, 'case-' + id)
   FileUtils.mkdir_p(d)
   d
+end
+def vm_request_host_pause(_dir, seconds:, cycles: 1, awake_between: 1.0, timeout: 180)
+  $events << "host-pause:#{{cycles}}x#{{seconds}}"
+  {{ 'cycles' => cycles, 'seconds' => seconds, 'awake_between' => awake_between }}
 end
 def protection_message(id, name, seconds: 8)
   $events << "observer:#{{id}}:#{{name}}"
@@ -366,7 +384,7 @@ end
 File.write(File.join(lifecycle_case_dir('SOAK-01'), 'soak-config.json'), JSON.generate(cycles: 4))
 File.write(File.join(lifecycle_case_dir('SOAK-02'), 'soak-config.json'), JSON.generate(cycles: 4))
 
-cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 ENV-11 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
+cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 ENV-11 TIME-01 TIME-02 TIME-03 TIME-04 TIME-05 SOAK-01 SOAK-02]
 results = {{}}
 cases.each do |cid|
   $current_case = cid
@@ -393,7 +411,7 @@ puts JSON.generate(results)
             proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
             out = json.loads(proc.stdout)
-            self.assertEqual(len(out), 16)
+            self.assertEqual(len(out), 17)
             for cid, info in out.items():
                 self.assertTrue(info["proxy_clean"], f"{cid} left proxy on")
 

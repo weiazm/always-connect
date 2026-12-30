@@ -34,6 +34,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published private(set) var state: State = .disconnected
     @Published var detail: String = ""
     @Published var lastError: String?
+    var activeExpiredCertificateNotice: String?
     /// The connection stopped itself after its self-check found no
     /// usable network (§26.11); shown on the panel until the next connect.
     @Published var autoStopNotice: String?
@@ -46,6 +47,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Disconnected, yet the service could not confirm routes/DNS/PF were restored.
     var localNetworkRecoveryUnconfirmed: Bool {
         state == .disconnected && detail.contains("本地网络恢复未确认")
+    }
+    /// Helper accepted disconnect and released PF while openconnect unwinds
+    /// routes/logout (0–5 s, DESIGN §156, R2-9C).
+    var isDisconnecting: Bool {
+        state == .disconnected && detail == "正在断开…"
     }
     var certificateProtectionText: String {
         if detail.contains("这个 Wi-Fi 要先在网页上登录") { return detail }
@@ -125,7 +131,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The service reports an active own-connection block or a hold
     /// remaining after disconnect (DESIGN.md §20.9, §103).
     @Published var networkHeld = false {
-        didSet { updateHoldReminder() }
+        didSet {
+            if networkHeld && proxyOnlyRunning { proxyOnlyRunning = false; updateEgressMonitoring() }
+            updateHoldReminder()
+        }
     }
     /// The restore did not get an answer from the background service
     /// in 5 s (DESIGN.md §25.5, F9): the panel then offers the forced
@@ -212,10 +221,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var stateLine: String {
         if gatewayTrustFailed { return StatusLook.certificateHeadline }
         if let progress = ownLoginProgressText { return progress }
-        if state == .disconnected && panelConnectionState == .connecting { return loginProtectionNotice ?? "正在准备 Cisco 连接" }
+        if state == .disconnected && panelConnectionState == .connecting {
+            return loginProtectionNotice ?? (detail == "等待网络恢复" ? detail : "正在准备 Cisco 连接")
+        }
         switch state {
         case .disconnected:
             if localNetworkRecoveryUnconfirmed { return detail }
+            if isDisconnecting { return "正在断开…" }
             if authRefused && !networkHeld { return "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复" }
             if onDemandPaused && !networkHeld { return "已断开 · 按需连接（规则：\(onDemandRuleName ?? "未命名")）" }
             if networkHeld {
@@ -357,26 +369,28 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         helperAvailable = true
         helperConnectionRefused = false
         helperUnavailableReason = nil
+        restartRecoveryPending = false
         if lastError.flatMap(Self.ownLoginError) == nil { lastError = nil }
         helperUnresponsive = false
     }
 
     private func probeHelperUnavailable(connectionRefused: Bool) {
-        guard !AppRole.isSettings else { return }
+        guard !AppRole.isSettings, !resettingNetwork else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let reason = HelperInstaller.probeUnavailableReason(connectionRefused: connectionRefused)
             DispatchQueue.main.async {
-                guard let self, !self.helperAvailable else { return }
+                guard let self, !self.helperAvailable, !self.resettingNetwork else { return }
                 self.helperUnavailableReason = reason
             }
         }
     }
 
-    private static func ownLoginError(_ detail: String) -> String? {
+    static func ownLoginError(_ detail: String) -> String? {
         ControlWire.owned(ac_control_status_label("own_login_failure", detail))
     }
 
     func clearOwnLoginError() {
+        activeExpiredCertificateNotice = nil
         if lastError.flatMap(Self.ownLoginError) != nil { lastError = nil }
     }
 
@@ -394,7 +408,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// manual disconnect. AwaitingApproval keeps the switch on: the
     /// user is mid-flow, not disconnected.
     var switchIsOn: Bool {
-        state != .disconnected || preparingEngine || networkHeld || loginProtectionNotice != nil || gatewayTrustFailed
+        state != .disconnected || preparingEngine || protectedLoginRetryPending
+            || networkHeld || loginProtectionNotice != nil || gatewayTrustFailed
     }
 
     /// A protected login that stopped before connecting (its notice says
@@ -515,10 +530,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var routingChange: RoutingChange?
     var lastSplitRead = Date.distantPast
 
-    /// The panel's "恢复网络" (DESIGN.md §24.6): our own session ends
-    /// first, and while the reset runs (it stops the background service)
-    /// an interrupted connection is not taken as a reason to reconnect.
-    var resettingNetwork = false
+    /// The panel's "恢复网络" (DESIGN.md §24.6, §153.1): our own session ends
+    /// first, and while the reset runs (it unloads the background service)
+    /// the panel shows "正在恢复网络" and an interrupted connection is not
+    /// taken as a reason to reconnect.
+    @Published var resettingNetwork = false
 
     var gatewayToAvoid: String?
     private var statusReadVersion: UInt64 = 0
@@ -544,7 +560,18 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             }
         }
         if phase == .disconnected {
-            fetchNetworkHeld(completion: apply)
+            if isDisconnecting {
+                // During 0-5 s disconnect teardown PF is already released while
+                // openconnect finishes unwinding route-ledger: query PF hold only
+                // so transient route-ledger does not flip switchIsOn=true (R2-9C).
+                if HelperInstaller.installedHelperMatchesBundle {
+                    egressRPC({ $0.getOwnProtectionHeld(withReply: $1) }, completion: apply)
+                } else {
+                    apply(false)
+                }
+            } else {
+                fetchNetworkHeld(completion: apply)
+            }
         } else if phase == .connected {
             networkHeld = false
             if !pfConfirmed { pfConfirmed = true }
@@ -562,12 +589,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             SettingsLink.shared.send("refreshStatus")
             return
         }
+        if resettingNetwork { return }
         statusReadVersion &+= 1
         let readVersion = statusReadVersion
         // Nobody waits for this one, and at launch it may first have to start
         // the service: a late answer still tells of a session to take over.
         ask(within: 15, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
             guard let self else { return }
+            guard !self.resettingNetwork else { return }
             guard let (stateCode, detail) = status else {
                 // A timeout while the XPC connection is still open means the
                 // service hung rather than refused us: clear any stale refusal.
@@ -627,6 +656,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             revalidatedRelayPin = ""
             loginProtectionNotice = nil
         }
+        let wasDisconnecting = isDisconnecting
         updateOwnLoginError(state: parsed, detail: detail)
         if parsed != .disconnected && preparingEngine { preparingEngine = false }
         // The detail first: "disconnected" next to the previous detail read
@@ -638,7 +668,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if parsed == .disconnected { stopUnconfirmed = false }  // Its answer may have come too late to count.
         if parsed != .disconnected && old == .disconnected { watchLogin("started") }
         // Cisco on or off: the proxies run by themselves or not (§69.20).
-        if (parsed == .disconnected) != (old == .disconnected), !AppRole.isSettings {
+        // Also re-sync once the 0-5 s disconnecting phase finishes so proxy-only starts right away.
+        if ((parsed == .disconnected) != (old == .disconnected) || (wasDisconnecting && !isDisconnecting)), !AppRole.isSettings {
             proxyOnlyRunning = false
             proxyOnlyError = nil
             syncProxyOnly()
@@ -702,8 +733,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         updateReachability()
         if parsed == .disconnected {
-            retiringRelay?.stop()
-            retiringRelay = nil
+            if !isDisconnecting {
+                retiringRelay?.stop()
+                retiringRelay = nil
+            }
             sessionProven = false
             connectedSince = nil
         }
@@ -725,7 +758,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 self.dropRetryCount = retries
             }
         }
-        if parsed == .disconnected, old != .disconnected {
+        if parsed == .disconnected, !isDisconnecting, (old != .disconnected || wasDisconnecting) {
             if detail == "网关拒绝了客户端证书，请检查证书是否已过期或联系管理员更新",
                let dated = CertificateRelay.expiredDetailAfterGatewayRefusal(choice: ProfileStore.loadAppSettings().clientCertificate) {
                 self.detail = dated
@@ -790,6 +823,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// try gets no answer (the old service was still being replaced),
     /// it is tried again, up to half a minute (§30.4).
     var awaitingRestartRecovery = false
+    /// Bounded retry loop in flight after an XPC interruption, for both active
+    /// VPN sessions and disconnected states such as proxy-only or held (§153.3).
+    var restartRecoveryPending = false
     /// The user's disconnect, until the service has confirmed it: a service
     /// that went away meanwhile takes the request with it (§134.4).
     var stopUnconfirmed = false
@@ -809,6 +845,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             "terminalReasonCode": terminalReasonCode, "dropRetryCount": dropRetryCount,
             "preparingEngine": state == .disconnected && panelConnectionState == .connecting,
             "networkHeld": networkHeld, "pfConfirmed": pfConfirmed, "helperUnresponsive": helperUnresponsive,
+            "resettingNetwork": resettingNetwork,
             "onDemandPaused": onDemandPaused, "onDemandRuleName": onDemandRuleName ?? "",
             "authRefused": authRefused,
             "loginChallengePending": loginChallengePending,
@@ -845,6 +882,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         networkHeld = json["networkHeld"] as? Bool ?? false
         pfConfirmed = json["pfConfirmed"] as? Bool ?? true
         helperUnresponsive = json["helperUnresponsive"] as? Bool ?? false
+        resettingNetwork = json["resettingNetwork"] as? Bool ?? false
         onDemandPaused = json["onDemandPaused"] as? Bool ?? false
         onDemandRuleName = json["onDemandRuleName"] as? String
         authRefused = json["authRefused"] as? Bool ?? false
@@ -895,7 +933,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         Observability.record(.xpcDisconnected)
         helperAvailable = false
         helperConnectionRefused = invalidated
-        probeHelperUnavailable(connectionRefused: invalidated)
+        if !resettingNetwork {
+            probeHelperUnavailable(connectionRefused: invalidated)
+        }
         holdReadVersion &+= 1
         rejectedLoginHeld = false
         clearLoginChallenge()

@@ -5,6 +5,8 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 impl Core {
     pub(super) fn request_reroute(&self, reason: &'static str) {
+        #[cfg(test)]
+        self.reroute_log.lock().unwrap().push(reason);
         if !self.config.no_routes && !self.config.test_active {
             crate::reroute::request(reason);
         }
@@ -209,9 +211,10 @@ impl Shared {
         let mut direct = c.direct_networks();
         direct.extend(self.routes.addresses());
         let vpn_tunnel_if = (!c.recovery_suspended()).then(|| c.tunnel_if.as_deref()).flatten();
+        let local_ip_str = c.physical_local_ip.map(|ip| ip.to_string());
         let redirected = crate::split_proxy::redirect::sync_with_egress(
             &mut c.proxy, table, forwarder, &self.proxy_routes, c.config.no_routes, gate, false, path,
-            change, &direct, vpn_tunnel_if);
+            local_ip_str.as_deref(), change, &direct, vpn_tunnel_if);
         if !redirected {
             c.last_error = Some(PROXY_START_ERROR.into());
             self.report(c, PROXY_START_ERROR);
@@ -403,10 +406,12 @@ impl Shared {
         }
         c.config.drop_protection = on;
         if on {
-            if let Some((tun, gws)) = c.last_pf.clone() {
-                if !c.stop_requested {
+            if !c.stop_requested {
+                if let Some((tun, gws)) = c.last_pf.clone() {
                     let allow = if c.in_drop_episode { false } else { c.last_allow_direct_egress };
                     self.load_pf(c, Some(tun), gws, allow);
+                } else if c.config.login_port.is_some() && !c.config.login_gateways.is_empty() {
+                    let _ = self.require_login_hold(c);
                 }
             }
         } else {
@@ -806,6 +811,7 @@ impl Shared {
     /// OpenConnect keeps the script-tun device and does not call either
     /// reconnect hook. The old device alone is no proof of a live transport.
     pub(super) fn begin_script_tun_reconnect(&self, c: &mut Core) {
+        let _ = self.settle_tunnel_stability(c);
         self.retire_datagram(c);
         c.cstp_dns = Default::default();
         c.tunnel_retrying = true;
@@ -819,6 +825,7 @@ impl Shared {
             self.sync_proxy(c);
         }
         self.report(c, "隧道断了，正在重连…");
+        c.request_reroute(crate::reroute::CONNECTION);
     }
 
     pub(super) fn finish_script_tun_reconnect(&self, c: &mut Core) {
@@ -832,6 +839,21 @@ impl Shared {
         } else {
             self.update_forwarder(c);
         }
+        if c.tunnel_if.is_some() {
+            let _ = self.settle_tunnel_stability(c);
+            c.cookie_fallback_used = false;
+            c.force_password_once = false;
+            c.transient_password_in_flight = false;
+            c.captured_cookie_in_attempt = false;
+            c.transient_password_attempted_at = None;
+            c.silent_since = None;
+            c.transient_since = None;
+            c.transient_attempts = 0;
+            c.tunnel_connected_at_ms = Some(self.now_ms());
+            c.server_disconnected = false;
+            c.server_disconnect_reason = None;
+            c.request_reroute(crate::reroute::CONNECTION);
+        }
         let detail = if c.tunnel_if.is_some() { "tunnel up" } else { TUNNEL_NEGOTIATED };
         self.report(c, c.problem().unwrap_or(detail));
     }
@@ -842,7 +864,7 @@ impl Shared {
         let pairs: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
         match event {
             "connect" => {
-                Self::cancel(c, Timer::ConnectHook);
+                self.cancel(c, Timer::ConnectHook);
                 c.connect_hook_deadline_ms = None;
                 if self.lost_routes_in_login(c) { return; }
                 let hook_start = Instant::now();
@@ -878,6 +900,9 @@ impl Shared {
                         }
                         _ => {}
                     }
+                }
+                if let Some(ip) = self.physical_local_ip(&c.config.physical_if, c.physical_gateway.as_deref()) {
+                    c.physical_local_ip = Some(ip);
                 }
                 if c.config.login_port.is_some() {
                     let peer = c.config.relay.as_ref().map(|relay| relay.gateway_ip.clone()).or_else(|| gateway.clone());
@@ -923,8 +948,8 @@ impl Shared {
                 c.tunnel_if = tun.clone();
                 self.remember_tunnel(c);
                 self.update_forwarder(c);
-                Self::cancel(c, Timer::ApprovalTimeout);
-                Self::cancel(c, Timer::ApprovalUnanswered);
+                self.cancel(c, Timer::ApprovalTimeout);
+                self.cancel(c, Timer::ApprovalUnanswered);
                 c.approval_probe_deadline_ms = None;
                 c.approval_unanswered_armed = false;
                 c.credential_sent_awake_ms = None;
@@ -1159,7 +1184,17 @@ impl Shared {
     pub(super) fn refresh_network(&self, c: &mut Core) {
         if self.is_stopping(c) { return; }
         let path = (self.hooks.physical_network)(&c.network_wish());
-        let local_ip = path.as_ref().and_then(|(gateway, interface)| self.physical_local_ip(interface, Some(gateway)));
+        let observed_local_ip = path.as_ref().and_then(|(gateway, interface)| self.physical_local_ip(interface, Some(gateway)));
+        // Preserve the last known local IP when DHCP renewal briefly leaves
+        // the same (gateway, interface) without an IPv4 address so the new IP
+        // still triggers `same_net_ip_changed` (R2-2B).
+        let local_ip = observed_local_ip.or_else(|| {
+            path.as_ref()
+                .filter(|(gateway, interface)| {
+                    c.physical_gateway.as_ref() == Some(gateway) && c.config.physical_if == *interface
+                })
+                .and_then(|_| c.physical_local_ip)
+        });
         let dns = path.as_ref().filter(|_| c.manages_split_dns()).map(|(_, interface)| (self.hooks.local_dns)(interface)).unwrap_or_default();
         let tunnel_present = c.tunnel_lease.as_ref().is_some_and(|lease| interface_index(&lease.name) == Some(lease.index));
         let facts = NetworkFacts { path: path.clone(), local_ip, dns: dns.clone(), tunnel_present };
@@ -1236,9 +1271,11 @@ impl Shared {
             c.request_reroute(crate::reroute::NETWORK);
             return;
         }
-        if c.physical_local_ip != local_ip {
-            c.physical_local_ip = local_ip;
-            if local_ip.is_some() { c.need_repoint(); }
+        if let Some(ip) = local_ip {
+            if c.physical_local_ip != Some(ip) {
+                c.physical_local_ip = Some(ip);
+                c.need_repoint();
+            }
         }
         let reconfirmed = self.reconfirm_tunnel(c);
         self.audit_direct_routes(c, &gateway, &interface);

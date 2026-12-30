@@ -45,13 +45,44 @@ import Foundation
         precondition(leafPin == "certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"")
         precondition(RootBootstrap.leafPinRequirement(from: "identifier \"com.alwaysconnect.app\"") == nil)
         let recover = PrivilegedBundle.recoverBootstrap(bundle: bundle, requirement: requirement, arguments: ["--from-app"])
-        let checkInstalled = recover.range(of: "exec /bin/bash \"$installed\" '--from-app'")!
-        let fallbackCopy = recover.range(of: "/usr/bin/ditto ")!
         let verifyHelper = recover.range(of: "/usr/bin/codesign --verify --strict -R='certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"' \"$helper\"")!
-        precondition(verifyHelper.lowerBound < checkInstalled.lowerBound && checkInstalled.lowerBound < fallbackCopy.lowerBound)
+        let checkInstalled = recover.range(of: "exec /bin/bash \"$installed\" '--from-app' 2>&1")!
+        let markerInstalled = recover.range(of: "printf '%s\\n' 'AC_RESET_STARTED=1'")!
+        precondition(verifyHelper.lowerBound < markerInstalled.lowerBound && markerInstalled.lowerBound < checkInstalled.lowerBound)
+        let tailInstalled = recover.range(of: "\nrun_verified_installed\n")!
+        let tailSnapshot = recover.range(of: "\nrun_verified_snapshot", range: tailInstalled.upperBound..<recover.endIndex)!
+        precondition(tailInstalled.lowerBound < tailSnapshot.lowerBound)
+        // §153.4 (low item 4): when the installed helper is older than the running
+        // App, prefer the verified bundled snapshot first and fall back to the
+        // installed root-private copy only when SNAPSHOT_UNAVAILABLE=1 (never via
+        // `||`, which disables set -e inside functions, and never using exit code 2).
+        let recoverNewer = PrivilegedBundle.recoverBootstrap(
+            bundle: bundle, requirement: requirement, arguments: ["--from-app"], preferInstalled: false)
+        precondition(!recoverNewer.contains("run_verified_snapshot ||"), "must never invoke run_verified_snapshot on LHS of ||")
+        let newerSnap = recoverNewer.range(of: "\nrun_verified_snapshot\n")!
+        let newerFallback = recoverNewer.range(of: "if [ \"$SNAPSHOT_UNAVAILABLE\" = 1 ]; then\n    run_verified_installed\n", range: newerSnap.upperBound..<recoverNewer.endIndex)!
+        precondition(newerSnap.lowerBound < newerFallback.lowerBound)
+        precondition(recoverNewer.contains("echo 'App 副本签名校验失败或签名证书不符，已停止。请重新下载可信版本。' >&2\n        exit 1"))
         if CommandLine.arguments.count > 4 {
             try recover.write(to: URL(fileURLWithPath: CommandLine.arguments[4]), atomically: true, encoding: .utf8)
         }
-        print("PASS copy/verify/execute ordering, private staging, recover fast-path, shell and AppleScript quoting")
+        if CommandLine.arguments.count > 5 {
+            try recoverNewer.write(to: URL(fileURLWithPath: CommandLine.arguments[5]), atomically: true, encoding: .utf8)
+        }
+        if CommandLine.arguments.count > 6 {
+            let sim = CommandLine.arguments[6]
+            let simRecover = RootBootstrap.recoverScript(
+                bundle: "\(sim)/App.app",
+                requirement: requirement,
+                arguments: ["--from-app"],
+                preferInstalled: false,
+                supportPath: "\(sim)/support",
+                fallbackDirPath: "\(sim)/support/network-fallback",
+                resetScriptPath: "\(sim)/support/network-fallback/reset-network.sh",
+                helperBinaryPath: "\(sim)/helper"
+            )
+            try simRecover.write(to: URL(fileURLWithPath: "\(sim)/recover-sim.sh"), atomically: true, encoding: .utf8)
+        }
+        print("PASS copy/verify/execute ordering, private staging, recover fast-path & upgrade preference, shell and AppleScript quoting")
     }
 }

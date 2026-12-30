@@ -26,6 +26,71 @@ assert "另一个账号正在使用" in another_branch and "安装后台服务" 
 install_body = service_admin.split("func installHelper", 1)[1].split("\n    }", 1)[0]
 assert "probeUnavailableReason(connectionRefused: helperConnectionRefused) == .usedByAnotherAccount" in install_body
 
+# R2-12A/B follow-up (§153.1): during network reset (while the daemon is unloaded),
+# the panel must show "正在恢复网络" rather than flashing "后台服务未运行 / 安装后台服务",
+# HelperClient must publish resettingNetwork, skip XPC polling/probing while resetting,
+# and pass resetting: resettingNetwork to onDemandDisconnect.transportLost so VPN never auto-reconnects.
+assert "@Published var resettingNetwork = false" in client
+assert '"resettingNetwork": resettingNetwork' in client
+unavail_block = panel.split("if !manager.helperAvailable, preview == nil {", 1)[1].split("if manager.helperAvailable, helperOutdated {", 1)[0]
+reset_pos = unavail_block.index("manager.resettingNetwork || resettingNetwork")
+not_running_pos = unavail_block.index("后台服务未运行")
+assert reset_pos < not_running_pos, "panel must guard resettingNetwork before showing helper-not-running"
+reset_branch = unavail_block[reset_pos:not_running_pos]
+assert "正在恢复网络" in reset_branch and "安装后台服务" not in reset_branch
+refresh_body = client.split("func refreshStatus() {", 1)[1].split("\n    }", 1)[0]
+assert "if resettingNetwork { return }" in refresh_body
+assert "guard !self.resettingNetwork else { return }" in refresh_body
+loss_body = client.split("private func helperTransportLost(invalidated: Bool) {", 1)[1].split("\n    }", 1)[0]
+assert "if !resettingNetwork {" in loss_body and "probeHelperUnavailable(connectionRefused: invalidated)" in loss_body
+assert "onDemandDisconnect.transportLost(active: state != .disconnected, resetting: resettingNetwork," in loss_body
+runtime_rs = (Path(sys.argv[1]) / "core/src/on_demand/runtime.rs").read_text()
+tl_block = runtime_rs.split('"transport_lost" => {', 1)[1].split('"suspend" => {', 1)[0]
+assert '!event["resetting"].as_bool().unwrap_or(false)' in tl_block
+
+# R2-12C (§153.2): ActionDispatcher "recover" must not notify preferences changed
+# before the admin password dialog succeeds, and must call networkResetCancelled()
+# on cancel without persisting disabled proxies/egress.
+dispatcher = (app / "ActionDispatcher.swift").read_text()
+recover_case = dispatcher.split('case "recover":', 1)[1].split('case "recover.force"', 1)[0]
+before_run = recover_case.split("NetworkReset.run(", 1)[0]
+assert "notifyPreferencesChanged()" not in before_run, "must not broadcast preferences changed before admin password"
+assert "client.networkResetCancelled()" in recover_case
+assert "client.networkResetFinished()" in recover_case
+
+# R2-11B (§153.3): duplicate ⌘Q while the QuitRecovery alert or admin password
+# dialog is open must NOT re-enter quit and must NOT immediately terminateNow.
+assert "quitPhase: QuitRecovery.Phase" in entry
+assert "self.quitting = false" not in entry
+quit_recovery = (app / "QuitRecovery.swift").read_text()
+assert "enum Phase: Equatable" in quit_recovery and "func shouldTerminateDecision(" in quit_recovery
+
+# R2-11A (§153.3): HelperDaemon idle exit must go through Rust idleExitStep
+# instead of stalling forever on a failed route-ledger cleanup once PF is clear.
+daemon = (Path(sys.argv[1]) / "Sources/Helper/HelperDaemon.swift").read_text()
+daemon_shutdown = (Path(sys.argv[1]) / "Sources/Helper/HelperDaemon+Shutdown.swift").read_text()
+assert "CLIOrchestrator.idleExitStep(" in daemon_shutdown
+assert "var isFullyIdle" not in daemon and "stepIdleExit(" in daemon
+
+# Low item 4 (§153.4): both recovery entry points pass preferInstalled based on
+# installedHelperMatchesBundle so an upgraded App with an older background
+# service does not reuse the older installed reset-network.sh.
+net_reset = (app / "NetworkReset.swift").read_text()
+assert "preferInstalled: HelperInstaller.installedHelperMatchesBundle" in net_reset
+assert "NetworkReset.classify(" in installer and "RootBootstrap.recoverExecutionMarker" in net_reset
+force_body = installer.split("static func forceRecover", 1)[1].split("\n    }", 1)[0]
+assert "preferInstalled: installedHelperMatchesBundle" in force_body
+assert "NetworkReset.classify(" in force_body
+force_case = dispatcher.split('case "recover.force" where source == .ui:', 1)[1].split('case "geo.update":', 1)[0]
+assert "case .failed(let text, let executed):" in force_case and "client.forcedRestoreAbandoned()" in force_case
+
+# R4-C2 (§153.5): root Helper must ignore ALWAYSCONNECT_DEBUG_CHILD_OUTPUT
+# outside TestSeam, and shutdownFinish must clear all in-memory passwords.
+handover = (Path(sys.argv[1]) / "Sources/Helper/HelperDaemon+Handover.swift").read_text()
+assert 'TestSeam.isActive && ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"' in handover
+sf_block = handover.split('case "shutdownFinish":', 1)[1].split('default:', 1)[0]
+assert "enginePasswords.removeAll()" in sf_block and "pendingConnectPasswords.removeAll()" in sf_block
+
 # F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
 assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
 assert "QuitRecovery.consumeNonInteractiveQuit()" in entry
@@ -288,3 +353,119 @@ SWIFT
 swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
     "$ROOT/Sources/App/HelperAvailability.swift" "$WORK/AvailabilityTest.swift" -o "$WORK/avail-test"
 "$WORK/avail-test" "$WORK"
+
+# R2-11B (§153.3): verify QuitRecovery.Phase state machine prevents duplicate ⌘Q
+# re-entry during shutdown or forced-recovery password prompt while still
+# allowing system shutdown/logout and post-cancel retry.
+cat > "$WORK/QuitPhaseTest.swift" <<'SWIFT'
+import AppKit
+import Foundation
+
+// Minimal stubs so QuitRecovery.swift compiles standalone without the whole App.
+final class HelperClient {
+    static let shared = HelperClient()
+    func shutdownForQuit(completion: @escaping (Bool) -> Void) { completion(true) }
+}
+enum ActionDispatcher {
+    struct Reply { let ok: Bool }
+    static func ui(_ name: String, completion: @escaping (Reply) -> Void) { completion(Reply(ok: true)) }
+}
+
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else { fatalError(message) }
+}
+
+@main
+struct QuitPhaseTest {
+    static func main() {
+        var phase: QuitRecovery.Phase = .idle
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateLater
+               && phase == .shuttingDown, "first quit enters shuttingDown")
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateCancel
+               && phase == .shuttingDown, "duplicate ⌘Q during shutdown cancels without re-entering")
+        phase = .awaitingForcedRecovery
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateCancel
+               && phase == .awaitingForcedRecovery,
+               "duplicate ⌘Q while QuitRecovery alert/password dialog is open cancels without re-entering or killing App")
+        // Cancelling recovery returns to idle so a later ⌘Q starts normally.
+        phase = .idle
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateLater
+               && phase == .shuttingDown, "quit works again after cancel")
+        // System shutdown/logout during forced recovery is never blocked.
+        phase = .awaitingForcedRecovery
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: true) == .terminateNow
+               && phase == .exiting, "system shutdown/logout during forced recovery proceeds immediately")
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateNow
+               && phase == .exiting, "exiting phase always terminates")
+        print("PASS QuitRecovery.Phase re-entrancy guard (R2-11B)")
+    }
+}
+SWIFT
+swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
+    "$ROOT/Sources/App/QuitRecovery.swift" "$WORK/QuitPhaseTest.swift" -o "$WORK/quit-phase-test"
+"$WORK/quit-phase-test"
+
+# R2-12C follow-up (§153.2): verify NetworkReset.classify uses the fixed
+# execution marker AC_RESET_STARTED=1 for both normal recover and forceRecover.
+cat > "$WORK/NetworkResetClassifyTest.swift" <<'SWIFT'
+import Foundation
+
+enum AdminScript {
+    struct Result {
+        var output: String
+        var errorNumber: Int?
+        var errorMessage: String?
+    }
+}
+enum HelperInstaller { static var installedHelperMatchesBundle = true }
+enum PrivilegedBundle {
+    static let unsignedMessage = "unsigned"
+    static func runRecover(arguments: [String], prompt: String, preferInstalled: Bool = true,
+                           completion: @escaping (AdminScript.Result) -> Void) {}
+}
+
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else { fatalError(message) }
+}
+
+@main
+struct NetworkResetClassifyTest {
+    static func main() {
+        // 1. User cancelled (-128) -> .cancelled.
+        expect(NetworkReset.classify(.init(output: "", errorNumber: -128, errorMessage: "User canceled.")) == .cancelled,
+               "-128 must classify as cancelled")
+        // 2. Non--128 authorization error (no marker) -> failed(executed: false) with real reason.
+        expect(NetworkReset.classify(.init(output: "", errorNumber: -60005, errorMessage: "系统授权服务暂时不可用"))
+               == .failed("系统授权服务暂时不可用", executed: false),
+               "system auth error without marker must be treated as not executed and keep real reason")
+        // 3. RootBootstrap signature verification failure (no marker) -> failed(executed: false).
+        expect(NetworkReset.classify(.init(output: "", errorNumber: 1, errorMessage: "App 副本签名校验失败或签名证书不符"))
+               == .failed("App 副本签名校验失败或签名证书不符", executed: false),
+               "verification failure without marker must not wipe settings")
+        // 4. Executed script that exited non-zero (CR-separated osascript errorMessage) -> failed(executed: true) with clean verdict.
+        let execFail = "AC_RESET_STARTED=1\r• empty our pf anchor\r== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑。\r   当前默认路由：en0"
+        expect(NetworkReset.classify(.init(output: "", errorNumber: 1, errorMessage: execFail))
+               == .failed("没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑。", executed: true),
+               "executed script failure must classify executed=true and extract clean verdict without marker")
+        // 5. Executed script that exited non-zero without "== " line -> executed=true, marker stripped.
+        expect(NetworkReset.classify(.init(output: "", errorNumber: 1, errorMessage: "AC_RESET_STARTED=1\r某种底层错误"))
+               == .failed("某种底层错误", executed: true),
+               "executed failure without verdict line must strip execution marker")
+        // 6. Executed script that succeeded -> restored with clean verdict.
+        let execOk = "AC_RESET_STARTED=1\r• done\r== 网络已恢复：默认路由 en0，网页可以打开。"
+        expect(NetworkReset.classify(.init(output: execOk, errorNumber: nil, errorMessage: nil))
+               == .restored("网络已恢复：默认路由 en0，网页可以打开。"),
+               "executed success must classify as restored")
+        // 7. Exit 0 without marker -> not executed (fail closed, keep settings).
+        expect(NetworkReset.classify(.init(output: "", errorNumber: nil, errorMessage: nil))
+               == .failed("未能确认恢复脚本已执行", executed: false),
+               "exit 0 without execution marker must be treated as not executed")
+        print("PASS NetworkReset.classify fixed execution marker (R2-12C)")
+    }
+}
+SWIFT
+swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
+    "$ROOT/Sources/Shared/RootBootstrap.swift" \
+    "$ROOT/Sources/App/NetworkReset.swift" \
+    "$WORK/NetworkResetClassifyTest.swift" -o "$WORK/net-reset-classify-test"
+"$WORK/net-reset-classify-test"

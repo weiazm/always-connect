@@ -1362,10 +1362,30 @@ fn round2_egress_gate_remaining_mutants_killed() {
     }
     assert_eq!(rec_under.len(), MAX_HELLO);
     assert_eq!(client_hello(&rec_under), Hello::Incomplete);
-    // (g) parse_hello_body 1129:26/30: truncated ALPN entry (q + 1 + n > e.len()) breaks cleanly with empty alpn.
+    // (g) parse_hello_body 1129:26/30: e.len()=5, q=2, n=3 => 2+1+3=6 > 5 breaks cleanly,
+    // while both 2*1+3=5 and 2+1*3=5 pass the check and panic out-of-bounds on e[3..6].
     let mut hb_alpn_trunc = hb2.clone();
-    let alpn_ext = [0u8, 16, 0, 5, 0, 3, 4, b'h', b'2']; // e.len()=5, q=2, n=4 => 2+1+4=7 > 5
+    let alpn_ext = [0u8, 16, 0, 5, 0, 3, 3, b'h', b'2'];
     hb_alpn_trunc.extend_from_slice(&(alpn_ext.len() as u16).to_be_bytes());
     hb_alpn_trunc.extend_from_slice(&alpn_ext);
     assert_eq!(parse_hello_body(&hb_alpn_trunc), Hello::Found { sni: None, alpn: vec![] });
+
+    // (h) parse_ip 864:40: IPv4 with valid ihl=20 but total=16 < ihl must return None (kills || -> &&).
+    let mut v4_bad_total = vec![0u8; 20];
+    v4_bad_total[0] = 0x45; // v4, ihl=20
+    v4_bad_total[2] = 0;
+    v4_bad_total[3] = 16; // total=16 < ihl=20
+    assert!(parse_ip(&v4_bad_total).is_none());
+
+    // (i) parse_ip 898:21: IPv6 fragment header (next=44) returns L4::Other with empty payload.
+    let mut v6_frag = vec![0u8; 48];
+    v6_frag[0] = 0x60;
+    v6_frag[4] = 0;
+    v6_frag[5] = 8; // payload len = 8
+    v6_frag[6] = 44; // Fragment header
+    v6_frag[23] = 1; // src ::1
+    v6_frag[39] = 2; // dst ::2
+    let parsed_frag = parse_ip(&v6_frag).expect("IPv6 fragment packet parses as L4::Other");
+    assert!(matches!(parsed_frag.l4, L4::Other));
+    assert!(parsed_frag.payload.is_empty());
 }

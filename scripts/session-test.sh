@@ -6,7 +6,7 @@
 # Usage: scripts/session-test.sh [scenario ...]   (default: all)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=$(mktemp -d)
+WORK=$(mktemp -d /tmp/ac-sess.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
 (cd "$ROOT/core" && cargo build --release --quiet)
@@ -30,7 +30,7 @@ SCENARIOS=("$@")
     status-reads-never-wait-for-slow-pfctl drop-protection-off-flushes-before-egress-restart
     drop-protection-off-mid-load proxy-only-mid-load resolve-gateway-mid-load update-allow-networks-mid-load owner-gone-mid-load
     drop-off-queued-no-ghost-reload drop-off-then-proxy-only drop-off-crash-restart-clean drop-protection-rapid-toggles
-    disconnect-reconnect-same-server disconnect-reconnect-switch-server disconnect-connect-disconnect disconnect-stuck-engine-becomes-idle disconnect-stuck-engine-restores-and-unconfirmed-notice drop-off-after-failed-cold-login-resets-deadline-recovery drop-off-on-restores-identical-rules unconfirmed-pf-still-holds-and-recovers drop-on-mid-connect-no-relay-starts-new-engine drop-off-on-with-egress-keeps-session-cookie
+    disconnect-reconnect-same-server disconnect-reconnect-switch-server disconnect-connect-disconnect disconnect-stuck-engine-becomes-idle disconnect-stuck-engine-restores-and-unconfirmed-notice replace-stuck-engine-kills-child-before-new-start disconnect-reconnect-stuck-engine-restores-routes-keeping-guard disconnect-pushes-disconnecting-immediately double-disconnect-during-kill-restores-and-notifies replace-timeout-kill-then-disconnect-completes r2-6a-approval-toggle sigterm-during-disconnecting-releases-cleanly sh1-handover-disconnect sh3-start-fail-proxy handover-reentrant-order owner-gone-during-connect-handover-arms-grace drop-off-after-failed-cold-login-resets-deadline-recovery drop-off-on-restores-identical-rules unconfirmed-pf-still-holds-and-recovers drop-on-mid-connect-no-relay-starts-new-engine drop-off-on-with-egress-keeps-session-cookie prepare-restart-refreshes-relay-and-interface prelogin-stops-proxy-only-and-distinguishes-pf-hold prelogin-defers-direct-prep-while-stopping
     xpc-matrix-coverage
     direct-table direct-before-hold direct-adopt old-record)
 # Each scenario has its own scratch root, stubs and harness process, so
@@ -51,7 +51,9 @@ scenario() {
         fi
     } > "$WORK/$s.report" 2>&1
 }
-JOBS=${SESSION_JOBS:-$(( $(sysctl -n hw.ncpu 2>/dev/null || echo 2) * 2 ))}
+NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+DEFAULT_JOBS=$(( NCPU > 6 ? 6 : NCPU ))
+JOBS=${SESSION_JOBS:-$DEFAULT_JOBS}
 for s in "${SCENARIOS[@]}"; do
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.1; done
     scenario "$s" &

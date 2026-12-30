@@ -1403,3 +1403,51 @@ def case_own_tun_27(scratch)
     { relay_ports: ports.size, freed_after: freed, slowest_status: slowest.round(2), connected_again: true }
   end
 end
+
+# R2-12A/B (DESIGN §153.1): connected with drop protection on, clicking the
+# panel's 「恢复网络」 must succeed without false failure, without flashing
+# 「安装后台服务」 during the bootout window, without auto-reconnecting VPN,
+# and leaving the reloaded background service able to connect again.
+def case_own_tun_31(scratch)
+  connected_case(scratch, 'OWN-TUN-31') do |session|
+    before = connected_counts(session.directory)
+    before_events = obs_section(obs_export(scratch, 'before-reset.txt'), 'events')
+    before_ok = before_events.lines.grep(/ restore-complete\b/).size
+    before_fail = before_events.lines.grep(/ restore-failed\b/).size
+
+    lifecycle_mark(session.id, 'connected-ready')
+    lifecycle_wait(session.id, 'password-approved', 90)
+
+    wait_until(45, 'Panel network reset did not record restore-complete') do
+      events = obs_section(obs_export(scratch, 'after-reset.txt'), 'events')
+      failed_now = events.lines.grep(/ restore-failed\b/).size
+      check(failed_now == before_fail, 'Panel network reset recorded restore-failed (false failure)')
+      events.lines.grep(/ restore-complete\b/).size > before_ok
+    end
+    lifecycle_mark(session.id, 'reset-observed')
+    lifecycle_wait(session.id, 'panel-verified', 30)
+
+    wait_until(15, 'Status did not settle to direct with available background service') do
+      status = cli_json('status')
+      status.dig('connection', 'state') == 'disconnected' &&
+        status.dig('drop_protection', 'holding') == false &&
+        status.dig('helper', 'available') == true
+    end
+    released = protection_request(session.id, 'released-after-panel-reset', seconds: 8)
+    check(released.fetch('rules').zero?, 'Protection rules remained after panel network reset')
+    check(protection_https(session.address).zero?, 'Direct HTTPS failed after panel network reset')
+    sleep 6
+    check(connected_state == 'disconnected' && connected_counts(session.directory) == before,
+          'The App auto-reconnected VPN after panel network reset')
+
+    cli('connect')
+    own_tun_connected(session.directory, connects: before.fetch('connected') + 1)
+    own_tun_dns(session.directory, session.options)
+    {
+      recovered_to_direct: true,
+      auto_reconnected: false,
+      reconnected_after_reset: true,
+      gateway_connects: connected_counts(session.directory).fetch('connected'),
+    }
+  end
+end

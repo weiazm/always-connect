@@ -615,3 +615,65 @@ fn parse_https_redirect_and_preparation_guards_reject_unsafe_redirects_and_stale
         assert_eq!(prep.status(&cur443, t0), expected);
     }
 }
+
+#[test]
+fn round2_login_cache_boundaries_and_fs_hardening_mutants_killed() {
+    // 1. MAX_FILE_BYTES (256*1024 vs 256+1024=1280): a valid cache > 1500 bytes must load.
+    let dir_big = Scratch::new();
+    for i in 0..24 {
+        remember(&dir_big.0, &format!("gateway-{i:02}.example"), 443, FIRST).unwrap();
+    }
+    let size = fs::metadata(dir_big.0.join(FILE.to_str().unwrap())).unwrap().len();
+    assert!(size > 1500, "expected cache file > 1500 bytes, got {size}");
+    assert_eq!(lookup(&dir_big.0, "gateway-00.example", 443), vec![FIRST]);
+
+    // 2. ADDRESS_TTL (30d vs any + or / mutation <= 86430s): entry aged 2 days remains valid.
+    let mut cache = Cache::default();
+    let key = Gateway::new(HOST, 443).unwrap();
+    let t_base = 10_000_000u64;
+    cache.record(key.clone(), parse_address(FIRST).unwrap(), t_base);
+    assert_eq!(cache.addresses(&key, t_base + 2 * 24 * 60 * 60), vec![FIRST]);
+    assert_eq!(cache.addresses(&key, t_base + 29 * 24 * 60 * 60), vec![FIRST]);
+    assert!(cache.addresses(&key, t_base + 30 * 24 * 60 * 60).is_empty());
+
+    // 3. open_private_directory rejects a symlink to a valid 0700 directory (kills O_DIRECTORY|O_NOFOLLOW -> &).
+    let parent = Scratch::new();
+    let real_dir = parent.0.join("real");
+    fs::DirBuilder::new().mode(0o700).create(&real_dir).unwrap();
+    remember(&real_dir, HOST, 443, FIRST).unwrap();
+    let link_dir = parent.0.join("link");
+    symlink(&real_dir, &link_dir).unwrap();
+    assert!(lookup(&link_dir, HOST, 443).is_empty());
+    assert!(remember(&link_dir, HOST, 443, SECOND).is_err());
+
+    // 4. open_at rejects a symlink to a 0600 valid cache JSON file (kills O_NOFOLLOW|O_CLOEXEC -> &).
+    let dir_sym = Scratch::new();
+    let target = dir_sym.0.join("valid-target.json");
+    fs::copy(real_dir.join(FILE.to_str().unwrap()), &target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&target, dir_sym.0.join(FILE.to_str().unwrap())).unwrap();
+    assert!(lookup(&dir_sym.0, HOST, 443).is_empty());
+
+    // 5. read_cache rejects a 0600 FIFO immediately without blocking (kills O_RDONLY|O_NONBLOCK -> & and !is_file()|| -> &&).
+    let dir_fifo = Scratch::new();
+    let fifo = dir_fifo.0.join(FILE.to_str().unwrap());
+    let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert!(lookup(&dir_fifo.0, HOST, 443).is_empty());
+
+    // 6. read_cache rejects a 0600 valid cache with nlink > 1 (kills nlink() > 1 -> <).
+    let dir_hl = Scratch::new();
+    remember(&dir_hl.0, HOST, 443, FIRST).unwrap();
+    fs::hard_link(dir_hl.0.join(FILE.to_str().unwrap()), dir_hl.0.join("alias")).unwrap();
+    assert!(lookup(&dir_hl.0, HOST, 443).is_empty());
+
+    // 7. Preparation::begin_with_budget at exact deadline allows a new request (kills now < *deadline -> <=).
+    let mut prep = Preparation::default();
+    prep.confirm_direct();
+    let t0 = Instant::now();
+    let _req1 = prep.begin_with_budget(key.clone(), t0, PROBE_BUDGET).unwrap();
+    assert!(
+        prep.begin_with_budget(key.clone(), t0 + PROBE_BUDGET, PROBE_BUDGET).is_some(),
+        "begin_with_budget at exact deadline must start a fresh request"
+    );
+}

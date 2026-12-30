@@ -343,7 +343,7 @@ struct SessionHarness {
             setenv("FAKE_SIGNAL_LOG", signalLog.path, 1)
             setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
             setenv("FAKE_REJECT_COOKIE_FILE", rejectCookie.path, 1)
-            setenv("FAKE_UP_SECONDS", "2", 1)
+            setenv("FAKE_UP_SECONDS", "4", 1)
             let server = "vpn.example.test"
             let support = CLIOrchestrator.defaultSupportDir
             try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -608,8 +608,11 @@ struct SessionHarness {
             check(!proxyRunning(), "proxy-only handed its resources to the connection")
             check(disconnect(session), "disconnect acknowledged")
             check(waitFor(1) { FileManager.default.fileExists(atPath: signalLog.path) }, "child is still finishing logout")
-            check(status(session) == connected, "disconnect is not published while logout is running")
-            check(waitFor(12) { status(session) == disconnected }, "disconnect is published after cleanup")
+            check(status(session) == disconnected && statusDetail(session) == "正在断开…",
+                  "transitional disconnecting state is published while logout is running (R2-9C)")
+            check(!proxyRunning(), "proxy-only waits until logout finishes")
+            check(waitFor(12) { status(session) == disconnected && statusDetail(session) == "" },
+                  "clean disconnected state is published after cleanup")
             check(!CLIOrchestrator.localNetworkHeldLocked(), "the first disconnected state has no hold")
             check(proxyRunning(), "the first disconnected state sees proxy-only ready")
             let detail: String? = sync { reply in session.getStatus { _, detail in reply(detail) } }
@@ -735,7 +738,7 @@ struct SessionHarness {
             // 断线保护关 (DESIGN.md §26.19): the own connection loads no pf
             // set, and a drop (the stand-in exits after 2 s up) leaves
             // nothing held while the engine reconnects.
-            setenv("FAKE_UP_SECONDS", "2", 1)
+            setenv("FAKE_UP_SECONDS", "4", 1)
             check(sync { reply in session.setDropProtection(false, withReply: reply) } == true,
                   "drop protection set off")
             check(connect(session) == true, "own connection accepted")
@@ -759,7 +762,7 @@ struct SessionHarness {
             // spec/vm-tests/cases.toml OWN-06; seen on a real Mac 2026-12-14
             // with nothing saying why).
             let cause = "CSTP Dead Peer Detection detected dead peer!"
-            setenv("FAKE_UP_SECONDS", "2", 1)
+            setenv("FAKE_UP_SECONDS", "4", 1)
             setenv("FAKE_INTERNAL_RECONNECT", "1", 1)
             setenv("FAKE_RECONNECT_CAUSE", cause, 1)
             check(connect(session) == true, "own connection accepted")
@@ -1419,7 +1422,7 @@ struct SessionHarness {
                 if scenario == "drop-off-then-proxy-only" {
                     // Disconnect and immediately enable proxy-only: must never fail with "恢复网络".
                     check(disconnect(session), "disconnect after drop-off replied")
-                    check(waitFor(5) { status(session) == 0 }, "disconnected")
+                    check(waitFor(5) { status(session) == 0 && statusDetail(session) == "" }, "disconnected")
                     let proxyRes: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, err in reply((ok, err)) } }
                     check(proxyRes?.0 == true && proxyRes?.1.contains("恢复网络") != true,
                           "proxy-only starts cleanly right after drop-off (got \(String(describing: proxyRes)))")
@@ -1449,7 +1452,7 @@ struct SessionHarness {
                 return text.split(separator: "\n").map(String.init)
             }
             setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
-            setenv("FAKE_STOP_DELAY", "0.45", 1)
+            setenv("FAKE_STOP_DELAY", "1.5", 1)
             defer {
                 unsetenv("FAKE_CREDENTIAL_LOG")
                 unsetenv("FAKE_STOP_DELAY")
@@ -1775,6 +1778,45 @@ struct SessionHarness {
             check(ticket2 != 0, "cold-login armLoginDeadline succeeds again after drop-off reset (ticket=\(ticket2))")
             if ticket2 != 0 { firewall.cancelLoginDeadline(ticket2) }
             assertReleased(scenario)
+        case "replace-stuck-engine-kills-child-before-new-start":
+            // Review2-a #4 (DESIGN §30.3): when replacing a wedged engine whose
+            // child ignores SIGTERM and runs a late disconnect script on SIGHUP,
+            // startEngine's timeout fallback MUST finish killChild() BEFORE
+            // starting the replacement engine so the late disconnect script
+            // cannot clobber the new session's routes or DNS.
+            setenv("FAKE_PRECONNECT", "blocked-late-disconnect", 1)
+            setenv("FAKE_UP_SECONDS", "10", 1)
+            defer { unsetenv("FAKE_PRECONNECT"); unsetenv("FAKE_UP_SECONDS") }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            let newRoutes = root.appendingPathComponent("new-session-routes")
+            let newDNS = root.appendingPathComponent("new-session-dns")
+            let orderLog = root.appendingPathComponent("order.log")
+            session.stopTimeout = 0.35
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "wedged child spawned")
+            // Replace with a different server while the old child ignores SIGTERM.
+            let replaced: Bool = sync { reply in
+                session.connect(server: "https://vpn-b.example.test", group: "G", username: "u", password: "p") { reply($0) }
+            } ?? false
+            check(replaced, "replacement connect succeeded after wedged child was killed")
+            check(waitFor(6) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "replacement session reached connected")
+            // Give any racing late disconnect script time to run if it hadn't finished before startEngineNow.
+            usleep(600_000)
+            let order = (try? String(contentsOf: orderLog, encoding: .utf8)) ?? ""
+            let events = order.split(separator: "\n").map(String.init)
+            check(events == ["late-disconnect", "new-connect"],
+                  "old child's late disconnect must finish BEFORE new session connects (events=\(events))")
+            check(FileManager.default.fileExists(atPath: newRoutes.path)
+                  && FileManager.default.fileExists(atPath: newDNS.path),
+                  "old child's late disconnect must not clobber new session routes/DNS")
+            if let text = try? String(contentsOf: marker, encoding: .utf8),
+               let oldPid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                check(kill(oldPid, 0) == -1 && errno == ESRCH, "wedged old child was terminated")
+            }
+            check(disconnect(session), "cleanup disconnect")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.disconnected.rawValue }, "disconnected cleanly")
+            assertReleased(scenario)
         case "drop-on-mid-connect-no-relay-starts-new-engine":
             // Round-2 review R2-8A: without client cert (relay == nil), turning drop
             // protection ON while an unprotected connect is in flight calls
@@ -1852,6 +1894,497 @@ struct SessionHarness {
             _ = waitFor(15) {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
             }
+            assertReleased(scenario)
+        case "disconnect-reconnect-stuck-engine-restores-routes-keeping-guard":
+            // R2-9A (DESIGN §156): disconnect followed by reconnect within stopTimeout
+            // while the old engine is wedged (ignores SIGTERM): must kill old child ->
+            // restore leftover routes/DNS (route-ledger) -> start new engine, while
+            // keeping PF (drop protection) armed throughout.
+            let ledgerURL = root.appendingPathComponent("support/route-ledger")
+            let boot = BootSession.id ?? ""
+            let ledgerBody = "boot \(boot)\ntunnel {\"tunnel\":{\"name\":\"utun9\",\"index\":9,\"address\":\"10.9.0.2\"},\"physical\":null,\"gateway\":\"198.51.100.7\",\"gateway_owners\":[],\"dns_tunnels\":[]}\n"
+            setenv("FAKE_PRECONNECT", "blocked-late-disconnect", 1)
+            setenv("FAKE_CHECK_NO_LEDGER_ON_SECOND", ledgerURL.path, 1)
+            setenv("FAKE_UP_SECONDS", "10", 1)
+            defer {
+                unsetenv("FAKE_PRECONNECT")
+                unsetenv("FAKE_CHECK_NO_LEDGER_ON_SECOND")
+                unsetenv("FAKE_UP_SECONDS")
+            }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            let ledgerCheckLog = root.appendingPathComponent("ledger-at-start.log")
+            let orderLog = root.appendingPathComponent("order.log")
+            let newRoutes = root.appendingPathComponent("new-session-routes")
+            let newDNS = root.appendingPathComponent("new-session-dns")
+            session.stopTimeout = 0.25
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "wedged child spawned")
+            try? ledgerBody.write(to: ledgerURL, atomically: true, encoding: .utf8)
+            check(FileManager.default.fileExists(atPath: ledgerURL.path), "seeded stale route-ledger")
+            // Disconnect while child is wedged, then immediately reconnect with drop protection armed.
+            check(disconnect(session), "disconnect replied")
+            usleep(40_000)
+            let prepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(prepared == true, "beginProtectedLogin armed pre-login PF before reconnect")
+            check(NetworkGuard.shared.isHoldingLocked, "PF hold is active before reconnect")
+            let pfLogBefore = (try? String(contentsOf: root.appendingPathComponent("pfctl.log"), encoding: .utf8)) ?? ""
+            let flushBefore = pfLogBefore.components(separatedBy: "-F rules").count - 1
+            check(connect(session) == true, "reconnect accepted after wedged engine forced stop")
+            check(waitFor(6) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "reconnected session reached connected")
+            usleep(500_000)
+            let pfLogAfter = (try? String(contentsOf: root.appendingPathComponent("pfctl.log"), encoding: .utf8)) ?? ""
+            let flushAfter = pfLogAfter.components(separatedBy: "-F rules").count - 1
+            check(flushAfter == flushBefore,
+                  "PF must NEVER be flushed (-F rules) during abandoned-engine route restore (before=\(flushBefore), after=\(flushAfter))")
+            let ledgerAtStart = ((try? String(contentsOf: ledgerCheckLog, encoding: .utf8)) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            check(ledgerAtStart == "ledger-clean",
+                  "stale route-ledger must be restored BEFORE new openconnect starts (got: \(ledgerAtStart))")
+            let order = (try? String(contentsOf: orderLog, encoding: .utf8)) ?? ""
+            let events = order.split(separator: "\n").map(String.init)
+            check(events == ["late-disconnect", "new-connect"],
+                  "old wedged child must finish exiting BEFORE new session connects (events=\(events))")
+            check(FileManager.default.fileExists(atPath: newRoutes.path)
+                  && FileManager.default.fileExists(atPath: newDNS.path),
+                  "late disconnect must not clobber new session routes/DNS")
+            check(disconnect(session), "cleanup disconnect")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.disconnected.rawValue }, "disconnected cleanly")
+            assertReleased(scenario)
+        case "disconnect-pushes-disconnecting-immediately":
+            // R2-9C (DESIGN §156): while disconnect is winding down openconnect (0-5 s),
+            // Helper MUST immediately publish state=0 detail="正在断开…" (instead of
+            // staying at state=4 "connected") while keeping reasonCode=0 until
+            // openconnect finishes exiting, then publish clean "" with reasonCode=1.
+            setenv("FAKE_STOP_DELAY", "1.5", 1)
+            setenv("FAKE_UP_SECONDS", "15", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "connected")
+            check(disconnect(session), "disconnect replied immediately")
+            let stDuring = status(session)
+            let detailDuring = statusDetail(session)
+            let reasonDuring: Int = sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? -1
+            check(stDuring == SessionDriverClient.State.disconnected.rawValue && detailDuring == "正在断开…",
+                  "during 0-5 s teardown status must immediately be (0, 正在断开…), got (\(stDuring), \(detailDuring))")
+            check(reasonDuring == 0,
+                  "during 0-5 s teardown reasonCode must stay 0 so logout grace waits (got \(reasonDuring))")
+            check(waitFor(5) {
+                status(session) == SessionDriverClient.State.disconnected.rawValue
+                    && statusDetail(session) == ""
+                    && (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }, "after teardown finishes status clears detail and sets reasonCode=1")
+            assertReleased(scenario)
+        case "double-disconnect-during-kill-restores-and-notifies":
+            // R3-2 (DESIGN §156): disconnect #1 hits timeout and enters blocking killChild();
+            // disconnect #2 arrives while killChild() is in flight -> MUST still restore
+            // route-ledger, publish clean ManualStop (reasonCode=1), and become idle.
+            setenv("FAKE_PRECONNECT", "blocked-slow-hup", 1)
+            defer { unsetenv("FAKE_PRECONNECT") }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            let ledgerURL = root.appendingPathComponent("support/route-ledger")
+            let boot = BootSession.id ?? ""
+            let ledgerBody = "boot \(boot)\ntunnel {\"tunnel\":{\"name\":\"utun9\",\"index\":9,\"address\":\"10.9.0.2\"},\"physical\":null,\"gateway\":\"198.51.100.7\",\"gateway_owners\":[],\"dns_tunnels\":[]}\n"
+            session.stopTimeout = 0.25
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "wedged child spawned")
+            try? ledgerBody.write(to: ledgerURL, atomically: true, encoding: .utf8)
+            check(disconnect(session), "disconnect #1 replied")
+            // Wait past stopTimeout (0.25s) while killChild() is still waiting in HUP's 0.5s sleep.
+            usleep(380_000)
+            check(disconnect(session), "disconnect #2 replied while killChild in flight")
+            check(waitFor(5) {
+                session.isIdle
+                    && !CLIOrchestrator.localNetworkHeldLocked()
+                    && statusDetail(session) == ""
+                    && (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }, "double disconnect during killChild still restores routes, clears detail, sets reason=1, and becomes idle")
+            assertReleased(scenario)
+        case "replace-timeout-kill-then-disconnect-completes":
+            // R3-1a (DESIGN §156): replacement connect hits stopTimeout and enters blocking
+            // killChild(); user clicks disconnect while killChild() is in flight ->
+            // pending replacement connect gets exactly one reply (false), routes are
+            // restored, ManualStop is published, and daemon becomes idle.
+            setenv("FAKE_PRECONNECT", "blocked-slow-hup", 1)
+            defer { unsetenv("FAKE_PRECONNECT") }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            let ledgerURL = root.appendingPathComponent("support/route-ledger")
+            let boot = BootSession.id ?? ""
+            let ledgerBody = "boot \(boot)\ntunnel {\"tunnel\":{\"name\":\"utun9\",\"index\":9,\"address\":\"10.9.0.2\"},\"physical\":null,\"gateway\":\"198.51.100.7\",\"gateway_owners\":[],\"dns_tunnels\":[]}\n"
+            session.stopTimeout = 0.25
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "wedged child spawned")
+            try? ledgerBody.write(to: ledgerURL, atomically: true, encoding: .utf8)
+            var replaceReplyCount = 0
+            var replaceReplyValue: Bool?
+            let replyLock = NSLock()
+            session.connect(server: "https://vpn-b.example.test", group: "G", username: "u", password: "p") { ok in
+                replyLock.lock()
+                replaceReplyCount += 1
+                replaceReplyValue = ok
+                replyLock.unlock()
+            }
+            // Wait past stopTimeout (0.25s) while killChild() is still waiting in HUP's 0.5s sleep.
+            usleep(380_000)
+            check(disconnect(session), "disconnect replied while replacement killChild in flight")
+            check(waitFor(5) {
+                session.isIdle
+                    && !CLIOrchestrator.localNetworkHeldLocked()
+                    && statusDetail(session) == ""
+                    && (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }, "disconnect during replacement killChild restores routes, publishes ManualStop, and becomes idle")
+            replyLock.lock()
+            let cnt = replaceReplyCount
+            let val = replaceReplyValue
+            replyLock.unlock()
+            check(cnt == 1 && val == false, "superseded replacement connect replied exactly once with false (count=\(cnt), val=\(String(describing: val)))")
+            assertReleased(scenario)
+        case "r2-6a-approval-toggle":
+            // R2-6A (DESIGN §156): turning egress OFF or drop protection OFF while
+            // waiting for phone approval MUST NOT kill the waiting login or resend
+            // the password; once approved, cookie-based restart switches tunnel mode.
+            let credLog = root.appendingPathComponent("creds.log")
+            let gateFile = root.appendingPathComponent("approve.gate")
+            let stubGate = root.appendingPathComponent("gate")
+            try! "#!/bin/sh\n[ \"${reason:-}\" = connect ] && echo \"AC_HOOK connect tun=utun99 gw=198.51.100.7\"\nexit 0\n".write(to: stubGate, atomically: true, encoding: .utf8)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubGate.path)
+            CLIOrchestrator.approvalQuietSeconds = 0.25
+            setenv("FAKE_CREDENTIAL_LOG", credLog.path, 1)
+            setenv("FAKE_APPROVAL_GATE_FILE", gateFile.path, 1)
+            setenv("FAKE_UP_SECONDS", "30", 1)
+            defer {
+                unsetenv("FAKE_CREDENTIAL_LOG")
+                unsetenv("FAKE_APPROVAL_GATE_FILE")
+                unsetenv("FAKE_UP_SECONDS")
+            }
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true, sites: ["site.example"], expect: ["ZZ"])
+            let egressOn = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            let egressOff = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: false, groups: [group])), as: UTF8.self)
+            func credCounts() -> (pw: Int, cookie: Int) {
+                let text = (try? String(contentsOf: credLog, encoding: .utf8)) ?? ""
+                let lines = text.split(separator: "\n")
+                let pw = lines.filter { $0.hasPrefix("0|") }.count
+                let ck = lines.filter { $0.hasPrefix("1|") }.count
+                return (pw, ck)
+            }
+            // Subcase A: egress OFF while awaitingApproval (drop protection stays ON).
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "A: drop on")
+            check(sync { session.setEgressProtection(egressOn, withReply: $0) } == true, "A: egress on")
+            check(connect(session) == true, "A: connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.awaitingApproval.rawValue }, "A: reached awaitingApproval")
+            check(credCounts().pw == 1 && credCounts().cookie == 0, "A: single password send before toggle")
+            check(sync { session.setEgressProtection(egressOff, withReply: $0) } == true, "A: egress off during approval")
+            usleep(400_000)
+            check(credCounts().pw == 1, "A: turning egress off during approval must NOT resend password (got \(credCounts()))")
+            check(status(session) == SessionDriverClient.State.awaitingApproval.rawValue, "A: stays in awaitingApproval")
+            try? Data().write(to: gateFile)
+            check(waitFor(8) {
+                status(session) == SessionDriverClient.State.connected.rawValue && credCounts().cookie >= 1
+            }, "A: after approval restarts seamlessly with saved cookie and connects (creds=\(credCounts()))")
+            check(credCounts().pw == 1, "A: total password sends remained 1 (creds=\(credCounts()))")
+            check(disconnect(session), "A: cleanup disconnect")
+            check(waitFor(5) { session.isIdle }, "A: idle after cleanup")
+
+            // Subcase B: drop protection OFF while awaitingApproval (with egress ON).
+            try? FileManager.default.removeItem(at: credLog)
+            try? FileManager.default.removeItem(at: gateFile)
+            CookieStore(fileURL: CookieStore.defaultFileURL).clear()
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "B: drop on")
+            check(sync { session.setEgressProtection(egressOn, withReply: $0) } == true, "B: egress on")
+            check(connect(session) == true, "B: connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.awaitingApproval.rawValue }, "B: reached awaitingApproval")
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "B: drop off during approval")
+            check(!NetworkGuard.shared.isHoldingLocked, "B: PF released immediately when drop protection turned off")
+            usleep(400_000)
+            check(credCounts().pw == 1, "B: turning drop off during approval must NOT resend password (got \(credCounts()))")
+            try? Data().write(to: gateFile)
+            check(waitFor(8) {
+                status(session) == SessionDriverClient.State.connected.rawValue && credCounts().cookie >= 1
+            }, "B: after approval restarts with saved cookie and connects (creds=\(credCounts()))")
+            check(credCounts().pw == 1, "B: total password sends remained 1 (creds=\(credCounts()))")
+            check(!NetworkGuard.shared.isHoldingLocked, "B: PF stays off after deferred restart")
+            check(disconnect(session), "B: cleanup disconnect")
+            check(waitFor(5) { session.isIdle }, "B: idle after cleanup")
+            assertReleased(scenario)
+        case "sigterm-during-disconnecting-releases-cleanly":
+            // Parent #3 (DESIGN §156): daemon receives SIGTERM (shutdown(releaseNetwork: true))
+            // during the 0-5 s disconnecting teardown window; must stop cleanly and leave
+            // zero held state.
+            setenv("FAKE_STOP_DELAY", "1.5", 1)
+            setenv("FAKE_UP_SECONDS", "15", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "connected")
+            check(disconnect(session), "disconnect replied")
+            check(statusDetail(session) == "正在断开…", "entered disconnecting teardown state")
+            session.shutdown(releaseNetwork: true)
+            check(session.isIdle, "idle immediately after SIGTERM shutdown")
+            assertReleased(scenario)
+        case "sh1-handover-disconnect":
+            // SH-1 (DESIGN §156): turning egress off starts a same-login handover
+            // (SIGHUP, keep_session=true). If user clicks Disconnect before the old
+            // engine finishes exiting, session.json MUST be removed from disk and
+            // must not be written back while exiting.
+            setenv("FAKE_HUP_DELAY", "1.0", 1)
+            setenv("FAKE_UP_SECONDS", "15", 1)
+            defer { unsetenv("FAKE_HUP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            let stubGate = root.appendingPathComponent("gate")
+            try! "#!/bin/sh\n[ \"${reason:-}\" = connect ] && echo \"AC_HOOK connect tun=utun99 gw=198.51.100.7\"\nexit 0\n".write(to: stubGate, atomically: true, encoding: .utf8)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubGate.path)
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true, sites: ["site.example"], expect: ["ZZ"])
+            let egressOn = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            let egressOff = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: false, groups: [group])), as: UTF8.self)
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop on")
+            check(sync { session.setEgressProtection(egressOn, withReply: $0) } == true, "egress on")
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "connected")
+            let cookieURL = CookieStore.defaultFileURL
+            try! "{\"gateway\":\"vpn.example.test\",\"cookie\":\"webvpn=SH1SECRET\"}\n".write(to: cookieURL, atomically: true, encoding: .utf8)
+            check(FileManager.default.fileExists(atPath: cookieURL.path), "session.json exists before handover")
+            // Start same-login handover (keep_session=true, HUP delayed 1s), then Disconnect immediately.
+            check(sync { session.setEgressProtection(egressOff, withReply: $0) } == true, "egress off starts handover")
+            usleep(100_000)
+            check(disconnect(session), "disconnect replied during handover")
+            check(waitFor(5) { session.isIdle }, "idle after disconnect")
+            check(!FileManager.default.fileExists(atPath: cookieURL.path),
+                  "SH-1: session.json MUST be removed on disconnect during same-login handover")
+            assertReleased(scenario)
+        case "sh3-start-fail-proxy":
+            // SH-3 (DESIGN §156): when proxy-only is running and connect stops it
+            // via handover, a synchronous StartEngineFailed must reconcile proxy-only
+            // back to running (when no PF hold blocks it).
+            let proxyRules = "proxy:1:socks5://127.0.0.1:1080\nfull:proxy.example -> proxy:1"
+            check(sync { session.setDirectRuleText(proxyRules, withReply: $0) } == true, "proxy rules set")
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop off")
+            let started: Bool? = sync { reply in session.setProxyOnly(true) { running, _ in reply(running) } }
+            check(started == true, "proxy-only running before connect")
+            func proxyRunning() -> Bool {
+                let text: String? = sync { reply in session.getSplitStatus(withReply: reply) }
+                return text?.contains("\"proxyOnly\":true") == true
+            }
+            let failedReconciled: Bool = session.queue.sync {
+                let actions = session.stepHandover([
+                    "type": "connect", "req": UInt64(1000),
+                    "server": "vpn.example.test", "group": "", "username": "u",
+                    "passwordTag": session.passwordTag(for: "p"),
+                    "relayGatewayIp": "", "relayServerPin": "",
+                ])
+                guard let id = actions.compactMap({ $0.type == "startNewEngine" ? $0.engine : nil }).first else {
+                    return false
+                }
+                if let eng = session.enginesById.removeValue(forKey: id) { eng.killChild() }
+                let failActions = session.stepHandover(["type": "startEngineFailed", "engine": id])
+                return failActions.contains { $0.type == "reconcileProxyOnly" }
+            }
+            check(failedReconciled, "SH-3: StartEngineFailed emitted reconcileProxyOnly")
+            check(waitFor(3) { proxyRunning() }, "SH-3: proxy-only restarted after StartEngineFailed")
+            _ = sync { reply in session.setProxyOnly(false) { running, _ in reply(running) } }
+            assertReleased(scenario)
+        case "handover-reentrant-order":
+            // Review #1/#2/#4:
+            // (1) Re-entrant stepHandover (missing engine in StopEngine synchronously
+            //     enqueuing engineStopped) MUST queue FIFO and run AFTER outer actions
+            //     finish, so ManualStop runs after Disconnecting and UI is not left on "正在断开…".
+            // (2) Malformed connect event rejected by Rust MUST reply false and clear pending password.
+            // (4) lastHandoverPassword MUST be cleared on ManualStop, StoppedHolding, and Shutdown.
+            setenv("FAKE_UP_SECONDS", "60", 1)
+            defer { unsetenv("FAKE_UP_SECONDS") }
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "connected")
+            session.queue.sync {
+                if let activeId = session.handoverState.activeEngine,
+                   let eng = session.enginesById.removeValue(forKey: activeId) {
+                    eng.killChild()
+                }
+                session.lastHandoverPassword = "stale-handover-secret"
+            }
+            check(disconnect(session), "disconnect replied")
+            check(status(session) == SessionDriverClient.State.disconnected.rawValue, "state is disconnected")
+            check(statusDetail(session).isEmpty,
+                  "re-entrant engineStopped ran AFTER Disconnecting (detail='\(statusDetail(session))')")
+            check(session.isIdle, "session idle after re-entrant stop")
+            let pwAfterManualStop: String? = session.queue.sync { session.lastHandoverPassword }
+            check(pwAfterManualStop == nil, "lastHandoverPassword cleared on ManualStop")
+
+            // (4b) StoppedHolding and Shutdown also clear lastHandoverPassword.
+            let pwAfterHolding: String? = session.queue.sync {
+                session.lastHandoverPassword = "holding-secret"
+                session.publishStoppedHolding()
+                return session.lastHandoverPassword
+            }
+            check(pwAfterHolding == nil, "lastHandoverPassword cleared on StoppedHolding")
+
+            // (2) Rejected connect event replies false and clears pendingConnectPasswords.
+            var fallbackReply: Bool?
+            let fallbackPendingCleared: Bool = session.queue.sync {
+                let badReq: UInt64 = 99_999
+                session.connectReplies[badReq] = { ok in fallbackReply = ok }
+                session.pendingConnectPasswords[badReq] = "never-leave-this"
+                session.stepHandover(["type": "connect", "req": badReq])
+                return session.pendingConnectPasswords[badReq] == nil
+                    && session.connectReplies[badReq] == nil
+            }
+            check(fallbackReply == false, "malformed connect event replied false")
+            check(fallbackPendingCleared, "malformed connect event cleared pending password and reply")
+            assertReleased(scenario)
+        case "owner-gone-during-connect-handover-arms-grace":
+            // Review #3 & #5:
+            // (3) Connect during stopping (Case 2) immediately publishes ConnectingRestart
+            //     so UI does not remain on "正在断开…".
+            // (5) Even with dropProtection=false, an App crash while stopping with
+            //     Connect intent MUST count as sessionActive so grace period arms and
+            //     ends the newly spawned orphan engine after grace expires.
+            setenv("FAKE_STOP_DELAY", "0.8", 1)
+            setenv("FAKE_UP_SECONDS", "60", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop off")
+            check(connect(session) == true, "first connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "first connected")
+            check(disconnect(session), "disconnect starts stopping")
+            check(statusDetail(session) == "正在断开…", "entered disconnecting state")
+
+            // Case 2: connect to another server while engine 1 is still stopping.
+            let secondReplySem = DispatchSemaphore(value: 0)
+            var secondReply: Bool?
+            session.connect(server: "vpn-b.example.test", group: "", username: "u", password: "p") { ok in
+                secondReply = ok
+                secondReplySem.signal()
+            }
+            // Wait until Case 2 updated state on queue (before 0.8s stop completes).
+            let midHandover = waitFor(0.6) {
+                session.queue.sync {
+                    session.handoverState.activeEngine == nil
+                        && session.handoverState.stoppingEngine != nil
+                        && session.handoverState.hasSessionIntent
+                }
+            }
+            check(midHandover, "entered mid-handover with activeEngine=nil, hasSessionIntent=true")
+            check(status(session) == SessionDriverClient.State.connecting.rawValue
+                  && statusDetail(session) != "正在断开…",
+                  "Case 2 connect immediately left Disconnecting (state=\(status(session)) detail='\(statusDetail(session))')")
+
+            // App crashes right here during handover while dropProtection is OFF.
+            session.harnessOwner(attached: false)
+            check(relaunches() == 1, "App crash during connect handover triggered relaunch")
+            check(secondReplySem.wait(timeout: .now() + 5) == .success && secondReply == true,
+                  "second engine started after handover")
+            // Grace period (2s) must expire with no App back and stop the orphan second engine
+            // (well before FAKE_UP_SECONDS=60; with dropProtection=false there is no PF record
+            // so lastRelease is empty, while grace invokes releaseEverything -> ManualStop).
+            check(waitFor(5) {
+                session.isIdle && status(session) == SessionDriverClient.State.disconnected.rawValue
+            }, "grace period ended orphan engine spawned after handover (idle=\(session.isIdle) state=\(status(session)))")
+            let info: (Int, Int)? = sync { reply in session.getSessionInfo { reason, retries in reply((reason, retries)) } }
+            check(info?.0 == 1, "orphan engine ended via grace disconnect (reasonCode=\(info?.0 ?? -1))")
+            check(!NetworkGuard.shared.isHoldingLocked && !CLIOrchestrator.localNetworkHeldLocked(),
+                  "no held state after grace expiry")
+        case "prepare-restart-refreshes-relay-and-interface":
+            // R4-B1:
+            // (1) prepareRestart must refresh stale physical interface and new relay gateway
+            //     even when preparedLogin already has the same target server.
+            // (2) startEngineInstance failing closed without preparation must publish a
+            //     non-empty detail instead of trapping the user behind blank detail.
+            let server = "vpn.example.test"
+            let target = GatewayAddress(server)!
+            check(prepareRelay(session, gateway: "198.51.100.8"), "prepared relay with backup gateway")
+            let refreshed: (String, [String])? = session.queue.sync {
+                session.preparedLogin = (target, ["198.51.100.7"], "en99", true)
+                session.prepareRestart(server: server)
+                return session.preparedLogin.map { ($0.physical, $0.gateways) }
+            }
+            check(refreshed?.0 == "en0", "prepareRestart refreshed stale physical interface (got \(refreshed?.0 ?? "nil"))")
+            check(refreshed?.1.contains("198.51.100.8") == true && refreshed?.1.contains("198.51.100.7") == true,
+                  "prepareRestart kept verified peer and added current relay gateway (got \(refreshed?.1 ?? []))")
+            // Missing preparation fails closed with a non-empty user-visible detail.
+            session.queue.sync {
+                session.requiresLoginPreparation = true
+                session.preparedLogin = nil
+            }
+            check(connect(session) == false, "unprepared protected connect rejected")
+            check(NetworkGuard.shared.isHoldingLocked, "unprepared protected connect still armed fail-closed PF")
+            check(statusDetail(session).contains("缺少已验证的登录网关地址"),
+                  "unprepared failure published non-empty detail (got '\(statusDetail(session))')")
+            check(disconnect(session), "released failure hold")
+            assertReleased(scenario)
+        case "prelogin-stops-proxy-only-and-distinguishes-pf-hold":
+            // R4-B3:
+            // (1) Starting pre-login protection stops any running proxy-only session
+            //     so it cannot stay active behind a pre-login PF block.
+            // (2) While PF holds (normal protection hold), reconcileProxyOnly reports
+            //     "网络已拦截，只开代理已暂停" rather than misreporting "本地网络恢复未确认".
+            let rules = "proxy:0:127.0.0.1:18080:http\nproxyrule:0:example.test\n"
+            check(sync { session.setDirectRuleText(rules, withReply: $0) } == true, "proxy rules set")
+            let started: (Bool, String)? = sync { reply in
+                session.setProxyOnly(true) { running, reason in reply((running, reason)) }
+            }
+            check(started?.0 == true, "proxy-only running before protected login")
+            let cutoff = DispatchTime.now() + .milliseconds(2500)
+            let prelogin: (UInt64, Bool, String)? = sync { reply in
+                session.requestProtectedLogin("vpn.example.test", candidate: "", rejected: false,
+                                              allowPreparation: false, deadline: cutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check(prelogin?.1 == false && NetworkGuard.shared.isHoldingLocked,
+                  "uncached protected login armed pre-login PF block")
+            let proxyStillRunning: Bool = session.queue.sync { session.proxyOnly != nil }
+            check(!proxyStillRunning, "StartLoginHolder stopped proxy-only before pre-login PF")
+            let retryProxy: (Bool, String)? = sync { reply in
+                session.setProxyOnly(true) { running, reason in reply((running, reason)) }
+            }
+            check(retryProxy?.0 == false && retryProxy?.1 == "网络已拦截，只开代理已暂停",
+                  "reconcileProxyOnly distinguishes PF hold from unconfirmed recovery (got '\(retryProxy?.1 ?? "")')")
+            check(disconnect(session), "disconnect releases pre-login PF")
+            let resumed: Bool = waitFor(3) { session.queue.sync { session.proxyOnly != nil } }
+            check(resumed, "proxy-only resumed automatically after disconnect released PF")
+            _ = sync { reply in session.setProxyOnly(false) { running, _ in reply(running) } }
+            assertReleased(scenario)
+        case "prelogin-defers-direct-prep-while-stopping":
+            // R4-B5: while a previous engine is still unwinding during 0-5 s disconnect
+            // (activeEngine == nil, stoppingEngine != nil, PF already released),
+            // requestProtectedLogin for an uncached server with allowPreparation=true
+            // must NOT grant a direct-prep ticket or hijack stopping.intent before
+            // routes/DNS finish cleaning up; it returns requestExpired so App retries.
+            setenv("FAKE_STOP_DELAY", "1.0", 1)
+            setenv("FAKE_UP_SECONDS", "60", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            try! Data().write(to: root.appendingPathComponent("current.rules"))
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "initial connected")
+            check(disconnect(session), "disconnect accepted")
+            let midStop = waitFor(0.5) {
+                session.queue.sync {
+                    session.handoverState.activeEngine == nil
+                        && session.handoverState.stoppingEngine != nil
+                        && !NetworkGuard.shared.isHoldingLocked
+                }
+            }
+            check(midStop, "in disconnecting teardown with stoppingEngine != nil and PF released")
+            let cutoff = DispatchTime.now() + .milliseconds(2500)
+            let duringStop: (UInt64, Bool, String)? = sync { reply in
+                session.requestProtectedLogin("uncached.example.test", candidate: "", rejected: false,
+                                              allowPreparation: true, deadline: cutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check(duringStop?.0 == 0 && duringStop?.1 == false
+                  && duringStop?.2 == ProtectedLoginNotice.requestExpired
+                  && !NetworkGuard.shared.isHoldingLocked && !NetworkGuard.shared.hasPendingLoginDeadlineLocked,
+                  "R4-B5: uncached prep deferred with requestExpired while stopping (got ticket=\(duringStop?.0 ?? 99) ok=\(duringStop?.1 ?? true) notice='\(duringStop?.2 ?? "")')")
+            // Once stopping finishes cleanly, the retry gets a real direct-prep ticket!
+            check(waitFor(5) { session.isIdle }, "disconnect teardown finished cleanly")
+            let afterStop: (UInt64, Bool, String)? = sync { reply in
+                let nextCutoff = DispatchTime.now() + .milliseconds(2500)
+                session.requestProtectedLogin("uncached.example.test", candidate: "", rejected: false,
+                                              allowPreparation: true, deadline: nextCutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check((afterStop?.0 ?? 0) != 0 && !NetworkGuard.shared.isHoldingLocked,
+                  "R4-B5: retry after teardown obtains direct-prep ticket")
+            check(disconnect(session), "cancelled prep ticket")
             assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")

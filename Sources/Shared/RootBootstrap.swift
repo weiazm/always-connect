@@ -18,6 +18,10 @@ enum RootBootstrap {
     static let installedFallbackDirPath = "/Library/Application Support/AlwaysConnect/network-fallback"
     static let installedResetScriptPath = "/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh"
     static let installedHelperBinaryPath = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
+    /// Fixed line emitted right before executing `reset-network.sh` so the App
+    /// only treats recovery as having run (and persists paused proxy/egress
+    /// settings) once authorization and root verification actually succeeded (§153.2).
+    static let recoverExecutionMarker = "AC_RESET_STARTED=1"
 
     /// Extracts the `certificate leaf = H"..."` clause from an App requirement
     /// so root can verify the installed Helper binary (which carries the same
@@ -32,25 +36,52 @@ enum RootBootstrap {
         return String(rest[...end])
     }
 
-    /// Root shell for network recovery (DESIGN §140.3, §140.5): prefer the
-    /// already-installed root-private `reset-network.sh` (verified alongside
-    /// the installed Helper binary's certificate pin) so recovery writes zero
-    /// bytes to `/private/tmp` on a full disk and keeps working if the running
-    /// App was moved or renamed. Falls back to the full verified App snapshot
-    /// when no matching installed recovery script exists yet.
+    /// Root shell for network recovery (DESIGN §140.3, §140.5, §153.4):
+    /// - When `preferInstalled` is true (installed Helper matches this App),
+    ///   prefer the verified root-private installed `reset-network.sh` so
+    ///   recovery writes zero bytes to `/private/tmp` on a full disk and keeps
+    ///   working if the running App was moved or renamed.
+    /// - When `preferInstalled` is false (the App was upgraded while the
+    ///   installed background service is still older), prefer the verified
+    ///   App snapshot so the newer bundled `reset-network.sh` runs instead of
+    ///   an outdated installed copy, falling back to the verified installed
+    ///   copy only if the bundle is missing or snapshot copy fails (e.g. full
+    ///   disk) — never if signature or symlink verification fails.
     static func recoverScript(
         bundle: String,
         requirement: String,
         arguments: [String],
+        preferInstalled: Bool = true,
         supportPath: String = installedSupportPath,
         fallbackDirPath: String = installedFallbackDirPath,
         resetScriptPath: String = installedResetScriptPath,
         helperBinaryPath: String = installedHelperBinaryPath
     ) -> String {
         let args = arguments.map(shellQuoted).joined(separator: " ")
-        let fallback = script(bundle: bundle, requirement: requirement, resource: "reset-network.sh",
-                              arguments: arguments, helper: false)
         let leafPin = leafPinRequirement(from: requirement) ?? requirement
+        let dispatch = preferInstalled ? """
+        run_verified_installed
+        if [ ! -d \(shellQuoted(bundle)) ]; then
+            echo 'AlwaysConnect 已被移动或改名，且未找到已安装的恢复脚本；请从新位置重新打开后再试。' >&2
+            exit 1
+        fi
+        run_verified_snapshot
+        if [ "$SNAPSHOT_UNAVAILABLE" = 1 ]; then
+            echo '无法准备恢复脚本副本，请释放磁盘空间后重试。' >&2
+            exit 1
+        fi
+        """ : """
+        run_verified_snapshot
+        if [ "$SNAPSHOT_UNAVAILABLE" = 1 ]; then
+            run_verified_installed
+            if [ ! -d \(shellQuoted(bundle)) ]; then
+                echo 'AlwaysConnect 已被移动或改名，且未找到已安装的恢复脚本；请从新位置重新打开后再试。' >&2
+            else
+                echo '无法准备新的恢复脚本副本，且未找到可用的已安装恢复脚本；请释放磁盘空间后重试。' >&2
+            fi
+            exit 1
+        fi
+        """
         return """
         set -euo pipefail
         export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -59,6 +90,12 @@ enum RootBootstrap {
         fbdir=\(shellQuoted(fallbackDirPath))
         installed=\(shellQuoted(resetScriptPath))
         helper=\(shellQuoted(helperBinaryPath))
+        stage=""
+        SNAPSHOT_UNAVAILABLE=0
+        cleanup_stage() {
+            [ -n "$stage" ] && /bin/rm -rf "$stage" || true
+        }
+        trap cleanup_stage EXIT
         root_private_dir() {
             [ -d "$1" ] && [ ! -L "$1" ] && [ "$(/usr/bin/stat -f %u "$1" 2>/dev/null)" = 0 ] &&
                 [ "$((8#$(/usr/bin/stat -f %Lp "$1" 2>/dev/null) & 8#077))" = 0 ]
@@ -67,18 +104,72 @@ enum RootBootstrap {
             [ -f "$1" ] && [ ! -L "$1" ] && [ "$(/usr/bin/stat -f %u "$1" 2>/dev/null)" = 0 ] &&
                 [ "$((8#$(/usr/bin/stat -f %Lp "$1" 2>/dev/null) & 8#077))" = 0 ]
         }
-        if root_private_dir "$support" && root_private_dir "$fbdir" && root_private_file "$installed" &&
-           [ -f "$helper" ] && [ ! -L "$helper" ] &&
-           [ "$(/usr/bin/stat -f %u "$helper" 2>/dev/null)" = 0 ] &&
-           [ "$((8#$(/usr/bin/stat -f %Lp "$helper" 2>/dev/null) & 8#022))" = 0 ] &&
-           /usr/bin/codesign --verify --strict -R=\(shellQuoted(leafPin)) "$helper" 2>/dev/null; then
-            exec /bin/bash "$installed" \(args)
-        fi
-        if [ ! -d \(shellQuoted(bundle)) ]; then
-            echo 'AlwaysConnect 已被移动或改名，且未找到已安装的恢复脚本；请从新位置重新打开后再试。' >&2
-            exit 1
-        fi
-        \(fallback)
+        run_verified_installed() {
+            if root_private_dir "$support" && root_private_dir "$fbdir" && root_private_file "$installed" &&
+               [ -f "$helper" ] && [ ! -L "$helper" ] &&
+               [ "$(/usr/bin/stat -f %u "$helper" 2>/dev/null)" = 0 ] &&
+               [ "$((8#$(/usr/bin/stat -f %Lp "$helper" 2>/dev/null) & 8#022))" = 0 ] &&
+               /usr/bin/codesign --verify --strict -R=\(shellQuoted(leafPin)) "$helper" 2>/dev/null; then
+                printf '%s\\n' \(shellQuoted(recoverExecutionMarker))
+                exec /bin/bash "$installed" \(args) 2>&1
+            fi
+        }
+        run_verified_snapshot() {
+            if [ ! -d \(shellQuoted(bundle)) ]; then
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            fi
+            stage=$(/usr/bin/mktemp -d /private/tmp/alwaysconnect-root.XXXXXXXX) || {
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            }
+            /bin/chmod 700 "$stage" || {
+                cleanup_stage; stage=""
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            }
+            local app="$stage/AlwaysConnect.app"
+            /usr/bin/ditto \(shellQuoted(bundle)) "$app" || {
+                cleanup_stage; stage=""
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            }
+            # Refuse links escaping the snapshot, including mutable external scripts.
+            # Check every security-critical step explicitly without relying on set -e.
+            local links_file="$stage/links.nul"
+            /usr/bin/find "$app" -type l -print0 > "$links_file" || {
+                echo '无法检查 App 副本中的链接，已停止' >&2
+                exit 1
+            }
+            while IFS= read -r -d '' link; do
+                target=$(/usr/bin/readlink "$link") || {
+                    echo '无法读取 App 副本中的链接目标，已停止' >&2
+                    exit 1
+                }
+                case "$target" in
+                    /*|..|../*|*/../*|*/..) echo 'App 包含不安全的外部链接，已停止' >&2; exit 1 ;;
+                esac
+            done < "$links_file"
+            /bin/rm -f "$links_file" || {
+                echo '无法清理临时链接清单，已停止' >&2
+                exit 1
+            }
+            /usr/sbin/chown -R root:wheel "$app" || {
+                echo '无法设置 App 副本归属，已停止' >&2
+                exit 1
+            }
+            /bin/chmod -R go-w "$app" || {
+                echo '无法锁定 App 副本权限，已停止' >&2
+                exit 1
+            }
+            /usr/bin/codesign --verify --strict --deep -R=\(shellQuoted(requirement)) "$app" 2>/dev/null || {
+                echo 'App 副本签名校验失败或签名证书不符，已停止。请重新下载可信版本。' >&2
+                exit 1
+            }
+            printf '%s\\n' \(shellQuoted(recoverExecutionMarker))
+            /bin/bash "$app/Contents/Resources/reset-network.sh" \(args) 2>&1
+        }
+        \(dispatch)
         """
     }
 

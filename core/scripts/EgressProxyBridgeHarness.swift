@@ -51,6 +51,11 @@ import Security
             exit(1)
         }
         defer { ac_proxy_only_stop_handover(handle, false) }
+        var netSeq = 1
+        func invalidateCache() {
+            netSeq += 1
+            ac_proxy_only_update_network(handle, "{\"interface\":\"lo0\",\"dns\":[\"127.0.0.\(netSeq)\"]}")
+        }
 
         // 1. Server returns loc=ZZ -> Allow through real NWConnection + OneShotBridge + libproc + SOCKS5 + TLS.
         try "ZZ".write(toFile: modeFile, atomically: true, encoding: .utf8)
@@ -64,9 +69,9 @@ import Security
         let v1Cached = ac_proxy_only_check_egress_target(handle, 0, host)
         check(v1Cached == 1, "cached proxy:0 allow verdict reused without re-probing")
 
-        // 2. Server switches to loc=YY; invalidate cache via rule update -> Block.
+        // 2. Server switches to loc=YY; invalidate cache via network change (§152.1) -> Block.
         try "YY".write(toFile: modeFile, atomically: true, encoding: .utf8)
-        ac_proxy_only_update_rules(handle, rules)
+        invalidateCache()
         let v2 = ac_proxy_only_check_egress_target(handle, 0, host)
         check(v2 == 0, "wrong country YY is blocked via real bridge probe")
         let s2 = take(ac_proxy_only_egress_status(handle)) ?? "{}"
@@ -83,7 +88,7 @@ import Security
 
         // 4. Server returns loc=YY again -> Block -> approve YY on proxy:0 (without peerAddress) -> Allow!
         try "YY".write(toFile: modeFile, atomically: true, encoding: .utf8)
-        ac_proxy_only_update_rules(handle, rules)
+        invalidateCache()
         check(ac_proxy_only_check_egress_target(handle, 0, host) == 0, "wrong country YY blocks again")
         let s4 = take(ac_proxy_only_egress_status(handle)) ?? "{}"
         let statusObj = try JSONSerialization.jsonObject(with: Data(s4.utf8)) as! [String: Any]
@@ -103,7 +108,7 @@ import Security
 
         // 5. Untrusted CA (testAnchor = nil) fails closed with 0 HTTP requests sent.
         EgressProbe.testAnchor = nil
-        ac_proxy_only_update_rules(handle, rules)
+        invalidateCache()
         check(ac_proxy_only_check_egress_target(handle, 0, host) == 0,
               "untrusted server certificate fails closed over bridge")
     }
@@ -121,8 +126,8 @@ private func ac_proxy_only_set_egress_probe_with_peer(
 private func ac_proxy_only_start_with_egress_c32(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: UInt32, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 private func ac_proxy_only_start_with_egress(_ rules: UnsafePointer<CChar>, _ network: UnsafePointer<CChar>, _ egress: UnsafePointer<CChar>?, _ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ noRoutes: Bool, _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> OpaquePointer? { ac_proxy_only_start_with_egress_c32(rules, network, egress, support, boot, noRoutes ? 1 : 0, error) }
-@_silgen_name("ac_proxy_only_update_rules")
-private func ac_proxy_only_update_rules(_ handle: OpaquePointer, _ rules: UnsafePointer<CChar>)
+@_silgen_name("ac_proxy_only_update_network")
+private func ac_proxy_only_update_network(_ handle: OpaquePointer, _ network: UnsafePointer<CChar>)
 @_silgen_name("ac_proxy_only_egress_status")
 private func ac_proxy_only_egress_status(_ handle: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_proxy_only_recheck_egress")

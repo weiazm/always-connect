@@ -30,8 +30,9 @@
 //! only for that (challenge.rs).
 //!
 //! One event thread owns the state; openconnect's two output pipes have
-//! reader threads, its exit a waiter thread; timers are short sleeping
-//! threads that post an event. Idle between sessions it wakes for nothing
+//! reader threads, its exit a waiter thread; a single timer scheduler thread
+//! per engine (with engine-loop fallback on spawn failure, §158) posts
+//! scheduled events in deadline order and exits immediately on engine stop. Idle between sessions it wakes for nothing
 //! but routing changes (the physical-network follow of a split session).
 
 use crate::dns_forwarder::{self, Forwarder, Upstreams};
@@ -57,6 +58,7 @@ mod inbox;
 mod lifecycle;
 mod redact;
 mod split;
+mod timer;
 
 // MARK: - Configuration and hooks
 
@@ -524,6 +526,61 @@ pub fn local_network_held_locked(support: &Path) -> bool {
     network_guard::shared().is_some_and(|g| g.is_holding_locked()) || crate::route_owner::held(support)
 }
 
+/// Restore routes, tunnel DNS and proxy redirect left by a wedged/killed
+/// session WITHOUT releasing PF / NetworkGuard, so drop protection stays armed
+/// across an abandoned-engine handover (DESIGN §156, R2-9A).
+pub fn restore_routes_keeping_guard(support: &Path, boot: Option<&str>, test_active: bool, proxy_only_active: bool) {
+    let result = crate::route_owner::restore_at_start(support, boot, test_active);
+    if result != "none" {
+        network_guard::log(&format!("route journal on handover: {result}"));
+    }
+    // A running proxy-only session owns this route and redirect now.
+    if proxy_only_active { return; }
+    crate::split_proxy::redirect::release_handover();
+    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
+    if proxied != "none" {
+        network_guard::log(&format!("proxy route on handover: {proxied}"));
+    }
+}
+
+/// Bounded retries when PF is already clear and only `route-ledger` remains
+/// after the last App leaves (DESIGN §153.3, R2-11A).
+pub const IDLE_LEDGER_RETRY_LIMIT: u32 = 3;
+
+/// Decide one background-service idle-exit tick:
+/// - `0`: wait (counters updated)
+/// - `1`: exit cleanly (normal idle reached >= 2 ticks)
+/// - `2`: retry `undoJournalAtStart` (PF clear, only route-ledger remains)
+/// - `3`: exit keeping route-ledger on disk after `IDLE_LEDGER_RETRY_LIMIT` retries
+pub fn idle_exit_step(
+    session_idle: bool,
+    pf_held: bool,
+    ledger_held: bool,
+    idle_checks: &mut u32,
+    ledger_retries: &mut u32,
+    allow_ledger_retry: bool,
+) -> u32 {
+    if !session_idle || pf_held {
+        *idle_checks = 0;
+        *ledger_retries = 0;
+        return 0;
+    }
+    if !ledger_held {
+        *ledger_retries = 0;
+        *idle_checks = idle_checks.saturating_add(1);
+        return if *idle_checks >= 2 { 1 } else { 0 };
+    }
+    *idle_checks = 0;
+    if !allow_ledger_retry {
+        return 0;
+    }
+    if *ledger_retries < IDLE_LEDGER_RETRY_LIMIT {
+        *ledger_retries += 1;
+        return 2;
+    }
+    3
+}
+
 /// Release with no engine running (§20.4, §25.2, §30.1): the gate, the
 /// split's routes of the session that left the set, and — only when an
 /// own session changed routes — the script's restore.
@@ -531,17 +588,7 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     if let Some(g) = network_guard::shared() {
         g.release(None, reason);
     }
-    let result = crate::route_owner::restore_at_start(support, boot, test_active);
-    if result != "none" {
-        network_guard::log(&format!("route journal on release: {result}"));
-    }
-    // A running proxy-only session owns this route and redirect now.
-    if proxy_only_active { return; }
-    crate::split_proxy::redirect::release_handover();
-    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
-    if proxied != "none" {
-        network_guard::log(&format!("proxy route on release: {proxied}"));
-    }
+    restore_routes_keeping_guard(support, boot, test_active, proxy_only_active);
 }
 
 fn state_code(s: SessionStatus) -> i32 {
@@ -783,6 +830,8 @@ struct Core {
     physical_local_ip: Option<std::net::Ipv4Addr>,
     addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
     stale_route_failures: u8,
+    #[cfg(test)]
+    pub(super) reroute_log: Arc<Mutex<Vec<&'static str>>>,
     local_dns: Vec<String>,
     routed_networks: HashSet<String>,
     network_routes_error: Option<String>,
@@ -849,6 +898,7 @@ pub struct Shared {
     proxy_routes: DirectRoutes,
     holder: String,
     inbox: inbox::Inbox,
+    timers: timer::TimerScheduler,
     /// Where DNS answers meet the direct routes, without this thread.
     gate: direct_gate::DirectGate,
     /// The running child, for stop/kill_child from another thread (§141).
@@ -977,6 +1027,8 @@ impl Engine {
                 physical_local_ip: None,
                 addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
                 stale_route_failures: 0,
+                #[cfg(test)]
+                reroute_log: Arc::new(Mutex::new(Vec::new())),
                 local_dns: Vec::new(),
                 routed_networks: HashSet::new(),
                 network_routes_error: None,
@@ -1027,6 +1079,7 @@ impl Engine {
             proxy_routes,
             holder,
             inbox: inbox::Inbox::default(),
+            timers: timer::TimerScheduler::default(),
             gate: direct_gate::DirectGate::default(),
             child_pid: OrderedMutex::new(LockRank::OcEngineChildPid, None),
             stopping: AtomicBool::new(false),
@@ -1190,6 +1243,12 @@ impl Engine {
         if alive.load(Ordering::SeqCst) {
             Self::kill_child_group(pid);
         }
+    }
+
+    /// True once `kill_child()` marked a stopping engine as abandoned so its
+    /// late `finish_manual_stop` skips route/DNS cleanup (DESIGN §156, R2-9A).
+    pub fn was_abandoned(&self) -> bool {
+        self.shared.abandoned.load(Ordering::SeqCst)
     }
 
     pub(super) fn should_kill_process_group(pid: i32) -> bool {

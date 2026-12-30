@@ -29,10 +29,11 @@ def block(text, marker):
 
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func recoverAfterInterruption(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
+    'func prepareForNetworkReset()', 'func networkResetCancelled()', 'func networkResetFinished()',
     'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
     'func prepareGatewayForConnection(', 'private func prepareDirectLogin(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
@@ -96,13 +97,28 @@ final class Queue {
 struct AppRole { static let isSettings = false }
 enum RelayLog { static var lines: [String] = []; static func write(_ line: String) { lines.append(line) } }
 final class SettingsLink { static let shared = SettingsLink(); func send(_ action: String) {} }
-struct Settings { var onDemandEnabled: Bool?; var onDemandRules: [OnDemandRule]?; var isDropProtectionOn = true; var clientCertificate: String? }
+struct Settings {
+    struct Egress { var enabled = false }
+    var onDemandEnabled: Bool?
+    var onDemandRules: [OnDemandRule]?
+    var isDropProtectionOn = true
+    var clientCertificate: String?
+    var activeProxyRoutes: [String] = []
+    var proxiesPaused = false
+    var egressProtection: Egress?
+}
 struct Profile { var server = "vpn-a.example"; var group = "" }
 enum ProfileStore {
     static var settings = Settings(onDemandEnabled: true, onDemandRules: [])
     static var profile = Profile()
+    static var saveCount = 0
+    static var lastUpdatingEgress = false
     static func loadAppSettings() -> Settings { settings }
-    static func saveAppSettings(_ value: Settings) { settings = value }
+    static func saveAppSettings(_ value: Settings, updatingEgress: Bool = false) {
+        settings = value
+        saveCount += 1
+        lastUpdatingEgress = updatingEgress
+    }
     static func loadProfile() -> Profile { profile }
     static func loadUsername() -> String? { "fixture-user" }
 }
@@ -282,6 +298,8 @@ final class Client {
     var onDemandRuleName: String?
     var authRefused = false
     var awaitingRestartRecovery = false
+    var restartRecoveryPending = false
+    var restartRecoveryGeneration = 0
     var stopUnconfirmed = false
     var onDemandDebounce: DispatchWorkItem?
     var pendingOnDemandFacts: Int?
@@ -297,6 +315,11 @@ final class Client {
     var starts = 0
     var oldStateNotice: String?
     var lastError: String?
+    var detail = ""
+    var restartSessionGeneration: UInt64 = 0
+    var pfConfirmed = true
+    func refreshPfConfirmed() {}
+    func scheduleDeferredHelperUpdateCheck() {}
     struct AppliedCredentials: Equatable {
         let server: String
         let group: String
@@ -323,6 +346,7 @@ final class Client {
     var statusReadVersion: UInt64 = 0
     var holdReadVersion: UInt64 = 0
     var showsConnected: Bool { state == .connected && !gatewayTrustFailed }
+    var isDisconnecting: Bool { state == .disconnected && detail == "正在断开…" }
     var splitActivity: String?
     var switchIsOn: Bool { proxy.code != 0 || proxy.held }
     let proxy = Proxy()
@@ -342,8 +366,7 @@ final class Client {
         cachedReplies.append(completion)
     }
     func applyState(stateCode: Int, detail: String) { state = State(rawValue: stateCode)! }
-    func markHelperReachable() { helperUnresponsive = false }
-    func scheduleRestartRecovery(wasActive: Bool) {}
+    func markHelperReachable() { helperUnresponsive = false; helperAvailable = true; restartRecoveryPending = false }
     /// The service gives no answer within the App's 3 s.
     var rpcSilent = false
     func egressRPC<Value>(_ call: @escaping (Proxy, @escaping (Value) -> Void) -> Void, completion: @escaping (Value?) -> Void) {
@@ -360,9 +383,13 @@ final class Client {
         proxy.code = 1
         return true
     }
+    var proxyOnlyRunning = false
+    var proxyOnlyError: String?
+    var directDomainPushes = 0
     func showGatewayRejection() { gatewayTrustFailed = true }
     func syncProxyOnly() {}
-    func pushDirectDomains() {}
+    func stopProxyOnly() {}
+    func pushDirectDomains() { directDomainPushes += 1 }
     var startedServer: String?
     var startedPeers: [String]?
     func continueStoredConnection(_ profile: Profile, username: String, server: String, addresses: [String]?, session: UInt64) -> Bool {
@@ -888,6 +915,50 @@ final class ViewLifecycle {
         tick()
         check(stoppedLaunch.starts == 0 && !stoppedLaunch.proxy.held && !stoppedLaunch.protectedLoginRetryPending,
               "disconnect cancels a waiting launch, including late network and timer callbacks")
+        // Low item 6 (DESIGN §154.5): drop protection OFF + on-demand OFF +
+        // auto-connect at launch while offline must wait for the physical
+        // network without holding PF, then connect once network returns; user
+        // disconnect cancels the wait.
+        let directOffline = Client()
+        ProfileStore.settings.isDropProtectionOn = false
+        directOffline.onDemand.configure(enabled: false, rules: [])
+        directOffline.exerciseCommonLogin = true
+        PhysicalNetwork.available = false
+        DispatchQueue.main.timers = []
+        directOffline.onDemand.holdLaunch()
+        directOffline.onDemand.launchFinished(true)
+        check(directOffline.starts == 0 && !directOffline.networkHeld && !directOffline.proxy.held
+              && directOffline.protectedLoginRetryPending && directOffline.holdReplies.isEmpty,
+              "unprotected offline launch waits for physical network without holding PF")
+        for _ in 0..<2 { tick() }
+        check(directOffline.starts == 0 && directOffline.protectedLoginRetryPending,
+              "unprotected offline launch stays waiting while still offline")
+        PhysicalNetwork.available = true
+        directOffline.protectedLoginPathChanged()
+        check(directOffline.holdReplies.count == 1 && !directOffline.protectedLoginRetryPending,
+              "network return wakes unprotected launch into normal direct preparation")
+        directOffline.holdReplies.removeFirst()(false)
+        directOffline.loginPreparation.phase = .ready
+        directOffline.loginPreparation.landing = nil
+        directOffline.loginPreparation.done?()
+        tick()
+        check(directOffline.starts == 1 && !directOffline.networkHeld,
+              "unprotected offline launch connects once network returns")
+        let directCancelled = Client()
+        ProfileStore.settings.isDropProtectionOn = false
+        directCancelled.onDemand.configure(enabled: false, rules: [])
+        directCancelled.exerciseCommonLogin = true
+        PhysicalNetwork.available = false
+        DispatchQueue.main.timers = []
+        directCancelled.onDemand.holdLaunch()
+        directCancelled.onDemand.launchFinished(true)
+        directCancelled.disconnectByUser()
+        PhysicalNetwork.available = true
+        directCancelled.protectedLoginPathChanged()
+        tick()
+        check(directCancelled.starts == 0 && !directCancelled.protectedLoginRetryPending,
+              "disconnect cancels waiting unprotected launch")
+        ProfileStore.settings.isDropProtectionOn = true
         let manualOffline = Client()
         manualOffline.exerciseCommonLogin = true
         PhysicalNetwork.available = false
@@ -1053,6 +1124,94 @@ final class ViewLifecycle {
             check(!holdClient.networkHeld,
                   "refreshHeld clears networkHeld while \(activeState) once helper releases PF")
         }
+
+        // R2-12C (§153.2): prepareForNetworkReset must NOT persist paused proxies
+        // or disabled egress before the admin password dialog succeeds; only
+        // networkResetFinished writes them and clears helperUnresponsive /
+        // awaitingRestartRecovery; forcedRestoreDone also pushes direct domains.
+        let savedBeforeReset = ProfileStore.settings
+        let resetClient = Client()
+        ProfileStore.settings = Settings(
+            onDemandEnabled: true, onDemandRules: [], isDropProtectionOn: true,
+            activeProxyRoutes: ["proxy-1"], proxiesPaused: false,
+            egressProtection: .init(enabled: true))
+        ProfileStore.saveCount = 0
+        ProfileStore.lastUpdatingEgress = false
+        resetClient.state = .connected
+        resetClient.proxy.code = 4
+        resetClient.helperUnresponsive = true
+        resetClient.awaitingRestartRecovery = true
+        resetClient.proxyOnlyRunning = true
+        resetClient.prepareForNetworkReset()
+        check(resetClient.resettingNetwork, "prepareForNetworkReset marks resettingNetwork")
+        check(ProfileStore.saveCount == 0 && !ProfileStore.settings.proxiesPaused
+              && ProfileStore.settings.egressProtection?.enabled == true,
+              "prepareForNetworkReset must not write paused proxies or disabled egress before admin password")
+        check(resetClient.proxy.calls.filter({ $0 == "disconnect" }).isEmpty,
+              "prepareForNetworkReset must not tear down the active session before admin password")
+        resetClient.networkResetCancelled()
+        check(!resetClient.resettingNetwork && ProfileStore.saveCount == 0
+              && !ProfileStore.settings.proxiesPaused
+              && ProfileStore.settings.egressProtection?.enabled == true,
+              "networkResetCancelled restores resettingNetwork without touching settings or active session")
+        resetClient.prepareForNetworkReset()
+        resetClient.networkResetFinished()
+        check(!resetClient.resettingNetwork && !resetClient.helperUnresponsive
+              && !resetClient.awaitingRestartRecovery && !resetClient.proxyOnlyRunning,
+              "networkResetFinished clears resettingNetwork, helperUnresponsive, awaitingRestartRecovery and proxyOnlyRunning")
+        check(ProfileStore.saveCount == 1 && ProfileStore.lastUpdatingEgress
+              && ProfileStore.settings.proxiesPaused
+              && ProfileStore.settings.egressProtection?.enabled == false,
+              "networkResetFinished persists paused proxies and disabled egress once reset actually ran")
+        check(resetClient.directDomainPushes == 1,
+              "networkResetFinished pushes direct domains to reloaded service")
+
+        let forcedClient = Client()
+        forcedClient.helperUnresponsive = true
+        forcedClient.awaitingRestartRecovery = true
+        forcedClient.resettingNetwork = true
+        forcedClient.forcedRestoreDone()
+        check(!forcedClient.helperUnresponsive && !forcedClient.awaitingRestartRecovery && !forcedClient.resettingNetwork,
+              "forcedRestoreDone clears recovery flags")
+        check(forcedClient.directDomainPushes == 1,
+              "forcedRestoreDone pushes direct domains to reloaded service")
+        ProfileStore.settings = savedBeforeReset
+
+        // R2-11C (§153.3): when the background service crashes while disconnected
+        // (e.g. proxy-only or held), scheduleRestartRecovery(wasActive: false)
+        // must retry past the first 2 s timeout until the service comes back,
+        // push direct domains (re-arming proxy-only/egress), and NEVER connect VPN.
+        DispatchQueue.main.timers = []
+        let crashedIdle = Client()
+        crashedIdle.state = .disconnected
+        crashedIdle.helperAvailable = false
+        crashedIdle.proxy.blocked = true
+        crashedIdle.proxy.code = Client.State.disconnected.rawValue
+        crashedIdle.scheduleRestartRecovery(wasActive: false)
+        DispatchQueue.main.pass(2)  // attempt 0 fires getStatus (blocked)
+        DispatchQueue.main.pass(3)  // attempt 0 ask(within: 3) times out -> nil
+        check(!crashedIdle.helperAvailable && crashedIdle.directDomainPushes == 0,
+              "disconnected restart recovery still waiting after first timeout")
+        DispatchQueue.main.pass(2)  // +5 s after attempt 0 schedules attempt 1
+        crashedIdle.proxy.blocked = false
+        DispatchQueue.main.pass(2)  // attempt 1 fires getStatus -> succeeds
+        check(crashedIdle.helperAvailable && crashedIdle.directDomainPushes == 1
+              && crashedIdle.starts == 0 && !crashedIdle.awaitingRestartRecovery,
+              "disconnected restart recovery retries until service answers, pushes rules, and never connects VPN")
+        // Exhausting all 6 attempts when the service never returns stops cleanly.
+        DispatchQueue.main.timers = []
+        let deadService = Client()
+        deadService.state = .disconnected
+        deadService.helperAvailable = false
+        deadService.proxy.blocked = true
+        deadService.scheduleRestartRecovery(wasActive: false)
+        for _ in 0..<6 {
+            DispatchQueue.main.pass(2)
+            DispatchQueue.main.pass(3)
+            DispatchQueue.main.pass(2)
+        }
+        check(!deadService.helperAvailable && !deadService.restartRecoveryPending && DispatchQueue.main.timers.isEmpty,
+              "disconnected restart recovery stops after bounded retries when service stays down")
         print("\(count) production I/O wiring assertions passed")
     }
 }

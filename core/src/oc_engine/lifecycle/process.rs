@@ -96,10 +96,12 @@ impl Shared {
                 // Drop protection was turned off under the guard lock (§144.4):
                 // skip without setting pf_error or triggering retries.
                 c.pf_error = None;
+                c.pf_needs_load = false;
                 return true;
             }
             Ok(true) => {}
             Err(error) => {
+                c.pf_needs_load = true;
                 c.pf_error = Some(error.clone());
                 self.report(c, &error);
                 return false;
@@ -111,7 +113,12 @@ impl Shared {
         if let Some(notice) = self.guard.old_state_notice() {
             self.report(c, &notice);
         }
-        !inputs.gateway_ips.is_empty()
+        let ok = !inputs.gateway_ips.is_empty();
+        c.pf_needs_load = !ok;
+        if ok {
+            c.last_pf_audit = Instant::now();
+        }
+        ok
     }
 
     pub(in crate::oc_engine) fn spawn_next(self: &Arc<Self>, c: &mut Core) {
@@ -183,7 +190,7 @@ impl Shared {
         c.tunnel_connected_at_ms = None;
         c.server_disconnected = false;
         c.server_disconnect_reason = None;
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ConnectHook);
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;
@@ -616,8 +623,11 @@ impl Shared {
             }
         }
         if let Some(cookie) = capture_cookie(line) {
-            cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
-            c.captured_cookie_in_attempt = true;
+            // SH-1: do not write session.json back while a stop/disconnect is already in flight.
+            if !c.stop_requested && !self.stopping.load(Ordering::SeqCst) {
+                cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
+                c.captured_cookie_in_attempt = true;
+            }
             return;
         }
         if Self::carries_login_input(c, line) {

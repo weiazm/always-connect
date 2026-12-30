@@ -233,6 +233,31 @@ pub extern "C" fn ac_oc_local_network_held_snapshot(support: *const c_char) -> b
 pub extern "C" fn ac_oc_local_network_held_locked(support: *const c_char) -> bool {
     c_str(support).is_some_and(|d| oc_engine::local_network_held_locked(std::path::Path::new(&d)))
 }
+
+#[no_mangle]
+pub extern "C" fn ac_oc_idle_exit_step(
+    support: *const c_char,
+    session_idle: u32,
+    idle_checks: *mut u32,
+    ledger_retries: *mut u32,
+    allow_ledger_retry: u32,
+) -> u32 {
+    if idle_checks.is_null() || ledger_retries.is_null() {
+        return 0;
+    }
+    let pf_held = crate::network_guard::shared().is_some_and(|g| g.is_holding_locked());
+    let ledger_held = c_str(support).is_some_and(|d| crate::route_owner::held(std::path::Path::new(&d)));
+    unsafe {
+        oc_engine::idle_exit_step(
+            session_idle != 0,
+            pf_held,
+            ledger_held,
+            &mut *idle_checks,
+            &mut *ledger_retries,
+            allow_ledger_retry != 0,
+        )
+    }
+}
 #[no_mangle]
 pub extern "C" fn ac_oc_undo_journal_at_start(support: *const c_char, boot: *const c_char,
                                                   test_active: u32) -> *mut c_char {
@@ -241,6 +266,21 @@ pub extern "C" fn ac_oc_undo_journal_at_start(support: *const c_char, boot: *con
     let Some(dir) = c_str(support) else { return owned("none".into()) };
     owned(crate::route_owner::restore_at_start(std::path::Path::new(&dir), c_str(boot).as_deref(), test_active))
 }
+#[no_mangle]
+pub extern "C" fn ac_oc_was_abandoned(e: *const crate::oc_engine::Engine) -> u32 {
+    unsafe { e.as_ref() }.is_some_and(|e| e.was_abandoned()) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn ac_oc_restore_routes_keeping_guard(support: *const c_char, boot: *const c_char,
+                                                     test_active: u32, proxy_only_active: u32) {
+    // 32-bit at the Swift boundary (DESIGN.md §79.5).
+    let test_active = test_active != 0;
+    if let Some(dir) = c_str(support) {
+        oc_engine::restore_routes_keeping_guard(std::path::Path::new(&dir), c_str(boot).as_deref(), test_active, proxy_only_active != 0);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn ac_oc_restore_without_engine(reason: *const c_char, support: *const c_char,
                                                    boot: *const c_char, test_active: u32, proxy_only_active: u32) {

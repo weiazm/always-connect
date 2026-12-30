@@ -81,6 +81,7 @@ struct ManagerInner {
     reconciling_rev: Option<u64>,
     handover_token: u64,
     last_path: Option<(String, String)>,
+    last_local_ip: Option<String>,
     path_ready: bool,
     current: Option<LiveGeneration>,
     /// Previous generations still draining unchanged in-flight streams; terminated
@@ -124,6 +125,7 @@ impl Default for ManagerInner {
             reconciling_rev: None,
             handover_token: 0,
             last_path: None,
+            last_local_ip: None,
             path_ready: false,
             current: None,
             draining: Vec::new(),
@@ -217,24 +219,29 @@ fn log_folded(proxy: usize, reason: &str) {
 }
 
 impl ManagedManager {
-    pub fn sync_on_path(
-        &self,
-        specs: BTreeMap<usize, ManagedSpec>,
-        routing: Arc<Routing>,
-        resolver: Option<HostResolver>,
-        physical_path: Option<(&str, &str)>,
-        vpn_tunnel_if: Option<&str>,
+    pub fn sync_on_path(&self, specs: BTreeMap<usize, ManagedSpec>, routing: Arc<Routing>,
+                        resolver: Option<HostResolver>, physical_path: Option<(&str, &str)>, vpn_tunnel_if: Option<&str>) {
+        self.sync_on_path_with_local_ip(specs, routing, resolver, physical_path, None, vpn_tunnel_if);
+    }
+
+    pub fn sync_on_path_with_local_ip(
+        &self, specs: BTreeMap<usize, ManagedSpec>, routing: Arc<Routing>, resolver: Option<HostResolver>,
+        physical_path: Option<(&str, &str)>, physical_local_ip: Option<&str>, vpn_tunnel_if: Option<&str>,
     ) {
         let mut state = self.inner.lock().unwrap();
         state.handover_token = state.handover_token.wrapping_add(1);
+        self.idle_cv.notify_all();
         state.routing = Some(routing.clone());
         state.resolver = resolver.clone();
         state.vpn_tunnel_if = vpn_tunnel_if.filter(|name| !name.is_empty()).map(str::to_owned);
 
         let next_path = physical_path.map(|(iface, gw)| (iface.to_owned(), gw.to_owned()));
-        let path_changed = state.last_path.is_some() && next_path.is_some() && state.last_path != next_path;
+        let next_local_ip = physical_local_ip.filter(|s| !s.is_empty()).map(str::to_owned);
+        let local_ip_changed = state.last_local_ip.is_some() && next_local_ip.is_some() && state.last_local_ip != next_local_ip;
+        let path_changed = (state.last_path.is_some() && next_path.is_some() && state.last_path != next_path) || local_ip_changed;
         if next_path.is_some() {
             state.last_path = next_path.clone();
+            if next_local_ip.is_some() { state.last_local_ip = next_local_ip; }
         }
         state.path_ready = next_path.is_some();
 
@@ -285,14 +292,18 @@ impl ManagedManager {
                     .name("ac-proxy-handover".into())
                     .spawn(move || {
                         let deadline = Instant::now() + HANDOVER_GRACE;
-                        while Instant::now() < deadline {
-                            if inner.lock().unwrap().handover_token != token {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
                         let old_lease = {
                             let mut st = inner.lock().unwrap();
+                            loop {
+                                if st.handover_token != token {
+                                    return;
+                                }
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                st = idle_cv.wait_timeout(st, deadline - now).unwrap().0;
+                            }
                             if st.handover_token == token && !st.path_ready {
                                 st.current.take().and_then(|old| {
                                     old.stop_monitor.store(true, Ordering::Release);
@@ -568,16 +579,24 @@ impl ManagedManager {
                 return;
             }
             state.handover_token = state.handover_token.wrapping_add(1);
+            self.idle_cv.notify_all();
             (state.handover_token, self.inner.clone(), self.idle_cv.clone())
         };
         std::thread::Builder::new()
             .name("ac-proxy-handover".into())
             .spawn(move || {
-                std::thread::sleep(HANDOVER_GRACE);
+                let deadline = Instant::now() + HANDOVER_GRACE;
                 let old_lease = {
                     let mut state = inner.lock().unwrap();
-                    if state.handover_token != token {
-                        return;
+                    loop {
+                        if state.handover_token != token {
+                            return;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        state = idle_cv.wait_timeout(state, deadline - now).unwrap().0;
                     }
                     state.desired_rev = state.desired_rev.wrapping_add(1);
                     state.reconciling_rev = None;
@@ -698,22 +717,14 @@ impl ManagedManager {
         let ready_cv = self.ready_cv.clone();
         let idle_cv = self.idle_cv.clone();
         let gen_id = self.next_gen.fetch_add(1, Ordering::AcqRel);
-        std::thread::Builder::new()
-            .name("ac-proxy-reconcile".into())
-            .spawn(move || {
-                reconcile_worker(
-                    inner,
-                    ready_cv,
-                    idle_cv,
-                    rev,
-                    gen_id,
-                    specs,
-                    routing,
-                    resolver,
-                    tunnel_if,
-                );
-            })
-            .ok();
+        if std::thread::Builder::new().name("ac-proxy-reconcile".into()).spawn(move || {
+            reconcile_worker(inner, ready_cv, idle_cv, rev, gen_id, specs, routing, resolver, tunnel_if);
+        }).is_err() {
+            let mut st = self.inner.lock().unwrap();
+            if st.reconciling_rev == Some(rev) { st.reconciling_rev = None; }
+            drop(st);
+            self.ready_cv.notify_all();
+        }
     }
 
     pub fn running_socks_for(&self, spec: &ManagedSpec) -> Option<Server> {
@@ -1020,12 +1031,12 @@ fn reconcile_worker(
         }
         for idx in fingerprints.keys() { state.unresolved.remove(idx); }
         if fingerprints.is_empty() {
-            if let Some(old) = state.current.take() {
+            let old_lease = state.current.take().and_then(|old| {
                 old.stop_monitor.store(true, Ordering::Release);
-                if let Some(lease) = old.lease {
-                    lease.terminate_now();
-                }
-            }
+                old.lease
+            });
+            drop(state);
+            if let Some(lease) = old_lease { lease.terminate_now(); }
             return;
         }
         if let Some(cur) = &state.current {

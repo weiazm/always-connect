@@ -463,6 +463,7 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
         let pause_reason = status["connection"]["pause_reason"].as_str();
         let state = match status["connection"]["state"].as_str() {
             Some("connected") => "已连接",
+            Some("disconnecting") => "正在断开",
             Some("disconnected") => "已断开",
             Some("connecting") => "连接中",
             Some("authenticating") => "正在登录",
@@ -604,7 +605,9 @@ pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_ch
         Some("version") => output(crate::diagnostics::version(&Value::from(text))),
         Some("detail") => output(crate::diagnostics::detail(&Value::from(text)).into_owned()),
         Some("own_login_failure") => crate::oc_engine::login_failure_detail(text)
-            .map(output).unwrap_or(std::ptr::null_mut()),
+            .map(output)
+            .or_else(|| crate::app_notice::is_expired_client_cert_notice(text).then(|| output(text)))
+            .unwrap_or(std::ptr::null_mut()),
         Some("egress_path") => {
             use crate::egress_control::EgressPath;
             let label = match EgressPath::parse(text) {
@@ -763,6 +766,13 @@ mod tests {
         assert!(matches_wait(&status, "holding"));
         assert!(matches_wait(&status, "disconnected"));
         assert!(!matches_wait(&status, "direct"));
+        let disconnecting = json!({"connection":{"engine":"own","state":"disconnecting"},"drop_protection":{"holding":false}});
+        assert!(!matches_wait(&disconnecting, "disconnected"));
+        assert!(!matches_wait(&disconnecting, "direct"));
+        assert_eq!(
+            render("status", &json!({"ok":true,"result":disconnecting}), false),
+            "Cisco · 正在断开"
+        );
         let response = json!({"ok":true,"result":status});
         assert_eq!(
             render("status", &response, false),

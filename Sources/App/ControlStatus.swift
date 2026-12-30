@@ -54,7 +54,10 @@ enum ControlStatus {
             ],
             "network": manager.networkVerdict.rawValue,
             "dns_health": helperMatches && dnsAllFailing ? "failing" : "no_alert",
-            "last_error": redactedDetail(manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice),
+            "last_error": redactedDetail(
+                (manager.localNetworkRecoveryUnconfirmed ? manager.detail : nil)
+                    ?? manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice
+            ),
             "last_drop": manager.lastDrop.map(drop) as Any? ?? null,
         ]
     }

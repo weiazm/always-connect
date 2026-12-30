@@ -463,15 +463,16 @@ impl DirectRoutes {
         let router_ip = router.and_then(|r| r.parse::<Ipv4Addr>().ok());
         crate::route_owner::local_addr::interface_ipv4_for_router(interface, router_ip)
     }
-    pub(crate) fn kernel_route_ifa_stale(&self, ip: Ipv4Addr, interface: &str) -> bool {
-        let expected = self.kernel_local_ip(interface, None);
+    pub(crate) fn kernel_route_ifa_stale(&self, ip: Ipv4Addr, interface: &str, router: Option<&str>) -> bool {
         #[cfg(test)]
         if let Some(f) = &*self.test_ifa_health.lock().unwrap() {
+            let expected = self.kernel_local_ip(interface, router);
             return f(ip, expected, interface).needs_refresh();
         }
         #[cfg(test)]
         if self.test_system.lock().unwrap().is_some() { return false; }
-        crate::route_owner::local_addr::check_route_ifa(ip, expected, interface).needs_refresh()
+        let _ = router;
+        crate::route_owner::local_addr::check_route_ifa(ip, None, interface).needs_refresh()
     }
     fn ifa_snapshot(&self, interface: Option<&str>) -> Option<(Vec<Ipv4Addr>, crate::route_owner::local_addr::RouteIfaSnapshot)> {
         if self.skip_routes() { return None; }
