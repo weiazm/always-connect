@@ -548,37 +548,39 @@ def case_egr_12(guest, output):
 
 def _recover_case(guest, output, case_id, *, verify_proxy):
     host = _host()
-    with host.test_dns(guest, product_probe=True), _observe_detached_case(guest, output, case_id):
-        _await_file(output, "ready", 45)
-        (output / "recover").touch()
+    with host.test_dns(guest, product_probe=True):
+        host.trust_fixture_certificate(guest)
+        with _observe_detached_case(guest, output, case_id):
+            _await_file(output, "ready", 45)
+            (output / "recover").touch()
 
-        def approved():
-            if (output / "recovered").is_file() or (output / "exit-code").is_file():
-                raise RuntimeError("Recover completed without a verified console authorization")
-            return guest.approve_helper_prompt()
+            def approved():
+                if (output / "recovered").is_file() or (output / "exit-code").is_file():
+                    raise RuntimeError("Recover completed without a verified console authorization")
+                return guest.approve_helper_prompt()
 
-        host.await_condition(45, "The Recover authorization dialog was not approved in the guest console", approved)
-        _await_file(output, "recovered", 25)
-        panel = _open_panel(guest)
-        last_rows = []
+            host.await_condition(45, "The Recover authorization dialog was not approved in the guest console", approved)
+            _await_file(output, "recovered", 25)
+            panel = _open_panel(guest)
+            last_rows = []
 
-        def paused():
-            rows = panel()
-            last_rows[:] = rows
-            egress = _panel_state(rows, "出口保护", "已暂停")
-            proxy = _panel_state(rows, "分流代理", "关") if verify_proxy else None
-            if not egress or (verify_proxy and not proxy):
-                return None
-            return {"panel_egress": egress, **({"panel_proxy": proxy} if verify_proxy else {})}
+            def paused():
+                rows = panel()
+                last_rows[:] = rows
+                egress = _panel_state(rows, "出口保护", "已暂停")
+                proxy = _panel_state(rows, "分流代理", "关") if verify_proxy else None
+                if not egress or (verify_proxy and not proxy):
+                    return None
+                return {"panel_egress": egress, **({"panel_proxy": proxy} if verify_proxy else {})}
 
-        try:
-            captions = host.await_condition(12, "The recovered panel did not agree with the paused CLI status", paused)
-        except RuntimeError:
-            # This is OCR from the disposable guest, which uses only fixture data.
-            (output / "panel-observation.json").write_text(json.dumps(last_rows, ensure_ascii=False) + "\n")
-            raise
-        (output / "panel-verified").touch()
-        return {**_guest_result(output), **captions, "console_authorization_observed": True}
+            try:
+                captions = host.await_condition(12, "The recovered panel did not agree with the paused CLI status", paused)
+            except RuntimeError:
+                # This is OCR from the disposable guest, which uses only fixture data.
+                (output / "panel-observation.json").write_text(json.dumps(last_rows, ensure_ascii=False) + "\n")
+                raise
+            (output / "panel-verified").touch()
+            return {**_guest_result(output), **captions, "console_authorization_observed": True}
 
 
 def case_egr_13(guest, output):

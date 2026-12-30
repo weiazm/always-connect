@@ -29,11 +29,12 @@ def block(text, marker):
 
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'enum AskOutcome<Value>', 'func ask<Value>(', 'func askDetailed<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
-    'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
-    'func prepareForNetworkReset()', 'func networkResetCancelled()', 'func networkResetFinished()',
+    'func forcedRestoreAbandoned()', 'func forcedRestoreDone(', 'func disconnectByUser()',
+    'func prepareForNetworkReset()', 'func networkResetCancelled()', 'func networkResetFinished(',
+    'func cancelServiceSync()', 'func applyAuthoritativeNetworkHeld(', 'func syncStateAfterServiceRestart(', 'private func attemptServiceSync(',
     'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
     'func prepareGatewayForConnection(', 'private func prepareDirectLogin(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
@@ -51,6 +52,8 @@ body = body.replace('func startStoredConnection(allowLookup:', 'func exerciseSto
 body = body.replace('private func updateOwnLoginError(', 'func updateOwnLoginError(', 1)
 readiness = block((root / 'Sources/App/LoginGatewayPreparation.swift').read_text(), 'enum LoginGatewayReadiness')
 readiness += '\n' + block(source, 'struct ReachedGateway')
+network_reset_src = (root / 'Sources/App/NetworkReset.swift').read_text()
+readiness += '\nenum NetworkReset {\n' + block(network_reset_src, 'enum CancelResumeAction') + '\n' + block(network_reset_src, 'static func cancelResumeAction(') + '\n}'
 panel_action = block((root / 'Sources/App/PanelAndSettings.swift').read_text(), 'private var primaryButton:')
 assert 'manager.loginGatewayReadiness' not in panel_action
 assert 'onStart()' in panel_action and 'ProtectedLoginNotice.preparingGateway' in panel_action
@@ -262,7 +265,7 @@ final class Proxy {
     func getStatus(_ reply: @escaping (Int, String) -> Void) {
         enqueue { self.calls.append("status"); if !self.dropsStatus { reply(self.code, "") } else { self.delayedStatus.append { reply(self.code, "") } } }
     }
-    func getNetworkHeld(_ reply: @escaping (Bool) -> Void) {
+    func getNetworkHeld(withReply reply: @escaping (Bool) -> Void) {
         enqueue { self.calls.append("held"); reply(self.held) }
     }
     var ownHoldReplies: [(Bool) -> Void] = []
@@ -277,6 +280,9 @@ final class Client {
     var pendingProtectedStart: UInt64?
     let protectedLoginRetry = ProtectedLoginRetryMachine()
     var protectedLoginRetryTimer: DispatchWorkItem?
+    let serviceSync = ServiceSyncMachine()
+    var serviceSyncWorkItem: DispatchWorkItem?
+    var serviceSyncInFlight = false
     var wakeProtectedLoginForNetwork: (() -> Void)?
     var wakeProtectedLoginForPreviousStop: (() -> Void)?
     var activePreparationKey: String?
@@ -308,6 +314,7 @@ final class Client {
     var onDemandPaused = false
     var onDemandRuleName: String?
     var authRefused = false
+    var terminalReasonCode = 0
     var awaitingRestartRecovery = false
     var restartRecoveryPending = false
     var restartRecoveryGeneration = 0
@@ -321,6 +328,7 @@ final class Client {
     var helperAvailable = true
     var helperConnectionRefused = false
     func probeHelperUnavailable(connectionRefused: Bool) {}
+    func markHelperUnreachable() { helperAvailable = false }
     var helperUnresponsive = false
     var hasCredentials = true
     var starts = 0
@@ -371,7 +379,9 @@ final class Client {
         rule.ssids = ["Example-WiFi"]
         ProfileStore.settings = Settings(onDemandEnabled: true, onDemandRules: [rule])
     }
-    func ensureConnection(_ body: (Proxy) -> Void) { body(proxy) }
+    func resetConnection() {}
+    func updateHoldReminder() {}
+    func ensureConnection(onError: (() -> Void)? = nil, _ body: (Proxy) -> Void) { body(proxy) }
     func takeRelay() -> Relay? { let current = relay; relay = nil; return current }
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { holdReplies.append(completion) }
     func fetchTrustedLoginGateway(_ server: String, completion: @escaping (Bool?) -> Void) {

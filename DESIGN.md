@@ -8669,3 +8669,30 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - Swift 可执行单测（`scripts/helper-installer-test.sh`）：真实子进程验证 `AdminScript.runInChild` 超时杀未授权子进程且**不杀**已在跑的 root 脚本（返回真实输出）；表驱动验证 `cliTimeout`（CLI 默认 110 s、UI 为 `nil`）、`resolveTimeoutOutcome` 超过 `maxWait` 返回 `.stillRunning` 保持锁死、`watchUntilRootScriptExits` 后台等待退出、`ps` 不可读失败关闭、`ControlPrompt(admin)` 成对清理，以及 `cancelResumeAction` 在 `authRefused == true` 时绝不重连（修复前失败，修复后通过）。（另含若干源码接线静态断言，仅作防退化门禁，不计入行为实测。）
 - `scripts/uninstall-test.sh`、`scripts/admin-parent-test.sh --adhoc-only`、`scripts/privileged-bundle-test.sh`、完整构建（`build-local.sh`）、全套门禁与 `scan.py` 通过；虚拟机 `EGR-11` 回归待集成后执行。
 
+## 一百六十二、后台服务重启后作废旧 XPC 连接并统一有界重读状态（UI-03，2026-12-31）
+
+### 162.1 起因与分析
+- 0.7.36 候选包（`3bfcb184`）在虚拟机 `UI-03` 首跑失败：`The network was still blocked after reset`；补采诊断后在虚拟机连续复现 5 轮（9/9 次提交密码的尝试 100% 复现同一故障）。
+- 实证时间线显示问题属于「**防火墙已清干净，但 App 没有把 `networkHeld` 更新为 `false`**」：
+  1. `reset-network.sh --from-app` 执行 `launchctl bootout` 停旧服务时，PF 已立刻清空（`flush reason=service-stopped result=ok`，`rules=0`），App 侧 `NSXPCConnection` 仅收到 `interruptionHandler`（记录第一次 `xpc-disconnected`），**没有**把 `self.connection` 置空。
+  2. 脚本完成 `launchctl bootstrap` 重登记并退出 0，App 收到 `restore-complete` 进入 `networkResetFinished()`，紧接着经 `refreshStatus()` 和 `refreshHeld()` 向**未作废的旧 `bootout` 前 `NSXPCConnection`**发消息。macOS 上 MachService 经 `bootout` + `bootstrap` 替换后旧连接无法自动重连，发消息立即触发 `invalidationHandler`（与 `restore-complete` 同秒记录第二次 `xpc-disconnected`），且 `ensureConnection` 原先使用无 `errorHandler` 的 `remoteObjectProxy`，两次查询均超时返回 `nil`、`holdReadVersion` 被递增。
+  3. 面板因管理员密码框弹出已自动关闭，`updateNetworkHeld(for: .disconnected)` 遇 `nil` 直接静默返回且无后台重试，导致新 `bootstrap` 的后台服务在整整 45 秒内从未被唤醒，`client.networkHeld` 一直卡在 `true`（菜单栏持续红色感叹号），直到 45 秒后重新打开面板或 CLI 发新请求才建新连接读回 `false`。
+- 0.7.33 对照：`v0.7.33` 的 `networkResetFinished()` 与 `updateNetworkHeld` 同样存在旧连接未作废和单次 3 秒超时放弃的缺口，但 0.7.33 在弹密码框前已提前 `disconnect()`，正常路径不会带着 `networkHeld == true` 进 `networkResetFinished()`；0.7.36 的 R2-12C（§153.2）把清理推迟到密码确认之后，使该缺陷成为必现第一类问题。同样的问题也影响 `forcedRestoreDone()`、升级/安装后台服务（`performHelperInstall`）、`finishNetworkResetAfterRefresh()` 与崩溃重启后的 `getNetworkHeld` 偶发漏答。
+
+### 162.2 做法
+- **作废旧连接、区分超时与传输出错及重试节流**（`Sources/App/HelperClient.swift`、`HelperClient+ServiceAdmin.swift`、`HelperClient+Connection.swift`）：
+  - 新增 `HelperClient.resetConnection()`：清除旧 `NSXPCConnection` 的 `interruptionHandler` / `invalidationHandler` 并 `invalidate()` 后置空 `connection`，避免向已 `bootout` 的旧 Mach 端口发请求或触发虚假断连事件。
+  - `HelperClient.askDetailed(within:)` 经 `ensureConnection(onError:)` 使用 `remoteObjectProxyWithErrorHandler`，明确区分 `.value`、`.timedOut` 与 `.transportError`；**仅在明确知道服务刚被 `bootout`/重装或收到 `.transportError` 时才调用 `resetConnection()`**，服务只是高负载慢答（`.timedOut`）时绝不作废活跃连接，避免后台服务触发 `removeClient` / `ownerGone()` 误停只开代理或撤掉已协商 DTLS 通道。
+  - `waitUntilServiceAnswers` 在 `.timedOut` 与 `.transportError` 时统一间隔至少 `0.5 s` 再重问（旧服务答复仍为 `1.0 s`），避免服务未登记时 `errorHandler` 立即返回造成主线程空转；并已全量审计 `Sources/App/` 全部 `ask` 调用点确认无其他零延迟自重试循环。
+- **Rust 有界状态同步状态机**（`core/src/service_sync.rs`、`core/src/ffi/app_policy.rs`、`Sources/App/ServiceSync.swift`）：
+  - 重试代次、间隔与上限全部收口在 Rust `ServiceSync`（初始立即试一次，失败后按 `0.5s, 1s, 1s, 1.5s, 2s, 3s, 3s, 5s, 5s` 最多重读 9 次、总计 ~22 秒，任一次确认 `(status, networkHeld)` 或外部权威读回即刻停止；遇新一轮恢复或退出立即取消）。
+- **统一全部「后台服务重启后状态读回」入口，绝不在未确认清网时虚报直连**（`Sources/App/HelperClient+ServiceAdmin.swift`、`HelperClient+Connection.swift`、`ActionDispatcher.swift`）：
+  - 所有服务重启或重登记后的读回路径——`networkResetFinished(persistDisabled:confirmedCleared:)`、`forcedRestoreDone(confirmedCleared:)`、`finishNetworkResetAfterRefresh`、`performHelperInstall`（安装/升级完成且非活跃会话）、`scheduleRestartRecovery` 重试与 `updateNetworkHeld` 漏答——统一经 `syncStateAfterServiceRestart(resetConnection:pushRules:delayed:)` 读回真实的 `(getStatus, getNetworkHeld)` 并推回直连名单。
+  - **不骗人约束**：仅当恢复脚本明确退出 0 并核实规则已清（`confirmedCleared == true`）才允许先乐观置 `networkHeld = false`，且仍会从新服务核对真实状态（若新服务回报 `held == true`，以真实状态覆盖）；脚本失败（`confirmedCleared == false`）或超时状态未知时绝不先置 `false`，完全以重启后服务读回的真实状态为准。
+
+### 162.3 验证级别
+- Rust 单元测试（`cargo test service_sync`，4 条）：覆盖首查成功即停、状态/封网任一漏答按表重试至上限、新代次与取消丢弃旧回调、外部权威同步立即停试。
+- Swift 生产方法接线测试（`scripts/service-restart-sync-test.sh`，29 条断言，接入 `local-checks.sh` 与 macOS CI）：复现 pre-`bootout` 旧连接异步 `invalidationHandler` 场景，验证 `networkResetFinished`（成功与失败两种分支）、`forcedRestoreDone`、`performHelperInstall`、`recoverAfterInterruption`、`updateNetworkHeld` 漏答、取消重入与上限收口；修复前 19 条断言失败（含 `networkResetFinished` 卡死 `networkHeld == true`），修复后 29/29 通过。
+- 虚拟机实测（`UI-03` 连续 5 轮，单槽）：修复前 5/5 失败（9/9 次提交密码尝试均为 `restore-complete` 同秒 `xpc-disconnected` 且 `pf rules=0 / holding=True`）；修复后 **5/5 一次通过**（0 次重试，密码提交至直连 `4.7–4.8 s`，至设置回滚完成 `6.9–7.0 s`，`https_status=200`，`protection_rules=0`）。
+
+

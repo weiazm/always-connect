@@ -56,7 +56,8 @@ recover_case = dispatcher.split('case "recover":', 1)[1].split('case "recover.fo
 before_run = recover_case.split("NetworkReset.run(", 1)[0]
 assert "notifyPreferencesChanged()" not in before_run, "must not broadcast preferences changed before admin password"
 assert "client.networkResetCancelled()" in recover_case
-assert "client.networkResetFinished()" in recover_case
+assert "client.networkResetFinished(persistDisabled: true, confirmedCleared: true)" in recover_case
+assert "client.networkResetFinished(persistDisabled: true, confirmedCleared: false)" in recover_case
 
 # R2-11B (§153.3): duplicate ⌘Q while the QuitRecovery alert or admin password
 # dialog is open must NOT re-enter quit and must NOT immediately terminateNow.

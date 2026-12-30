@@ -47,11 +47,18 @@ extension HelperClient {
                 let callbacks = self.helperUpdateCoordinator.finish(generation: generation)
                 self.helperUpdateWaiting = self.helperUpdateCoordinator.isWaiting
                 self.helperUpdatePending = self.helperUpdateCoordinator.isPending
-                if case .success = result, wasActive, !self.awaitingRestartRecovery {
-                    // The interruption may not have reached this App (the
-                    // replacement fell between two messages): the install
-                    // itself starts the recovery (§30.4).
-                    self.scheduleRestartRecovery(wasActive: true)
+                if case .success = result {
+                    // `dev-helper.sh install` ran `bootout` + `bootstrap`:
+                    // discard the stale Mach connection before querying (§162).
+                    self.resetConnection()
+                    if wasActive, !self.awaitingRestartRecovery {
+                        // The interruption may not have reached this App (the
+                        // replacement fell between two messages): the install
+                        // itself starts the recovery (§30.4).
+                        self.scheduleRestartRecovery(wasActive: true)
+                    } else if !self.awaitingRestartRecovery {
+                        self.syncStateAfterServiceRestart(resetConnection: false, pushRules: true)
+                    }
                 } else if !self.awaitingRestartRecovery {
                     self.refreshStatus()
                 }
@@ -152,12 +159,24 @@ extension HelperClient {
     /// login prepared in that gap was lost with it (the new service then
     /// refused the connect: 2026-11-26, twice).
     func waitUntilServiceAnswers(deadline: Date, replacing old: ServiceMark? = nil, completion: @escaping (Bool) -> Void) {
-        ask(within: 1, { proxy, done in proxy.getStatus { _, _ in done(true) } }) { [weak self] (answer: Bool?) in
+        askDetailed(within: 1, { proxy, done in proxy.getStatus { _, _ in done(true) } }) { [weak self] (outcome: AskOutcome<Bool>) in
             guard let self else { return }
-            if answer != nil, old.map({ self.serviceMark.replaced($0) }) ?? true { completion(true); return }
+            let nextDelay: TimeInterval
+            switch outcome {
+            case .value:
+                if old.map({ self.serviceMark.replaced($0) }) ?? true { completion(true); return }
+                // The old one answers at once: ask again in a second.
+                nextDelay = 1.0
+            case .timedOut:
+                // Busy service: keep the live connection intact so we never trigger ownerGone (§162).
+                nextDelay = 0.5
+            case .transportError:
+                self.resetConnection()
+                // Pace immediate XPC transport errors (e.g. unregistered service) so main never spins (§162).
+                nextDelay = 0.5
+            }
             if Date() >= deadline { completion(false); return }
-            // The old one answers at once: ask again in a second.
-            DispatchQueue.main.asyncAfter(deadline: .now() + (answer == nil ? 0 : 1)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + nextDelay) {
                 self.waitUntilServiceAnswers(deadline: deadline, replacing: old, completion: completion)
             }
         }
@@ -186,6 +205,7 @@ extension HelperClient {
     /// connect again" — that turned the VPN back on right after the
     /// user asked for the network back (§30.4).
     func prepareForForcedRestore() {
+        cancelServiceSync()
         cancelProtectedLoginRetry()
         watchLogin("stopped")
         sessions.invalidate(.forcedRestore)
@@ -202,7 +222,10 @@ extension HelperClient {
     }
 
     /// Panel: the forced restore went through (or the service is back).
-    func forcedRestoreDone() {
+    /// Only when `confirmedCleared` is true (recovery script exited 0 and
+    /// verified PF cleared) may `networkHeld` clear optimistically; otherwise
+    /// wait for the restarted service's real state (§162).
+    func forcedRestoreDone(confirmedCleared: Bool = false) {
         resetGatewayPreparation()
         gatewayTrustFailed = false
         rejectedLoginHeld = false
@@ -213,16 +236,20 @@ extension HelperClient {
         resettingNetwork = false
         awaitingRestartRecovery = false
         restartRecoveryPending = false
+        if confirmedCleared {
+            networkHeld = false
+            pfConfirmed = true
+            updateHoldReminder()
+        }
         onDemandDisconnect.recover()
-        refreshStatus()
-        refreshHeld()
-        pushDirectDomains()
+        syncStateAfterServiceRestart(resetConnection: true, pushRules: true)
     }
 
     func prepareForNetworkReset() {
         // Hold off auto-reconnect and XPC polling while the administrator
         // password dialog and recovery script run, without mutating settings
         // or tearing down active sessions until the user approves (§153.2).
+        cancelServiceSync()
         resettingNetwork = true
         onDemandDisconnect.suspend()
     }
@@ -260,6 +287,7 @@ extension HelperClient {
     /// reading the real service status and PF hold state from the background
     /// service, then apply the real state and clear `resettingNetwork`.
     func finishNetworkResetAfterRefresh(persistDisabled: Bool, completion: @escaping () -> Void) {
+        resetConnection()
         ask(within: 3, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (st: (Int, String)?) in
             guard let self else { completion(); return }
             self.ask(within: 3, { proxy, done in proxy.getNetworkHeld(withReply: done) }) { [weak self] (held: Bool?) in
@@ -268,14 +296,14 @@ extension HelperClient {
                     self.markHelperReachable()
                     self.applyState(stateCode: code, detail: detail)
                 }
-                if let held { self.networkHeld = held }
-                self.networkResetFinished(persistDisabled: persistDisabled)
+                if let held { self.applyAuthoritativeNetworkHeld(held, for: self.state) }
+                self.networkResetFinished(persistDisabled: persistDisabled, confirmedCleared: false)
                 completion()
             }
         }
     }
 
-    func networkResetFinished(persistDisabled: Bool = true) {
+    func networkResetFinished(persistDisabled: Bool = true, confirmedCleared: Bool = false) {
         // 恢复网络 turns off everything of ours, the proxies too (§69.20, §153.2):
         // persisted only after the administrator password was accepted and the
         // recovery script actually executed.
@@ -309,12 +337,138 @@ extension HelperClient {
         proxyOnlyRunning = false
         proxyOnlyError = nil
         resettingNetwork = false
+        if confirmedCleared {
+            networkHeld = false
+            pfConfirmed = true
+            updateHoldReminder()
+        }
         onDemandDisconnect.recover()
-        refreshStatus()
-        refreshHeld()
-        // The reset restarted the service: tell it again what should run
-        // (§94.3). Recovery after an interruption skips a reset in progress.
-        pushDirectDomains()
+        // The reset ran `bootout` + `bootstrap` on the background service:
+        // discard the stale XPC connection and re-read `(state, networkHeld)`
+        // with bounded retries even while the panel is closed (§94.3, §162).
+        syncStateAfterServiceRestart(resetConnection: true, pushRules: true)
+    }
+
+    // MARK: - Unified post-restart state sync (DESIGN §162)
+
+    func cancelServiceSync() {
+        serviceSyncWorkItem?.cancel()
+        serviceSyncWorkItem = nil
+        serviceSync.cancel()
+    }
+
+    func applyAuthoritativeNetworkHeld(_ held: Bool, for phase: State) {
+        if phase == .disconnected {
+            networkHeld = held
+            if !held && !pfConfirmed { pfConfirmed = true }
+            if held { refreshPfConfirmed() }
+            if held && loginGatewayReadiness != .idle { resetGatewayPreparation() }
+            // A lookup that ended as "network unknown" (a late service reply or a
+            // passing hold) starts again once the service confirms direct (DESIGN §68.4).
+            if !held && [.idle, .networkUnknown].contains(loginGatewayReadiness) { prepareGatewayWhileDirect() }
+            updateHoldReminder()
+        } else {
+            if networkHeld != held { networkHeld = held }
+            if held { refreshPfConfirmed() }
+        }
+    }
+
+    /// Unified entry point for re-reading `(state, networkHeld)` after any
+    /// background service restart (network reset, forced restore, install/upgrade,
+    /// crash restart) or a transient `getNetworkHeld` miss while disconnected (§162).
+    func syncStateAfterServiceRestart(resetConnection: Bool, pushRules: Bool, delayed: Bool = false) {
+        guard !AppRole.isSettings, !endingApp, !resettingNetwork else { return }
+        if resetConnection { self.resetConnection() }
+        serviceSyncWorkItem?.cancel()
+        serviceSyncWorkItem = nil
+        let generation = serviceSync.begin()
+        if delayed {
+            switch serviceSync.recordResult(generation: generation, statusOk: true, heldOk: false) {
+            case .retryAfter(let delay):
+                let item = DispatchWorkItem { [weak self] in
+                    self?.attemptServiceSync(generation: generation, pushRules: pushRules)
+                }
+                serviceSyncWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+            case .ignore, .synced, .exhausted:
+                break
+            }
+            return
+        }
+        attemptServiceSync(generation: generation, pushRules: pushRules)
+    }
+
+    private func attemptServiceSync(generation: UInt32, pushRules: Bool) {
+        guard !AppRole.isSettings, !endingApp, !resettingNetwork, serviceSync.active else { return }
+        let finishAttempt: (Bool, Bool, Bool) -> Void = { [weak self] statusOk, heldOk, nextPushRules in
+            guard let self, !self.endingApp, !self.resettingNetwork else { return }
+            switch self.serviceSync.recordResult(generation: generation, statusOk: statusOk, heldOk: heldOk) {
+            case .ignore, .synced:
+                self.serviceSyncWorkItem = nil
+            case .retryAfter(let delay):
+                let item = DispatchWorkItem { [weak self] in
+                    self?.attemptServiceSync(generation: generation, pushRules: nextPushRules)
+                }
+                self.serviceSyncWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+            case .exhausted:
+                self.serviceSyncWorkItem = nil
+                if !statusOk { self.markHelperUnreachable() }
+                if !self.helperAvailable {
+                    self.probeHelperUnavailable(connectionRefused: self.helperConnectionRefused)
+                }
+            }
+        }
+        askDetailed(within: 3, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (outcome: AskOutcome<(Int, String)>) in
+            guard let self, !self.endingApp, !self.resettingNetwork, self.serviceSync.active else { return }
+            let stateCode: Int
+            let detail: String
+            switch outcome {
+            case .transportError:
+                // Only tear down the XPC connection on an actual transport error;
+                // a 3 s timeout on a busy Helper must keep the live connection intact (§162).
+                self.resetConnection()
+                finishAttempt(false, false, pushRules)
+                return
+            case .timedOut:
+                finishAttempt(false, false, pushRules)
+                return
+            case .value(let pair):
+                stateCode = pair.0
+                detail = pair.1
+            }
+            self.markHelperReachable()
+            self.onDemandDisconnect.recheck()
+            self.serviceSyncInFlight = true
+            self.applyState(stateCode: stateCode, detail: detail)
+            self.serviceSyncInFlight = false
+            if pushRules { self.pushDirectDomains() }
+            let phase = self.state
+            if phase == .connected {
+                self.applyAuthoritativeNetworkHeld(false, for: .connected)
+                finishAttempt(true, true, false)
+                return
+            }
+            let onHeld: (AskOutcome<Bool>) -> Void = { [weak self] heldOutcome in
+                guard let self, !self.endingApp, !self.resettingNetwork, self.serviceSync.active else { return }
+                switch heldOutcome {
+                case .transportError:
+                    self.resetConnection()
+                    finishAttempt(true, false, false)
+                case .timedOut:
+                    finishAttempt(true, false, false)
+                case .value(let held):
+                    self.holdReadVersion &+= 1
+                    self.applyAuthoritativeNetworkHeld(held, for: self.state)
+                    finishAttempt(true, true, false)
+                }
+            }
+            if phase == .disconnected || !HelperInstaller.installedHelperMatchesBundle {
+                self.askDetailed(within: 3, { $0.getNetworkHeld(withReply: $1) }, completion: onHeld)
+            } else {
+                self.askDetailed(within: 3, { $0.getOwnProtectionHeld(withReply: $1) }, completion: onHeld)
+            }
+        }
     }
 
     /// Launch: the network gate let go on its own while the App was

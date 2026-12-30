@@ -99,6 +99,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Rust owns the retry policy. The App owns the scheduled system work (§106).
     let protectedLoginRetry = ProtectedLoginRetryMachine()
     var protectedLoginRetryTimer: DispatchWorkItem?
+    /// Rust owns bounded retries for re-reading `(state, networkHeld)` after a
+    /// background service restart or transient XPC miss (§162).
+    let serviceSync = ServiceSyncMachine()
+    var serviceSyncWorkItem: DispatchWorkItem?
+    var serviceSyncInFlight = false
     var wakeProtectedLoginForNetwork: (() -> Void)?
     var wakeProtectedLoginForPreviousStop: (() -> Void)?
     var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
@@ -374,7 +379,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         helperUnresponsive = false
     }
 
-    private func probeHelperUnavailable(connectionRefused: Bool) {
+    func markHelperUnreachable() {
+        helperAvailable = false
+    }
+
+    func probeHelperUnavailable(connectionRefused: Bool) {
         guard !AppRole.isSettings, !resettingNetwork else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let reason = HelperInstaller.probeUnavailableReason(connectionRefused: connectionRefused)
@@ -538,25 +547,19 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     var gatewayToAvoid: String?
     private var statusReadVersion: UInt64 = 0
-    private var holdReadVersion: UInt64 = 0
+    var holdReadVersion: UInt64 = 0
 
     func updateNetworkHeld(for phase: State) {
+        if serviceSyncInFlight { return }
         holdReadVersion &+= 1
         let version = holdReadVersion
         let apply: (Bool?) -> Void = { [weak self] held in
             guard let self, self.holdReadVersion == version, self.state == phase else { return }
-            if phase == .disconnected {
-                guard let held else { return }
-                self.networkHeld = held
-                if !held && !self.pfConfirmed { self.pfConfirmed = true }
-                if held { self.refreshPfConfirmed() }
-                if held && self.loginGatewayReadiness != .idle { self.resetGatewayPreparation() }
-                // A lookup that ended as "network unknown" (a late service reply or a
-                // passing hold) starts again once the service confirms direct (DESIGN §68.4).
-                if !held && [.idle, .networkUnknown].contains(self.loginGatewayReadiness) { self.prepareGatewayWhileDirect() }
-            } else if let held {
-                if self.networkHeld != held { self.networkHeld = held }
-                if held { self.refreshPfConfirmed() }
+            if let held {
+                self.applyAuthoritativeNetworkHeld(held, for: phase)
+                if phase == .disconnected { self.serviceSync.noteSynced() }
+            } else if !AppRole.isSettings && !self.endingApp && !self.resettingNetwork && !self.serviceSync.active {
+                self.syncStateAfterServiceRestart(resetConnection: false, pushRules: false, delayed: true)
             }
         }
         if phase == .disconnected {
@@ -792,6 +795,22 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         ask(call, completion: completion)
     }
 
+    /// Distinguishes a live-but-slow background service (`.timedOut`) from a
+    /// broken or refused XPC connection (`.transportError`, DESIGN §162).
+    /// Callers MUST NOT call `resetConnection()` on `.timedOut`, because
+    /// tearing down a live connection fires `removeClient` / `ownerGone()` on
+    /// the Helper and drops proxy-only or active DTLS channels.
+    enum AskOutcome<Value> {
+        case value(Value)
+        case timedOut
+        case transportError
+
+        var value: Value? {
+            if case .value(let v) = self { return v }
+            return nil
+        }
+    }
+
     /// Every request to the background service ends exactly once, on the
     /// main queue: with its answer, or with nil after `limit` seconds
     /// (§134.4). What has to be cleaned up afterwards goes into `completion`,
@@ -800,15 +819,23 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     func ask<Value>(within limit: TimeInterval = 3,
                     _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
                     completion: @escaping (Value?) -> Void) {
+        askDetailed(within: limit, call) { outcome in
+            completion(outcome.value)
+        }
+    }
+
+    func askDetailed<Value>(within limit: TimeInterval = 3,
+                            _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
+                            completion: @escaping (AskOutcome<Value>) -> Void) {
         var pending = true
-        func finish(_ result: Value?) {
+        func finish(_ result: AskOutcome<Value>) {
             guard pending else { return }
             pending = false
             completion(result)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { finish(nil) }
-        ensureConnection { proxy in
-            call(proxy) { result in DispatchQueue.main.async { finish(result) } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { finish(.timedOut) }
+        ensureConnection(onError: { DispatchQueue.main.async { finish(.transportError) } }) { proxy in
+            call(proxy) { result in DispatchQueue.main.async { finish(.value(result)) } }
         }
     }
 
@@ -960,10 +987,25 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                                          invalidated: invalidated)
     }
 
-    func ensureConnection(_ body: @escaping (AlwaysConnectHelperProtocol) -> Void) {
-        if let connection,
-            let proxy = connection.remoteObjectProxy as? AlwaysConnectHelperProtocol
-        {
+    /// Tears down the cached XPC connection without firing spurious
+    /// `helperTransportLost` callbacks, so the next RPC performs a fresh Mach
+    /// lookup against a newly bootstrapped background service (DESIGN §162).
+    func resetConnection() {
+        guard let closing = connection else { return }
+        connection = nil
+        closing.interruptionHandler = nil
+        closing.invalidationHandler = nil
+        closing.invalidate()
+    }
+
+    func ensureConnection(onError: (() -> Void)? = nil, _ body: @escaping (AlwaysConnectHelperProtocol) -> Void) {
+        let proxyFor: (NSXPCConnection) -> AlwaysConnectHelperProtocol? = { conn in
+            if let onError {
+                return conn.remoteObjectProxyWithErrorHandler { _ in onError() } as? AlwaysConnectHelperProtocol
+            }
+            return conn.remoteObjectProxy as? AlwaysConnectHelperProtocol
+        }
+        if let connection, let proxy = proxyFor(connection) {
             body(proxy)
             return
         }
@@ -989,12 +1031,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         connection.resume()
         self.connection = connection
-        if let proxy = connection.remoteObjectProxy as? AlwaysConnectHelperProtocol {
+        if let proxy = proxyFor(connection) {
             body(proxy)
         } else {
             DispatchQueue.main.async { [weak self] in
                 self?.lastError = "Helper 协议不匹配"
             }
+            onError?()
         }
     }
 }

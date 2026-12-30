@@ -50,6 +50,7 @@ pub(crate) mod route_health;
 mod route_owner;
 pub mod rule_dns;
 pub mod rules;
+pub mod service_sync;
 pub mod session;
 pub mod session_handover;
 pub mod split_policy;
