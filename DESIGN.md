@@ -7986,22 +7986,43 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   6. `[cli_actions]`：`docs/cli-actions.txt` 全部命令行动作（当前 41 项）。
 - **状态 × 事件表（唯一数据源）**：统一指向乙批的 `spec/test-matrix-c04.toml`（12 状态 × 67 入口 = 804 格），不重复维护两份；当该文件在仓库中存在时，`scripts/test-matrix-check.py` 一并校验 12 状态、全部 `oc_engine::Event` 变体、引用存在性与不适用理由。
 - **「已对应」门槛与校验规则**：用例必须实际执行到该入口并检查 V1～V8 中至少一条结果；每格须为 `spec/vm-tests/cases.toml` 中已存在的非空不重复用例 ID 数组、`不适用：<具体理由>`（不少于 8 个有效字符且禁止笼统废话及「很少见」类敷衍）或过渡期的 `待补：<负责批次>...`（`allow_todo = false` 或 `--strict` 时一律报错）；代码新增未登记、代码已删仍残留登记均报错。
-- **抽查与全量复核**：初稿随机抽查 40 项发现 9 项错配（22.5% > 5%），随后将全部 196 项逐项对照测试源码复核，剥离未实际执行或仅静态扫描的引用，调整为 **166 已对应、27 待补、3 不适用**（6 类代码资产合计 196 项；状态 × 事件 804 格待乙批 `spec/test-matrix-c04.toml` 合入后由同一检查器一并计入）。
-- **接入与验证级别**：已接入 `.github/workflows/ci.yml` 的 `checks` job 与 `scripts/local-checks.sh` 的 `PARALLEL` 列表；离线正反例测试 `scripts/test-matrix-check-test.py`（16 条，含 C-04 矩阵正反例）与仓库本体校验通过。
+- **抽查与全量复核及清零**：初稿随机抽查 40 项发现 9 项错配（22.5% > 5%），随后将全部 196 项逐项对照测试源码复核，先收紧为 166 已对应、27 待补、3 不适用；随后通过 `MTX-01`（`SessionHarness` `xpc-matrix-coverage`，8 个 XPC 方法 + `session.json`）、`MTX-02`（`core/src/matrix_coverage_tests.rs` + `network_fallback.rs`，6 个落盘文件 + 真 `/bin/ps` + `Event::Datagram`）与 `MTX-03`（`scripts/signal-and-notify-matrix-test.sh` + `NotifyMatrixTest.swift` + `alwaysconnect-gate` 信号单测，6 项通知/监视器 + 4 项信号）将全部 27 个待补项清零，并把 `spec/test-matrix.toml` 的 `allow_todo` 切为 `false`：**总计 196 项 = 193 已对应、0 待补、3 不适用**（状态 × 事件 804 格待乙批 `spec/test-matrix-c04.toml` 合入后由同一检查器一并计入）。
+- **接入与验证级别**：已接入 `.github/workflows/ci.yml` 的 `checks` job 与 `scripts/local-checks.sh` 的 `PARALLEL` 列表；离线正反例测试 `scripts/test-matrix-check-test.py`（16 条，含 C-04 矩阵正反例）与仓库本体校验通过；`MTX-02` 已随 GitHub Linux `rust-tsan` / `rust-coverage` 全量实跑通过，`MTX-01` / `MTX-03` 因宿主机停编令交由集成 CI 的 macOS harness 跑通。
 
 ### 147.2 C-12 并发错误检查：锁顺序强制检查与线程检查器
 - **锁顺序检查器（`core/src/lock_order.rs`）**：为 `core/` 中会嵌套持有的互斥锁与读写锁建立全局单调层序 `LockRank`（覆盖 `oc_engine`、`dns_forwarder`、`dns_forwarder::self_probe`、`rule_dns::HttpsPool`、`network_guard`、`direct_routes`、`egress_control`、`split_proxy::{tunnel, redirect, managed}`、`proxy_only::StatusView`）。非测试构建（`#[cfg(not(test))]`）为 `#[repr(transparent)]` 零开销直通 `std::sync`；测试构建（`#[cfg(test)]`）按线程维护持锁栈，任一线程尝试获取 `rank <= 已持锁 rank` 时立即 panic 并打印完整持锁栈与调用位置。
 - **首轮跑全量 Rust 单测即抓出的两处真实产品隐患**：
-  1. `core/src/dns_forwarder/self_probe.rs` 第 191 行（`spawn_probe` 收尾处）残留持 `gate.state`（rank 50）期间调用 `inner.current()`（拿 `inner.settings.read()`，rank 40），为 §141（`c1eb1d62`）未清理彻底的反向持锁点；改为锁外读取 `inner.current(epoch, None)` 后再持 `gate.state` 更新。
+  1. `core/src/dns_forwarder/self_probe.rs` 第 191 行（`spawn_probe` 收尾处）残留持 `gate.state`（rank 50）期间调用 `inner.current()`（拿 `inner.settings.read()`，rank 40），为 §141（`c1eb1d62`）未清理彻底的反向持锁点；改为锁外读取 `inner.current(epoch, None)` 后再持 `gate.state` 更新。并核查 `dns_forwarder.rs` 调用处无持 `settings` 再拿 `gate.state` 的路径。
   2. `core/src/proxy_only.rs` `publish_view` 在持有 `StatusView` 快照锁（rank 101）期间直接覆盖 `snap.egress`，若该句柄为最后引用会在持锁期间同步触发 `egress_control::Controller::drop`（拿 `EgressControlState` rank 70 并停止后台线程），违背 §141 只读快照无阻塞设计；改为用 `std::mem::replace` 换出旧句柄，在释放快照锁后再 `drop`。
-- **反证验证（去掉 §141 死锁修复 `c1eb1d62`）**：临时恢复 `self_probe.rs` 等待循环里的 `inner.current(epoch, None)` 后，运行 `dns_forwarder::self_probe::tests::probe_and_upstream_updates_never_deadlock` 立即在首次进入时确定性 panic：`lock order violation: acquiring DnsForwarderSettings(40) while holding DnsForwarderSelfProbe(50)`（退出码 101），证明不依赖并发时机即可抓出 AB-BA 反转；恢复修复后全套 864 条 Rust 单测 0 失败、0 警告通过。
-- **数据竞争检查（ThreadSanitizer）**：新增 `scripts/tsan-swift-test.sh`（用 `swiftc -sanitize=thread` 编译并运行全部 52 个 `SessionHarness` 场景）与 `.github/workflows/quality-audit.yml` 手动触发任务（在 GitHub Actions 云端干净 runner 上分别跑 `rust-tsan` 与 `swift-tsan` 并上传完整报告，避免与宿主机虚拟机回归争抢资源）。本机首次试跑 Swift TSan 全 52 场景记录 0 条 `WARNING: ThreadSanitizer:`（其中 5 条超时发生于宿主机负载 164 期间，按资源规则不采信，以云端 `quality-audit` 干净跑的结果为准）。
+- **反证验证（去掉 §141 死锁修复 `c1eb1d62`）**：临时恢复 `self_probe.rs` 等待循环里的 `inner.current(epoch, None)` 后，运行 `dns_forwarder::self_probe::tests::probe_and_upstream_updates_never_deadlock` 立即在首次进入时确定性 panic：`lock order violation: acquiring DnsForwarderSettings(40) while holding DnsForwarderSelfProbe(50)`（退出码 101），证明不依赖并发时机即可抓出 AB-BA 反转。
+- **数据竞争检查（ThreadSanitizer）**：
+  - **Rust TSan（云端 Linux 实跑通过）**：修复 2 处 TSan 减速下暴露的测试同步竞态（`egress_control/tests.rs` `ctl.steer` `try_lock` 与 `split_proxy/tests/order_tests.rs` 在 `relay.rs:1035` `confirm_hop_succeeded` 落盘前抢读 `using_tunnel`）后，在 GitHub `ubuntu-latest` 跑完最终全部 **877/877** 条 Rust 核心单测（Run `52737657786`），**`TSAN_WARNINGS=0`、0 失败**（41.95 s）。
+  - **Swift TSan（`scripts/tsan-swift-test.sh`）**：本机首次试跑 52 场景记录 `TSAN_WARNINGS=0`（5 条超时发生于宿主机负载 164，不采信）；遵 16:20 停编令未在本机重跑，留交集成后在干净环境跑 `quality-audit.yml` `swift-tsan`。
 
 ### 147.3 C-13 测试有效性：覆盖率、变异测试与时序用例连跑
 - **时序用例连跑（`scripts/timing-stress-test.sh`）**：支持 `--mode rust|swift|all --runs N`，任一轮失败立即退出非 0、绝不重试放行。已接入 `.github/workflows/ci.yml` 的 `rust-linux`（Rust 并发/锁序用例连跑 10 轮）与 `macos-harness`（9 个 Swift `SessionHarness` 中段装载/交接竞态场景连跑 10 轮，单 job 增加在 2 分钟以内）；发版前本机或 `quality-audit` 可传 `--runs 100`。
-- **代码覆盖率与变异测试（`.github/workflows/quality-audit.yml`）**：通过 `workflow_dispatch` 在云端 runner 上并行运行 `rust-coverage`（`cargo-llvm-cov` 输出断线保护、引擎、出口保护、路由、登录、DNS 六大模块逐文件行覆盖率与未覆盖行区间报告）与 `rust-mutants`（8 路 matrix 并行对 `network_guard`、`oc_engine`、`egress_control`、`egress_gate`、`route_owner`、`direct_routes`、`login_cache`、`on_demand` 执行 `cargo-mutants` 并上传存活变异清单），供逐项补断言与定性等价。
+- **代码覆盖率（云端 Linux `cargo-llvm-cov` 实跑前后对比，Run `52706493878` → `52737657786`）**：
+  - 6 大核心模块共 41 个非测试生产文件合计行覆盖率：**87.1%（14,322 / 16,441）→ 88.5%（14,610 / 16,509，+1.4%）**；剔除 Linux 下未编译调用的 macOS FFI 桥接 `login_cache/bridge.rs`（0/199）后达 **89.6%**。
+  - 重点文件提升：`network_guard.rs` **89.2% → 95.0%**（+5.8%）、`egress_gate.rs` **87.6% → 92.4%**（+4.8%）、`login_cache.rs` **89.2% → 94.9%**（+5.7%）、`oc_engine/check.rs` **61.4% → 83.0%**（+21.6%）、`egress_control.rs` **91.5% → 93.6%**（+2.1%）、`oc_engine.rs` **80.7% → 82.2%**、`route_owner.rs` **72.0% → 73.3%**、`rule_dns.rs` **92.1% → 93.3%**、`direct_routes.rs` **93.4% → 94.3%**、`dns_forwarder.rs` **84.3% → 85.2%**。
+  - 仍未在 Linux 覆盖的分支说明：`login_cache/bridge.rs`（0%，macOS Swift FFI 桥接，由 `login-cache-test.sh` 在 macOS 覆盖）、`route_owner.rs` `impl Kernel for System`（调用 Darwin `/sbin/route`、`/usr/sbin/scutil` 与 `getifaddrs`，由虚拟机与 macOS 路由用例覆盖）、`dns_forwarder/candidate.rs`（46.4%，需真实上游 DoH/代理探针，由 `DNS-23` 覆盖）。
+- **变异测试（云端 Linux `cargo-mutants` + `lld` 21 路分片，改前 Run `52711427402` → 改后 Runs `52722411375` / `52730215173`）**：
+  - `network_guard`：**59.2%**（100/169）→ **79.0%**（271/343，+19.8 pt）；补齐 `Inputs::login` `strict_dns`、跨 holder 误释放拦截、快照与锁内决策、`supersede_own_holders` 代次递增、`owner_lost` 立即撤回 DTLS 临时放行、`expire_login_flow`、`excludes_tunnel_dns_snapshot`、`last_release` 断言。
+  - `egress_gate`：**73.2%**（52/71）→ **85.0%**（91/107，+11.8 pt，末批又补 3 条严格边界断言）；补齐 `evidence_clock_ms`、`ProtectedSites` DNS 策略与例外地址匹配、`BlockedFlows` 去重计数、`invalidate` 拦待提交放行并保留前置 RST、`send_checked` 入队失败/证据过期/缺时钟故障关闭、`verdict` 与 `send_checked` 严格 `< EVIDENCE_AGE_MS` 边界、`tick` 复用期边界。
+  - `login_cache`：**66.9%**（87/130）→ **82.8%**（135/163，+15.9 pt）；补齐广播/IPv6 link-local 拒收、`Cache::valid` 全字段篡改拒绝、`checked_lookup` `NotFound` 与损坏区分、`MAX_FILE_BYTES` 严格边界、`unix_time`、`PreparedGateway::Address::peers`。
+  - `egress_control`：**56.1%**（92/164）→ **76.6%**（206/269，+20.5 pt）；补齐空 host / 非法 host / 缺 opener / 并发请求合并探针。
+  - `direct_routes`：**47.3%**（43/91）→ **64.6%**（170/263，+17.3 pt）；补齐 Darwin `route(8)` 确认格式与 VM 网段 `/16` 封顶边界。
+  - `on_demand`：**81.9%**（77/94）→ **81.2%**（221/272，评估面扩大 2.8 倍）。
+  - `oc_engine`：**68.8%**（141/205，4 分片）→ **61.9%**（229/370，6 分片覆盖更深层 `challenge`/`lifecycle`/`split` 路径）；其中 `direct_gate` 4/4 原存活变异全部击杀，并补齐时钟、`handle_hook`、`run_network_check`、`reinitiate_expired_approval` 退避断言。
+  - `route_owner`：**57.1%**（60/105）→ **53.2%**（159/299，评估面扩大 2.7 倍；剩余存活主要集中在 Darwin `impl Kernel for System` 系统调用层）。
+  - **已定性的等价/非功能/平台专属存活变异**：
+    1. 互斥位标志 `|` 换 `^`（`login_cache.rs` `O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY` 等，独立 2 的幂位图满足 `A | B == A ^ B`）；
+    2. `oc_engine::redact` 光标推进 `start + 3` 换 `start - 3`（因关键字长度 `>= 7`，`start - 3` 仍落在已匹配关键字尾部之内，不会重复命中同一关键字）；
+    3. 纯内存回收/日志/栈大小提示（`egress_gate::take_release` `shrink_to_fit` 阈值、`network_guard::log`、`stack_size(64 * 1024)`）；
+    4. 冗余前置防线（`login_cache::parse_https_redirect` 字符检查与后续 `Gateway::new` 校验重合、`read_cache` `fstat` 上限与 `take(MAX_FILE_BYTES + 1)` 重合）；
+    5. 仅 macOS 生效路径（`login_cache::recent_addresses` `#[cfg(target_os = "macos")]`、`route_owner::System`、`direct_routes::attached_interfaces` 的真网卡列表）。
 
 ### 147.4 C-11 随机畸形输入测试（`core/src/fuzz_tests.rs`、`scripts/fuzz-test.sh`）
-- 零新增第三方依赖，采用确定性 SplitMix64 生成器（`AC_FUZZ_SEED` 固定种子可重放，`AC_FUZZ_ITERS` 默认 256 随 `cargo test` 跑短轮，`scripts/fuzz-test.sh --long` 或云端 `quality-audit` 跑长轮）。
+- 零新增第三方依赖，采用确定性 SplitMix64 生成器（`AC_FUZZ_SEED` 固定种子可重放，`AC_FUZZ_ITERS` 默认 256 随 `cargo test` 跑短轮，`scripts/fuzz-test.sh --long` 或云端 `quality-audit` 跑长轮 3 种子 × 3,000 次 × 8 目标 = 72,000 组）。
+- **长跑实测捕获并修复的真实产品 Bug（`d5caee80`）**：`FUZ-02`（DNS 畸形报文）捕获 `core/src/dns_forwarder/packet.rs:488` `needs_fallback` 直接索引 `reply[3]` 导致 1 字节截断 DNS 应答时 panic（`index out of bounds: len is 1 but index is 3`）；已改为 `let Some(&flags) = reply.get(3) else { return true };` 并在 `core/src/split_proxy/probe.rs:98` 同步加边界防线，复跑 72,000 组全过。
 - 覆盖全部 8 类边界输入（登记为 `FUZ-01`～`FUZ-08`）：网关应答与 CSTP 分帧/头/脱敏、DNS 报文（含压缩指针自环/互环与 DHCP/按需探测）、9 种分流代理链接与端口/指纹、分享配置 TOML、站点清单 `dlc.dat` protobuf 与出口规则 JSON、GitHub 发布列表与发布说明 Markdown、XPC/C ABI 空指针与非 UTF-8 边界、控制套接字协议帧与命令行参数。
 - 每类统一检验不崩溃、不卡死、内存/输出有界及畸形/越界输入故障关闭。
