@@ -170,3 +170,80 @@ fn engine_same_network_ip_change_matrix_across_states_offline_return_and_triple_
 
     engine.stop(false, false);
 }
+
+#[test]
+fn connect_initializes_local_ip_dhcp_none_gap_preserves_it_and_wake_resets_dead_upstreams() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path_slot = Arc::new(Mutex::new(Some((ROUTER.to_string(), "en0".to_string()))));
+    let ip_slot = Arc::new(Mutex::new(Some(IP_A)));
+    let reports = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
+    let (engine, _guard) = make_engine(dir.path(), path_slot.clone(), ip_slot.clone(), reports.clone(), true);
+
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.direct_domains = Some(vec![
+            "proxy:0 socks5 203.0.113.20 1080".into(),
+            "via:0:proxied.example".into(),
+        ]);
+        c.forwarder = Some(crate::dns_forwarder::Forwarder::new(
+            std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            53,
+            Duration::from_secs(2),
+            c.config.direct_domains.clone().unwrap_or_default(),
+            crate::dns_forwarder::Upstreams {
+                tunnel: vec![],
+                local: vec![],
+                physical_if: Some("en0".into()),
+                tunnel_if: None,
+            },
+            None,
+        ));
+        assert_eq!(c.physical_local_ip, None);
+
+        // R2-2B(a): handle_hook("connect") MUST record initial physical_local_ip.
+        engine
+            .shared
+            .handle_hook(&mut c, "connect tun=utun9 gateway=203.0.113.10 phys=en0 physgw=192.168.127.1");
+        assert_eq!(
+            c.physical_local_ip,
+            Some(IP_A),
+            "handle_hook(\"connect\") must record physical_local_ip"
+        );
+        engine.shared.sync_proxy(&mut c);
+        assert!(c.proxy.is_some(), "proxy session must be active with proxy rules");
+
+        // R2-2B(b): Transient DHCP renewal gap (local_ip == None on the SAME
+        // interface+gateway) MUST preserve previous physical_local_ip so that
+        // when IP_B arrives next, same_net_ip_changed fires follow_network +
+        // reset_dead_upstreams instead of silently skipping.
+        let resets_before = c.proxy.as_ref().unwrap().dead_upstream_resets.load(Ordering::SeqCst);
+        *ip_slot.lock().unwrap() = None;
+        engine.shared.refresh_network(&mut c);
+        assert_eq!(
+            c.physical_local_ip,
+            Some(IP_A),
+            "transient None local_ip during DHCP renewal must keep last known IP"
+        );
+
+        *ip_slot.lock().unwrap() = Some(IP_B);
+        engine.shared.refresh_network(&mut c);
+        assert_eq!(c.physical_local_ip, Some(IP_B));
+        let resets_after_ip = c.proxy.as_ref().unwrap().dead_upstream_resets.load(Ordering::SeqCst);
+        assert!(
+            resets_after_ip > resets_before,
+            "new IP after transient None gap must trigger same_net_ip_changed refresh & reset_dead_upstreams"
+        );
+
+        // R2-2B(c): Event::Woke MUST reset dead proxy upstreams even when network is unchanged.
+        engine.shared.handle(&mut c, Event::Woke);
+        let resets_after_wake = c.proxy.as_ref().unwrap().dead_upstream_resets.load(Ordering::SeqCst);
+        assert!(
+            resets_after_wake > resets_after_ip,
+            "Event::Woke must call proxy.reset_dead_upstreams()"
+        );
+    }
+
+    engine.stop(false, false);
+}

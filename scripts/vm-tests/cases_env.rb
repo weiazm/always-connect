@@ -755,32 +755,38 @@ def case_env_11(scratch)
     check(baseline_ok, "Baseline LAN subnet route missing on #{iface} before ENV-11: #{baseline_table}")
     observed[:router_as_dns] = router
     observed[:subnet_prefix] = subnet_prefix
+    # Enable a direct split rule so manages_split_dns() is true and the engine
+    # actually collects physical local_dns (containing the router) into critical_paths().
+    cli('config', 'set', 'split.direct.rules', JSON.generate(['full:direct-dns-trigger.example']))
+    cli('split', 'direct', 'on')
 
     VMFaults.with_fault('dns-servers', seconds: 130, parameters: [router]) do |dns_fault|
       observed[:dns_fault] = dns_fault.applied
       observed[:leak_check] = connected_without_leaks(session) do
-        step = VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['12']) do |lease|
-          # Start high-frequency LAN route sampling immediately once the new IP is active
-          # while check_paths and engine reconciliation run on the router-as-DNS path.
-          sampling = true
-          sample_lock = Mutex.new
-          samples = 0
-          missing = []
-          record_sample = lambda do
-            ok, snap = lan_route_present.call(iface, subnet_prefix)
-            sample_lock.synchronize do
-              samples += 1
-              missing << { sample: samples, table: snap } if !ok && missing.length < 3
-            end
+        # Start high-frequency LAN route sampling BEFORE dhcp-renew-ip so BOTH the
+        # .2 -> .12 transition and the .12 -> .2 rollback are continuously covered.
+        sampling = true
+        sample_lock = Mutex.new
+        samples = 0
+        missing = []
+        record_sample = lambda do
+          ok, snap = lan_route_present.call(iface, subnet_prefix)
+          sample_lock.synchronize do
+            samples += 1
+            missing << { sample: samples, table: snap } if !ok && missing.length < 3
           end
-          record_sample.call
-          sampler = Thread.new do
-            while sampling
-              record_sample.call
-              sleep 0.1
-            end
+        end
+        record_sample.call
+        sampler = Thread.new do
+          while sampling
+            record_sample.call
+            sleep 0.1
           end
-          begin
+        end
+        step = nil
+        restore_settled_s = nil
+        begin
+          step = VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['12']) do |lease|
             seen_before = own_tun_events(session.directory, 'dns').count { |e| e['name'] == OWN_TUN_NAME }
             settled_s = connected_settled(session, seconds: 45)
             env_verify_tunnel_dns(session, observed, 'router_as_dns', seen_before: seen_before)
@@ -788,30 +794,37 @@ def case_env_11(scratch)
             ping = connected_timed_capture('/sbin/ping', '-c', '1', '-t', '2', router, limit: 4)
             check(ping[:ok], "Router #{router} became unreachable after IP change (LAN route lost?)")
             record_sample.call
-          ensure
-            sampling = false
-            sampler.join(2) rescue nil
+            {
+              dhcp_change: lease.applied,
+              settled_s: settled_s,
+              router_ping_ok: true
+            }
           end
-          check(samples >= 2 && missing.empty?,
-                "Kernel LAN subnet route #{subnet_prefix} disappeared during IP change (samples=#{samples}, missing=#{missing.inspect})")
-          {
-            dhcp_change: lease.applied,
-            settled_s: settled_s,
-            lan_samples: samples,
-            lan_missing_samples: missing.length,
-            router_ping_ok: true
-          }
+          restore_settled_s = connected_settled(session, seconds: 45)
+          record_sample.call
+        ensure
+          sampling = false
+          sampler.join(2) rescue nil
         end
-        restore_settled_s = connected_settled(session, seconds: 45)
+        check(samples >= 2 && missing.empty?,
+              "Kernel LAN subnet route #{subnet_prefix} disappeared during IP change/rollback (samples=#{samples}, missing=#{missing.inspect})")
         after_ok, after_table = lan_route_present.call(iface, subnet_prefix)
         check(after_ok, "Kernel LAN subnet route #{subnet_prefix} missing after rollback: #{after_table}")
-        step.merge(restore_settled_s: restore_settled_s, lan_route_after_rollback: true)
+        step.merge(
+          lan_samples: samples,
+          lan_missing_samples: missing.length,
+          restore_settled_s: restore_settled_s,
+          lan_route_after_rollback: true
+        )
       end
     end
 
     helper_lines = cli_json('logs', '--source', 'helper', '--since', '120s').dig('result', 'lines') || []
+    # Match both network_log::route_result's real success format (`[route] delete direct-network ok=N`)
+    # and any failed delete mentioning the subnet prefix.
     lan_deletes = helper_lines.select do |line|
-      line.include?('delete') && (line.include?("#{subnet_prefix}.0/24") || line.include?("#{subnet_prefix}/24"))
+      line.include?('delete direct-network') ||
+        (line.include?('delete') && (line.include?("#{subnet_prefix}.0/24") || line.include?("#{subnet_prefix}/24")))
     end
     observed[:helper_lan_delete_lines] = lan_deletes
     check(lan_deletes.empty?, "Helper attempted to delete LAN subnet route: #{lan_deletes.inspect}")

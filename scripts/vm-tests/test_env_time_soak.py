@@ -44,6 +44,20 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
         self.assertEqual(env_time_soak_cases.soak_cycles(200, {"ALWAYSCONNECT_SOAK_CYCLES": "50"}), 50)
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "0"})
+
+    def test_env_11_activates_split_dns_samples_around_fault_and_catches_route_log(self):
+        """Review2-a #2: ENV-11 must activate split DNS (so router enters local_dns),
+        sample across both IP change AND rollback, and catch `[route] delete direct-network` logs."""
+        src = (RUNNER / "cases_env.rb").read_text(encoding="utf-8")
+        body = src.split("def case_env_11(", 1)[1].split("\npublic :", 1)[0]
+        self.assertIn("split.direct.rules", body, "ENV-11 must configure direct split rule so manages_split_dns() is true")
+        self.assertIn("'split', 'direct', 'on'", body, "ENV-11 must enable direct split so router enters critical_paths local_dns")
+        # Sampler thread must start BEFORE with_fault('dhcp-renew-ip') so both .2->.12 and .12->.2 rollback are sampled.
+        sampler_pos = body.index("sampler = Thread.new")
+        dhcp_pos = body.index("VMFaults.with_fault('dhcp-renew-ip'")
+        self.assertLess(sampler_pos, dhcp_pos, "ENV-11 must start LAN route sampler before dhcp-renew-ip fault")
+        # Log check must catch network_log::route_result's real success format (`[route] delete direct-network`).
+        self.assertIn("delete direct-network", body, "ENV-11 log check must match network_log success line format")
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "abc"})
 

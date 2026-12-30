@@ -577,7 +577,7 @@ def soak_process_metrics(pid)
     nil
   end
   idlew_per_s = begin
-    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/top', '-l', '2', '-s', '1',
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/top', '-l', '2', '-s', '1', '-d',
                                 '-pid', pid.to_s, '-stats', 'pid,idlew')
     if st.success?
       matches = out.scan(/^\s*#{pid}\s+(\d+)([+-])?\s*$/).map { |num, _| num.to_f }
@@ -587,6 +587,25 @@ def soak_process_metrics(pid)
     nil
   end
   { pid: pid, fds: fds, threads: threads, mem_mib: mem_mib, idlew_per_s: idlew_per_s }
+end
+
+def soak_helper_thread_sample(pid)
+  return {} unless pid && pid > 1
+
+  out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/sample', pid.to_s, '1', '-mayDie')
+  return {} unless st.success?
+
+  counts = Hash.new(0)
+  out.each_line do |line|
+    next unless (m = line.match(/^\s+\d+\s+Thread_\d+(?:[:\s]+(.*))?$/))
+
+    raw = (m[1] || '').sub(/\s+\((?:serial|concurrent)\)\s*$/, '').strip
+    name = raw.empty? ? 'unnamed' : raw
+    counts[name] += 1
+  end
+  counts.sort_by { |k, v| [-v, k] }.to_h
+rescue StandardError
+  {}
 end
 
 def soak_metrics(account)
@@ -627,6 +646,7 @@ def soak_metrics(account)
   end
   {
     helper: soak_process_metrics(hpid),
+    helper_thread_names: soak_helper_thread_sample(hpid),
     app: soak_process_metrics(apid),
     log_total_mib: (log_bytes.to_f / (1024.0 * 1024.0)).round(3),
     pf_rules_total: pf_main + pf_proxy,

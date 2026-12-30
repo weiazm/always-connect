@@ -16,6 +16,8 @@ static HANDOVER: OrderedMutex<Option<RedirectSession>> = OrderedMutex::new(LockR
 pub struct RedirectSession {
     pub routing: Arc<Routing>,
     tunnel: Option<tunnel::Supervisor>,
+    #[cfg(test)]
+    pub(crate) dead_upstream_resets: std::sync::atomic::AtomicUsize,
 }
 
 impl RedirectSession {
@@ -34,6 +36,9 @@ impl RedirectSession {
     }
 
     pub(crate) fn reset_dead_upstreams(&self) {
+        #[cfg(test)]
+        self.dead_upstream_resets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(tunnel) = &self.tunnel {
             tunnel.reset_dead_upstreams();
         }
@@ -50,6 +55,7 @@ pub fn sync_with_egress(
     egress: Option<crate::egress_control::RelayGate>,
     local_egress: bool,
     physical_path: Option<(&str, &str)>,
+    physical_local_ip: Option<&str>,
     change: Option<&'static str>,
     direct: &[String],
     vpn_tunnel_if: Option<&str>,
@@ -90,6 +96,8 @@ pub fn sync_with_egress(
         *session = Some(RedirectSession {
             routing,
             tunnel: None,
+            #[cfg(test)]
+            dead_upstream_resets: std::sync::atomic::AtomicUsize::new(0),
         });
     }
     let state = session.as_mut().expect("current proxy session");
@@ -128,11 +136,12 @@ pub fn sync_with_egress(
             }
         }
     };
-    super::managed::shared().sync_on_path(
+    super::managed::shared().sync_on_path_with_local_ip(
         managed_specs,
         state.routing.clone(),
         Some(resolver),
         physical_path,
+        physical_local_ip,
         vpn_tunnel_if,
     );
     ready

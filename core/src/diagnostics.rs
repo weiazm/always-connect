@@ -825,6 +825,9 @@ fn engine(value: &Value) -> &'static str {
 pub(crate) fn detail(value: &Value) -> Cow<'static, str> {
     match value.as_str() {
         Some("等待网络恢复") => "等待网络恢复".into(),
+        Some("本地网络恢复未确认，可点「恢复网络」") => {
+            "本地网络恢复未确认，可点「恢复网络」".into()
+        }
         Some(crate::oc_engine::challenge::CHALLENGE_DETAIL) => {
             crate::oc_engine::challenge::CHALLENGE_DETAIL.into()
         }

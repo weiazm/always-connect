@@ -79,7 +79,7 @@ def case_time_02(scratch)
           system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
         end
         observed[:zones] = []
-        %w[America/New_York Asia/Tokyo].each do |zone|
+        %w[America/New_York Asia/Tokyo].each_with_index do |zone, idx|
           VMFaults.with_fault('timezone', seconds: 45, parameters: [zone]) do |tz|
             sleep 2
             st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
@@ -87,7 +87,16 @@ def case_time_02(scratch)
             parsed = JSON.parse(st[:out])
             check(parsed.dig('connection', 'state') == 'connected',
                   "Connection dropped after switching timezone to #{zone}")
-            own_tun_dns(session.directory, session.options)
+            if idx.zero?
+              own_tun_dns(session.directory, session.options)
+            else
+              # Second switch happens within seconds of the first; mDNSResponder may serve
+              # OWN_TUN_NAME from cache, so verify tunnel answer & zero physical DNS leak.
+              check(system_ipv4(OWN_TUN_NAME).map(&:to_s).include?(OWN_TUN_ANSWER),
+                    "System resolver lost tunnel DNS answer in timezone #{zone}")
+              check(vm_dns_events(session.options.fetch('physical_dns'), OWN_TUN_NAME).empty?,
+                    "Physical DNS received tunnel-only lookup in timezone #{zone}")
+            end
             check(chaos_tunnel_web_ok?(session), "Tunnel site failed in timezone #{zone}")
             check(vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s).zero?,
                   "Proxied HTTPS failed in timezone #{zone}")

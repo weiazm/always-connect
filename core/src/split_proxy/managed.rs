@@ -81,6 +81,7 @@ struct ManagerInner {
     reconciling_rev: Option<u64>,
     handover_token: u64,
     last_path: Option<(String, String)>,
+    last_local_ip: Option<String>,
     path_ready: bool,
     current: Option<LiveGeneration>,
     /// Previous generations still draining unchanged in-flight streams; terminated
@@ -124,6 +125,7 @@ impl Default for ManagerInner {
             reconciling_rev: None,
             handover_token: 0,
             last_path: None,
+            last_local_ip: None,
             path_ready: false,
             current: None,
             draining: Vec::new(),
@@ -217,13 +219,14 @@ fn log_folded(proxy: usize, reason: &str) {
 }
 
 impl ManagedManager {
-    pub fn sync_on_path(
-        &self,
-        specs: BTreeMap<usize, ManagedSpec>,
-        routing: Arc<Routing>,
-        resolver: Option<HostResolver>,
-        physical_path: Option<(&str, &str)>,
-        vpn_tunnel_if: Option<&str>,
+    pub fn sync_on_path(&self, specs: BTreeMap<usize, ManagedSpec>, routing: Arc<Routing>,
+                        resolver: Option<HostResolver>, physical_path: Option<(&str, &str)>, vpn_tunnel_if: Option<&str>) {
+        self.sync_on_path_with_local_ip(specs, routing, resolver, physical_path, None, vpn_tunnel_if);
+    }
+
+    pub fn sync_on_path_with_local_ip(
+        &self, specs: BTreeMap<usize, ManagedSpec>, routing: Arc<Routing>, resolver: Option<HostResolver>,
+        physical_path: Option<(&str, &str)>, physical_local_ip: Option<&str>, vpn_tunnel_if: Option<&str>,
     ) {
         let mut state = self.inner.lock().unwrap();
         state.handover_token = state.handover_token.wrapping_add(1);
@@ -233,9 +236,12 @@ impl ManagedManager {
         state.vpn_tunnel_if = vpn_tunnel_if.filter(|name| !name.is_empty()).map(str::to_owned);
 
         let next_path = physical_path.map(|(iface, gw)| (iface.to_owned(), gw.to_owned()));
-        let path_changed = state.last_path.is_some() && next_path.is_some() && state.last_path != next_path;
+        let next_local_ip = physical_local_ip.filter(|s| !s.is_empty()).map(str::to_owned);
+        let local_ip_changed = state.last_local_ip.is_some() && next_local_ip.is_some() && state.last_local_ip != next_local_ip;
+        let path_changed = (state.last_path.is_some() && next_path.is_some() && state.last_path != next_path) || local_ip_changed;
         if next_path.is_some() {
             state.last_path = next_path.clone();
+            if next_local_ip.is_some() { state.last_local_ip = next_local_ip; }
         }
         state.path_ready = next_path.is_some();
 

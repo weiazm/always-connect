@@ -75,9 +75,12 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
 
 struct ProxyOnlyShared {
     session: crate::proxy_only::ProxyOnly,
+    generation: u64,
     retry_deadline: Option<std::time::Instant>,
     retry_worker_active: bool,
+    in_flight_job: bool,
     stopped: bool,
+    handover: bool,
     retry_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -228,9 +231,12 @@ pub extern "C" fn ac_proxy_only_start_with_egress(
                     crate::lock_order::LockRank::ProxyOnlyEngine,
                     ProxyOnlyShared {
                         session,
+                        generation: 0,
                         retry_deadline: None,
                         retry_worker_active: false,
+                        in_flight_job: false,
                         stopped: false,
+                        handover: false,
                         retry_thread: None,
                     },
                 ),
@@ -253,14 +259,18 @@ pub extern "C" fn ac_proxy_only_startup_retry_ms(reason: *const c_char) -> u32 {
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_update_rules(handle: *mut ProxyOnlyHandle, rules: *const c_char) {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return };
-    handle.shared.0.lock().unwrap().session.update_rules(rule_lines(c_str(rules)));
+    let mut guard = handle.shared.0.lock().unwrap();
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.session.update_rules(rule_lines(c_str(rules)));
 }
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_update_egress(handle: *mut ProxyOnlyHandle, json: *const c_char) {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return };
     let cfg = c_str(json).and_then(|s| serde_json::from_str::<crate::egress_control::EgressConfig>(&s).ok());
-    handle.shared.0.lock().unwrap().session.update_egress(cfg);
+    let mut guard = handle.shared.0.lock().unwrap();
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.session.update_egress(cfg);
 }
 
 fn spawn_proxy_ip_retry_locked(
@@ -311,23 +321,55 @@ fn spawn_proxy_ip_retry_locked(
                     continue;
                 }
                 state.retry_deadline = None;
-                let more = state.session.flush_pending_ip_refresh(std::time::Instant::now());
-                if let Some(wait_more) = more {
-                    let next_deadline = std::time::Instant::now() + wait_more;
-                    state.retry_deadline = Some(match state.retry_deadline {
-                        Some(existing) => existing.min(next_deadline),
-                        None => next_deadline,
-                    });
-                    continue;
-                }
-                if state.retry_deadline.is_none() {
-                    state.retry_worker_active = false;
-                    return;
+                let generation = state.generation;
+                match state.session.take_deferred_ip_refresh(generation, std::time::Instant::now()) {
+                    crate::proxy_only::TakeDeferredRefresh::None => {
+                        if state.retry_deadline.is_none() {
+                            state.retry_worker_active = false;
+                            return;
+                        }
+                    }
+                    crate::proxy_only::TakeDeferredRefresh::Wait(wait_more) => {
+                        let next_deadline = std::time::Instant::now() + wait_more;
+                        state.retry_deadline = Some(match state.retry_deadline {
+                            Some(existing) => existing.min(next_deadline),
+                            None => next_deadline,
+                        });
+                    }
+                    crate::proxy_only::TakeDeferredRefresh::Run(job) => {
+                        state.in_flight_job = true;
+                        drop(state);
+                        let result = job.execute();
+                        state = worker_shared.0.lock().unwrap();
+                        state.in_flight_job = false;
+                        if state.stopped || state.generation != result.generation {
+                            let stopped = state.stopped;
+                            let handover = state.handover;
+                            let dns_registered = state.session.dns_registered();
+                            drop(state);
+                            result.rollback(stopped, handover, dns_registered);
+                            state = worker_shared.0.lock().unwrap();
+                            if state.stopped {
+                                state.retry_deadline = None;
+                                state.retry_worker_active = false;
+                                return;
+                            }
+                            continue;
+                        }
+                        state.session.commit_deferred_ip_refresh(result);
+                        if state.retry_deadline.is_none() {
+                            state.retry_worker_active = false;
+                            return;
+                        }
+                    }
                 }
             }
         }) {
         Ok(join) => guard.retry_thread = Some(join),
-        Err(_) => guard.retry_worker_active = false,
+        Err(_) => {
+            guard.retry_worker_active = false;
+            guard.retry_deadline = None;
+        }
     }
     finished_prev
 }
@@ -338,6 +380,7 @@ pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, net
     let net = proxy_network(c_str(network));
     let prev_thread = {
         let mut guard = handle.shared.0.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
         if let Some(wait) = guard.session.update_network_at(net, std::time::Instant::now()) {
             spawn_proxy_ip_retry_locked(&handle.shared, &mut guard, wait)
         } else {
@@ -347,6 +390,12 @@ pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, net
     if let Some(prev) = prev_thread {
         let _ = prev.join();
     }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_woke(handle: *mut ProxyOnlyHandle) {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return };
+    handle.shared.0.lock().unwrap().session.woke();
 }
 
 /// The panel's split status for this session (same keys as the engine's).
@@ -428,10 +477,16 @@ pub extern "C" fn ac_proxy_only_stop_handover(handle: *mut ProxyOnlyHandle, hand
     let worker = {
         let mut guard = handle.shared.0.lock().unwrap();
         guard.stopped = true;
+        guard.handover = handover;
+        guard.generation = guard.generation.wrapping_add(1);
         guard.retry_deadline = None;
-        guard.session.stop_with_handover(handover);
         handle.shared.1.notify_all();
-        guard.retry_thread.take()
+        guard.session.stop_with_handover(handover);
+        // When the worker is idle/waiting on the condvar, join it immediately
+        // (< 5 ms). When it is already executing a bounded external command
+        // outside the lock, return immediately (< 1 s) and let the worker's
+        // post-command generation/stopped check roll back its own writes.
+        if guard.in_flight_job { None } else { guard.retry_thread.take() }
     };
     if let Some(join) = worker {
         let _ = join.join();
@@ -528,107 +583,5 @@ pub extern "C" fn ac_proxy_only_remove_leftover() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::CString;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn proxy_only_stop_cancels_throttled_retry_immediately_and_never_leaves_sleeping_thread() {
-        let dir = tempfile::tempdir().unwrap();
-        let rules = CString::new("proxy:0 socks5 203.0.113.20 1080\nvia:0:proxied.example\n").unwrap();
-        let mk_net = |ip: &str| {
-            CString::new(format!(
-                r#"{{"interface":"en0","gateway":"192.168.127.1","dns":["192.0.2.53"],"defaultInterface":"en0","localIp":"{ip}"}}"#
-            ))
-            .unwrap()
-        };
-        let support = CString::new(dir.path().to_str().unwrap()).unwrap();
-        let boot = CString::new("B1").unwrap();
-        let mut err: *mut c_char = std::ptr::null_mut();
-        let handle = ac_proxy_only_start_with_egress(
-            rules.as_ptr(),
-            mk_net("192.168.127.2").as_ptr(),
-            std::ptr::null(),
-            support.as_ptr(),
-            boot.as_ptr(),
-            1,
-            &mut err,
-        );
-        assert!(!handle.is_null(), "proxy_only handle must start");
-
-        // Trigger >4 same-network IP changes to schedule a ~60s deferred retry worker.
-        for octet in 10..=16 {
-            let net = mk_net(&format!("192.168.127.{octet}"));
-            ac_proxy_only_update_network(handle, net.as_ptr());
-        }
-        let shared = unsafe { std::sync::Arc::clone(&(*handle).shared) };
-        {
-            let guard = shared.0.lock().unwrap();
-            assert!(guard.retry_worker_active, "retry worker must be scheduled under ProxyOnlyEngine lock");
-            assert!(guard.retry_deadline.is_some());
-        }
-
-        let started = Instant::now();
-        ac_proxy_only_stop_handover(handle, 0);
-        assert!(started.elapsed() < Duration::from_secs(2), "stop must wake and join retry worker immediately");
-        {
-            let guard = shared.0.lock().unwrap();
-            assert!(!guard.retry_worker_active, "retry worker must have exited immediately on stop");
-            assert!(guard.stopped);
-        }
-    }
-
-    #[test]
-    fn proxy_only_retry_worker_reschedules_in_lock_without_losing_last_refresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let rules = CString::new("proxy:0 socks5 203.0.113.20 1080\nvia:0:proxied.example\n").unwrap();
-        let mk_net = |ip: &str| {
-            CString::new(format!(
-                r#"{{"interface":"en0","gateway":"192.168.127.1","dns":["192.0.2.53"],"defaultInterface":"en0","localIp":"{ip}"}}"#
-            ))
-            .unwrap()
-        };
-        let support = CString::new(dir.path().to_str().unwrap()).unwrap();
-        let boot = CString::new("B1").unwrap();
-        let mut err: *mut c_char = std::ptr::null_mut();
-        let handle = ac_proxy_only_start_with_egress(
-            rules.as_ptr(),
-            mk_net("192.168.127.2").as_ptr(),
-            std::ptr::null(),
-            support.as_ptr(),
-            boot.as_ptr(),
-            1,
-            &mut err,
-        );
-        assert!(!handle.is_null());
-        let shared = unsafe { std::sync::Arc::clone(&(*handle).shared) };
-        {
-            // Schedule a short retry via the same locked helper, then immediately
-            // shorten/overwrite deadline while worker is active: must converge to inactive.
-            let mut guard = shared.0.lock().unwrap();
-            let _ = spawn_proxy_ip_retry_locked(&shared, &mut guard, Duration::from_millis(40));
-            assert!(guard.retry_worker_active);
-            let _ = spawn_proxy_ip_retry_locked(&shared, &mut guard, Duration::from_millis(10));
-            assert!(guard.retry_worker_active);
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if !shared.0.lock().unwrap().retry_worker_active {
-                break;
-            }
-            assert!(Instant::now() < deadline, "retry worker did not finish cleanly");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Scheduling a subsequent refresh after clean exit must spawn a fresh worker cleanly.
-        {
-            let mut guard = shared.0.lock().unwrap();
-            let prev = spawn_proxy_ip_retry_locked(&shared, &mut guard, Duration::from_millis(10));
-            assert!(guard.retry_worker_active);
-            drop(guard);
-            if let Some(j) = prev { let _ = j.join(); }
-        }
-        ac_proxy_only_stop_handover(handle, 0);
-        assert!(!shared.0.lock().unwrap().retry_worker_active);
-    }
-}
+#[path = "proxy_tests.rs"]
+mod tests;

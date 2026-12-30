@@ -15,6 +15,7 @@ pub(crate) enum LockRank {
     // ── Outer orchestrators / session drivers ──────────────────────────────
     OcEngineCore = 10,
     ProxyOnlyEngine = 12,
+    ProxyOnlyOwner = 15,
     TunnelSupervisorState = 20,
 
     // ── DNS forwarder layer (strictly ordered; prevents §141 AB-BA) ────────
@@ -67,6 +68,7 @@ impl LockRank {
         match self {
             Self::OcEngineCore => "OcEngineCore",
             Self::ProxyOnlyEngine => "ProxyOnlyEngine",
+            Self::ProxyOnlyOwner => "ProxyOnlyOwner",
             Self::TunnelSupervisorState => "TunnelSupervisorState",
             Self::DnsForwarderListening => "DnsForwarderListening",
             Self::DnsForwarderSettings => "DnsForwarderSettings",

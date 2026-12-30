@@ -1020,6 +1020,12 @@ extension HelperClient {
                                 self.setAwaitingCertificatePermission(waiting, serverPin: prepared.serverPin)
                             }
                         }
+                        relay.onClientCertificateExpired = { [weak self] message in
+                            DispatchQueue.main.async {
+                                guard let self, generation == self.relayGeneration else { return }
+                                self.lastError = CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: self.lastError, activeNotice: &self.activeExpiredCertificateNotice, incoming: message)
+                            }
+                        }
                         DispatchQueue.main.async {
                             guard generation == self.relayGeneration else { return }
                             self.sendPrepareRelay(gatewayIp: prepared.gatewayIp,

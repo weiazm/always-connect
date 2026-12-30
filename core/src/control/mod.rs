@@ -604,7 +604,9 @@ pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_ch
         Some("version") => output(crate::diagnostics::version(&Value::from(text))),
         Some("detail") => output(crate::diagnostics::detail(&Value::from(text)).into_owned()),
         Some("own_login_failure") => crate::oc_engine::login_failure_detail(text)
-            .map(output).unwrap_or(std::ptr::null_mut()),
+            .map(output)
+            .or_else(|| crate::app_notice::is_expired_client_cert_notice(text).then(|| output(text)))
+            .unwrap_or(std::ptr::null_mut()),
         Some("egress_path") => {
             use crate::egress_control::EgressPath;
             let label = match EgressPath::parse(text) {

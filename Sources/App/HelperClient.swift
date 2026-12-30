@@ -34,6 +34,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published private(set) var state: State = .disconnected
     @Published var detail: String = ""
     @Published var lastError: String?
+    var activeExpiredCertificateNotice: String?
     /// The connection stopped itself after its self-check found no
     /// usable network (§26.11); shown on the panel until the next connect.
     @Published var autoStopNotice: String?
@@ -373,11 +374,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
     }
 
-    private static func ownLoginError(_ detail: String) -> String? {
+    static func ownLoginError(_ detail: String) -> String? {
         ControlWire.owned(ac_control_status_label("own_login_failure", detail))
     }
 
     func clearOwnLoginError() {
+        activeExpiredCertificateNotice = nil
         if lastError.flatMap(Self.ownLoginError) != nil { lastError = nil }
     }
 

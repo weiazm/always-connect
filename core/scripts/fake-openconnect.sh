@@ -61,6 +61,13 @@ case "${FAKE_PRECONNECT:-}" in
     trap '' TERM
     printf '%s\n' "$$" > "$(dirname "$0")/preconnect.pid"
     while :; do sleep 0.05; done ;;
+  blocked-late-disconnect)
+    if [ ! -f "$(dirname "$0")/preconnect.pid" ]; then
+      trap '' TERM
+      trap 'sleep 0.35; rm -f "$(dirname "$0")/new-session-routes" "$(dirname "$0")/new-session-dns"; echo "late-disconnect" >> "$(dirname "$0")/order.log"; exit 129' HUP
+      printf '%s\n' "$$" > "$(dirname "$0")/preconnect.pid"
+      while :; do sleep 0.05; done
+    fi ;;
 esac
 # FAKE_SIGNAL_LOG: record how the engine ended this process (HUP keeps
 # the session, TERM logs it off, DESIGN.md §30.1).
@@ -79,6 +86,11 @@ if [ -n "${FAKE_CONNECT_HOOK:-}" ]; then
   echo "AC_HOOK $FAKE_CONNECT_HOOK"
 else
   reason=connect /bin/sh -c "$script" || exit 1
+fi
+if [ "${FAKE_PRECONNECT:-}" = "blocked-late-disconnect" ]; then
+  echo "ok" > "$(dirname "$0")/new-session-routes"
+  echo "ok" > "$(dirname "$0")/new-session-dns"
+  echo "new-connect" >> "$(dirname "$0")/order.log"
 fi
 # SIGTERM (a manual stop) ends the stand-in and its sleep together: an
 # orphaned sleep would keep the caller's output pipe open.
