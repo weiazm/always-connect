@@ -81,6 +81,8 @@ make_private_tmp() {
         /bin/rm -rf "$dir" 2>/dev/null || true
         return 1
     fi
+    # Record the owning reset-network.sh PID so concurrent uninstall.sh never deletes an active dir.
+    printf '%s\n' "$$" > "$dir/owner.pid" 2>/dev/null || true
     printf '%s\n' "$dir"
 }
 RESET_TMP=""
@@ -100,6 +102,35 @@ note_failed() {
             ;;
     esac
 }
+collect_tree_pids() {
+    local root_pid=$1 ps_table="" queue=" $1 " visited="" cur="" children="" child=""
+    ps_table=$(/bin/ps -axo pid=,ppid= 2>/dev/null || true)
+    while :; do
+        cur=""
+        for p in $queue; do cur=$p; break; done
+        [ -n "$cur" ] || break
+        queue=${queue#" $cur "}
+        case " $visited " in *" $cur "*) continue ;; esac
+        visited="$visited $cur"
+        children=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v pp="$cur" '$2 == pp { print $1 }' 2>/dev/null || true)
+        for child in $children; do
+            case "$child" in ''|*[!0-9]*) ;; *) queue="$queue $child " ;; esac
+        done
+    done
+    printf '%s' "$visited"
+}
+terminate_tree() {
+    local root_pid=$1 first="" second="" all="" p=""
+    first=$(collect_tree_pids "$root_pid")
+    for p in $first; do kill -TERM "$p" 2>/dev/null || true; done
+    sleep 0.1
+    second=$(collect_tree_pids "$root_pid")
+    all="$first"
+    for p in $second; do
+        case " $all " in *" $p "*) ;; *) all="$all $p" ;; esac
+    done
+    for p in $all; do kill -KILL "$p" 2>/dev/null || true; done
+}
 run_bounded() {
     local limit=$1; shift
     local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
@@ -113,9 +144,7 @@ run_bounded() {
             continue
         fi
         if [ "$waited" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+            terminate_tree "$pid"
             return 124
         fi
         sleep 0.1
@@ -127,26 +156,37 @@ run_bounded() {
 # Diskless bounded capture via an anonymous kernel pipe (< <(...)) + read -t 1.
 # Used whenever RESET_TMP cannot be created (e.g. disk full) so recovery stays
 # strictly bounded and never blocks on wait or an open pipe from a hung child.
+# Single-command wall-clock ceiling (§145.4):
+#   - Direct polling inside this subshell (no background watchdog subshell and no
+#     background `sleep "$limit"`): ultra-short commands exit in <= 20 ms with zero
+#     orphan `sleep` processes.
+#   - On timeout (~limit s, including 0.1 s TERM->KILL grace inside terminate_tree),
+#     emit `__AC_RC__=124` and return immediately WITHOUT `wait "$p"`: even an
+#     unkillable D-state child leaves zero orphan subshells.
+#   - Outer capture_pipe_read enforces `hard_limit = limit + 1` s
+#     (default CMD_TIMEOUT=4 => <= 5 s per command; PF + route recovery <= 15 s).
 # The child PID is kept private inside watch_diskless_child (never emitted onto
 # the child's stdout stream, preventing output/PID interleaving, §145.4).
 watch_diskless_child() {
-    local limit=$1 p=$2 rc=0 sub_start=$SECONDS w=""
-    (
-        sleep "$limit" &
-        sp=$!
-        trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
-        wait "$sp" 2>/dev/null || true
-        kill -TERM "$p" 2>/dev/null || true
+    local limit=$1 p=$2 rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 - 1 ))
+    [ "$limit" -ge 2 ] && max_ticks=$(( limit * 10 - 2 ))
+    [ "$max_ticks" -lt 1 ] && max_ticks=1
+    while kill -0 "$p" 2>/dev/null; do
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.02
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 1))
+            continue
+        fi
+        if [ "$waited" -ge "$max_ticks" ]; then
+            terminate_tree "$p"
+            printf '\n__AC_RC__=124\n'
+            return 0
+        fi
         sleep 0.1
-        kill -KILL "$p" 2>/dev/null || true
-    ) </dev/null >/dev/null 2>&1 &
-    w=$!
+        waited=$((waited + 1))
+    done
     wait "$p" 2>/dev/null || rc=$?
-    kill -TERM "$w" 2>/dev/null || true
-    wait "$w" 2>/dev/null || true
-    if [ $(( SECONDS - sub_start )) -ge "$limit" ] && [ "$rc" -ge 128 ]; then
-        rc=124
-    fi
     printf '\n__AC_RC__=%s\n' "$rc"
 }
 capture_pipe_read() {
@@ -214,9 +254,8 @@ capture_bounded() {
                 continue
             fi
             if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
                 return 124
             fi
             sleep 0.1
@@ -260,9 +299,8 @@ capture_err_bounded() {
                 continue
             fi
             if [ "$waited" -ge "$max_ticks" ]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.1
-                kill -KILL "$pid" 2>/dev/null || true
+                terminate_tree "$pid"
+                CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
                 return 124
             fi
             sleep 0.1

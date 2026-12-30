@@ -95,13 +95,10 @@ make_private_tmp() {
         /bin/rm -rf "$dir" 2>/dev/null || true
         return 1
     fi
+    printf '%s\n' "$$" > "$dir/owner.pid" 2>/dev/null || true
     printf '%s\n' "$dir"
 }
 UNINST_TMP=""
-if [ "$DRY" = 0 ] && [ "$TESTING" = 0 ] && [ "$FINISH" = 1 ]; then
-    UNINST_TMP=$(make_private_tmp || true)
-    [ -n "$UNINST_TMP" ] && trap '/bin/rm -rf "$UNINST_TMP"' EXIT
-fi
 note_failed() {
     case "、${FAILED_STEPS}、" in
         *"、$1、"*) ;;
@@ -165,28 +162,41 @@ run_bounded() {
     wait "$pid" 2>/dev/null || rc=$?
     return "$rc"
 }
+# Diskless bounded capture via an anonymous kernel pipe (< <(...)) + read -t 1.
+# Single-command wall-clock ceiling (§145.4):
+#   - Direct polling inside this subshell (no background watchdog subshell and no
+#     background `sleep "$limit"`): ultra-short commands exit in <= 20 ms with zero
+#     orphan `sleep` processes.
+#   - On timeout (~limit s, including 0.1 s TERM->KILL grace inside terminate_tree),
+#     emit `__AC_RC__=124` and return immediately WITHOUT `wait "$p"`: even an
+#     unkillable D-state child leaves zero orphan subshells.
+#   - Outer capture_pipe_read enforces `hard_limit = limit + 1` s
+#     (CMD_TIMEOUT=4 => <= 5 s; reset-network call limit=25 => <= 26 s).
 watch_diskless_child() {
-    local limit=$1 p=$2 rc=0 sub_start=$SECONDS w=""
-    (
-        sleep "$limit" &
-        sp=$!
-        trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
-        wait "$sp" 2>/dev/null || true
-        trap '' TERM
-        terminate_tree "$p"
-    ) </dev/null >/dev/null 2>&1 &
-    w=$!
+    local limit=$1 p=$2 rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 - 1 ))
+    [ "$limit" -ge 2 ] && max_ticks=$(( limit * 10 - 2 ))
+    [ "$max_ticks" -lt 1 ] && max_ticks=1
+    while kill -0 "$p" 2>/dev/null; do
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.02
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 1))
+            continue
+        fi
+        if [ "$waited" -ge "$max_ticks" ]; then
+            terminate_tree "$p"
+            printf '\n__AC_RC__=124\n'
+            return 0
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
     wait "$p" 2>/dev/null || rc=$?
-    kill -TERM "$w" 2>/dev/null || true
-    wait "$w" 2>/dev/null || true
-    if [ $(( SECONDS - sub_start )) -ge "$limit" ] && [ "$rc" -ge 128 ]; then
-        rc=124
-    fi
     printf '\n__AC_RC__=%s\n' "$rc"
 }
 capture_pipe_read() {
     local limit=$1 line="" out="" rc=124 got_rc=0 start=$SECONDS
-    local hard_limit=$(( limit + 2 ))
+    local hard_limit=$(( limit + 1 ))
     while :; do
         if [ $(( SECONDS - start )) -ge "$hard_limit" ]; then
             exec 3<&-
@@ -318,16 +328,12 @@ sys() {
 
 # The person whose files and keychain are cleaned: the App passes its
 # user; from a terminal it is whoever ran sudo, else the console user.
+# Only TARGET_USER is needed before staging (for --user forwarding); resolving
+# TARGET_UID and USER_HOME (id/dscl subshells) is deferred until after staging.
 [ -n "$TARGET_USER" ] || TARGET_USER=${SUDO_USER:-}
 [ -n "$TARGET_USER" ] || TARGET_USER=$(stat -f %Su /dev/console 2>/dev/null || true)
 [ "$TARGET_USER" = root ] && TARGET_USER=""
 TARGET_UID="" USER_HOME=""
-if [ $TESTING = 1 ]; then
-    USER_HOME=${ALWAYSCONNECT_UNINSTALL_HOME:-}
-elif [ -n "$TARGET_USER" ]; then
-    TARGET_UID=$(id -u "$TARGET_USER" 2>/dev/null || true)
-    USER_HOME=$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
-fi
 
 as_user() {
     if [ $TESTING = 1 ]; then echo "as-user $*" >> "$R/commands.log"; return 0; fi
@@ -371,12 +377,17 @@ remove_app() {
 
 # ---- stage: run from a root-only copy outside the App bundle
 if [ $FINISH = 0 ] && [ $DRY = 0 ]; then
+    STAGE_UID=""
     BASE=/private/tmp
-    [ $TESTING = 0 ] && [ "$(id -u)" = 0 ] && BASE=/private/var/root
-    [ $TESTING = 1 ] && BASE="$R/tmp" && mkdir -p "$BASE"
+    if [ $TESTING = 0 ]; then
+        STAGE_UID=$(id -u)
+        [ "$STAGE_UID" = 0 ] && BASE=/private/var/root
+    else
+        BASE="$R/tmp" && mkdir -p "$BASE"
+    fi
     STAGE=$(/usr/bin/mktemp -d "$BASE/alwaysconnect-uninstall.XXXXXX") || { echo "== 卸载没有开始：无法创建临时目录"; exit 1; }
     /bin/chmod 700 "$STAGE"
-    if [ $TESTING = 0 ] && { [ -L "$STAGE" ] || [ "$(/usr/bin/stat -f '%u' "$STAGE" 2>/dev/null)" != "$(id -u)" ] || [ "$(/usr/bin/stat -f '%Lp' "$STAGE" 2>/dev/null)" != "700" ]; }; then
+    if [ $TESTING = 0 ] && { [ -L "$STAGE" ] || [ "$(/usr/bin/stat -f '%u' "$STAGE" 2>/dev/null)" != "$STAGE_UID" ] || [ "$(/usr/bin/stat -f '%Lp' "$STAGE" 2>/dev/null)" != "700" ]; }; then
         /bin/rm -rf "$STAGE" 2>/dev/null || true
         echo "== 卸载没有开始：临时目录权限核验失败"
         exit 1
@@ -397,8 +408,19 @@ if [ $FINISH = 0 ] && [ $DRY = 0 ]; then
         echo "== 卸载已开始：AlwaysConnect 退出后几秒内完成。"
         exit 0
     fi
-    [ -n "${UNINST_TMP:-}" ] && /bin/rm -rf "$UNINST_TMP" 2>/dev/null || true
     exec /bin/bash "$STAGE/uninstall.sh" "${ARGS[@]}"
+fi
+
+MY_UID=$(id -u)
+if [ "$DRY" = 0 ] && [ "$TESTING" = 0 ] && [ "$FINISH" = 1 ]; then
+    UNINST_TMP=$(make_private_tmp || true)
+    [ -n "$UNINST_TMP" ] && trap '/bin/rm -rf "$UNINST_TMP"' EXIT
+fi
+if [ $TESTING = 1 ]; then
+    USER_HOME=${ALWAYSCONNECT_UNINSTALL_HOME:-}
+elif [ -n "$TARGET_USER" ]; then
+    TARGET_UID=$(id -u "$TARGET_USER" 2>/dev/null || true)
+    USER_HOME=$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
 fi
 
 echo "== AlwaysConnect 卸载 $( [ $DRY = 1 ] && echo '(dry-run)')"
@@ -507,7 +529,56 @@ remove "$R/Library/Application Support/AlwaysConnect-hysteria"
 remove "$R/Library/Application Support/AlwaysConnect-test-env"
 remove "$R/Library/Application Support/AlwaysConnect"
 remove "$R/Library/Logs/AlwaysConnect"
-# Clean any leftover private temp directories from earlier uninstall/reset runs.
+# Clean any leftover private temp directories from earlier uninstall/reset runs,
+# skipping symlinks and any directory whose owner process is alive or undetermined (§145.4).
+temp_dir_safe_to_remove() {
+    local dir=$1 base_name="" owner_pid="" ps_table="" live_match=""
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    [ -n "${UNINST_TMP:-}" ] && [ "$dir" = "$UNINST_TMP" ] && return 1
+    if [ $TESTING = 0 ] && [ "$(/usr/bin/stat -f '%u' "$dir" 2>/dev/null)" != "$MY_UID" ]; then
+        return 1
+    fi
+    if [ -e "$dir/owner.pid" ] || [ -L "$dir/owner.pid" ]; then
+        [ -f "$dir/owner.pid" ] && [ ! -L "$dir/owner.pid" ] || return 1
+        IFS= read -r owner_pid < "$dir/owner.pid" 2>/dev/null || return 1
+        case "$owner_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+        if kill -0 "$owner_pid" 2>/dev/null; then
+            return 1
+        fi
+        [ -x /bin/ps ] || return 1
+        if /bin/ps -p "$owner_pid" -o pid= >/dev/null 2>&1; then
+            return 1
+        fi
+        return 0
+    fi
+    # No owner.pid (older version or mid-creation): only delete when /bin/ps
+    # confirms no matching script is currently running; otherwise keep.
+    ps_table=$(/bin/ps -axo pid=,ppid=,command= 2>/dev/null) || return 1
+    [ -n "$ps_table" ] || return 1
+    base_name=$(basename "$dir")
+    case "$base_name" in
+        alwaysconnect-reset.*)
+            live_match=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v self="$$" -v parent="$PPID" '
+                $1 != self && $2 != self && $1 != parent && $4 != "-c" && $4 != "-n" &&
+                ($3 ~ /(^|\/)(ba)?sh$/ || $3 ~ /(^|\/)sudo$/) &&
+                ($0 ~ /reset-network\.sh/ || $0 ~ /AlwaysConnect 恢复网络\.command/) { print $1; exit }
+            ' 2>/dev/null) || return 1
+            [ -z "$live_match" ] || return 1
+            ;;
+        alwaysconnect-uninst.*)
+            live_match=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v self="$$" -v parent="$PPID" '
+                $1 != self && $2 != self && $1 != parent && $4 != "-c" && $4 != "-n" &&
+                ($3 ~ /(^|\/)(ba)?sh$/ || $3 ~ /(^|\/)sudo$/) &&
+                $0 ~ /uninstall\.sh/ { print $1; exit }
+            ' 2>/dev/null) || return 1
+            [ -z "$live_match" ] || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
 if [ $TESTING = 1 ]; then
     TEMP_BASES=("$R/tmp")
 else
@@ -516,11 +587,7 @@ fi
 for tb in "${TEMP_BASES[@]}"; do
     [ -d "$tb" ] && [ ! -L "$tb" ] || continue
     for stale_tmp in "$tb"/alwaysconnect-uninst.* "$tb"/alwaysconnect-reset.*; do
-        [ -d "$stale_tmp" ] && [ ! -L "$stale_tmp" ] || continue
-        [ -n "${UNINST_TMP:-}" ] && [ "$stale_tmp" = "$UNINST_TMP" ] && continue
-        if [ $TESTING = 0 ] && [ "$(/usr/bin/stat -f '%u' "$stale_tmp" 2>/dev/null)" != "$(id -u)" ]; then
-            continue
-        fi
+        temp_dir_safe_to_remove "$stale_tmp" || continue
         say "remove $stale_tmp"
         if [ $DRY = 1 ]; then echo "  [dry-run] rm -rf $stale_tmp"; else /bin/rm -rf "$stale_tmp"; fi
     done

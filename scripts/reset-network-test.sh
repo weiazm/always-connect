@@ -516,7 +516,62 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         fi
         [ "$CAP_OUT" = "200" ] || { echo "FAIL diskless non-newline output corrupted on iter $iter: [$CAP_OUT]"; exit 1; }
     done
+    # Review2-a #7: ultra-short diskless commands must leave ZERO orphan `sleep` processes.
+    for iter in $(seq 1 15); do
+        capture_bounded 17 short-noleak "" /bin/sh -c 'printf "200"'
+        [ "$CAP_OUT" = "200" ] || { echo "FAIL diskless short-noleak output got [$CAP_OUT]"; exit 1; }
+    done
+    orphan_sleeps=$(/bin/ps -axo pid=,command= 2>/dev/null | /usr/bin/awk '$2 ~ /(^|\/)sleep$/ && $3 == "17" { print $1 }' || true)
+    if [ -n "$orphan_sleeps" ]; then
+        kill -KILL $orphan_sleeps 2>/dev/null || true
+        echo "FAIL diskless ultra-short command left orphan sleep 17 process(es): $orphan_sleeps"; exit 1
+    fi
+    # Review2-a #7: unkillable (D-state) child must return 124 within hard_limit (limit+1)
+    # and leave ZERO orphan watch_diskless_child subshells.
+    (
+        rm -f "$WORK/dstate.pid" "$WORK/dstate.ppid"
+        kill() {
+            if [ "${1:-}" = "-0" ]; then
+                command kill "$@"
+                return $?
+            fi
+            if [ -f "$WORK/dstate.pid" ]; then
+                local dpid
+                dpid=$(cat "$WORK/dstate.pid" 2>/dev/null || true)
+                case " $* " in *" $dpid "*) return 0 ;; esac
+            fi
+            command kill "$@"
+        }
+        t0=$(date +%s)
+        rc=0
+        capture_bounded 1 dstate-hang "" /bin/bash -c "printf '%s\n' \$\$ > '$WORK/dstate.pid'; printf '%s\n' \$PPID > '$WORK/dstate.ppid'; sleep 20" || rc=$?
+        elapsed=$(( $(date +%s) - t0 ))
+        dpid=$(cat "$WORK/dstate.pid" 2>/dev/null || true)
+        sub_pid=$(cat "$WORK/dstate.ppid" 2>/dev/null || true)
+        sleep 0.3
+        sub_alive=0
+        [ -n "$sub_pid" ] && command kill -0 "$sub_pid" 2>/dev/null && sub_alive=1
+        [ -n "$dpid" ] && command kill -KILL "$dpid" 2>/dev/null || true
+        [ "$rc" = 124 ] || { echo "FAIL diskless D-state expected rc=124, got $rc"; exit 1; }
+        [ "$elapsed" -le 3 ] || { echo "FAIL diskless D-state took ${elapsed}s (>3s)"; exit 1; }
+        [ "$sub_alive" = 0 ] || { echo "FAIL diskless D-state left orphan subshell pid=$sub_pid"; exit 1; }
+    )
 )
+# Review2-a #7: both scripts keep hard_limit=$(( limit + 1 )) (never relaxed) and
+# watch_diskless_child must not spawn a background `sleep` before installing trap.
+python3 - "$ROOT/scripts/reset-network.sh" "$ROOT/scripts/uninstall.sh" <<'PY'
+from pathlib import Path
+import sys
+for p in sys.argv[1:]:
+    s = Path(p).read_text()
+    assert 'local hard_limit=$(( limit + 1 ))' in s, f"hard_limit must be limit + 1 in {p}"
+    ws = s.index('watch_diskless_child() {')
+    we = s.index('\ncapture_pipe_read() {', ws)
+    body = s[ws:we]
+    assert 'sleep "$limit" &' not in body, f"watch_diskless_child must not spawn background sleep before trap in {p}"
+PY
+# Review2-a #9: reset-network.sh must record its owner PID inside RESET_TMP so uninstall.sh never deletes an active dir.
+grep -q 'owner.pid' "$ROOT/scripts/reset-network.sh" || { echo "FAIL reset-network.sh missing owner.pid in RESET_TMP"; exit 1; }
 # Review #6b: DEF_IF must be sampled AFTER fallback ledger/route cleanup (not before USE_FALLBACK=1).
 python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
 from pathlib import Path

@@ -228,18 +228,67 @@ gone "$S/proxy-pf-token"
 no_stage_left
 rm -rf "$R"
 
-echo "== 7 stale alwaysconnect-uninst.* cleanup and no temp dir leak across exec"
+echo "== 7 stale temp dir cleanup (stale removed, symlink not followed, active/undetermined kept) & FINISH=0 subshells"
 setup
 STALE_ROOT="$R/tmp"
-mkdir -p "$STALE_ROOT/alwaysconnect-uninst.STALE1" "$STALE_ROOT/alwaysconnect-uninst.STALE2"
+mkdir -p "$STALE_ROOT/alwaysconnect-uninst.STALE1" \
+    "$STALE_ROOT/alwaysconnect-uninst.STALE2" \
+    "$STALE_ROOT/alwaysconnect-reset.STALE_DEAD" \
+    "$STALE_ROOT/alwaysconnect-reset.STALE_LEGACY" \
+    "$STALE_ROOT/alwaysconnect-reset.LIVE" \
+    "$STALE_ROOT/alwaysconnect-uninst.LIVE" \
+    "$STALE_ROOT/alwaysconnect-reset.CORRUPT" \
+    "$STALE_ROOT/alwaysconnect-reset.PIDLINK" \
+    "$WORK/victim-reset" "$WORK/victim-uninst"
+printf '999999\n' > "$STALE_ROOT/alwaysconnect-uninst.STALE2/owner.pid"
+printf '999999\n' > "$STALE_ROOT/alwaysconnect-reset.STALE_DEAD/owner.pid"
+printf 'not-a-pid\n' > "$STALE_ROOT/alwaysconnect-reset.CORRUPT/owner.pid"
+printf 'keep-reset\n' > "$WORK/victim-reset/keep.txt"
+printf 'keep-uninst\n' > "$WORK/victim-uninst/keep.txt"
+ln -s "$WORK/victim-reset" "$STALE_ROOT/alwaysconnect-reset.SYMLINK"
+ln -s "$WORK/victim-uninst" "$STALE_ROOT/alwaysconnect-uninst.SYMLINK"
+ln -s "$WORK/victim-reset/keep.txt" "$STALE_ROOT/alwaysconnect-reset.PIDLINK/owner.pid"
+sleep 30 & LIVE_OWNER_PID=$!
+printf '%s\n' "$LIVE_OWNER_PID" > "$STALE_ROOT/alwaysconnect-reset.LIVE/owner.pid"
+printf '%s\n' "$LIVE_OWNER_PID" > "$STALE_ROOT/alwaysconnect-uninst.LIVE/owner.pid"
 bash "$UNINSTALL" >/dev/null 2>&1
+kill "$LIVE_OWNER_PID" 2>/dev/null || true
+wait "$LIVE_OWNER_PID" 2>/dev/null || true
+# 1) Stale directories are removed
 gone "$STALE_ROOT/alwaysconnect-uninst.STALE1"
 gone "$STALE_ROOT/alwaysconnect-uninst.STALE2"
+gone "$STALE_ROOT/alwaysconnect-reset.STALE_DEAD"
+gone "$STALE_ROOT/alwaysconnect-reset.STALE_LEGACY"
+# 2) Symlinks are never followed (targets stay intact)
+[ -f "$WORK/victim-reset/keep.txt" ] && pass "symlink target kept: victim-reset" || fail "followed symlink into victim-reset"
+[ -f "$WORK/victim-uninst/keep.txt" ] && pass "symlink target kept: victim-uninst" || fail "followed symlink into victim-uninst"
+[ -L "$STALE_ROOT/alwaysconnect-reset.SYMLINK" ] && pass "symlink untouched: alwaysconnect-reset.SYMLINK" || fail "removed symlink alwaysconnect-reset.SYMLINK"
+[ -L "$STALE_ROOT/alwaysconnect-uninst.SYMLINK" ] && pass "symlink untouched: alwaysconnect-uninst.SYMLINK" || fail "removed symlink alwaysconnect-uninst.SYMLINK"
+# 3) Active and undetermined directories are kept
+kept "$STALE_ROOT/alwaysconnect-reset.LIVE"
+kept "$STALE_ROOT/alwaysconnect-uninst.LIVE"
+kept "$STALE_ROOT/alwaysconnect-reset.CORRUPT"
+kept "$STALE_ROOT/alwaysconnect-reset.PIDLINK"
 no_stage_left
-python3 - "$UNINSTALL" <<'PY'
+rm -rf "$R"
+# 3b) Concurrent reset-network.sh without owner.pid (legacy/race): ownership undetermined -> kept
+setup
+STALE_ROOT="$R/tmp"
+mkdir -p "$STALE_ROOT/alwaysconnect-reset.CONCURRENT_NOPID"
+printf '#!/bin/bash\nsleep 30\n' > "$WORK/reset-network.sh"
+chmod +x "$WORK/reset-network.sh"
+/bin/bash "$WORK/reset-network.sh" </dev/null >/dev/null 2>&1 & CONCURRENT_RESET_PID=$!
+sleep 0.1
+bash "$UNINSTALL" >/dev/null 2>&1
+kill "$CONCURRENT_RESET_PID" 2>/dev/null || true
+wait "$CONCURRENT_RESET_PID" 2>/dev/null || true
+kept "$STALE_ROOT/alwaysconnect-reset.CONCURRENT_NOPID"
+no_stage_left
+python3 - "$UNINSTALL" "$WORK" <<'PY'
 from pathlib import Path
-import sys
+import os, subprocess, sys
 s = Path(sys.argv[1]).read_text()
+work = Path(sys.argv[2])
 exec_pos = s.index('exec /bin/bash "$STAGE/uninstall.sh"')
 mk_pos = s.index('UNINST_TMP=$(make_private_tmp')
 if mk_pos < exec_pos:
@@ -247,16 +296,48 @@ if mk_pos < exec_pos:
     assert 'FINISH' in s[max(0, mk_pos - 120):mk_pos] or 'rm -rf "$UNINST_TMP"' in between, (
         "UNINST_TMP created before exec without FINISH=1 guard or pre-exec cleanup"
     )
+# Review2-a #7: FINISH=0 staging path must not spawn unnecessary dscl / target id -u subshells before exec.
+dscl_pos = s.index('dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory')
+assert dscl_pos > exec_pos, "FINISH=0 resolves USER_HOME via dscl before exec (wasted subshell)"
+target_uid_pos = s.index('TARGET_UID=$(id -u "$TARGET_USER"')
+assert target_uid_pos > exec_pos, "FINISH=0 resolves TARGET_UID via id -u before exec (wasted subshell)"
+# Runtime spy check on FINISH=0 staging path (with sudo bypassed and exec replaced by exit 0).
+spy_dir = work / "spy-bin"
+spy_dir.mkdir(exist_ok=True)
+spy_log = work / "spy.log"
+spy_log.write_text("")
+for tool, real in (("dscl", "/usr/bin/dscl"), ("id", "/usr/bin/id")):
+    p = spy_dir / tool
+    p.write_text(f"#!/bin/bash\nprintf '%s %s\\n' '{tool}' \"$*\" >> '{spy_log}'\nexec '{real}' \"$@\"\n")
+    os.chmod(p, 0o755)
+stage_only = work / "uninstall-stage-only.sh"
+stage_base = work / "stage-base"
+stage_base.mkdir(exist_ok=True)
+patched = s.replace('if [ $TESTING = 0 ] && [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then', 'if false; then')
+patched = patched.replace('BASE=/private/tmp', f'BASE="{stage_base}"')
+patched = patched.replace('exec /bin/bash "$STAGE/uninstall.sh" "${ARGS[@]}"', 'echo "STAGED_OK"; exit 0')
+stage_only.write_text(patched)
+env = dict(os.environ)
+env["PATH"] = f"{spy_dir}:/usr/bin:/bin"
+env.pop("ALWAYSCONNECT_UNINSTALL_ROOT", None)
+res = subprocess.run(["/bin/bash", str(stage_only), "--user", "someone"], capture_output=True, text=True, env=env, timeout=10)
+assert res.returncode == 0 and "STAGED_OK" in res.stdout, f"stage-only failed: {res.returncode} {res.stdout} {res.stderr}"
+calls = [line for line in spy_log.read_text().splitlines() if line.strip()]
+assert not any(c.startswith("dscl ") for c in calls), f"FINISH=0 called dscl unnecessarily: {calls}"
+assert not any(c == "id -u someone" for c in calls), f"FINISH=0 called id -u TARGET_USER unnecessarily: {calls}"
 PY
+[ $? -eq 0 ] && pass "FINISH=0 skips wasted dscl/id subshells before exec" || fail "FINISH=0 subshell check"
 rm -rf "$R"
 
-echo "== 8 capture_bounded timeout kills grandchildren and preserves partial output (file + diskless)"
+echo "== 8 capture_bounded timeout kills grandchildren, preserves partial output, leaves no orphan sleep/subshell (file + diskless)"
 python3 - "$UNINSTALL" "$WORK" <<'PY'
 from pathlib import Path
 import os, signal, subprocess, sys, time
 
 uninstall = Path(sys.argv[1]).read_text()
 work = Path(sys.argv[2])
+# Review2-a #7: hard_limit must stay limit + 1 (never relaxed to limit + 2).
+assert 'local hard_limit=$(( limit + 1 ))' in uninstall, "uninstall.sh hard_limit must be limit + 1"
 # Extract helper functions from CMD_TIMEOUT through capture_err_bounded so we test the exact production shell code.
 start = uninstall.index("CMD_TIMEOUT=4")
 end = uninstall.index("# A command that changes the Mac")
@@ -303,14 +384,51 @@ for mode in ("file", "diskless"):
         except ProcessLookupError:
             alive = False
     assert "RC=124" in out, f"{mode}: expected RC=124, got {out!r} (stderr={res.stderr!r})"
-    assert elapsed < 8.0, f"{mode}: timeout took too long ({elapsed:.1f}s)"
+    assert elapsed < 5.0, f"{mode}: timeout took too long ({elapsed:.1f}s)"
     assert "STEP_1_PF_CLEARED" in out and "STEP_2_WAITING" in out, (
         f"{mode}: partial progress output was lost on timeout: {out!r}"
     )
     assert gpid is not None and not alive, f"{mode}: grandchild pid={gpid} survived timeout!"
     print(f"  PASS {mode} mode: rc=124, partial output preserved, grandchild {gpid} killed ({elapsed:.1f}s)")
+
+# Review2-a #7: diskless ultra-short command leaves zero orphan sleep, and D-state child leaves zero orphan subshell.
+dstate_pid_file = work / "u-dstate.pid"
+dstate_ppid_file = work / "u-dstate.ppid"
+dstate_driver = (
+    "set -u\n"
+    "DRY=1; TESTING=1; FINISH=0\n"
+    + helpers + "\n"
+    + "UNINST_TMP=''\n"
+    + "for iter in $(seq 1 15); do\n"
+    + "  capture_bounded 19 fast '' /bin/sh -c 'printf ok'\n"
+    + "  [ \"$CAP_OUT\" = ok ] || { echo 'BAD_FAST'; exit 1; }\n"
+    + "done\n"
+    + "orphan=$(/bin/ps -axo pid=,command= 2>/dev/null | /usr/bin/awk '$2 ~ /(^|\\/)sleep$/ && $3 == \"19\" { print $1 }' || true)\n"
+    + "if [ -n \"$orphan\" ]; then kill -KILL $orphan 2>/dev/null || true; echo \"ORPHAN_SLEEP=$orphan\"; exit 1; fi\n"
+    + f"rm -f '{dstate_pid_file}' '{dstate_ppid_file}'\n"
+    + "kill() {\n"
+    + "  if [ \"${1:-}\" = \"-0\" ]; then command kill \"$@\"; return $?; fi\n"
+    + f"  if [ -f '{dstate_pid_file}' ]; then local dpid; dpid=$(cat '{dstate_pid_file}' 2>/dev/null || true); case \" $* \" in *\" $dpid \"*) return 0 ;; esac; fi\n"
+    + "  command kill \"$@\"\n"
+    + "}\n"
+    + f"rc=0; capture_bounded 1 dstate '' /bin/bash -c \"printf '%s\\n' \\$\\$ > '{dstate_pid_file}'; printf '%s\\n' \\$PPID > '{dstate_ppid_file}'; sleep 20\" || rc=$?\n"
+    + f"dpid=$(cat '{dstate_pid_file}' 2>/dev/null || true)\n"
+    + f"sub_pid=$(cat '{dstate_ppid_file}' 2>/dev/null || true)\n"
+    + "sleep 0.3\n"
+    + "sub_alive=0; [ -n \"$sub_pid\" ] && command kill -0 \"$sub_pid\" 2>/dev/null && sub_alive=1\n"
+    + "[ -n \"$dpid\" ] && command kill -KILL \"$dpid\" 2>/dev/null || true\n"
+    + "printf 'DSTATE_RC=%s SUB_ALIVE=%s\\n' \"$rc\" \"$sub_alive\"\n"
+)
+t0 = time.monotonic()
+res2 = subprocess.run(["/bin/bash", "-c", dstate_driver], capture_output=True, text=True, timeout=15)
+elapsed2 = time.monotonic() - t0
+assert res2.returncode == 0, f"diskless watchdog check failed: {res2.stdout!r} {res2.stderr!r}"
+assert "DSTATE_RC=124" in res2.stdout, f"expected DSTATE_RC=124, got {res2.stdout!r}"
+assert "SUB_ALIVE=0" in res2.stdout, f"D-state left orphan watch_diskless_child subshell: {res2.stdout!r}"
+assert elapsed2 < 6.0, f"D-state check took too long ({elapsed2:.1f}s)"
+print(f"  PASS diskless watchdog: zero orphan sleep, zero orphan subshell on D-state ({elapsed2:.1f}s)")
 PY
-[ $? -eq 0 ] && pass "timeout kills grandchildren and preserves partial output (file + diskless)" || fail "timeout grandchild/output check"
+[ $? -eq 0 ] && pass "timeout kills grandchildren, preserves partial output, leaves no orphan sleep/subshell (file + diskless)" || fail "timeout grandchild/output/orphan check"
 
 echo
 [ $FAILS = 0 ] && { echo "uninstall-test: all passed"; exit 0; }
