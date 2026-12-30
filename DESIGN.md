@@ -8546,7 +8546,8 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   2. Rust `ac_proxy_only_update_network`（返回 `u32`，遵循 §79.5）遇到冷却期时**不起线程、不留待办**，直接返回剩余冷却毫秒数（`> 0`）；未受节流时直接完成更新并返回 `0`。
   3. Swift `ProxyOnlySession.networkChanged()` 运行在串行 `HelperSession.queue` 上：收到 `waitMs > 0` 时安排一条可取消的 `DispatchWorkItem`，到期后仍在 `HelperSession.queue` 上重新读取当前最新网络并再次调用 `ac_proxy_only_update_network`；每次 `networkChanged()`、`stop(handover:)` 或换会话都会先取消旧任务。所有规则、出口保护、换网与停止均在同一串行队列上依次执行，彻底消除并发回滚竞态且零额外常驻线程；状态读取仍走不加锁的 `StatusView` 快照（§141）。
   4. **最坏情况下断开耗时**：单次 `update_network` 内的外部命令均有硬上限（`scutil` 写 DNS 上限 2 秒，§141；`routes.repoint_via` 单条路由命令上限 2 秒；正常仅换 IP 且 DNS 已注册时不调 `scutil`）。若用户在冷却到期补刷刚开始执行的瞬间点断开或切 Cisco，`disconnect` 在 `HelperSession.queue` 上排在本次 `update_network` 之后，与平时收到系统换网回调时点断开完全一致：最坏约多等本次单次刷新完成（常规 ~2 秒，极端含 DNS 写 + 路由重指约 ≤ 4 秒），随后进入标准断开收尾（`stopTimeout` 上限 5 秒，总计仍在可接受范围内）。
-- **验证级别**：Rust 单元测试（`core/src/ffi/proxy_tests.rs` 覆盖冷却期内连换多次 IP 最终生效且线程数不增、冷却期内改规则/切出口保护不丢更新且不误删 DNS、冷却期内停止/停后立即重开/移交 Cisco 均无残留且不误删新会话 DNS 与路由；`core/src/route_owner/local_addr_tests.rs`）与 `scripts/session-test.sh` 整环验证。
+  5. **断网恢复瞬态失败自动退避重试（`fix-resume`）**：断网/暂停后恢复或开启出口保护进入 `holding` 时，若 `activate()` 因瞬态原因失败（`DNS_FAILED` 如 `scutil` 超时，或 `PORT_BUSY` 端口暂被占用），`ProxyOnly` 记录 `resume_failures` 并经同一返回值契约（`ac_proxy_only_update_network` / `ac_proxy_only_update_egress` 返回重试毫秒数）驱动 Swift `ProxyOnlySession` 现有的 `HelperSession.queue` 可取消 `DispatchWorkItem` 按 1、2、5、10、30 秒（上限 30 秒）退避重查；处于该瞬态失败态时收到相同网络不再因 `network == self.network` 提前返回，激活成功、切回非瞬态暂停（其他 VPN、无可用 IPv4 DNS、回环 DNS）或停止/交接时清零计数并取消重试；非瞬态暂停不空转重试。
+- **验证级别**：Rust 单元测试（`core/src/ffi/proxy_tests.rs`、`core/src/proxy_only_tests.rs` 覆盖冷却期内连换多次 IP 最终生效且线程数不增、改规则/切出口保护不丢更新且不误删 DNS、停止/停后立即重开/移交 Cisco 无残留、断网恢复遇 DNS 写失败或端口占满时同网按 1/2/5/10/30s 退避自动恢复、出口保护 `holding deferred` 退避恢复与关开关取消、非瞬态暂停不空转重试；`core/src/route_owner/local_addr_tests.rs`）与 `scripts/session-test.sh` 整环验证。
 
 ### 157.2 只开代理换 IP 通知托管代理与监听唤醒（`review2-b` R2-2A）
 - **问题**：只开代理同网卡同网关仅换本机 IPv4 时未通知托管代理（`sing-box`），且 `ManagedManager` 的 `last_path` 不含本机地址，旧源 IP 套接字会卡到超时；`ProxyOnlySession` 未挂 `SystemWakeMonitor`，唤醒后若网段/IP/网关/DNS 恰好相同不会失效出口保护缓存。
@@ -8564,3 +8565,41 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与根因**：来宾实测 `TIME-04` 发现客户端证书在连着期间过期、隧道断开重连时，网关在 TLS 握手层以 `-9828: certificate expired` 拒接，不会发 HTTP `<error id="86">`；`CertificateRelay` 只在日志写 `client certificate expired and the keychain has no valid one` 却未通知 `HelperClient`，导致 App 在断线保护封网下无限停在 `reconnecting` 且 `last_error` 为空。
 - **契约**：`CertificateRelay` 新增 `onClientCertificateExpired` 回调；当本地客户端证书已过期且钥匙串无有效新证书（自动选择与手动选择均覆盖）且网关在 TLS 层以证书过期/被拒错误断开时，向 `HelperClient` 推送带日期的过期文案（复用 `CertificateRelay.expiredMessage`），并通过 `app_notice::is_expired_client_cert_notice` 纳入 `own_login_failure` 白名单以防 `markHelperReachable()` 轮询清掉；断线保护保持不漏，手动断开或换入有效新证书建连后自动清除。
 - **验证级别**：Rust 单测（`app_notice::tests` 2/2 通过）与模拟整环（`scripts/relay-test.sh` 新增 `3c-expired-no-renewal` 通过，`relay FAILS=0`）；待在集成最终候选包上实跑虚拟机 `TIME-04` 闭环验收。
+
+### 157.5 服务重启或离线等待物理网络就绪时不再永久卡死封网（`CHAOS-01 seed=20261230`，2026-12-31）
+- **现象与根因**：
+  1. 连着 VPN 时后台服务被杀重启，新服务接管封网并执行 `undoJournalAtStart()` 删除旧网关路由、还原路由台账的同一瞬间，App 侧 `recoverAfterInterruption(wasActive: true)` 按 §27.5 先把界面状态设为 `.reconnecting` 再调用 `connectWithStoredCredentials()` 申请登录保护；后台服务恰逢默认路由瞬态缺失，返回 `physicalNetworkUnavailable` 并保持 PF 封网。
+  2. App 侧 `scheduleProtectedLoginRetry` 虽已挂载 `1.5 s → 3 s → … → 30 s` 有上限兜底定时器和 `wakeProtectedLoginForNetwork`（`NWPathMonitor` 回调），但触发守卫写死了 `guard self.state == .disconnected`：1.5 秒后定时器一响（或收到路径通知）即因 `state == .reconnecting` 触发 `cancelProtectedLoginRetry()`，永久撤掉定时器和路径回调，留下 `state = .reconnecting`、`holding = true`、`loginProtectionNotice = "网络已拦截，等待物理网络就绪后自动连接"` 且无引擎运行。**`v0.7.33`（`7b6ded08`）存在完全相同的缺陷**（`HelperClient+Connection.swift:611`）。
+  3. 同步审计全仓「等网络就绪」路径还发现两处同类空档：① App 侧进入等待后未在挂好回调后再查一次当前物理网络，若网络在检查与武装之间已恢复且无后续 `NWPathMonitor` 事件会空等整轮退避；② Rust 侧 `oc_engine::suspend_offline` 暂停后仅依赖 `RouteWatch` 的 `Event::Availability(true)`（`no_routes` 下无监听，正常时最差等 60 秒轮询），且 `Event::Woke` / `Event::NetworkChanged` 不会唤醒已暂停的引擎；③ 只开代理 `reconcileProxyOnly` 在启动暂停态后才挂 `PhysicalNetworkChanges`，武装后未立即复查。
+- **通用契约**：
+  1. **App 侧（`HelperClient+Connection.swift` / `ProtectedLoginRetry.swift`）**：`scheduleProtectedLoginRetry` 允许 `.disconnected` 与 `.reconnecting`（且 `!preparingEngine`、仍受当前 `sessions.isCurrent(session)` 与 `loginIntentActive` 约束），同时覆盖断线保护开/关两种自动登录与重启恢复；先武装 `protectedLoginRetryTimer` 与 `wakeProtectedLoginForNetwork`，武装后立即复查 `PhysicalNetwork.current() != nil`，已就绪时首次等待按 0.05 s（无保护）/ 0.5 s（有保护）尽快复试，且保留有上限（1.5 s → 30 s）定时重查，不单靠 `NWPathMonitor`。
+  2. **Rust 引擎侧（`core/src/oc_engine/lifecycle.rs` / `timer.rs`）**：复用单定时线程调度器新增 `TimerKey::OfflineRecheck`（0 额外线程，非暂停态 0 唤醒）；`suspend_offline` 在进入暂停后立刻复查 `(self.hooks.network_available)()`（若已恢复则 0.05 s 内异步续连，避免同步递归），否则按 `[1.5, 3.0, 6.0, 10.0]` 秒有上限退避定时重查；`Event::Woke` 与 `Event::NetworkChanged` 在暂停态同样即时复查恢复；`Action::Resume`、`stop`、`finish_terminal` 立即取消定时器。
+  3. **只开代理（`HelperDaemon.swift`）**：首次武装 `proxyOnlyNetwork` 后若会话处于暂停态立即触发一次 `networkChanged()` 复查。
+- **验证级别**：
+  - Swift/Rust 生产接线测试（`scripts/on-demand-test.sh`，158 条断言）：覆盖服务重启 `.reconnecting` 瞬态无网后零路径通知自动续连、XPC 在途已恢复的武装后复查、退避后零通知续连、无断线保护重启/开机零通知续连（去掉修复必失败）。
+  - Rust 核心单测（`oc_engine::recovery_tests::offline_pause_*` 与 `manual_stop_cancels_offline_recheck_cleanly`，4/4 通过）：覆盖无 `Event::Availability` 靠 `OfflineRecheck` 恢复、武装前已恢复即时复查、`Event::Woke`/`NetworkChanged` 即时恢复、手动停止彻底清理定时（去掉修复 3/3 必失败）。
+  - 签名来宾实测：在修复版构建包上使用同一种子 `CHAOS-01 seed=20261230` 连续实跑 5 次验收。
+
+## 一百五十九、切入或收紧断线保护时同步清理既有 PF 状态表（ENV-06，2026-12-31）
+
+### 159.1 起因与分析
+- 签名来宾 `ENV-06`（系统启用 PAC 自动代理、隧道建立后开断线保护、随后断线重连期间在 `en0` 抓包）抓到 2 个禁止出网的 IPv4 TCP 443 包（`https_tcp=2`、`https_ipv4_syn=0`、`https_ipv4_payload=0`、`https_ipv4_rst=1`），同期并发 `curl` 探针 `https_ipv4_syn=0`。
+- 规则与日志逐项核验结论：
+  1. **排除规则加载空档**：`ENV-06` 抓包窗口（`17:15:49.33Z–17:16:04.06Z`）内无任何 `flush` 或 `kind=connected` 加载；三条日志摘要（`197ce111c801`、`d2b10b2ac43e`、`59e9fb6610e7`）按 SHA-256 与 `core/src/pf.rs` 输出逐字节匹配，均以 `block drop out quick all` 结尾且全部 `pass` 规则带 `no state`（`/sbin/pfctl -n -v -o none -f -` 复核）；`held-0.reply` 确认 86 条展开规则与 3 条 `block` 规则；`<ac_direct>` 为空；`pfctl -a … -o none -f -` 经内核 `DIOCXCOMMIT` 原子切换；`verify_rule_chain` 已确认前置链无 `pass … quick`。
+  2. **排除 `reroute` 自发收尾包**：`ENV-06` 所有 `reroute:` 日志均为 `cut=0 failed=0`，且 `reroute::sys::cut` 绑定 `lo0` 向本机注入伪造 `remote -> local` RST，不会从 `en0` 发包。
+  3. **代码确认的真实产品缺口（`v0.7.33` 同在）**：`pf_verify::clear_states` / `flush_states` 此前只在登录前核验（`verify_login_locked`）与登录期放行网段收缩（`login_networks_changed`）时调用；经 `Guard::apply()` 在已连接状态下打开断线保护（`ENV-06` 的 `17:15:44Z`，以及用户在连上后才开开关）、从放行切入拦截、`audit_pf()` 恢复被外部 `pfctl -d` 停掉的 PF、或运行期收缩 `allow_networks` / 关停 `<ac_direct>` 时**从未清理既有 PF 状态表**。在 `ENV-06` 里，`17:15:49.33Z` 开始抓包时 `clear_states` 尚未运行，直到 `attempt-reconnect`（`17:15:49.xZ`）才首次执行。
+  4. **数据外泄风险**：在 XNU `pf_test(PF_OUT)` 中，状态表匹配（`pf_test_state_tcp`）先于过滤规则（`pf_test_rule`）求值。只要物理网卡或浮动表（`ALL`）里存在既有状态，不仅零负载 FIN/RST，**存活连接的正常用户数据也会直接命中状态表 `PF_PASS` 绕过 `block drop out quick all`**；反之若无匹配状态，XNU 的 `block drop out quick all` 会把出向 FIN/RST 一并丢弃。因此绝不能放宽抓包用例的零泄漏判定。
+
+### 159.2 做法
+- `core/src/pf_verify/states.rs` 新增 `BlockingPolicy::for_tunnel(physical_interface, verified_gateways, lan_networks, direct_ips)`：保留 `lo0`、`utun*`、已核验网关（不限端口）、物理口允许的局域网/直连网段与当前有效的 `<ac_direct>` 地址，拒绝端口 53 与其余公网物理口状态；浮动/转换/有歧义表仍按 §94.2 回退整表 `flush_states`。
+- `core/src/network_guard/state_cleanup.rs` 与 `core/src/network_guard.rs`：
+  - `Guard::apply` 在首次进入已确认的阻塞态（`!was_blocking`）或收紧允许名单/网关/关停 `<ac_direct>` 时调用 `clear_blocking_states_locked`，稳态重复加载不扫描状态表（零常驻开销）。
+  - `Guard::audit_pf` 恢复阻塞锚点、`Guard::update_held_allow_networks` 收缩阻塞态网段、`Guard::take_over_for_own` 接管/收紧阻塞态、`Guard::set_direct_blocked(true)` 关停 `<ac_direct>` 时同步执行 `clear_blocking_states_locked`；无法全部确认清净时保留拦截规则并沿用 `OLD_STATE_NOTICE`。
+
+### 159.3 验证级别
+- Rust 单元测试（先证修复前失败、再证修复后通过）：
+  - `pf_verify::tests::tunnel_blocking_policy_preserves_tunnels_gateway_lan_direct_and_kills_public_and_dns`
+  - `network_guard::tests::apply_entering_blocking_clears_preexisting_physical_states_and_keeps_allowed_ones`
+  - `network_guard::tests::audit_pf_restoring_blocking_anchor_clears_floating_states_via_fallback`
+- 静态门禁（`arch-guard-check.py`、`ffi-abi-check.py`、`feature-coverage-check-test.sh`）与 Rust 单元测试通过；虚拟机 `ENV-06` 复跑待集成后执行。
+- 注：本次未在 `ENV-06` 既有产物中看到当时来宾的 `pfctl -vv -s states` 快照与两包原始头部（临时抓包文件已按脱敏约定销毁），因此尚无法事后确认 macOS 27.3.1 来宾里最初是哪条系统锚点建立了该状态；若复跑仍出现非零禁止包，需在测试观察器中补充无地址/无载荷的 `pfctl -s states` 接口计数与 TCP 标志统计进一步取证。

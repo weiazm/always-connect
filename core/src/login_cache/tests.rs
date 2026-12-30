@@ -654,12 +654,29 @@ fn round2_login_cache_boundaries_and_fs_hardening_mutants_killed() {
     symlink(&target, dir_sym.0.join(FILE.to_str().unwrap())).unwrap();
     assert!(lookup(&dir_sym.0, HOST, 443).is_empty());
 
-    // 5. read_cache rejects a 0600 FIFO immediately without blocking (kills O_RDONLY|O_NONBLOCK -> & and !is_file()|| -> &&).
+    // 5. read_cache rejects a 0600 FIFO immediately with PermissionDenied (kills O_RDONLY|O_NONBLOCK -> & and !is_file()|| -> &&).
     let dir_fifo = Scratch::new();
     let fifo = dir_fifo.0.join(FILE.to_str().unwrap());
     let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
     assert!(lookup(&dir_fifo.0, HOST, 443).is_empty());
+    let fifo_dir_handle = open_private_directory(&dir_fifo.0).unwrap();
+    assert_eq!(
+        read_cache(&fifo_dir_handle).err().expect("FIFO cache file must fail").kind(),
+        io::ErrorKind::PermissionDenied,
+        "FIFO cache file must fail with PermissionDenied (not WouldBlock)"
+    );
+
+    // 5b. parse_https_redirect rejects empty authority, userinfo '@', whitespace, and control chars independently.
+    let cur443 = Gateway::new(HOST, 443).unwrap();
+    for bad in [
+        &b"HTTP/1.1 302 Found\r\nLocation: https:///only-path\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://user@gw2.example/path\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://gw2\x07.example/path\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\nLocation: https://gw2\texample/path\r\n\r\n"[..],
+    ] {
+        assert_eq!(parse_https_redirect(bad, &cur443), None);
+    }
 
     // 6. read_cache rejects a 0600 valid cache with nlink > 1 (kills nlink() > 1 -> <).
     let dir_hl = Scratch::new();

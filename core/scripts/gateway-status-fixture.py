@@ -82,6 +82,7 @@ final class HelperClient {
     var revalidatedRelayPin: String?
     var pendingRecovery: UInt64?
     var preparingEngine = false
+    var isDisconnecting = false
     var pendingProtectedStart: UInt64?
     var protectedLoginRetryPending = false
     var relayGeneration = 1

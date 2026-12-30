@@ -219,8 +219,12 @@ impl Shared {
                 self.begin(c);
             }
             Event::Availability(available) => self.network_event(c, None, available),
-            Event::OfflineDeadline(token) => {
-                self.network_event(c, Some(token), (self.hooks.network_available)());
+            Event::OfflineDeadline(token) => self.network_event(c, Some(token), (self.hooks.network_available)()),
+            Event::OfflineRecheck(epoch) => {
+                if epoch == c.offline_recheck_epoch && c.network.paused && !c.stop_requested && !c.finished {
+                    if (self.hooks.network_available)() { self.network_event(c, None, true); }
+                    else { self.schedule_offline_recheck(c, false); }
+                }
             }
             Event::Stop { keep_session, notify } => self.stop(c, keep_session, notify),
             Event::Output { generation, stdout, bytes, read_at_ms, read_at_awake_ms } => {
@@ -252,12 +256,18 @@ impl Shared {
                 self.egress_invalidate();
                 if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
                 self.recheck_deadlines(c, true);
+                if c.network.paused && !c.stop_requested && !c.finished && (self.hooks.network_available)() {
+                    self.network_event(c, None, true);
+                }
             }
             Event::NetworkChanged => {
                 c.route_audit_pending = true;
                 self.egress_invalidate();
                 if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
                 self.recheck_deadlines(c, false);
+                if c.network.paused && !c.stop_requested && !c.finished && (self.hooks.network_available)() {
+                    self.network_event(c, None, true);
+                }
                 if c.watching && !c.stop_requested { self.refresh_network(c); self.question_network(c); }
             }
             Event::Datagram(flow) => {
@@ -424,18 +434,38 @@ impl Shared {
                     self.suspend_offline(c);
                 }
                 crate::offline::Action::Resume => {
+                    self.cancel_offline_recheck(c);
                     if !c.stop_requested && !c.finished {
                         // Reaped is not yet retired: buffered output/Exited may
                         // still be queued for this cancelled generation.
-                        if c.child.is_some() {
-                            c.resume_after_exit = true;
-                        } else {
-                            self.spawn_next(c);
-                        }
+                        if c.child.is_some() { c.resume_after_exit = true; } else { self.spawn_next(c); }
                     }
                 }
             }
         }
+    }
+
+    fn cancel_offline_recheck(&self, c: &mut Core) {
+        c.offline_recheck_epoch = c.offline_recheck_epoch.wrapping_add(1);
+        c.offline_recheck_step = 0;
+        self.timers.cancel(timer::TimerKey::OfflineRecheck, &self.inbox);
+    }
+
+    fn schedule_offline_recheck(self: &Arc<Self>, c: &mut Core, immediate: bool) {
+        const DELAYS: [f64; 4] = [1.5, 3.0, 6.0, 10.0];
+        c.offline_recheck_epoch = c.offline_recheck_epoch.wrapping_add(1);
+        if !c.network.paused || c.stop_requested || c.finished {
+            c.offline_recheck_step = 0;
+            self.timers.cancel(timer::TimerKey::OfflineRecheck, &self.inbox);
+            return;
+        }
+        let delay = if immediate { 0.05 } else {
+            let d = DELAYS[(c.offline_recheck_step as usize).min(DELAYS.len() - 1)];
+            c.offline_recheck_step = c.offline_recheck_step.saturating_add(1);
+            d
+        };
+        let epoch = c.offline_recheck_epoch;
+        self.timers.schedule(self, timer::TimerKey::OfflineRecheck, delay, Event::OfflineRecheck(epoch));
     }
 
     /// Pause for a lost physical network: a login still in progress is
@@ -478,6 +508,10 @@ impl Shared {
             self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
         }
         self.report(c, "等待网络恢复");
+        // Re-check once after arming pause and keep a bounded fallback timer.
+        c.offline_recheck_step = 0;
+        let ready_now = !c.stop_requested && !c.finished && (self.hooks.network_available)();
+        self.schedule_offline_recheck(c, ready_now);
     }
 
     pub(super) fn reject_certificate(self: &Arc<Self>, c: &mut Core, incident: u64, direct: bool) -> bool {
@@ -619,6 +653,7 @@ impl Shared {
         }
         c.stop_requested = true;
         c.network.stop();
+        self.cancel_offline_recheck(c);
         c.respawn_waiting = false;
         c.respawn_deadline_ms = None;
         c.approval_probe_deadline_ms = None;
@@ -654,6 +689,7 @@ impl Shared {
         // Retire the offline intent before guard cleanup and terminal callbacks:
         // queued network events must not revive a completed engine.
         c.network.stop();
+        self.cancel_offline_recheck(c);
         self.egress.lock().expect("egress").take();
         self.guard.own_engine_finished(&self.holder);
         c.last_terminal = Some(reason);

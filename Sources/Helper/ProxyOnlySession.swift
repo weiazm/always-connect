@@ -8,7 +8,7 @@ final class ProxyOnlySession {
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
     private weak var queue: DispatchQueue?
-    private var ipRefreshRetry: DispatchWorkItem?
+    private var networkRetry: DispatchWorkItem?
     private var wakeMonitor: SystemWakeMonitor?
 
     /// The local network the session asks for every name it does not proxy:
@@ -72,22 +72,33 @@ final class ProxyOnlySession {
     }
 
     func update(rules: String) { if let handle { ac_proxy_only_update_rules(handle, rules) } }
-    func updateEgress(_ json: String?) { if let handle { ac_proxy_only_update_egress(handle, json) } }
+    func updateEgress(_ json: String?) {
+        guard let handle else { return }
+        let waitMs = ac_proxy_only_update_egress(handle, json)
+        if waitMs > 0 { scheduleNetworkRetry(afterMs: waitMs) }
+    }
     /// On `HelperSession.queue`: applies current network facts; when rapid
-    /// same-network DHCP IP changes hit cooldown, schedules one cancellable
+    /// same-network DHCP IP changes hit cooldown or a transient resume failure
+    /// (DNS write / busy port) defers activation, schedules one cancellable
     /// retry on the same serial queue (DESIGN §157.1, no background thread).
     func networkChanged() {
-        ipRefreshRetry?.cancel()
-        ipRefreshRetry = nil
+        networkRetry?.cancel()
+        networkRetry = nil
         guard let handle else { return }
         let waitMs = ac_proxy_only_update_network(handle, network())
-        guard waitMs > 0, let queue else { return }
+        guard waitMs > 0 else { return }
+        scheduleNetworkRetry(afterMs: waitMs)
+    }
+    private func scheduleNetworkRetry(afterMs waitMs: UInt32) {
+        networkRetry?.cancel()
+        networkRetry = nil
+        guard let queue else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.ipRefreshRetry = nil
+            self.networkRetry = nil
             self.networkChanged()
         }
-        ipRefreshRetry = work
+        networkRetry = work
         queue.asyncAfter(deadline: .now() + .milliseconds(Int(waitMs)), execute: work)
     }
     func woke() { if let handle { ac_proxy_only_woke(handle) } }
@@ -131,8 +142,8 @@ final class ProxyOnlySession {
     }
 
     func stop(handover: Bool = false) {
-        ipRefreshRetry?.cancel()
-        ipRefreshRetry = nil
+        networkRetry?.cancel()
+        networkRetry = nil
         wakeMonitor?.cancel()
         wakeMonitor = nil
         handleLock.lock()
@@ -173,7 +184,7 @@ private func ac_proxy_only_connections_job(_ handle: OpaquePointer) -> OpaquePoi
 @_silgen_name("ac_proxy_only_startup_retry_ms")
 private func ac_proxy_only_startup_retry_ms(_ reason: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_proxy_only_update_egress")
-private func ac_proxy_only_update_egress(_ handle: OpaquePointer, _ json: UnsafePointer<CChar>?)
+private func ac_proxy_only_update_egress(_ handle: OpaquePointer, _ json: UnsafePointer<CChar>?) -> UInt32
 @_silgen_name("ac_proxy_only_update_network")
 private func ac_proxy_only_update_network(_ handle: OpaquePointer, _ network: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_proxy_only_woke")

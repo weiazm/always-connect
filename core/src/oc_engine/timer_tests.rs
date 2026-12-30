@@ -314,3 +314,121 @@ fn timers_fire_in_deadline_and_fifo_order_and_cancels_never_fire() {
 
     engine.stop(false, false);
 }
+
+#[test]
+fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
+    // 1. delay_duration rejects NaN, +/-inf, and negative delays without panicking.
+    assert_eq!(delay_duration(f64::NAN), Duration::ZERO);
+    assert_eq!(delay_duration(f64::INFINITY), Duration::ZERO);
+    assert_eq!(delay_duration(f64::NEG_INFINITY), Duration::ZERO);
+    assert_eq!(delay_duration(-1.0), Duration::ZERO);
+    assert_eq!(delay_duration(0.0), Duration::ZERO);
+    assert_eq!(delay_duration(0.25), Duration::from_millis(250));
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = make_test_engine(dir.path(), None);
+
+    // 2. WorkerExitGuard only clears active_gen when my_gen matches.
+    {
+        let sched = TimerScheduler::default();
+        {
+            let mut st = sched.inner.state.lock().unwrap();
+            st.active_gen = Some(1);
+            st.live_workers = 2;
+        }
+        {
+            let _stale = WorkerExitGuard {
+                inner: Arc::clone(&sched.inner),
+                my_gen: 999,
+            };
+        }
+        {
+            let st = sched.inner.state.lock().unwrap();
+            assert_eq!(st.active_gen, Some(1), "stale WorkerExitGuard must not clear newer active_gen");
+            assert_eq!(st.live_workers, 1);
+        }
+        {
+            let _current = WorkerExitGuard {
+                inner: Arc::clone(&sched.inner),
+                my_gen: 1,
+            };
+        }
+        {
+            let st = sched.inner.state.lock().unwrap();
+            assert_eq!(st.active_gen, None, "matching WorkerExitGuard must clear active_gen");
+            assert_eq!(st.live_workers, 0);
+        }
+    }
+
+    // 3. Drop shuts down a live TimerScheduler worker even without explicit shutdown().
+    {
+        let sched = TimerScheduler::default();
+        let inner = Arc::clone(&sched.inner);
+        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn(1));
+        assert_eq!(sched.live_worker_count(), 1);
+        drop(sched);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inner.state.lock().unwrap().live_workers > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = inner.state.lock().unwrap();
+        assert!(st.closed, "Drop must mark TimerScheduler closed");
+        assert_eq!(st.live_workers, 0, "Drop must wake and stop the worker thread");
+        assert!(st.entries.is_empty(), "Drop must clear pending entries");
+    }
+
+    // 4. Spawn failure clears active_gen so a subsequent schedule can spawn a worker when recovered.
+    {
+        let sched = TimerScheduler::default();
+        sched.set_fail_spawn_for_test(true);
+        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn(1));
+        {
+            let st = sched.inner.state.lock().unwrap();
+            assert_eq!(st.active_gen, None, "spawn failure must clear active_gen");
+            assert!(st.fallback_active, "spawn failure must activate fallback mode");
+            assert_eq!(st.live_workers, 0);
+        }
+        sched.set_fail_spawn_for_test(false);
+        sched.schedule(&engine.shared, TimerKey::Named(Timer::ConnectHook), 3600.0, Event::Respawn(2));
+        assert_eq!(sched.live_worker_count(), 1, "subsequent schedule after recovery must spawn worker");
+        assert_eq!(sched.pending_count(), 2);
+
+        // 5. cancel_all clears all pending timers while keeping the scheduler open.
+        sched.cancel_all(&engine.shared.inbox);
+        assert_eq!(sched.pending_count(), 0, "cancel_all must remove all pending entries");
+
+        // 6. deliver_due_fallback must NOT pop entries when fallback_active is false.
+        {
+            let mut st = sched.inner.state.lock().unwrap();
+            assert!(!st.fallback_active);
+            st.entries.push(TimerEntry {
+                key: TimerKey::Once(9999),
+                due: Instant::now() - Duration::from_secs(1),
+                seq: 9999,
+                event: Event::OfflineDeadline(9999),
+            });
+        }
+        let local_inbox = Inbox::default();
+        sched.deliver_due_fallback(&local_inbox);
+        assert_eq!(
+            sched.pending_count(),
+            1,
+            "deliver_due_fallback must ignore entries while fallback_active is false"
+        );
+
+        // 7. shutdown closes scheduler, stops worker, and rejects future schedules while still alive.
+        sched.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sched.live_worker_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sched.live_worker_count(), 0, "shutdown must stop worker before Drop");
+        assert_eq!(sched.pending_count(), 0, "shutdown must clear entries");
+        assert!(sched.inner.state.lock().unwrap().closed);
+        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn(1));
+        assert_eq!(sched.pending_count(), 0, "closed scheduler must reject new timers");
+        assert_eq!(sched.live_worker_count(), 0, "closed scheduler must not spawn a worker");
+    }
+
+    engine.stop(false, false);
+}

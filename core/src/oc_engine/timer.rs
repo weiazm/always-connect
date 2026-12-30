@@ -33,6 +33,7 @@ pub(super) enum TimerKey {
     Named(Timer),
     Respawn,
     OfflineDeadline,
+    OfflineRecheck,
     NetWatch,
     StopKill { pid: i32, generation: u64 },
     Once(u64),

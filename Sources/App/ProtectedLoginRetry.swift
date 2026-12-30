@@ -33,6 +33,16 @@ final class ProtectedLoginRetryMachine {
     }
 
     func reset() { ac_protected_login_retry_reset(handle) }
+
+    /// Effective wait delay after arming the path watcher: if the physical path
+    /// already recovered before the wait was armed, schedule a prompt recheck
+    /// on the first wait instead of idling for the full backoff (DESIGN §157.5).
+    static func effectiveDelay(after delay: TimeInterval, waitingForNetwork: Bool,
+                               physicalReady: Bool, recheckNow: Bool,
+                               requireDropProtection: Bool) -> TimeInterval {
+        guard waitingForNetwork, recheckNow, physicalReady else { return delay }
+        return requireDropProtection ? min(delay, 0.5) : min(delay, 0.05)
+    }
 }
 
 @_silgen_name("ac_protected_login_retry_new")

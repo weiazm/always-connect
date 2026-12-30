@@ -1124,6 +1124,24 @@ proxy_only = "不适用：该状态无运行中的 oc_engine 引擎实例与内�
 updating_helper = "不适用：更新后台服务停服交接阶段旧引擎仅执行保会话停止并退出，不投递其他引擎内部事件"
 
 [[entry]]
+id = "eng.OfflineRecheck"
+category = "engine_event"
+title = "Event::OfflineRecheck"
+[entry.cells]
+disconnected = "不适用：该状态无运行中的 oc_engine 引擎实例与内部事件循环，此引擎内部事件不产生也不投递"
+login_preparing = "不适用：该状态无运行中的 oc_engine 引擎实例与内部事件循环，此引擎内部事件不产生也不投递"
+logging_in = "OFF-01, rust:manual_stop_cancels_offline_recheck_cleanly"
+awaiting_phone = "OFF-01, rust:manual_stop_cancels_offline_recheck_cleanly"
+awaiting_code = "OFF-01, rust:manual_stop_cancels_offline_recheck_cleanly"
+connected = "OFF-01, rust:manual_stop_cancels_offline_recheck_cleanly"
+reconnecting_held = "OFF-01, rust:offline_pause_recovers_immediately_on_woke_and_network_changed"
+paused_no_network = "OFF-02, rust:offline_pause_recovers_without_availability_event_via_bounded_recheck"
+stopped_rejected = "OFF-01, rust:manual_stop_cancels_offline_recheck_cleanly"
+stopped_kicked = "OFF-01, rust:manual_stop_cancels_offline_recheck_cleanly"
+proxy_only = "不适用：该状态无运行中的 oc_engine 引擎实例与内部事件循环，此引擎内部事件不产生也不投递"
+updating_helper = "不适用：更新后台服务停服交接阶段旧引擎仅执行保会话停止并退出，不投递其他引擎内部事件"
+
+[[entry]]
 id = "eng.Release"
 category = "engine_event"
 title = "Event::Release"

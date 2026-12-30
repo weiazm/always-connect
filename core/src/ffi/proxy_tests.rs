@@ -14,10 +14,9 @@ fn process_thread_count() -> Option<usize> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/bin/ps")
-            .args(["-M", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new("/bin/ps");
+        cmd.args(["-M", "-p", &std::process::id().to_string()]);
+        let out = crate::child_io::output(&mut cmd).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -88,23 +87,29 @@ fn rapid_ip_changes_return_cooldown_without_spawning_threads_and_apply_last_ip()
     );
     assert!(dns_live.load(Ordering::SeqCst));
 
-    // Run 15 rapid-burst sessions back to back: without a background retry thread,
-    // process thread count must not grow with session/burst count (small tolerance
-    // accounts only for sibling tests running in the same process under --test-threads>1).
+    // Hold 24 live sessions open simultaneously, measure thread count *before*
+    // triggering throttled IP bursts on all 24, and measure again *while* all 24
+    // are in cooldown. If throttling spawned even one retry thread per session
+    // (like the deleted `ac-proxy-ip-retry`), thread count would jump by >= 24.
+    let handles: Vec<_> = (0..24)
+        .map(|_| make_test_handle(dir.path(), "192.168.127.2", Arc::new(|_| true)))
+        .collect();
     let threads_before = process_thread_count();
-    for _ in 0..15 {
-        let burst = make_test_handle(dir.path(), "192.168.127.2", Arc::new(|_| true));
+    for &burst in &handles {
         let mut wait = 0u32;
         for octet in 10..=16 {
             wait = ac_proxy_only_update_network(burst, net_json(&format!("192.168.127.{octet}")).as_ptr());
         }
         assert!(wait > 0, "rapid IP bursts must return positive cooldown ms");
+    }
+    let threads_after = process_thread_count();
+    for burst in handles {
         ac_proxy_only_stop_handover(burst, 0);
     }
-    if let (Some(before), Some(after)) = (threads_before, process_thread_count()) {
+    if let (Some(before), Some(after)) = (threads_before, threads_after) {
         assert!(
-            after <= before + 4,
-            "throttled update_network must not accumulate retry threads (before={before}, after={after})"
+            after < before + 20,
+            "throttled update_network must not spawn retry threads (before={before}, after={after})"
         );
     }
 
@@ -276,4 +281,94 @@ fn stop_reopen_and_cisco_handover_during_cooldown_leave_clean_state() {
     assert!(!dns_live.load(Ordering::SeqCst));
     assert!(installed_routes.lock().unwrap().contains("203.0.113.20"));
     engine.stop(false, false);
+}
+
+/// FFI contract for transient resume failure: `ac_proxy_only_update_network`
+/// returns progressive retry milliseconds (> 0), recovers on identical network
+/// once DNS writing succeeds, and stop/handover cleans up immediately.
+#[test]
+fn transient_resume_failure_returns_retry_ms_and_stop_or_handover_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let dns_ok = Arc::new(AtomicBool::new(false));
+    let dns_live = Arc::new(AtomicBool::new(false));
+    let ok_flag = Arc::clone(&dns_ok);
+    let live_flag = Arc::clone(&dns_live);
+    let writer: crate::proxy_only::DnsWriter = Arc::new(move |on| {
+        if on {
+            if ok_flag.load(Ordering::SeqCst) {
+                live_flag.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        } else {
+            live_flag.store(false, Ordering::SeqCst);
+            true
+        }
+    });
+    let offline = crate::proxy_only::Network {
+        interface: Some("en0".into()),
+        gateway: Some("192.168.127.1".into()),
+        dns: vec![],
+        default_interface: Some("en0".into()),
+        local_ip: Some("192.168.127.2".into()),
+    };
+    let make_paused = |w: crate::proxy_only::DnsWriter| -> *mut ProxyOnlyHandle {
+        let session = crate::proxy_only::ProxyOnly::start_for_ffi_test(
+            vec!["proxy:0 socks5 203.0.113.20 1080".into(), "via:0:proxied.example".into()],
+            offline.clone(),
+            dir.path(),
+            "B1".into(),
+            w,
+        )
+        .expect("paused proxy_only test session must start");
+        let view = session.status_view();
+        Box::into_raw(Box::new(ProxyOnlyHandle {
+            session: crate::lock_order::OrderedMutex::new(
+                crate::lock_order::LockRank::ProxyOnlyEngine,
+                session,
+            ),
+            view,
+        }))
+    };
+
+    let h = make_paused(Arc::clone(&writer));
+    let recovered = net_json("192.168.127.2");
+    assert_eq!(ac_proxy_only_update_network(h, recovered.as_ptr()), 1_000);
+    assert_eq!(ac_proxy_only_update_network(h, recovered.as_ptr()), 2_000);
+    assert!(!dns_live.load(Ordering::SeqCst));
+
+    dns_ok.store(true, Ordering::SeqCst);
+    assert_eq!(ac_proxy_only_update_network(h, recovered.as_ptr()), 0);
+    assert!(dns_live.load(Ordering::SeqCst));
+    let raw = ac_proxy_only_status(h);
+    let text = unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    crate::ffi::ac_string_free(raw);
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["proxyOnly"], true);
+    ac_proxy_only_stop_handover(h, 0);
+    assert!(!dns_live.load(Ordering::SeqCst));
+
+    // Enabling exit protection while paused & DNS write failing also returns retry ms.
+    dns_ok.store(false, Ordering::SeqCst);
+    let h_egress = make_paused(Arc::clone(&writer));
+    let egress_on = CString::new(
+        r#"{"enabled":true,"groups":[{"id":1,"name":"US","enabled":true,"sites":["protected.example"],"expect":["US"]}],"localPolicy":"block"}"#,
+    )
+    .unwrap();
+    assert_eq!(ac_proxy_only_update_egress(h_egress, egress_on.as_ptr()), 1_000);
+    ac_proxy_only_stop_handover(h_egress, 0);
+    assert!(!dns_live.load(Ordering::SeqCst));
+
+    // Stop and handover while retry is pending both exit immediately without DNS leak.
+    dns_ok.store(false, Ordering::SeqCst);
+    let h_stop = make_paused(Arc::clone(&writer));
+    assert_eq!(ac_proxy_only_update_network(h_stop, recovered.as_ptr()), 1_000);
+    ac_proxy_only_stop_handover(h_stop, 0);
+    assert!(!dns_live.load(Ordering::SeqCst));
+
+    let h_handover = make_paused(writer);
+    assert_eq!(ac_proxy_only_update_network(h_handover, recovered.as_ptr()), 1_000);
+    ac_proxy_only_stop_handover(h_handover, 1);
+    assert!(!dns_live.load(Ordering::SeqCst));
 }
