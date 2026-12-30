@@ -104,7 +104,7 @@ def case_time_03(guest, output):
 
 
 def case_time_04(guest, output):
-    return _run_env_or_time(guest, output, "TIME-04", client_valid_seconds=35, timeout=280)
+    return _run_env_or_time(guest, output, "TIME-04", client_valid_seconds=65, timeout=280)
 
 
 def _run_soak(guest, output, case_id, *, default_cycles, timeout):

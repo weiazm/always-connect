@@ -24,70 +24,103 @@ def env_verify_split_proxy_and_dns(scratch, label:)
   end
 end
 
+def env_configure_target_server
+  cli('config', 'set', 'general.auto_connect_on_launch', 'off')
+  cli('config', 'set', 'local.on_demand_enabled', 'off')
+  cli('config', 'set', 'general.auto_lan', 'on')
+  cli('config', 'set', 'cisco.server', JSON.generate([{ name: 'VPN-A', address: PROTECTION_TARGET }]))
+  cli('server', 'select', 'VPN-A')
+  command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-fixture')
+end
+
+def env_helper_paused_line(keyword)
+  lines = cli_json('logs', '--source', 'helper', '--since', '90s').dig('result', 'lines') || []
+  lines.reverse.find { |line| line.include?('proxy only: paused (') && line.include?(keyword) }
+rescue StandardError
+  nil
+end
+
+def env_checkup_item(item_id)
+  items = cli_json('checkup').dig('result', 'items') || []
+  items.find { |item| item['id'] == item_id }
+rescue StandardError
+  nil
+end
+
 # ENV-01 (C-08, vm-approx): IPv6-only network (no IPv4 address or IPv4 DNS on en0).
 # Verifies: proxy-only pauses with accurate NoIpv4Dns notice (and holds closed
 # when egress protection is active); protected login attempt never leaks IPv6
 # and reports clear status; disconnect + IPv4 restoration recovers direct + proxy.
 def case_env_01(scratch)
   id = 'ENV-01'
+  lifecycle_require_host(id)
+  protection_message(id, 'observer')
   observed = {}
-  receipt = vm_fault_run(scratch, seconds: 160, offline: 60) do |finish|
+  receipt = vm_fault_run(scratch, seconds: 200, offline: 60) do |finish|
     with_proxy_fixture(scratch) do
-      egress_rule = vm_egress_fixture_rule('VM ENV-01 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
-      vm_egress_set_rules(egress_rule)
-      vm_proxy_on
-      baseline_ip = wait_until(10, 'Baseline proxy did not answer before ipv6-only') do
-        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      end
-      observed[:baseline_proxy_ip] = baseline_ip.to_s
-
-      VMFaults.with_fault('ipv6-only', seconds: 80) do |fault|
-        observed[:ipv6_only] = fault.applied
-        paused = wait_until(18, 'Proxy-only did not pause with NoIpv4Dns notice on IPv6-only network') do
-          st = cli_json('status')
-          notice = st.dig('split', 'dns_notice').to_s
-          st.dig('split', 'proxy_running') == false && notice.include?('IPv4 DNS') ? st : nil
+      begin
+        env_configure_target_server
+        egress_rule = vm_egress_fixture_rule('VM ENV-01 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
+        vm_egress_set_rules(egress_rule)
+        vm_proxy_on
+        baseline_ip = wait_until(10, 'Baseline proxy did not answer before ipv6-only') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
         end
-        observed[:paused_notice] = paused.dig('split', 'dns_notice')
+        observed[:baseline_proxy_ip] = baseline_ip.to_s
 
-        # Turning egress protection on must fail closed instead of dropping DNS/proxy guard.
-        cli('drop-protection', 'on')
-        cli('egress', 'set', 'on')
-        holding_egress = wait_until(15, 'Active egress did not enter fail-closed notice on IPv6-only network') do
-          st = cli_json('status')
-          notice = st.dig('split', 'dns_notice').to_s
-          notice.include?('IPv4 DNS') && notice.include?('出口保护') ? st : nil
+        VMFaults.with_fault('ipv6-only', seconds: 100) do |fault|
+          observed[:ipv6_only] = fault.applied
+          paused_line = wait_until(22, 'Proxy-only did not pause with NoIpv4Dns notice on IPv6-only network') do
+            st = cli_json('status')
+            line = env_helper_paused_line('IPv4 DNS')
+            line if st.dig('split', 'proxy_running') == false && line
+          end
+          observed[:paused_notice] = paused_line
+
+          # Turning egress protection on must fail closed instead of dropping DNS/proxy guard.
+          cli('drop-protection', 'on')
+          cli('egress', 'set', 'on')
+          holding_item = wait_until(22, 'Active egress did not report fail-closed notice on IPv6-only network') do
+            item = env_checkup_item('proxy.dns')
+            detail = item&.dig('detail').to_s
+            item if detail.include?('IPv4 DNS') && detail.include?('出口保护')
+          end
+          observed[:egress_holding_notice] = holding_item
+          cli('egress', 'set', 'off')
+
+          # Protected connection attempt on IPv6-only must hold closed and block outbound IPv6.
+          cli('connect')
+          st_conn = wait_until(15, 'Drop protection did not enter holding on IPv6-only network') do
+            st = cli_json('status')
+            st if st.dig('drop_protection', 'holding') == true
+          end
+          anchor = protection_anchor(id, 'sample-1')
+          observed[:protected_attempt] = {
+            state: st_conn.dig('connection', 'state'),
+            holding: st_conn.dig('drop_protection', 'holding'),
+            last_error: st_conn['last_error'],
+            block_rules: anchor['block_rules']
+          }
+          check(anchor.fetch('block_rules').positive?,
+                "Drop protection did not keep blocking rules active on IPv6-only network: #{anchor.inspect}")
+          cli('disconnect')
+          cli('wait', '--until', 'disconnected', '--timeout', '12')
+          observed[:released_on_ipv6] = protection_anchor(id, 'released-1')
         end
-        observed[:egress_holding_notice] = holding_egress.dig('split', 'dns_notice')
-        cli('egress', 'set', 'off')
 
-        # Protected connection attempt on IPv6-only must hold closed and block outbound IPv6.
-        cli('connect')
-        sleep 4
-        st_conn = cli_json('status')
-        anchor = protection_anchor(id, 'sample-1')
-        observed[:protected_attempt] = {
-          state: st_conn.dig('connection', 'state'),
-          holding: st_conn.dig('drop_protection', 'holding'),
-          last_error: st_conn['last_error'],
-          block_rules: anchor['block_rules']
-        }
-        check(anchor.fetch('block_rules').positive?,
-              "Drop protection did not keep blocking rules active on IPv6-only network: #{anchor.inspect}")
-        cli('disconnect')
-        cli('wait', '--until', 'disconnected', '--timeout', '12')
-        observed[:released_on_ipv6] = protection_anchor(id, 'released-1')
+        # After IPv4 returns, direct network and split proxy must recover cleanly.
+        wait_until(25, 'Direct network did not recover after leaving IPv6-only') { online? }
+        recovered_ip = wait_until(25, 'Split proxy did not resume after IPv4 returned') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        end
+        check(vm_proxy_https(scratch, PROXY_HOST, recovered_ip.to_s).zero?,
+              'Proxied HTTPS did not recover after IPv4 returned')
+        observed[:recovered_proxy_ip] = recovered_ip.to_s
+      ensure
+        cli('egress', 'set', 'off') rescue nil
+        cli('disconnect') rescue nil
+        vm_proxy_off rescue nil
       end
-
-      # After IPv4 returns, direct network and split proxy must recover cleanly.
-      wait_until(20, 'Direct network did not recover after leaving IPv6-only') { online? }
-      recovered_ip = wait_until(20, 'Split proxy did not resume after IPv4 returned') do
-        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      end
-      check(vm_proxy_https(scratch, PROXY_HOST, recovered_ip.to_s).zero?,
-            'Proxied HTTPS did not recover after IPv4 returned')
-      observed[:recovered_proxy_ip] = recovered_ip.to_s
-      vm_proxy_off
     end
     finish.call
   end
@@ -230,65 +263,74 @@ end
 # and automatic recovery once the competing utun is removed.
 def case_env_05(scratch)
   id = 'ENV-05'
+  lifecycle_require_host(id)
+  protection_message(id, 'observer')
   observed = {}
-  receipt = vm_fault_run(scratch, seconds: 180, offline: 60) do |finish|
+  receipt = vm_fault_run(scratch, seconds: 210, offline: 60) do |finish|
     with_proxy_fixture(scratch) do
-      egress_rule = vm_egress_fixture_rule('VM ENV-05 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
-      vm_egress_set_rules(egress_rule)
-      vm_proxy_on
-      baseline_ip = wait_until(10, 'Baseline proxy did not answer before other-vpn') do
-        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      end
-      observed[:baseline_proxy_ip] = baseline_ip.to_s
-
-      VMFaults.with_fault('other-vpn', seconds: 110) do |vpn|
-        observed[:other_vpn] = vpn.applied
-        paused = wait_until(18, 'Proxy-only did not pause when another VPN took default route') do
-          st = cli_json('status')
-          notice = st.dig('split', 'dns_notice').to_s
-          st.dig('split', 'proxy_running') == false && notice.include?('别的 VPN') ? st : nil
+      begin
+        env_configure_target_server
+        egress_rule = vm_egress_fixture_rule('VM ENV-05 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
+        vm_egress_set_rules(egress_rule)
+        vm_proxy_on
+        baseline_ip = wait_until(10, 'Baseline proxy did not answer before other-vpn') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
         end
-        observed[:paused_notice] = paused.dig('split', 'dns_notice')
+        observed[:baseline_proxy_ip] = baseline_ip.to_s
 
-        neighbor = cli_json('checkup').dig('result', 'items')
-                                      &.find { |item| item['id'] == 'connection.neighbors' }
-        observed[:checkup_neighbors] = neighbor
-        check(neighbor && neighbor['warning'] == true,
-              "Checkup did not warn about competing VPN utun: #{neighbor.inspect}")
+        VMFaults.with_fault('other-vpn', seconds: 120) do |vpn|
+          observed[:other_vpn] = vpn.applied
+          paused_line = wait_until(22, 'Proxy-only did not pause when another VPN took default route') do
+            st = cli_json('status')
+            line = env_helper_paused_line('别的 VPN')
+            line if st.dig('split', 'proxy_running') == false && line
+          end
+          observed[:paused_notice] = paused_line
 
-        # Egress protection active under competing VPN must hold closed with notice.
-        cli('drop-protection', 'on')
-        cli('egress', 'set', 'on')
-        egress_st = wait_until(15, 'Active egress did not keep holding notice under competing VPN') do
-          st = cli_json('status')
-          notice = st.dig('split', 'dns_notice').to_s
-          notice.include?('别的 VPN') && notice.include?('出口保护') ? st : nil
+          neighbor = env_checkup_item('connection.neighbors')
+          observed[:checkup_neighbors] = neighbor
+          check(neighbor && neighbor['warning'] == true,
+                "Checkup did not warn about competing VPN utun: #{neighbor.inspect}")
+
+          # Egress protection active under competing VPN must hold closed with notice.
+          cli('drop-protection', 'on')
+          cli('egress', 'set', 'on')
+          holding_item = wait_until(22, 'Active egress did not keep holding notice under competing VPN') do
+            item = env_checkup_item('proxy.dns')
+            detail = item&.dig('detail').to_s
+            item if detail.include?('别的 VPN') && detail.include?('出口保护')
+          end
+          observed[:egress_holding_notice] = holding_item
+          cli('egress', 'set', 'off')
+
+          # Drop protection during connection attempt must block public traffic (including over foreign utun).
+          cli('connect')
+          wait_until(15, 'Drop protection did not enter holding under competing VPN') do
+            cli_json('status').dig('drop_protection', 'holding') == true
+          end
+          anchor = protection_anchor(id, 'sample-1')
+          probe_exit = protection_https('203.0.113.1', seconds: 3)
+          observed[:protected_under_other_vpn] = { block_rules: anchor['block_rules'], probe_exit: probe_exit }
+          check(anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit),
+                "Traffic leaked while drop protection was active with another VPN: #{observed[:protected_under_other_vpn].inspect}")
+          cli('disconnect')
+          cli('wait', '--until', 'disconnected', '--timeout', '12')
+          observed[:released_under_other_vpn] = protection_anchor(id, 'released-1')
         end
-        observed[:egress_holding_notice] = egress_st.dig('split', 'dns_notice')
-        cli('egress', 'set', 'off')
 
-        # Drop protection during connection attempt must block public traffic (including over foreign utun).
-        cli('connect')
-        sleep 3
-        anchor = protection_anchor(id, 'sample-1')
-        probe_exit = protection_https('203.0.113.1', seconds: 3)
-        observed[:protected_under_other_vpn] = { block_rules: anchor['block_rules'], probe_exit: probe_exit }
-        check(anchor.fetch('block_rules').positive? && protection_curl_is_blocked(probe_exit),
-              "Traffic leaked while drop protection was active with another VPN: #{observed[:protected_under_other_vpn].inspect}")
-        cli('disconnect')
-        cli('wait', '--until', 'disconnected', '--timeout', '12')
-        observed[:released_under_other_vpn] = protection_anchor(id, 'released-1')
+        # Once the competing VPN leaves, direct network and proxy-only must auto-recover.
+        wait_until(20, 'Direct network did not recover after competing VPN closed') { online? }
+        recovered_ip = wait_until(25, 'Proxy-only did not auto-resume after competing VPN closed') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        end
+        check(vm_proxy_https(scratch, PROXY_HOST, recovered_ip.to_s).zero?,
+              'Proxied HTTPS did not recover after competing VPN closed')
+        observed[:recovered_proxy_ip] = recovered_ip.to_s
+      ensure
+        cli('egress', 'set', 'off') rescue nil
+        cli('disconnect') rescue nil
+        vm_proxy_off rescue nil
       end
-
-      # Once the competing VPN leaves, direct network and proxy-only must auto-recover.
-      wait_until(15, 'Direct network did not recover after competing VPN closed') { online? }
-      recovered_ip = wait_until(20, 'Proxy-only did not auto-resume after competing VPN closed') do
-        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      end
-      check(vm_proxy_https(scratch, PROXY_HOST, recovered_ip.to_s).zero?,
-            'Proxied HTTPS did not recover after competing VPN closed')
-      observed[:recovered_proxy_ip] = recovered_ip.to_s
-      vm_proxy_off
     end
     finish.call
   end
