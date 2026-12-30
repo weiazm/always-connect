@@ -344,12 +344,13 @@ mod tests {
             &oc,
             "#!/bin/sh\n\
              read -r _ || true\n\
-             printf '> <config-auth><auth>\\n'\n\
+             printf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth>\\n'\n\
              printf '> <username>staff</username>\\n'\n\
              printf '> <password>SECRET_LINE_1\\n'\n\
              printf 'SECRET_LINE_2\\n'\n\
              printf 'SECRET_LINE_3</password>\\n'\n\
              printf '> </auth></config-auth>\\n'\n\
+             printf 'Got HTTP response: HTTP/1.1 200 OK\\n'\n\
              printf '< <config-auth client=\"vpn\" type=\"auth-request\"><auth id=\"main\"><error>Login failed.</error></auth></config-auth>\\n'\n\
              printf 'Login failed.\\n' >&2\n\
              exit 1\n",

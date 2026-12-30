@@ -66,6 +66,8 @@ pub fn label_to_ascii(raw: &str) -> Result<String, &'static str> {
                 return Err("国际化域名包含非法标点字符");
             }
             out.push(ch);
+        } else if !(ch.is_alphanumeric() || matches!(ch, '\u{0300}'..='\u{036F}')) {
+            return Err("国际化域名包含非法符号或表情字符");
         }
         codepoints.push(ch as u32);
     }
@@ -199,7 +201,7 @@ mod tests {
         assert!(!egress_control::valid_rule(&overlong, false));
         assert!(config_share::rule_ok(&overlong).is_err());
 
-        // Malformed IDN labels: edge hyphen, punctuation, whitespace, zero-width space, empty label.
+        // Malformed IDN labels: edge hyphen, punctuation, whitespace, zero-width space, emoji, empty label.
         for bad in [
             "-例子.测试",
             "例子-.测试",
@@ -207,6 +209,7 @@ mod tests {
             "例子 测试.com",
             "例子/path.com",
             "例子\u{200B}.测试",
+            "sub.🚀.example",
         ] {
             assert!(host_to_ascii(bad).is_err(), "must reject {bad:?}");
             assert!(!egress_control::valid_rule(bad, false), "valid_rule must reject {bad:?}");

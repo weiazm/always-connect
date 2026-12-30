@@ -127,9 +127,15 @@ pub(super) fn install_exec_from_template(name: &str, body: &str, dest: &Path) {
         let _g = INIT_LOCK.lock().unwrap();
         shared_script_template(name, body)
     };
+    // Remove any existing dest first: if dest is already a hard link to tpl,
+    // hard_link would fail with EEXIST and std::fs::copy(&tpl, dest) would
+    // truncate the shared template inode to 0 bytes for every concurrent test!
+    let _ = std::fs::remove_file(dest);
     if std::fs::hard_link(&tpl, dest).is_err() {
-        std::fs::copy(&tpl, dest).unwrap();
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tmp = dest.with_extension("copy.tmp");
+        std::fs::copy(&tpl, &tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, dest).unwrap();
     }
 }
 

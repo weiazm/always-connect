@@ -62,9 +62,12 @@ fn install_cred_echo_cli(dest: &Path) {
         }
         path
     };
+    let _ = std::fs::remove_file(dest);
     if std::fs::hard_link(&tpl, dest).is_err() {
-        std::fs::copy(&tpl, dest).unwrap();
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tmp = dest.with_extension("copy.tmp");
+        std::fs::copy(&tpl, &tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, dest).unwrap();
     }
 }
 

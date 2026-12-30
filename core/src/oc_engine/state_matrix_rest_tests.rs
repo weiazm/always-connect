@@ -48,7 +48,8 @@ fn sample_inputs(physical: &str, dns: &str, allow: &str) -> Inputs {
         gateway_ips: vec!["198.51.100.7".into()],
         allow_networks: vec![allow.into()],
         local_dns_servers: vec![dns.into()],
-        login_port: Some(443),
+        strict_dns: true,
+        login_port: None,
         ..Inputs::default()
     }
 }
@@ -239,11 +240,12 @@ fn rest_dhcp_renew_dns_changed_and_network_switch_matrix() {
                 h.guard.is_holding_locked(),
                 "{state:?} + dhcp_renew/dns_changed: V1 pf stays held"
             );
-            assert!(
-                updated_lan,
-                "{state:?} + dhcp_renew: V3 held allow_networks updated in place"
-            );
             if let Some((_, held_inputs)) = h.guard.held_locked() {
+                assert_eq!(
+                    updated_lan,
+                    held_inputs.login_port.is_some(),
+                    "{state:?} + dhcp_renew: update_held_allow_networks returns login_held"
+                );
                 if held_inputs.login_port.is_none() {
                     assert!(
                         held_inputs.allow_networks.iter().any(|n| n == "192.168.2.0/24"),
@@ -309,8 +311,23 @@ fn rest_dhcp_renew_dns_changed_and_network_switch_matrix() {
             let guard2 = make_guard(&dir, "boot-1", fake_pfctl_template_body(), "fake-pfctl.sh");
             guard2.adopt_at_start();
             assert!(guard2.is_holding_locked());
-            assert!(guard2.update_held_allow_networks(&["192.168.9.0/24".into()]));
+            assert!(
+                !guard2.update_held_allow_networks(&["192.168.9.0/24".into()]),
+                "updating_helper: tunnel hold returns login_held=false while updating allow_networks"
+            );
+            assert!(
+                guard2
+                    .held_locked()
+                    .is_some_and(|(_, i)| i.allow_networks.iter().any(|n| n == "192.168.9.0/24")),
+                "updating_helper: V3 new subnet persisted in adopted guard"
+            );
             assert!(guard2.refresh_bootstrap_dns("en5", &["192.168.9.53".into()]));
+            assert!(
+                guard2
+                    .held_locked()
+                    .is_some_and(|(_, i)| i.physical_if == "en5" && i.local_dns_servers == vec!["192.168.9.53".to_string()]),
+                "updating_helper: V3 refreshed bootstrap DNS persisted in adopted guard"
+            );
             assert_eq!(count_flushes(&dir), flushes, "updating_helper: V1 zero pf flush");
             guard2.release(None, "user");
             let _ = std::fs::remove_dir_all(&dir);
