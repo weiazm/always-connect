@@ -945,9 +945,13 @@ fn round2_route_owner_check_paths_and_high_risk_mutants_killed() {
 
 #[test]
 fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
+    use crate::direct_routes::DirectRoutes;
+    use crate::network_check::Output;
+    use crate::route_health::Role;
+
     // 1. direct_moves > 0 with failing repoint_via (router=None) accounts failed += direct_moves and healthy=false.
-    let dir = Scratch::new();
-    let direct = DirectRoutes::new(dir.0.join(LEDGER), "B1".into(), false);
+    let dir = tempfile::tempdir().unwrap();
+    let direct = DirectRoutes::new(dir.path().join(LEDGER), "B1".into(), false);
     direct.test_commands(
         Box::new(|_| 0),
         Output {
@@ -958,7 +962,7 @@ fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
     assert!(direct.add_via(&["203.0.113.77".into()], "198.51.100.9", Some("en0")));
     let out_fail = check_paths(
         &direct,
-        &dir.0,
+        dir.path(),
         "B1",
         &[(Role::Direct, Ipv4Addr::new(203, 0, 113, 77))],
         None,
@@ -971,8 +975,8 @@ fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
     assert_eq!(out_fail.failed, 1);
 
     // 2. Fix::Delete failure increments failed += 1 and keeps healthy=false.
-    let dir2 = Scratch::new();
-    let direct2 = DirectRoutes::new(dir2.0.join(LEDGER), "B1".into(), false);
+    let dir2 = tempfile::tempdir().unwrap();
+    let direct2 = DirectRoutes::new(dir2.path().join(LEDGER), "B1".into(), false);
     direct2.test_commands(
         Box::new(|_| 1),
         Output {
@@ -982,7 +986,7 @@ fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
     );
     let out_del_fail = check_paths(
         &direct2,
-        &dir2.0,
+        dir2.path(),
         "B1",
         &[(Role::Dns, Ipv4Addr::new(192, 0, 2, 53))],
         Some("198.51.100.1"),

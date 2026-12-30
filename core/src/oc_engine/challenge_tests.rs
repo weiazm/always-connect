@@ -690,10 +690,11 @@ fn round2_challenge_remaining_mutants_killed() {
         let _ = cat3.wait();
 
         // 8. sent_fields 317:89 (at + i -> at - i): leading space inside <auth> sets i=1.
-        assert_eq!(
-            challenge::sent_fields("> <auth> <otp>123</otp></auth>"),
-            vec!["otp".to_string()]
-        );
+        let names: Vec<&str> = challenge::sent_fields("> <auth> <otp>123</otp></auth>")
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, vec!["otp"]);
 
         // 9. MAX_REPLY_BYTES 43:35 (16*1024 vs 16+1024=1040): a ~1800-byte reply is not truncated.
         c.challenge.reply.clear();
