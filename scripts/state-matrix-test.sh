@@ -31,10 +31,23 @@ SCENARIOS=("$@")
     proxy-only-matrix
     quit-release-matrix
     xpc-surface-matrix
+    app-notifications-matrix
 )
 
 FAILED=0
 for s in "${SCENARIOS[@]}"; do
+    if [ "$s" = "app-notifications-matrix" ]; then
+        echo "== $s"
+        python3 -I "$ROOT/core/scripts/app-notifications-wiring.py" "$ROOT" "$WORK/AppNotificationsWiring.swift"
+        swiftc -O -parse-as-library -module-name AppNotificationsWiring "$WORK/AppNotificationsWiring.swift" \
+            -o "$WORK/app-notifications-wiring" 2>&1 | grep -v "was built for newer 'macOS' version" || true
+        if [ -x "$WORK/app-notifications-wiring" ] && "$WORK/app-notifications-wiring"; then
+            :
+        else
+            FAILED=$((FAILED + 1))
+        fi
+        continue
+    fi
     T="$WORK/$s"
     mkdir -p "$T"
     cp "$ROOT/core/scripts/fake-pfctl.sh" "$T/pfctl"
