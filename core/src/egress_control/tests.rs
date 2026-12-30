@@ -493,7 +493,19 @@ fn a_wrong_cloudflare_entry_is_bypassed_by_one_verified_for_the_name() {
     assert_eq!(ctl.steer("x.a.example", &[wrong]), Some(vec![right]),
                "a network change, wake-up or reconnect keeps the observed exits (§113)");
     ctl.update(EgressConfig { prefetch: Some(1), ..config });
-    assert_eq!(ctl.steer("x.a.example", &[wrong]), Some(vec![right]),
+    // `steer` uses `try_lock` so DNS never blocks; right after `update` wakes
+    // the refresh worker, wait briefly for the worker to release `state`.
+    let steer_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let steered = loop {
+        if let Some(ips) = ctl.steer("x.a.example", &[wrong]) {
+            break Some(ips);
+        }
+        if std::time::Instant::now() >= steer_deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(steered, Some(vec![right]),
                "each tunnel launch sends the configuration again: the observed exits stay");
 }
 
