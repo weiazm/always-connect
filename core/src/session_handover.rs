@@ -560,6 +560,7 @@ impl SessionHandover {
         self.login_hold_superseded = true;
         self.user_released = false;
         self.drop_protection = true;
+        actions.push(Action::StopProxyOnly { handover: false });
         actions.push(Action::EnableDropProtection);
         actions.push(Action::SupersedeGuard);
         // SH-2: if an engine is currently active while a new pre-login holder

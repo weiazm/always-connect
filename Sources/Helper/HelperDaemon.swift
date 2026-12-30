@@ -421,6 +421,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func reconcileProxyOnly() {
         let engineActive = handoverState.engineActive
         let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive)
+        if run, NetworkGuard.shared.isHoldingLocked {
+            if proxyOnly != nil {
+                stopProxyOnly(handover: false)
+                if !engineActive { ac_managed_proxy_stop_all() }
+            }
+            cancelProxyOnlyRetry()
+            proxyOnlyState = .failed("网络已拦截，只开代理已暂停")
+            return
+        }
         if run, proxyOnly == nil {
             guard !CLIOrchestrator.localNetworkHeldLocked() else {
                 cancelProxyOnlyRetry()

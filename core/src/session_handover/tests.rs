@@ -1335,3 +1335,16 @@ fn set_drop_protection_on_during_stopping_connect_prepares_restart() {
         "R4-B1: enabling drop protection while stopping.intent=Connect must emit PrepareRestart: {enable:?}"
     );
 }
+
+#[test]
+fn start_login_holder_stops_proxy_only_before_pre_login_pf() {
+    // R4-B3: starting pre-login PF protection must stop any running proxy-only
+    // session first so standalone proxy DNS/routing neither interferes with
+    // pre-login checks nor stays active behind a pre-login PF block.
+    let mut sm = SessionHandover::new(true, false);
+    let actions = sm.handle(Event::StartLoginHolder);
+    assert!(
+        actions.contains(&Action::StopProxyOnly { handover: false }),
+        "R4-B3: StartLoginHolder must stop proxy-only before arming pre-login PF: {actions:?}"
+    );
+}

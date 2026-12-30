@@ -131,7 +131,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The service reports an active own-connection block or a hold
     /// remaining after disconnect (DESIGN.md §20.9, §103).
     @Published var networkHeld = false {
-        didSet { updateHoldReminder() }
+        didSet {
+            if networkHeld && proxyOnlyRunning { proxyOnlyRunning = false; updateEgressMonitoring() }
+            updateHoldReminder()
+        }
     }
     /// The restore did not get an answer from the background service
     /// in 5 s (DESIGN.md §25.5, F9): the panel then offers the forced

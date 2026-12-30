@@ -2308,6 +2308,39 @@ struct SessionHarness {
                   "unprepared failure published non-empty detail (got '\(statusDetail(session))')")
             check(disconnect(session), "released failure hold")
             assertReleased(scenario)
+        case "prelogin-stops-proxy-only-and-distinguishes-pf-hold":
+            // R4-B3:
+            // (1) Starting pre-login protection stops any running proxy-only session
+            //     so it cannot stay active behind a pre-login PF block.
+            // (2) While PF holds (normal protection hold), reconcileProxyOnly reports
+            //     "网络已拦截，只开代理已暂停" rather than misreporting "本地网络恢复未确认".
+            let rules = "proxy:0:127.0.0.1:18080:http\nproxyrule:0:example.test\n"
+            check(sync { session.setDirectRuleText(rules, withReply: $0) } == true, "proxy rules set")
+            let started: (Bool, String)? = sync { reply in
+                session.setProxyOnly(true) { running, reason in reply((running, reason)) }
+            }
+            check(started?.0 == true, "proxy-only running before protected login")
+            let cutoff = DispatchTime.now() + .milliseconds(2500)
+            let prelogin: (UInt64, Bool, String)? = sync { reply in
+                session.requestProtectedLogin("vpn.example.test", candidate: "", rejected: false,
+                                              allowPreparation: false, deadline: cutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check(prelogin?.1 == false && NetworkGuard.shared.isHoldingLocked,
+                  "uncached protected login armed pre-login PF block")
+            let proxyStillRunning: Bool = session.queue.sync { session.proxyOnly != nil }
+            check(!proxyStillRunning, "StartLoginHolder stopped proxy-only before pre-login PF")
+            let retryProxy: (Bool, String)? = sync { reply in
+                session.setProxyOnly(true) { running, reason in reply((running, reason)) }
+            }
+            check(retryProxy?.0 == false && retryProxy?.1 == "网络已拦截，只开代理已暂停",
+                  "reconcileProxyOnly distinguishes PF hold from unconfirmed recovery (got '\(retryProxy?.1 ?? "")')")
+            check(disconnect(session), "disconnect releases pre-login PF")
+            let resumed: Bool = waitFor(3) { session.queue.sync { session.proxyOnly != nil } }
+            check(resumed, "proxy-only resumed automatically after disconnect released PF")
+            _ = sync { reply in session.setProxyOnly(false) { running, _ in reply(running) } }
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1
