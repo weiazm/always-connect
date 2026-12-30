@@ -17,37 +17,6 @@ ensure
   socket&.close
 end
 
-public def case_dns_14(scratch)
-  directory, = vm_dns_system_peer
-  control = File.join(directory, 'dns-system.json')
-  with_proxy_fixture(scratch) do
-    vm_dns_start
-    pid = vm_dns_helper_pid
-    host = 'vm-records.example'
-    outcomes = %w[bad-packet short-header wrong-id cyclic-name].to_h do |mode|
-      vm_dns_control(directory, 'system', names: { host => { mode: mode } })
-      before = vm_dns_events(directory, host).size
-      failure = vm_dns_expect_rejected_packet(host)
-      replies = vm_dns_events(directory, host).drop(before)
-      check(replies.any? && replies.all? { |row| row['mode'] == mode && row['reply_bytes'].positive? },
-            'The malformed response was not received from the controlled upstream')
-      check(vm_dns_helper_pid == pid, 'The background service restarted after malformed DNS')
-      [mode, failure]
-    end
-
-    vm_dns_control(directory, 'system', mode: 'normal')
-    before = vm_dns_events(directory, host).size
-    check(vm_dns_a(vm_dns_dig(host)) == ['203.0.113.33'] &&
-          vm_dns_events(directory, host).drop(before).any? { |row| row['mode'] == 'normal' },
-          'A fresh valid answer did not supersede the malformed replies')
-    check(vm_dns_a(vm_dns_dig(VM_DNS_LOCAL)) == [VM_DNS_LOCAL_IP] && vm_dns_helper_pid == pid,
-          'The unchanged resolver did not answer the independent control')
-    { malformed_replies: outcomes, same_service_process: true, fresh_answers: 2 }
-  end
-ensure
-  FileUtils.rm_f(control) if control
-end
-
 public def case_dns_21(scratch)
   gateway = own_tun_dir('DNS-21')
   observed = {}

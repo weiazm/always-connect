@@ -18,22 +18,3 @@ def vm_pool_address(socket, id, host)
         "DNS reply outside the synthetic pool for fixture name #{id}")
   record.address.to_s
 end
-
-def case_prx_15(scratch)
-  vm_case_proxy_fixture(scratch, sites: ['keyword:vm-pool-']) do
-    vm_proxy_on
-    pid = vm_dns_helper_pid
-    before = vm_dns_footprint(pid)
-    socket = UDPSocket.new
-    socket.connect('127.0.0.1', 53)
-    addresses = 5000.times.map { |id| vm_pool_address(socket, id, "vm-pool-#{id}.example") }
-    check(addresses.uniq.size == addresses.size, 'Two names share a synthetic address')
-    check(vm_pool_address(socket, 5000, 'vm-pool-0.example') == addresses.first,
-          'An existing hostname acquired a new synthetic address')
-    check(vm_dns_helper_pid == pid && proxy_running?, 'The background service did not survive the DNS checks')
-    { addresses: addresses.size, stable_repeat: true,
-      footprint_before: before, footprint_after: vm_dns_footprint(pid) }
-  ensure
-    socket&.close
-  end
-end

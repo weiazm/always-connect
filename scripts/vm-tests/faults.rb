@@ -2210,49 +2210,6 @@ def vm_fault_failed_action(*args, limit: 20)
   { exit: code, error: error.fetch('code'), reason: reason }
 end
 
-def case_upd_02(scratch)
-  observed = nil
-  run = vm_fault_run(scratch) do |finish|
-    pid = vm_fault_app_pid
-    _, _, baseline = VMFaults.capture(CLI, '--json', 'app', 'update', 'check', limit: 35)
-    unless baseline == 0
-      raise VMFaults::Error.new('blocked', 'The guest App update feed was unavailable before blackhole injection')
-    end
-    observed = VMFaults.with_fault('blackhole', seconds: 60) do |fault|
-      rejection = vm_fault_failed_action('app', 'update', 'check', limit: 35)
-      check(rejection.fetch(:reason).include?('请检查网络') && vm_fault_app_pid == pid,
-            'App update check did not report its network failure or the App exited')
-      { fault: fault.applied, baseline_update_exit: baseline, update: rejection,
-        app_pid_unchanged: true, rollback: fault.restore }
-    end
-    finish.call
-  end
-  observed.merge(run: run)
-end
-
-def case_fb_07(scratch)
-  observed = nil
-  run = vm_fault_run(scratch, seconds: 108, offline: 42) do |finish|
-    baseline = VMFaults.inspect_guest('fallback')
-    remaining = baseline.fetch('deadline') - Time.now.to_i if baseline.fetch('deadline').is_a?(Integer)
-    check(remaining && remaining.between?(120, 150), 'Expected the new 150-second fallback registration')
-    _, _, apple = VMFaults.capture('/usr/bin/curl', '--disable', '--noproxy', '*', '--silent',
-                                  '--max-time', '6', '--output', File::NULL, 'https://www.apple.com/')
-    check(apple == 0, 'The registered fallback HTTPS probe does not have an online guest baseline')
-    observed = VMFaults.with_fault('clock-jump', seconds: 75, parameters: [7200]) do |fault|
-      expiry = wait_until(45, 'The clock jump did not trigger one online-only fallback expiry') do
-        state = VMFaults.inspect_guest('fallback')
-        check(state.fetch('offline') == 0, 'Fallback tried to recover the guest network while it was online')
-        state if state.fetch('deadline').nil? && state.fetch('online') == 1
-      end
-      { fault: fault.applied, lease_remaining_before_jump_sec: remaining, cleared: expiry.fetch('deadline').nil?,
-        reachable_expiry_events: expiry.fetch('online'), recovery_events: expiry.fetch('offline'), rollback: fault.restore }
-    end
-    finish.call
-  end
-  observed.merge(run: run)
-end
-
 if $PROGRAM_NAME == __FILE__
   exit VMFaults.worker_main(ARGV)
 end

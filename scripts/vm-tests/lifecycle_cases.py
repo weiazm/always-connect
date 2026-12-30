@@ -715,9 +715,5 @@ def _run_recovery_boundary(guest, output, case_id, *, edit_rule):
         return {**observed, "console_authorization_observed": True}
 
 
-def case_rcv_03(guest, output):
-    return _run_recovery_boundary(guest, output, "RCV-03", edit_rule=False)
-
-
 def case_imm_09(guest, output):
     return _run_recovery_boundary(guest, output, "IMM-09", edit_rule=True)

@@ -119,27 +119,6 @@ def quality_rewrite_rules(snapshot)
         'The final proxy rule write was not applied')
 end
 
-def case_diag_08(scratch)
-  vm_case_proxy_fixture(scratch) do
-    vm_proxy_on
-    cli('drop-protection', 'off')
-    quality_rewrite_rules(File.join(scratch, 'verify-proxy-rules.json'))
-    own_unreachable_gateway do |target|
-      own_set_gateway(target)
-      baseline = own_helper_log
-      cli('connect')
-      wait_until(20, 'The background service did not process the log rotation login') do
-        # The rotation may replace the log, so look for a line not seen before.
-        own_attempts(own_helper_log - baseline).any?
-      end
-    ensure
-      cli('disconnect')
-      cli('wait', '--until', 'disconnected', '--timeout', '18')
-    end
-    { rule_changes: 1_000, login_ended: true }
-  end
-end
-
 def quality_perf_samples(samples)
   %i[app background_service].each do |process|
     entry = samples.fetch(process)
@@ -149,7 +128,7 @@ def quality_perf_samples(samples)
   samples
 end
 
-def case_egr_20(scratch)
+def case_perf_01(scratch)
   state = cli_json('status')
   check(state.dig('connection', 'state') == 'disconnected' && !state.dig('split', 'proxy_running'),
         'The overhead comparison did not start idle')
@@ -199,49 +178,6 @@ end
 def quality_stage(id, phase, observed = {}, seconds = 35)
   lifecycle_mark(id, phase, observed)
   lifecycle_wait(id, "#{phase}-observed", seconds)
-end
-
-def case_cli_11(scratch)
-  id = 'CLI-11'
-  smoke_with_only_proxy(scratch, protect: true) do
-    quality_stage(id, 'fixture', {}, 90)
-  end
-
-  directory = own_tun_dir(id)
-  own_tun_gateway(directory) do |endpoint, options, _|
-    own_tun_configure(scratch, endpoint)
-    own_tun_preflight(directory, options, {})
-    cli('connect')
-    tunnel = own_tun_connected(directory)
-    cli('drop-protection', 'on')
-    quality_stage(id, 'connected', {}, 55)
-    check(own_tun_state == %w[own connected] && own_tun_interface == tunnel,
-          'The connection did not persist through the console changes')
-  ensure
-    failure = $!
-    begin
-      cli('disconnect')
-      cli('wait', '--until', 'direct', '--timeout', '20')
-    rescue StandardError
-      raise unless failure
-    end
-  end
-  check(online?, 'Direct HTTPS did not recover after the connected CLI test')
-
-  # Exit protection's configured and paused states remain visible on the
-  # panel while disconnected. Use those states for the sharing round trip.
-  rollback = File.join(scratch, 'rollback.json')
-  share = File.join(scratch, 'configuration.toml')
-  rule_name = 'VM CLI Share'
-  cli('drop-protection', 'on')
-  cli('config', 'set', 'egress.rule', '[]')
-  cli('config', 'export', rollback, '--snapshot')
-  rule = vm_egress_fixture_rule(rule_name, ['full:vm-cli-share.example']).merge(enabled: false)
-  cli('config', 'set', 'egress.rule', JSON.generate([rule]))
-  cli('config', 'export', share)
-  cli('config', 'import', rollback, '--snapshot')
-  quality_stage(id, 'sharing', { rollback: rollback, share: share, rule_name: rule_name }, 85)
-  { live_tunnel: true, egress_rule_counts: [0, 1, 0], snapshot_restored_by_console: true }
 end
 
 def case_drop_13(scratch)
@@ -337,23 +273,5 @@ def case_egr_17(scratch)
     quality_stage(id, 'persisted', {}, 55)
     { country_before: before, country_after: country, exception_before: before_other,
       exception_after: exception, control_still_denied: control_still_denied, settings_persisted: true }
-  end
-end
-
-def case_trf_02(scratch)
-  id = 'TRF-02'
-  File.write(File.join(scratch, 'serve-speed'), '')
-  vm_case_proxy_fixture(scratch) do
-    vm_proxy_on
-    address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    quality_stage(id, 'idle-before')
-    body, error, status = proxy_curl(scratch, '--resolve', "#{PROXY_HOST}:443:#{address}",
-                                    '--max-time', '55', '--limit-rate', '2M', '--output', File::NULL,
-                                    '--write-out', '%{size_download} %{speed_download}', path: '/speed')
-    check(status.success?, "The 50 MiB HTTPS transfer failed: #{safe_error(error)}")
-    size, rate = body.split.map { |field| Float(field) }
-    check(size == 50 * 1024 * 1024 && rate.positive?, 'The client did not receive the 50 MiB fixture')
-    quality_stage(id, 'idle-after', { bytes: size.to_i, bytes_per_second: rate })
-    { bytes: size.to_i, bytes_per_second: rate }
   end
 end

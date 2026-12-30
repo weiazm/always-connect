@@ -121,7 +121,7 @@ class UpgradeTests(unittest.TestCase):
                     _automatic_update=lambda *_, **__: {"matching_service": True},
                     _version=lambda _: guest.version, _https=lambda _: 200,
                     _status=lambda _: {"helper": {"matches_bundle": True}})):
-                return service_cases.case_upd_03(guest, work), guest
+                return service_cases._run_upgrade_migration_flow(guest, work), guest
 
     def test_only_the_pinned_release_while_it_is_the_newest_older_one(self):
         observed, guest = self.upgrade("0.7.24", ["v0.7.24", "v0.7.21"])

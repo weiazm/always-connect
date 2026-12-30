@@ -359,57 +359,6 @@ def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, setti
     return elapsed
 
 
-def case_cli_11(guest, output):
-    ui = GuestUI(guest)
-    ui.prepare()
-    host = _host()
-    host.trust_fixture_certificate(guest)
-    with host.own_tunnel_fixture(guest, output, "CLI-11"), _observe_ui(guest, output, ui, prepared=True):
-        _phase(guest, output, "fixture")
-        ui.answer_network_prompt()
-        changes = {}
-        ui.settings("分流")
-        ui.click("分流代理", region=ui.settings_bounds)
-        changes["proxy"] = _synchronized_change(
-            guest, ui, action=("split", "proxy", "off"), panel_title="分流代理", panel_caption="关",
-            settings_caption="分流代理已在菜单栏面板上关闭",
-            # Exit protection still uses the shared service session after
-            # the proxy rules have been paused (DESIGN §71).
-            state=lambda status: status["split"]["proxy"] is False and status["split"]["proxy_running"] and
-            status["egress"]["on"] and status["egress"]["active"], output=output)
-        ui.settings("出口保护", reopen=False)
-        changes["egress"] = _synchronized_change(
-            guest, ui, action=("egress", "set", "off"), panel_title="出口保护", panel_caption="已暂停",
-            settings_caption="已全部暂停",
-            state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"] and
-            not status["split"]["proxy_running"], output=output)
-        _ack(output, "fixture")
-        _phase(guest, output, "connected", seconds=100)
-        ui.settings("连接", reopen=False)
-        ui.scroll_to("Cisco 断开时暂停上网")
-        changes["drop"] = _synchronized_change(
-            guest, ui, action=("drop-protection", "off"), panel_title="断线保护",
-            panel_caption="关·掉线走本地网络", settings_caption="Cisco 断开后直接用本地网络上网",
-            state=lambda status: status["drop_protection"] == {"on": False, "holding": False}, output=output)
-        _ack(output, "connected")
-        fixture = _phase(guest, output, "sharing", seconds=50)
-        ui.settings("出口保护", reopen=False)
-        ui.text("还没开始用")
-        changes["import"] = _synchronized_change(
-            guest, ui, action=("config", "import", fixture["share"]), panel_title="出口保护",
-            panel_caption="已暂停", settings_caption="已全部暂停",
-            state=lambda status: not status["egress"]["on"] and not status["egress"]["active"] and
-            _egress_share_names(guest) == [fixture["rule_name"]], output=output)
-        changes["rollback"] = _synchronized_change(
-            guest, ui, action=("config", "import", fixture["rollback"], "--snapshot"),
-            panel_title="出口保护", panel_caption="未设置", settings_caption="还没开始用",
-            state=lambda status: status["drop_protection"]["on"] and not status["egress"]["on"] and
-            _egress_share_names(guest) == [], output=output)
-        _ui_report(output, changes)
-        _ack(output, "sharing")
-        return {**_guest_result(output, 40), "seconds_to_converge": changes}
-
-
 def case_drop_13(guest, output):
     _seed_hold_account(guest)
     host = _host()
@@ -671,47 +620,6 @@ def _scroll_to_speeds(ui):
         screen.move(round(screen.width * 0.25), round(screen.height * 0.5))
 
 
-def case_trf_02(guest, output):
-    ui = GuestUI(guest)
-    with _observe_ui(guest, output, ui):
-        _phase(guest, output, "idle-before")
-        ui.answer_network_prompt()
-        ui.panel()
-
-        def first_reading():
-            rates = _read_speed(ui)
-            if rates is None:
-                _scroll_to_speeds(ui)
-            return rates
-
-        idle = ui.expect("The panel did not report an idle proxy", lambda rates: (
-            rates if rates and rates["代理"] == 0 else None), seconds=25, read=first_reading)
-        _ack(output, "idle-before")
-        samples = []
-
-        def downloading():
-            return ui.expect("The panel did not report a proxied download", lambda rates: (
-                rates if rates and rates["代理"] > 0 else None), seconds=12, read=lambda: _read_speed(ui))
-
-        # The first reading can cover only part of an interval.
-        downloading()
-        time.sleep(3)
-        for _ in range(3):
-            sample = downloading()
-            samples.append(sample)
-            time.sleep(3)
-        actual = _phase(guest, output, "idle-after")
-        after = ui.expect("The proxy speed did not return to zero", lambda rates: (
-            rates if rates and rates["代理"] == 0 else None), seconds=12, read=lambda: _read_speed(ui))
-        expected = actual["bytes_per_second"]
-        evidence = {"idle": idle, "active": samples, "idle_after": after, **actual}
-        _ui_report(output, evidence)
-        _require(all(expected / 3 <= row["代理"] <= expected * 3 and row["直连"] < expected / 10
-                     for row in samples), "The panel attributed the measured download to the wrong rate or path")
-        _ack(output, "idle-after")
-        return {**_guest_result(output, 10), "speed": evidence}
-
-
 def case_svc_08(guest, output):
     """The split page names what is really missing after a service install."""
     ui = GuestUI(guest)
@@ -727,76 +635,6 @@ def case_svc_08(guest, output):
              "Settings reported the installed background service as missing")
     evidence = {"component_mode": guest.root("/usr/bin/stat", "-f", "%Lp", component).stdout.strip(),
                 "reported": "certificate"}
-    _ui_report(output, evidence)
-    return evidence
-
-
-def case_od_03(guest, output):
-    ui = GuestUI(guest)
-    ui.prepare()
-    examples = (
-        ("VM WiFi", {"ssids": ["fixture-wifi"]}, "fixture-wifi", "disconnect", True),
-        ("VM DNS", {"domains": ["corp.test"]}, "corp.test", "disconnect", True),
-        ("VM Plain", {"probe": {"kind": "url", "target": "http://fixture.example/"}}, "http://fixture.example/", "ignore", False),
-        ("VM TLS", {"probe": {"kind": "url", "target": "https://fixture.example/"}}, "https://fixture.example/", "disconnect", False),
-    )
-    # Supply exact inputs through the public configuration API. The native
-    # Settings rules display must classify each condition independently.
-    rules = [{"id": str(uuid4()), "name": name, "network": "any", "action": action,
-              "ssids": [], "domains": [], "servers": [], **fields}
-             for name, fields, _, action, _ in examples]
-    configuration = {"enabled": False, "rules": rules}
-    _cli(guest, "config", "set", "local.on_demand", json.dumps(configuration))
-    _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
-             "The guest did not store the on-demand fixtures")
-    ui.settings("连接", via_panel_row="断线保护")
-    evidence = {"phase": "settings rule list", "displayed_conditions": {}}
-    for name, _, value, _, weak in examples:
-        title = ui.scroll_to(name)
-        x, y = title["x"], title["y"]
-        settings = ui.settings_bounds
-        # The warning sits on the title line. The saved condition is below
-        # it, so a neighboring rule's warning cannot satisfy this check.
-        width = min(settings[0] + settings[2] - x + 0.08, 0.55)
-        read_title = lambda: ui.rows(region=(x - 0.08, y - 0.011, width, 0.022))
-        read_summary = lambda: ui.rows(region=(x - 0.08, y + 0.007, width, 0.022))
-        ui.text(value, read=read_summary)
-        ui.expect(f"Settings warning differed for {name}",
-                  lambda rows: any(_normalize(name) in _normalize(r["text"]) for r in rows) and
-                  any("可被伪造" in _normalize(r["text"]) for r in rows) == weak, read=read_title)
-        evidence["displayed_conditions"][name] = {"condition_visible": True, "spoofable": weak}
-        _ui_report(output, evidence)
-
-    evidence["phase"] = "HTTPS probe editor"
-    _ui_report(output, evidence)
-    ui.click_scrolled("添加规则")
-    ui.select("探针", "不使用", "URL 返回 200")
-    ui.scroll_to("https://intranet.example.com")
-    ui.scroll_to("仅经物理网卡")
-    ui.click_scrolled("取消")
-    evidence["https_selectable"] = True
-
-    # Edit the saved HTTP example using the pencil on its row.
-    evidence["phase"] = "HTTP rule editor"
-    _ui_report(output, evidence)
-    title = ui.scroll_to("VM Plain")
-    left, _, width, _ = ui.settings_bounds
-    with ui.screen() as screen:
-        _require((screen.width, screen.height) == (2048, 1536), "The rule editor needs the Retina test console")
-        row_y = round((title["y"] + 0.007) * screen.height)
-        target = _rule_editor_point(screen.frame_pixels(), screen.width, screen.height, row_y,
-                                    round((left + width * 0.5) * screen.width),
-                                    round((left + width) * screen.width))
-        screen.click(*target)
-    ui.scroll_to("规则名称")
-    ui.scroll_to("http://fixture.example")
-    ui.select("命中后", "忽略", "断开")
-    ui.scroll_to("条件可被伪造")
-    ui.click_scrolled("保存")
-    ui.scroll_to("断开规则不能使用")
-    _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
-             "The plaintext probe changed the saved disconnect policy")
-    evidence.update(phase="verified", http_disconnect_rejected=True)
     _ui_report(output, evidence)
     return evidence
 

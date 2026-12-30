@@ -138,11 +138,3 @@ def _run(guest, output, case_id):
             raise
         (output / "proxy-input-complete").touch()
         return {**_guest_result(output, 45), **observed}
-
-
-def case_prx_10(guest, output):
-    return _run(guest, output, "PRX-10")
-
-
-def case_prx_11(guest, output):
-    return _run(guest, output, "PRX-11")

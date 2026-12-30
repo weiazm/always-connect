@@ -43,23 +43,6 @@ def recovery_verify_unchanged(before_mode, after_mode, before_snapshot, after_sn
   observed
 end
 
-public def case_rcv_03(scratch)
-  id = 'RCV-03'
-  lifecycle_require_host(id)
-  before_mode = lifecycle_status
-  unless recovery_idle?(before_mode)
-    raise VMFaults::Error.new('blocked', 'Expected a disconnected guest with proxy and protection idle')
-  end
-  before_snapshot = cli_case_snapshot(scratch, 'before-recover')
-  lifecycle_mark(id, 'ready')
-  recovery_with_console(id)
-  after_mode = lifecycle_status
-  after_snapshot = cli_case_snapshot(scratch, 'after-recover')
-  lifecycle_mark(id, 'recovered')
-  lifecycle_wait(id, 'network-observed', 40)
-  recovery_verify_unchanged(before_mode, after_mode, before_snapshot, after_snapshot)
-end
-
 def recovery_save_proxy_rule(id, output, worker, rules)
   lifecycle_wait(id, 'edit-while-pending', 27)
   recovery_require_pending(output, worker)

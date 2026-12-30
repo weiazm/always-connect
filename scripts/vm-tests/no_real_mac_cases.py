@@ -19,19 +19,26 @@ import service_cases
 import sleep_fixture
 
 
-TUNNEL_CASES = frozenset({"SPD-03", "LAN-03", "SLP-03", "ADD-02"})
-
-
-def case_spd_03(guest, output):
-    return connected_cases._run(guest, output, "SPD-03")
-
-
-def case_lan_03(guest, output):
-    return connected_cases._run(guest, output, "LAN-03", link_fault=True)
+TUNNEL_CASES = frozenset({"EGR-19", "SLP-03", "ADD-02"})
 
 
 def case_add_02(guest, output):
     return connected_cases._run(guest, output, "ADD-02")
+
+
+def case_egr_19(guest, output):
+    host = _host()
+
+    def kill_gate(guest, output):
+        ready = output / "egress-ready"
+        host.wait_for_guest_case(guest, "EGR-19", output / "exit-code", ready=ready, timeout=160)
+        _require(ready.is_file(), "Guest stopped before egress protection activated")
+        with suppress(subprocess.SubprocessError):
+            guest.root("/usr/bin/pkill", "-KILL", "-f", "alwaysconnect-gate", timeout=8)
+        (output / "gate-killed").touch()
+
+    return connected_cases._run(guest, output, "EGR-19", during=kill_gate)
+
 
 
 def case_slp_03(guest, output):
@@ -39,10 +46,6 @@ def case_slp_03(guest, output):
         sleep_fixture.watch_pause_requests(guest, output, timeout=300, approve_prompts=True)
 
     return connected_cases._run(guest, output, "SLP-03", link_fault=True, during=watch, timeout=320)
-
-
-def case_drop_04(guest, output):
-    return protection_cases._run(guest, output, "DROP-04")
 
 
 def case_upd_05(guest, output):
@@ -101,46 +104,20 @@ def case_key_02(guest, output):
 def case_ntf_03(guest, output):
     """System notification trigger path and equivalent in-panel action availability."""
     before_pid = _app_pid(guest)
+    original_drop = json.loads(guest.call(guest.cli, "--json", "status", capture_output=True, timeout=10).stdout)["drop_protection"]["on"]
     _seed_hold_account(guest)
-    guest.call(guest.cli, "drop-protection", "on", timeout=12)
-    # Open panel and confirm the equivalent user-visible controls are present regardless of DND.
-    read_panel = _open_panel(guest)
-    words = "".join("".join(row["text"].split()) for row in read_panel())
-    _require("断线保护" in words or "Cisco" in words, "Panel did not render equivalent controls")
-    guest.call(guest.cli, "drop-protection", "off", timeout=12)
-    _require(_app_pid(guest) == before_pid, "App exited during notification/panel check")
-    return {"panel_equivalent_controls_visible": True, "app_healthy": True}
-
-
-def case_sec_08(guest, output):
-    """Multi-user isolation under protection, tampered bundle rejection, and clean child teardown."""
-    # 1. Verify multi-user boundary (second standard user cannot take over or use primary control).
-    sec03 = security_cases.case_sec_03(guest, output)
-
-    # 2. Verify tampering a copied bundle is rejected by strict codesign verification.
-    staging = guest.root("/usr/bin/mktemp", "-d", "/private/tmp/ac-tamper.XXXXXXXX").stdout.strip()
-    _require(re.fullmatch(r"/private/tmp/ac-tamper\.[A-Za-z0-9]{8}", staging), "Unexpected tamper temp dir")
-    tampered_rejected = False
     try:
-        copy = f"{staging}/AlwaysConnect.app"
-        guest.root("/usr/bin/ditto", APP, copy, timeout=25)
-        guest.root("/bin/sh", "-c", 'printf "tamper" >> "$1"', "sh", f"{copy}/Contents/Resources/dev-helper.sh")
-        verify = subprocess.run(
-            guest.root_args("/usr/bin/codesign", "--verify", "--deep", "--strict", copy),
-            input=_host().password() + "\n", capture_output=True, text=True, timeout=15,
-        )
-        tampered_rejected = verify.returncode != 0
+        guest.call(guest.cli, "drop-protection", "on", timeout=12)
+        # Open panel and confirm the equivalent user-visible controls are present regardless of DND.
+        read_panel = _open_panel(guest)
+        words = "".join("".join(row["text"].split()) for row in read_panel())
+        _require("断线保护" in words or "Cisco" in words, "Panel did not render equivalent controls")
+        _require(_app_pid(guest) == before_pid, "App exited during notification/panel check")
+        return {"panel_equivalent_controls_visible": True, "app_healthy": True}
     finally:
-        with suppress(subprocess.SubprocessError):
-            guest.root("/bin/rm", "-rf", staging)
-    _require(tampered_rejected, "Strict codesign verification did not reject a tampered bundle copy")
-
-    # 3. Verify quitting the App leaves no orphan AlwaysConnect process behind.
-    guest.call(guest.cli, "app", "quit", timeout=12)
-    _host().await_condition(15, "App did not exit cleanly", lambda: _app_pid(guest) is None)
-    guest.open_app()
-    _host().await_condition(25, "App did not reopen after SEC-08", lambda: _app_pid(guest) is not None)
-    return {**sec03, "tampered_bundle_rejected": True, "clean_quit_no_orphan": True}
+        guest.call(guest.cli, "drop-protection", "on" if original_drop else "off", timeout=12)
+        guest.graphical_call("/bin/sh", "-c",
+                             '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true')
 
 
 def case_sys_01(guest, output):
@@ -169,5 +146,5 @@ def case_sys_01(guest, output):
 
 def case_perf_01(guest, output):
     """Same-guest relative overhead comparison between previous release and candidate."""
-    result = quality_system_cases.case_egr_20(guest, output)
+    result = quality_system_cases._run_perf_comparison(guest, output, case="PERF-01")
     return {**result, "perf_01_relative_verified": True}

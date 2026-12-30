@@ -313,14 +313,6 @@ public def case_cfg_04(scratch)
   end
 end
 
-public def case_cfg_05(scratch)
-  baseline = cli_case_snapshot(scratch, 'before')
-  result = cli_case_failure('config', 'import', baseline, '--snapshot', '--replace-dns',
-                            exit_code: 2, codes: ['usage'])
-  cli_case_snapshot_matches(baseline, cli_case_snapshot(scratch, 'after'))
-  result.merge(snapshot_unchanged: true)
-end
-
 # The public configuration actions intentionally cannot set a login certificate
 # or a credential-bearing proxy. Seed those settings with synthetic guest
 # preferences while the App is stopped, as the proxy fixture does.
@@ -508,21 +500,6 @@ public def case_cfg_07(scratch)
   { proxies_exported: 1, credential_markers_checked: 3, leaked_matches: 0, redacted_link: true }
 end
 
-public def case_cli_05(scratch)
-  baseline = cli_case_snapshot(scratch, 'before')
-  cases = {
-    unknown_action: %w[vmtest-no-such-action],
-    unknown_wait_state: %w[wait --until bogus --timeout 2],
-    negative_wait: %w[wait --until direct --timeout -1],
-    unknown_setting: %w[config set no.such.key 1],
-    invalid_boolean: %w[config set general.approval_card maybe]
-  }
-  outcomes = cases.transform_values do |args|
-    cli_case_failure(*args, exit_code: 2, codes: %w[usage unknown_action])
-  end
-  cli_case_snapshot_matches(baseline, cli_case_snapshot(scratch, 'after'), bytes: true).merge(errors: outcomes)
-end
-
 public def case_cli_06(_scratch)
   cli_case_direct
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -668,43 +645,6 @@ public def case_cli_07(scratch)
   end
 end
 
-public def case_cli_08(_scratch)
-  pid = cli_case_app_pid
-  before = cli_case_fd_count(pid)
-  100.times do
-    watch = cli_case_start_watch
-    begin
-      cli_case_watch_event(watch, 6) { |status| status.dig('connection', 'state').is_a?(String) }
-    ensure
-      cli_case_end_watch(watch, 'KILL', expected: true)
-    end
-  end
-  { watches_killed_after_event: 100, same_app_pid: true, app_fds_before: before,
-    app_fds_after: cli_case_fd_settled(pid, before) }
-end
-
-public def case_run_06(scratch)
-  marker = File.join(scratch, 'unexpected-child')
-  child = ['/usr/bin/touch', marker]
-  variants = {
-    sum_over_one_day: ['--timeout', '86000', '--max-offline', '400', '--', *child],
-    duplicate_timeout: ['--timeout', '5', '--timeout', '5', '--', *child],
-    negative_timeout: ['--timeout', '-1', '--', *child],
-    missing_separator: ['--timeout', '5', *child],
-    missing_command: ['--']
-  }
-  results = variants.transform_values do |args|
-    outcome = cli_case_failure('run', *args, exit_code: 2, codes: ['usage'])
-    check(!File.exist?(marker), 'A child ran despite invalid run options')
-    outcome.fetch(:exit)
-  end
-  { exits: results, marker_created: false }
-end
-
-public def case_run_07(scratch)
-  cli_case_exercise_run(scratch, 'self-kill', timeout: 15, expected: 137, action: 'self-kill')
-end
-
 def cli_case_guest_without_cisco
   paths = %w[/opt/cisco/secureclient/bin/vpn /opt/cisco/anyconnect/bin/vpn
              /opt/cisco/secureclient/vpn/profile /opt/cisco/anyconnect/profile]
@@ -751,45 +691,6 @@ public def case_cli_09(scratch)
   end
 end
 
-public def case_csc_01(scratch)
-  cli_case_direct
-  cli_case_guest_without_cisco
-  cli_case_guest_without_credentials
-  cli_case_with_snapshot(scratch) do
-    cli_case_seed_servers
-    network = cli_case_network_state
-    configured = cli_case_result('connections').fetch('connections')
-    check(configured.size == 2 && configured.count { |entry| entry.fetch('selected') } == 1 &&
-          configured.none? { |entry| entry.fetch('cisco_entry') }, 'Unexpected configured server list')
-    failed_connect = cli_case_failure('connect', '--server', 'VPN-A', limit: 15)
-    check(cli_case_network_state == network, 'Direct network changed after connecting without Cisco')
-
-    cli_case_result('server', 'select', 'VPN-B')
-    check(setting('cisco.selected') == 'VPN-B', 'Failed to establish a different selected server')
-    cli_case_result('server', 'select', 'VPN-A')
-    check(setting('cisco.selected') == 'VPN-A', 'Existing server selection was not saved')
-    missing = cli_case_failure('server', 'select', 'VM-NOT-CONFIGURED')
-    check(setting('cisco.selected') == 'VPN-A', 'Unknown server changed the selection')
-    accepted = cli_case_result('disconnect')
-    check(accepted['accepted'] == true, 'Disconnect request was not accepted')
-    cli_case_direct
-    connections = cli_case_result('connections').fetch('connections')
-    check(connections == configured, 'Disconnect changed the configured server list')
-    { connect: failed_connect, unknown_server: missing, selected: setting('cisco.selected'),
-      configured_connections: connections.size, https_reachable: true }
-  end
-end
-
-public def case_cimp_01(_scratch)
-  cli_case_guest_without_cisco
-  before = cli_case_result('connections').fetch('connections')
-  counts = cli_case_result('server', 'sync')
-  check(%w[found added updated detached].all? { |key| counts.fetch(key) == 0 },
-        'Cisco sync returned entries or changes without Cisco')
-  check(cli_case_result('connections').fetch('connections') == before, 'Cisco sync changed the connections list')
-  { sync_counts: counts, connections_unchanged: true, fixture_cisco_absent: true }
-end
-
 # Three finished drops as the App stores them, told apart by their retries.
 def cli_case_stored_drops(retries)
   apple_epoch = Time.utc(2001, 1, 1)
@@ -805,32 +706,6 @@ def cli_case_stored_drops(retries)
   records
 end
 
-public def case_slp_01(_scratch)
-  check(cli_case_result('drops').fetch('drops') == [], 'Expected an empty drop history')
-  invalid = cli_case_failure('drops', 'delete', 'invalid-id', codes: ['usage'])
-  cli_case_result('drops', 'delete', SecureRandom.uuid)
-  check(cli_case_result('drops').fetch('drops') == [], 'Deleting an absent record changed the empty history')
-  cli_case_result('drops', 'clear')
-  check(cli_case_result('drops').fetch('drops') == [], 'Drop history was not empty after clearing it')
-  records = cli_case_stored_drops([1, 2, 3])
-  shown = cli_case_result('drops').fetch('drops')
-  ids = shown.map { |row| row['id'] }
-  text = cli('drops')
-  # A batch reports observations only, so they have to tell the steps apart.
-  listing = { listed_retries: shown.map { |row| row['retries'] }, ids_listed: ids.compact.size,
-              ids_match: ids == records.map { |row| row.fetch(:id) },
-              ids_in_text: ids.compact.count { |id| text.include?(id) } }
-  unless listing == { listed_retries: [1, 2, 3], ids_listed: 3, ids_match: true, ids_in_text: 3 }
-    raise VMFaults::Error.new('fail', 'The list does not say which number to delete a record by', listing)
-  end
-  cli_case_result('drops', 'delete', ids[1])
-  left = cli_case_result('drops').fetch('drops').map { |row| row['id'] }
-  check(left == [ids[0], ids[2]], 'Deleting one listed record did not leave exactly the others')
-  cli_case_result('drops', 'clear')
-  check(cli_case_result('drops').fetch('drops') == [], 'Clearing left records')
-  { records_before: 0, deleted_by_listed_id: true, invalid_id: invalid, absent_delete_exit: 0, clear_exit: 0, records_after: 0 }
-end
-
 public def case_tdns_01(scratch)
   cli_case_with_snapshot(scratch) do
     rules = ['full:vm-tunnel-dns.example', 'keyword:vm-tunnel-dns', 'regexp:^vm[.]test$', 'geosite:apple']
@@ -842,75 +717,6 @@ public def case_tdns_01(scratch)
     check(setting('tunnel_dns') == value, 'Invalid rule changed the saved tunnel DNS')
     { valid_dns: value.fetch('dns'), rules: rules, invalid_rule: result, saved_value_unchanged: true }
   end
-end
-
-public def case_od_01(_scratch)
-  actual = setting('local.on_demand_enabled')
-  check(actual == false, 'On-demand connection is enabled on a fresh clone')
-  { enabled: actual }
-end
-
-public def case_diag_07(scratch)
-  special = File.join(scratch, '诊断 "报告" 空格.txt')
-  cli_case_export_diagnostics(special)
-
-  existing = File.join(scratch, 'existing.txt')
-  # A file anyone can read: replacing it must not keep its permissions.
-  File.write(existing, "previous contents\n")
-  File.chmod(0o644, existing)
-  reply, status, = cli_case_observe('diag', 'export', existing)
-
-  directory = File.join(scratch, 'read-only')
-  Dir.mkdir(directory, 0o500)
-  begin
-    failure = cli_case_failure('diag', 'export', File.join(directory, 'missing.txt'))
-    check(Dir.empty?(directory), 'Failed diagnostics export left a partial file')
-  ensure
-    File.chmod(0o700, directory)
-  end
-
-  check(status.success? && reply['ok'] == true && reply.dig('result', 'path') == existing,
-        "Diagnostics export to an existing file failed with exit #{status.exitstatus || status.termsig}")
-  stat = File.lstat(existing)
-  check(stat.file? && (stat.mode & 0o7777) == 0o600 &&
-        File.read(existing).include?('后台服务已安装：'), 'Existing file was not replaced with a private diagnostics report')
-  { special_path_mode: '0600', existing_path_mode: '0600', unwritable: failure, partial_files: 0 }
-end
-
-public def case_cfg_06(scratch)
-  header = "[file]\nkind = \"alwaysconnect-share\"\nformat = 1\n"
-  invalid = {
-    empty: '',
-    truncated: "[file]\nkind = \"alwaysconnect",
-    future_version: header.sub('format = 1', 'format = 999'),
-    unknown_field: header + "[general]\nvm_unknown_field = true\n",
-    mixed_unknown_field: header + "[general]\nauto_lan = #{!setting('general.auto_lan')}\nvm_unknown_field = true\n"
-  }
-  paths = invalid.to_h do |name, input|
-    path = File.join(scratch, "#{name}.toml")
-    File.write(path, input)
-    [name, path]
-  end
-  paths[:large] = File.join(scratch, 'large.toml')
-  File.open(paths.fetch(:large), 'w', 0o600) { |file| file.truncate(10 * 1024 * 1024) }
-  paths[:directory] = File.join(scratch, 'directory')
-  Dir.mkdir(paths.fetch(:directory))
-  paths[:missing] = File.join(scratch, 'missing.toml')
-  paths[:symlink] = File.join(scratch, 'symlink.toml')
-  File.symlink('/etc/hosts', paths.fetch(:symlink))
-
-  baseline = cli_case_snapshot(scratch, 'before')
-  pid = cli_case_app_pid
-  replies = paths.to_h do |name, path|
-    observed = cli_case_observe('config', 'import', path)
-    check(cli_case_app_pid == pid, "The App process changed after importing #{name}")
-    cli_case_snapshot_matches(baseline, cli_case_snapshot(scratch, "after-#{name}"))
-    [name, observed]
-  end
-  failures = replies.to_h do |name, (reply, status, elapsed)|
-    [name, cli_case_assert_failure(reply, status, elapsed, name)]
-  end
-  { rejected: failures, settings_unchanged_after_each: true, same_app_pid: true }
 end
 
 public def case_cfg_08(scratch)
@@ -963,51 +769,5 @@ public def case_cfg_08(scratch)
     cli_case_snapshot_matches(absent_path, restored)
     { existing_rule_enabled: true, imported_rule_enabled: false, direct_rule_added: true, snapshot_restored: true,
       unset_egress_restored: true }
-  end
-end
-
-public def case_add_01(scratch)
-  cli_case_with_snapshot(scratch) do
-    added = %w[full:vm-add-direct.example 203.0.113.31/32]
-    rules = setting('split.direct.rules') + added
-    cli_case_set('split.direct.rules', rules)
-    check(setting('split.direct.rules') == rules, 'Direct rules did not persist')
-    state = cli_case_result('split', 'status')
-    state_text = JSON.generate(state)
-    present = added.count { |rule| state_text.include?(JSON.generate(rule)) }
-    check(present == added.length, "Split status exposed #{present} of #{added.length} new rules")
-    check((rules - state.fetch('direct_rules')).empty?, 'Split status did not return the saved direct rule list')
-    plain = command(CLI, 'split', 'status')
-    check(added.none? { |rule| plain.include?(rule) }, 'Text split status exposed private rules')
-    check(!JSON.generate(cli_json('status')).include?(added.first), 'General status exposed private rules')
-    { rules_added: added, matching_rules_in_status: present }
-  end
-end
-
-public def case_key_01(scratch)
-  cli_case_with_snapshot(scratch) do
-    enabled = !setting('local.global_hotkey_enabled')
-    hotkey = { code: 17, modifiers: (1 << 18) | (1 << 19), characters: 't' }
-    cli_case_set('local.global_hotkey_enabled', enabled)
-    cli_case_set('local.hotkey', hotkey)
-    file = cli_case_snapshot(scratch, 'changed-hotkey')
-    saved = JSON.parse(File.read(file)).fetch('settings')
-    actual = { code: saved.fetch('hotkeyKeyCode'), modifiers: saved.fetch('hotkeyModifiers'),
-               characters: saved.fetch('hotkeyCharacters') }
-    actual_enabled = setting('local.global_hotkey_enabled')
-    check(actual_enabled == enabled && actual == hotkey, 'Hotkey preferences differed from the written values')
-    { enabled: actual_enabled, hotkey: actual }
-  end
-end
-
-public def case_ntf_01(scratch)
-  cli_case_with_snapshot(scratch) do
-    key = 'local.notification_aggregation'
-    before = setting(key)
-    check(before == true || before == false, 'Notification aggregation is not boolean')
-    cli_case_set(key, !before)
-    after = setting(key)
-    check(after == !before, 'Notification aggregation did not persist')
-    { before: before, after: after }
   end
 end

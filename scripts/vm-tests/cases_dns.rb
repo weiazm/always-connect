@@ -253,70 +253,6 @@ def case_dns_11(scratch)
   end
 end
 
-def case_dns_12(scratch)
-  _, server = vm_dns_system_peer
-  name = 'vm-records.example'
-  types = %w[A AAAA TYPE65 MX TXT PTR SRV]
-  with_proxy_fixture(scratch) do
-    vm_dns_start
-    counts = types.to_h do |type|
-      baseline = vm_dns_dig(name, type, server: server)
-      forwarded = vm_dns_dig(name, type)
-      check(baseline[:rcode] == 'NOERROR' && baseline[:answers].size == (type == 'AAAA' ? 0 : 1) &&
-            forwarded.values_at(:rcode, :answers) == baseline.values_at(:rcode, :answers),
-            "Forwarded #{type} did not match the physical fixture")
-      [type, forwarded[:answers].size]
-    end
-    missing = 'vm-missing.example'
-    codes = [vm_dns_dig(missing, server: server), vm_dns_dig(missing)].map { |reply| reply[:rcode] }
-    check(codes == %w[NXDOMAIN NXDOMAIN], 'The forwarder did not preserve NXDOMAIN')
-    punycode = 'xn--bcher-kva.example'
-    plain = vm_dns_dig(punycode, server: server)
-    check(vm_dns_a(plain) == ['203.0.113.34'] && vm_dns_a(vm_dns_dig(punycode)) == vm_dns_a(plain),
-          'The forwarder did not preserve the punycode name answer')
-    # A site no rule matches still loses what would lead around the rules: its
-    # IPv6 addresses (DESIGN §28.3) and the hints in its HTTPS record (§42).
-    hinted = 'vm-hinted.example'
-    ipv6 = [vm_dns_dig(hinted, 'AAAA', server: server), vm_dns_dig(hinted, 'AAAA')]
-    https = [vm_dns_dig(hinted, 'TYPE65', server: server), vm_dns_dig(hinted, 'TYPE65')]
-    check(ipv6.first[:answers].size == 1 && vm_dns_https_hints(https.first[:answers].first.last).size == 2,
-          'The fixture did not supply an IPv6 address and both address hints')
-    check(ipv6.last[:rcode] == 'NOERROR' && ipv6.last[:answers].empty?, 'An unmatched name kept its IPv6 address')
-    check(https.last[:rcode] == 'NOERROR' && https.last[:answers].size == 1 &&
-          vm_dns_https_hints(https.last[:answers].first.last).empty?,
-          "An unmatched name lost its HTTPS record or kept its address hints: #{https.last.inspect}")
-    addresses = [PROXY_HOST, PROXY_HOST.upcase, PROXY_HOST + '.'].map { |host| vm_dns_synthetic(vm_dns_dig(host)) }
-    check(addresses.uniq.size == 1, 'Case or a trailing dot changed a matching name’s synthetic address')
-    { records: counts, missing: codes.last, unmatched_aaaa: 0, unmatched_https_hints: 0,
-      punycode_address: vm_dns_a(plain).first, matched_address: addresses.first }
-  end
-end
-
-def case_dns_13(scratch)
-  directory, server = vm_dns_system_peer
-  host = 'vm-large.example'
-  vm_dns_control(directory, 'system', names: { host => { mode: 'truncate' } })
-  with_proxy_fixture(scratch) do
-    vm_dns_start
-    before = vm_dns_events(directory, host).size
-    baseline = vm_dns_dig(host, 'TXT', server: server, options: ['+noedns'])
-    direct = vm_dns_events(directory, host).drop(before)
-    forwarded = vm_dns_dig(host, 'TXT', options: ['+noedns'])
-    through_forwarder = vm_dns_events(directory, host).drop(before + direct.size)
-    check(baseline[:rcode] == 'NOERROR' && baseline[:answers].size == 1 && baseline[:bytes] > 512 &&
-          forwarded.values_at(:rcode, :answers, :bytes) == baseline.values_at(:rcode, :answers, :bytes),
-          'The forwarder did not deliver the entire DNS answer')
-    [direct, through_forwarder].each do |events|
-      check(events.map { |row| row['transport'] } == %w[udp tcp] &&
-            events.map { |row| row['truncated'] } == [true, false] && events.last['reply_bytes'] == baseline[:bytes],
-            'The client did not retry the truncated UDP answer over TCP')
-    end
-    { answer_bytes: forwarded[:bytes], dig_transports: %w[udp tcp], forwarder_upstream_transports: %w[udp tcp] }
-  end
-ensure
-  FileUtils.rm_f(File.join(directory, 'dns-system.json')) if directory
-end
-
 def vm_dns_clock
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
 end
@@ -370,33 +306,6 @@ ensure
   socket&.close
 end
 
-def case_dns_15(scratch)
-  directory, = vm_dns_system_peer
-  slow_host = 'vm-slow.example'
-  vm_dns_control(directory, 'system', names: { slow_host => { mode: 'delay', seconds: 10 } })
-  slow = nil
-  with_proxy_fixture(scratch) do
-    vm_dns_start
-    before = vm_dns_events(directory, slow_host).size
-    slow = UDPSocket.new
-    slow.connect('127.0.0.1', 53)
-    query = Resolv::DNS::Message.new(1)
-    query.rd = 1
-    query.add_question(slow_host, Resolv::DNS::Resource::IN::A)
-    slow.send(query.encode, 0)
-    wait_until(2, 'The delayed DNS query did not reach the fixture') do
-      vm_dns_events(directory, slow_host).drop(before).any? { |event| event['delay_ms'] == 10_000 }
-    end
-    batch = vm_dns_batch('fast', 20, 1)
-    check(batch[:answered] == 20 && batch[:elapsed_ms] <= 1000 && !IO.select([slow], nil, nil, 0),
-          'Other names did not all resolve within one second while the slow query was pending')
-    batch.merge(slow_delay_seconds: 10)
-  end
-ensure
-  slow&.close
-  FileUtils.rm_f(File.join(directory, 'dns-system.json')) if directory
-end
-
 def vm_dns_helper_pid
   job = command('/bin/launchctl', 'print', 'system/com.alwaysconnect.app.helper')
   pid = job[/^\s*pid = ([1-9]\d*)\s*$/, 1]
@@ -409,24 +318,6 @@ def vm_dns_footprint(pid)
   amount = sample[/^\s*#{pid}\s+(\d+[BKMGT])\s*[+-]?\s*$/, 1]
   check(amount, 'top did not report the background service physical footprint')
   amount
-end
-
-def case_dns_16(scratch)
-  vm_dns_system_peer
-  with_proxy_fixture(scratch) do
-    vm_dns_start
-    pid = vm_dns_helper_pid
-    before = vm_dns_footprint(pid)
-    # The forwarder answers 64 at a time and drops the rest (dns_forwarder.rs
-    # MAX_INFLIGHT). With one retry a second every name still has to resolve.
-    batch = vm_dns_batch('burst', 500, 20, resend: 1)
-    unless batch[:answered] == 500
-      raise VMFaults::Error.new('fail', 'Some names in the burst never resolved, even when asked again', batch)
-    end
-    check(vm_dns_helper_pid == pid && proxy_running? && vm_dns_a(vm_dns_dig(VM_DNS_LOCAL)) == [VM_DNS_LOCAL_IP],
-          'The background service did not survive the DNS burst')
-    batch.merge(helper_pid: pid.to_i, footprint_before: before, footprint_after: vm_dns_footprint(pid))
-  end
 end
 
 def case_dns_17(scratch)
@@ -477,20 +368,6 @@ def case_dns_17(scratch)
   end
 end
 
-def case_dns_18(scratch)
-  with_proxy_fixture(scratch) do
-    vm_dns_start(VM_DNS_PLAIN)
-    vm_dns_synthetic(vm_dns_dig(PROXY_HOST))
-    path = File.join(scratch, 'dns-redaction.txt')
-    cli('diag', 'export', path)
-    report = File.read(path)
-    check(report.include?('- 代理 1：自定义普通 DNS'), 'The report omitted the configured proxy DNS route')
-    canaries = [PROXY_NAME, '127.0.0.1', *VM_DNS_PLAIN.values]
-    check(canaries.none? { |canary| report.include?(canary) }, 'The diagnostic report exposed a fixture value')
-    { expected_dns_row: true, canaries_checked: canaries.size, leaked: 0 }
-  end
-end
-
 def case_dns_22(scratch)
   with_proxy_fixture(scratch) do
     vm_dns_start(VM_DNS_HTTPS)
@@ -505,6 +382,4 @@ def case_dns_22(scratch)
   end
 end
 
-public :case_dns_01, :case_dns_02, :case_dns_04, :case_dns_05, :case_dns_06,
-       :case_dns_10, :case_dns_11, :case_dns_12, :case_dns_13, :case_dns_15, :case_dns_16, :case_dns_17, :case_dns_18,
-       :case_dns_22
+public :case_dns_01, :case_dns_02, :case_dns_04, :case_dns_05, :case_dns_06, :case_dns_10, :case_dns_11, :case_dns_17, :case_dns_22

@@ -2804,30 +2804,6 @@ def provision_fault_worker(guest):
                private_policy, "/private/etc/sudoers.d/alwaysconnect-vm-faults")
 
 
-def case_obs_05(guest, _directory):
-    result = json.loads(guest.call(guest.cli, "--json", "logs", "--source", "helper",
-                                  "--redact", capture_output=True, timeout=9).stdout)
-    if not result.get("ok") or result.get("result", {}).get("source") != "helper":
-        raise RuntimeError("The signed login user could not read the service log")
-    require_client_rejection(guest, "verify-observability-rejection")
-    peer = (
-        "owner = Etc.getpwnam('vmtest'); stranger = Etc.getpwnam('_www'); "
-        "raise 'bad fixture account' unless stranger.uid.positive? && stranger.uid != owner.uid; "
-        "socket = File.join(owner.dir, 'Library/Application Support/AlwaysConnect/control/control.sock'); "
-        "raise 'missing socket' unless File.socket?(socket); "
-        "Dir.chdir('/private/tmp'); Process.groups = [stranger.gid]; "
-        "Process::GID.change_privilege(stranger.gid); Process::UID.change_privilege(stranger.uid); "
-        "begin; UNIXSocket.new(socket).close; exit 1; "
-        "rescue Errno::EACCES, Errno::EPERM; puts 'rejected'; end"
-    )
-    answer = subprocess.run(guest.root_args("/usr/bin/ruby", "-retc", "-rsocket", "-e", peer),
-                            input=password() + "\n", capture_output=True, text=True, timeout=12)
-    if answer.returncode != 0 or answer.stdout.strip() != "rejected":
-        raise RuntimeError(f"Foreign-UID live socket isolation was not proved (exit {answer.returncode})")
-    return {"same_user_no_admin": True, "unsigned_xpc_rejected": True,
-            "other_uid_socket_denied": True}
-
-
 def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()

@@ -65,7 +65,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_guest_script_uses_all_registered_groups(self):
         scope = select_for_files(["scripts/vm-tests/cases_proxy.rb"], self.catalogue)
-        self.assertEqual(set(scope.groups), {"smoke", "egress", "hysteria", "proxy", "reroute"})
+        self.assertEqual(set(scope.groups), {"smoke", "hysteria", "proxy", "reroute"})
         scope = select_for_files(["scripts/vm-tests/cases_protection.rb"], self.catalogue)
         self.assertEqual(set(scope.groups), {"smoke", "protection", "network-faults"})
         scope = select_for_files(["scripts/vm-tests/cases_observability.rb"], self.catalogue)

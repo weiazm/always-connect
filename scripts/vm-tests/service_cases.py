@@ -259,7 +259,7 @@ def _upgrade_from(guest, output, tag, version):
     return {**observed, "settings_preserved": True, "connection_moved": moved, "keychain_preserved": True}
 
 
-def case_upd_03(guest, output):
+def _run_upgrade_migration_flow(guest, output):
     host = _host()
     version = _candidate(guest).joinpath("app-version").read_text().strip()
     observed = {"version": version, "upgrades": {}}

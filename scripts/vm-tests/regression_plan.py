@@ -11,9 +11,8 @@ SELF_MANAGED_DNS_FIXTURES = frozenset({"own_cstp", "public_net"})
 DEFAULT_CLONE_SETUP_SECONDS = 48
 DEFAULT_CASE_SECONDS = 90
 # Keep reusable units balanced across 2 slots while staying well under 60 clones.
-MAX_CASES_PER_CLONE = {"own-cstp": 8, "own-cstp-console": 6}
-DEFAULT_MAX_CASES_PER_CLONE = 14
-TARGET_UNIT_SECONDS = 600
+MAX_CASES_PER_CLONE = {"own-cstp": 10, "own-cstp-console": 10}
+DEFAULT_MAX_CASES_PER_CLONE = 18
 
 
 def self_managed_dns(rows):
@@ -85,16 +84,9 @@ def _case_seconds(row, history):
     return measured.get(row["id"], row.get("timeout_sec", DEFAULT_CASE_SECONDS))
 
 
-def _chunk_reusable(name, members, history):
+def _chunk_reusable(name, members, _history):
     max_cases = MAX_CASES_PER_CLONE.get(name, DEFAULT_MAX_CASES_PER_CLONE)
-    total_sec = sum(_case_seconds(row, history) for row in members)
-    chunks_by_count = math.ceil(len(members) / max_cases) if len(members) > max_cases else 1
-    chunks_by_time = (
-        math.ceil(total_sec / TARGET_UNIT_SECONDS)
-        if len(members) >= 4 and total_sec > TARGET_UNIT_SECONDS * 1.25
-        else 1
-    )
-    chunk_count = min(max(chunks_by_count, chunks_by_time), max(1, len(members) // 2))
+    chunk_count = math.ceil(len(members) / max_cases) if len(members) > max_cases else 1
     if chunk_count <= 1:
         return [(name, members)]
     size = math.ceil(len(members) / chunk_count)

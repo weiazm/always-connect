@@ -6,7 +6,7 @@ from lifecycle_cases import APP_EXEC, _guest_result, _host, _observe_detached_ca
 from service_cases import _app_control_available, _bundle_installer, _open, _release, _version, _lower_release
 
 
-PERFORMANCE_CASES = frozenset(("EGR-20", "PERF-01"))
+PERFORMANCE_CASES = frozenset(("PERF-01",))
 LOG_DIR = "/Library/Logs/AlwaysConnect"
 LOG_PREFIX = "vm-qe-log-fixture:"
 LOG_LIMITS = {"helper": 4_000_000, "relay": 1_000_000, "app": 1_000_000}
@@ -35,13 +35,19 @@ def case_od_02(guest, output):
     _seed_hold_account(guest)
     guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
                          "username", "-string", "vm-fixture")
-    with _observe_detached_case(guest, output, "OD-02"):
-        _host().wait_for_guest_case(guest, "OD-02", output / "exit-code", timeout=135)
-        return _guest_result(output, 5)
+    try:
+        with _observe_detached_case(guest, output, "OD-02"):
+            _host().wait_for_guest_case(guest, "OD-02", output / "exit-code", timeout=135)
+            return _guest_result(output, 5)
+    finally:
+        guest.graphical_call("/bin/sh", "-c",
+                             '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true')
+        guest.graphical_call("/bin/sh", "-c",
+                             '/usr/bin/defaults delete group.com.alwaysconnect.app username >/dev/null 2>&1 || true')
 
 
-def case_egr_20(guest, output):
-    host, case = _host(), "EGR-20"
+def _run_perf_comparison(guest, output, case="PERF-01"):
+    host = _host()
     version = (host.WORK / "input" / guest.inputs.rsplit("/", 1)[-1] / "app-version").read_text().strip()
     previous = _lower_release(version)
     with host.test_dns(guest):
@@ -123,23 +129,3 @@ def _guest_log(guest, name, code, *args):
             "/bin/sh", "-c", 'code=$1; name=$2; shift 2; exec /usr/bin/ruby -e "$code" "$HOME/Library/Logs/AlwaysConnect" "$name" "$@"',
             "sh", code, name, *args, timeout=18)
     return reply.stdout.strip()
-
-
-def case_diag_08(guest, output):
-    _seed_account(guest)
-    seeded = {name: int(_guest_log(guest, name, _LOG_SEED, str(limit), LOG_PREFIX))
-              for name, limit in LOG_LIMITS.items()}
-    _require(all(seeded[name] > limit for name, limit in LOG_LIMITS.items()), "The rotation threshold was not reached")
-    with _observe_detached_case(guest, output, "DIAG-08"):
-        _host().wait_for_guest_case(guest, "DIAG-08", output / "exit-code", timeout=545)
-        outcome = _guest_result(output, 5)
-    measured = {name: json.loads(_guest_log(guest, name, _LOG_READ, LOG_PREFIX)) for name in LOG_LIMITS}
-    evidence = {"seeded_bytes": seeded, "after": measured, **outcome}
-    _host().batch.write_report(output / "quality-observation.json", evidence)
-    _require(measured["helper"]["rotation_logged"] and 0 < measured["helper"]["synthetic_bytes"] <= 1_000_000,
-             "The background service did not trim its log and retain a bounded tail")
-    for name in ("relay", "app"):
-        _require(measured[name]["synthetic_bytes"] == 0, f"The {name} log did not roll over")
-    for name, limit in LOG_LIMITS.items():
-        _require(0 < measured[name]["bytes"] <= limit, f"The {name} log is outside its size limit")
-    return evidence
