@@ -8502,3 +8502,163 @@ expect = [
 ]
 refs = ["DESIGN §139.5"]
 notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"
+
+[[case]]
+id = "STA-01"
+feature = "own-connection"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::state_matrix_tests"
+timeout_sec = 180
+title = "引擎 8 种连接状态 × 17 类非破坏性内部与用户事件保持断线保护无空档且不多发登录"
+run = ["cd core && cargo test oc_engine::state_matrix_tests"]
+expect = [
+  "登录中、等手机、等验证码、已连接、掉线重连、无网暂停、被拒停下、被踢停下 8 态下投递改直连、改放行网段、改出口、换网、Woke、NetWatch、PathProbe、Datagram、Converge、Ask 等事件全程 pf 零清空（V1）",
+  "所有状态 info() 1 秒内有应答且无死锁（V4），等手机/等验证码/被拒/被踢期间不额外拉起 openconnect（V5）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-02"
+feature = "drop-protection"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::state_matrix_tests"
+timeout_sec = 180
+title = "引擎 8 种连接状态 × 手动断开、断线保护开关、保会话替换与网络通断恢复"
+run = ["cd core && cargo test oc_engine::state_matrix_tests"]
+expect = [
+  "任意状态下手动断开均在 5 秒内清空 pf 并结束子进程（V2/V4）；关闭断线保护立即释放拦截且不重发密码（V2/V5）",
+  "替换连接带 keep_session 停止时不清空新持有者 pf 且发 SIGHUP 不注销会话（V1/V5）；断网复网后被拒/被踢态绝不重发密码（V5）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-03"
+feature = "own-connection"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::state_matrix_tests"
+timeout_sec = 180
+title = "引擎 8 种连接状态 × 二次验证码作答（空值/换行/错码/正码）表驱动矩阵"
+run = ["cd core && cargo test oc_engine::state_matrix_tests"]
+expect = [
+  "非等验证码态拒绝作答且不影响 pf 与子进程（V1/V3/V5）；等验证码态拒绝空值与换行并保留挂起状态",
+  "错码停止于 AuthFailure 且不重试密码同时保持 pf（V1/V5）；正码一次完成建连且无二次 spawn（V3/V5）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-04"
+feature = "own-connection"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/state-matrix-test.sh login-preparing-matrix"
+timeout_sec = 180
+title = "登录准备状态 × 改放行网段、改直连、换服务器、关断线保护与手动断开"
+run = ["scripts/state-matrix-test.sh login-preparing-matrix"]
+expect = [
+  "登录准备持锁拦截期改放行网段与直连不放松登录拦截、pf 零清空（V1）；换服务器原地切换网关拦截无空档（V1/V3）",
+  "关闭断线保护或手动断开均立即清空预登录拦截恢复直连且状态查询 1 秒内应答（V2/V4）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-05"
+feature = "own-connection"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/state-matrix-test.sh awaiting-phone-matrix awaiting-code-matrix"
+timeout_sec = 180
+title = "等手机与等验证码状态 × 改规则、关断线保护、换服务器、错码停下与手动断开"
+run = ["scripts/state-matrix-test.sh awaiting-phone-matrix awaiting-code-matrix"]
+expect = [
+  "等手机与等验证码期间改放行网段和直连全程 pf 零清空且不多发登录（V1/V5），关断线保护释放拦截且不重发密码（V2/V5）",
+  "等手机换服务器零 pf 空档（V1）；等验证码输错码停在 AuthFailure 不重试密码（V5），随后手动断开 5 秒内恢复直连（V2/V4）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-06"
+feature = "background-service"
+type = "complex"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/state-matrix-test.sh updating-helper-matrix updating-helper-adopt"
+timeout_sec = 180
+title = "正在更新后台服务状态 × 保 pf 停服、SIGHUP 保会话、新服务同开机接管与断开恢复"
+run = ["scripts/state-matrix-test.sh updating-helper-matrix updating-helper-adopt"]
+expect = [
+  "更新停服不清空 pf（V1）、保留 guard.json 供新服务接管，且向 openconnect 发送 SIGHUP 而非 SIGTERM 避免多要手机确认（V5）",
+  "新版后台服务同开机启动即接管封网无空档（V1），接管态下随时断开可立即清空拦截恢复直连（V2/V4）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-07"
+feature = "own-connection"
+type = "complex"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/state-matrix-test.sh disconnected-matrix proxy-only-matrix stopped-rejected-kicked-matrix"
+timeout_sec = 180
+title = "未连接、只开代理、被拒停下、被踢停下状态 × 开关操作、拒绝重试与断开恢复"
+run = ["scripts/state-matrix-test.sh disconnected-matrix proxy-only-matrix stopped-rejected-kicked-matrix"]
+expect = [
+  "未连接态各写操作与幂等断开响应迅速；断线保护拦截中尝试开只开代理被拒绝并给出清晰原因（V1/V7）",
+  "被拒停下（reason=7）与被踢停下（reason=6）均保持 pf 不漏且绝不自动重试密码（V1/V5），手动断开立即恢复直连（V2/V4）",
+]
+refs = ["DESIGN §146.1"]
+
+[[case]]
+id = "STA-08"
+feature = "own-connection"
+type = "functional"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:python3 scripts/state-matrix-check.py"
+timeout_sec = 60
+title = "C-04 状态 × 事件矩阵（67 入口 × 12 状态 = 804 格）零空格与引用存在性校验"
+run = ["python3 scripts/state-matrix-check.py"]
+expect = [
+  "12 种状态与全部 24 个生产 oc_engine::Event 变体均登记在 spec/test-matrix-c04.toml",
+  "804 个格子无一空格，全部用例/单测/脚本引用真实存在，不适用格均具具体理由且不含敷衍措辞",
+]
+refs = ["DESIGN §146.1"]

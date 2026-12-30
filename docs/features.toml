@@ -32,6 +32,7 @@
 "111" = "来宾 DNS 夹具的首次启动等待与失败记录，属于仓库测试。"
 "118" = "低版本 macOS 界面布局、长服务器名截断与分组表单脚注对齐兼容修复，属于现有界面的兼容性修复。"
 "141" = "提前排查 F-01～F-06 的来宾回归用例与随机组合演练 CHAOS-01，属于仓库测试。"
+"146" = "乙批测试覆盖（C-04 状态×事件矩阵、C-05 落盘文件、C-06 升级兼容、C-07 边界输入、C-15 显示一致），属于仓库测试与门禁。"
 
 [[feature]]
 id = "network-incidents"
@@ -60,7 +61,7 @@ diagnostics_bundle = ["connection", "drops", "certificate"]
 share = "cisco / general.auto_connect_on_launch（登录证书绑定本机钥匙串，不分享）"
 uninstall = "停止引擎与转接，清除本项目的账号偏好、钥匙串、证书选择和会话状态，保留系统登录证书"
 cli = ["connect", "connections", "disconnect", "server.select", "server.switch"]
-tests = ["scripts/connection-check-test.sh", "core/src/oc_engine/storm_tests.rs", "core/src/oc_engine/login_resilience_tests.rs", "core/src/on_demand/runtime/reachability.rs", "core/src/dns_forwarder/unanswered.rs", "core/src/protected_login.rs", "core/src/cisco_client.rs", "core/src/oc_engine/challenge_tests.rs", "scripts/vm-tests/connected_cases.py", "scripts/config-share-test.sh", "scripts/install-test.sh", "scripts/vm-tests/startup_cases.py", "scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh", "scripts/connections-ui-test.sh", "scripts/login-gateway-test.sh", "scripts/system-roots-test.sh", "core/src/login_cache/tests.rs"]
+tests = ["scripts/connection-check-test.sh", "core/src/oc_engine/storm_tests.rs", "core/src/oc_engine/login_resilience_tests.rs", "core/src/oc_engine/state_matrix_tests.rs", "scripts/state-matrix-test.sh", "core/src/on_demand/runtime/reachability.rs", "core/src/dns_forwarder/unanswered.rs", "core/src/protected_login.rs", "core/src/cisco_client.rs", "core/src/oc_engine/challenge_tests.rs", "scripts/vm-tests/connected_cases.py", "scripts/config-share-test.sh", "scripts/install-test.sh", "scripts/vm-tests/startup_cases.py", "scripts/relay-test.sh", "scripts/approval-wait-test.sh", "core/src/relay.rs", "scripts/session-test.sh", "scripts/on-demand-test.sh", "core/src/on_demand/runtime.rs", "core/src/oc_engine/tests.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs", "scripts/helper-client-test.sh", "scripts/connections-ui-test.sh", "scripts/login-gateway-test.sh", "scripts/system-roots-test.sh", "core/src/login_cache/tests.rs"]
 mac_proof = "I1"
 
 [[feature]]

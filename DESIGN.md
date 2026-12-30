@@ -7972,3 +7972,14 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+## 一百四十六、乙批测试覆盖：状态×事件表、落盘文件、升级、边界输入与显示一致（2026-12-30）
+
+按 `spec/test-coverage.md`（乙批：C-04、C-05、C-06、C-07、C-15）补齐状态迁移矩阵、落盘文件异常、跨历史版本升级、边界输入及四处显示一致性的自动化回归用例与校验门禁。
+
+### 146.1 C-04 状态 × 事件表与表驱动回归（`STA-01`～`STA-08`）
+
+- **矩阵登记与自动校验**：建立 `spec/test-matrix-c04.toml`（独立数据文件，待 `spec/test-matrix.toml` 统一格式定稿后合并），完整列出 12 种连接状态（未连接、登录准备、登录中、等手机、等验证码、已连接、掉线重连拦截中、无网暂停、被拒停下、被踢停下、只开代理、正在更新后台服务）× 67 个入口（25 项用户操作、12 项系统事件、6 项进程与外部程序事件、24 项 `core/src/oc_engine.rs` 生产 `enum Event` 变体）共 804 格；校验脚本 `scripts/state-matrix-check.py` 随 CI `checks` 与 `local-checks.sh` 运行，校验 12 状态与 `enum Event` 变体零遗漏、804 格零空格、全部用例/单测引用真实存在，且不适用格须写明具体理由（禁止「很少见」等敷衍理由）。
+- **Rust 表驱动引擎矩阵（`core/src/oc_engine/state_matrix_tests.rs`，登记为 `STA-01`～`STA-03`）**：构造带真实 `pfctl` 规则回显桩与按状态定制的模拟 openconnect 脚本，表驱动覆盖 8 种引擎状态 × 17 类非破坏性事件、手动断开、断线保护开关、保会话替换、网络通断恢复及二次验证码作答，逐格校验 V1（断线保护全程零清空空档）、V2（5 秒内释放拦截与子进程）、V3（终态与指令一致）、V4（只读 `info()` 1 秒内返回且无死锁）、V5（等手机/等验证码不多发登录，被拒/被踢绝不重发密码）。
+- **Swift 编排层状态矩阵（`core/scripts/StateMatrixHarness.swift` + `scripts/state-matrix-test.sh`，登记为 `STA-04`～`STA-07`）**：在隔离 `ALWAYSCONNECT_TEST_ROOT` 下直接驱动 `HelperSession` / `NetworkGuard` / `CLIOrchestrator`，重点补齐登录准备、等手机、等验证码、正在更新后台服务（`shutdown(releaseNetwork: false)` 保 pf + SIGHUP 保会话 + 新服务同 boot 接管与随时断开）、只开代理、未连接、被拒停下（reason=7）与被踢停下（reason=6）8 组整环场景。
+- **验证级别**：Rust 单测与 Swift CI harness（mock `pfctl` / 模拟 openconnect，不碰真实网络与 pf）；另经变异验证确认故意改坏产品代码（如移除 `keep_session` 对 `SIGHUP` 的分支或撤除登录准备期不放松 pf 的保护）时新用例稳定失败。真实网关与跨进程 UI 仍见 `docs/mac-proof-checklist.md`。
