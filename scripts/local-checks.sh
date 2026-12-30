@@ -28,13 +28,13 @@ pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
-privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery update-check install-script
+privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery upgrade-migration update-check install-script
 install-policy dns-forwarder dns-picker rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session helper-uid relay approval-wait control proxy-engine"
+session upgrade-compat helper-uid relay approval-wait control proxy-engine"
 
 check_proxy-engine() {
   PROXY_ENGINE_RUN_TESTS=1 "$REPO/scripts/proxy-engine-interop-test.sh" > "$WORK/ac-proxy-engine.log" 2>&1 \
@@ -180,11 +180,13 @@ check_connection-check() { "$REPO/scripts/connection-check-test.sh" > "$WORK/ac-
 check_quit() { "$REPO/scripts/quit-test.sh" > "$WORK/ac-quit.log" 2>&1 && pass quit || { fail quit; grep FAIL "$WORK/ac-quit.log" || true; }; }
 check_settings-transport() { "$REPO/scripts/settings-transport-test.sh" && pass settings-transport || fail settings-transport; }
 check_settings-recovery() { "$REPO/scripts/settings-recovery-test.sh" > "$WORK/ac-settings-recovery.log" 2>&1 && pass settings-recovery || { fail settings-recovery; grep FAIL "$WORK/ac-settings-recovery.log" || tail -20 "$WORK/ac-settings-recovery.log"; }; }
+check_upgrade-migration() { "$REPO/scripts/upgrade-migration-test.sh" > "$WORK/ac-upgrade-migration.log" 2>&1 && pass upgrade-migration || { fail upgrade-migration; grep FAIL "$WORK/ac-upgrade-migration.log" || tail -20 "$WORK/ac-upgrade-migration.log"; }; }
 check_update-check() { "$REPO/scripts/update-check-test.sh" > "$WORK/ac-update-check.log" 2>&1 && pass update-check || { fail update-check; grep FAIL "$WORK/ac-update-check.log" || true; }; }
 check_install-script() { "$REPO/scripts/install-test.sh" > "$WORK/ac-install.log" 2>&1 && pass install-script || { fail install-script; grep FAIL "$WORK/ac-install.log" || true; }; }
 check_install-policy() { "$REPO/scripts/install-policy-test.sh" && pass install-policy || fail install-policy; }
 # 4d4 background-service lifecycle: disconnect / release paths (§二十五)
 check_session() { "$REPO/scripts/session-test.sh" > "$WORK/ac-session.log" 2>&1 && pass session || { fail session; grep -E "^FAIL|^==" "$WORK/ac-session.log" || true; }; }
+check_upgrade-compat() { "$REPO/scripts/upgrade-compat-test.sh" > "$WORK/ac-upgrade-compat.log" 2>&1 && pass upgrade-compat || { fail upgrade-compat; grep -E "^FAIL|^==" "$WORK/ac-upgrade-compat.log" || true; }; }
 check_helper-uid() { "$REPO/scripts/helper-uid-test.sh" && pass helper-uid || fail helper-uid; }
 # 4f DNS forwarder for the domain split (DESIGN.md §26.4), loopback fake upstreams
 check_dns-forwarder() { "$REPO/scripts/dns-forwarder-test.sh" > "$WORK/ac-dns-forwarder.log" 2>&1 && pass dns-forwarder || { fail dns-forwarder; grep -E "^FAIL" "$WORK/ac-dns-forwarder.log"; }; }

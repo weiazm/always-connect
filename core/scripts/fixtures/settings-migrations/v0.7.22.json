@@ -1,0 +1,31 @@
+{
+  "profile": {
+    "server": "vpn-a.example.com",
+    "group": "Staff"
+  },
+  "appSettings": {
+    "dropProtection": true,
+    "connectionMode": "own",
+    "presetsDropped": true,
+    "networksMigrated": true,
+    "wizardCompleted": true,
+    "proxyRoutes": [
+      {
+        "id": "00000000-0000-0000-0000-000000007220",
+        "name": "VersionedVLESS",
+        "kind": "unsupported",
+        "host": "",
+        "port": 0,
+        "managedKind": "vless",
+        "managedHost": "203.0.113.44",
+        "managedPort": 8443,
+        "sites": [
+          "vless.example"
+        ],
+        "enabled": true,
+        "realityPublicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "sni": "www.example.com"
+      }
+    ]
+  }
+}

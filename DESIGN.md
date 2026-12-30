@@ -7972,3 +7972,12 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+## 一百四十六、乙批测试覆盖：状态×事件表、落盘文件、升级、边界输入与显示一致（2026-12-30）
+
+### 146.3 C-06 跨历史版本升级、新旧混用与降级拒绝（`MIG-01`～`MIG-04`）
+
+- **10 个历史正式版真实设置格式迁移（`MIG-01`）**：从 git 历史 tag 逐版提取持久化模型演进节点（`v0.2.0`、`v0.2.9`、`v0.3.0`、`v0.5.0`、`v0.6.11`、`v0.7.0`、`v0.7.21`、`v0.7.22`、`v0.7.24`、`v0.7.29`），在 `core/scripts/fixtures/settings-migrations/` 下建立 10 份真实格式夹具，由 `core/scripts/UpgradeMigrationTest.swift` + `scripts/upgrade-migration-test.sh` 验证无警告迁移（含旧 `directGroups`/`allowNetworks`、旧出口 `members`、旧无 `kind` 代理、旧 `companyFallback`/`companyDomains`、版本化托管代理向前防误拨编码、`cisco` 退场暂停直连，以及未知未来托管协议的故障关闭）。
+- **连着 VPN + 断线保护 + 出口保护升级与新旧混用（`MIG-02`、`MIG-03`）**：由 `core/scripts/UpgradeCompatHarness.swift` + `scripts/upgrade-compat-test.sh` 覆盖四组整环场景：①已连 VPN + 断线保护 + 出口保护开启时后台服务热升级（pf 零清空、openconnect 收 `SIGHUP` 不注销、`guard.json` 留盘）；②新版后台服务同开机启动无缝接管封网并重推出口与直连规则；③App 升级正常退出彻底释放 VPN、出口保护与 pf 恢复直连；④旧 App（仅 Phase 1 三方法与旧版 `setDirectDomains` / `beginProtectedLogin`，不订阅 `watchNames`）配新后台服务正常连接、保护不漏且干净断开。
+- **降级拒绝原样保留（`MIG-04`）**：串联 `scripts/install-test.sh`、`scripts/privileged-bundle-test.sh` 与 `scripts/upgrade-migration-test.sh`，验证 App 与后台服务默认拒绝降级且原包与设置均原样保留。
+- **验证级别**：Swift CI harness（隔离 `UserDefaults`、mock `pfctl` 与模拟 openconnect，不触碰真实网络与系统目录）；跨真实旧正式版签名包升级仍见 `UPD-03` / `SVC-02` / `SVC-07`。
