@@ -4,7 +4,7 @@ import os
 
 import batch
 import connected_cases
-from lifecycle_cases import _file_absent, _guest_result, _host, _launch
+from lifecycle_cases import _file_absent, _guest_result, _host, _launch, _seed_hold_account
 from protection_cases import root_observer
 
 
@@ -49,14 +49,22 @@ def _run_env_or_time(guest, output, case_id, *, cuts_network=False, cstp=True,
                 if cuts_network:
                     guest.connect(same_boot=True)
             return _guest_result(output, 5)
-    with root_observer(guest, output, case_id):
-        _launch(guest, output, case_id)
+    _seed_hold_account(guest)
+    try:
+        with root_observer(guest, output, case_id):
+            _launch(guest, output, case_id)
+            try:
+                host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=timeout)
+            finally:
+                if cuts_network:
+                    guest.connect(same_boot=True)
+            return _guest_result(output, 5)
+    finally:
         try:
-            host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=timeout)
-        finally:
-            if cuts_network:
-                guest.connect(same_boot=True)
-        return _guest_result(output, 5)
+            guest.graphical_call("/usr/bin/security", "delete-generic-password",
+                                 "-s", "com.alwaysconnect.app", "-a", "vm-fixture@account")
+        except Exception:
+            pass
 
 
 def case_env_01(guest, output):
