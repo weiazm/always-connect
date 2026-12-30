@@ -723,7 +723,8 @@ fn high_risk_route_owner_guards_prevent_leaks_and_orphan_defaults() {
     // 3. tunnel_route flag and gateway checks.
     let tun = Tunnel { name: "utun7".into(), index: 7, address: "198.51.100.44".parse().unwrap() };
     let parse_row = |line: &str| {
-        let tbl = Table::parse(&format!("Destination Gateway Flags Netif Expire\n{line}\n")).unwrap();
+        let text = format!("Destination Gateway Flags Netif Expire\n{line}\n");
+        let tbl = Table::parse(&text).unwrap();
         let row = tbl.default_route(None).unwrap().unwrap();
         tunnel_route(row, &tun)
     };
