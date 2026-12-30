@@ -8373,7 +8373,33 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 中断兜底：在 `EXIT` 清理 `on_recovery_exit` 中补上同等条件的空闲重登记（已 `bootout`、非 `--keep-unloaded`、无残留后台服务进程且尚未执行过重登记），并接管 `HUP`、`INT`、`TERM` 走同一出口，同时继续清理临时目录，避免脚本中途被中断后服务一直未登记到下次重启。
   - 残留进程提示：后台服务始终无法结束导致暂未重新登记时，`# 6 verify` 在普通恢复、清理检查和网页仍打不开三种回执中均明确提示下一步「请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）」。
   - 面板与防重连：`HelperClient.resettingNetwork` 改为 `@Published`（同步进设置进程快照）；恢复期间 `PanelView` 在 `!manager.helperAvailable` 分支优先显示「正在恢复网络…」，不闪出「后台服务未运行：断线时无法封网 · 安装后台服务」，`HelperClient` 跳过 `refreshStatus()` 与 `probeHelperUnavailable`，且 `helperTransportLost` 传入 `resetting: resettingNetwork` 由 Rust 状态机（`core/src/on_demand/runtime.rs`）抑制 `recover_service`，不会自动重连 VPN。
-- **验证级别**：脚本级（`scripts/reset-network-test.sh` 的 `from-app-race-harness.sh`、`interrupt-harness.sh` 与 `# 6 verify` 断言覆盖 4 种竞争、TERM/HUP/INT/异常退出中断兜底及残留进程重启提示；`scripts/helper-installer-test.sh` 覆盖面板状态与防自动重连接线；去掉修复前均确认失败）。真机/虚拟机全链路待集成后回归。
+- **验证级别**：脚本级（`scripts/reset-network-test.sh` 的 `from-app-race-harness.sh`、`interrupt-harness.sh` 与 `# 6 verify` 断言覆盖 4 种竞争、bootout 期间与之后 TERM/HUP/INT/异常退出中断兜底及残留进程重启提示；`scripts/helper-installer-test.sh` 覆盖面板状态与防自动重连接线；去掉修复前均确认失败）。已登记虚拟机回归用例 `OWN-TUN-31`（连模拟网关开断线保护 → 面板点「恢复网络」→ 核对不闪「安装后台服务」/不误报失败/不自动重连 → 再连成功），待虚拟机排队实跑。
+
+### 153.2 恢复网络延迟写盘与收尾状态补齐（R2-12C）
+- **现象与原因**：`ActionDispatcher` `"recover"` 原在弹管理员密码框之前就调用 `prepareForNetworkReset()` 写盘设置 `proxiesPaused = true`、`egressProtection.enabled = false` 并断开活跃连接；用户点取消密码框后，磁盘上的代理与出口保护仍保持关闭，没有恢复。同时 `networkResetFinished()` 未清 `helperUnresponsive` / `awaitingRestartRecovery`，`forcedRestoreDone()` 未调用 `pushDirectDomains()` / `refreshHeld()`。
+- **做法**：
+  - `prepareForNetworkReset()` 仅置 `resettingNetwork = true` 并暂停 `onDemandDisconnect`，不写盘、不停代理、不断开当前会话；`ActionDispatcher` 在 `NetworkReset.run` 返回之前不广播 `notifyPreferencesChanged()`。
+  - 用户取消密码框（或未签名构建未实际执行恢复脚本）时调用 `networkResetCancelled()`，仅清除 `resettingNetwork` 并恢复 `onDemandDisconnect`，磁盘设置与当前连接原样保留。
+  - 密码通过、脚本实际执行完毕（`.restored` 或已执行的 `.failed`）后，由 `networkResetFinished()` 写盘暂停代理与出口保护、清理本地中转与会话/恢复状态（含 `helperUnresponsive`、`awaitingRestartRecovery`、`proxyOnlyRunning`），并触发 `notifyPreferencesChanged()`、`refreshStatus()`、`refreshHeld()`、`pushDirectDomains()`。
+  - `forcedRestoreDone()` 补齐 `refreshHeld()` 与 `pushDirectDomains()`，确保强恢复重登记后台服务后规则同步到位。
+- **验证级别**：生产 Swift 代码接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh` 与 `scripts/helper-installer-test.sh`，去掉修复前确认失败）。
+
+### 153.3 退出台账空转、退出重入与断开态后台服务崩溃重试（R2-11A/B/C）
+- **R2-11A（退出时台账清理失败导致后台服务常驻空转）**：
+  - 原因：正常退出释放 PF 后，若 `route-ledger` 清理失败，`localNetworkHeldLocked()` 恒返回 `true` 且无人再试 `undoJournalAtStart()`，使 `isFullyIdle` 永为 `false`，后台服务每 15 秒空转直至重启。
+  - 做法：在 Rust `core/src/oc_engine.rs` 新增 `idle_exit_step`（经 `ac_oc_idle_exit_step` 暴露给 `HelperDaemon`）：有活跃会话或 PF 仍拦截（如 App 崩溃 120 秒宽限期）时绝不退出并清零计数；PF 已放开且仅剩 `route-ledger` 时，在快速退出（每 5 秒）与常驻空闲（每 15 秒）检查中最多重试 3 次 `undoJournalAtStart()`，若成功则立即走正常空闲退出，若 3 次后仍失败则保留磁盘台账供下次启动或恢复脚本处理并干净退出，不再永久空转。
+- **R2-11B（强制恢复密码框等待期间再次 ⌘Q 重入退出）**：
+  - 原因：弹出 `QuitRecovery` 强制恢复窗口前先将 `quitting` 复位为 `false`，选「强制恢复网络并退出」打开管理员密码框期间再按 ⌘Q 会重新进入 `applicationShouldTerminate:`。
+  - 做法：在 `QuitRecovery.Phase` 显式区分 `idle` / `shuttingDown` / `awaitingForcedRecovery` / `exiting`；在关闭中或等待强制恢复弹窗/密码框期间收到重复 ⌘Q 返回 `.terminateCancel`（既不重入也不误杀正在运行的恢复），仅在用户取消或恢复失败时回到 `idle`；系统关机/注销仍立即放行。
+- **R2-11C（断开状态下后台服务崩溃仅重试一次）**：
+  - 原因：`scheduleRestartRecovery(wasActive: false)` 原把 `awaitingRestartRecovery` 置为 `false`，导致第 0 次 2 秒尝试超时后第 1～5 次重试全部被 `guard self.awaitingRestartRecovery` 提前截断，未连 VPN（如仅开分流代理或断开封网态）时服务稍晚拉起就永远停在未连接。
+  - 做法：拆分 `restartRecoveryPending`（控制最多 6 次有界重试，收到应答或重试耗尽后清零）与 `awaitingRestartRecovery`（仅 `wasActive == true` 时屏蔽服务初连的 `disconnected` 推送）。断开态服务崩溃也会持续重试至服务应答，自动 `markHelperReachable()` 并 `pushDirectDomains()` 恢复分流代理/出口保护，且绝不自动连回 VPN。
+- **验证级别**：Rust 单测（`core/src/oc_engine/recovery_tests.rs::idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear`）、生产 Swift 接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）与 `QuitRecovery.Phase` 编译单测（`scripts/helper-installer-test.sh`），去掉修复前均确认失败。
+
+### 153.4 升级后未更新后台服务时不复用旧版救急脚本（低项 4）
+- **现象与原因**：`RootBootstrap.recoverScript` 为兼容磁盘满与移动 App（§140.3、§140.5）总是优先执行已装在 `/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh` 的 root 私有脚本；升级 App 后尚未更新后台服务时，该脚本仍是旧版本（缺少新版救急修复），而新 App 包内已有新版脚本。
+- **做法**：`RootBootstrap.recoverScript` 与 `PrivilegedBundle.runRecover` 新增 `preferInstalled: Bool = true`，由 `NetworkReset.run` 与 `HelperInstaller.forceRecover` 传入 `HelperInstaller.installedHelperMatchesBundle`。版本一致时保持原有零写入快路径；升级后版本不一致（`preferInstalled == false`）时优先创建并深验签新版 App 快照执行新版 `reset-network.sh`，不将 `run_verified_snapshot` 置于 `||` 左侧（避免 bash 禁用函数内 `set -e`），对 `find`、`readlink`、`chown`、`chmod`、`codesign` 每一步均显式 `|| { echo … >&2; exit 1; }` 故障关闭，仅在 App 已被移动或 `mktemp`/`ditto` 失败（如磁盘满）时通过变量 `SNAPSHOT_UNAVAILABLE=1`（不占用退出码）回退到已验签的 root 私有已装脚本。
+- **验证级别**：脚本与编译单测（`core/scripts/PrivilegedBundleTest.swift` / `scripts/privileged-bundle-test.sh` 验证两种顺序、`bash -n` 语法，并逐一注入 `readlink`/`chown`/`chmod`/`find`/`codesign` 失败、新版脚本退出码 2、磁盘满 `mktemp`/`ditto` 失败与移动 App 10 组行为断言；`scripts/helper-installer-test.sh` 验证两处调用方传参，去掉修复前确认失败）。
 
 ## 一百五十五、第二轮用户路径对照修复：新旧升级混用、断线保护/出口连点竞态与跨重启令牌（2026-12-30）
 

@@ -1,5 +1,33 @@
 import Foundation
 
+extension HelperDaemon {
+    /// One tick of the idle-exit state machine (DESIGN §153.3, R2-11A).
+    func stepIdleExit(checks: inout UInt32, retries: inout UInt32, allowLedgerRetry: Bool) {
+        switch CLIOrchestrator.idleExitStep(
+            sessionIdle: session.isIdle, idleChecks: &checks,
+            ledgerRetries: &retries, allowLedgerRetry: allowLedgerRetry
+        ) {
+        case .wait: break
+        case .exitClean: exitIdle()
+        case .retryLedger:
+            let outcome = CLIOrchestrator.undoJournalAtStart()
+            HelperSession.log("idle: retried pending route-ledger cleanup -> \(outcome)")
+        case .exitWithPendingLedger:
+            HelperSession.log("idle: route-ledger cleanup still pending after retries, keeping ledger and exiting")
+            exitIdle()
+        }
+    }
+
+    func exitIdle() {
+        HelperSession.log("idle, exiting")
+        ac_managed_proxy_stop_all()
+        Self.endOwnProcesses()
+        ac_network_events_flush(1)
+        Observability.flush()
+        exit(0)
+    }
+}
+
 extension HelperSession {
     /// SIGTERM from launchd.
     ///

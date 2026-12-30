@@ -856,6 +856,33 @@ refs = ["DESIGN §135.4", "DESIGN §141"]
 notes = "提前排查 F-06：连接 Cisco 后主服务切到 utun，网卡上的系统代理不再出现在全局 scutil --proxy 中；验证连着 Cisco 时不断开不误报，并在系统代理真正生效的只开分流代理场景下验证体检与面板提醒"
 
 [[case]]
+id = "OWN-TUN-31"
+feature = "network-recovery"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "own-tunnel"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+entry = "py:connected_cases:case_own_tun_31"
+timeout_sec = 280
+harness = "batch"
+title = "连着模拟网关且开着断线保护时，从面板点「恢复网络」成功、不闪「安装后台服务」、不自动重连，且恢复后再连成功"
+steps = [
+  "连接模拟 CSTP 网关并开启断线保护，确认隧道与隧道 DNS 就绪",
+  "打开菜单栏面板点「恢复网络」并确认，在系统对话框输入管理员密码，恢复期间持续观察面板",
+  "确认收到 restore-complete 且无 restore-failed、直连 HTTPS 恢复、防火墙规则为空且后台服务重新就绪，静置 6 秒确认未自动重连",
+  "再次执行连接，确认重新连上模拟网关且隧道 DNS 正常",
+]
+expect = [
+  "面板点「恢复网络」以成功结束（restore-complete，无误报失败），恢复窗口期间面板未出现「安装后台服务」或「后台服务未运行」",
+  "恢复后回到直连且未自动重连 VPN，重登记后的空闲后台服务可再次成功建立隧道",
+]
+refs = ["DESIGN §153.1"]
+notes = "第二轮交叉审查 R2-12A/B：reset-network.sh --from-app 未先 bootout 时，面板轮询或 kill -9 触发 KeepAlive.Crashed 会拉起新后台服务导致最终复核误报失败甚至重装封网；本用例在真虚拟机验证端到端恢复与再连"
+
+[[case]]
 id = "CHAOS-01"
 feature = "route-ownership"
 type = "fault"

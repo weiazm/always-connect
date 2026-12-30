@@ -48,6 +48,38 @@ runtime_rs = (Path(sys.argv[1]) / "core/src/on_demand/runtime.rs").read_text()
 tl_block = runtime_rs.split('"transport_lost" => {', 1)[1].split('"suspend" => {', 1)[0]
 assert '!event["resetting"].as_bool().unwrap_or(false)' in tl_block
 
+# R2-12C (§153.2): ActionDispatcher "recover" must not notify preferences changed
+# before the admin password dialog succeeds, and must call networkResetCancelled()
+# on cancel without persisting disabled proxies/egress.
+dispatcher = (app / "ActionDispatcher.swift").read_text()
+recover_case = dispatcher.split('case "recover":', 1)[1].split('case "recover.force"', 1)[0]
+before_run = recover_case.split("NetworkReset.run(", 1)[0]
+assert "notifyPreferencesChanged()" not in before_run, "must not broadcast preferences changed before admin password"
+assert "client.networkResetCancelled()" in recover_case
+assert "client.networkResetFinished()" in recover_case
+
+# R2-11B (§153.3): duplicate ⌘Q while the QuitRecovery alert or admin password
+# dialog is open must NOT re-enter quit and must NOT immediately terminateNow.
+assert "quitPhase: QuitRecovery.Phase" in entry
+assert "self.quitting = false" not in entry
+quit_recovery = (app / "QuitRecovery.swift").read_text()
+assert "enum Phase: Equatable" in quit_recovery and "func shouldTerminateDecision(" in quit_recovery
+
+# R2-11A (§153.3): HelperDaemon idle exit must go through Rust idleExitStep
+# instead of stalling forever on a failed route-ledger cleanup once PF is clear.
+daemon = (Path(sys.argv[1]) / "Sources/Helper/HelperDaemon.swift").read_text()
+daemon_shutdown = (Path(sys.argv[1]) / "Sources/Helper/HelperDaemon+Shutdown.swift").read_text()
+assert "CLIOrchestrator.idleExitStep(" in daemon_shutdown
+assert "var isFullyIdle" not in daemon and "stepIdleExit(" in daemon
+
+# Low item 4 (§153.4): both recovery entry points pass preferInstalled based on
+# installedHelperMatchesBundle so an upgraded App with an older background
+# service does not reuse the older installed reset-network.sh.
+net_reset = (app / "NetworkReset.swift").read_text()
+assert "preferInstalled: HelperInstaller.installedHelperMatchesBundle" in net_reset
+force_body = installer.split("static func forceRecover", 1)[1].split("\n    }", 1)[0]
+assert "preferInstalled: installedHelperMatchesBundle" in force_body
+
 # F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
 assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
 assert "QuitRecovery.consumeNonInteractiveQuit()" in entry
@@ -310,3 +342,54 @@ SWIFT
 swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
     "$ROOT/Sources/App/HelperAvailability.swift" "$WORK/AvailabilityTest.swift" -o "$WORK/avail-test"
 "$WORK/avail-test" "$WORK"
+
+# R2-11B (§153.3): verify QuitRecovery.Phase state machine prevents duplicate ⌘Q
+# re-entry during shutdown or forced-recovery password prompt while still
+# allowing system shutdown/logout and post-cancel retry.
+cat > "$WORK/QuitPhaseTest.swift" <<'SWIFT'
+import AppKit
+import Foundation
+
+// Minimal stubs so QuitRecovery.swift compiles standalone without the whole App.
+final class HelperClient {
+    static let shared = HelperClient()
+    func shutdownForQuit(completion: @escaping (Bool) -> Void) { completion(true) }
+}
+enum ActionDispatcher {
+    struct Reply { let ok: Bool }
+    static func ui(_ name: String, completion: @escaping (Reply) -> Void) { completion(Reply(ok: true)) }
+}
+
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else { fatalError(message) }
+}
+
+@main
+struct QuitPhaseTest {
+    static func main() {
+        var phase: QuitRecovery.Phase = .idle
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateLater
+               && phase == .shuttingDown, "first quit enters shuttingDown")
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateCancel
+               && phase == .shuttingDown, "duplicate ⌘Q during shutdown cancels without re-entering")
+        phase = .awaitingForcedRecovery
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateCancel
+               && phase == .awaitingForcedRecovery,
+               "duplicate ⌘Q while QuitRecovery alert/password dialog is open cancels without re-entering or killing App")
+        // Cancelling recovery returns to idle so a later ⌘Q starts normally.
+        phase = .idle
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateLater
+               && phase == .shuttingDown, "quit works again after cancel")
+        // System shutdown/logout during forced recovery is never blocked.
+        phase = .awaitingForcedRecovery
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: true) == .terminateNow
+               && phase == .exiting, "system shutdown/logout during forced recovery proceeds immediately")
+        expect(QuitRecovery.shouldTerminateDecision(phase: &phase, systemQuit: false) == .terminateNow
+               && phase == .exiting, "exiting phase always terminates")
+        print("PASS QuitRecovery.Phase re-entrancy guard (R2-11B)")
+    }
+}
+SWIFT
+swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
+    "$ROOT/Sources/App/QuitRecovery.swift" "$WORK/QuitPhaseTest.swift" -o "$WORK/quit-phase-test"
+"$WORK/quit-phase-test"

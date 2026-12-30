@@ -210,17 +210,30 @@ extension HelperClient {
         helperUnresponsive = false
         resettingNetwork = false
         awaitingRestartRecovery = false
+        restartRecoveryPending = false
         onDemandDisconnect.recover()
         refreshStatus()
+        refreshHeld()
+        pushDirectDomains()
     }
 
     func prepareForNetworkReset() {
+        // Hold off auto-reconnect and XPC polling while the administrator
+        // password dialog and recovery script run, without mutating settings
+        // or tearing down active sessions until the user approves (§153.2).
         resettingNetwork = true
-        // 恢复网络 turns off everything of ours, the proxies too (§69.20):
-        // the switch shows it, the user turns them on again.
-        // Exit protection pauses the same way (§94.3): it runs inside the
-        // proxy-only session the reset ends, so leaving its switch on made
-        // the panel say 保护中 while nothing enforced it.
+        onDemandDisconnect.suspend()
+    }
+
+    func networkResetCancelled() {
+        resettingNetwork = false
+        onDemandDisconnect.recover()
+    }
+
+    func networkResetFinished() {
+        // 恢复网络 turns off everything of ours, the proxies too (§69.20, §153.2):
+        // persisted only after the administrator password was accepted and the
+        // recovery script actually executed.
         var stored = ProfileStore.loadAppSettings()
         let pauseProxies = !stored.activeProxyRoutes.isEmpty
         let pauseEgress = stored.egressProtection?.enabled == true
@@ -229,18 +242,27 @@ extension HelperClient {
         if pauseProxies || pauseEgress {
             ProfileStore.saveAppSettings(stored, updatingEgress: pauseEgress)
         }
-        stopProxyOnly()
+        cancelProtectedLoginRetry()
+        watchLogin("stopped")
+        sessions.invalidate(.forcedRestore)
+        dropTracker.noteUserStop()
+        onDemand.cancelResume()
+        takeRelay()?.stop()
+        retiringRelay?.stop()
+        retiringRelay = nil
         resetGatewayPreparation()
-        if loginIntentActive || switchIsOn || networkHeld { disconnect() }
-    }
-
-    func networkResetFinished() {
-        resettingNetwork = false
         gatewayTrustFailed = false
         rejectedLoginHeld = false
         preparingEngine = false
         loginIntentActive = false
         loginProtectionNotice = nil
+        helperUnresponsive = false
+        awaitingRestartRecovery = false
+        restartRecoveryPending = false
+        proxyOnlyRunning = false
+        proxyOnlyError = nil
+        resettingNetwork = false
+        onDemandDisconnect.recover()
         refreshStatus()
         refreshHeld()
         // The reset restarted the service: tell it again what should run
