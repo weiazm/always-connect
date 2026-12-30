@@ -270,8 +270,13 @@ def case_rcv_02(guest, output):
             guest.call(guest.cli, "config", "import", cfg_snap, "--snapshot", timeout=12)
             host.await_condition(10, "RCV-02 cleanup did not restore idle proxy/egress state",
                                  lambda: (st := _status(guest)) and not st["split"]["proxy_running"] and not st["egress"]["active"])
-            # Note: RCV-02 runs on a fresh-clone and intentionally arms a 125s fallback lease
-            # that standalone reset-network.sh does not disarm (reset-network.sh:604).
+            # Disarm the synthetic 125s fallback lease that cases_release_recovery.rb armed
+            # (standalone reset-network.sh intentionally preserves an active fallback worker).
+            with suppress(subprocess.SubprocessError):
+                guest.root("/bin/launchctl", "bootout", host.FALLBACK_JOB, timeout=10)
+            with suppress(subprocess.SubprocessError):
+                guest.root("/bin/rm", "-f", host.FALLBACK_FILE, timeout=8)
+            host.await_condition(8, "RCV-02 teardown did not disarm synthetic fallback", lambda: _fallback_clean(guest))
             return {**offline, "https_status": public, "pf_clean": True, "routes_clean": True, "dns_clean": True,
                     "panel_disconnected": True}
     finally:
