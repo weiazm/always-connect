@@ -153,19 +153,63 @@ jobs:
   rust-mutants:
     if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'mutants' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        module:
-          - network_guard
-          - oc_engine
-          - egress_control
-          - egress_gate
-          - route_owner
-          - direct_routes
-          - login_cache
-          - on_demand
+        include:
+          - module: network_guard
+            shard: "0/2"
+            shard_id: "0-2"
+            filter: "network_guard pf_verify matrix_coverage_tests"
+          - module: network_guard
+            shard: "1/2"
+            shard_id: "1-2"
+            filter: "network_guard pf_verify matrix_coverage_tests"
+          - module: oc_engine
+            shard: "0/4"
+            shard_id: "0-4"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "1/4"
+            shard_id: "1-4"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "2/4"
+            shard_id: "2-4"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "3/4"
+            shard_id: "3-4"
+            filter: "oc_engine"
+          - module: egress_control
+            shard: "0/2"
+            shard_id: "0-2"
+            filter: "egress_control egress_gate"
+          - module: egress_control
+            shard: "1/2"
+            shard_id: "1-2"
+            filter: "egress_control egress_gate"
+          - module: egress_gate
+            shard: "0/1"
+            shard_id: "0-1"
+            filter: "egress_gate egress_control"
+          - module: route_owner
+            shard: "0/1"
+            shard_id: "0-1"
+            filter: "route_owner direct_routes matrix_coverage_tests"
+          - module: direct_routes
+            shard: "0/1"
+            shard_id: "0-1"
+            filter: "direct_routes route_owner"
+          - module: login_cache
+            shard: "0/1"
+            shard_id: "0-1"
+            filter: "login_cache protected_login"
+          - module: on_demand
+            shard: "0/1"
+            shard_id: "0-1"
+            filter: "on_demand"
     steps:
       - uses: actions/checkout@v7
       - name: Install cargo-mutants binary
@@ -179,7 +223,7 @@ jobs:
           install -m 755 "$BIN" "$HOME/.cargo/bin/cargo-mutants"
           rm -rf "$TMPD"
           cargo mutants --version
-      - name: Run mutation testing for ${{ matrix.module }}
+      - name: Run mutation testing for ${{ matrix.module }} (${{ matrix.shard }})
         if: ${{ inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module)) }}
         working-directory: core
         run: |
@@ -193,18 +237,20 @@ jobs:
           fi
           # Tests use include_str!("../Sources/...") and ../docs/, so run --in-place
           # inside the ephemeral runner (also reuses incremental target/ per mutant).
+          # Scope cargo test to the module and its direct consumers so every shard
+          # completes in minutes instead of running unrelated slow socket tests.
           set +e
-          cargo mutants --in-place --no-times --timeout 90 "${FILES[@]}" -- --lib -- --skip fuzz_tests
+          cargo mutants --in-place --no-times --timeout 60 --shard "${{ matrix.shard }}" "${FILES[@]}" -- --lib -- ${{ matrix.filter }}
           rc=$?
           set -e
-          echo "=== SUMMARY ($MOD, rc=$rc) ==="
+          echo "=== SUMMARY ($MOD ${{ matrix.shard }}, rc=$rc) ==="
           for f in caught.txt missed.txt timeout.txt unviable.txt; do
             if [ -f "mutants.out/$f" ]; then
               echo "$f: $(wc -l < "mutants.out/$f")"
             fi
           done
           if [ -f mutants.out/missed.txt ]; then
-            echo "--- MISSED MUTANTS ($MOD) ---"
+            echo "--- MISSED MUTANTS ($MOD ${{ matrix.shard }}) ---"
             head -n 80 mutants.out/missed.txt
           fi
           # rc=2 means missed mutants (expected audit output); rc=4/other means baseline build/test failure.
@@ -212,11 +258,11 @@ jobs:
             echo "Baseline or tool failure (rc=$rc)"
             exit "$rc"
           fi
-      - name: Upload mutation results for ${{ matrix.module }}
+      - name: Upload mutation results for ${{ matrix.module }} (${{ matrix.shard }})
         if: ${{ always() && (inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module))) }}
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-${{ matrix.module }}
+          name: mutants-${{ matrix.module }}-${{ matrix.shard_id }}
           path: core/mutants.out
 
   timing-stress:
