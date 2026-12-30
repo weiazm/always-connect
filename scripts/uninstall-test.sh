@@ -253,7 +253,7 @@ gone "$S/pf-release-token"
 no_stage_left
 rm -rf "$R"
 
-echo "== 7 stale alwaysconnect-uninst.* cleanup and no temp dir leak across exec"
+echo "== 7 stale alwaysconnect-uninst.* cleanup, root env gate, and no temp dir leak across exec"
 setup
 STALE_ROOT="$R/tmp"
 mkdir -p "$STALE_ROOT/alwaysconnect-uninst.STALE1" "$STALE_ROOT/alwaysconnect-uninst.STALE2"
@@ -263,7 +263,7 @@ gone "$STALE_ROOT/alwaysconnect-uninst.STALE2"
 no_stage_left
 python3 - "$UNINSTALL" <<'PY'
 from pathlib import Path
-import sys
+import subprocess, sys
 s = Path(sys.argv[1]).read_text()
 exec_pos = s.index('exec /bin/bash "$STAGE/uninstall.sh"')
 mk_pos = s.index('UNINST_TMP=$(make_private_tmp')
@@ -272,7 +272,25 @@ if mk_pos < exec_pos:
     assert 'FINISH' in s[max(0, mk_pos - 120):mk_pos] or 'rm -rf "$UNINST_TMP"' in between, (
         "UNINST_TMP created before exec without FINISH=1 guard or pre-exec cleanup"
     )
+# R4-C1: root must ignore ALWAYSCONNECT_UNINSTALL_ROOT / ALWAYSCONNECT_UNINSTALL_HOME
+# so sudo -E or a polluted root environment can never enter TESTING=1.
+seam_start = s.index("# Test seam (scripts/uninstall-test.sh):")
+seam_end = s.index('if [ $TESTING = 0 ] && [ $DRY = 0 ]', seam_start)
+seam = s[seam_start:seam_end]
+probe = (
+    "set -u\n"
+    "id() { echo 0; }\n"
+    + seam + "\n"
+    + 'printf "R=%s TESTING=%s\\n" "$R" "$TESTING"\n'
+)
+out = subprocess.check_output(
+    ["/bin/bash", "-c", probe],
+    env={"PATH": "/usr/bin:/bin", "ALWAYSCONNECT_UNINSTALL_ROOT": "/tmp/evil", "ALWAYSCONNECT_UNINSTALL_HOME": "/tmp/evil-home"},
+    text=True,
+)
+assert out.strip() == "R= TESTING=0", f"root must ignore ALWAYSCONNECT_UNINSTALL_ROOT, got: {out!r}"
 PY
+[ $? -eq 0 ] && pass "root ignores ALWAYSCONNECT_UNINSTALL_ROOT" || fail "root env gate check"
 rm -rf "$R"
 
 echo "== 8 capture_bounded timeout kills grandchildren and preserves partial output (file + diskless)"

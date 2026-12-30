@@ -8402,6 +8402,12 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **做法**：`RootBootstrap.recoverScript` 与 `PrivilegedBundle.runRecover` 新增 `preferInstalled: Bool = true`，由 `NetworkReset.run` 与 `HelperInstaller.forceRecover` 传入 `HelperInstaller.installedHelperMatchesBundle`。版本一致时保持原有零写入快路径；升级后版本不一致（`preferInstalled == false`）时优先创建并深验签新版 App 快照执行新版 `reset-network.sh`，不将 `run_verified_snapshot` 置于 `||` 左侧（避免 bash 禁用函数内 `set -e`），对 `find`、`readlink`、`chown`、`chmod`、`codesign` 每一步均显式 `|| { echo … >&2; exit 1; }` 故障关闭，仅在 App 已被移动或 `mktemp`/`ditto` 失败（如磁盘满）时通过变量 `SNAPSHOT_UNAVAILABLE=1`（不占用退出码）回退到已验签的 root 私有已装脚本。
 - **验证级别**：脚本与编译单测（`core/scripts/PrivilegedBundleTest.swift` / `scripts/privileged-bundle-test.sh` 验证两种顺序、`bash -n` 语法，并逐一注入 `readlink`/`chown`/`chmod`/`find`/`codesign` 失败、新版脚本退出码 2、磁盘满 `mktemp`/`ditto` 失败与移动 App 10 组行为断言；`scripts/helper-installer-test.sh` 验证两处调用方传参，去掉修复前确认失败）。
 
+### 153.5 终审提权与隐私边界收口（R4-C1、R4-C2、R4-C5）
+- `scripts/uninstall.sh`：root（`id -u == 0`）不再读取 `ALWAYSCONNECT_UNINSTALL_ROOT` / `ALWAYSCONNECT_UNINSTALL_HOME`，与 `ALWAYSCONNECT_RESET_CMD_TIMEOUT` 保持同一护栏（R4-C1）。
+- `Sources/Helper/HelperDaemon+Handover.swift`：`ALWAYSCONNECT_DEBUG_CHILD_OUTPUT` 限制为仅 `TestSeam.isActive`（非 root 测试模式）生效，且 `shutdownFinish` 同步清空 `enginePasswords` 与 `pendingConnectPasswords`（R4-C2）。
+- `scripts/dev-helper.sh`：手动 `sudo dev-helper.sh install`（无 `--verified-snapshot`）的快照在 `codesign --verify --strict --deep` 之前补齐外部符号链接拒止、`chown -R root:wheel` 与 `chmod -R go-w`（R4-C5）。
+- **验证级别**：脚本级与编译单测（`scripts/uninstall-test.sh`、`scripts/helper-installer-test.sh`、`scripts/network-fallback-test.sh` 与 `scripts/build-local.sh`，去掉修复前均确认失败）。
+
 ## 一百五十五、第二轮用户路径对照修复：新旧升级混用、断线保护/出口连点竞态与跨重启令牌（2026-12-30）
 
 第二轮按 12 条真实用户操作路径将集成代码与 `v0.7.33` 逐行对照审查后，本批收口下列 12 处产品缺陷与回归验证（含 `0.7.33 → 0.7.36` 混用期虚拟机用例 `MIG-05`）：
