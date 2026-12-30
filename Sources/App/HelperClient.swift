@@ -96,6 +96,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     let protectedLoginRetry = ProtectedLoginRetryMachine()
     var protectedLoginRetryTimer: DispatchWorkItem?
     var wakeProtectedLoginForNetwork: (() -> Void)?
+    var wakeProtectedLoginForPreviousStop: (() -> Void)?
     var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
     /// §69.18: a login that holds the network must reach the engine. Rust
     /// (LoginWatch) decides when it is stuck and when to start it again.
@@ -741,6 +742,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             connectedSince = nil
         }
         updateNetworkHeld(for: parsed)
+        if parsed == .disconnected && wasDisconnecting && !isDisconnecting {
+            protectedLoginPreviousStopFinished()
+        }
         if !gatewayTrustFailed {
             Notifier.shared.handleTransition(from: old, to: parsed, blocking: protectsDrops)
         }

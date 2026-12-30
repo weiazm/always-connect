@@ -113,17 +113,18 @@ pub extern "C" fn ac_protected_login_retry_free(
 }
 
 /// Delay in ms, or zero if this attempt should stop.
+/// `reason`: 0 = Service, 1 = PhysicalNetwork, 2 = PreviousStop.
 #[no_mangle]
 pub extern "C" fn ac_protected_login_retry_wait(
     state: *mut crate::protected_login::ProtectedLoginRetry,
-    waiting_for_network: u32,
+    reason: u32,
     automatic: u32,
 ) -> u32 {
     use crate::protected_login::WaitFor;
-    let reason = if waiting_for_network != 0 {
-        WaitFor::PhysicalNetwork
-    } else {
-        WaitFor::Service
+    let reason = match reason {
+        1 => WaitFor::PhysicalNetwork,
+        2 => WaitFor::PreviousStop,
+        _ => WaitFor::Service,
     };
     unsafe { state.as_mut() }
         .and_then(|state| state.wait(reason, automatic != 0))
@@ -159,6 +160,14 @@ pub extern "C" fn ac_protected_login_retry_waiting_for_network(
 ) -> u32 {
     unsafe { state.as_ref() }
         .is_some_and(crate::protected_login::ProtectedLoginRetry::waiting_for_network) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn ac_protected_login_retry_waiting_for_previous_stop(
+    state: *const crate::protected_login::ProtectedLoginRetry,
+) -> u32 {
+    unsafe { state.as_ref() }
+        .is_some_and(crate::protected_login::ProtectedLoginRetry::waiting_for_previous_stop) as u32
 }
 
 #[no_mangle]

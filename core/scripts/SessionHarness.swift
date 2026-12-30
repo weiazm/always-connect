@@ -2372,9 +2372,9 @@ struct SessionHarness {
                 }
             }
             check(duringStop?.0 == 0 && duringStop?.1 == false
-                  && duringStop?.2 == ProtectedLoginNotice.requestExpired
+                  && duringStop?.2 == ProtectedLoginNotice.previousSessionStopping
                   && !NetworkGuard.shared.isHoldingLocked && !NetworkGuard.shared.hasPendingLoginDeadlineLocked,
-                  "R4-B5: uncached prep deferred with requestExpired while stopping (got ticket=\(duringStop?.0 ?? 99) ok=\(duringStop?.1 ?? true) notice='\(duringStop?.2 ?? "")')")
+                  "R4-B5/R5-2: uncached prep deferred with previousSessionStopping while stopping (got ticket=\(duringStop?.0 ?? 99) ok=\(duringStop?.1 ?? true) notice='\(duringStop?.2 ?? "")')")
             // Once stopping finishes cleanly, the retry gets a real direct-prep ticket!
             check(waitFor(5) { session.isIdle }, "disconnect teardown finished cleanly")
             let afterStop: (UInt64, Bool, String)? = sync { reply in

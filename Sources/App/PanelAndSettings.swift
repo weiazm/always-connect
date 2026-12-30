@@ -940,9 +940,10 @@ struct PanelView: View {
     /// One button, labelled with what it does next.
     @ViewBuilder private var primaryButton: some View {
         let red = manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
-        if manager.localNetworkRecoveryUnconfirmed {
-            // Recovery after disconnect was not confirmed: keep a prominent red
-            // escape hatch matching the "可点「恢复网络」" notice.
+        if manager.localNetworkRecoveryUnconfirmed
+            || (manager.state == .disconnected && manager.loginProtectionNotice == ProtectedLoginNotice.previousSessionDidNotStop) {
+            // Recovery after disconnect was not confirmed (or previous stop timed out):
+            // keep a prominent red escape hatch matching the "可点「恢复网络」" notice.
             Button { showConfirmReset = true } label: {
                 Text("恢复网络").frame(maxWidth: .infinity)
             }
@@ -967,6 +968,7 @@ struct PanelView: View {
                 .frame(maxWidth: .infinity)
         } else if manager.state == .disconnected, let notice = manager.loginProtectionNotice {
             let preparing = notice == ProtectedLoginNotice.preparingGateway
+                || notice == ProtectedLoginNotice.previousSessionStopping
             Button(preparing ? "取消连接" : "取消连接并恢复直连") {
                 showConfirmDisconnect = false
                 onStop()

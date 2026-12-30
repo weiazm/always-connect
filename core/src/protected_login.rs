@@ -2,12 +2,15 @@
 
 const RETRY_LIMIT: u32 = 2;
 const RETRY_DELAY_MS: u32 = 1_500;
+const PREVIOUS_STOP_LIMIT: u32 = 10;
+const PREVIOUS_STOP_DELAY_MS: u32 = 1_000;
 const MAX_AUTOMATIC_DELAY_MS: u32 = 30_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WaitFor {
     Service,
     PhysicalNetwork,
+    PreviousStop,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,11 +23,24 @@ pub enum TimerAction {
 #[derive(Default)]
 pub struct ProtectedLoginRetry {
     retries: u32,
+    stop_retries: u32,
     pending: Option<WaitFor>,
 }
 
 impl ProtectedLoginRetry {
     pub fn wait(&mut self, reason: WaitFor, automatic: bool) -> Option<u32> {
+        if matches!(reason, WaitFor::PreviousStop) {
+            if !automatic && self.stop_retries >= PREVIOUS_STOP_LIMIT {
+                self.reset();
+                return None;
+            }
+            self.pending = Some(WaitFor::PreviousStop);
+            if self.stop_retries < PREVIOUS_STOP_LIMIT {
+                self.stop_retries += 1;
+                return Some(PREVIOUS_STOP_DELAY_MS);
+            }
+            return Some(self.back_off());
+        }
         if !automatic && (matches!(reason, WaitFor::PhysicalNetwork) || self.retries >= RETRY_LIMIT) {
             self.reset();
             return None;
@@ -66,6 +82,10 @@ impl ProtectedLoginRetry {
     pub fn waiting_for_network(&self) -> bool {
         matches!(self.pending, Some(WaitFor::PhysicalNetwork))
     }
+
+    pub fn waiting_for_previous_stop(&self) -> bool {
+        matches!(self.pending, Some(WaitFor::PreviousStop))
+    }
 }
 
 #[cfg(test)]
@@ -106,10 +126,41 @@ mod tests {
     #[test]
     fn cancel_discards_queued_network_and_service_timers() {
         let mut retry = ProtectedLoginRetry::default();
-        for reason in [Service, PhysicalNetwork] {
-            assert_eq!(retry.wait(reason, true), Some(1_500));
+        for reason in [Service, PhysicalNetwork, PreviousStop] {
+            assert!(retry.wait(reason, true).is_some());
             retry.reset();
             assert_eq!(retry.on_timer_fire(true), Ignore);
+            assert!(!retry.pending());
+            assert!(!retry.waiting_for_previous_stop());
         }
+    }
+
+    #[test]
+    fn manual_previous_stop_waits_1s_up_to_10s_independently_of_service_budget() {
+        let mut retry = ProtectedLoginRetry::default();
+        for _ in 0..10 {
+            assert_eq!(retry.wait(PreviousStop, false), Some(1_000));
+            assert!(retry.pending());
+            assert!(retry.waiting_for_previous_stop());
+            assert!(!retry.waiting_for_network());
+            assert_eq!(retry.on_timer_fire(false), Retry);
+            assert_eq!(retry.on_timer_fire(true), Ignore);
+        }
+        // Exceeding 10 s stops retrying and resets state.
+        assert_eq!(retry.wait(PreviousStop, false), None);
+        assert!(!retry.pending());
+        assert!(!retry.waiting_for_previous_stop());
+
+        // Waiting 5 s for a previous stop must not consume the 3 s service-unresponsive budget.
+        for _ in 0..5 {
+            assert_eq!(retry.wait(PreviousStop, false), Some(1_000));
+            assert_eq!(retry.on_timer_fire(true), Retry);
+        }
+        for _ in 0..2 {
+            assert_eq!(retry.wait(Service, false), Some(1_500));
+            assert!(!retry.waiting_for_previous_stop());
+            assert_eq!(retry.on_timer_fire(true), Retry);
+        }
+        assert_eq!(retry.wait(Service, false), None);
     }
 }

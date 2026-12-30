@@ -30,7 +30,7 @@ def block(text, marker):
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
     'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
-    'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
+    'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
     'func prepareForNetworkReset()', 'func networkResetCancelled()', 'func networkResetFinished()',
@@ -213,6 +213,7 @@ final class Proxy {
     var code = 1
     var held = false
     var cachedGateway = true
+    var stoppingPrevious = false
     var opens = 0
     var forceOfflineOnce = false
     var finishPeers: [String] = []
@@ -226,6 +227,9 @@ final class Proxy {
             if offline {
                 self.held = true
                 reply(0, false, [], ProtectedLoginNotice.physicalNetworkUnavailable)
+            }
+            else if self.stoppingPrevious && allowPreparation && !rejected && candidate.isEmpty && !self.cachedGateway && !self.held {
+                reply(0, false, [], ProtectedLoginNotice.previousSessionStopping)
             }
             else if rejected { reply(0, false, [], ProtectedLoginNotice.noTrustedAddress) }
             else if self.cachedGateway || !candidate.isEmpty { reply(0, true, ["192.0.2.7"], "") }
@@ -274,6 +278,7 @@ final class Client {
     let protectedLoginRetry = ProtectedLoginRetryMachine()
     var protectedLoginRetryTimer: DispatchWorkItem?
     var wakeProtectedLoginForNetwork: (() -> Void)?
+    var wakeProtectedLoginForPreviousStop: (() -> Void)?
     var preparingEngine = false
     var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
     let loginWatch = OnDemandMachine("login_watch")
@@ -1329,6 +1334,102 @@ final class ViewLifecycle {
               "unprotected launch reconnects via bounded timer even with zero path callbacks")
         ProfileStore.settings.isDropProtectionOn = true
         PhysicalNetwork.available = true
+
+        // R5-2: manual connect to an uncached server while the previous engine is
+        // still stopping waits on its own 1 s / 10 s stop-wait budget (separate from
+        // the 3 s service-unresponsive budget).
+        // Case 1: old engine takes 4.5 s to finish stopping -> auto-connects past 3 s.
+        DispatchQueue.main.timers = []
+        let stopWait45 = Client()
+        stopWait45.onDemand.configure(enabled: false, rules: [])
+        stopWait45.exerciseCommonLogin = true
+        stopWait45.proxy.cachedGateway = false
+        stopWait45.proxy.stoppingPrevious = true
+        _ = stopWait45.connectWithStoredCredentials(manual: true)
+        check(stopWait45.loginProtectionNotice == ProtectedLoginNotice.previousSessionStopping
+              && stopWait45.protectedLoginRetryPending && !stopWait45.networkHeld && stopWait45.starts == 0,
+              "R5-2: stopping previous engine shows dedicated notice and arms 1 s stop-wait")
+        // Pass 4 full seconds (past the 3 s service-slow budget): must still be waiting every 1 s.
+        for sec in 1...4 {
+            check(DispatchQueue.main.delays == [1.0],
+                  "R5-2: stop-wait retry delay is 1 s at step \(sec) (got \(DispatchQueue.main.delays))")
+            DispatchQueue.main.pass(1)
+            check(stopWait45.loginProtectionNotice == ProtectedLoginNotice.previousSessionStopping
+                  && stopWait45.protectedLoginRetryPending && stopWait45.starts == 0,
+                  "R5-2: still waiting cleanly at \(sec) s without hitting 3 s service timeout")
+        }
+        // At 4.5 s old engine finishes stopping -> immediate wake continues login at once.
+        stopWait45.proxy.stoppingPrevious = false
+        stopWait45.protectedLoginPreviousStopFinished()
+        check(stopWait45.loginProtectionNotice == ProtectedLoginNotice.preparingGateway
+              && stopWait45.loginPreparation.phase == .preparing,
+              "R5-2: 4.5 s teardown finish wakes stop-wait immediately into direct prep")
+        stopWait45.loginPreparation.phase = .ready
+        stopWait45.loginPreparation.done?()
+        check(stopWait45.starts == 1 && !stopWait45.protectedLoginRetryPending
+              && stopWait45.startedPeers == ["192.0.2.7"],
+              "R5-2: 4.5 s teardown finish completes login automatically (starts=\(stopWait45.starts))")
+
+        // Case 1b: even without an immediate push, 1 s poll picks up teardown completion at 5 s.
+        DispatchQueue.main.timers = []
+        let stopWaitPoll = Client()
+        stopWaitPoll.onDemand.configure(enabled: false, rules: [])
+        stopWaitPoll.exerciseCommonLogin = true
+        stopWaitPoll.proxy.cachedGateway = false
+        stopWaitPoll.proxy.stoppingPrevious = true
+        _ = stopWaitPoll.connectWithStoredCredentials(manual: true)
+        for _ in 1...4 { DispatchQueue.main.pass(1) }
+        stopWaitPoll.proxy.stoppingPrevious = false
+        DispatchQueue.main.pass(1)
+        check(stopWaitPoll.loginProtectionNotice == ProtectedLoginNotice.preparingGateway
+              && stopWaitPoll.loginPreparation.phase == .preparing,
+              "R5-2: 1 s timer backstop enters direct prep after 4.5 s teardown without push")
+        stopWaitPoll.loginPreparation.phase = .ready
+        stopWaitPoll.loginPreparation.done?()
+        check(stopWaitPoll.starts == 1 && !stopWaitPoll.protectedLoginRetryPending
+              && stopWaitPoll.startedPeers == ["192.0.2.7"],
+              "R5-2: 1 s timer backstop connects after 4.5 s teardown without push")
+
+        // Case 2: old engine never stops -> times out after 10 s with previousSessionDidNotStop mentioning 恢复网络.
+        DispatchQueue.main.timers = []
+        let stopStuck = Client()
+        stopStuck.onDemand.configure(enabled: false, rules: [])
+        stopStuck.exerciseCommonLogin = true
+        stopStuck.proxy.cachedGateway = false
+        stopStuck.proxy.stoppingPrevious = true
+        _ = stopStuck.connectWithStoredCredentials(manual: true)
+        for sec in 1...9 {
+            DispatchQueue.main.pass(1)
+            check(stopStuck.protectedLoginRetryPending
+                  && stopStuck.loginProtectionNotice == ProtectedLoginNotice.previousSessionStopping,
+                  "R5-2: stuck stop keeps waiting through \(sec) s")
+        }
+        DispatchQueue.main.pass(1)
+        check(!stopStuck.protectedLoginRetryPending && stopStuck.starts == 0 && !stopStuck.networkHeld
+              && stopStuck.loginProtectionNotice == ProtectedLoginNotice.previousSessionDidNotStop
+              && (stopStuck.loginProtectionNotice?.contains("恢复网络") ?? false)
+              && DispatchQueue.main.timers.isEmpty,
+              "R5-2: after 10 s reports previousSessionDidNotStop with 恢复网络 exit (got '\(stopStuck.loginProtectionNotice ?? "nil")')")
+
+        // Case 3: clicking disconnect while waiting cancels immediately.
+        DispatchQueue.main.timers = []
+        let stopCancel = Client()
+        stopCancel.onDemand.configure(enabled: false, rules: [])
+        stopCancel.exerciseCommonLogin = true
+        stopCancel.proxy.cachedGateway = false
+        stopCancel.proxy.stoppingPrevious = true
+        _ = stopCancel.connectWithStoredCredentials(manual: true)
+        DispatchQueue.main.pass(1)
+        let opensBeforeCancel = stopCancel.proxy.opens
+        stopCancel.disconnect()
+        check(!stopCancel.protectedLoginRetryPending && stopCancel.loginProtectionNotice == nil
+              && stopCancel.wakeProtectedLoginForPreviousStop == nil,
+              "R5-2: disconnect cancels stop-wait immediately")
+        stopCancel.proxy.stoppingPrevious = false
+        stopCancel.protectedLoginPreviousStopFinished()
+        DispatchQueue.main.pass(10)
+        check(stopCancel.proxy.opens == opensBeforeCancel && stopCancel.starts == 0,
+              "R5-2: cancelled stop-wait never fires later")
 
         print("\(count) production I/O wiring assertions passed")
     }

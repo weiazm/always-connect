@@ -551,7 +551,7 @@ extension HelperClient {
         // the login firewall, before the relay and engine are ready.
         pushDirectDomains()
         pendingProtectedStart = session
-        loginProtectionNotice = "正在确认登录前的网络保护"
+        if !(retry && loginProtectionNotice == ProtectedLoginNotice.previousSessionStopping) { loginProtectionNotice = "正在确认登录前的网络保护" }
         let status = target.map { loginPreparation.status(for: $0) }
         var candidate = ""
         var landingServer: String?
@@ -580,20 +580,23 @@ extension HelperClient {
             guard current() else { return }
             pendingProtectedStart = nil
             resetGatewayPreparation()
-            let servicePending = result == nil || result?.2 == ProtectedLoginNotice.requestExpired
-            let networkPending = result?.2 == ProtectedLoginNotice.physicalNetworkUnavailable
-            if networkPending { networkHeld = true }
-            if (servicePending || networkPending) && !gatewayTrustFailed && failure != .certificateRejected,
-               let delay = protectedLoginRetry.wait(forNetwork: networkPending, start: start) {
-                loginProtectionNotice = networkPending ? ProtectedLoginNotice.waitingForPhysicalNetwork
-                    : ProtectedLoginNotice.serviceSlowRetrying
+            let pendingReason = ProtectedLoginRetryMachine.pendingReason(for: result)
+            if pendingReason == .physicalNetwork { networkHeld = true }
+            if let reason = pendingReason, !gatewayTrustFailed && failure != .certificateRejected,
+               let delay = protectedLoginRetry.wait(for: reason, start: start) {
+                loginProtectionNotice = ProtectedLoginRetryMachine.waitingNotice(for: reason)
                 refreshHeld()
                 scheduleProtectedLoginRetry(after: delay, session: session, server: profile.server, username: username,
                                             start: start, allowLookup: allowLookup, recheckNow: !retry)
                 return
             }
             cancelProtectedLoginRetry()
-            guard !servicePending, let (ok, peers, notice) = result else {
+            if let reason = pendingReason, reason == .service || reason == .previousStop {
+                loginProtectionNotice = ProtectedLoginRetryMachine.exhaustedNotice(for: reason)
+                refreshHeld()
+                return
+            }
+            guard let (ok, peers, notice) = result else {
                 loginProtectionNotice = ProtectedLoginNotice.serviceDidNotAnswer
                 refreshHeld()
                 return
@@ -730,9 +733,8 @@ extension HelperClient {
 
     func cancelProtectedLoginRetry() {
         let wasPending = protectedLoginRetry.pending
-        protectedLoginRetryTimer?.cancel()
-        protectedLoginRetryTimer = nil
-        wakeProtectedLoginForNetwork = nil
+        protectedLoginRetryTimer?.cancel(); protectedLoginRetryTimer = nil
+        wakeProtectedLoginForNetwork = nil; wakeProtectedLoginForPreviousStop = nil
         protectedLoginRetry.reset()
         if wasPending && detail == "等待网络恢复" && (state == .disconnected || state == .reconnecting) { detail = "" }
         if wasPending { scheduleDeferredHelperUpdateCheck() }
@@ -743,12 +745,15 @@ extension HelperClient {
         wakeProtectedLoginForNetwork()
     }
 
+    func protectedLoginPreviousStopFinished() { wakeProtectedLoginForPreviousStop?() }
+
     private func scheduleProtectedLoginRetry(after delay: TimeInterval, session: UInt64, server: String, username: String,
                                              start: ProtectedLoginStart, allowLookup: Bool,
                                              requireDropProtection: Bool = true, recheckNow: Bool = false) {
         let fire = { [weak self] in
             guard let self else { return }
-            self.protectedLoginRetryTimer?.cancel(); self.protectedLoginRetryTimer = nil; self.wakeProtectedLoginForNetwork = nil
+            self.protectedLoginRetryTimer?.cancel(); self.protectedLoginRetryTimer = nil
+            self.wakeProtectedLoginForNetwork = nil; self.wakeProtectedLoginForPreviousStop = nil
             guard self.loginIntentActive, (self.state == .disconnected || self.state == .reconnecting),
                   !self.preparingEngine, self.pendingProtectedStart == nil, self.sessions.isCurrent(session),
                   !self.endingApp, !self.resettingNetwork, (!requireDropProtection || self.protectsDrops),
@@ -767,6 +772,7 @@ extension HelperClient {
         }
         let timer = DispatchWorkItem(block: fire); protectedLoginRetryTimer = timer
         if protectedLoginRetry.waitingForNetwork { wakeProtectedLoginForNetwork = fire }
+        if protectedLoginRetry.waitingForPreviousStop { wakeProtectedLoginForPreviousStop = fire }
         let wait = ProtectedLoginRetryMachine.effectiveDelay(
             after: delay, waitingForNetwork: protectedLoginRetry.waitingForNetwork,
             physicalReady: protectedLoginRetry.waitingForNetwork && PhysicalNetwork.current() != nil,
