@@ -287,23 +287,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(503)
             return
         self.send_response_only(200, "CONNECTED")
+        mtu_cap = self.server.mtu_cap()
+        session_timeout = self.server.session_timeout()
         for key, value in CSTP_HEADERS.items():
-            self.send_header(key, value)
+            if key == "X-CSTP-MTU" and mtu_cap is not None:
+                self.send_header(key, str(mtu_cap))
+            else:
+                self.send_header(key, value)
+        if session_timeout is not None:
+            self.send_header("X-CSTP-Session-Timeout", str(session_timeout))
         for network in SPLIT_EXCLUDES if self.server.flag("split-exclude") else ():
             self.send_header("X-CSTP-Split-Exclude", network)
         self.end_headers()
         self.server.record("connected", client_certificate=bool(self.connection.getpeercert()))
         try:
-            self.tunnel()
+            self.tunnel(mtu_cap=mtu_cap, session_timeout=session_timeout)
         finally:
             self.server.record("disconnected")
 
-    def tunnel(self):
+    def tunnel(self, *, mtu_cap=None, session_timeout=None):
         self.connection.settimeout(0.1)
         pending = bytearray()
         https = (HTTPSPeer(self.server.https, self.server.https_request, checksum, ipv4)
                  if self.server.flag("serve-doh") or self.server.flag("serve-web") else None)
+        expire_at = (time.monotonic() + session_timeout) if session_timeout is not None else None
         while not self.server.flag("drop-tunnel"):
+            if expire_at is not None and time.monotonic() >= expire_at:
+                # Gateway session time limit reached (DESIGN §148, TIME-03):
+                # invalidate the cookie and send a CSTP DISCONNECT frame.
+                self.server.cookie = secrets.token_hex(16)
+                self.server.record("session-timeout", seconds=session_timeout)
+                try:
+                    self.frame(DISCONNECT, b"\x00Session timeout")
+                except OSError:
+                    pass
+                return
             try:
                 chunk = self.connection.recv(16384)
             except socket.timeout:
@@ -327,6 +345,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.server.record("signed-off")
                     return
                 if kind == DATA:
+                    if mtu_cap is not None and len(payload) > mtu_cap:
+                        self.server.record("mtu-dropped", size=len(payload), cap=mtu_cap)
+                        continue
                     response = echo_answer(payload, self.server)
                     if response:
                         self.frame(DATA, response)
@@ -377,6 +398,9 @@ class Gateway(http.server.ThreadingHTTPServer):
         if address == ORIGIN_IP and url.path == "/":
             self.record("exit-business")
             return "200 OK", "text/plain", b"alwaysconnect-cstp-origin\n"
+        if address == ORIGIN_IP and url.path == "/large":
+            self.record("exit-large")
+            return "200 OK", "text/plain", b"alwaysconnect-cstp-large:" + (b"X" * 8192) + b"\n"
         if address == ORIGIN_IP and self.flag("serve-web"):
             self.record("web-request")
             return "204 No Content", "text/plain", b""
@@ -412,6 +436,22 @@ class Gateway(http.server.ThreadingHTTPServer):
     def second_factor(self):
         path = self.control_dir / "second-factor"
         return path.read_text(encoding="utf-8").strip() if path.is_file() else None
+
+    def _control_int(self, name, low, high):
+        path = self.control_dir / name
+        if not path.is_file():
+            return None
+        try:
+            value = int(path.read_text(encoding="utf-8").strip(), 10)
+        except (OSError, ValueError):
+            return None
+        return value if low <= value <= high else None
+
+    def mtu_cap(self):
+        return self._control_int("mtu-cap", 576, 1500)
+
+    def session_timeout(self):
+        return self._control_int("session-timeout", 1, 3600)
 
     def flag(self, name):
         return (self.control_dir / name).is_file()
