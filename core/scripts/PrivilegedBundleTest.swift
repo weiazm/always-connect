@@ -52,11 +52,13 @@ import Foundation
         precondition(verifyHelper.lowerBound < checkInstalled.lowerBound && tailInstalled.lowerBound < tailSnapshot.lowerBound)
         // §153.4 (low item 4): when the installed helper is older than the running
         // App, prefer the verified bundled snapshot first and fall back to the
-        // installed root-private copy only when snapshot creation/bundle lookup fails (rc == 2).
+        // installed root-private copy only when SNAPSHOT_UNAVAILABLE=1 (never via
+        // `||`, which disables set -e inside functions, and never using exit code 2).
         let recoverNewer = PrivilegedBundle.recoverBootstrap(
             bundle: bundle, requirement: requirement, arguments: ["--from-app"], preferInstalled: false)
-        let newerSnap = recoverNewer.range(of: "\nrun_verified_snapshot || snap_rc=$?\n")!
-        let newerFallback = recoverNewer.range(of: "if [ \"$snap_rc\" -eq 2 ]; then\n    run_verified_installed\n")!
+        precondition(!recoverNewer.contains("run_verified_snapshot ||"), "must never invoke run_verified_snapshot on LHS of ||")
+        let newerSnap = recoverNewer.range(of: "\nrun_verified_snapshot\n")!
+        let newerFallback = recoverNewer.range(of: "if [ \"$SNAPSHOT_UNAVAILABLE\" = 1 ]; then\n    run_verified_installed\n", range: newerSnap.upperBound..<recoverNewer.endIndex)!
         precondition(newerSnap.lowerBound < newerFallback.lowerBound)
         precondition(recoverNewer.contains("echo 'App 副本签名校验失败或签名证书不符，已停止。请重新下载可信版本。' >&2\n        exit 1"))
         if CommandLine.arguments.count > 4 {
@@ -64,6 +66,20 @@ import Foundation
         }
         if CommandLine.arguments.count > 5 {
             try recoverNewer.write(to: URL(fileURLWithPath: CommandLine.arguments[5]), atomically: true, encoding: .utf8)
+        }
+        if CommandLine.arguments.count > 6 {
+            let sim = CommandLine.arguments[6]
+            let simRecover = RootBootstrap.recoverScript(
+                bundle: "\(sim)/App.app",
+                requirement: requirement,
+                arguments: ["--from-app"],
+                preferInstalled: false,
+                supportPath: "\(sim)/support",
+                fallbackDirPath: "\(sim)/support/network-fallback",
+                resetScriptPath: "\(sim)/support/network-fallback/reset-network.sh",
+                helperBinaryPath: "\(sim)/helper"
+            )
+            try simRecover.write(to: URL(fileURLWithPath: "\(sim)/recover-sim.sh"), atomically: true, encoding: .utf8)
         }
         print("PASS copy/verify/execute ordering, private staging, recover fast-path & upgrade preference, shell and AppleScript quoting")
     }

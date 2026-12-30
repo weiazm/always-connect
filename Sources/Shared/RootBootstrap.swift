@@ -62,10 +62,13 @@ enum RootBootstrap {
             exit 1
         fi
         run_verified_snapshot
+        if [ "$SNAPSHOT_UNAVAILABLE" = 1 ]; then
+            echo '无法准备恢复脚本副本，请释放磁盘空间后重试。' >&2
+            exit 1
+        fi
         """ : """
-        snap_rc=0
-        run_verified_snapshot || snap_rc=$?
-        if [ "$snap_rc" -eq 2 ]; then
+        run_verified_snapshot
+        if [ "$SNAPSHOT_UNAVAILABLE" = 1 ]; then
             run_verified_installed
             if [ ! -d \(shellQuoted(bundle)) ]; then
                 echo 'AlwaysConnect 已被移动或改名，且未找到已安装的恢复脚本；请从新位置重新打开后再试。' >&2
@@ -74,7 +77,6 @@ enum RootBootstrap {
             fi
             exit 1
         fi
-        exit "$snap_rc"
         """
         return """
         set -euo pipefail
@@ -85,6 +87,7 @@ enum RootBootstrap {
         installed=\(shellQuoted(resetScriptPath))
         helper=\(shellQuoted(helperBinaryPath))
         stage=""
+        SNAPSHOT_UNAVAILABLE=0
         cleanup_stage() {
             [ -n "$stage" ] && /bin/rm -rf "$stage" || true
         }
@@ -107,20 +110,53 @@ enum RootBootstrap {
             fi
         }
         run_verified_snapshot() {
-            [ -d \(shellQuoted(bundle)) ] || return 2
-            stage=$(/usr/bin/mktemp -d /private/tmp/alwaysconnect-root.XXXXXXXX) || return 2
-            /bin/chmod 700 "$stage" || { cleanup_stage; stage=""; return 2; }
+            if [ ! -d \(shellQuoted(bundle)) ]; then
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            fi
+            stage=$(/usr/bin/mktemp -d /private/tmp/alwaysconnect-root.XXXXXXXX) || {
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            }
+            /bin/chmod 700 "$stage" || {
+                cleanup_stage; stage=""
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            }
             local app="$stage/AlwaysConnect.app"
-            /usr/bin/ditto \(shellQuoted(bundle)) "$app" || { cleanup_stage; stage=""; return 2; }
+            /usr/bin/ditto \(shellQuoted(bundle)) "$app" || {
+                cleanup_stage; stage=""
+                SNAPSHOT_UNAVAILABLE=1
+                return 0
+            }
             # Refuse links escaping the snapshot, including mutable external scripts.
+            # Check every security-critical step explicitly without relying on set -e.
+            local links_file="$stage/links.nul"
+            /usr/bin/find "$app" -type l -print0 > "$links_file" || {
+                echo '无法检查 App 副本中的链接，已停止' >&2
+                exit 1
+            }
             while IFS= read -r -d '' link; do
-                target=$(/usr/bin/readlink "$link")
+                target=$(/usr/bin/readlink "$link") || {
+                    echo '无法读取 App 副本中的链接目标，已停止' >&2
+                    exit 1
+                }
                 case "$target" in
                     /*|..|../*|*/../*|*/..) echo 'App 包含不安全的外部链接，已停止' >&2; exit 1 ;;
                 esac
-            done < <(/usr/bin/find "$app" -type l -print0)
-            /usr/sbin/chown -R root:wheel "$app"
-            /bin/chmod -R go-w "$app"
+            done < "$links_file"
+            /bin/rm -f "$links_file" || {
+                echo '无法清理临时链接清单，已停止' >&2
+                exit 1
+            }
+            /usr/sbin/chown -R root:wheel "$app" || {
+                echo '无法设置 App 副本归属，已停止' >&2
+                exit 1
+            }
+            /bin/chmod -R go-w "$app" || {
+                echo '无法锁定 App 副本权限，已停止' >&2
+                exit 1
+            }
             /usr/bin/codesign --verify --strict --deep -R=\(shellQuoted(requirement)) "$app" 2>/dev/null || {
                 echo 'App 副本签名校验失败或签名证书不符，已停止。请重新下载可信版本。' >&2
                 exit 1
