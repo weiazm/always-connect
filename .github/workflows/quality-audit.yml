@@ -14,7 +14,10 @@ on:
         type: choice
         options:
           - all
+          - linux
           - tsan
+          - rust-tsan
+          - swift-tsan
           - coverage
           - mutants
           - timing
@@ -30,7 +33,7 @@ on:
         default: '3000'
         type: string
       mutants_module:
-        description: 'Single module to mutate (or all)'
+        description: 'Comma-separated modules to mutate (or all)'
         required: false
         default: 'all'
         type: string
@@ -40,7 +43,7 @@ permissions:
 
 jobs:
   rust-tsan:
-    if: ${{ inputs.scope == 'all' || inputs.scope == 'tsan' }}
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'tsan' || inputs.scope == 'rust-tsan' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -68,7 +71,7 @@ jobs:
           path: rust-tsan.log
 
   swift-tsan:
-    if: ${{ inputs.scope == 'all' || inputs.scope == 'tsan' }}
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'tsan' || inputs.scope == 'swift-tsan' }}
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
@@ -89,7 +92,7 @@ jobs:
           path: swift-tsan.log
 
   rust-coverage:
-    if: ${{ inputs.scope == 'all' || inputs.scope == 'coverage' }}
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'coverage' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -148,9 +151,9 @@ jobs:
             coverage-core-modules.md
 
   rust-mutants:
-    if: ${{ inputs.scope == 'all' || inputs.scope == 'mutants' }}
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'mutants' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -166,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install cargo-mutants binary
-        if: ${{ inputs.mutants_module == 'all' || inputs.mutants_module == matrix.module }}
+        if: ${{ inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module)) }}
         run: |
           URL=$(curl -fsSL https://api.github.com/repos/sourcefrog/cargo-mutants/releases/latest \
             | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if "x86_64-unknown-linux-gnu.tar.gz" in a["name"]), ""))')
@@ -177,7 +180,7 @@ jobs:
           fi
           cargo mutants --version
       - name: Run mutation testing for ${{ matrix.module }}
-        if: ${{ inputs.mutants_module == 'all' || inputs.mutants_module == matrix.module }}
+        if: ${{ inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module)) }}
         working-directory: core
         run: |
           MOD="${{ matrix.module }}"
@@ -189,7 +192,7 @@ jobs:
             done < <(find "src/${MOD}" -name '*.rs' ! -name 'tests.rs' ! -name '*_tests.rs' ! -path '*/tests/*')
           fi
           set +e
-          cargo mutants --no-times --jobs 2 --timeout 60 "${FILES[@]}" -- --lib "${MOD}"
+          cargo mutants --no-times --jobs 2 --timeout 90 "${FILES[@]}" -- --lib --skip fuzz_tests
           rc=$?
           set -e
           echo "=== SUMMARY ($MOD, rc=$rc) ==="
@@ -203,7 +206,7 @@ jobs:
             head -n 80 mutants.out/missed.txt
           fi
       - name: Upload mutation results for ${{ matrix.module }}
-        if: ${{ always() && (inputs.mutants_module == 'all' || inputs.mutants_module == matrix.module) }}
+        if: ${{ always() && (inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module))) }}
         uses: actions/upload-artifact@v4
         with:
           name: mutants-${{ matrix.module }}
@@ -219,7 +222,7 @@ jobs:
         run: scripts/timing-stress-test.sh --mode all --runs "${{ inputs.timing_runs }}"
 
   fuzz-extended:
-    if: ${{ inputs.scope == 'all' || inputs.scope == 'fuzz' }}
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'fuzz' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
