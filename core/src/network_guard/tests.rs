@@ -606,3 +606,88 @@ fn disable_drop_protection_and_release_suppresses_queued_loads_without_error_and
     assert!(guard.is_holding_locked());
     assert!(!guard.release(None, reason::USER));
 }
+
+#[test]
+fn owner_lost_withdraws_negotiated_dtls_flow_and_starts_grace() {
+    // When the App disappears while a temporary DTLS bootstrap hole is open
+    // on the login policy, owner_lost must withdraw negotiated_flow immediately
+    // so the UDP hole does not stay open during the grace window.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    assert_eq!(guard.install_login(&holder, &login), Ok(()));
+
+    let flow = crate::relay::DatagramFlow {
+        listener: 45001,
+        source: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 10), 54321),
+        peer: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 7), 443),
+        interface: "en0".into(),
+    };
+    assert!(guard.allow_login_flow(&holder, &flow));
+    assert_eq!(
+        guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow),
+        Some(flow.clone())
+    );
+    // Repeated allow_login_flow with the exact same flow is an idempotent no-op.
+    assert!(guard.allow_login_flow(&holder, &flow));
+
+    // App crashes / disconnects: negotiated_flow must be removed before holding grace.
+    assert!(guard.owner_lost(false));
+    assert_eq!(
+        guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow),
+        None,
+        "owner_lost must withdraw temporary DTLS flow immediately"
+    );
+    // Without an attached owner, re-opening a DTLS bootstrap flow is refused.
+    assert!(!guard.allow_login_flow(&holder, &flow));
+    assert!(!guard.release(None, reason::USER));
+}
+
+#[test]
+fn flush_direct_and_refresh_proxy_interface_reload_pf_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let tool = write_pfctl_stub(dir.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\n", log.display()));
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    // With no active hold, refresh_proxy_interface is a successful no-op.
+    assert!(guard.refresh_proxy_interface());
+
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        direct_table: true,
+        strict_dns: true,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, true, &inputs), None);
+    assert!(guard.add_direct(&["203.0.113.5".into()]));
+    assert_eq!(guard.direct_addresses_snapshot(), vec!["203.0.113.5".to_string()]);
+
+    let loads_before = std::fs::read_to_string(dir.path().join("loads")).unwrap().lines().count();
+    assert!(guard.refresh_proxy_interface());
+    let loads_after = std::fs::read_to_string(dir.path().join("loads")).unwrap().lines().count();
+    assert!(loads_after > loads_before, "refresh_proxy_interface must reload the active anchor");
+
+    guard.flush_direct();
+    assert!(guard.direct_addresses_snapshot().is_empty());
+    let pf_log = std::fs::read_to_string(&log).unwrap();
+    assert!(pf_log.contains("-T flush"), "flush_direct must flush pf direct table: {pf_log}");
+    assert!(!guard.release(None, reason::USER));
+}
