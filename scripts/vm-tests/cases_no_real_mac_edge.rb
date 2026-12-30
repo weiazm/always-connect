@@ -66,41 +66,54 @@ def case_dns_20(scratch)
   case_dns_04(scratch).merge(dns_20_verified: true)
 end
 
-# RCV-05: Desktop recovery .command preserves personal files/symlinks and installs a valid executable shortcut.
+# RCV-05: Desktop recovery .command updates existing owned shortcut, never adds uninvited Desktop files,
+# and preserves personal files and symlinks.
 def case_rcv_05(scratch)
   refresh = File.join(APP, 'Contents/Resources/refresh-recovery-shortcut.sh')
   reset = File.join(APP, 'Contents/Resources/reset-network.sh')
   check(File.file?(refresh) && File.file?(reset), 'App bundle is missing recovery shortcut scripts')
+  expected_body = File.read(reset)
 
-  # 1. Fresh destination: creates executable .command with valid bash syntax.
-  fresh_dir = File.join(scratch, 'desktop-fresh')
-  Dir.mkdir(fresh_dir)
-  fresh_cmd = File.join(fresh_dir, 'AlwaysConnect 恢复网络.command')
-  command('/bin/bash', refresh, reset, fresh_cmd)
-  check(File.file?(fresh_cmd) && File.executable?(fresh_cmd), 'Generated recovery .command is missing or not executable')
-  command('/bin/bash', '-n', fresh_cmd)
+  # 1. Empty Desktop: refresh does not add uninvited files.
+  empty_dir = File.join(scratch, 'desktop-empty')
+  Dir.mkdir(empty_dir)
+  empty_cmd = File.join(empty_dir, 'AlwaysConnect 恢复网络.command')
+  command('/bin/bash', refresh, reset, empty_cmd)
+  check(!File.exist?(empty_cmd), 'refresh-recovery-shortcut unexpectedly created an uninvited file')
 
-  # 2. Personal non-owned file at destination must never be overwritten.
+  # 2. Existing older owned recovery shortcut: refreshed in-place to 0700 executable matching reset-network.sh.
+  owned_dir = File.join(scratch, 'desktop-owned')
+  Dir.mkdir(owned_dir)
+  owned_cmd = File.join(owned_dir, 'AlwaysConnect 恢复网络.command')
+  File.write(owned_cmd, "#!/bin/bash\n# AlwaysConnect emergency network reset (DESIGN.md §24.6).\necho old\n")
+  File.chmod(0o600, owned_cmd)
+  command('/bin/bash', refresh, reset, owned_cmd)
+  check(File.file?(owned_cmd) && File.executable?(owned_cmd) && File.read(owned_cmd) == expected_body,
+        'Owned recovery shortcut was not refreshed to match bundled reset-network.sh')
+  command('/bin/bash', '-n', owned_cmd)
+
+  # 3. Personal non-owned file at destination must never be overwritten.
   personal_dir = File.join(scratch, 'desktop-personal')
   Dir.mkdir(personal_dir)
   personal_cmd = File.join(personal_dir, 'AlwaysConnect 恢复网络.command')
   File.write(personal_cmd, "personal-notes-do-not-overwrite\n")
-  Open3.capture3('/bin/bash', refresh, reset, personal_cmd)
+  command('/bin/bash', refresh, reset, personal_cmd)
   check(File.read(personal_cmd) == "personal-notes-do-not-overwrite\n", 'Personal file was overwritten by recovery shortcut')
 
-  # 3. Symlink at destination must never be followed or clobbered.
+  # 4. Symlink at destination must never be followed or clobbered.
   sym_dir = File.join(scratch, 'desktop-symlink')
   Dir.mkdir(sym_dir)
   target = File.join(scratch, 'symlink-target.txt')
   File.write(target, "keep-target\n")
   sym_cmd = File.join(sym_dir, 'AlwaysConnect 恢复网络.command')
   File.symlink(target, sym_cmd)
-  Open3.capture3('/bin/bash', refresh, reset, sym_cmd)
+  command('/bin/bash', refresh, reset, sym_cmd)
   check(File.symlink?(sym_cmd) && File.read(target) == "keep-target\n", 'Symlink target was overwritten by recovery shortcut')
 
   status = cli_json('status')
   check(status.dig('connection', 'state') == 'disconnected' && online?, 'Guest baseline not direct in RCV-05')
-  { generated_executable: true, syntax_ok: true, personal_file_preserved: true, symlink_preserved: true }
+  { uninvited_file_avoided: true, owned_refreshed_executable: true, syntax_ok: true,
+    personal_file_preserved: true, symlink_preserved: true }
 end
 
 # NQ-02: Congested physical link via dummynet (slow) matches checkup and avoids proxy-utun false positives.

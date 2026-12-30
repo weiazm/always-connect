@@ -44,16 +44,26 @@ def handle_pending_pause_requests(guest, case_dir):
     return handled
 
 
-def watch_pause_requests(guest, case_dir, *, timeout=275, poll_interval=0.25, on_idle=None):
+def watch_pause_requests(guest, case_dir, *, timeout=275, poll_interval=0.25, on_idle=None, approve_prompts=False):
     """Poll case_dir for guest pause requests until exit-code appears or timeout expires."""
     case_dir = Path(case_dir)
     exit_code = case_dir / "exit-code"
     deadline = time.monotonic() + timeout
+    next_vault = 0.0
     handled = 0
     while time.monotonic() < deadline:
         handled += handle_pending_pause_requests(guest, case_dir)
         if exit_code.is_file():
             return handled
+        if approve_prompts:
+            if guest.approve_cstp_key():
+                print("Approved the disposable guest's CSTP signing key", flush=True)
+            now = time.monotonic()
+            if now >= next_vault:
+                if guest.approve_fixture_vault():
+                    print("Approved the disposable guest's fixture vault", flush=True)
+                next_vault = now + 2.0
+            guest.approve_local_network_prompt()
         if on_idle is not None:
             on_idle()
         time.sleep(poll_interval)

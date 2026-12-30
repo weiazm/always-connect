@@ -36,7 +36,7 @@ def case_add_02(guest, output):
 
 def case_slp_03(guest, output):
     def watch(guest, output):
-        sleep_fixture.watch_pause_requests(guest, output, timeout=300)
+        sleep_fixture.watch_pause_requests(guest, output, timeout=300, approve_prompts=True)
 
     return connected_cases._run(guest, output, "SLP-03", link_fault=True, during=watch, timeout=320)
 
