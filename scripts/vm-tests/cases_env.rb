@@ -161,15 +161,16 @@ def case_env_02(scratch)
 
         # Drop tunnel and confirm fail-closed protection + reconnect still work.
         before = connected_counts(session.directory)
-        connected_without_leaks(session) do
+        observed[:reconnect_leak_check] = connected_without_leaks(session) do
           FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
           wait_until(12, 'Staged gateway did not drop tunnel under small MTU') do
             own_tun_events(session.directory, 'tunnel-dropped').any?
           end
           FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
           connected_wait_for_hold
-          observed[:reconnected_s] = connected_again(session, before)
+          { reconnected_s: connected_again(session, before) }
         end
+        observed[:reconnected_s] = observed.dig(:reconnect_leak_check, :reconnected_s)
         observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
         observed
       end
@@ -188,30 +189,39 @@ def case_env_03(scratch)
   with_proxy_fixture(scratch) do
     connected_case(scratch, id) do |session|
       vm_proxy_on
-      baseline_proxy_ip = wait_until(10, 'Proxy did not answer before DHCP IP change') do
-        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      end
-      check(vm_proxy_https(scratch, PROXY_HOST, baseline_proxy_ip.to_s).zero?, 'Baseline proxy HTTPS failed')
-      observed[:baseline_proxy_ip] = baseline_proxy_ip.to_s
-
-      connected_without_leaks(session) do
-        VMFaults.with_fault('dhcp-renew-ip', seconds: 85) do |lease|
-          observed[:dhcp_change] = lease.applied
-          observed[:settled_after_ip_change_s] = connected_settled(session, seconds: 45)
-          own_tun_dns(session.directory, session.options)
-          check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after same-network IP change')
-          after_ip = wait_until(15, 'Proxy DNS failed after same-network IP change') do
-            system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-          end
-          check(vm_proxy_https(scratch, PROXY_HOST, after_ip.to_s).zero?,
-                'Proxied HTTPS failed after same-network IP change')
-          observed[:proxy_after_ip_change] = after_ip.to_s
-          st = cli_json('status')
-          check(st.dig('connection', 'state') == 'connected' && st['last_error'].nil?,
-                "Unexpected status after IP change: #{st.slice('connection', 'last_error').inspect}")
+      begin
+        baseline_proxy_ip = wait_until(10, 'Proxy did not answer before DHCP IP change') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
         end
+        check(vm_proxy_https(scratch, PROXY_HOST, baseline_proxy_ip.to_s).zero?, 'Baseline proxy HTTPS failed')
+        observed[:baseline_proxy_ip] = baseline_proxy_ip.to_s
+
+        observed[:ip_change_leak_check] = connected_without_leaks(session) do
+          VMFaults.with_fault('dhcp-renew-ip', seconds: 85) do |lease|
+            observed[:dhcp_change] = lease.applied
+            settled_s = connected_settled(session, seconds: 45)
+            observed[:settled_after_ip_change_s] = settled_s
+            own_tun_dns(session.directory, session.options)
+            check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after same-network IP change')
+            after_ip = wait_until(15, 'Proxy DNS failed after same-network IP change') do
+              system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+            end
+            check(vm_proxy_https(scratch, PROXY_HOST, after_ip.to_s).zero?,
+                  'Proxied HTTPS failed after same-network IP change')
+            observed[:proxy_after_ip_change] = after_ip.to_s
+            st = cli_json('status')
+            check(st.dig('connection', 'state') == 'connected' && st['last_error'].nil?,
+                  "Unexpected status after IP change: #{st.slice('connection', 'last_error').inspect}")
+            {
+              dhcp_change: lease.applied,
+              settled_after_ip_change_s: settled_s,
+              proxy_after_ip_change: after_ip.to_s
+            }
+          end
+        end
+      ensure
+        vm_proxy_off rescue nil
       end
-      vm_proxy_off
       observed[:settled_after_restore_s] = connected_settled(session, seconds: 45)
       observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
       observed
@@ -228,29 +238,31 @@ def case_env_04(scratch)
   sample_counter = 0
   seq = -> { sample_counter += 1 }
   with_proxy_fixture(scratch) do
-    VMFaults.with_fault('second-interface', seconds: 170, parameters: ['hotspot', 'auto', 'primary']) do |hotspot|
-      observed[:hotspot] = hotspot.applied
-      mask_check = command('/sbin/ifconfig', hotspot.applied.fetch('interface'))
-      check(mask_check.include?('0xfffffff0'), "Hotspot bridge netmask is not /28: #{mask_check.lines.grep(/inet /).inspect}")
+    connected_case(scratch, id) do |session|
+      VMFaults.with_fault('second-interface', seconds: 170, parameters: ['hotspot', 'auto', 'primary']) do |hotspot|
+        observed[:hotspot] = hotspot.applied
+        mask_check = command('/sbin/ifconfig', hotspot.applied.fetch('interface'))
+        check(mask_check.include?('0xfffffff0'), "Hotspot bridge netmask is not /28: #{mask_check.lines.grep(/inet /).inspect}")
 
-      connected_case(scratch, id) do |session|
+        observed[:settled_on_hotspot_s] = connected_settled(session, seconds: 45)
         own_tun_dns(session.directory, session.options)
         check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed on hotspot-like /28 network')
         observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-04 hotspot /28')
 
         before = connected_counts(session.directory)
-        connected_without_leaks(session) do
+        observed[:reconnect_leak_check] = connected_without_leaks(session) do
           FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
           wait_until(12, 'Staged gateway did not drop tunnel on hotspot network') do
             own_tun_events(session.directory, 'tunnel-dropped').any?
           end
           FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
           connected_wait_for_hold
-          observed[:reconnected_s] = connected_again(session, before)
+          { reconnected_s: connected_again(session, before) }
         end
+        observed[:reconnected_s] = observed.dig(:reconnect_leak_check, :reconnected_s)
         observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
-        observed
       end
+      observed
     end
   end
 rescue StandardError => error
@@ -377,15 +389,16 @@ def case_env_06(scratch)
           check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed with PAC enabled')
           observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-06 PAC connected')
           before = connected_counts(session.directory)
-          connected_without_leaks(session) do
+          observed[:reconnect_leak_check] = connected_without_leaks(session) do
             FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
             wait_until(12, 'Staged gateway did not drop tunnel with PAC enabled') do
               own_tun_events(session.directory, 'tunnel-dropped').any?
             end
             FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
             connected_wait_for_hold
-            observed[:reconnected_s] = connected_again(session, before)
+            { reconnected_s: connected_again(session, before) }
           end
+          observed[:reconnected_s] = observed.dig(:reconnect_leak_check, :reconnected_s)
           observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
           observed
         end
@@ -439,15 +452,16 @@ def case_env_07(scratch)
         observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-07 internet-sharing')
 
         before = connected_counts(session.directory)
-        connected_without_leaks(session) do
+        observed[:reconnect_leak_check] = connected_without_leaks(session) do
           FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
           wait_until(12, 'Staged gateway did not drop tunnel with internet-sharing fixture') do
             own_tun_events(session.directory, 'tunnel-dropped').any?
           end
           FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
           connected_wait_for_hold
-          observed[:reconnected_s] = connected_again(session, before)
+          { reconnected_s: connected_again(session, before) }
         end
+        observed[:reconnected_s] = observed.dig(:reconnect_leak_check, :reconnected_s)
         observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
         observed
       end
@@ -475,15 +489,16 @@ def case_env_08(scratch)
         observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-08 UDP blocked')
 
         before = connected_counts(session.directory)
-        connected_without_leaks(session) do
+        observed[:reconnect_leak_check] = connected_without_leaks(session) do
           FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
           wait_until(12, 'Staged gateway did not drop tunnel with UDP blocked') do
             own_tun_events(session.directory, 'tunnel-dropped').any?
           end
           FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
           connected_wait_for_hold
-          observed[:reconnected_s] = connected_again(session, before)
+          { reconnected_s: connected_again(session, before) }
         end
+        observed[:reconnected_s] = observed.dig(:reconnect_leak_check, :reconnected_s)
         observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
         observed
       end

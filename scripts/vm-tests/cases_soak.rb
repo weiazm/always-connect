@@ -181,11 +181,16 @@ def soak_execute(scratch, id:, default_cycles:, limits:)
       app_pid_before = baseline.dig('app', 'pid')
 
       started = lifecycle_now
-      cycles.times do |idx|
-        soak_run_cycle(scratch, session, idx, id)
-        if ((idx + 1) % 20).zero? && idx + 1 < cycles
-          observed[:checkpoints] << { cycle: idx + 1, metrics: soak_sample_metrics(id, "c#{idx + 1}") }
+      begin
+        cycles.times do |idx|
+          soak_run_cycle(scratch, session, idx, id)
+          if ((idx + 1) % 20).zero? && idx + 1 < cycles
+            observed[:checkpoints] << { cycle: idx + 1, metrics: soak_sample_metrics(id, "c#{idx + 1}") }
+          end
         end
+      ensure
+        cli('egress', 'set', 'off') rescue nil
+        vm_proxy_off rescue nil
       end
       observed[:cycles_completed] = cycles
       observed[:elapsed_seconds] = (lifecycle_now - started).round(2)
