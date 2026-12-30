@@ -667,8 +667,15 @@ fn multi_segment_probe_hello_passes_while_protected_client_hello_waits() {
 fn invalidate_blocks_in_flight_checked_releases() {
     // A flow that already received Allow and queued Out::SendChecked must be
     // blocked (with a RST to Mac) if invalidate() fires before send_checked commits.
-    let mut g = gate();
+    // Queue an earlier ToMac alongside SendChecked so invalidate() must retain
+    // non-check outputs while removing SendChecked.
+    let mut g = gate_with(GateConfig { max_held_bytes: 32, ..GateConfig::default() });
     let now = Instant::now();
+    connect_and_send(&mut g, 47000, SITE, &[0x16u8; 64], now);
+    // Do not drain the ToMac yet; now queue a valid flow on a fresh gate with normal limit.
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToMac(_))));
+
+    let mut g = gate();
     let (step, _pkt) = connect_and_send(&mut g, 47001, SITE, &hello(Some("protected.example"), &[], false, 0), now);
     assert_eq!(step, Step::Consumed);
     let req_id = request_for(&g.drain(), 1);
@@ -678,10 +685,14 @@ fn invalidate_blocks_in_flight_checked_releases() {
         [Out::SendChecked(id)] => *id,
         other => panic!("expected single SendChecked, got {other:?}"),
     };
+    // Queue another SendChecked and a ToMac simultaneously before invalidate.
+    g.out.push(Out::ToMac(vec![0x45; 40]));
+    g.out.push(Out::SendChecked(release_id));
 
     g.invalidate();
     let out = g.drain();
-    assert!(out.iter().any(|o| matches!(o, Out::ToMac(_))), "invalidate must emit RST for queued release: {out:?}");
+    let to_mac_count = out.iter().filter(|o| matches!(o, Out::ToMac(_))).count();
+    assert!(to_mac_count >= 2, "invalidate must keep prior ToMac AND emit RST for queued release: {out:?}");
     assert!(!out.iter().any(|o| matches!(o, Out::SendChecked(_) | Out::ToTunnel(_))));
 
     // A stale send_checked callback for that release_id must be a silent no-op.
@@ -817,4 +828,85 @@ fn parse_ip_and_client_hello_cover_fragments_ipv6_ext_and_oversized_records() {
         records.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x00]);
     }
     assert_eq!(client_hello(&records), Hello::Other);
+}
+
+#[test]
+fn evidence_clock_dns_policies_blocked_flows_and_verdict_age_boundary() {
+    // 1. Real monotonic evidence clock returns non-trivial monotonically non-decreasing ms.
+    let t1 = evidence_clock_ms().expect("evidence_clock_ms");
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = evidence_clock_ms().expect("evidence_clock_ms");
+    assert!(t1 > 1 && t2 >= t1, "unexpected clock values: {t1} -> {t2}");
+
+    // 2. ProtectedSites DNS policy plumbing & address-exception matching.
+    let mut ps = ProtectedSites::new(&[
+        SiteGroup { id: 1, sites: vec!["protected.example".into(), "except:198.51.100.99/32".into()] },
+        SiteGroup { id: 2, sites: vec!["*.second.example".into()] },
+    ]);
+    let policy = std::sync::Arc::new(
+        crate::rule_dns::Config {
+            primary: "198.51.100.53".into(),
+            backup: None,
+            doh: false,
+            fallback: None,
+        }
+        .compile()
+        .expect("valid plain DNS config"),
+    );
+    ps.set_dns(vec![(1, policy.clone())]);
+    assert!(ps.dns_for_name("protected.example").is_some());
+    assert!(ps.dns_for_name("a.second.example").is_none());
+    assert!(ps.dns_for_name("other.example").is_none());
+    let health: Vec<_> = ps.dns_health(7).collect();
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0].route, "egress:1");
+    let policies: Vec<_> = ps.dns_policies().collect();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].0, 0);
+    let servers: Vec<_> = ps.plain_dns_servers().collect();
+    assert_eq!(servers, vec![Ipv4Addr::new(198, 51, 100, 53)]);
+
+    assert!(ps.name_needs_addresses("protected.example"));
+    assert!(!ps.name_needs_addresses("a.second.example"));
+    assert!(!ps.name_needs_addresses("other.example"));
+    let no_exc = ProtectedSites::new(&[SiteGroup { id: 1, sites: vec!["protected.example".into()] }]);
+    assert!(!no_exc.name_needs_addresses("protected.example"));
+    assert_eq!(ps.group_for_addresses("protected.example", std::iter::empty()), Some(1));
+    assert_eq!(
+        ps.group_for_addresses("protected.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)))),
+        None
+    );
+    assert_eq!(
+        ps.group_for_addresses("protected.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))),
+        Some(1)
+    );
+
+    // 3. BlockedFlows deduplicates same (flow, isn) and accurately counts repeated hosts.
+    let mut bf = BlockedFlows::default();
+    let k1 = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 50001, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    let k2 = FlowKey { sport: 50002, ..k1 };
+    let k3 = FlowKey { sport: 50003, ..k1 };
+    bf.record(k1, 100, 1, "protected.example");
+    bf.record(k1, 100, 1, "protected.example"); // duplicate flow+ISN ignored
+    bf.record(k2, 200, 1, "protected.example");
+    bf.record(k3, 300, 1, "protected.example");
+    let stats = bf.groups.get(&1).expect("group 1 recorded");
+    assert_eq!(stats.count, 3);
+    assert_eq!(stats.hosts.len(), 1);
+    assert_eq!(stats.hosts[0].count, 3);
+    assert_eq!(stats.last_host.as_deref(), Some("protected.example"));
+
+    // 4. Gate::verdict strict boundary: age == EVIDENCE_AGE_MS retries; age == EVIDENCE_AGE_MS - 1 allows.
+    let now = Instant::now();
+    let mut g = gate();
+    CLOCK.set(Some(20_000));
+    connect_and_send(&mut g, 47401, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let req1 = request_for(&g.drain(), 1);
+    g.verdict(1, req1, Verdict::Allow { evidence_at_ms: 20_000 - EVIDENCE_AGE_MS }, now);
+    let out1 = g.drain();
+    assert!(out1.iter().any(|o| matches!(o, Out::Check { .. })), "age == EVIDENCE_AGE_MS must retry, not release: {out1:?}");
+    let req2 = request_for(&out1, 1);
+    g.verdict(1, req2, Verdict::Allow { evidence_at_ms: 20_000 - (EVIDENCE_AGE_MS - 1) }, now);
+    let out2 = g.drain();
+    assert!(out2.iter().any(|o| matches!(o, Out::SendChecked(_))), "age == EVIDENCE_AGE_MS - 1 must queue release: {out2:?}");
 }

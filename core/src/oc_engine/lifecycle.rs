@@ -1149,7 +1149,7 @@ impl Shared {
         }
     }
 
-    fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {
         let now = self.now_ms();
         let since = *c.unanswered_since_ms.get_or_insert(now);
         let backoff = if c.config.push_backoff.is_empty() { vec![30.0, 60.0, 120.0, 300.0] } else { c.config.push_backoff.clone() };

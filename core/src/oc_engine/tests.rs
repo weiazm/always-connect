@@ -1204,3 +1204,84 @@ fn vm_networks_are_allowed_only_while_connected_with_local_lan_on() {
     drop(engine);
     std::fs::remove_dir_all(support).unwrap();
 }
+
+#[test]
+fn clocks_hook_fields_check_json_and_approval_backoff_boundaries() {
+    // 1. Sleep-inclusive and awake-only clocks return realistic monotonic ms (> 1).
+    let s1 = sleep_clock_ms();
+    let a1 = awake_clock_ms();
+    std::thread::sleep(Duration::from_millis(5));
+    let s2 = sleep_clock_ms();
+    let a2 = awake_clock_ms();
+    assert!(s1 > 1 && s2 >= s1 && s2 - s1 < 60_000, "sleep_clock_ms: {s1} -> {s2}");
+    assert!(a1 > 1 && a2 >= a1 && a2 - a1 < 60_000, "awake_clock_ms: {a1} -> {a2}");
+
+    // 2. handle_hook populates tunnel_dns, tunnel_dns_domains, physical_if (ignoring empty),
+    // and physical_gateway (ignoring non-IPv4), and check/split JSON return structured output.
+    let (engine, support) = split_engine("hook-and-check");
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.physical_if = "en0".into();
+        c.config.login_port = None;
+        engine.shared.handle_hook(
+            &mut c,
+            "connect tun=utun9 gateway=198.51.100.7 phys= dns=10.0.0.53,10.0.0.54 dnsdomains=corp.example,int.example physgw=not-an-ip",
+        );
+        assert_eq!(c.config.physical_if, "en0", "empty phys= must not overwrite physical_if");
+        assert_eq!(c.tunnel_dns, vec!["10.0.0.53".to_string(), "10.0.0.54".to_string()]);
+        assert_eq!(c.tunnel_dns_domains, vec!["corp.example".to_string(), "int.example".to_string()]);
+        assert_eq!(c.physical_gateway, None, "non-IPv4 physgw must be ignored");
+
+        engine.shared.handle_hook(
+            &mut c,
+            "connect tun=utun9 gateway=198.51.100.7 phys=en1 dns=10.0.0.53 dnsdomains=corp.example physgw=192.168.1.1",
+        );
+        assert_eq!(c.config.physical_if, "en1");
+        assert_eq!(c.physical_gateway.as_deref(), Some("192.168.1.1"));
+    }
+    let check_json = engine.run_network_check();
+    let parsed: serde_json::Value = serde_json::from_str(&check_json).expect("valid JSON array");
+    assert!(parsed.is_array() && !parsed.as_array().unwrap().is_empty());
+
+    // 3. reinitiate_expired_approval formats seconds (< 90s) vs minutes (>= 90s) and caps at QUIET_INTERVAL.
+    let details = Arc::new(Mutex::new(Vec::<String>::new()));
+    let details_out = details.clone();
+    let (e2, s_dir) = split_engine_with_hooks(
+        "approval-backoff",
+        Hooks {
+            state: Box::new(move |_, d| details_out.lock().unwrap().push(d.into())),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+    );
+    {
+        let mut c = e2.shared.core.lock().unwrap();
+        c.config.push_backoff = vec![20.0, 180.0];
+        c.unanswered_since_ms = Some(e2.shared.now_ms());
+        e2.shared.reinitiate_expired_approval(&mut c);
+        assert_eq!(c.expired_approvals, 1);
+        assert!(details.lock().unwrap().last().unwrap().contains("秒后重新发起批准"));
+        e2.shared.reinitiate_expired_approval(&mut c);
+        assert_eq!(c.expired_approvals, 2);
+        assert!(details.lock().unwrap().last().unwrap().contains("分钟后重新发起批准"));
+        // After QUIET_AFTER, delay switches to QUIET_INTERVAL (minutes).
+        c.unanswered_since_ms = Some(e2.shared.now_ms().saturating_sub((QUIET_AFTER as u64 + 10) * 1000));
+        c.config.push_backoff = vec![10.0];
+        e2.shared.reinitiate_expired_approval(&mut c);
+        assert!(details.lock().unwrap().last().unwrap().contains("分钟后重新发起批准"));
+    }
+
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+    e2.stop(false, false);
+    assert!(!dns_event(&e2, 0, "barrier.example", false));
+    drop(e2);
+    std::fs::remove_dir_all(s_dir).unwrap();
+}
