@@ -44,7 +44,7 @@ CSTP_HEADERS = {
 SPLIT_EXCLUDES = ("192.168.0.0/255.255.0.0", "203.0.113.0/255.255.255.0")
 FRAME = struct.Struct("!4sHBB")
 MAGIC = b"STF\x01"
-DATA, DPD_REQ, DPD_RESP, DISCONNECT, KEEPALIVE = 0, 3, 4, 5, 7
+DATA, DPD_REQ, DPD_RESP, DISCONNECT, REKEY, KEEPALIVE = 0, 3, 4, 5, 6, 7
 
 
 def checksum(data):
@@ -133,10 +133,11 @@ def echo_answer(packet, gateway):
     return None
 
 
-def login_form(field):
+def login_form(field, message=None):
     kind = "password" if field == "password" else "text"
+    msg = f"<message>{message}</message>" if message else ""
     return f"""<config-auth client="vpn" type="auth-request">
-<version who="sg">0.1(1)</version><auth id="main"><form method="post" action="/auth">
+<version who="sg">0.1(1)</version><auth id="main">{msg}<form method="post" action="/auth">
 <input type="{kind}" name="{field}" label="{field.capitalize()}:" />
 </form></auth></config-auth>"""
 
@@ -231,7 +232,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif context == self.server.context_cookie and self.server.asked:
             self.second_answer(form.findtext(".//password") or "")
         elif context == self.server.context_cookie and form.findtext(".//password"):
-            self.server.record_login("password", form)
+            matched = self.server.record_login("password", form)
+            if self.server.flag("reject-password") or (self.server.flag("enforce-password") and matched is False):
+                self.server.record("login-rejected")
+                self.xml(login_form("password", "Login failed."), f"webvpncontext={self.server.context_cookie}")
+                return
             kind = self.server.second_factor()
             if kind == "beside":
                 self.second_answer(form.findtext(".//secondary_password") or "")
@@ -289,21 +294,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response_only(200, "CONNECTED")
         for key, value in CSTP_HEADERS.items():
             self.send_header(key, value)
+        session_timeout = self.server.session_timeout()
+        if session_timeout is not None:
+            self.send_header("X-CSTP-Session-Timeout", str(session_timeout))
+            self.send_header("X-CSTP-Idle-Timeout", str(session_timeout))
         for network in SPLIT_EXCLUDES if self.server.flag("split-exclude") else ():
             self.send_header("X-CSTP-Split-Exclude", network)
         self.end_headers()
         self.server.record("connected", client_certificate=bool(self.connection.getpeercert()))
         try:
-            self.tunnel()
+            self.tunnel(session_timeout)
         finally:
             self.server.record("disconnected")
 
-    def tunnel(self):
+    def tunnel(self, session_timeout=None):
         self.connection.settimeout(0.1)
         pending = bytearray()
+        started = time.monotonic()
         https = (HTTPSPeer(self.server.https, self.server.https_request, checksum, ipv4)
                  if self.server.flag("serve-doh") or self.server.flag("serve-web") else None)
         while not self.server.flag("drop-tunnel"):
+            kick = self.server.kick_spec()
+            if kick is not None and time.monotonic() - started >= kick[0]:
+                reason = kick[1]
+                self.frame(DISCONNECT, bytes([0xb0]) + reason.encode("utf-8"))
+                self.server.record("server-kicked", has_reason=bool(reason))
+                return
+            if session_timeout is not None and time.monotonic() - started >= session_timeout:
+                self.frame(DISCONNECT, bytes([0xb0]) + b"Session timeout")
+                self.server.cookie = secrets.token_hex(16)
+                self.server.record("session-timeout")
+                return
             try:
                 chunk = self.connection.recv(16384)
             except socket.timeout:
@@ -335,6 +356,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             self.frame(DATA, reply)
                 elif kind == DPD_REQ:
                     self.frame(DPD_RESP, payload)
+                elif kind == REKEY:
+                    self.server.record("rekey")
+                    self.frame(REKEY, b"")
                 elif kind == KEEPALIVE:
                     self.frame(KEEPALIVE, payload)
         self.server.record("tunnel-dropped")
@@ -416,12 +440,38 @@ class Gateway(http.server.ThreadingHTTPServer):
     def flag(self, name):
         return (self.control_dir / name).is_file()
 
+    def session_timeout(self):
+        path = self.control_dir / "session-timeout"
+        if not path.is_file():
+            return None
+        try:
+            value = int(path.read_text(encoding="utf-8").strip())
+            return value if value > 0 else None
+        except ValueError:
+            return None
+
+    def kick_spec(self):
+        path = self.control_dir / "kick-reason"
+        if not path.is_file():
+            return None
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            return (0.1, "")
+        try:
+            delay = float(lines[0].strip())
+            reason = lines[1] if len(lines) > 1 else ""
+            return (max(0.0, delay), reason)
+        except ValueError:
+            return (0.1, lines[0])
+
     def record_login(self, field, form):
         """Whether a login used what expected-login.json asks for, never what it used."""
         expected = self.control_dir / "expected-login.json"
         if expected.is_file():
             matches = form.findtext(f".//{field}") == json.loads(expected.read_text(encoding="utf-8"))[field]
             self.record("login-field", field=field, matches=matches)
+            return matches
+        return None
 
     def record(self, kind, **fields):
         line = json.dumps({"event": kind, **fields}) + "\n"
