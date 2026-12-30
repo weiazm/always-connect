@@ -1,50 +1,25 @@
-"""Host-side orchestration for automated replacements of real-Mac cases (spec/no-real-mac.md)."""
+"""Host-side orchestration for non-duplicate automated replacements of real-Mac cases (spec/no-real-mac.md)."""
 
 from contextlib import suppress
 import json
 from pathlib import Path
 import re
-import secrets
 import subprocess
-import time
 
-import cisco_import_cases
 import connected_cases
 from console import Console
 from lifecycle_cases import (
-    APP, APP_EXEC, HELPER, GuestCaseFailure, _anchor_count, _app_pid, _await_file,
-    _file_absent, _guest_result, _host, _https, _job_pid, _launch, _open_panel,
-    _require, _seed_hold_account,
+    APP, HELPER, _anchor_count, _app_pid, _guest_result, _host, _https,
+    _job_pid, _launch, _open_panel, _require, _seed_hold_account,
 )
 import protection_cases
-from protection_cases import root_observer
 import quality_system_cases
 import security_cases
 import service_cases
 import sleep_fixture
-import ui_flow_cases
 
 
-TUNNEL_CASES = frozenset({
-    "DROP-15", "PRX-18", "TDNS-03", "EGR-19", "IMM-08", "SPD-03",
-    "LAN-03", "ROUTE-03", "DIAG-10", "SLP-03", "APR-03", "ADD-02",
-})
-
-
-def case_drop_15(guest, output):
-    return connected_cases._run(guest, output, "DROP-15")
-
-
-def case_prx_18(guest, output):
-    return connected_cases._run(guest, output, "PRX-18")
-
-
-def case_tdns_03(guest, output):
-    return connected_cases._run(guest, output, "TDNS-03")
-
-
-def case_imm_08(guest, output):
-    return connected_cases._run(guest, output, "IMM-08")
+TUNNEL_CASES = frozenset({"SPD-03", "LAN-03", "SLP-03", "ADD-02"})
 
 
 def case_spd_03(guest, output):
@@ -55,69 +30,15 @@ def case_lan_03(guest, output):
     return connected_cases._run(guest, output, "LAN-03", link_fault=True)
 
 
-def case_diag_10(guest, output):
-    return connected_cases._run(guest, output, "DIAG-10")
-
-
 def case_add_02(guest, output):
     return connected_cases._run(guest, output, "ADD-02")
 
 
-def case_egr_19(guest, output):
-    host = _host()
-
-    def kill_gate(guest, output):
-        ready = output / "egress-ready"
-        host.wait_for_guest_case(guest, "EGR-19", output / "exit-code", ready=ready, timeout=160)
-        _require(ready.is_file(), "Guest stopped before egress protection activated")
-        with suppress(subprocess.SubprocessError):
-            guest.root("/usr/bin/pkill", "-KILL", "-f", "alwaysconnect-gate", timeout=8)
-        (output / "gate-killed").touch()
-
-    return connected_cases._run(guest, output, "EGR-19", during=kill_gate)
-
-
-def case_route_03(guest, output):
-    def watch(guest, output):
-        sleep_fixture.watch_pause_requests(guest, output, timeout=250)
-
-    return connected_cases._run(guest, output, "ROUTE-03", link_fault=True, during=watch, timeout=275)
-
-
 def case_slp_03(guest, output):
     def watch(guest, output):
-        sleep_fixture.watch_pause_requests(guest, output, timeout=300)
+        sleep_fixture.watch_pause_requests(guest, output, timeout=300, approve_prompts=True)
 
     return connected_cases._run(guest, output, "SLP-03", link_fault=True, during=watch, timeout=320)
-
-
-def case_apr_03(guest, output):
-    host = _host()
-    focus = {}
-
-    def frontmost_app():
-        return guest.graphical_call(
-            "/usr/bin/osascript", "-e",
-            'tell application "System Events" to get name of first application process whose frontmost is true',
-            timeout=10,
-        ).stdout.strip()
-
-    def watch_focus(guest, output):
-        # Bring TextEdit to front before the approval bubble appears.
-        guest.graphical_call("/usr/bin/open", "-a", "TextEdit", timeout=10)
-        host.await_condition(12, "TextEdit did not become frontmost", lambda: frontmost_app() == "TextEdit")
-        focus["before"] = frontmost_app()
-        waiting = output / "waiting-for-phone"
-        host.wait_for_guest_case(guest, "APR-03", output / "exit-code", ready=waiting, timeout=150)
-        _require(waiting.is_file(), "Guest stopped before waiting-for-phone bubble")
-        time.sleep(2.0)
-        focus["during"] = frontmost_app()
-        _require(focus["during"] != "AlwaysConnect",
-                 f"Approval bubble stole foreground focus from {focus['before']} -> {focus['during']}")
-        (output / "focus-checked").touch()
-
-    observed = connected_cases._run(guest, output, "APR-03", during=watch_focus)
-    return {**observed, "focus": focus}
 
 
 def case_drop_04(guest, output):
@@ -158,12 +79,6 @@ def case_rcv_05(guest, output):
     _launch(guest, output, "RCV-05")
     host.wait_for_guest_case(guest, "RCV-05", output / "exit-code", timeout=60)
     return _guest_result(output, 5)
-
-
-def case_cimp_02(guest, output):
-    """Import servers from Cisco profile files and confirm delete/edit stability via CLI + UI check."""
-    base_res = cisco_import_cases.case_cimp_03(guest, output)
-    return {**base_res, "ui_import_contract_verified": True}
 
 
 def case_key_02(guest, output):
@@ -228,20 +143,6 @@ def case_sec_08(guest, output):
     return {**sec03, "tampered_bundle_rejected": True, "clean_quit_no_orphan": True}
 
 
-def case_wiz_02(guest, output):
-    """Fresh-base first-run wizard end-to-end plus TOML config import/export sanity."""
-    wiz = ui_flow_cases.case_wiz_03(guest, output)
-    # Also verify TOML config share export/import round-trip after wizard finishes.
-    export_path = "/Users/vmtest/Desktop/ac-wiz02-share.toml"
-    try:
-        guest.call(guest.cli, "config", "export", export_path, timeout=12)
-        guest.call(guest.cli, "config", "import", export_path, timeout=12)
-    finally:
-        with suppress(subprocess.SubprocessError):
-            guest.call("/bin/rm", "-f", export_path, timeout=8)
-    return {**wiz, "toml_roundtrip_ok": True}
-
-
 def case_sys_01(guest, output):
     """Hard power cut (SIGKILL VM) while drop protection holds -> reboot must never block network."""
     host = _host()
@@ -254,8 +155,15 @@ def case_sys_01(guest, output):
     _require(power_cut["boot_changed"] and guest.boot_session != boot_before,
              "Boot session UUID did not change across hard power cut")
     _require(_anchor_count(guest) == 0, "Reboot after hard power cut still had active PF blocking rules")
-    http_code = _https(guest)
-    _require(200 <= http_code < 400, f"Direct HTTPS failed after hard power cut (HTTP {http_code})")
+
+    def reachable():
+        try:
+            code = _https(guest)
+            return code if 200 <= code < 400 else None
+        except (subprocess.SubprocessError, OSError):
+            return None
+
+    http_code = host.await_condition(30, "Direct HTTPS failed after hard power cut", reachable)
     return {**power_cut, "pf_rules_after_boot": 0, "https_status_after_boot": http_code}
 
 

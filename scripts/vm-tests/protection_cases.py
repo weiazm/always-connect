@@ -45,7 +45,7 @@ APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
 # cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|10)|TIME-0[1-4]|SOAK-0[12])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|10)|TIME-0[1-4]|SOAK-0[12]|SPD-03|LAN-03|SLP-03|ADD-02)\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -517,7 +517,7 @@ case_id = ARGV.fetch(0)
 guest_stop = ARGV[1]
 raise 'Invalid guest stop path' if guest_stop && !guest_stop.match?(/\A\/private\/var\/root\/alwaysconnect-observer-[0-9a-f]{12}\.stop\z/)
 raise 'Expected a registered protection case' unless %w[
-  DROP-01 DROP-02 DROP-03 DROP-05 DROP-06 DROP-07 DROP-08 DROP-09 DROP-10 DROP-11 DROP-16
+  DROP-01 DROP-02 DROP-03 DROP-04 DROP-05 DROP-06 DROP-07 DROP-08 DROP-09 DROP-10 DROP-11 DROP-16
   DIAG-06 OWN-03 OFF-01 FB-06
 ].include?(case_id) || CONNECTED.match?(case_id)
 account = Etc.getpwnam('vmtest')
