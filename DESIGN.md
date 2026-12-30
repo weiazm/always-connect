@@ -8010,3 +8010,11 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **缺陷 3（#C，C-02 `pfctl -X` 归还失败保留令牌且不重复 `-E`）**：`release_enable_timeout` 仅在 `pfctl -X` 成功时清空 `self.token`；保留旧令牌后下次 `acquire_enable` 直接复用（`Enabled | Unknown` 不再重复调用 `pfctl -E` 丢掉旧令牌），后续释放可干净 `-X` 归还。
 - **剩余已知物理边界（接受）**：`pfctl -E` 自身返回令牌前的 `kill_after` 与 `pfctl -X` 的 `fake_success`（macOS `pfctl` 无列举活跃令牌接口）属操作系统 CLI 原子性边界，不影响断线保护不漏与直连恢复。
 - **验证级别**：Rust 单测 9 项 + `control::tests::status_rendering_and_wait_use_the_same_fields` + Swift 整环 `session-test.sh unconfirmed-pf-still-holds-and-recovers` + `v0.7.33` 对照实测 + `scripts/fault-injection-test.py` 全量 C-01（190 + 60 组）/ C-02 / C-03 整环复跑。
+
+### 145.4 救急恢复与卸载脚本的纯 Shell 有界超时、优先恢复顺序与卸载防断网兜底
+- **现象与先证红灯**：对 `scripts/reset-network.sh`、`scripts/dev-helper.sh recover`、`scripts/uninstall.sh`（覆盖桌面双击副本、`dev-helper.sh recover`、`alwaysconnect run` 到期兜底与卸载四个入口）做逐次命令故障注入，修前代码在 `scutil` / `launchctl` 卡死时均无限挂死（`HANG (>8s)`），且旧版 `reset-network.sh` 先做 `scutil` / `dscacheutil` / 台账清理最后才清防火墙规则。
+- **修复（`scripts/reset-network.sh`、`scripts/uninstall.sh`）**：
+  1. **纯 Shell 有界超时（零 perl/python 依赖）**：在两个脚本内提供 `run_bounded`、`capture_bounded`、`capture_err_bounded`（默认单条命令上限 `CMD_TIMEOUT=4s`，`ALWAYSCONNECT_RESET_CMD_TIMEOUT` 可调）；超时后发 `SIGTERM`→`SIGKILL` 且**绝不调用 `wait` 死等子进程**，输出改写临时文件避免打开管道，确保即使子进程卡在内核不可中断态（D-state）也不会拖死恢复流程；失败或超时的步骤经 `note_failed`（兼容 macOS `/bin/bash` 3.2 `set -u`）汇总打印。
+  2. **关键顺序前移**：`reset-network.sh` 调整为「先有界停掉本项目进程 → **立刻作废 `guard.json`、清空我们的 PF 锚点并归还令牌 → 立刻恢复默认路由与路由台账** → 最后做 `scutil` 隧道/代理 DNS 清理、刷新 DNS 缓存、清理其余台账与重新登记空闲后台服务」，保证任何一条辅助命令卡死时用户都能在 15 秒内先恢复上网。
+  3. **卸载防断网兜底**：`uninstall.sh` 在删除 App 包和桌面「AlwaysConnect 恢复网络.command」之前，执行有界 `pfctl -a com.apple/300.AlwaysConnect -s rules` 复核（仍有规则或无法确认时重试一次 `-F all` / `-F rules`）；若仍无法确认拦截已清，**拒绝删除 App 与桌面恢复工具**并提示先恢复网络或重启电脑后非零退出，避免留下「App 没了但还在拦」的状态。
+- **验证级别**：`scripts/reset-network-test.sh`（新增忽略 `SIGTERM` 的子进程超时返回 124 断言、PF→路由→DNS 顺序静态校验、零 perl/python 静态校验与 Bash 3.2 `note_failed` 回归）、`scripts/uninstall-test.sh`、`scripts/recovery-shortcut-test.sh`、`scripts/network-fallback-test.sh` 与 `scripts/emergency-fault-test.py`（5 个入口录制 + 全量 `fail`/`hang` 逐次注入 + 4 项卸载 PF 拦截兜底用例）。

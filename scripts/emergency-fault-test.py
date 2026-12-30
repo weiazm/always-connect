@@ -51,6 +51,7 @@ EMERGENCY_TOOLS = (
 )
 
 SCRIPTS = (
+    "reset-network-desktop",
     "reset-network",
     "dev-helper-recover",
     "uninstall-with-reset",
@@ -73,7 +74,18 @@ def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
     support = fake_root / "Library" / "Application Support" / "AlwaysConnect"
     support.mkdir(parents=True, exist_ok=True)
     home = fake_root / "Users" / "sandbox"
-    home.mkdir(parents=True, exist_ok=True)
+    (home / "Desktop").mkdir(parents=True, exist_ok=True)
+    (home / "Desktop" / "AlwaysConnect 恢复网络.command").write_text(
+        "#!/bin/bash\n# AlwaysConnect emergency network reset\n", encoding="utf-8"
+    )
+    app_contents = fake_root / "Applications" / "AlwaysConnect.app" / "Contents"
+    app_contents.mkdir(parents=True, exist_ok=True)
+    (app_contents / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.alwaysconnect.app</string></dict></plist>\n',
+        encoding="utf-8",
+    )
     scripts_dir = base / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
 
@@ -158,41 +170,45 @@ def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
     return {"stub_root": stub_root, "fake_root": fake_root, "support": support, "home": home, "scripts_dir": scripts_dir}
 
 
-def _run_emergency(name: str, sb: dict[str, Path], timeout: float = 12.0) -> subprocess.CompletedProcess[str]:
+def _run_emergency(name: str, sb: dict[str, Path], timeout: float = 18.0) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PATH"] = f"{sb['stub_root']}:{env.get('PATH', '/usr/bin:/bin')}"
     env["ALWAYSCONNECT_TEST_ROOT"] = str(sb["stub_root"])
+    env["ALWAYSCONNECT_RESET_CMD_TIMEOUT"] = "2"
     scripts_dir = sb["scripts_dir"]
-    if name == "reset-network":
+    if name == "reset-network-desktop":
+        # No flags: matches Desktop double-click and `alwaysconnect run` deadline fallback.
+        cmd = ["/bin/bash", str(scripts_dir / "reset-network.sh")]
+    elif name == "reset-network":
         cmd = ["/bin/bash", str(scripts_dir / "reset-network.sh"), "--from-app", "--cleanup-only"]
     elif name == "dev-helper-recover":
         cmd = ["/bin/bash", str(scripts_dir / "dev-helper.sh"), "recover"]
-    elif name == "uninstall-with-reset":
-        # Run uninstall with patched reset-network.sh present (TESTING=0, sandboxed paths).
-        cmd = ["/bin/bash", str(scripts_dir / "uninstall.sh"), "--keep-settings", "--keep-password"]
-        # Rewrite uninstall.sh $R to sandbox root so it only deletes inside sandbox!
+    elif name in ("uninstall-with-reset", "uninstall-no-reset"):
+        if name == "uninstall-no-reset":
+            (scripts_dir / "reset-network.sh").unlink(missing_ok=True)
         u_path = scripts_dir / "uninstall.sh"
         u_txt = u_path.read_text(encoding="utf-8")
         u_txt = u_txt.replace("R=${ALWAYSCONNECT_UNINSTALL_ROOT:-}", f'R="{sb["fake_root"]}"')
-        u_txt = u_txt.replace("[ -n \"$R\" ] && TESTING=1", "TESTING=0")
-        u_path.write_text(u_txt, encoding="utf-8")
-    elif name == "uninstall-no-reset":
-        (scripts_dir / "reset-network.sh").unlink(missing_ok=True)
-        u_path = scripts_dir / "uninstall.sh"
-        u_txt = u_path.read_text(encoding="utf-8")
-        u_txt = u_txt.replace("R=${ALWAYSCONNECT_UNINSTALL_ROOT:-}", f'R="{sb["fake_root"]}"')
-        u_txt = u_txt.replace("[ -n \"$R\" ] && TESTING=1", "TESTING=0")
+        u_txt = u_txt.replace('[ -n "$R" ] && TESTING=1', "TESTING=0")
+        u_txt = u_txt.replace(
+            'USER_HOME=$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk \'{print $2}\')',
+            f'USER_HOME="{sb["home"]}"',
+        )
         u_path.write_text(u_txt, encoding="utf-8")
         cmd = ["/bin/bash", str(scripts_dir / "uninstall.sh"), "--keep-settings", "--keep-password"]
     else:
         raise ValueError(name)
-    return subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=timeout)
+    return subprocess.run(cmd, text=True, errors="replace", capture_output=True, env=env, timeout=timeout)
 
 
-def _check_post_recovery(name: str, sb: dict[str, Path], rule: dict[str, Any] | None) -> tuple[bool, list[str]]:
+def _check_post_recovery(
+    name: str,
+    sb: dict[str, Path],
+    rule: dict[str, Any] | None,
+    res: subprocess.CompletedProcess[str] | None = None,
+) -> tuple[bool, list[str]]:
     stub_root = sb["stub_root"]
     errs: list[str] = []
-    # Check PF anchor cleared (unless the injected fault targeted pfctl flush itself).
     pf_rules = (stub_root / "current.rules").read_text(encoding="utf-8").strip()
     is_pf_flush_fault = (
         rule is not None
@@ -201,43 +217,96 @@ def _check_post_recovery(name: str, sb: dict[str, Path], rule: dict[str, Any] | 
     )
     if pf_rules and not is_pf_flush_fault:
         errs.append("PF anchor remained blocked after emergency recovery")
-    # For reset-network / dev-helper-recover / uninstall-with-reset, check default route restored
-    # (unless the injected fault targeted route/ipconfig/ifconfig itself).
     if name != "uninstall-no-reset":
         is_route_fault = rule is not None and rule.get("tool") in ("route", "ipconfig", "ifconfig")
         rt = json.loads((stub_root / "fake-routes.json").read_text(encoding="utf-8"))
         default_row = next((r for r in rt.get("routes", []) if r.get("dst") == "default" and not r.get("ifscope")), None)
         if not is_route_fault and (not default_row or default_row.get("netif") == "utun99"):
             errs.append(f"default route not restored: {default_row}")
+    # Never delete App or Desktop recovery shortcut while PF is still blocked!
+    if name.startswith("uninstall-") and pf_rules:
+        if not (sb["fake_root"] / "Applications" / "AlwaysConnect.app").exists():
+            errs.append("App bundle was deleted while PF anchor was still blocked")
+        if not (sb["home"] / "Desktop" / "AlwaysConnect 恢复网络.command").exists():
+            errs.append("Desktop recovery script was deleted while PF anchor was still blocked")
+        if res is not None and res.returncode == 0:
+            errs.append("uninstall exited 0 while PF anchor was still blocked")
     return len(errs) == 0, errs
 
 
 def record_script(work: Path, name: str) -> list[dict[str, Any]]:
     sb = _install_emergency_sandbox(work / f"rec_{name}")
-    res = _run_emergency(name, sb, timeout=15.0)
-    ok, errs = _check_post_recovery(name, sb, None)
+    res = _run_emergency(name, sb, timeout=18.0)
+    ok, errs = _check_post_recovery(name, sb, None, res)
     if not ok:
         raise RuntimeError(f"baseline {name} failed recovery check (rc={res.returncode}): {errs}\n{res.stdout}\n{res.stderr}")
-    return driver.load_trace(sb["stub_root"])
+    trace = driver.load_trace(sb["stub_root"])
+    # Verify PF flush + route restore happen BEFORE scutil / dscacheutil in reset-network flows.
+    if name in ("reset-network-desktop", "reset-network", "dev-helper-recover"):
+        pf_idx = next((i for i, e in enumerate(trace) if e["tool"] == "pfctl" and e["op"] in ("flush_all", "flush_rules")), None)
+        rt_idx = next((i for i, e in enumerate(trace) if e["tool"] == "route" and "add" in e["args"] and "default" in e["args"]), None)
+        dns_idx = next((i for i, e in enumerate(trace) if e["tool"] in ("scutil", "dscacheutil")), None)
+        if pf_idx is None or rt_idx is None or dns_idx is None or not (pf_idx < rt_idx < dns_idx):
+            raise RuntimeError(f"{name} violated PF->route->DNS order: pf={pf_idx} rt={rt_idx} dns={dns_idx}")
+    return trace
 
 
 def inject_one(work: Path, name: str, rule: dict[str, Any]) -> tuple[bool, str]:
     safe_id = rule["id"].replace(":", "_").replace("#", "_")
     sb = _install_emergency_sandbox(work / f"inj_{name}_{safe_id}")
-    # Use a 6 s hang so any unbounded command hits the 5 s script-hang check quickly.
+    # Hang for 26 s; script's per-command 2 s pure-shell ceiling must kill it well within budget!
+    # Recovery scripts must finish <= 15 s; full uninstall-with-reset (46+ Python stub spawns) <= 20 s.
+    max_elapsed = 20.0 if name == "uninstall-with-reset" else 15.0
+    outer_timeout = max_elapsed + 4.0
     if rule["mode"] == "hang":
-        rule = {**rule, "delay_sec": 12.0}
+        rule = {**rule, "delay_sec": 26.0}
     driver.set_faults(sb["stub_root"], [rule])
     t0 = time.monotonic()
     try:
-        res = _run_emergency(name, sb, timeout=8.0)
+        res = _run_emergency(name, sb, timeout=outer_timeout)
     except subprocess.TimeoutExpired:
-        return False, f"HANG (>8s) in {name} [{rule['id']}]"
+        return False, f"HANG (>{outer_timeout:.0f}s) in {name} [{rule['id']}]"
     elapsed = time.monotonic() - t0
-    ok, errs = _check_post_recovery(name, sb, rule)
+    if elapsed > max_elapsed:
+        return False, f"SLOW-RECOVERY ({elapsed:.1f}s > {max_elapsed:.0f}s) in {name} [{rule['id']}]"
+    ok, errs = _check_post_recovery(name, sb, rule, res)
     if not ok:
         return False, f"HALF-RECOVERY in {name} [{rule['id']}] (rc={res.returncode}, {elapsed:.1f}s): {errs}"
     return True, f"PASS {name} [{rule['id']}] ({elapsed:.1f}s)"
+
+
+def check_uninstall_pf_blocked_guard(work: Path) -> list[tuple[bool, str]]:
+    """Verify uninstall refuses to delete App & Desktop shortcut when PF cannot be cleared."""
+    results: list[tuple[bool, str]] = []
+    for variant in ("uninstall-with-reset", "uninstall-no-reset"):
+        for mode in ("fail", "hang"):
+            sb = _install_emergency_sandbox(work / f"guard_{variant}_{mode}")
+            rules = []
+            for call_idx in range(1, 9):
+                for op in ("flush_all", "flush_rules"):
+                    r: dict[str, Any] = {"id": f"pf-{op}-{call_idx}-{mode}", "tool": "pfctl", "op": op, "call": call_idx, "mode": mode}
+                    if mode == "hang":
+                        r["delay_sec"] = 15.0
+                    rules.append(r)
+            driver.set_faults(sb["stub_root"], rules)
+            t0 = time.monotonic()
+            try:
+                res = _run_emergency(variant, sb, timeout=40.0)
+            except subprocess.TimeoutExpired:
+                results.append((False, f"HANG (>40s) in guard {variant} [{mode}]"))
+                continue
+            elapsed = time.monotonic() - t0
+            app_exists = (sb["fake_root"] / "Applications" / "AlwaysConnect.app").exists()
+            desk_exists = (sb["home"] / "Desktop" / "AlwaysConnect 恢复网络.command").exists()
+            msg_ok = "未能确认防火墙拦截规则已清除" in (res.stdout + res.stderr)
+            if res.returncode != 0 and app_exists and desk_exists and msg_ok:
+                results.append((True, f"PASS guard {variant} [{mode}] ({elapsed:.1f}s): App & Desktop kept"))
+            else:
+                results.append((
+                    False,
+                    f"FAIL guard {variant} [{mode}] (rc={res.returncode}, app={app_exists}, desk={desk_exists}, msg={msg_ok})\n{res.stdout}\n{res.stderr}",
+                ))
+    return results
 
 
 def main() -> int:
@@ -278,6 +347,14 @@ def main() -> int:
                 ok, msg = fut.result()
                 if ok:
                     passed += 1
+                else:
+                    failed += 1
+                    print(f"FAIL: {msg}", flush=True)
+        if args.script is None or args.script.startswith("uninstall-"):
+            for ok, msg in check_uninstall_pf_blocked_guard(work):
+                if ok:
+                    passed += 1
+                    print(msg, flush=True)
                 else:
                     failed += 1
                     print(f"FAIL: {msg}", flush=True)

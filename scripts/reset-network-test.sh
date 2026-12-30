@@ -30,8 +30,10 @@ Path(sys.argv[2]).write_text(s[native:native_end]+'\n'+s[retire:retire_end]+'\n'
 Path(sys.argv[2]).with_name('verify.sh').write_text(s[s.index('# 6 verify'):])
 anchor=s.index('clear_our_anchor() {'); anchor_end=s.index('\n}',anchor)+2
 Path(sys.argv[2]).with_name('anchor.sh').write_text(s[anchor:anchor_end]+'\n')
-start=s.index('DAEMON_PATTERN='); end=s.index('for p in $(pgrep -f', start)
+start=s.index('DAEMON_PATTERN='); end=s.index('for p in $(pgrep', start)
 Path(sys.argv[2]).with_name('stop.sh').write_text(s[start:end])
+bounded_start=s.index('note_failed() {'); bounded_end=s.index('\nrun() {', bounded_start)
+Path(sys.argv[2]).with_name('bounded.sh').write_text(s[bounded_start:bounded_end]+'\n')
 start=s.index('# Sweep a launch already handed off'); end=s.index('# 6 verify', start)
 Path(sys.argv[2]).with_name('restart.sh').write_text(s[start:end])
 PY
@@ -393,5 +395,50 @@ for command in '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper netw
         echo 'FAIL recovery would stop an unrelated command'; exit 1
     fi
 done
+# Verify pure-shell bounded timeouts, no perl/python dependency, and PF+route-first ordering (§145.4).
+for script_path in "$ROOT/scripts/reset-network.sh" "$ROOT/scripts/uninstall.sh"; do
+    if grep -En '(^|[^A-Za-z0-9_])(perl|python|python3)([^A-Za-z0-9_]|$)' "$script_path" | grep -v '^[0-9]*:[[:space:]]*#'; then
+        echo "FAIL emergency script depends on perl/python: $script_path"; exit 1
+    fi
+done
+python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+pf_pos = s.index('clear_our_anchor ||')
+rt_pos = s.index('set_default_route() {')
+dns_pos = s.index('dscacheutil -flushcache')
+sc_pos = s.index('State:/Network/Service/utun')
+assert pf_pos < rt_pos < sc_pos < dns_pos, f"wrong recovery order: pf={pf_pos} rt={rt_pos} sc={sc_pos} dns={dns_pos}"
+PY
+(
+    set -u
+    FAILED_STEPS=""
+    source "$WORK/bounded.sh"
+    note_failed "步骤一"
+    note_failed "步骤二"
+    note_failed "步骤一"
+    [ "$FAILED_STEPS" = "步骤一、步骤二" ] || { echo "FAIL note_failed got: $FAILED_STEPS"; exit 1; }
+    t0=$(date +%s)
+    # Child ignores SIGTERM and sleeps 20s; run_bounded(1) must return 124 within ~2s without hanging on wait.
+    if run_bounded 1 /bin/bash -c 'trap "" TERM; sleep 20'; then
+        echo 'FAIL run_bounded returned 0 on hung child'; exit 1
+    else
+        rc=$?
+        [ "$rc" = 124 ] || { echo "FAIL run_bounded expected 124, got $rc"; exit 1; }
+    fi
+    elapsed=$(( $(date +%s) - t0 ))
+    [ "$elapsed" -le 4 ] || { echo "FAIL run_bounded took ${elapsed}s (>4s)"; exit 1; }
+    # capture_bounded must also return 124 promptly without blocking on an open pipe.
+    t0=$(date +%s)
+    if capture_bounded 1 "$WORK/cap.out" "" /bin/bash -c 'trap "" TERM; sleep 20'; then
+        echo 'FAIL capture_bounded returned 0 on hung child'; exit 1
+    else
+        rc=$?
+        [ "$rc" = 124 ] || { echo "FAIL capture_bounded expected 124, got $rc"; exit 1; }
+    fi
+    elapsed=$(( $(date +%s) - t0 ))
+    [ "$elapsed" -le 4 ] || { echo "FAIL capture_bounded took ${elapsed}s (>4s)"; exit 1; }
+)
 bash -n "$ROOT/scripts/reset-network.sh"
-echo 'PASS emergency recovery: process order, journal ownership, failure handling and shared PF preservation (stubbed)'
+echo 'PASS emergency recovery: process order, journal ownership, failure handling, bounded shell timeouts and shared PF preservation (stubbed)'

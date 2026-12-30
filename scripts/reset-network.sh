@@ -55,8 +55,120 @@ ANCHOR=com.apple/300.AlwaysConnect
 # Proxied sites (DESIGN.md §69): their own anchor, route journal and pf reference.
 PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy
 say() { echo "• $*"; }
+# Per-command wall-clock ceiling (seconds), implemented with shell built-ins
+# only (no perl/python). A timed-out child is sent TERM then KILL and NEVER
+# awaited with `wait`, so a process stuck in uninterruptible kernel sleep
+# cannot block emergency recovery (DESIGN §145.4).
+CMD_TIMEOUT=${ALWAYSCONNECT_RESET_CMD_TIMEOUT:-4}
+FAILED_STEPS=""
+RESET_TMP=""
+if [ "$DRY" = 0 ]; then
+    RESET_TMP=$(mktemp -d "${TMPDIR:-/private/tmp}/alwaysconnect-reset.XXXXXX" 2>/dev/null || true)
+    [ -n "$RESET_TMP" ] && trap 'rm -rf "$RESET_TMP"' EXIT
+fi
+note_failed() {
+    case "、${FAILED_STEPS}、" in
+        *"、$1、"*) ;;
+        *)
+            if [ -n "$FAILED_STEPS" ]; then
+                FAILED_STEPS="${FAILED_STEPS}、$1"
+            else
+                FAILED_STEPS="$1"
+            fi
+            ;;
+    esac
+}
+run_bounded() {
+    local limit=$1; shift
+    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+    "$@" </dev/null >/dev/null 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.02
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 1))
+            continue
+        fi
+        if [ "$waited" -ge "$max_ticks" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || rc=$?
+    return "$rc"
+}
+capture_bounded() {
+    local limit=$1 out_file=$2 stdin_file=$3; shift 3
+    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+    : > "$out_file"
+    if [ -n "$stdin_file" ]; then
+        "$@" < "$stdin_file" > "$out_file" 2>/dev/null &
+    else
+        "$@" </dev/null > "$out_file" 2>/dev/null &
+    fi
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.02
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 1))
+            continue
+        fi
+        if [ "$waited" -ge "$max_ticks" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || rc=$?
+    return "$rc"
+}
+capture_err_bounded() {
+    local limit=$1 err_file=$2; shift 2
+    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+    : > "$err_file"
+    "$@" </dev/null >/dev/null 2> "$err_file" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.02
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 1))
+            continue
+        fi
+        if [ "$waited" -ge "$max_ticks" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || rc=$?
+    return "$rc"
+}
 run() {
-    if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@" >/dev/null 2>&1; fi
+    if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else run_bounded "$CMD_TIMEOUT" "$@"; fi
+}
+scutil_run_script() {
+    local body=$1 out_file=${2:-}
+    if [ $DRY = 1 ]; then return 0; fi
+    if [ -n "$RESET_TMP" ]; then
+        local in_f="$RESET_TMP/scutil.in" o_f="${out_file:-$RESET_TMP/scutil.out}"
+        printf '%s' "$body" > "$in_f"
+        capture_bounded "$CMD_TIMEOUT" "$o_f" "$in_f" scutil
+        return $?
+    fi
+    printf '%s' "$body" | scutil >/dev/null 2>&1
 }
 # Standalone fallback if the generated vpnc-script is absent or damaged.
 # Read only our private journal; never source it or interpolate commands.
@@ -81,7 +193,15 @@ native_route_entry() {
     }'
 }
 
-direct_route_table() { /usr/sbin/netstat -rn -f inet; }
+direct_route_table() {
+    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
+        local out_f="$RESET_TMP/netstat.out"
+        capture_bounded "${CMD_TIMEOUT:-4}" "$out_f" "" /usr/sbin/netstat -rn -f inet || return $?
+        cat "$out_f"
+    else
+        /usr/sbin/netstat -rn -f inet
+    fi
+}
 # 0 = matching owned signature; 1 = absent/foreign; 2 = unknown.
 direct_route_owner() {
     table=$(direct_route_table 2>/dev/null) || return 2
@@ -169,10 +289,21 @@ retire_direct_routes() {
 }
 
 scope_interface_identity() {
-    output=$(/sbin/ifconfig -v "$1" 2>/dev/null) || {
-        interfaces=$(/sbin/ifconfig -l 2>/dev/null) || return 2
-        case " $interfaces " in *" $1 "*) return 2;; *) return 1;; esac
-    }
+    local rc=0
+    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
+        if capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/if_v.out" "" /sbin/ifconfig -v "$1"; then
+            output=$(cat "$RESET_TMP/if_v.out")
+        else
+            capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/if_l.out" "" /sbin/ifconfig -l || return 2
+            interfaces=$(cat "$RESET_TMP/if_l.out")
+            case " $interfaces " in *" $1 "*) return 2;; *) return 1;; esac
+        fi
+    else
+        output=$(/sbin/ifconfig -v "$1" 2>/dev/null) || {
+            interfaces=$(/sbin/ifconfig -l 2>/dev/null) || return 2
+            case " $interfaces " in *" $1 "*) return 2;; *) return 1;; esac
+        }
+    fi
     identity=$(printf '%s\n' "$output" | /usr/bin/awk '
         / index / { for(i=1;i<NF;i++) if($i=="index") index_value=$(i+1) }
         /inet / { if(!address) address=$2 }
@@ -273,8 +404,12 @@ restore_ledger_without_helper() {
                     run /sbin/route -n delete -ifscope "$tun" default || return 1
                 fi
                 if [ "$DRY" = 0 ]; then
-                    printf 'open\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s/DNS\nclose\n' \
-                        "$tun" "$tun" | /usr/sbin/scutil >/dev/null || return 1
+                    if [ -n "${RESET_TMP:-}" ] && declare -F scutil_run_script >/dev/null 2>&1; then
+                        scutil_run_script "$(printf 'open\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s/DNS\nclose\n' "$tun" "$tun")" || return 1
+                    else
+                        printf 'open\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s/DNS\nclose\n' \
+                            "$tun" "$tun" | /usr/sbin/scutil >/dev/null || return 1
+                    fi
                 fi
             fi
         fi
@@ -304,7 +439,12 @@ restore_ledger_without_helper() {
 collect_direct_addresses() {
     own_known=0
     own_addresses=""
-    if interface_output=$(/sbin/ifconfig -a 2>/dev/null); then
+    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
+        if capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/if_a.out" "" /sbin/ifconfig -a; then
+            own_known=1
+            own_addresses=$(/usr/bin/awk '/inet / { print $2 }' "$RESET_TMP/if_a.out")
+        fi
+    elif interface_output=$(/sbin/ifconfig -a 2>/dev/null); then
         own_known=1
         own_addresses=$(printf '%s\n' "$interface_output" | /usr/bin/awk '/inet / { print $2 }')
     fi
@@ -313,17 +453,36 @@ collect_direct_addresses() {
 # 0 = our anchor flushed and read back without rules (an anchor that no
 # longer exists has none either); 1 = not confirmed. Only our anchor.
 clear_our_anchor() {
-    run pfctl -a "$ANCHOR" -F all
+    run pfctl -a "$ANCHOR" -F all || run pfctl -a "$ANCHOR" -F rules || true
     [ "$DRY" = 1 ] && return 0
-    if remaining=$(pfctl -a "$ANCHOR" -s rules 2>/dev/null); then
-        [ -z "$remaining" ]; return
+    local remaining detail rc=0
+    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
+        local out_f="$RESET_TMP/pf-rules.out" err_f="$RESET_TMP/pf-rules.err"
+        if capture_bounded "${CMD_TIMEOUT:-4}" "$out_f" "" pfctl -a "$ANCHOR" -s rules; then
+            remaining=$(cat "$out_f")
+            [ -z "$remaining" ]; return
+        fi
+        capture_err_bounded "${CMD_TIMEOUT:-4}" "$err_f" pfctl -a "$ANCHOR" -s rules || true
+        detail=$(cat "$err_f")
+    else
+        if remaining=$(pfctl -a "$ANCHOR" -s rules 2>/dev/null); then
+            [ -z "$remaining" ]; return
+        fi
+        detail=$(pfctl -a "$ANCHOR" -s rules 2>&1 >/dev/null || true)
     fi
-    detail=$(pfctl -a "$ANCHOR" -s rules 2>&1 >/dev/null || true)
     case "$detail" in *"Invalid argument"*|*"does not exist"*) return 0;; esac
     return 1
 }
 
-web() { curl -s -m 6 -o /dev/null -w '%{http_code}' https://www.apple.com 2>/dev/null || true; }
+web() {
+    if [ -n "${RESET_TMP:-}" ]; then
+        local out_f="$RESET_TMP/web.out" web_limit=$(( ${CMD_TIMEOUT:-4} + 2 ))
+        capture_bounded "$web_limit" "$out_f" "" curl -s -m "$(( web_limit - 1 ))" -o /dev/null -w '%{http_code}' https://www.apple.com || true
+        cat "$out_f" 2>/dev/null || true
+    else
+        curl -s -m 6 -o /dev/null -w '%{http_code}' https://www.apple.com 2>/dev/null || true
+    fi
+}
 webok() { case "$(web)" in 200|301|302) return 0;; *) return 1;; esac; }
 
 echo "== AlwaysConnect 恢复网络 $( [ $DRY = 1 ] && echo '(dry-run)')"
@@ -331,9 +490,24 @@ echo "== AlwaysConnect 恢复网络 $( [ $DRY = 1 ] && echo '(dry-run)')"
 # Match the classic and bundled daemon forms. The independent deadline worker
 # uses a different subcommand and may be waiting for this very script.
 DAEMON_PATTERN='(/Library/PrivilegedHelperTools/com\.alwaysconnect\.app\.helper|/Applications/AlwaysConnect\.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper|AlwaysConnectHelper) daemon'
-daemon_pids() { pgrep -u 0 -fx "$DAEMON_PATTERN"; }
-app_pids() { pgrep -x AlwaysConnect; }
-daemon_registered() { launchctl print "system/$LABEL" >/dev/null 2>&1; }
+pgrep_bounded() {
+    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
+        local out_f="$RESET_TMP/pgrep.out" rc=0
+        capture_bounded "${CMD_TIMEOUT:-4}" "$out_f" "" pgrep "$@" || rc=$?
+        [ "$rc" -eq 0 ] && cat "$out_f"
+        return "$rc"
+    fi
+    pgrep "$@"
+}
+daemon_pids() { pgrep_bounded -u 0 -fx "$DAEMON_PATTERN"; }
+app_pids() { pgrep_bounded -x AlwaysConnect; }
+daemon_registered() {
+    if declare -F run_bounded >/dev/null 2>&1; then
+        run_bounded "${CMD_TIMEOUT:-4}" launchctl print "system/$LABEL"
+    else
+        launchctl print "system/$LABEL" >/dev/null 2>&1
+    fi
+}
 
 processes_absent() {
     local status=0
@@ -400,73 +574,159 @@ else
     PROCESSES_CONFIRMED=0
     say "could not confirm the background service stopped"
 fi
-for p in $(pgrep -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh"); do
-    say "stop our openconnect (pid $p)"; run kill -9 "$p"
+for p in $(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true); do
+    say "stop our openconnect (pid $p)"; run kill -9 "$p" || note_failed "停止 openconnect"
 done
-for p in $(pgrep -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)"); do
-    say "stop our tunnel gate (pid $p)"; run kill -9 "$p"
+for p in $(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true); do
+    say "stop our tunnel gate (pid $p)"; run kill -9 "$p" || note_failed "停止出口闸门"
 done
 for program in "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy" \
                "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
                "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"; do
-    for p in $(pgrep -f "^$program( |$)"); do
-        say "stop our managed proxy engine (pid $p)"; run kill -9 "$p"
+    for p in $(pgrep_bounded -f "^$program( |$)" || true); do
+        say "stop our managed proxy engine (pid $p)"; run kill -9 "$p" || note_failed "停止代理引擎"
     done
 done
-for p in $(pgrep -f "^[^ ]*mihomo .*AlwaysConnect/core"); do
-    say "stop our routing core (pid $p)"; run kill -9 "$p"
+for p in $(pgrep_bounded -f "^[^ ]*mihomo .*AlwaysConnect/core" || true); do
+    say "stop our routing core (pid $p)"; run kill -9 "$p" || note_failed "停止旧路由核"
 done
-[ $DRY = 1 ] || sleep 1
+[ $DRY = 1 ] || sleep 0.2
 
-# 2 held state (and our pf enable reference, released in step 5).
-BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)
+# 2 CRITICAL FIRST: read PF tokens, invalidate held guard record, empty our PF
+# anchor and restore the default route BEFORE any secondary DNS / cache / file
+# cleanup so the user is back online within 15 s even if an auxiliary command hangs (§145.4).
+TOKEN=""
+if [ -f "$SUPPORT/guard.json" ]; then
+    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/token.out" "" plutil -extract token raw -o - "$SUPPORT/guard.json"; then
+        TOKEN=$(cat "$RESET_TMP/token.out")
+    else
+        TOKEN=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$SUPPORT/guard.json" 2>/dev/null | head -n 1 || true)
+    fi
+fi
+[ -n "$TOKEN" ] || TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/pf-release-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
+PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
+for f in guard.json pf-release-token pf-state.json; do
+    [ -e "$SUPPORT/$f" ] && { say "forget held state $f"; run rm -f "$SUPPORT/$f" || note_failed "删除 $f"; }
+done
+
+say "empty our pf anchor"
+ANCHOR_CONFIRMED=1
+clear_our_anchor || { ANCHOR_CONFIRMED=0; note_failed "清空防火墙规则"; say "our pf anchor still has rules or could not be read"; }
+[ -n "$TOKEN" ] && { say "release our pf enable reference"; run pfctl -X "$TOKEN" || note_failed "归还防火墙引用"; }
+say "empty the proxied sites' pf anchor"
+run pfctl -a "$PROXY_ANCHOR" -F nat || note_failed "清空旧代理 NAT 规则"
+run pfctl -a "$PROXY_ANCHOR" -F rules || note_failed "清空旧代理过滤规则"
+[ -n "$PROXY_TOKEN" ] && { say "release the proxied sites' pf enable reference"; run pfctl -X "$PROXY_TOKEN" || note_failed "归还旧代理防火墙引用"; }
+
+# 3 routes: restore default route and undo journals immediately after PF flush.
+BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)
 SCOPED_PENDING=0; DIRECT_PENDING=0; PROXY_PENDING=0; ROUTE_PENDING=0; USE_FALLBACK=0
 if [ -x "$ROUTE_HELPER" ]; then
     say "restore the route ledger"
-    run "$ROUTE_HELPER" routes recover
-    case "$?" in
-        0) ;;
-        2|126|127) USE_FALLBACK=1 ;;
-        *) ROUTE_PENDING=1; say "route cleanup unconfirmed; keep the ledger for retry" ;;
-    esac
+    if [ $DRY = 1 ]; then
+        run "$ROUTE_HELPER" routes recover
+    else
+        rc=0; run_bounded 5 "$ROUTE_HELPER" routes recover || rc=$?
+        case "$rc" in
+            0) ;;
+            2|126|127) USE_FALLBACK=1 ;;
+            *) ROUTE_PENDING=1; USE_FALLBACK=1; note_failed "路由台账恢复"; say "route cleanup unconfirmed; keep the ledger for retry" ;;
+        esac
+    fi
 else
     USE_FALLBACK=1
 fi
+
+DEF_IF=""
+if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/def.out" "" route -n get default; then
+    DEF_IF=$(awk '/interface:/{print $2}' "$RESET_TMP/def.out")
+elif [ -z "$RESET_TMP" ]; then
+    DEF_IF=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+fi
+set_default_route() {
+    local if_list="" i gw=""
+    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/iflist.out" "" ifconfig -l; then
+        if_list=$(cat "$RESET_TMP/iflist.out")
+    else
+        if_list=$(ifconfig -l 2>/dev/null || true)
+    fi
+    for i in $(printf '%s\n' "$if_list" | tr ' ' '\n' | grep '^en'); do
+        gw=""
+        if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/gw.out" "" ipconfig getoption "$i" router; then
+            gw=$(cat "$RESET_TMP/gw.out")
+        else
+            gw=$(ipconfig getoption "$i" router 2>/dev/null || true)
+        fi
+        [ -n "$gw" ] || continue
+        say "default route was ${DEF_IF:-missing}: set it via $i ($gw)"
+        run route -n delete default || true
+        run route -n add default "$gw" || note_failed "恢复默认路由"
+        break
+    done
+}
 if [ "$USE_FALLBACK" = 1 ]; then
-    restore_ledger_without_helper "$SUPPORT/route-ledger" "$BOOT" || ROUTE_PENDING=1
+    restore_ledger_without_helper "$SUPPORT/route-ledger" "$BOOT" || { ROUTE_PENDING=1; note_failed "回退清理路由台账"; }
     # Compatibility with recovery of builds that used separate journals.
-    restore_scoped_routes_from_journal "$SUPPORT/route-state" "$BOOT" || SCOPED_PENDING=1
+    restore_scoped_routes_from_journal "$SUPPORT/route-state" "$BOOT" || { SCOPED_PENDING=1; note_failed "清理旧作用域路由"; }
     if [ -f "$SUPPORT/route-state" ] && [ -x "$SUPPORT/alwaysconnect-vpnc.sh" ]; then
         say "undo the legacy route journal"
-        run env ALWAYSCONNECT_ROUTE_STATE_PATH="$SUPPORT/route-state" "$SUPPORT/alwaysconnect-vpnc.sh" restore || SCOPED_PENDING=1
+        run env ALWAYSCONNECT_ROUTE_STATE_PATH="$SUPPORT/route-state" "$SUPPORT/alwaysconnect-vpnc.sh" restore || { SCOPED_PENDING=1; note_failed "旧连接脚本恢复"; }
     fi
+    case "$DEF_IF" in
+        en[0-9]*|bridge*) say "default route via $DEF_IF (local network)";;
+        utun[0-9]*)
+            # Ours is stopped by now, so a tunnel still up belongs to another
+            # VPN (Cisco Secure Client run by hand): its route stays (§31.3).
+            utun_up=0
+            if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/utun.out" "" ifconfig "$DEF_IF"; then
+                grep -q "inet " "$RESET_TMP/utun.out" && utun_up=1
+            fi
+            if [ "$utun_up" = 1 ]; then
+                say "default route via $DEF_IF (another VPN's, kept)"
+            else
+                set_default_route
+            fi;;
+        *) set_default_route;;
+    esac
     if [ -f "$SUPPORT/direct-routes" ]; then
         collect_direct_addresses
-        retire_direct_routes "$SUPPORT/direct-routes" "$BOOT" "$own_known" "$own_addresses" || DIRECT_PENDING=1
+        retire_direct_routes "$SUPPORT/direct-routes" "$BOOT" "$own_known" "$own_addresses" || { DIRECT_PENDING=1; note_failed "清理直连路由"; }
         # A LAN may have moved under a removed direct route. Restore its
         # interface route if configd did not get to install it.
-        for i in $(ifconfig -l 2>/dev/null | tr ' ' '\n' | grep '^en'); do
-            NET=$(ifconfig "$i" 2>/dev/null | awk '/inet / && $2 !~ /^169\.254\./ {
-                split($2, a, "."); h = tolower($4); sub(/^0x/, "", h); bits = 0
-                for (k = 1; k <= length(h); k++) { d = index("0123456789abcdef", substr(h, k, 1)) - 1
-                    for (b = 3; b >= 0; b--) if (int(d / 2^b) % 2) bits++ }
-                ip = ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
-                net = ip - ip % 2^(32 - bits)
-                printf "%d.%d.%d.%d/%d\n", int(net / 16777216) % 256, int(net / 65536) % 256, int(net / 256) % 256, net % 256, bits
-                exit }')
-            [ -n "$NET" ] && run route -n add -net "$NET" -interface "$i"
+        if_list=""
+        [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/iflist2.out" "" ifconfig -l && if_list=$(cat "$RESET_TMP/iflist2.out")
+        for i in $(printf '%s\n' "$if_list" | tr ' ' '\n' | grep '^en'); do
+            if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/if_$i.out" "" ifconfig "$i"; then
+                NET=$(awk '/inet / && $2 !~ /^169\.254\./ {
+                    split($2, a, "."); h = tolower($4); sub(/^0x/, "", h); bits = 0
+                    for (k = 1; k <= length(h); k++) { d = index("0123456789abcdef", substr(h, k, 1)) - 1
+                        for (b = 3; b >= 0; b--) if (int(d / 2^b) % 2) bits++ }
+                    ip = ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
+                    net = ip - ip % 2^(32 - bits)
+                    printf "%d.%d.%d.%d/%d\n", int(net / 16777216) % 256, int(net / 65536) % 256, int(net / 256) % 256, net % 256, bits
+                    exit }' "$RESET_TMP/if_$i.out")
+                [ -n "$NET" ] && run route -n add -net "$NET" -interface "$i" || true
+            fi
         done
     fi
 fi
-TOKEN=$(plutil -extract token raw -o - "$SUPPORT/guard.json" 2>/dev/null || true)
-[ -n "$TOKEN" ] || TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/pf-release-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
-PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
-# The split proxy has its own journal (§95). Legacy loopback rows are
-# still retired during the migration.
+for net in 0/1 128.0/1; do
+    IF=""
+    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/core_rt.out" "" /usr/sbin/netstat -rn -f inet; then
+        IF=$(awk -v n="$net" '$1==n{print $NF; exit}' "$RESET_TMP/core_rt.out")
+    fi
+    case "$IF" in
+        utun23[0-9]|utun24[0-9])
+            say "remove core route $net via $IF"
+            run route -n delete -net "$([ "$net" = 0/1 ] && echo 0.0.0.0/1 || echo 128.0.0.0/1)" -interface "$IF" || note_failed "删除旧核路由 $net";;
+    esac
+done
+
+# 4 Secondary cleanup: remaining journals, DNS entries and DNS cache (all bounded).
 if [ -f "$SUPPORT/proxy-routes" ]; then
-    retire_proxy_routes "$SUPPORT/proxy-routes" "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)" || PROXY_PENDING=1
+    retire_proxy_routes "$SUPPORT/proxy-routes" "$BOOT" || { PROXY_PENDING=1; note_failed "清理代理路由"; }
 fi
-for f in guard.json pf-release-token pf-state.json route-state manual-disconnect direct-routes proxy-routes proxy-pf-token egress.sock; do
+for f in route-state manual-disconnect direct-routes proxy-routes proxy-pf-token egress.sock; do
     if [ "$f" = route-state ] && [ "$SCOPED_PENDING" = 1 ]; then
         say "scoped route cleanup unconfirmed; keep its journal for retry"
         continue
@@ -480,87 +740,59 @@ for f in guard.json pf-release-token pf-state.json route-state manual-disconnect
         continue
     fi
     if [ "$USE_FALLBACK" = 0 ] && [[ "$f" == route-state || "$f" == direct-routes ]]; then continue; fi
-    [ -e "$SUPPORT/$f" ] && { say "forget held state $f"; run rm -f "$SUPPORT/$f"; }
+    [ -e "$SUPPORT/$f" ] && { say "forget held state $f"; run rm -f "$SUPPORT/$f" || note_failed "删除 $f"; }
 done
 if [ -d "/Library/Application Support/AlwaysConnect-hysteria" ]; then
     say "clear hysteria runtime config dir"
-    run rm -rf "/Library/Application Support/AlwaysConnect-hysteria"
+    run rm -rf "/Library/Application Support/AlwaysConnect-hysteria" || note_failed "清理代理运行目录"
 fi
 
-# 3 routes
-for net in 0/1 128.0/1; do
-    IF=$(netstat -rn -f inet | awk -v n="$net" '$1==n{print $NF; exit}')
-    case "$IF" in
-        utun23[0-9]|utun24[0-9])
-            say "remove core route $net via $IF"
-            run route -n delete -net "$([ "$net" = 0/1 ] && echo 0.0.0.0/1 || echo 128.0.0.0/1)" -interface "$IF";;
-    esac
-done
-
-# 4 DNS / primary service entries our vpnc-script wrote, keyed by utun name
-KEYS=$(printf 'list State:/Network/Service/utun[0-9]*/.*\nquit\n' | scutil 2>/dev/null \
-    | sed -n 's/.*= \(State:\/Network\/Service\/utun[0-9]*\/[A-Za-z0-9]*\)$/\1/p')
+KEYS=""
+if [ -n "$RESET_TMP" ]; then
+    if scutil_run_script "$(printf 'list State:/Network/Service/utun[0-9]*/.*\nquit\n')" "$RESET_TMP/sc_keys.out"; then
+        KEYS=$(sed -n 's/.*= \(State:\/Network\/Service\/utun[0-9]*\/[A-Za-z0-9]*\)$/\1/p' "$RESET_TMP/sc_keys.out")
+    else
+        note_failed "查询隧道 DNS 项"
+    fi
+fi
 for k in $KEYS; do
     TUN=$(echo "$k" | cut -d/ -f4)
     # A live utun belongs to a running VPN (ours is stopped by now):
     # only entries for tunnels that no longer exist are removed.
-    if ifconfig "$TUN" 2>/dev/null | grep -q "inet "; then
+    tun_up=0
+    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/if_$TUN.out" "" ifconfig "$TUN"; then
+        grep -q "inet " "$RESET_TMP/if_$TUN.out" && tun_up=1
+    fi
+    if [ "$tun_up" = 1 ]; then
         say "keep $k ($TUN is up: another VPN's)"; continue
     fi
     say "remove stale tunnel entry $k"
     if [ $DRY = 1 ]; then echo "  [dry-run] scutil remove $k"
-    else printf 'open\nremove %s\nclose\n' "$k" | scutil >/dev/null 2>&1; fi
+    else scutil_run_script "$(printf 'open\nremove %s\nclose\n' "$k")" || note_failed "删除残留 DNS $k"; fi
 done
 # The proxy-only DNS entry (DESIGN.md §69.20): ours alone, never another
 # program's; left behind it would point the Mac's DNS at a forwarder that
 # is not there.
 PROXY_DNS_KEY=State:/Network/Service/AlwaysConnect-Proxy/DNS
-if printf 'show %s\nquit\n' "$PROXY_DNS_KEY" | scutil 2>/dev/null | grep -q ServerAddresses; then
+if [ -n "$RESET_TMP" ]; then
+    if scutil_run_script "$(printf 'show %s\nquit\n' "$PROXY_DNS_KEY")" "$RESET_TMP/sc_proxy.out"; then
+        if grep -q ServerAddresses "$RESET_TMP/sc_proxy.out"; then
+            say "remove proxy-only DNS entry $PROXY_DNS_KEY"
+            if [ $DRY = 1 ]; then echo "  [dry-run] scutil remove $PROXY_DNS_KEY"
+            else scutil_run_script "$(printf 'open\nremove %s\nclose\n' "$PROXY_DNS_KEY")" || note_failed "删除代理 DNS 项"; fi
+        fi
+    else
+        note_failed "查询代理 DNS 项"
+    fi
+elif printf 'show %s\nquit\n' "$PROXY_DNS_KEY" | scutil 2>/dev/null | grep -q ServerAddresses; then
     say "remove proxy-only DNS entry $PROXY_DNS_KEY"
     if [ $DRY = 1 ]; then echo "  [dry-run] scutil remove $PROXY_DNS_KEY"
-    else printf 'open\nremove %s\nclose\n' "$PROXY_DNS_KEY" | scutil >/dev/null 2>&1; fi
-fi
-[ $DRY = 1 ] || sleep 2
-
-DEF_IF=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
-set_default_route() {
-    for i in $(ifconfig -l 2>/dev/null | tr ' ' '\n' | grep '^en'); do
-        GW=$(ipconfig getoption "$i" router 2>/dev/null || true)
-        [ -n "$GW" ] || continue
-        say "default route was ${DEF_IF:-missing}: set it via $i ($GW)"
-        run route -n delete default
-        run route -n add default "$GW"
-        break
-    done
-}
-if [ "$USE_FALLBACK" = 1 ]; then
-case "$DEF_IF" in
-    en[0-9]*|bridge*) say "default route via $DEF_IF (local network)";;
-    utun[0-9]*)
-        # Ours is stopped by now, so a tunnel still up belongs to another
-        # VPN (Cisco Secure Client run by hand): its route stays (§31.3).
-        if ifconfig "$DEF_IF" 2>/dev/null | grep -q "inet "; then
-            say "default route via $DEF_IF (another VPN's, kept)"
-        else
-            set_default_route
-        fi;;
-    *) set_default_route;;
-esac
+    else printf 'open\nremove %s\nclose\n' "$PROXY_DNS_KEY" | scutil >/dev/null 2>&1 || note_failed "删除代理 DNS 项"; fi
 fi
 
 say "flush DNS cache"
-run dscacheutil -flushcache
-run killall -HUP mDNSResponder
-
-# 5 pf: our anchor and our enable reference only
-say "empty our pf anchor"
-ANCHOR_CONFIRMED=1
-clear_our_anchor || { ANCHOR_CONFIRMED=0; say "our pf anchor still has rules or could not be read"; }
-[ -n "$TOKEN" ] && { say "release our pf enable reference"; run pfctl -X "$TOKEN"; }
-say "empty the proxied sites' pf anchor"
-run pfctl -a "$PROXY_ANCHOR" -F nat
-run pfctl -a "$PROXY_ANCHOR" -F rules
-[ -n "$PROXY_TOKEN" ] && { say "release the proxied sites' pf enable reference"; run pfctl -X "$PROXY_TOKEN"; }
+run dscacheutil -flushcache || note_failed "刷新 DNS 缓存"
+run killall -HUP mDNSResponder || note_failed "通知 mDNSResponder"
 
 # Sweep a launch already handed off to LaunchServices before re-registering
 # the idle service. If the service stop failed, avoid another App exit callback.
@@ -576,10 +808,11 @@ fi
 # so it starts only when the App asks and exits again without it.
 if [ "$UNLOADED" = 1 ] && [ "$KEEP_UNLOADED" = 0 ] && [ "$PROCESSES_CONFIRMED" = 1 ] && [ -f "$PLIST" ]; then
     say "load the background service again (idle)"
-    run launchctl bootstrap system "$PLIST"
+    run launchctl bootstrap system "$PLIST" || note_failed "重新登记空闲后台服务"
 fi
 
 # 6 verify
+[ -n "${FAILED_STEPS:-}" ] && say "以下步骤未能完成或已超时：$FAILED_STEPS"
 [ $DRY = 1 ] && { echo "== dry-run done, nothing changed"; exit 0; }
 if [ "$CLEANUP_ONLY" = 1 ]; then
     if [ "$PROCESSES_CONFIRMED" = 1 ] && [ "${ANCHOR_CONFIRMED:-0}" = 1 ] &&
@@ -604,7 +837,13 @@ if webok; then
             echo "== 网页可以打开，但仍有路由未确认清除，已保留台账供重试。"
             exit 1
         fi
-        echo "== 网络已恢复：默认路由 $(route -n get default 2>/dev/null | awk '/interface:/{print $2}')，网页可以打开。"
+        def_now=""
+        if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1 && capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/def_final.out" "" route -n get default; then
+            def_now=$(awk '/interface:/{print $2}' "$RESET_TMP/def_final.out")
+        elif [ -z "${RESET_TMP:-}" ]; then
+            def_now=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+        fi
+        echo "== 网络已恢复：默认路由 ${def_now}，网页可以打开。"
         exit 0
     fi
     echo "== 网页可以打开，但没能确认 AlwaysConnect 的防火墙规则已清除：之后若断网，请重启电脑（本程序开机时不会封网）。"
@@ -617,5 +856,11 @@ else
     echo "== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑（本程序开机时不会封网）。"
 fi
 echo "   系统和其他 VPN 的过滤规则保持不变。"
-echo "   当前默认路由：$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
+def_now=""
+if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1 && capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/def_fail.out" "" route -n get default; then
+    def_now=$(awk '/interface:/{print $2}' "$RESET_TMP/def_fail.out")
+elif [ -z "${RESET_TMP:-}" ]; then
+    def_now=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+fi
+echo "   当前默认路由：${def_now}"
 exit 1

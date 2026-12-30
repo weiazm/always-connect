@@ -1000,7 +1000,11 @@ def _handle_emergency_tool(root: Path, tool: str, args: list[str], fake_success:
         if args and args[0] == "print":
             return 1
         return 0
-    if tool in ("dscacheutil", "killall", "pkill", "curl", "osascript"):
+    if tool == "curl":
+        if "-w" in args:
+            sys.stdout.write("200")
+        return 0
+    if tool in ("dscacheutil", "killall", "pkill", "osascript"):
         return 0
     return 2
 
