@@ -23,7 +23,7 @@ import Security
 /// signed with scripts/dev-signing-identity.sh's identity.
 final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     private let listener: NSXPCListener
-    private let session = HelperSession()
+    let session = HelperSession()
     private let clientUID = ClientUIDPolicy()
 
     init(machServiceName: String = AlwaysConnectHelperMachService) {
@@ -95,8 +95,10 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     private var idleTimer: DispatchSourceTimer?
     private var quickTimer: DispatchSourceTimer?
     private let idleQueue = DispatchQueue(label: "com.alwaysconnect.helper.idle")
-    private var idleChecks = 0
-    private var quickChecks = 0
+    private var idleChecks: UInt32 = 0
+    private var idleLedgerRetries: UInt32 = 0
+    private var quickChecks: UInt32 = 0
+    private var quickLedgerRetries: UInt32 = 0
 
     private func startIdleExit() {
         session.onLastClientGone = { [weak self] in self?.startQuickIdleExit() }
@@ -106,15 +108,10 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
             guard let self else { return }
             ac_network_events_flush(0)
             HelperSession.trimLog()
-            self.idleChecks = self.isFullyIdle ? self.idleChecks + 1 : 0
-            if self.idleChecks >= 2 { self.exitIdle() }
+            self.stepIdleExit(checks: &self.idleChecks, retries: &self.idleLedgerRetries, allowLedgerRetry: true)
         }
         timer.resume()
         idleTimer = timer
-    }
-
-    private var isFullyIdle: Bool {
-        session.isIdle && !CLIOrchestrator.localNetworkHeldLocked()
     }
 
     /// Exposed for the grace path; idempotent while a check runs.
@@ -127,14 +124,17 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
         idleQueue.async {
             guard self.quickTimer == nil else { return }
             self.quickChecks = 0
+            self.quickLedgerRetries = 0
             var ticks = 0
             let timer = DispatchSource.makeTimerSource(queue: self.idleQueue)
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
                 ticks += 1
-                self.quickChecks = self.isFullyIdle ? self.quickChecks + 1 : 0
-                if self.quickChecks >= 2 { self.exitIdle() }
+                self.stepIdleExit(
+                    checks: &self.quickChecks, retries: &self.quickLedgerRetries,
+                    allowLedgerRetry: ticks % 5 == 0
+                )
                 if ticks >= 60 {
                     self.quickTimer?.cancel()
                     self.quickTimer = nil
@@ -143,15 +143,6 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
             timer.resume()
             self.quickTimer = timer
         }
-    }
-
-    private func exitIdle() {
-        HelperSession.log("idle, exiting")
-        ac_managed_proxy_stop_all()
-        Self.endOwnProcesses()
-        ac_network_events_flush(1)
-        Observability.flush()
-        exit(0)
     }
 
     // MARK: - NSXPCListenerDelegate

@@ -823,3 +823,47 @@ fn drop_protection_keeps_the_dead_tunnel_until_it_is_switched_off() {
     assert_eq!(held, (0, true), "protection on: the network stays closed while openconnect retries");
     assert!(given_back && resumed && released, "switching protection off did not end the dead tunnel");
 }
+
+#[test]
+fn idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear() {
+    let (mut checks, mut retries) = (0, 0);
+    // Active session or held PF (e.g. App crash 120s grace) never retries ledger or exits.
+    assert_eq!(idle_exit_step(false, false, true, &mut checks, &mut retries, true), 0);
+    assert_eq!(idle_exit_step(true, true, true, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (0, 0));
+
+    // Normal clean idle exits on the second consecutive check.
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 0);
+    assert_eq!(checks, 1);
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 1);
+
+    // PF clear + leftover route-ledger: non-retry ticks wait, retry ticks retry
+    // IDLE_LEDGER_RETRY_LIMIT times, then exit keeping ledger on disk.
+    checks = 0;
+    retries = 0;
+    assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, false), 0);
+    assert_eq!(retries, 0);
+    for expected in 1..=IDLE_LEDGER_RETRY_LIMIT {
+        assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, true), 2);
+        assert_eq!(retries, expected);
+    }
+    assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, true), 3);
+
+    // If a retry clears the ledger, next ticks take the normal clean exit path.
+    checks = 0;
+    retries = 0;
+    assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, true), 2);
+    assert_eq!(retries, 1);
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (1, 0));
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 1);
+
+    // Reattaching client or re-arming PF resets retries.
+    checks = 0;
+    retries = 2;
+    assert_eq!(idle_exit_step(false, false, true, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (0, 0));
+    retries = 2;
+    assert_eq!(idle_exit_step(true, true, true, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (0, 0));
+}

@@ -441,3 +441,193 @@ fn round2_lifecycle_mutants_killed() {
     }
     engine.stop(false, false);
 }
+
+/// R2-7C (DESIGN §154.1): In-process `--script-tun` reconnect must settle
+/// tunnel stability when the old transport drops, clear stale server-disconnect
+/// flags, refresh `tunnel_connected_at_ms`, and request `reroute::CONNECTION`
+/// once the tunnel is reconfirmed.
+#[test]
+fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = make_engine(dir.path(), Arc::new(AtomicBool::new(true)));
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let c_read = Arc::clone(&clock);
+    engine.set_test_clock(Arc::new(move || c_read.load(Ordering::SeqCst)));
+
+    let lo_index = interface_index("lo0").expect("lo0 must exist");
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.drop_protection = false;
+        c.config.stable_tunnel_secs = Some(60.0);
+        c.generation = 1;
+        c.hook_fired = true;
+        c.script_tun = true;
+        c.child = Some(Child { pid: 12345, generation: 1, alive: Arc::new(AtomicBool::new(true)) });
+        c.tunnel_if = Some("lo0".into());
+        c.tunnel_lease = Some(TunnelLease { name: "lo0".into(), index: lo_index, generation: 1, confirmed_at: Instant::now() });
+        c.last_pf = Some(("lo0".into(), vec!["198.51.100.1".into()]));
+        c.tunnel_connected_at_ms = Some(1_000_000);
+        c.consecutive_server_disconnects = 2;
+        c.driver.start();
+        c.driver.on_authenticated();
+        c.driver.on_connected_keeping_backoff();
+        let _ = c.driver.on_drop(false);
+        c.driver.on_authenticated();
+        c.driver.on_connected_keeping_backoff();
+
+        // Part A: tunnel lived 90 s (>= 60 s) before in-process reconnect.
+        clock.store(1_090_000, Ordering::SeqCst);
+        engine.shared.begin_script_tun_reconnect(&mut c);
+        assert_eq!(c.consecutive_server_disconnects, 0,
+            "90 s stable tunnel must reset consecutive server disconnects on begin_script_tun_reconnect");
+        assert_eq!(c.tunnel_connected_at_ms, None,
+            "begin_script_tun_reconnect must clear prior tunnel_connected_at_ms after settling");
+
+        // Reconnect succeeds 10 s later at 1_100_000.
+        clock.store(1_100_000, Ordering::SeqCst);
+        c.server_disconnected = true;
+        c.server_disconnect_reason = Some("stale".into());
+        c.transient_attempts = 3;
+        c.transient_since = Some(Instant::now());
+        c.cookie_fallback_used = true;
+        c.force_password_once = true;
+        c.transient_password_in_flight = true;
+        c.transient_password_attempted_at = Some(Instant::now());
+        c.silent_since = Some(Instant::now());
+        c.reroute_log.lock().unwrap().clear();
+        engine.shared.finish_script_tun_reconnect(&mut c);
+        assert_eq!(c.tunnel_if.as_deref(), Some("lo0"));
+        assert_eq!(c.tunnel_connected_at_ms, Some(1_100_000),
+            "finish_script_tun_reconnect must refresh tunnel_connected_at_ms to the reconnect timestamp");
+        assert!(!c.server_disconnected && c.server_disconnect_reason.is_none(),
+            "finish_script_tun_reconnect must clear stale server_disconnected flags");
+        assert_eq!(c.transient_attempts, 0,
+            "finish_script_tun_reconnect must reset transient_attempts");
+        assert!(c.transient_since.is_none() && !c.cookie_fallback_used
+            && !c.force_password_once && !c.transient_password_in_flight
+            && c.transient_password_attempted_at.is_none() && c.silent_since.is_none(),
+            "finish_script_tun_reconnect must reset transient gateway fallback state like handle_hook(connect)");
+        assert!(c.reroute_log.lock().unwrap().contains(&crate::reroute::CONNECTION),
+            "finish_script_tun_reconnect must request reroute::CONNECTION so apps reconnect on the new tunnel");
+
+        // Part B: short-lived (10 s < 60 s) tunnel must NOT reset consecutive kicks,
+        // and reconnect at 1_115_000 must still refresh tunnel_connected_at_ms.
+        c.consecutive_server_disconnects = 2;
+        clock.store(1_110_000, Ordering::SeqCst);
+        engine.shared.begin_script_tun_reconnect(&mut c);
+        assert_eq!(c.consecutive_server_disconnects, 2,
+            "10 s short-lived tunnel must keep consecutive_server_disconnects");
+        clock.store(1_115_000, Ordering::SeqCst);
+        engine.shared.finish_script_tun_reconnect(&mut c);
+        assert_eq!(c.tunnel_connected_at_ms, Some(1_115_000));
+        c.child = None;
+    }
+    engine.stop(false, false);
+}
+
+/// R2-7D (DESIGN §154.2): When `require_login_hold` fails during an in-process
+/// reconnect (`attempt-reconnect` / `reconnect` / `connect`), it must set
+/// `c.pf_needs_load = true` so `schedule_repair` retries in 1 s instead of
+/// waiting up to 60 s for the minute PF audit.
+#[test]
+fn require_login_hold_failure_marks_pf_needs_load_and_schedules_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail_flag = dir.path().join("fail-pf");
+    let pfctl = dir.path().join("pfctl");
+    std::fs::write(
+        &pfctl,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\ncase \"$*\" in\n  -E) echo 'Token : 77' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n  '-s Interfaces -v') echo 'en0' ;;\n  '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n  *'-s rules') cat '{}' 2>/dev/null || true ;;\n  *'-F rules') : > '{}' ;;\n  *'-f -') cat > '{}' ;;\n  *) cat >/dev/null ;;\nesac\n",
+            fail_flag.display(),
+            dir.path().join("rules").display(),
+            dir.path().join("rules").display(),
+            dir.path().join("rules").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(60),
+        pfctl: Some(pfctl.to_string_lossy().into_owned()),
+    }));
+    let engine = Engine::new(
+        Config {
+            no_routes: true,
+            test_active: true,
+            drop_protection: true,
+            login_port: Some(443),
+            login_gateways: vec!["198.51.100.7".into()],
+            physical_if: "en0".into(),
+            support_dir: dir.path().to_string_lossy().into_owned(),
+            boot_session: "B1".into(),
+            script_path: "/usr/bin/true".into(),
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        Arc::clone(&guard),
+    );
+
+    // Prime physical facts so later NetWatch events see unchanged facts and
+    // must rely on `schedule_repair` (not a fact diff or 60 s audit).
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.watching = true;
+        c.physical_gateway = Some("192.0.2.1".into());
+        c.last_pf_audit = Instant::now();
+        c.last_route_audit = Instant::now();
+        engine.shared.refresh_network(&mut c);
+    }
+
+    // Fail pfctl during `attempt-reconnect`: `pf_needs_load` MUST become true
+    // and `schedule_repair` MUST arm the 1 s repair retry immediately.
+    std::fs::write(&fail_flag, "1").unwrap();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.hook_fired = true;
+        c.last_pf = Some(("utun99".into(), vec!["198.51.100.7".into()]));
+        engine.shared.handle_hook(&mut c, "attempt-reconnect");
+        assert!(
+            c.pf_needs_load,
+            "failed require_login_hold during attempt-reconnect must set pf_needs_load = true"
+        );
+        assert!(c.pf_error.is_some());
+        engine.shared.schedule_repair(&mut c);
+        assert!(
+            c.repair.next.is_some(),
+            "schedule_repair must arm immediate 1 s retry when pf_needs_load is true"
+        );
+    }
+
+    // Clear the pfctl fault and confirm the scheduled repair recovers well
+    // before the 60 s minute audit without any network fact change.
+    std::fs::remove_file(&fail_flag).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let done = {
+            let c = engine.shared.core.lock().unwrap();
+            !c.pf_needs_load && c.pf_error.is_none()
+        };
+        if done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled repair must reload login PF within seconds instead of waiting 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(guard.is_holding_locked());
+    engine.stop(false, false);
+}

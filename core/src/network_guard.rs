@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod login_deadline;
+mod login_flow;
 mod login_networks;
 mod pfctl;
 pub use login_deadline::LoginDeadlineStatus;
@@ -80,6 +81,9 @@ pub struct Inputs {
     pub negotiated_flow: Option<crate::relay::DatagramFlow>,
     #[serde(default)]
     pub login_generation: u64,
+    /// True when 本地局域网直连 was turned off while this policy was persisted (§154.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_closed: bool,
 }
 
 impl Inputs {
@@ -526,54 +530,6 @@ impl Guard {
         self.snapshot.lock().unwrap().record.clone()
     }
 
-    /// Only amend the narrow login policy of this exact engine. Returning to
-    /// TCP-only must never overwrite a newer normal tunnel or another owner.
-    pub(crate) fn allow_login_flow(self: &Arc<Self>, holder: &str, flow: &crate::relay::DatagramFlow) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let Some(record) = state.record.as_ref() else { return false; };
-        if !state.owner_present || record.holder != holder || Self::is_stale(&state, holder)
-            || Self::is_suppressed(&state, holder) || record.connected ||
-            !record.inputs.tunnel_if.is_empty() || record.inputs.login_port.is_none() {
-            return false;
-        }
-        if record.inputs.negotiated_flow.as_ref() == Some(flow) { return true; }
-        let mut next = record.inputs.clone();
-        next.negotiated_flow = Some(flow.clone());
-        if text(false, &next).is_none() { return false; }
-        // Arm expiry before loading; wakes immediately via `dtls_wake` when
-        // the tunnel connects, disconnects, or replaces the login flow (§158).
-        state.dtls_flow_generation = state.dtls_flow_generation.wrapping_add(1);
-        let gen = state.dtls_flow_generation;
-        self.dtls_wake.notify_all();
-        let (guard, expiry_holder, flow) = (Arc::downgrade(self), holder.to_owned(), flow.clone());
-        if std::thread::Builder::new().name("ac-dtls-bootstrap".into()).stack_size(64 * 1024).spawn(move || {
-            let still = |s: &State| s.dtls_flow_generation == gen && s.record.as_ref().is_some_and(|r| r.holder == expiry_holder && r.inputs.negotiated_flow.as_ref() == Some(&flow));
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while let Some(guard) = guard.upgrade() {
-                let s = guard.state.lock().unwrap();
-                if !still(&s) { return; }
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else { break; };
-                let _ = guard.dtls_wake.wait_timeout(s, left);
-            }
-            while let Some(guard) = guard.upgrade() {
-                if guard.expire_login_flow(&expiry_holder, &flow) { return; }
-                let s = guard.state.lock().unwrap();
-                if !still(&s) { return; }
-                let _ = guard.dtls_wake.wait_timeout(s, Duration::from_secs(1));
-            }
-        }).is_err() { return false; }
-        self.apply_locked(&mut state, holder, false, &next).is_none()
-    }
-
-    pub(crate) fn expire_login_flow(self: &Arc<Self>, holder: &str, flow: &crate::relay::DatagramFlow) -> bool {
-        let mut s = self.state.lock().unwrap();
-        let Some(record) = s.record.as_ref() else { return true; };
-        if record.holder != holder || record.inputs.negotiated_flow.as_ref() != Some(flow) { return true; }
-        let mut inputs = record.inputs.clone();
-        inputs.negotiated_flow = None;
-        self.apply_locked(&mut s, holder, false, &inputs).is_none()
-    }
-
     pub fn verify_login(&self, holder: &str) -> Result<(), String> {
         let state = self.state.lock().unwrap();
         self.verify_login_locked(&state, holder, Instant::now() + Duration::from_secs(2))
@@ -685,6 +641,9 @@ impl Guard {
 
     fn apply_locked(self:&Arc<Self>,s:&mut State,holder:&str,connected:bool,inputs:&Inputs)->Option<String> {
         if connected { self.clear_old_state_notice(); }
+        let mut inputs = inputs.clone();
+        inputs.lan_closed = s.login.lan_closed;
+        let inputs = &inputs;
         let Some(anchor)=text(connected,inputs) else {return Some("pf 兜底未生效：规则生成被拒".into())};
         if inputs.direct_table && !inputs.block_direct {
             let mut base=inputs.clone();base.block_direct=true;
@@ -1165,10 +1124,10 @@ impl Guard {
         // the complete blocking rules from `saved` so crashes right after
         // writing guard.json (initial load or server/allowlist reload) install
         // the exact new blocking policy rather than an empty or stale anchor (§145.3).
-        let confirmed = if let Some(port) = saved.inputs.login_port {
+        let confirmed = if let Some(mut next) = s.login.adopt(&saved.inputs, saved.inputs.login_port) {
             s.own_generation = s.own_generation.max(saved.inputs.login_generation);
-            saved.inputs = Inputs::login(&saved.inputs.physical_if, saved.inputs.gateway_ips.clone(), port);
-            saved.inputs.login_generation = s.own_generation;
+            next.login_generation = s.own_generation;
+            saved.inputs = next;
             saved.connected = false;
             saved.direct = None;
             s.direct.clear();

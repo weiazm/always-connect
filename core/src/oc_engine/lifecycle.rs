@@ -1085,7 +1085,11 @@ impl Shared {
                         if !c.cookie_fallback_used {
                             c.force_password_once = true;
                             c.transient_password_in_flight = true;
-                            self.spawn_next(c);
+                            if let Some(delay) = retry_after_delay.filter(|d| *d > 0.0) {
+                                self.respawn_after(c, delay);
+                            } else {
+                                self.spawn_next(c);
+                            }
                             return;
                         }
                     } else {

@@ -96,10 +96,12 @@ impl Shared {
                 // Drop protection was turned off under the guard lock (§144.4):
                 // skip without setting pf_error or triggering retries.
                 c.pf_error = None;
+                c.pf_needs_load = false;
                 return true;
             }
             Ok(true) => {}
             Err(error) => {
+                c.pf_needs_load = true;
                 c.pf_error = Some(error.clone());
                 self.report(c, &error);
                 return false;
@@ -111,7 +113,12 @@ impl Shared {
         if let Some(notice) = self.guard.old_state_notice() {
             self.report(c, &notice);
         }
-        !inputs.gateway_ips.is_empty()
+        let ok = !inputs.gateway_ips.is_empty();
+        c.pf_needs_load = !ok;
+        if ok {
+            c.last_pf_audit = Instant::now();
+        }
+        ok
     }
 
     pub(in crate::oc_engine) fn spawn_next(self: &Arc<Self>, c: &mut Core) {

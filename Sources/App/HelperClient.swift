@@ -363,6 +363,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         helperAvailable = true
         helperConnectionRefused = false
         helperUnavailableReason = nil
+        restartRecoveryPending = false
         if lastError.flatMap(Self.ownLoginError) == nil { lastError = nil }
         helperUnresponsive = false
     }
@@ -814,6 +815,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// try gets no answer (the old service was still being replaced),
     /// it is tried again, up to half a minute (§30.4).
     var awaitingRestartRecovery = false
+    /// Bounded retry loop in flight after an XPC interruption, for both active
+    /// VPN sessions and disconnected states such as proxy-only or held (§153.3).
+    var restartRecoveryPending = false
     /// The user's disconnect, until the service has confirmed it: a service
     /// that went away meanwhile takes the request with it (§134.4).
     var stopUnconfirmed = false

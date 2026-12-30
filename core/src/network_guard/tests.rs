@@ -2166,3 +2166,62 @@ fn adopt_at_start_stale_boot_release_token_without_guard_json_is_dropped_and_rea
         "first load on new boot must still acquire a kernel PF token via pfctl -E: {logged}"
     );
 }
+
+#[test]
+fn adopt_at_start_preserves_closed_lan_for_login_hold() {
+    // Low item 3 (DESIGN §154.4): Restarting the helper during login protection
+    // (or downgrading a split hold with login_port) must preserve `lan_closed`
+    // and never re-open LAN direct rules via `Inputs::login(...)`.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    // Pick an attached private-LAN interface if this host has one so the test
+    // exercises real `own_networks(physical)` re-injection as well as `lan_closed`.
+    let attached = crate::direct_routes::attached_interfaces();
+    let real_lan_if = attached
+        .iter()
+        .find_map(|(iface, (lo, hi))| {
+            let (first, last) = (std::net::Ipv4Addr::from(*lo), std::net::Ipv4Addr::from(*hi));
+            let prefix = (*lo ^ *hi).leading_zeros();
+            (first.is_private() && last.is_private() && prefix >= 8).then(|| iface.clone())
+        })
+        .unwrap_or_else(|| "en0".into());
+
+    let guard1 = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("SAME_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard1.close_lan(true);
+    let holder1 = guard1.new_own_holder();
+    let login_inputs = Inputs::login(&real_lan_if, vec!["198.51.100.7".into()], 443);
+    guard1.install_login(&holder1, &login_inputs).unwrap();
+    assert!(guard1.held_locked().unwrap().1.allow_networks.is_empty());
+
+    // Simulate helper restart on the same boot.
+    let guard2 = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("SAME_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard2.adopt_at_start();
+    assert!(
+        guard2.is_lan_closed_locked(),
+        "adopt_at_start must restore lan_closed = true so subsequent login holds also keep LAN closed"
+    );
+    let adopted = guard2.held_locked().unwrap().1;
+    assert!(
+        adopted.allow_networks.is_empty(),
+        "adopt_at_start must not re-add default LAN networks when LAN direct was off: {:?}",
+        adopted.allow_networks
+    );
+    // A subsequent login hold before the App re-pushes settings must keep LAN closed too.
+    let holder2 = guard2.new_own_holder();
+    guard2.install_login(&holder2, &login_inputs).unwrap();
+    assert!(
+        guard2.held_locked().unwrap().1.allow_networks.is_empty(),
+        "follow-up install_login after adopt_at_start must keep LAN closed"
+    );
+    guard2.release(None, reason::USER);
+}

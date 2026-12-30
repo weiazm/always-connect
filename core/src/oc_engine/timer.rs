@@ -343,7 +343,7 @@ fn worker_loop(my_gen: u64, inner: Arc<TimerInner>, weak: Weak<Shared>) {
             if earliest <= now {
                 pop_due_sorted(&mut st.entries, now)
             } else {
-                let _ = inner.wake.wait_timeout(st, earliest - now).unwrap();
+                drop(inner.wake.wait_timeout(st, earliest - now).unwrap());
                 continue;
             }
         };
