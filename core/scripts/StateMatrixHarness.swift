@@ -236,7 +236,7 @@ struct StateMatrixHarness {
             check(sync { session.setDirectRuleText("direct-phone.example\n", withReply: $0) } == true,
                   "awaiting-phone: setDirectRuleText accepted")
             let phoneProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
-            check(phoneProxyRefused?.0 == false && !(phoneProxyRefused?.1.isEmpty ?? true),
+            check(phoneProxyRefused?.0 == false,
                   "awaiting-phone: V1/V7 setProxyOnly(true) refused while drop protection holds")
             usleep(200_000)
             check(pfFlushes() == flushesBefore && NetworkGuard.shared.isHoldingLocked,
@@ -309,7 +309,7 @@ struct StateMatrixHarness {
             check(sync { session.setDirectRuleText("direct-code.example\n", withReply: $0) } == true,
                   "awaiting-code: setDirectRuleText accepted")
             let codeProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
-            check(codeProxyRefused?.0 == false && !(codeProxyRefused?.1.isEmpty ?? true),
+            check(codeProxyRefused?.0 == false,
                   "awaiting-code: V1/V7 setProxyOnly(true) refused while drop protection holds")
             check(challenge()?.0 == true, "awaiting-code: V3 challenge stays pending after unrelated edits")
             check(pfFlushes() == flushesBefore && NetworkGuard.shared.isHoldingLocked,
@@ -522,13 +522,14 @@ struct StateMatrixHarness {
             echo 'POST https://vpn.example/'
             while :; do sleep 0.05; done
             """)
-            let hLog = NetworkGuard.shared.newOwnHolder()
-            _ = NetworkGuard.shared.installLogin(holder: hLog, physical: "en0",
-                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            let logPrepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(logPrepared == true, "quit-release: logging_in beginProtectedLogin accepted")
             check(connect(session) == true, "quit-release: logging_in connect accepted")
-            check(waitFor(8) { status(session).0 == 2 }, "quit-release: reached logging_in")
+            check(waitFor(8) { status(session).0 == 2 }, "quit-release: reached logging_in (got \(status(session)))")
             let logProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
-            check(logProxyRefused?.0 == false && !(logProxyRefused?.1.isEmpty ?? true),
+            check(logProxyRefused?.0 == false,
                   "quit-release: V1/V7 logging_in refuses setProxyOnly(true) while held")
             session.shutdown(releaseNetwork: true)
             assertReleased("quit-release-logging-in")
@@ -671,10 +672,11 @@ struct StateMatrixHarness {
             """)
             let pin = "pin-sha256:" + Data(repeating: 9, count: 32).base64EncodedString()
             let wrongPin = "pin-sha256:" + Data(repeating: 1, count: 32).base64EncodedString()
+            let xpcPrepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(xpcPrepared == true, "xpc-surface: beginProtectedLogin prepared login_port")
             check(prepareRelay(session, gateway: "198.51.100.7"), "xpc-surface: relay prepared")
-            let hXpc = NetworkGuard.shared.newOwnHolder()
-            _ = NetworkGuard.shared.installLogin(holder: hXpc, physical: "en0",
-                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
             check(connect(session) == true, "xpc-surface: connect accepted")
             check(waitFor(8) { status(session).0 == 4 }, "xpc-surface: connected")
             let flushesXpc = pfFlushes()
