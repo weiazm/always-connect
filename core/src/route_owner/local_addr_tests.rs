@@ -317,7 +317,11 @@ fn path_check_reports_stale_source_instead_of_false_ok_on_eaddrnotavail() {
     assert!(check.has_unhealthy_critical);
     assert!(check.summary.contains("VPN 网关 0 通、1 条源地址失效"), "got: {}", check.summary);
     assert!(check.summary.contains("本地 DNS 0 通、1 条源地址失效"), "got: {}", check.summary);
-    assert!(check.fixes.contains(&Fix::Refresh { prefix: GW_IP.into(), router: ROUTER.into() }));
+    assert!(
+        check.fixes.iter().any(|f| matches!(f, Fix::Refresh(gw) if gw.prefix() == GW_IP && gw.router() == ROUTER)),
+        "expected Fix::Refresh for owned VPN gateway host, got: {:?}",
+        check.fixes
+    );
     assert!(check.fixes.contains(&Fix::Ours("192.0.2.53".into())));
 }
 
@@ -547,4 +551,159 @@ fn benchmark_1000_direct_routes_snapshot_check_is_fast() {
     assert_eq!(stale, 100);
     assert!(elapsed < Duration::from_millis(50), "1000-route check too slow: {elapsed:?}");
     assert!(dump_elapsed < Duration::from_millis(50), "NET_RT_DUMP too slow: {dump_elapsed:?}");
+}
+
+#[test]
+fn check_paths_never_mutates_system_default_on_stale_ifa_and_passes_ifa_on_dead_default() {
+    // Part A: system default route with stale_ifa must NOT be modified or deleted.
+    let dir_a = tempfile::tempdir().unwrap();
+    let direct_a = DirectRoutes::new(dir_a.path().join(LEDGER), "B1".into(), false);
+    let cmds_a = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let cmds_a_w = Arc::clone(&cmds_a);
+    let dns: Ipv4Addr = "192.0.2.53".parse().unwrap();
+    direct_a.test_local_ip_hook(Box::new(|_| Some(IP_B)));
+    direct_a.test_ifa_health_hook(Box::new(|_, _, _| RouteIfaHealth::AddrNotAvailable));
+    direct_a.test_route_table(
+        Box::new(move |args| {
+            cmds_a_w.lock().unwrap().push(args.iter().map(|s| (*s).to_owned()).collect());
+            0
+        }),
+        Box::new(|| Output {
+            ok: true,
+            text: sample_table(&[("default", ROUTER, "UGScg", "en0")]),
+        }),
+    );
+    direct_a.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(192, 168, 127, 0)),
+        u32::from(Ipv4Addr::new(192, 168, 127, 255)),
+    )]);
+    let outcome_a = crate::route_owner::check_paths(
+        &direct_a,
+        dir_a.path(),
+        "B1",
+        &[(Role::Dns, dns)],
+        Some(ROUTER),
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(
+        cmds_a.lock().unwrap().is_empty(),
+        "stale_ifa on system default route must issue zero mutations: {:?}",
+        *cmds_a.lock().unwrap()
+    );
+    assert!(!outcome_a.healthy);
+
+    // Part B: genuinely dead default (pointing to vanished router 192.0.2.1) gets -ifa <IP_B>.
+    let dir_b = tempfile::tempdir().unwrap();
+    let direct_b = DirectRoutes::new(dir_b.path().join(LEDGER), "B1".into(), false);
+    let cmds_b = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let cmds_b_w = Arc::clone(&cmds_b);
+    direct_b.test_local_ip_hook(Box::new(|_| Some(IP_B)));
+    direct_b.test_ifa_health_hook(Box::new(|_, _, _| RouteIfaHealth::Healthy));
+    direct_b.test_route_table(
+        Box::new(move |args| {
+            cmds_b_w.lock().unwrap().push(args.iter().map(|s| (*s).to_owned()).collect());
+            0
+        }),
+        Box::new(|| Output {
+            ok: true,
+            text: sample_table(&[("default", "192.0.2.1", "UGScg", "en0")]),
+        }),
+    );
+    direct_b.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(192, 168, 127, 0)),
+        u32::from(Ipv4Addr::new(192, 168, 127, 255)),
+    )]);
+    let _ = crate::route_owner::check_paths(
+        &direct_b,
+        dir_b.path(),
+        "B1",
+        &[(Role::Dns, dns)],
+        Some(ROUTER),
+        "en0",
+        "换网",
+        false,
+    );
+    let recorded = cmds_b.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|c| c == &vec!["-n", "change", "default", ROUTER, "-ifa", &IP_B.to_string()]),
+        "dead default repair must pass -ifa <local_ip>, got: {recorded:?}"
+    );
+}
+
+#[test]
+fn direct_routes_add_via_borrow_conflict_falls_back_to_delete_add_when_change_keeps_stale_ifa() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = DirectRoutes::new(dir.path().join("direct-routes"), "B1".into(), false);
+    let target = "203.0.113.55".to_string();
+    let target_ip: Ipv4Addr = target.parse().unwrap();
+    let present = Arc::new(Mutex::new(true));
+    let bound_ifa = Arc::new(Mutex::new(IP_A));
+    let cmds = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+
+    routes.test_local_ip_hook(Box::new(|_| Some(IP_B)));
+    let b_h = Arc::clone(&bound_ifa);
+    routes.test_ifa_health_hook(Box::new(move |ip, expected, _| {
+        if ip == target_ip {
+            let bound = *b_h.lock().unwrap();
+            if bound == IP_B && expected.is_none_or(|e| e == bound) {
+                RouteIfaHealth::Healthy
+            } else {
+                RouteIfaHealth::StaleIfa { observed: bound }
+            }
+        } else {
+            RouteIfaHealth::Healthy
+        }
+    }));
+
+    let cmds_w = Arc::clone(&cmds);
+    let p_w = Arc::clone(&present);
+    let b_w = Arc::clone(&bound_ifa);
+    let run = Box::new(move |args: &[&str]| -> i32 {
+        cmds_w.lock().unwrap().push(args.iter().map(|s| (*s).to_owned()).collect());
+        match args {
+            ["-n", "add", "-host", dst, ..] if *dst == "203.0.113.55" => {
+                if *p_w.lock().unwrap() {
+                    17 // EEXIST -> triggers Conflict::Borrow
+                } else {
+                    *p_w.lock().unwrap() = true;
+                    *b_w.lock().unwrap() = IP_B;
+                    0
+                }
+            }
+            // Simulate XNU ignoring `change -ifa`: returns 0 but keeps stale rt_ifa = IP_A!
+            ["-n", "change", "-host", dst, ..] if *dst == "203.0.113.55" => 0,
+            ["-n", "delete", "-host", dst] if *dst == "203.0.113.55" => {
+                *p_w.lock().unwrap() = false;
+                0
+            }
+            _ => 0,
+        }
+    });
+    let p_r = Arc::clone(&present);
+    let read = Box::new(move || -> Output {
+        let mut rows = vec![("default", ROUTER, "UGScIg", "en0")];
+        if *p_r.lock().unwrap() {
+            rows.push(("203.0.113.55", ROUTER, "UGHS", "en0"));
+        }
+        Output { ok: true, text: sample_table(&rows) }
+    });
+    routes.test_route_table(run, read);
+    routes.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(192, 168, 127, 0)),
+        u32::from(Ipv4Addr::new(192, 168, 127, 255)),
+    )]);
+
+    assert!(routes.add_via(&[target.clone()], ROUTER, Some("en0")));
+    let recorded = cmds.lock().unwrap().clone();
+    assert_eq!(
+        *bound_ifa.lock().unwrap(),
+        IP_B,
+        "Borrow conflict must recheck rt_ifa and fall back to delete+add when change keeps stale rt_ifa: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|c| c == &vec!["-n", "delete", "-host", "203.0.113.55"]),
+        "expected delete fallback in {recorded:?}"
+    );
 }

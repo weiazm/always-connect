@@ -1592,20 +1592,34 @@ module VMFaults
       target = @parameters.fetch(0)
       allowed = %w[UTC America/New_York Asia/Tokyo Europe/London Pacific/Auckland]
       verify(allowed.include?(target), "timezone must be one of #{allowed.join(', ')}")
+      zone_dir = '/var/db/timezone/zoneinfo'
+      target_path = File.join(zone_dir, target)
+      verify(File.file?(target_path), "Missing zoneinfo file #{target_path}")
       read_tz = lambda do
-        out = read('/usr/sbin/systemsetup', '-gettimezone').strip
-        out[/^Time Zone:\s*(\S+)/, 1]
+        link = File.readlink('/etc/localtime') rescue nil
+        if link && link.include?('/zoneinfo/')
+          link.sub(%r{\A.*/zoneinfo/}, '')
+        else
+          out = read('/usr/sbin/systemsetup', '-gettimezone').strip
+          out[/^Time Zone:\s*(\S+)/, 1]
+        end
       end
       original = read_tz.call
       verify(original && !original.empty?, 'Could not read current guest timezone')
       verify(original != target, "Guest timezone is already #{target}")
+      original_path = File.join(zone_dir, original)
+      verify(File.file?(original_path), "Missing original zoneinfo file #{original_path}")
       arm
       @checks << lambda do
         VMFaults.poll(6, 'Guest timezone did not return to baseline') { read_tz.call == original }
         { timezone_restored: original }
       end
-      restore = -> { execute('undo:timezone', '/usr/sbin/systemsetup', '-settimezone', original) }
-      change('set-timezone', restore, '/usr/sbin/systemsetup', '-settimezone', target)
+      restore = lambda do
+        execute('undo:timezone-link', '/bin/ln', '-sfn', original_path, '/etc/localtime')
+        Open3.capture3('/usr/sbin/systemsetup', '-settimezone', original) rescue nil
+      end
+      change('set-timezone', restore, '/bin/ln', '-sfn', target_path, '/etc/localtime')
+      Open3.capture3('/usr/sbin/systemsetup', '-settimezone', target) rescue nil
       @observe = lambda do
         VMFaults.poll(5, 'Guest timezone did not change') { read_tz.call == target }
         { previous_timezone: original, timezone: target }

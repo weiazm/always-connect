@@ -8199,10 +8199,14 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   1. **路由身份纳入本机 IPv4、多地址选同网段与旧台账/救急脚本兼容（`route_owner.rs`、`direct_routes.rs`、`reset-network.sh`）**：`Physical` 新增 `#[serde(default)] pub local: Option<Ipv4Addr>`，优先选与路由器同网段的本机地址（确定性排序，避免别名顺序变化反复重建）；`DirectRoutes` 台账扩展为 `dst gateway interface local_ip`（向后兼容旧 2 列行，缺 `local_ip` 按「需要核对」重建一次不报错），同步修正 `scripts/reset-network.sh` 的 4/5 列行解析并补测 `reset-network-test.sh`。
   2. **一次 `NET_RT_DUMP` 批量核对 + 关键地址 `EADDRNOTAVAIL` 探测（`local_addr.rs`、`route_health.rs`）**：大名单直连路由的 `drift` / `repoint_entries` 通过单次 `sysctl(NET_RT_DUMP)` 读出整张内核路由表并在内存中 O(1) 核对 `RTA_IFA`（零逐条套接字，1000 条核对毫秒级；源地址只要仍属该网卡即判健康）；零发包 UDP `connect(2)` 仅对网关/本地 DNS/代理服务器等关键地址执行。`path check` 遇失效报「`N` 条源地址失效」，修复后必须重新读表复核再决定 `healthy`；连续 3 次修不好时停止死等并报用户可理解的提示（「当前网络路由未能自动修复，可重新连接或点击恢复网络」）。
   3. **优先原地替换、`needs_refresh` 判定与删加间隙边界**：`pin_gateway` 仅对 `needs_refresh()`（`StaleIfa`/`AddrNotAvailable`）触发 `Change::Refresh`，断网 `Unreachable` 不重写路由，并纳入共享 `RouteRefreshBudget`（60 秒最多 4 次）。优先 `route -n change ... -ifa <new_ip>`，复核仍老化才回落 `delete + add`。断线保护开着时 PF 规则全程不动、间隙零泄漏；关着时毫秒级间隙走当前默认路由，不额外开启拦网。
-  4. **只开代理限流后冷却补做与已建立连接重连（`proxy_only.rs`、`ffi/proxy.rs`）**：`ProxyOnly` 限流时保存最新 `pending_ip_refresh` 并经一次性冷却线程在窗口结束后自动补做最后一次新 IP（stop 时通过 `Weak` 立即退出）；两端同网换 IP 均重置代理死上游并调用 `reroute::request(NETWORK)`。
+  4. **只开代理锁序化与可取消延迟刷新（`proxy_only.rs`、`ffi/proxy.rs`）**：`ProxyOnlyHandle` 改为单一 `OrderedMutex<ProxyOnlyShared>`（接入 `LockRank::ProxyOnlyEngine` 锁序检查）+ `OrderedCondvar`，在同一把锁内决策待办、重排截止时间与工作线程启停，彻底消除锁外 `AtomicBool` 竞态导致的最后一次刷新丢失；停止时 `notify_all` 立即唤醒并 `join`，不再残留 60 秒睡眠线程。两端同网换 IP 均重置代理死上游并调用 `reroute::request(NETWORK)`。
+  5. **路由所有权类型边界与系统路由禁动（交叉审查 #1/#3/#4 补强）**：
+     - `route_health::Fix::Refresh(OwnedGatewayRoute)` 通过私有字段类型约束仅允许从「物理口、静态、非 `default`、属当前 VPN 网关主机」构造；`fix_for_stale_ifa` 只允许动 `DirectRoutes` 已登记路由（`Fix::Ours`）或自有 VPN 网关主机路由（`Fix::Refresh`），严禁对内核维护的局域网直连子网路由（`link#`）、系统 `default`、他程序静态路由或竞争 VPN `utun` 发出 `Fix::Delete` 或改写（只记 `stale_src` 等待操作系统自身更新，避免路由器兼作 DNS 换 IP 时删掉 `LAN/24` 致整机断网）。
+     - 删除无路由器参数的 `local_addr::interface_ipv4`，全仓唯一保留 `interface_ipv4_for_router(interface, router)`，`System::physical()` 与 `check_paths` 共享同一选路函数，消除多 IP 网卡互踩与预算耗尽。
+     - §81 死默认路由修复补传 `-ifa <local_ip>`；`DirectRoutes::add_via` 的 `Conflict::Borrow` / `TakeOver` 刷新在 `change -ifa` 后补齐 `NET_RT_DUMP` 复检与 `delete + add -ifa` 回退，要求路由表与 `rt_ifa` 双健康方确认。
 - **验证级别**：
-  - **离线单元测试与脚本级断言**：`route_owner::local_addr::tests`（含 1000 条直连 `drift` 耗时基准、多地址同网段优选与别名健康、断网 `Unreachable` 不重写与网关限流、`check_paths` 复核、`ProxyOnly` 冷却自动补做）、`oc_engine::local_ip_tests`（全状态矩阵与连续失败上限提示）、`scripts/reset-network-test.sh`（新 4 列台账救急回收）。
-  - **签名来宾实测（`v0.7.33` 对照 `ENV-03`、修复版 `ENV-03`/`ENV-10` 与 `OWN-TUN-12/25/28/29`、`PRX-26/27` 回归）**：构建新包后执行并回写结果。
+  - **离线单元测试与脚本级断言**：`route_health::tests`（路由器兼 DNS / 系统 `default` / 竞争 `utun` / 第三方静态路由在 `stale_ifa` 下零删除零改写）、`route_owner::local_addr::tests`（含 1000 条直连 `drift` 耗时基准 `~1.3 ms`、多地址同网段优选与别名健康、断网 `Unreachable` 不重写与网关限流、`check_paths` 不改系统 `default` 与死 `default` 补 `-ifa`、`Borrow` 冲突 `delete+add` 回退、`ProxyOnly` 冷却自动补做）、`ffi::proxy::tests`（`LockRank::ProxyOnlyEngine` 锁序、停止即时取消不留 60s 睡眠线程、锁内无丢刷新）、`oc_engine::local_ip_tests`、`scripts/reset-network-test.sh`（新 4 列台账救急回收）。
+  - **签名来宾实测**：`v0.7.33` 对照 `ENV-03`（`diagnostic-9701168917.json`，2/2 稳定复现 `path check` 误报通后 `POSIXErrorCode 49` 死循环，证实为历史问题）；修复版 `ENV-03`、`ENV-10`、`ENV-11`（路由器兼 DNS 换 IP 全程高频查局域网路由不消失）及双网卡/换路由 6 条回归（`OWN-TUN-12/25/28/29`、`PRX-26/27`）。
 
 ## 一百四十九、去真机化闭环验证（2026-12-30）
 

@@ -4,11 +4,11 @@ import os
 
 import batch
 import connected_cases
-from lifecycle_cases import _file_absent, _guest_result, _host, _launch
+from lifecycle_cases import _file_absent, _guest_result, _host, _launch, _seed_hold_account
 from protection_cases import root_observer
 
 
-ENV_CASES = frozenset(f"ENV-{number:02d}" for number in range(1, 9)) | frozenset({"ENV-10"})
+ENV_CASES = frozenset(f"ENV-{number:02d}" for number in range(1, 9)) | frozenset({"ENV-10", "ENV-11"})
 TIME_CASES = frozenset(f"TIME-{number:02d}" for number in range(1, 5))
 SOAK_CASES = frozenset({"SOAK-01", "SOAK-02"})
 CASES = ENV_CASES | TIME_CASES | SOAK_CASES
@@ -49,14 +49,22 @@ def _run_env_or_time(guest, output, case_id, *, cuts_network=False, cstp=True,
                 if cuts_network:
                     guest.connect(same_boot=True)
             return _guest_result(output, 5)
-    with root_observer(guest, output, case_id):
-        _launch(guest, output, case_id)
+    _seed_hold_account(guest)
+    try:
+        with root_observer(guest, output, case_id):
+            _launch(guest, output, case_id)
+            try:
+                host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=timeout)
+            finally:
+                if cuts_network:
+                    guest.connect(same_boot=True)
+            return _guest_result(output, 5)
+    finally:
         try:
-            host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=timeout)
-        finally:
-            if cuts_network:
-                guest.connect(same_boot=True)
-        return _guest_result(output, 5)
+            guest.graphical_call("/usr/bin/security", "delete-generic-password",
+                                 "-s", "com.alwaysconnect.app", "-a", "vm-fixture@account")
+        except Exception:
+            pass
 
 
 def case_env_01(guest, output):
@@ -93,6 +101,10 @@ def case_env_08(guest, output):
 
 def case_env_10(guest, output):
     return _run_env_or_time(guest, output, "ENV-10", cuts_network=True, timeout=450)
+
+
+def case_env_11(guest, output):
+    return _run_env_or_time(guest, output, "ENV-11", cuts_network=True, timeout=280)
 
 
 def case_time_01(guest, output):

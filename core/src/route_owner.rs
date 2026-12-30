@@ -346,7 +346,7 @@ impl Kernel for System {
             crate::physical_path::current(services, keep)
         })
         .map(|path| {
-            let local = local_addr::interface_ipv4(&path.interface);
+            let local = local_addr::interface_ipv4_for_router(&path.interface, Some(path.router));
             path.with_local(local)
         })
     }
@@ -1152,14 +1152,17 @@ pub(crate) fn check_paths(
     let mut failed = 0;
     let mut direct_moves = 0;
     let local_ip = direct.kernel_local_ip(interface, router);
+    let local_s = local_ip.map(|ip| ip.to_string());
     for fix in &check.fixes {
         let done = match fix {
-            Fix::Change { prefix, router } | Fix::Refresh { prefix, router } if prefix == "default" => {
-                direct.kernel_command(&["-n", "change", "default", router])
-            }
-            Fix::Change { prefix, router } | Fix::Refresh { prefix, router } => {
+            // Only dead-route §81 repairs reach `Change { prefix: "default" }`;
+            // system `default` on stale_ifa is never mutated (OwnedGatewayRoute forbids it).
+            Fix::Change { prefix, router } if prefix == "default" => match &local_s {
+                Some(lip) => direct.kernel_command(&["-n", "change", "default", router, "-ifa", lip]),
+                None => direct.kernel_command(&["-n", "change", "default", router]),
+            },
+            Fix::Change { prefix, router } => {
                 let gateway = prefix.parse::<Ipv4Addr>().ok();
-                let is_refresh = matches!(fix, Fix::Refresh { .. });
                 match owner.saved() {
                     Ok(Some(mut session)) if session.gateway == gateway => {
                         Physical::parse(interface, router)
@@ -1168,18 +1171,35 @@ pub(crate) fn check_paths(
                     }
                     Ok(_) => {
                         let kind = direct_routes::kind(prefix);
-                        let local_s = local_ip.map(|ip| ip.to_string());
-                        let mut ok = if let Some(ref lip) = local_s {
-                            direct.kernel_command(&["-n", "change", kind, prefix, router, "-ifa", lip])
-                        } else {
-                            direct.kernel_command(&["-n", "change", kind, prefix, router])
+                        match &local_s {
+                            Some(lip) => direct.kernel_command(&["-n", "change", kind, prefix, router, "-ifa", lip]),
+                            None => direct.kernel_command(&["-n", "change", kind, prefix, router]),
+                        }
+                    }
+                    Err(_) => false,
+                }
+            }
+            Fix::Refresh(owned) => {
+                let prefix = owned.prefix();
+                let router = owned.router();
+                let gateway = prefix.parse::<Ipv4Addr>().ok();
+                match owner.saved() {
+                    Ok(Some(mut session)) if session.gateway == gateway => {
+                        Physical::parse(interface, router)
+                            .map(|p| p.with_local(local_ip))
+                            .is_some_and(|path| owner.pin_gateway(&mut session, &path).is_ok())
+                    }
+                    Ok(_) => {
+                        let kind = direct_routes::kind(prefix);
+                        let mut ok = match &local_s {
+                            Some(lip) => direct.kernel_command(&["-n", "change", kind, prefix, router, "-ifa", lip]),
+                            None => direct.kernel_command(&["-n", "change", kind, prefix, router]),
                         };
-                        if is_refresh && gateway.is_some_and(|ip| direct.kernel_route_ifa_stale(ip, interface)) {
+                        if gateway.is_some_and(|ip| direct.kernel_route_ifa_stale(ip, interface)) {
                             let _ = direct.kernel_command(&["-n", "delete", kind, prefix]);
-                            ok = if let Some(ref lip) = local_s {
-                                direct.kernel_command(&["-n", "add", kind, prefix, router, "-ifa", lip])
-                            } else {
-                                direct.kernel_command(&["-n", "add", kind, prefix, router])
+                            ok = match &local_s {
+                                Some(lip) => direct.kernel_command(&["-n", "add", kind, prefix, router, "-ifa", lip]),
+                                None => direct.kernel_command(&["-n", "add", kind, prefix, router]),
                             };
                         }
                         ok

@@ -800,19 +800,37 @@ def stage_inputs(reuse_app=False, *, output=None):
     (inputs / "uninstall-script").write_text(source)
     dry_run = command(system_check, "uninstall-script", pin, "--dry-run", capture_output=True).stdout
     (inputs / "uninstall-dry-run").write_text(dry_run)
-    tls_config = inputs / "fixture-tls.cnf"
-    tls_config.write_text(
-        "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
-        f"[dn]\nCN = {FIXTURE_CERTIFICATE_NAME}\n"
-        "[tls]\nbasicConstraints = critical,CA:TRUE\n"
-        "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
-        "extendedKeyUsage = serverAuth\n"
-        "subjectAltName = DNS:vm-proxy.example,DNS:vm-hysteria.example,DNS:example.com,"
-        "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:vm-egress-other.example,IP:127.0.0.1\n"
-    )
-    command("/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
-            "-days", "2", "-config", tls_config, "-keyout", inputs / "fixture-key.pem",
-            "-out", inputs / "fixture-cert.pem", capture_output=True)
+    now = datetime.now(timezone.utc)
+    back_start = (now - timedelta(hours=24)).strftime("%y%m%d%H%M%SZ")
+    fwd_end = (now + timedelta(hours=48)).strftime("%y%m%d%H%M%SZ")
+    with tempfile.TemporaryDirectory(prefix="alwaysconnect-fixture-tls-") as tls_dir:
+        tls_path = Path(tls_dir)
+        (tls_path / "index.txt").write_text("", encoding="utf-8")
+        (tls_path / "serial").write_text("01\n", encoding="utf-8")
+        tls_config = tls_path / "fixture-tls.cnf"
+        tls_config.write_text(
+            "[req]\ndistinguished_name = dn\nprompt = no\n"
+            f"[dn]\nCN = {FIXTURE_CERTIFICATE_NAME}\n"
+            "[ca]\ndefault_ca = CA_default\n[CA_default]\ndir = .\ndatabase = $dir/index.txt\n"
+            "new_certs_dir = $dir\ncertificate = $dir/cert.pem\nserial = $dir/serial\n"
+            "private_key = $dir/key.pem\ndefault_md = sha256\npolicy = policy_any\ncopy_extensions = none\n"
+            "[policy_any]\ncommonName = supplied\n"
+            "[tls]\nbasicConstraints = critical,CA:TRUE\n"
+            "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
+            "extendedKeyUsage = serverAuth\n"
+            "subjectAltName = DNS:vm-proxy.example,DNS:vm-hysteria.example,DNS:example.com,"
+            "DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:vm-egress-other.example,IP:127.0.0.1\n",
+            encoding="utf-8",
+        )
+        command("/usr/bin/openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
+                "-config", tls_config, "-keyout", tls_path / "key.pem",
+                "-out", tls_path / "cert.csr", cwd=tls_path, capture_output=True)
+        command("/usr/bin/openssl", "ca", "-batch", "-selfsign", "-config", tls_config,
+                "-extensions", "tls", "-startdate", back_start, "-enddate", fwd_end,
+                "-in", tls_path / "cert.csr", "-out", tls_path / "cert.pem",
+                cwd=tls_path, capture_output=True)
+        shutil.copy2(tls_path / "key.pem", inputs / "fixture-key.pem")
+        shutil.copy2(tls_path / "cert.pem", inputs / "fixture-cert.pem")
     (inputs / "app-version").write_text(version + "\n")
     (inputs / "app-signer").write_text(pin + "\n")
     (inputs / "source-sha").write_text(sha + "\n")
@@ -1225,58 +1243,57 @@ def stage_cstp_identities(directory, address, *, client_valid_seconds=None):
     def openssl(*args):
         command("/usr/bin/openssl", *args, cwd=directory, capture_output=True, timeout=15)
 
-    options = directory / "cert.cnf"
-    options.write_text(
-        "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ca\n"
-        "[dn]\nCN=AlwaysConnect CSTP fixture CA\n[ca]\n"
-        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
-    )
-    openssl("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-            "-config", options, "-keyout", "ca.key", "-out", "ca.pem")
-    options.write_text(
-        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-        "authorityKeyIdentifier=keyid:always\n"
-        f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{CSTP_GATEWAY_NAME},DNS:{CSTP_SECOND_NAME},IP:{address},"
+    now = datetime.now(timezone.utc)
+    # Backdate fixture certs by 24h so backward clock-jump tests (TIME-01, -3600s)
+    # test real timer/TLS behavior instead of tripping synthetic notBefore=now.
+    back_start = (now - timedelta(hours=24)).strftime("%y%m%d%H%M%SZ")
+    fwd_end = (now + timedelta(hours=48)).strftime("%y%m%d%H%M%SZ")
+    (directory / "index.txt").write_text("", encoding="utf-8")
+    (directory / "serial").write_text("01\n", encoding="utf-8")
+    ca_cfg = directory / "cstp-ca.cnf"
+    ca_cfg.write_text(
+        "[req]\ndistinguished_name=dn\nprompt=no\n"
+        "[dn]\nCN=AlwaysConnect CSTP fixture CA\n"
+        "[ca]\ndefault_ca=CA_default\n[CA_default]\ndir=.\ndatabase=$dir/index.txt\n"
+        "new_certs_dir=$dir\ncertificate=$dir/ca.pem\nserial=$dir/serial\nprivate_key=$dir/ca.key\n"
+        "default_md=sha256\npolicy=policy_any\ncopy_extensions=none\n"
+        "[policy_any]\ncommonName=supplied\n"
+        "[ca_ext]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+        "[server_ext]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "authorityKeyIdentifier=keyid:always\nextendedKeyUsage=serverAuth\n"
+        f"subjectAltName=DNS:{CSTP_GATEWAY_NAME},DNS:{CSTP_SECOND_NAME},IP:{address},"
         "DNS:vm-proxy.example,DNS:vm-dns-primary.example,DNS:vm-dns-backup.example,DNS:www.gstatic.com\n"
+        "[client_ext]\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+        "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n",
+        encoding="utf-8",
     )
+    openssl("req", "-new", "-nodes", "-newkey", "rsa:2048",
+            "-config", str(ca_cfg), "-keyout", "ca.key", "-out", "ca.csr")
+    openssl("ca", "-batch", "-selfsign", "-config", str(ca_cfg), "-extensions", "ca_ext",
+            "-startdate", back_start, "-enddate", fwd_end, "-in", "ca.csr", "-out", "ca.pem")
     openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=CSTP fixture server",
             "-keyout", "server.key", "-out", "server.csr")
-    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-            "-set_serial", "2", "-days", "1", "-extfile", options, "-out", "server.pem")
-    options.write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
-                       "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n")
+    openssl("ca", "-batch", "-config", str(ca_cfg), "-extensions", "server_ext",
+            "-startdate", back_start, "-enddate", fwd_end, "-in", "server.csr", "-out", "server.pem")
     openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "client.key")
     openssl("req", "-new", "-key", "client.key", "-subj", "/CN=CSTP fixture client", "-out", "client.csr")
     expires_epoch = None
     if client_valid_seconds is not None:
-        now = datetime.now(timezone.utc)
         start = (now - timedelta(seconds=60)).strftime("%y%m%d%H%M%SZ")
         end_dt = now + timedelta(seconds=int(client_valid_seconds))
         end = end_dt.strftime("%y%m%d%H%M%SZ")
         expires_epoch = int(end_dt.timestamp())
-        (directory / "index.txt").write_text("", encoding="utf-8")
-        (directory / "serial").write_text("01\n", encoding="utf-8")
-        ca_cfg = directory / "short-ca.cnf"
-        ca_cfg.write_text(
-            "[ca]\ndefault_ca=CA_default\n[CA_default]\ndir=.\ndatabase=$dir/index.txt\n"
-            "new_certs_dir=$dir\ncertificate=$dir/ca.pem\nserial=$dir/serial\nprivate_key=$dir/ca.key\n"
-            "default_md=sha256\npolicy=policy_any\ncopy_extensions=none\n"
-            "[policy_any]\ncommonName=supplied\n"
-            "[client_ext]\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
-            "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n",
-            encoding="utf-8",
-        )
         openssl("ca", "-batch", "-config", str(ca_cfg), "-extensions", "client_ext",
                 "-startdate", start, "-enddate", end, "-in", "client.csr", "-out", "client.pem")
-        for extra in ("index.txt", "index.txt.old", "index.txt.attr", "serial", "serial.old", "01.pem", "short-ca.cnf"):
-            (directory / extra).unlink(missing_ok=True)
     else:
-        openssl("x509", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-                "-set_serial", "1", "-days", "1", "-extfile", options, "-out", "client.pem")
+        openssl("ca", "-batch", "-config", str(ca_cfg), "-extensions", "client_ext",
+                "-startdate", back_start, "-enddate", fwd_end, "-in", "client.csr", "-out", "client.pem")
     openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem",
             "-name", CSTP_CLIENT_LABEL, "-out", "client.p12", "-passout", f"pass:{CSTP_KEYCHAIN_PASSWORD}")
-    for name in ("ca.key", "client.key", "client.csr", "server.csr", "cert.cnf"):
-        (directory / name).unlink()
+    for name in ("ca.key", "ca.csr", "client.key", "client.csr", "server.csr", "cstp-ca.cnf",
+                 "index.txt", "index.txt.old", "index.txt.attr", "index.txt.attr.old",
+                 "serial", "serial.old", "01.pem", "02.pem", "03.pem"):
+        (directory / name).unlink(missing_ok=True)
     return expires_epoch
 
 

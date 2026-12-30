@@ -144,13 +144,14 @@ def blank(text):
     return re.sub(r'[^\n]', ' ', text)
 
 
-def code_only(text):
+def code_only(text, *, keep_strings=False):
     """Keep offsets and identifier literals such as the FFI ABI and symbol names."""
     parts = []
     offset = 0
     while match := CODE_LITERAL.search(text, offset):
         start, end = match.span()
         parts.append(text[offset:start])
+        is_comment = match[0].startswith("//") or match[0] == "/*"
         if match[0] == "/*":
             depth = 1
             for marker in BLOCK_MARKER.finditer(text, end):
@@ -159,7 +160,12 @@ def code_only(text):
                     break
             end = marker.end() if depth == 0 else len(text)
         literal = text[start:end]
-        parts.append(literal if IDENTIFIER_STRING.fullmatch(literal) else blank(literal))
+        if is_comment:
+            parts.append(blank(literal))
+        elif keep_strings or IDENTIFIER_STRING.fullmatch(literal):
+            parts.append(literal)
+        else:
+            parts.append(blank(literal))
         offset = end
     parts.append(text[offset:])
     return "".join(parts)
@@ -432,12 +438,106 @@ def check_production_build_configs(root):
     return errors
 
 
+def check_checkup_ids(sources):
+    """Every Rust Item and Swift LeakCheckItem id must be registered in diagnostics::checkup_id."""
+    diag_source = sources.get("core/src/diagnostics.rs")
+    if diag_source is None:
+        return []
+    errors = []
+    diag_code = code_only(diag_source, keep_strings=True)
+    block = re.search(r'const\s+IDS\s*:\s*&\s*\[\s*&\s*str\s*\]\s*=\s*&\[(.*?)\]\s*;', diag_code, re.S)
+    if not block:
+        return ["core/src/diagnostics.rs: missing checkup_id IDS whitelist"]
+    listed = re.findall(r'"([^"]+)"', block.group(1))
+    seen = set()
+    for cid in listed:
+        if cid in seen:
+            errors.append(f"core/src/diagnostics.rs: duplicate checkup_id {cid!r}")
+        seen.add(cid)
+
+    def strip_rs_tests(code):
+        offset = 0
+        while module := TEST_MODULE.search(code, offset):
+            depth = 1
+            for brace in re.finditer(r'[{}]', code[module.end():]):
+                depth += 1 if brace[0] == "{" else -1
+                if depth == 0:
+                    break
+            offset = module.end() + brace.end() if depth == 0 else len(code)
+            code = code[:module.start()] + blank(code[module.start():offset]) + code[offset:]
+        return code
+
+    rust_ctor = re.compile(r'\bItem\s*::\s*(?:new|observed)\s*\(\s*([^,\n)]+)')
+    probe_row = re.compile(r'\brow\s*\(\s*"([^"]+)"')
+    probe_verdict = re.compile(r'\bverdict\s*\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
+    swift_ctor = re.compile(r'\bLeakCheckItem\s*\(')
+
+    for path, source in sources.items():
+        code = code_only(source, keep_strings=True)
+        if path.endswith(".rs"):
+            code = strip_rs_tests(code)
+            for match in rust_ctor.finditer(code):
+                arg = match.group(1).strip()
+                line = code.count("\n", 0, match.start()) + 1
+                lit = re.fullmatch(r'"([^"]+)"', arg)
+                if lit:
+                    cid = lit.group(1)
+                    if cid not in seen:
+                        errors.append(
+                            f"{path}:{line}: checkup item id {cid!r} is not registered in "
+                            "core/src/diagnostics.rs checkup_id IDS"
+                        )
+                elif not (path == "core/src/leak_probe.rs" and arg == "id"):
+                    errors.append(
+                        f"{path}:{line}: Item::new/observed must pass a literal checkup id registered "
+                        f"in core/src/diagnostics.rs (got {arg!r})"
+                    )
+            if path == "core/src/leak_probe.rs":
+                for pattern in (probe_row, probe_verdict):
+                    for match in pattern.finditer(code):
+                        cid = match.group(1)
+                        if cid not in seen:
+                            line = code.count("\n", 0, match.start()) + 1
+                            errors.append(
+                                f"{path}:{line}: checkup item id {cid!r} is not registered in "
+                                "core/src/diagnostics.rs checkup_id IDS"
+                            )
+        elif path.endswith(".swift"):
+            for match in swift_ctor.finditer(code):
+                depth = 1
+                end = match.end()
+                for ch_idx in range(match.end(), len(code)):
+                    ch = code[ch_idx]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = ch_idx
+                            break
+                args = code[match.end():end]
+                line = code.count("\n", 0, match.start()) + 1
+                id_match = re.search(r'\bid\s*:\s*"([^"]+)"', args)
+                if not id_match:
+                    errors.append(
+                        f"{path}:{line}: LeakCheckItem(...) must pass a literal id registered in "
+                        "core/src/diagnostics.rs checkup_id IDS"
+                    )
+                elif id_match.group(1) not in seen:
+                    errors.append(
+                        f"{path}:{line}: checkup item id {id_match.group(1)!r} is not registered in "
+                        "core/src/diagnostics.rs checkup_id IDS"
+                    )
+    return errors
+
+
 def check(root, previous=None):
     sources = read_sources(root)
     harnesses = [path.read_text(encoding="utf-8") for path in sorted((root / "core/scripts").rglob("*.swift"))]
     local = (root / "scripts/local-checks.sh").read_text(encoding="utf-8")
     return (
         check_sources(sources, harnesses, previous)
+        + check_checkup_ids(sources)
         + check_test_wiring(root, local)
         + list(check_tmp_files(root))
         + check_production_build_configs(root)

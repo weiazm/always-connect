@@ -40,6 +40,7 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
     def test_soak_cycles_parsing(self):
         self.assertEqual(env_time_soak_cases.soak_cycles(20, {}), 20)
         self.assertIn("ENV-10", env_time_soak_cases.CSTP_CASES)
+        self.assertIn("ENV-11", env_time_soak_cases.CSTP_CASES)
         self.assertEqual(env_time_soak_cases.soak_cycles(200, {"ALWAYSCONNECT_SOAK_CYCLES": "50"}), 50)
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "0"})
@@ -275,6 +276,12 @@ def chaos_disconnect_within_limit(_session, _id, _seq, dns_down: false)
   $holding = false
   {{ ok: true, command_ok: true, restored: true, seconds: 0.42 }}
 end
+def Open3.capture3(*cmd)
+  if cmd.first == '/usr/sbin/netstat'
+    return ["Destination Gateway Flags Netif\n192.168.127 link#6 UCS en0\n", '', Struct.new(:success?).new(true)]
+  end
+  ['', '', Struct.new(:success?).new(true)]
+end
 def connected_timed_capture(*args, limit:)
   if args.include?('https://www.gstatic.com/large')
     {{ ok: true, exit: 0, seconds: 0.05, out: 'A' * 8218 }}
@@ -359,7 +366,7 @@ end
 File.write(File.join(lifecycle_case_dir('SOAK-01'), 'soak-config.json'), JSON.generate(cycles: 4))
 File.write(File.join(lifecycle_case_dir('SOAK-02'), 'soak-config.json'), JSON.generate(cycles: 4))
 
-cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
+cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 ENV-11 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
 results = {{}}
 cases.each do |cid|
   $current_case = cid
@@ -386,7 +393,7 @@ puts JSON.generate(results)
             proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
             out = json.loads(proc.stdout)
-            self.assertEqual(len(out), 15)
+            self.assertEqual(len(out), 16)
             for cid, info in out.items():
                 self.assertTrue(info["proxy_clean"], f"{cid} left proxy on")
 

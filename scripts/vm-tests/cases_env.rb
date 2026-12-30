@@ -98,14 +98,13 @@ def case_env_01(scratch)
           observed[:paused_notice] = paused_line
 
           # Turning egress protection on must fail closed instead of dropping DNS/proxy guard.
-          # CLI `checkup` omits detail text (ControlStatus.swift), so assert both
-          # checkup `proxy.dns` failing and the helper's exact fail-closed holding notice.
           cli('drop-protection', 'on')
           cli('egress', 'set', 'on')
           holding_notice = wait_until(22, 'Active egress did not report fail-closed notice on IPv6-only network') do
-            item = env_checkup_item('proxy.dns')
             line = env_helper_holding_line('IPv4 DNS')
-            { item: item, helper_line: line } if item && item['passed'] == false && line
+            next unless line
+            item = env_checkup_item('proxy.dns')
+            { item: item, helper_line: line } if item && item['passed'] == false
           end
           observed[:egress_holding_notice] = holding_notice
           cli('egress', 'set', 'off')
@@ -393,9 +392,10 @@ def case_env_05(scratch)
           cli('drop-protection', 'on')
           cli('egress', 'set', 'on')
           holding_notice = wait_until(22, 'Active egress did not keep holding notice under competing VPN') do
-            item = env_checkup_item('proxy.dns')
             line = env_helper_holding_line('别的 VPN')
-            { item: item, helper_line: line } if item && item['passed'] == false && line
+            next unless line
+            item = env_checkup_item('proxy.dns')
+            { item: item, helper_line: line } if item && item['passed'] == false
           end
           observed[:egress_holding_notice] = holding_notice
           cli('egress', 'set', 'off')
@@ -724,5 +724,104 @@ rescue StandardError => error
   raise foresight_wrap_failure(observed, error, attach_evidence: true)
 end
 
+# ENV-11 (DESIGN §148.6, regression, vm): Router is also local DNS; during a
+# same-network IPv4 change (.2 -> .12 -> .2), continuously sample kernel IPv4
+# routes and prove the system LAN subnet route (192.168.127 link# en0) NEVER
+# disappears and the router stays reachable throughout.
+def case_env_11(scratch)
+  id = 'ENV-11'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  lan_route_present = lambda do |iface, subnet_prefix|
+    out, _, st = Open3.capture3('/usr/sbin/netstat', '-rn', '-f', 'inet')
+    return [false, 'netstat-failed'] unless st.success?
+
+    present = out.lines.any? do |line|
+      cols = line.split
+      cols.length >= 4 &&
+        (cols[0] == subnet_prefix || cols[0] == "#{subnet_prefix}.0/24") &&
+        cols[1].start_with?('link#') &&
+        cols[3] == iface
+    end
+    [present, present ? nil : out.lines.first(25).join]
+  end
+
+  connected_case(scratch, id) do |session|
+    router = session.options.fetch('router', '192.168.127.1')
+    iface = session.options.fetch('physical_interface', 'en0')
+    subnet_prefix = router.split('.')[0, 3].join('.')
+    baseline_ok, baseline_table = lan_route_present.call(iface, subnet_prefix)
+    check(baseline_ok, "Baseline LAN subnet route missing on #{iface} before ENV-11: #{baseline_table}")
+    observed[:router_as_dns] = router
+    observed[:subnet_prefix] = subnet_prefix
+
+    VMFaults.with_fault('dns-servers', seconds: 130, parameters: [router]) do |dns_fault|
+      observed[:dns_fault] = dns_fault.applied
+      observed[:leak_check] = connected_without_leaks(session) do
+        step = VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['12']) do |lease|
+          # Start high-frequency LAN route sampling immediately once the new IP is active
+          # while check_paths and engine reconciliation run on the router-as-DNS path.
+          sampling = true
+          sample_lock = Mutex.new
+          samples = 0
+          missing = []
+          record_sample = lambda do
+            ok, snap = lan_route_present.call(iface, subnet_prefix)
+            sample_lock.synchronize do
+              samples += 1
+              missing << { sample: samples, table: snap } if !ok && missing.length < 3
+            end
+          end
+          record_sample.call
+          sampler = Thread.new do
+            while sampling
+              record_sample.call
+              sleep 0.1
+            end
+          end
+          begin
+            seen_before = own_tun_events(session.directory, 'dns').count { |e| e['name'] == OWN_TUN_NAME }
+            settled_s = connected_settled(session, seconds: 45)
+            env_verify_tunnel_dns(session, observed, 'router_as_dns', seen_before: seen_before)
+            check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed when router is DNS after IP change')
+            ping = connected_timed_capture('/sbin/ping', '-c', '1', '-t', '2', router, limit: 4)
+            check(ping[:ok], "Router #{router} became unreachable after IP change (LAN route lost?)")
+            record_sample.call
+          ensure
+            sampling = false
+            sampler.join(2) rescue nil
+          end
+          check(samples >= 2 && missing.empty?,
+                "Kernel LAN subnet route #{subnet_prefix} disappeared during IP change (samples=#{samples}, missing=#{missing.inspect})")
+          {
+            dhcp_change: lease.applied,
+            settled_s: settled_s,
+            lan_samples: samples,
+            lan_missing_samples: missing.length,
+            router_ping_ok: true
+          }
+        end
+        restore_settled_s = connected_settled(session, seconds: 45)
+        after_ok, after_table = lan_route_present.call(iface, subnet_prefix)
+        check(after_ok, "Kernel LAN subnet route #{subnet_prefix} missing after rollback: #{after_table}")
+        step.merge(restore_settled_s: restore_settled_s, lan_route_after_rollback: true)
+      end
+    end
+
+    helper_lines = cli_json('logs', '--source', 'helper', '--since', '120s').dig('result', 'lines') || []
+    lan_deletes = helper_lines.select do |line|
+      line.include?('delete') && (line.include?("#{subnet_prefix}.0/24") || line.include?("#{subnet_prefix}/24"))
+    end
+    observed[:helper_lan_delete_lines] = lan_deletes
+    check(lan_deletes.empty?, "Helper attempted to delete LAN subnet route: #{lan_deletes.inspect}")
+
+    observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+    observed
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
 public :case_env_01, :case_env_02, :case_env_03, :case_env_04,
-       :case_env_05, :case_env_06, :case_env_07, :case_env_08, :case_env_10
+       :case_env_05, :case_env_06, :case_env_07, :case_env_08, :case_env_10, :case_env_11

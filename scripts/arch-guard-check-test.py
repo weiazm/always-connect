@@ -273,6 +273,27 @@ let timer = Timer.publish(every: period(tolerance: 1), /* tolerance: 0.4 */ on: 
         self.assertTrue(any("test-stubs" in e for e in errors), errors)
         self.assertTrue(any("ALWAYSCONNECT_TEST_ENV" in e for e in errors), errors)
 
+    def test_every_checkup_item_id_must_be_registered_in_diagnostics(self):
+        self.put("core/src/diagnostics.rs", 'const IDS: &[&str] = &["proxy.dns", "connection.neighbors", "probe.dns"];\n')
+        self.put("core/src/network_check.rs", 'fn ok() { let _ = Item::new("proxy.dns", "x", true, "d"); }\n')
+        self.put("core/src/leak_probe.rs", 'fn row(id: &str) { let _ = Item::new(id, "x", true, "d"); }\nfn p() { row("probe.dns"); }\n')
+        self.put("Sources/App/Check.swift", 'let _ = LeakCheckItem(id: "connection.neighbors", item: "x", passed: true, detail: "d")\n')
+        self.assertEqual(guard.check(self.root), [])
+
+        self.put("core/src/network_check.rs",
+                 'fn bad1() { let _ = Item::new("proxy.missing", "x", false, "d"); }\n'
+                 'fn bad2(v: &str) { let _ = Item::observed(v, "x", None, "d"); }\n')
+        self.put("core/src/leak_probe.rs",
+                 'fn row(id: &str) { let _ = Item::new(id, "x", true, "d"); }\n'
+                 'fn p() { row("probe.missing"); }\n')
+        self.put("Sources/App/Check.swift",
+                 'let _ = LeakCheckItem(id: "ui.missing", item: "x", passed: false, detail: "d")\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("proxy.missing" in e for e in errors), errors)
+        self.assertTrue(any("must pass a literal checkup id" in e for e in errors), errors)
+        self.assertTrue(any("probe.missing" in e for e in errors), errors)
+        self.assertTrue(any("ui.missing" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
