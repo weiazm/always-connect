@@ -524,6 +524,44 @@ pub fn local_network_held_locked(support: &Path) -> bool {
     network_guard::shared().is_some_and(|g| g.is_holding_locked()) || crate::route_owner::held(support)
 }
 
+/// Bounded retries when PF is already clear and only `route-ledger` remains
+/// after the last App leaves (DESIGN §153.3, R2-11A).
+pub const IDLE_LEDGER_RETRY_LIMIT: u32 = 3;
+
+/// Decide one background-service idle-exit tick:
+/// - `0`: wait (counters updated)
+/// - `1`: exit cleanly (normal idle reached >= 2 ticks)
+/// - `2`: retry `undoJournalAtStart` (PF clear, only route-ledger remains)
+/// - `3`: exit keeping route-ledger on disk after `IDLE_LEDGER_RETRY_LIMIT` retries
+pub fn idle_exit_step(
+    session_idle: bool,
+    pf_held: bool,
+    ledger_held: bool,
+    idle_checks: &mut u32,
+    ledger_retries: &mut u32,
+    allow_ledger_retry: bool,
+) -> u32 {
+    if !session_idle || pf_held {
+        *idle_checks = 0;
+        *ledger_retries = 0;
+        return 0;
+    }
+    if !ledger_held {
+        *ledger_retries = 0;
+        *idle_checks = idle_checks.saturating_add(1);
+        return if *idle_checks >= 2 { 1 } else { 0 };
+    }
+    *idle_checks = 0;
+    if !allow_ledger_retry {
+        return 0;
+    }
+    if *ledger_retries < IDLE_LEDGER_RETRY_LIMIT {
+        *ledger_retries += 1;
+        return 2;
+    }
+    3
+}
+
 /// Release with no engine running (§20.4, §25.2, §30.1): the gate, the
 /// split's routes of the session that left the set, and — only when an
 /// own session changed routes — the script's restore.

@@ -29,7 +29,7 @@ def block(text, marker):
 
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func recoverAfterInterruption(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'func ask<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
@@ -298,6 +298,8 @@ final class Client {
     var onDemandRuleName: String?
     var authRefused = false
     var awaitingRestartRecovery = false
+    var restartRecoveryPending = false
+    var restartRecoveryGeneration = 0
     var stopUnconfirmed = false
     var onDemandDebounce: DispatchWorkItem?
     var pendingOnDemandFacts: Int?
@@ -358,8 +360,7 @@ final class Client {
         cachedReplies.append(completion)
     }
     func applyState(stateCode: Int, detail: String) { state = State(rawValue: stateCode)! }
-    func markHelperReachable() { helperUnresponsive = false }
-    func scheduleRestartRecovery(wasActive: Bool) {}
+    func markHelperReachable() { helperUnresponsive = false; helperAvailable = true; restartRecoveryPending = false }
     /// The service gives no answer within the App's 3 s.
     var rpcSilent = false
     func egressRPC<Value>(_ call: @escaping (Proxy, @escaping (Value) -> Void) -> Void, completion: @escaping (Value?) -> Void) {
@@ -1126,6 +1127,42 @@ final class ViewLifecycle {
         check(forcedClient.directDomainPushes == 1,
               "forcedRestoreDone pushes direct domains to reloaded service")
         ProfileStore.settings = savedBeforeReset
+
+        // R2-11C (§153.3): when the background service crashes while disconnected
+        // (e.g. proxy-only or held), scheduleRestartRecovery(wasActive: false)
+        // must retry past the first 2 s timeout until the service comes back,
+        // push direct domains (re-arming proxy-only/egress), and NEVER connect VPN.
+        DispatchQueue.main.timers = []
+        let crashedIdle = Client()
+        crashedIdle.state = .disconnected
+        crashedIdle.helperAvailable = false
+        crashedIdle.proxy.blocked = true
+        crashedIdle.proxy.code = Client.State.disconnected.rawValue
+        crashedIdle.scheduleRestartRecovery(wasActive: false)
+        DispatchQueue.main.pass(2)  // attempt 0 fires getStatus (blocked)
+        DispatchQueue.main.pass(3)  // attempt 0 ask(within: 3) times out -> nil
+        check(!crashedIdle.helperAvailable && crashedIdle.directDomainPushes == 0,
+              "disconnected restart recovery still waiting after first timeout")
+        DispatchQueue.main.pass(2)  // +5 s after attempt 0 schedules attempt 1
+        crashedIdle.proxy.blocked = false
+        DispatchQueue.main.pass(2)  // attempt 1 fires getStatus -> succeeds
+        check(crashedIdle.helperAvailable && crashedIdle.directDomainPushes == 1
+              && crashedIdle.starts == 0 && !crashedIdle.awaitingRestartRecovery,
+              "disconnected restart recovery retries until service answers, pushes rules, and never connects VPN")
+        // Exhausting all 6 attempts when the service never returns stops cleanly.
+        DispatchQueue.main.timers = []
+        let deadService = Client()
+        deadService.state = .disconnected
+        deadService.helperAvailable = false
+        deadService.proxy.blocked = true
+        deadService.scheduleRestartRecovery(wasActive: false)
+        for _ in 0..<6 {
+            DispatchQueue.main.pass(2)
+            DispatchQueue.main.pass(3)
+            DispatchQueue.main.pass(2)
+        }
+        check(!deadService.helperAvailable && !deadService.restartRecoveryPending && DispatchQueue.main.timers.isEmpty,
+              "disconnected restart recovery stops after bounded retries when service stays down")
         print("\(count) production I/O wiring assertions passed")
     }
 }

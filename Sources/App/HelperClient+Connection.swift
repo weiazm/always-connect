@@ -1279,21 +1279,23 @@ extension HelperClient {
     func scheduleRestartRecovery(wasActive: Bool, attempt: Int = 0) {
         if attempt == 0 {
             restartRecoveryGeneration += 1
+            restartRecoveryPending = true
             awaitingRestartRecovery = wasActive
         }
         let generation = restartRecoveryGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, generation == self.restartRecoveryGeneration, !self.resettingNetwork else { return }
-            if attempt > 0, !self.awaitingRestartRecovery { return }
+            if attempt > 0, !self.restartRecoveryPending { return }
             self.recoverAfterInterruption(wasActive: wasActive)
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                 guard let self, generation == self.restartRecoveryGeneration,
-                      self.awaitingRestartRecovery else { return }
+                      !self.resettingNetwork, self.restartRecoveryPending else { return }
                 if attempt < 5 {
                     self.scheduleRestartRecovery(wasActive: wasActive, attempt: attempt + 1)
                 } else {
                     // Never answered: stop waiting; the panel shows the
                     // service as not running and the restore button.
+                    self.restartRecoveryPending = false
                     self.awaitingRestartRecovery = false
                 }
             }
@@ -1307,6 +1309,7 @@ extension HelperClient {
             guard !self.resettingNetwork else { return }
             self.onDemand.serviceRecovered { [weak self] in
                 guard let self else { return }
+                self.restartRecoveryPending = false
                 let awaited = self.awaitingRestartRecovery
                 self.awaitingRestartRecovery = false
                 self.markHelperReachable()

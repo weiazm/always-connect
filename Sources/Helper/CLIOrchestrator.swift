@@ -333,6 +333,32 @@ final class CLIOrchestrator {
         return ac_oc_local_network_held_locked(defaultSupportDir.path)
     }
 
+    enum IdleExitAction: UInt32 {
+        case wait = 0
+        case exitClean = 1
+        case retryLedger = 2
+        case exitWithPendingLedger = 3
+    }
+
+    /// Rust idle-exit step (DESIGN §153.3, R2-11A).
+    static func idleExitStep(
+        sessionIdle: Bool,
+        idleChecks: inout UInt32,
+        ledgerRetries: inout UInt32,
+        allowLedgerRetry: Bool,
+        supportDir: URL = defaultSupportDir
+    ) -> IdleExitAction {
+        _ = NetworkGuard.shared
+        let raw = ac_oc_idle_exit_step(
+            supportDir.path,
+            sessionIdle ? 1 : 0,
+            &idleChecks,
+            &ledgerRetries,
+            allowLedgerRetry ? 1 : 0
+        )
+        return IdleExitAction(rawValue: raw) ?? .wait
+    }
+
     /// Daemon start (§26.3): "none", "dropped" or "restored".
     @discardableResult
     static func undoJournalAtStart(supportDir: URL = defaultSupportDir) -> String {
@@ -410,6 +436,14 @@ func ac_oc_connections_json(_ e: OpaquePointer?) -> UnsafeMutablePointer<CChar>?
 private func ac_oc_local_network_held_snapshot(_ support: UnsafePointer<CChar>) -> Bool
 @_silgen_name("ac_oc_local_network_held_locked")
 private func ac_oc_local_network_held_locked(_ support: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ac_oc_idle_exit_step")
+private func ac_oc_idle_exit_step(
+    _ support: UnsafePointer<CChar>,
+    _ sessionIdle: UInt32,
+    _ idleChecks: UnsafeMutablePointer<UInt32>,
+    _ ledgerRetries: UnsafeMutablePointer<UInt32>,
+    _ allowLedgerRetry: UInt32
+) -> UInt32
 
 @_silgen_name("ac_oc_undo_journal_at_start")
 private func ac_oc_undo_journal_at_start_c32(_ support: UnsafePointer<CChar>, _ boot: UnsafePointer<CChar>, _ testActive: UInt32) -> UnsafeMutablePointer<CChar>?

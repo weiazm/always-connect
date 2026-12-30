@@ -210,6 +210,7 @@ extension HelperClient {
         helperUnresponsive = false
         resettingNetwork = false
         awaitingRestartRecovery = false
+        restartRecoveryPending = false
         onDemandDisconnect.recover()
         refreshStatus()
         refreshHeld()
@@ -257,6 +258,7 @@ extension HelperClient {
         loginProtectionNotice = nil
         helperUnresponsive = false
         awaitingRestartRecovery = false
+        restartRecoveryPending = false
         proxyOnlyRunning = false
         proxyOnlyError = nil
         resettingNetwork = false

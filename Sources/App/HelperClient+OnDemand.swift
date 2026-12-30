@@ -30,6 +30,7 @@ extension HelperClient {
         setupReachability()
         onDemand.disconnect = { [weak self] in
             self?.awaitingRestartRecovery = false
+            self?.restartRecoveryPending = false
             self?.sessions.invalidate(.onDemandStop)
             self?.onDemandDisconnect.begin()
         }
@@ -46,6 +47,7 @@ extension HelperClient {
         }
         onDemand.refreshService = { [weak self] in
             self?.awaitingRestartRecovery = false
+            self?.restartRecoveryPending = false
             self?.markHelperReachable()
             self?.onDemandDisconnect.recover()
             self?.refreshStatus()
