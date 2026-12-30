@@ -688,6 +688,25 @@ fn round2_challenge_remaining_mutants_killed() {
         c.challenge.stdin = None;
         c.child = None;
         let _ = cat3.wait();
+
+        // 8. sent_fields 317:89 (at + i -> at - i): leading space inside <auth> sets i=1.
+        assert_eq!(
+            challenge::sent_fields("> <auth> <otp>123</otp></auth>"),
+            vec!["otp".to_string()]
+        );
+
+        // 9. MAX_REPLY_BYTES 43:35 (16*1024 vs 16+1024=1040): a ~1800-byte reply is not truncated.
+        c.challenge.reply.clear();
+        let pad = "x".repeat(1400);
+        let big_reply = format!(
+            "< <config-auth><message>{pad}</message><auth><form><input type=\"text\" name=\"otp\" label=\"Code\"/></form></auth></config-auth>"
+        );
+        assert!(big_reply.len() > 1200);
+        engine.shared.observe_auth_reply(&mut c, &big_reply);
+        assert!(
+            c.challenge.reply.len() > 1200 || c.challenge.pending.is_some(),
+            "reply > 1040 bytes must not be truncated by MAX_REPLY_BYTES"
+        );
     }
     engine.stop(false, false);
 }

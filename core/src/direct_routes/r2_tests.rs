@@ -166,3 +166,73 @@ fn round2_direct_routes_high_risk_mutants_killed() {
     );
     assert!(!r_borrow.add_via(&["203.0.113.9".into()], "198.51.100.1", Some("en0")));
 }
+
+#[test]
+fn round2_direct_routes_helpers_astray_and_table_mutants_killed() {
+    // 1. is_entry 37:5 & table.rs Hop::is_default 62:47.
+    assert!(!is_entry("not-an-ip"));
+    assert!(is_entry("203.0.113.5"));
+    assert!(is_entry("203.0.113.0/24"));
+    let hop_def = table::Hop {
+        prefix: "default".into(),
+        gateway: "192.0.2.1",
+        interface: "en0",
+        static_gateway: true,
+    };
+    let hop_host = table::Hop {
+        prefix: "203.0.113.5".into(),
+        gateway: "192.0.2.1",
+        interface: "en0",
+        static_gateway: true,
+    };
+    assert!(hop_def.is_default());
+    assert!(!hop_host.is_default());
+
+    // 2. is_local_private 127:34/40 & local_vm_networks_from 142..149.
+    assert!(is_local_private(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(is_local_private(Ipv4Addr::new(198, 19, 255, 254)));
+    assert!(!is_local_private(Ipv4Addr::new(198, 20, 0, 1)));
+    assert!(!is_local_private(Ipv4Addr::new(199, 18, 0, 1)));
+
+    let entries = vec![
+        ("bridge100".into(), Ipv4Addr::new(169, 254, 1, 2), Ipv4Addr::new(255, 255, 0, 0)), // link-local skipped
+        ("bridge100".into(), Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0)),     // loopback skipped
+        ("bridge100".into(), Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(255, 0, 0, 0)),      // /8 capped to /16 -> 10.1.0.0/16
+        ("bridge100".into(), Ipv4Addr::new(198, 18, 5, 1), Ipv4Addr::new(255, 255, 0, 0)),  // /16 exact -> 198.18.0.0/16
+        ("bridge100".into(), Ipv4Addr::new(8, 8, 8, 1), Ipv4Addr::new(255, 255, 255, 0)),   // public skipped
+        ("bridge100".into(), Ipv4Addr::new(192, 168, 64, 1), Ipv4Addr::new(255, 255, 255, 0)), // /24 kept
+    ];
+    let vm = local_vm_networks_from(&entries, &HashSet::new());
+    assert_eq!(vm, vec!["10.1.0.0/16", "198.18.0.0/16", "192.168.64.0/24"]);
+
+    // 3. astray (896), contains_address (902), managed_addresses (903), remove (858,867), remove_all (912,913).
+    let dir = tempfile::tempdir().unwrap();
+    let routes = DirectRoutes::new(dir.path().join("direct-routes"), "B1".into(), true);
+    assert!(routes.add_via(&["203.0.113.10".into(), "203.0.113.11".into()], "192.0.2.1", Some("en0")));
+    assert!(routes.contains_address("203.0.113.10"));
+    assert!(!routes.contains_address("203.0.113.99"));
+    let mut managed = routes.managed_addresses();
+    managed.sort();
+    assert_eq!(managed, vec!["203.0.113.10", "203.0.113.11"]);
+    assert!(routes.astray().is_empty());
+    assert!(routes.remove(&["203.0.113.10".into()]));
+    assert!(!routes.contains_address("203.0.113.10"));
+    assert!(routes.contains_address("203.0.113.11"));
+    assert!(routes.remove_all());
+    assert!(routes.managed_addresses().is_empty());
+    assert!(!dir.path().join("direct-routes").exists());
+
+    // astray() returns entries left pending after a failed repoint.
+    let dir_a = tempfile::tempdir().unwrap();
+    let r_astray = DirectRoutes::new(dir_a.path().join("direct-routes"), "B1".into(), false);
+    r_astray.test_commands(
+        Box::new(|args| if args.contains(&"change") { 1 } else { 0 }),
+        crate::network_check::Output {
+            ok: true,
+            text: "Destination Gateway Flags Netif Expire\n203.0.113.10 198.51.100.1 UGHS en0\n".into(),
+        },
+    );
+    assert!(r_astray.add_via(&["203.0.113.10".into()], "198.51.100.1", Some("en0")));
+    assert!(!r_astray.repoint_via("198.51.100.2", Some("en0")));
+    assert_eq!(r_astray.astray(), vec!["203.0.113.10".to_string()]);
+}

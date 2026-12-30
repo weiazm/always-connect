@@ -942,3 +942,55 @@ fn round2_route_owner_check_paths_and_high_risk_mutants_killed() {
     assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "add".into(), "-host".into(), "192.0.2.53".into()])),
         "stale refresh fallback must re-add: {recorded:?}");
 }
+
+#[test]
+fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
+    // 1. direct_moves > 0 with failing repoint_via (router=None) accounts failed += direct_moves and healthy=false.
+    let dir = Scratch::new();
+    let direct = DirectRoutes::new(dir.0.join(LEDGER), "B1".into(), false);
+    direct.test_commands(
+        Box::new(|_| 0),
+        Output {
+            ok: true,
+            text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n203.0.113.77 198.51.100.9 UGHS en0\n".into(),
+        },
+    );
+    assert!(direct.add_via(&["203.0.113.77".into()], "198.51.100.9", Some("en0")));
+    let out_fail = check_paths(
+        &direct,
+        &dir.0,
+        "B1",
+        &[(Role::Direct, Ipv4Addr::new(203, 0, 113, 77))],
+        None,
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(!out_fail.healthy, "missing router with failing repoint must stay unhealthy: {out_fail:?}");
+    assert_eq!(out_fail.repaired, 0);
+    assert_eq!(out_fail.failed, 1);
+
+    // 2. Fix::Delete failure increments failed += 1 and keeps healthy=false.
+    let dir2 = Scratch::new();
+    let direct2 = DirectRoutes::new(dir2.0.join(LEDGER), "B1".into(), false);
+    direct2.test_commands(
+        Box::new(|_| 1),
+        Output {
+            ok: true,
+            text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n192.0.2.53 198.51.100.9 UGHS en0\n".into(),
+        },
+    );
+    let out_del_fail = check_paths(
+        &direct2,
+        &dir2.0,
+        "B1",
+        &[(Role::Dns, Ipv4Addr::new(192, 0, 2, 53))],
+        Some("198.51.100.1"),
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(!out_del_fail.healthy);
+    assert_eq!(out_del_fail.repaired, 0);
+    assert_eq!(out_del_fail.failed, 1);
+}

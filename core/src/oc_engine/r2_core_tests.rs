@@ -674,8 +674,8 @@ fn round2_lifecycle_child_exited_reinitiate_and_flags_killed() {
         },
         guard,
     );
-    engine.set_test_clock(Arc::new(|| 1_000_000));
-    engine.set_test_awake_clock(Arc::new(|| 1_000_000));
+    engine.set_test_clock(Arc::new(|| 10_000_000));
+    engine.set_test_awake_clock(Arc::new(|| 10_000_000));
 
     {
         let mut c = engine.shared.core.lock().unwrap();
@@ -820,7 +820,7 @@ fn round2_lifecycle_child_exited_reinitiate_and_flags_killed() {
         // 5. reinitiate_expired_approval (1157 / -> *, 1161 *= -> +=).
         reports.lock().unwrap().clear();
         c.driver.start();
-        c.unanswered_since_ms = Some(1_000_000 - 5_000);
+        c.unanswered_since_ms = Some(10_000_000 - 5_000);
         c.expired_approvals = 0;
         engine.shared.reinitiate_expired_approval(&mut c);
         let msg_short = reports.lock().unwrap().last().map(|(_, d)| d.clone()).unwrap_or_default();
@@ -831,7 +831,7 @@ fn round2_lifecycle_child_exited_reinitiate_and_flags_killed() {
 
         // Quiet interval reached after QUIET_AFTER seconds.
         reports.lock().unwrap().clear();
-        c.unanswered_since_ms = Some(1_000_000 - (QUIET_AFTER as u64 + 60) * 1000);
+        c.unanswered_since_ms = Some(10_000_000 - (QUIET_AFTER as u64 + 60) * 1000);
         engine.shared.reinitiate_expired_approval(&mut c);
         let msg_quiet = reports.lock().unwrap().last().map(|(_, d)| d.clone()).unwrap_or_default();
         assert!(msg_quiet.contains("分钟"), "past QUIET_AFTER must report 分钟: {msg_quiet}");
