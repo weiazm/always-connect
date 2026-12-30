@@ -537,6 +537,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     var stoppingEngine: CLIOrchestrator?
     var stoppingParameters: [String]?
     var stoppingDeadline: Date?
+    var stoppingTimeoutGeneration = 0
     var stopTimeout: TimeInterval = 5
     var startGeneration = 0
 
@@ -591,35 +592,12 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             NetworkGuard.shared.supersedeOwnHolders()
         }
         if let stopping = stoppingEngine {
-            var started = false
-            let begin: () -> Void = { [weak self] in
-                guard let self else { return }
-                self.queue.async {
-                    guard !started else { return }
-                    started = true
-                    if self.stoppingEngine === stopping {
-                        self.stoppingEngine = nil
-                        self.stoppingParameters = nil
-                        self.stoppingDeadline = nil
-                    }
-                    guard generation == self.startGeneration else { reply(false); return }
-                    self.startEngineNow(server: server, group: group, username: username,
-                                        password: password, parameters: parameters, reply: reply)
-                }
-            }
-            stopping.stop(keepSession: sameLogin, completion: begin)
-            // Fallback only: the old engine's own restore must not land
-            // on top of the new session's routes (§30.3). Bounded to stopTimeout
-            // (5 s) matching the 3 s child stop grace (§141). Wait for killChild()
-            // to finish off `queue` BEFORE starting the replacement so a late
-            // disconnect script cannot clobber the new session's routes or DNS.
-            queue.asyncAfter(deadline: .now() + stopTimeout) { [weak self] in
-                guard let self, !started else { return }
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    stopping.killChild()
-                    guard let self else { return }
-                    self.queue.async { begin() }
-                }
+            waitForStoppingEngineBeforeStart(
+                stopping: stopping, sameLogin: sameLogin, generation: generation
+            ) { [weak self] ok in
+                guard let self, ok else { reply(false); return }
+                self.startEngineNow(server: server, group: group, username: username,
+                                    password: password, parameters: parameters, reply: reply)
             }
             return
         }
@@ -807,6 +785,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let finishStop: (CLIOrchestrator) -> Void = { [weak self] stopping in
             guard let self else { return }
             let timeout = self.stopTimeout
+            self.stoppingTimeoutGeneration += 1
+            let stopTimeoutGen = self.stoppingTimeoutGeneration
             self.stoppingDeadline = Date().addingTimeInterval(timeout)
             stopping.stop { [weak self] in
                 guard let self else { return }
@@ -823,7 +803,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             // Bound the idle guard even if a wedged engine never invokes stopped (§145.1).
             self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 self?.forceStopAfterDisconnectTimeout(
-                    stopping: stopping, generation: generation, reason: reason)
+                    stopping: stopping, generation: generation,
+                    stopTimeoutGeneration: stopTimeoutGen, reason: reason)
             }
         }
         // Signal stop and supersede before releasing so an engine mid-network-

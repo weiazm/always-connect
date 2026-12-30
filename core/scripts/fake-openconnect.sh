@@ -64,9 +64,15 @@ case "${FAKE_PRECONNECT:-}" in
   blocked-late-disconnect)
     if [ ! -f "$(dirname "$0")/preconnect.pid" ]; then
       trap '' TERM
-      trap 'sleep 0.35; rm -f "$(dirname "$0")/new-session-routes" "$(dirname "$0")/new-session-dns"; echo "late-disconnect" >> "$(dirname "$0")/order.log"; exit 129' HUP
+      trap 'sleep 0.25; rm -f "$(dirname "$0")/new-session-routes" "$(dirname "$0")/new-session-dns"; echo "late-disconnect" >> "$(dirname "$0")/order.log"; exit 129' HUP
       printf '%s\n' "$$" > "$(dirname "$0")/preconnect.pid"
       while :; do sleep 0.05; done
+    elif [ -n "${FAKE_CHECK_NO_LEDGER_ON_SECOND:-}" ]; then
+      if [ -f "$FAKE_CHECK_NO_LEDGER_ON_SECOND" ]; then
+        echo "ledger-present" > "$(dirname "$0")/ledger-at-start.log"
+      else
+        echo "ledger-clean" > "$(dirname "$0")/ledger-at-start.log"
+      fi
     fi ;;
 esac
 # FAKE_SIGNAL_LOG: record how the engine ended this process (HUP keeps

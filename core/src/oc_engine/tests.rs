@@ -1455,3 +1455,26 @@ fn normal_disconnect_restores_routes_even_when_guard_holds_earlier_prelogin_reco
     drop(engine);
     let _ = std::fs::remove_dir_all(&support);
 }
+
+#[test]
+fn restore_routes_keeping_guard_cleans_ledger_without_dropping_pf() {
+    // R2-9A (DESIGN §156): restoring leftover routes/DNS after force-killing
+    // an abandoned engine MUST remove route-ledger without releasing NetworkGuard.
+    let support = std::env::temp_dir().join(format!(
+        "ac-restore-keep-guard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&support);
+    std::fs::create_dir_all(&support).unwrap();
+    let ledger = support.join(crate::route_owner::LEDGER);
+    let body = "boot B1\ntunnel {\"tunnel\":null,\"physical\":null,\"gateway\":null,\"gateway_owners\":[],\"dns_tunnels\":[]}\n";
+    std::fs::write(&ledger, body).unwrap();
+    assert!(crate::route_owner::held(&support), "seeded route-ledger must be detected as held");
+
+    super::restore_routes_keeping_guard(&support, Some("B1"), true, false);
+    assert!(!ledger.exists(), "restore_routes_keeping_guard must clean up same-boot route-ledger");
+    assert!(!crate::route_owner::held(&support), "route_owner::held must be false after restore");
+
+    let _ = std::fs::remove_dir_all(&support);
+}

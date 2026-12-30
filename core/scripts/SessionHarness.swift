@@ -1788,7 +1788,7 @@ struct SessionHarness {
             let newRoutes = root.appendingPathComponent("new-session-routes")
             let newDNS = root.appendingPathComponent("new-session-dns")
             let orderLog = root.appendingPathComponent("order.log")
-            session.stopTimeout = 0.6
+            session.stopTimeout = 0.35
             check(connect(session) == true, "initial connect accepted")
             check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "wedged child spawned")
             // Replace with a different server while the old child ignores SIGTERM.
@@ -1891,6 +1891,64 @@ struct SessionHarness {
             _ = waitFor(15) {
                 (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
             }
+            assertReleased(scenario)
+        case "disconnect-reconnect-stuck-engine-restores-routes-keeping-guard":
+            // R2-9A (DESIGN §156): disconnect followed by reconnect within stopTimeout
+            // while the old engine is wedged (ignores SIGTERM): must kill old child ->
+            // restore leftover routes/DNS (route-ledger) -> start new engine, while
+            // keeping PF (drop protection) armed throughout.
+            let ledgerURL = root.appendingPathComponent("support/route-ledger")
+            let boot = BootSession.id ?? ""
+            let ledgerBody = "boot \(boot)\ntunnel {\"tunnel\":{\"name\":\"utun9\",\"index\":9,\"address\":\"10.9.0.2\"},\"physical\":null,\"gateway\":\"198.51.100.7\",\"gateway_owners\":[],\"dns_tunnels\":[]}\n"
+            setenv("FAKE_PRECONNECT", "blocked-late-disconnect", 1)
+            setenv("FAKE_CHECK_NO_LEDGER_ON_SECOND", ledgerURL.path, 1)
+            setenv("FAKE_UP_SECONDS", "10", 1)
+            defer {
+                unsetenv("FAKE_PRECONNECT")
+                unsetenv("FAKE_CHECK_NO_LEDGER_ON_SECOND")
+                unsetenv("FAKE_UP_SECONDS")
+            }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            let ledgerCheckLog = root.appendingPathComponent("ledger-at-start.log")
+            let orderLog = root.appendingPathComponent("order.log")
+            let newRoutes = root.appendingPathComponent("new-session-routes")
+            let newDNS = root.appendingPathComponent("new-session-dns")
+            session.stopTimeout = 0.35
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "wedged child spawned")
+            try? ledgerBody.write(to: ledgerURL, atomically: true, encoding: .utf8)
+            check(FileManager.default.fileExists(atPath: ledgerURL.path), "seeded stale route-ledger")
+            // Disconnect while child is wedged, then immediately reconnect with drop protection armed.
+            check(disconnect(session), "disconnect replied")
+            usleep(150_000)
+            let prepared: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(prepared == true, "beginProtectedLogin armed pre-login PF before reconnect")
+            check(NetworkGuard.shared.isHoldingLocked, "PF hold is active before reconnect")
+            let pfLogBefore = (try? String(contentsOf: root.appendingPathComponent("pfctl.log"), encoding: .utf8)) ?? ""
+            let flushBefore = pfLogBefore.components(separatedBy: "-F rules").count - 1
+            check(connect(session) == true, "reconnect accepted after wedged engine forced stop")
+            check(waitFor(6) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "reconnected session reached connected")
+            usleep(500_000)
+            let pfLogAfter = (try? String(contentsOf: root.appendingPathComponent("pfctl.log"), encoding: .utf8)) ?? ""
+            let flushAfter = pfLogAfter.components(separatedBy: "-F rules").count - 1
+            check(flushAfter == flushBefore,
+                  "PF must NEVER be flushed (-F rules) during abandoned-engine route restore (before=\(flushBefore), after=\(flushAfter))")
+            let ledgerAtStart = ((try? String(contentsOf: ledgerCheckLog, encoding: .utf8)) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            check(ledgerAtStart == "ledger-clean",
+                  "stale route-ledger must be restored BEFORE new openconnect starts (got: \(ledgerAtStart))")
+            let order = (try? String(contentsOf: orderLog, encoding: .utf8)) ?? ""
+            let events = order.split(separator: "\n").map(String.init)
+            check(events == ["late-disconnect", "new-connect"],
+                  "old wedged child must finish exiting BEFORE new session connects (events=\(events))")
+            check(FileManager.default.fileExists(atPath: newRoutes.path)
+                  && FileManager.default.fileExists(atPath: newDNS.path),
+                  "late disconnect must not clobber new session routes/DNS")
+            check(disconnect(session), "cleanup disconnect")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.disconnected.rawValue }, "disconnected cleanly")
             assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")

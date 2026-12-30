@@ -29,21 +29,76 @@ extension HelperSession {
         return !CLIOrchestrator.localNetworkHeldLocked()
     }
 
+    /// On `queue`: wait for an outgoing engine to stop before starting a
+    /// replacement. On timeout, finishes `killChild()` off `queue`, restores
+    /// leftover routes/DNS WITHOUT dropping PF (drop protection), then starts
+    /// the replacement if `generation` is still current (§30.3, §156, R2-9A/B).
+    func waitForStoppingEngineBeforeStart(
+        stopping: CLIOrchestrator,
+        sameLogin: Bool,
+        generation: Int,
+        start: @escaping (Bool) -> Void
+    ) {
+        stoppingTimeoutGeneration += 1
+        let stopTimeoutGen = stoppingTimeoutGeneration
+        let wait = stoppingDeadline.map { max(0.05, min(stopTimeout, $0.timeIntervalSinceNow)) } ?? stopTimeout
+        stoppingDeadline = Date().addingTimeInterval(wait)
+        var started = false
+        let begin: (Bool) -> Void = { [weak self] forced in
+            guard let self else { return }
+            self.queue.async {
+                guard !started else { return }
+                started = true
+                if self.stoppingEngine === stopping {
+                    self.stoppingEngine = nil
+                    self.stoppingParameters = nil
+                    self.stoppingDeadline = nil
+                }
+                if forced || stopping.wasAbandoned {
+                    CLIOrchestrator.restoreRoutesKeepingGuard(proxyOnlyActive: self.proxyOnly != nil)
+                }
+                guard generation == self.startGeneration else { start(false); return }
+                start(true)
+            }
+        }
+        stopping.stop(keepSession: sameLogin, completion: { begin(false) })
+        queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self, !started, self.stoppingTimeoutGeneration == stopTimeoutGen else { return }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                stopping.killChild()
+                guard let self else { return }
+                self.queue.async { begin(true) }
+            }
+        }
+    }
+
     /// On `queue`: disconnect 5 s timeout fallback. Runs the blocking
     /// SIGHUP->SIGKILL wait off `queue` so XPC status/connect/disconnect calls
     /// stay responsive, then re-checks `startGeneration` before restoring routes/PF.
     func forceStopAfterDisconnectTimeout(
         stopping: CLIOrchestrator,
         generation: Int,
+        stopTimeoutGeneration: Int,
         reason: String
     ) {
-        guard stoppingEngine === stopping else { return }
+        guard stoppingEngine === stopping,
+              stoppingTimeoutGeneration == stopTimeoutGeneration else { return }
         Self.log("disconnect: stopping engine did not finish within \(Int(stopTimeout)) s; forcing child stop and local network restore")
         if startGeneration != generation {
-            stoppingEngine = nil
-            stoppingParameters = nil
-            stoppingDeadline = nil
-            DispatchQueue.global(qos: .userInitiated).async { stopping.killChild() }
+            stoppingDeadline = Date().addingTimeInterval(3)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                stopping.killChild()
+                guard let self else { return }
+                self.queue.async {
+                    guard self.stoppingTimeoutGeneration == stopTimeoutGeneration else { return }
+                    if self.stoppingEngine === stopping {
+                        self.stoppingEngine = nil
+                        self.stoppingParameters = nil
+                        self.stoppingDeadline = nil
+                    }
+                    CLIOrchestrator.restoreRoutesKeepingGuard(proxyOnlyActive: self.proxyOnly != nil)
+                }
+            }
             return
         }
         stoppingDeadline = Date().addingTimeInterval(3)
