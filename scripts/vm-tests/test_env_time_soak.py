@@ -123,6 +123,7 @@ require 'tmpdir'
 CLI = '/fake/alwaysconnect'
 PROXY_HOST = 'proxy.example'
 PROXY_RULE = 'full:proxy.example'
+OWN_TUN_NAME = 'corp-tunnel.example'
 OWN_TUN_ANSWER = '198.18.200.20'
 PROTECTION_TARGET = '192.0.2.29'
 SYNTHETIC = IPAddr.new('198.19.128.0/17')
@@ -211,7 +212,8 @@ def vm_egress_set_rules(*_rules); end
 def vm_proxy_on; $proxy_on = true; end
 def vm_proxy_off; $proxy_on = false; end
 def vm_proxy_https(_scratch, _host, _ip); 0; end
-def system_ipv4(_host); [IPAddr.new('198.19.128.1')]; end
+def system_ipv4(host); host == OWN_TUN_NAME ? [IPAddr.new(OWN_TUN_ANSWER)] : [IPAddr.new('198.19.128.1')]; end
+def vm_dns_events(_dir, _name); []; end
 def command(*args)
   if args[0] == '/sbin/ifconfig' && args[1] == 'bridge1'
     'bridge1: flags=8863 inet 192.168.127.242 netmask 0xfffffff0'
@@ -237,6 +239,8 @@ def own_tun_events(dir, name)
     Array.new($login_count) {{ {{ 'event' => name }} }}
   elsif name == 'connected'
     Array.new($connected_count) {{ {{ 'event' => name }} }}
+  elsif name == 'dns'
+    Array.new($dns_count || 0) {{ {{ 'event' => 'dns', 'name' => OWN_TUN_NAME }} }}
   else
     []
   end
@@ -247,7 +251,7 @@ end
 def connected_state; $state; end
 def connected_wait_for_hold; end
 def connected_again(_session, _before); $connected_count += 1; 1.25; end
-def connected_settled(_session, seconds: 45); 0.4; end
+def connected_settled(_session, seconds: 45); $dns_count = ($dns_count || 0) + 1; 0.4; end
 def chaos_tunnel_web_ok?(_session); true; end
 def chaos_disconnect_within_limit(_session, _id, _seq, dns_down: false)
   $state = 'disconnected'
@@ -269,7 +273,7 @@ def connected_case(_scratch, id, before_connect: nil, during_login: nil)
   $holding = false
   $login_count = 1
   $connected_count = 1
-  opts = {{ 'client_cert_expires_epoch' => (Time.now.to_f - 1.0) }}
+  opts = {{ 'client_cert_expires_epoch' => (Time.now.to_f - 1.0), 'physical_dns' => dir }}
   session = SessionStub.new(id: id, directory: dir, options: opts, address: '203.0.113.1')
   before_connect&.call(session)
   $events << 'approval-pending' if File.exist?(File.join(dir, 'hold-approval'))

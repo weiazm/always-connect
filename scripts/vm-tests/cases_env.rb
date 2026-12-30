@@ -188,8 +188,17 @@ def env_dns_diag(directory)
   }
 end
 
-def env_verify_tunnel_dns(session, observed, label)
-  own_tun_dns(session.directory, session.options)
+def env_verify_tunnel_dns(session, observed, label, seen_before: nil)
+  if seen_before.nil?
+    own_tun_dns(session.directory, session.options)
+  else
+    wait_until(10, 'The system resolver did not use the tunnel DNS') do
+      system_ipv4(OWN_TUN_NAME).map(&:to_s).include?(OWN_TUN_ANSWER) &&
+        own_tun_events(session.directory, 'dns').count { |event| event['name'] == OWN_TUN_NAME } > seen_before
+    end
+    check(vm_dns_events(session.options.fetch('physical_dns'), OWN_TUN_NAME).empty?,
+          'The physical DNS peer received a tunnel-only lookup')
+  end
 rescue StandardError
   observed[:"dns_diag_#{label}"] = env_dns_diag(session.directory)
   raise
@@ -215,8 +224,9 @@ def case_env_03(scratch)
         # Change 1: .2 -> .10 -> .2 (with zero-leak packet capture + settle after rollback)
         observed[:change_1_leak_check] = connected_without_leaks(session) do
           step1 = VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['10']) do |lease|
+            seen1 = own_tun_events(session.directory, 'dns').count { |e| e['name'] == OWN_TUN_NAME }
             settled_s = connected_settled(session, seconds: 45)
-            env_verify_tunnel_dns(session, observed, 'change1')
+            env_verify_tunnel_dns(session, observed, 'change1', seen_before: seen1)
             check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 1st same-network IP change')
             after_ip = wait_until(15, 'Proxy DNS failed after 1st same-network IP change') do
               system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
@@ -229,8 +239,9 @@ def case_env_03(scratch)
             { step: 1, dhcp_change: lease.applied, settled_s: settled_s, proxy_ip: after_ip.to_s }
           end
           # Change 2: .10 -> .2 (DHCP restore) must settle before positive-control ping
+          seen2 = own_tun_events(session.directory, 'dns').count { |e| e['name'] == OWN_TUN_NAME }
           settled_restore_s = connected_settled(session, seconds: 45)
-          env_verify_tunnel_dns(session, observed, 'change2')
+          env_verify_tunnel_dns(session, observed, 'change2', seen_before: seen2)
           check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 2nd IP change (DHCP restore)')
           step1.merge(restore_settled_s: settled_restore_s)
         end
@@ -238,8 +249,9 @@ def case_env_03(scratch)
         # Change 3: .2 -> .11 -> .2 (second independent zero-leak packet capture + settle after rollback)
         observed[:change_3_leak_check] = connected_without_leaks(session) do
           step3 = VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['11']) do |lease|
+            seen3 = own_tun_events(session.directory, 'dns').count { |e| e['name'] == OWN_TUN_NAME }
             settled_s = connected_settled(session, seconds: 45)
-            env_verify_tunnel_dns(session, observed, 'change3')
+            env_verify_tunnel_dns(session, observed, 'change3', seen_before: seen3)
             check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 3rd same-network IP change')
             after_ip = wait_until(15, 'Proxy DNS failed after 3rd same-network IP change') do
               system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
