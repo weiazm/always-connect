@@ -64,33 +64,58 @@ fn gateway_entry(entry: &str, own: &HashSet<std::net::Ipv4Addr>) -> bool {
         .iter().any(|(a,b)|lo>=*a &&hi<=*b)
 }
 
+/// Pure filter for attached physical IPv4 interfaces: keeps only physical cards
+/// that are UP and excludes 169.254.0.0/16 link-local addresses.
+pub(crate) fn attached_interfaces_from(
+    entries: &[(String, bool, Ipv4Addr, Ipv4Addr)],
+) -> Vec<(String, (u32, u32))> {
+    let mut out = Vec::new();
+    for (name, is_up, addr, mask) in entries {
+        if !crate::physical_path::is_physical(name) || !*is_up {
+            continue;
+        }
+        let a = u32::from(*addr);
+        let m = u32::from(*mask);
+        if a >> 16 == 0xA9FE {
+            continue;
+        }
+        out.push((name.clone(), (a & m, (a & m) | !m)));
+    }
+    out
+}
+
 /// The IPv4 networks of every physical interface (physical_path) that is
 /// up, 169.254 left out (no network yet).
 pub fn attached_interfaces() -> Vec<(String, (u32, u32))> {
-    let mut out = Vec::new();
+    let mut entries = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return out;
+        return Vec::new();
     }
     let mut cursor = list;
     while !cursor.is_null() {
         let e = unsafe { &*cursor };
         cursor = e.ifa_next;
-        let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }.to_string_lossy().into_owned();
-        if !crate::physical_path::is_physical(&name) || e.ifa_flags & libc::IFF_UP as u32 == 0 || e.ifa_addr.is_null() || e.ifa_netmask.is_null()
+        if e.ifa_addr.is_null()
+            || e.ifa_netmask.is_null()
             || unsafe { (*e.ifa_addr).sa_family } as i32 != libc::AF_INET
         {
             continue;
         }
-        let a = u32::from_be(unsafe { (*(e.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr });
-        let m = u32::from_be(unsafe { (*(e.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr });
-        if a >> 16 == 0xA9FE {
-            continue;
-        }
-        out.push((name, (a & m, (a & m) | !m)));
+        let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        let is_up = e.ifa_flags & libc::IFF_UP as u32 != 0;
+        let a = Ipv4Addr::from(u32::from_be(unsafe {
+            (*(e.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr
+        }));
+        let m = Ipv4Addr::from(u32::from_be(unsafe {
+            (*(e.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr
+        }));
+        entries.push((name, is_up, a, m));
     }
     unsafe { libc::freeifaddrs(list) };
-    out
+    attached_interfaces_from(&entries)
 }
 
 pub fn attached_networks() -> Vec<(u32, u32)> {
@@ -1294,3 +1319,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod r2_tests;
