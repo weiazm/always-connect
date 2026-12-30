@@ -611,6 +611,102 @@ struct StateMatrixHarness {
             session.shutdown(releaseNetwork: true)
             assertReleased("quit-release-stopped-kicked")
 
+        case "xpc-surface-matrix":
+            // Direct runtime coverage of all 8 additive HelperSession XPC methods
+            // tracked in spec/test-matrix.toml: evaluateRule, startProxyProbe,
+            // getProxyProbeResult, hasVerifiedRelayTunnel, noteRelayDatagram,
+            // noteRelayKeyPermission, recordGatewayRejection, gatewayCertificateRejected.
+            // (1) evaluateRule: domain rule, LAN hard rule, and malformed JSON.
+            let sampleRules = [Rule(type: .domain, target: "*.direct.example", direction: .direct, isEnabled: true)]
+            let rulesJSON = String(decoding: try! JSONEncoder().encode(sampleRules), as: UTF8.self)
+            let evalDirect: (Int, String)? = sync { reply in
+                session.evaluateRule(app: "com.example.browser", domain: "api.direct.example", ip: "93.184.216.34",
+                                     rulesJSON: rulesJSON, defaultMode: 0) { d, r in reply((d, r)) }
+            }
+            check(evalDirect?.0 == 1 && evalDirect?.1 == "domain-rule",
+                  "xpc-surface: V3 evaluateRule matches direct domain (got \(String(describing: evalDirect)))")
+            let evalLAN: (Int, String)? = sync { reply in
+                session.evaluateRule(app: "com.example.browser", domain: "router.local", ip: "192.168.1.1",
+                                     rulesJSON: "[]", defaultMode: 0) { d, r in reply((d, r)) }
+            }
+            check(evalLAN?.0 == 1 && evalLAN?.1 == "lan-hard-rule",
+                  "xpc-surface: V3 evaluateRule matches LAN hard rule (got \(String(describing: evalLAN)))")
+            let evalBad: (Int, String)? = sync { reply in
+                session.evaluateRule(app: "", domain: "", ip: "", rulesJSON: "{not-json", defaultMode: 0) { d, r in reply((d, r)) }
+            }
+            check(evalBad?.0 == -1, "xpc-surface: V7 evaluateRule rejects malformed JSON cleanly")
+
+            // (2) startProxyProbe + getProxyProbeResult (invalid server settles cleanly + unknown ticket reports expired).
+            let probeStart: (UInt64, String)? = sync { reply in
+                session.startProxyProbe("invalid://bad-proxy", rules: "") { t, err in reply((t, err)) }
+            }
+            check((probeStart?.0 ?? 0) > 0 && (probeStart?.1.isEmpty ?? false),
+                  "xpc-surface: V4 startProxyProbe issued ticket (got \(String(describing: probeStart)))")
+            if let ticket = probeStart?.0, ticket > 0 {
+                var probeJSON = ""
+                let settled = waitFor(5) {
+                    let res: (Bool, String)? = sync { reply in
+                        session.getProxyProbeResult(ticket) { d, j in reply((d, j)) }
+                    }
+                    if res?.0 == true { probeJSON = res?.1 ?? ""; return true }
+                    return false
+                }
+                check(settled && probeJSON.contains("\"fail\""),
+                      "xpc-surface: V4/V7 getProxyProbeResult settled with fail JSON (got \(probeJSON))")
+            }
+            let expiredProbe: (Bool, String)? = sync { reply in
+                session.getProxyProbeResult(999_999) { d, j in reply((d, j)) }
+            }
+            check(expiredProbe?.0 == true && (expiredProbe?.1.contains("过期") ?? false),
+                  "xpc-surface: V7 unknown probe ticket reports expired immediately")
+
+            // (3) Relay XPC methods on a live relay-backed connected engine.
+            writeOpenConnectScript("""
+            #!/bin/sh
+            echo spawn >> '\(spawns)'
+            read -r _ || true
+            echo 'Cookie: webvpn=xpccookie; webvpncontext=ok'
+            echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+            while :; do sleep 0.05; done
+            """)
+            let pin = "pin-sha256:" + Data(repeating: 9, count: 32).base64EncodedString()
+            let wrongPin = "pin-sha256:" + Data(repeating: 1, count: 32).base64EncodedString()
+            check(prepareRelay(session, gateway: "198.51.100.7"), "xpc-surface: relay prepared")
+            let hXpc = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hXpc, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            check(connect(session) == true, "xpc-surface: connect accepted")
+            check(waitFor(8) { status(session).0 == 4 }, "xpc-surface: connected")
+            let flushesXpc = pfFlushes()
+
+            check((sync { reply in session.hasVerifiedRelayTunnel(wrongPin, incident: 0, withReply: reply) }) == false,
+                  "xpc-surface: V3 wrong pin hasVerifiedRelayTunnel is false")
+            check((sync { reply in session.hasVerifiedRelayTunnel(pin, incident: 0, withReply: reply) }) == true,
+                  "xpc-surface: V3 matching pin hasVerifiedRelayTunnel is true")
+
+            check((sync { reply in session.noteRelayDatagram(wrongPin, flow: "en0 50001 192.0.2.11:50002 198.51.100.7:443", withReply: reply) }) == false,
+                  "xpc-surface: V3 wrong pin noteRelayDatagram refused")
+            check((sync { reply in session.noteRelayDatagram(pin, flow: "en0 50001 192.0.2.11:50002 198.51.100.7:443", withReply: reply) }) != nil,
+                  "xpc-surface: V4 matching pin noteRelayDatagram answered promptly")
+
+            check((sync { reply in session.noteRelayKeyPermission(wrongPin, waiting: true, withReply: reply) }) == false,
+                  "xpc-surface: V3 wrong pin noteRelayKeyPermission refused")
+            check((sync { reply in session.noteRelayKeyPermission(pin, waiting: true, withReply: reply) }) == true,
+                  "xpc-surface: V4 matching pin noteRelayKeyPermission(true) accepted")
+            check((sync { reply in session.noteRelayKeyPermission(pin, waiting: false, withReply: reply) }) == true,
+                  "xpc-surface: V4 matching pin noteRelayKeyPermission(false) accepted")
+            check(pfFlushes() == flushesXpc && NetworkGuard.shared.isHoldingLocked,
+                  "xpc-surface: V1 zero pf flush across datagram & key permission notifications")
+
+            check((sync { reply in session.recordGatewayRejection(wrongPin, incident: 1, withReply: reply) }) == false,
+                  "xpc-surface: V3 wrong pin recordGatewayRejection refused")
+            check((sync { reply in session.gatewayCertificateRejected(pin, withReply: reply) }) == true,
+                  "xpc-surface: V1/V3 gatewayCertificateRejected accepted for active relay")
+            check(pfFlushes() == flushesXpc && NetworkGuard.shared.isHoldingLocked,
+                  "xpc-surface: V1 pf stays held after gatewayCertificateRejected under drop protection")
+            check(disconnect(session), "xpc-surface: V4 disconnect after cert rejection replied")
+            assertReleased("xpc-surface-matrix")
+
         default:
             print("unknown scenario: \(scenario)")
             failures += 1

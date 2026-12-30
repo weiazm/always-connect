@@ -30,6 +30,7 @@ SCENARIOS=("$@")
     stopped-rejected-kicked-matrix
     proxy-only-matrix
     quit-release-matrix
+    xpc-surface-matrix
 )
 
 FAILED=0
