@@ -1065,9 +1065,10 @@ fn state_matrix_service_and_app_update_handoff_all_states_v1_v5() {
         let flushes_before = h.pf_flushes();
         assert!(h.guard.is_holding_locked());
 
-        h.engine.stop(true, true);
-        assert!(wait_for(Duration::from_secs(5), || h.stopped.load(Ordering::SeqCst) >= 1));
-        h.barrier();
+        // Real service-update handoff (`HelperDaemon+Shutdown.swift`, releaseNetwork=false):
+        // send SIGHUP to openconnect via `kill_child()` without releasing the guard so
+        // `guard.json` stays intact for the replacement service to adopt with zero pf gap.
+        h.engine.kill_child();
         assert_eq!(h.pf_flushes(), flushes_before, "V1: update handoff from {state:?} must not flush pf");
         assert!(h.guard.is_holding_locked(), "V1: guard stays held during update handoff from {state:?}");
         assert!(h.dir.join("guard.json").exists(), "V1: guard.json preserved on disk for replacement service");
@@ -1093,6 +1094,7 @@ fn state_matrix_service_and_app_update_handoff_all_states_v1_v5() {
 #[test]
 fn state_matrix_config_share_import_preserves_hold_v1_v4_v5() {
     let toml = r#"
+[file]
 format = 1
 kind = "alwaysconnect-share"
 

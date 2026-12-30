@@ -720,6 +720,7 @@ fn cisco_flag_round_trips_for_all_tcp_proxies_and_is_ignored_on_quic() {
 #[test]
 fn cisco_group_strips_trailing_newlines_and_rejects_internal_breaks() {
     let trailing = r#"
+[file]
 format = 1
 kind = "alwaysconnect-share"
 
@@ -732,7 +733,7 @@ selected = "VPN-A\n"
     assert_eq!(cisco.group.as_deref(), Some("Staff"));
     assert_eq!(cisco.selected.as_deref(), Some("VPN-A"));
 
-    let internal = "format = 1\nkind = \"alwaysconnect-share\"\n\n[cisco]\ngroup = \"Staff\\nEvil\"\nselected = \"VPN-A\\rVPN-B\"\n";
+    let internal = "[file]\nformat = 1\nkind = \"alwaysconnect-share\"\n\n[cisco]\ngroup = \"Staff\\nEvil\"\nselected = \"VPN-A\\rVPN-B\"\n";
     let parsed_bad = parse(internal).unwrap();
     let cisco_bad = parsed_bad.cisco.expect("cisco table");
     assert!(cisco_bad.group.is_none(), "internal newline group must be skipped");

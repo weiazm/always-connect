@@ -350,6 +350,7 @@ mod tests {
              printf 'SECRET_LINE_2\\n'\n\
              printf 'SECRET_LINE_3</password>\\n'\n\
              printf '> </auth></config-auth>\\n'\n\
+             printf '< <config-auth client=\"vpn\" type=\"auth-request\"><auth id=\"main\"><error>Login failed.</error></auth></config-auth>\\n'\n\
              printf 'Login failed.\\n' >&2\n\
              exit 1\n",
         )

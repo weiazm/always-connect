@@ -494,7 +494,7 @@ fn the_answer_is_masked_like_the_password() {
         "> <config-auth><auth><username>staff</username><password>***</password><otp>***</otp><x>***</x></auth></config-auth>"
     );
     assert_eq!(redact("< <auth><message>Hi</message></auth>"), "< <auth><message>Hi</message></auth>", "the gateway's words stay");
-    assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>1", "no panic on half a line");
+    assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>***", "no panic on half a line and unclosed auth tag stays fail-closed");
     for text in [challenge::CHALLENGE_DETAIL, LOGIN_CHALLENGE_REJECTED, LOGIN_PASSWORD_OR_CODE_REJECTED, LOGIN_CHALLENGE_TIMEOUT,
         LOGIN_CLIENT_CERT_FAILED, LOGIN_NEED_GROUP, LOGIN_SSO, LOGIN_POSTURE, LOGIN_SECOND_CERT, LOGIN_NEW_PASSWORD] {
         assert_eq!(crate::diagnostics::detail(&serde_json::json!(text)), text);

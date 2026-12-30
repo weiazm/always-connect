@@ -189,8 +189,9 @@ mod tests {
 
     #[test]
     fn rejects_unconvertible_overlong_and_malformed_idn_labels() {
-        // 30 distinct CJK characters encode to > 63 ASCII bytes in Punycode.
-        let long_cjk: String = (0x4E00u32..0x4E00 + 30)
+        // 70 distinct CJK characters encode to > 63 ASCII bytes in Punycode (consecutive
+        // deltas encode compactly at ~1 byte each, so 70 guarantees > 63 bytes).
+        let long_cjk: String = (0x4E00u32..0x4E00 + 70)
             .filter_map(char::from_u32)
             .collect();
         let overlong = format!("{long_cjk}.测试");

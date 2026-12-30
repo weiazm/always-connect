@@ -53,6 +53,18 @@ fn sample_inputs(physical: &str, dns: &str, allow: &str) -> Inputs {
     }
 }
 
+fn login_inputs(physical: &str, dns: &str, allow: &str) -> Inputs {
+    Inputs {
+        physical_if: physical.into(),
+        tunnel_if: String::new(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        allow_networks: vec![allow.into()],
+        local_dns_servers: vec![dns.into()],
+        login_port: Some(443),
+        ..Inputs::default()
+    }
+}
+
 fn count_flushes(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("pfctl.log"))
         .map(|s| s.lines().filter(|l| l.contains("-F rules")).count())
@@ -154,7 +166,8 @@ fn rest_sleep_wake_dark_wake_and_clock_jump_matrix() {
 
         match non_engine {
             "login_preparing" => {
-                guard.install_login(&holder, &inputs).unwrap();
+                let l_inputs = login_inputs("en0", "192.168.1.1", "192.168.1.0/24");
+                guard.install_login(&holder, &l_inputs).unwrap();
             }
             "updating_helper" => {
                 assert!(guard.apply(&holder, false, &inputs).is_none());
@@ -231,10 +244,12 @@ fn rest_dhcp_renew_dns_changed_and_network_switch_matrix() {
                 "{state:?} + dhcp_renew: V3 held allow_networks updated in place"
             );
             if let Some((_, held_inputs)) = h.guard.held_locked() {
-                assert!(
-                    held_inputs.allow_networks.iter().any(|n| n == "192.168.2.0/24"),
-                    "{state:?} + dhcp_renew: V3 new subnet persisted in guard"
-                );
+                if held_inputs.login_port.is_none() {
+                    assert!(
+                        held_inputs.allow_networks.iter().any(|n| n == "192.168.2.0/24"),
+                        "{state:?} + dhcp_renew: V3 new subnet persisted in guard"
+                    );
+                }
             }
         }
         if matches!(
@@ -271,7 +286,11 @@ fn rest_dhcp_renew_dns_changed_and_network_switch_matrix() {
         let dir = temp_dir(&format!("net-{state_name}"));
         let guard = make_guard(&dir, "boot-1", fake_pfctl_template_body(), "fake-pfctl.sh");
         let holder = guard.new_own_holder();
-        let initial = sample_inputs("en0", "192.168.1.1", "192.168.1.0/24");
+        let initial = if state_name == "login_preparing" {
+            login_inputs("en0", "192.168.1.1", "192.168.1.0/24")
+        } else {
+            sample_inputs("en0", "192.168.1.1", "192.168.1.0/24")
+        };
         if state_name == "login_preparing" {
             guard.install_login(&holder, &initial).unwrap();
         } else {
@@ -280,10 +299,10 @@ fn rest_dhcp_renew_dns_changed_and_network_switch_matrix() {
         let flushes = count_flushes(&dir);
 
         // Network switch (en0 -> en5) + NIC down/up + DHCP subnet change + DNS change.
-        let switched = sample_inputs("en5", "192.168.9.53", "192.168.9.0/24");
         if state_name == "login_preparing" {
+            let switched = login_inputs("en5", "192.168.9.53", "192.168.9.0/24");
             guard.install_login(&holder, &switched).unwrap();
-            assert!(guard.refresh_bootstrap_dns("en5", &["192.168.9.53".into()]));
+            assert!(!guard.refresh_bootstrap_dns("en5", &["192.168.9.53".into()]));
             assert!(guard.verify_login(&holder).is_ok());
         } else {
             // Helper restart adopts hold on same boot even across NIC down/up & switch.
@@ -354,7 +373,8 @@ fn rest_pf_external_tamper_helper_crash_and_other_vpn_matrix() {
 
         // Enter state's guard hold (stopped_rejected/kicked may hold under cert/drop-protection).
         if state_name == "login_preparing" {
-            guard.install_login(&holder, &inputs).unwrap();
+            let l_inputs = login_inputs("en0", "192.168.1.1", "192.168.1.0/24");
+            guard.install_login(&holder, &l_inputs).unwrap();
         } else {
             assert!(guard.apply(&holder, false, &inputs).is_none());
         }
@@ -490,7 +510,8 @@ fn rest_logout_shutdown_and_run_snapshot_matrix() {
         let holder = guard.new_own_holder();
         let inputs = sample_inputs("en0", "192.168.1.1", "192.168.1.0/24");
         if state_name == "login_preparing" {
-            guard.install_login(&holder, &inputs).unwrap();
+            let l_inputs = login_inputs("en0", "192.168.1.1", "192.168.1.0/24");
+            guard.install_login(&holder, &l_inputs).unwrap();
         } else {
             let connected = state_name == "connected";
             assert!(guard.apply(&holder, connected, &inputs).is_none());

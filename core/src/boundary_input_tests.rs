@@ -180,28 +180,40 @@ fn boundary_input_idn_and_punycode() {
     assert!(egress_control::valid_rule(puny, false), "egress accepts Punycode rule");
     assert!(config_share::rule_ok(puny).is_ok(), "config_share accepts Punycode rule");
 
-    // 2. Non-ASCII Unicode domain labels are rejected safely without panic by domain validators.
-    for unicode_host in ["bücher.example", "测试.example", "sub.🚀.example"] {
+    // 2. Valid Unicode IDN labels are accepted and normalized to wire Punycode (§146.8);
+    //    emoji / malformed IDN labels are rejected safely without panic.
+    for unicode_host in ["bücher.example", "测试.example"] {
         assert!(
-            !egress_control::valid_rule(unicode_host, false),
-            "egress rejects non-ASCII domain {unicode_host}"
+            egress_control::valid_rule(unicode_host, false),
+            "egress accepts valid IDN domain {unicode_host}"
         );
         assert!(
-            config_share::rule_ok(unicode_host).is_err(),
-            "config_share rejects non-ASCII domain {unicode_host}"
+            config_share::rule_ok(unicode_host).is_ok(),
+            "config_share accepts valid IDN domain {unicode_host}"
+        );
+    }
+    for invalid_host in ["sub.🚀.example", "-例子.测试", "例子..测试"] {
+        assert!(
+            !egress_control::valid_rule(invalid_host, false),
+            "egress rejects invalid IDN domain {invalid_host}"
+        );
+        assert!(
+            config_share::rule_ok(invalid_host).is_err(),
+            "config_share rejects invalid IDN domain {invalid_host}"
         );
     }
 
-    // 3. Config share TOML containing Punycode + non-ASCII domains never panics;
-    //    Punycode is kept and non-ASCII domain is cleanly skipped/reported.
+    // 3. Config share TOML containing Punycode + valid Unicode + invalid emoji domains never panics;
+    //    Punycode and valid Unicode are kept (Unicode preserved for UI) and emoji is cleanly skipped.
     let share_toml = format!(
         "[file]\nkind = \"alwaysconnect-share\"\nformat = 2\n\n\
-         [split.direct]\nrules = [\"{puny}\", \"测试.example\"]\n"
+         [split.direct]\nrules = [\"{puny}\", \"测试.example\", \"sub.🚀.example\"]\n"
     );
     let parsed = config_share::parse(&share_toml).expect("share with Punycode + Unicode parses");
     let direct_rules = &parsed.direct.as_ref().unwrap().rules;
     assert!(direct_rules.contains(&puny.to_string()), "Punycode kept in share rules");
-    assert!(!direct_rules.contains(&"测试.example".to_string()), "non-ASCII domain not silently kept as domain rule");
+    assert!(direct_rules.contains(&"测试.example".to_string()), "valid IDN preserved for UI in share rules");
+    assert!(!direct_rules.contains(&"sub.🚀.example".to_string()), "invalid emoji domain not silently kept");
 
     // 4. Cisco profile XML with Punycode & non-ASCII names parses without panic.
     let xml = format!(
