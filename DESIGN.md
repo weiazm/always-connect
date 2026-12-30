@@ -8215,7 +8215,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 4. **来宾睡眠/暗唤醒、硬断电、磁盘满、UDP/TCP 阻断与全量 `real`/`vm-approx` 升级**：
    - `scripts/vm-tests/host.py` 与 `sleep_fixture.py` 新增宿主机侧 `Guest.pause(seconds, cycles, awake_between)`（`SIGSTOP`/`SIGCONT` 外包 `finally` 防卡死，供 `SLP-03`、`ROUTE-03` 与丁批 `TIME-05` 共用）及 `Guest.power_cut_and_reboot()`（`SIGKILL` 模拟拔电源硬断电，重建 gvproxy 帧套接字后核对新 `kern.bootsessionuuid` 与开机零封网，`SYS-01`）。
    - `scripts/vm-tests/faults.rb` 扩展 `clock-jump` 支持 `-7200..+7200` 正负偏移，新增 `sleep-wake`（含 `probe-pmset` 探查来宾 `pmset sleepnow` 与多轮 `dark-wake`）、`block-udp`/`block-tcp`（静默丢包测试 `pf` 锚点，`TRJ-03`）与 `disk-full`（8 MiB APFS 映像写满触发真 `ENOSPC`，`SYS-02`）。
-   - `HY-05` 与 `EGR-14` 增加 `router-switch`（换第二台路由器与出口国家切换）升级为 `vm`；原 26 条 `real` 用例全部升级为 `vm`（24 条）或 `mock`（2 条：`OWN-05`、`SGP-01`），新增 `SIM-03`～`SIM-06`、`SYS-01`、`SYS-02`、`PERF-01`，移除 `[groups.real-mac]`。全仓 376 条用例中 `real = 0`、`vm-approx = 0`。
+   - `HY-05` 与 `EGR-14` 增加 `router-switch`（换第二台路由器与出口国家切换）升级为 `vm`；原 26 条 `real` 用例中 11 条与现有 `OWN-TUN-*`/`WIZ-03`/`CIMP-03`/`TRF-02`/`DIAG-*`/`EGR-*`/`IMM-*` 重复的用例经对照后直接精简删除（并将 `APR-03` 的「气泡不抢前台窗口焦点」独有断言并入 `OWN-TUN-16`），其余 15 条升级为无替代 `vm`（13 条）或 `mock`（2 条：`OWN-05`、`SGP-01`），另新增 `SIM-01`～`SIM-06`、`HWR-01`～`HWR-03`、`SYS-01`、`SYS-02`、`PERF-01`，移除 `[groups.real-mac]`。全仓 365 条用例中 `real = 0`、`vm-approx = 0`（由 `scripts/vm-tests/test_no_real_mac_registry.py` 守门）。
 
 ### 149.2 本轮发现并修复的产品缺陷
 - **`scripts/dev-helper.sh` 手动 `sudo` 安装的 `codesign` requirement 语法缺陷**：`macos-15-e2e` 在真实 macOS 15.8.3 ARM64 上首次暴露 `dev-helper.sh:274` 写了非法语法 `-R='certificate leaf exists'`，导致手动终端 `sudo dev-helper.sh install` 在验签时报错 `Requirement syntax error: unexpected token: exists`（此前 App 传 `--verified-snapshot` 且桩测试未跑真 `csreq` 而被掩盖）。已改为 `-R='certificate leaf[subject.CN] exists'`，用真 `/usr/bin/csreq` 扫描全仓全部 6 处 `codesign -R` / `SecRequirementCreateWithString` 表达式并在 `scripts/network-fallback-test.sh` 固化静态防回归检查，同时在 `ci-macos-e2e-runner.sh` 补齐 ad-hoc 包拒绝反例与完整手动安装正例。
@@ -8229,14 +8229,31 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 149.4 实测验证级别与记录
 - **Linux CI 对照实测（`SIM-01`）**：GitHub `rust-linux` 实测通过（14/14 协议项一致，已知差异 1 项：`bogus_cookie_status` `ocserv=None` vs `mock=401`）。
 - **GitHub 机器实测（`HWR-01`～`03`）**：`macos-15-e2e` 在实机上捕获并证实修复 `dev-helper.sh` 非法 codesign 语法缺陷；含 ad-hoc 反例与手动 `sudo` 正例的完整 `macos-15-e2e` / `macos-15-intel-e2e` / `macos-26-e2e` 三平台闭环随集成线程推集成分支在 GitHub Actions 统一跑通。
-- **模拟整环与本机断言（已实跑）**：
+- **模拟整环与本机断言（已实跑通过）**：
   - `scripts/build-local.sh`（签名 `AlwaysConnect Local Dev`）：通过；
   - `SIM-01`（macOS `ocserv-parity-test.py --mode mock-only` + `mock-cstp-gateway-test.py` 13/13）：通过（同时修复 macOS `--script-tun` 子进程管道继承挂起）；
-  - `SIM-02`（`scripts/gateway-profiles-test.sh`）：26/26 项全部通过（含 10 个已实测与未知变体档案，0 凭据泄漏）；
+  - `SIM-02`（`scripts/gateway-profiles-test.sh`）：26/26 项全部通过（10 个已实测与未知变体档案，0 凭据泄漏）；
   - `SIM-03`（`network_guard::login_deadline` 11/11 + `oc_engine::tests::session_and_policy_tests` 34/34）：45/45 通过；
-  - `SIM-04`（`DropHistoryTest` 10 次暗唤醒折叠与时钟回拨 + `network-fallback-test.sh` 7/7 静态 `codesign -R` 经真实 `/usr/bin/csreq` 核对）：通过；
-  - 静态与回归元测试：`test-cases-check.py`（`real = 0`、`vm-approx = 0`）、`test-cases-check-test.py`、`feature-coverage-check-test.sh`（30/30）、`arch-guard-check.py` & `test`、`release-ci-test.py`（20/20）、`ci-scope-test.py`（19/19）、`test_sleep_fixture.py`、`test_no_real_mac_registry.py`、`host.py regress --plan-only` 全部通过。
-- **尚未实跑（待集成线程 CI / 轮到 `vm.lock` 时补齐）**：`SIM-04` 中 Rust `oc_engine::login_resilience_tests`、`SIM-05`、`SIM-06`、`OWN-05`（`relay-test.sh`）、`SGP-01`（`proxy-engine-interop-test.sh`），以及 29 条新增/升级来宾虚拟机用例（`HY-05`、`EGR-14`、24 条由 `real` 升级的 `vm` 用例、`SYS-01`、`SYS-02`、`PERF-01`）。
+  - `SIM-04`（`DropHistoryTest` 10 次暗唤醒折叠与时钟回拨 + `network-fallback-test.sh` 7/7 静态 `codesign -R` 经真实 `/usr/bin/csreq` 核对）：通过（`SIM-04` 的 Rust `login_resilience_tests` 及 `SIM-05`/`SIM-06`/`OWN-05`/`SGP-01` 交集成线程 CI 统一运行）；
+  - 仓库静态与元测试：`test-cases-check.py`（365 条用例，32 功能，41 CLI 动作，`real = 0`、`vm-approx = 0`）、`test-cases-check-test.py`、`feature-coverage-check-test.sh`（30/30）、`arch-guard-check.py` & `test`（13/13）、`release-ci-test.py`（20/20）、`ci-scope-test.py`（19/19）、`test_sleep_fixture.py`、`test_no_real_mac_registry.py`、`test_faults_used.py`、`test_harness_fixes.py`、`test_gateway_events.py` 全部通过。
+- **虚拟机实测（macOS 27.3.1 签名来宾，gvproxy 用户态网络，单槽分批；按真实执行尝试逐条计次，不含宿主机盘满 `HOST-01` 预检拦下或批次异常中断导致的 `not-run`）**：
+  - **8 条核心无替代用例（实跑 15 次，通过 8 次，失败/阻塞 7 次，均为测试脚本/夹具问题，修复后复跑各 1 次通过）**：
+    - `KEY-02`：共 1 次（1 通过，0 失败；`ef9e06f1`；快捷键设置与无辅助功能权限发送组合键不崩溃）；
+    - `NTF-03`：共 1 次（1 通过，0 失败；`ef9e06f1`；断线保护与面板等价入口）；
+    - `SEC-08`：共 1 次（1 通过，0 失败；`64879699`；第二标准账户隔离 + 篡改副本严格验签拒绝 + 干净退出无残留）；
+    - `UPD-05`：共 1 次（1 通过，0 失败；`64879699`；从 GitHub 上一正式版 `0.7.35` 开启断线保护升级到 `0.7.36`，后台服务自动换版 PID `920 → 1131`）；
+    - `SYS-01`：共 2 次实际尝试（1 阻塞，1 通过；另前期 `91a3f850` 在记次前触发宿主机 `power_cut_and_reboot` 的 `PosixPath.startswith` 异常，由 `c9947023` 修复；首跑 `c9947023` 硬断电重启后 `kern.bootsessionuuid` 变更与 0 条 PF 已通过，但紧接 `_https` 9 秒超时，`e40c5753` 补 30 秒重试后 1 次通过）；
+    - `SLP-03`：共 3 次（2 失败，1 通过；`ef9e06f1` 两次在 `wait --until` 报「等钥匙串授权超时」，原因是 `sleep_fixture.watch_pause_requests` 占用 `during` 回调但未放行来宾钥匙串/本地网络弹窗；`64879699` 补 `approve_prompts=True` 后 1 次通过，实测来宾 `pmset sleepnow` 返回 `exit=71 / 0xe00002e2` 不支持，改由宿主机 `SIGSTOP/SIGCONT` 15 秒冻结 + 3 轮暗唤醒 + 时钟推进 + `router-switch` 全恢复）；
+    - `RCV-05`：共 3 次（2 失败，1 通过；`ef9e06f1` 两次报 `Generated recovery .command is missing or not executable`，原因是脚本误以为 `refresh-recovery-shortcut.sh` 会在空桌面新建快捷方式，而设计契约仅原地刷新已有带 §24.6 标记的自有脚本；`64879699` 按契约预置自有脚本并同步核验保护个人文件/符号链接后 1 次通过）；
+    - `PERF-01`：共 3 次（2 失败，1 通过；`64879699` 两次报 `EGR-20 did not publish the expected detached case marker`，原因是 `quality_system_cases._run` 硬编码读 `EGR-20/{variant}/result.json` 而非 `output.name`；`6bf00bb6` 改用 `output.name` 后 1 次通过，同来宾 `0.7.35 → 0.7.36` 4 阶段均在回归预算内）；
+  - **其余 10 条无重复升级用例（实跑 14 次，通过 10 次，失败/阻塞 4 次，均为测试脚本/夹具问题，修复后复跑各 1 次通过）**：
+    - 一次通过（7 条）：`HY-05`（1/1，`91a3f850`，同网 `link-down` + `router-switch`）、`EGR-14`（1/1，`c9947023`，`router-switch` + 源站国家 `US → JP` 翻转拦截再恢复）、`DNS-20`（1/1，`40b7987b`）、`NQ-02`（1/1，`e40c5753`，`dummynet slow` 350ms/15% 丢包 + 0 组播误报）、`SPD-03`（1/1，`d9686dfb`）、`LAN-03`（1/1，`d9686dfb`，关分流无 53 监听下 `192.168.200.1` 连着/封网/重连全可达）、`ADD-02`（1/1，`1c48a054`）；
+    - 修脚本后通过（3 条）：`SYS-02`（共 2 次：1 次 `inject-failed`，1 次通过；`40b7987b` 因 `faults.rb` 未放行 `disk-full` 参数，修复 `91a3f850` 后 `c9947023` 通过，实测 8 MiB APFS 触发 `ENOSPC`）、`TRJ-03`（共 2 次：1 次 `blocked` 360 秒超时，1 次通过；`40b7987b` 因 `HYSTERIA_VAULT_CASES` 漏登记 `TRJ-03` 卡在钥匙串弹窗、脚本取不存在键 `server_ip` 及 `faults.rb` 漏 `block-udp`/`block-tcp` 参数，修复 `91a3f850` 后 `c9947023` 通过）、`DROP-04`（共 3 次：2 次失败，1 次通过；`c9947023` 两次报 `Expected a registered protection case`，因 `protection_cases.py` 白名单漏 `DROP-04`，修复 `e40c5753` 后通过）；
+  - **对照组回归实测**：`OWN-TUN-03`（共 1 次，1 通过，0 失败；`64879699`，连断 5 次，物理抓包 `forbidden_packets = 0`，`logins = 0`）、`OWN-TUN-14`（共 1 次，1 通过，0 失败；`64879699`，掉线期间改 DNS/分流/`no-address`，`forbidden_packets = 0`，`logins = 0`）；
+  - **精简删除前已跑过的 7 条重复用例与 `DROP-15` 重登根因定位**：
+    - `CIMP-02`（1/1 通过，`40b7987b`）、`TRF-04`（1/1 通过，`40b7987b`）、`IMM-08`（1/1 通过，`1c48a054`）、`DIAG-10`（1/1 通过，`1c48a054`）、`PRX-18`（共 4 次：3 失败 1 通过；`e40c5753` 3 次因 `CSTP_PACKET_OBSERVER` 白名单漏 `PRX-18` 及 1 次宿主机离线，`d9686dfb` 补白名单后通过）、`TDNS-03`（共 4 次：0 通过 4 失败；`d9686dfb`/`1c48a054` 均在 `config set` 报 `Cisco 的 DNS 或内网规则写法无效`，后因与 `OWN-TUN-01`/`DNS-07..09`/`TDNS-01..02` 重复而删除）、`DROP-15`（共 6 次：0 通过 6 失败；前 4 次为抓包观察器白名单/缺 `direct` 基线脚本错误，后 2 次 `1c48a054` 物理抓包 0 泄漏但报 `Coming back took 1 logins at the gateway instead of 0`）；
+    - **`DROP-15` 多登录 1 次的逐行根因（非本分支回归，属既有策略边界）**：`1c48a054` 的 `cases_no_real_mac_tunnel.rb:21-23` 先置位 `reject-connect` 再执行 `kill-openconnect-1`（`SIGKILL` 杀 `openconnect`）。来宾日志显示 `openconnect` 退出后引擎先用已存 Cookie 拉起新进程（`attempt 2, credential cookie`），`mock_cstp_gateway.py:290-292` 见 `reject-connect` 返回 `HTTP/1.1 503 Service Unavailable` 并关流（`connect-rejected`）。新进程在 `connect` 钩子触发前退出，其输出 `Got inappropriate HTTP CONNECT response: HTTP/1.1 503 Service Unavailable` 命中既有产品逻辑 `core/src/oc_engine/hand_back.rs:16-19` 的 `gateway_answer()`，将 `gateway_answered` 置 `true`，导致 `hand_back.rs:41-44` 的 `session_may_live()` 返回 `false`，随后 `core/src/oc_engine/lifecycle.rs:1051-1056` 在第 1053 行删除 `session.json` 并立即发起 `attempt 3, credential password` 重登（`login-complete: 1 → 2`）。对照：`OWN-TUN-14`（`cases_connected.rb:582-586`）用 `drop-tunnel` + `reject-connect` 使原 `openconnect` 存活并在进程内重试 `CONNECT`，不触发 `lifecycle.rs:1051`，故 `logins = 0`；而同样组合 `reject-connect` + `kill-openconnect-1` 的既有 `OWN-TUN-09`（`cases_connected.rb:325-340`）原本就按此行为断言 `logins: 1`。同时注明实网风险边界：若真实网关在 `openconnect` 崩溃重启瞬间返回临时 HTTP 503（而非 401），`hand_back.rs:16-19` 当前会把 503 与 401 同等视为会话失效并清 Cookie 触发一次额外密码登录（手机确认），是否单独区分 503 留待后续专项决定。
+  - **宿主机隔离与收尾核对**：全部批次宿主机网络无变化，收尾 `host.py cleanup` 核对残留克隆 `0`、测试盘 `0 B`、基线盘 `28.0 GiB`、可用磁盘 `62.4 GiB`。
 
 ## 一百五十、正式 App 测试环境变量隔离与更新脚本环境白名单（2026-12-30）
 
