@@ -8331,3 +8331,30 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - `scripts/vm-tests/mock_cstp_gateway.py` 拆分两种控制文件：`reject-session` 返回 HTTP **401** 并记 `session-rejected` + `connect-rejected`；`reject-connect` / `unavailable-connect` 返回 HTTP **503**（文件写入内容时附带 `Retry-After` 头）并记 `connect-rejected`。
 - `OWN-TUN-09`（`scripts/vm-tests/cases_connected.rb`）同步改为两段验证：先用 `reject-session`（401）断言重连 `logins: 1`，再用 `reject-connect`（503）断言保留会话 `logins: 0`。
 - 自动化单测与整环回归（`DROP-22`）：`core/src/oc_engine/hand_back.rs` 单测 + `core/src/oc_engine/transient_gateway_tests.rs` 整环（覆盖 401/403/500/502/503 带与不带 `Retry-After`/504/429/未知码 520/无响应断开、503 恢复 0 次登录、持续 503 达 5 次与时间窗上限仅重登 1 次、上限重登拿回新会话后建隧道又连遇 503 绝不二次要手机确认、断线保护全程不漏与随时断开、手动重登不受影响）及 `scripts/mock-cstp-gateway-test.py`；提交 `c21bec52` 保留未修复代码上的复现用例。待本机负载回落或集成 CI 跑通 Rust 单测与虚拟机 `OWN-TUN-09`。
+
+## 一百五十七、第二轮交叉审查与来宾实测补强：只开代理锁外刷新、唤醒与换 IP 托管代理、证书过期 TLS 提示（2026-12-30）
+
+### 157.1 只开代理延迟刷新锁外执行与进程级归属保护（`review2-a` #3）
+- **问题**：`core/src/ffi/proxy.rs` 延迟重试线程原在持 `ProxyOnlyEngine` 锁期间同步调用 `routes.repoint_via`（`/sbin/route`，上限 2s）与 `dns_writer`（`/usr/sbin/scutil`，上限 2s），用户点断开或切连接会在串行 `HelperSession.queue` 上等锁超时。此外，若断开后不再等在途线程，旧线程 2 秒后回来回滚若直接删全局 `AlwaysConnect-Proxy` DNS 键或 `routes.remove_all()`，会误删立刻重开的只开代理或接手的自建连接。
+- **契约**：
+  1. 锁内通过 `ProxyOnly::take_deferred_ip_refresh` 只取出任务、当前代次与进程级归属号 `owner_id`，释放 `ProxyOnlyEngine` 后在锁外执行外部命令，回来重新加锁核对 `stopped` 与 `generation`：未停止且代次未变才调 `commit_deferred_ip_refresh` 落账，否则锁外回滚。
+  2. `ac_proxy_only_stop_handover` 在线程空闲等待时立即唤醒并 `join`；在线程已进入锁外外部命令时立刻返回（`< 1s`），由线程结束后核对状态自行回滚。
+  3. 进程级 `PROCESS_OWNER`（`LockRank::ProxyOnlyOwner = 15`，按支持目录索引）记录当前归属为 `ProxyOnly(id)` 或 `OwnVpn(id)`。新只开代理启动或自建连接 `Engine::new` 启动时先拿这把小锁换号（若旧回滚正在执行则等其结束再换号，防止交错）；旧线程回滚前在同一把锁内核对归属号——已换给新只开代理时两项都不动，已换给自建连接时绝不删共享路由（仅在旧线程刚抢写了 `AlwaysConnect-Proxy` DNS 键时清理该键）。
+- **验证级别**：Rust 单元测试（`core/src/ffi/proxy_tests.rs` 6/6 通过，含 2s 阻塞命令下 `< 1s` 断开且 0 残留路由/DNS、慢 DNS 写入回滚、同句柄换代不覆盖、停后立即重开只开代理不被误删、停后自建连接接手不被误删；去掉修复均先证 RED）。
+
+### 157.2 只开代理换 IP 通知托管代理与监听唤醒（`review2-b` R2-2A）
+- **问题**：只开代理同网卡同网关仅换本机 IPv4 时未通知托管代理（`sing-box`），且 `ManagedManager` 的 `last_path` 不含本机地址，旧源 IP 套接字会卡到超时；`ProxyOnlySession` 未挂 `SystemWakeMonitor`，唤醒后若网段/IP/网关/DNS 恰好相同不会失效出口保护缓存。
+- **契约**：
+  1. `ManagedManager::sync_on_path_with_local_ip` 将本机地址纳入路径比较，同网卡同网关换本机 IP 时视为 `path_changed` 撤销旧入口并重建；`ProxyOnly` 检测到 `local_ip_changed` 时额外调用 `managed::shared().physical_network_lost(&s.routing)` 与 `reset_dead_upstreams()`。
+  2. `ProxyOnlySession` 持有 `SystemWakeMonitor`（仅 IOKit 回调，0 轮询），收到唤醒后在服务队列调用 `ac_proxy_only_woke`（失效 `egress` 缓存、重置代理健康与死上游、触发 `reroute`）并补做 `networkChanged()`。
+- **验证级别**：Rust 单元测试（`sync_on_path_with_local_ip_revokes_live_entrance_when_same_network_local_ip_changes`、`proxy_only_wake_invalidates_egress_cache_even_when_network_is_unchanged` 全部通过）、`ffi-abi-check.py` 与 `arch-guard-check.py` 通过。
+
+### 157.3 自建连接接通记本机 IP、DHCP 瞬态保留与唤醒清死上游（`review2-b` R2-2B）
+- **问题**：`oc_engine` 中 `handle_hook("connect")` 未记录 `c.physical_local_ip`；DHCP 续租瞬间本机地址短暂为 `None` 时 `refresh_network` 将 `c.physical_local_ip` 覆盖成 `None`，新 IP 回来后 `same_net_ip_changed` 判 `false` 跳过刷新；`Event::Woke` 未调用 `proxy.reset_dead_upstreams()`。
+- **契约**：`handle_hook("connect")` 记录当前 `physical_local_ip`；同一 `(gateway, interface)` 下 `local_ip` 瞬态读不到时保留上次已知值（真正断网 `path == None` 仍清空）；`Event::Woke` 同步调用 `proxy.reset_dead_upstreams()`。
+- **验证级别**：Rust 单元测试（`oc_engine::local_ip_tests::connect_initializes_local_ip_dhcp_none_gap_preserves_it_and_wake_resets_dead_upstreams` 先证 RED 后证 GREEN）。
+
+### 157.4 连接中途客户端证书过期被 TLS 拒接时明确提示（`TIME-04` 实测发现）
+- **现象与根因**：来宾实测 `TIME-04` 发现客户端证书在连着期间过期、隧道断开重连时，网关在 TLS 握手层以 `-9828: certificate expired` 拒接，不会发 HTTP `<error id="86">`；`CertificateRelay` 只在日志写 `client certificate expired and the keychain has no valid one` 却未通知 `HelperClient`，导致 App 在断线保护封网下无限停在 `reconnecting` 且 `last_error` 为空。
+- **契约**：`CertificateRelay` 新增 `onClientCertificateExpired` 回调；当本地客户端证书已过期且钥匙串无有效新证书（自动选择与手动选择均覆盖）且网关在 TLS 层以证书过期/被拒错误断开时，向 `HelperClient` 推送带日期的过期文案（复用 `CertificateRelay.expiredMessage`），并通过 `app_notice::is_expired_client_cert_notice` 纳入 `own_login_failure` 白名单以防 `markHelperReachable()` 轮询清掉；断线保护保持不漏，手动断开或换入有效新证书建连后自动清除。
+- **验证级别**：Rust 单测（`app_notice::tests` 2/2 通过）与模拟整环（`scripts/relay-test.sh` 新增 `3c-expired-no-renewal` 通过，`relay FAILS=0`）；待在集成最终候选包上实跑虚拟机 `TIME-04` 闭环验收。
