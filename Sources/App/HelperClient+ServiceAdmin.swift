@@ -230,19 +230,63 @@ extension HelperClient {
     func networkResetCancelled() {
         resettingNetwork = false
         onDemandDisconnect.recover()
+        refreshStatus()
+        refreshHeld()
+        let resume = NetworkReset.cancelResumeAction(
+            restartRecoveryPending: restartRecoveryPending,
+            helperAvailable: helperAvailable,
+            awaitingRestartRecovery: awaitingRestartRecovery,
+            isDisconnected: state == .disconnected,
+            isWaitingForNetwork: state == .reconnecting && detail == "等待网络恢复",
+            loginIntentActive: loginIntentActive,
+            preparingEngine: preparingEngine,
+            pendingProtectedStart: pendingProtectedStart != nil,
+            protectedLoginRetryPending: protectedLoginRetry.pending,
+            endingApp: endingApp,
+            gatewayTrustFailed: gatewayTrustFailed,
+            onDemandPermits: onDemand.permitsConnection()
+        )
+        switch resume {
+        case .none: break
+        case .scheduleRestartRecovery(let wasActive):
+            scheduleRestartRecovery(wasActive: wasActive)
+        case .resumeLogin:
+            _ = startStoredConnection()
+        }
     }
 
-    func networkResetFinished() {
+    /// Ambiguous timeout recovery (§161): keep `resettingNetwork == true` while
+    /// reading the real service status and PF hold state from the background
+    /// service, then apply the real state and clear `resettingNetwork`.
+    func finishNetworkResetAfterRefresh(persistDisabled: Bool, completion: @escaping () -> Void) {
+        ask(within: 3, { proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (st: (Int, String)?) in
+            guard let self else { completion(); return }
+            self.ask(within: 3, { proxy, done in proxy.getNetworkHeld(withReply: done) }) { [weak self] (held: Bool?) in
+                guard let self else { completion(); return }
+                if let (code, detail) = st {
+                    self.markHelperReachable()
+                    self.applyState(stateCode: code, detail: detail)
+                }
+                if let held { self.networkHeld = held }
+                self.networkResetFinished(persistDisabled: persistDisabled)
+                completion()
+            }
+        }
+    }
+
+    func networkResetFinished(persistDisabled: Bool = true) {
         // 恢复网络 turns off everything of ours, the proxies too (§69.20, §153.2):
         // persisted only after the administrator password was accepted and the
         // recovery script actually executed.
-        var stored = ProfileStore.loadAppSettings()
-        let pauseProxies = !stored.activeProxyRoutes.isEmpty
-        let pauseEgress = stored.egressProtection?.enabled == true
-        if pauseProxies { stored.proxiesPaused = true }
-        if pauseEgress { stored.egressProtection?.enabled = false }
-        if pauseProxies || pauseEgress {
-            ProfileStore.saveAppSettings(stored, updatingEgress: pauseEgress)
+        if persistDisabled {
+            var stored = ProfileStore.loadAppSettings()
+            let pauseProxies = !stored.activeProxyRoutes.isEmpty
+            let pauseEgress = stored.egressProtection?.enabled == true
+            if pauseProxies { stored.proxiesPaused = true }
+            if pauseEgress { stored.egressProtection?.enabled = false }
+            if pauseProxies || pauseEgress {
+                ProfileStore.saveAppSettings(stored, updatingEgress: pauseEgress)
+            }
         }
         cancelProtectedLoginRetry()
         watchLogin("stopped")

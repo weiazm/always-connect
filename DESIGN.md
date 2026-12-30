@@ -8640,3 +8640,34 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - Swift/Rust 生产接线测试（`scripts/on-demand-test.sh`，192 条断言）：覆盖无断线保护 `prepareDirectLogin` 与 `prepareRelay` 阶段并发连接合并为一次、开启断线保护顶掉无保护准备、有断线保护 `finishProtectedLogin` 后并发合并、以及断开后立即重连正常起连（修复前失败，修复后通过）。
 - 真实 `CertificateRelay` + `NWListener` 端口生命周期测试（`scripts/relay-test.sh` `port-lifecycle`，4 组实测，登记 `OWN-30`）：连续 20 次 `stop()` 后零延迟同端口 `start()` 20/20 通过（修复前 4/20 报 `EADDRINUSE`）、150 ms 短暂外部占端口自动重试恢复（修复前必失败）、长期外部占端口准确报占用文案、`stop()` 中断重试等待并放行后续转接。
 - `cargo test app_notice`、`scripts/privileged-bundle-test.sh`、`scripts/build-local.sh` 全套静态门禁与构建验证通过；虚拟机 `CHAOS-01` 复跑待集成后执行。
+
+## 一百六十一、CLI 恢复网络超时收口、等待态暴露与恢复中拒绝新测试（EGR-11，2026-12-31）
+
+### 161.1 起因与分析
+- 0.7.36 候选包全量回归中，`EGR-11` 紧接 `EGR-14` 后启动，6.7 秒后回滚快照报 `设置回滚失败：正在恢复网络。`（`ActionConfiguration.restoreSnapshot` 的 `guard !client.resettingNetwork`）。
+- 源码审计确认四处联锁的产品缺陷：
+  1. **CLI 恢复超时期满后进程与状态泄漏**：`alwaysconnect run` 探测外网连续 2 次失败后发 `run(operation: recover)` 给 App，CLI 按 `remaining / 2`（上限 60 秒）限时等待；但 `AdminScript.run` 拉起的 `--admin-script` 子进程在无人输入管理员密码时无限阻塞，超时后既不终止子进程也不清 `HelperClient.resettingNetwork`，导致面板被锁死、自动重连与后台服务重连全部被 `!resettingNetwork` 拦截。
+  2. **等待态未上报**：`NetworkReset.run` 与 `HelperInstaller.forceRecover` 漏调 `ControlPrompt.begin("admin")`，导致 `status --json` 的 `waiting` 仍为 `null`，CLI 与外部调用无法感知 App 正在等待管理员授权/恢复网络。
+  3. **`alwaysconnect run` 启动不拦、回滚才拦**：`ActionConfiguration.exportSnapshot` 与 `ControlStatus.runFallback("arm")` 未检查 `resettingNetwork`，允许新一次 `alwaysconnect run` 改完设置后再在回滚阶段因 `正在恢复网络` 报错丢设置。
+  4. **`networkResetCancelled()` 未续接被拦住的自动重连**：若在密码框打开期间后台服务重启恢复（`restartRecoveryPending`）或登录重试被 `!resettingNetwork` 拦截，取消恢复后未刷新状态与续接重连。
+
+### 161.2 做法
+- **CLI 恢复有界超时与防竞态收口**（`core/src/control/{mod.rs,run.rs}`、`Sources/App/{AdminScript,PrivilegedBundle,NetworkReset,ActionDispatcher,ControlStatus}.swift`）：
+  - `run(operation: recover)` 支持可选 `timeout`（1～115 秒），CLI 发送严格小于 socket 预算（`budget - 2s`，下限 1 秒）的时限并保留对旧版 App 的逐级兼容降级；UI 面板点击「恢复网络」仍传 `timeout: nil`，保留不限时的交互体验。
+  - `AdminScript.runInChild` 超时后 `SIGTERM`（1 秒兜底 `SIGKILL`）并 `waitUntilExit()` 确认 `--admin-script` 彻底退出，直接返回 `-1712` 错误结果（绝不回落 `runHere` 二次弹窗）。
+  - `NetworkReset.resolveTimeoutOutcome` 在子进程已退出后只读检查系统进程表（`uid == 0` 且含 `reset-network.sh`）与开始标记 `AC_RESET_STARTED=1`：
+    - 若管理员恰好在超时瞬间点了确认导致 root `reset-network.sh` 正在执行（或已出现开始标记），在后台队列轮询等待 root 脚本彻底退出，**期间 `resettingNetwork` 始终保持 `true`，绝不让 App 在清网期间开始重连**，随后返回 `.executedUnknown`；
+    - 若 `ps` 不可读无法判断，失败关闭按 `.executedUnknown` 处理；
+    - `.executedUnknown` 由 `HelperClient.finishNetworkResetAfterRefresh` 在保持 `resettingNetwork == true` 下重新向后台服务读回真实连接状态（`getStatus`）与防火墙持有状态（`getNetworkHeld`），应用后再清 `resettingNetwork`；
+    - 仅当子进程已退出、无开始标记且确认无 root `reset-network.sh` 运行时，才归类为未执行并调用 `networkResetCancelled()`（不改代理/出口保护设置）。
+- **等待态暴露与启动前置拦截**（`NetworkReset.swift`、`HelperInstaller.swift`、`ControlStatus.swift`、`ActionConfiguration.swift`）：
+  - `NetworkReset.run` 与 `HelperInstaller.forceRecover` 全程包裹 `ControlPrompt.begin("admin")`，`ControlStatus.snapshot()` 在 `manager.resettingNetwork == true` 时保证 `waiting` 上报 `"admin"`。
+  - `ActionConfiguration.exportSnapshot` 与 `ControlStatus.runFallback("arm")` 在 `resettingNetwork == true` 时立即拒绝（`busy`：`"正在恢复网络，请等待恢复完成或取消系统密码框后再运行。"`），在修改任何设置之前中止。
+- **取消恢复后续接被拦住的重连**（`NetworkReset.swift`、`HelperClient+ServiceAdmin.swift`）：
+  - `networkResetCancelled()` 清 `resettingNetwork` 后刷新真实状态与防火墙状态，并通过 `NetworkReset.cancelResumeAction` 续接原本被拦住的后台服务重启恢复或自动登录重试。
+
+### 161.3 验证级别
+- Rust 单元测试（`cargo test control::tests::run_recover_accepts_bounded_timeout`、`control::run::tests::recovery_wire_`、`run_refuses_before_mutating_when_network_reset_is_in_progress`、`unanswered_recover_timeout_clears_state_so_next_run_rolls_back_cleanly`）：覆盖协议参数校验、超时传递与旧版降级、恢复中前置拒绝零修改、以及连续两次 `run`（首跑超时清态 → 次跑正常回滚）闭环（修复前失败，修复后通过）。
+- Swift 可执行单测与接线检查（`scripts/helper-installer-test.sh`）：真实子进程验证 `AdminScript.runInChild` 超时杀进程且不回落 `runHere`；表驱动验证 `resolveTimeoutOutcome` 在 root `reset-network.sh` 仍在运行时阻塞等待至退出绝不提前放开重连、`ps` 不可读失败关闭、`ControlPrompt(admin)` 成对包裹与清理、以及 `cancelResumeAction` 续接被拦住的重启恢复与自动重连（修复前失败，修复后通过）。
+- 完整本地构建、门禁（`arch-guard`、`ffi-abi`、`feature-coverage`、`action-bypass`）与 `admin-parent-test.sh` 通过；虚拟机 `EGR-11` 回归待集成后执行。
+

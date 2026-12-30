@@ -237,7 +237,12 @@ enum ActionDispatcher {
             Observability.record(.restoreStarted, source == .cli ? .cli : .panel)
             client.prepareForNetworkReset()
             let cleanupOnly = args["cleanup_only"] as? Bool == true
-            NetworkReset.run(cleanupOnly: cleanupOnly) { outcome in
+            // UI panel "恢复网络" keeps unlimited time for human password entry;
+            // CLI calls (including `alwaysconnect run` fallback) stay bounded (§161).
+            let cliTimeout: TimeInterval? = source == .cli
+                ? TimeInterval(min(max((args["timeout"] as? Int) ?? 60, 1), 115))
+                : nil
+            NetworkReset.run(cleanupOnly: cleanupOnly, timeout: cliTimeout) { outcome in
                 switch outcome {
                 case .restored(let text):
                     client.networkResetFinished()
@@ -254,6 +259,12 @@ enum ActionDispatcher {
                         client.networkResetCancelled()
                         Observability.record(.restoreCancelled, source == .cli ? .cli : .panel)
                         finish(.failure("failed", source == .ui ? "未能启动恢复网络：\(text)" : text))
+                    }
+                case .executedUnknown(let text, let observedRootScript):
+                    client.finishNetworkResetAfterRefresh(persistDisabled: observedRootScript) {
+                        notifyPreferencesChanged()
+                        Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
+                        finish(.failure("failed", text))
                     }
                 case .cancelled:
                     client.networkResetCancelled()
@@ -284,6 +295,11 @@ enum ActionDispatcher {
                         Observability.record(.restoreCancelled, .panel)
                         client.forcedRestoreAbandoned()
                         finish(.failure("failed", "未能启动强制恢复：\(text)"))
+                    }
+                case .executedUnknown(let text, _):
+                    client.finishNetworkResetAfterRefresh(persistDisabled: true) {
+                        Observability.record(.restoreFailed, .panel)
+                        finish(.failure("failed", text))
                     }
                 }
             }

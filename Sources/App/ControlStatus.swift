@@ -26,6 +26,7 @@ enum ControlStatus {
 
         let pauseReason: String? = (state == "reconnecting" && manager.detail == "等待网络恢复") ? "no_network" : nil
         let waiting = ControlPrompt.waiting
+            ?? (manager.resettingNetwork ? "admin" : nil)
             ?? (manager.awaitingCertificatePermission ? "keychain"
                 : manager.loginChallengePending ? "code"
                 : (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil))
@@ -219,7 +220,12 @@ enum ControlStatus {
     static func runFallback(_ action: String, _ args: [String: Any]) async -> ControlResult {
         if args["operation"] as? String == "recover" {
             // `run` verifies HTTPS within its own deadline after privileged cleanup.
-            return await ActionDispatcher.perform("recover", args: ["cleanup_only": true], source: .cli)
+            var recoverArgs: [String: Any] = ["cleanup_only": true]
+            if let timeout = args["timeout"] as? Int { recoverArgs["timeout"] = timeout }
+            return await ActionDispatcher.perform("recover", args: recoverArgs, source: .cli)
+        }
+        if args["operation"] as? String == "arm", HelperClient.shared.resettingNetwork {
+            return .failure(code: "busy", message: "正在恢复网络，请等待恢复完成或取消系统密码框后再运行。")
         }
         // Wait for the XPC operation's own deadline.
         return await withCheckedContinuation { continuation in

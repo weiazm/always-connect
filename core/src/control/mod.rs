@@ -151,13 +151,19 @@ impl Action {
             return Err(Error::usage("等待时间须为 0 到 86400 秒"));
         }
         if self.id == RUN.id {
+            let valid_timeout = args
+                .get("timeout")
+                .map_or(true, |v| v.as_i64().is_some_and(|n| (1..=115).contains(&n)));
             match args.get("operation").and_then(Value::as_str) {
                 Some("arm")
-                    if args
-                        .get("deadline")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|n| n > 0) => {}
-                Some("disarm" | "recover") if !args.contains_key("deadline") => {}
+                    if !args.contains_key("timeout")
+                        && args
+                            .get("deadline")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|n| n > 0) => {}
+                Some("disarm")
+                    if !args.contains_key("deadline") && !args.contains_key("timeout") => {}
+                Some("recover") if !args.contains_key("deadline") && valid_timeout => {}
                 _ => return Err(Error::usage("无效的断网兜底请求")),
             }
         }
@@ -177,6 +183,7 @@ const RUN: Action = Action {
             values: &["arm", "disarm", "recover"],
         },
         Arg::positional("deadline", "int", false),
+        Arg::positional("timeout", "int", false),
     ],
     kind: "write",
     human: "none",
@@ -1009,5 +1016,28 @@ mod tests {
 
         // 6. CLI arg containing raw NUL byte rejected.
         assert!(parse_argv(&["server.select".into(), "bad\0name".into()]).is_err());
+    }
+
+    #[test]
+    fn run_recover_accepts_bounded_timeout_and_rejects_invalid_timeout() {
+        let ok = format!(
+            r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover","timeout":12}}}}"#
+        );
+        let (_, req) = validate_wire(&ok).expect("run recover with bounded timeout must validate");
+        assert_eq!(req.args["timeout"].as_i64(), Some(12));
+
+        let no_timeout = format!(
+            r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover"}}}}"#
+        );
+        assert!(validate_wire(&no_timeout).is_ok(), "run recover without timeout remains valid");
+
+        for bad in [
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover","timeout":0}}}}"#),
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover","timeout":116}}}}"#),
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"disarm","timeout":10}}}}"#),
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"arm","deadline":9999999999,"timeout":10}}}}"#),
+        ] {
+            assert!(validate_wire(&bad).is_err(), "invalid run timeout must be rejected: {bad}");
+        }
     }
 }
