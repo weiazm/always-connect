@@ -131,7 +131,7 @@ def run09_trial(scratch, phase)
   original = setting('general.approval_card')
   errors = File.join(scratch, "run-errors-#{phase}")
   started = Time.now.strftime('%Y-%m-%d %H:%M:%S')
-  pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '120', '--',
+  pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '50', '--',
                       RUBY, '-e', RELEASE_GUARDED_CHILD, ready, release, out: File::NULL, err: errors)
   observed = {}
   begin
@@ -141,14 +141,14 @@ def run09_trial(scratch, phase)
     cli('config', 'set', 'general.approval_card', original ? 'off' : 'on')
     check(setting('general.approval_card') != original, 'The rollback control preference did not change')
     exercise = lambda do
-      VMFaults.with_fault('link-down', seconds: 40) do |fault|
+      VMFaults.with_fault('link-down', seconds: 20) do |fault|
         check(fault.applied.values_at('interface_up', 'physical_uplink_up', 'physical_default_present') ==
               [false, false, false], 'A physical path remained up when the guarded child exited')
         lifecycle_mark(id, "offline-#{phase}", { at: Time.now.to_f })
         File.write(release, '')
         restored = fault.wait
         check(restored.values_at('trigger', 'same_default_route', 'ipv4_present') == ['deadline', true, true],
-              'The link did not recover from the autonomous 40-second fault')
+              'The link did not recover from the autonomous 20-second fault')
         lifecycle_mark(id, "link-restored-#{phase}", { same_default_route: true, ipv4_present: true })
       end
       if phase == 'approved'

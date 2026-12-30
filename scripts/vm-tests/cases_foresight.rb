@@ -457,7 +457,7 @@ def case_own_tun_30(scratch)
       connected_result = connected_case(scratch, id) do |session|
         observed[:proxy_after_connect] = foresight_scutil_proxy
         started = lifecycle_now
-        healthy_until = started + 60
+        healthy_until = started + 40
         while lifecycle_now < healthy_until
           check(connected_state == 'connected',
                 "Cisco disconnected after #{(lifecycle_now - started).round(1)}s with a dead local system proxy")

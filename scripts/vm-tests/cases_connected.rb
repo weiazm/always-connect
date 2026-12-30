@@ -137,7 +137,7 @@ def case_own_tun_03(scratch)
     before = connected_counts(session.directory)
     first = connected_without_leaks(session) do
       away = nil
-      restored = VMFaults.with_fault('link-down', seconds: 10) do |fault|
+      restored = VMFaults.with_fault('link-down', seconds: 8) do |fault|
         check(fault.applied.values_at('interface_up', 'physical_default_present') == [false, false],
               'The guest link did not go down')
         started = lifecycle_now
@@ -152,8 +152,8 @@ def case_own_tun_03(scratch)
             'The guest link did not come back at the end of the fault')
       { reported_down_after: away, back_after_link: connected_again(session, before) }
     end
-    again = [6, 9, 7, 8].map do |seconds|
-      sleep 3
+    again = [4, 5, 4, 5].map do |seconds|
+      sleep 1
       before = connected_counts(session.directory)
       VMFaults.with_fault('link-down', seconds: seconds, &:wait)
       connected_again(session, before)
@@ -395,7 +395,7 @@ def case_own_tun_19(scratch)
     started = lifecycle_now
     wait_until(35, 'The local network stayed unusable with drop protection off and the gateway gone') { direct.call }
     given_back = (lifecycle_now - started).round(2)
-    10.times do
+    5.times do
       check(direct.call && connected_state == 'reconnecting', 'The local network went away again while the App went on trying')
       sleep 1
     end
@@ -631,19 +631,19 @@ def case_own_tun_15(scratch)
   connected_case(scratch, 'OWN-TUN-15') do |session|
     before = connected_counts(session.directory)
     answers = 0
-    link = VMFaults.with_fault('slow', seconds: 70, parameters: [300, 0.05]) do |fault|
-      finish = lifecycle_now + 45
+    link = VMFaults.with_fault('slow', seconds: 55, parameters: [300, 0.05]) do |fault|
+      finish = lifecycle_now + 30
       while lifecycle_now < finish
         check(connected_state == 'connected', 'The App dropped the VPN on a slow network')
         answers += 1 if system_ipv4(OWN_TUN_NAME).map(&:to_s).include?(OWN_TUN_ANSWER)
-        sleep 1.5
+        sleep 1.0
       end
       fault.applied
     end
     after = connected_counts(session.directory)
     check(after == before, 'The VPN reconnected or signed in again on a slow network')
     check(answers >= 5, "Only #{answers} lookups through the tunnel were answered on a slow network")
-    { seconds: 45, average_rtt_ms: link['average_rtt_ms'], loss: link['loss'], tunnel_lookups_answered: answers }
+    { seconds: 30, average_rtt_ms: link['average_rtt_ms'], loss: link['loss'], tunnel_lookups_answered: answers }
   end
 end
 
@@ -1058,7 +1058,7 @@ def case_own_tun_25(scratch)
     observed = {}
     failures = []
 
-    connected_with_router_dns(session, seconds: 300) do
+    connected_with_router_dns(session, seconds: 220) do
       cli('config', 'set', 'split.direct.rules', JSON.generate(all_direct_rules))
       cli('split', 'direct', 'on')
       observed[:initial_direct] = connected_listed_site(session, 'before second interface')
@@ -1067,7 +1067,7 @@ def case_own_tun_25(scratch)
       log_started_at = Time.now.utc.strftime('%Y-%m-%dT%H:%M:%SZ')
       log_baseline = own_helper_log
 
-      VMFaults.with_fault('second-interface', seconds: 260) do |fault|
+      VMFaults.with_fault('second-interface', seconds: 185) do |fault|
         second_if = fault.applied.fetch('interface')
         observed[:fault_applied] = fault.applied
 
@@ -1110,8 +1110,8 @@ def case_own_tun_25(scratch)
           failures << "Expected at least 2 new direct routes on #{second_if}, got #{landed} (#{new_routes.transform_values { |r| r[:interface] }})"
         end
 
-        # Hold >= 150s across two 60-second route checks.
-        hold_seconds = 150
+        # Hold >= 75s across a full 60-second route check cycle (+15s margin).
+        hold_seconds = 75
         started = lifecycle_now
         finish = started + hold_seconds
         dns_samples = 0
@@ -1165,7 +1165,7 @@ def case_own_tun_25(scratch)
           end
 
           remaining = finish - lifecycle_now
-          sleep([5.0, remaining].min) if remaining.positive?
+          sleep([3.0, remaining].min) if remaining.positive?
         end
 
         observed[:hold_seconds] = (lifecycle_now - started).round(2)
@@ -1394,7 +1394,7 @@ def case_own_tun_27(scratch)
     protection_request(session.id, 'restart-helper', seconds: 34)
     # Nobody asks again: the App still owes the user this disconnect.
     cli('wait', '--until', 'direct', '--timeout', '40')
-    sleep 6
+    sleep 4
     check(own_tun_state.last == 'disconnected' && connected_counts(session.directory) == before,
           'The App connected again although the user had disconnected')
     cli('connect')

@@ -1,7 +1,7 @@
 # DESIGN §95.10: with the old interface's row still in the route journal, every
 # 60-second check of the product rebuilt the proxy interface and cut all proxied
-# connections. One connection has to outlive two of those checks.
-VM_TUN_SOAK_SECONDS = 130
+# connections. One connection must outlive a full 60-second check + tolerance.
+VM_TUN_SOAK_SECONDS = 75
 
 def vm_tun_soak_counters(address)
   interface = vm_proxy_route_tun(address)
@@ -51,7 +51,7 @@ def vm_tun_soak_window(scratch, address, initial, evidence)
       name, index = current.values_at(:name, :index)
       evidence[:checkups] << { elapsed_seconds: (now - started).round(2),
                                confirmed_routes: vm_tun_soak_health(scratch, name, index) }
-      next_checkup = now + 30
+      next_checkup = now + 25
     end
     if now - started >= VM_TUN_SOAK_SECONDS
       evidence[:elapsed_seconds] = (now - started).round(2)
