@@ -172,6 +172,7 @@ pub(super) fn resolve_verified_binary() -> Result<PathBuf, &'static str> {
     if cfg.path.is_file() {
         return Ok(cfg.path.clone());
     }
+    #[cfg(any(test, feature = "test-stubs"))]
     if let Ok(env_path) = std::env::var("ALWAYSCONNECT_TEST_PROXY_ENGINE") {
         let p = PathBuf::from(env_path);
         if p.is_file() {

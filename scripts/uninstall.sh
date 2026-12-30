@@ -217,6 +217,7 @@ remove "$R/Library/Application Support/AlwaysConnect-proxy-engine"
 remove "$R/Library/PrivilegedHelperTools/AlwaysConnect-hysteria"
 remove "$R/Library/Application Support/AlwaysConnect-hysteria-client"
 remove "$R/Library/Application Support/AlwaysConnect-hysteria"
+remove "$R/Library/Application Support/AlwaysConnect-test-env"
 remove "$R/Library/Application Support/AlwaysConnect"
 remove "$R/Library/Logs/AlwaysConnect"
 

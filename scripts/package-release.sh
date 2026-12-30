@@ -92,6 +92,15 @@ for bundled in app.rglob("*"):
         contents = bundled.read_bytes()
         if any(marker in contents for marker in markers):
             sys.exit(f"Build-machine path found in {bundled.relative_to(app)}; not packaging")
+# Production App, Helper and CLI binaries must never carry compiled-out test
+# env hooks (DESIGN §149).
+for rel in ("Contents/MacOS/AlwaysConnect", "Contents/Resources/AlwaysConnectHelper", "Contents/Resources/alwaysconnect"):
+    target = app / rel
+    if target.is_file():
+        raw = target.read_bytes()
+        for forbidden in (b"ALWAYSCONNECT_TEST_PROXY_ENGINE", b"ALWAYSCONNECT_RELAY_LOG"):
+            if forbidden in raw:
+                sys.exit(f"Forbidden test env string {forbidden.decode()} found in {rel}; not packaging")
 PY
 BUILT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 [ "$BUILT" = "$PLIST_VERSION" ] || { echo "built App reports $BUILT, expected $PLIST_VERSION" >&2; exit 1; }

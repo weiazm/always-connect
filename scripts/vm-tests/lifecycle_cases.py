@@ -1,7 +1,7 @@
 """Registered lifecycle cases that need the disposable guest's console or root."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 import json
 from pathlib import Path
 import re
@@ -52,20 +52,23 @@ def _launch(guest, output, case_id):
 @contextmanager
 def _observe_detached_case(guest, output, case_id):
     reason = ""
-    try:
-        _launch(guest, output, case_id)
-        yield
-    except Exception as error:
-        reason = str(error)[:200]
-        raise
-    finally:
-        if (output / "heartbeat").is_file() and not (output / "exit-code").is_file():
-            # The guest half reports it: its result is what the reader sees first.
-            (output / "orchestration-failed").write_text(reason, encoding="utf-8")
-            # Leave the inner run enough time to disarm its recovery lease.
-            # The caller closes the clone if the runner is still unsettled.
-            with suppress(RuntimeError):
-                _await_file(output, "exit-code", 45)
+    host = _host()
+    marker_ctx = host.test_env_marker(guest) if case_id in host.GRAPHICAL_UPDATE_CASES else nullcontext()
+    with marker_ctx:
+        try:
+            _launch(guest, output, case_id)
+            yield
+        except Exception as error:
+            reason = str(error)[:200]
+            raise
+        finally:
+            if (output / "heartbeat").is_file() and not (output / "exit-code").is_file():
+                # The guest half reports it: its result is what the reader sees first.
+                (output / "orchestration-failed").write_text(reason, encoding="utf-8")
+                # Leave the inner run enough time to disarm its recovery lease.
+                # The caller closes the clone if the runner is still unsettled.
+                with suppress(RuntimeError):
+                    _await_file(output, "exit-code", 45)
 
 
 def _await_file(output, name, seconds):

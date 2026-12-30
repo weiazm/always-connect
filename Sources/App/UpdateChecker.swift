@@ -94,14 +94,20 @@ final class UpdateChecker: ObservableObject {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0"
 
     /// The releases list. `AlwaysConnectReleasesAPI` in Info.plist, so a
-    /// fork points at its own; ALWAYSCONNECT_UPDATE_URL overrides it for
-    /// the local harness.
+    /// fork points at its own; ALWAYSCONNECT_UPDATE_URL overrides it only
+    /// when test overrides are authorized (DESIGN.md §149). Only HTTPS is
+    /// accepted in production (127.0.0.1 HTTP allowed for test harnesses).
     static var feedURL: URL? {
-        if let override = ProcessInfo.processInfo.environment["ALWAYSCONNECT_UPDATE_URL"], !override.isEmpty {
-            return URL(string: override)
+        if let override = TestEnvOverrides.value("ALWAYSCONNECT_UPDATE_URL") {
+            guard let url = URL(string: override), TestEnvOverrides.isAllowedFeedURL(url) else { return nil }
+            return url
         }
-        return (Bundle.main.object(forInfoDictionaryKey: "AlwaysConnectReleasesAPI") as? String)
-            .flatMap(URL.init(string:))
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "AlwaysConnectReleasesAPI") as? String,
+              let url = URL(string: raw),
+              TestEnvOverrides.isAllowedFeedURL(url) else {
+            return nil
+        }
+        return url
     }
 
     private enum Key {
@@ -165,7 +171,7 @@ final class UpdateChecker: ObservableObject {
     /// One request now (the "检查更新" button, or a due check).
     func check(done: @escaping (Outcome) -> Void) {
         guard !checking else { return }
-        guard let url = Self.feedURL else {
+        guard let url = Self.feedURL, TestEnvOverrides.isAllowedFeedURL(url) else {
             done(.unreadable)
             return
         }
@@ -183,7 +189,7 @@ final class UpdateChecker: ObservableObject {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
-        let session = URLSession(configuration: configuration)
+        let session = URLSession(configuration: configuration, delegate: FeedRedirectGuard.shared, delegateQueue: nil)
         session.dataTask(with: request) { [weak self] data, response, _ in
             session.finishTasksAndInvalidate()
             let http = response as? HTTPURLResponse
@@ -338,12 +344,11 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
-    /// The environment for install.sh: this App's releases list, so a
-    /// fork's App updates from the fork.
-    private static var scriptEnvironment: [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        if let feed = feedURL?.absoluteString { env["ALWAYSCONNECT_RELEASES_API"] = feed }
-        return env
+    /// Whitelisted environment for install.sh (DESIGN.md §149): passes only
+    /// standard shell essentials plus this App's validated releases list, never
+    /// inheriting signer or download-prefix overrides in production builds.
+    static var scriptEnvironment: [String: String] {
+        TestEnvOverrides.installScriptEnvironment(feedURL: feedURL)
     }
 
     /// Runs the script to the end; its output is a few lines, each handed

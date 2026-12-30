@@ -16,6 +16,7 @@ const LIMIT: u64 = 1_000_000;
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn path() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-stubs"))]
     if let Some(p) = std::env::var_os("ALWAYSCONNECT_RELAY_LOG") {
         return Some(PathBuf::from(p));
     }

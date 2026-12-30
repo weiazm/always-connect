@@ -56,7 +56,7 @@ for file in Sources/App/*.swift Sources/Shared/*.swift; do
         *) SOURCES+=("$file") ;;
     esac
 done
-swiftc -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name GeoUpdateTest "${SOURCES[@]}" \
+swiftc -D ALWAYSCONNECT_TEST_ENV -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name GeoUpdateTest "${SOURCES[@]}" \
     core/scripts/GeoUpdateTest.swift core/target/release/libalwaysconnect_core.a \
     -o "$WORK/GeoUpdateTest" > "$WORK/swift.log" 2>&1 || { cat "$WORK/swift.log"; exit 1; }
 ALWAYSCONNECT_GEO_DIR="$WORK/geo" ALWAYSCONNECT_GEO_FEED="http://127.0.0.1:$PORT" "$WORK/GeoUpdateTest" "$WORK/feed"
