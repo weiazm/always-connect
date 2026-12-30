@@ -8443,3 +8443,10 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与原因**：`--script-tun` 模式下 OpenConnect 进程内重连走 `begin_script_tun_reconnect` / `finish_script_tun_reconnect`（`core/src/oc_engine/split.rs`），此前只重装 PF 与直连路由，漏了结算旧隧道稳定时长（`settle_tunnel_stability`）、刷新新隧道建立时间（`tunnel_connected_at_ms`）、清除陈旧的 `server_disconnected` 标记以及发出 `reroute::CONNECTION`。
 - **做法**：在 `begin_script_tun_reconnect` 先结算旧隧道稳定计时并发出 `reroute::CONNECTION`；在 `finish_script_tun_reconnect` 隧道重新确认后（`c.tunnel_if.is_some()`）兜底结算稳定计时、刷新 `c.tunnel_connected_at_ms = Some(self.now_ms())`、清零 `server_disconnected` / `server_disconnect_reason` 并发出 `reroute::CONNECTION`，与 `attempt-reconnect` / `reconnect` 钩子行为对齐。
 - **验证级别**：Rust 核心单测（`oc_engine::r2_core_tests::script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes`），覆盖满 60 秒稳定重置与短于 60 秒不重置两条路径，修复前确认失败、修复后通过。
+
+### 154.2 重连途中登录期封网失败立即标记重装并启动 1 秒重试（R2-7D）
+
+- **现象与 60 秒漏流评估**：`attempt-reconnect` / `reconnect`（路由未确认）/ `connect`（网关地址未获准）/ `reject_certificate` / `child_exited` 直接调用 `require_login_hold`；此前该函数失败只设 `pf_error` 而不设 `c.pf_needs_load = true`，导致 `schedule_repair` 认为无未完成工作而不排程 1 秒重试，拖到 60 秒巡检（`pf_audit_due`）才补救。
+  - **这 60 秒是否漏流量**：常规连接态规则底部仍是 `block drop out quick all`（自建连接 `allow_direct_egress_when_connected == false`），因此只要 PF 原先处于启用且已装载连接态规则，走 VPN 的普通流量不会经物理口漏出；但**(1)** 分流开启时旧锚点里仍保留 `<ac_direct>` 直连表、本地 DNS 53 放行与全端口网关放行，未收紧为登录期规则；**(2)** 若此前 PF 被外部关掉（`pfctl -d`）、前一次装载已失败导致锚点为空、或物理网卡已切换，则这 60 秒内保护处于未确认/未生效状态，**可能出现全量漏流**。
+- **做法**：在 `require_login_hold`（`core/src/oc_engine/lifecycle/process.rs`）内部统一维护 `c.pf_needs_load`（失败或缺少网关地址时置 `true`，装载并验证成功或断线保护在锁内被关掉时清 `false` 并刷新 `last_pf_audit`），一次性覆盖所有 6 处调用，触发 `schedule_repair` 以 1 s → 2 s → 4 s 退避立即重试，不再苦等 60 秒巡检。
+- **验证级别**：Rust 核心单测（`oc_engine::r2_core_tests::require_login_hold_failure_marks_pf_needs_load_and_schedules_repair`），注入 `pfctl` 故障并保持网络事实不变且距 60 秒巡检尚远，验证失败立刻置 `pf_needs_load = true` 与排程修复，故障解除后数秒内自动补装，修复前确认失败、修复后通过。

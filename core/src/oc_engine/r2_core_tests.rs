@@ -511,3 +511,110 @@ fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes(
     }
     engine.stop(false, false);
 }
+
+/// R2-7D (DESIGN §154.2): When `require_login_hold` fails during an in-process
+/// reconnect (`attempt-reconnect` / `reconnect` / `connect`), it must set
+/// `c.pf_needs_load = true` so `schedule_repair` retries in 1 s instead of
+/// waiting up to 60 s for the minute PF audit.
+#[test]
+fn require_login_hold_failure_marks_pf_needs_load_and_schedules_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail_flag = dir.path().join("fail-pf");
+    let pfctl = dir.path().join("pfctl");
+    std::fs::write(
+        &pfctl,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\ncase \"$*\" in\n  -E) echo 'Token : 77' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n  '-s Interfaces -v') echo 'en0' ;;\n  '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n  *'-s rules') cat '{}' 2>/dev/null || true ;;\n  *'-F rules') : > '{}' ;;\n  *'-f -') cat > '{}' ;;\n  *) cat >/dev/null ;;\nesac\n",
+            fail_flag.display(),
+            dir.path().join("rules").display(),
+            dir.path().join("rules").display(),
+            dir.path().join("rules").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(60),
+        pfctl: Some(pfctl.to_string_lossy().into_owned()),
+    }));
+    let engine = Engine::new(
+        Config {
+            no_routes: true,
+            test_active: true,
+            drop_protection: true,
+            login_port: Some(443),
+            login_gateways: vec!["198.51.100.7".into()],
+            physical_if: "en0".into(),
+            support_dir: dir.path().to_string_lossy().into_owned(),
+            boot_session: "B1".into(),
+            script_path: "/usr/bin/true".into(),
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        Arc::clone(&guard),
+    );
+
+    // Prime physical facts so later NetWatch events see unchanged facts and
+    // must rely on `schedule_repair` (not a fact diff or 60 s audit).
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.watching = true;
+        c.physical_gateway = Some("192.0.2.1".into());
+        c.last_pf_audit = Instant::now();
+        c.last_route_audit = Instant::now();
+        engine.shared.refresh_network(&mut c);
+    }
+
+    // Fail pfctl during `attempt-reconnect`: `pf_needs_load` MUST become true
+    // and `schedule_repair` MUST arm the 1 s repair retry immediately.
+    std::fs::write(&fail_flag, "1").unwrap();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.hook_fired = true;
+        c.last_pf = Some(("utun99".into(), vec!["198.51.100.7".into()]));
+        engine.shared.handle_hook(&mut c, "attempt-reconnect");
+        assert!(
+            c.pf_needs_load,
+            "failed require_login_hold during attempt-reconnect must set pf_needs_load = true"
+        );
+        assert!(c.pf_error.is_some());
+        engine.shared.schedule_repair(&mut c);
+        assert!(
+            c.repair.next.is_some(),
+            "schedule_repair must arm immediate 1 s retry when pf_needs_load is true"
+        );
+    }
+
+    // Clear the pfctl fault and confirm the scheduled repair recovers well
+    // before the 60 s minute audit without any network fact change.
+    std::fs::remove_file(&fail_flag).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let done = {
+            let c = engine.shared.core.lock().unwrap();
+            !c.pf_needs_load && c.pf_error.is_none()
+        };
+        if done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled repair must reload login PF within seconds instead of waiting 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(guard.is_holding_locked());
+    engine.stop(false, false);
+}
