@@ -35,10 +35,14 @@ def obs_login_progress
 end
 
 def obs_guarded_login(scratch, protected_login: true, drop_protection: 'off', fault: 'observability-gateway',
-                      fault_seconds: 65, run_seconds: 150, offline: 60)
+                      fault_seconds: 65, run_seconds: 150, offline: 60, leave_keychain_prompt_open: false)
   result = nil
   reopened_for_cleanup = false
+  waiting_after_disconnect = nil
   receipt = vm_fault_run(scratch, seconds: run_seconds, offline: offline) do |finish|
+    prev_user_out, _, prev_user_status = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
+    had_prev_user = prev_user_status.success?
+    prev_user = prev_user_out.strip
     begin
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.on_demand_enabled', 'off')
@@ -69,10 +73,50 @@ def obs_guarded_login(scratch, protected_login: true, drop_protection: 'off', fa
         cli('wait', '--until', 'direct', '--timeout', '15')
         reopened_for_cleanup = true
       end
+      if leave_keychain_prompt_open
+        # OBS-02 (DESIGN §125.19) intentionally leaves the macOS SecurityAgent
+        # keychain dialog unclicked through disconnect and `alwaysconnect run`
+        # rollback, so status['waiting'] truthfully remains 'keychain' here.
+        waiting_after_disconnect = cli_json('status')['waiting']
+      else
+        last_status = nil
+        begin
+          wait_until(8, 'The guest App stayed waiting for input after disconnect') do
+            last_status = cli_json('status')
+            last_status['waiting'].nil?
+          end
+        rescue RuntimeError => error
+          raise VMFaults::Error.new('fail', safe_error(error.message),
+                                    waiting: last_status&.fetch('waiting', nil),
+                                    connection: last_status&.fetch('connection', nil))
+        end
+      end
+      if had_prev_user
+        Open3.capture3('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', prev_user)
+      else
+        Open3.capture3('/usr/bin/defaults', 'delete', 'group.com.alwaysconnect.app', 'username')
+      end
     end
     finish.call
   end
-  result.merge(run_exit: receipt.fetch(:exit), reopened_for_cleanup: reopened_for_cleanup)
+  # After `vm_fault_run` has verified rollback with the OS keychain prompt still
+  # open, restart the App once so macOS dismisses its SecurityAgent dialog and
+  # reuse_gate sees `waiting == nil` even on a shared clone.
+  if leave_keychain_prompt_open && !cli_json('status')['waiting'].nil?
+    cli('app', 'quit')
+    wait_for_app_quit
+    open_app
+    wait_until(22, 'The guest App did not reopen after dismissing the keychain prompt') do
+      Open3.capture3(CLI, 'version').last.success?
+    end
+    wait_until(8, 'The guest App stayed waiting for input after restart') do
+      cli_json('status')['waiting'].nil?
+    end
+    reopened_for_cleanup = true
+  end
+  extra = { run_exit: receipt.fetch(:exit), reopened_for_cleanup: reopened_for_cleanup }
+  extra[:waiting_after_disconnect] = waiting_after_disconnect if leave_keychain_prompt_open
+  result.merge(extra)
 end
 
 def obs_proxy_failure(scratch)
@@ -162,7 +206,7 @@ def case_obs_09(scratch)
 end
 
 def case_obs_02(scratch)
-  obs_guarded_login(scratch) do
+  obs_guarded_login(scratch, leave_keychain_prompt_open: true) do
     snapshot = cli_json('diag', 'snapshot').fetch('result').fetch('text')
     check(snapshot.match?(/^pf .*kind=login rules=[1-9]/), 'The snapshot did not verify the installed login rules')
     check(snapshot.match?(/^pf-holder=\S+ gateways=[1-9]\d* port=443$/), 'The login rules let no gateway through')
