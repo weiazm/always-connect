@@ -257,4 +257,36 @@ mod tests {
         assert_eq!(r4, r3 + 1, "consecutive forget must increment revision (not *= 1)");
         assert!(gate.ledger().hits.is_empty());
     }
+
+    #[test]
+    fn commit_converges_on_new_observation_and_wakes_immediately_when_done_equals_ticket() {
+        let gate = Arc::new(DirectGate::default());
+        open(&gate, &[SITE], &[SITE]);
+        let asked = std::cell::Cell::new(false);
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || asked.set(true)));
+        assert!(asked.get(), "new policy observation must converge even when already settled");
+        assert_eq!(gate.begin(), 1, "revision must increment from 0 to 1 (kills += -> *=)");
+
+        // Settled & unchanged observation must NOT converge (kills && -> || on settled && !changed).
+        let asked2 = std::cell::Cell::new(false);
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || asked2.set(true)));
+        assert!(!asked2.get(), "unchanged settled observation must not wake engine");
+
+        // Waiting for unsettled address wakes promptly when done == ticket (kills < -> <=).
+        let gate2 = Arc::new(DirectGate::default());
+        open(&gate2, &[], &[]);
+        let eng = gate2.clone();
+        let started = Instant::now();
+        assert!(gate2.commit(answer("new.example", SITE, true), &|| true, move || {
+            let eng = eng.clone();
+            std::thread::spawn(move || {
+                eng.begin();
+                open(&eng, &[SITE], &[SITE]);
+            });
+        }));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "done == ticket must wake immediately instead of waiting PATIENCE"
+        );
+    }
 }

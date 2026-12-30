@@ -1788,22 +1788,24 @@ esac
     assert!(loads() > before_refresh, "blocking hold with direct_table=true & strict_dns=false must reload DNS");
 
     // 11. apply_locked staging checks (658:35, 660:65, 660:86).
+    let mut staged_base = direct_only.clone();
+    staged_base.tunnel_if = "utun4".into();
     let table_ops = || std::fs::read_to_string(&log).unwrap_or_default().matches("-t direct_ips -T").count();
     let before_bd_loads = loads();
     let before_bd_table = table_ops();
-    assert_eq!(guard.apply(&h2, false, &direct_only), None);
+    assert_eq!(guard.apply(&h2, false, &staged_base), None);
     assert_eq!(loads() - before_bd_loads, 1, "block_direct=true must load once without staging");
     assert_eq!(table_ops(), before_bd_table, "block_direct=true must not flush direct table");
 
     // Already holding base (connected=false, block_direct=true): applying connected=false, block_direct=false skips staging (1 load).
-    let mut unblocked = direct_only.clone();
+    let mut unblocked = staged_base.clone();
     unblocked.block_direct = false;
     let l1 = loads();
     assert_eq!(guard.apply(&h2, false, &unblocked), None);
     assert_eq!(loads() - l1, 1, "already staged base must load once");
 
     // Reset to base (connected=false, block_direct=true), then apply connected=true, block_direct=false: connected differs -> must stage (2 loads).
-    assert_eq!(guard.apply(&h2, false, &direct_only), None);
+    assert_eq!(guard.apply(&h2, false, &staged_base), None);
     let l2 = loads();
     assert_eq!(guard.apply(&h2, true, &unblocked), None);
     assert_eq!(loads() - l2, 2, "different connected flag must stage base before table replace");
