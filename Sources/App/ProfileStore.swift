@@ -659,6 +659,38 @@ struct AppSettings: Codable, Equatable {
     /// see the wizard again.
     var wizardCompleted: Bool?
 
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        notificationAggregation = try c.decodeIfPresent(Bool.self, forKey: .notificationAggregation) ?? true
+        globalHotkeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalHotkeyEnabled) ?? false
+        hotkeyKeyCode = try c.decodeIfPresent(UInt16.self, forKey: .hotkeyKeyCode)
+        hotkeyModifiers = try c.decodeIfPresent(UInt.self, forKey: .hotkeyModifiers)
+        hotkeyCharacters = try c.decodeIfPresent(String.self, forKey: .hotkeyCharacters)
+        dropProtection = try c.decodeIfPresent(Bool.self, forKey: .dropProtection)
+        connectionMode = try c.decodeIfPresent(String.self, forKey: .connectionMode)
+        clientCertificate = try c.decodeIfPresent(String.self, forKey: .clientCertificate)
+        directGroups = try c.decodeIfPresent([String].self, forKey: .directGroups)
+        directCustom = try c.decodeIfPresent([String].self, forKey: .directCustom)
+        directSites = try c.decodeIfPresent([DirectSite].self, forKey: .directSites)
+        directExceptions = try c.decodeIfPresent([String].self, forKey: .directExceptions)
+        autoLAN = try c.decodeIfPresent(Bool.self, forKey: .autoLAN)
+        networksMigrated = try c.decodeIfPresent(Bool.self, forKey: .networksMigrated)
+        presetsDropped = try c.decodeIfPresent(Bool.self, forKey: .presetsDropped)
+        approvalCard = try c.decodeIfPresent(Bool.self, forKey: .approvalCard)
+        onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled)
+        onDemandRules = try c.decodeIfPresent([OnDemandRule].self, forKey: .onDemandRules)
+        egressProtection = try c.decodeIfPresent(EgressProtection.self, forKey: .egressProtection)
+        tunnelDNS = try c.decodeIfPresent(TunnelDNSSettings.self, forKey: .tunnelDNS)
+        proxyRoutes = try c.decodeIfPresent([ProxyRoute].self, forKey: .proxyRoutes)
+        directPaused = try c.decodeIfPresent(Bool.self, forKey: .directPaused)
+        proxiesPaused = try c.decodeIfPresent(Bool.self, forKey: .proxiesPaused)
+        egressPausedRules = try c.decodeIfPresent([UInt32].self, forKey: .egressPausedRules)
+        siteListsAutoUpdate = try c.decodeIfPresent(Bool.self, forKey: .siteListsAutoUpdate)
+        wizardCompleted = try c.decodeIfPresent(Bool.self, forKey: .wizardCompleted)
+    }
+
     var isSiteListsAutoUpdateOn: Bool { siteListsAutoUpdate ?? true }
     var isDropProtectionOn: Bool { dropProtection ?? true }
     var isApprovalCardOn: Bool { approvalCard ?? true }

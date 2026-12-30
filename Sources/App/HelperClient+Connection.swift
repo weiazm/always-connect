@@ -1392,12 +1392,3 @@ extension HelperClient {
         }
     }
 }
-
-@_silgen_name("ac_gateway_system_bootstrap")
-private func ac_gateway_system_bootstrap(_ held: Int32) -> Bool
-@_silgen_name("ac_gateway_literal")
-private func ac_gateway_literal(_ host: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_cisco_release_session")
-private func ac_cisco_release_session() -> UInt32
-
-@_silgen_name("ac_login_direct_route") private func ac_login_direct_route() -> Bool
