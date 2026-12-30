@@ -1119,17 +1119,10 @@ impl Guard {
         // the complete blocking rules from `saved` so crashes right after
         // writing guard.json (initial load or server/allowlist reload) install
         // the exact new blocking policy rather than an empty or stale anchor (§145.3).
-        let lan_closed = saved.inputs.lan_closed
-            || (!saved.inputs.physical_if.is_empty()
-                && lan_left_out(&saved.inputs.allow_networks, &own_lan_addresses()).unwrap_or(false));
-        s.login.lan_closed = lan_closed;
-        let confirmed = if let Some(port) = saved.inputs.login_port {
+        let confirmed = if let Some(mut next) = s.login.adopt(&saved.inputs, saved.inputs.login_port) {
             s.own_generation = s.own_generation.max(saved.inputs.login_generation);
-            let preserved_allow = saved.inputs.tunnel_if.is_empty().then(|| saved.inputs.allow_networks.clone());
-            saved.inputs = Inputs::login(&saved.inputs.physical_if, saved.inputs.gateway_ips.clone(), port);
-            saved.inputs.allow_networks = preserved_allow.unwrap_or_else(|| s.login.on(&saved.inputs.physical_if));
-            saved.inputs.lan_closed = lan_closed;
-            saved.inputs.login_generation = s.own_generation;
+            next.login_generation = s.own_generation;
+            saved.inputs = next;
             saved.connected = false;
             saved.direct = None;
             s.direct.clear();
