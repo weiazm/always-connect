@@ -309,6 +309,39 @@ fn candidate_readback_failure_restores_the_verified_empty_block() {
     assert_eq!(calls, ["empty", "carrier", "empty"]);
 }
 
+/// R4-4 (review4-a): `apply_deadline_rules` MUST persist `guard.json` BEFORE
+/// invoking `pfctl -f -` (§145.3) and MUST propagate `lan_closed` into `guard.json`.
+#[test]
+fn r4_4_deadline_persists_guard_before_pf_load_and_preserves_lan_closed() {
+    let fixture = Fixture::new();
+    // Augment stub pfctl to check whether guard.json already exists on disk at `-f -` time.
+    let tool = fixture.dir.join("pfctl");
+    let orig = fs::read_to_string(&tool).unwrap();
+    let patched = orig.replace(
+        "cat > \"$D/rules\"",
+        "if [ -f \"$D/guard.json\" ]; then echo guard-before-load >> \"$D/calls\"; else echo guard-missing-at-load >> \"$D/calls\"; fi\n        cat > \"$D/rules\"",
+    );
+    fs::write(&tool, patched).unwrap();
+
+    fixture.guard.close_lan(true);
+    let holder = fixture.guard.new_own_holder();
+    let token = fixture.arm(&holder, Duration::from_secs(3));
+    assert_ne!(token, 0);
+    assert_eq!(fixture.finish(token), Ok(()));
+
+    let calls = fixture.read("calls");
+    assert!(
+        calls.contains("guard-before-load") && !calls.contains("guard-missing-at-load"),
+        "R4-4: guard.json must be written BEFORE pfctl -f - runs: {calls}"
+    );
+    let saved = fs::read_to_string(fixture.dir.join("guard.json")).unwrap();
+    assert!(
+        saved.contains("\"lanClosed\":true"),
+        "R4-4: deadline guard.json must persist lanClosed=true when LAN direct is off: {saved}"
+    );
+    fixture.guard.release(None, reason::USER);
+}
+
 #[test]
 fn only_a_current_direct_generation_can_arm() {
     let fixture = Fixture::new();

@@ -719,3 +719,106 @@ fn sync_on_path_with_local_ip_revokes_live_entrance_when_same_network_local_ip_c
         "same-network local IP change must revoke stale-source-IP managed entrance"
     );
 }
+
+/// R4-5 (review4-a): When `reconcile_worker` sees `fingerprints.is_empty()`
+/// while terminating a running generation whose child ignores SIGTERM briefly,
+/// it MUST drop `LockRank::SplitProxyManaged` (`inner`) BEFORE `terminate_now()`
+/// so concurrent disconnect/status/stream-drop callers are not blocked for 2 s.
+#[test]
+fn r4_5_empty_fingerprints_drops_manager_lock_before_terminating_child() {
+    use super::{configure_binary, reconcile_worker, GenerationLease, HostResolver, ManagedManager};
+    use crate::split_proxy::{Routing, Table};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = dir.path().join("fake-proxy");
+    // Dummy executable just to pass `resolve_verified_binary` (non-root mode).
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    configure_binary(fake_bin, None, true);
+
+    // Spawn a real child that confirms `trap '' TERM` is armed before reconcile runs,
+    // so `terminate_now()` sleeps ~2 s before SIGKILL.
+    let ready_file = dir.path().join("term-trapped");
+    let child = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!(
+                "trap '' TERM; touch '{}'; while :; do sleep 0.2; done",
+                ready_file.display()
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !ready_file.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready_file.exists(), "child armed SIGTERM trap");
+    let lease = GenerationLease::new(1, child);
+
+    let mgr = ManagedManager::isolated_for_test();
+    let mk_spec = |host: &str| {
+        ManagedSpec::Trojan(trojan::TrojanSpec {
+            host: host.into(),
+            port: 443,
+            password: "pw".into(),
+            sni: Some(host.into()),
+            pin_sha256: None,
+            via_cisco: false,
+        })
+    };
+    let spec = mk_spec("proxy.example");
+    mgr.install_test_lease(1, spec.clone(), lease);
+
+    // Replace with an unresolvable hostname while the SIGTERM-ignoring child is running.
+    let bad_spec = mk_spec("unresolvable.invalid");
+    let mut specs = BTreeMap::new();
+    specs.insert(1, bad_spec);
+    let routing = Routing::new(Table::default());
+    let empty_resolver: HostResolver = Arc::new(|_| Vec::new());
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let inner = Arc::clone(&mgr.inner);
+    let ready_cv = Arc::clone(&mgr.ready_cv);
+    let idle_cv = Arc::clone(&mgr.idle_cv);
+    let rev = {
+        let mut st = inner.lock().unwrap();
+        st.specs = specs.clone();
+        st.desired_rev += 1;
+        st.reconciling_rev = Some(st.desired_rev);
+        st.desired_rev
+    };
+    let worker = std::thread::spawn(move || {
+        reconcile_worker(
+            inner,
+            ready_cv,
+            idle_cv,
+            rev,
+            2,
+            specs,
+            routing,
+            Some(empty_resolver),
+            None,
+        );
+        let _ = done_tx.send(());
+    });
+
+    // Give the worker 150 ms to reach `fingerprints.is_empty()` and start `terminate_now()` (~2 s).
+    std::thread::sleep(Duration::from_millis(150));
+    let t0 = Instant::now();
+    let _count = mgr.running_process_count();
+    let lock_wait = t0.elapsed();
+    let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    let _ = worker.join();
+    assert!(
+        lock_wait < Duration::from_millis(400),
+        "R4-5: ManagerInner lock was held across terminate_now() for {lock_wait:?}"
+    );
+}

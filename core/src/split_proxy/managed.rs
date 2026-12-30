@@ -717,22 +717,14 @@ impl ManagedManager {
         let ready_cv = self.ready_cv.clone();
         let idle_cv = self.idle_cv.clone();
         let gen_id = self.next_gen.fetch_add(1, Ordering::AcqRel);
-        std::thread::Builder::new()
-            .name("ac-proxy-reconcile".into())
-            .spawn(move || {
-                reconcile_worker(
-                    inner,
-                    ready_cv,
-                    idle_cv,
-                    rev,
-                    gen_id,
-                    specs,
-                    routing,
-                    resolver,
-                    tunnel_if,
-                );
-            })
-            .ok();
+        if std::thread::Builder::new().name("ac-proxy-reconcile".into()).spawn(move || {
+            reconcile_worker(inner, ready_cv, idle_cv, rev, gen_id, specs, routing, resolver, tunnel_if);
+        }).is_err() {
+            let mut st = self.inner.lock().unwrap();
+            if st.reconciling_rev == Some(rev) { st.reconciling_rev = None; }
+            drop(st);
+            self.ready_cv.notify_all();
+        }
     }
 
     pub fn running_socks_for(&self, spec: &ManagedSpec) -> Option<Server> {
@@ -1039,12 +1031,12 @@ fn reconcile_worker(
         }
         for idx in fingerprints.keys() { state.unresolved.remove(idx); }
         if fingerprints.is_empty() {
-            if let Some(old) = state.current.take() {
+            let old_lease = state.current.take().and_then(|old| {
                 old.stop_monitor.store(true, Ordering::Release);
-                if let Some(lease) = old.lease {
-                    lease.terminate_now();
-                }
-            }
+                old.lease
+            });
+            drop(state);
+            if let Some(lease) = old_lease { lease.terminate_now(); }
             return;
         }
         if let Some(cur) = &state.current {

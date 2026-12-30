@@ -377,10 +377,11 @@ fn proxy_only_same_network_ip_change_refreshes_and_throttles_flapping() {
         deferred = session.update_network_at(net(&format!("192.168.127.{i}")), t0 + Duration::from_secs(1));
     }
     assert!(deferred.is_some(), "5th+ change must return cooldown duration for deferred retry");
-    // Before cooldown elapses, flush stays deferred.
-    assert!(session.flush_pending_ip_refresh(t0 + Duration::from_secs(5)).is_some());
-    // After cooldown expires, flush applies the LAST IP (.19) so proxy-only never gets stuck.
-    assert!(session.flush_pending_ip_refresh(t0 + Duration::from_secs(62)).is_none());
+    // Before cooldown elapses, re-applying the latest IP stays throttled.
+    assert!(session.update_network_at(net("192.168.127.19"), t0 + Duration::from_secs(5)).is_some());
+    // After cooldown expires, re-applying the latest IP (.19) succeeds cleanly.
+    assert!(session.update_network_at(net("192.168.127.19"), t0 + Duration::from_secs(62)).is_none());
+    assert_eq!(session.network_for_test().local_ip.as_deref(), Some("192.168.127.19"));
     let st: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
     assert_eq!(st["proxyOnly"], true);
     session.stop();
