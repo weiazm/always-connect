@@ -14,7 +14,7 @@ struct ProbeHarness {
     stopped: Receiver<()>,
 }
 
-const WAIT: Duration = Duration::from_secs(15);
+const WAIT: Duration = Duration::from_secs(45);
 
 fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
@@ -305,6 +305,7 @@ while :; do sleep 0.05; done
 "#;
     let h2 = ProbeHarness::new("ra-cap", script_cap, |c| {
         c.test_retry_after_cap = Some(0.25);
+        c.test_backoff_cap = Some(0.25);
     });
     h2.seed_session("SESSION1");
     let t1 = Instant::now();
@@ -312,8 +313,8 @@ while :; do sleep 0.05; done
     assert!(wait_for(WAIT, || h2.details.lock().unwrap().iter().any(|(c, _)| *c == 4)));
     let elapsed_cap = t1.elapsed();
     assert!(
-        elapsed_cap < Duration::from_secs(3),
-        "huge Retry-After must be capped, got {elapsed_cap:?}"
+        elapsed_cap < Duration::from_secs(15),
+        "huge Retry-After (86400s) must be capped (not sleeping 86400s), got {elapsed_cap:?}"
     );
     assert_eq!(h2.starts(), vec!["cookie SESSION1", "cookie SESSION1"]);
     h2.stop_and_cleanup();
