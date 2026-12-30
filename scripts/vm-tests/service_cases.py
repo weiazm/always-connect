@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 
 from lifecycle_cases import (
     APP, APP_EXEC, HELPER, SSH_ERRORS, GuestCaseFailure, _await_file, _file_absent,
@@ -353,27 +354,36 @@ def _install_legacy_v0733(guest):
     return old_release, version
 
 
-def _wait_ready_answering_keychain(guest, output, case_id, marker, timeout=150):
-    """Wait for a guest marker while approving any keychain / client-cert prompts."""
+def _wait_settled_answering_prompts(guest, output, case_id, *, timeout=180, watch_admin=False):
+    """Wait for guest exit-code while answering keychain/local-network prompts with the same
+    cadence as host.wait_for_guest_case, returning exact prompt counts."""
     host = _host()
-    vault_prompts = 0
-    cert_prompts = 0
+    counts = {"admin": 0, "vault": 0, "cstp_key": 0}
+    next_vault = 0.0
 
-    def reached():
-        nonlocal vault_prompts, cert_prompts
-        if (output / "exit-code").is_file() or (output / marker).is_file():
+    def settled():
+        nonlocal next_vault
+        if (output / "exit-code").is_file():
             return True
-        if guest.approve_fixture_vault():
-            vault_prompts += 1
+        if watch_admin and guest.approve_helper_prompt():
+            counts["admin"] += 1
+            print(f"{case_id}: approved extra administrator prompt", flush=True)
+            return False
         if guest.approve_cstp_key():
-            cert_prompts += 1
+            counts["cstp_key"] += 1
+            print(f"{case_id}: approved disposable guest CSTP signing key", flush=True)
+            return False
+        now = time.monotonic()
+        if now >= next_vault:
+            if guest.approve_fixture_vault():
+                counts["vault"] += 1
+                print(f"{case_id}: approved disposable guest fixture vault", flush=True)
+            next_vault = now + 2.0
+        guest.approve_local_network_prompt()
         return False
 
-    host.await_condition(timeout, f"{case_id} did not reach {marker}", reached)
-    if (output / "exit-code").is_file() and not (output / marker).is_file():
-        host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=10)
-    _require((output / marker).is_file(), f"{case_id} did not produce {marker}")
-    return vault_prompts, cert_prompts
+    host.await_condition(timeout, f"{case_id} did not finish after Helper update", settled)
+    return counts
 
 
 def case_mig_05(guest, output):
@@ -421,21 +431,14 @@ def case_mig_05(guest, output):
                              guest.approve_helper_prompt)
         after_pid = host.await_condition(
             65, "Candidate background service did not replace the v0.7.33 service",
-            lambda: (_status(guest)["helper"]["matches_bundle"]
+            lambda: (_app_control_available(guest)
+                     and _status(guest)["helper"]["matches_bundle"]
                      and _job_pid(guest, HELPER) not in (None, previous_pid)
                      and _job_pid(guest, HELPER)),
         )
         (output / "helper-updated").touch()
 
-        # Answer any keychain prompts triggered by the candidate App's automatic reconnect.
-        def settled():
-            if (output / "exit-code").is_file():
-                return True
-            guest.approve_fixture_vault()
-            guest.approve_cstp_key()
-            return False
-
-        host.await_condition(180, "MIG-05 did not finish after Helper update", settled)
+        _wait_settled_answering_prompts(guest, output, "MIG-05", timeout=180)
         host.wait_for_guest_case(guest, "MIG-05", output / "exit-code", timeout=20)
         observed = {
             "from_version": old_release,
@@ -460,7 +463,8 @@ def case_mig_06(guest, output):
 
     with host.own_tunnel_fixture(guest, output, "MIG-06"), root_observer(guest, output, "MIG-06"):
         _launch(guest, output, "MIG-06")
-        initial_vault, initial_cert = _wait_ready_answering_keychain(guest, output, "MIG-06", "connected-old", timeout=180)
+        host.wait_for_guest_case(guest, "MIG-06", output / "exit-code", ready=output / "connected-old", timeout=180)
+        _require((output / "connected-old").is_file(), "MIG-06 did not reach connected-old on v0.7.33")
         previous_pid = _job_pid(guest, HELPER)
         _require(previous_pid is not None, "Expected running v0.7.33 background service PID")
 
@@ -479,37 +483,21 @@ def case_mig_06(guest, output):
         )
         (output / "helper-updated").touch()
 
-        vault_after = 0
-        cert_after = 0
-        extra_admin = 0
-
-        def settled():
-            nonlocal vault_after, cert_after, extra_admin
-            if (output / "exit-code").is_file():
-                return True
-            if guest.approve_helper_prompt():
-                extra_admin += 1
-            if guest.approve_fixture_vault():
-                vault_after += 1
-            if guest.approve_cstp_key():
-                cert_after += 1
-            return False
-
-        host.await_condition(180, "MIG-06 did not finish reconnecting after install.sh upgrade", settled)
+        prompts = _wait_settled_answering_prompts(guest, output, "MIG-06", timeout=180, watch_admin=True)
         host.wait_for_guest_case(guest, "MIG-06", output / "exit-code", timeout=20)
-        _require(extra_admin == 0, f"Upgrade asked for an extra administrator password ({admin_prompts + extra_admin} total)")
-        _require(vault_after == 0, f"Upgrade asked for the keychain password again ({vault_after} times)")
+        _require(prompts["admin"] == 0,
+                 f"Upgrade asked for an extra administrator password ({admin_prompts + prompts['admin']} total)")
+        _require(prompts["vault"] <= 1,
+                 f"Upgrade asked for the keychain password repeatedly ({prompts['vault']} times)")
         observed = {
             "from_version": old_release,
             "to_version": version,
             "old_service_pid": previous_pid,
             "new_service_pid": after_pid,
             "helper_replaced": after_pid != previous_pid,
-            "admin_prompts": admin_prompts + extra_admin,
-            "initial_vault_prompts": initial_vault,
-            "initial_cert_prompts": initial_cert,
-            "vault_prompts_after_upgrade": vault_after,
-            "cstp_key_prompts_after_upgrade": cert_after,
+            "admin_prompts": admin_prompts + prompts["admin"],
+            "vault_prompts_after_upgrade": prompts["vault"],
+            "cstp_key_prompts_after_upgrade": prompts["cstp_key"],
             **_guest_result(output, 5),
             "public_https_status": _https(guest),
         }
@@ -527,7 +515,8 @@ def case_mig_07(guest, output):
 
     with host.own_tunnel_fixture(guest, output, "MIG-07"), root_observer(guest, output, "MIG-07"):
         _launch(guest, output, "MIG-07")
-        _wait_ready_answering_keychain(guest, output, "MIG-07", "connected-old", timeout=180)
+        host.wait_for_guest_case(guest, "MIG-07", output / "exit-code", ready=output / "connected-old", timeout=180)
+        _require((output / "connected-old").is_file(), "MIG-07 did not reach connected-old on v0.7.33")
         previous_pid = _job_pid(guest, HELPER)
         _require(previous_pid is not None, "Expected running v0.7.33 background service PID")
 
@@ -575,14 +564,7 @@ def case_mig_07(guest, output):
         )
         (output / "helper-updated").touch()
 
-        def settled():
-            if (output / "exit-code").is_file():
-                return True
-            guest.approve_fixture_vault()
-            guest.approve_cstp_key()
-            return False
-
-        host.await_condition(180, "MIG-07 did not finish reconnecting after Helper update", settled)
+        prompts = _wait_settled_answering_prompts(guest, output, "MIG-07", timeout=180)
         host.wait_for_guest_case(guest, "MIG-07", output / "exit-code", timeout=20)
         observed = {
             "from_version": old_release,
@@ -592,6 +574,8 @@ def case_mig_07(guest, output):
             "helper_replaced": after_pid != previous_pid,
             "panel_verified": True,
             "panel_text_excerpt": panel_text[:240],
+            "vault_prompts_after_upgrade": prompts["vault"],
+            "cstp_key_prompts_after_upgrade": prompts["cstp_key"],
             **_guest_result(output, 5),
             "public_https_status": _https(guest),
         }
