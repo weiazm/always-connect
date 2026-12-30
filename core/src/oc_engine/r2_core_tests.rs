@@ -674,7 +674,8 @@ fn round2_lifecycle_child_exited_reinitiate_and_flags_killed() {
         },
         guard,
     );
-    engine.shared.set_clock_for_test(Arc::new(|| 1_000_000), Arc::new(|| 1_000_000));
+    engine.set_test_clock(Arc::new(|| 1_000_000));
+    engine.set_test_awake_clock(Arc::new(|| 1_000_000));
 
     {
         let mut c = engine.shared.core.lock().unwrap();
@@ -942,7 +943,7 @@ fn round2_process_spawn_next_and_handle_line_killed() {
         c.episode_retries = 0;
         engine.shared.spawn_next(&mut c);
         assert_eq!(c.episode_retries, 1, "episode_retries must increment from 0 to 1");
-        assert_eq!(c.fed, Credential::Password);
+        assert!(c.fed == Credential::Password);
         assert!(c.challenge.stdin.is_some(), "password login must keep challenge stdin open");
     }
 
@@ -965,7 +966,7 @@ fn round2_process_spawn_next_and_handle_line_killed() {
         c.config.cafile = Some(custom_ca.to_string_lossy().into_owned());
         c.child = None;
         engine.shared.spawn_next(&mut c);
-        assert_eq!(c.fed, Credential::Cookie);
+        assert!(c.fed == Credential::Cookie);
         assert!(c.challenge.stdin.is_none(), "cookie login must close stdin immediately");
     }
     let deadline2 = Instant::now() + Duration::from_secs(3);
