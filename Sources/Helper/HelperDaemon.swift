@@ -287,10 +287,13 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         log("log trimmed: was \(size) bytes, kept the last \(kept.count)")
     }
 
-    /// No App attached and no session running or retrying.
+    /// No App attached and no session running or retrying. A wedged stopping
+    /// engine cannot keep the daemon alive forever: `stoppingDeadline` bounds
+    /// the idle guard (§145.1).
     var isIdle: Bool {
         queue.sync {
-            clients.isEmpty && activeParameters == nil && stoppingEngine == nil
+            let stoppingActive = stoppingEngine != nil && (stoppingDeadline.map { Date() < $0 } ?? true)
+            return clients.isEmpty && activeParameters == nil && !stoppingActive
                 && !NetworkGuard.shared.hasPendingLoginDeadlineLocked && proxyOnly == nil
         }
     }
@@ -523,6 +526,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// the start that waits: a later connect or a disconnect bumps the
     /// generation, so a superseded start never runs.
     var stoppingEngine: CLIOrchestrator?
+    var stoppingDeadline: Date?
     var startGeneration = 0
 
     private func startEngine(
@@ -575,7 +579,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.queue.async {
                     guard !started else { return }
                     started = true
-                    if self.stoppingEngine === stopping { self.stoppingEngine = nil }
+                    if self.stoppingEngine === stopping {
+                        self.stoppingEngine = nil
+                        self.stoppingDeadline = nil
+                    }
                     guard generation == self.startGeneration else { reply(false); return }
                     self.startEngineNow(server: server, group: group, username: username,
                                         password: password, parameters: parameters, reply: reply)
@@ -768,14 +775,28 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             activeParameters = nil
         }
         let generation = startGeneration
-        let finishStop: (CLIOrchestrator) -> Void = { stopping in
+        let finishStop: (CLIOrchestrator) -> Void = { [weak self] stopping in
+            guard let self else { return }
+            self.stoppingDeadline = Date().addingTimeInterval(5)
             stopping.stop { [weak self] in
                 guard let self else { return }
                 self.queue.async {
-                    if self.stoppingEngine === stopping { self.stoppingEngine = nil }
+                    if self.stoppingEngine === stopping {
+                        self.stoppingEngine = nil
+                        self.stoppingDeadline = nil
+                    }
                     guard self.startGeneration == generation else { return }
                     self.publishManualStop()
                 }
+            }
+            // Bound the idle guard even if a wedged engine never invokes stopped (§145.1).
+            self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.stoppingEngine === stopping else { return }
+                Self.log("disconnect: stopping engine did not finish within 5 s; releasing idle guard")
+                self.stoppingEngine = nil
+                self.stoppingDeadline = nil
+                guard self.startGeneration == generation else { return }
+                self.publishManualStop()
             }
         }
         // Signal stop and supersede before releasing so an engine mid-network-

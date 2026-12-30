@@ -7308,10 +7308,12 @@ run = [
   "scripts/session-test.sh disconnect-reconnect-same-server",
   "scripts/session-test.sh disconnect-reconnect-switch-server",
   "scripts/session-test.sh disconnect-connect-disconnect",
+  "scripts/session-test.sh disconnect-stuck-engine-becomes-idle",
 ]
 expect = [
   "断开收尾期立即以相同或不同参数连接，均只登录一次且旧引擎迟到的 disconnected 不覆盖新连接",
   "连续点击断开→连接→断开，被覆盖的连接返回 false 且不拉起新登录，5 秒内恢复直连并收敛为断开",
+  "旧引擎子进程忽略 SIGTERM 或卡死时，isIdle 受 5 秒上限兜底恢复为真，后台服务可正常退出",
 ]
 refs = ["DESIGN §一百四十五"]
 notes = "2026-12-30 慢 pfctl 重叠矩阵（disconnect-slow-flush x connect-same）发现：releaseEverythingLocked 未把活跃引擎移交 stoppingEngine 导致立即同参重连被 activeParameters 去重吞掉、随后被旧引擎 onTerminal 置回 disconnected（v0.7.33 已存在）。改为立即移交 stoppingEngine 并按 startGeneration 守卫停止回调。"
