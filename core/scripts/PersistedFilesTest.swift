@@ -69,6 +69,55 @@ struct PersistedFilesTest {
         check(legacyApp.isDropProtectionOn && ProfileStore.unreadableSettingsNotice == nil,
               "appSettings[legacy]: minimal old JSON loads cleanly without warning")
 
+        // All-field round-trip guard: every stored property of AppSettings must be
+        // populated with a non-default value and survive JSON encode -> decode intact;
+        // Mirror automatically fails if a future stored property is added without decoding it.
+        var full = AppSettings()
+        full.notificationAggregation = false
+        full.globalHotkeyEnabled = true
+        full.hotkeyKeyCode = 9
+        full.hotkeyModifiers = 768
+        full.hotkeyCharacters = "V"
+        full.dropProtection = false
+        full.connectionMode = "own"
+        full.clientCertificate = "none"
+        full.directGroups = ["custom"]
+        full.directCustom = ["custom.example"]
+        full.directSites = [DirectSite(name: "Work", domains: ["work.example"])]
+        full.directExceptions = ["no-direct.example"]
+        full.autoLAN = false
+        full.networksMigrated = true
+        full.presetsDropped = true
+        full.approvalCard = false
+        full.onDemandEnabled = true
+        full.onDemandRules = [OnDemandRule(id: "r1", name: "Office", network: "wifi", ssids: ["OfficeWiFi"], domains: ["corp.example"], servers: ["198.51.100.53"], probe: nil, action: "disconnect")]
+        full.egressProtection = EgressProtection(enabled: true, groups: [EgressProtection.Group(id: 1, name: "Bank", enabled: true, sites: ["bank.example"], expect: ["US"])])
+        full.tunnelDNS = TunnelDNSSettings(dns: DNSOverride(primary: "198.51.100.53", backup: "198.51.100.54", doh: false, fallback: nil), rules: ["corp.example"])
+        full.proxyRoutes = [ProxyRoute(name: "P1", kind: .socks5, host: "127.0.0.1", port: 1080, sites: ["proxy.example"])]
+        full.directPaused = true
+        full.proxiesPaused = true
+        full.egressPausedRules = [1, 2]
+        full.siteListsAutoUpdate = false
+        full.wizardCompleted = true
+        let defaultMirror = Dictionary(uniqueKeysWithValues: Mirror(reflecting: AppSettings()).children.compactMap { child -> (String, String)? in
+            guard let label = child.label else { return nil }
+            return (label, String(describing: child.value))
+        })
+        let fullChildren = Array(Mirror(reflecting: full).children)
+        check(!fullChildren.isEmpty, "appSettings[roundtrip-coverage]: Mirror enumerated stored properties")
+        for child in fullChildren {
+            guard let label = child.label else { continue }
+            let valDesc = String(describing: child.value)
+            let defDesc = defaultMirror[label]
+            check(valDesc != defDesc && valDesc != "nil",
+                  "appSettings[roundtrip-coverage]: field '\(label)' populated with non-default value")
+        }
+        let encodedFull = try! JSONEncoder().encode(full)
+        let decodedStrict = try? JSONDecoder().decode(AppSettings.self, from: encodedFull)
+        let decodedStore = ProfileStore.decodeAppSettings(from: encodedFull)
+        check(decodedStrict == full && decodedStore.settings == full && !decodedStore.unreadable,
+              "appSettings[roundtrip]: all fields encode and decode identically without loss")
+
         // Power-loss half-write: dangling tmp beside backup dir does not block backup/save.
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: backupURL)
