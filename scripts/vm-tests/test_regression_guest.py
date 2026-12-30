@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import host_load
 import regression_guest
 import regression_plan
 from regression_plan import Unit, waves
@@ -196,6 +197,83 @@ class RegressionGuestTests(unittest.TestCase):
         self.assertEqual(regression_plan.estimated_seconds(rows[:2], history), 70 + 90 + 20)
         _, parallel, _ = waves(rows, history)
         self.assertEqual([item["id"] for item in parallel[0].rows], ["PRX-01", "PRX-02"])
+
+    def test_unexpected_exception_in_case_does_not_abort_remaining_cases(self):
+        def clone(run, *, candidate, record_boot):
+            name = f"guest-{len(self.boots) + 1}"
+            self.boots.append(name)
+            output = self.work / name
+            output.mkdir()
+            guest = SimpleNamespace(name=name, reuse_ssh=nullcontext, mark_phase=lambda _phase: None,
+                                    call=lambda *args, **kwargs: SimpleNamespace(stdout="26.6"))
+            run(guest, output)
+
+        def run_case(_g, _o, row_id, _dns):
+            if row_id == "UI-01":
+                raise NameError("name '_missing_helper' is not defined")
+            return {"status": "pass", "observed": {"ok": True}}
+
+        host = SimpleNamespace(clone_test=clone, run_case=run_case)
+        unit = Unit("mixed", (row("UI-01"), row("UI-02")), "shared")
+        with (
+            patch.object(regression_guest, "prepare_fixtures", return_value=nullcontext()),
+            patch.object(regression_guest, "_batch_capabilities", return_value=set()),
+            patch.object(regression_guest.reuse_gate, "snapshot", return_value=object()),
+            patch.object(regression_guest.reuse_gate, "verify", return_value={"ok": True, "errors": []}),
+        ):
+            report = regression_guest.run(host, unit, candidate="prepared", record_boot=lambda *_: None,
+                                          checkpoint=lambda _: None)
+
+        self.assertEqual(report["cases"]["UI-01"]["status"], "fail")
+        self.assertIn("Unexpected harness error", report["cases"]["UI-01"]["notes"])
+        self.assertIn("NameError", report["cases"]["UI-01"]["notes"])
+        self.assertEqual(report["cases"]["UI-02"]["status"], "pass")
+        self.assertEqual(len(self.boots), 3)
+
+    def test_host_busy_timeout_defers_and_preserves_first_attempt(self):
+        def clone(run, *, candidate, record_boot):
+            name = f"guest-{len(self.boots) + 1}"
+            self.boots.append(name)
+            output = self.work / name
+            output.mkdir()
+            guest = SimpleNamespace(name=name, reuse_ssh=nullcontext, mark_phase=lambda _phase: None,
+                                    call=lambda *args, **kwargs: SimpleNamespace(stdout="26.6"))
+            run(guest, output)
+
+        state = {"load1": 80.0, "swap_total_mb": 9216.0, "swap_used_mb": 8600.0, "swap_free_mb": 616.0, "swap_used_pct": 93.3}
+        monitor = host_load.HostLoadMonitor(probe=lambda: dict(state), max_wait_seconds=0.0)
+        calls = {"ENV-07": 0}
+
+        def run_case(_g, _o, row_id, _dns):
+            if row_id == "ENV-07":
+                calls["ENV-07"] += 1
+                if calls["ENV-07"] == 1:
+                    monitor.sample_now()
+                    return {"status": "fail", "notes": "Disconnect did not restore direct network within 5.0s"}
+                state.update(load1=5.0, swap_used_pct=40.0, swap_free_mb=5000.0)
+                return {"status": "pass", "observed": {"recovered": True}}
+            return {"status": "pass", "observed": {"ok": True}}
+
+        host = SimpleNamespace(clone_test=clone, run_case=run_case)
+        unit = Unit("busy", (row("ENV-07"), row("CLI-02")), "shared")
+        with (
+            host_load.use(monitor),
+            patch.object(regression_guest, "prepare_fixtures", return_value=nullcontext()),
+            patch.object(regression_guest, "_batch_capabilities", return_value=set()),
+            patch.object(regression_guest.reuse_gate, "snapshot", return_value=object()),
+            patch.object(regression_guest.reuse_gate, "verify", return_value={"ok": True, "errors": []}),
+        ):
+            report = regression_guest.run(host, unit, candidate="prepared", record_boot=lambda *_: None,
+                                          checkpoint=lambda _: None)
+
+        env = report["cases"]["ENV-07"]
+        self.assertEqual(env["status"], "pass")
+        self.assertEqual(len(env["attempts"]), 2)
+        self.assertEqual(env["attempts"][0]["env_reason"], host_load.HOST_BUSY_LABEL)
+        self.assertTrue(env["attempts"][0]["host_busy"])
+        self.assertEqual(env["attempts"][1]["status"], "pass")
+        self.assertEqual(report["cases"]["CLI-02"]["status"], "pass")
+        self.assertIn("ENV-07", monitor.snapshot()["host_busy_rerun_ids"])
 
 
 if __name__ == "__main__":

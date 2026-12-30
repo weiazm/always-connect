@@ -13,7 +13,7 @@ SCHEMA = 1
 MODES = {"all", "resume", "rerun-failed"}
 FAILURES = {"fail", "flaky", "inject-failed", "blocked"}
 RESULTS = FAILURES | {"pass"}
-WORKER_PROGRESS = ("vm_counts", "queued", "guest_macos", "sample_error", "host_connectivity")
+WORKER_PROGRESS = ("vm_counts", "queued", "guest_macos", "sample_error", "host_connectivity", "host_load")
 
 
 def load(work):
@@ -214,18 +214,23 @@ def _pending(state):
 def _summarize(state):
     rows = state["cases"]
     request = state["last_request"]
-    counts = Counter(row["status"] for row in rows.values()
-                     if (row["sha"], row["candidate"]) == (request["sha"], request["candidate"]))
+    current_key = (request["sha"], request["candidate"])
+    current_rows = {case_id: row for case_id, row in rows.items()
+                    if (row["sha"], row["candidate"]) == current_key}
+    counts = Counter(row["status"] for row in current_rows.values())
     samples = state["vm_counts"]
     boots = state.get("guest_boots", {})
     durations = [seconds for seconds in boots.values() if seconds is not None]
+    load_snap = state.get("host_load") or {}
     return {
         "selected": len(state["selected_case_ids"]), "completed": len(state["completed_case_ids"]),
         "pending_case_ids": _pending(state),
         "same_candidate_counts": {status: counts[status] for status in sorted(RESULTS)},
-        "remaining_failure_ids": [case_id for case_id, row in rows.items() if row["status"] in FAILURES],
-        "dirty_cleanup_ids": [case_id for case_id, row in rows.items() if row.get("dirty_cleanup")],
+        "remaining_failure_ids": [case_id for case_id, row in current_rows.items() if row["status"] in FAILURES],
+        "dirty_cleanup_ids": [case_id for case_id, row in current_rows.items() if row.get("dirty_cleanup")],
         "order_seed": state.get("options", {}).get("order_seed"),
+        "host_load_wait_seconds": load_snap.get("total_wait_seconds", 0.0),
+        "host_busy_rerun_ids": list(load_snap.get("host_busy_rerun_ids", [])),
         "missing_entrance_ids": [case_id for case_id, row in rows.items() if row["missing_entrance_reason"]],
         "slots": {"capacity": state["slots"], "last_vm_count": samples[-1]["count"] if samples else None,
                   "peak_vm_count": max((sample["count"] for sample in samples), default=None),
@@ -255,6 +260,8 @@ def machine_summary(state):
         "tier": state.get("options", {}).get("tier", "full"),
         "order_seed": summary.get("order_seed"),
         "dirty_cleanup_ids": summary.get("dirty_cleanup_ids", []),
+        "host_load_wait_seconds": summary.get("host_load_wait_seconds", 0.0),
+        "host_busy_rerun_ids": summary.get("host_busy_rerun_ids", []),
         "exit_code": state["exit_code"],
         "selected": summary["selected"], "completed": summary["completed"], "pending": len(summary["pending_case_ids"]),
         "guest": summary["same_candidate_counts"], "host_mock": dict(outcomes),

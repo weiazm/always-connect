@@ -18,7 +18,9 @@ DEFAULT_PROBE_URL = "https://example.org/"
 DEFAULT_INTERVAL_SECONDS = 5.0
 OUTAGE_MARGIN_SECONDS = 30.0
 HOST_OFFLINE_LABEL = "环境：宿主机断网"
+HOST_BUSY_LABEL = "宿主机繁忙"
 MAX_HOST_OFFLINE_RETRIES = 2
+MAX_HOST_BUSY_RERUNS = 1
 RECOVERY_WAIT_SECONDS = 60.0
 FAILURE_STATUSES = frozenset(("fail", "blocked", "inject-failed"))
 
@@ -266,18 +268,25 @@ def annotate_host_offline(attempt, outage):
     return annotated
 
 
-def decide_outcome(attempts, *, max_host_retries=MAX_HOST_OFFLINE_RETRIES):
+def decide_outcome(
+    attempts,
+    *,
+    max_host_retries=MAX_HOST_OFFLINE_RETRIES,
+    max_host_busy_reruns=MAX_HOST_BUSY_RERUNS,
+):
     """Decide whether to retry or finalize a case from its attempt history.
 
     Returns ``(action, final_status, notes, env_reason)`` where ``action`` is
-    one of ``"retry_host_offline"``, ``"retry_product"``, or ``"final"``.
-    Host-offline attempts never count as product failures and do not mark a
-    subsequent pass as ``"flaky"``.
+    one of ``"retry_host_offline"``, ``"defer_host_busy"``, ``"retry_product"``,
+    or ``"final"``. Host-offline and host-busy attempts never count as product
+    failures and do not mark a subsequent pass as ``"flaky"``.
     """
     last = attempts[-1]
     status = last["status"]
     host_offline_count = sum(1 for item in attempts if item.get("env_reason") == HOST_OFFLINE_LABEL)
-    product_attempts = [item for item in attempts if item.get("env_reason") != HOST_OFFLINE_LABEL]
+    host_busy_count = sum(1 for item in attempts if item.get("env_reason") == HOST_BUSY_LABEL)
+    env_labels = (HOST_OFFLINE_LABEL, HOST_BUSY_LABEL)
+    product_attempts = [item for item in attempts if item.get("env_reason") not in env_labels]
 
     if last.get("env_reason") == HOST_OFFLINE_LABEL:
         if host_offline_count <= max_host_retries:
@@ -286,6 +295,14 @@ def decide_outcome(attempts, *, max_host_retries=MAX_HOST_OFFLINE_RETRIES):
             prior = product_attempts[-1]
             return ("final", prior["status"], last.get("notes") or prior.get("notes"), HOST_OFFLINE_LABEL)
         return ("final", "blocked", last.get("notes") or HOST_OFFLINE_LABEL, HOST_OFFLINE_LABEL)
+
+    if last.get("env_reason") == HOST_BUSY_LABEL:
+        if host_busy_count <= max_host_busy_reruns:
+            return ("defer_host_busy", None, last.get("notes"), HOST_BUSY_LABEL)
+        if product_attempts:
+            prior = product_attempts[-1]
+            return ("final", prior["status"], last.get("notes") or prior.get("notes"), HOST_BUSY_LABEL)
+        return ("final", status, last.get("notes") or HOST_BUSY_LABEL, HOST_BUSY_LABEL)
 
     if status == "pass":
         had_product_failure = any(item["status"] != "pass" for item in product_attempts)

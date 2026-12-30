@@ -34,6 +34,7 @@ sys.dont_write_bytecode = True
 import batch
 import candidate_pool
 import host_connectivity
+import host_load
 import regression_cli
 import regression_guest
 import scheduled
@@ -1169,6 +1170,19 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
             guest._dns_fixture_target = None
             guest._dns_fixture_depth = 0
             guest.root("/usr/sbin/networksetup", "-setdnsservers", service, *(original or ["Empty"]))
+            # Wait briefly for configd/mDNSResponder to settle restored unicast DNS
+            # (critical after link-down/DHCP cases like DROP-06 before reuse_gate verifies).
+            def dns_restored():
+                try:
+                    out = guest.call("/usr/sbin/scutil", "--dns", capture_output=True, timeout=6).stdout
+                    if not original and f"nameserver[0] : {address}" in out:
+                        return False
+                    return "nameserver[0]" in out
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    return False
+
+            with suppress(RuntimeError):
+                await_condition(10, "Guest DNS did not settle after test_dns teardown", dns_restored)
 
             def dns_restored():
                 try:
@@ -3025,13 +3039,18 @@ def next_clone_cases(pending, rows, isolated, *, split_base=False):
     return pending[:max(1, boundary)]
 
 
-def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None, cancelled=None):
+def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False, checkpoint=None,
+              cancelled=None, defer_busy=None, prior_attempts=None):
     """Run a group's cases; cancelled() stops it before the next case or clone (results discarded by the caller)."""
     cancelled = cancelled or (lambda: False)
     report = {"guest_macos": None, "cases": {
         case["id"]: {"group": group, "priority": case["priority"], "status": "not-run", "attempts": []}
         for case in rows
     }}
+    if prior_attempts:
+        for case_id, previous in prior_attempts.items():
+            if case_id in report["cases"]:
+                report["cases"][case_id]["attempts"] = list(previous)
     pending = [case["id"] for case in rows if case.get("harness") == "batch"]
     for case in rows:
         if case.get("harness") != "batch":
@@ -3053,6 +3072,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     }
     by_id = {row["id"]: row for row in rows}
     deferred = []
+    deferred_busy = []
     retry_needed = {}
 
     def on_clone(guest, output, selected):
@@ -3098,6 +3118,13 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             for index, case_id in enumerate(selected):
                 if cancelled():
                     break
+                load_mon = host_load.active()
+                load_wait = (
+                    load_mon.wait_until_calm(case_id=case_id, cancelled=cancelled)
+                    if load_mon is not None else 0.0
+                )
+                if cancelled():
+                    break
                 started = batch.now()
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
@@ -3108,17 +3135,26 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                         print(f"stderr ({case_id}): {error.stderr.strip()[:400]}", flush=True)
                     detail = _format_error_detail(error)
                     evidence = {"status": "blocked", "notes": f"Guest runner could not return reliable evidence: {detail}"[:250]}
+                except Exception as error:
+                    traceback.print_exc()
+                    detail = f"{type(error).__name__}: {error}"[:180]
+                    evidence = {"status": "fail", "notes": f"Unexpected harness error ({detail})"}
                 item = report["cases"][case_id]
                 if evidence["status"] == "not-run":
                     item["notes"] = evidence.get("notes", "No exact automation entry")
                 else:
                     ended = batch.now()
-                    attempt = {"clone": guest.name, "started_at": started, "ended_at": ended, **evidence}
-                    if evidence["status"] in host_connectivity.FAILURE_STATUSES:
+                    extra_wait = {"host_load_wait_seconds": load_wait} if load_wait > 0 else {}
+                    attempt = {"clone": guest.name, "started_at": started, "ended_at": ended, **extra_wait, **evidence}
+                    if evidence["status"] in host_connectivity.FAILURE_STATUSES and not evidence.get("dirty_cleanup"):
                         conn = host_connectivity.active()
                         outage = conn.classify_failure(started, ended) if conn is not None else None
                         if outage is not None:
                             attempt = host_connectivity.annotate_host_offline(attempt, outage)
+                        elif load_mon is not None:
+                            spike = load_mon.classify_timeout_failure(attempt, started, ended)
+                            if spike is not None:
+                                attempt = host_load.annotate_host_busy(attempt, spike)
                     item["attempts"].append(attempt)
                     action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
                     if action in ("retry_host_offline", "retry_product"):
@@ -3126,6 +3162,17 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                         item["status"] = "blocked" if action == "retry_host_offline" else evidence["status"]
                         if notes is not None:
                             item["notes"] = notes
+                    elif action == "defer_host_busy":
+                        if load_mon is not None:
+                            load_mon.record_busy_rerun(case_id)
+                        retry_needed.pop(case_id, None)
+                        if defer_busy is not None:
+                            item["status"] = "not-run"
+                            item["notes"] = notes
+                            item["env_reason"] = env_reason
+                            defer_busy(by_id[case_id], list(item["attempts"]))
+                        else:
+                            deferred_busy.append(case_id)
                     else:
                         retry_needed.pop(case_id, None)
                         item["status"] = final_status
@@ -3144,9 +3191,19 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
 
     # A retired clone may have run a single case. Start the unattempted
     # cases on a fresh clone, with at most two product attempts plus bounded
-    # automatic re-runs when the host itself went offline.
-    max_rounds = (2 + host_connectivity.MAX_HOST_OFFLINE_RETRIES) * (1 if group == "smoke" else len(pending))
+    # automatic re-runs when the host itself went offline or busy.
+    max_rounds = (2 + host_connectivity.MAX_HOST_OFFLINE_RETRIES + host_connectivity.MAX_HOST_BUSY_RERUNS) * (
+        1 if group == "smoke" else max(1, len(pending))
+    )
     for _ in range(max_rounds):
+        if not pending and deferred_busy and not cancelled():
+            busy_id = deferred_busy.pop(0)
+            load_mon = host_load.active()
+            if load_mon is not None:
+                load_mon.wait_until_calm(case_id=busy_id, cancelled=cancelled)
+            if cancelled():
+                break
+            pending = [busy_id]
         if not pending or cancelled():
             break
         selected = next_clone_cases(pending, by_id, isolated, split_base=candidate is not None and not fresh_base)
@@ -3159,7 +3216,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                        record_boot=record_boot,
                        install_app=not (len(selected) == 1 and selected[0] in
                                         quality_system_cases.PERFORMANCE_CASES | {"UPD-03", "UPD-05", "MIG-05", "MIG-06", "MIG-07", "PERF-01"}))
-        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        except Exception as error:
             notes = getattr(error, "__notes__", [])
             # The worker log keeps where clone setup or teardown failed.
             traceback.print_exc()
@@ -3203,9 +3260,11 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     return report
 
 
-def run_regression_unit(unit, *, candidate, record_boot, checkpoint, cancelled=None):
+def run_regression_unit(unit, *, candidate, record_boot, checkpoint, cancelled=None,
+                        defer_busy=None, prior_attempts=None):
     return regression_guest.run(sys.modules[__name__], unit, candidate=candidate,
-                                record_boot=record_boot, checkpoint=checkpoint, cancelled=cancelled)
+                                record_boot=record_boot, checkpoint=checkpoint, cancelled=cancelled,
+                                defer_busy=defer_busy, prior_attempts=prior_attempts)
 
 
 def main():
