@@ -49,6 +49,17 @@ rescue StandardError
   nil
 end
 
+def env_helper_holding_line(keyword)
+  lines = cli_json('logs', '--source', 'helper', '--since', '90s').dig('result', 'lines') || []
+  lines.reverse.find do |line|
+    (line.include?('proxy only: engaged for exit protection (') ||
+      line.include?('proxy only: holding exit protection (')) &&
+      line.include?(keyword) && line.include?('出口保护')
+  end
+rescue StandardError
+  nil
+end
+
 def env_checkup_item(item_id)
   items = cli_json('checkup').dig('result', 'items') || []
   items.find { |item| item['id'] == item_id }
@@ -87,14 +98,16 @@ def case_env_01(scratch)
           observed[:paused_notice] = paused_line
 
           # Turning egress protection on must fail closed instead of dropping DNS/proxy guard.
+          # CLI `checkup` omits detail text (ControlStatus.swift), so assert both
+          # checkup `proxy.dns` failing and the helper's exact fail-closed holding notice.
           cli('drop-protection', 'on')
           cli('egress', 'set', 'on')
-          holding_item = wait_until(22, 'Active egress did not report fail-closed notice on IPv6-only network') do
+          holding_notice = wait_until(22, 'Active egress did not report fail-closed notice on IPv6-only network') do
             item = env_checkup_item('proxy.dns')
-            detail = item&.dig('detail').to_s
-            item if detail.include?('IPv4 DNS') && detail.include?('出口保护')
+            line = env_helper_holding_line('IPv4 DNS')
+            { item: item, helper_line: line } if item && item['passed'] == false && line
           end
-          observed[:egress_holding_notice] = holding_item
+          observed[:egress_holding_notice] = holding_notice
           cli('egress', 'set', 'off')
 
           # Protected connection attempt on IPv6-only must hold closed and block outbound IPv6.
@@ -308,8 +321,9 @@ def case_env_04(scratch)
             mask_check = command('/sbin/ifconfig', hotspot.applied.fetch('interface'))
             check(mask_check.include?('0xfffffff0'), "Hotspot bridge netmask is not /28: #{mask_check.lines.grep(/inet /).inspect}")
 
+            seen_before_hotspot = own_tun_events(session.directory, 'dns').count { |e| e['name'] == OWN_TUN_NAME }
             observed[:settled_on_hotspot_s] = connected_settled(session, seconds: 45)
-            own_tun_dns(session.directory, session.options)
+            env_verify_tunnel_dns(session, observed, 'hotspot', seen_before: seen_before_hotspot)
             check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed on hotspot-like /28 network')
             observed[:proxy_and_dns] = env_verify_split_proxy_and_dns(scratch, label: 'ENV-04 hotspot /28')
 
@@ -378,12 +392,12 @@ def case_env_05(scratch)
           # Egress protection active under competing VPN must hold closed with notice.
           cli('drop-protection', 'on')
           cli('egress', 'set', 'on')
-          holding_item = wait_until(22, 'Active egress did not keep holding notice under competing VPN') do
+          holding_notice = wait_until(22, 'Active egress did not keep holding notice under competing VPN') do
             item = env_checkup_item('proxy.dns')
-            detail = item&.dig('detail').to_s
-            item if detail.include?('别的 VPN') && detail.include?('出口保护')
+            line = env_helper_holding_line('别的 VPN')
+            { item: item, helper_line: line } if item && item['passed'] == false && line
           end
-          observed[:egress_holding_notice] = holding_item
+          observed[:egress_holding_notice] = holding_notice
           cli('egress', 'set', 'off')
 
           # Drop protection during connection attempt must block public traffic (including over foreign utun).
@@ -481,22 +495,24 @@ def case_env_06(scratch)
         end
 
         # Phase 2: Disconnected + proxy-only mode: verify PAC notice for live vs dead local PAC.
+        # CLI `checkup` exposes passed/informational/warning without detail text:
+        # live PAC -> informational notice (passed=false, informational=true, warning=false),
+        # dead local PAC -> warning notice (passed=false, warning=true).
         vm_proxy_on
         begin
-          live_neighbor = cli_json('checkup').dig('result', 'items')
-                                             &.find { |item| item['id'] == 'connection.neighbors' }
+          live_neighbor = wait_until(10, 'Checkup did not report active PAC informational notice') do
+            item = env_checkup_item('connection.neighbors')
+            item if item && item['passed'] == false && item['informational'] == true && item['warning'] == false
+          end
           observed[:live_pac_neighbor] = live_neighbor
-          check(live_neighbor && live_neighbor['detail'].to_s.include?('自动配置脚本'),
-                "Checkup did not report active PAC script: #{live_neighbor.inspect}")
 
           pac_running = false
           pac_server.close rescue nil
           pac_thread.join(2)
 
-          dead_neighbor = wait_until(8, 'Checkup did not warn after local PAC server stopped') do
-            item = cli_json('checkup').dig('result', 'items')
-                                      &.find { |row| row['id'] == 'connection.neighbors' }
-            item if item && item['warning'] == true && item['detail'].to_s.include?('自动配置脚本')
+          dead_neighbor = wait_until(12, 'Checkup did not warn after local PAC server stopped') do
+            item = env_checkup_item('connection.neighbors')
+            item if item && item['passed'] == false && item['warning'] == true
           end
           observed[:dead_pac_neighbor] = dead_neighbor
         ensure
