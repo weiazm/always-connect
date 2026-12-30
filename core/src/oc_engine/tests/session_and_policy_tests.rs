@@ -1279,3 +1279,93 @@ esac
         engine.stop(false, false);
         guard.release(None, network_guard::reason::USER);
     }
+
+    #[test]
+    fn drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge() {
+        // Regression (§144.4): while an engine is in a slow pfctl load with another
+        // AllowNetworks event already queued, disabling drop protection must not
+        // allow the queued event to ghost-reload PF, must not set pf_error, and
+        // rapid on->off->on / off->on->off toggles must converge to the final choice.
+        let dir = tempfile::tempdir().unwrap();
+        let (pfctl, arm, started, release) = write_gated_pfctl_stub(dir.path());
+        let log = dir.path().join("pfctl.log");
+        let existing = std::fs::read_to_string(&pfctl).unwrap();
+        let logged = existing.replacen("#!/bin/sh\n", &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()), 1);
+        std::fs::write(&pfctl, logged).unwrap();
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_owned(),
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let engine = test_engine_with_guard(dir.path(), Arc::clone(&guard), true, None);
+        {
+            let mut c = engine.shared.core.lock().unwrap();
+            c.last_pf = Some(("utun5".into(), vec!["192.0.2.1".into()]));
+            engine.shared.load_pf(&mut c, Some("utun5".into()), vec!["192.0.2.1".into()], false);
+        }
+        assert!(guard.is_holding_locked());
+
+        // Arm slow pfctl on AllowNetworks(1), queue AllowNetworks(2) right behind it.
+        std::fs::write(&arm, "").unwrap();
+        engine.update_allow_networks(vec!["192.168.10.0/24".into()]);
+        engine.update_allow_networks(vec!["192.168.20.0/24".into()]);
+        wait_file(&started);
+
+        // Release the slow stub shortly after disable_drop_protection_and_release begins waiting.
+        let g_rel = release.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = std::fs::write(&g_rel, "");
+        });
+        assert!(!guard.disable_drop_protection_and_release(network_guard::reason::USER));
+        engine.update_drop_protection(false);
+        let _ = unblocker.join();
+        let (done, rx) = mpsc::channel();
+        engine.send(Event::Barrier(done));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert!(!guard.is_holding_locked(), "PF must stay released after queued AllowNetworks drained");
+        assert!(!dir.path().join("guard.json").exists(), "guard.json must not be recreated by ghost reload");
+        assert!(engine.info().pf_error.is_none(), "suppressed load must not surface pf_error");
+        let lines: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_owned).collect();
+        let first_flush = lines.iter().position(|l| l.contains("-F rules")).expect("drop-off flushed PF");
+        let ghost_loads: Vec<_> = lines[first_flush + 1..].iter().filter(|l| l.contains("-f -") || *l == "-E").collect();
+        assert!(ghost_loads.is_empty(), "no ghost PF load after drop-off flush: {ghost_loads:?}");
+
+        // Rapid off -> on -> off while busy: final state must be off with no hold.
+        guard.enable_drop_protection();
+        engine.update_drop_protection(true);
+        assert!(!guard.disable_drop_protection_and_release(network_guard::reason::USER));
+        engine.update_drop_protection(false);
+        let (done, rx) = mpsc::channel();
+        engine.send(Event::Barrier(done));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!guard.is_holding_locked(), "off->on->off must end with PF released");
+        assert!(engine.info().pf_error.is_none());
+
+        // Rapid on -> off -> on: final state must hold PF again even if intermediate off was skipped.
+        guard.enable_drop_protection();
+        engine.update_drop_protection(true);
+        let (done, rx) = mpsc::channel();
+        engine.send(Event::Barrier(done));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(guard.is_holding_locked(), "initial on must hold PF");
+
+        assert!(!guard.disable_drop_protection_and_release(network_guard::reason::USER));
+        engine.update_drop_protection(false);
+        guard.enable_drop_protection();
+        engine.update_drop_protection(true);
+        let (done, rx) = mpsc::channel();
+        engine.send(Event::Barrier(done));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(guard.is_holding_locked(), "on->off->on must re-establish PF hold");
+        assert!(engine.info().pf_error.is_none());
+
+        engine.stop(false, false);
+        let (done, rx) = mpsc::channel();
+        engine.send(Event::Barrier(done));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        guard.release(None, network_guard::reason::USER);
+    }

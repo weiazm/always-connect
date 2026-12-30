@@ -530,3 +530,79 @@ fn install_login_invalidates_existing_gateway_permits() {
         "refresh_bootstrap_dns must reject pre-login holds");
     assert!(!guard.release(Some(&holder), reason::USER));
 }
+
+#[test]
+fn disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores() {
+    // Regression (§144.4): turning drop protection off while an engine holds or
+    // is about to load PF must atomically mark the current holder suppressed
+    // and release PF under the same state lock. Subsequent queued loads for
+    // that holder become silent no-ops (no pfctl, no guard.json, no error),
+    // crash recovery sees no saved hold, and re-enabling or starting a new
+    // protected login restores normal PF loading.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let tool = write_pfctl_stub(dir.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\n", log.display()));
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let mut inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        direct_table: true,
+        strict_dns: true,
+        block_direct: false,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(guard.is_holding_locked());
+    assert!(dir.path().join("guard.json").exists());
+
+    // Single-lock suppress + release.
+    assert!(!guard.disable_drop_protection_and_release(reason::USER));
+    assert!(!guard.is_holding_locked());
+    assert!(!dir.path().join("guard.json").exists());
+    let log_after_disable = std::fs::read_to_string(&log).unwrap();
+
+    // Queued engine loads for the same holder must not touch pfctl, must not
+    // recreate guard.json, and must not return an error.
+    inputs.allow_networks = vec!["10.0.0.0/8".into()];
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(matches!(guard.set_direct_blocked(&holder, true), DirectToggleOutcome::NoChange));
+    assert_eq!(guard.audit_pf(&holder), None);
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    assert_eq!(guard.install_and_verify_login(&holder, &login), Ok(false));
+    assert!(!guard.is_holding_locked());
+    assert!(!dir.path().join("guard.json").exists());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), log_after_disable,
+        "suppressed holder must not invoke pfctl after disable_drop_protection_and_release");
+
+    // Simulate background-service crash + restart adoption: must not adopt any hold.
+    let restarted = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    restarted.adopt_at_start();
+    assert!(!restarted.is_holding_locked(), "crash restart after drop-protection off must not adopt a ghost hold");
+
+    // Legitimate entry 1: re-enabling drop protection restores PF loading for the same holder.
+    guard.enable_drop_protection();
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(guard.is_holding_locked());
+    assert!(!guard.disable_drop_protection_and_release(reason::USER));
+
+    // Legitimate entry 2: a fresh protected login holder (own:2 > suppressed own:1)
+    // is never blocked by an earlier engine's drop-off suppression.
+    let next_holder = guard.new_own_holder();
+    assert_eq!(guard.install_login(&next_holder, &login), Ok(()));
+    assert!(guard.is_holding_locked());
+    assert!(!guard.release(None, reason::USER));
+}

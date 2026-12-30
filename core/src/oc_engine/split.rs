@@ -386,7 +386,19 @@ impl Shared {
     }
 
     pub(super) fn update_drop_protection(self: &Arc<Self>, c: &mut Core, on: bool) {
-        if c.config.drop_protection == on {
+        // Rapid on->off->on or off->on->off toggles: skip stale intermediate
+        // events so a superseded `false` never tears down a re-enabled hold
+        // and a superseded `true` never reloads PF (§144.4).
+        if self.drop_protection_epoch.load(Ordering::SeqCst) > 0
+            && self.drop_protection_desired.load(Ordering::SeqCst) != on
+        {
+            return;
+        }
+        // When an earlier `false` was skipped (on->off->on), HelperDaemon already
+        // flushed PF under the guard lock while c.config.drop_protection stayed true;
+        // re-load PF when `on` is true and the guard is not currently holding.
+        let needs_reload = on && !self.guard.is_holding_locked();
+        if c.config.drop_protection == on && !needs_reload {
             return;
         }
         c.config.drop_protection = on;

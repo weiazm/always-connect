@@ -319,6 +319,18 @@ pub extern "C" fn ac_guard_release(holder: *const c_char, reason: *const c_char)
 }
 
 #[no_mangle]
+pub extern "C" fn ac_guard_disable_drop_protection_and_release(reason: *const c_char) -> bool {
+    guard().is_some_and(|g| g.disable_drop_protection_and_release(&c_str(reason).unwrap_or_else(|| "user".into())))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_guard_enable_drop_protection() {
+    if let Some(g) = guard() {
+        g.enable_drop_protection();
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn ac_guard_is_holding_locked() -> bool {
     guard().is_some_and(|g| g.is_holding_locked())
 }

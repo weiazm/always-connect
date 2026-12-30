@@ -404,6 +404,9 @@ struct State {
     record: Option<Record>,
     login: LoginNetworks,
     own_generation: u64,
+    /// Own holders `own:<g>` with `g <= suppressed_own_generation` are blocked
+    /// from loading PF because drop protection was turned off (DESIGN §144.4).
+    suppressed_own_generation: u64,
     active_own: Option<String>,
     owner_present: bool,
     /// Grace clock: Some(generation) while one runs.
@@ -468,6 +471,7 @@ impl Guard {
                 record: None,
                 login: LoginNetworks::default(),
                 own_generation: 0,
+                suppressed_own_generation: 0,
                 active_own: None,
                 owner_present: false,
                 grace: None,
@@ -540,14 +544,39 @@ impl Guard {
         }
     }
 
+    fn is_suppressed(s: &State, holder: &str) -> bool {
+        match holder.strip_prefix("own:").and_then(|g| g.parse::<u64>().ok()) {
+            Some(gen) => gen <= s.suppressed_own_generation,
+            None => false,
+        }
+    }
+
     pub(crate) fn was_superseded_locked(&self, holder: &str) -> bool {
         Self::is_stale(&self.state.lock().unwrap(), holder)
+    }
+
+    /// Atomically suppress PF loads for all current own holders and release any
+    /// active hold under the same state lock (DESIGN §144.4). Prevents queued
+    /// engine events from reloading PF after drop protection is turned off.
+    pub fn disable_drop_protection_and_release(self: &Arc<Self>, why: &str) -> bool {
+        let mut s = self.state.lock().unwrap();
+        s.suppressed_own_generation = s.suppressed_own_generation.max(s.own_generation);
+        self.clear_old_state_notice();
+        self.release_locked(&mut s, why);
+        s.record.is_some()
+    }
+
+    /// Re-allow PF loads for active own holders under the state lock (DESIGN §144.4).
+    pub fn enable_drop_protection(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.suppressed_own_generation = 0;
     }
 
     pub fn install_login(self: &Arc<Self>, holder: &str, inputs: &Inputs) -> Result<(), String> {
         if inputs.login_port.is_none() || !inputs.tunnel_if.is_empty() { return Err("登录保护规则无效".into()); }
         let mut state = self.state.lock().unwrap();
         if Self::is_stale(&state, holder) { return Err("连接请求已过期".into()); }
+        if Self::is_suppressed(&state, holder) { return Ok(()); }
         crate::dns_forwarder::GatewayPermit::invalidate_all();
         self.clear_login_deadline(&mut state);
         let mut next = inputs.clone();
@@ -555,6 +584,24 @@ impl Guard {
         next.login_generation = state.own_generation;
         if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
         Ok(())
+    }
+
+    /// Single-lock login install + verify for the engine: returns `Ok(false)` when
+    /// drop protection was turned off under the guard lock (skip without error
+    /// or retry), `Ok(true)` when installed and verified (DESIGN §144.4).
+    pub(crate) fn install_and_verify_login(self: &Arc<Self>, holder: &str, inputs: &Inputs) -> Result<bool, String> {
+        if inputs.login_port.is_none() || !inputs.tunnel_if.is_empty() { return Err("登录保护规则无效".into()); }
+        let mut state = self.state.lock().unwrap();
+        if Self::is_stale(&state, holder) { return Err("连接请求已过期".into()); }
+        if Self::is_suppressed(&state, holder) { return Ok(false); }
+        crate::dns_forwarder::GatewayPermit::invalidate_all();
+        self.clear_login_deadline(&mut state);
+        let mut next = inputs.clone();
+        next.allow_networks = state.login.on(&inputs.physical_if);
+        next.login_generation = state.own_generation;
+        if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
+        self.verify_login_locked(&state, holder, Instant::now() + Duration::from_secs(2))?;
+        Ok(true)
     }
 
     /// Keep the login policy current even before a login holder exists.
@@ -639,7 +686,8 @@ impl Guard {
     pub(crate) fn allow_login_flow(self: &Arc<Self>, holder: &str, flow: &crate::relay::DatagramFlow) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(record) = state.record.as_ref() else { return false; };
-        if !state.owner_present || record.holder != holder || Self::is_stale(&state, holder) || record.connected ||
+        if !state.owner_present || record.holder != holder || Self::is_stale(&state, holder)
+            || Self::is_suppressed(&state, holder) || record.connected ||
             !record.inputs.tunnel_if.is_empty() || record.inputs.login_port.is_none() {
             return false;
         }
@@ -732,7 +780,7 @@ impl Guard {
     /// (DESIGN §138, F-18). Never touches foreign rules.
     pub fn audit_pf(self: &Arc<Self>, holder: &str) -> Option<String> {
         let mut state = self.state.lock().unwrap();
-        if Self::is_stale(&state, holder) { return None; }
+        if Self::is_stale(&state, holder) || Self::is_suppressed(&state, holder) { return None; }
         let Some(record) = state.record.clone() else { return None; };
         if record.holder != holder { return None; }
         let enabled = state.pf.is_enabled();
@@ -755,7 +803,7 @@ impl Guard {
     /// (or when the holder is stale), else the panel's red pf line.
     pub fn apply(self: &Arc<Self>, holder: &str, connected: bool, inputs: &Inputs) -> Option<String> {
         let mut s = self.state.lock().unwrap();
-        if Self::is_stale(&s, holder) {
+        if Self::is_stale(&s, holder) || Self::is_suppressed(&s, holder) {
             return None;
         }
         self.clear_login_deadline(&mut s);
@@ -906,7 +954,7 @@ impl Guard {
             self.release_locked(&mut s, reason::USER);
             return TakeOverOutcome::Released { prior_holder };
         }
-        if Self::is_stale(&s, holder) {
+        if Self::is_stale(&s, holder) || Self::is_suppressed(&s, holder) {
             return TakeOverOutcome::None;
         }
         self.clear_login_deadline(&mut s);
@@ -928,7 +976,7 @@ impl Guard {
     /// concurrent `allow_networks` / DNS updates or opposite toggles cannot race (§144).
     pub(crate) fn set_direct_blocked(self: &Arc<Self>, holder: &str, block_direct: bool) -> DirectToggleOutcome {
         let mut s = self.state.lock().unwrap();
-        if Self::is_stale(&s, holder) {
+        if Self::is_stale(&s, holder) || Self::is_suppressed(&s, holder) {
             return DirectToggleOutcome::NoChange;
         }
         let Some(record) = s.record.as_ref() else { return DirectToggleOutcome::NoRecord; };

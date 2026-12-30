@@ -7266,6 +7266,32 @@ refs = ["DESIGN §一百四十四"]
 notes = "2026-12-30 排查 0.7.34 提交 1a370500 的通用根因：逐处审计发现 8 个决策点在慢 pfctl 期间读旧快照会导致真实漏流量（suspend_dynamic_direct / rearm_direct_after_sync / resolveGatewayIPv4）或断网（setDropProtection(false) / take_over_held_set / reconcileProxyOnly），在 v0.7.35 上全部红灯复现、在 v0.7.33 对照 10/10 全过；通用分离快照读与持锁决策/原子操作（含 gatewayLookupContextLocked 故障关闭解码与 install_login 作废在途 GatewayPermit），并加架构门禁拦截。"
 
 [[case]]
+id = "DROP-19"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh drop-off-queued-no-ghost-reload"
+timeout_sec = 180
+title = "关断线保护持锁抑制在途与排队引擎重装且连续切换收敛"
+run = [
+  "scripts/session-test.sh drop-off-queued-no-ghost-reload",
+  "scripts/session-test.sh drop-off-then-proxy-only",
+  "scripts/session-test.sh drop-off-crash-restart-clean",
+  "scripts/session-test.sh drop-protection-rapid-toggles",
+]
+expect = [
+  "连接运行中存在慢 pfctl 与排队事件时关闭断线保护，释放后 0 次幽灵重装 PF、不写回 guard.json、不报 pf_error",
+  "关保护后立即断开并开只开代理不触发恢复网络报错，服务崩溃重启 adoptAtStart 不误接管拦截，开→关→开与关→开→关连续切换均收敛到最终选择",
+]
+refs = ["DESIGN §一百四十四"]
+notes = "2026-12-30 慢 pfctl 重叠矩阵发现 0.7.34 提交 1a370500 的另一处退步（v0.7.33 对照 PASS）：HelperDaemon.setDropProtection(false) 在 engine != nil 时先调 release 再异步入队 Event::DropProtection(false)，排在前面的引擎事件会在释放后重新 pfctl -E / -f - 封网并写回 guard.json。改为在 NetworkGuard::state 锁内原子抑制当前代次并释放，引擎同锁跳过不报错，连续切换跳过陈旧事件并在开→关→开时重装 PF。"
+
+[[case]]
 id = "OBS-00"
 feature = "network-incidents"
 type = "functional"
