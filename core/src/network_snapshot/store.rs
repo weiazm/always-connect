@@ -244,11 +244,12 @@ mod tests {
         let modes = ["corrupt", "truncated", "empty", "legacy", "future", "ro", "powerloss"];
         for mode in modes {
             let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             let incidents = dir.path().join("incidents");
             std::fs::create_dir_all(&incidents).unwrap();
             std::fs::set_permissions(&incidents, std::fs::Permissions::from_mode(0o700)).unwrap();
             let rate = incidents.join("rate.json");
-            let snap = incidents.join("1700000000-abcd1234.txt");
+            let snap = incidents.join("00000000001700000000-abcd1234.txt");
             match mode {
                 "corrupt" => {
                     std::fs::write(&rate, b"{broken").unwrap();
@@ -257,7 +258,7 @@ mod tests {
                     std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o600)).unwrap();
                 }
                 "truncated" => {
-                    std::fs::write(&rate, b"{\"manual\":").unwrap();
+                    std::fs::write(&rate, b"{\"admissions\":").unwrap();
                     std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
                 }
                 "empty" => {
@@ -265,11 +266,12 @@ mod tests {
                     std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
                 }
                 "legacy" => {
+                    // Older/incomplete JSON missing required fields: must fail cleanly and rebuild via update_limiter.
                     std::fs::write(&rate, b"{}").unwrap();
                     std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
                 }
                 "future" => {
-                    std::fs::write(&rate, b"{\"futureField\":true}").unwrap();
+                    std::fs::write(&rate, b"{\"admissions\":[],\"futureField\":true}").unwrap();
                     std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
                 }
                 "ro" => {
@@ -278,9 +280,9 @@ mod tests {
                     }
                 }
                 "powerloss" => {
-                    std::fs::write(&rate, b"{}").unwrap();
+                    std::fs::write(&rate, b"{\"admissions\":[]}").unwrap();
                     std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
-                    std::fs::write(incidents.join(".rate.json.tmp"), b"{").unwrap();
+                    std::fs::write(incidents.join(".write-deadbeef"), b"{\"admissions\":[").unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -288,11 +290,13 @@ mod tests {
             let lim = store.limiter();
             let snaps = store.snapshots(10, None);
             match mode {
-                "corrupt" | "truncated" | "empty" => {
-                    assert!(lim.is_err(), "{mode}: corrupt/empty rate.json must fail cleanly");
+                "corrupt" | "truncated" | "empty" | "legacy" => {
+                    assert!(lim.is_err(), "{mode}: unreadable/legacy rate.json must fail cleanly");
                     assert!(snaps.is_empty(), "{mode}: non-UTF8 snapshot skipped cleanly");
+                    store.update_limiter(&Limiter::default()).unwrap();
+                    assert!(store.limiter().is_ok(), "{mode}: update_limiter must rebuild rate.json");
                 }
-                "legacy" | "future" | "powerloss" => {
+                "future" | "powerloss" => {
                     assert!(lim.is_ok(), "{mode}: compatible rate.json loads cleanly");
                 }
                 "ro" if non_root => {

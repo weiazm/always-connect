@@ -211,9 +211,15 @@ fn persisted_file_last_release_json_seven_faults() {
             FileFault::Corrupt => std::fs::write(&path, b"not-json!!!").unwrap(),
             FileFault::Truncated => std::fs::write(&path, b"{\"reason\":\"reb").unwrap(),
             FileFault::Empty => std::fs::write(&path, b"").unwrap(),
-            FileFault::LegacyFormat => std::fs::write(&path, b"{\"reason\":\"reboot\",\"at\":1700000000}").unwrap(),
+            FileFault::LegacyFormat => {
+                std::fs::write(&path, b"{\"reason\":\"reboot\",\"at\":\"2026-12-30T00:00:00Z\"}").unwrap()
+            }
             FileFault::FutureVersion => {
-                std::fs::write(&path, b"{\"reason\":\"upgrade\",\"at\":1700000001,\"futureDetail\":\"v2\"}").unwrap()
+                std::fs::write(
+                    &path,
+                    b"{\"reason\":\"upgrade\",\"at\":\"2026-12-30T00:00:01Z\",\"futureDetail\":\"v2\"}",
+                )
+                .unwrap()
             }
             FileFault::NoWritePermission => {
                 if is_non_root() {
@@ -221,7 +227,7 @@ fn persisted_file_last_release_json_seven_faults() {
                 }
             }
             FileFault::PowerLossHalfWrite => {
-                std::fs::write(&path, b"{\"reason\":\"app-gone\",\"at\":1700000002}").unwrap();
+                std::fs::write(&path, b"{\"reason\":\"app-gone\",\"at\":\"2026-12-30T00:00:02Z\"}").unwrap();
                 std::fs::write(support.join("last-release.json.tmp"), b"{\"reason\":").unwrap();
             }
         }
@@ -340,8 +346,6 @@ fn persisted_file_proxy_routes_seven_faults() {
 /// 5. `login-gateway-cache.json` across all 7 faults.
 #[test]
 fn persisted_file_login_gateway_cache_seven_faults() {
-    let valid_cache = r#"{"entries":[{"host":"vpn.example","port":443,"addresses":["198.51.100.7"],"updatedAtUnix":1893456000}]}"#;
-
     for &fault in SEVEN_FAULTS {
         let dir = fresh_dir(&format!("login-cache-{fault:?}"));
         let path = dir.join("login-gateway-cache.json");
@@ -352,7 +356,9 @@ fn persisted_file_login_gateway_cache_seven_faults() {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
             FileFault::Truncated => {
-                std::fs::write(&path, &valid_cache[..25]).unwrap();
+                login_cache::remember(&dir, "vpn.example", 443, "198.51.100.7").unwrap();
+                let raw = std::fs::read(&path).unwrap();
+                std::fs::write(&path, &raw[..raw.len().min(25)]).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
             FileFault::Empty => {
@@ -360,12 +366,12 @@ fn persisted_file_login_gateway_cache_seven_faults() {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
             FileFault::LegacyFormat => {
-                // Missing optional fields or older timestamp (still valid schema).
-                std::fs::write(&path, r#"{"entries":[]}"#).unwrap();
+                // Pre-v1 / legacy schema version: fail-closed miss, rebuilds cleanly on next remember().
+                std::fs::write(&path, r#"{"version":0,"gateways":[]}"#).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
             FileFault::FutureVersion => {
-                let future = r#"{"schema":99,"entries":[{"host":"vpn.example","port":443,"addresses":["198.51.100.7"],"updatedAtUnix":1893456000,"futureField":"x"}]}"#;
+                let future = r#"{"version":99,"gateways":[],"futureField":"x"}"#;
                 std::fs::write(&path, future).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
@@ -375,9 +381,8 @@ fn persisted_file_login_gateway_cache_seven_faults() {
                 }
             }
             FileFault::PowerLossHalfWrite => {
-                std::fs::write(&path, valid_cache).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-                std::fs::write(dir.join(".login-gateway-cache.tmp.123"), b"{\"entries\":[").unwrap();
+                login_cache::remember(&dir, "vpn.example", 443, "198.51.100.7").unwrap();
+                std::fs::write(dir.join(".login-gateway-cache.tmp.123"), b"{\"version\":1,\"gateways\":[").unwrap();
             }
         }
 
