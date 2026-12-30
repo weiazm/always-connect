@@ -17,7 +17,7 @@ def _run(guest, output, case, variant, *, timeout):
     directory = output / variant
     directory.mkdir()
     host = _host()
-    host.launch_detached(guest, "case", f"{case}/{variant}/result.json", case, graphical=True)
+    host.launch_detached(guest, "case", f"{output.name}/{variant}/result.json", case, graphical=True)
     host.wait_for_guest_case(guest, case, directory / "exit-code", timeout=timeout)
     return _guest_result(directory, 5)
 
