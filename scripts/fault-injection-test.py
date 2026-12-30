@@ -251,8 +251,9 @@ def execute_disk_crash_case(harness: Path, work: Path, filename: str, stage: str
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("c01", "c02", "c03", "all"), default="all")
-    parser.add_argument("--flow", choices=ALL_FLOWS, default=None)
+    parser.add_argument("--mode", choices=("c01", "c02", "c03", "c02c03", "all"), default="all")
+    parser.add_argument("--flow", default=None, help="Flow name or comma-separated list of flows")
+    parser.add_argument("--skip-disk", action="store_true", help="Skip the 15 shared disk-crash cases")
     parser.add_argument("--include-pending-route-fix", action="store_true")
     parser.add_argument("--record-only", action="store_true", help="Record baseline command counts only")
     parser.add_argument("--shard", default=None, help="K/N shard selector (1-based)")
@@ -261,7 +262,11 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.flow:
-        selected_flows: tuple[str, ...] = (args.flow,)
+        parts = tuple(f.strip() for f in args.flow.split(",") if f.strip())
+        bad = [f for f in parts if f not in ALL_FLOWS]
+        if bad:
+            parser.error(f"unknown flow(s): {bad}")
+        selected_flows: tuple[str, ...] = parts
     elif args.record_only or args.include_pending_route_fix:
         selected_flows = ALL_FLOWS
     else:
@@ -312,7 +317,7 @@ def main() -> int:
                 for rule in plans:
                     tasks.append(("inj", (flow, rule)))
 
-        if args.mode in ("c03", "all"):
+        if args.mode in ("c03", "all") and not args.skip_disk:
             for filename in DISK_CRASH_FILES:
                 for stage in ("half_written", "empty_file", "post_write_with_active_route"):
                     tasks.append(("disk", (filename, stage)))

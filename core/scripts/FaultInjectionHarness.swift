@@ -392,7 +392,7 @@ struct FaultInjectionHarness {
             // #5 (+ DNS/site-list/config-import): connected with split direct + managed proxy ->
             // mutate direct list -> switch/reorder proxy -> probe proxy -> change allow networks -> turn proxy off -> disconnect.
             let rules1 = "full:direct.example\ndirectnet:203.0.113.0/24\nproxy:0 trojan 198.51.100.8 443 auth=pw1 sni=p1.example\nvia:0:full:site.example"
-            let rules2 = "full:direct.example\nfull:direct2.example\ndirectnet:198.51.100.0/24\nproxy:0 trojan 198.51.100.9 443 auth=pw2 sni=p2.example\nproxy:1 trojan 198.51.100.8 443 auth=pw1 sni=p1.example\nvia:0:full:site.example"
+            let rules2 = "full:direct.example\nfull:direct2.example\ndirectnet:198.51.100.0/24\ntunneldns:{\"dns\":{\"primary\":\"203.0.113.53\"},\"rules\":[\"corp.example\"]}\nproxy:0 trojan 198.51.100.9 443 auth=pw2 sni=p2.example\nproxy:1 trojan 198.51.100.8 443 auth=pw1 sni=p1.example\nvia:0:full:site.example"
             let rulesNoProxy = "full:direct.example\ndirectnet:198.51.100.0/24"
             session.harnessOwner(attached: true)
             _ = sync { session.setDirectRuleText(rules1, withReply: $0) }
