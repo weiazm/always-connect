@@ -340,8 +340,9 @@ mod tests {
     fn engine_multiline_child_output_never_leaks_secret_into_tail_or_diagnostics() {
         let dir = fresh_dir("multiline-log");
         let oc = dir.join("openconnect");
+        let oc_tmp = dir.join(".openconnect.tmp");
         std::fs::write(
-            &oc,
+            &oc_tmp,
             "#!/bin/sh\n\
              read -r _ || true\n\
              printf '> <config-auth><auth>\\n'\n\
@@ -356,7 +357,8 @@ mod tests {
              exit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&oc_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&oc_tmp, &oc).unwrap();
 
         let guard = Arc::new(Guard::new(GuardSettings {
             support_dir: dir.clone(),
@@ -377,6 +379,8 @@ mod tests {
             username: "staff".into(),
             password: "clean-password".into(),
             boot_session: "b1".into(),
+            approval_quiet_secs: 30.0,
+            approval_expiry_minimum: 60.0,
             ..Config::default()
         };
         let engine = Engine::new(
