@@ -842,7 +842,7 @@ impl Shared {
         let pairs: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
         match event {
             "connect" => {
-                Self::cancel(c, Timer::ConnectHook);
+                self.cancel(c, Timer::ConnectHook);
                 c.connect_hook_deadline_ms = None;
                 if self.lost_routes_in_login(c) { return; }
                 let hook_start = Instant::now();
@@ -923,8 +923,8 @@ impl Shared {
                 c.tunnel_if = tun.clone();
                 self.remember_tunnel(c);
                 self.update_forwarder(c);
-                Self::cancel(c, Timer::ApprovalTimeout);
-                Self::cancel(c, Timer::ApprovalUnanswered);
+                self.cancel(c, Timer::ApprovalTimeout);
+                self.cancel(c, Timer::ApprovalUnanswered);
                 c.approval_probe_deadline_ms = None;
                 c.approval_unanswered_armed = false;
                 c.credential_sent_awake_ms = None;

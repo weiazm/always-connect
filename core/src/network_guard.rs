@@ -224,6 +224,7 @@ struct State {
     /// Grace clock: Some(generation) while one runs.
     grace: Option<u64>,
     grace_generation: u64,
+    dtls_flow_generation: u64,
     login_deadline: Option<LoginDeadline>,
     login_deadline_needs_recovery: bool,
     direct: BTreeSet<String>,
@@ -247,6 +248,7 @@ pub struct Guard {
     snapshot: OrderedMutex<Snapshot>,
     grace_wake: OrderedCondvar,
     login_wake: OrderedCondvar,
+    dtls_wake: OrderedCondvar,
     on_grace_expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Set when old connections could not all be cleared before a login
     /// that went ahead anyway (§94.2); shown on the panel until the next
@@ -293,6 +295,7 @@ impl Guard {
                 owner_present: false,
                 grace: None,
                 grace_generation: 0,
+                dtls_flow_generation: 0,
                 login_deadline: None,
                 login_deadline_needs_recovery: false,
                 direct: BTreeSet::new(),
@@ -301,6 +304,7 @@ impl Guard {
             snapshot: OrderedMutex::new(LockRank::NetworkGuardSnapshot, Snapshot::default()),
             grace_wake: OrderedCondvar::new(),
             login_wake: OrderedCondvar::new(),
+            dtls_wake: OrderedCondvar::new(),
             old_state_notice: Mutex::new(None),
             persist_notice: Mutex::new(None),
             on_grace_expired: Mutex::new(None),
@@ -532,17 +536,26 @@ impl Guard {
         let mut next = record.inputs.clone();
         next.negotiated_flow = Some(flow.clone());
         if text(false, &next).is_none() { return false; }
-        // Arm the expiry before loading the rule. It also works while the
-        // engine queue is busy. A failed withdrawal is retried while the
-        // exact socket and owner still hold the login policy.
-        let guard = Arc::downgrade(self);
-        let expiry_holder = holder.to_owned();
-        let flow = flow.clone();
+        // Arm expiry before loading; wakes immediately via `dtls_wake` when
+        // the tunnel connects, disconnects, or replaces the login flow (§158).
+        state.dtls_flow_generation = state.dtls_flow_generation.wrapping_add(1);
+        let gen = state.dtls_flow_generation;
+        self.dtls_wake.notify_all();
+        let (guard, expiry_holder, flow) = (Arc::downgrade(self), holder.to_owned(), flow.clone());
         if std::thread::Builder::new().name("ac-dtls-bootstrap".into()).stack_size(64 * 1024).spawn(move || {
-            std::thread::sleep(Duration::from_secs(15));
+            let still = |s: &State| s.dtls_flow_generation == gen && s.record.as_ref().is_some_and(|r| r.holder == expiry_holder && r.inputs.negotiated_flow.as_ref() == Some(&flow));
+            let deadline = Instant::now() + Duration::from_secs(15);
             while let Some(guard) = guard.upgrade() {
-                if guard.expire_login_flow(&expiry_holder, &flow) { break; }
-                std::thread::sleep(Duration::from_secs(1));
+                let s = guard.state.lock().unwrap();
+                if !still(&s) { return; }
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else { break; };
+                let _ = guard.dtls_wake.wait_timeout(s, left);
+            }
+            while let Some(guard) = guard.upgrade() {
+                if guard.expire_login_flow(&expiry_holder, &flow) { return; }
+                let s = guard.state.lock().unwrap();
+                if !still(&s) { return; }
+                let _ = guard.dtls_wake.wait_timeout(s, Duration::from_secs(1));
             }
         }).is_err() { return false; }
         self.apply_locked(&mut state, holder, false, &next).is_none()
@@ -689,6 +702,7 @@ impl Guard {
             Ok(()) => {
                 s.confirmed = true;
                 self.publish_snapshot(s);
+                self.dtls_wake.notify_all();
             }
             Err(unconfirmed) => {
                 log(&format!("guard: {}", unconfirmed.log_reason()));
@@ -1186,7 +1200,9 @@ impl Guard {
         self.clear_login_deadline(s);
         s.grace = None;
         s.grace_generation += 1;
+        s.dtls_flow_generation = s.dtls_flow_generation.wrapping_add(1);
         self.grace_wake.notify_all();
+        self.dtls_wake.notify_all();
         if s.record.is_none() && !self.record_path().exists() {
             // Nothing recorded; still make sure our anchor is empty and any
             // deferred release token is returned.

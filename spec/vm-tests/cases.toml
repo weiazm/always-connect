@@ -9910,6 +9910,29 @@ expect = [
 refs = ["DESIGN §148"]
 
 [[case]]
+id = "SOAK-04"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::timer"
+timeout_sec = 60
+title = "引擎单定时线程调度：千次设取消不增线程、停引擎即退出、起线程失败不丢重连、触发顺序一致"
+run = ["cd core && cargo test oc_engine::timer"]
+expect = [
+  "连续设置和取消 1000 次定时后仅起 1 个定时线程且进程线程数不增长",
+  "含长定时（3600s）的引擎停止后定时线程立即退出归零",
+  "注入定时线程创建失败后重连仍通过主循环 Inbox::recv_until 正常触发",
+  "乱序与同截止时间定时严格按 (due, seq) 顺序触发且已取消项不触发",
+]
+refs = ["DESIGN §158"]
+notes = "复现并根治 SOAK-01 20 轮连接断开后后台服务线程从 30 涨至 59/61 的定时线程堆积缺陷，以及 spawn 失败静默丢重连的隐患"
+
+[[case]]
 id = "SIM-01"
 feature = "own-connection"
 type = "functional"

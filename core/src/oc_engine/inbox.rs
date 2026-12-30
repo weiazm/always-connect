@@ -54,12 +54,40 @@ impl Inbox {
         self.ready.notify_one();
     }
 
+    /// Wake `recv_until` without queueing an event (used by the timer fallback
+    /// path when spawning the dedicated timer thread fails, DESIGN §158).
+    pub(super) fn wake(&self) {
+        let _queue = self.queue.lock().unwrap();
+        drop(_queue);
+        self.ready.notify_one();
+    }
+
     /// The next event and how long it had to wait.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn recv(&self) -> (Event, Duration) {
+        self.recv_until(None).expect("unbounded recv always returns an event")
+    }
+
+    /// Wait for the next event, or return `None` once monotonic `deadline`
+    /// arrives (used only when the dedicated timer thread failed to spawn).
+    pub(super) fn recv_until(&self, deadline: Option<Instant>) -> Option<(Event, Duration)> {
         let mut queue = self.queue.lock().unwrap();
         loop {
-            if let Some((since, event)) = queue.next() { return (event, since.elapsed()); }
-            queue = self.ready.wait(queue).unwrap();
+            if let Some((since, event)) = queue.next() {
+                return Some((event, since.elapsed()));
+            }
+            match deadline {
+                None => queue = self.ready.wait(queue).unwrap(),
+                Some(due) => {
+                    let now = Instant::now();
+                    if now >= due {
+                        return None;
+                    }
+                    let (next, _) = self.ready.wait_timeout(queue, due - now).unwrap();
+                    queue = next;
+                }
+            }
         }
     }
 }

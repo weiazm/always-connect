@@ -227,6 +227,7 @@ impl ManagedManager {
     ) {
         let mut state = self.inner.lock().unwrap();
         state.handover_token = state.handover_token.wrapping_add(1);
+        self.idle_cv.notify_all();
         state.routing = Some(routing.clone());
         state.resolver = resolver.clone();
         state.vpn_tunnel_if = vpn_tunnel_if.filter(|name| !name.is_empty()).map(str::to_owned);
@@ -285,14 +286,18 @@ impl ManagedManager {
                     .name("ac-proxy-handover".into())
                     .spawn(move || {
                         let deadline = Instant::now() + HANDOVER_GRACE;
-                        while Instant::now() < deadline {
-                            if inner.lock().unwrap().handover_token != token {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
                         let old_lease = {
                             let mut st = inner.lock().unwrap();
+                            loop {
+                                if st.handover_token != token {
+                                    return;
+                                }
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                st = idle_cv.wait_timeout(st, deadline - now).unwrap().0;
+                            }
                             if st.handover_token == token && !st.path_ready {
                                 st.current.take().and_then(|old| {
                                     old.stop_monitor.store(true, Ordering::Release);
@@ -568,16 +573,24 @@ impl ManagedManager {
                 return;
             }
             state.handover_token = state.handover_token.wrapping_add(1);
+            self.idle_cv.notify_all();
             (state.handover_token, self.inner.clone(), self.idle_cv.clone())
         };
         std::thread::Builder::new()
             .name("ac-proxy-handover".into())
             .spawn(move || {
-                std::thread::sleep(HANDOVER_GRACE);
+                let deadline = Instant::now() + HANDOVER_GRACE;
                 let old_lease = {
                     let mut state = inner.lock().unwrap();
-                    if state.handover_token != token {
-                        return;
+                    loop {
+                        if state.handover_token != token {
+                            return;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        state = idle_cv.wait_timeout(state, deadline - now).unwrap().0;
                     }
                     state.desired_rev = state.desired_rev.wrapping_add(1);
                     state.reconciling_rev = None;

@@ -183,7 +183,7 @@ impl Shared {
         c.tunnel_connected_at_ms = None;
         c.server_disconnected = false;
         c.server_disconnect_reason = None;
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ConnectHook);
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;

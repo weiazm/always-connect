@@ -376,7 +376,7 @@ impl Shared {
         c.challenge.ahead.clear();
         c.challenge.pending = None;
         c.challenge.deadline_ms = None;
-        Self::cancel(c, Timer::Challenge);
+        self.cancel(c, Timer::Challenge);
     }
 
     /// The password, or an answer, is on its way. The gateway may hold its
@@ -385,7 +385,7 @@ impl Shared {
         c.challenge.ahead.clear();
         c.challenge.prompt_check = false;
         c.challenge.deadline_ms = None;
-        Self::cancel(c, Timer::Challenge);
+        self.cancel(c, Timer::Challenge);
     }
 
     /// A reply begins (`Got HTTP response:`).
@@ -482,7 +482,7 @@ impl Shared {
 
     fn challenge_asked(self: &Arc<Self>, c: &mut Core, question: String) {
         if c.driver.state == SessionStatus::AwaitingApproval {
-            Self::cancel(c, Timer::ApprovalTimeout);
+            self.cancel(c, Timer::ApprovalTimeout);
             c.driver.on_approval_timeout();
         }
         c.challenge.prompt_check = false;
@@ -543,7 +543,7 @@ impl Shared {
     /// decided the outcome (never retried: anti-lockout).
     pub(super) fn challenge_exit(&self, c: &mut Core) -> Option<&'static str> {
         let state = std::mem::take(&mut c.challenge);
-        Self::cancel(c, Timer::Challenge);
+        self.cancel(c, Timer::Challenge);
         if c.auth_error.is_some() {
             None // Something else ended it, and says so.
         } else if state.timed_out {
