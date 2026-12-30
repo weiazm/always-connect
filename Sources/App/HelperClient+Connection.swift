@@ -699,10 +699,12 @@ extension HelperClient {
     }
 
     func cancelProtectedLoginRetry() {
+        let wasPending = protectedLoginRetry.pending
         protectedLoginRetryTimer?.cancel()
         protectedLoginRetryTimer = nil
         wakeProtectedLoginForNetwork = nil
         protectedLoginRetry.reset()
+        if wasPending { scheduleDeferredHelperUpdateCheck() }
     }
 
     func protectedLoginPathChanged() {
