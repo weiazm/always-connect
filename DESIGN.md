@@ -8023,6 +8023,14 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **降级拒绝原样保留（`MIG-04`）**：串联 `scripts/install-test.sh`、`scripts/privileged-bundle-test.sh` 与 `scripts/upgrade-migration-test.sh`，验证 App 与后台服务默认拒绝降级且原包与设置均原样保留。
 - **验证级别**：Swift CI harness（隔离 `UserDefaults`、mock `pfctl` 与模拟 openconnect，不触碰真实网络与系统目录）；跨真实旧正式版签名包升级仍见 `UPD-03` / `SVC-02` / `SVC-07`。
 
+### 146.4 C-07 边界输入测试矩阵（`EDGE-01`～`EDGE-04`）
+
+- **凭据与 Group 特殊字符（`EDGE-01`）**：`core/src/boundary_input_tests.rs` 覆盖 9 组特殊字符（双引号、单引号、空格、`&`/`<`/`>`、反斜杠、`DOMAIN\user`、`user@domain`、中文、表情、前后空白、shell 元字符、空 Group），经真实 `oc_engine` 送入模拟 openconnect，验证 argv 与 stdin 逐字节无损、空 Group 不传 `--authgroup`、`redact()` 零泄露。
+- **国际化域名（`EDGE-02`）**：验证 Punycode（`xn--...`）在 `SplitRules`、`egress_control::valid_rule`、`config_share`、`cisco_import` 中一致匹配，非 ASCII Unicode 域名被安全拒收或跳过不崩溃。
+- **上万条规则与 64KB+ 超长单行（`EDGE-03`）**：验证 12,000 条 `SplitRules` 构建与 1,000 次查询快速准确、超 `MAX_MATCHES`（20,000）出口规则与超 1 MiB 配置分享被安全拒绝、1,500 条 CIDR 经 `pf::generate` 正确去重、70KB 超长单行在规则/脱敏/XML 解析中无崩溃。
+- **命令行与控制套接字边界（`EDGE-04`）**：`core/src/control/mod.rs` 新增 `boundary_input_cli_and_wire_edges`，验证超 1 MiB 线消息、原始多行帧、`\0` / `\u0000` 空字节、200 层深嵌套 JSON 均安全拒绝，64KB 合法参数及含换行/引号/中文/表情的 CLI 参数单行 JSON 转义无损通过。
+- **验证级别**：Rust 单测（Linux + macOS CI，不触碰真实网络与系统状态）。同时记录待父线程评估的产品边界隐患（见汇报）：密码含 `\n` 经 openconnect stdin 可能残留给后续表单、跨行 `<password>` 的单行 `redact` 漏脱敏、以及 `oc_engine` 子进程无换行超长单行缓冲上限。
+
 ## 一百四十七、测试覆盖登记检查、并发检查、测试有效性与畸形输入验证（2026-12-30）
 
 ### 147.1 测试覆盖登记检查（`spec/test-matrix.toml`、`scripts/test-matrix-check.py`）

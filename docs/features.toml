@@ -92,7 +92,7 @@ diagnostics_bundle = "split"
 share = "split.direct"
 uninstall = "清除直连设置与路由"
 cli = ["split.direct.set", "split.status"]
-tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh", "scripts/control-test.sh"]
+tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh", "scripts/control-test.sh", "core/src/boundary_input_tests.rs"]
 mac_proof = "L40"
 
 [[feature]]

@@ -948,4 +948,45 @@ mod tests {
         assert!(truncated.contains("包含多个版本的改动"));
         assert!(truncated.contains("更早的改动见发布页"));
     }
+
+    #[test]
+    fn boundary_input_cli_and_wire_edges() {
+        // 1. Oversized wire message (> MAX_MESSAGE = 1 MiB) rejected.
+        let huge_val = "x".repeat(MAX_MESSAGE + 64);
+        let huge_wire = format!(r#"{{"v":{PROTOCOL},"action":"server.select","args":{{"name":"{huge_val}"}}}}"#);
+        assert!(validate_wire(&huge_wire).is_err(), ">1 MiB wire message must be rejected");
+
+        // 2. Raw newline in wire frame rejected.
+        let multiline_wire = format!(
+            "{{\"v\":{PROTOCOL},\"action\":\"status\",\"args\":{{}}}}\n{{\"v\":{PROTOCOL},\"action\":\"disconnect\",\"args\":{{}}}}"
+        );
+        assert!(validate_wire(&multiline_wire).is_err(), "multi-line wire frame must be rejected");
+
+        // 3. Embedded NUL byte (\0 / \u0000) in string and path args rejected.
+        let nul_wire = format!(r#"{{"v":{PROTOCOL},"action":"server.select","args":{{"name":"vpn\u0000evil"}}}}"#);
+        assert!(validate_wire(&nul_wire).is_err(), "JSON \\u0000 in string arg must be rejected");
+        let nul_path = format!(r#"{{"v":{PROTOCOL},"action":"config.import","args":{{"path":"/tmp/a\u0000b.toml"}}}}"#);
+        assert!(validate_wire(&nul_path).is_err(), "JSON \\u0000 in path arg must be rejected");
+
+        // 4. Deeply nested JSON (200 levels) hits recursion limit cleanly without stack overflow.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(validate_wire(&deep).is_err(), "deeply nested JSON must be rejected safely");
+
+        // 5. CLI args with huge valid value (64KB), newline, quotes, CJK, and emoji serialize to valid single-line JSON.
+        let big_64k = "a".repeat(65_536);
+        let req = parse_argv(&["server.select".into(), big_64k.clone()])
+            .expect("64KB single arg under 1 MiB parses");
+        assert_eq!(req.args["name"].as_str(), Some(big_64k.as_str()));
+
+        let with_nl = "line1\nline2\r\n\"中文\"🔑";
+        let req_nl = parse_argv(&["server.select".into(), with_nl.into()])
+            .expect("CLI arg with newline is JSON-escaped on wire");
+        let wire = serde_json::to_string(&req_nl).unwrap();
+        assert!(!wire.contains('\n') && !wire.contains('\r'), "wire JSON must stay single-line");
+        let (_, validated) = validate_wire(&wire).expect("JSON-escaped wire validates");
+        assert_eq!(validated.args["name"].as_str(), Some(with_nl));
+
+        // 6. CLI arg containing raw NUL byte rejected.
+        assert!(parse_argv(&["server.select".into(), "bad\0name".into()]).is_err());
+    }
 }
