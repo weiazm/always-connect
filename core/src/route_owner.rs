@@ -1146,7 +1146,7 @@ pub(crate) fn check_paths(
         router,
         &|prefix| targets.contains(prefix),
         sweep,
-        &|ip| direct.kernel_route_ifa_stale(ip, interface),
+        &|ip| direct.kernel_route_ifa_stale(ip, interface, router),
     );
     let mut repaired = 0;
     let mut failed = 0;
@@ -1195,7 +1195,7 @@ pub(crate) fn check_paths(
                             Some(lip) => direct.kernel_command(&["-n", "change", kind, prefix, router, "-ifa", lip]),
                             None => direct.kernel_command(&["-n", "change", kind, prefix, router]),
                         };
-                        if gateway.is_some_and(|ip| direct.kernel_route_ifa_stale(ip, interface)) {
+                        if gateway.is_some_and(|ip| direct.kernel_route_ifa_stale(ip, interface, Some(router))) {
                             let _ = direct.kernel_command(&["-n", "delete", kind, prefix]);
                             ok = match &local_s {
                                 Some(lip) => direct.kernel_command(&["-n", "add", kind, prefix, router, "-ifa", lip]),
@@ -1234,7 +1234,7 @@ pub(crate) fn check_paths(
         match after.ok.then(|| Table::parse(&after.text)).flatten() {
             Some(after_table) => crate::route_health::plan_with_health(
                 &after_table, critical, &attached, router, &|prefix| targets.contains(prefix),
-                false, &|ip| direct.kernel_route_ifa_stale(ip, interface),
+                false, &|ip| direct.kernel_route_ifa_stale(ip, interface, router),
             ).has_unhealthy_critical,
             None => true,
         }

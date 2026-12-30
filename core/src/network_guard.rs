@@ -378,14 +378,31 @@ impl Guard {
         Self::is_stale(&self.state.lock().unwrap(), holder)
     }
 
-    /// True when a different engine or login preparation now owns the guard, so
-    /// a late wind-down from a wedged superseded engine must not touch shared
+    fn own_generation(holder: &str) -> Option<u64> {
+        holder.strip_prefix("own:").and_then(|g| g.parse::<u64>().ok())
+    }
+
+    fn is_newer_owner(other: &str, holder: &str) -> bool {
+        if other == holder {
+            return false;
+        }
+        match (Self::own_generation(other), Self::own_generation(holder)) {
+            // Only a strictly newer own-generation holder is a successor owner.
+            // Earlier own:<gen> records (pre-login preparation or restart adoption)
+            // belong to the predecessor handed off to this engine, not a newer session.
+            (Some(other_gen), Some(my_gen)) => other_gen > my_gen,
+            _ => true,
+        }
+    }
+
+    /// True when a strictly newer engine or login preparation now owns the guard,
+    /// so a late wind-down from a wedged superseded engine must not touch shared
     /// routes, PF, reroute, or manual-disconnect markers.
     pub(crate) fn has_other_active_owner_locked(&self, holder: &str) -> bool {
         let s = self.state.lock().unwrap();
-        s.active_own.as_deref().is_some_and(|h| h != holder)
-            || s.record.as_ref().is_some_and(|r| r.holder != holder)
-            || s.login_deadline.as_ref().is_some_and(|t| t.holder != holder)
+        s.active_own.as_deref().is_some_and(|h| Self::is_newer_owner(h, holder))
+            || s.record.as_ref().is_some_and(|r| Self::is_newer_owner(&r.holder, holder))
+            || s.login_deadline.as_ref().is_some_and(|t| Self::is_newer_owner(&t.holder, holder))
     }
 
     /// Atomically suppress PF loads for all current own holders and release any
@@ -749,6 +766,7 @@ impl Guard {
                 let _ = std::fs::remove_file(self.record_path());
                 self.clear_persist_notice();
                 if s.pf.unload("load-failed").is_err() {
+                    log("guard: unload after failed initial load also failed; partial anchor rules may remain");
                     s.pf.release_enable_timeout(PFCTL_UNLOAD_LIMIT);
                 }
                 if s.pf.token.is_none() {

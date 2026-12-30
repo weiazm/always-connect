@@ -1775,6 +1775,45 @@ struct SessionHarness {
             check(ticket2 != 0, "cold-login armLoginDeadline succeeds again after drop-off reset (ticket=\(ticket2))")
             if ticket2 != 0 { firewall.cancelLoginDeadline(ticket2) }
             assertReleased(scenario)
+        case "replace-stuck-engine-kills-child-before-new-start":
+            // Review2-a #4 (DESIGN §30.3): when replacing a wedged engine whose
+            // child ignores SIGTERM and runs a late disconnect script on SIGHUP,
+            // startEngine's timeout fallback MUST finish killChild() BEFORE
+            // starting the replacement engine so the late disconnect script
+            // cannot clobber the new session's routes or DNS.
+            setenv("FAKE_PRECONNECT", "blocked-late-disconnect", 1)
+            setenv("FAKE_UP_SECONDS", "10", 1)
+            defer { unsetenv("FAKE_PRECONNECT"); unsetenv("FAKE_UP_SECONDS") }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            let newRoutes = root.appendingPathComponent("new-session-routes")
+            let newDNS = root.appendingPathComponent("new-session-dns")
+            let orderLog = root.appendingPathComponent("order.log")
+            session.stopTimeout = 0.6
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "wedged child spawned")
+            // Replace with a different server while the old child ignores SIGTERM.
+            let replaced: Bool = sync { reply in
+                session.connect(server: "https://vpn-b.example.test", group: "G", username: "u", password: "p") { reply($0) }
+            } ?? false
+            check(replaced, "replacement connect succeeded after wedged child was killed")
+            check(waitFor(6) { status(session) == SessionDriverClient.State.connected.rawValue },
+                  "replacement session reached connected")
+            // Give any racing late disconnect script time to run if it hadn't finished before startEngineNow.
+            usleep(600_000)
+            let order = (try? String(contentsOf: orderLog, encoding: .utf8)) ?? ""
+            let events = order.split(separator: "\n").map(String.init)
+            check(events == ["late-disconnect", "new-connect"],
+                  "old child's late disconnect must finish BEFORE new session connects (events=\(events))")
+            check(FileManager.default.fileExists(atPath: newRoutes.path)
+                  && FileManager.default.fileExists(atPath: newDNS.path),
+                  "old child's late disconnect must not clobber new session routes/DNS")
+            if let text = try? String(contentsOf: marker, encoding: .utf8),
+               let oldPid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                check(kill(oldPid, 0) == -1 && errno == ESRCH, "wedged old child was terminated")
+            }
+            check(disconnect(session), "cleanup disconnect")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.disconnected.rawValue }, "disconnected cleanly")
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1

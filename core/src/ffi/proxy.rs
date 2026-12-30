@@ -312,6 +312,11 @@ fn spawn_proxy_ip_retry_locked(
                 }
                 state.retry_deadline = None;
                 let more = state.session.flush_pending_ip_refresh(std::time::Instant::now());
+                if state.stopped {
+                    state.retry_deadline = None;
+                    state.retry_worker_active = false;
+                    return;
+                }
                 if let Some(wait_more) = more {
                     let next_deadline = std::time::Instant::now() + wait_more;
                     state.retry_deadline = Some(match state.retry_deadline {
@@ -327,7 +332,10 @@ fn spawn_proxy_ip_retry_locked(
             }
         }) {
         Ok(join) => guard.retry_thread = Some(join),
-        Err(_) => guard.retry_worker_active = false,
+        Err(_) => {
+            guard.retry_worker_active = false;
+            guard.retry_deadline = None;
+        }
     }
     finished_prev
 }
@@ -429,8 +437,8 @@ pub extern "C" fn ac_proxy_only_stop_handover(handle: *mut ProxyOnlyHandle, hand
         let mut guard = handle.shared.0.lock().unwrap();
         guard.stopped = true;
         guard.retry_deadline = None;
-        guard.session.stop_with_handover(handover);
         handle.shared.1.notify_all();
+        guard.session.stop_with_handover(handover);
         guard.retry_thread.take()
     };
     if let Some(join) = worker {

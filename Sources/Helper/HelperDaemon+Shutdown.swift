@@ -29,6 +29,40 @@ extension HelperSession {
         return !CLIOrchestrator.localNetworkHeldLocked()
     }
 
+    /// On `queue`: disconnect 5 s timeout fallback. Runs the blocking
+    /// SIGHUP->SIGKILL wait off `queue` so XPC status/connect/disconnect calls
+    /// stay responsive, then re-checks `startGeneration` before restoring routes/PF.
+    func forceStopAfterDisconnectTimeout(
+        stopping: CLIOrchestrator,
+        generation: Int,
+        reason: String
+    ) {
+        guard stoppingEngine === stopping else { return }
+        Self.log("disconnect: stopping engine did not finish within \(Int(stopTimeout)) s; forcing child stop and local network restore")
+        if startGeneration != generation {
+            stoppingEngine = nil
+            stoppingDeadline = nil
+            DispatchQueue.global(qos: .userInitiated).async { stopping.killChild() }
+            return
+        }
+        stoppingDeadline = Date().addingTimeInterval(3)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            stopping.killChild()
+            guard let self else { return }
+            self.queue.async {
+                if self.stoppingEngine === stopping {
+                    self.stoppingEngine = nil
+                    self.stoppingDeadline = nil
+                }
+                guard self.startGeneration == generation else { return }
+                CLIOrchestrator.restoreLocalNetworkWithoutEngine(
+                    reason: reason, proxyOnlyActive: self.proxyOnly != nil)
+                NetworkGuard.shared.release(holder: nil, reason: reason)
+                self.publishManualStop()
+            }
+        }
+    }
+
     func shutdown(releaseNetwork: Bool = false) {
         if !releaseNetwork {
             let (current, winding) = queue.sync { () -> (CLIOrchestrator?, [CLIOrchestrator]) in

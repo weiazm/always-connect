@@ -600,9 +600,18 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             }
             stopping.stop(keepSession: sameLogin, completion: begin)
             // Fallback only: the old engine's own restore must not land
-            // on top of the new session's routes (§30.3). Bounded to 5 s
-            // matching the 3 s child stop grace (§141).
-            queue.asyncAfter(deadline: .now() + 5) { begin() }
+            // on top of the new session's routes (§30.3). Bounded to stopTimeout
+            // (5 s) matching the 3 s child stop grace (§141). Wait for killChild()
+            // to finish off `queue` BEFORE starting the replacement so a late
+            // disconnect script cannot clobber the new session's routes or DNS.
+            queue.asyncAfter(deadline: .now() + stopTimeout) { [weak self] in
+                guard let self, !started else { return }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    stopping.killChild()
+                    guard let self else { return }
+                    self.queue.async { begin() }
+                }
+            }
             return
         }
         startEngineNow(server: server, group: group, username: username,
@@ -802,19 +811,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             }
             // Bound the idle guard even if a wedged engine never invokes stopped (§145.1).
             self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self, self.stoppingEngine === stopping else { return }
-                Self.log("disconnect: stopping engine did not finish within \(Int(timeout)) s; forcing child stop and local network restore")
-                guard self.startGeneration == generation else {
-                    self.stoppingEngine = nil
-                    self.stoppingDeadline = nil
-                    stopping.killChild()
-                    return
-                }
-                _ = self.forceStopAndRestoreLocalNetwork(
-                    engines: [stopping], reason: reason, proxyOnlyActive: self.proxyOnly != nil)
-                self.stoppingEngine = nil
-                self.stoppingDeadline = nil
-                self.publishManualStop()
+                self?.forceStopAfterDisconnectTimeout(
+                    stopping: stopping, generation: generation, reason: reason)
             }
         }
         // Signal stop and supersede before releasing so an engine mid-network-
@@ -838,7 +836,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
-    private func publishManualStop() {
+    func publishManualStop() {
         reconcileProxyOnly()
         let recoveryUnconfirmed = CLIOrchestrator.localNetworkHeldLocked()
         lastStateCode = SessionDriverClient.State.disconnected.rawValue
