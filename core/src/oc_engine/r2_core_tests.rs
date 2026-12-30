@@ -631,3 +631,351 @@ fn require_login_hold_failure_marks_pf_needs_load_and_schedules_repair() {
     assert!(guard.is_holding_locked());
     engine.stop(false, false);
 }
+
+#[test]
+fn round2_lifecycle_child_exited_reinitiate_and_flags_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let net_avail = Arc::new(AtomicBool::new(true));
+    let reports: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let reports_cb = Arc::clone(&reports);
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(60),
+        pfctl: None,
+    }));
+    let cookie_path = dir.path().join("cookie.json");
+    let engine = Engine::new(
+        Config {
+            no_routes: true,
+            test_active: true,
+            support_dir: dir.path().to_string_lossy().into_owned(),
+            boot_session: "B1".into(),
+            script_path: "/usr/bin/true".into(),
+            server: "https://vpn.example".into(),
+            username: "alice".into(),
+            password: "pw".into(),
+            cookie_store_path: cookie_path.to_string_lossy().into_owned(),
+            approval_expiry_minimum: 20.0,
+            push_backoff: vec![0.0],
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(move |code, detail| {
+                reports_cb.lock().unwrap().push((code, detail.to_owned()));
+            }),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(move || net_avail.load(Ordering::SeqCst)),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        guard,
+    );
+    engine.shared.set_clock_for_test(Arc::new(|| 1_000_000), Arc::new(|| 1_000_000));
+
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.driver.start();
+
+        // 1. report deduplication (lifecycle.rs:518 ==): identical report suppressed, changed detail delivered.
+        reports.lock().unwrap().clear();
+        engine.shared.report(&c, "dup-detail");
+        engine.shared.report(&c, "dup-detail");
+        assert_eq!(reports.lock().unwrap().len(), 1);
+        engine.shared.report(&c, "new-detail");
+        assert_eq!(reports.lock().unwrap().len(), 2);
+
+        // 2. child_exited stdin EOF password guard (lifecycle.rs:1043 && -> || and < -> <=).
+        // approval_waited=true must NOT terminate as LOGIN_REJECTED_OR_EXTRA.
+        c.saw_stdin_eof = true;
+        c.fed = Credential::Password;
+        c.hook_fired = false;
+        c.gate_lost = false;
+        c.credential_sent_in_attempt = true;
+        c.approval_waited = true;
+        c.last_credential_wait = 0.0;
+        c.last_terminal = None;
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_ne!(c.last_terminal, Some(Terminal::AuthFailure));
+
+        // approval_waited=false with wait == approval_expiry_minimum must NOT terminate (kills < -> <=).
+        c.driver.start();
+        c.saw_stdin_eof = true;
+        c.fed = Credential::Password;
+        c.hook_fired = false;
+        c.gate_lost = false;
+        c.credential_sent_in_attempt = true;
+        c.approval_waited = false;
+        c.last_credential_wait = 20.0;
+        c.last_terminal = None;
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_ne!(c.last_terminal, Some(Terminal::AuthFailure));
+
+        // approval_waited=false with wait < approval_expiry_minimum terminates as LOGIN_REJECTED_OR_EXTRA.
+        c.driver.start();
+        c.saw_stdin_eof = true;
+        c.fed = Credential::Password;
+        c.hook_fired = false;
+        c.gate_lost = false;
+        c.credential_sent_in_attempt = true;
+        c.approval_waited = false;
+        c.last_credential_wait = 5.0;
+        c.last_terminal = None;
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_eq!(c.last_terminal, Some(Terminal::AuthFailure));
+        assert_eq!(c.last_error.as_deref(), Some(LOGIN_REJECTED_OR_EXTRA));
+
+        // 3. child_exited cookie fallback once (lifecycle.rs:1054 delete !).
+        std::fs::write(&cookie_path, r#"{"cookie":"tok","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}"#).unwrap();
+        c.driver.start();
+        c.saw_stdin_eof = false;
+        c.fed = Credential::Cookie;
+        c.hook_fired = false;
+        c.gate_lost = false;
+        c.connect_hook_timed_out = false;
+        c.gateway_reply = hand_back::GatewayReply::SessionRejected;
+        c.cookie_fallback_used = false;
+        c.config.max_attempts = Some(0);
+        c.attempts = 0;
+        c.unhooked_attempts = 0;
+        c.last_terminal = None;
+        engine.shared.child_exited(&mut c);
+        assert!(c.cookie_fallback_used, "first cookie rejection must set cookie_fallback_used");
+        assert!(!cookie_path.exists(), "cookie file must be removed on rejection");
+        assert_eq!(c.last_terminal, Some(Terminal::AttemptsExhausted), "first rejection immediately calls spawn_next");
+        assert_eq!(c.unhooked_attempts, 0);
+
+        // With cookie_fallback_used already true, child_exited falls through instead of calling spawn_next immediately.
+        std::fs::write(&cookie_path, r#"{"cookie":"tok2","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}"#).unwrap();
+        c.driver.start();
+        c.fed = Credential::Cookie;
+        c.hook_fired = false;
+        c.gate_lost = false;
+        c.connect_hook_timed_out = false;
+        c.gateway_reply = hand_back::GatewayReply::SessionRejected;
+        c.config.max_attempts = Some(10);
+        c.attempts = 0;
+        c.unhooked_attempts = 0;
+        c.last_terminal = None;
+        engine.shared.child_exited(&mut c);
+        assert!(!cookie_path.exists(), "cookie file still removed on subsequent rejection");
+        assert_eq!(c.attempts, 0, "must not immediately respawn when fallback already used");
+        assert_eq!(c.unhooked_attempts, 1);
+
+        // 4. child_exited connect_hook_timed_out (1124 >= -> <) & login_exit_detail guards (1126).
+        c.driver.start();
+        c.fed = Credential::Password;
+        c.hook_fired = false;
+        c.gate_lost = false;
+        c.connect_hook_timed_out = true;
+        c.connect_hook_timeouts = 1;
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_eq!(c.last_error.as_deref(), Some(LOGIN_CONFIG_TIMEOUT));
+
+        c.driver.start();
+        c.connect_hook_timed_out = true;
+        c.connect_hook_timeouts = 2;
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_eq!(c.last_error.as_deref(), Some(LOGIN_CONFIG_REPEATED));
+
+        // direct_certificate_error=Some suppresses login_exit_detail overwrite (kills 1126:33 && -> ||).
+        c.driver.start();
+        c.connect_hook_timed_out = false;
+        c.gateway_reply = hand_back::GatewayReply::None;
+        c.hook_fired = false;
+        c.gate_lost = false;
+        c.router_lost = true;
+        c.direct_certificate_error = Some(true);
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_eq!(c.last_error, None);
+
+        // gate_lost=true suppresses login_exit_detail overwrite (kills 1126:73 && -> || and 1126:76 delete !).
+        c.driver.start();
+        c.direct_certificate_error = None;
+        c.gate_lost = true;
+        c.router_lost = true;
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_eq!(c.last_error, None);
+
+        // All clear sets login_exit_detail (kills 1126:19 delete !).
+        c.driver.start();
+        c.direct_certificate_error = None;
+        c.gate_lost = false;
+        c.router_lost = true;
+        c.last_error = None;
+        engine.shared.child_exited(&mut c);
+        assert_eq!(c.last_error.as_deref(), Some(LOGIN_NO_ROUTER));
+
+        // 5. reinitiate_expired_approval (1157 / -> *, 1161 *= -> +=).
+        reports.lock().unwrap().clear();
+        c.driver.start();
+        c.unanswered_since_ms = Some(1_000_000 - 5_000);
+        c.expired_approvals = 0;
+        engine.shared.reinitiate_expired_approval(&mut c);
+        let msg_short = reports.lock().unwrap().last().map(|(_, d)| d.clone()).unwrap_or_default();
+        assert!(
+            msg_short.contains("0 秒"),
+            "5s elapsed with push_backoff=[0.0] must report 0 秒 (not QUIET_INTERVAL or 0+jitter): {msg_short}"
+        );
+
+        // Quiet interval reached after QUIET_AFTER seconds.
+        reports.lock().unwrap().clear();
+        c.unanswered_since_ms = Some(1_000_000 - (QUIET_AFTER as u64 + 60) * 1000);
+        engine.shared.reinitiate_expired_approval(&mut c);
+        let msg_quiet = reports.lock().unwrap().last().map(|(_, d)| d.clone()).unwrap_or_default();
+        assert!(msg_quiet.contains("分钟"), "past QUIET_AFTER must report 分钟: {msg_quiet}");
+
+        // 6. install_manual_flag / remove_manual_flag (1185, 1190).
+        engine.shared.install_manual_flag(&mut c);
+        assert!(c.manual_flag_installed);
+        assert!(c.manual_flag_path().exists());
+        engine.shared.remove_manual_flag(&mut c);
+        assert!(!c.manual_flag_installed);
+        assert!(!c.manual_flag_path().exists());
+    }
+    engine.stop(false, false);
+}
+
+#[test]
+fn round2_process_spawn_next_and_handle_line_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_out = dir.path().join("args.txt");
+    let fake_oc = dir.path().join("fake-oc.sh");
+    let fake_pfctl = dir.path().join("pfctl");
+    let pf_rules = dir.path().join("pf-rules.txt");
+    let roots_pem = dir.path().join("roots.pem");
+    let custom_ca = dir.path().join("custom-ca.pem");
+    let cookie_path = dir.path().join("cookie.json");
+    std::fs::write(&roots_pem, "").unwrap();
+    std::fs::write(&custom_ca, "").unwrap();
+    let script = format!(
+        "#!/bin/sh\nIFS= read -r _cred\nprintf '%s\\n' \"$@\" > '{}'\nsleep 0.2\n",
+        args_out.display()
+    );
+    let pf_script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') cat '{}' 2>/dev/null || true ;;\n  *'-f -') cat > '{}' ;;\nesac\n",
+        pf_rules.display(),
+        pf_rules.display()
+    );
+    std::fs::write(&fake_oc, script).unwrap();
+    std::fs::write(&fake_pfctl, pf_script).unwrap();
+    std::fs::set_permissions(&fake_oc, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&fake_pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let net_avail = Arc::new(AtomicBool::new(true));
+    let roots_str = roots_pem.to_string_lossy().into_owned();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(60),
+        pfctl: Some(fake_pfctl.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let engine = Engine::new(
+        Config {
+            no_routes: true,
+            test_active: false,
+            drop_protection: true,
+            physical_if: "en0".into(),
+            support_dir: dir.path().to_string_lossy().into_owned(),
+            boot_session: "B1".into(),
+            script_path: "/usr/bin/true".into(),
+            openconnect_path: Some(fake_oc.to_string_lossy().into_owned()),
+            server: "https://vpn.example".into(),
+            username: "alice".into(),
+            password: "pw".into(),
+            group: "Staff".into(),
+            login_port: Some(443),
+            login_host: "vpn.example".into(),
+            login_gateways: vec!["198.51.100.1".into()],
+            cookie_store_path: cookie_path.to_string_lossy().into_owned(),
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(move || net_avail.load(Ordering::SeqCst)),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(move || Some(roots_str.clone())),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        guard,
+    );
+
+    // 1. handle_line_at guards (process.rs:449 && -> || and 456 || -> &&).
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.hook_fired = false;
+        c.stop_requested = false;
+        c.transport_error = None;
+        engine.shared.handle_line(&mut c, "No route to host", true);
+        assert_eq!(c.transport_error, None, "stdout must not set transport_error");
+        c.hook_fired = true;
+        engine.shared.handle_line(&mut c, "No route to host", false);
+        assert_eq!(c.transport_error, None, "hook_fired must not set transport_error");
+        c.hook_fired = false;
+        c.stop_requested = true;
+        engine.shared.handle_line(&mut c, "No route to host", false);
+        assert_eq!(c.transport_error, None, "stop_requested must not set transport_error");
+        c.stop_requested = false;
+        engine.shared.handle_line(&mut c, "Operation timed out", false);
+        assert_eq!(c.transport_error, Some(LOGIN_TIMEOUT));
+        c.transport_error = None;
+        engine.shared.handle_line(&mut c, "Connection timed out", false);
+        assert_eq!(c.transport_error, Some(LOGIN_TIMEOUT));
+
+        // 2. spawn_next with password, group, system_roots, login_gateways, in_drop_episode.
+        c.driver.start();
+        c.in_drop_episode = true;
+        c.episode_retries = 0;
+        engine.shared.spawn_next(&mut c);
+        assert_eq!(c.episode_retries, 1, "episode_retries must increment from 0 to 1");
+        assert_eq!(c.fed, Credential::Password);
+        assert!(c.challenge.stdin.is_some(), "password login must keep challenge stdin open");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !args_out.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let args1 = std::fs::read_to_string(&args_out).unwrap_or_default();
+    assert!(args1.contains("--authgroup=Staff"), "missing --authgroup: {args1}");
+    assert!(args1.contains(&format!("--cafile={}", roots_pem.display())), "missing system_roots --cafile: {args1}");
+    assert!(args1.contains("--resolve=vpn.example:198.51.100.1"), "missing --resolve: {args1}");
+    assert!(args1.contains("--passwd-on-stdin"), "missing --passwd-on-stdin: {args1}");
+
+    // 3. spawn_next with cookie, empty group, explicit cafile: closes stdin immediately.
+    let _ = std::fs::remove_file(&args_out);
+    std::fs::write(&cookie_path, r#"{"cookie":"tok-abc","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}"#).unwrap();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.group.clear();
+        c.config.cafile = Some(custom_ca.to_string_lossy().into_owned());
+        c.child = None;
+        engine.shared.spawn_next(&mut c);
+        assert_eq!(c.fed, Credential::Cookie);
+        assert!(c.challenge.stdin.is_none(), "cookie login must close stdin immediately");
+    }
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while !args_out.exists() && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let args2 = std::fs::read_to_string(&args_out).unwrap_or_default();
+    assert!(!args2.contains("--authgroup="), "empty group must omit --authgroup: {args2}");
+    assert!(args2.contains(&format!("--cafile={}", custom_ca.display())), "must use explicit cafile: {args2}");
+    assert!(args2.contains("--cookie-on-stdin"), "missing --cookie-on-stdin: {args2}");
+
+    engine.stop(false, false);
+}
