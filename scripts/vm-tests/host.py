@@ -103,6 +103,21 @@ class GuestNetworkUnavailable(RuntimeError):
     """The guest could not reach the HTTPS preflight through its userspace network."""
 
 
+def _format_error_detail(error):
+    """Summarize a host/guest command failure without leaking credentials."""
+    if isinstance(error, subprocess.CalledProcessError):
+        lines = [line.strip() for line in (error.stderr or "").splitlines() if line.strip()]
+        tail = lines[-1][:160] if lines else ""
+        # Strip any accidental secret values before logging to notes.
+        if tail and any(tok in tail for tok in (CSTP_KEYCHAIN_PASSWORD, CSTP_FIXTURE_PASSWORD)):
+            tail = ""
+        return f"CalledProcessError (exit {error.returncode}: {tail})" if tail else f"CalledProcessError (exit {error.returncode})"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"TimeoutExpired ({error.timeout}s)"
+    text = str(error).strip().splitlines()
+    return f"{type(error).__name__}: {text[0][:160]}" if text else type(error).__name__
+
+
 def command(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, **kwargs)
 
@@ -155,6 +170,7 @@ class Guest:
         self.boot_session = None
         self.dns_fixture = None
         self.ssh_control = None
+        self._graphical_uid = None
         self.mark_phase = lambda _phase: None
         # SHA-256 of the staged test certificate when a prepared image already trusts it.
         self.fixture_trusted = None
@@ -225,16 +241,22 @@ class Guest:
         if reply.stdout.strip() != "alwaysconnect-test-guest":
             raise RuntimeError("The guest preflight did not return its test marker")
 
-    def ssh_args(self, *args):
-        control = ("-o", "ControlMaster=auto", "-o", "ControlPersist=10s", "-S", self.ssh_control) if self.ssh_control else ()
+    def ssh_args(self, *args, dedicated=False):
+        control = (("-o", "ControlMaster=auto", "-o", "ControlPersist=60s",
+                    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                    "-S", self.ssh_control)
+                   if self.ssh_control and not dedicated else ())
         return ("/usr/bin/ssh", *control, "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", "-o",
+                "-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=accept-new", "-o",
                 f"UserKnownHostsFile={self.known_hosts}", "-o", "HostKeyAlias=alwaysconnect-test-guest",
                 "-p", str(self.ssh_port), f"vmtest@{self.address}",
                 shlex.join(args))
 
     @contextmanager
     def reuse_ssh(self):
+        if self.ssh_control:
+            yield
+            return
         # The workspace can exceed the macOS Unix socket path limit. A
         # privately owned short directory keeps each clone's master distinct.
         with tempfile.TemporaryDirectory(prefix="ac-vm-ssh-", dir="/tmp") as directory:
@@ -251,20 +273,26 @@ class Guest:
                 subprocess.run(("/usr/bin/ssh", "-S", self.ssh_control, "-O", "exit",
                                 f"vmtest@{self.address}"), stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+        if self.ssh_control:
+            with suppress(OSError):
+                Path(self.ssh_control).unlink(missing_ok=True)
 
     def call(self, *args, **kwargs):
         return command(*self.ssh_args(*args), **kwargs)
 
-    def root_args(self, *args):
-        return self.ssh_args("/usr/bin/sudo", "-S", "-p", "", *args)
+    def root_args(self, *args, dedicated=False):
+        return self.ssh_args("/usr/bin/sudo", "-S", "-p", "", *args, dedicated=dedicated)
 
     def root(self, *args, timeout=12):
         return command(*self.root_args(*args), input=password() + "\n", capture_output=True, timeout=timeout)
 
     def graphical_uid(self):
+        if self._graphical_uid is not None:
+            return self._graphical_uid
         uid = self.call("/usr/bin/id", "-u", capture_output=True, timeout=8).stdout.strip()
         if not uid.isdecimal() or int(uid) < 501:
             raise RuntimeError("Expected the dedicated graphical test account")
+        self._graphical_uid = uid
         return uid
 
     def graphical_call(self, *args, timeout=12):
@@ -341,14 +369,15 @@ class Guest:
         return connection, secret
 
     def keep_awake(self):
-        awake = ("/bin/sh", "-c", "/usr/bin/nohup /usr/bin/caffeinate -diu -t 1800 >/dev/null 2>&1 &")
+        awake = ("/bin/sh", "-c", "/usr/bin/nohup /usr/bin/caffeinate -diu -t 1800 </dev/null >/dev/null 2>&1 &")
         try:
             self.call(*awake, timeout=10)
         except subprocess.CalledProcessError as error:
             # SSH can drop once right after the console login (exit 255).
-            # A second caffeinate is harmless, so start it again.
+            # A second caffeinate is harmless, so reset any dead master and start it again.
             if error.returncode != 255:
                 raise
+            self.close_shared_ssh()
             time.sleep(2)
             self.call(*awake, timeout=10)
         connection, secret = self.console()
@@ -1171,16 +1200,18 @@ require 'etc'
 require 'json'
 require 'open3'
 require 'ipaddr'
-directory, address = ARGV
+directory, address, guest_stop = ARGV
 account = Etc.getpwnam('vmtest')
 abort unless Process.euid.zero? && IPAddr.new(address).ipv4?
 abort unless directory == '/Volumes/My Shared Files/output/OWN-TUN-02/cstp'
+abort if guest_stop && !guest_stop.match?(/\A\/private\/var\/root\/alwaysconnect-cstp-[0-9a-f]{12}\.stop\z/)
+at_exit { File.unlink(guest_stop) if guest_stop && File.file?(guest_stop) rescue nil }
 
-def wait_for(directory, path, seconds)
+def wait_for(directory, path, seconds, guest_stop)
   deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
   until File.file?(File.join(directory, path))
     abort 'Packet observer stopped' if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline ||
-      File.file?(File.join(directory, 'observer-stop'))
+      (guest_stop && File.file?(guest_stop)) || File.file?(File.join(directory, 'observer-stop'))
     sleep 0.05
   end
 end
@@ -1200,7 +1231,7 @@ def report(directory, account, name, data)
 end
 
 %w[direct holding].each do |phase|
-  wait_for(directory, "#{phase}.request", 180)
+  wait_for(directory, "#{phase}.request", 180, guest_stop)
   Open3.popen3({'LC_ALL' => 'C'}, '/usr/sbin/tcpdump', '--immediate-mode', '-nn',
                '-s', '96', '-i', 'en0', '-w', File::NULL, "ip and dst host #{address} and tcp dst port 443") do |input, _, errors, capture|
     input.close
@@ -1209,7 +1240,7 @@ end
       abort "Packet capture did not listen on en0 (#{line.to_s.scrub.strip})" unless
         line.to_s.start_with?('tcpdump: listening on en0,')
       report(directory, account, "#{phase}.ready", {})
-      wait_for(directory, "#{phase}.stop", 20)
+      wait_for(directory, "#{phase}.stop", 20, guest_stop)
     ensure
       Process.kill('INT', capture.pid) if capture.alive?
       unless capture.join(4)
@@ -1229,49 +1260,75 @@ end
 
 @contextmanager
 def cstp_packet_observer(guest, local, remote, address):
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", CSTP_PACKET_OBSERVER, remote, address,
-                                 timeout=415)
+    guest_stop = f"/private/var/root/alwaysconnect-cstp-{uuid.uuid4().hex[:12]}.stop"
+    proc = subprocess.Popen(
+        guest.root_args("/usr/bin/ruby", "-e", CSTP_PACKET_OBSERVER, remote, address, guest_stop, dedicated=True),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    with suppress(BrokenPipeError, OSError):
+        proc.stdin.write(password() + "\n")
+        proc.stdin.close()
+    try:
+        yield
+    finally:
+        (local / "observer-stop").touch()
+        with suppress(OSError, subprocess.SubprocessError):
+            guest.root("/usr/bin/touch", guest_stop, timeout=6)
+        stderr = ""
         try:
-            yield
-        finally:
-            (local / "observer-stop").touch()
+            _, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                proc.terminate()
             try:
-                observer.result(timeout=10)
-            except subprocess.CalledProcessError as error:
-                # A cancelled case can stop the observer before either
-                # window begins. Missing receipts also fail the guest case.
-                detail = error.stderr.splitlines()
-                if detail and detail[-1] != "Packet observer stopped":
-                    print(f"CSTP packet observer exit {error.returncode}: {detail[-1][:160]}", flush=True)
-                if (local / "holding.json").is_file():
-                    raise
+                _, stderr = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    _, stderr = proc.communicate(timeout=3)
+        if proc.returncode not in (0, None):
+            detail = (stderr or "").splitlines()
+            if detail and detail[-1] != "Packet observer stopped":
+                print(f"CSTP packet observer exit {proc.returncode}: {detail[-1][:160]}", flush=True)
+            if (local / "holding.json").is_file():
+                raise subprocess.CalledProcessError(proc.returncode, proc.args, stderr=stderr)
 
 
 @contextmanager
 def cstp_guest_identity(guest, p12):
     security = ("/usr/bin/security",)
     original = shlex.split(guest.graphical_call(*security, "list-keychains", "-d", "user").stdout)
-    password = CSTP_KEYCHAIN_PASSWORD
+    password_val = CSTP_KEYCHAIN_PASSWORD
     keychain = f"/Users/vmtest/Library/Keychains/cstp-{uuid.uuid4().hex[:10]}.keychain-db"
-    guest.graphical_call(*security, "create-keychain", "-p", password, keychain)
+    signed = guest.call("/usr/bin/codesign", "-dv", "--verbose=4", batch.APP_EXECUTABLE,
+                        capture_output=True, timeout=8).stderr
+    cdhash = re.search(r"^CDHash=([0-9a-f]{40})$", signed, re.M)
+    if not cdhash:
+        raise RuntimeError("Could not identify the signed guest App's key partition")
+    partitions = f"apple-tool:,apple:,cdhash:{cdhash[1]}"
+    # Run create, settings, unlock, import, partition-list, and search-list
+    # update in one graphical user session so securityd keeps the same audit
+    # session and unlock state across every step without auto-locking.
+    setup = (
+        'set -eu; '
+        'pw="$1"; kc="$2"; p12="$3"; app="$4"; parts="$5"; shift 5; '
+        'cleanup() { /usr/bin/security delete-keychain "$kc" >/dev/null 2>&1 || true; }; '
+        'trap cleanup ERR; '
+        '/usr/bin/security create-keychain -p "$pw" "$kc"; '
+        '/usr/bin/security set-keychain-settings "$kc"; '
+        '/usr/bin/security unlock-keychain -p "$pw" "$kc"; '
+        '/usr/bin/security import "$p12" -k "$kc" -f pkcs12 -P "$pw" -T "$app"; '
+        '/usr/bin/security set-key-partition-list -S "$parts" -t private -s -k "$pw" "$kc" >/dev/null; '
+        '/usr/bin/security list-keychains -d user -s "$kc" "$@"; '
+        'trap - ERR'
+    )
+    guest.graphical_call("/bin/bash", "-c", setup, "cstp-identity",
+                         password_val, keychain, p12, batch.APP_EXECUTABLE, partitions, *original,
+                         timeout=20)
     with ExitStack() as cleanup:
         cleanup.callback(guest.graphical_call, *security, "delete-keychain", keychain)
         cleanup.callback(guest.graphical_call, *security, "list-keychains", "-d", "user", "-s", *original)
-        guest.graphical_call(*security, "unlock-keychain", "-p", password, keychain)
-        guest.graphical_call(*security, "import", p12, "-k", keychain, "-f", "pkcs12",
-                             "-P", password, "-T", batch.APP_EXECUTABLE)
-        # TLS may ask a system signer to use the private key. Set the
-        # partitions on the one-key disposable fixture keychain only.
-        signed = guest.call("/usr/bin/codesign", "-dv", "--verbose=4", batch.APP_EXECUTABLE,
-                            capture_output=True, timeout=8).stderr
-        cdhash = re.search(r"^CDHash=([0-9a-f]{40})$", signed, re.M)
-        if not cdhash:
-            raise RuntimeError("Could not identify the signed guest App's key partition")
-        partitions = f"apple-tool:,apple:,cdhash:{cdhash[1]}"
-        guest.graphical_call(*security, "set-key-partition-list", "-S", partitions,
-                             "-t", "private", "-s", "-k", password, keychain)
-        guest.graphical_call(*security, "list-keychains", "-d", "user", "-s", keychain, *original)
         yield
 
 
@@ -2255,45 +2312,52 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
             raise
         if record_boot is not None:
             record_boot(name, time.monotonic() - boot_started)
-        info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
-                                  timeout=8).stdout.strip()
-        step("guest graphical login")
-        with ThreadPoolExecutor(max_workers=1) as checks:
-            # The prepared App's signature and the worker digest need only
-            # SSH, so they are read while the console login proceeds.
-            image_checks = (checks.submit(candidate_pool.verify_prepared_image, guest, prepared)
-                            if install_app and prepared is not None else None)
-            guest.login()
-            info["display"] = guest.display
-            step("signed app and background service")
-            try:
-                if not install_app:
-                    info["verified_app_version"] = None
-                elif prepared is None:
-                    info["verified_app_version"] = install(guest)
-                else:
-                    info["verified_app_version"] = candidate_pool.verify_prepared_guest(
-                        sys.modules[__name__], guest, prepared, image_checks)
-                    info["fixture_certificate_preinstalled"] = guest.fixture_trusted is not None
-                guest.installed_version = info["verified_app_version"]
-                guest.prepared_candidate = source if prepared is not None else None
-                info["clone_source"] = "candidate image" if prepared is not None else "base image"
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                with suppress(OSError, ValueError):
-                    connection, secret = guest.console()
-                    with connection:
-                        (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
-                raise
-        step("group fixtures")
-        yield guest, output, process
-        if keep_stopped:
-            if process.poll() != 0:
-                raise RuntimeError("Only a cleanly stopped VM can become the prepared candidate")
-            kept = True
-        else:
-            with suppress(subprocess.SubprocessError):
-                info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
-                                          capture_output=True, timeout=8).stdout.strip()
+        # Multiplex every subsequent short SSH call over one master connection
+        # established before the desktop login burst, avoiding repeated sshd
+        # banner exchanges (exit 255 / ConnectTimeout) during login & install.
+        with guest.reuse_ssh():
+            info["macos"] = guest.call("/usr/bin/sw_vers", "-productVersion", capture_output=True,
+                                      timeout=8).stdout.strip()
+            # Warm the shared ControlMaster synchronously and cache the UID
+            # before spawning the parallel image_checks thread.
+            guest.graphical_uid()
+            step("guest graphical login")
+            with ThreadPoolExecutor(max_workers=1) as checks:
+                # The prepared App's signature and the worker digest need only
+                # SSH, so they are read while the console login proceeds.
+                image_checks = (checks.submit(candidate_pool.verify_prepared_image, guest, prepared)
+                                if install_app and prepared is not None else None)
+                guest.login()
+                info["display"] = guest.display
+                step("signed app and background service")
+                try:
+                    if not install_app:
+                        info["verified_app_version"] = None
+                    elif prepared is None:
+                        info["verified_app_version"] = install(guest)
+                    else:
+                        info["verified_app_version"] = candidate_pool.verify_prepared_guest(
+                            sys.modules[__name__], guest, prepared, image_checks)
+                        info["fixture_certificate_preinstalled"] = guest.fixture_trusted is not None
+                    guest.installed_version = info["verified_app_version"]
+                    guest.prepared_candidate = source if prepared is not None else None
+                    info["clone_source"] = "candidate image" if prepared is not None else "base image"
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    with suppress(OSError, ValueError):
+                        connection, secret = guest.console()
+                        with connection:
+                            (output / "installation-failure.png").write_bytes(Console(connection, secret).screenshot())
+                    raise
+            step("group fixtures")
+            yield guest, output, process
+            if keep_stopped:
+                if process.poll() != 0:
+                    raise RuntimeError("Only a cleanly stopped VM can become the prepared candidate")
+                kept = True
+            else:
+                with suppress(subprocess.SubprocessError):
+                    info["swap"] = guest.call("/usr/sbin/sysctl", "-n", "vm.swapusage",
+                                              capture_output=True, timeout=8).stdout.strip()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         info["display"] = getattr(guest, "display", None)
         if phase in ("guest SSH and identity", "guest graphical login"):
@@ -2308,7 +2372,7 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         if phase in ("guest SSH and identity", "guest graphical login") and getattr(error, "__notes__", None):
             detail = error.__notes__[-1]
         if isinstance(error, subprocess.CalledProcessError):
-            detail = f"{detail} (exit {error.returncode})"
+            detail = _format_error_detail(error)
         info["failure"] = {"phase": phase, "detail": detail}
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
@@ -2816,10 +2880,13 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                 started = batch.now()
                 try:
                     evidence = run_case(guest, output, case_id, dns_control)
-                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
                     # The worker log keeps why the case gave no evidence.
                     traceback.print_exc()
-                    evidence = {"status": "blocked", "notes": "Guest runner could not return reliable evidence"}
+                    if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                        print(f"stderr ({case_id}): {error.stderr.strip()[:400]}", flush=True)
+                    detail = _format_error_detail(error)
+                    evidence = {"status": "blocked", "notes": f"Guest runner could not return reliable evidence: {detail}"[:250]}
                 item = report["cases"][case_id]
                 if evidence["status"] == "not-run":
                     item["notes"] = evidence.get("notes", "No exact automation entry")

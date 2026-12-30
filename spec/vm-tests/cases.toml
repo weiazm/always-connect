@@ -1834,15 +1834,16 @@ harness = "batch"
 title = "拦截生效"
 actions = ["drop-protection.set", "wait", "disconnect"]
 steps = [
-  "先向公网 DNS 发 UDP 查询并确认有应答，优先使用 1.1.1.1",
+  "直连态在来宾物理网卡上抓包并发 UDP/53 查询（192.0.2.53），附带局域网网关 ping 阳性对照",
   "drop-protection on；向没有可信地址缓存的测试端点发起自建连接",
   "wait --until holding --timeout 30",
-  "sudo pfctl -a com.apple/300.AlwaysConnect -sr；curl 公网 HTTPS；向同一公网 DNS 执行 dig 查询",
-  "disconnect",
+  "sudo pfctl -a com.apple/300.AlwaysConnect -sr；curl 公网 HTTPS；同一物理网卡抓包并向 192.0.2.53 发 UDP/53 dig 查询（附局域网网关 ping 阳性对照）",
+  "disconnect 后再抓包向 192.0.2.53 发 UDP/53 查询",
 ]
 expect = [
-  "进入 holding，锚点有规则，HTTPS 与公网 DNS 都失败",
-  "disconnect 后 5 秒内 HTTPS 恢复、锚点为空",
+  "直连态抓到 UDP/53 包从网卡发出（丢包 0、阳性对照 >= 1）",
+  "进入 holding 后锚点有拦截规则，HTTPS 传输层失败，dig 无应答且网卡抓包 UDP/53 为 0（阳性对照 >= 1）",
+  "disconnect 后 5 秒内 HTTPS 恢复、锚点为空，且 UDP/53 恢复从网卡发出",
 ]
 refs = ["DESIGN §21.23", "H8"]
 
