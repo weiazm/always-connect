@@ -20,6 +20,7 @@ pub mod egress_gate;
 mod event_history;
 pub mod ffi;
 pub mod leak_probe;
+pub(crate) mod lock_order;
 pub mod login_cache;
 pub(crate) const MAX_NETWORK_FALLBACK_LEASE_SECONDS: i64 = 24 * 60 * 60;
 #[cfg(any(target_os = "macos", test))]
@@ -84,3 +85,6 @@ pub fn reset_child_signals(cmd: &mut std::process::Command) {
 }
 
 pub mod on_demand;
+
+#[cfg(test)]
+mod fuzz_tests;

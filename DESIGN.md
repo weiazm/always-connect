@@ -7987,3 +7987,20 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **状态 × 事件表（`[state_event_matrix]`）**：12 个连接状态 × 24 个核心事件（288 格），要求与顶层 `states` / `events` 完全对齐无空格。
 - **校验规则**：每格须为 `spec/vm-tests/cases.toml` 中已存在的非空不重复用例 ID 数组、`不适用：<具体理由>`（不少于 8 个有效字符且命中笼统废话黑名单即拒）或过渡期的 `待补：<负责批次>...`（`allow_todo = false` 或 `--strict` 时一律报错）；代码新增未登记、代码已删仍残留登记均报错。
 - **接入与验证级别**：已接入 `.github/workflows/ci.yml` 的 `checks` job 与 `scripts/local-checks.sh` 的 `PARALLEL` 列表；离线正反例测试 `scripts/test-matrix-check-test.py`（15 条）与仓库本体校验通过（当前登记总计 484 项：已对应 347、待补 108、不适用 29）。
+
+### 147.2 C-12 并发错误检查：锁顺序强制检查与线程检查器
+- **锁顺序检查器（`core/src/lock_order.rs`）**：为 `core/` 中会嵌套持有的互斥锁与读写锁建立全局单调层序 `LockRank`（覆盖 `oc_engine`、`dns_forwarder`、`dns_forwarder::self_probe`、`rule_dns::HttpsPool`、`network_guard`、`direct_routes`、`egress_control`、`split_proxy::{tunnel, redirect, managed}`、`proxy_only::StatusView`）。非测试构建（`#[cfg(not(test))]`）为 `#[repr(transparent)]` 零开销直通 `std::sync`；测试构建（`#[cfg(test)]`）按线程维护持锁栈，任一线程尝试获取 `rank <= 已持锁 rank` 时立即 panic 并打印完整持锁栈与调用位置。
+- **首轮跑全量 Rust 单测即抓出的两处真实产品隐患**：
+  1. `core/src/dns_forwarder/self_probe.rs` 第 191 行（`spawn_probe` 收尾处）残留持 `gate.state`（rank 50）期间调用 `inner.current()`（拿 `inner.settings.read()`，rank 40），为 §141（`c1eb1d62`）未清理彻底的反向持锁点；改为锁外读取 `inner.current(epoch, None)` 后再持 `gate.state` 更新。
+  2. `core/src/proxy_only.rs` `publish_view` 在持有 `StatusView` 快照锁（rank 101）期间直接覆盖 `snap.egress`，若该句柄为最后引用会在持锁期间同步触发 `egress_control::Controller::drop`（拿 `EgressControlState` rank 70 并停止后台线程），违背 §141 只读快照无阻塞设计；改为用 `std::mem::replace` 换出旧句柄，在释放快照锁后再 `drop`。
+- **反证验证（去掉 §141 死锁修复 `c1eb1d62`）**：临时恢复 `self_probe.rs` 等待循环里的 `inner.current(epoch, None)` 后，运行 `dns_forwarder::self_probe::tests::probe_and_upstream_updates_never_deadlock` 立即在首次进入时确定性 panic：`lock order violation: acquiring DnsForwarderSettings(40) while holding DnsForwarderSelfProbe(50)`（退出码 101），证明不依赖并发时机即可抓出 AB-BA 反转；恢复修复后全套 864 条 Rust 单测 0 失败、0 警告通过。
+- **数据竞争检查（ThreadSanitizer）**：新增 `scripts/tsan-swift-test.sh`（用 `swiftc -sanitize=thread` 编译并运行全部 52 个 `SessionHarness` 场景）与 `.github/workflows/quality-audit.yml` 手动触发任务（在 GitHub Actions 云端干净 runner 上分别跑 `rust-tsan` 与 `swift-tsan` 并上传完整报告，避免与宿主机虚拟机回归争抢资源）。本机首次试跑 Swift TSan 全 52 场景记录 0 条 `WARNING: ThreadSanitizer:`（其中 5 条超时发生于宿主机负载 164 期间，按资源规则不采信，以云端 `quality-audit` 干净跑的结果为准）。
+
+### 147.3 C-13 测试有效性：覆盖率、变异测试与时序用例连跑
+- **时序用例连跑（`scripts/timing-stress-test.sh`）**：支持 `--mode rust|swift|all --runs N`，任一轮失败立即退出非 0、绝不重试放行。已接入 `.github/workflows/ci.yml` 的 `rust-linux`（Rust 并发/锁序用例连跑 10 轮）与 `macos-harness`（9 个 Swift `SessionHarness` 中段装载/交接竞态场景连跑 10 轮，单 job 增加在 2 分钟以内）；发版前本机或 `quality-audit` 可传 `--runs 100`。
+- **代码覆盖率与变异测试（`.github/workflows/quality-audit.yml`）**：通过 `workflow_dispatch` 在云端 runner 上并行运行 `rust-coverage`（`cargo-llvm-cov` 输出断线保护、引擎、出口保护、路由、登录、DNS 六大模块逐文件行覆盖率与未覆盖行区间报告）与 `rust-mutants`（8 路 matrix 并行对 `network_guard`、`oc_engine`、`egress_control`、`egress_gate`、`route_owner`、`direct_routes`、`login_cache`、`on_demand` 执行 `cargo-mutants` 并上传存活变异清单），供逐项补断言与定性等价。
+
+### 147.4 C-11 随机畸形输入测试（`core/src/fuzz_tests.rs`、`scripts/fuzz-test.sh`）
+- 零新增第三方依赖，采用确定性 SplitMix64 生成器（`AC_FUZZ_SEED` 固定种子可重放，`AC_FUZZ_ITERS` 默认 256 随 `cargo test` 跑短轮，`scripts/fuzz-test.sh --long` 或云端 `quality-audit` 跑长轮）。
+- 覆盖全部 8 类边界输入（登记为 `FUZ-01`～`FUZ-08`）：网关应答与 CSTP 分帧/头/脱敏、DNS 报文（含压缩指针自环/互环与 DHCP/按需探测）、9 种分流代理链接与端口/指纹、分享配置 TOML、站点清单 `dlc.dat` protobuf 与出口规则 JSON、GitHub 发布列表与发布说明 Markdown、XPC/C ABI 空指针与非 UTF-8 边界、控制套接字协议帧与命令行参数。
+- 每类统一检验不崩溃、不卡死、内存/输出有界及畸形/越界输入故障关闭。

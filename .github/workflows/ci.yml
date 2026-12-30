@@ -162,6 +162,9 @@ jobs:
           AC_TEST_USER: testuser
           AC_TEST_PASS: testpass
         run: cargo test --features openconnect
+      - name: Timing and concurrency tests x10 (C-13, DESIGN §147.3)
+        timeout-minutes: 4
+        run: scripts/timing-stress-test.sh --mode rust --runs 10
       - name: CLI behavior contract (wrong password / bogus cookie)
         # Tun-independent only: the correct-password case needs a tun
         # device, which this sandbox may deny (see DESIGN.md §16.3.1).
@@ -588,6 +591,9 @@ jobs:
         # stub and fake-openconnect (DESIGN.md §二十五): every
         # disconnect/release path gives pf back. Real pf is Mac proof.
         run: scripts/session-test.sh
+      - name: Timing and concurrency session scenarios x10 (C-13, DESIGN §147.3)
+        timeout-minutes: 5
+        run: scripts/timing-stress-test.sh --mode swift --runs 10
       - name: Save the Cargo cache (macos-debug)
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v6

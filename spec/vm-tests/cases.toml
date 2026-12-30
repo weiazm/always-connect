@@ -8502,3 +8502,197 @@ expect = [
 ]
 refs = ["DESIGN §139.5"]
 notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"
+
+[[case]]
+id = "RACE-01"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test lock_order"
+timeout_sec = 180
+title = "Rust 核心测试构建强制执行锁层级顺序并拦截 AB-BA 反转"
+run = ["cd core && cargo test lock_order", "cd core && cargo test dns_forwarder::self_probe"]
+expect = [
+  "非测试构建零成本透传 std::sync；测试构建下任意线程反序或同级嵌套拿锁立即 panic",
+  "撤回 §141 的 self_probe 死锁修复后，锁顺序检查确定性拦截 DnsForwarderSelfProbe(50) -> DnsForwarderSettings(40)",
+  "同步修复 self_probe.rs 末尾持锁读 settings 与 proxy_only::publish_view 持锁释放 egress::Controller 两处真实隐患",
+]
+refs = ["DESIGN §147.2", "DESIGN §141"]
+notes = "C-12 锁顺序检查：上线首跑即发现两处真实锁序问题（self_probe.rs 漏清理点与 proxy_only StatusView 持锁 Drop）"
+
+[[case]]
+id = "RACE-02"
+feature = "drop-protection"
+type = "complex"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/timing-stress-test.sh --mode rust --runs 10"
+timeout_sec = 300
+title = "并发与时序关键用例连跑 10 轮及 ThreadSanitizer 线程检查"
+run = ["scripts/timing-stress-test.sh --mode rust --runs 10", "scripts/tsan-swift-test.sh"]
+expect = [
+  "Rust 与 Swift 中段装载/交接竞态用例在 CI 连续运行 10 轮零失败（不重试放行）",
+  "Swift SessionHarness 与 Rust 核心在 ThreadSanitizer 下经质量审计 workflow 核对无数据竞争",
+]
+refs = ["DESIGN §147.2", "DESIGN §147.3"]
+
+[[case]]
+id = "FUZ-01"
+feature = "own-connection"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "网关应答（登录表单、CSTP 分帧/头、凭据脱敏）固定种子随机畸形输入"
+run = ["cd core && cargo test fuzz_tests", "scripts/fuzz-test.sh"]
+expect = [
+  "任意随机字节与畸形 XML/HTTP/CSTP 输入不崩溃、不卡死、输出受限，超大 CSTP 帧按 FramingError::Oversized 故障关闭",
+]
+refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "FUZ-02"
+feature = "route-dns"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "DNS 报文（压缩指针环、截断、SVCB/HTTPS、DHCP、按需探测）固定种子随机畸形输入"
+run = ["cd core && cargo test fuzz_tests"]
+expect = [
+  "自环/互环压缩指针与任意随机 DNS 报文在有界时间内干净返回，不崩溃、不死循环、不无限分配",
+]
+refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "FUZ-03"
+feature = "split-proxy"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "九种分流代理链接解析、端口规则、证书指纹与脱敏固定种子随机畸形输入"
+run = ["cd core && cargo test fuzz_tests"]
+expect = [
+  "SOCKS5/HTTP/Trojan/Hysteria2/VLESS/AnyTLS/SS2022/TUIC/VMess 解析器遇随机与超长链接一律故障关闭，脱敏不膨胀",
+]
+refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "FUZ-04"
+feature = "config-share"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "分享配置 TOML 解析与规则校验固定种子随机畸形输入"
+run = ["cd core && cargo test fuzz_tests"]
+expect = [
+  "随机畸形 TOML 与非法 kind/format 均故障关闭拒绝，成功解析的列表规模受控",
+]
+refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "FUZ-05"
+feature = "site-lists"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "站点清单 protobuf（dlc.dat）、规则展开与出口保护配置固定种子随机畸形输入"
+run = ["cd core && cargo test fuzz_tests"]
+expect = [
+  "损坏 varint、截断 protobuf 与畸形出口 JSON 均按故障关闭拒绝，输出大小有明确上界",
+]
+refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "FUZ-06"
+feature = "app-update"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "GitHub 发布列表 JSON 与发布说明 Markdown 固定种子随机畸形输入"
+run = ["cd core && cargo test fuzz_tests"]
+expect = [
+  "非 https://github.com/ 下载地址一律拒绝，控制字符被净化，面板/设置摘要条数与长度严格有界",
+]
+refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "FUZ-07"
+feature = "process-boundary"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "XPC 与 C ABI 边界参数（空指针、非 UTF-8、越界枚举、随机 JSON）随机畸形输入"
+run = ["cd core && cargo test fuzz_tests"]
+expect = [
+  "全部 C ABI 边界函数遇空指针、非 UTF-8 字节与畸形 JSON 不崩溃、输出受限且按故障关闭返回错误",
+]
+refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "FUZ-08"
+feature = "cli-control"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test fuzz_tests"
+timeout_sec = 180
+title = "控制套接字协议帧与命令行参数解析固定种子随机畸形输入"
+run = ["cd core && cargo test fuzz_tests"]
+expect = [
+  "空指针、随机字节帧、未知动作与超过 MAX_MESSAGE 的超长帧均被拒绝并返回受限错误 JSON",
+]
+refs = ["DESIGN §147.4"]
