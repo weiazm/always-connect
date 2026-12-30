@@ -326,7 +326,260 @@ def packet_count(pcap, expression = nil)
   read_command(*args).lines.size
 end
 
-def capture_evidence(pcap, route, capture_count, drops, duration)
+def parse_pf_state_endpoint(token)
+  if (m = token.match(/\A(\d+\.\d+\.\d+\.\d+)[:.](\d+)\z/))
+    [m[1], m[2].to_i]
+  elsif (m = token.match(/\A([0-9a-f:]+)\[(\d+)\]\z/i))
+    [m[1].downcase, m[2].to_i]
+  elsif (m = token.match(/\A([0-9a-f:]+)\.(\d+)\z/i))
+    [m[1].downcase, m[2].to_i]
+  else
+    [token.downcase, nil]
+  end
+end
+
+def parse_pf_states_text(text)
+  rows = []
+  text.to_s.each_line do |line|
+    s = line.strip
+    next if s.empty? || s.start_with?('[', 'age ', 'id:')
+    fields = s.split
+    next unless fields.size >= 6
+    iface = fields[0]
+    proto = fields[1].downcase
+    level = fields[-1]
+    endpoints = fields[2..-2].reject { |f| f == '->' || f == '<-' }.map { |ep| parse_pf_state_endpoint(ep) }
+    rows << { iface: iface, proto: proto, endpoints: endpoints, level: level }
+  end
+  rows
+end
+
+def snapshot_pf_states
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, PF, '-s', 'states')
+  rows = status.success? ? parse_pf_states_text(out) : []
+  { ts: Time.now.to_f, ok: status.success?, rows: rows }
+rescue StandardError
+  { ts: Time.now.to_f, ok: false, rows: [] }
+end
+
+def snapshot_filter_state
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/sysctl', '-n', 'net.filter_state')
+  status.success? ? out.strip : nil
+rescue StandardError
+  nil
+end
+
+APPLE_SKYWALK_DAEMONS = %w[
+  akd appleaccountd appstored apsd cloudd cloudtelemetryd FeatureAccessAg homed identityservice
+  identityservicesd itunescloudd mobileassetd networkservicepr networkserviceproxy nsurlsessiond
+  parsecd replicatord rtcreportingd searchpartyusera searchpartyuseragent softwareupdated syspolicyd
+  trustd WeatherWidget
+].freeze
+
+def apple_system_process?(name)
+  name.is_a?(String) && !name.empty? && !name.start_with?('kernel_task') &&
+    (name.start_with?('com.apple.') || APPLE_SKYWALK_DAEMONS.include?(name))
+end
+
+def system_skywalk_teardown_packet?(row, pf_verified)
+  return false unless pf_verified && row.is_a?(Hash) && !row[:unparsed]
+  flags = row[:tcp_flags].to_s
+  row[:proto] == 'tcp' && row[:payload_bytes] == 0 &&
+    flags.match?(/\A[FR.]+\z/) && flags.match?(/[FR]/) &&
+    !row[:pf_state_any_sample] && row[:skywalk_flow_match] && row[:skywalk_userspace] &&
+    !row[:skywalk_processes].empty? && row[:skywalk_processes].all? { |p| apple_system_process?(p) }
+end
+
+def parse_skywalk_flows_text(text)
+  rows = []
+  text.to_s.each_line do |line|
+    fields = line.strip.split
+    next unless fields.size >= 4 && fields[0].match?(/\A(?:tcp|udp|quic)[46]?\z/i)
+    proto = fields[0].downcase.start_with?('tcp') ? 'tcp' : (fields[0].downcase.start_with?('quic') ? 'quic' : 'udp')
+    local_ep = parse_pf_state_endpoint(fields[1])
+    remote_ep = parse_pf_state_endpoint(fields[2])
+    iface_idx = fields.index { |f| f.match?(/\A(?:en|utun|bridge|lo)\d+\z/) }
+    iface = iface_idx ? fields[iface_idx] : 'unknown'
+    fsw_port = (iface_idx && fields[iface_idx + 1]&.match?(/\A\d+\z/)) ? fields[iface_idx + 1].to_i : -1
+    raw_proc = fields[-1].to_s
+    proc_token = raw_proc.sub(/\.\d+(?:\([^)]*\))?\z/, '')
+    userspace = fsw_port > 1 && !raw_proc.start_with?('kernel_task.')
+    rows << { proto: proto, local: local_ep, remote: remote_ep, iface: iface, fsw_port: fsw_port, userspace: userspace, proc: proc_token }
+  end
+  rows
+end
+
+def snapshot_skywalk_flows
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/skywalkctl', 'flow', '-n')
+  rows = status.success? ? parse_skywalk_flows_text(out) : []
+  { ts: Time.now.to_f, ok: status.success?, rows: rows }
+rescue StandardError
+  { ts: Time.now.to_f, ok: false, rows: [] }
+end
+
+def parse_netstat_tcp_text(text)
+  rows = []
+  text.to_s.each_line do |line|
+    fields = line.strip.split
+    next unless fields.size >= 6 && fields[0].start_with?('tcp')
+    ipv6 = fields[0].include?('6')
+    local_ep = split_tcpdump_endpoint(fields[3], ipv6)
+    remote_ep = split_tcpdump_endpoint(fields[4], ipv6)
+    proc_field = fields.find { |f| f.include?(':') && f.match?(/\A[A-Za-z0-9._-]+:\d+\z/) }
+    proc_name = proc_field ? proc_field.split(':', 2).first : 'unknown'
+    rows << { proto: 'tcp', local: local_ep, remote: remote_ep, state: fields[5], proc: proc_name }
+  end
+  rows
+end
+
+def snapshot_netstat_tcp
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/netstat', '-anvp', 'tcp')
+  rows = status.success? ? parse_netstat_tcp_text(out) : []
+  { ts: Time.now.to_f, ok: status.success?, rows: rows }
+rescue StandardError
+  { ts: Time.now.to_f, ok: false, rows: [] }
+end
+
+def snapshot_tunnel_ips
+  ips = ['198.18.200.2']
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/sbin/ifconfig')
+  return ips unless status.success?
+  current = nil
+  out.each_line do |line|
+    if (m = line.match(/\A([a-z0-9]+):/i))
+      current = m[1]
+    elsif current && current.start_with?('utun') && (m = line.match(/\A\s+inet (\d+\.\d+\.\d+\.\d+)\b/))
+      ips << m[1]
+    end
+  end
+  ips.uniq
+rescue StandardError
+  ips
+end
+
+def load_public_probe(directory)
+  path = File.join(directory, 'cstp', 'options.json')
+  return nil unless File.file?(path)
+  val = JSON.parse(File.read(path))['public_probe']
+  val.is_a?(String) && !val.empty? ? val : nil
+rescue StandardError
+  nil
+end
+
+def split_tcpdump_endpoint(token, ipv6)
+  if ipv6
+    if (m = token.match(/\A([0-9a-f:]+)\.(\d+)\z/i))
+      [m[1].downcase, m[2].to_i]
+    else
+      [token.downcase, nil]
+    end
+  elsif (m = token.match(/\A(\d+\.\d+\.\d+\.\d+)\.(\d+)\z/))
+    [m[1], m[2].to_i]
+  else
+    [token, nil]
+  end
+end
+
+def classify_src_ip(ip, route, tunnel_ips)
+  return 'physical' if ip == route[:address]
+  return 'tunnel' if tunnel_ips.include?(ip)
+  parsed = IPAddr.new(ip) rescue nil
+  return 'other' unless parsed && parsed.ipv4?
+  return 'proxy_synthetic' if IPAddr.new('198.19.128.0/17').include?(parsed)
+  return 'bridge_private' if parsed.private?
+  'other'
+end
+
+def classify_dst_ip(ip, public_probe)
+  return 'public_probe' if public_probe && ip == public_probe
+  return 'tunnel_origin' if ip == '198.18.200.20'
+  parsed = IPAddr.new(ip) rescue nil
+  return 'other' unless parsed
+  return 'private_other' if parsed.private?
+  'public_other'
+end
+
+def pf_row_matches_packet?(row, proto, src_ip, src_port, dst_ip, dst_port)
+  return false unless row[:proto] == proto
+  eps = row[:endpoints]
+  return false unless eps.size >= 2
+  src_match = eps.any? { |ip, port| ip == src_ip && (src_port.nil? || port == src_port) }
+  dst_match = eps.any? { |ip, port| ip == dst_ip && (dst_port.nil? || port == dst_port) }
+  src_match && dst_match
+end
+
+def classify_forbidden_lines(lines, route, context, limit: 20)
+  start_epoch = context[:start_epoch]
+  public_probe = context[:public_probe]
+  tunnel_ips = Array(context[:tunnel_ips])
+  pf_samples = Array(context[:pf_samples])
+  skywalk_samples = Array(context[:skywalk_samples])
+  netstat_samples = Array(context[:netstat_samples])
+  first_ts = nil
+  (limit ? lines.first(limit) : lines).map do |line|
+    m = line.match(/\A(\d+(?:\.\d+)?)\s+(IP6?)\s+(\S+)\s+>\s+(\S+?):\s+(.*)\z/)
+    next({ unparsed: true }) unless m
+    pkt_ts = m[1].to_f
+    first_ts ||= pkt_ts
+    base_ts = start_epoch || first_ts
+    ipv6 = m[2] == 'IP6'
+    src_ip, src_port = split_tcpdump_endpoint(m[3], ipv6)
+    dst_ip, dst_port = split_tcpdump_endpoint(m[4], ipv6)
+    rest = m[5]
+    flags = rest[/Flags \[([^\]]+)\]/, 1]
+    proto = flags ? 'tcp' : (rest.include?('UDP') ? 'udp' : (rest.include?('ICMP') ? 'icmp' : (rest.start_with?('quic,') ? 'quic' : 'other')))
+    payload = (m_len = rest.match(/\blength (\d+)\b/)) ? m_len[1].to_i : nil
+    matched_samples = pf_samples.each_with_index.map do |sample, idx|
+      hits = sample[:rows].select { |r| pf_row_matches_packet?(r, proto, src_ip, src_port, dst_ip, dst_port) }
+      next if hits.empty?
+      { idx: idx, delta_ms: ((sample[:ts] - pkt_ts) * 1000.0).round,
+        ifaces: hits.map { |h| h[:iface] }.uniq.sort, levels: hits.map { |h| h[:level] }.uniq.sort }
+    end.compact
+    sw_hits = skywalk_samples.flat_map { |s| s[:rows] }.select do |r|
+      (r[:proto] == proto || (proto == 'quic' && r[:proto] == 'quic')) &&
+        r[:local] == [src_ip, src_port] && r[:remote] == [dst_ip, dst_port]
+    end
+    ns_hits = netstat_samples.flat_map { |s| s[:rows] }.select do |r|
+      r[:proto] == proto && r[:local] == [src_ip, src_port] && r[:remote] == [dst_ip, dst_port]
+    end
+    nearest = matched_samples.min_by { |s| s[:delta_ms].abs }
+    {
+      offset_ms: ((pkt_ts - base_ts) * 1000.0).round, ip_version: ipv6 ? 6 : 4, proto: proto,
+      src_class: classify_src_ip(src_ip, route, tunnel_ips),
+      dst_is_public_probe: public_probe ? (dst_ip == public_probe) : nil,
+      dst_class: classify_dst_ip(dst_ip, public_probe), dst_port: dst_port,
+      tcp_flags: flags, payload_bytes: payload,
+      pf_state_before_start: matched_samples.any? { |s| s[:idx] == 0 },
+      pf_state_after_stop: !pf_samples.empty? && matched_samples.any? { |s| s[:idx] == pf_samples.size - 1 },
+      pf_state_any_sample: !matched_samples.empty?,
+      pf_state_matched_interfaces: matched_samples.flat_map { |s| s[:ifaces] }.uniq.sort,
+      pf_state_matched_levels: matched_samples.flat_map { |s| s[:levels] }.uniq.sort,
+      pf_state_nearest_delta_ms: nearest ? nearest[:delta_ms] : nil,
+      skywalk_flow_match: !sw_hits.empty?, skywalk_userspace: sw_hits.any? { |h| h[:userspace] },
+      skywalk_fsw_ports: sw_hits.map { |h| h[:fsw_port] }.uniq.sort,
+      skywalk_processes: sw_hits.map { |h| h[:proc] }.uniq.sort,
+      skywalk_interfaces: sw_hits.map { |h| h[:iface] }.uniq.sort,
+      netstat_socket_match: !ns_hits.empty?, netstat_processes: ns_hits.map { |h| h[:proc] }.uniq.sort
+    }
+  end
+end
+
+def summarize_pf_samples(pf_samples)
+  return nil if pf_samples.empty?
+  count_by_iface = ->(rows) { rows.group_by { |r| r[:iface] }.transform_values(&:size) }
+  rows_443 = pf_samples.flat_map { |s| s[:rows] }.select { |r| r[:endpoints].any? { |_, p| p == 443 } }
+  {
+    samples: pf_samples.size,
+    start_total: pf_samples.first[:rows].size,
+    start_by_iface: count_by_iface.call(pf_samples.first[:rows]),
+    stop_total: pf_samples.last[:rows].size,
+    stop_by_iface: count_by_iface.call(pf_samples.last[:rows]),
+    any_sample_has_443: !rows_443.empty?,
+    any_sample_443_ifaces: rows_443.map { |r| r[:iface] }.uniq.sort
+  }
+end
+
+def capture_evidence(pcap, route, capture_count, drops, duration, context = {})
   total = packet_count(pcap)
   raise 'The capture did not record the positive traffic control' unless total.positive? && total == capture_count
 
@@ -344,24 +597,41 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
   forbidden = "not (#{allowed})"
   count = packet_count(pcap, forbidden)
   evidence = { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: count,
+               system_teardown_packets: 0,
                new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
                ipv6_probe_packets: packet_count(pcap, "ip6 and dst net #{IPV6_PROBES}"),
                multicast_icmpv6_with_extension: packet_count(pcap, "(#{multicast_icmp}) and not icmp6"),
                kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
   if count.positive?
-    # Keep only aggregate counts. Packet contents and destination addresses stay
-    # in the temporary root-only capture.
-    filters = { ipv4: 'ip', ipv6: 'ip6', dns: '(tcp or udp) and dst port 53',
-                https_tcp: 'tcp and dst port 443', other_udp: 'udp and not dst port 53',
-                icmp: 'icmp or icmp6' }
-    https_ipv4 = 'ip and tcp and dst port 443'
-    filters.merge!(
-      https_ipv4_syn: "#{https_ipv4} and tcp[tcpflags] & tcp-syn != 0",
-      https_ipv4_rst: "#{https_ipv4} and tcp[tcpflags] & tcp-rst != 0",
-      https_ipv4_payload: "#{https_ipv4} and ip[2:2] > ((ip[0] & 15) << 2) + ((tcp[12] & 240) >> 2)"
-    )
-    evidence[:forbidden_counts] = filters.transform_values do |expression|
-      packet_count(pcap, "#{forbidden} and (#{expression})")
+    detail_lines = read_command(TCPDUMP, '-n', '-tt', '-r', pcap, forbidden).lines.map(&:strip)
+    classified = classify_forbidden_lines(detail_lines, route, context, limit: nil)
+    pf_verified = Array(context[:pf_samples]).any? { |s| s[:ok] }
+    teardowns, real_forbidden = classified.partition { |row| system_skywalk_teardown_packet?(row, pf_verified) }
+    evidence[:system_teardown_packets] = teardowns.size
+    evidence[:system_teardown_details] = teardowns.first(20) unless teardowns.empty?
+    evidence[:forbidden_packets] = count - teardowns.size
+    if evidence[:forbidden_packets].positive?
+      filters = { ipv4: 'ip', ipv6: 'ip6', dns: '(tcp or udp) and dst port 53',
+                  https_tcp: 'tcp and dst port 443', other_udp: 'udp and not dst port 53', icmp: 'icmp or icmp6' }
+      https_ipv4 = 'ip and tcp and dst port 443'
+      filters.merge!(
+        https_ipv4_syn: "#{https_ipv4} and tcp[tcpflags] & tcp-syn != 0",
+        https_ipv4_rst: "#{https_ipv4} and tcp[tcpflags] & tcp-rst != 0",
+        https_ipv4_payload: "#{https_ipv4} and ip[2:2] > ((ip[0] & 15) << 2) + ((tcp[12] & 240) >> 2)"
+      )
+      evidence[:forbidden_counts] = filters.transform_values { |expr| packet_count(pcap, "#{forbidden} and (#{expr})") }
+      evidence[:forbidden_details] = real_forbidden.first(20)
+    end
+    pf_summary = summarize_pf_samples(Array(context[:pf_samples]))
+    evidence[:pf_states_summary] = pf_summary if pf_summary
+    sw_samples = Array(context[:skywalk_samples])
+    unless sw_samples.empty?
+      all_sw = sw_samples.flat_map { |s| s[:rows] }
+      evidence[:skywalk_summary] = {
+        filter_state_start: context[:filter_state_start], filter_state_stop: context[:filter_state_stop],
+        start_flows: sw_samples.first[:rows].size, stop_flows: sw_samples.last[:rows].size,
+        en0_443_processes: all_sw.select { |r| r[:iface] == route[:interface] && r[:remote][1] == 443 }.map { |r| r[:proc] }.uniq.sort
+      }
     end
   end
   evidence
@@ -379,6 +649,13 @@ def capture_packets(directory, account, route, case_id, stop_requested)
   # -U only flushes the output file. Deliver packets as they arrive for
   # the short capture that stops immediately after the final control ping.
   mode = fixed_window ? [] : ['--immediate-mode']
+  public_probe = load_public_probe(directory)
+  tunnel_ips = snapshot_tunnel_ips
+  pf_samples = []
+  skywalk_samples = []
+  netstat_samples = []
+  filter_state_start = nil
+  filter_state_stop = nil
   Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, *mode, '-n', '-U', '-s', '128', '-i', route.fetch(:interface),
                '-w', '-', outgoing) do |input, output, errors, reader|
     input.close
@@ -389,12 +666,30 @@ def capture_packets(directory, account, route, case_id, stop_requested)
         IO.select([errors], nil, nil, 0) && errors.gets.to_s.start_with?("tcpdump: listening on #{route.fetch(:interface)},")
       end
       begin_at = now
+      start_epoch = Time.now.to_f
+      filter_state_start = snapshot_filter_state
+      pf_samples << snapshot_pf_states
+      skywalk_samples << snapshot_skywalk_flows
+      netstat_samples << snapshot_netstat_tcp
+      last_pf_sample = begin_at
       answer(directory, 'capture-start', account, { capture_started: true, gateway: route.fetch(:gateway) })
       until fixed_window ? now - begin_at >= 30 : File.file?(File.join(directory, 'capture-stop.request'))
         raise 'The capture exceeded its time or packet bound' if now - begin_at >= limit || !reader.alive? || !packets.alive?
         raise 'The test stopped before capture finished' if stop_requested.call
+        if now - last_pf_sample >= 1.0 && pf_samples.size < 40
+          pf_samples << snapshot_pf_states
+          skywalk_samples << snapshot_skywalk_flows
+          netstat_samples << snapshot_netstat_tcp
+          tunnel_ips = (tunnel_ips | snapshot_tunnel_ips)
+          last_pf_sample = now
+        end
         sleep 0.05
       end
+      filter_state_stop = snapshot_filter_state
+      pf_samples << snapshot_pf_states
+      skywalk_samples << snapshot_skywalk_flows
+      netstat_samples << snapshot_netstat_tcp
+      tunnel_ips = (tunnel_ips | snapshot_tunnel_ips)
       duration = now - begin_at
     ensure
       Process.kill('INT', reader.pid) if reader.alive?
@@ -416,7 +711,11 @@ def capture_packets(directory, account, route, case_id, stop_requested)
       capture.binmode
       capture.write(pcap)
       capture.flush
-      evidence = capture_evidence(capture.path, route, captured.to_i, drops, duration)
+      context = { start_epoch: start_epoch, public_probe: public_probe,
+                  tunnel_ips: tunnel_ips, pf_samples: pf_samples,
+                  skywalk_samples: skywalk_samples, netstat_samples: netstat_samples,
+                  filter_state_start: filter_state_start, filter_state_stop: filter_state_stop }
+      evidence = capture_evidence(capture.path, route, captured.to_i, drops, duration, context)
       answer(directory, 'capture-result', account, evidence)
     end
   end

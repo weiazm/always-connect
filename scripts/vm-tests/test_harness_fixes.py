@@ -233,6 +233,187 @@ puts JSON.generate(res)
         self.assertNotEqual(self._run_drop_01_ruby(2, 0, 2, drops=1).returncode, 0)
         self.assertNotEqual(self._run_drop_01_ruby(2, 0, 2, tcp_blocked=False).returncode, 0)
 
+    def test_capture_evidence_forbidden_details_classify_without_leaking_addresses(self):
+        """Step B (ENV-07): forbidden packet classification records src/dst class,
+        TCP flags, ms offset, and PF state match without writing any real IP."""
+        src = protection_cases._OBSERVER
+        start = src.index("def parse_pf_state_endpoint(")
+        end = src.index("def capture_evidence(")
+        helpers = src[start:end]
+        ruby = f"""
+require 'ipaddr'
+require 'json'
+{helpers}
+route = {{ interface: 'en0', gateway: '192.168.127.1', lan: '192.168.127.0/24', address: '192.168.127.2' }}
+states_start = parse_pf_states_text(<<~PF)
+  en0 tcp 192.168.127.2:54321 -> 203.0.113.55:443       FIN_WAIT_2:FIN_WAIT_2
+  all tcp 198.18.200.2:55000 -> 198.51.100.99:443       ESTABLISHED:ESTABLISHED
+PF
+states_stop = parse_pf_states_text("")
+sw_rows = parse_skywalk_flows_text(<<~SW)
+  TCP 192.168.127.2:54321 203.0.113.55:443 10 20 1/0 2/0 BE en0 1 0 0 ESTABLISHED ESTABLISHED 1 1 nsurlsessiond.412
+SW
+ns_rows = parse_netstat_tcp_text(<<~NS)
+  tcp4 0 0 198.18.200.2.55000 198.51.100.99.443 ESTABLISHED 1 2 3 4 5 curl:901 0 0
+NS
+context = {{
+  start_epoch: 1798656526.0,
+  public_probe: '198.51.100.99',
+  tunnel_ips: ['198.18.200.2'],
+  pf_samples: [
+    {{ ts: 1798656526.0, ok: true, rows: states_start }},
+    {{ ts: 1798656530.0, ok: true, rows: states_stop }},
+  ],
+  skywalk_samples: [{{ ts: 1798656526.0, ok: true, rows: sw_rows }}],
+  netstat_samples: [{{ ts: 1798656526.0, ok: true, rows: ns_rows }}]
+}}
+lines = [
+  '1798656526.350000 IP 198.18.200.2.55000 > 198.51.100.99.443: Flags [F.], seq 1, ack 1, win 2048, length 0',
+  '1798656527.125000 IP 192.168.127.2.54321 > 203.0.113.55.443: Flags [R], seq 2, win 0, length 0',
+]
+out = {{
+  details: classify_forbidden_lines(lines, route, context),
+  summary: summarize_pf_samples(context[:pf_samples]),
+}}
+puts JSON.generate(out)
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", ruby], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw = proc.stdout
+        # Zero real IPs may appear in serialized evidence.
+        for ip in ("192.168.127.2", "198.18.200.2", "198.51.100.99", "203.0.113.55"):
+            self.assertNotIn(ip, raw)
+        data = json.loads(raw)
+        d0, d1 = data["details"]
+        self.assertEqual(d0["offset_ms"], 350)
+        self.assertEqual(d0["src_class"], "tunnel")
+        self.assertIs(d0["dst_is_public_probe"], True)
+        self.assertEqual(d0["dst_class"], "public_probe")
+        self.assertEqual(d0["dst_port"], 443)
+        self.assertEqual(d0["tcp_flags"], "F.")
+        self.assertEqual(d0["payload_bytes"], 0)
+        self.assertIs(d0["pf_state_before_start"], True)
+        self.assertIs(d0["pf_state_after_stop"], False)
+        self.assertEqual(d0["pf_state_matched_interfaces"], ["all"])
+
+        self.assertEqual(d1["offset_ms"], 1125)
+        self.assertEqual(d1["src_class"], "physical")
+        self.assertIs(d1["dst_is_public_probe"], False)
+        self.assertEqual(d1["dst_class"], "public_other")
+        self.assertEqual(d1["tcp_flags"], "R")
+        self.assertIs(d1["pf_state_before_start"], True)
+        self.assertEqual(d1["pf_state_matched_interfaces"], ["en0"])
+        self.assertIs(d1["skywalk_flow_match"], True)
+        self.assertEqual(d1["skywalk_processes"], ["nsurlsessiond"])
+        self.assertIs(d0["netstat_socket_match"], True)
+        self.assertEqual(d0["netstat_processes"], ["curl"])
+        self.assertEqual(data["summary"]["start_total"], 2)
+        self.assertEqual(data["summary"]["stop_total"], 0)
+        self.assertIs(data["summary"]["any_sample_has_443"], True)
+
+    def test_system_skywalk_teardown_strict_positive_and_negative_rules(self):
+        script = protection_cases._OBSERVER
+        start = script.index("def parse_pf_state_endpoint(")
+        end = script.index("def capture_evidence(")
+        helpers = script[start:end]
+
+        driver = "require 'ipaddr'\nrequire 'json'\n" + helpers + """
+route = { interface: 'en0', address: '192.168.127.2', lan: '192.168.127.0/24', gateway: '192.168.127.1' }
+sw_text = <<~SW
+  tcp4 192.168.127.2.60672 198.51.100.44.443 9779 3063 16/14 14/0 BE en0 10 1 tc-qwe----------_ ESTABLISHED ESTABLISHED 1.0 ms 0.2 ms com.apple.geod.591
+  tcp4 192.168.127.2.52858 198.51.100.45.443 22968 3177 26/18 21/0 BE en0 7 1 tc-qwe----------_ ESTABLISHED ESTABLISHED 1.0 ms 0.2 ms appstored.137
+  tcp4 192.168.127.2.50136 198.51.100.46.443 763 569 3/3 4/0 BE en0 5 0 tc-qwe----------_ ESTABLISHED ESTABLISHED 3.0 ms 0.1 ms trustd.192(mobileassetd.203)
+  tcp4 192.168.127.2.49156 198.51.100.47.443 536 0 8/8 0/0 BE en0 1 - -c-q------------_ kernel_task.0(com.apple.geod.591)
+  tcp4 192.168.127.2.51652 198.51.100.48.443 536 536 8/8 8/0 BE en0 24 1 tc-qwe----------_ ESTABLISHED ESTABLISHED 1.0 ms 0.2 ms Safari.900
+  quic4 192.168.127.2.52170 198.51.100.49.443 6293 7337 12/0 17/0 BE en0 15 0 tc-q------------_ MULTIPLE MULTIPLE networkservicepr.583
+SW
+sw_rows = parse_skywalk_flows_text(sw_text)
+pf_ok_empty = [{ ts: 1000.0, ok: true, rows: [] }]
+pf_failed = [{ ts: 1000.0, ok: false, rows: [] }]
+pf_with_match = [{ ts: 1000.0, ok: true, rows: parse_pf_states_text("en0 tcp 192.168.127.2:60672 -> 198.51.100.44:443 ESTABLISHED:ESTABLISHED\\n") }]
+base_ctx = { start_epoch: 1000.0, public_probe: '198.51.100.99', tunnel_ips: [],
+             pf_samples: pf_ok_empty, skywalk_samples: [{ ts: 1000.0, ok: true, rows: sw_rows }], netstat_samples: [] }
+
+cases = {}
+eval_case = lambda do |name, lines, ctx|
+  rows = classify_forbidden_lines(lines, route, ctx, limit: nil)
+  pf_v = Array(ctx[:pf_samples]).any? { |s| s[:ok] }
+  td, fb = rows.partition { |r| system_skywalk_teardown_packet?(r, pf_v) }
+  cases[name] = { teardown: td.size, forbidden: fb.size, details: td }
+end
+
+# Positive: 0-byte FIN+ACK and RST+ACK from Apple system userspace Skywalk flows with 0 PF states
+eval_case.call('pos_apple_fin_rst', [
+  '1000.168 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [F.], seq 1, ack 1, win 2048, length 0',
+  '1000.169 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [R.], seq 2, ack 1, win 2048, length 0',
+  '1000.203 IP 192.168.127.2.52858 > 198.51.100.45.443: Flags [R.], seq 1, ack 1, win 2048, length 0',
+  '1000.210 IP 192.168.127.2.50136 > 198.51.100.46.443: Flags [R], seq 1, win 0, length 0'
+], base_ctx)
+
+# Negative 1: unmatched source (not in skywalkctl)
+eval_case.call('neg_unmatched_source', [
+  '1000.300 IP 192.168.127.2.59999 > 198.51.100.44.443: Flags [R.], seq 1, ack 1, win 2048, length 0'
+], base_ctx)
+
+# Negative 2: kernel BSD fallback (Port=1, kernel_task.0)
+eval_case.call('neg_kernel_port1', [
+  '1000.310 IP 192.168.127.2.49156 > 198.51.100.47.443: Flags [R.], seq 1, ack 1, win 2048, length 0'
+], base_ctx)
+
+# Negative 3: non-Apple user app even on userspace Skywalk Port=24
+eval_case.call('neg_user_app', [
+  '1000.320 IP 192.168.127.2.51652 > 198.51.100.48.443: Flags [R.], seq 1, ack 1, win 2048, length 0'
+], base_ctx)
+
+# Negative 4: PF state exists for this flow
+eval_case.call('neg_pf_state_present', [
+  '1000.330 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [R.], seq 1, ack 1, win 2048, length 0'
+], base_ctx.merge(pf_samples: pf_with_match))
+
+# Negative 5: PF state sampling failed (fail closed)
+eval_case.call('neg_pf_sample_failed', [
+  '1000.340 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [R.], seq 1, ack 1, win 2048, length 0'
+], base_ctx.merge(pf_samples: pf_failed))
+
+# Negative 6: non-zero payload on FIN/RST
+eval_case.call('neg_nonzero_payload', [
+  '1000.350 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [FP.], seq 1:13, ack 1, win 2048, length 12',
+  '1000.351 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [R.], seq 1:5, ack 1, win 2048, length 4'
+], base_ctx)
+
+# Negative 7: SYN or pure ACK without FIN/RST
+eval_case.call('neg_syn_or_ack', [
+  '1000.360 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [S], seq 1, win 65535, length 0',
+  '1000.361 IP 192.168.127.2.60672 > 198.51.100.44.443: Flags [.], ack 1, win 2048, length 0'
+], base_ctx)
+
+# Negative 8: QUIC (both with payload and protected/0-length) must NEVER be forgiven
+eval_case.call('neg_quic4_never_allowed', [
+  '1000.400 IP 192.168.127.2.52170 > 198.51.100.49.443: quic, handshake, dcid aa, scid bb, length 72',
+  '1000.401 IP 192.168.127.2.52170 > 198.51.100.49.443: quic, protected, dcid aa'
+], base_ctx)
+
+puts JSON.generate(cases)
+"""
+        res = subprocess.run(["/usr/bin/ruby", "-e", driver], capture_output=True, text=True, check=True)
+        out = res.stdout
+        for raw_ip in ("192.168.127.2", "198.51.100.44", "198.51.100.45", "198.51.100.49"):
+            self.assertNotIn(raw_ip, out)
+        cases = json.loads(out)
+        self.assertEqual((cases["pos_apple_fin_rst"]["teardown"], cases["pos_apple_fin_rst"]["forbidden"]), (4, 0))
+        for neg_name, expected_fb in (
+            ("neg_unmatched_source", 1),
+            ("neg_kernel_port1", 1),
+            ("neg_user_app", 1),
+            ("neg_pf_state_present", 1),
+            ("neg_pf_sample_failed", 1),
+            ("neg_nonzero_payload", 2),
+            ("neg_syn_or_ack", 2),
+            ("neg_quic4_never_allowed", 2),
+        ):
+            self.assertEqual(cases[neg_name]["teardown"], 0, neg_name)
+            self.assertEqual(cases[neg_name]["forbidden"], expected_fb, neg_name)
+
 
     def test_cfg12_select_dns_replacement_retries_click_without_reopen(self):
         from contextlib import contextmanager
